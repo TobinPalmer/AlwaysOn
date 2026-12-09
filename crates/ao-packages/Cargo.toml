@@ -15,3 +15,6 @@ reqwest.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 futures.workspace = true
+regex.workspace = true
+uuid.workspace = true
+unicode-width = "0.2"
