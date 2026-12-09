@@ -1,0 +1,17 @@
+[package]
+name = "ao-extras"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ao-core.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+futures.workspace = true
