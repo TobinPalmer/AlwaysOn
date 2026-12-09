@@ -1,0 +1,256 @@
+// AlwaysOn line icon set — hand-authored, SF-Symbols-inspired.
+// 24x24 viewBox, stroke-based, rendered with fill="none" stroke="currentColor" stroke-width=1.75
+// stroke-linecap=round stroke-linejoin=round by the <Icon> component.
+// Elements that must be solid carry fill="currentColor" stroke="none" explicitly.
+
+const F = 'fill="currentColor" stroke="none"';
+
+const GEAR =
+  'M10.43 5.18L10.71 2.84A9.25 9.25 0 0 1 13.29 2.84L13.57 5.18A7 7 0 0 1 15.71 6.06L17.57 4.61A9.25 9.25 0 0 1 19.39 6.43L17.94 8.29A7 7 0 0 1 18.82 10.43L21.16 10.71A9.25 9.25 0 0 1 21.16 13.29L18.82 13.57A7 7 0 0 1 17.94 15.71L19.39 17.57A9.25 9.25 0 0 1 17.57 19.39L15.71 17.94A7 7 0 0 1 13.57 18.82L13.29 21.16A9.25 9.25 0 0 1 10.71 21.16L10.43 18.82A7 7 0 0 1 8.29 17.94L6.43 19.39A9.25 9.25 0 0 1 4.61 17.57L6.06 15.71A7 7 0 0 1 5.18 13.57L2.84 13.29A9.25 9.25 0 0 1 2.84 10.71L5.18 10.43A7 7 0 0 1 6.06 8.29L4.61 6.43A9.25 9.25 0 0 1 6.43 4.61L8.29 6.06A7 7 0 0 1 10.43 5.18Z';
+
+const SPARKLE = 'M12 3C12.5 9 15 11.5 21 12C15 12.5 12.5 15 12 21C11.5 15 9 12.5 3 12C9 11.5 11.5 9 12 3Z';
+
+const SPEAKER =
+  'M3.5 9.5v5a1 1 0 0 0 1 1H7l4.3 3.6a.75.75 0 0 0 1.2-.6V5.5a.75.75 0 0 0-1.2-.6L7 8.5H4.5a1 1 0 0 0-1 1Z';
+
+const MIC = '<rect x="9" y="2.5" width="6" height="11.5" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v4"/>';
+
+const CAMERA =
+  '<path d="M3 8.5a2 2 0 0 1 2-2h2.2l1.5-2.25A1.5 1.5 0 0 1 10 3.5h4a1.5 1.5 0 0 1 1.25.75l1.5 2.25H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><circle cx="12" cy="13" r="3.5"/>';
+
+const BELL = '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 8 2.5 8h-17S6 15 6 9Z"/><path d="M10.25 20.5a2 2 0 0 0 3.5 0"/>';
+
+const EYE =
+  '<path d="M2.5 12C4.5 8 8 5.5 12 5.5s7.5 2.5 9.5 6.5c-2 4-5.5 6.5-9.5 6.5s-7.5-2.5-9.5-6.5Z"/><circle cx="12" cy="12" r="3"/>';
+
+const SLASH = '<path d="M3.5 3.5l17 17"/>';
+
+const TRAY = 'M4 15.5v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3';
+
+const SHIELD = 'M12 2.75 4.5 5.5v6c0 4.75 3.2 8.25 7.5 9.75 4.3-1.5 7.5-5 7.5-9.75v-6Z';
+
+const GAUGE_ARC = 'M4.21 18A9 9 0 1 1 19.79 18';
+
+export const icons = {
+  // ── Tabs ────────────────────────────────────────────────────────────
+  home: '<path d="M3 11 12 3.5l9 7.5"/><path d="M5.5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M10 20.5V16a2 2 0 0 1 4 0v4.5"/>',
+  control:
+    '<rect x="3" y="4.5" width="18" height="6.5" rx="3.25"/><circle cx="17.75" cy="7.75" r="1.75" ' +
+    F +
+    '/><rect x="3" y="13" width="18" height="6.5" rx="3.25"/><circle cx="6.25" cy="16.25" r="1.5"/>',
+  miner: '<path d="M10 4Q19.75 4.25 20 14Q15.75 8.25 10 4Z"/><path d="M4 20 14.75 9.25"/>',
+  assistant:
+    '<path d="M10 5C10.44 10.33 12.67 12.56 18 13C12.67 13.44 10.44 15.67 10 21C9.56 15.67 7.33 13.44 2 13C7.33 12.56 9.56 10.33 10 5Z"/><path d="M18.5 2.25C18.68 4.42 19.58 5.32 21.75 5.5C19.58 5.68 18.68 6.58 18.5 8.75C18.32 6.58 17.42 5.68 15.25 5.5C17.42 5.32 18.32 4.42 18.5 2.25Z"/>',
+  more: '<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',
+  sparkle: `<path d="${SPARKLE}"/>`,
+
+  // ── Hardware ────────────────────────────────────────────────────────
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18v3.5M14.5 18v3.5M2.5 9.5H6M2.5 14.5H6M18 9.5h3.5M18 14.5h3.5"/>',
+  gpu: '<path d="M2.5 5H4a1 1 0 0 1 1 1v14"/><rect x="5" y="7" width="16.5" height="10" rx="2"/><circle cx="14.5" cy="12" r="2.75"/><path d="M8.5 17v2.5h5V17M8.5 10v4"/>',
+  memory:
+    '<rect x="2.5" y="6.5" width="19" height="9" rx="1.5"/><path d="M7 9.5v3M10.5 9.5v3M13.5 9.5v3M17 9.5v3M5.5 15.5V18M9 15.5V18M15 15.5V18M18.5 15.5V18"/>',
+  disk: '<rect x="2.5" y="13" width="19" height="7" rx="2"/><path d="M2.5 15 5.4 5.9A2 2 0 0 1 7.3 4.5h9.4a2 2 0 0 1 1.9 1.4L21.5 15"/><circle cx="6.5" cy="16.5" r="1" ' +
+    F +
+    '/><circle cx="9.5" cy="16.5" r="1" ' +
+    F +
+    '/>',
+  network:
+    '<circle cx="12" cy="12" r="9"/><path d="M12 3c-2.5 2.5-3.75 5.5-3.75 9s1.25 6.5 3.75 9c2.5-2.5 3.75-5.5 3.75-9S14.5 5.5 12 3ZM3 12h18"/>',
+  wifi:
+    '<path d="M8.82 15.32a4.5 4.5 0 0 1 6.36 0M5.64 12.14a9 9 0 0 1 12.72 0M2.45 8.95a13.5 13.5 0 0 1 19.1 0"/><circle cx="12" cy="18.5" r="1.5" ' +
+    F +
+    '/>',
+  ethernet:
+    '<path d="M2.5 6A1.5 1.5 0 0 1 4 4.5h16A1.5 1.5 0 0 1 21.5 6v9a1.5 1.5 0 0 1-1.5 1.5h-3v2a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1v-2H4A1.5 1.5 0 0 1 2.5 15Z"/><path d="M7.5 8v2.5M10.5 8v2.5M13.5 8v2.5M16.5 8v2.5"/>',
+  battery:
+    '<rect x="2" y="7" width="17" height="10" rx="2.5"/><path d="M21.5 10.5v3"/><rect x="4.75" y="9.75" width="8" height="4.5" rx="1" ' +
+    F +
+    '/>',
+  'battery-charging':
+    '<path d="M8 7H4.5A2.5 2.5 0 0 0 2 9.5v5A2.5 2.5 0 0 0 4.5 17H7M14 7h2.5A2.5 2.5 0 0 1 19 9.5v5a2.5 2.5 0 0 1-2.5 2.5H13M21.5 10.5v3"/><path d="M12 4.5 8.75 12h4.5L10 19.5"/>',
+  bolt: '<path d="M13.5 2.5 4.5 13.5H12l-1.5 8 9-11H12l1.5-8Z"/>',
+  thermometer:
+    '<path d="M10 13.54V5a2 2 0 0 1 4 0v8.54a4 4 0 1 1-4 0Z"/><path d="M12 15V8.5"/><circle cx="12" cy="17" r="1.75" ' +
+    F +
+    '/>',
+  fan: '<circle cx="12" cy="12" r="2"/><path d="M12 10C9.75 8.75 9 6.5 10 4.5c1-1.9 4-1.9 5 0 .9 1.8.2 4-1.4 5.9"/><path d="M12 10C9.75 8.75 9 6.5 10 4.5c1-1.9 4-1.9 5 0 .9 1.8.2 4-1.4 5.9" transform="rotate(120 12 12)"/><path d="M12 10C9.75 8.75 9 6.5 10 4.5c1-1.9 4-1.9 5 0 .9 1.8.2 4-1.4 5.9" transform="rotate(240 12 12)"/>',
+  gauge: `<path d="${GAUGE_ARC}"/><circle cx="12" cy="13.5" r="1.5"/><path d="M13.1 12.4 16.5 9"/>`,
+  speedtest: `<path d="${GAUGE_ARC}"/><path d="M7.24 11.25 5.94 10.5M12 8.5V7M16.76 11.25l1.3-.75"/><circle cx="12" cy="13.5" r="1.5"/><path d="M12.75 12.2 15 8.3"/>`,
+  power: '<path d="M12 3v8"/><path d="M17.66 7.34a8 8 0 1 1-11.32 0"/>',
+  restart: '<path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/>',
+  sleep:
+    '<path d="M18 14.17A7.5 7.5 0 1 1 9.83 6a5.83 5.83 0 0 0 8.17 8.17Z"/><path d="M14.5 3h4.5l-4.5 5h4.5"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.28 5.28l1.42 1.42M17.3 17.3l1.42 1.42M5.28 18.72l1.42-1.42M17.3 6.7l1.42-1.42"/>',
+  lock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2.5"/>',
+  unlock:
+    '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 7.75-1.4M12 14.5v2.5"/>',
+  volume: `<path d="${SPEAKER}"/><path d="M16 9a4.5 4.5 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>`,
+  'volume-mute': `<path d="${SPEAKER}"/><path d="M16.5 9.5l5 5M21.5 9.5l-5 5"/>`,
+  mic: MIC,
+  // "-off" variants: the glyph is knocked out around the slash via precomputed dash patterns.
+  'mic-off':
+    '<rect x="9" y="2.5" width="6" height="11.5" rx="3" stroke-dasharray="10.44 14.53 4.4 0"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0" stroke-dasharray="11.85 5.4 3.18 0"/><path d="M12 17.5v4"/>' +
+    SLASH,
+  camera: CAMERA,
+  'camera-off':
+    '<path d="M3 8.5a2 2 0 0 1 2-2h2.2l1.5-2.25A1.5 1.5 0 0 1 10 3.5h4a1.5 1.5 0 0 1 1.25.75l1.5 2.25H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" stroke-dasharray="1.46 6.04 24.57 6.5 23.95 0"/><circle cx="12" cy="13" r="3.5" stroke-dasharray="6.9 6.18 2.18 6.18" stroke-dashoffset="16.83"/>' +
+    SLASH,
+  screen: '<rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M12 16.5v4M8 20.5h8"/>',
+  keyboard:
+    '<rect x="2" y="5.5" width="20" height="13" rx="2.5"/><path d="M6 9.5h.01M9 9.5h.01M12 9.5h.01M15 9.5h.01M18 9.5h.01M7.5 12.5h.01M10.5 12.5h.01M13.5 12.5h.01M16.5 12.5h.01M8 15.5h8"/>',
+  mouse: '<rect x="6" y="2.5" width="12" height="19" rx="6"/><path d="M12 6.5V10"/>',
+  laptop: '<rect x="4.5" y="5" width="15" height="10.5" rx="1.5"/><path d="M2 18.5h20"/>',
+  phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.75"/><path d="M10.5 18.5h3"/>',
+  devices:
+    '<path d="M18 8V6a1.5 1.5 0 0 0-1.5-1.5h-12A1.5 1.5 0 0 0 3 6v8a1.5 1.5 0 0 0 1.5 1.5H13M2 19h11"/><rect x="15.5" y="10" width="6.5" height="11" rx="1.5"/>',
+  headphones:
+    '<path d="M3.5 19V12.5a8.5 8.5 0 0 1 17 0V19"/><path d="M3.5 14H6a1.5 1.5 0 0 1 1.5 1.5V19A1.5 1.5 0 0 1 6 20.5H5A1.5 1.5 0 0 1 3.5 19ZM20.5 14H18a1.5 1.5 0 0 0-1.5 1.5V19a1.5 1.5 0 0 0 1.5 1.5h1a1.5 1.5 0 0 0 1.5-1.5Z"/>',
+  airpods:
+    '<path d="M10.5 7.5a3.5 3.5 0 1 0-2.5 3.35V18.75a1.25 1.25 0 0 0 2.5 0Z"/><path d="M13.5 7.5a3.5 3.5 0 1 1 2.5 3.35V18.75a1.25 1.25 0 0 1-2.5 0Z"/>',
+  server:
+    '<rect x="3" y="3.5" width="18" height="7.5" rx="2"/><rect x="3" y="13" width="18" height="7.5" rx="2"/><path d="M6.5 7.25h.01M9.5 7.25h.01M6.5 16.75h.01M9.5 16.75h.01"/>',
+  bluetooth: '<path d="M7 7.5l10 9-5 4.5V3l5 4.5-10 9"/>',
+
+  // ── Media ───────────────────────────────────────────────────────────
+  play:
+    '<path d="M6.5 5.2a1.2 1.2 0 0 1 1.8-1.04l11.2 6.8a1.2 1.2 0 0 1 0 2.08l-11.2 6.8a1.2 1.2 0 0 1-1.8-1.04Z" ' +
+    F +
+    '/>',
+  pause:
+    '<rect x="6" y="4.5" width="4" height="15" rx="1.25" ' + F + '/><rect x="14" y="4.5" width="4" height="15" rx="1.25" ' + F + '/>',
+  next:
+    '<path d="M4.5 6.2a1 1 0 0 1 1.55-.83l8.4 5.8a1 1 0 0 1 0 1.66l-8.4 5.8a1 1 0 0 1-1.55-.83Z" ' +
+    F +
+    '/><rect x="16.5" y="5" width="3" height="14" rx="1.25" ' +
+    F +
+    '/>',
+  previous:
+    '<path d="M19.5 6.2a1 1 0 0 0-1.55-.83l-8.4 5.8a1 1 0 0 0 0 1.66l8.4 5.8a1 1 0 0 0 1.55-.83Z" ' +
+    F +
+    '/><rect x="4.5" y="5" width="3" height="14" rx="1.25" ' +
+    F +
+    '/>',
+  music: '<path d="M9 18V5.5L20 3.5V15.5"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="15.5" r="2.5"/>',
+  bell: BELL,
+  'bell-off':
+    '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 8 2.5 8h-17S6 15 6 9Z" stroke-dasharray="20.96 8.48 17.74 5.86" stroke-dashoffset="47.84"/><path d="M10.25 20.5a2 2 0 0 0 3.5 0"/>' +
+    SLASH,
+  focus:
+    '<circle cx="12" cy="12" r="9.25"/><path d="M17 12.44A5 5 0 1 1 11.56 7a3.89 3.89 0 0 0 5.44 5.44Z" ' + F + '/>',
+  eye: EYE,
+  'eye-off':
+    '<path d="M2.5 12C4.5 8 8 5.5 12 5.5s7.5 2.5 9.5 6.5c-2 4-5.5 6.5-9.5 6.5s-7.5-2.5-9.5-6.5Z" stroke-dasharray="4.2 5.44 18.84 5.44 14.64 0"/><circle cx="12" cy="12" r="3" stroke-dasharray="2.96 6.22 2.98 6.22" stroke-dashoffset="12.95"/>' +
+    SLASH,
+
+  // ── Actions ─────────────────────────────────────────────────────────
+  package:
+    '<path d="M12 2.75l8.5 4.75v9L12 21.25 3.5 16.5v-9Z"/><path d="M3.5 7.5 12 12.25l8.5-4.75M12 12.25v9M7.75 5.13l8.5 4.75"/>',
+  download: `<path d="M12 3.5v12M7 10.5l5 5 5-5"/><path d="${TRAY}"/>`,
+  upload: `<path d="M12 15.5v-12M7 8.5l5-5 5 5"/><path d="${TRAY}"/>`,
+  refresh:
+    '<path d="M3.5 12a8.5 8.5 0 0 1 14.6-5.9L20.5 8.5M20.5 3.5v5h-5M20.5 12a8.5 8.5 0 0 1-14.6 5.9L3.5 15.5M3.5 20.5v-5h5"/>',
+  history: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5l5 5"/>',
+  settings: `<path d="${GEAR}"/><circle cx="12" cy="12" r="3"/>`,
+  sliders:
+    '<path d="M3.5 6h5M12.5 6h8M3.5 12h10M17.5 12h3M3.5 18h3M10.5 18h10"/><circle cx="10.5" cy="6" r="2"/><circle cx="15.5" cy="12" r="2"/><circle cx="8.5" cy="18" r="2"/>',
+  filter: '<path d="M3.5 4.5h17l-6.5 8v6l-4 2v-8Z"/>',
+  'chevron-right': '<path d="M9 5.5l6.5 6.5L9 18.5"/>',
+  'chevron-left': '<path d="M15 5.5 8.5 12l6.5 6.5"/>',
+  'chevron-down': '<path d="M5.5 9l6.5 6.5L18.5 9"/>',
+  'chevron-up': '<path d="M5.5 15 12 8.5l6.5 6.5"/>',
+  check: '<path d="M4.5 12.5l5 5 10-11"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  trash:
+    '<path d="M3.5 6.5h17M9 6.5V4.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M5.5 6.5l1 13a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5l1-13M10 10.5V17M14 10.5V17"/>',
+  edit: '<path d="M15.5 4.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/><path d="M13.5 6.5l3 3"/>',
+  copy: '<rect x="8.5" y="8.5" width="12.5" height="12.5" rx="2.5"/><path d="M15.5 8.5V5.5A2.5 2.5 0 0 0 13 3H5.5A2.5 2.5 0 0 0 3 5.5V13a2.5 2.5 0 0 0 2.5 2.5h3"/>',
+  share:
+    '<path d="M8.5 9H7a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V11a2 2 0 0 0-2-2h-1.5"/><path d="M12 14.5V2.5M8.5 6 12 2.5 15.5 6"/>',
+  link: '<path d="M10.5 13.5a4.24 4.24 0 0 0 6 0l3-3a4.24 4.24 0 0 0-6-6l-1 1"/><path d="M13.5 10.5a4.24 4.24 0 0 0-6 0l-3 3a4.24 4.24 0 0 0 6 6l1-1"/>',
+  external: '<path d="M13.5 3.5h7v7M20.5 3.5 11 13"/><path d="M18 14v4.5a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2H10"/>',
+  send: '<path d="M21 3 10.5 13.5"/><path d="M21 3l-6.5 18-4-7.5-7.5-4Z"/>',
+  'arrow-up': '<path d="M12 20V4.5M5.5 11 12 4.5l6.5 6.5"/>',
+  'arrow-down': '<path d="M12 4v15.5M5.5 13l6.5 6.5 6.5-6.5"/>',
+  'arrow-up-circle': '<circle cx="12" cy="12" r="9"/><path d="M12 16.5v-9M8 11l4-4 4 4"/>',
+
+  // ── Status ──────────────────────────────────────────────────────────
+  info:
+    '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.75" r="1.1" ' + F + '/>',
+  warning:
+    '<path d="M10.3 4.2a2 2 0 0 1 3.4 0l7.6 13.2a2 2 0 0 1-1.7 3H4.4a2 2 0 0 1-1.7-3Z"/><path d="M12 9.5V14"/><circle cx="12" cy="17" r="1.05" ' +
+    F +
+    '/>',
+  error:
+    '<path d="M8.48 3.5h7.04l4.98 4.98v7.04l-4.98 4.98H8.48L3.5 15.52V8.48Z"/><path d="M12 7.5V13"/><circle cx="12" cy="16.5" r="1.05" ' +
+    F +
+    '/>',
+  'check-circle': '<circle cx="12" cy="12" r="9"/><path d="M8 12.25l2.75 2.75L16 9.5"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+  calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
+  shield: `<path d="${SHIELD}"/>`,
+  vpn: `<path d="${SHIELD}"/><rect x="9" y="11" width="6" height="4.5" rx="1"/><path d="M10.25 11V9.75a1.75 1.75 0 0 1 3.5 0V11"/>`,
+  key: '<circle cx="7.5" cy="16.5" r="4"/><path d="M10.4 13.6 20 4M17 7l2.5 2.5M14.5 9.5l2 2"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c0-3.6 3.4-6.5 7.5-6.5s7.5 2.9 7.5 6.5"/>',
+  hand: '<path d="M8 14.5V6a1.5 1.5 0 0 1 3 0v5.5M11 11.5V4.5a1.5 1.5 0 0 1 3 0v7M14 11.5V5.5a1.5 1.5 0 0 1 3 0V12"/><path d="M17 12V8a1.5 1.5 0 0 1 3 0v6.5a6.5 6.5 0 0 1-6.5 6.5h-1a6 6 0 0 1-4.75-2.33L4.1 14.3a1.5 1.5 0 0 1 2.3-1.9L8 14.5"/>',
+
+  // ── Weather ─────────────────────────────────────────────────────────
+  cloud: '<path d="M7 19h10.5a4 4 0 0 0 .7-7.94 6 6 0 0 0-11.6-1.06A4.5 4.5 0 0 0 7 19Z"/>',
+  'cloud-sun':
+    '<circle cx="8.5" cy="8.5" r="3.25" stroke-dasharray="11.3 8.6" stroke-dashoffset="12.6"/><path d="M8.5 2v1.5M2 8.5h1.5M3.9 3.9l1.06 1.06M13.1 3.9l-1.06 1.06"/><path d="M9.5 20.5H18a3.5 3.5 0 0 0 .6-6.95 5 5 0 0 0-9.65-.9A3.9 3.9 0 0 0 9.5 20.5Z"/>',
+  'cloud-rain':
+    '<path d="M8 15.5h8.5a3.5 3.5 0 0 0 .6-6.95 5 5 0 0 0-9.65-.9A3.9 3.9 0 0 0 8 15.5Z"/><path d="M8.5 18.5 7.5 21M12.5 18.5 11.5 21M16.5 18.5 15.5 21"/>',
+  umbrella: '<path d="M21 12a9 9 0 0 0-18 0Z"/><path d="M12 12v6.5a2.25 2.25 0 0 1-4.5 0M12 2.5V3"/>',
+
+  // ── Files & apps ────────────────────────────────────────────────────
+  terminal: '<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17"/>',
+  folder:
+    '<path d="M3 7a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.6.8l1 1.4a2 2 0 0 0 1.6.8H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  file: '<path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5Z"/><path d="M14 2.5v4a1 1 0 0 0 1 1h4"/>',
+  clipboard:
+    '<path d="M8.5 4.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-13a2 2 0 0 0-2-2h-1.5"/><rect x="8.5" y="2.5" width="7" height="4" rx="1.25"/>',
+  qr: '<rect x="3.5" y="3.5" width="6" height="6" rx="1.5"/><rect x="14.5" y="3.5" width="6" height="6" rx="1.5"/><rect x="3.5" y="14.5" width="6" height="6" rx="1.5"/><path d="M6.5 6.5h.01M17.5 6.5h.01M6.5 17.5h.01M14.5 14.5h3v3M20.5 14.5h.01M14.5 20.5h.01M17.5 20.5h3v-3"/>',
+  window: '<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M2.5 8.5h19M5.5 6.25h.01M8 6.25h.01"/>',
+  apps:
+    '<circle cx="5.5" cy="5.5" r="2" ' + F + '/><circle cx="12" cy="5.5" r="2" ' + F + '/><circle cx="18.5" cy="5.5" r="2" ' + F +
+    '/><circle cx="5.5" cy="12" r="2" ' + F + '/><circle cx="12" cy="12" r="2" ' + F + '/><circle cx="18.5" cy="12" r="2" ' + F +
+    '/><circle cx="5.5" cy="18.5" r="2" ' + F + '/><circle cx="12" cy="18.5" r="2" ' + F + '/><circle cx="18.5" cy="18.5" r="2" ' + F + '/>',
+  image:
+    '<rect x="3" y="3.5" width="18" height="17" rx="2.5"/><circle cx="8.5" cy="9" r="1.75"/><path d="M21 15l-3.8-3.8a1.5 1.5 0 0 0-2.1 0L5.5 20.5"/>',
+  text: '<path d="M3 19 8 5.5 13 19M4.85 14h6.3"/><circle cx="17.5" cy="16" r="3"/><path d="M20.5 13v6"/>',
+  automation:
+    '<path d="M17 2.5l3 3-3 3M4 11.5V10a4.5 4.5 0 0 1 4.5-4.5H20M7 21.5l-3-3 3-3M20 12.5V14a4.5 4.5 0 0 1-4.5 4.5H4"/>',
+  shortcut: '<path d="M12 3.5 3 8.25 12 13l9-4.75Z"/><path d="M3 12.25 12 17l9-4.75M3 16.25 12 21l9-4.75"/>',
+  wand:
+    '<path d="M4 20 13 11"/><path d="M17 3C17.22 5.67 18.33 6.78 21 7C18.33 7.22 17.22 8.33 17 11C16.78 8.33 15.67 7.22 13 7C15.67 6.78 16.78 5.67 17 3Z"/><path d="M7 4v3M5.5 5.5h3"/><circle cx="19.5" cy="16" r="1" ' +
+    F +
+    '/>',
+  command:
+    '<path d="M9 9V6.5A2.5 2.5 0 1 0 6.5 9h11A2.5 2.5 0 1 0 15 6.5v11a2.5 2.5 0 1 0 2.5-2.5h-11A2.5 2.5 0 1 0 9 17.5Z"/>',
+
+  // ── Data ────────────────────────────────────────────────────────────
+  activity: '<path d="M2.5 12h4l3-7.5 5 15 3-7.5h4"/>',
+  chart: '<rect x="4" y="12" width="4" height="8.5" rx="1"/><rect x="10" y="4" width="4" height="16.5" rx="1"/><rect x="16" y="8" width="4" height="12.5" rx="1"/>',
+  'trending-up': '<path d="M3 17.5l6-6 4 4 8-8M15 7.5h6v6"/>',
+  timeline:
+    '<circle cx="5.5" cy="5" r="1.75"/><circle cx="5.5" cy="12" r="1.75"/><circle cx="5.5" cy="19" r="1.75"/><path d="M5.5 6.75v3.5M5.5 13.75v3.5M10.5 5h10M10.5 12h10M10.5 19h7"/>',
+  coin:
+    '<path d="M4 7c0-1.66 3.58-3 8-3s8 1.34 8 3-3.58 3-8 3-8-1.34-8-3Z"/><path d="M4 7v10c0 1.66 3.58 3 8 3s8-1.34 8-3V7M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>',
+  dollar:
+    '<circle cx="12" cy="12" r="9"/><path d="M14.5 9.25c-.4-1.1-1.4-1.75-2.5-1.75h-.75a2.25 2.25 0 0 0 0 4.5h1.5a2.25 2.25 0 0 1 0 4.5H12c-1.1 0-2.1-.65-2.5-1.75M12 6.25V7.5M12 16.5v1.25"/>',
+
+  // ── Handles & misc ──────────────────────────────────────────────────
+  grip:
+    '<circle cx="9" cy="6" r="1.5" ' + F + '/><circle cx="15" cy="6" r="1.5" ' + F + '/><circle cx="9" cy="12" r="1.5" ' + F +
+    '/><circle cx="15" cy="12" r="1.5" ' + F + '/><circle cx="9" cy="18" r="1.5" ' + F + '/><circle cx="15" cy="18" r="1.5" ' + F + '/>',
+  'drag-handle': '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  ellipsis:
+    '<circle cx="5" cy="12" r="1.75" ' + F + '/><circle cx="12" cy="12" r="1.75" ' + F + '/><circle cx="19" cy="12" r="1.75" ' + F + '/>',
+  cursor: '<path d="M4.5 4.5 11 20l2.3-6.7L20 11Z"/>',
+  star: '<path d="M12 3.1L14.7 8.88L21.04 9.66L16.37 14.02L17.58 20.29L12 17.2L6.42 20.29L7.63 14.02L2.96 9.66L9.3 8.88Z"/>',
+} as const satisfies Record<string, string>;
+
+export type IconName = keyof typeof icons;

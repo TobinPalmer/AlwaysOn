@@ -1,0 +1,438 @@
+/* AlwaysOn design tokens + base. Dark-first, OKLCH, tinted neutrals (see docs/DESIGN-RESEARCH.md). */
+
+:root {
+  /* ---------- accent (set by [data-accent]) ---------- */
+  --a-h: 255;
+  --a-c: 0.16;
+  --a-l: 0.7;
+  /* neutral tint follows the accent hue, very lightly */
+  --hue: var(--a-h);
+  --tint: 0.006;
+
+  /* ---------- typography ---------- */
+  --font-ui: system-ui, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
+  --font-rounded: ui-rounded, 'SF Pro Rounded', system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  /* iOS Dynamic Type scale (rem relative to a 17px root = Body) */
+  --fs-large: 2rem;       /* 34/41 */
+  --fs-title1: 1.647rem;  /* 28/34 */
+  --fs-title2: 1.294rem;  /* 22/28 */
+  --fs-title3: 1.176rem;  /* 20/25 */
+  --fs-headline: 1rem;    /* 17/22 semibold */
+  --fs-body: 1rem;        /* 17/22 */
+  --fs-callout: 0.941rem; /* 16/21 */
+  --fs-subhead: 0.882rem; /* 15/20 */
+  --fs-footnote: 0.765rem;/* 13/18 */
+  --fs-caption1: 0.706rem;/* 12/16 */
+  --fs-caption2: 0.647rem;/* 11/13 */
+  --w-regular: 400;
+  --w-semibold: 600;
+  --w-bold: 700;
+
+  /* ---------- spacing (4pt) ---------- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-11: 44px;
+  --margin: max(16px, env(safe-area-inset-left));
+  --margin-r: max(16px, env(safe-area-inset-right));
+  --gap: 12px;
+  --card-pad: 16px;
+  --row-h: 48px;
+  --tile-h: 76px;
+
+  /* ---------- radii (concentric: outer = inner + padding) ---------- */
+  --r-xs: 6px;
+  --r-sm: 10px;
+  --r-control: 12px;
+  --r-card: 22px;
+  --r-inner: calc(var(--r-card) - var(--card-pad) / 2);
+  --r-sheet: 28px;
+  --r-pill: 999px;
+
+  /* ---------- motion ---------- */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  /* SwiftUI-equivalent springs as CSS linear() (pair with the matching --dur-spring-*) */
+  --spring-smooth: linear(0, 0.0277, 0.094, 0.18, 0.2734, 0.3665, 0.4546, 0.5352, 0.6073, 0.6705, 0.7252, 0.772, 0.8117, 0.8451, 0.873, 0.8962, 0.9154, 0.9313, 0.9443, 0.9549, 0.9636, 0.9706, 0.9763, 0.981, 0.9847, 0.9878, 0.9902, 0.9922, 0.9937, 0.995, 0.996, 0.9968, 0.9975, 0.998, 0.9984, 0.9987, 1);
+  --spring-snappy: linear(0, 0.0257, 0.0896, 0.1757, 0.2723, 0.3712, 0.467, 0.5559, 0.6362, 0.7068, 0.7676, 0.819, 0.8618, 0.8967, 0.9248, 0.947, 0.9642, 0.9773, 0.9871, 0.9942, 0.9992, 1.0025, 1.0046, 1.0057, 1.0062, 1.0063, 1.006, 1.0055, 1.0049, 1.0043, 1.0037, 1.0031, 1.0026, 1.0021, 1.0017, 1.0013, 1);
+  --spring-bouncy: linear(0, 0.0356, 0.1238, 0.2415, 0.371, 0.4998, 0.6196, 0.7253, 0.8145, 0.8867, 0.9426, 0.984, 1.0128, 1.0313, 1.0415, 1.0457, 1.0454, 1.0422, 1.0372, 1.0314, 1.0254, 1.0197, 1.0145, 1.0101, 1.0065, 1.0036, 1.0014, 0.9999, 0.9989, 0.9982, 0.9979, 0.9979, 0.998, 0.9982, 0.9984, 0.9987, 1);
+  --spring-press: linear(0, 0.0244, 0.086, 0.1703, 0.2662, 0.3658, 0.4632, 0.5548, 0.638, 0.7118, 0.7757, 0.8298, 0.8748, 0.9114, 0.9406, 0.9633, 0.9806, 0.9934, 1.0025, 1.0086, 1.0124, 1.0144, 1.0151, 1.0149, 1.0141, 1.0129, 1.0115, 1.01, 1.0085, 1.0071, 1.0058, 1.0046, 1.0036, 1.0028, 1.0021, 1.0015, 1);
+  --dur-spring-smooth: 600ms;
+  --dur-spring-snappy: 560ms;
+  --dur-spring-bouncy: 700ms;
+  --dur-spring-press: 420ms;
+  --dur-press: 110ms;
+  --dur-fast: 160ms;
+  --dur-ui: 220ms;
+  --dur-sheet: 420ms;
+  --dur-page: 440ms;
+  --dur-exit: 160ms;
+  --dur-move: 1; /* multiplier: 0 under reduce motion */
+  --dur-fade: 150ms;
+  --press-scale: 0.97;
+
+  /* ---------- layers ---------- */
+  --z-nav: 20;
+  --z-tabbar: 30;
+  --z-sheet: 60;
+  --z-menu: 70;
+  --z-toast: 80;
+  --z-command: 90;
+
+  --tabbar-h: 64px;
+  --tabbar-bottom: max(10px, calc(env(safe-area-inset-bottom) - 10px));
+  --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-bottom) + 16px);
+  --nav-h: 44px;
+  --safe-top: env(safe-area-inset-top);
+  --safe-bottom: env(safe-area-inset-bottom);
+}
+
+/* ---------- accent swatches: equal lightness + chroma (graphite is the quiet one) ---------- */
+[data-accent='blue'] { --a-h: 252; --a-c: 0.155; }
+[data-accent='teal'] { --a-h: 196; --a-c: 0.12; }
+[data-accent='green'] { --a-h: 152; --a-c: 0.155; }
+[data-accent='amber'] { --a-h: 78; --a-c: 0.15; }
+[data-accent='orange'] { --a-h: 50; --a-c: 0.165; }
+[data-accent='red'] { --a-h: 24; --a-c: 0.175; }
+[data-accent='pink'] { --a-h: 356; --a-c: 0.155; }
+[data-accent='graphite'] { --a-h: 260; --a-c: 0.02; --tint: 0.004; }
+
+/* ---------- dark (default) ---------- */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --a-l: 0.72;
+  --bg: oklch(0.16 var(--tint) var(--hue));
+  --bg-grouped: var(--bg);
+  --surface: oklch(0.215 calc(var(--tint) * 1.2) var(--hue));
+  --surface-2: oklch(0.265 calc(var(--tint) * 1.4) var(--hue));
+  --surface-3: oklch(0.31 calc(var(--tint) * 1.5) var(--hue));
+  --fill: oklch(0.62 0.01 var(--hue) / 0.26);
+  --fill-2: oklch(0.62 0.01 var(--hue) / 0.18);
+  --fill-3: oklch(0.62 0.01 var(--hue) / 0.12);
+  --label: oklch(0.965 0.004 var(--hue));
+  --label-2: oklch(0.76 0.012 var(--hue));
+  --label-3: oklch(0.6 0.012 var(--hue));
+  --label-4: oklch(0.44 0.01 var(--hue));
+  --separator: oklch(0.98 0 0 / 0.1);
+  --hairline: oklch(0.98 0 0 / 0.07);
+  --material: oklch(0.24 calc(var(--tint) * 1.5) var(--hue) / 0.72);
+  --material-solid: oklch(0.22 calc(var(--tint) * 1.5) var(--hue) / 0.96);
+  --material-thick: oklch(0.2 calc(var(--tint) * 1.5) var(--hue) / 0.84);
+  --scrim: oklch(0.05 0.005 var(--hue) / 0.55);
+  --shadow-card: inset 0 0.5px 0 oklch(1 0 0 / 0.05);
+  --shadow-pop: 0 0 0 0.5px oklch(1 0 0 / 0.08), 0 12px 40px oklch(0 0 0 / 0.5), 0 2px 8px oklch(0 0 0 / 0.3);
+  --shadow-float: 0 0 0 0.5px oklch(1 0 0 / 0.09), 0 8px 28px oklch(0 0 0 / 0.45);
+  --good: oklch(0.78 0.17 150);
+  --warn: oklch(0.83 0.15 82);
+  --bad: oklch(0.69 0.19 24);
+  --cool: oklch(0.76 0.12 230);
+  --good-bg: oklch(0.78 0.17 150 / 0.16);
+  --warn-bg: oklch(0.83 0.15 82 / 0.16);
+  --bad-bg: oklch(0.69 0.19 24 / 0.18);
+  --track: oklch(0.62 0.01 var(--hue) / 0.2);
+  --skeleton: oklch(0.3 0.006 var(--hue));
+  --skeleton-hi: oklch(0.36 0.006 var(--hue));
+  --tile-on-bg: oklch(0.96 0.004 var(--hue));
+  --tile-on-fg: oklch(0.2 0.006 var(--hue));
+}
+
+[data-theme='dark'][data-black] {
+  --bg: oklch(0 0 0);
+  --surface: oklch(0.17 calc(var(--tint) * 1.2) var(--hue));
+  --surface-2: oklch(0.22 calc(var(--tint) * 1.4) var(--hue));
+}
+
+/* ---------- light: iOS inset-grouped ---------- */
+[data-theme='light'] {
+  color-scheme: light;
+  --a-l: 0.58;
+  --bg: oklch(0.965 0.004 var(--hue));
+  --bg-grouped: var(--bg);
+  --surface: oklch(0.998 0.001 var(--hue));
+  --surface-2: oklch(0.955 0.004 var(--hue));
+  --surface-3: oklch(0.92 0.005 var(--hue));
+  --fill: oklch(0.5 0.012 var(--hue) / 0.16);
+  --fill-2: oklch(0.5 0.012 var(--hue) / 0.11);
+  --fill-3: oklch(0.5 0.012 var(--hue) / 0.07);
+  --label: oklch(0.2 0.008 var(--hue));
+  --label-2: oklch(0.45 0.012 var(--hue));
+  --label-3: oklch(0.58 0.01 var(--hue));
+  --label-4: oklch(0.72 0.008 var(--hue));
+  --separator: oklch(0.3 0.01 var(--hue) / 0.13);
+  --hairline: oklch(0.3 0.01 var(--hue) / 0.08);
+  --material: oklch(0.985 0.003 var(--hue) / 0.72);
+  --material-solid: oklch(0.985 0.003 var(--hue) / 0.96);
+  --material-thick: oklch(0.975 0.003 var(--hue) / 0.86);
+  --scrim: oklch(0.2 0.01 var(--hue) / 0.3);
+  --shadow-card: 0 0.5px 0 oklch(0.3 0.01 var(--hue) / 0.04), 0 1px 3px oklch(0.3 0.01 var(--hue) / 0.04), 0 6px 20px oklch(0.3 0.01 var(--hue) / 0.04);
+  --shadow-pop: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 12px 40px oklch(0.3 0.01 var(--hue) / 0.18), 0 2px 8px oklch(0.3 0.01 var(--hue) / 0.08);
+  --shadow-float: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 8px 28px oklch(0.3 0.01 var(--hue) / 0.14);
+  --good: oklch(0.6 0.16 150);
+  --warn: oklch(0.68 0.15 70);
+  --bad: oklch(0.58 0.2 25);
+  --cool: oklch(0.6 0.13 235);
+  --good-bg: oklch(0.6 0.16 150 / 0.13);
+  --warn-bg: oklch(0.72 0.15 75 / 0.18);
+  --bad-bg: oklch(0.58 0.2 25 / 0.12);
+  --track: oklch(0.5 0.012 var(--hue) / 0.13);
+  --skeleton: oklch(0.92 0.004 var(--hue));
+  --skeleton-hi: oklch(0.96 0.003 var(--hue));
+  --tile-on-bg: oklch(0.998 0.001 var(--hue));
+  --tile-on-fg: oklch(0.2 0.008 var(--hue));
+}
+
+:root {
+  --accent: oklch(var(--a-l) var(--a-c) var(--a-h));
+  --accent-press: oklch(calc(var(--a-l) - 0.06) var(--a-c) var(--a-h));
+  --accent-soft: oklch(var(--a-l) var(--a-c) var(--a-h) / 0.16);
+  --accent-softer: oklch(var(--a-l) var(--a-c) var(--a-h) / 0.1);
+  --on-accent: oklch(0.99 0.004 var(--a-h));
+  --focus: var(--accent);
+}
+[data-theme='dark'] { --on-accent: oklch(0.17 0.02 var(--a-h)); }
+[data-theme='dark'][data-accent='graphite'] { --accent: oklch(0.86 0.01 260); --on-accent: oklch(0.18 0.01 260); }
+[data-theme='light'][data-accent='graphite'] { --accent: oklch(0.36 0.012 260); }
+
+/* ---------- density ---------- */
+[data-density='compact'] {
+  --gap: 8px;
+  --card-pad: 12px;
+  --row-h: 44px;
+  --tile-h: 64px;
+  --r-card: 18px;
+}
+
+/* ---------- reduced motion: movement becomes fades, loops stop ---------- */
+[data-motion='reduce'] {
+  --dur-move: 0;
+  --press-scale: 1;
+  --dur-page: 1ms;
+  --dur-sheet: 150ms;
+}
+[data-motion='reduce'] *,
+[data-motion='reduce'] ::before,
+[data-motion='reduce'] ::after {
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+}
+[data-theme-switching] *,
+[data-theme-switching] *::before,
+[data-theme-switching] *::after {
+  transition: none !important;
+}
+
+/* ---------- base ---------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 106.25%; /* 17px Body */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  background: var(--bg);
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (pointer: coarse) {
+  @supports (font: -apple-system-body) {
+    /* Follow iOS Dynamic Type; rem sizes scale with it. */
+    html { font: -apple-system-body; }
+  }
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  line-height: 1.294;
+  letter-spacing: -0.012em;
+  color: var(--label);
+  background: var(--bg);
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+
+h1, h2, h3, h4, p {
+  margin: 0;
+}
+h1, h2, h3 {
+  text-wrap: balance;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+input,
+textarea,
+select {
+  font-size: max(16px, 1rem); /* never let iOS zoom on focus */
+}
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+svg {
+  flex-shrink: 0;
+}
+img {
+  max-width: 100%;
+  display: block;
+}
+
+/* Controls & chrome don't select or show the callout; values (IPs, hostnames) opt back in with .selectable */
+button,
+label,
+nav,
+[role='button'],
+[role='tab'],
+.no-select {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+:focus {
+  outline: none;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+/* ---------- type utilities ---------- */
+.t-large { font-size: var(--fs-large); line-height: 1.206; font-weight: var(--w-bold); letter-spacing: -0.022em; }
+.t-title1 { font-size: var(--fs-title1); line-height: 1.214; font-weight: var(--w-bold); letter-spacing: -0.02em; }
+.t-title2 { font-size: var(--fs-title2); line-height: 1.273; font-weight: var(--w-bold); letter-spacing: -0.018em; }
+.t-title3 { font-size: var(--fs-title3); line-height: 1.25; font-weight: var(--w-semibold); letter-spacing: -0.016em; }
+.t-headline { font-size: var(--fs-headline); line-height: 1.294; font-weight: var(--w-semibold); letter-spacing: -0.014em; }
+.t-body { font-size: var(--fs-body); line-height: 1.294; }
+.t-callout { font-size: var(--fs-callout); line-height: 1.3125; letter-spacing: -0.01em; }
+.t-subhead { font-size: var(--fs-subhead); line-height: 1.333; letter-spacing: -0.008em; }
+.t-footnote { font-size: var(--fs-footnote); line-height: 1.385; letter-spacing: -0.004em; }
+.t-caption { font-size: var(--fs-caption1); line-height: 1.333; letter-spacing: 0; }
+.t-caption2 { font-size: var(--fs-caption2); line-height: 1.18; letter-spacing: 0.006em; }
+.t-eyebrow { font-size: var(--fs-footnote); line-height: 1.385; font-weight: var(--w-semibold); letter-spacing: 0.04em; text-transform: uppercase; color: var(--label-3); }
+.t-secondary { color: var(--label-2); }
+.t-tertiary { color: var(--label-3); }
+.num { font-variant-numeric: tabular-nums; }
+.rounded { font-family: var(--font-rounded); }
+.mono { font-family: var(--font-mono); font-size: 0.94em; letter-spacing: 0; }
+.metric { font-family: var(--font-rounded); font-variant-numeric: tabular-nums; font-weight: var(--w-semibold); letter-spacing: -0.03em; }
+
+.sr-only {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- shared atoms used across components ---------- */
+.surface {
+  background: var(--surface);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-card);
+}
+
+.material {
+  background: var(--material-solid);
+}
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .material {
+    background: var(--material);
+    -webkit-backdrop-filter: blur(20px) saturate(1.8);
+    backdrop-filter: blur(20px) saturate(1.8);
+  }
+}
+
+/* Pressable feedback: scale + dim, slow-ish in, springy out. */
+.press {
+  transition:
+    transform var(--dur-spring-press) var(--spring-press),
+    opacity var(--dur-fast) var(--ease-out);
+}
+.press[data-pressed] {
+  transform: scale(var(--press-scale));
+  opacity: 0.86;
+  transition:
+    transform var(--dur-press) var(--ease-out),
+    opacity var(--dur-press) var(--ease-out);
+}
+
+@keyframes ao-fade-in {
+  from { opacity: 0; }
+}
+@keyframes ao-rise-in {
+  from { opacity: 0; transform: translateY(calc(10px * var(--dur-move))) scale(calc(1 - 0.02 * var(--dur-move))); }
+}
+@keyframes ao-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes ao-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+@keyframes ao-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.stagger > * {
+  animation: ao-rise-in 520ms var(--ease-out) both;
+}
+.stagger > :nth-child(1) { animation-delay: 0ms; }
+.stagger > :nth-child(2) { animation-delay: 40ms; }
+.stagger > :nth-child(3) { animation-delay: 80ms; }
+.stagger > :nth-child(4) { animation-delay: 120ms; }
+.stagger > :nth-child(5) { animation-delay: 160ms; }
+.stagger > :nth-child(n + 6) { animation-delay: 200ms; }

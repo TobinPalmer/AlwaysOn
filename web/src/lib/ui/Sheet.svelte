@@ -1,0 +1,380 @@
+<!--
+  Draggable bottom sheet with detents + velocity (Vaul / UISheetPresentationController model).
+  <Sheet bind:open title="Shut down" detents={['auto']}> ... </Sheet>
+  detents: 'auto' (fit content), 'medium' (~half), 'large' (near full). Drag the grabber/header,
+  or the content when it's scrolled to the top. Dismisses downward with velocity. Esc closes.
+-->
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { tick } from 'svelte';
+  import { portal, spring, SPRINGS, VelocityTracker, rubber } from '$lib/core/motion';
+  import { haptic } from '$lib/core/haptics';
+  import Icon from './Icon.svelte';
+  import Pressable from './Pressable.svelte';
+
+  type Detent = 'auto' | 'medium' | 'large';
+  interface Props {
+    open?: boolean;
+    title?: string;
+    subtitle?: string;
+    detents?: Detent[];
+    dismissible?: boolean;
+    /** show the round close button in the header */
+    closeButton?: boolean;
+    onclose?: () => void;
+    header?: Snippet;
+    footer?: Snippet;
+    children: Snippet;
+    class?: string;
+  }
+
+  let {
+    open = $bindable(false),
+    title,
+    subtitle,
+    detents = ['auto'],
+    dismissible = true,
+    closeButton = true,
+    onclose,
+    header,
+    footer,
+    children,
+    class: cls = '',
+  }: Props = $props();
+
+  let mounted = $state(false);
+  let panel = $state<HTMLDivElement>();
+  let scroller = $state<HTMLDivElement>();
+  let H = $state(0); // panel height
+  let y = $state(10000); // translateY of the panel
+  let vh = $state(typeof innerHeight === 'number' ? innerHeight : 800);
+  let anim: { cancel: () => { value: number; velocity: number } } | null = null;
+  let lastFocus: Element | null = null;
+  const titleId = `sheet-${Math.random().toString(36).slice(2, 8)}`;
+
+  const isLarge = $derived(detents.includes('large'));
+  const stops = $derived.by(() => {
+    const ys = detents.map((d) => (d === 'medium' ? Math.max(0, H - vh * 0.52) : 0));
+    return [...new Set(ys)].sort((a, b) => a - b);
+  });
+  const restY = $derived(stops[stops.length - 1] ?? 0); // initial (lowest open) position
+  const closedY = $derived(H + 24);
+  const scrim = $derived(Math.max(0, Math.min(1, 1 - (y - restY) / Math.max(1, closedY - restY))));
+
+  $effect(() => {
+    if (open && !mounted) show();
+    else if (!open && mounted) hide();
+  });
+
+  async function show() {
+    lastFocus = document.activeElement;
+    mounted = true;
+    vh = innerHeight;
+    await tick();
+    if (!panel) return;
+    H = panel.offsetHeight;
+    y = H + 24;
+    await tick();
+    animateTo(restY, 0);
+    panel.focus({ preventScroll: true });
+  }
+
+  function hide(velocity = 0) {
+    animateTo(closedY, velocity, () => {
+      mounted = false;
+      (lastFocus as HTMLElement | null)?.focus?.({ preventScroll: true });
+    });
+  }
+
+  function close(velocity = 0) {
+    if (!dismissible) {
+      animateTo(restY, velocity);
+      return;
+    }
+    open = false;
+    onclose?.();
+    hide(velocity);
+  }
+
+  function animateTo(target: number, velocity: number, done?: () => void) {
+    anim?.cancel();
+    anim = spring({
+      from: y,
+      to: target,
+      velocity,
+      ...SPRINGS.sheet,
+      onUpdate: (v) => (y = v),
+      onDone: () => {
+        anim = null;
+        done?.();
+      },
+    });
+  }
+
+  // keep H in sync with content changes
+  $effect(() => {
+    if (!panel) return;
+    const ro = new ResizeObserver(() => {
+      if (!panel) return;
+      const nh = panel.offsetHeight;
+      if (Math.abs(nh - H) > 1 && !dragging && open) {
+        H = nh;
+        if (!anim) y = Math.min(y, restY);
+      } else H = nh;
+    });
+    ro.observe(panel);
+    return () => ro.disconnect();
+  });
+
+  // ---------------- drag ----------------
+  let dragging = false;
+  let startY = 0;
+  let startSheetY = 0;
+  const vt = new VelocityTracker();
+
+  function dragStart(clientY: number) {
+    const s = anim?.cancel();
+    anim = null;
+    if (s) y = s.value;
+    dragging = true;
+    startY = clientY;
+    startSheetY = y;
+    vt.reset();
+    vt.add(0, clientY);
+  }
+  function dragMove(clientY: number) {
+    if (!dragging) return;
+    vt.add(0, clientY);
+    const raw = startSheetY + (clientY - startY);
+    const top = stops[0] ?? 0;
+    y = raw < top ? top + rubber(raw - top, vh * 0.25) : raw;
+  }
+  function dragEnd() {
+    if (!dragging) return;
+    dragging = false;
+    const v = vt.velocity.y; // px/s, + = down
+    const projected = y + v * 0.18;
+    if (dismissible && (projected > restY + (closedY - restY) * 0.5 || v > 900)) {
+      haptic('light');
+      close(v);
+      return;
+    }
+    // nearest stop to the projected position
+    let best = stops[0] ?? 0;
+    for (const s of stops) if (Math.abs(s - projected) < Math.abs(best - projected)) best = s;
+    animateTo(best, v);
+  }
+
+  function onHandleDown(e: PointerEvent) {
+    if (e.button > 0) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragStart(e.clientY);
+  }
+  function onHandleMove(e: PointerEvent) {
+    dragMove(e.clientY);
+  }
+  function onHandleUp() {
+    dragEnd();
+  }
+
+  // content: take over the drag when scrolled to top and pulling down (touch only)
+  let touchStartY = 0;
+  let touchTaking = false;
+  function onTouchStart(e: TouchEvent) {
+    touchStartY = e.touches[0].clientY;
+    touchTaking = false;
+  }
+  function onTouchMove(e: TouchEvent) {
+    const cy = e.touches[0].clientY;
+    const dy = cy - touchStartY;
+    if (!touchTaking) {
+      const atTop = (scroller?.scrollTop ?? 0) <= 0;
+      const canExpand = isLarge && y > (stops[0] ?? 0) + 1 && dy < 0;
+      if ((atTop && dy > 6) || canExpand) {
+        touchTaking = true;
+        dragStart(cy);
+      } else return;
+    }
+    e.preventDefault();
+    dragMove(cy);
+  }
+  function onTouchEnd() {
+    if (touchTaking) dragEnd();
+    touchTaking = false;
+  }
+
+  // touchmove must be non-passive to preventDefault
+  $effect(() => {
+    const el = scroller;
+    if (!el) return;
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => el.removeEventListener('touchmove', onTouchMove);
+  });
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && dismissible) {
+      e.stopPropagation();
+      close();
+    } else if (e.key === 'Tab' && panel) {
+      const f = panel.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])');
+      if (!f.length) return;
+      const first = f[0];
+      const last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
+  function onResize() {
+    vh = innerHeight;
+  }
+</script>
+
+<svelte:window onresize={onResize} />
+
+{#if mounted}
+  <div class="sheet-root" use:portal onkeydown={onKey} role="presentation">
+    <div class="scrim" style="opacity:{scrim}" onclick={() => close()} aria-hidden="true"></div>
+    <div
+      bind:this={panel}
+      class="panel {cls}"
+      class:large={isLarge}
+      style="transform: translate3d(0, {y}px, 0); max-height: {vh - 54}px; {isLarge ? `height:${vh - 54}px` : ''}"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={title ? titleId : undefined}
+      tabindex="-1"
+    >
+      <div
+        class="grab-zone"
+        onpointerdown={onHandleDown}
+        onpointermove={onHandleMove}
+        onpointerup={onHandleUp}
+        onpointercancel={onHandleUp}
+        role="presentation"
+      >
+        <div class="grabber" aria-hidden="true"></div>
+        {#if header}
+          {@render header()}
+        {:else if title || closeButton}
+          <div class="head">
+            <div class="titles">
+              {#if title}<h2 id={titleId} class="t-headline">{title}</h2>{/if}
+              {#if subtitle}<p class="t-footnote t-secondary">{subtitle}</p>{/if}
+            </div>
+            {#if closeButton && dismissible}
+              <Pressable class="close" label="Close" onclick={() => close()}>
+                <span class="close-glyph"><Icon name="close" size={14} stroke={2.6} /></span>
+              </Pressable>
+            {/if}
+          </div>
+        {/if}
+      </div>
+      <div class="content" bind:this={scroller} ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchEnd}>
+        {@render children()}
+      </div>
+      {#if footer}<div class="footer">{@render footer()}</div>{/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .sheet-root {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-sheet);
+  }
+  .scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--scrim);
+    will-change: opacity;
+  }
+  .panel {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    margin: 0 auto;
+    max-width: 640px;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+    box-shadow: var(--shadow-pop);
+    padding-bottom: max(var(--sp-4), env(safe-area-inset-bottom));
+    will-change: transform;
+    outline: none;
+    overflow: hidden;
+  }
+  /* extend the surface below the screen so spring overshoot never shows a gap */
+  .panel::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 200px;
+    background: inherit;
+  }
+  [data-theme='dark'] .panel {
+    background: var(--surface);
+  }
+  .grab-zone {
+    flex-shrink: 0;
+    touch-action: none;
+    cursor: grab;
+    padding-top: 6px;
+  }
+  .grabber {
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--fill);
+    margin: 0 auto 4px;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3) var(--sp-3) var(--sp-5);
+    min-height: 52px;
+  }
+  .titles {
+    flex: 1;
+    min-width: 0;
+  }
+  :global(.close) {
+    width: 44px;
+    height: 44px;
+    display: grid !important;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .close-glyph {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--fill-2);
+    color: var(--label-2);
+  }
+  .content {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding: 0 var(--sp-5);
+  }
+  .footer {
+    flex-shrink: 0;
+    padding: var(--sp-3) var(--sp-5) 0;
+  }
+</style>

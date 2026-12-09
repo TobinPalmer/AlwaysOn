@@ -1,0 +1,137 @@
+<!--
+  The tappable primitive. Every custom tappable surface (tiles, rows, cards, chips, icon buttons)
+  should be a <Pressable> so that:
+   - it gets press feedback (scale 0.97 + dim, springy release),
+   - on iOS the user's own tap toggles a hidden <input type=checkbox switch> → native haptic tick,
+   - on Android it vibrates (gated by the Haptics setting),
+   - it's keyboard accessible (role=button, Enter/Space) with a focus ring.
+  Navigate with `to="settings"` (+ `params`), or handle `onclick`.
+  Don't nest interactive content (buttons, inputs, other Pressables) inside it.
+-->
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { haptic as buzz, hapticId, hapticSwitch, type HapticKind } from '$lib/core/haptics';
+  import { pressable, longpress } from '$lib/core/motion';
+  import { nav } from '$lib/router/router.svelte';
+
+  interface Props {
+    onclick?: (e: MouseEvent | KeyboardEvent) => void;
+    onlongpress?: (e: PointerEvent) => void;
+    to?: string;
+    params?: Record<string, string | number | undefined>;
+    haptic?: HapticKind | false;
+    disabled?: boolean;
+    label?: string;
+    /** aria-pressed for toggle-like buttons */
+    pressed?: boolean;
+    role?: 'button' | 'tab' | 'link' | 'menuitem' | 'switch' | 'option';
+    selected?: boolean;
+    /** disable the scale/dim feedback (e.g. full-width list rows use a highlight instead) */
+    feedback?: 'scale' | 'highlight' | 'none';
+    class?: string;
+    style?: string;
+    id?: string;
+    children: Snippet;
+  }
+
+  let {
+    onclick,
+    onlongpress,
+    to,
+    params,
+    haptic = 'tick',
+    disabled = false,
+    label,
+    pressed,
+    role = 'button',
+    selected,
+    feedback = 'scale',
+    class: cls = '',
+    style = '',
+    id,
+    children,
+  }: Props = $props();
+
+  const inputId = hapticId();
+
+  function activate(e: MouseEvent | KeyboardEvent, native: boolean) {
+    if (disabled) return;
+    if (haptic) buzz(haptic, native);
+    if (to) nav.push(to, params);
+    onclick?.(e);
+  }
+
+  function onClick(e: MouseEvent) {
+    // the synthetic click forwarded to the hidden switch bubbles back up: ignore it
+    if (e.target instanceof HTMLInputElement) return;
+    activate(e, true);
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      activate(e, false);
+    }
+  }
+
+  const noop = () => {};
+</script>
+
+<label
+  {id}
+  class="pressable {cls}"
+  class:fb-scale={feedback === 'scale'}
+  class:fb-highlight={feedback === 'highlight'}
+  class:disabled
+  for={inputId}
+  {role}
+  tabindex={disabled ? -1 : 0}
+  aria-disabled={disabled || undefined}
+  aria-label={label}
+  aria-pressed={pressed}
+  aria-selected={role === 'tab' || role === 'option' ? selected : undefined}
+  {style}
+  onclick={onClick}
+  onkeydown={onKey}
+  use:pressable={{ disabled: disabled || feedback === 'none' }}
+  use:longpress={onlongpress ?? noop}
+>
+  <input id={inputId} class="hx" use:hapticSwitch {disabled} />
+  {@render children()}
+</label>
+
+<style>
+  .pressable {
+    position: relative;
+    display: block;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    outline-offset: 2px;
+  }
+  .pressable.disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+  .hx {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    padding: 0;
+    opacity: 0;
+    pointer-events: none;
+    clip-path: inset(50%);
+  }
+  /* feedback variants (the `press` class from the action provides scale) */
+  .pressable:not(.fb-scale) {
+    transform: none !important;
+  }
+  .pressable.fb-highlight[data-pressed] {
+    opacity: 1 !important;
+    background-color: var(--fill-2);
+  }
+  .pressable:not(.fb-scale):not(.fb-highlight)[data-pressed] {
+    opacity: 1 !important;
+  }
+</style>
