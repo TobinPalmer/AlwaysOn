@@ -13,7 +13,7 @@ import { otherViewers, screenActions, screenRoutes, screenVision } from '../../.
 import { CAMERAS, renderCamera, toJpeg } from '../../../pages/media/mock/camera';
 import { cameraRoutes, cameraRaw, cameraVision, cameraEventsOnOpen, cameraEventsOnClose } from '../../../pages/media/mock/cameraEvents';
 import { MicFeed, talkbackAsk, talkbackRoutes } from '../../../pages/media/mock/talkback';
-import { assist, extras, npActions, npRoutes } from '../../../pages/media/mock/nowplaying';
+import { assist, extras, npActions, npRaw, npRoutes, routed } from '../../../pages/media/mock/nowplaying';
 
 const ME = "Tobin's iPhone";
 
@@ -47,7 +47,7 @@ const audio = (): AudioState & { sessions: typeof M.sessions } => {
   return {
     ...a,
     devices: a.devices.filter((d) => podsOn || d.id !== 'out-airpods').map((d) => ({ ...d, default: d.id === M.output })),
-    sessions: M.sessions,
+    sessions: routed(M.sessions), // + per-app output routing (extension, pages/media/mock/nowplaying.ts)
   };
 };
 
@@ -429,6 +429,7 @@ function visionAnswer(b: Body): { text: string; actions: unknown[] } {
 export const raw: MockRaw[] = [
   ...cameraRaw,
   ...btRaw,
+  ...npRaw, // /ai/ask for media.assist + media.lyrics.* with proposals (pages/media/mock/nowplaying.ts)
   ['GET', /^\/camera\/snapshot$/, async (_b, _i, _m, q) => jpeg((await cameraJpeg(Number(q.get('device') ?? 0) || 0, Number(q.get('w') ?? 960) || 960)).blob)],
   ['GET', /^\/screen\/shot$/, async (_b, _i, _m, q) => jpeg((await desktopJpeg(Number(q.get('monitor') ?? 0) || 0, Number(q.get('max_width') ?? 1600) || 1600)).blob)],
   [

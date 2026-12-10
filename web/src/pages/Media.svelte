@@ -3,7 +3,11 @@
   to skip, hold it for more. Growing line scrubber, transport, master volume with the current output
   named underneath, then lyrics · shuffle · love · repeat · Up Next. Below: per-app mixer with presets
   and an assistant that proposes real changes (queue, mixer, automations) for you to confirm.
-  `#/media?sheet=queue|lyrics|output` opens a sheet directly.
+  `#/media?sheet=queue|lyrics|output` opens a sheet directly (the sheets mount before the track arrives).
+  The header is always the large "Now Playing" title (matches the route placeholder, so no jump on
+  cold load); the hero is masked off under the nav bar as you scroll so nothing ghosts through it,
+  and a compact play/pause appears in the bar once the transport has scrolled away.
+  The current track is mirrored to the phone's lock screen via the Media Session API.
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
@@ -36,6 +40,8 @@
   import LyricsSheet from './media/nowplaying/LyricsSheet.svelte';
   import OutputSheet from './media/nowplaying/OutputSheet.svelte';
   import { appLook, mmss } from './media/nowplaying/look';
+  import { setMetadata, setPosition, bindHandlers } from './media/nowplaying/session';
+  import { untrack } from 'svelte';
   import type { Audio, NowPlaying, RepeatMode } from './media/nowplaying/types';
 
   let { params }: PageProps = $props();
@@ -210,11 +216,37 @@
     if (!m) return;
     overlays.openExplain({ topic: 'media', title: 'Now Playing', data: { title: m.title, artist: m.artist, album: m.album, app: m.app } }, `Tell me about “${m.title}” by ${m.artist}`);
   }
+  // ---------------------------------------------------------------- sleep timer (agent extension)
+  const sleepLeft = $derived(m?.sleep_ends_ms ? Math.max(1, Math.ceil((m.sleep_ends_ms - now) / 60000)) : null);
+  const songLeft = $derived(dur && pos != null ? Math.max(1, Math.ceil((dur - pos) / 60)) : null);
+  async function setSleep(minutes: number | null, label?: string) {
+    if (!m) return;
+    haptic('select');
+    const prev = m.sleep_ends_ms ?? null;
+    const ends = minutes ? Date.now() + minutes * 60000 : null;
+    now = Date.now();
+    const ok = await optimistic({
+      apply: () => mt.patch((x) => ({ ...x, sleep_ends_ms: ends })),
+      rollback: () => mt.patch((x) => ({ ...x, sleep_ends_ms: prev })),
+      run: () => api.post('/media/sleep', { minutes }),
+      errorMessage: "Couldn't change the sleep timer",
+    });
+    if (ok !== undefined) toast.show(minutes ? (label ?? `Music stops in ${minutes} min`) : 'Sleep timer off', { icon: 'moon' });
+  }
+
   const menu = $derived<MenuItem[]>([
     { label: 'Copy Title', icon: 'copy', run: copyTitle },
     ...(has('apps') ? [{ label: `Open in ${m?.app || 'Spotify'}`, icon: 'external' as const, run: openApp }] : []),
     { label: 'Ask AI About This Song', icon: 'sparkle', run: askAbout },
     ...(lib ? [{ label: m?.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs', icon: 'star' as const, run: toggleLike }] : []),
+    ...(m?.sleep_ends_ms !== undefined
+      ? m?.sleep_ends_ms
+        ? [{ label: 'Turn Off Sleep Timer', icon: 'moon' as const, run: () => setSleep(null) }]
+        : [
+            { label: 'Sleep Timer · 30 Min', icon: 'moon' as const, run: () => setSleep(30) },
+            ...(songLeft ? [{ label: 'Stop at End of Song', icon: 'moon' as const, run: () => setSleep(songLeft, 'Music stops after this song') }] : []),
+          ]
+      : []),
   ]);
   let moreMenu = $state<ReturnType<typeof ContextMenu>>();
 
@@ -263,6 +295,55 @@
     setTimeout(() => (outputOpen = false), 220);
   }
 
+  // ---------------------------------------------------------------- lock screen (Media Session API)
+  $effect(() => bindHandlers({ toggle: () => void cmd('toggle'), previous: () => void cmd('previous'), next: () => void cmd('next'), seek: (t) => void seekTo(t) }));
+  const msKey = $derived(active && m ? [m.title, m.artist, m.album, m.playing, art].join('\u0000') : '');
+  $effect(() => {
+    void msKey;
+    untrack(() => setMetadata(active ? (m ?? null) : null, art));
+  });
+  const anchor = $derived(m ? `${m.position_s}|${m.position_ts}|${m.playing}|${m.duration_s}` : '');
+  $effect(() => {
+    void anchor;
+    untrack(() => setPosition(dur, pos));
+  });
+
+  // ---------------------------------------------------------------- hero under the nav bar
+  // The nav bar is a translucent material; instead of letting the cover / volume bar ghost through
+  // it, mask the hero off exactly at the bar's bottom edge (soft 28px edge) while scrolling.
+  let tucked = $state(false);
+  let assist = $state<ReturnType<typeof AudioAssist>>();
+  function clipUnderNav(node: HTMLElement) {
+    const sc = node.closest<HTMLElement>('[data-page-scroller]');
+    const nav = sc?.querySelector<HTMLElement>('header.nav');
+    if (!sc || !nav) return;
+    let raf = 0;
+    const run = () => {
+      raf = 0;
+      const r = node.getBoundingClientRect();
+      const cut = Math.max(0, Math.round(nav.getBoundingClientRect().bottom - r.top));
+      node.style.setProperty('--cut', `${cut}px`);
+      node.classList.toggle('np-hero-clipped', cut > 0);
+      tucked = cut > r.height - 150;
+    };
+    const on = () => {
+      if (!raf) raf = requestAnimationFrame(run);
+    };
+    sc.addEventListener('scroll', on, { passive: true });
+    addEventListener('resize', on);
+    const ro = new ResizeObserver(on);
+    ro.observe(node);
+    run();
+    return {
+      destroy() {
+        sc.removeEventListener('scroll', on);
+        removeEventListener('resize', on);
+        ro.disconnect();
+        cancelAnimationFrame(raf);
+      },
+    };
+  }
+
   async function refresh() {
     const [mm, aa] = await Promise.all([api.get<NowPlaying>('/media'), api.get<Audio>('/audio')]);
     hub.inject('media', mm);
@@ -270,7 +351,21 @@
   }
 </script>
 
-<Page title="Now Playing" large={false} bleed onrefresh={refresh}>
+<Page title="Now Playing" bleed onrefresh={refresh}>
+  {#snippet actions()}
+    {#if m && active}
+      <span class="np-mini" class:show={tucked} aria-hidden={!tucked}>
+        <Pressable class="np-nav-btn" label={m.playing ? 'Pause' : 'Play'} haptic={false} disabled={!tucked} onclick={() => cmd('toggle')}>
+          <Icon name={m.playing ? 'pause' : 'play'} size={18} stroke={2.4} />
+        </Pressable>
+      </span>
+    {/if}
+    {#if a}
+      <Pressable class="np-nav-btn" label={active ? 'Ask about this song' : 'Ask about your sound'} haptic="tick" onclick={() => assist?.focus()}>
+        <Icon name="sparkle" size={20} stroke={2.1} />
+      </Pressable>
+    {/if}
+  {/snippet}
   <div class="stage" style={washStyle}>
     {#if art}
       {#key art}
@@ -295,6 +390,7 @@
           <div class="sk-art"><Skeleton w="100%" h="100%" r="var(--r-card)" /></div>
           <div class="meta"><div class="titles sk-t"><Skeleton w="60%" h={22} /><Skeleton w="40%" h={17} /></div></div>
           <div class="sk-line"><Skeleton w="100%" h={4} /></div>
+          <div class="sk-tr" aria-hidden="true"><Skeleton w={34} h={34} r="50%" /><Skeleton w={56} h={56} r="50%" /><Skeleton w={34} h={34} r="50%" /></div>
         </div>
       {:else if !active}
         <div class="empty">
@@ -305,6 +401,7 @@
           </EmptyState>
         </div>
       {:else}
+        <div class="hero" use:clipUnderNav>
         <div class="player" class:stale={mt.stale}>
           <Artwork
             bind:this={artwork}
@@ -354,9 +451,8 @@
 
           <Transport playing={m.playing} canPrevious={m.can_previous !== false} canNext={m.can_next !== false} onprevious={previous} ontoggle={() => cmd('toggle')} onnext={() => artwork?.skip('next')} />
         </div>
-      {/if}
 
-      {#if a && m && active}
+      {#if a}
         <div class="vol" class:active={volActive} class:muted={a.muted}>
           <Pressable class="vi" label={a.muted ? 'Unmute' : 'Mute'} pressed={a.muted} haptic={false} feedback="none" onclick={toggleMute}>
             <Icon name={a.muted ? 'volume-mute' : 'speaker'} size={18} stroke={2} />
@@ -387,20 +483,38 @@
             </Pressable>
           {/if}
         </div>
-        {#if lib}
+        {#if lib || sleepLeft != null}
           <div class="love">
-            <Pressable class="heart {m.liked ? 'on' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
-              {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={20} /></span>{/key}
-              <span>{m.liked ? 'In Liked Songs' : 'Add to Liked Songs'}</span>
-            </Pressable>
+            {#if lib}
+              <Pressable class="heart {m.liked ? 'on' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
+                {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={20} /></span>{/key}
+                <span>{m.liked ? 'In Liked Songs' : 'Add to Liked Songs'}</span>
+              </Pressable>
+            {/if}
+            {#if sleepLeft != null}
+              <Pressable class="heart sleep" label="Sleep timer: music stops in {sleepLeft} minutes. Tap to turn off" haptic={false} onclick={() => setSleep(null)}>
+                <Icon name="moon" size={16} stroke={2.2} />
+                <span class="num sleep-t">Stops in {sleepLeft} min</span>
+                <span class="x"><Icon name="close" size={11} stroke={2.8} /></span>
+              </Pressable>
+            {/if}
           </div>
         {/if}
+      {/if}
+        </div>
       {/if}
 
       {#if a}
         <div class="lower">
           <Mixer />
-          <AudioAssist m={m ?? null} sessions={a.sessions ?? []} output={output ? shortName(output.name) : null} />
+          <AudioAssist
+            bind:this={assist}
+            m={m ?? null}
+            sessions={a.sessions ?? []}
+            output={output ? shortName(output.name) : null}
+            master={{ volume: a.volume, muted: a.muted }}
+            devices={a.devices}
+          />
         </div>
       {:else if m}
         <div class="sk-line"><Skeleton w="100%" h={28} /></div>
@@ -412,10 +526,9 @@
 {#if a}
   <OutputSheet bind:open={outputOpen} {a} onpick={pickOutput} />
 {/if}
-{#if m && active}
-  <QueueSheet bind:open={queueOpen} {m} {art} onshuffle={toggleShuffle} onrepeat={cycleRepeat} />
-  <LyricsSheet bind:open={lyricsOpen} {m} {pos} onseek={(t) => seekTo(t)} />
-{/if}
+<!-- always mounted so a cold `?sheet=` deep link opens right away (they show their own skeletons) -->
+<QueueSheet bind:open={queueOpen} m={m ?? null} {art} onshuffle={toggleShuffle} onrepeat={cycleRepeat} />
+<LyricsSheet bind:open={lyricsOpen} m={m ?? null} {pos} onseek={(t) => seekTo(t)} />
 
 <style>
   .stage {
@@ -486,6 +599,48 @@
   }
   .sk-line {
     margin-top: var(--sp-5);
+  }
+  .sk-tr {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 48px;
+    height: 96px;
+  }
+
+  /* ---- hero: masked off under the translucent nav bar while scrolling (see clipUnderNav).
+     Widened into the side margins so the cover's shadow isn't cut by the mask box. */
+  .hero {
+    margin: 0 calc(-1 * var(--margin));
+    padding: 0 var(--margin);
+  }
+  :global(.np-hero-clipped) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent var(--cut), #000 calc(var(--cut) + 28px));
+    mask-image: linear-gradient(to bottom, transparent var(--cut), #000 calc(var(--cut) + 28px));
+  }
+
+  /* ---- nav bar: compact play/pause once the transport has scrolled away, + Ask */
+  .np-mini {
+    display: grid;
+    opacity: 0;
+    transform: scale(0.6);
+    pointer-events: none;
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  .np-mini.show {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+  :global(.np-nav-btn) {
+    display: grid !important;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--accent);
   }
 
   /* ---- meta */
@@ -710,6 +865,27 @@
   .love :global(.heart.on) {
     color: var(--bad);
   }
+  .love {
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+  }
+  .love :global(.heart.sleep) {
+    color: var(--accent);
+    gap: 6px;
+    padding-right: 8px;
+  }
+  .love .sleep-t {
+    color: var(--label);
+  }
+  .love .x {
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--label) 14%, transparent);
+    color: var(--label-2);
+  }
   :global(.heart.on) span:last-child {
     color: var(--label);
   }
@@ -737,6 +913,10 @@
     padding: var(--sp-8) 0 var(--sp-4);
   }
 
+  :global([data-motion='reduce']) .np-mini {
+    transition: opacity var(--dur-ui) linear;
+    transform: none;
+  }
   :global([data-motion='reduce']) .hg,
   :global([data-motion='reduce']) .backdrop,
   :global([data-motion='reduce']) .title,

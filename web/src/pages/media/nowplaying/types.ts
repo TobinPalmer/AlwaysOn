@@ -11,15 +11,24 @@ export type NowPlaying = MediaState & {
   repeat?: RepeatMode;
   liked?: boolean;
   has_lyrics?: boolean;
+  /** extension: when the sleep timer pauses playback (epoch ms), null/absent = off */
+  sleep_ends_ms?: number | null;
 };
 
 /** Per-app audio session (`audio.sessions`, POST /audio/session). */
-export type Session = AudioSession;
+export type Session = AudioSession & {
+  /** extension: output device id this app is routed to (null/absent = system default) */
+  output?: string | null;
+};
 
 export type Audio = AudioState;
 
 /** GET /media/queue (extension) */
 export interface QueueItem {
+  /** stable id for remove / move (extension) */
+  id?: string;
+  /** queued by you (or the assistant) rather than coming from the playlist */
+  added?: boolean;
   title: string;
   artist: string;
   album?: string;
@@ -32,6 +41,11 @@ export interface Queue {
   items: QueueItem[];
   /** suggestions that play once the queue runs out */
   autoplay?: QueueItem[];
+}
+
+/** GET /media/recent (extension): recently played, newest first */
+export interface Recent {
+  items: (QueueItem & { played_ms?: number; app?: string })[];
 }
 
 /** GET /media/lyrics (extension); 404 when the track has none */

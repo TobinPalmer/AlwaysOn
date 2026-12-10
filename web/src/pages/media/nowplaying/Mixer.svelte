@@ -2,27 +2,61 @@
   Per-app volume mixer with one-tap presets (Gaming / Call / Movie). Presets set several sessions at
   once, optimistically, with an Undo toast. A muted app keeps its slider at the remembered level,
   greyed out, so unmuting restores exactly where it was; dragging a muted slider unmutes it.
+  Each row shows the process's real icon (AppIcon). Tap or hold the icon to send that app to a
+  different output (POST /audio/session/output — agent extension; mocked).
 -->
 <script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { topic } from '$lib/core/live.svelte';
+  import type { WindowsState } from '$lib/types/desktop';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { optimistic, coalesce } from '$lib/core/actions';
+  import { shortName } from '../audio';
   import Scrubber from './Scrubber.svelte';
-  import { appLook } from './look';
+  import AppIcon from './AppIcon.svelte';
   import type { Audio, Session } from './types';
 
   const at = topic<Audio>('audio');
-  const sessions = $derived(at.value?.sessions ?? []);
+  const sessions = $derived((at.value?.sessions ?? []) as Session[]);
+  const devices = $derived(at.value?.devices ?? []);
+  // real process icons come from the windows topic (icon_url per exe / pid)
+  const wt = topic<WindowsState>('windows');
+  const windows = $derived(wt.value?.windows ?? []);
+
+  // ---------------------------------------------------------------- per-app output (extension)
+  const routedTo = (s: Session) => (s.output ? (devices.find((d) => d.id === s.output) ?? null) : null);
+  function route(s: Session, deviceId: string | null) {
+    if ((s.output ?? null) === deviceId) return;
+    const prev = s.output ?? null;
+    haptic('select');
+    const dev = deviceId ? devices.find((d) => d.id === deviceId) : null;
+    void optimistic({
+      apply: () => patchSession(s.id, { output: deviceId }),
+      rollback: () => patchSession(s.id, { output: prev }),
+      run: () => api.post('/audio/session/output', { id: s.id, device_id: deviceId }),
+      errorMessage: `Couldn't move ${s.name}`,
+    }).then((ok) => ok && toast.show(dev ? `${s.name} now plays through ${shortName(dev.name)}` : `${s.name} follows the default output`, { icon: 'airplay' }));
+  }
+  function menuFor(s: Session): MenuItem[] {
+    const def = devices.find((d) => d.default);
+    return [
+      { label: def ? `Default · ${shortName(def.name)}` : 'Default output', icon: 'speaker', checked: !s.output, run: () => route(s, null) },
+      ...devices.filter((d) => !d.default).map((d) => ({ label: shortName(d.name), icon: 'airplay' as IconName, checked: s.output === d.id, run: () => route(s, d.id) })),
+      { label: s.muted ? `Unmute ${s.name}` : `Mute ${s.name}`, icon: (s.muted ? 'volume' : 'volume-mute') as IconName, run: () => toggle(s) },
+    ];
+  }
+  const menus: Record<string, ReturnType<typeof ContextMenu> | undefined> = $state({});
 
   // ---------------------------------------------------------------- rows
   const sendSession = coalesce((id: string, body: Record<string, unknown>) => api.post('/audio/session', { id, ...body }), 120);
   const patchSession = (id: string, p: Partial<Session>) => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => (y.id === id ? { ...y, ...p } : y)) }));
+
 
   function setVol(s: Session, v: number) {
     const unmute = s.muted;
@@ -116,14 +150,19 @@
     {/each}
   </div>
 
-  <ListGroup header="Apps" footer="Per-app volume is relative to the master volume.">
+  <ListGroup header="Apps" footer="Per-app volume is relative to the master volume. Tap an app's icon to play it through a different output.">
     {#each sessions as s (s.id)}
-      {@const look = appLook(s)}
+      {@const dev = routedTo(s)}
       <div class="mix" class:muted={s.muted}>
-        <span class="chip tint-{look.tint}"><Icon name={look.icon} size={17} stroke={2} /></span>
+        <ContextMenu bind:this={menus[s.id]} items={menuFor(s)} title="Play {s.name} through">
+          <Pressable class="mix-icon" label="{s.name} output" haptic="tick" onclick={() => menus[s.id]?.show()}>
+            <AppIcon app={s.app} pid={s.pid} {windows} muted={s.muted} />
+          </Pressable>
+        </ContextMenu>
         <div class="mix-main">
           <div class="mix-top">
             <span class="mix-name">{s.name}</span>
+            {#if dev}<span class="mix-route"><Icon name="airplay" size={11} stroke={2.4} />{shortName(dev.name)}</span>{/if}
             <span class="mix-val num">{s.muted ? 'Muted' : `${Math.round(s.volume * 100)}%`}</span>
           </div>
           <Scrubber label="{s.name} volume" value={s.volume} dim={s.muted} valuetext={s.muted ? `Muted, ${Math.round(s.volume * 100)}%` : `${Math.round(s.volume * 100)}%`} oninput={(v) => setVol(s, v)} />
@@ -149,7 +188,7 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-height: 40px;
+    min-height: 44px;
     padding: 0 12px;
     border-radius: var(--r-pill);
     background: var(--fill-3);
@@ -181,34 +220,18 @@
     height: 0.5px;
     background: var(--separator);
   }
-  .chip {
+  .mix :global(.cm-host) {
     flex: none;
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    display: grid;
+    border-radius: 10px;
+  }
+  /* 44pt target around the 30pt icon */
+  .mix :global(.mix-icon) {
+    display: grid !important;
     place-items: center;
-    color: #fff;
-    background: var(--c);
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .tint-good {
-    --c: var(--good);
-  }
-  .tint-cool {
-    --c: var(--cool);
-  }
-  .tint-accent {
-    --c: var(--accent);
-  }
-  .tint-warn {
-    --c: var(--warn);
-  }
-  .tint-bad {
-    --c: var(--bad);
-  }
-  .tint-neutral {
-    --c: var(--label-3);
+    width: 44px;
+    height: 44px;
+    margin: -7px;
+    border-radius: 10px;
   }
   .mix-main {
     flex: 1;
@@ -229,12 +252,29 @@
     text-overflow: ellipsis;
     transition: opacity var(--dur-ui) var(--ease-out);
   }
+  .mix-route {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    margin-right: auto;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .mix-val {
+    margin-left: auto;
+    flex: none;
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .mix.muted .mix-name,
-  .mix.muted .chip {
+  .mix.muted .mix-name {
     opacity: 0.4;
   }
   .mix.muted .mix-val {

@@ -183,8 +183,14 @@
   .active .fill {
     background: var(--sc-fill-active);
   }
-  .dim .track {
+  /* muted: keep the remembered level visible but clearly inactive */
+  .dim .fill {
+    background: var(--label-4);
     opacity: 0.4;
+  }
+  .dim.active .fill {
+    background: var(--sc-fill-active);
+    opacity: 1;
   }
 
   :global([data-motion='reduce']) .track,

@@ -1,14 +1,19 @@
 // Mock "library" features for the Now Playing page (wired into lib/mock/ext/media.ts):
-// shuffle / repeat / like, the Up Next queue, synced lyrics, output auto-switch rules, and the
-// Now Playing assistant's answers + proposals. None of these exist on the agent yet — see the
-// backend-gap list in the page report. Track state itself lives in lib/mock/sim.ts (read-only here).
+// shuffle / repeat / like, the Up Next queue (stable ids, remove / reorder / play next · later),
+// recently played, sleep timer, synced lyrics (+ AI translation / meaning), per-app output routing,
+// per-device volume memory, output auto-switch rules, and the Now Playing assistant's answers +
+// proposals. None of these exist on the agent yet — see the backend-gap list in the page report.
+// Track state itself lives in lib/mock/sim.ts (read here; transport goes through mediaCmd).
 //
 // Lyrics below are original placeholder lines written for the demo, not the real songs' lyrics.
 
-import type { Body, MockAction, MockRoute } from '$lib/mock/ext';
+import type { Body, MockAction, MockRaw, MockRoute } from '$lib/mock/ext';
+import * as X from '$lib/mock/ext';
 import { fail, publish, sleep } from '$lib/mock/ext';
-import { S } from '$lib/mock/sim';
-import type { AutoSwitch, Lyrics, Queue, QueueItem, RepeatMode, Session } from '../nowplaying/types';
+import { S, mediaCmd } from '$lib/mock/sim';
+import { transport } from '$lib/core/transport';
+import type { Proposal } from '$lib/types/ai';
+import type { AutoSwitch, Lyrics, Queue, QueueItem, Recent, RepeatMode, Session } from '../nowplaying/types';
 import { artFor } from './art';
 
 /** Mirror of sim.ts TRACKS (same order). */
@@ -20,13 +25,31 @@ const TRACKS = [
   { title: 'Archangel', artist: 'Burial', album: 'Untrue', duration_s: 238 },
 ];
 const SHUFFLED = [3, 1, 4, 0, 2];
+const MIN = 60_000;
 
 const NP = {
   shuffle: false,
   repeat: 'off' as RepeatMode,
   liked: new Set(['Nights', 'Teardrop']),
-  /** "Playing Next" — tracks the user (or the assistant) queued */
-  added: [] as QueueItem[],
+  /** Up Next, materialised so remove / reorder stick; re-synced when the song changes */
+  list: null as QueueItem[] | null,
+  /** the sim track the list was built against */
+  at: -1,
+  seq: 1,
+  history: [] as (QueueItem & { played_ms: number; app: string })[],
+  sleepEnds: null as number | null,
+  sleepTimer: 0 as ReturnType<typeof setTimeout> | 0,
+  /** per-app output routing: session id → device id */
+  routes: {} as Record<string, string>,
+  /** per-output remembered volume + EQ */
+  prefs: {
+    remember: true,
+    devices: {
+      'out-speakers': { volume: 0.42, eq: 'flat' },
+      'out-airpods': { volume: 0.3, eq: 'bass' },
+      'out-monitor': { volume: 0.65, eq: 'voice' },
+    } as Record<string, { volume: number; eq: string }>,
+  },
   auto: {
     rules: [
       { id: 'out-airpods', name: 'AirPods Pro', enabled: true },
@@ -141,7 +164,13 @@ const LYRICS: Record<number, Lyrics> = {
 /** Extra MediaState fields (extension): spread into the `media` topic. */
 export function extras() {
   const t = TRACKS[S.track];
-  return { shuffle: NP.shuffle, repeat: NP.repeat, liked: !!t && NP.liked.has(t.title), has_lyrics: !!LYRICS[S.track] };
+  if (NP.sleepEnds && NP.sleepEnds <= Date.now()) NP.sleepEnds = null;
+  return { shuffle: NP.shuffle, repeat: NP.repeat, liked: !!t && NP.liked.has(t.title), has_lyrics: !!LYRICS[S.track], sleep_ends_ms: NP.sleepEnds };
+}
+
+/** Sessions with their output routing (extension field `output`). */
+export function routed<T extends { id: string }>(sessions: T[]): (T & { output: string | null })[] {
+  return sessions.map((s) => ({ ...s, output: NP.routes[s.id] ?? null }));
 }
 
 const order = () => (NP.shuffle ? SHUFFLED : TRACKS.map((_, i) => i));
@@ -151,13 +180,35 @@ function upcoming(): number[] {
   const at = o.indexOf(S.track);
   return Array.from({ length: o.length - 1 }, (_, k) => o[(at + 1 + k) % o.length]);
 }
-const simItem = (i: number): QueueItem => ({ ...TRACKS[i], artwork_url: artFor(i) });
+const simItem = (i: number): QueueItem => ({ id: `t-${i}`, ...TRACKS[i], artwork_url: artFor(i) });
+const simIndex = (x: QueueItem) => (x.id?.startsWith('t-') ? Number(x.id.slice(2)) : -1);
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+/** Keep the materialised list in step with the sim: drop the song that's now playing, append the
+ *  one that just finished (the playlist loops), remember it in Recently Played. */
+function sync(): QueueItem[] {
+  if (!NP.list) {
+    NP.list = upcoming().map(simItem);
+    NP.at = S.track;
+  }
+  if (NP.at !== S.track) {
+    const prev = NP.at;
+    if (prev >= 0) {
+      NP.history.unshift({ ...simItem(prev), played_ms: Date.now(), app: 'Spotify' });
+      NP.history = NP.history.filter((h, i, a) => a.findIndex((y) => y.id === h.id) === i).slice(0, 12);
+    }
+    NP.list = NP.list.filter((x) => x.id !== `t-${S.track}`);
+    if (prev >= 0 && !NP.list.some((x) => x.id === `t-${prev}`)) NP.list.push(simItem(prev));
+    NP.at = S.track;
+  }
+  return NP.list;
+}
 
 function queue(): Queue {
   return {
     context: NP.shuffle ? 'Late Night Drive · Shuffled' : 'Late Night Drive',
-    items: [...NP.added, ...upcoming().map(simItem)],
-    autoplay: AUTOPLAY,
+    items: sync().map((x) => ({ ...x })),
+    autoplay: AUTOPLAY.map((x) => ({ ...x, id: `a-${slug(x.title)}` })),
   };
 }
 
@@ -166,15 +217,82 @@ function jump(i: number) {
   S.posBase = 0;
   S.posTs = Date.now();
   S.playing = true;
+  sync();
   publish('media');
 }
 
+const find = (id: unknown) => {
+  const list = sync();
+  const k = list.findIndex((x) => x.id === String(id));
+  if (k < 0) fail(404, 'That song is no longer in Up Next');
+  return k;
+};
+
+/** Add new songs (or move existing ones) to the front ("next") or the end ("last") of Up Next. */
 function addToQueue(b: Body) {
+  const list = sync();
+  const position = b.position === 'last' ? 'last' : 'next';
+  // existing queue / autoplay item by id
+  if (b.id) {
+    const id = String(b.id);
+    const k = list.findIndex((x) => x.id === id);
+    let it: QueueItem | undefined;
+    if (k >= 0) [it] = list.splice(k, 1);
+    else {
+      const a = AUTOPLAY.find((x) => `a-${slug(x.title)}` === id) ?? NP.history.find((x) => x.id === id);
+      if (!a) fail(404, 'That song is no longer available');
+      it = { ...a!, id: `q-${NP.seq++}`, added: true };
+    }
+    if (position === 'next') list.unshift(it!);
+    else list.push(it!);
+    return { ok: true, added: 1, queue: queue() };
+  }
   const raw = Array.isArray(b.items) ? (b.items as Body[]) : b.title ? [b] : [];
   if (!raw.length) fail(400, 'Nothing to add');
-  const items = raw.map((x) => item(String(x.title), String(x.artist ?? ''), String(x.album ?? ''), Number(x.duration_s ?? 210)));
-  NP.added.push(...items);
+  const items = raw.map((x) => ({ ...item(String(x.title), String(x.artist ?? ''), String(x.album ?? ''), Number(x.duration_s ?? 210)), id: `q-${NP.seq++}`, added: true }));
+  if (position === 'next') {
+    // after anything you already queued, before the playlist (Apple Music's "Play Next" keeps order)
+    const at = b.position === 'next' ? 0 : list.filter((x) => x.added).length;
+    list.splice(at, 0, ...items);
+  } else list.push(...items);
   return { ok: true, added: items.length, queue: queue() };
+}
+
+function setSleep(minutes: unknown) {
+  clearTimeout(NP.sleepTimer);
+  const m = Number(minutes);
+  if (!minutes || !(m > 0)) {
+    NP.sleepEnds = null;
+  } else {
+    NP.sleepEnds = Date.now() + Math.min(m, 600) * MIN;
+    NP.sleepTimer = setTimeout(() => {
+      NP.sleepEnds = null;
+      mediaCmd('pause');
+      publish('media');
+    }, Math.min(m, 600) * MIN);
+  }
+  publish('media');
+  return { ok: true, sleep_ends_ms: NP.sleepEnds };
+}
+
+function setOutput(b: Body) {
+  const id = String(b.id ?? '');
+  if (!id) fail(400, 'id is required');
+  if (b.device_id) NP.routes[id] = String(b.device_id);
+  else delete NP.routes[id];
+  publish('audio');
+  return { ok: true, id, output: NP.routes[id] ?? null };
+}
+
+function recent(): Recent {
+  sync();
+  const seed: Recent['items'] = [
+    { ...item('Wait', 'M83', "Hurry Up, We're Dreaming", 343), id: 'h-wait', played_ms: Date.now() - 52 * MIN, app: 'Spotify' },
+    { ...item('Glory Box', 'Portishead', 'Dummy', 305), id: 'h-glory-box', played_ms: Date.now() - 3 * 60 * MIN, app: 'Spotify' },
+    { ...item('Cirrus', 'Bonobo', 'The North Borders', 352), id: 'h-cirrus', played_ms: Date.now() - 26 * 60 * MIN, app: 'Spotify' },
+  ];
+  for (const s of seed) if (!NP.history.some((h) => h.id === s.id)) NP.history.push(s as (typeof NP.history)[number]);
+  return { items: NP.history.slice(0, 8) };
 }
 
 export const npRoutes: MockRoute[] = [
@@ -183,21 +301,51 @@ export const npRoutes: MockRoute[] = [
     'POST',
     /^\/media\/queue\/play$/,
     (b) => {
-      const k = Number(b.index);
-      const q = queue();
-      if (!(k >= 0 && k < q.items.length)) fail(404, 'That song is no longer in the queue');
-      if (k < NP.added.length) {
-        // queued extras aren't in the sim — move it to the top of Playing Next instead
-        const [x] = NP.added.splice(k, 1);
-        NP.added.unshift(x);
+      const list = sync();
+      const k = b.id != null ? find(b.id) : Number(b.index);
+      if (!(k >= 0 && k < list.length)) fail(404, 'That song is no longer in Up Next');
+      const it = list[k];
+      const i = simIndex(it);
+      if (i < 0) {
+        // queued extras aren't in the sim — move it to the top of Up Next instead
+        list.splice(k, 1);
+        list.unshift(it);
         return { ok: true, queue: queue() };
       }
-      jump(upcoming()[k - NP.added.length]);
+      // everything before it is skipped (Apple Music behaviour) — skipped playlist songs loop to the end
+      const skipped = list.splice(0, k + 1).filter((x) => simIndex(x) >= 0 && x.id !== it.id);
+      list.push(...skipped);
+      jump(i);
       return { ok: true, queue: queue() };
     },
   ],
-  ['POST', /^\/media\/queue\/clear$/, () => ((NP.added = []), { ok: true, queue: queue() })],
+  ['POST', /^\/media\/queue\/remove$/, (b) => (sync().splice(find(b.id), 1), { ok: true, queue: queue() })],
+  [
+    'POST',
+    /^\/media\/queue\/move$/,
+    (b) => {
+      const list = sync();
+      const [it] = list.splice(find(b.id), 1);
+      const to = Math.max(0, Math.min(list.length, Number(b.to) || 0));
+      list.splice(to, 0, it);
+      return { ok: true, queue: queue() };
+    },
+  ],
+  ['POST', /^\/media\/queue\/clear$/, () => ((NP.list = sync().filter((x) => !x.added)), { ok: true, queue: queue() })],
   ['POST', /^\/media\/queue$/, (b) => addToQueue(b)],
+  ['GET', /^\/media\/recent$/, async () => (await sleep(160), recent())],
+  ['POST', /^\/media\/sleep$/, (b) => setSleep(b.minutes)],
+  ['POST', /^\/audio\/session\/output$/, (b) => setOutput(b)],
+  ['GET', /^\/audio\/device-prefs$/, () => NP.prefs],
+  [
+    'PUT',
+    /^\/audio\/device-prefs$/,
+    (b) => {
+      if (typeof b.remember === 'boolean') NP.prefs.remember = b.remember;
+      if (b.id && typeof b.eq === 'string') NP.prefs.devices[String(b.id)] = { volume: NP.prefs.devices[String(b.id)]?.volume ?? 0.5, eq: b.eq };
+      return NP.prefs;
+    },
+  ],
   [
     'GET',
     /^\/media\/lyrics$/,
@@ -206,7 +354,18 @@ export const npRoutes: MockRoute[] = [
       return LYRICS[S.track] ?? fail(404, 'No lyrics for this song');
     },
   ],
-  ['POST', /^\/media\/shuffle$/, (b) => ((NP.shuffle = b.on === undefined ? !NP.shuffle : !!b.on), publish('media'), { ok: true, shuffle: NP.shuffle })],
+  [
+    'POST',
+    /^\/media\/shuffle$/,
+    (b) => {
+      NP.shuffle = b.on === undefined ? !NP.shuffle : !!b.on;
+      // re-deal the playlist part of Up Next in the new order; keep what you queued on top
+      const added = sync().filter((x) => x.added);
+      NP.list = [...added, ...upcoming().map(simItem)];
+      publish('media');
+      return { ok: true, shuffle: NP.shuffle };
+    },
+  ],
   [
     'POST',
     /^\/media\/repeat$/,
@@ -229,12 +388,19 @@ export const npRoutes: MockRoute[] = [
       return { ok: true, liked: NP.liked.has(t.title) };
     },
   ],
-  // shuffle changes what "next" means
+  // "next" plays the first playlist song in Up Next (so reordering matters)
   [
     'POST',
     /^\/media\/next$/,
     () => {
-      jump(upcoming()[0]);
+      const list = sync();
+      const k = list.findIndex((x) => simIndex(x) >= 0);
+      if (k < 0) {
+        jump(upcoming()[0]);
+        return { ok: true };
+      }
+      const [it] = list.splice(k, 1);
+      jump(simIndex(it));
       return { ok: true };
     },
   ],
@@ -250,9 +416,43 @@ export const npRoutes: MockRoute[] = [
   ],
 ];
 
+function playSearch(a: Body) {
+  const q = String(a.query ?? '').trim();
+  if (!q) fail(400, 'query is required');
+  const hit = TRACKS.findIndex((t) => q.toLowerCase().includes(t.title.toLowerCase()));
+  if (hit >= 0) {
+    jump(hit);
+    return { ok: true, playing: TRACKS[hit].title };
+  }
+  const mood = pickMood(q);
+  addToQueue({ items: mood.items, position: 'next' });
+  return { ok: true, queued: mood.name, app: a.app ?? 'Spotify' };
+}
+
 export const npActions: MockAction[] = [
-  { id: 'media.queue_add', title: 'Add to Up Next', args: { items: 'array' }, dangerous: false, run: (a) => addToQueue(a) },
-  { id: 'media.shuffle', title: 'Shuffle', args: { on: 'bool?' }, dangerous: false, run: (a) => ((NP.shuffle = a.on === undefined ? !NP.shuffle : !!a.on), publish('media'), { shuffle: NP.shuffle }) },
+  { id: 'media.queue_add', title: 'Add to Up Next', args: { items: 'array', position: 'string?' }, dangerous: false, run: (a) => addToQueue(a) },
+  {
+    id: 'media.shuffle',
+    title: 'Shuffle',
+    args: { on: 'bool?' },
+    dangerous: false,
+    run: (a) => ((NP.shuffle = a.on === undefined ? !NP.shuffle : !!a.on), (NP.list = [...sync().filter((x) => x.added), ...upcoming().map(simItem)]), publish('media'), { shuffle: NP.shuffle }),
+  },
+  { id: 'media.sleep_timer', title: 'Sleep timer', args: { minutes: 'int?' }, dangerous: false, run: (a) => setSleep(a.minutes) },
+  { id: 'media.play_search', title: 'Play music', args: { query: 'string', app: 'string?' }, dangerous: false, run: (a) => playSearch(a) },
+  {
+    id: 'audio.auto_switch',
+    title: 'Auto-switch output',
+    args: { id: 'string', enabled: 'bool' },
+    dangerous: false,
+    run: (a) => {
+      const r = NP.auto.rules.find((x) => x.id === a.id);
+      if (!r) fail(404, 'No such auto-switch rule');
+      r!.enabled = a.enabled !== false;
+      return NP.auto;
+    },
+  },
+  { id: 'audio.route_app', title: 'Route app audio', args: { id: 'string', device_id: 'string?' }, dangerous: false, run: (a) => setOutput(a) },
 ];
 
 // ------------------------------------------------------------------------------------------ assistant
@@ -266,32 +466,108 @@ export interface AssistProposal {
   dangerous: boolean;
 }
 
+/** What the page sends as `context.data` for topic `media.assist` (all optional). */
+interface AssistData {
+  sessions?: Session[];
+  master?: { volume: number; muted: boolean } | null;
+  output?: string | null;
+  devices?: { id: string; name: string; default: boolean }[];
+}
+
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 const list = (xs: QueueItem[]) => xs.map((x) => `- *${x.title}* — ${x.artist}`).join('\n');
+const bare = (xs: QueueItem[]) => xs.map(({ title, artist, album, duration_s }) => ({ title, artist, album, duration_s }));
+const pickMood = (q: string) => MOODS.find((m) => m.re.test(q.toLowerCase()))!;
+const LOFI = { name: 'Lo-fi Beats', items: [item('Snowman', 'WYS', 'Snowman', 154), item('Coffee', 'beabadoobee', 'Patched Up', 210), item('Affection', 'Jinsang', 'Life', 132), item('Sunday Morning', 'Philanthrope', 'Sunday', 141), item('Daydream', 'Tomppabeats', 'Harbor', 128)] };
 
 /**
  * Answer for `/ai/ask` topic `media.assist`: Markdown text plus the proposals the model would
- * attach. Returns null for questions it doesn't special-case (media.ts falls back to "about").
- * Exported so the shared /ai/ask mock can return `actions` once MockExt.ask supports them.
+ * attach. Returns null for questions it doesn't special-case (falls back to "about this song").
  */
-export function assist(b: Body, sessions: Session[]): { text: string; actions: AssistProposal[] } | null {
+export function assist(b: Body, fallback: Session[] = []): { text: string; actions: AssistProposal[] } | null {
   const q = String(b.question ?? '').toLowerCase();
   const t = TRACKS[S.track];
+  const d = ((b.data ?? {}) as AssistData) || {};
+  const sessions = d.sessions?.length ? d.sessions : fallback;
   const by = (s: Session) => q.includes(s.name.toLowerCase().split(' ')[0]) || q.includes(s.id);
+
+  // "Play lo-fi on Spotify" / "play Teardrop"
+  const play = q.match(/^\s*(?:play|put on|start)\s+(.+?)(?:\s+on\s+(spotify|youtube|apple music|tidal))?\s*[.!]?$/);
+  if (play && !/like this|similar|more like/.test(q)) {
+    const query = play[1].replace(/^some\s+/, '');
+    const app = play[2] ? play[2].replace(/\b\w/g, (c) => c.toUpperCase()) : 'Spotify';
+    const hit = TRACKS.find((x) => query.includes(x.title.toLowerCase()));
+    if (hit) return { text: `Playing **${hit.title}** by ${hit.artist} in ${app}.`, actions: [{ action: 'media.play_search', title: `Play “${hit.title}”`, args: { query: hit.title, app }, reason: `In ${app} on your PC.`, dangerous: false }] };
+    const mood = /lo-?fi|chill|beats/.test(query) ? LOFI : pickMood(query);
+    return {
+      text: `Found **${mood.name}** in ${app} — it'll start right after this song so nothing cuts off:\n\n${list(mood.items)}`,
+      actions: [{ action: 'media.play_search', title: `Play “${mood.name}” on ${app}`, args: { query, app }, reason: `${mood.items.length} songs, starting after “${t.title}”.`, dangerous: false }],
+    };
+  }
 
   if (/like this|similar|more like|sounds like/.test(q)) {
     const items = SIMILAR[t.title] ?? AUTOPLAY.slice(0, 3);
     return {
       text: `Three picks with the same feel as **${t.title}** — I'll slot them in right after this song:\n\n${list(items)}`,
-      actions: [{ action: 'media.queue_add', title: `Queue ${items.length} similar songs`, args: { items: items.map(({ title, artist, album, duration_s }) => ({ title, artist, album, duration_s })) }, reason: `Plays after “${t.title}”.`, dangerous: false }],
+      actions: [{ action: 'media.queue_add', title: `Queue ${items.length} similar songs`, args: { items: bare(items), position: 'next' }, reason: `Play right after “${t.title}”.`, dangerous: false }],
     };
   }
 
   if (/playlist|mix for|songs for/.test(q)) {
-    const mood = MOODS.find((m) => m.re.test(q))!;
+    const mood = pickMood(q);
     return {
-      text: `Here's **${mood.name}** — five songs that flow into each other:\n\n${list(mood.items)}\n\nI'll add them to Up Next so nothing interrupts what's playing.`,
-      actions: [{ action: 'media.queue_add', title: `Queue “${mood.name}”`, args: { items: mood.items.map(({ title, artist, album, duration_s }) => ({ title, artist, album, duration_s })) }, reason: `${mood.items.length} songs after the current one.`, dangerous: false }],
+      text: `Here's **${mood.name}** — five songs that flow into each other:\n\n${list(mood.items)}\n\nI'll add them to the end of Up Next so nothing interrupts what's playing.`,
+      actions: [{ action: 'media.queue_add', title: `Queue “${mood.name}”`, args: { items: bare(mood.items), position: 'last' }, reason: `${mood.items.length} songs after your queue.`, dangerous: false }],
+    };
+  }
+
+  if (/sleep|timer|fall asleep|stop (the )?music in|stop playing in/.test(q)) {
+    const n = Number(q.match(/(\d+)\s*(?:min|m\b)/)?.[1] ?? q.match(/(\d+)\s*(?:hour|h\b)/)?.[1] ?? 0) * (/hour|\dh\b/.test(q) ? 60 : 1) || (/end of (the )?(song|track)/.test(q) ? Math.ceil((t.duration_s - ((Date.now() - S.posTs) / 1000 + S.posBase)) / 60) : 30);
+    return {
+      text: `I'll fade out and pause playback in **${n} minutes** (around ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(Date.now() + n * MIN)}). You'll see the countdown under the player — tap it to cancel.`,
+      actions: [{ action: 'media.sleep_timer', title: `Sleep timer · ${n} min`, args: { minutes: n }, reason: 'Pauses whatever is playing, then stops.', dangerous: false }],
+    };
+  }
+
+  if (/no sound|can'?t hear|cannot hear|silent|fix (the |my )?(sound|audio)|not hearing|no audio/.test(q)) {
+    const acts: AssistProposal[] = [];
+    const notes: string[] = [];
+    const music = sessions.find((s) => /spotify|music/i.test(`${s.name} ${s.app}`));
+    if (d.master?.muted) {
+      acts.push({ action: 'audio.mute', title: 'Unmute the PC', args: {}, reason: 'Master volume is muted.', dangerous: false });
+      notes.push('Your **PC is muted** — that silences everything.');
+    } else if (d.master && d.master.volume < 0.08) {
+      acts.push({ action: 'audio.set_volume', title: 'Master volume → 40%', args: { value: 0.4 }, reason: `It's at ${pct(d.master.volume)}.`, dangerous: false });
+      notes.push(`Master volume is only **${pct(d.master.volume)}**.`);
+    }
+    if (music && (music.muted || music.volume < 0.08)) {
+      acts.push({ action: 'audio.set_app_volume', title: `Unmute ${music.name}`, args: { id: music.id, volume: Math.max(music.volume, 0.7), muted: false }, reason: music.muted ? 'Muted in the mixer.' : `Mixer level ${pct(music.volume)}.`, dangerous: false });
+      notes.push(`**${music.name}** is ${music.muted ? 'muted in the mixer' : `at ${pct(music.volume)} in the mixer`}.`);
+    }
+    const out = d.devices?.find((x) => x.default);
+    const spk = d.devices?.find((x) => /speaker/i.test(x.name) && !x.default);
+    if (out && /hdmi|monitor|display|ultragear/i.test(out.name) && spk) {
+      acts.push({ action: 'audio.set_device', title: `Switch to ${spk.name.replace(/\s*\(.*\)$/, '')}`, args: { id: spk.id }, reason: `Sound is going to ${out.name.replace(/\s*\(.*\)$/, '')}, which may have its speakers off.`, dangerous: false });
+      notes.push(`Sound is going to **${out.name.replace(/\s*\(.*\)$/, '')}** — monitor speakers are often turned off.`);
+    }
+    if (!acts.length && spk) {
+      acts.push({ action: 'audio.set_device', title: `Try ${spk.name.replace(/\s*\(.*\)$/, '')}`, args: { id: spk.id }, reason: `Switches away from ${out?.name.replace(/\s*\(.*\)$/, '') ?? 'the current output'}.`, dangerous: false });
+    }
+    return {
+      text: notes.length
+        ? `Found ${notes.length === 1 ? 'the problem' : `${notes.length} things`}:\n\n${notes.map((n) => `- ${n}`).join('\n')}\n\nTap to fix — each change can be undone from the mixer.`
+        : `Everything looks right on the PC side: master at **${pct(d.master?.volume ?? 0.4)}**, ${music ? `${music.name} at ${pct(music.volume)}` : 'apps unmuted'}, playing through **${d.output ?? 'the default output'}**. If you still hear nothing, the speakers themselves may be off — or try another output.`,
+      actions: acts,
+    };
+  }
+
+  if (/auto.?switch|switch (to|over).*(airpods|headphones)|(airpods|headphones).*(connect|switch)/.test(q)) {
+    const rule = NP.auto.rules.find((r) => (/headphone|sony|wh/.test(q) ? r.id === 'bt-wh1000' : r.id === 'out-airpods'))!;
+    return {
+      text: rule.enabled
+        ? `Auto-switch to **${rule.name}** is already on — sound moves to them as soon as they connect, and back to your speakers when they disconnect.`
+        : `Turning on auto-switch for **${rule.name}**: when they connect, the PC's output moves to them; when they disconnect it returns to your speakers.`,
+      actions: rule.enabled ? [] : [{ action: 'audio.auto_switch', title: `Auto-switch to ${rule.name}`, args: { id: rule.id, enabled: true }, reason: 'Only when they connect; you can turn it off in Output.', dangerous: false }],
     };
   }
 
@@ -311,7 +587,7 @@ export function assist(b: Body, sessions: Session[]): { text: string; actions: A
   }
 
   if (/except|everything but|all but|turn down|quieter|lower/.test(q)) {
-    const keep = sessions.find(by) ?? sessions.find((s) => s.id === 'discord') ?? sessions[0];
+    const keep = sessions.find(by) ?? sessions.find((s) => /discord/i.test(s.name)) ?? sessions[0];
     if (!keep) return null;
     const down = sessions.filter((s) => s.id !== keep.id && !s.muted && s.volume > 0.2);
     const actions: AssistProposal[] = [
@@ -333,3 +609,121 @@ export function assist(b: Body, sessions: Session[]): { text: string; actions: A
   }
   return null;
 }
+
+// ------------------------------------------------------------------------------------------ lyrics AI
+
+/** Spanish renderings of the placeholder lyrics, keyed by line. */
+const ES: Record<string, string> = {
+  'Neon on the overpass': 'Neón sobre el paso elevado',
+  'Headlights folding into rain': 'Faros que se pliegan en la lluvia',
+  'We drive until the signals fade': 'Conducimos hasta que se apagan las señales',
+  'And every window knows our name': 'Y cada ventana sabe nuestro nombre',
+  'Waiting for the city to wake': 'Esperando a que despierte la ciudad',
+  'Counting towers in the haze': 'Contando torres en la bruma',
+  'Your hand out in the open air': 'Tu mano fuera, al aire libre',
+  'The skyline humming like a wave': 'El horizonte zumbando como una ola',
+  'Run, the night is ours to keep': 'Corre, la noche es nuestra',
+  'Run, before the morning breaks': 'Corre, antes de que amanezca',
+  'All the lights are burning low': 'Todas las luces arden bajas',
+  "And I'm still wide awake": 'Y sigo bien despierto',
+  'Porch light flickers on at nine': 'La luz del porche se enciende a las nueve',
+  'Your jacket on the passenger side': 'Tu chaqueta en el asiento del copiloto',
+  "We said we'd only stay an hour": 'Dijimos que solo una hora',
+  'Then lost the hour, lost the night': 'Y perdimos la hora, perdimos la noche',
+  'Every summer ends the same': 'Cada verano termina igual',
+  'Somebody leaves, somebody stays': 'Alguien se va, alguien se queda',
+  'I kept the tapes, I kept the keys': 'Guardé las cintas, guardé las llaves',
+  'I never learned to let it fade': 'Nunca aprendí a dejarlo ir',
+  'Different city, different rain': 'Otra ciudad, otra lluvia',
+  'Same old number on the screen': 'El mismo número en la pantalla',
+  'I let it ring a little longer': 'Lo dejo sonar un poco más',
+  'Just to hear what silence means': 'Solo para oír lo que significa el silencio',
+  'I still leave it on for you': 'Todavía la dejo encendida por ti',
+  'Soft as a lantern in the hall': 'Suave como un farol en el pasillo',
+  'Slow as the tide against the wall': 'Lenta como la marea contra el muro',
+  'Hold me like water holds the light': 'Abrázame como el agua guarda la luz',
+  'Breathe, and the room turns into night': 'Respira, y la habitación se vuelve noche',
+  'Heartbeat under winter glass': 'Latido bajo un cristal de invierno',
+  'Every shadow letting go': 'Cada sombra soltándose',
+  'Fragile, the thread between us': 'Frágil, el hilo entre nosotros',
+  'Fragile, and nobody knows': 'Frágil, y nadie lo sabe',
+};
+
+const MEANING: Record<string, string> = {
+  'Midnight City': `It's a song about **being young and restless in a city at night** — driving with no destination, the lights and the motion standing in for freedom.
+
+- *"Every window knows our name"* — the city feels like it's watching, and on your side.
+- The chorus (*"Run, the night is ours to keep"*) is a race against morning: the feeling only lasts while it's dark.
+- The music says the same thing: a hook that sounds like a siren, then a sax solo that bursts out like the sun coming up.`,
+  Nights: `A song about **a relationship you can't quite let go of**, told in two halves.
+
+- The first half is the summer it happened — *"we said we'd only stay an hour"*, losing track of time.
+- The beat switch in the middle is the "after": a different city, the same number on the screen.
+- The porch light left on is the central image — still waiting, years later, without admitting it.`,
+  Teardrop: `It's about **how fragile closeness is** — love described as something you have to hold very gently.
+
+- *"Hold me like water holds the light"* — tender, but water can't actually keep light; it passes through.
+- The heartbeat imagery (it's literally the kick drum) makes it feel intimate and physical.
+- *"Fragile, and nobody knows"* — the bond is real but private, and could break quietly.`,
+};
+
+const DEFAULT_MEANING = (title: string, artist: string) =>
+  `There aren't lyrics for **${title}** available here, but here's the gist: ${artist}'s music is mostly about **mood and atmosphere** rather than a literal story — the build, the textures and the repetition carry the feeling. Ask me about the album or what to play next.`;
+
+function lyricsAnswer(topic: string, b: Body): string {
+  const t = TRACKS[S.track];
+  if (topic === 'media.lyrics.translate') {
+    const lines = (LYRICS[S.track]?.lines ?? []).filter((l) => l.text);
+    if (!lines.length) return 'There are no lyrics to translate for this song.';
+    return lines.map((l) => ES[l.text] ?? l.text).join('\n');
+  }
+  void b;
+  return MEANING[t.title] ?? DEFAULT_MEANING(t.title, t.artist);
+}
+
+// ------------------------------------------------------------------------------------------ /ai/ask (raw, with proposals)
+
+const prop = (p: AssistProposal): Proposal => X.registerProposal({ proposal_id: '', ...p, status: 'proposed', source: 'ask', created_ms: Date.now() });
+
+function stream(text: string, actions: Proposal[], init: RequestInit, topic: string, delay = 650): Response {
+  return X.sse(async function* (sig) {
+    yield ['meta', { request_id: 'np' + Date.now(), model: 'gemini-3-flash', feature: 'ask', topic }];
+    await X.sleep(delay, sig);
+    // keep newlines intact (translations are one line per lyric)
+    const words = text.match(/\S+\s*/g) ?? [text];
+    for (let i = 0; i < words.length; i += 3) {
+      yield ['delta', { text: words.slice(i, i + 3).join('') }];
+      await X.sleep(18 + Math.random() * 26, sig);
+    }
+    if (actions.length) yield ['actions', actions];
+    yield ['done', { text, model: 'gemini-3-flash', latency_ms: 1500, warm: true, actions }];
+  }, init.signal);
+}
+
+/** Matches POST /ai/ask except while we re-dispatch a non-media topic to the next handler. */
+let bypass = false;
+class AskRe extends RegExp {
+  [Symbol.match](s: string): RegExpMatchArray | null {
+    return bypass ? null : super[Symbol.match](s);
+  }
+}
+function forward(init: RequestInit): Promise<Response> {
+  bypass = true; // the mock's raw loop runs synchronously, so the flag only covers this call
+  try {
+    return transport().fetch('/api/v1/ai/ask', init);
+  } finally {
+    bypass = false;
+  }
+}
+
+function askRoute(b: Body, init: RequestInit): Response | Promise<Response> {
+  const topic = String(b.topic ?? '');
+  if (topic.startsWith('media.lyrics')) return stream(lyricsAnswer(topic, b), [], init, topic, topic.endsWith('translate') ? 900 : 650);
+  if (topic === 'media.assist') {
+    const r = assist(b);
+    if (r) return stream(r.text, r.actions.map(prop), init, topic);
+  }
+  return forward(init);
+}
+
+export const npRaw: MockRaw[] = [['POST', new AskRe('^/ai/ask$'), (b, init) => askRoute(b, init)]];
