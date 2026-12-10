@@ -271,6 +271,7 @@ impl Priority {
         }
     }
     /// Unix `nice` value used for this class.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn nice(self) -> i32 {
         match self {
             Self::Idle => 19,
@@ -281,6 +282,7 @@ impl Priority {
         }
     }
     /// Closest class for a Unix `nice` value.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn from_nice(n: i32) -> Self {
         match n {
             15.. => Self::Idle,
