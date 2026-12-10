@@ -23,6 +23,9 @@ pub struct GpuInfo {
     pub fan_pct: Option<f64>,
     pub clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,
+    /// NVENC / NVDEC load % (NVML only).
+    pub encoder_pct: Option<f64>,
+    pub decoder_pct: Option<f64>,
     pub source: &'static str,
 }
 
@@ -140,6 +143,8 @@ pub fn parse_smi_csv(text: &str) -> Vec<GpuInfo> {
             fan_pct: smi_num(f[8]),
             clock_mhz: smi_num(f[9]).map(|x| x as u32),
             mem_clock_mhz: smi_num(f[10]).map(|x| x as u32),
+            encoder_pct: None,
+            decoder_pct: None,
             source: "nvidia-smi",
         });
     }
@@ -169,6 +174,8 @@ fn read_nvml(n: &Nvml) -> Option<Vec<GpuInfo>> {
             fan_pct: fan.map(|f| f as f64),
             clock_mhz: d.clock_info(Clock::Graphics).ok(),
             mem_clock_mhz: d.clock_info(Clock::Memory).ok(),
+            encoder_pct: d.encoder_utilization().ok().map(|u| u.utilization as f64),
+            decoder_pct: d.decoder_utilization().ok().map(|u| u.utilization as f64),
             source: "nvml",
         });
     }
@@ -230,6 +237,24 @@ pub fn gpu_pids() -> Vec<u32> {
         }
     }
     pids
+}
+
+/// Dedicated GPU memory per pid (bytes) where NVML reports it (Linux / TCC; Windows WDDM
+/// usually doesn't, so this is often empty there). Only queries an already-probed NVML backend.
+pub fn proc_vram() -> std::collections::HashMap<u32, u64> {
+    use nvml_wrapper::enums::device::UsedGpuMemory;
+    let mut m = std::collections::HashMap::new();
+    let st = STATE.lock();
+    let Some(Backend::Nvml(n)) = st.backend.as_ref() else { return m };
+    for i in 0..n.device_count().unwrap_or(0) {
+        let Ok(d) = n.device_by_index(i) else { continue };
+        for p in d.running_graphics_processes().unwrap_or_default().into_iter().chain(d.running_compute_processes().unwrap_or_default()) {
+            if let UsedGpuMemory::Used(b) = p.used_gpu_memory {
+                *m.entry(p.pid).or_insert(0) += b;
+            }
+        }
+    }
+    m
 }
 
 #[cfg(test)]

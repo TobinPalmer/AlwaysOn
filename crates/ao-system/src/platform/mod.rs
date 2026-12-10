@@ -2,7 +2,8 @@
 //! signatures); this file re-exports the one for the current target and holds the shared types.
 //!
 //! Functions every platform provides:
-//! * telemetry: `fans()`, `cpu_temp_hw()`, `bios_version()`, `os_pretty()`, `agent_runtime()`
+//! * telemetry: `fans()`, `cpu_temp_hw()`, `bios_version()`, `os_pretty()`, `agent_runtime()`,
+//!   `cpu_core_mhz()`, `cpu_clusters()`, `disk_health()` (async)
 //! * perf (ASUS / OS power modes): `asus_present()`, `hw_set_mode()`, `hw_read_mode_raw()`,
 //!   `hw_read_curve()`, `hw_write_curve()`, `charge_limit_supported()`, `hw_charge_limit()`,
 //!   `hw_set_charge_limit()`, `hw_gpu_mode()`, `hw_set_gpu_eco()`, `os_power_mode()`,
@@ -291,6 +292,138 @@ pub struct KeepAwake {
     pub(crate) _inner: Box<dyn Send + Sync>,
 }
 
+/// One kind of CPU core on a hybrid CPU (`system.cpu.clusters`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CoreCluster {
+    /// "Zen 5" / "Zen 5c", "P-core" / "E-core"…
+    pub name: String,
+    /// `performance` | `efficiency`
+    pub kind: &'static str,
+    pub cores: usize,
+    /// Logical-processor indices into `cpu.per_core`.
+    pub threads: Vec<usize>,
+    pub max_mhz: Option<u32>,
+}
+
+/// Group physical cores `(efficiency class, logical indices)` into clusters, fastest first.
+/// Empty for a homogeneous CPU (nothing worth showing).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn group_clusters(cores: &[(u8, Vec<usize>)], brand: &str) -> Vec<CoreCluster> {
+    let mut classes: Vec<u8> = cores.iter().map(|c| c.0).collect();
+    classes.sort_unstable_by(|a, b| b.cmp(a));
+    classes.dedup();
+    if classes.len() < 2 {
+        return vec![];
+    }
+    let b = brand.to_ascii_lowercase();
+    let (fast, slow) = if b.contains("intel") {
+        ("P-core", "E-core")
+    } else if b.contains("ryzen ai") {
+        // Strix Point / Krackan Point (Ryzen AI 300): Zen 5 + Zen 5c.
+        ("Zen 5", "Zen 5c")
+    } else if b.contains("amd") || b.contains("ryzen") {
+        ("Full-size cores", "Compact cores")
+    } else {
+        ("Performance cores", "Efficiency cores")
+    };
+    classes
+        .iter()
+        .enumerate()
+        .map(|(i, class)| {
+            let mut threads: Vec<usize> = cores.iter().filter(|c| c.0 == *class).flat_map(|c| c.1.iter().copied()).collect();
+            threads.sort_unstable();
+            let name = match i {
+                0 => fast.to_string(),
+                1 if classes.len() == 2 => slow.to_string(),
+                _ => format!("{slow} (tier {i})"),
+            };
+            CoreCluster {
+                name,
+                kind: if i == 0 { "performance" } else { "efficiency" },
+                cores: cores.iter().filter(|c| c.0 == *class).count(),
+                threads,
+                max_mhz: None,
+            }
+        })
+        .collect()
+}
+
+/// Drive health (`disks[].smart`; the shape the System page reads).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SmartInfo {
+    /// `healthy` | `warning` | `failing`
+    pub status: &'static str,
+    /// % of rated life used (NVMe "Percentage Used").
+    pub wear_pct: Option<f64>,
+    pub temp_c: Option<f64>,
+    /// Uncorrected read errors (NVMe media errors / SATA reallocations).
+    pub reallocated: Option<u64>,
+    pub power_on_hours: Option<u64>,
+    pub model: Option<String>,
+    /// "NVMe" / "SATA" / "USB"…
+    pub interface: Option<String>,
+    pub written_bytes: Option<u64>,
+    pub spare_pct: Option<f64>,
+    pub unsafe_shutdowns: Option<u64>,
+}
+
+/// Health of one physical drive plus the volume mount points (`C:\`) that live on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriveHealth {
+    pub mounts: Vec<String>,
+    pub smart: SmartInfo,
+}
+
+/// Parse the Windows disk-health script output:
+/// `{parts:[{l:"C", d:0}], disks:[{id:0, model, bus, health, wear, temp, hours, errs}]}`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_disk_health(json: &str) -> Vec<DriveHealth> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json.trim()) else { return vec![] };
+    // ConvertTo-Json turns a one-element array into an object.
+    let list = |k: &str| -> Vec<serde_json::Value> {
+        match &v[k] {
+            serde_json::Value::Array(a) => a.clone(),
+            serde_json::Value::Object(_) => vec![v[k].clone()],
+            _ => vec![],
+        }
+    };
+    let num = |x: &serde_json::Value| x.as_f64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()));
+    let parts = list("parts");
+    list("disks")
+        .iter()
+        .filter_map(|d| {
+            let id = num(&d["id"])? as i64;
+            let status = match d["health"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+                "healthy" | "0" => "healthy",
+                "warning" | "1" => "warning",
+                "unhealthy" | "2" => "failing",
+                _ => return None,
+            };
+            let mounts = parts
+                .iter()
+                .filter(|p| num(&p["d"]).map(|n| n as i64) == Some(id))
+                .filter_map(|p| p["l"].as_str().filter(|l| l.len() == 1).map(|l| format!("{}:\\", l.to_ascii_uppercase())))
+                .collect();
+            let text = |k: &str| d[k].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "Unknown").map(String::from);
+            Some(DriveHealth {
+                mounts,
+                smart: SmartInfo {
+                    status,
+                    wear_pct: num(&d["wear"]),
+                    temp_c: num(&d["temp"]).filter(|t| *t > 0.0),
+                    reallocated: num(&d["errs"]).map(|x| x as u64),
+                    power_on_hours: num(&d["hours"]).map(|x| x as u64),
+                    model: text("model"),
+                    interface: text("bus"),
+                    written_bytes: None,
+                    spare_pct: None,
+                    unsafe_shutdowns: None,
+                },
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -300,6 +433,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn clusters() {
+        let cores: Vec<(u8, Vec<usize>)> = (0..12).map(|i| (if i < 4 { 1 } else { 0 }, vec![2 * i, 2 * i + 1])).collect();
+        let c = group_clusters(&cores, "AMD Ryzen AI 9 HX 370 w/ Radeon 890M");
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].name.as_str(), c[0].kind, c[0].cores), ("Zen 5", "performance", 4));
+        assert_eq!(c[0].threads, (0..8).collect::<Vec<_>>());
+        assert_eq!((c[1].name.as_str(), c[1].cores, c[1].threads.len()), ("Zen 5c", 8, 16));
+        assert!(group_clusters(&[(0, vec![0, 1]), (0, vec![2, 3])], "Intel").is_empty());
+    }
+
+    #[test]
+    fn disk_health() {
+        let j = r#"{"parts":[{"l":"C","d":0},{"l":"D","d":0},{"l":"E","d":1}],"disks":[{"id":"0","model":"Samsung SSD 990 PRO 2TB","bus":"NVMe","health":"Healthy","wear":3,"temp":41,"hours":1200,"errs":0},{"id":"1","model":"USB","bus":"USB","health":"Warning","wear":null,"temp":0,"hours":null,"errs":null}]}"#;
+        let v = parse_disk_health(j);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].mounts, ["C:\\", "D:\\"]);
+        assert_eq!(v[0].smart.status, "healthy");
+        assert_eq!(v[0].smart.wear_pct, Some(3.0));
+        assert_eq!(v[0].smart.interface.as_deref(), Some("NVMe"));
+        assert_eq!(v[1].smart.status, "warning");
+        assert_eq!(v[1].smart.temp_c, None);
+        // single disk: ConvertTo-Json emits objects, not arrays
+        let one = parse_disk_health(r#"{"parts":{"l":"C","d":0},"disks":{"id":0,"health":"Unhealthy"}}"#);
+        assert_eq!(one[0].smart.status, "failing");
+        assert_eq!(one[0].mounts, ["C:\\"]);
+    }
 
     #[test]
     fn powercfg_list() {

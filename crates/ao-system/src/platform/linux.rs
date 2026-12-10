@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ao_core::{ApiError, Ctx};
 
-use super::{wsl_version_from_osrelease, AgentRuntime, ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use super::{wsl_version_from_osrelease, AgentRuntime, ArpEntry, CoreCluster, DriveHealth, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
@@ -172,6 +172,29 @@ pub async fn set_cpu_boost(_v: u32) -> Result<(), ApiError> {
 }
 pub fn cpu_sensors() -> (Option<u32>, Option<f64>) {
     (None, None)
+}
+/// Current clock per logical CPU from cpufreq (`scaling_cur_freq`, kHz → MHz).
+pub fn cpu_core_mhz() -> Vec<u32> {
+    let mut out = Vec::new();
+    for i in 0.. {
+        let dir = PathBuf::from(format!("/sys/devices/system/cpu/cpu{i}"));
+        if !dir.exists() {
+            break;
+        }
+        out.push(read_trim(dir.join("cpufreq/scaling_cur_freq")).and_then(|k| k.parse::<u64>().ok()).map(|k| (k / 1000) as u32).unwrap_or(0));
+    }
+    if out.iter().all(|m| *m == 0) {
+        out.clear();
+    }
+    out
+}
+/// Hybrid-core clusters: not detected on Linux yet (see PORTING-MACOS.md).
+pub fn cpu_clusters(_brand: &str) -> Vec<CoreCluster> {
+    vec![]
+}
+/// Drive health needs `smartctl` as root on Linux: not read.
+pub async fn disk_health() -> Vec<DriveHealth> {
+    vec![]
 }
 pub async fn crash_event_since(_since_ms: i64) -> Option<(i64, String)> {
     None

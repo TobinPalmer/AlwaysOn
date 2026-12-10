@@ -13,6 +13,10 @@ struct Query {
     freq: PDH_HCOUNTER,
     perf: PDH_HCOUNTER,
     power: Option<PDH_HCOUNTER>,
+    /// Per-logical-processor `Processor Frequency` / `% Processor Performance` (`*` instances).
+    core_freq: Option<PDH_HCOUNTER>,
+    core_perf: Option<PDH_HCOUNTER>,
+    last: Option<std::time::Instant>,
 }
 // SAFETY: PDH handles are process-global and only used under the mutex below.
 unsafe impl Send for Query {}
@@ -42,9 +46,54 @@ fn open() -> Option<Query> {
     };
     // RAPL-style package power (Windows 11 on supported CPUs). Optional.
     let power = add(query, r"\Energy Meter(*)\Power");
+    let core_freq = add(query, r"\Processor Information(*)\Processor Frequency");
+    let core_perf = add(query, r"\Processor Information(*)\% Processor Performance");
     // SAFETY: valid query; rate counters need a first sample.
     unsafe { PdhCollectQueryData(query) };
-    Some(Query { query, freq, perf, power })
+    Some(Query { query, freq, perf, power, core_freq, core_perf, last: Some(std::time::Instant::now()) })
+}
+
+/// Collect a new sample unless one was taken in the last second (the `system` and
+/// `perf.sensors` loops share this query; a tiny interval would make the rate counters noisy).
+fn collect(q: &mut Query) -> bool {
+    if q.last.is_some_and(|t| t.elapsed() < Duration::from_millis(1000)) {
+        return true;
+    }
+    q.last = Some(std::time::Instant::now());
+    // SAFETY: valid query.
+    unsafe { PdhCollectQueryData(q.query) == 0 }
+}
+
+/// `"0,5"` → logical processor 5 (group 0); `_Total` / `0,_Total` → None.
+fn core_index(instance: &str) -> Option<usize> {
+    let (g, n) = instance.split_once(',')?;
+    Some(g.trim().parse::<usize>().ok()? * 64 + n.trim().parse::<usize>().ok()?)
+}
+
+/// Effective clock per logical processor (MHz; base frequency × `% Processor Performance`), in
+/// logical-processor order. Empty until two samples exist or when the counters are missing.
+pub fn cpu_core_mhz() -> Vec<u32> {
+    let mut g = QUERY.lock();
+    let Some(q) = g.get_or_insert_with(open).as_mut() else { return vec![] };
+    let (Some(fc), Some(pc)) = (q.core_freq, q.core_perf) else { return vec![] };
+    if !collect(q) {
+        return vec![];
+    }
+    let freq: std::collections::HashMap<usize, f64> = array(fc).into_iter().filter_map(|(n, v)| Some((core_index(&n)?, v))).collect();
+    let mut cores: Vec<(usize, u32)> = array(pc)
+        .into_iter()
+        .filter_map(|(n, p)| {
+            let i = core_index(&n)?;
+            let f = *freq.get(&i)?;
+            (f > 0.0 && p > 0.0).then(|| (i, (f * p / 100.0).round() as u32))
+        })
+        .collect();
+    // Indexed by logical processor; a core whose counters were unreadable this round reads 0.
+    let mut out = vec![0u32; cores.iter().map(|c| c.0 + 1).max().unwrap_or(0)];
+    for (i, mhz) in cores.drain(..) {
+        out[i] = mhz;
+    }
+    out
 }
 
 fn value(c: PDH_HCOUNTER) -> Option<f64> {
@@ -89,9 +138,8 @@ fn array(c: PDH_HCOUNTER) -> Vec<(String, f64)> {
 /// when Windows exposes one.
 pub fn cpu_sensors() -> (Option<u32>, Option<f64>) {
     let mut g = QUERY.lock();
-    let Some(q) = g.get_or_insert_with(open).as_ref() else { return (None, None) };
-    // SAFETY: valid query.
-    if unsafe { PdhCollectQueryData(q.query) } != 0 {
+    let Some(q) = g.get_or_insert_with(open).as_mut() else { return (None, None) };
+    if !collect(q) {
         return (None, None);
     }
     let mhz = match (value(q.freq), value(q.perf)) {

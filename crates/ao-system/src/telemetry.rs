@@ -17,7 +17,7 @@ use sysinfo::{
 use crate::battery::BatteryInfo;
 use crate::config::SystemConfig;
 use crate::gpu::GpuInfo;
-use crate::platform::{self, FanReading};
+use crate::platform::{self, CoreCluster, DriveHealth, FanReading, SmartInfo};
 use crate::util::{round, round32};
 
 const HISTORY_MS: i64 = 10 * 60 * 1000;
@@ -144,6 +144,12 @@ pub struct CpuSample {
     pub cores: Option<usize>,
     pub threads: usize,
     pub temp_c: Option<f64>,
+    /// Effective clock per logical CPU (Windows PDH, Linux cpufreq; omitted elsewhere / while idle).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub per_core_mhz: Vec<u32>,
+    /// Core kinds on a hybrid CPU (Windows; omitted when every core is the same).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<CoreCluster>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +173,9 @@ pub struct DiskSample {
     /// Bytes/s read and written since the previous sample (0 when the OS doesn't report it).
     pub read_bytes_s: u64,
     pub write_bytes_s: u64,
+    /// Health of the physical drive this volume is on (Windows; refreshed every 30 min).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart: Option<SmartInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -194,6 +203,26 @@ pub struct TopProc {
 pub struct Top {
     pub cpu: Vec<TopProc>,
     pub mem: Vec<TopProc>,
+    /// Busiest GPU users (Windows GPU Engine counters; omitted elsewhere).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpu: Vec<GpuProc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuProc {
+    pub pid: u32,
+    pub name: String,
+    /// % (busiest engine type).
+    pub gpu: f64,
+    /// Dedicated VRAM bytes when NVML reports it.
+    pub vram: Option<u64>,
+}
+
+/// Drive health from the last 30-minute probe.
+static DISK_HEALTH: Lazy<Mutex<Vec<DriveHealth>>> = Lazy::new(Default::default);
+
+fn smart_for(health: &[DriveHealth], mount: &str) -> Option<SmartInfo> {
+    health.iter().find(|h| h.mounts.iter().any(|m| m.eq_ignore_ascii_case(mount))).map(|h| h.smart.clone())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -494,6 +523,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         s.last_io = Some(now);
     }
     let rate = |bytes: u64| io_secs.map(|secs| (bytes as f64 / secs) as u64).unwrap_or(0);
+    let health = DISK_HEALTH.lock().clone();
     let mut disks: Vec<DiskSample> = Vec::new();
     if let Some(d) = s.disks.as_ref() {
         for disk in d.iter() {
@@ -514,6 +544,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
             let io = disk.usage();
             disks.push(DiskSample {
                 name,
+                smart: smart_for(&health, &mount),
                 mount,
                 used: total.saturating_sub(disk.available_space()),
                 total,
@@ -581,6 +612,17 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
     let top_cpu: Vec<TopProc> = procs.iter().take(5).cloned().collect();
     procs.sort_by(|a, b| b.mem.cmp(&a.mem));
     let top_mem: Vec<TopProc> = procs.into_iter().take(5).collect();
+    let mut top_gpu: Vec<GpuProc> = s
+        .proc_gpu
+        .iter()
+        .filter(|(_, g)| **g >= 0.5)
+        .filter_map(|(pid, g)| {
+            let p = s.sys.process(sysinfo::Pid::from_u32(*pid))?;
+            Some(GpuProc { pid: *pid, name: p.name().to_string_lossy().to_string(), gpu: round(*g, 1), vram: None })
+        })
+        .collect();
+    top_gpu.sort_by(|a, b| b.gpu.total_cmp(&a.gpu));
+    top_gpu.truncate(5);
 
     let load = if cfg!(unix) {
         System::load_average().ok().map(|l| LoadAvg { one: round(l.one, 2), five: round(l.five, 2), fifteen: round(l.fifteen, 2) })
@@ -588,6 +630,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         None
     };
 
+    let clusters = platform::cpu_clusters(&name);
     let mut out = Sample {
         ts: now_ms(),
         cpu: CpuSample {
@@ -598,6 +641,8 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
             cores: System::physical_core_count().ok(),
             threads,
             temp_c: s.cpu_temp.map(|t| round32(t, 1)),
+            per_core_mhz: if active { platform::cpu_core_mhz() } else { vec![] },
+            clusters,
         },
         mem,
         gpu: vec![],
@@ -609,7 +654,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         uptime_s: System::uptime().unwrap_or(0),
         process_count,
         load,
-        top: Top { cpu: top_cpu, mem: top_mem },
+        top: Top { cpu: top_cpu, mem: top_mem, gpu: top_gpu },
         idle_s: platform::idle_seconds(),
     };
     // Release the sysinfo lock before the (possibly slow) GPU query.
@@ -622,6 +667,12 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         let gpus = crate::gpu::read();
         if let Some(s) = SYS.lock().as_mut() {
             s.gpus = gpus.clone();
+        }
+        if active && !out.top.gpu.is_empty() {
+            let vram = crate::gpu::proc_vram();
+            for p in &mut out.top.gpu {
+                p.vram = vram.get(&p.pid).copied();
+            }
         }
         gpus
     } else {
@@ -806,6 +857,15 @@ pub fn start(ctx: &Ctx) {
             .args(json!({ "window_ms": "10000-604800000 (default 600000)", "points": "1-1500 (default 150)", "since": "ms (optional)" })),
         |_ctx, v| async move { Ok(history_json(&crate::util::args::<HistoryQuery>(v)?)) },
     );
+    // Drive health (SMART-ish reliability counters) changes slowly: probe every 30 min.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            let h = platform::disk_health().await;
+            *DISK_HEALTH.lock() = h;
+            tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        }
+    });
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let mut caps_done = false;

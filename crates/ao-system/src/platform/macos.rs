@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ao_core::{ApiError, Ctx};
 
-use super::{AgentRuntime, ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use super::{AgentRuntime, ArpEntry, CoreCluster, DriveHealth, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
@@ -133,6 +133,18 @@ pub async fn set_cpu_boost(_v: u32) -> Result<(), ApiError> {
 }
 pub fn cpu_sensors() -> (Option<u32>, Option<f64>) {
     (None, None)
+}
+/// Per-core clocks: no public API on macOS (powermetrics needs root).
+pub fn cpu_core_mhz() -> Vec<u32> {
+    vec![]
+}
+/// P/E clusters: not read yet (candidate: `sysctl hw.perflevel0.logicalcpu` / `hw.perflevel1.*`).
+pub fn cpu_clusters(_brand: &str) -> Vec<CoreCluster> {
+    vec![]
+}
+/// Drive health: not read yet (candidate: `diskutil info -plist` `SMARTStatus`).
+pub async fn disk_health() -> Vec<DriveHealth> {
+    vec![]
 }
 pub async fn crash_event_since(_since_ms: i64) -> Option<(i64, String)> {
     None
