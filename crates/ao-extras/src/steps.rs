@@ -16,6 +16,9 @@ pub struct Step {
     /// Keep going when this step fails (default: stop).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continue_on_error: bool,
+    /// Shortcuts: argument names asked for each time it runs (`POST /shortcuts/{id}/run {inputs}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask: Vec<String>,
 }
 
 pub fn empty_obj() -> Value {
@@ -23,7 +26,7 @@ pub fn empty_obj() -> Value {
 }
 
 pub fn step(action: &str, args: Value) -> Step {
-    Step { action: action.into(), args, delay_s: None, continue_on_error: false }
+    Step { action: action.into(), args, delay_s: None, continue_on_error: false, ask: vec![] }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +69,30 @@ pub fn unknown_steps(ctx: &Ctx, steps: &[Step]) -> Vec<String> {
 }
 
 /// Ids that would recurse into the caller (`automation.run` inside an automation etc.) are rejected.
+/// Fill run-time answers into steps: `inputs` = `{"<step index>": {arg: value}}`. Only arguments
+/// the step marks `ask` may be given.
+pub fn apply_inputs(steps: &[Step], inputs: &Value) -> Result<Vec<Step>, String> {
+    let mut out = steps.to_vec();
+    let Some(m) = inputs.as_object() else {
+        return if inputs.is_null() { Ok(out) } else { Err("inputs must be an object keyed by step index".into()) };
+    };
+    for (k, v) in m {
+        let i: usize = k.parse().map_err(|_| format!("inputs key {k} isn't a step index"))?;
+        let st = out.get_mut(i).ok_or_else(|| format!("there is no step {}", i + 1))?;
+        let args = v.as_object().ok_or_else(|| format!("inputs for step {} must be an object", i + 1))?;
+        for (a, val) in args {
+            if !st.ask.iter().any(|x| x == a) {
+                return Err(format!("step {} ({}) doesn't ask for {a}", i + 1, st.action));
+            }
+            if !st.args.is_object() {
+                st.args = json!({});
+            }
+            st.args[a.as_str()] = val.clone();
+        }
+    }
+    Ok(out)
+}
+
 pub async fn run_steps(ctx: &Ctx, steps: &[Step], allow_dangerous: bool, reason: &str, forbid: &[&str]) -> RunResult {
     let t0 = now_ms();
     let mut out = Vec::with_capacity(steps.len());
@@ -152,5 +179,19 @@ mod tests {
     fn summaries() {
         assert_eq!(summary_sentence(1, 3, "perf.set_mode", Some("Set the performance mode"), "Armoury Crate service not responding."), "Step 2 of 3 (Set the performance mode) failed: Armoury Crate service not responding.");
         assert_eq!(summary_sentence(0, 1, "x.y", None, ""), "The only step (x.y) failed.");
+    }
+
+    #[test]
+    fn inputs_fill_ask_args() {
+        let mut a = step("power.keep_awake", json!({"enabled": true, "minutes": 60}));
+        a.ask = vec!["minutes".into()];
+        let steps = vec![step("media.pause", json!({})), a];
+        let r = apply_inputs(&steps, &json!({"1": {"minutes": 90}})).unwrap();
+        assert_eq!(r[1].args, json!({"enabled": true, "minutes": 90}));
+        assert_eq!(r[0].args, json!({}));
+        assert!(apply_inputs(&steps, &json!({"0": {"x": 1}})).unwrap_err().contains("doesn't ask"));
+        assert!(apply_inputs(&steps, &json!({"5": {}})).is_err());
+        assert!(apply_inputs(&steps, &Value::Null).is_ok());
+        assert!(serde_json::to_value(&steps[0]).unwrap().get("ask").is_none());
     }
 }

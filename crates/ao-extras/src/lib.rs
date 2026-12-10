@@ -5,8 +5,10 @@ use ao_core::{Ctx, ModRouter};
 pub mod automations;
 pub mod bluetooth;
 pub mod calendar;
+pub mod eventlog;
 pub mod ipvanish;
 pub mod platform;
+pub mod revert;
 pub mod shell;
 pub mod shortcuts;
 pub mod steps;
@@ -42,6 +44,7 @@ pub async fn start(ctx: Ctx) {
     bluetooth::start(&ctx);
     shortcuts::start(&ctx);
     shell::start(&ctx);
+    eventlog::start(&ctx);
     automations::start(&ctx);
     suggestions::start(&ctx);
 }

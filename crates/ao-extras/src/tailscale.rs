@@ -1,6 +1,7 @@
 //! Tailscale status and control through the `tailscale` CLI (same binary on every OS).
 //! `GET /vpn/tailscale` reshapes `tailscale status --json`; up/down/exit-node shell out to
 //! `tailscale up|down|set`. Cap `tailscale` = the CLI was found.
+use crate::revert::{self, Undo};
 use ao_core::actions::spec;
 use ao_core::cmd;
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
@@ -435,6 +436,15 @@ async fn h_taildrop(State(ctx): State<Ctx>, Query(q): Query<PeerQuery>, mut mp: 
 struct ExitReq {
     #[serde(default)]
     id: Option<String>,
+    /// Lockout guard: put the previous exit node back unless kept in time.
+    #[serde(default)]
+    revert_after_s: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct GuardReq {
+    #[serde(default)]
+    revert_after_s: Option<f64>,
 }
 
 async fn h_ping(body: Option<Json<ExitReq>>) -> ApiResult<Json<Value>> {
@@ -450,11 +460,30 @@ async fn h_status() -> ApiResult<Json<Value>> {
 async fn h_up(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     Ok(Json(set_running(&ctx, true).await?))
 }
-async fn h_down(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
-    Ok(Json(set_running(&ctx, false).await?))
+async fn h_down(State(ctx): State<Ctx>, body: Option<Json<GuardReq>>) -> ApiResult<Json<Value>> {
+    let before = status().await.ok();
+    let was_running = before.as_ref().is_some_and(|v| v["backend_state"] == "Running");
+    let exit = before.and_then(|v| v["exit_node_id"].as_str().map(String::from));
+    let v = set_running(&ctx, false).await?;
+    let ticket = if was_running && v["backend_state"] != "Running" {
+        revert::arm(&ctx, body.and_then(|b| b.0.revert_after_s), "ts-off", "Tailscale off", Undo::TailscaleOn { exit })
+    } else {
+        None
+    };
+    Ok(Json(revert::merge(v, ticket)))
 }
 async fn h_exit(State(ctx): State<Ctx>, body: Option<Json<ExitReq>>) -> ApiResult<Json<Value>> {
-    Ok(Json(set_exit_node(&ctx, body.map(|b| b.0).unwrap_or_default().id).await?))
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let prev = status().await.ok().and_then(|v| v["exit_node_id"].as_str().map(String::from));
+    let v = set_exit_node(&ctx, b.id).await?;
+    let ticket = match v["exit_node_id"].as_str() {
+        Some(new) if Some(new) != prev.as_deref() => {
+            let name = v["peers"].as_array().and_then(|a| a.iter().find(|p| p["id"] == new)).and_then(|p| p["name"].as_str()).unwrap_or(new);
+            revert::arm(&ctx, b.revert_after_s, "exit", &format!("Exit node {name}"), Undo::ExitNode { id: prev })
+        }
+        _ => None,
+    };
+    Ok(Json(revert::merge(v, ticket)))
 }
 
 pub fn router() -> ModRouter {

@@ -1,13 +1,14 @@
 //! Calendar: events from the Zebar `calendar-events.json` (Notion Calendar export) + ICS URLs.
-use ao_core::{now_ms, ApiResult, Ctx, ModRouter};
-use axum::extract::{Query, State};
-use axum::routing::{get, post};
+use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, patch, post};
 use axum::Json;
 use chrono::{DateTime, Datelike, Duration as CDuration, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -57,16 +58,149 @@ pub struct Event {
     /// Start as unix ms (local midnight for all-day events) – handy for sorting/filtering.
     pub start_ms: i64,
     pub end_ms: i64,
+    /// Whether the event can be edited through the API. Always false: every source is a
+    /// read-only subscription (ICS feed / Zebar export).
+    #[serde(default)]
+    pub editable: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 struct SourceStatus {
+    /// Stable id (`zebar`, slug of a config.toml feed's name, or the id of a phone-added feed).
+    id: String,
     name: String,
     kind: String,
     ok: bool,
     count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    /// `google` | `outlook` | `icloud` | `ics` (ICS feeds only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    /// Calendar names whose events come from this source.
+    calendars: Vec<String>,
+    updated_ms: i64,
+    /// Added from the phone (`POST /calendar/sources`): can be renamed and removed via the API.
+    /// Config.toml / Zebar sources can only be recoloured.
+    removable: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// phone-added feeds + per-calendar colour overrides + settings (`<data>/calendar/sources.json`)
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PhoneSource {
+    id: String,
+    name: String,
+    url: String,
+    color: String,
+    provider: String,
+    added_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Store {
+    sources: Vec<PhoneSource>,
+    /// calendar name → `#rrggbb` (recolouring config / Zebar calendars)
+    colors: HashMap<String, String>,
+    /// "Standup in 2 min — Join on PC?" push before video meetings.
+    join_push: bool,
+}
+
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+
+fn store_file(ctx: &Ctx) -> PathBuf {
+    ctx.paths().sub("calendar").join("sources.json")
+}
+
+fn store(ctx: &Ctx) -> &'static Mutex<Store> {
+    STORE.get_or_init(|| Mutex::new(std::fs::read_to_string(store_file(ctx)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()))
+}
+
+fn save_store(ctx: &Ctx) -> ApiResult<()> {
+    let text = serde_json::to_string_pretty(&*store(ctx).lock()).map_err(ApiError::internal)?;
+    std::fs::write(store_file(ctx), text).map_err(|e| ApiError::internal(format!("saving calendar sources: {e}")))
+}
+
+/// Lowercase slug (`US Holidays` → `us-holidays`).
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let s = out.trim_matches('-').to_string();
+    if s.is_empty() {
+        "calendar".into()
+    } else {
+        s
+    }
+}
+
+/// `webcal(s)://` → `https://`, then require an http(s) URL with a host.
+pub fn normalize_feed_url(raw: &str) -> Option<reqwest::Url> {
+    let raw = raw.trim();
+    let lower = raw.to_ascii_lowercase();
+    let fixed = ["webcals://", "webcal://"].iter().find(|p| lower.starts_with(*p)).map(|p| format!("https://{}", &raw[p.len()..])).unwrap_or_else(|| raw.to_string());
+    let u = reqwest::Url::parse(&fixed).ok()?;
+    (matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())).then_some(u)
+}
+
+/// Provider from the feed host (Google / Outlook / iCloud publish ICS links on known hosts).
+pub fn provider_for_host(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if h.ends_with("google.com") {
+        "google"
+    } else if h.ends_with("outlook.office365.com") || h.ends_with("outlook.live.com") || h.ends_with("outlook.com") || h.ends_with("office.com") {
+        "outlook"
+    } else if h.ends_with("icloud.com") {
+        "icloud"
+    } else {
+        "ics"
+    }
+}
+
+fn valid_hex(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Download a feed; errors are phrased for the phone.
+async fn fetch_ics(ctx: &Ctx, url: &str) -> Result<String, String> {
+    let r = ctx.http().get(url).timeout(Duration::from_secs(20)).send().await.map_err(|e| {
+        if e.is_timeout() {
+            "Couldn’t download that calendar (timed out).".to_string()
+        } else {
+            format!("Couldn’t download that calendar ({e}).")
+        }
+    })?;
+    let st = r.status();
+    if !st.is_success() {
+        return Err(format!("Couldn’t download that calendar ({st}). Check that you copied the whole address."));
+    }
+    let t = r.text().await.map_err(|e| format!("Couldn’t download that calendar ({e})."))?;
+    check_ics_body(&t)?;
+    Ok(t)
+}
+
+/// An iCalendar body starts with `BEGIN:VCALENDAR` (after an optional BOM / whitespace).
+pub fn check_ics_body(t: &str) -> Result<(), String> {
+    let head = t.trim_start_matches('\u{feff}').trim_start();
+    if head.get(..15).is_some_and(|h| h.eq_ignore_ascii_case("BEGIN:VCALENDAR")) {
+        Ok(())
+    } else if head.starts_with('<') {
+        Err("That address isn’t a calendar feed — it returned a web page, not iCal data.".into())
+    } else {
+        Err("That address isn’t a calendar feed — it didn’t return iCal data.".into())
+    }
 }
 
 static ALL: OnceLock<Mutex<Vec<Event>>> = OnceLock::new();
@@ -130,6 +264,7 @@ pub fn parse_zebar(text: &str) -> Vec<Event> {
                 color: s(o, "color"),
                 start_ms,
                 end_ms,
+                editable: false,
             })
         })
         .collect()
@@ -530,6 +665,7 @@ pub fn parse_ics(text: &str, calendar: &str, color: Option<&str>, from_ms: i64, 
                 color: color.map(String::from),
                 start_ms,
                 end_ms,
+                editable: false,
             });
         }
     }
@@ -537,6 +673,31 @@ pub fn parse_ics(text: &str, calendar: &str, color: Option<&str>, from_ms: i64, 
 }
 
 // ---------------------------------------------------------------------------------------------
+
+struct Feed {
+    id: String,
+    name: String,
+    url: String,
+    color: Option<String>,
+    provider: Option<String>,
+    removable: bool,
+}
+
+/// config.toml feeds followed by phone-added feeds.
+fn feeds(ctx: &Ctx, c: &CalendarConfig) -> Vec<Feed> {
+    let mut out: Vec<Feed> = c
+        .ics
+        .iter()
+        .map(|s| {
+            let name = if s.name.is_empty() { "Calendar".to_string() } else { s.name.clone() };
+            Feed { id: slug(&name), name, url: s.url.clone(), color: s.color.clone(), provider: None, removable: false }
+        })
+        .collect();
+    for p in &store(ctx).lock().sources {
+        out.push(Feed { id: p.id.clone(), name: p.name.clone(), url: p.url.clone(), color: Some(p.color.clone()), provider: Some(p.provider.clone()), removable: true });
+    }
+    out
+}
 
 async fn load(ctx: &Ctx) -> (Vec<Event>, Vec<SourceStatus>) {
     let c: CalendarConfig = ctx.module_config("calendar");
@@ -548,32 +709,56 @@ async fn load(ctx: &Ctx) -> (Vec<Event>, Vec<SourceStatus>) {
         Some(p) => match tokio::fs::read_to_string(&p).await {
             Ok(t) => {
                 let ev = parse_zebar(&t);
-                sources.push(SourceStatus { name: "Zebar (Notion Calendar)".into(), kind: "zebar".into(), ok: true, count: ev.len(), error: None });
+                let mut cals: Vec<String> = ev.iter().map(|e| e.calendar.clone()).collect::<HashSet<_>>().into_iter().collect();
+                cals.sort();
+                sources.push(SourceStatus { id: "zebar".into(), name: "Zebar (Notion Calendar)".into(), kind: "zebar".into(), ok: true, count: ev.len(), calendars: cals, updated_ms: now, ..Default::default() });
                 events.extend(ev);
             }
-            Err(e) => sources.push(SourceStatus { name: p.display().to_string(), kind: "zebar".into(), ok: false, count: 0, error: Some(e.to_string()) }),
+            Err(e) => sources.push(SourceStatus { id: "zebar".into(), name: p.display().to_string(), kind: "zebar".into(), error: Some(e.to_string()), updated_ms: now, ..Default::default() }),
         },
-        None if c.zebar_events_file.is_some() => {
-            sources.push(SourceStatus { name: "Zebar".into(), kind: "zebar".into(), ok: false, count: 0, error: Some("file not found".into()) })
-        }
+        None if c.zebar_events_file.is_some() => sources.push(SourceStatus { id: "zebar".into(), name: "Zebar".into(), kind: "zebar".into(), error: Some("file not found".into()), updated_ms: now, ..Default::default() }),
         None => {}
     }
-    for s in &c.ics {
-        let url = s.url.replacen("webcal://", "https://", 1);
-        let name = if s.name.is_empty() { "Calendar".to_string() } else { s.name.clone() };
-        let res = async { ctx.http().get(&url).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.text().await }.await;
-        match res {
+    let colors = store(ctx).lock().colors.clone();
+    for f in feeds(ctx, &c) {
+        let Some(u) = normalize_feed_url(&f.url) else {
+            sources.push(SourceStatus { id: f.id, name: f.name, kind: "ics".into(), error: Some("invalid feed URL".into()), removable: f.removable, updated_ms: now, ..Default::default() });
+            continue;
+        };
+        let host = u.host_str().unwrap_or_default().to_string();
+        let color = colors.get(&f.name).cloned().or(f.color.clone());
+        let mut st = SourceStatus {
+            id: f.id,
+            name: f.name.clone(),
+            kind: "ics".into(),
+            color: color.clone(),
+            provider: Some(f.provider.unwrap_or_else(|| provider_for_host(&host).into())),
+            host: Some(host),
+            calendars: vec![f.name.clone()],
+            updated_ms: now,
+            removable: f.removable,
+            ..Default::default()
+        };
+        match fetch_ics(ctx, u.as_str()).await {
             Ok(t) => {
-                let ev = parse_ics(&t, &name, s.color.as_deref(), from, to);
-                sources.push(SourceStatus { name, kind: "ics".into(), ok: true, count: ev.len(), error: None });
+                let ev = parse_ics(&t, &f.name, color.as_deref(), from, to);
+                st.ok = true;
+                st.count = ev.len();
                 events.extend(ev);
             }
-            Err(e) => sources.push(SourceStatus { name, kind: "ics".into(), ok: false, count: 0, error: Some(e.to_string()) }),
+            Err(e) => st.error = Some(e),
+        }
+        sources.push(st);
+    }
+    // phone recolours apply to every event of that calendar (Zebar's included)
+    for e in &mut events {
+        if let Some(c) = colors.get(&e.calendar) {
+            e.color = Some(c.clone());
         }
     }
     events.sort_by_key(|e| (e.start_ms, e.end_ms));
     // de-duplicate (Notion exports the same event once per calendar it's shared to)
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     events.retain(|e| seen.insert((e.title.clone(), e.start_ms, e.end_ms)));
     (events, sources)
 }
@@ -601,7 +786,200 @@ async fn refresh(ctx: &Ctx) -> Value {
 }
 
 pub fn router() -> ModRouter {
-    axum::Router::new().route("/calendar", get(h_get)).route("/calendar/refresh", post(h_refresh))
+    axum::Router::new()
+        .route("/calendar", get(h_get))
+        .route("/calendar/refresh", post(h_refresh))
+        .route("/calendar/sources", post(h_source_add))
+        .route("/calendar/sources/{id}", patch(h_source_patch).delete(h_source_delete))
+        .route("/calendar/sources/{id}/refresh", post(h_source_refresh))
+        .route("/calendar/settings", get(h_settings_get).put(h_settings_put))
+        .route("/calendar/events", post(h_read_only))
+        .route("/calendar/events/{id}", patch(h_read_only).delete(h_read_only))
+        .route("/calendar/events/{id}/restore", post(h_read_only))
+        .route("/calendar/events/{id}/rsvp", post(h_read_only))
+        .route("/calendar/draft", post(h_draft))
+        .route("/relay/wol", post(h_wol))
+}
+
+async fn h_read_only() -> ApiResult<Json<Value>> {
+    Err(ApiError::unsupported("calendar sources are read-only subscriptions (ICS feeds / Zebar export): add, edit or answer events in your calendar app"))
+}
+
+async fn h_draft() -> ApiResult<Json<Value>> {
+    Err(ApiError::unsupported("AI event drafting isn't available"))
+}
+
+async fn h_wol() -> ApiResult<Json<Value>> {
+    Err(ApiError::unsupported("no Wake-on-LAN relay: waking the PC needs a separate always-on device on its network"))
+}
+
+fn source_view(v: &Value, id: &str) -> ApiResult<Value> {
+    v["sources"].as_array().and_then(|a| a.iter().find(|s| s["id"] == id).cloned()).ok_or_else(|| ApiError::NotFound("Calendar not found".into()))
+}
+
+/// Current source list (from the last refresh) for id / name lookups.
+fn find_source(ctx: &Ctx, id: &str) -> ApiResult<Value> {
+    let cur = ctx.hub().latest("calendar").map(|v| (*v).clone()).unwrap_or_default();
+    cur["sources"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["id"] == id || s["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(id))).cloned())
+        .ok_or_else(|| ApiError::NotFound("Calendar not found".into()))
+}
+
+fn source_names(ctx: &Ctx) -> Vec<String> {
+    let c: CalendarConfig = ctx.module_config("calendar");
+    feeds(ctx, &c).into_iter().map(|f| f.name).collect()
+}
+
+/// `POST /calendar/sources {name, url, color, provider?}` → `{source}` (test-fetches the feed first).
+async fn h_source_add(State(ctx): State<Ctx>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+    let name = b["name"].as_str().unwrap_or("").trim().to_string();
+    let color = b["color"].as_str().unwrap_or("").to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad("Give the calendar a name"));
+    }
+    if source_names(&ctx).iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        return Err(ApiError::Conflict(format!("You already have a calendar named “{name}”")));
+    }
+    if !valid_hex(&color) {
+        return Err(ApiError::bad("color must be #rrggbb"));
+    }
+    let u = normalize_feed_url(b["url"].as_str().unwrap_or("")).ok_or_else(|| ApiError::bad("That isn’t a valid address"))?;
+    fetch_ics(&ctx, u.as_str()).await.map_err(ApiError::bad)?;
+    let provider = match b["provider"].as_str() {
+        Some(p @ ("google" | "outlook" | "icloud")) => p.to_string(),
+        _ => provider_for_host(u.host_str().unwrap_or_default()).to_string(),
+    };
+    let id = {
+        let mut st = store(&ctx).lock();
+        if st.sources.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+            return Err(ApiError::Conflict(format!("You already have a calendar named “{name}”")));
+        }
+        let base = slug(&name);
+        let taken = |id: &str| id == "zebar" || st.sources.iter().any(|s| s.id == id);
+        let id = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}-{i}") }).find(|id| !taken(id)).unwrap_or(base);
+        st.sources.push(PhoneSource { id: id.clone(), name, url: u.to_string(), color, provider, added_ms: now_ms() });
+        id
+    };
+    save_store(&ctx)?;
+    ctx.set_cap("calendar", true);
+    let v = refresh(&ctx).await;
+    Ok(Json(json!({"source": source_view(&v, &id)?})))
+}
+
+/// `PATCH /calendar/sources/{id} {color?, name?}` → `{source}`.
+async fn h_source_patch(State(ctx): State<Ctx>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+    let src = find_source(&ctx, &id)?;
+    let sid = src["id"].as_str().unwrap_or_default().to_string();
+    let old = src["name"].as_str().unwrap_or_default().to_string();
+    let color = match b.get("color") {
+        Some(c) => Some(c.as_str().filter(|c| valid_hex(c)).ok_or_else(|| ApiError::bad("color must be #rrggbb"))?.to_string()),
+        None => None,
+    };
+    let new_name = b["name"].as_str().map(|n| n.trim().to_string()).filter(|n| *n != old);
+    {
+        let mut st = store(&ctx).lock();
+        let phone = st.sources.iter().position(|s| s.id == sid);
+        if let Some(n) = &new_name {
+            if n.is_empty() {
+                return Err(ApiError::bad("Give the calendar a name"));
+            }
+            let Some(i) = phone else {
+                return Err(ApiError::Conflict(format!("“{old}” comes from config.toml; rename it there")));
+            };
+            if st.sources.iter().any(|s| s.id != sid && s.name.eq_ignore_ascii_case(n)) {
+                return Err(ApiError::Conflict(format!("You already have a calendar named “{n}”")));
+            }
+            st.sources[i].name = n.clone();
+        }
+        if let Some(c) = color {
+            match phone {
+                Some(i) => st.sources[i].color = c,
+                None => {
+                    // a Zebar source recolours each of its calendars
+                    let cals: Vec<String> = src["calendars"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    for cal in if cals.is_empty() { vec![old.clone()] } else { cals } {
+                        st.colors.insert(cal, c.clone());
+                    }
+                }
+            }
+        }
+    }
+    if new_name.is_some() && source_names(&ctx).iter().filter(|n| new_name.as_ref().is_some_and(|x| n.eq_ignore_ascii_case(x))).count() > 1 {
+        // clashes with a config.toml feed: undo
+        let mut st = store(&ctx).lock();
+        if let Some(s) = st.sources.iter_mut().find(|s| s.id == sid) {
+            s.name = old.clone();
+        }
+        drop(st);
+        return Err(ApiError::Conflict(format!("You already have a calendar named “{}”", new_name.unwrap_or_default())));
+    }
+    save_store(&ctx)?;
+    let v = refresh(&ctx).await;
+    Ok(Json(json!({"source": source_view(&v, &sid)?})))
+}
+
+/// `DELETE /calendar/sources/{id}` → `{ok}` (phone-added feeds only).
+async fn h_source_delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let src = find_source(&ctx, &id)?;
+    let sid = src["id"].as_str().unwrap_or_default().to_string();
+    {
+        let mut st = store(&ctx).lock();
+        let Some(i) = st.sources.iter().position(|s| s.id == sid) else {
+            let what = if sid == "zebar" { "the Zebar export (set zebar_events_file in config.toml)" } else { "config.toml" };
+            return Err(ApiError::Conflict(format!("“{}” comes from {what}; remove it there", src["name"].as_str().unwrap_or(&sid))));
+        };
+        let gone = st.sources.remove(i);
+        st.colors.remove(&gone.name);
+    }
+    save_store(&ctx)?;
+    refresh(&ctx).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// `POST /calendar/sources/{id}/refresh` → `{source}`.
+async fn h_source_refresh(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let sid = find_source(&ctx, &id)?["id"].as_str().unwrap_or_default().to_string();
+    let v = refresh(&ctx).await;
+    Ok(Json(json!({"source": source_view(&v, &sid)?})))
+}
+
+async fn h_settings_get(State(ctx): State<Ctx>) -> Json<Value> {
+    Json(json!({"join_push": store(&ctx).lock().join_push}))
+}
+
+/// `PUT /calendar/settings {join_push}`.
+async fn h_settings_put(State(ctx): State<Ctx>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+    let on = b["join_push"].as_bool().ok_or_else(|| ApiError::bad("join_push must be a boolean"))?;
+    store(&ctx).lock().join_push = on;
+    save_store(&ctx)?;
+    Ok(Json(json!({"join_push": on})))
+}
+
+/// Events whose start is within `(now, now + lead_ms]` and that have a video link (for the
+/// "Join on PC?" push): `(id, title, minutes until start)`.
+pub fn join_due(events: &[Event], now: i64, lead_ms: i64) -> Vec<(String, String, i64)> {
+    events
+        .iter()
+        .filter(|e| !e.all_day && e.start_ms > now && e.start_ms - now <= lead_ms)
+        .filter(|e| crate::automations::is_video(e.url.as_deref(), e.location.as_deref()))
+        .map(|e| (e.id.clone(), e.title.clone(), (e.start_ms - now + 59_999) / 60_000))
+        .collect()
+}
+
+fn join_push_tick(ctx: &Ctx, sent: &mut HashMap<String, i64>) {
+    if !store(ctx).lock().join_push {
+        return;
+    }
+    let now = now_ms();
+    sent.retain(|_, t| now - *t < 86_400_000);
+    let due = join_due(&all().lock(), now, 150_000);
+    for (id, title, min) in due {
+        if sent.insert(id, now).is_none() {
+            let m = if min <= 1 { "1 min".to_string() } else { format!("{min} min") };
+            ctx.hub().emit("alert", json!({"level": "info", "title": format!("{title} in {m}"), "body": "Join on PC?", "source": "calendar"}));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -637,8 +1015,13 @@ pub fn start(ctx: &Ctx) {
         ctx.set_cap("calendar", false);
         return;
     }
-    let has_source = zebar_file(&c).is_some() || !c.ics.is_empty();
+    let has_source = zebar_file(&c).is_some() || !c.ics.is_empty() || !store(ctx).lock().sources.is_empty();
     ctx.set_cap("calendar", has_source);
+    ctx.set_cap("calendar_sources", true);
+    ctx.set_cap("calendar_push", true);
+    ctx.set_cap("calendar_write", false);
+    ctx.set_cap("calendar_draft", false);
+    ctx.set_cap("wol_relay", false);
     ctx.actions().register(ao_core::actions::spec("calendar.refresh", "Refresh calendar events"), |ctx, _| async move {
         let v = refresh(&ctx).await;
         Ok(json!({"next": v["next"], "upcoming": v["upcoming"], "sources": v["sources"]}))
@@ -647,6 +1030,7 @@ pub fn start(ctx: &Ctx) {
     tokio::spawn(async move {
         let mut last_mtime = None;
         let mut last_full = std::time::Instant::now() - Duration::from_secs(86_400);
+        let mut join_sent = HashMap::new();
         loop {
             let c: CalendarConfig = ctx.module_config("calendar");
             let mtime = zebar_file(&c).and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
@@ -655,10 +1039,11 @@ pub fn start(ctx: &Ctx) {
                 last_mtime = mtime;
                 last_full = std::time::Instant::now();
                 refresh(&ctx).await;
-                if zebar_file(&c).is_some() || !c.ics.is_empty() {
+                if zebar_file(&c).is_some() || !c.ics.is_empty() || !store(&ctx).lock().sources.is_empty() {
                     ctx.set_cap("calendar", true);
                 }
             }
+            join_push_tick(&ctx, &mut join_sent);
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -703,5 +1088,52 @@ mod tests {
         assert_eq!(days, vec![14, 11, 11, 8]);
         let v = expand("FREQ=MONTHLY;BYDAY=-1FR;UNTIL=20250301T000000Z", s, end);
         assert_eq!(v.iter().map(|d| d.day()).collect::<Vec<_>>(), vec![31, 28]);
+    }
+
+    #[test]
+    fn feed_helpers() {
+        assert_eq!(slug("US Holidays"), "us-holidays");
+        assert_eq!(slug("  ** "), "calendar");
+        assert_eq!(normalize_feed_url("webcal://p42-caldav.icloud.com/published/2/abc").unwrap().as_str(), "https://p42-caldav.icloud.com/published/2/abc");
+        assert_eq!(normalize_feed_url("WEBCALS://x.com/a.ics").unwrap().scheme(), "https");
+        assert!(normalize_feed_url("not a url").is_none());
+        assert!(normalize_feed_url("ftp://x.com/a.ics").is_none());
+        assert!(normalize_feed_url("file:///C:/a.ics").is_none());
+        assert_eq!(provider_for_host("calendar.google.com"), "google");
+        assert_eq!(provider_for_host("outlook.office365.com"), "outlook");
+        assert_eq!(provider_for_host("p42-caldav.icloud.com"), "icloud");
+        assert_eq!(provider_for_host("example.org"), "ics");
+        assert!(valid_hex("#A1b2C3") && !valid_hex("A1B2C3") && !valid_hex("#12345g"));
+        assert!(check_ics_body("\u{feff}\r\nBEGIN:VCALENDAR\r\nVERSION:2.0").is_ok());
+        assert!(check_ics_body("begin:vcalendar").is_ok());
+        assert!(check_ics_body("<!doctype html><html>").unwrap_err().contains("web page"));
+        assert!(check_ics_body("{}").is_err());
+    }
+
+    #[test]
+    fn join_push_window() {
+        let mk = |id: &str, start: i64, url: Option<&str>, all_day: bool| Event {
+            id: id.into(),
+            title: id.into(),
+            start: String::new(),
+            end: String::new(),
+            all_day,
+            location: None,
+            url: url.map(String::from),
+            calendar: "Work".into(),
+            color: None,
+            start_ms: start,
+            end_ms: start + 1_800_000,
+            editable: false,
+        };
+        let now = 1_000_000;
+        let ev = vec![
+            mk("soon", now + 120_000, Some("https://meet.google.com/x"), false),
+            mk("late", now + 400_000, Some("https://zoom.us/j/1"), false),
+            mk("phone", now + 60_000, Some("tel:+1555"), false),
+            mk("allday", now + 60_000, Some("https://zoom.us/j/1"), true),
+            mk("started", now - 1, Some("https://zoom.us/j/1"), false),
+        ];
+        assert_eq!(join_due(&ev, now, 150_000), vec![("soon".to_string(), "soon".to_string(), 2)]);
     }
 }

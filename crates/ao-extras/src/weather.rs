@@ -122,7 +122,7 @@ pub fn forecast_query(lat: f64, lon: f64, imperial: bool) -> Vec<(&'static str, 
         ("latitude", lat.to_string()),
         ("longitude", lon.to_string()),
         ("current", "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,surface_pressure,visibility,uv_index,is_day".into()),
-        ("hourly", "temperature_2m,apparent_temperature,precipitation_probability,precipitation,weather_code,wind_speed_10m,relative_humidity_2m,uv_index,is_day".into()),
+        ("hourly", "temperature_2m,apparent_temperature,precipitation_probability,precipitation,weather_code,wind_speed_10m,relative_humidity_2m,uv_index,is_day,surface_pressure".into()),
         ("daily", "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,precipitation_sum,uv_index_max,wind_speed_10m_max".into()),
         ("minutely_15", "precipitation".into()),
         // 15-minute steps around "now": the one ending at the current step, then the next 75 minutes
@@ -189,21 +189,23 @@ pub fn build(f: &Value, aq: Option<&Value>, loc: &Location, imperial: bool, aler
     let times = col(f, "hourly", "time");
     let now_s = cur["time"].as_str().unwrap_or("");
     let start = times.iter().position(|t| t.as_str().map(|t| t[..13.min(t.len())] >= now_s[..13.min(now_s.len())]).unwrap_or(false)).unwrap_or(0);
-    let hourly: Vec<Value> = (start..(start + 24).min(times.len()))
-        .map(|i| {
-            let code = col(f, "hourly", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
-            let day = col(f, "hourly", "is_day").get(i).and_then(|v| v.as_i64()).unwrap_or(1) == 1;
-            let (c, ic) = describe(code, day);
-            json!({
-                "time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i), "feels_like": col(f, "hourly", "apparent_temperature").get(i),
-                "precip_prob": col(f, "hourly", "precipitation_probability").get(i), "precip": col(f, "hourly", "precipitation").get(i),
-                "code": code, "condition": c, "icon": ic, "wind": col(f, "hourly", "wind_speed_10m").get(i),
-                "humidity": col(f, "hourly", "relative_humidity_2m").get(i), "uv": col(f, "hourly", "uv_index").get(i),
-            })
+    let row = |i: usize| {
+        let code = col(f, "hourly", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
+        let day = col(f, "hourly", "is_day").get(i).and_then(|v| v.as_i64()).unwrap_or(1) == 1;
+        let (c, ic) = describe(code, day);
+        json!({
+            "time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i), "feels_like": col(f, "hourly", "apparent_temperature").get(i),
+            "precip_prob": col(f, "hourly", "precipitation_probability").get(i), "precip": col(f, "hourly", "precipitation").get(i),
+            "code": code, "condition": c, "icon": ic, "wind": col(f, "hourly", "wind_speed_10m").get(i),
+            "humidity": col(f, "hourly", "relative_humidity_2m").get(i), "uv": col(f, "hourly", "uv_index").get(i),
+            "pressure": col(f, "hourly", "surface_pressure").get(i),
         })
-        .collect();
+    };
+    let hourly: Vec<Value> = (start..(start + 24).min(times.len())).map(row).collect();
+    // hours 24–47, so the day sheet can graph all of tomorrow
+    let later_hourly: Vec<Value> = ((start + 24).min(times.len())..(start + 48).min(times.len())).map(row).collect();
     let past_hourly: Vec<Value> = (start.saturating_sub(24)..start)
-        .filter_map(|i| Some(json!({"time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i)?.as_f64()?})))
+        .filter_map(|i| Some(json!({"time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i)?.as_f64()?, "pressure": col(f, "hourly", "surface_pressure").get(i)})))
         .collect();
     let days = col(f, "daily", "time");
     let daily: Vec<Value> = (0..days.len())
@@ -238,6 +240,7 @@ pub fn build(f: &Value, aq: Option<&Value>, loc: &Location, imperial: bool, aler
         "alerts": alerts,
         "minutely": minutely(f, now_ms, imperial),
         "past_hourly": past_hourly,
+        "later_hourly": later_hourly,
         "updated_ms": now_ms,
     })
 }
@@ -354,6 +357,7 @@ async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
     match fetch(ctx).await {
         Ok(v) => {
             ctx.hub().publish("weather", &v);
+            notify_tick(ctx, &v);
             Ok(v)
         }
         Err(e) => {
@@ -369,7 +373,12 @@ async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
 }
 
 pub fn router() -> ModRouter {
-    axum::Router::new().route("/weather", get(h_get)).route("/weather/refresh", post(h_refresh)).route("/weather/geocode", get(h_geocode))
+    axum::Router::new()
+        .route("/weather", get(h_get))
+        .route("/weather/refresh", post(h_refresh))
+        .route("/weather/geocode", get(h_geocode))
+        .route("/weather/history", get(h_history))
+        .route("/weather/notify", get(h_notify_get).put(h_notify_put))
 }
 
 #[derive(Deserialize)]
@@ -481,9 +490,187 @@ async fn h_geocode(State(ctx): State<Ctx>, Query(q): Query<GeoQuery>) -> ApiResu
     Ok(Json(json!({"results": parse_geocode(&v)})))
 }
 
+// ---- history
+
+/// Open-Meteo query for the hours before now (`past_days` covers `hours`; at most 92 days).
+pub fn history_query(lat: f64, lon: f64, hours: u32, imperial: bool) -> Vec<(&'static str, String)> {
+    let mut q: Vec<(&str, String)> = vec![
+        ("latitude", lat.to_string()),
+        ("longitude", lon.to_string()),
+        ("hourly", "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,surface_pressure,is_day".into()),
+        ("current", "temperature_2m".into()),
+        ("past_days", hours.div_ceil(24).clamp(1, 92).to_string()),
+        ("forecast_days", "1".into()),
+        ("timezone", "auto".into()),
+    ];
+    if imperial {
+        q.push(("temperature_unit", "fahrenheit".into()));
+        q.push(("wind_speed_unit", "mph".into()));
+        q.push(("precipitation_unit", "inch".into()));
+    }
+    q
+}
+
+/// The `hours` hourly rows ending at the current hour (oldest first) + `{min, max, precip_sum}`.
+pub fn history_points(f: &Value, hours: usize) -> (Vec<Value>, Value) {
+    let times = col(f, "hourly", "time");
+    let now_s = f["current"]["time"].as_str().unwrap_or("");
+    let end = times.iter().position(|t| t.as_str().is_some_and(|t| t[..13.min(t.len())] > now_s[..13.min(now_s.len())])).unwrap_or(times.len());
+    let num = |k: &str, i: usize| col(f, "hourly", k).get(i).and_then(Value::as_f64);
+    let pts: Vec<Value> = (end.saturating_sub(hours)..end)
+        .filter(|&i| num("temperature_2m", i).is_some())
+        .map(|i| {
+            let code = col(f, "hourly", "weather_code").get(i).and_then(Value::as_i64).unwrap_or(-1);
+            let (c, ic) = describe(code, col(f, "hourly", "is_day").get(i).and_then(Value::as_i64).unwrap_or(1) == 1);
+            json!({
+                "time": times[i], "temp": num("temperature_2m", i), "feels_like": num("apparent_temperature", i),
+                "humidity": num("relative_humidity_2m", i), "precip": num("precipitation", i), "wind": num("wind_speed_10m", i),
+                "pressure": num("surface_pressure", i), "code": code, "condition": c, "icon": ic,
+            })
+        })
+        .collect();
+    let temps: Vec<f64> = pts.iter().filter_map(|p| p["temp"].as_f64()).collect();
+    let precip: f64 = pts.iter().filter_map(|p| p["precip"].as_f64()).sum();
+    let summary = json!({
+        "min": temps.iter().cloned().reduce(f64::min), "max": temps.iter().cloned().reduce(f64::max),
+        "precip_sum": (precip * 100.0).round() / 100.0,
+    });
+    (pts, summary)
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    hours: Option<u32>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    name: Option<String>,
+}
+
+/// `GET /weather/history?hours=24[&lat&lon&name]` → `{location, units, timezone, hours, points, summary}`.
+async fn h_history(State(ctx): State<Ctx>, Query(q): Query<HistoryQuery>) -> ApiResult<Json<Value>> {
+    let c: WeatherConfig = ctx.module_config("weather");
+    let hours = q.hours.unwrap_or(24).clamp(1, 92 * 24);
+    let loc = match (q.lat, q.lon) {
+        (Some(lat), Some(lon)) => {
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return Err(ApiError::bad("lat/lon out of range"));
+            }
+            Location { latitude: lat, longitude: lon, name: q.name.unwrap_or_default(), source: "search".into(), fetched_ms: now_ms() }
+        }
+        _ => location(&ctx, &c).await.map_err(ApiError::internal)?,
+    };
+    let imperial = c.units != "metric";
+    let f: Value = async { ctx.http().get("https://api.open-meteo.com/v1/forecast").query(&history_query(loc.latitude, loc.longitude, hours, imperial)).send().await?.error_for_status()?.json().await }
+        .await
+        .map_err(|e: reqwest::Error| ApiError::internal(format!("weather history: {e}")))?;
+    let (points, summary) = history_points(&f, hours as usize);
+    Ok(Json(json!({
+        "location": loc,
+        "units": if imperial { json!({"temp": "°F", "wind": "mph", "precip": "in", "system": "imperial"}) } else { json!({"temp": "°C", "wind": "km/h", "precip": "mm", "system": "metric"}) },
+        "timezone": f["timezone"], "hours": hours, "points": points, "summary": summary,
+    })))
+}
+
+// ---- notifications
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NotifyPrefs {
+    /// Push official alerts (NWS, US only) at or above `min_severity`.
+    pub alerts: bool,
+    /// `minor` | `moderate` | `severe` | `extreme`
+    pub min_severity: String,
+    /// Push "rain in ~N min" when the next hour turns wet while it's dry now.
+    pub rain_soon: bool,
+}
+
+impl Default for NotifyPrefs {
+    fn default() -> Self {
+        Self { alerts: true, min_severity: "moderate".into(), rain_soon: false }
+    }
+}
+
+#[derive(Default)]
+struct NotifyState {
+    alerts_seen: std::collections::HashMap<String, i64>,
+    rain_sent_ms: i64,
+}
+
+static NOTIFY: parking_lot::Mutex<Option<NotifyState>> = parking_lot::Mutex::new(None);
+
+fn notify_file(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.paths().sub("extras").join("weather_notify.json")
+}
+
+fn notify_prefs(ctx: &Ctx) -> NotifyPrefs {
+    std::fs::read_to_string(notify_file(ctx)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Minutes until the first wet minute when it's dry now (`precip_rate` > 0), else None.
+pub fn rain_starts_in(minutely: &Value) -> Option<usize> {
+    let m = minutely.as_array()?;
+    let wet = |v: &Value| v["precip_rate"].as_f64().unwrap_or(0.0) > 0.0;
+    if m.first().is_none_or(wet) {
+        return None;
+    }
+    m.iter().position(wet)
+}
+
+/// Alerts to push now: active, at/above `min`, not pushed before (pure).
+pub fn alerts_to_push<'a>(alerts: &'a Value, min: &str, seen: &std::collections::HashMap<String, i64>) -> Vec<&'a Value> {
+    alerts
+        .as_array()
+        .map(|a| a.iter().filter(|a| severity_rank(a["severity"].as_str().unwrap_or("")) >= severity_rank(min) && a["id"].as_str().is_some_and(|id| !seen.contains_key(id))).collect())
+        .unwrap_or_default()
+}
+
+fn notify_tick(ctx: &Ctx, v: &Value) {
+    let p = notify_prefs(ctx);
+    let now = now_ms();
+    let mut g = NOTIFY.lock();
+    let first = g.is_none();
+    let st = g.get_or_insert_with(NotifyState::default);
+    st.alerts_seen.retain(|_, t| *t > now);
+    let fresh: Vec<Value> = alerts_to_push(&v["alerts"], &p.min_severity, &st.alerts_seen).into_iter().cloned().collect();
+    for a in fresh {
+        st.alerts_seen.insert(a["id"].as_str().unwrap_or("").to_string(), a["ends_ms"].as_i64().unwrap_or(now + 86_400_000));
+        // alerts already active when the agent starts were seen before; don't re-push them
+        if p.alerts && !first {
+            let level = if severity_rank(a["severity"].as_str().unwrap_or("")) >= 2 { "warning" } else { "info" };
+            ctx.hub().emit("alert", json!({"level": level, "title": a["headline"], "body": a["event"], "source": "weather"}));
+        }
+    }
+    if p.rain_soon && now - st.rain_sent_ms > 3 * 3_600_000 {
+        if let Some(min) = rain_starts_in(&v["minutely"]) {
+            st.rain_sent_ms = now;
+            let place = v["location"]["name"].as_str().filter(|s| !s.is_empty()).map(|n| format!(" in {n}")).unwrap_or_default();
+            ctx.hub().emit("alert", json!({"level": "info", "title": format!("Rain{place} in about {} min", min.max(1)), "body": "From the 15-minute forecast", "source": "weather"}));
+        }
+    }
+}
+
+/// `GET /weather/notify` → `NotifyPrefs`.
+async fn h_notify_get(State(ctx): State<Ctx>) -> Json<NotifyPrefs> {
+    Json(notify_prefs(&ctx))
+}
+
+/// `PUT /weather/notify` (partial) → `NotifyPrefs`.
+async fn h_notify_put(State(ctx): State<Ctx>, Json(b): Json<Value>) -> ApiResult<Json<NotifyPrefs>> {
+    let mut cur = serde_json::to_value(notify_prefs(&ctx)).map_err(ApiError::internal)?;
+    crate::steps::merge(&mut cur, &b);
+    let p: NotifyPrefs = serde_json::from_value(cur).map_err(|e| ApiError::bad(format!("bad notify settings: {e}")))?;
+    if !["minor", "moderate", "severe", "extreme"].contains(&p.min_severity.as_str()) {
+        return Err(ApiError::bad("min_severity must be minor, moderate, severe or extreme"));
+    }
+    crate::steps::save_json(&notify_file(&ctx), &p).map_err(ApiError::internal)?;
+    Ok(Json(p))
+}
+
 pub fn start(ctx: &Ctx) {
     let c: WeatherConfig = ctx.module_config("weather");
     ctx.set_cap("weather", c.enabled);
+    ctx.set_cap("weather_history", c.enabled);
+    ctx.set_cap("weather_notify", c.enabled);
     if !c.enabled {
         return;
     }
@@ -537,7 +724,10 @@ mod tests {
         assert_eq!(v["hourly"].as_array().unwrap().len(), 24);
         let past = v["past_hourly"].as_array().unwrap();
         assert_eq!(past.len(), 24);
-        assert_eq!(past[0], json!({"time": "2026-12-09T19:00", "temp": 0.0}));
+        assert_eq!(past[0], json!({"time": "2026-12-09T19:00", "temp": 0.0, "pressure": null}));
+        let later = v["later_hourly"].as_array().unwrap();
+        assert_eq!(later.len(), 24);
+        assert_eq!(later[0]["time"], "2026-12-11T19:00");
         assert_eq!(past[23]["time"], "2026-12-10T18:00");
         let m = v["minutely"].as_array().unwrap();
         assert_eq!(m.len(), 60);
@@ -551,6 +741,28 @@ mod tests {
         let mut f = forecast();
         f.as_object_mut().unwrap().remove("minutely_15");
         assert!(build(&f, None, &loc(), true, vec![], now)["minutely"].is_null());
+    }
+
+    #[test]
+    fn history_and_notify() {
+        let (pts, sum) = history_points(&forecast(), 3);
+        let times: Vec<&str> = pts.iter().map(|p| p["time"].as_str().unwrap()).collect();
+        assert_eq!(times, ["2026-12-10T17:00", "2026-12-10T18:00", "2026-12-10T19:00"]);
+        assert_eq!(sum["min"], 22.0);
+        assert_eq!(sum["max"], 24.0);
+        assert_eq!(pts[2]["condition"], "Overcast");
+        assert_eq!(history_query(1.0, 2.0, 49, false).iter().find(|q| q.0 == "past_days").unwrap().1, "3");
+        // rain soon: dry now, wet at minute 2; wet now → None
+        assert_eq!(rain_starts_in(&json!([{"precip_rate": 0.0}, {"precip_rate": 0.0}, {"precip_rate": 0.4}])), Some(2));
+        assert_eq!(rain_starts_in(&json!([{"precip_rate": 1.0}, {"precip_rate": 0.0}])), None);
+        assert_eq!(rain_starts_in(&json!([{"precip_rate": 0.0}])), None);
+        assert_eq!(rain_starts_in(&Value::Null), None);
+        let alerts = json!([{"id": "a", "severity": "severe"}, {"id": "b", "severity": "minor"}, {"id": "c", "severity": "moderate"}]);
+        let mut seen = std::collections::HashMap::new();
+        seen.insert("c".to_string(), 0);
+        let ids: Vec<&str> = alerts_to_push(&alerts, "moderate", &seen).iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a"]);
+        assert_eq!(alerts_to_push(&alerts, "minor", &Default::default()).len(), 3);
     }
 
     #[test]

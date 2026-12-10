@@ -4,12 +4,13 @@ use crate::steps::{self, failure_detail, run_steps, step, RunResult, Step};
 use ao_core::actions::spec;
 use ao_core::timeline::Level;
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 use axum::Json;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -95,6 +96,28 @@ pub fn defaults() -> Vec<Shortcut> {
 struct St {
     list: Mutex<Vec<Shortcut>>,
     file: PathBuf,
+    /// Run history per shortcut, oldest first (last RUNS_KEEP), `<data>/extras/shortcut_runs.json`.
+    runs: Mutex<HashMap<String, Vec<RunResult>>>,
+    runs_file: PathBuf,
+}
+
+/// Runs kept per shortcut.
+const RUNS_KEEP: usize = 50;
+
+fn record_run(s: &St, id: &str, r: &RunResult) {
+    let all = {
+        let mut m = s.runs.lock();
+        let v = m.entry(id.to_string()).or_default();
+        v.push(r.clone());
+        if v.len() > RUNS_KEEP {
+            let extra = v.len() - RUNS_KEEP;
+            v.drain(..extra);
+        }
+        m.clone()
+    };
+    if let Err(e) = steps::save_json(&s.runs_file, &all) {
+        tracing::warn!("shortcuts: saving run history failed: {e}");
+    }
 }
 
 static STATE: OnceLock<Arc<St>> = OnceLock::new();
@@ -139,15 +162,21 @@ fn validate(ctx: &Ctx, s: &Shortcut) -> ApiResult<()> {
     Ok(())
 }
 
-/// Run a shortcut and wait for the result.
-pub async fn run(ctx: &Ctx, id: &str, confirm: bool, via: &str) -> ApiResult<RunResult> {
+/// Run a shortcut and wait for the result. `inputs` = answers for its ask-at-run arguments
+/// (`{"<step index>": {arg: value}}`).
+pub async fn run(ctx: &Ctx, id: &str, confirm: bool, via: &str, inputs: Option<&Value>) -> ApiResult<RunResult> {
     let s = st()?;
     let sh = s.list.lock().iter().find(|x| x.id == id).cloned().ok_or_else(|| ApiError::NotFound(format!("shortcut {id}")))?;
     let danger = steps::dangerous_steps(ctx, &sh.actions);
     if !danger.is_empty() && !confirm {
         return Err(ApiError::bad(format!("\"{}\" runs dangerous actions ({}); pass confirm: true", sh.name, danger.join(", "))));
     }
-    let r = run_steps(ctx, &sh.actions, true, via, &["shortcut.run"]).await;
+    let actions = match inputs {
+        Some(i) => steps::apply_inputs(&sh.actions, i).map_err(ApiError::bad)?,
+        None => sh.actions.clone(),
+    };
+    let r = run_steps(ctx, &actions, true, via, &["shortcut.run"]).await;
+    record_run(s, id, &r);
     if let Some(x) = s.list.lock().iter_mut().find(|x| x.id == id) {
         x.last_run_ms = Some(r.ts);
         x.last_result = Some(r.clone());
@@ -164,6 +193,24 @@ pub fn router() -> ModRouter {
         .route("/shortcuts/order", put(h_order))
         .route("/shortcuts/{id}", get(h_get).put(h_update).delete(h_delete))
         .route("/shortcuts/{id}/run", post(h_run))
+        .route("/shortcuts/{id}/runs", get(h_runs))
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /shortcuts/{id}/runs?limit=` → `{runs}` newest first (default 10, max 50).
+async fn h_runs(Path(id): Path<String>, Query(q): Query<RunsQuery>) -> ApiResult<Json<Value>> {
+    let s = st()?;
+    let last = s.list.lock().iter().find(|a| a.id == id).map(|a| a.last_result.clone()).ok_or_else(|| ApiError::NotFound(format!("shortcut {id}")))?;
+    let limit = q.limit.unwrap_or(10).clamp(1, RUNS_KEEP);
+    let runs: Vec<RunResult> = match s.runs.lock().get(&id) {
+        Some(v) => v.iter().rev().take(limit).cloned().collect(),
+        None => last.into_iter().collect(),
+    };
+    Ok(Json(json!({ "runs": runs })))
 }
 
 async fn h_list(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
@@ -248,6 +295,12 @@ async fn h_delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<J
     if !removed {
         return Err(ApiError::NotFound(format!("shortcut {id}")));
     }
+    let all = {
+        let mut m = s.runs.lock();
+        m.remove(&id);
+        m.clone()
+    };
+    let _ = steps::save_json(&s.runs_file, &all);
     save_and_publish(&ctx, s);
     Ok(Json(json!({"ok": true})))
 }
@@ -256,11 +309,14 @@ async fn h_delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<J
 struct RunReq {
     #[serde(default)]
     confirm: bool,
+    /// Ask-at-run answers: `{"<step index>": {arg: value}}`.
+    #[serde(default)]
+    inputs: Option<Value>,
 }
 
 async fn h_run(State(ctx): State<Ctx>, Path(id): Path<String>, body: Option<Json<RunReq>>) -> ApiResult<Json<RunResult>> {
-    let confirm = body.map(|b| b.0).unwrap_or_default().confirm;
-    Ok(Json(run(&ctx, &id, confirm, "manual").await?))
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(run(&ctx, &id, b.confirm, "manual", b.inputs.as_ref()).await?))
 }
 
 pub fn start(ctx: &Ctx) {
@@ -283,16 +339,25 @@ pub fn start(ctx: &Ctx) {
                 .collect()
         }
     };
-    let s = Arc::new(St { list: Mutex::new(list), file });
+    let runs_file = file.with_file_name("shortcut_runs.json");
+    let mut runs: HashMap<String, Vec<RunResult>> = std::fs::read_to_string(&runs_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // seed from last_result so history isn't empty after upgrading
+    for sh in &list {
+        if let (Some(r), false) = (&sh.last_result, runs.contains_key(&sh.id)) {
+            runs.insert(sh.id.clone(), vec![r.clone()]);
+        }
+    }
+    let s = Arc::new(St { list: Mutex::new(list), file, runs: Mutex::new(runs), runs_file });
     if STATE.set(s.clone()).is_err() {
         return;
     }
     ctx.set_cap("shortcuts", true);
     ctx.actions().register(
-        spec("shortcut.run", "Run a shortcut").args(json!({"id": "shortcut id", "confirm": "bool, required for shortcuts with dangerous steps"})),
+        spec("shortcut.run", "Run a shortcut").args(json!({"id": "shortcut id", "confirm": "bool, required for shortcuts with dangerous steps", "inputs": "optional {\"<step index>\": {arg: value}} for ask-at-run arguments"})),
         |ctx, a: Value| async move {
             let id = a["id"].as_str().ok_or_else(|| ApiError::bad("id is required"))?.to_string();
-            let r = run(&ctx, &id, a["confirm"].as_bool().unwrap_or(false), "action").await?;
+            let inputs = a.get("inputs").filter(|v| !v.is_null()).cloned();
+            let r = run(&ctx, &id, a["confirm"].as_bool().unwrap_or(false), "action", inputs.as_ref()).await?;
             serde_json::to_value(r).map_err(ApiError::internal)
         },
     );

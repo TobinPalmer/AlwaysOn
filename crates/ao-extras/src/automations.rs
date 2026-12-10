@@ -63,6 +63,14 @@ pub enum PowerOn {
     Change,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalEdge {
+    #[default]
+    Start,
+    End,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Trigger {
@@ -74,6 +82,24 @@ pub enum Trigger {
         time: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         weekdays: Vec<String>,
+        /// One-shot: only on this local date (`YYYY-MM-DD`). The automation disables itself after it runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        date: Option<String>,
+        /// Disable after the first automatic run (implied by `date`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
+    },
+    /// `offset_min` around the start/end of calendar events (topic `calendar`; negative = before).
+    /// Fires once per event and edge; `video_only` = events with a meeting link; `skip_ids` = event ids to skip.
+    Calendar {
+        #[serde(default)]
+        edge: CalEdge,
+        #[serde(default)]
+        offset_min: i64,
+        #[serde(default)]
+        video_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_ids: Vec<String>,
     },
     /// Hub topic path (e.g. `system.gpu.0.temp_c`) compared to `value`, held for `for_s` seconds.
     /// Fires once per crossing.
@@ -224,7 +250,7 @@ pub fn templates() -> Vec<Automation> {
             "lock-1am",
             "Lock PC at 1am",
             "Locks the computer every night at 1:00.",
-            Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec![] },
+            Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec![], date: None, once: false },
             vec![step("power.lock", json!({}))],
             60,
             true,
@@ -233,7 +259,7 @@ pub fn templates() -> Vec<Automation> {
             "upgrade-sunday",
             "Upgrade packages Sunday 3am",
             "Runs every package manager upgrade (winget, apt, cargo, npm…) on Sunday at 3:00.",
-            Trigger::Schedule { cron: Some("0 3 * * sun".into()), time: None, weekdays: vec![] },
+            Trigger::Schedule { cron: Some("0 3 * * sun".into()), time: None, weekdays: vec![], date: None, once: false },
             vec![step("packages.upgrade_all", json!({}))],
             3600,
             true,
@@ -336,7 +362,21 @@ fn weekday_ok<T: Datelike>(days: &[String], t: &T) -> bool {
     }
 }
 
+fn parse_date(d: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok()
+}
+
+/// Runs at most once (a `date`-pinned or `once` schedule).
+pub fn one_shot(t: &Trigger) -> bool {
+    matches!(t, Trigger::Schedule { once: true, .. } | Trigger::Schedule { date: Some(_), .. })
+}
+
 fn schedule_matches<T: Datelike + Timelike>(trig: &Trigger, t: &T) -> bool {
+    if let Trigger::Schedule { date: Some(d), .. } = trig {
+        if parse_date(d).map(|d| (d.year(), d.month(), d.day())) != Some((t.year(), t.month(), t.day())) {
+            return false;
+        }
+    }
     match trig {
         Trigger::Schedule { cron: Some(c), .. } => Cron::parse(c).map(|c| c.matches(t)).unwrap_or(false),
         Trigger::Schedule { time: Some(tm), weekdays, .. } => {
@@ -441,6 +481,8 @@ struct Runtime {
     metric_fired: bool,
     last_minute: i64,
     running: bool,
+    /// Calendar trigger: `event id|edge ms` already fired → edge ms (pruned after a day).
+    cal_fired: HashMap<String, i64>,
 }
 
 struct St {
@@ -669,9 +711,13 @@ fn validate(ctx: &Ctx, a: &Automation) -> ApiResult<()> {
             parse_hm(t).ok_or_else(|| ApiError::bad("time must be HH:MM"))?;
         }
         Trigger::Schedule { .. } => return Err(ApiError::bad("schedule needs cron or time")),
+        Trigger::Calendar { offset_min, .. } if offset_min.abs() > 1440 => return Err(ApiError::bad("offset_min must be within ±1440")),
         Trigger::Metric { path, .. } if path.trim().is_empty() => return Err(ApiError::bad("metric path is required")),
         Trigger::Event { topic, .. } if topic.trim().is_empty() => return Err(ApiError::bad("event topic is required")),
         _ => {}
+    }
+    if let Trigger::Schedule { date: Some(d), .. } = &a.trigger {
+        parse_date(d).ok_or_else(|| ApiError::bad("date must be YYYY-MM-DD"))?;
     }
     for c in &a.conditions {
         if let Condition::Time { from, to, .. } = c {
@@ -775,6 +821,9 @@ fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
             x.last_run_ms = Some(r.ts);
             x.run_count += 1;
             x.last_result = Some(r.clone());
+            if !manual && one_shot(&x.trigger) {
+                x.enabled = false;
+            }
         }
         push_run(&mut s.runs.lock(), &a.id, r.clone());
         save_runs(s);
@@ -925,6 +974,165 @@ fn tick(ctx: &Ctx) {
         };
         let _ = fire(ctx, &a.id, label, false);
     }
+    calendar_tick(ctx, s);
+}
+
+/// How late a calendar trigger may still fire (agent busy / asleep through the minute).
+const CAL_GRACE_MS: i64 = 5 * 60_000;
+
+/// Does the event have a video-meeting link? Mirrors the PWA's `meetingOf`: the first URL in
+/// `url` + `location` that is http(s) (a `tel:` dial-in is a phone call).
+pub fn is_video(url: Option<&str>, location: Option<&str>) -> bool {
+    let src = format!("{} {}", url.unwrap_or(""), location.unwrap_or("")).to_ascii_lowercase();
+    ["https://", "http://", "tel:"].iter().filter_map(|p| src.find(p)).min().is_some_and(|i| !src[i..].starts_with("tel:"))
+}
+
+/// Calendar events (topic `calendar` `events`) whose edge + offset is due at `now`:
+/// `(key, title, edge_ms)`. All-day events never match.
+pub fn calendar_due(events: &[Value], edge: CalEdge, offset_min: i64, video_only: bool, skip: &[String], now: i64) -> Vec<(String, String, i64)> {
+    events
+        .iter()
+        .filter(|e| !e["all_day"].as_bool().unwrap_or(false))
+        .filter_map(|e| {
+            let id = e["id"].as_str()?;
+            if skip.iter().any(|s| s == id) {
+                return None;
+            }
+            if video_only && !is_video(e["url"].as_str(), e["location"].as_str()) {
+                return None;
+            }
+            let edge_ms = e[if edge == CalEdge::Start { "start_ms" } else { "end_ms" }].as_i64()?;
+            let at = edge_ms + offset_min * 60_000;
+            (at <= now && now < at + CAL_GRACE_MS).then(|| (format!("{id}|{edge_ms}"), e["title"].as_str().unwrap_or("Event").to_string(), edge_ms))
+        })
+        .collect()
+}
+
+fn calendar_reason(title: &str, edge: CalEdge, offset_min: i64) -> String {
+    let what = if edge == CalEdge::Start { "starts" } else { "ends" };
+    let past = if edge == CalEdge::Start { "started" } else { "ended" };
+    match offset_min {
+        0 => format!("calendar: “{title}” {past}"),
+        m if m < 0 => format!("calendar: “{title}” {what} in {} min", -m),
+        m => format!("calendar: “{title}” {past} {m} min ago"),
+    }
+}
+
+fn calendar_tick(ctx: &Ctx, s: &St) {
+    let list: Vec<Automation> = s.list.lock().iter().filter(|a| a.enabled && matches!(a.trigger, Trigger::Calendar { .. })).cloned().collect();
+    if list.is_empty() {
+        return;
+    }
+    let Some(cal) = ctx.hub().latest("calendar") else { return };
+    let Some(events) = cal["events"].as_array() else { return };
+    let now = now_ms();
+    for a in list {
+        let Trigger::Calendar { edge, offset_min, video_only, skip_ids } = &a.trigger else { continue };
+        for (key, title, edge_ms) in calendar_due(events, *edge, *offset_min, *video_only, skip_ids, now) {
+            {
+                let mut rt = s.rt.lock();
+                let r = rt.entry(a.id.clone()).or_default();
+                r.cal_fired.retain(|_, t| now - *t < 86_400_000);
+                if r.cal_fired.insert(key, edge_ms).is_some() {
+                    continue;
+                }
+            }
+            let _ = fire(ctx, &a.id, calendar_reason(&title, *edge, *offset_min), false);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- estimate
+
+/// Metric trigger path → field of a `system.history` point, and its display unit.
+pub fn history_field(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "system.cpu.usage" => ("cpu", "%"),
+        "system.cpu.temp_c" => ("cpu_temp", "°C"),
+        "system.gpu.0.usage" => ("gpu", "%"),
+        "system.gpu.0.temp_c" => ("gpu_temp", "°C"),
+        "system.gpu.0.power_w" => ("gpu_power", "W"),
+        "system.mem.percent" => ("mem", "%"),
+        "system.battery.percent" => ("battery", "%"),
+        _ => return None,
+    })
+}
+
+fn num_cmp(a: f64, op: Op, b: f64) -> bool {
+    match op {
+        Op::Gt => a > b,
+        Op::Ge => a >= b,
+        Op::Lt => a < b,
+        Op::Le => a <= b,
+        Op::Eq => a == b,
+        Op::Ne => a != b,
+        Op::Contains => false,
+    }
+}
+
+/// Replays a metric trigger over `(ts, value)` samples spaced ~`interval_ms` apart, like the live
+/// engine: fires once per crossing once the condition has held `for_ms` (a sample counts for its
+/// whole interval), and skips fires within `cooldown_ms` of the previous one.
+pub fn replay_metric(pts: &[(i64, f64)], op: Op, value: f64, for_ms: i64, cooldown_ms: i64, interval_ms: i64) -> Vec<i64> {
+    let mut fires = Vec::new();
+    let (mut since, mut fired, mut last) = (None::<i64>, false, i64::MIN / 2);
+    for &(ts, v) in pts {
+        if num_cmp(v, op, value) {
+            let s0 = *since.get_or_insert(ts);
+            if !fired && ts - s0 + interval_ms >= for_ms {
+                fired = true;
+                if ts - last >= cooldown_ms {
+                    fires.push(ts);
+                    last = ts;
+                }
+            }
+        } else {
+            since = None;
+            fired = false;
+        }
+    }
+    fires
+}
+
+#[derive(Deserialize)]
+struct EstimateReq {
+    trigger: Value,
+    #[serde(default)]
+    cooldown_s: u64,
+    #[serde(default)]
+    days: Option<f64>,
+}
+
+/// `POST /automations/estimate {trigger, cooldown_s?, days?≤7}` → `{window_ms, fires, peak, unit,
+/// samples, interval_ms}`: how often a numeric metric trigger would have fired over the agent's
+/// recorded system history (`system.history`, up to 7 days).
+async fn h_estimate(State(ctx): State<Ctx>, Json(b): Json<EstimateReq>) -> ApiResult<Json<Value>> {
+    let bad = || ApiError::bad("only numeric metric triggers can be estimated");
+    let Ok(Trigger::Metric { path, op, value, for_s }) = serde_json::from_value::<Trigger>(b.trigger) else { return Err(bad()) };
+    let (Some(value), false) = (value.as_f64(), op == Op::Contains) else { return Err(bad()) };
+    let Some((field, unit)) = history_field(&path) else {
+        return Err(ApiError::bad(format!("no recorded history for {path}")));
+    };
+    if ctx.actions().spec("system.history").is_none() {
+        return Err(ApiError::unsupported("metric history isn't available on this agent"));
+    }
+    let days = b.days.unwrap_or(7.0).clamp(0.01, 7.0);
+    let window_ms = (days * 86_400_000.0) as i64;
+    let h = ctx.actions().run(ctx.clone(), "system.history", json!({"window_ms": window_ms, "points": 1500})).await?;
+    let pts: Vec<(i64, f64)> = h["points"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| Some((p["ts"].as_i64()?, p[field].as_f64()?))).collect())
+        .unwrap_or_default();
+    let interval = h["interval_ms"].as_i64().filter(|i| *i > 0).unwrap_or(60_000);
+    let fires = replay_metric(&pts, op, value, for_s as i64 * 1000, b.cooldown_s as i64 * 1000, interval);
+    let up = !matches!(op, Op::Lt | Op::Le);
+    let peak = pts.iter().map(|p| p.1).reduce(|a, b| if up { a.max(b) } else { a.min(b) }).map(|p| (p * 10.0).round() / 10.0);
+    // The span actually covered (the agent may have been running for less than `days`).
+    let span = match (pts.first(), pts.last()) {
+        (Some(a), Some(z)) => (z.0 - a.0 + interval).min(window_ms),
+        _ => 0,
+    };
+    Ok(Json(json!({"window_ms": span, "fires": fires, "peak": peak, "unit": unit, "samples": pts.len(), "interval_ms": interval})))
 }
 
 // ---------------------------------------------------------------- http
@@ -933,6 +1141,8 @@ pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/automations", get(h_list).post(h_create))
         .route("/automations/templates", get(h_templates))
+        .route("/automations/events", get(crate::eventlog::h_events))
+        .route("/automations/estimate", post(h_estimate))
         .route("/automations/pause", get(h_pause_get).put(h_pause_put).delete(h_pause_delete))
         .route("/automations/{id}", get(h_get).put(h_update).delete(h_delete))
         .route("/automations/{id}/run", post(h_run))
@@ -1161,6 +1371,9 @@ pub fn start(ctx: &Ctx) {
     }
     *PAUSE.lock() = std::fs::read_to_string(pause_file(ctx)).ok().and_then(|t| serde_json::from_str::<Pause>(&t).ok()).filter(|p| p.active(now_ms()));
     ctx.set_cap("automations", true);
+    ctx.set_cap("calendar_trigger", true);
+    ctx.set_cap("automation_once", true);
+    ctx.set_cap("automation_estimate", true);
     save_and_publish(ctx, &s);
 
     let a = ctx.actions();
@@ -1285,6 +1498,24 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
+    #[test]
+    fn estimate_replay() {
+        let pts: Vec<(i64, f64)> = [60.0, 86.0, 87.0, 70.0, 90.0, 60.0, 88.0, 89.0, 91.0]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i as i64 * 60_000, *v))
+            .collect();
+        // once per crossing
+        assert_eq!(replay_metric(&pts, Op::Gt, 85.0, 0, 0, 60_000), vec![60_000, 240_000, 360_000]);
+        // must hold 2 min (2 samples)
+        assert_eq!(replay_metric(&pts, Op::Gt, 85.0, 120_000, 0, 60_000), vec![120_000, 420_000]);
+        // cooldown 4 min drops the second crossing
+        assert_eq!(replay_metric(&pts, Op::Gt, 85.0, 0, 240_000, 60_000), vec![60_000, 360_000]);
+        assert_eq!(replay_metric(&pts, Op::Le, 60.0, 0, 0, 60_000), vec![0, 300_000]);
+        assert_eq!(history_field("system.gpu.0.temp_c"), Some(("gpu_temp", "°C")));
+        assert_eq!(history_field("miner.state"), None);
+    }
+
     fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> chrono::NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, mi, 0).unwrap()
     }
@@ -1354,7 +1585,7 @@ mod tests {
 
     #[test]
     fn time_schedule() {
-        let t = Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec!["mon".into(), "wed".into()] };
+        let t = Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec!["mon".into(), "wed".into()], date: None, once: false };
         assert!(schedule_matches(&t, &at(2026, 12, 9, 1, 0))); // Wednesday
         assert!(!schedule_matches(&t, &at(2026, 12, 10, 1, 0)));
     }
@@ -1398,7 +1629,7 @@ mod tests {
         assert_eq!(a.conditions, vec![Condition::Metric { path: "miner.state".into(), op: Op::Eq, value: json!("running") }]);
         assert!(a.notify && !a.enabled && a.cooldown_s == 300);
         let s: Automation = serde_json::from_value(normalize_draft(json!({"name": "x", "trigger": {"kind": "schedule", "cron": "0 1 * * *"}, "actions": []}))).unwrap();
-        assert_eq!(s.trigger, Trigger::Schedule { cron: Some("0 1 * * *".into()), time: None, weekdays: vec![] });
+        assert_eq!(s.trigger, Trigger::Schedule { cron: Some("0 1 * * *".into()), time: None, weekdays: vec![], date: None, once: false });
         let e: Automation = serde_json::from_value(normalize_draft(json!({"name": "x", "trigger": {"kind": "event", "topic": "packages"}}))).unwrap();
         assert!(matches!(e.trigger, Trigger::Event { ref topic, .. } if topic == "packages"));
         // native passes through
@@ -1406,5 +1637,54 @@ mod tests {
         assert_eq!(normalize_draft(n.clone()), n);
         assert!(compare(&json!("Mining ETH"), Op::Contains, &json!("eth")));
         assert!(compare(&json!(["a", "b"]), Op::Contains, &json!("b")));
+    }
+
+    #[test]
+    fn video_detection() {
+        assert!(is_video(Some("https://zoom.us/j/123"), None));
+        assert!(is_video(None, Some("Room 4 / https://meet.google.com/abc")));
+        assert!(!is_video(None, Some("tel:+15551234 then https://zoom.us/j/1")));
+        assert!(!is_video(None, Some("Conference room B")));
+        assert!(!is_video(None, None));
+    }
+
+    #[test]
+    fn calendar_due_windows() {
+        let ev = vec![
+            json!({"id": "a", "title": "Standup", "start_ms": 1_000_000_000, "end_ms": 1_001_800_000, "all_day": false, "url": "https://teams.microsoft.com/l/x"}),
+            json!({"id": "b", "title": "Holiday", "start_ms": 1_000_000_000, "end_ms": 1_086_400_000, "all_day": true}),
+            json!({"id": "c", "title": "Lunch", "start_ms": 1_000_000_000, "end_ms": 1_003_600_000, "all_day": false, "location": "Cafe"}),
+        ];
+        let start = 1_000_000_000i64;
+        // 5 min before start: due exactly at start-5min, still due within the grace, not before
+        let d = calendar_due(&ev, CalEdge::Start, -5, false, &[], start - 300_000);
+        assert_eq!(d.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["a|1000000000", "c|1000000000"]);
+        assert_eq!(calendar_due(&ev, CalEdge::Start, -5, false, &[], start - 300_001).len(), 0);
+        assert_eq!(calendar_due(&ev, CalEdge::Start, -5, false, &[], start - 300_000 + CAL_GRACE_MS - 1).len(), 2);
+        assert_eq!(calendar_due(&ev, CalEdge::Start, -5, false, &[], start - 300_000 + CAL_GRACE_MS).len(), 0);
+        // video only + skip ids
+        let d = calendar_due(&ev, CalEdge::Start, 0, true, &[], start);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].1, "Standup");
+        assert_eq!(calendar_due(&ev, CalEdge::Start, 0, true, &["a".into()], start).len(), 0);
+        // end edge
+        let d = calendar_due(&ev, CalEdge::End, 0, false, &[], 1_001_800_000);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].2, 1_001_800_000);
+        assert_eq!(calendar_reason("Standup", CalEdge::Start, -5), "calendar: “Standup” starts in 5 min");
+    }
+
+    #[test]
+    fn date_pinned_schedule() {
+        let t = Trigger::Schedule { cron: None, time: Some("09:30".into()), weekdays: vec![], date: Some("2026-12-24".into()), once: false };
+        assert!(schedule_matches(&t, &at(2026, 12, 24, 9, 30)));
+        assert!(!schedule_matches(&t, &at(2026, 12, 25, 9, 30)));
+        assert!(!schedule_matches(&t, &at(2026, 12, 24, 9, 31)));
+        assert!(one_shot(&t));
+        let r = Trigger::Schedule { cron: None, time: Some("09:30".into()), weekdays: vec![], date: None, once: false };
+        assert!(!one_shot(&r));
+        assert!(one_shot(&Trigger::Schedule { cron: None, time: Some("09:30".into()), weekdays: vec![], date: None, once: true }));
+        let c: Trigger = serde_json::from_value(json!({"type": "calendar", "offset_min": -2, "video_only": true})).unwrap();
+        assert_eq!(c, Trigger::Calendar { edge: CalEdge::Start, offset_min: -2, video_only: true, skip_ids: vec![] });
     }
 }

@@ -3,6 +3,7 @@
 //! location, OpenVPN UDP/TCP) and city names come from the app's own files (`ipvanish.rs`); public IP, leak test,
 //! pings and history live in `vpn_tools.rs`.
 use crate::ipvanish::{self, City, Settings};
+use crate::revert::{self, Undo};
 use crate::{platform, vpn_tools};
 use ao_core::actions::spec;
 use ao_core::timeline::Level;
@@ -122,6 +123,9 @@ pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
 struct NameReq {
     #[serde(default)]
     name: Option<String>,
+    /// Lockout guard (connect only): undo unless `POST /vpn/revert/{token}/keep` within this many seconds.
+    #[serde(default)]
+    revert_after_s: Option<f64>,
 }
 
 async fn after_change(ctx: Ctx) {
@@ -139,7 +143,7 @@ async fn connect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
     Ok(r)
 }
 
-async fn disconnect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
+pub(crate) async fn disconnect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
     let name = name.or_else(|| ctx.hub().latest("vpn").and_then(|v| v["name"].as_str().map(String::from)));
     let r = platform::vpn_disconnect(name.as_deref()).await?;
     tokio::spawn(after_change(ctx.clone()));
@@ -154,6 +158,7 @@ pub fn router() -> ModRouter {
         .route("/vpn/disconnect", post(h_disconnect))
         .route("/vpn/open", post(h_open))
         .merge(vpn_tools::router())
+        .merge(revert::router())
 }
 
 async fn h_get(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
@@ -167,7 +172,16 @@ async fn h_refresh(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
 }
 async fn h_connect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiResult<Json<Value>> {
     vpn_tools::note_request("phone");
-    Ok(Json(connect(&ctx, body.map(|b| b.0).unwrap_or_default().name).await?))
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let was_up = ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true) && b.name.as_deref().is_none_or(|n| v["name"].as_str() == Some(n)));
+    let r = connect(&ctx, b.name.clone()).await?;
+    let ticket = if was_up {
+        None
+    } else {
+        let label = format!("{} connected", b.name.as_deref().unwrap_or("IPVanish"));
+        revert::arm(&ctx, b.revert_after_s, "connect", &label, Undo::Disconnect { name: b.name })
+    };
+    Ok(Json(revert::merge(r, ticket)))
 }
 async fn h_disconnect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiResult<Json<Value>> {
     vpn_tools::note_request("phone");
@@ -183,6 +197,7 @@ fn arg_name(a: &Value) -> Option<String> {
 
 pub fn start(ctx: &Ctx) {
     vpn_tools::start(ctx);
+    revert::start(ctx);
     let c: VpnConfig = ctx.module_config("vpn");
     if !c.enabled {
         ctx.set_cap("vpn", false);
