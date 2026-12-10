@@ -141,8 +141,10 @@ try {
       await page.waitForTimeout(1600);
       if (scrollBy) {
         await page.evaluate((y) => {
+          // the scroller actually on screen: hit-test the viewport centre (hidden tabs stay in the DOM)
+          const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest('[data-page-scroller]');
           const els = [...document.querySelectorAll('[data-page-scroller]')];
-          const el = els.find((e) => e.offsetParent !== null && e.scrollHeight > e.clientHeight) ?? els.at(-1);
+          const el = hit ?? els.reverse().find((e) => e.offsetParent !== null && e.scrollHeight > e.clientHeight);
           el?.scrollTo({ top: y, behavior: 'instant' });
         }, Number(scrollBy));
         await page.waitForTimeout(500);
