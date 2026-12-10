@@ -188,15 +188,6 @@
         </span>
       </div>
 
-      <div class="ctls" style="--n:{ctls.length}">
-        {#each ctls as c (c.label)}
-          <Pressable class="ctl {c.tone ?? ''}" label={c.label} disabled={c.disabled} haptic={false} onclick={c.run}>
-            <span class="disc"><Icon name={c.icon} size={20} stroke={2.1} /></span>
-            <span class="cl">{c.label}</span>
-          </Pressable>
-        {/each}
-      </div>
-
       {#if displays.length > 1}
         <div class="seg">
           <Segmented
@@ -210,6 +201,15 @@
           />
         </div>
       {/if}
+
+      <div class="ctls" style="--n:{ctls.length}">
+        {#each ctls as c (c.label)}
+          <Pressable class="ctl {c.tone ?? ''}" label={c.label} disabled={c.disabled} haptic={false} onclick={c.run}>
+            <span class="disc"><Icon name={c.icon} size={20} stroke={2.1} /></span>
+            <span class="cl">{c.label}</span>
+          </Pressable>
+        {/each}
+      </div>
 
       {#if w && hidden}
         <div class="note">
