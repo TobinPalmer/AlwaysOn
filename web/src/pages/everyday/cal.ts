@@ -67,6 +67,15 @@ export function length(e: CalendarEvent): string {
   return m % 60 ? `${h} hr ${m % 60} min` : `${h} hr`;
 }
 
+/** Elapsed time, human: "45 sec", "6 min", "1 hr 12 min" */
+export function took(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} sec`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  return m % 60 ? `${Math.floor(m / 60)} hr ${m % 60} min` : `${m / 60} hr`;
+}
+
 /** "in 38 min", "in 2 hr 5 min", "tomorrow at 9:00 AM" */
 export function until(ms: number, now: number): string {
   const m = Math.max(0, Math.round((ms - now) / 60e3));

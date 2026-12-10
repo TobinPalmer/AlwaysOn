@@ -279,7 +279,7 @@ const filesRoutes: MockRoute[] = [
       const e = mk(parent, name, null, 0, 'dir');
       entries.push(e);
       tree.set(e.path, []);
-      return { ok: true, path: e.path };
+      return e;
     },
   ],
   [
@@ -308,7 +308,7 @@ const filesRoutes: MockRoute[] = [
           }
         }
       }
-      return { ok: true, path: ne.path };
+      return ne;
     },
   ],
   [
