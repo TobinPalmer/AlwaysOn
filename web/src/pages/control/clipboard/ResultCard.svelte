@@ -7,14 +7,15 @@
   import { tick } from 'svelte';
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { md } from '$lib/core/md';
   import type { Typewriter } from '$lib/core/typewriter.svelte.js';
-  import { LANGS } from '../clip';
-  import type { SmartAction } from './detect';
+  import { quickLangs } from '../clip';
+  import type { GlyphName, SmartAction } from './detect';
+  import type { IconName } from '$lib/ui/icons';
+  import Glyph from './Glyph.svelte';
 
   interface Props {
     act: SmartAction;
@@ -29,13 +30,18 @@
     canPaste: boolean;
     chain: SmartAction[];
     onlang: (l: string) => void;
+    /** open the full language sheet */
+    onmorelangs: () => void;
     onretry: () => void;
     onclose: () => void;
     oncopy: (text: string) => void;
     onsend: (text: string, paste: boolean) => void;
     onchain: (a: SmartAction) => void;
   }
-  let { act, tw, err, format, origin, lang, sending, canPaste, chain, onlang, onretry, onclose, oncopy, onsend, onchain }: Props = $props();
+  let { act, tw, err, format, origin, lang, sending, canPaste, chain, onlang, onmorelangs, onretry, onclose, oncopy, onsend, onchain }: Props = $props();
+
+  // the current target, recent picks, this phone's languages, then common ones (re-read on change)
+  const langs = $derived(quickLangs(lang, 6));
 
   const busy = $derived(!err && !tw.done);
   /** what gets copied / sent: markdown markers stripped */
@@ -50,18 +56,22 @@
   });
 
   const verb: Partial<Record<string, string>> = { translate: 'Translating', ocr: 'Reading the image', describe: 'Looking', summarize: 'Summarizing', cleanup: 'Cleaning up', 'explain-code': 'Reading the code', 'find-bugs': 'Reviewing', 'format-code': 'Formatting', 'explain-json': 'Reading' };
+  const TITLE: Partial<Record<string, string>> = { 'pretty-json': 'Formatted JSON', 'minify-json': 'Minified JSON', 'clean-link': 'Clean Link' };
+  /** the card header takes shared icons only: stand-ins for the clipboard's own glyphs */
+  const cardIcon = (g: GlyphName): IconName => (g === 'braces' ? 'text' : g === 'mail' ? 'send' : g);
 </script>
 
-<Card title={act.id === 'translate' ? `Translate · ${lang}` : act.label} icon={act.mode === 'ai' || act.mode === 'vision' ? 'sparkle' : act.icon} tint={act.mode === 'local' ? 'accent' : 'cool'} meta={busy ? `${verb[act.id] ?? 'Working'}…` : origin}>
+<Card title={act.id === 'translate' ? `Translate · ${lang}` : (TITLE[act.id] ?? act.label)} icon={act.mode === 'ai' || act.mode === 'vision' ? 'sparkle' : cardIcon(act.icon)} tint={act.mode === 'local' ? 'accent' : 'cool'} meta={busy ? `${verb[act.id] ?? 'Working'}…` : origin}>
   {#snippet accessory()}
     <Button variant="plain" size="sm" icon="close" round label="Discard result" onclick={onclose} />
   {/snippet}
 
   {#if act.id === 'translate'}
     <div class="langs" role="listbox" aria-label="Translate into" bind:this={chips}>
-      {#each LANGS as l (l)}
+      {#each langs as l (l)}
         <Pressable class="lang {l === lang ? 'on' : ''}" role="option" selected={l === lang} haptic="select" onclick={() => l !== lang && onlang(l)}>{l}</Pressable>
       {/each}
+      <Pressable class="lang other" label="More languages" haptic="light" onclick={onmorelangs}>More…</Pressable>
     </div>
   {/if}
 
@@ -70,11 +80,11 @@
   {:else if !tw.shown}
     <div class="sk"><Skeleton lines={3} /></div>
   {:else if format === 'mono'}
-    <pre class="out mono selectable" class:typing={busy} aria-live="polite">{tw.shown}</pre>
+    <pre class="out mono selectable" class:typing={busy}>{tw.shown}</pre>
   {:else if format === 'plain'}
-    <div class="out plain selectable" class:typing={busy} aria-live="polite">{tw.shown.replace(/^\n+/, '')}</div>
+    <div class="out plain selectable" class:typing={busy}>{tw.shown.replace(/^\n+/, '')}</div>
   {:else}
-    <div class="out md selectable" class:typing={busy} aria-live="polite">{@html md(tw.shown)}</div>
+    <div class="out md selectable" class:typing={busy}>{@html md(tw.shown)}</div>
   {/if}
 
   {#if empty}
@@ -84,7 +94,7 @@
       <div class="chain" role="group" aria-label="Use this text">
         {#each chain as c (c.id)}
           <Pressable class="next" haptic="light" label="{c.label} this text" onclick={() => onchain(c)}>
-            <Icon name={c.icon} size={14} />{c.id === 'translate' ? `Translate to ${lang}` : c.label}
+            <Glyph name={c.icon} size={14} />{c.id === 'translate' ? `Translate to ${lang}` : c.label}
           </Pressable>
         {/each}
       </div>
@@ -142,6 +152,11 @@
   .langs :global(.lang.on) {
     background: var(--cool);
     color: var(--on-accent);
+  }
+  .langs :global(.lang.other) {
+    background: none;
+    box-shadow: inset 0 0 0 1px var(--separator);
+    color: var(--accent);
   }
 
   .out {

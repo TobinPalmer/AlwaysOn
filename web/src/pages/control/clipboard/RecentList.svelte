@@ -17,7 +17,8 @@
   import SwipeRow from './SwipeRow.svelte';
   import HistThumb from './HistThumb.svelte';
   import Tip from './Tip.svelte';
-  import { SENSITIVE_TTL, detect, sensitive, spaced } from './detect';
+  import Glyph from './Glyph.svelte';
+  import { SENSITIVE_TTL, detect, jsonSummary, sensitive, spaced, type GlyphName } from './detect';
   import { bytes, firstLine, type Row, type Source } from '../clip';
 
   interface Props {
@@ -54,7 +55,7 @@
   };
 
   interface Look {
-    icon: IconName;
+    icon: GlyphName;
     preview: string;
     /** what the screen reader / context menu calls it */
     name: string;
@@ -63,6 +64,8 @@
     secret: 'otp' | 'password' | null;
     masked: boolean;
     kind: string;
+    /** shape note for structured clips ("JSON · 8 keys") instead of a character count */
+    note?: string;
   }
 
   const looks = $derived.by(() => {
@@ -87,7 +90,8 @@
     }
     const mono = d.kind === 'code' || d.kind === 'json';
     const tint = mono ? 'neutral' : d.kind === 'address' ? 'bad' : r.source === 'ai' ? 'cool' : 'accent';
-    return { icon: d.icon, preview: (mono ? r.text.trim().replace(/[ \t]+/g, ' ').replace(/\n\s*/g, ' ⏎ ') : flat) || '(blank)', name: firstLine(r.text, 40) || 'Text', mono, tint, secret, masked, kind: d.label.toLowerCase() };
+    const note = d.kind === 'json' ? `JSON · ${jsonSummary(d.json, true)}` : undefined;
+    return { icon: d.icon, preview: (mono ? r.text.trim().replace(/[ \t]+/g, ' ').replace(/\n\s*/g, d.kind === 'json' ? '' : ' ⏎ ') : flat) || '(blank)', name: firstLine(r.text, 40) || 'Text', mono, tint, secret, masked, kind: d.label.toLowerCase(), note };
   }
 
   const q = $derived(query.trim().toLowerCase());
@@ -95,7 +99,7 @@
     q
       ? rows.filter((r) => {
           const l = looks.get(r.key);
-          const hay = [l?.masked ? '' : r.text, r.name ?? '', l?.kind ?? '', SRC[r.source].label, r.source === 'phone' ? 'iphone phone' : r.source === 'pc' ? 'pc computer' : 'ai'].join(' ').toLowerCase();
+          const hay = [l?.masked ? '' : r.text, r.name ?? '', l?.kind ?? '', SRC[r.source].label, r.app ?? '', r.source === 'phone' ? 'iphone phone' : r.source === 'pc' ? 'pc computer' : 'ai'].join(' ').toLowerCase();
           return q.split(/\s+/).every((w) => hay.includes(w));
         })
       : rows,
@@ -179,7 +183,7 @@
       <div class="item" out:slide={{ duration: settings.reducedMotion ? 0 : 200 }}>
         <ContextMenu items={menu(r, l)} title={l.masked ? l.name : r.kind === 'text' ? firstLine(r.text, 40) : l.preview}>
           <SwipeRow
-            label="{l.masked ? l.name + ', hidden' : l.preview}, {src.label}, {rel(r.at)}{r.pinned ? ', pinned' : ''}"
+            label="{l.masked ? l.name + ', hidden' : l.preview}, {r.app ? `copied in ${r.app}` : src.label}, {rel(r.at)}{r.pinned ? ', pinned' : ''}"
             open={open?.key === r.key ? open.side : null}
             onopenchange={(side) => (open = side ? { key: r.key, side } : null)}
             lead={r.kind === 'text' ? { label: r.pinned ? 'Unpin' : 'Pin', icon: r.pinned ? 'pin-off' : 'pin', tone: 'warn', run: () => onpin(r) } : undefined}
@@ -191,16 +195,19 @@
                 {#if r.kind === 'image'}
                   <HistThumb id={r.local ? undefined : r.pcId} src={thumbSrc(r)} />
                 {:else}
-                  <span class="ic tint-{l.tint}"><Icon name={l.icon} size={16} stroke={2} /></span>
+                  <span class="ic tint-{l.tint}"><Glyph name={l.icon} size={16} stroke={2} /></span>
                 {/if}
               </span>
               <span class="body">
                 <span class="t" class:mono={l.mono} class:masked={l.masked}>{l.preview}</span>
                 <span class="sub">
                   <span class="src src-{r.source}" title={src.label}><Icon name={src.icon} size={13} stroke={2.1} /></span>
+                  {#if r.app}<span class="app">{r.app} ·</span>{/if}
                   <span>{rel(r.at)}</span>
                   {#if l.secret && !r.pinned}
                     <span class="exp metric" aria-label="Disappears in {left(r.at)}"><Icon name="clock" size={11} stroke={2.2} />{left(r.at)}</span>
+                  {:else if l.note}
+                    <span>· {l.note}</span>
                   {:else if r.kind === 'file' && r.size != null}
                     <span>· {bytes(r.size)}</span>
                   {:else if r.kind === 'text' && (r.chars ?? r.text.length) > 140}
@@ -354,6 +361,11 @@
   .src {
     display: inline-grid;
     place-items: center;
+  }
+  .app {
+    color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .src-pc {
     color: var(--accent);

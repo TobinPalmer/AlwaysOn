@@ -4,7 +4,7 @@
 // (the import goes through a URL so svelte-check doesn't need `allowImportingTsExtensions`)
 
 const mod = (await import(new URL('./detect.ts', import.meta.url).href)) as typeof import('./detect');
-const { findOtp, detect, sensitive, guessCode } = mod;
+const { findOtp, detect, sensitive, guessCode, jsonStats, jsonSummary, actionsFor } = mod;
 
 let failed = 0;
 let passed = 0;
@@ -53,6 +53,23 @@ eq('json', detect('{"a":1,"b":[2,3]}').kind, 'json');
 eq('address', detect('Tartine Bakery\n600 Guerrero St, San Francisco, CA 94110').kind, 'address');
 eq('prose', detect("hey — quick recap from today's call: order the ssd before friday").kind, 'text');
 eq('rust', detect('pub fn main() -> Result<()> {\n    let mut x = 1;\n    Ok(())\n}').lang, 'Rust');
+
+// ---- JSON shape (key counting)
+const MINER = '{"miner":"bzminer","algo":"kheavyhash","pool":"stratum+ssl://kas.2miners.com:16119","wallet":"kaspa:qr0","worker":"desk-4080","intensity":85,"devices":[0],"schedule":{"start":"23:00","end":"07:00"}}';
+const mj = detect(MINER).json;
+eq('json stats: top-level keys', jsonStats(mj).top, 8);
+eq('json stats: total keys incl. nested', jsonStats(mj).keys, 10);
+eq('json summary: long', jsonSummary(mj), '8 top-level keys · 10 in total');
+eq('json summary: short', jsonSummary(mj, true), '8 keys');
+eq('json summary: flat object has no total', jsonSummary({ a: 1 }), '1 top-level key');
+eq('json summary: array', jsonSummary([{ a: 1 }, { b: 2, c: 3 }, 4]), 'Array · 3 items');
+eq('json stats: keys inside arrays count', jsonStats([{ a: 1 }, { b: 2, c: 3 }]).keys, 3);
+eq('json summary: empty object', jsonSummary({}), '0 top-level keys');
+eq('json actions: Format first', actionsFor(detect(MINER), 'Spanish', { ai: true, openPc: true }).primary[0].label, 'Format');
+eq('json icon is braces', detect(MINER).icon, 'braces');
+eq('json Format says it can send back', actionsFor(detect(MINER), 'Spanish', { ai: true, openPc: true }).primary[0].id, 'pretty-json');
+eq('email icon is an envelope', detect('maya.lindqvist@northwind.studio').icon, 'mail');
+eq('translate label names the language', actionsFor(detect("hey — quick recap from today's call: order the ssd before friday"), 'French', { ai: true, openPc: true }).primary.find((a) => a.id === 'translate')?.label, 'Translate to French');
 
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) throw new Error(`${failed} clipboard detect check(s) failed`);

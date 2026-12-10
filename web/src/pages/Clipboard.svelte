@@ -6,6 +6,8 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import ListGroup from '$lib/ui/ListGroup.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
   import { sse } from '$lib/core/sse';
@@ -16,7 +18,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
   import { ago } from '$lib/core/format';
-  import { bytes, dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, rememberItem, saveHidden, saveHistory, saveLang, thumbnail, type ClipEntry, type Row, type Source } from './control/clip';
+  import { appName, bytes, dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, rememberItem, saveHidden, saveHistory, thumbnail, useLang, type ClipEntry, type PcEntry, type Row, type Source } from './control/clip';
   import { GENERIC, IMAGE_ACTIONS, PROMPTS, SENSITIVE_TTL, actionsFor, cleanLink, detect, mapsUrl, minifyJson, prettyJson, sensitive, type ActId, type SmartAction } from './control/clipboard/detect';
   import { postWithProgress } from './control/clipboard/upload';
   import PcCard from './control/clipboard/PcCard.svelte';
@@ -24,7 +26,8 @@
   import ResultCard from './control/clipboard/ResultCard.svelte';
   import RecentList from './control/clipboard/RecentList.svelte';
   import ShortcutSheet from './control/clipboard/ShortcutSheet.svelte';
-  import type { ClipboardContent, ClipboardHistory, ClipboardHistoryEntry, ClipboardTopic } from '$lib/types/desktop';
+  import LangSheet from './control/clipboard/LangSheet.svelte';
+  import type { ClipboardContent, ClipboardHistory, ClipboardTopic, WindowsState } from '$lib/types/desktop';
   import type { FileRoots } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
@@ -131,6 +134,8 @@
       document.removeEventListener('visibilitychange', vis);
       ctrl?.abort();
       for (const c of uploads.values()) c.abort();
+      // leaving the page within the undo window still deletes what was removed
+      for (const t of delTimers.values()) clearTimeout(t);
     };
   });
 
@@ -172,7 +177,8 @@
   $effect(() => saveHistory($state.snapshot(history)));
   let hiddenKeys = $state<string[]>(loadHidden());
   $effect(() => saveHidden($state.snapshot(hiddenKeys)));
-  let pcHist = $state<ClipboardHistoryEntry[]>([]);
+  // GET /clipboard/history entries also carry `source_app` (the exe that copied them)
+  let pcHist = $state<PcEntry[]>([]);
   let histLoaded = $state(false);
   let histBusy = false;
   let histAgain = false;
@@ -196,7 +202,7 @@
     histBusy = true;
     try {
       const h = await api.get<ClipboardHistory>('/clipboard/history', { timeoutMs: 8000 });
-      pcHist = h.entries ?? [];
+      pcHist = (h.entries ?? []) as PcEntry[];
     } catch {
       /* keep what we have; the PC card shows connection problems */
     } finally {
@@ -233,11 +239,34 @@
     toast.show(r.pinned ? 'Unpinned' : 'Pinned to the top', { icon: 'pin' });
   }
 
+  /** Hides the row at once; after the undo toast's 5 s a PC clip is deleted from the PC's history
+   *  too (DELETE /clipboard/history/{id}). Older agents without that route keep it hidden here. */
+  const delTimers = new Map<string, ReturnType<typeof setTimeout>>();
   function removeRow(r: Row) {
     const before = { history, hiddenKeys };
     if (r.local) history = history.filter((e) => e.id !== r.local!.id);
     if (r.pcKey) hiddenKeys = [...hiddenKeys, r.pcKey];
+    const id = synced ? r.pcId : undefined;
+    if (id) {
+      clearTimeout(delTimers.get(id));
+      delTimers.set(
+        id,
+        setTimeout(async () => {
+          delTimers.delete(id);
+          try {
+            await api.del(`/clipboard/history/${encodeURIComponent(id)}`);
+            pcHist = pcHist.filter((e) => String(e.id) !== id);
+          } catch {
+            /* not on this agent (or already gone): the hidden key keeps it out of Recent */
+          }
+        }, 5200),
+      );
+    }
     toast.undo('Removed from Recent', () => {
+      if (id) {
+        clearTimeout(delTimers.get(id));
+        delTimers.delete(id);
+      }
       history = before.history;
       hiddenKeys = before.hiddenKeys;
     });
@@ -317,6 +346,13 @@
   }
 
   // ------------------------------------------------------------------ send to PC
+  let recentEl = $state<HTMLDivElement>();
+  /** the nav bar's History button: jump to Recent */
+  function showHistory() {
+    haptic('light');
+    recentEl?.scrollIntoView({ behavior: motion(), block: 'start' });
+    recentEl?.focus({ preventScroll: true });
+  }
   let draft = $state('');
   let sending = $state<'send' | 'paste' | null>(null);
   let photoInput = $state<HTMLInputElement>();
@@ -325,9 +361,19 @@
   let sendEl = $state<HTMLDivElement>();
   let fromShare = $state(false);
 
+  // the window Ctrl+V lands in (`windows` topic) — named in the paste confirmation
+  const wins = topic<WindowsState>('windows');
+  const focusedApp = $derived.by(() => {
+    const w = wins.value?.windows?.find((x) => x.focused);
+    return w ? (appName(w.exe) ?? appName(w.app)) : null;
+  });
+  /** "Pasted into VS Code" (or "Pasted on your PC" when the focused window isn't known) */
+  const pastedInto = (app: string | null | undefined) => (app ? `Pasted into ${app}` : 'Pasted on your PC');
+
   async function sendText(text: string, opts: { paste?: boolean; source?: Source; clearDraft?: boolean; quiet?: boolean } = {}): Promise<boolean> {
     if (!text.trim() || sending) return false;
     sending = opts.paste ? 'paste' : 'send';
+    const target = opts.paste ? focusedApp : null;
     const prev = clip;
     selfUntil = Date.now() + 2500;
     clip = { kind: 'text', text, truncated: false }; // optimistic
@@ -337,7 +383,7 @@
       history = remember(history, text, opts.source ?? 'phone');
       if (opts.paste) await api.post('/input/key', { key: 'v', modifiers: ['ctrl'] });
       haptic('success');
-      if (!opts.quiet) toast.success(opts.paste ? 'Pasted on your PC' : 'On your PC’s clipboard', { icon: opts.paste ? 'keyboard' : 'clipboard' });
+      if (!opts.quiet) toast.success(opts.paste ? pastedInto(target) : 'On your PC’s clipboard', { icon: opts.paste ? 'keyboard' : 'clipboard' });
       if (opts.clearDraft) {
         draft = '';
         fromShare = false;
@@ -586,8 +632,11 @@
   const tw = new Typewriter();
   let ctrl: AbortController | null = null;
   let resEl = $state<HTMLDivElement>();
-  /** set by the ?action= deep link: run without scrolling the page on load */
+  /** set by the ?action= deep link: the result card is scrolled to the top of the view */
   let autoStart = false;
+  /** screen-reader announcement for results (the streaming text itself isn't a live region) */
+  let announce = $state('');
+  const motion = (): ScrollBehavior => (settings.reducedMotion ? 'instant' : 'smooth');
 
   const FORMAT: Partial<Record<ActId, Result['format']>> = { cleanup: 'plain', translate: 'plain', ocr: 'plain', 'format-code': 'mono', 'pretty-json': 'mono', 'minify-json': 'mono', 'clean-link': 'mono' };
 
@@ -639,10 +688,29 @@
     tw.reset();
     const fresh = !res;
     res = { act: a, source, format: FORMAT[a.id] ?? 'md', origin, err: null };
-    if (fresh && !autoStart) tick().then(() => resEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'nearest' }));
+    announce = a.mode === 'local' ? '' : `${resultTitle(a)}…`;
+    if (autoStart) {
+      // deep link: wait for the page to lay out, then bring the result card to the top
+      tick().then(() => requestAnimationFrame(() => resEl?.scrollIntoView({ behavior: motion(), block: 'start' })));
+    } else if (fresh) {
+      tick().then(() => resEl?.scrollIntoView({ behavior: motion(), block: 'nearest' }));
+    }
     autoStart = false;
     return ctrl;
   }
+
+  const resultTitle = (a: SmartAction) => (a.id === 'translate' ? `Translation to ${lang}` : a.id === 'pretty-json' ? 'Formatted JSON' : a.label);
+
+  // announce the finished result (or the error) once
+  $effect(() => {
+    const r = res;
+    if (!r) return void (announce = '');
+    if (r.err) announce = `${resultTitle(r.act)} failed: ${r.err}`;
+    else if (tw.done && tw.target.trim()) {
+      const t = tw.target.trim().replace(/\s+/g, ' ');
+      announce = `${resultTitle(r.act)} ready: ${t.length > 160 ? t.slice(0, 160) + '…' : t}`;
+    }
+  });
 
   async function runAi(a: SmartAction, text: string, origin?: string) {
     if (!text.trim()) return;
@@ -693,11 +761,30 @@
     }
   }
 
+  // Translate's target: shown in its row ("Translate · Spanish ›") and as chips on the result;
+  // "More…" / the row open the Translate To sheet (recent + this phone's + common languages).
+  let langOpen = $state(false);
+  /** where the sheet was opened from: the clip's Translate row translates right away */
+  let langFrom: 'row' | 'result' = 'row';
+  function openLangs(from: 'row' | 'result') {
+    langFrom = from;
+    langOpen = true;
+  }
+
   function pickLang(l: string) {
     lang = l;
-    saveLang(l);
-    if (res) runAi(res.act, res.source, res.origin);
+    useLang(l); // default target + recents (persisted)
+    if (res && (res.act.id === 'translate' || langFrom === 'result')) return void runAi(res.act, res.source, res.origin);
+    if (langFrom === 'row') {
+      const t = [...smart.primary, ...smart.more].find((x) => x.id === 'translate');
+      if (t) run(t);
+    }
   }
+
+  // ?langs=1 opens the Translate To sheet (e.g. from a Shortcut)
+  $effect(() => {
+    if (params.langs === '1') untrack(() => openLangs('row'));
+  });
 
   function retry() {
     if (!res) return;
@@ -732,7 +819,8 @@
   }
 
   // ?action=<id> (cleanup, translate, summarize, explain-code, pretty-json, ocr, …): run one of the
-  // current clip's actions as soon as it has loaded, e.g. from a Shortcut — once per link
+  // current clip's actions as soon as it has loaded, e.g. from a Shortcut — once per link; the
+  // result card is scrolled into view and announced
   let autoRan = '';
   $effect(() => {
     const id = params.action;
@@ -757,6 +845,8 @@
     progress?: number;
     name?: string;
     path?: string;
+    /** the app a paste landed in */
+    app?: string | null;
   }
   let banner = $state<Banner | null>(null);
   let shortcutOpen = $state(false);
@@ -800,13 +890,16 @@
 
     if (!go || dup || !enabled) {
       if (text) {
-        // prefill only: never scroll the page on load (it would half-collapse the large title over
-        // the back button); the "From Share Sheet" draft is visible in the Send card as it is
+        // prefill only: bring the composer (and its Send to PC / Paste on PC row, which stays pinned
+        // above the tab bar) into view and focus it, ready to send
         draft = text;
         fromShare = true;
         await tick();
         grow();
-        ta?.focus({ preventScroll: true });
+        requestAnimationFrame(() => {
+          sendEl?.scrollIntoView({ behavior: motion(), block: 'end' });
+          ta?.focus({ preventScroll: true });
+        });
       } else if (image && !go) {
         toast.show('Add send=1 to the link to copy the image to the PC', { icon: 'image' });
       }
@@ -836,8 +929,9 @@
         const [thumb, dims] = await Promise.all([thumbnail(image), imageSize(image)]);
         history = rememberItem(history, { kind: 'image', source: 'phone', thumb: thumb || undefined, ...dims });
       }
-    } else if (text && (await sendText(text, { paste: p.paste === '1', source: 'phone', quiet: true }))) {
-      banner = { mode: p.paste === '1' ? 'paste' : 'send', text, prev };
+    } else if (text) {
+      const app = p.paste === '1' ? focusedApp : null;
+      if (await sendText(text, { paste: p.paste === '1', source: 'phone', quiet: true })) banner = { mode: p.paste === '1' ? 'paste' : 'send', text, prev, app };
     }
   }
 
@@ -854,7 +948,7 @@
     const busy = banner.progress !== undefined;
     if (banner.mode === 'file') return busy ? 'Sending to your PC…' : 'Saved to Downloads on your PC';
     if (banner.mode === 'image') return busy ? 'Sending image…' : 'Image on your PC’s clipboard';
-    return banner.mode === 'paste' ? 'Pasted on your PC' : 'Sent to your PC clipboard';
+    return banner.mode === 'paste' ? pastedInto(banner.app) : 'Sent to your PC clipboard';
   });
   const bannerSub = $derived.by(() => {
     if (!banner) return '';
@@ -872,7 +966,7 @@
   }}
 >
   {#snippet actions()}
-    <Button variant="plain" icon="shortcut" round label="Share Sheet Shortcut" onclick={() => (shortcutOpen = true)} />
+    <Button variant="plain" icon="history" round label="History" onclick={showHistory} />
   {/snippet}
 
   {#if !enabled}
@@ -910,7 +1004,16 @@
 
       <PcCard {clip} {detected} {err} {hidden} {meta} live={isLive} stale={live.stale && !!clip} {refreshing} onrefresh={() => load()} oncopy={copyCurrent} onreveal={reveal} />
 
-      <SmartTiles primary={smart.primary} more={smart.more} active={res?.act.id} busy={res && !res.err && !tw.done && !tw.shown ? res.act.id : null} label={clip?.kind === 'image' ? 'Image tools' : `Actions for this ${detected?.label.toLowerCase() ?? 'clip'}`} onrun={(a) => run(a)} />
+      <SmartTiles
+        primary={smart.primary}
+        more={smart.more}
+        {lang}
+        active={res?.act.id}
+        busy={res && !res.err && !tw.done && !tw.shown ? res.act.id : null}
+        label={clip?.kind === 'image' ? 'Image tools' : `Actions for this ${detected?.label.toLowerCase() ?? 'clip'}`}
+        onrun={(a) => run(a)}
+        onlang={() => openLangs('row')}
+      />
 
       {#if res}
         <div bind:this={resEl} class="res" in:fly={{ y: 10, duration: settings.reducedMotion ? 0 : 260 }}>
@@ -924,7 +1027,8 @@
             {sending}
             {canPaste}
             {chain}
-            onlang={pickLang}
+            onlang={(l) => ((langFrom = 'result'), pickLang(l))}
+            onmorelangs={() => openLangs('result')}
             onretry={retry}
             onclose={closeResult}
             oncopy={(t) => copyToPhone(t)}
@@ -957,13 +1061,23 @@
               <Button variant="plain" size="sm" icon="close" round label="Clear text" onclick={() => ((draft = ''), (fromShare = false), tick().then(grow))} />
             {/if}
           </div>
-          <!-- Send & Paste is the primary (filled); Copy to PC is the quieter secondary. With nothing
+          <!-- Paste on PC is the primary (filled); Send to PC is the quieter secondary. With nothing
                to send, the whole row fades as one (same disabled look for both variants); while one
-               is sending, it keeps its colour + spinner and only the other one dims. -->
-          <div class="row two" class:off={!draft.trim()}>
-            <Button variant={canPaste ? 'gray' : 'filled'} icon="clipboard" full class={sending === 'paste' ? 'dim' : ''} disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
+               is sending, it keeps its colour + spinner and only the other one dims. With text in the
+               box the row sticks above the tab bar while any of the card is on screen. -->
+          <div class="row two" class:off={!draft.trim()} class:pin={!!draft.trim()}>
+            <Button variant={canPaste ? 'gray' : 'filled'} icon="clipboard" full class={sending === 'paste' ? 'dim' : ''} disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Send to PC</Button>
             {#if canPaste}
-              <Button variant="filled" icon="keyboard" full class={sending === 'send' ? 'dim' : ''} disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send &amp; Paste</Button>
+              <Button
+                variant="filled"
+                icon="keyboard"
+                full
+                class={sending === 'send' ? 'dim' : ''}
+                label={focusedApp ? `Paste on PC, into ${focusedApp}` : undefined}
+                disabled={!draft.trim() || !!sending}
+                loading={sending === 'paste'}
+                onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Paste on PC</Button
+              >
             {/if}
           </div>
 
@@ -1022,7 +1136,8 @@
         {/if}
       </div>
 
-      <!-- recent -->
+      <!-- recent (the History button scrolls here) -->
+      <div bind:this={recentEl} class="recent" tabindex="-1" aria-label="History">
       {#if rows.length || histLoading}
         <RecentList
           {rows}
@@ -1041,14 +1156,22 @@
           onopen={openFile}
           onclear={clearAll}
         />
-      {:else if clip}
+      {:else}
         <p class="empty-h">Things you copy on either device show up here.</p>
       {/if}
+      </div>
+
+      <ListGroup footer="Send text, photos and files from any app’s Share button.">
+        <ListRow title="Share Sheet Shortcut" icon="shortcut" iconTint="accent" chevron onclick={() => (shortcutOpen = true)} />
+      </ListGroup>
+
+      <p class="sr-only" role="status" aria-live="polite">{announce}</p>
     </div>
   {/if}
 </Page>
 
 <ShortcutSheet bind:open={shortcutOpen} />
+<LangSheet bind:open={langOpen} {lang} onpick={pickLang} />
 
 <style>
   .stack {
@@ -1065,8 +1188,26 @@
   .stack :global(.group) {
     margin: 0;
   }
-  .res {
-    scroll-margin: 80px;
+  .res,
+  .recent {
+    scroll-margin-top: 80px;
+    scroll-margin-bottom: var(--tabbar-space);
+  }
+  .recent {
+    outline: none;
+  }
+
+  /* Send to PC / Paste on PC: pinned above the floating tab bar (and the home indicator) */
+  .row.two.pin {
+    position: sticky;
+    bottom: calc(var(--tabbar-inset) + var(--sp-2));
+    z-index: 2;
+    margin-inline: -8px;
+    padding: 8px;
+    border-radius: calc(var(--r-inner) + 8px);
+    background: color-mix(in oklch, var(--surface) 82%, transparent);
+    backdrop-filter: blur(16px) saturate(1.6);
+    -webkit-backdrop-filter: blur(16px) saturate(1.6);
   }
 
   .banner {

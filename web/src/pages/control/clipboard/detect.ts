@@ -5,11 +5,14 @@ import type { IconName } from '$lib/ui/icons';
 
 export type ClipKind = 'otp' | 'url' | 'json' | 'code' | 'address' | 'email' | 'text';
 
+/** a shared icon name, or one of the clipboard's own glyphs (drawn by Glyph.svelte) */
+export type GlyphName = IconName | 'mail' | 'braces';
+
 export interface Detected {
   kind: ClipKind;
   /** short label for the badge in the PC card ("Link", "Code · TypeScript", …) */
   label: string;
-  icon: IconName;
+  icon: GlyphName;
   /** one-time code digits (otp) */
   otp?: string;
   /** parsed link (url) */
@@ -92,11 +95,11 @@ export function detect(text: string): Detected {
       /* fall through */
     }
   }
-  if (EMAIL_RE.test(t)) return { kind: 'email', label: 'E-mail address', icon: 'send' };
+  if (EMAIL_RE.test(t)) return { kind: 'email', label: 'E-mail address', icon: 'mail' };
   if (/^[[{]/.test(t) && /[\]}]$/.test(t) && t.length > 2) {
     try {
       const json = JSON.parse(t);
-      if (json && typeof json === 'object') return { kind: 'json', label: 'JSON', icon: 'file', json };
+      if (json && typeof json === 'object') return { kind: 'json', label: 'JSON', icon: 'braces', json };
     } catch {
       /* not JSON */
     }
@@ -139,18 +142,18 @@ export interface SmartAction {
   id: ActId;
   label: string;
   sub: string;
-  icon: IconName;
+  icon: GlyphName;
   mode: ActMode;
   /** result is code-like (render monospaced) */
   mono?: boolean;
 }
 
-const A = (id: ActId, label: string, sub: string, icon: IconName, mode: ActMode, mono = false): SmartAction => ({ id, label, sub, icon, mode, mono });
+const A = (id: ActId, label: string, sub: string, icon: GlyphName, mode: ActMode, mono = false): SmartAction => ({ id, label, sub, icon, mode, mono });
 
 export const GENERIC = (lang: string): SmartAction[] => [
   A('cleanup', 'Clean Up', 'Fixes spelling, spacing & punctuation — keeps your words', 'wand', 'ai'),
-  A('translate', 'Translate', `Rewrites it in ${lang}, line breaks kept`, 'translate', 'ai'),
-  A('summarize', 'Summarize', 'Boils it down to a few key points', 'sparkle', 'ai'),
+  A('translate', `Translate to ${lang}`, 'Line breaks kept', 'translate', 'ai'),
+  A('summarize', 'Summarize', 'Boils it down to a few key points', 'filter', 'ai'),
 ];
 
 /**
@@ -175,12 +178,12 @@ export function actionsFor(d: Detected, lang: string, opts: { ai: boolean; openP
       };
     case 'code':
       return {
-        primary: pick(ai(A('explain-code', 'Explain', `What this ${d.lang ?? ''} does`.replace('  ', ' '), 'sparkle', 'ai')), ai(A('format-code', 'Format', 'Tidy indentation & style', 'wand', 'ai', true)), ai(A('find-bugs', 'Find Bugs', 'Spot likely mistakes', 'search', 'ai'))),
+        primary: pick(ai(A('explain-code', 'Explain', `What this ${d.lang ?? ''} does`.replace('  ', ' '), 'info', 'ai')), ai(A('format-code', 'Format', 'Tidy indentation & style', 'wand', 'ai', true)), ai(A('find-bugs', 'Find Bugs', 'Spot likely mistakes', 'search', 'ai'))),
         more: [],
       };
     case 'json':
       return {
-        primary: pick(A('pretty-json', 'Pretty-print', 'Indented, instantly', 'text', 'local', true), ai(A('explain-json', 'Explain', 'What’s in this data', 'sparkle', 'ai')), A('minify-json', 'Minify', 'One compact line', 'minimize', 'local', true)),
+        primary: pick(A('pretty-json', 'Format', 'Pretty-print, then send it back to the PC or copy it', 'braces', 'local', true), A('minify-json', 'Minify', 'One compact line', 'minimize', 'local', true), ai(A('explain-json', 'Explain', 'What’s in this data', 'info', 'ai'))),
         more: [],
       };
     case 'address':
@@ -189,7 +192,7 @@ export function actionsFor(d: Detected, lang: string, opts: { ai: boolean; openP
         more: gen.filter((g) => g.id === 'translate' || g.id === 'cleanup'),
       };
     case 'email':
-      return { primary: [A('compose', 'New E-mail', 'In Mail on this phone', 'send', 'effect')], more: [] };
+      return { primary: [A('compose', 'New E-mail', 'In Mail on this phone', 'mail', 'effect')], more: [] };
     default:
       return { primary: gen, more: [] };
   }
@@ -235,6 +238,44 @@ export function prettyJson(v: unknown): string {
 }
 export function minifyJson(v: unknown): string {
   return JSON.stringify(v);
+}
+
+export interface JsonStats {
+  type: 'object' | 'array';
+  /** keys of the top-level object, or items of the top-level array */
+  top: number;
+  /** keys of every object at any depth (objects inside arrays included) */
+  keys: number;
+}
+
+/** Shape of a parsed JSON value: top-level size and the total number of object keys at any depth. */
+export function jsonStats(v: unknown): JsonStats {
+  let keys = 0;
+  const seen = (x: unknown, depth: number) => {
+    if (!x || typeof x !== 'object' || depth > 64) return;
+    if (Array.isArray(x)) for (const i of x) seen(i, depth + 1);
+    else
+      for (const k of Object.keys(x)) {
+        keys++;
+        seen((x as Record<string, unknown>)[k], depth + 1);
+      }
+  };
+  seen(v, 0);
+  const arr = Array.isArray(v);
+  return { type: arr ? 'array' : 'object', top: arr ? (v as unknown[]).length : v && typeof v === 'object' ? Object.keys(v).length : 0, keys };
+}
+
+const plural = (n: number, w: string) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
+
+/**
+ * "8 top-level keys · 10 in total" / "Array · 3 items" (`short`: "8 keys" / "3 items").
+ * Keys are counted at the top level; nested keys are added as "in total" when there are any.
+ */
+export function jsonSummary(v: unknown, short = false): string {
+  const s = jsonStats(v);
+  if (s.type === 'array') return short ? plural(s.top, 'item') : `Array · ${plural(s.top, 'item')}`;
+  if (short) return plural(s.top, 'key');
+  return s.keys > s.top ? `${plural(s.top, 'top-level key')} · ${s.keys.toLocaleString()} in total` : plural(s.top, 'top-level key');
 }
 
 // ------------------------------------------------------------------ sensitive clips

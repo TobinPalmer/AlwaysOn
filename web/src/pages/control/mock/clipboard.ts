@@ -8,6 +8,9 @@
 //
 // Debug: `#/clipboard?demo=url|otp|code|json|address|email|image|private` puts that kind of clip on
 // the fake PC (once per value) so every content-aware state can be screenshotted.
+//
+// History entries carry `source_app` like the real agent (exe of the copying app; `ao-agent.exe` for
+// clips set through POST /clipboard), and DELETE /clipboard/history/{id} removes one entry.
 import type { ClipboardContent, ClipboardHistoryEntry, ClipboardTopic } from '$lib/types/desktop';
 import { EXT, publish, sleep, sse, fail, type Body, type MockAction, type MockRaw, type MockRoute } from '$lib/mock/ext';
 
@@ -240,38 +243,40 @@ async function thumbOf(src: string, size: number): Promise<Response> {
 
 // ------------------------------------------------------------------ state
 
-type H = ClipboardHistoryEntry & { id: string };
+type H = ClipboardHistoryEntry & { id: string; /** exe that copied it (GET /clipboard/history `source_app`) */ source_app: string | null };
 const t0 = Date.now();
 let seq = 140;
-const tx = (text: string, ago: number): H => ({ id: String(seq--), ts: t0 - ago, kind: 'text', text, chars: text.length });
+const tx = (text: string, ago: number, app: string | null): H => ({ id: String(seq--), ts: t0 - ago, kind: 'text', text, chars: text.length, source_app: app });
 
 let hist: H[] = [
-  tx(SAMPLE, 20 * SEC),
-  tx(OTP_CLIP, 35 * SEC),
-  tx(WIFI_CLIP, 80 * SEC),
-  tx(URL_CLIP, 9 * MIN),
-  tx(CODE_CLIP, 14 * MIN),
-  { id: String(seq--), ts: t0 - 21 * MIN, kind: 'image', width: RW, height: RH },
-  tx(JSON_CLIP, 33 * MIN),
-  { id: String(seq--), ts: t0 - 45 * MIN, kind: 'image', width: SW, height: SH },
-  tx(ADDRESS_CLIP, 52 * MIN),
-  tx(EMAIL_CLIP, 80 * MIN),
-  tx(PS_CLIP, 2 * HOUR + 10 * MIN),
-  tx(FLIGHT_CLIP, 3 * HOUR + 25 * MIN),
-  tx(REPLY_CLIP, 7 * HOUR + 40 * MIN),
+  tx(SAMPLE, 20 * SEC, 'slack.exe'),
+  tx(OTP_CLIP, 35 * SEC, 'PhoneExperienceHost.exe'),
+  tx(WIFI_CLIP, 80 * SEC, 'OUTLOOK.EXE'),
+  tx(URL_CLIP, 9 * MIN, 'chrome.exe'),
+  tx(CODE_CLIP, 14 * MIN, 'Code.exe'),
+  { id: String(seq--), ts: t0 - 21 * MIN, kind: 'image', width: RW, height: RH, source_app: 'Photos.exe' },
+  tx(JSON_CLIP, 33 * MIN, 'Code.exe'),
+  { id: String(seq--), ts: t0 - 45 * MIN, kind: 'image', width: SW, height: SH, source_app: 'SnippingTool.exe' },
+  tx(ADDRESS_CLIP, 52 * MIN, 'chrome.exe'),
+  tx(EMAIL_CLIP, 80 * MIN, 'OUTLOOK.EXE'),
+  tx(PS_CLIP, 2 * HOUR + 10 * MIN, 'WindowsTerminal.exe'),
+  tx(FLIGHT_CLIP, 3 * HOUR + 25 * MIN, 'OUTLOOK.EXE'),
+  tx(REPLY_CLIP, 7 * HOUR + 40 * MIN, 'OUTLOOK.EXE'),
 ];
 let nextId = 141;
 let clip: ClipboardContent = { kind: 'text', text: SAMPLE, truncated: false };
 let changedMs = t0 - 20 * SEC;
 let isPrivate = false;
 
-function pushText(text: string) {
-  hist = [{ id: String(nextId++), ts: Date.now(), kind: 'text' as const, text: text.slice(0, 4000), chars: text.length }, ...hist.filter((h) => h.kind !== 'text' || h.text !== text)].slice(0, 25);
+/** clips set through the API (sent from a phone) are owned by the agent itself */
+const AGENT = 'ao-agent.exe';
+function pushText(text: string, app: string | null = AGENT) {
+  hist = [{ id: String(nextId++), ts: Date.now(), kind: 'text' as const, text: text.slice(0, 4000), chars: text.length, source_app: app }, ...hist.filter((h) => h.kind !== 'text' || h.text !== text)].slice(0, 25);
 }
 function pushImage(w: number, h: number, data?: string) {
   const id = String(nextId++);
   if (data) sent.set(id, data);
-  hist = [{ id, ts: Date.now(), kind: 'image' as const, width: w, height: h }, ...hist].slice(0, 25);
+  hist = [{ id, ts: Date.now(), kind: 'image' as const, width: w, height: h, source_app: AGENT }, ...hist].slice(0, 25);
 }
 function changed() {
   changedMs = Date.now();
@@ -291,6 +296,8 @@ function topic(): ClipboardTopic {
 }
 
 const DEMO: Record<string, string> = { url: URL_CLIP, otp: OTP_CLIP, code: CODE_CLIP, json: JSON_CLIP, address: ADDRESS_CLIP, email: EMAIL_CLIP, text: SAMPLE };
+/** the app each demo clip was "copied" in */
+const DEMO_APP: Record<string, string> = { url: 'chrome.exe', otp: 'PhoneExperienceHost.exe', code: 'Code.exe', json: 'Code.exe', address: 'chrome.exe', email: 'OUTLOOK.EXE', text: 'slack.exe' };
 let lastDemo = '';
 function applyDemo() {
   const q = new URLSearchParams(location.hash.split('?')[1] ?? '');
@@ -299,14 +306,14 @@ function applyDemo() {
   lastDemo = d;
   if (d === 'image') {
     clip = { kind: 'image', image: drawReceipt(), width: RW, height: RH };
-    hist = [{ id: String(nextId++), ts: Date.now() - 6 * SEC, kind: 'image' as const, width: RW, height: RH }, ...hist.filter((h) => !(h.kind === 'image' && h.width === RW))];
+    hist = [{ id: String(nextId++), ts: Date.now() - 6 * SEC, kind: 'image' as const, width: RW, height: RH, source_app: 'Photos.exe' }, ...hist.filter((h) => !(h.kind === 'image' && h.width === RW))];
   } else if (d === 'private') {
     isPrivate = true;
     changedMs = Date.now() - 4 * SEC;
     return;
   } else if (DEMO[d]) {
     clip = { kind: 'text', text: DEMO[d], truncated: false };
-    pushText(DEMO[d]);
+    pushText(DEMO[d], DEMO_APP[d] ?? null);
     hist[0].ts = Date.now() - 6 * SEC;
   } else return;
   isPrivate = false;
@@ -432,6 +439,13 @@ export const routes: MockRoute[] = [
   }],
   ['DELETE', /^\/clipboard\/history$/, () => {
     hist = [];
+    setTimeout(() => publish('clipboard', topic()), 60);
+    return { ok: true };
+  }],
+  ['DELETE', /^\/clipboard\/history\/([^/]+)$/, (_b, m) => {
+    if (!hist.some((h) => h.id === m[1])) return fail(404, `clip ${m[1]}`);
+    hist = hist.filter((h) => h.id !== m[1]);
+    sent.delete(m[1]);
     setTimeout(() => publish('clipboard', topic()), 60);
     return { ok: true };
   }],

@@ -13,8 +13,9 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { settings } from '$lib/core/settings.svelte.js';
   import type { ClipboardContent } from '$lib/types/desktop';
-  import { spaced, type Detected } from './detect';
+  import { jsonSummary, prettyJson, spaced, type Detected } from './detect';
   import { stats } from '../clip';
+  import Glyph from './Glyph.svelte';
 
   interface Props {
     clip: ClipboardContent | null;
@@ -47,6 +48,32 @@
   const text = $derived(clip?.kind === 'text' ? clip.text : '');
   const long = $derived(text.length > 280 || text.split('\n').length > 6);
   const mono = $derived(detected?.kind === 'code' || detected?.kind === 'json');
+
+  // ---- JSON: a pretty-printed, syntax-tinted preview (4 lines collapsed, the whole thing expanded)
+  type Seg = { t: string; c?: 'k' | 's' | 'n' | 'p' };
+  const TOKEN = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}[\],])/g;
+  function tokens(line: string): Seg[] {
+    const out: Seg[] = [];
+    let i = 0;
+    for (const m of line.matchAll(TOKEN)) {
+      if (m.index > i) out.push({ t: line.slice(i, m.index) });
+      if (m[1]) {
+        out.push({ t: m[1], c: m[2] ? 'k' : 's' });
+        if (m[2]) out.push({ t: m[2], c: 'p' });
+      } else out.push({ t: m[0], c: m[5] ? 'p' : 'n' });
+      i = m.index + m[0].length;
+    }
+    if (i < line.length) out.push({ t: line.slice(i) });
+    return out;
+  }
+  const json = $derived.by(() => {
+    if (detected?.kind !== 'json') return null;
+    const all = prettyJson(detected.json).split('\n');
+    // collapsed: the object's own lines (outer braces dropped, one level dedented) so 4 lines = 4 keys
+    const inner = all.length > 2 ? all.slice(1, -1).map((l) => l.replace(/^ {2}/, '')) : all;
+    return { all, inner, summary: jsonSummary(detected.json, true), long: inner.length > 4 };
+  });
+  const jsonLines = $derived(json ? (expanded ? json.all : json.inner.slice(0, 4)) : []);
 </script>
 
 <Card title="On Your PC" icon="laptop" tint="accent" {meta} {stale}>
@@ -119,15 +146,25 @@
                 <span class="pin"><Icon name="location" size={18} /></span>
                 <div class="text selectable">{text.trim()}</div>
               </div>
+            {:else if json}
+              <div class="json selectable" class:fade={json.long && !expanded} class:open={expanded} aria-label="JSON, {json.summary}">
+                {#each jsonLines as line, i (i)}
+                  <div class="jl">{#each tokens(line) as s, j (j)}{#if s.c}<span class="j-{s.c}">{s.t}</span>{:else}{s.t}{/if}{/each}</div>
+                {/each}
+              </div>
             {:else}
               <div class="text selectable" class:mono class:clamp={long && !expanded}>{text}</div>
             {/if}
             <div class="foot">
               <span class="kind">
-                {#if detected.kind !== 'text'}<Icon name={detected.icon} size={12} /> {detected.label} ·{/if}
-                {stats(text)}{clip.truncated ? ' · truncated' : ''}
+                {#if json}
+                  <Glyph name="braces" size={12} stroke={2} /> JSON · {json.summary}{clip.truncated ? ' · truncated' : ''}
+                {:else}
+                  {#if detected.kind !== 'text'}<Glyph name={detected.icon} size={12} /> {detected.label} ·{/if}
+                  {stats(text)}{clip.truncated ? ' · truncated' : ''}
+                {/if}
               </span>
-              {#if long}
+              {#if json ? json.long : long}
                 <button type="button" class="more" onclick={() => (expanded = !expanded)}>{expanded ? 'Show Less' : 'Show All'}</button>
               {/if}
             </div>
@@ -192,6 +229,49 @@
     overflow: hidden;
     mask-image: linear-gradient(to bottom, black 60%, transparent);
     -webkit-mask-image: linear-gradient(to bottom, black 60%, transparent);
+  }
+
+  /* JSON preview: one element per line so each long value ellipsizes instead of running off */
+  .json {
+    font-family: var(--font-mono);
+    font-size: var(--fs-footnote);
+    line-height: 1.55;
+    padding: 10px 12px;
+    border-radius: var(--r-inner);
+    background: var(--fill-3);
+    color: var(--label-2);
+  }
+  .jl {
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .json.open {
+    max-height: 420px;
+    overflow: auto;
+    scrollbar-width: none;
+  }
+  .json.open .jl {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding-left: 2ch;
+    text-indent: -2ch;
+  }
+  .json.fade .jl:last-child {
+    mask-image: linear-gradient(to bottom, black 20%, transparent);
+    -webkit-mask-image: linear-gradient(to bottom, black 20%, transparent);
+  }
+  .j-k {
+    color: var(--accent);
+  }
+  .j-s {
+    color: var(--good);
+  }
+  .j-n {
+    color: var(--warn);
+  }
+  .j-p {
+    color: var(--label-3);
   }
   .foot {
     display: flex;
