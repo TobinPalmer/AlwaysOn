@@ -19,10 +19,10 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { settings, type ConnectionPrefs } from '$lib/core/settings.svelte';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { settings, type ConnectionPrefs } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { TailscaleStatus } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';

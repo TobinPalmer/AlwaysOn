@@ -10,7 +10,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { classify, normalizeAddress, NETWORK_LABEL, type Health } from './devices';
 
   interface Props {

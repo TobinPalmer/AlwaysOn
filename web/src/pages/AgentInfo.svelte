@@ -1,5 +1,8 @@
 <!--
-  Your PC: identity, OS, hardware, agent version/uptime and the capabilities it reports.
+  Your PC: identity, OS, hardware, agent version/uptime, the addresses other devices can use, agent
+  software update, and the capabilities it reports.
+  Values are proportional with tabular figures; monospace is kept for hashes and paths only.
+  Params (design review): ?update=run (starts the offered update right away)
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
@@ -9,16 +12,18 @@
   import Badge from '$lib/ui/Badge.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { copyValue, timedHealth } from './core/settings/util';
-  import { hub, topic } from '$lib/core/live.svelte';
-  import { session } from '$lib/core/session.svelte';
+  import { hub, topic } from '$lib/core/live.svelte.js';
+  import { session } from '$lib/core/session.svelte.js';
   import { bytes, duration } from '$lib/core/format';
   import { features, shortCpu, shortGpu } from './core/pair/capabilities';
+  import Addresses from './core/agent/Addresses.svelte';
+  import SoftwareUpdate from './core/agent/SoftwareUpdate.svelte';
   import type { SystemSample, SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const info = $derived(session.info);
   const sys = topic<SystemSample>('system');
@@ -110,6 +115,11 @@
         : { tone: 'warn' as const, label: 'Connecting' },
   );
   const caps = $derived(features(info?.caps ?? {}));
+  const pcName = $derived(info?.name ?? 'your PC');
+  /** port the agent listens on ("0.0.0.0:7777" → 7777) */
+  const port = $derived(Number(agent?.bind?.split(':').pop()) || 7777);
+  /** "Ubuntu-24.04" → "Ubuntu 24.04" (WSL distro ids use a hyphen before the version) */
+  const distro = (d: string) => d.replace(/-(?=\d)/, ' ');
   const hw = $derived([shortCpu(st?.cpu.name), shortGpu(st?.gpus[0]?.name)].filter(Boolean).join(' · '));
   let showMissing = $state(false);
 </script>
@@ -124,25 +134,25 @@
   </div>
 
   <ListGroup header="System">
-    <ListRow title="Hostname" value={st?.hostname ?? info?.hostname ?? '–'} mono />
+    <!-- non-breaking hyphens: Inter's tabular figures set would space out a plain hyphen in a name -->
+    <ListRow title="Hostname" value={(st?.hostname ?? info?.hostname ?? '–').replace(/-/g, '\u2011')} onlongpress={() => copyValue('Hostname', st?.hostname ?? info?.hostname)} />
     <ListRow title="Software" value={osName} />
-    {#if st?.os.build}<ListRow title="Build" value={st.os.build} mono />{/if}
+    {#if st?.os.build}<ListRow title="Build" value={st.os.build} />{/if}
     {#if st}<ListRow title="Processor" subtitle={st.cpu.name} value={`${st.cpu.cores ?? '?'}C / ${st.cpu.threads}T`} />{/if}
     {#if st?.gpus.length}<ListRow title="Graphics" subtitle={st.gpus.map((g) => g.name).join(', ')} value={st.gpus[0].vram ? bytes(st.gpus[0].vram, 0) : undefined} />{/if}
     {#if st}<ListRow title="Memory" value={bytes(st.memory.total, 0)} />{/if}
     <ListRow title="Uptime" value={sys.value ? duration(sys.value.uptime_s) : st?.boot_time_ms ? duration((now - st.boot_time_ms) / 1000) : '–'} />
-    {#if info?.wsl?.enabled}<ListRow title="WSL" value={info.wsl.distro ?? 'Enabled'} />{/if}
+    {#if info?.wsl?.enabled}<ListRow title="WSL" value={info.wsl.distro ? distro(info.wsl.distro) : 'Enabled'} />{/if}
   </ListGroup>
 
   <ListGroup header="AlwaysOn Agent">
-    <ListRow title="Version" value={agent?.version ?? info?.version ?? '–'} mono />
+    <ListRow title="Version" value={agent?.version ?? info?.version ?? '–'} />
     <ListRow title="Running For" value={restarting ? 'Restarting…' : startedAt && startedAt <= now ? duration((now - startedAt) / 1000) : '–'} />
     {#if agent && !restarting}
       <ListRow title="Memory" value={bytes(agent.memory_bytes)} />
       <ListRow title="CPU" value={`${agent.cpu_pct.toFixed(1)}%`} />
-      {#if agent.pid != null}<ListRow title="Process ID" value={String(agent.pid)} mono />{/if}
+      {#if agent.pid != null}<ListRow title="Process ID" value={String(agent.pid)} />{/if}
     {/if}
-    <ListRow title="Address" value={location.host} mono onclick={() => copyValue('Address', location.host)} />
     {#if agent?.reboot_pending}
       <ListRow icon="restart" iconTint="warn" title="PC Restart Pending" subtitle="An update will finish when the PC restarts." />
     {/if}
@@ -151,15 +161,22 @@
     {/if}
   </ListGroup>
 
-  <ListGroup footer={agent?.log_path ? `Saved on the PC at ${agent.log_path}` : 'What the agent has been doing, live.'}>
+  <Addresses {pcName} {port} caps={info?.caps ?? {}} />
+
+  <SoftwareUpdate version={agent?.version ?? info?.version} {pcName} autostart={params.update === 'run'} onupdated={() => void loadAgent()} />
+
+  <ListGroup>
     <ListRow icon="terminal" iconTint="neutral" title="Agent Logs" to="settings/logs" chevron />
   </ListGroup>
+  {#if agent?.log_path}<p class="path">Saved on the PC at <span class="mono">{agent.log_path}</span></p>{/if}
 
-  {#if caps.count}<h3 class="gh">What It Can Do <span class="num">· {caps.count} features</span></h3>{/if}
   {#each caps.groups as g, gi (g.group)}
-    <ListGroup header={g.group} footer={gi === caps.groups.length - 1 ? 'Features this PC reports. Missing ones are hidden from the app.' : undefined}>
+    <ListGroup
+      header={g.group}
+      footer={gi === caps.groups.length - 1 ? `${caps.count} features reported by ${pcName}. Anything it can’t do is hidden from the app.` : undefined}
+    >
       {#each g.items as f (f.cap)}
-        <ListRow icon={f.icon} iconTint={f.tint} title={f.label} subtitle={f.extras.length ? f.extras.join(', ') : undefined} to={f.to} chevron={!!f.to} />
+        <ListRow icon={f.icon} iconTint={f.tint} title={f.label} subtitle={f.benefit} to={f.to} chevron={!!f.to} />
       {/each}
     </ListGroup>
   {/each}
@@ -237,17 +254,13 @@
     color: var(--label-3);
     margin-top: -2px;
   }
-  .gh {
-    margin: var(--sp-6) 0 var(--sp-1);
-    padding: 0 var(--sp-1);
-    font-size: var(--fs-title3);
-    font-weight: var(--w-bold);
-    letter-spacing: -0.01em;
-  }
-  .gh .num {
-    font-weight: var(--w-regular, 400);
-    color: var(--label-2);
-    font-size: var(--fs-subhead);
+  .path {
+    margin: calc(var(--sp-2) * -1 - 12px) var(--sp-4) var(--sp-6);
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--label-3);
+    overflow-wrap: anywhere;
+    text-align: left;
   }
   .tw {
     display: inline-grid;

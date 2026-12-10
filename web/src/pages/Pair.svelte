@@ -1,7 +1,11 @@
 <!--
   Pair: first-run screen (public route, rendered outside the tab shell).
-  - Shows which PC you're pairing with (public GET /health + the address in use), with "Enter address"
-    for Tailscale / remote setups (saved to settings.connection.remoteUrl).
+  - Shows which PC you're pairing with in a one-line pill ("ZEPHYRUS-G16 · 192.168.1.42", from public
+    GET /health + the address in use) with the route as a caption beneath ("On your local network").
+    No name from /health → "Enter the code shown on your PC" and no host line; a loopback address
+    (dev, or the page opened on the PC itself) is never shown. "Enter address" covers Tailscale /
+    remote setups (saved to settings.connection.remoteUrl).
+  - "Ask My PC for a Code" is the filled primary action until digits are typed, then tinted.
   - Six digit cells over one real <input> (one-time-code autofill, paste, backspace all native);
     auto-submits at 6 digits. `#/pair?code=123456` (QR opened by the system Camera) confirms at once,
     and "Scan QR Code" scans in-app (BarcodeDetector → jsQR fallback).
@@ -15,10 +19,10 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import { session, deviceName } from '$lib/core/session.svelte';
+  import { session, deviceName } from '$lib/core/session.svelte.js';
   import { api, ApiError, setToken } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { Info, PairConfirmResponse } from '$lib/types/core';
   import type { PageProps } from '$lib/router/routes';
   import { classify, NETWORK_LABEL, type Health } from './core/pair/devices';
@@ -98,13 +102,18 @@
       }
     }
     const h = location.hostname;
-    return isLoopback(h) ? (health?.addr ?? h) : h;
+    if (!isLoopback(h)) return h;
+    // served from localhost (dev / on the PC itself): only the agent's own LAN address is meaningful
+    return health?.addr && !isLoopback(health.addr) ? health.addr : null;
   });
   const via = $derived.by(() => {
     const n = classify(addr);
     return n ? NETWORK_LABEL[n] : null;
   });
   const pcName = $derived(health?.hostname ?? health?.name ?? null);
+  const viaCaption = $derived(
+    !addr ? null : classify(addr) === 'lan' ? 'On your local network' : classify(addr) === 'tailscale' ? 'Over Tailscale, encrypted' : 'Over the internet',
+  );
 
   onMount(() => {
     probe();
@@ -234,23 +243,25 @@
 
 <div class="pair" class:done>
   <div class="top">
-    <button class="host" class:err={hostState === 'error'} onclick={() => (addrOpen = true)} aria-label="Change PC address">
+    <button class="host" class:err={hostState === 'error'} onclick={() => (addrOpen = true)} aria-label={hostState === 'ok' && pcName ? `Pairing with ${pcName}${addr ? ` at ${addr}` : ''}. Change PC address` : 'Change PC address'}>
       {#if hostState === 'loading'}
         <Spinner size={14} />
         <span class="ht">Looking for your PC…</span>
       {:else if hostState === 'error'}
         <span class="dot bad"></span>
-        <span class="ht">Can’t reach a PC at <strong>{addr}</strong></span>
+        <span class="ht">{#if addr}Can’t reach <strong>{addr}</strong>{:else}Can’t reach your PC{/if}</span>
         <span class="hchange">Change</span>
+      {:else if pcName}
+        <span class="dot good"></span>
+        <span class="ht"><strong>{pcName}</strong>{#if addr}<span class="hip">{` · ${addr}`}</span>{/if}</span>
+        <Icon name="chevron-right" size={13} stroke={2.4} />
       {:else}
         <span class="dot good"></span>
-        <span class="ht">
-          Pairing with <strong>{pcName ?? 'your PC'}</strong>
-          <span class="hsub">at {addr}{via ? ` · ${via}` : ''}</span>
-        </span>
+        <span class="ht">Enter the code shown on your PC</span>
         <Icon name="chevron-right" size={13} stroke={2.4} />
       {/if}
     </button>
+    {#if hostState === 'ok' && pcName && viaCaption}<p class="hcap">{viaCaption}</p>{/if}
   </div>
 
   <div class="content">
@@ -334,7 +345,7 @@
       </span>
       <Icon name="pencil" size={16} />
     </label>
-    <Button variant="tinted" size="lg" full icon="send" loading={requesting} disabled={busy || done} onclick={request}>
+    <Button variant={code.length ? 'tinted' : 'filled'} size="lg" full icon="send" loading={requesting} disabled={busy || done} onclick={request}>
       {requestId && remaining > 0 ? 'Send a New Code' : 'Ask My PC for a Code'}
     </Button>
   </div>
@@ -408,7 +419,8 @@
   /* ---------------------------------------------------------------- host pill */
   .top {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
     min-height: 52px;
   }
   .host {
@@ -416,8 +428,8 @@
     align-items: center;
     gap: var(--sp-2);
     max-width: 100%;
-    min-height: 44px;
-    padding: 6px 14px 6px 12px;
+    min-height: 40px;
+    padding: 0 14px 0 12px;
     border: 0;
     border-radius: var(--r-pill);
     background: var(--surface);
@@ -432,9 +444,10 @@
     transform: scale(var(--press-scale));
   }
   .ht {
-    display: flex;
-    flex-direction: column;
     min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
     font-size: var(--fs-footnote);
     line-height: 1.25;
     color: var(--label-2);
@@ -442,12 +455,16 @@
   .ht strong {
     font-weight: var(--w-semibold);
     color: var(--label);
-    letter-spacing: 0.01em;
   }
-  .hsub {
+  .hip {
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .hcap {
+    margin: 6px 0 0;
     font-size: var(--fs-caption1);
     color: var(--label-3);
-    font-variant-numeric: tabular-nums;
+    animation: fade-down 500ms var(--ease-out) 80ms both;
   }
   .hchange {
     font-size: var(--fs-footnote);

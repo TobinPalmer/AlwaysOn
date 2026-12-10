@@ -5,9 +5,11 @@
     was active in the last 24 h, soft accent when active this month, grey only when stale.
   - Swipe a row left → Revoke → hold-to-confirm sheet → removed with a 5 s Undo window (the DELETE is
     only sent when the window closes, or immediately if you leave the page).
-  - Tap a row for details (network, address, place, paired date) and to rename it.
-  - "Revoke All Other Devices" (hold-to-confirm, same Undo window).
-  Params (design review): ?invite=1  ?swipe=<id>  ?confirm=<id>  ?detail=<id>
+  - Tap a row for details (this session, network, address, place, paired date), to rename it, and an
+    explicit "Revoke This Device" button (the swipe is a shortcut, never the only way).
+  - "Revoke All Other Devices…" is a plain destructive row that opens the same single hold-to-confirm
+    sheet (one hold, same Undo window).
+  Params (design review): ?invite=1  ?swipe=<id>  ?confirm=<id>  ?detail=<id>  ?revokeall=1
 -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
@@ -22,10 +24,11 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { api } from '$lib/core/api';
   import { dayDate } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { session } from '$lib/core/session.svelte';
+  import { session } from '$lib/core/session.svelte.js';
   import type { PageProps } from '$lib/router/routes';
+  import { copyValue } from './core/settings/util';
   import SwipeRow from './core/pair/SwipeRow.svelte';
   import InviteSheet from './core/pair/InviteSheet.svelte';
   import {
@@ -93,6 +96,7 @@
       if (cf) askRevoke(cf);
       const dt = find(params.detail);
       if (dt) show(dt);
+      if (params.revokeall) askRevokeAll(false);
     });
     // keep "Last active 2m ago" honest, and pick up devices that connect while we look
     const tick = setInterval(() => (now = Date.now()), 30e3);
@@ -127,6 +131,11 @@
   function subtitle(d: PairedDevice) {
     return `${shortKind(d)} · ${lastActive(d, now)}`;
   }
+  /** GeoIP place when the agent has one; LAN connections are by definition next to the PC */
+  function place(d: PairedDevice): string | null {
+    if (d.last_location) return d.last_location;
+    return network(d) === 'lan' ? 'Same network as PC' : null;
+  }
 
   function show(d: PairedDevice) {
     openRow = null;
@@ -139,9 +148,9 @@
     target = { kind: 'one', d };
     confirmOpen = true;
   }
-  function askRevokeAll() {
+  function askRevokeAll(tap = true) {
     if (!others.length) return;
-    haptic('tick');
+    if (tap) haptic('tick');
     target = { kind: 'all', list: others };
     confirmOpen = true;
   }
@@ -237,6 +246,8 @@
   );
 </script>
 
+{#snippet copyGlyph()}<span class="cp" aria-hidden="true"><Icon name="copy" size={16} stroke={2} /></span>{/snippet}
+
 {#snippet row(d: PairedDevice)}
   {@const n = network(d)}
   <SwipeRow
@@ -267,7 +278,7 @@
   {#if devices}
     {#if devices.length}
       {#if active.length}
-        <ListGroup header="Active" footer="Swipe left on a device to revoke it.">
+        <ListGroup header="Active" footer="Tap a device to see where it connected from or to revoke it.">
           {#each active as d (d.id)}{@render row(d)}{/each}
         </ListGroup>
       {/if}
@@ -278,10 +289,9 @@
       {/if}
 
       {#if others.length}
-        <div class="revall">
-          <HoldButton label="Revoke All Other Devices" holdingLabel="Keep holding…" icon="sign-out" tone="bad" full onconfirm={askRevokeAll} />
-          <p>Keeps {current ? 'this phone' : 'nothing else'} signed in. Everything else needs a new code.</p>
-        </div>
+        <ListGroup footer={`${current ? 'Keeps this phone signed in. ' : ''}${others.length === 1 ? 'The other device needs' : `The other ${others.length} devices need`} a new code to pair again.`}>
+          <ListRow title="Revoke All Other Devices…" icon="sign-out" iconTint="bad" destructive haptic={false} onclick={() => askRevokeAll()} />
+        </ListGroup>
       {/if}
     {:else}
       <EmptyState icon="devices" title="No devices" body="Pair a phone or tablet to control {pcName} from it." action={{ label: 'Pair New Device…', icon: 'plus', onclick: () => (inviteOpen = true) }} />
@@ -311,12 +321,16 @@
 
 <InviteSheet bind:open={inviteOpen} pc={pcName} known={devices?.map((d) => d.id) ?? []} onjoined={joined} />
 
-<Sheet bind:open={detailOpen} title={detail?.name ?? ''} subtitle={detail ? lastActive(detail, now) : undefined} detents={['auto']}>
+<Sheet bind:open={detailOpen} title={detail?.name ?? ''} subtitle={detail ? (detail.current ? 'This session · Active now' : lastActive(detail, now)) : undefined} detents={['auto']}>
   {#if detail}
     {@const k = kind(detail)}
     {@const n = network(detail)}
+    {@const where = place(detail)}
     <div class="det">
       <span class="glyph" class:stale={isStale(detail, now)}><Icon name={k.icon} size={30} stroke={1.75} /></span>
+      {#if detail.current}
+        <p class="session"><span class="dot" aria-hidden="true"></span>This Session · You’re using it now</p>
+      {/if}
       <ListGroup header="Name">
         <label class="name">
           <input
@@ -336,17 +350,23 @@
       </ListGroup>
       <ListGroup header="Last Connection">
         <ListRow title="Network" value={n ? NETWORK_LABEL[n] : 'Unknown'} icon={n ? NETWORK_ICON[n] : 'network'} iconTint="neutral" />
-        {#if detail.last_ip}<ListRow title="Address" value={detail.last_ip} />{/if}
-        {#if detail.last_location}<ListRow title="Location" value={detail.last_location} />{/if}
+        {#if detail.last_ip}
+          {@const ip = detail.last_ip}
+          <ListRow title="IP Address" value={ip} haptic={false} onclick={() => copyValue('IP Address', ip)} accessory={copyGlyph} />
+        {/if}
+        <ListRow title="Location" value={where ?? 'Unknown'} />
         <ListRow title="When" value={detail.current ? 'Now' : lastActive(detail, now).replace(/^Last active /, '')} />
       </ListGroup>
       <ListGroup>
         <ListRow title="Device" value={k.label} />
         <ListRow title="Paired" value={dayDate(detail.created)} />
       </ListGroup>
-      <Button variant="destructive" size="lg" full icon="trash" onclick={() => detail && askRevoke(detail)}>
-        {detail.current ? 'Unpair This Phone…' : 'Revoke…'}
+      <Button variant="destructive" size="lg" full icon={detail.current ? 'sign-out' : 'trash'} onclick={() => detail && askRevoke(detail)}>
+        {detail.current ? 'Unpair This Phone' : 'Revoke This Device'}
       </Button>
+      <p class="revnote">
+        {detail.current ? `You’ll need a new code from ${pcName} to pair again.` : `${detail.name} is signed out and needs a new code to pair again.`}
+      </p>
     </div>
   {/if}
 </Sheet>
@@ -390,14 +410,38 @@
     color: var(--accent);
     font-weight: var(--w-medium);
   }
-  .revall {
-    padding: 0 var(--sp-4) var(--sp-6);
+  .cp {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    margin-left: 2px;
+    color: var(--accent);
   }
-  .revall p {
-    margin: var(--sp-2) 0 0;
+  .session {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: calc(-1 * var(--sp-3)) 0 var(--sp-5);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--good-bg);
+    color: var(--good);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .session .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .revnote {
+    margin: var(--sp-2) var(--sp-4) 0;
     text-align: center;
     font-size: var(--fs-footnote);
-    color: var(--label-2);
+    line-height: 1.4;
+    color: var(--label-3);
   }
   .sec {
     display: flex;

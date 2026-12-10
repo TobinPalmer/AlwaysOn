@@ -19,6 +19,57 @@ export interface Feature {
   to?: string;
   /** display names of the enabled sub-capabilities */
   extras: string[];
+  /** what the enabled sub-capabilities let you do, as one phrase ("GPU temperature, clocks and power") */
+  benefit?: string;
+}
+
+/** Sub-capability → what it lets you do, phrased for the feature's subtitle. */
+const BENEFIT: Record<string, string> = {
+  gpu: 'GPU temperature, clocks and power',
+  fans: 'fan speeds',
+  fan_curves: 'custom fan curves',
+  gpu_mode: 'GPU switching',
+  gpu_mux: 'MUX switch',
+  charge_limit: 'a charge limit to protect the battery',
+  speedtest: 'speed tests',
+  traceroute: 'traceroute',
+  dns: 'DNS lookups',
+  ip: 'your public IP',
+  wol: 'wake from sleep',
+  power_plans: 'power plans',
+  power_wake: 'wake timers',
+  apps: 'launching apps',
+  glazewm: 'GlazeWM workspaces',
+  screen_stream: 'live view',
+  webrtc: 'low-latency streaming',
+  audio: 'volume, outputs and app mixing',
+  talkback: 'talking back',
+  mic_captions: 'live captions',
+  mic_alerts: 'sound alerts',
+  bluetooth: 'Bluetooth devices',
+  bluetooth_connect: 'connecting them',
+  clipboard_history: 'history',
+  tts: 'reading text aloud',
+  tts_stop: 'stopping speech',
+  notify_history: 'history',
+  notify_schedule: 'scheduling',
+  notify_actions: 'action buttons',
+  notify_receipts: 'read receipts',
+  notify_repeat: 'repeats',
+  notify_reply_input: 'replies',
+  killswitch: 'a kill switch',
+  brightness: 'brightness',
+  hdr: 'HDR',
+  display_modes: 'resolution',
+  night_light: 'Night Light',
+  lid_lighting: 'lid lighting',
+};
+
+/** ["a", "b", "c"] → "A, b and c" */
+function sentence(parts: string[]): string | undefined {
+  if (!parts.length) return undefined;
+  const s = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 /** Display names: acronyms stay upper-case, the rest is sentence case. */
@@ -144,7 +195,7 @@ export const capName = (k: string) => CAP_NAME[k] ?? k.charAt(0).toUpperCase() +
 export function features(caps: Record<string, boolean>): { groups: { group: CapGroup; items: Feature[] }[]; missing: Feature[]; other: string[]; count: number } {
   const on = new Set(Object.entries(caps).filter(([, v]) => v).map(([k]) => k));
   const cat = catalogue();
-  const byCap = new Map(cat.map((f) => [f.cap, { ...f, extras: [] as string[] }]));
+  const byCap = new Map(cat.map((f) => [f.cap, { ...f, extras: [] as string[], benefits: [] as string[] }]));
   const enabled = new Set<string>();
   const claimed = new Set<string>();
   for (const k of on) {
@@ -164,9 +215,16 @@ export function features(caps: Record<string, boolean>): { groups: { group: CapG
     if (!enabled.has(p)) continue;
     const name = capName(k);
     if (name.toLowerCase() !== f.label.toLowerCase() && !f.extras.includes(name)) f.extras.push(name);
+    const b = BENEFIT[k];
+    if (b && b.toLowerCase() !== f.label.toLowerCase() && !f.benefits.includes(b)) f.benefits.push(b);
   }
   // a virtual parent's own cap (dnd, lighting) counts as claimed too
-  const groups = CAP_GROUPS.map((group) => ({ group, items: cat.filter((f) => f.group === group && enabled.has(f.cap)).map((f) => byCap.get(f.cap)!) })).filter((g) => g.items.length);
+  const groups = CAP_GROUPS.map((group) => ({ group, items: cat
+      .filter((f) => f.group === group && enabled.has(f.cap))
+      .map((f) => {
+        const { benefits, ...rest } = byCap.get(f.cap)!;
+        return { ...rest, benefit: sentence(benefits) } as Feature;
+      }) })).filter((g) => g.items.length);
   const missing = cat.filter((f) => !enabled.has(f.cap) && !VIRTUAL.some((v) => v.cap === f.cap)).map((f) => ({ ...f, extras: [] }));
   const other = [...on].filter((k) => !claimed.has(k)).map(capName).sort();
   return { groups, missing, other, count: groups.reduce((n, g) => n + g.items.length, 0) };

@@ -1,10 +1,13 @@
 // Mock data for pairing + paired-device management (Pair, Settings → Devices).
 //
 // Ext routes are matched before lib/mock/index.ts's own, so these replace the basic GET/DELETE
-// /devices and GET /health there with richer data, and add the endpoints the agent doesn't have yet
-// (backend gaps): PATCH /devices/{id} {name} → Device, POST /pair/invite → {code, expires_in, url},
-// `name`/`hostname`/`addr` on GET /health, `last_ip`/`last_network`/`last_location` per device and
-// `security: {rotation_days, stale_days}` on GET /devices.
+// /devices there with richer data, and add the endpoints the agent doesn't have yet (backend gaps):
+// POST /pair/invite → {code, expires_in, url}, a GeoIP `last_location` per device (the agent sends
+// `last_location: null` today) and `security: {rotation_days, stale_days}` on GET /devices.
+// GET /health (name/hostname/addr, restart window, `?noname=1`) lives in core-settings.ts.
+//
+// Addresses match the rest of the mock: the PC is 192.168.1.42 on "Lighthouse 5G" (network topic)
+// and 100.101.4.12 on the tailnet (GET /vpn/tailscale).
 import { fail, sleep, type MockRoute } from '$lib/mock/ext';
 import type { PairedDevice, Invite } from '$pages/core/pair/devices';
 
@@ -23,10 +26,10 @@ const UA = {
 };
 
 let devices: PairedDevice[] = [
-  { id: 'd_iphone', name: 'iPhone', created: now() - 34 * DAY, last_seen: now(), user_agent: UA.iphone, current: true, last_ip: '192.168.1.42', last_network: 'lan' },
-  { id: 'd_ipad', name: 'iPad Pro', created: now() - 21 * DAY, last_seen: now() - 2 * MIN, user_agent: UA.ipad, current: false, last_ip: '100.101.4.22', last_network: 'tailscale' },
+  { id: 'd_iphone', name: 'iPhone', created: now() - 34 * DAY, last_seen: now(), user_agent: UA.iphone, current: true, last_ip: '192.168.1.37', last_network: 'lan' },
+  { id: 'd_ipad', name: 'iPad Pro', created: now() - 21 * DAY, last_seen: now() - 2 * MIN, user_agent: UA.ipad, current: false, last_ip: '100.101.4.22', last_network: 'tailscale', last_location: 'Portland, OR' },
   { id: 'd_mac', name: 'MacBook Air', created: now() - 9 * DAY, last_seen: now() - 5 * HOUR, user_agent: UA.mac, current: false, last_ip: '192.168.1.57', last_network: 'lan' },
-  { id: 'd_pixel', name: 'Pixel 9', created: now() - 62 * DAY, last_seen: now() - 3 * DAY, user_agent: UA.pixel, current: false, last_ip: '100.88.17.140', last_network: 'tailscale' },
+  { id: 'd_pixel', name: 'Pixel 9', created: now() - 62 * DAY, last_seen: now() - 3 * DAY, user_agent: UA.pixel, current: false, last_ip: '100.88.17.140', last_network: 'tailscale', last_location: 'San Francisco, CA' },
   { id: 'd_work', name: 'Work Laptop', created: now() - 140 * DAY, last_seen: now() - 47 * DAY, user_agent: UA.work, current: false, last_ip: '203.0.113.18', last_network: 'remote', last_location: 'Seattle, WA' },
   { id: 'd_old', name: 'iPhone 12', created: now() - 410 * DAY, last_seen: now() - 96 * DAY, user_agent: UA.iphone, current: false, last_ip: '192.168.1.31', last_network: 'lan' },
 ];
@@ -34,7 +37,6 @@ let devices: PairedDevice[] = [
 let invite: (Invite & { at: number }) | null = null;
 
 export const routes: MockRoute[] = [
-  ['GET', /^\/health$/, () => ({ ok: true, app: 'alwayson', version: '0.9.0', name: 'Zephyrus', hostname: 'ZEPHYRUS-G16', addr: '192.168.1.20' })],
   [
     'GET',
     /^\/devices$/,
@@ -75,7 +77,7 @@ export const routes: MockRoute[] = [
     async () => {
       await sleep(350);
       const code = String(Math.floor(100000 + Math.random() * 900000));
-      invite = { code, expires_in: 300, url: `http://192.168.1.20:7766/#/pair?code=${code}`, at: now() };
+      invite = { code, expires_in: 300, url: `http://192.168.1.42:7777/#/pair?code=${code}`, at: now() };
       return { code: invite.code, expires_in: invite.expires_in, url: invite.url };
     },
   ],

@@ -12,7 +12,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import QrCode from './QrCode.svelte';
   import type { Invite, PairedDevice } from './devices';
 

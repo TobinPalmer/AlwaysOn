@@ -8,8 +8,10 @@
 //   POST   /push/test                  → {ok, sent}
 //   GET    /agent/status               → {pid, started_ms, memory_bytes, cpu_pct, threads, bind, data_dir, log_path, config_path, reboot_pending, last_error}
 //   POST   /agent/restart              → {ok, restarting, eta_s}
-//   GET    /agent/update               → {current, latest, available, channel, published_ms, size_bytes, notes[]}
-//   POST   /agent/update               → {ok, version}
+//   GET    /agent/update               → {current, latest, available, channel, published_ms, size_bytes, notes[], checked_ms}
+//   POST   /agent/update               → {ok, version, eta_s}; progress on topic `agent.update`
+//                                         {phase: downloading|verifying|installing|restarting|failed, pct, bytes, total, version, error?},
+//                                         then the agent restarts (GET /health 503 until it is back on the new version)
 //   GET    /agent/logs?lines=&level=&q=&since=  → {lines:[{ts, level, target, msg}], path}
 //   GET    /network/wol/config         → {supported, enabled, adapter, mac, wake_on:{magic_packet, pattern}}
 //   PUT    /network/wol/config         {enabled} → same
@@ -36,15 +38,17 @@ const A = {
   started: now() - 26 * HOUR - 14 * MIN,
   restartingUntil: 0,
   updating: false,
+  checked: now() - 3 * HOUR - 12 * MIN,
 };
 
 const RELEASE_NOTES = [
-  'Screen stream: 30% less latency over Tailscale (adaptive bitrate)',
-  'Miner: thermal guard now eases off in 5% steps instead of pausing',
-  'New: Web Push alerts for temps, miner stops and offline PCs',
-  'Fixed: fan curves could reset after resuming from sleep',
-  'Fixed: Wi-Fi signal read as 0% on some Intel adapters',
+  'Screen sharing has about 30% less lag over Tailscale',
+  'The miner eases off gradually when the GPU runs hot, instead of pausing',
+  'New: alerts on your phone for high temperatures, miner stops and an offline PC',
+  'Fixed: custom fan curves could reset after the PC woke from sleep',
+  'Fixed: Wi‑Fi signal showed 0% on some Intel adapters',
 ];
+const UPDATE_SIZE = 9_841_152;
 
 function agentStatus() {
   const restarting = now() < A.restartingUntil;
@@ -180,7 +184,9 @@ export const routes: MockRoute[] = [
     async () => {
       await sleep(rnd(6, 26));
       if (now() < A.restartingUntil) fail(503, 'The agent is restarting', 'internal');
-      return { ok: true, name: 'Zephyrus', version: A.version };
+      // `?noname=1`: an older agent whose /health has no identity (Pair shows the no-name fallback)
+      if (forced('noname') || new URLSearchParams(location.hash.split('?')[1] ?? '').has('noname')) return { ok: true, app: 'alwayson', version: A.version };
+      return { ok: true, app: 'alwayson', version: A.version, name: 'Zephyrus', hostname: 'ZEPHYRUS-G16', addr: '192.168.1.42' };
     },
   ],
   ['GET', /^\/devices$/, () => (forced('devices') ? fail(503, 'Couldn’t load devices', 'internal') : { devices: S.devices })],
@@ -224,16 +230,20 @@ export const routes: MockRoute[] = [
   [
     'GET',
     /^\/agent\/update$/,
-    async () => {
+    async (_b, _m, q) => {
       await sleep(rnd(500, 900));
+      if (forced('update')) fail(503, 'Couldn’t reach the update server', 'internal');
+      if (q.get('check') === '1') A.checked = now();
+      const available = A.version !== A.latest;
       return {
         current: A.version,
         latest: A.latest,
-        available: A.version !== A.latest,
+        available,
         channel: 'stable',
         published_ms: now() - 2 * 24 * HOUR - 5 * HOUR,
-        size_bytes: 9_841_152,
-        notes: A.version !== A.latest ? RELEASE_NOTES : [],
+        size_bytes: UPDATE_SIZE,
+        notes: RELEASE_NOTES,
+        checked_ms: A.checked,
       };
     },
   ],
@@ -241,13 +251,12 @@ export const routes: MockRoute[] = [
     'POST',
     /^\/agent\/update$/,
     async () => {
-      if (A.version === A.latest) fail(409, 'Already up to date');
-      await sleep(2200);
-      LOG.push({ ts: now(), level: 'info', target: 'ao_update', msg: `downloaded ${A.latest} (9.4 MB, signature ok) — restarting` });
-      A.version = A.latest;
-      A.restartingUntil = now() + 3000;
-      A.started = A.restartingUntil;
-      return { ok: true, version: A.version };
+      if (A.version === A.latest) fail(409, 'Already up to date', 'conflict');
+      if (A.updating) fail(409, 'An update is already running', 'conflict');
+      await sleep(300);
+      A.updating = true;
+      void runUpdate();
+      return { ok: true, version: A.latest, eta_s: 14 };
     },
   ],
   ['GET', /^\/agent\/logs$/, (_b, _m, q) => (forced('logs') ? fail(503, 'Couldn’t read the log file', 'internal') : logs(q))],
@@ -264,6 +273,34 @@ export const routes: MockRoute[] = [
     },
   ],
 ];
+
+/** Download → verify → install → restart, published on `agent.update` like the agent would. */
+async function runUpdate() {
+  const target = A.latest;
+  const total = UPDATE_SIZE;
+  const emit = (phase: string, pct: number, extra: Record<string, unknown> = {}) =>
+    publish('agent.update', { phase, pct, bytes: Math.round((total * Math.min(pct, 100)) / 100), total, version: target, ...extra });
+  LOG.push({ ts: now(), level: 'info', target: 'ao_update', msg: `update to ${target} requested from iPhone` });
+  let pct = 0;
+  while (pct < 100) {
+    await sleep(180);
+    pct = Math.min(100, pct + rnd(4, 11));
+    emit('downloading', pct);
+  }
+  emit('verifying', 100);
+  await sleep(900);
+  LOG.push({ ts: now(), level: 'info', target: 'ao_update', msg: `downloaded ${target} (9.4 MB, signature ok)` });
+  emit('installing', 100);
+  await sleep(1100);
+  emit('restarting', 100);
+  await sleep(250);
+  LOG.push({ ts: now(), level: 'info', target: 'ao_agent', msg: `restarting into ${target}` });
+  A.version = target;
+  A.restartingUntil = now() + 3200;
+  A.started = A.restartingUntil;
+  A.checked = now();
+  A.updating = false;
+}
 
 function hash(s: string) {
   let h = 0;
