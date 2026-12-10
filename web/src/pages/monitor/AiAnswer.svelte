@@ -12,9 +12,9 @@
   import { runAction } from '$lib/core/actions';
   import { ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { Proposal } from '$lib/types/ai';
-  import type { AiStream } from './stream.svelte';
+  import type { AiStream } from './stream.svelte.js';
 
   interface Props {
     stream: AiStream;

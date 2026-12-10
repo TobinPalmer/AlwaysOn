@@ -10,15 +10,15 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { ago } from '$lib/core/format';
-  import { alerts, MORNING_AT, type PrivacyMode } from './alerts.svelte';
+  import { alerts, MORNING_AT, type PrivacyMode } from './alerts.svelte.js';
   const atLabel = (() => {
     const [h, m] = MORNING_AT.split(':').map(Number);
     return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   })();
-  import { mutes, type MuteRule } from './store.svelte';
+  import { mutes, type MuteRule } from './store.svelte.js';
   import { src } from './model';
 
   interface Props {

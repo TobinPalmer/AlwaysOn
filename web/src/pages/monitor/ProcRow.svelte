@@ -20,8 +20,9 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { load } from './util';
+  import AppIcon from './processes/AppIcon.svelte';
   import { memShort, pctShort, rateShort, type Anomaly, type Row, type SortKey } from './processes/model';
 
   interface Props {
@@ -183,13 +184,17 @@
     e.stopPropagation();
   }
 
-  const g = $derived(glyph(row.name));
   const child = $derived(row.depth === 1);
-  const sub = $derived(
-    child ? `PID ${row.pids[0]}${row.main ? ' · main' : ''}` : row.count > 1 ? `${row.count} processes` : `PID ${row.pids[0]}${row.user && !row.system ? '' : row.user ? ` · ${row.user}` : ''}`,
-  );
+  /** the exe name, shown under a friendly title (omitted when the title already is the exe name) */
+  const exe = $derived(row.title.toLowerCase() === row.label.toLowerCase() ? null : row.name.toLowerCase().endsWith('.exe') ? row.name : row.label);
   const val = (c: ValueCol) => (c === 'cpu' ? row.cpu : c === 'mem' ? row.mem : c === 'gpu' ? row.gpu : row.disk);
   const fmt = (c: ValueCol) => (c === 'cpu' || c === 'gpu' ? pctShort : c === 'mem' ? memShort : rateShort);
+  /** idle values read as a quiet dash instead of a column of "0.0%" */
+  const idle = (c: ValueCol) => {
+    const v = val(c);
+    if (v == null) return true;
+    return c === 'cpu' || c === 'gpu' ? v < 0.1 : c === 'disk' ? v < 1024 : false;
+  };
   const colour = (c: ValueCol) => {
     const v = val(c);
     if (v == null) return '';
@@ -200,9 +205,11 @@
   const NAMES: Record<ValueCol, string> = { cpu: 'CPU', mem: 'memory', gpu: 'GPU', disk: 'disk' };
   const aria = $derived(
     [
-      row.label,
+      child ? `${row.title}, PID ${row.pids[0]}${row.main ? ', main process' : ''}` : row.title,
+      exe && !child ? exe : null,
       row.count > 1 && !child ? `${row.count} processes` : null,
-      ...cols.map((c) => (val(c) == null ? null : `${fmt(c)(val(c)!)} ${NAMES[c]}`)),
+      ...cols.map((c) => (idle(c) ? null : `${fmt(c)(val(c)!)} ${NAMES[c]}`)),
+      row.eco ? 'efficiency mode' : null,
       row.suspended ? 'suspended' : null,
       anomaly ? `unusual, ${anomaly.usual}` : null,
       row.prot ? 'protected' : null,
@@ -212,7 +219,7 @@
   );
 </script>
 
-<ContextMenu items={menu} title={row.count > 1 ? `${row.label} · ${row.count} processes` : `${row.label} · PID ${row.pids[0]}`}>
+<ContextMenu items={menu} title={row.count > 1 ? `${row.title} · ${row.count} processes` : `${row.title} · PID ${row.pids[0]}`}>
   <div class="swipe" class:busy class:child>
     {#if showAct}
       <div class="act" style="width:{ACT}px" aria-hidden={!open}>
@@ -226,7 +233,7 @@
             class="end"
             class:holding
             tabindex={open ? 0 : -1}
-            aria-label="Hold to end {row.label}"
+            aria-label="Hold to end {row.title}"
             onpointerdown={holdStart}
             onpointerup={holdEnd}
             onpointercancel={holdEnd}
@@ -260,42 +267,55 @@
       {#if child}
         <span class="branch" aria-hidden="true"></span>
       {:else}
-        <span class="chip tint-{g.tint}">
-          {#if g.icon}<Icon name={g.icon} size={18} stroke={2} />{:else}<span class="initial">{row.label.charAt(0).toUpperCase()}</span>{/if}
-        </span>
+        <AppIcon name={row.name} title={row.title} inline={row.icon} />
       {/if}
       <span class="main">
         <span class="text">
           <span class="name">
-            <span class="nm">{child ? (row.main ? row.label : `${row.label}`) : row.label}</span>
+            {#if child}
+              <span class="nm">PID <span class="pid">{row.pids[0]}</span></span>
+              {#if row.main}<span class="mainlbl">Main process</span>{/if}
+            {:else}
+              <span class="nm title">{row.title}</span>
+            {/if}
+            {#if row.eco}<span class="eco" title="Efficiency mode"><Icon name="leaf" size={12} stroke={2.4} /></span>{/if}
             {#if row.prot}<span class="lock" title="Protected"><Icon name="lock" size={12} stroke={2.4} /></span>{/if}
           </span>
-          <span class="sub">
-            {#if row.children}
-              <button class="disc" class:expanded aria-expanded={expanded} aria-label="{expanded ? 'Hide' : 'Show'} {row.count} {row.label} processes" onpointerdown={stop} onclick={(e) => { stop(e); haptic('select'); onexpand?.(); }}>
-                <span class="num">{sub}</span>
-                <Icon name="chevron-down" size={13} stroke={2.6} />
-              </button>
-            {:else if !anomaly && !row.suspended}
-              <span class="subt">{#if row.count > 1 && !child}{sub}{:else}PID <span class="pid">{row.pids[0]}</span>{sub.replace(`PID ${row.pids[0]}`, '')}{/if}</span>
-            {/if}
-            {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
-            {#if anomaly}
-              <button class="tag unusual" class:compact={!!row.children} aria-label="Unusual: {anomaly.usual}. Explain" onpointerdown={stop} onclick={(e) => { stop(e); haptic('light'); onanomaly?.(); }}>
-                <span class="adot" aria-hidden="true"></span>{#if !row.children}Unusual{/if}
-              </button>
-            {/if}
-          </span>
+          {#if !child || row.suspended || anomaly}
+            <span class="sub">
+              {#if row.children}
+                <button class="disc" class:expanded aria-expanded={expanded} aria-label="{expanded ? 'Hide' : 'Show'} {row.count} {row.title} processes" onpointerdown={stop} onclick={(e) => { stop(e); haptic('select'); onexpand?.(); }}>
+                  <span class="num">{row.count} processes</span>
+                  <Icon name="chevron-down" size={13} stroke={2.6} />
+                </button>
+              {:else if !child && !anomaly && !row.suspended && !exe}
+                <span class="subt">PID <span class="pid">{row.pids[0]}</span></span>
+              {/if}
+              {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
+              {#if anomaly}
+                <button class="tag unusual" class:compact={!!row.children} aria-label="Unusual: {anomaly.usual}. Explain" onpointerdown={stop} onclick={(e) => { stop(e); haptic('light'); onanomaly?.(); }}>
+                  <span class="adot" aria-hidden="true"></span>{#if !row.children}Unusual{/if}
+                </button>
+              {/if}
+              {#if exe && !child}<span class="subt exe">{#if row.children || anomaly || row.suspended}<span class="sep" aria-hidden="true">·</span>{/if}{exe}</span>{/if}
+            </span>
+          {/if}
         </span>
-        {#each cols as c (c)}
-          <span class="cell c-{c}" class:on={sort === c} style={colour(c)}>
-            <NumberRoll value={val(c)} format={fmt(c)} />
-          </span>
-        {/each}
+        <span class="cells">
+          {#each cols as c (c)}
+            <span class="cell c-{c}" class:on={sort === c} style={colour(c)}>
+              {#if idle(c)}
+                <span class="dash" aria-hidden="true">–</span>
+              {:else}
+                <NumberRoll value={val(c)} format={fmt(c)} />
+              {/if}
+            </span>
+          {/each}
+        </span>
       </span>
     </div>
     {#if onaskend && !row.prot}
-      <button class="sr" onclick={onaskend}>End {row.label}</button>
+      <button class="sr" onclick={onaskend}>End {row.title}</button>
     {/if}
   </div>
 </ContextMenu>
@@ -388,17 +408,9 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
-  .front.suspended .chip,
+  .front.suspended :global(.chip),
   .front.suspended .nm {
     opacity: 0.55;
-  }
-  .chip {
-    width: 34px;
-    height: 34px;
-    flex-shrink: 0;
-    border-radius: 9px;
-    display: grid;
-    place-items: center;
   }
   .branch {
     width: 12px;
@@ -410,44 +422,26 @@
     border-bottom-left-radius: 5px;
     transform: translateY(-4px);
   }
-  .initial {
-    font-family: var(--font-rounded);
-    font-weight: var(--w-bold);
-    font-size: var(--fs-callout);
-  }
-  .tint-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .tint-good {
-    background: color-mix(in oklch, var(--good) 18%, transparent);
-    color: var(--good);
-  }
-  .tint-warn {
-    background: color-mix(in oklch, var(--warn) 18%, transparent);
-    color: var(--warn);
-  }
-  .tint-bad {
-    background: color-mix(in oklch, var(--bad) 18%, transparent);
-    color: var(--bad);
-  }
-  .tint-cool {
-    background: color-mix(in oklch, var(--cool) 18%, transparent);
-    color: var(--cool);
-  }
-  .tint-neutral {
-    background: var(--fill);
-    color: var(--label-2);
-  }
+  /* grid: the title shares a line with the value columns; the subtitle ("11 processes · chrome.exe")
+     runs the full width underneath so it's never squeezed into the narrow name column */
   .main {
     position: relative;
     flex: 1;
     min-width: 0;
     align-self: stretch;
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
     align-items: center;
-    gap: 6px;
+    column-gap: 6px;
+    row-gap: 1px;
     padding: 9px var(--sp-4) 9px 0;
+  }
+  .cells {
+    grid-column: 2;
+    grid-row: 1;
+    display: flex;
+    gap: 6px;
   }
   :global(.pitem + .pitem) .main::before {
     content: '';
@@ -459,13 +453,11 @@
     background: var(--separator);
   }
   .text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
+    display: contents;
   }
   .name {
+    grid-column: 1;
+    grid-row: 1;
     display: flex;
     align-items: center;
     gap: 5px;
@@ -482,12 +474,34 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .lock {
+  /* friendly names can be long ("Microsoft Edge WebView2"): wrap to two balanced lines, never "msedgeweb…" */
+  .title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    line-height: 1.22;
+  }
+  .mainlbl {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    flex-shrink: 0;
+  }
+  .lock,
+  .eco {
     display: inline-grid;
     flex-shrink: 0;
     color: var(--label-3);
   }
+  .eco {
+    color: var(--good);
+  }
   .sub {
+    grid-column: 1 / -1;
+    grid-row: 2;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -499,6 +513,10 @@
   .subt {
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .sep {
+    margin-right: 5px;
   }
   .pid {
     font-family: var(--font-mono);
@@ -509,7 +527,7 @@
     align-items: center;
     gap: 3px;
     /* tall invisible hit area without changing the row's rhythm */
-    padding: 12px 6px 12px 0;
+    padding: 12px 0;
     margin: -12px 0;
     color: var(--accent);
     font: inherit;
@@ -565,12 +583,16 @@
     color: var(--label);
     font-weight: var(--w-semibold);
   }
+  .dash {
+    color: var(--label-3);
+    font-weight: var(--w-regular);
+  }
   .c-cpu,
   .c-gpu {
-    width: 44px;
+    width: 42px;
   }
   .c-mem {
-    width: 64px;
+    width: 58px;
   }
   .c-disk {
     width: 56px;

@@ -8,7 +8,7 @@
 //   POST   /perf/charge-limit/once {hours=12} → PerfState & { charge_once: ChargeOnce }
 //   DELETE /perf/charge-limit/once            → PerfState & { charge_once: ChargeOnce }   (revert now)
 //   topic  perf.charge_once                    → ChargeOnce (published on change)
-//   GET    /battery/health-history            → { points:[{ts, full_wh, design_wh, cycles}], last_calibrated_ms, report_ms, stats }
+//   GET    /battery/health-history            → { points:[{ts, full_wh, design_wh, cycles}], last_calibrated_ms, report_ms, stats, pack:{chemistry, serial} }
 
 import type { Body, MockRoute } from '$lib/mock/ext';
 import type { Proposal } from '$lib/types/ai';
@@ -85,6 +85,7 @@ function healthHistory() {
     last_calibrated_ms: now - 41 * DAY,
     report_ms: now - 6 * DAY,
     stats: { window_days: 30, docked_pct: 91, time_at_full_pct: 3, avg_temp_c: 33, peak_temp_c: 41 },
+    pack: { chemistry: 'LIon', serial: '0B2C-4417-A3' },
   };
 }
 

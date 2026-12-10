@@ -40,7 +40,7 @@ export const LIMITS = {
   ssd: [60, 70],
 } as const;
 
-const HAIR = '\u200a';
+const HAIR = '\u2009'; // thin space: a hairline read as "23w" next to the smaller unit
 
 /**
  * Split "61°" / "42%" / "4.21 GHz" into number + unit. Symbol units (% °) hug the number at full

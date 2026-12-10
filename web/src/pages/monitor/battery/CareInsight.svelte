@@ -19,8 +19,8 @@
   import { ask } from '$lib/core/ai';
   import { ApiError } from '$lib/core/api';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
 
   interface Props {
     /** facts for the model; null until the page has enough to say something */

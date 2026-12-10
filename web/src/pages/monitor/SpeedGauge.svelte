@@ -6,7 +6,7 @@
 <script lang="ts">
   import { Tween } from 'svelte/motion';
   import { cubicOut } from 'svelte/easing';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     value: number | null;

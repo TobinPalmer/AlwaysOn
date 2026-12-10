@@ -4,13 +4,16 @@
     open, and while a sheet or menu is up; otherwise a row only moves when it beats its neighbour by
     more than 15 %. Values roll in place.
   - Header pull-down (…): sort by CPU / Memory / GPU / Disk / Name, group by app, show system processes.
-  - Top consumers card: the 3 busiest apps as a stacked bar; the headline filters the list to that app.
-  - Rows: swipe left and hold to end, long-press for a menu (details, what is this, suspend,
-    change priority, open file location, end → confirmation sheet), app groups expand in place,
-    amber "Unusual" when an app runs above its own baseline.
+  - Header pull-down also links Startup apps (processes/startup).
+  - Top consumers card: the 3 busiest apps as a stacked bar, then a verdict against each app's own
+    baseline ("Chrome is using 4× its usual CPU…" with Ask why / End, or "Everything looks normal").
+  - Rows: friendly product name (FileDescription) over the exe name, real app icon when the agent has
+    one. Swipe left and hold to end, long-press for a menu (details, what is this, suspend,
+    efficiency mode, change priority, open file location, end → confirmation sheet), app groups
+    expand in place, amber "Unusual" when an app runs above its own baseline, leaf = efficiency mode.
   - Detail sheet (processes?pid=… / ?name=… / &ai=1): sparklines, actions, AI explanation, details.
   Data: GET /processes, /processes/baselines, /processes/{pid}, /processes/{pid}/history,
-  POST /processes/{pid}/kill|priority|suspend|resume|restart, /processes/kill-by-name,
+  POST /processes/{pid}/kill|priority|suspend|resume|restart|efficiency, /processes/kill-by-name,
   POST /ai/process-insight. Endpoints the agent lacks (404/501) hide their UI.
 -->
 <script lang="ts">
@@ -20,6 +23,7 @@
   import { fade } from 'svelte/transition';
   import Page from '$lib/ui/Page.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
   import SearchField from '$lib/ui/SearchField.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
@@ -42,22 +46,24 @@
     reorder,
     SORT_LABEL,
     SORTS,
+    times,
     toRow,
     type Anomaly,
     type Baseline,
     type Priority,
+    type EfficiencyResult,
     type PriorityResult,
     type ProcListX,
     type Row,
     type SortKey,
   } from './monitor/processes/model';
   import { copyText, poll, pref } from './monitor/util';
-  import { on, topic } from '$lib/core/live.svelte';
+  import { on, topic } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { KillByNameResult, KillResult, SystemSample, SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
@@ -83,7 +89,7 @@
     pid <= 4 ? 'System process' : pid === agentPid ? 'This is the AlwaysOn agent itself' : PROTECTED.has(procLabel(name).toLowerCase()) ? 'Critical Windows process' : null;
 
   // what the connected agent can do (endpoints that answer 404/501 hide their buttons)
-  let caps = $state<Caps>({ suspend: true, restart: true, priority: true });
+  let caps = $state<Caps>({ suspend: true, restart: true, priority: true, efficiency: true });
 
   // ------------------------------------------------------------------ data
   /** every process as a per-PID row (grouping happens client-side so groups can expand in place) */
@@ -96,7 +102,7 @@
   let inflight = false;
 
   /** optimistic overrides until the agent's list catches up */
-  type Over = { priority?: Priority; suspended?: boolean; until: number };
+  type Over = { priority?: Priority; suspended?: boolean; eco?: boolean; until: number };
   const overrides = new Map<number, Over>();
   function applyOver(r: Row): Row {
     const o = overrides.get(r.pids[0]);
@@ -109,6 +115,7 @@
       ...r,
       priority: o.priority ?? r.priority,
       suspended: o.suspended ?? r.suspended,
+      eco: o.eco ?? r.eco,
       cpu: o.suspended ? 0 : r.cpu,
     };
   }
@@ -216,7 +223,7 @@
 
   // ------------------------------------------------------------------ rows
   const q = $derived(query.trim().toLowerCase());
-  const matches = (r: Row) => r.name.toLowerCase().includes(q) || (r.exe ?? '').toLowerCase().includes(q) || r.pids.some((p) => String(p) === q);
+  const matches = (r: Row) => r.title.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || (r.exe ?? '').toLowerCase().includes(q) || r.pids.some((p) => String(p) === q);
   const live = $derived(procs.filter((p) => !gonePids.has(p.pids[0])));
   /** search also finds system processes even when they're hidden */
   const base = $derived(live.filter((p) => showSystem || !p.system || (q && matches(p))));
@@ -359,6 +366,7 @@
         { label: 'Show system processes', icon: 'settings', checked: showSystem, run: () => setSystem(!showSystem) },
       ],
     },
+    { items: [{ label: 'Startup apps', icon: 'power', run: () => nav.push('processes/startup') }] },
   ]);
 
   // ------------------------------------------------------------------ action sheet (confirmations, priority)
@@ -370,13 +378,13 @@
 
   function askEnd(r: Row) {
     if (r.prot) {
-      toast.warning(`${r.label} can't be ended — ${r.prot.toLowerCase()}.`);
+      toast.warning(`${r.title} can't be ended — ${r.prot.toLowerCase()}.`);
       return;
     }
     haptic('warning');
     const group = r.count > 1;
     ask({
-      title: group ? `End ${r.label}?` : `End ${r.label} (PID ${r.pids[0]})?`,
+      title: group ? `End ${r.title}?` : `End ${r.title} (PID ${r.pids[0]})?`,
       message: group ? `This closes all ${r.count} of its processes. Unsaved work will be lost.` : 'Unsaved work in it will be lost.',
       choices: group
         ? [
@@ -389,7 +397,7 @@
 
   function askPriority(r: Row) {
     ask({
-      title: `${r.label} priority`,
+      title: `${r.title} priority`,
       message: 'Lower priority lets everything else go first when the CPU is busy. Nothing is closed.',
       choices: MENU_PRIORITIES.map((p) => ({ label: PRIORITY_LABEL[p], checked: r.priority === p, run: () => setPriority(r, p) })),
     });
@@ -397,8 +405,8 @@
 
   function askRestart(r: Row) {
     ask({
-      title: `Restart ${r.label}?`,
-      message: `${r.label} will close and open again${r.count > 1 ? ` (all ${r.count} processes)` : ''}. Unsaved work may be lost.`,
+      title: `Restart ${r.title}?`,
+      message: `${r.title} will close and open again${r.count > 1 ? ` (all ${r.count} processes)` : ''}. Unsaved work may be lost.`,
       choices: [{ label: 'Restart', icon: 'restart', run: () => restart(r) }],
     });
   }
@@ -420,17 +428,17 @@
       if (all && r.count > 1) {
         const res = await api.post<KillByNameResult>('/processes/kill-by-name', { name: r.name });
         n = res.killed;
-        if (!n) throw new Error(res.results.find((x) => x.error)?.error ?? `Couldn't end ${r.label}`);
+        if (!n) throw new Error(res.results.find((x) => x.error)?.error ?? `Couldn't end ${r.title}`);
         gonePids = new Set([...gonePids, ...r.pids]);
       } else {
         const res = await api.post<KillResult>(`/processes/${r.pids[0]}/kill`, {});
-        if (!res.killed) throw new Error(res.error ?? `Couldn't end ${r.label}`);
+        if (!res.killed) throw new Error(res.error ?? `Couldn't end ${r.title}`);
         n = 1;
         gonePids = new Set([...gonePids, r.pids[0]]);
       }
       openKey = null;
       haptic('success');
-      toast.show(n > 1 ? `Ended ${n} ${r.label} processes` : `Ended ${r.label}`, { icon: 'check-circle' });
+      toast.show(n > 1 ? `Ended ${n} ${r.title} processes` : `Ended ${r.title}`, { icon: 'check-circle' });
       if (detailOpen && detail && (detail.key === r.key || r.pids.includes(detail.pids[0]))) detailOpen = false;
       setTimeout(async () => {
         await refresh();
@@ -438,7 +446,7 @@
       }, 1200);
     } catch (e) {
       haptic('error');
-      toast.error(e instanceof ApiError ? e.message : ((e as Error)?.message ?? `Couldn't end ${r.label}`));
+      toast.error(e instanceof ApiError ? e.message : ((e as Error)?.message ?? `Couldn't end ${r.title}`));
     } finally {
       setBusy(r.key, false);
     }
@@ -473,7 +481,7 @@
       return;
     }
     haptic('success');
-    toast.show(`${r.label} set to ${PRIORITY_LABEL[p]} priority${ok < pids.length ? ` (${ok} of ${pids.length})` : ''}`, { icon: 'sliders' });
+    toast.show(`${r.title} set to ${PRIORITY_LABEL[p]} priority${ok < pids.length ? ` (${ok} of ${pids.length})` : ''}`, { icon: 'sliders' });
   }
 
   async function suspend(r: Row, on: boolean) {
@@ -493,8 +501,33 @@
       } else toast.error(err);
       return;
     }
-    if (on) toast.undo(`Suspended ${r.label}`, () => suspend({ ...r, suspended: true }, false), { icon: 'pause' });
-    else toast.show(`Resumed ${r.label}`, { icon: 'play' });
+    if (on) toast.undo(`Suspended ${r.title}`, () => suspend({ ...r, suspended: true }, false), { icon: 'pause' });
+    else toast.show(`Resumed ${r.title}`, { icon: 'play' });
+  }
+
+  /** Windows efficiency mode (EcoQoS): optimistic; hidden for good if the agent lacks the endpoint */
+  async function setEfficiency(r: Row, on: boolean) {
+    if (r.prot) return;
+    const pids = r.pids;
+    const prev = procs.filter((x) => pids.includes(x.pids[0]));
+    patch(pids, { eco: on });
+    haptic(on ? 'select' : 'light');
+    const res = await Promise.allSettled(pids.map((pid) => api.post<EfficiencyResult>(`/processes/${pid}/efficiency`, { on })));
+    const ok = res.filter((x) => x.status === 'fulfilled').length;
+    if (!ok) {
+      unpatch(pids, prev);
+      const err = (res[0] as PromiseRejectedResult).reason;
+      haptic('error');
+      if (routeMissing(err) || (err instanceof ApiError && err.status === 501)) {
+        caps.efficiency = false;
+        toast.warning("This PC's agent can't use efficiency mode yet.");
+      } else toast.error(err);
+      return;
+    }
+    haptic('success');
+    const part = ok < pids.length ? ` (${ok} of ${pids.length})` : '';
+    if (on) toast.undo(`Efficiency mode on for ${r.title}${part}`, () => setEfficiency({ ...r, eco: true }, false), { icon: 'leaf' });
+    else toast.show(`Efficiency mode off for ${r.title}${part}`, { icon: 'leaf' });
   }
 
   async function restart(r: Row) {
@@ -502,7 +535,7 @@
     try {
       const res = await api.post<{ pid: number; name: string; restarted: boolean; previous_pid: number }>(`/processes/${r.pids[0]}/restart`, {});
       haptic('success');
-      toast.success(`Restarted ${r.label}`);
+      toast.success(`Restarted ${r.title}`);
       if (detailKey === `p:${r.pids[0]}` && res?.pid) detailKey = `p:${res.pid}`;
       gonePids = new Set([...gonePids, ...r.pids]);
       setTimeout(async () => {
@@ -541,6 +574,7 @@
       { label: 'What is this?', icon: 'sparkle', run: () => openDetail(r, true) },
     ];
     if (!r.prot && caps.suspend) items.push(r.suspended ? { label: 'Resume', icon: 'play', run: () => suspend(r, false) } : { label: 'Suspend', icon: 'pause', run: () => suspend(r, true) });
+    if (!r.prot && caps.efficiency) items.push({ label: r.eco ? 'Turn off efficiency mode' : 'Efficiency mode', icon: 'leaf', checked: !!r.eco, run: () => setEfficiency(r, !r.eco) });
     if (!r.prot && caps.priority) items.push({ label: 'Change priority…', icon: 'sliders', run: () => askPriority(r) });
     if (r.exe) items.push({ label: 'Open file location', icon: 'folder', run: () => reveal(r) });
     items.push({ label: 'Copy name', icon: 'copy', run: () => copy(r.name, 'Name') });
@@ -592,7 +626,7 @@
       const p = procs.find((x) => x.pids[0] === pid) ?? null;
       const app = p && grouped ? allApps.find((a) => a.children && a.pids[0] === pid) : null;
       hit = app ?? p;
-    } else if (name) hit = allApps.find((a) => a.label.toLowerCase() === name) ?? null;
+    } else if (name) hit = allApps.find((a) => a.label.toLowerCase() === name || a.title.toLowerCase() === name) ?? null;
     if (hit) openDetail(hit, params?.ai === '1');
     else if (pid || name) toast.show('That process is no longer running', { icon: 'info' });
   });
@@ -619,18 +653,27 @@
     !s ? null : metric === 'cpu' ? s.cpu.usage : metric === 'mem' ? s.mem.used : metric === 'gpu' ? (s.gpu?.[0]?.usage ?? null) : null,
   );
   const scale = $derived(metric === 'cpu' || metric === 'gpu' ? 100 : metric === 'mem' ? (s?.mem.total ?? null) : null);
+  const baselined = $derived(Object.keys(baselines).length > 0);
+  /** apps above their own baseline, most unusual first (for the card's verdict) */
+  const unusual = $derived(
+    [...anomalies]
+      .map(([k, anomaly]) => ({ row: allApps.find((r) => keyName(r.name) === k), anomaly }))
+      .filter((x): x is { row: Row; anomaly: Anomaly } => !!x.row)
+      .sort((a, b) => b.anomaly.ratio - a.anomaly.ratio),
+  );
+
   const aiData = $derived({
     total,
     cpu: s ? Math.round(s.cpu.usage) : null,
     mem_pct: s ? Math.round(s.mem.percent) : null,
-    top_cpu: allApps.slice().sort((a, b) => b.cpu - a.cpu).slice(0, 5).map((r) => `${r.label} ${r.cpu.toFixed(1)}%`),
-    top_mem: allApps.slice().sort((a, b) => b.mem - a.mem).slice(0, 5).map((r) => `${r.label} ${memShort(r.mem)}`),
-    top_gpu: gpuKnown ? allApps.filter((r) => (r.gpu ?? 0) > 1).sort((a, b) => (b.gpu ?? 0) - (a.gpu ?? 0)).slice(0, 3).map((r) => `${r.label} ${Math.round(r.gpu ?? 0)}%`) : undefined,
-    unusual: [...anomalies].map(([k, a]) => `${k}: ${a.usual}`),
+    top_cpu: allApps.slice().sort((a, b) => b.cpu - a.cpu).slice(0, 5).map((r) => `${r.title} (${r.name}) ${r.cpu.toFixed(1)}%`),
+    top_mem: allApps.slice().sort((a, b) => b.mem - a.mem).slice(0, 5).map((r) => `${r.title} ${memShort(r.mem)}`),
+    top_gpu: gpuKnown ? allApps.filter((r) => (r.gpu ?? 0) > 1).sort((a, b) => (b.gpu ?? 0) - (a.gpu ?? 0)).slice(0, 3).map((r) => `${r.title} ${Math.round(r.gpu ?? 0)}%`) : undefined,
+    unusual: unusual.map(({ row, anomaly }) => `${row.title} (${row.name}): ${times(anomaly.ratio)} its usual ${anomaly.kind === 'mem' ? 'memory' : 'CPU'}, ${anomaly.usual}`),
   });
 
-  function filterTo(label: string) {
-    query = label;
+  function filterTo(r: Row) {
+    query = r.title;
     openKey = null;
   }
 
@@ -655,13 +698,25 @@
   {/snippet}
   {#snippet header()}
     <div class="hdr">
-      <SearchField bind:value={query} placeholder="Search name, path or PID" />
+      <SearchField bind:value={query} placeholder="Search app, .exe or PID" />
     </div>
   {/snippet}
 
   <div class="stack">
     {#if !q && loaded && procs.length}
-      <TopBar apps={allApps} {sort} {used} {scale} stale={sys.stale || !!error} ai={{ topic: 'processes', title: 'Processes', data: aiData }} onpick={filterTo} />
+      <TopBar
+        apps={allApps}
+        {sort}
+        {used}
+        {scale}
+        stale={sys.stale || !!error}
+        ai={{ topic: 'processes', title: 'Processes', data: aiData }}
+        {unusual}
+        {baselined}
+        onpick={filterTo}
+        onwhy={(r) => openDetail(r, true)}
+        onend={askEnd}
+      />
     {/if}
 
     {#if !loaded}
@@ -686,14 +741,18 @@
         header={q ? `${shown.length} match${shown.length === 1 ? '' : 'es'}` : grouped ? 'Apps' : 'All processes'}
         footer="Swipe left and hold to end. Long-press for more."
       >
-        <div class="colhead" role="group" aria-label="Sort by column">
-          <button class="ch-name" class:on={sort === 'name'} onclick={() => { haptic('select'); setSort('name'); }} aria-pressed={sort === 'name'}>Name</button>
+        <div class="colhead" role="table" aria-label="Sort by column"><div class="chrow" role="row">
+          <span class="ch-name" role="columnheader" aria-sort={sort === 'name' ? 'ascending' : 'none'}>
+            <button class:on={sort === 'name'} onclick={() => { haptic('select'); setSort('name'); }} aria-label="Name{sort === 'name' ? ', sorted A to Z' : '. Sort by name'}">Name{#if sort === 'name'}<Icon name="chevron-down" size={11} stroke={2.8} />{/if}</button>
+          </span>
           {#each cols as c (c)}
-            <button class="ch c-{c}" class:on={sort === c} onclick={() => { haptic('select'); setSort(c); }} aria-pressed={sort === c} aria-label="Sort by {SORT_LABEL[c]}">
-              {COLNAME[c]}{#if sort === c}<Icon name="chevron-down" size={11} stroke={2.8} />{/if}
-            </button>
+            <span class="ch c-{c}" role="columnheader" aria-sort={sort === c ? 'descending' : 'none'}>
+              <button class:on={sort === c} onclick={() => { haptic('select'); setSort(c); }} aria-label="{SORT_LABEL[c]}{sort === c ? ', sorted highest first' : `. Sort by ${SORT_LABEL[c]}`}">
+                {COLNAME[c]}{#if sort === c}<Icon name="chevron-down" size={11} stroke={2.8} />{/if}
+              </button>
+            </span>
           {/each}
-        </div>
+        </div></div>
         <div class="rows" role="list" onpointerdowncapture={() => (touching = true)}>
           {#each display as r (r.key)}
             <div class="pitem" role="listitem" animate:flip={{ duration: 280 * anim, easing: cubicOut }}>
@@ -728,6 +787,11 @@
           {hiddenSystem} system processes hidden · <span>Show</span>
         </button>
       {/if}
+      {#if !q}
+        <ListGroup>
+          <ListRow icon="power" iconTint="warn" title="Startup Apps" subtitle="Choose what opens when you sign in" to="processes/startup" />
+        </ListGroup>
+      {/if}
     {/if}
   </div>
 </Page>
@@ -749,6 +813,7 @@
   onrestart={askRestart}
   onreveal={reveal}
   onpriority={askPriority}
+  onefficiency={setEfficiency}
   onopenpid={openPid}
   onexecuted={() => {
     detailOpen = false;
@@ -780,11 +845,12 @@
     position: relative;
     background: var(--surface);
   }
+  /* a 44 px strip: every header is a full-height tap target */
   .colhead {
     display: flex;
     align-items: stretch;
     gap: 6px;
-    height: 34px;
+    height: 44px;
     padding: 0 var(--sp-4);
     border-bottom: 0.5px solid var(--separator);
     font-size: var(--fs-caption1);
@@ -793,21 +859,29 @@
     text-transform: uppercase;
     letter-spacing: 0.02em;
   }
+  .chrow {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    gap: 6px;
+  }
+  .chrow > span {
+    display: flex;
+  }
   .colhead button {
-    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    width: 100%;
+    height: 100%;
     color: inherit;
     font: inherit;
     letter-spacing: inherit;
+    text-transform: inherit;
     -webkit-tap-highlight-color: transparent;
   }
-  /* 44 px tall hit area on a 34 px strip */
-  .colhead button::after {
-    content: '';
-    position: absolute;
-    inset: -5px -3px;
+  .colhead button:active {
+    opacity: 0.55;
   }
   .colhead button.on {
     color: var(--accent);
@@ -819,19 +893,21 @@
   }
   .ch {
     flex-shrink: 0;
+  }
+  .ch button {
     justify-content: flex-end;
   }
   .c-cpu,
   .c-gpu {
-    width: 44px;
+    width: 42px;
   }
   .c-mem {
-    width: 64px;
+    width: 58px;
   }
   .c-disk {
     width: 56px;
   }
-  .ch :global(svg) {
+  .colhead :global(svg) {
     margin-right: -3px;
   }
   .skrow {

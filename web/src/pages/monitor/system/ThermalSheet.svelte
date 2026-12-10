@@ -1,21 +1,25 @@
 <!--
   "Why is it hot / loud?" (Sensors header). Shows what the assistant sees — temps, fans, miner and
   performance mode — streams Gemini's answer with its proposals (hold to confirm dangerous ones), and
-  offers local quick fixes the answer didn't already propose: stop the miner, Silent mode, end the
-  busiest non-miner process.
+  always ends with deterministic one-tap fixes that don't need the assistant: Silent mode
+  (perf.set_mode), pause the miner (miner.pause; there's no power-limit API yet, see the report) and
+  end the busiest non-miner process (process.kill, hold to confirm). Gemini proposals for the same
+  actions are dropped so nothing shows twice.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import type { ProposedAction } from '$lib/core/ai';
+  import HoldButton from '$lib/ui/HoldButton.svelte';
+  import type { IconName } from '$lib/ui/icons';
+  import { runAction } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
-  import { AiStream } from '../stream.svelte';
-  import { snap } from './snapshot.svelte';
+  import { AiStream } from '../stream.svelte.js';
+  import { friendlyName } from '../processes/signatures';
+  import { snap } from './snapshot.svelte.js';
   import { thermalSummary } from './sensors';
   import { LIMITS, tone, toneColor } from './metrics';
 
@@ -62,19 +66,69 @@
     }
   });
 
-  const fixes = $derived.by((): ProposedAction[] => {
-    const out: ProposedAction[] = [];
-    const proposed = new Set(stream.proposals.map((p) => p.action));
-    if (minerOn && !proposed.has('miner.stop') && !proposed.has('miner.pause'))
-      out.push({ id: 'fix-miner', action: 'miner.stop', title: 'Stop Miner', reason: 'Frees the GPU; it cools within a couple of minutes.' });
-    if (mode && mode !== 'silent' && snap.perf?.modes.includes('silent') && !proposed.has('perf.set_mode'))
-      out.push({ id: 'fix-silent', action: 'perf.set_mode', title: 'Switch to Silent', args: { mode: 'silent' }, reason: 'Caps the fans; slightly lower peak performance.' });
-    const top = s?.top.cpu.find((p) => !isMiner(p.name) && p.cpu >= 5);
-    if (top && !proposed.has('process.kill'))
-      out.push({ id: `fix-kill-${top.pid}`, action: 'process.kill', title: `End ${top.name.replace(/\.exe$/i, '')}`, args: { pid: top.pid }, dangerous: true, reason: `${top.cpu.toFixed(0)}% CPU right now.` });
+  /** Actions the quick fixes below already cover; the assistant's copies of them are dropped. */
+  const LOCAL = new Set(['perf.set_mode', 'miner.pause', 'miner.stop', 'process.kill']);
+  $effect(() => {
+    const p = stream.proposals;
+    if (p.some((x) => LOCAL.has(x.action))) stream.proposals = p.filter((x) => !LOCAL.has(x.action));
+  });
+
+  type Fix = { id: string; icon: IconName; tint: string; title: string; sub: string; done?: string; hold?: boolean; run: () => Promise<unknown> };
+  const top = $derived(s?.top.cpu.find((p) => !isMiner(p.name) && p.cpu >= 3) ?? null);
+  const fixes = $derived.by((): Fix[] => {
+    const out: Fix[] = [];
+    const modes = snap.perf?.modes ?? [];
+    if (mode && modes.includes('silent'))
+      out.push({
+        id: 'silent',
+        icon: 'leaf',
+        tint: 'var(--good)',
+        title: mode === 'silent' ? 'Silent mode is on' : 'Switch to Silent',
+        sub: mode === 'silent' ? 'Fans are already capped' : 'Caps the fans · slightly lower peak speed',
+        done: mode === 'silent' ? 'On' : undefined,
+        run: () => runAction('perf.set_mode', { mode: 'silent' }, { silent: true }),
+      });
+    const ms = snap.miner?.state;
+    if (ms === 'mining' || ms === 'paused')
+      out.push({
+        id: 'miner',
+        icon: 'pause',
+        tint: 'var(--warn)',
+        title: ms === 'paused' ? 'Miner is paused' : 'Pause the miner',
+        sub: ms === 'paused' ? 'The GPU is free to cool down' : 'The GPU cools about 25° in a few minutes',
+        done: ms === 'paused' ? 'Paused' : undefined,
+        run: () => runAction('miner.pause', {}, { silent: true }),
+      });
+    if (top) {
+      const name = friendlyName(top.name, { short: true });
+      out.push({
+        id: `kill-${top.pid}`,
+        icon: 'close',
+        tint: 'var(--bad)',
+        title: `End ${name}`,
+        sub: `${Math.round(top.cpu)}% CPU now · unsaved work is lost`,
+        hold: true,
+        run: () => runAction('process.kill', { pid: top.pid }, { silent: true }),
+      });
+    }
     return out;
   });
-  let status = $state<Record<string, 'run' | 'ok' | 'err'>>({});
+  let status = $state<Record<string, 'run' | 'ok'>>({});
+  async function fix(f: Fix) {
+    if (status[f.id] === 'run') return;
+    if (!f.hold) haptic('light');
+    status[f.id] = 'run';
+    try {
+      await f.run();
+      status[f.id] = 'ok';
+      haptic('success');
+      toast.success(f.id === 'silent' ? 'Silent mode on' : f.id === 'miner' ? 'Miner paused' : f.title.replace(/^End /, 'Ended '));
+    } catch (e) {
+      delete status[f.id];
+      haptic('error');
+      toast.error(e);
+    }
+  }
 
   const tiles = $derived(
     s
@@ -115,20 +169,30 @@
     </section>
 
     {#if fixes.length}
-      <section class="fixes" aria-label="Quick fixes">
-        <h3 class="fh">Quick fixes</h3>
-        <ProposalChips
-          actions={fixes}
-          bind:status
-          onran={(a) => {
-            haptic('success');
-            toast.success(a.title.replace(/^End /, 'Ended '));
-          }}
-          onerror={(_a, m) => {
-            haptic('error');
-            toast.error(m);
-          }}
-        />
+      <section class="fixes" aria-labelledby="thermal-fixes">
+        <h3 class="fh" id="thermal-fixes">Quick fixes</h3>
+        <div class="surface flist">
+          {#each fixes as f (f.id)}
+            {@const st = status[f.id]}
+            <div class="fix" class:hold={f.hold}>
+              <span class="fchip" style="--c:{f.tint}"><Icon name={f.icon} size={16} stroke={2.4} /></span>
+              <div class="ftext">
+                <span class="ft">{f.title}</span>
+                <span class="fs">{f.sub}</span>
+              </div>
+              {#if f.done}
+                <span class="fdone"><Icon name="check-circle" size={15} stroke={2.4} />{f.done}</span>
+              {:else if f.hold}
+                <div class="fhold">
+                  <HoldButton label="Hold to end" holdingLabel="Keep holding…" icon="close" tone="bad" full={false} busy={st === 'run'} disabled={st === 'ok'} onconfirm={() => fix(f)} />
+                </div>
+              {:else}
+                <Button variant="tinted" loading={st === 'run'} disabled={st === 'ok'} onclick={() => fix(f)}>{f.id === 'silent' ? 'Switch' : 'Pause'}</Button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+        <p class="ff">These work without the assistant.</p>
       </section>
     {/if}
   </div>
@@ -203,5 +267,59 @@
     text-transform: uppercase;
     letter-spacing: 0.02em;
     color: var(--label-2);
+  }
+  .flist {
+    padding: 0;
+    overflow: hidden;
+  }
+  .fix {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 60px;
+    padding: var(--sp-2) var(--card-pad);
+  }
+  .fix + .fix {
+    border-top: 0.5px solid var(--separator);
+  }
+  .fchip {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: var(--c);
+    background: color-mix(in srgb, var(--c) 16%, transparent);
+  }
+  .ftext {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .ft {
+    font-weight: var(--w-semibold);
+  }
+  .fs {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .fdone {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    font-size: var(--fs-subhead);
+    color: var(--good);
+  }
+  .fhold {
+    flex-shrink: 0;
+  }
+  .ff {
+    margin: var(--sp-2) var(--sp-4) 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
   }
 </style>

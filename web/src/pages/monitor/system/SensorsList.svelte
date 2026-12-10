@@ -7,7 +7,7 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { sensorsOf } from './sensors';
   import { toneColor } from './metrics';
 
@@ -50,12 +50,16 @@
 {/if}
 
 <style>
-  :global(.sys-why) {
+  /* `label.pressable.sys-why` outranks Pressable's own scoped `.pressable { display: block }` (which
+     otherwise wins and stacks the sparkle above the text) */
+  :global(label.pressable.sys-why) {
     display: inline-flex;
+    flex-direction: row;
     align-items: center;
     gap: 5px;
-    min-height: 32px;
-    padding: 0 10px;
+    min-height: 44px;
+    padding: 0 12px;
+    white-space: nowrap;
     border-radius: 999px;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);

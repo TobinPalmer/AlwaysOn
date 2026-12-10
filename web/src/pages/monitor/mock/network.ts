@@ -35,27 +35,89 @@ const DEVICES: Dev[] = [
   { ip: '224.0.0.22', mac: '01:00:5E:00:00:16', kind: 'static', iface: 'Wi-Fi', hostname: null, vendor: null },
   { ip: '172.24.168.5', mac: '00:15:5D:E1:7A:02', kind: 'dynamic', iface: 'vEthernet (WSL)', hostname: null, vendor: 'Microsoft' },
 ];
-const devices = (): Dev[] => (desktopUp() ? [...DEVICES.slice(0, 4), { ...DESKTOP, kind: 'dynamic', iface: 'Wi-Fi', hostname: 'TOBIN-DESKTOP', vendor: 'Gigabyte' }, ...DEVICES.slice(4)] : DEVICES);
+// first time each MAC was seen on the LAN (the agent would persist this); a couple joined recently
+const firstSeen: Record<string, number> = {};
+const seedSeen = () => {
+  if (Object.keys(firstSeen).length) return;
+  DEVICES.forEach((d, i) => (firstSeen[d.mac] = now() - (40 + i * 9) * DAY));
+  firstSeen['24:0A:C4:D2:6B:13'] = now() - 2.4 * 3600e3; // Espressif plug, joined this morning
+};
+// devices that show up on a later scan (one per rescan), so "new device" alerts can be seen
+const LATE: Dev[] = [
+  { ip: '192.168.1.71', mac: '7C:F6:66:A1:3E:94', kind: 'dynamic', iface: 'Wi-Fi', hostname: 'Galaxy-Tab-S9', vendor: 'Samsung' },
+  { ip: '192.168.1.84', mac: 'EC:FA:BC:5D:20:0B', kind: 'dynamic', iface: 'Wi-Fi', hostname: null, vendor: 'Espressif' },
+];
+let scans = 0;
+const devices = (): Dev[] => {
+  const base = desktopUp() ? [...DEVICES.slice(0, 4), { ...DESKTOP, kind: 'dynamic' as const, iface: 'Wi-Fi', hostname: 'TOBIN-DESKTOP', vendor: 'Gigabyte' }, ...DEVICES.slice(4)] : DEVICES;
+  return [...base, ...LATE.slice(0, Math.max(0, scans - 1))];
+};
+/** GET /network/devices: a scan. New MACs get a first_seen_ms and a Timeline entry. */
+function scan() {
+  seedSeen();
+  scans++;
+  const list = devices();
+  for (const d of list) {
+    if (firstSeen[d.mac]) continue;
+    firstSeen[d.mac] = now();
+    if (d.mac === DESKTOP.mac) continue; // the woken desktop is a known device
+    const name = d.hostname ?? (d.vendor ? `${d.vendor} device` : 'Unknown device');
+    addTimeline('network', d.hostname ? 'info' : 'warning', `New device on your network: ${name}`, `${d.ip} · ${d.mac}`);
+  }
+  return { devices: list.map((d) => ({ ...d, first_seen_ms: firstSeen[d.mac] ?? null })) };
+}
 
-// Wi-Fi band switch (network.wifi_band) and adapter restart change what the topic reports.
+// Wi-Fi band switch (network.wifi_band), joining another network (/network/wifi/connect), turning
+// Wi-Fi off and adapter restarts change what the topic reports.
 let band: '5 GHz' | '6 GHz' | '2.4 GHz' = '5 GHz';
 let restartingUntil = 0;
+/** SSID joined via /network/wifi/connect (null = the sim's default network) */
+let joined: string | null = null;
+let wifiOn = true;
+let preferEthernet = true;
+
+interface Air {
+  ssid: string;
+  signal: number;
+  secure: boolean;
+  known: boolean;
+  band: '2.4 GHz' | '5 GHz' | '6 GHz';
+  channel: number;
+  link: number;
+  auth: string | null;
+  bssid: string;
+}
+// what this PC can hear; signal wanders a little on every read
+const AIR: Air[] = [
+  { ssid: 'Lighthouse 5G', signal: 82, secure: true, known: true, band: '5 GHz', channel: 149, link: 1201, auth: 'WPA3-Personal', bssid: '9c:53:22:1a:44:e0' },
+  { ssid: 'Lighthouse 6E', signal: 74, secure: true, known: true, band: '6 GHz', channel: 37, link: 2402, auth: 'WPA3-Personal', bssid: '9c:53:22:1a:44:e4' },
+  { ssid: 'Lighthouse', signal: 91, secure: true, known: true, band: '2.4 GHz', channel: 6, link: 286, auth: 'WPA2-Personal', bssid: '9c:53:22:1a:44:e1' },
+  { ssid: "Tobin's iPhone", signal: 63, secure: true, known: true, band: '5 GHz', channel: 44, link: 433, auth: 'WPA2-Personal', bssid: '3e:22:fb:8e:19:a8' },
+  { ssid: 'Hendersons', signal: 41, secure: true, known: false, band: '5 GHz', channel: 36, link: 0, auth: 'WPA2-Personal', bssid: 'a0:63:91:2c:7e:10' },
+  { ssid: 'NETGEAR47', signal: 33, secure: true, known: false, band: '2.4 GHz', channel: 11, link: 0, auth: 'WPA2-Personal', bssid: 'b0:39:56:84:1d:47' },
+  { ssid: 'xfinitywifi', signal: 27, secure: false, known: false, band: '2.4 GHz', channel: 1, link: 0, auth: null, bssid: '12:56:78:9a:bc:de' },
+  { ssid: 'DIRECT-7F-HP OfficeJet 8020', signal: 22, secure: true, known: false, band: '2.4 GHz', channel: 6, link: 0, auth: 'WPA2-Personal', bssid: 'fa:da:0c:7f:22:31' },
+];
+const air = (ssid: string) => AIR.find((a) => a.ssid === ssid) ?? null;
+/** the SSID the Wi-Fi adapter is on right now */
+const currentSsid = () => (joined ?? (band === '6 GHz' ? 'Lighthouse 6E' : band === '2.4 GHz' ? 'Lighthouse' : 'Lighthouse 5G'));
 
 function network(): NetworkStatus {
   const n = baseNetwork();
   const [wifiIf, ...rest] = n.interfaces;
-  const six = band === '6 GHz';
-  const two = band === '2.4 GHz';
-  const wifi = n.wifi && {
+  const a = air(currentSsid());
+  const wifi = n.wifi && a && {
     ...n.wifi,
-    ssid: six ? 'Lighthouse 6E' : two ? 'Lighthouse' : n.wifi.ssid,
-    band,
-    channel: six ? 37 : two ? 6 : n.wifi.channel,
-    signal: six ? 74 : two ? 91 : n.wifi.signal,
-    rx_mbps: six ? 2402 : two ? 286 : n.wifi.rx_mbps,
-    tx_mbps: six ? 2041 : two ? 229 : n.wifi.tx_mbps,
+    ssid: a.ssid,
+    bssid: a.bssid,
+    band: a.band,
+    channel: a.channel,
+    signal: a.signal,
+    auth: a.auth,
+    rx_mbps: a.link,
+    tx_mbps: Math.round(a.link * (a.band === '2.4 GHz' ? 0.8 : 0.72)),
   };
-  const down = now() < restartingUntil;
+  const down = now() < restartingUntil || !wifiOn;
   return {
     ...n,
     online: !down,
@@ -164,6 +226,62 @@ async function traceroute(body: Body) {
 }
 
 // ------------------------------------------------------------------------------------------ wake on LAN
+
+// ------------------------------------------------------------------------------------------ Wi-Fi networks
+
+const bars = (s: number) => Math.max(0, Math.min(100, Math.round(s + rnd(-3, 3))));
+
+function wifiState() {
+  const cur = wifiOn && now() >= restartingUntil ? air(currentSsid()) : null;
+  return {
+    enabled: wifiOn,
+    prefer_ethernet: preferEthernet,
+    interface: 'Wi-Fi',
+    current: cur && { ssid: cur.ssid, bssid: cur.bssid, signal_pct: bars(cur.signal), band: cur.band, channel: cur.channel, link_mbps: cur.link, secure: cur.secure, auth: cur.auth },
+    networks: wifiOn
+      ? AIR.map((a) => ({ ssid: a.ssid, signal_pct: bars(a.signal), secure: a.secure, known: a.known, band: a.band, auth: a.auth, current: !!cur && a.ssid === cur.ssid })).sort((x, y) => y.signal_pct - x.signal_pct)
+      : [],
+    scanned_ms: now(),
+  };
+}
+
+async function wifiConnect(body: Body) {
+  const ssid = String(body.ssid ?? '').trim();
+  const a = air(ssid);
+  if (!ssid) X.fail(400, 'ssid is required');
+  if (!a) return X.fail(404, `Can't see a network called ${ssid}`);
+  if (!wifiOn) X.fail(409, 'Turn Wi-Fi on first');
+  if (a.secure && !a.known && !String(body.password ?? '')) X.fail(400, `${ssid} needs a password`);
+  if (a.secure && !a.known && String(body.password).length < 8) X.fail(401, `Wrong password for ${ssid}`);
+  if (ssid === currentSsid()) return { ok: true, ssid, changed: false };
+  const from = currentSsid();
+  // the adapter drops for ~3 s while it associates with the new network
+  restartingUntil = now() + 3200;
+  X.publish('network', network());
+  await X.sleep(600);
+  joined = ssid;
+  if (ssid === 'Lighthouse 6E') band = '6 GHz';
+  else if (ssid === 'Lighthouse') band = '2.4 GHz';
+  else if (ssid === 'Lighthouse 5G') band = '5 GHz';
+  if (!a.known) a.known = true;
+  setTimeout(() => X.publish('network', network()), 3300);
+  addTimeline('network', 'info', `Joined Wi-Fi network ${ssid}`, `Was on ${from} · ${a.band}, channel ${a.channel}`);
+  return { ok: true, ssid, changed: true };
+}
+
+function wifiEnabled(body: Body) {
+  const on = !!body.on;
+  if (!on && wifiOn) X.fail(409, "Wi-Fi is this PC's only connection; turning it off would take the PC offline");
+  wifiOn = on;
+  X.publish('network', network());
+  addTimeline('network', 'info', on ? 'Turned Wi-Fi on' : 'Turned Wi-Fi off');
+  return { ok: true, enabled: wifiOn };
+}
+
+function wifiPrefs(body: Body) {
+  if (body.prefer_ethernet != null) preferEthernet = !!body.prefer_ethernet;
+  return { ok: true, prefer_ethernet: preferEthernet };
+}
 
 function wol(body: Body) {
   const mac = String(body.mac ?? '').trim().toUpperCase().replace(/-/g, ':');
@@ -292,13 +410,16 @@ const appState: Record<string, AppState> = {};
 const st = (name: string) => (appState[name] ??= { paused: false, limit_bps: null });
 
 // share of S.rx / S.tx (bits/s) per app; bzminer is fixed pool chatter
-const APPS: { name: string; pid: number; rx: number; tx: number; today: number }[] = [
+// `idle`: apps that used a lot today but are quiet right now (a trickle of keep-alives)
+const APPS: { name: string; pid: number; rx: number; tx: number; today: number; idle?: boolean }[] = [
   { name: 'steam', pid: 8412, rx: 0.5, tx: 0.03, today: 9.4 * GB },
   { name: 'chrome', pid: 11240, rx: 0.17, tx: 0.12, today: 2.1 * GB },
   { name: 'OneDrive', pid: 6624, rx: 0.02, tx: 0.46, today: 1.6 * GB },
   { name: 'svchost', pid: 1432, rx: 0.09, tx: 0.02, today: 640 * MB },
   { name: 'Spotify', pid: 13020, rx: 0.06, tx: 0.01, today: 212 * MB },
   { name: 'Discord', pid: 9904, rx: 0.04, tx: 0.05, today: 168 * MB },
+  { name: 'msedge', pid: 7716, rx: 0, tx: 0, today: 1.1 * GB, idle: true },
+  { name: 'Teams', pid: 10388, rx: 0, tx: 0, today: 486 * MB, idle: true },
   { name: 'alwayson-agent', pid: 3120, rx: 0.01, tx: 0.04, today: 54 * MB },
 ];
 
@@ -306,7 +427,9 @@ function apps() {
   const list = APPS.map((a) => {
     const s = st(a.name);
     const cap = (v: number) => (s.paused ? 0 : s.limit_bps != null ? Math.min(v, s.limit_bps) : v);
-    return { name: a.name, pid: a.pid, rx_bps: Math.round(cap(S.rx * a.rx * rnd(0.85, 1.15))), tx_bps: Math.round(cap(S.tx * a.tx * rnd(0.85, 1.15))), today_bytes: Math.round(a.today), paused: s.paused, limit_bps: s.limit_bps };
+    const rx = a.idle ? rnd(0.4, 3) * 1e3 : S.rx * a.rx * rnd(0.85, 1.15);
+    const tx = a.idle ? rnd(0.3, 1.5) * 1e3 : S.tx * a.tx * rnd(0.85, 1.15);
+    return { name: a.name, pid: a.pid, rx_bps: Math.round(cap(rx)), tx_bps: Math.round(cap(tx)), today_bytes: Math.round(a.today), paused: s.paused, limit_bps: s.limit_bps };
   });
   if (S.minerOn) {
     const s = st('bzminer');
@@ -346,7 +469,11 @@ function usageNow() {
 // ------------------------------------------------------------------------------------------ routes
 
 export const routes: MockRoute[] = [
-  ['GET', /^\/network\/devices$/, () => ({ devices: devices() })],
+  ['GET', /^\/network\/devices$/, () => scan()],
+  ['GET', /^\/network\/wifi$/, () => wifiState()],
+  ['POST', /^\/network\/wifi\/connect$/, (b) => wifiConnect(b)],
+  ['POST', /^\/network\/wifi\/enabled$/, (b) => wifiEnabled(b)],
+  ['POST', /^\/network\/wifi\/prefs$/, (b) => wifiPrefs(b)],
   ['POST', /^\/network\/ping$/, (b) => ping(b)],
   ['POST', /^\/network\/dns$/, (b) => dns(b)],
   ['POST', /^\/network\/traceroute$/, (b) => traceroute(b)],
@@ -380,6 +507,7 @@ export const actions: MockAction[] = [
       if (!['2.4', '5', '6'].includes(b)) X.fail(400, 'band must be 2.4 GHz, 5 GHz or 6 GHz');
       await X.sleep(1200);
       band = `${b} GHz` as typeof band;
+      joined = null;
       X.publish('network', network());
       addTimeline('network', 'info', `Switched Wi-Fi to ${band}`, band === '6 GHz' ? 'Lighthouse 6E · channel 37' : undefined);
       return { ok: true, band };
@@ -393,6 +521,7 @@ export const actions: MockAction[] = [
     run: async (a) => {
       const name = String(a.name ?? 'Wi-Fi');
       restartingUntil = now() + 5000;
+      wifiOn = true;
       X.publish('network', network());
       setTimeout(() => X.publish('network', network()), 5200);
       addTimeline('network', 'warn', `Restarted ${name} adapter`, 'Offline for about 5 seconds');
@@ -431,10 +560,51 @@ interface DiagData {
   usual_down_mbps?: number | null;
   top_app?: string | null;
   complaint?: string | null;
+  site?: string | null;
+  site_dns_ms?: number | null;
+  site_ms?: number | null;
+  site_loss?: number | null;
+  online?: boolean | null;
+  better_network?: string | null;
+}
+
+/** Verdicts for the non-"slow" symptoms; null falls through to the slow analysis. */
+function diagnoseOther(d: DiagData): string | null {
+  const lanOk = (d.gateway_ms ?? 0) < 10 && !(d.gateway_loss ?? 0);
+  const netOk = (d.internet_ms ?? 0) < 40 && !(d.internet_loss ?? 0);
+  const better = d.better_network ? ` **${d.better_network}** is a saved network that's stronger here; joining it is one tap in Wi-Fi networks.` : '';
+  if (d.complaint === 'drop') {
+    const parts = [
+      lanOk && netOk
+        ? `**No drops in the last test.** 10 pings to your router and 10 to Cloudflare all came back (${d.gateway_ms ?? '–'} ms and ${d.internet_ms ?? '–'} ms), so the link is steady right now.`
+        : !lanOk
+          ? `**The drops are on the Wi-Fi hop.** ${d.gateway_loss ?? 0}% of pings to your router were lost; healthy Wi-Fi loses none.`
+          : `**Your Wi-Fi holds, but the line past the router stutters.** ${d.internet_loss ?? 0}% of pings to Cloudflare were lost, which points at the modem or ISP.`,
+      `Drops usually come from the signal dipping (you're at ${d.signal ?? '–'}% on ${d.band ?? 'Wi-Fi'}), from the adapter's power saving, or from the router changing channel.${better}`,
+      'If it drops again, plug into the 2.5 GbE port; it is unplugged right now and would rule Wi-Fi out entirely.',
+    ];
+    return parts.join('\n\n');
+  }
+  if (d.complaint === 'offline') {
+    if (d.online === false) return `**This PC has no network link.** Wi-Fi is off or not connected to anything, so nothing past the adapter can work.\n\nOpen **Wi-Fi networks** and join a saved network, or restart the adapter. AlwaysOn reconnects over Tailscale as soon as the PC is back online.`;
+    return lanOk && netOk
+      ? `**The internet is reachable from your PC right now.** The router answers in ${d.gateway_ms} ms, Cloudflare in ${d.internet_ms} ms, and DNS resolves in ${d.dns_ms != null ? Math.round(d.dns_ms) : '–'} ms.\n\nIf a specific app still says it's offline, it's likely that app's servers or a VPN or proxy setting. Try **Can't reach a site** with its address.`
+      : `**The PC is on Wi-Fi but can't get past the router.** ${lanOk ? 'The router answers, but Cloudflare does not' : 'Even the router barely answers'}. Restart the router or modem, or restart the Wi-Fi adapter.`;
+  }
+  if (d.complaint === 'site') {
+    const s = d.site ?? 'that site';
+    if (d.site_dns_ms == null) return `**${s} doesn't resolve.** The name lookup failed through every DNS server, so the address may be mistyped or the site may be down for everyone.\n\nThe rest of the internet works (Cloudflare answers in ${d.internet_ms ?? '–'} ms), so it isn't your connection.`;
+    if ((d.site_loss ?? 0) >= 100 || d.site_ms == null)
+      return `**${s} resolves but doesn't answer pings.** Many sites block ping, so this alone isn't proof it's down. The name resolved in ${Math.round(d.site_dns_ms)} ms and your connection is fine.\n\nIf the page still won't load, it's probably the site itself, or an ad blocker or VPN on this PC.`;
+    return `**${s} is reachable from your PC.** It resolved in ${Math.round(d.site_dns_ms)} ms and answers pings in ${Math.round(d.site_ms)} ms${d.site_loss ? ` with ${d.site_loss}% loss` : ' with no loss'}.\n\nIf it won't load in the browser, clear that site's cookies or try a private window. The network path is fine.`;
+  }
+  return null;
 }
 
 function diagnose(body: Body): string {
   const d = ((body.data ?? {}) as DiagData) || {};
+  const other = diagnoseOther(d);
+  if (other) return other;
   const parts: string[] = [];
   const down = d.down_mbps ?? null;
   const usual = d.usual_down_mbps ?? null;
@@ -466,8 +636,14 @@ const propose = (action: string, title: string, args: Record<string, unknown>, r
 
 /** Proposals for /ai/ask by topic prefix (merged by lib/mock/ext/monitor.ts). */
 export const askActions: Record<string, (body: Body) => Proposal[]> = {
-  'network.diagnose': () => {
+  'network.diagnose': (body) => {
     const out: Proposal[] = [];
+    const c = String(((body.data ?? {}) as DiagData).complaint ?? 'slow');
+    if (c === 'site') return out;
+    if (c === 'offline') {
+      if (!wifiOn) out.push(propose('network.restart_adapter', 'Restart Wi-Fi adapter', { name: 'Wi-Fi' }, 'Turns Wi-Fi back on and reconnects.', true));
+      return out;
+    }
     if (band !== '6 GHz') out.push(propose('network.wifi_band', 'Switch to 6 GHz', { band: '6 GHz' }, 'Less crowded band; about twice the link rate here.'));
     if (S.minerOn) out.push(propose('miner.pause', 'Pause miner pool traffic', {}, 'Rules out the miner as the cause. Resume any time.'));
     out.push(propose('network.restart_adapter', 'Restart Wi-Fi adapter', { name: 'Wi-Fi' }, 'Offline for about 5 seconds.', true));

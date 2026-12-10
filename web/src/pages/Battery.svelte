@@ -28,15 +28,15 @@
   import AlertsGroup from './monitor/battery/AlertsGroup.svelte';
   import { ago, hm, wearPerMonth, type ChargeOnce, type HealthHistory } from './monitor/battery/analysis';
   import { copyText } from './monitor/util';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { BatteryInfo, PerfState, SystemSample } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const sys = topic<SystemSample>('system');
   const perf = topic<PerfState & { charge_once?: ChargeOnce | null }>('perf');
@@ -261,23 +261,56 @@
   }
   const details = $derived.by(() => {
     if (!b) return [];
-    const rows: { title: string; value: string }[] = [];
-    rows.push({ title: 'Energy now', value: wh(b.energy_wh) });
-    rows.push({ title: 'Full charge capacity', value: wh(b.full_wh) });
-    rows.push({ title: 'Design capacity', value: wh(b.design_wh) });
-    const w = b.power_w ?? null;
-    if (b.state === 'charging') rows.push({ title: 'Charge rate', value: w != null ? `${w.toFixed(1)} W` : '–' });
-    else if (!b.plugged) rows.push({ title: 'Discharge rate', value: w != null ? `${w.toFixed(1)} W` : '–' });
-    else rows.push({ title: 'Charge rate', value: held ? '0 W · on hold' : '0 W' });
-    if (b.state === 'charging') rows.push({ title: target < 100 ? `Time to ${target}%` : 'Time to full', value: b.time_to_full_s ? hm(b.time_to_full_s * 1000) : 'Estimating…' });
-    else if (!b.plugged) rows.push({ title: 'Time to empty', value: b.time_to_empty_s ? hm(b.time_to_empty_s * 1000) : 'Estimating…' });
+    // only the facts not already on the page (level, rate, temperature, capacity and cycles are above)
+    const x = b as BatteryInfo & { chemistry?: string | null; serial?: string | null };
+    const rows: { title: string; value: string; mono?: boolean }[] = [];
     if (b.voltage_v != null) rows.push({ title: 'Voltage', value: `${b.voltage_v.toFixed(2)} V` });
-    if (b.temp_c != null) rows.push({ title: 'Temperature', value: tempC(b.temp_c) });
-    if (b.cycles != null) rows.push({ title: 'Cycle count', value: String(b.cycles) });
     rows.push({ title: 'Power source', value: b.plugged ? 'AC adapter' : 'Battery' });
     if (b.vendor) rows.push({ title: 'Manufacturer', value: b.vendor });
     if (b.model) rows.push({ title: 'Model', value: b.model });
+    const chem = x.chemistry ?? hh?.pack?.chemistry;
+    if (chem) rows.push({ title: 'Chemistry', value: chemistryName(chem) });
+    const serial = x.serial ?? hh?.pack?.serial;
+    if (serial) rows.push({ title: 'Serial number', value: serial, mono: true });
     return rows;
+  });
+  /** Windows battery-report codes → words */
+  function chemistryName(c: string): string {
+    const k = c.trim().toLowerCase();
+    if (k === 'lion' || k === 'li-ion' || k === 'li') return 'Lithium-ion';
+    if (k === 'lip' || k === 'lipo' || k === 'li-poly') return 'Lithium polymer';
+    if (k === 'nimh') return 'Nickel-metal hydride';
+    return c;
+  }
+
+  /** live one-liner under the large title */
+  const pageSub = $derived.by(() => {
+    if (!b) return undefined;
+    const parts: string[] = [];
+    if (health != null) parts.push(`${Math.round(health)}% health`);
+    if (b.cycles != null) parts.push(`${b.cycles} cycles`);
+    if (parts.length) return parts.join(' · ');
+    return b.vendor ?? undefined;
+  });
+
+  // hero chips: one row that scrolls sideways, faded at whichever edge has more to show
+  let chipsEl = $state<HTMLDivElement>();
+  let fadeL = $state(false);
+  let fadeR = $state(false);
+  function edges() {
+    const el = chipsEl;
+    if (!el) return;
+    fadeL = el.scrollLeft > 2;
+    fadeR = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+  }
+  $effect(() => {
+    const el = chipsEl;
+    if (!el) return;
+    const ro = new ResizeObserver(edges);
+    ro.observe(el);
+    for (const c of el.children) ro.observe(c);
+    edges();
+    return () => ro.disconnect();
   });
 
   const aiData = $derived(
@@ -303,7 +336,7 @@
   }
 </script>
 
-<Page title="Battery" subtitle={b ? (b.vendor ?? undefined) : undefined} onrefresh={refresh}>
+<Page title="Battery" subtitle={pageSub} onrefresh={refresh}>
   {#if b === null}
     <div class="empty">
       <EmptyState icon="battery" title="No battery" body="This PC runs on mains power only, so there's nothing to show here." />
@@ -327,7 +360,10 @@
             <div class="herotext">
               <h2 class="t-title3">{headline}</h2>
               <p class="t-subhead t-secondary">{detail}</p>
-              <div class="chips">
+            </div>
+          </div>
+          <div class="chipwrap" class:fl={fadeL} class:fr={fadeR}>
+            <div class="chips" bind:this={chipsEl} onscroll={edges}>
                 {#if onceActive}
                   <span class="chip once num" title="Returns to {once?.previous}% when you unplug{untilLabel ? ` or at ${untilLabel}` : ''}">
                     <Icon name="briefcase" size={13} stroke={2.2} />100% once{#if untilLabel}<span class="sep">·</span>until {untilLabel}{/if}
@@ -344,7 +380,6 @@
                     <Icon name="thermometer" size={13} stroke={2.4} />{tempC(b.temp_c)}
                   </span>
                 {/if}
-              </div>
             </div>
           </div>
         {:else}
@@ -389,7 +424,7 @@
       <HistoryCard bind:this={historyCard} {b} sample={sys.value} {limit} {target} />
 
       <!-- health -->
-      <Card title="Health" icon="battery" tint={health != null && health < 80 ? 'warn' : 'good'} meta={b && hh?.report_ms ? `Report ${ago(hh.report_ms).toLowerCase()}` : undefined}>
+      <Card title="Health" icon="battery" tint={health != null && health < 80 ? 'warn' : 'good'}>
         {#if b}
           <div class="health">
             <div>
@@ -462,14 +497,14 @@
       {#if b}
         <ListGroup header="Details" footer="Tap a row to copy it.">
           {#each details as r (r.title)}
-            <ListRow title={r.title} value={r.value} onclick={() => copy(r.title, r.value)} chevron={false} />
+            <ListRow title={r.title} value={r.value} mono={r.mono} onclick={() => copy(r.title, r.value)} chevron={false} />
           {/each}
         </ListGroup>
       {/if}
 
       <!-- alerts & automations -->
       {#if b && has('automations')}
-        <AlertsGroup baseLimit={baseLimit ?? 80} scheduleSupported={limitSupported} />
+        <AlertsGroup baseLimit={baseLimit ?? 80} scheduleSupported={limitSupported} open={params.alert ?? params.sheet} />
       {/if}
     </div>
   {/if}
@@ -542,13 +577,49 @@
   .herotext p {
     margin: 0;
   }
+  .chipwrap {
+    position: relative;
+    margin: var(--sp-3) calc(-1 * var(--card-pad, var(--sp-4))) 0;
+  }
   .chips {
     display: flex;
-    flex-wrap: wrap;
     gap: 6px;
-    margin-top: 6px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    padding: 0 var(--card-pad, var(--sp-4));
+    scroll-padding: 0 var(--card-pad, var(--sp-4));
+  }
+  .chips::-webkit-scrollbar {
+    display: none;
+  }
+  /* edge fades only where there's more to scroll to */
+  .chipwrap::before,
+  .chipwrap::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 28px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s;
+    z-index: 1;
+  }
+  .chipwrap::before {
+    left: 0;
+    background: linear-gradient(to right, var(--surface), transparent);
+  }
+  .chipwrap::after {
+    right: 0;
+    background: linear-gradient(to left, var(--surface), transparent);
+  }
+  .chipwrap.fl::before,
+  .chipwrap.fr::after {
+    opacity: 1;
   }
   .chip {
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 4px;

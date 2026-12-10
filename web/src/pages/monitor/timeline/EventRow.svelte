@@ -1,15 +1,21 @@
 <!--
-  One timeline event. Swipe right → Mark reviewed (attention events), swipe left → Explain; a full
-  swipe past the threshold commits with a haptic. Long-press / right-click opens the context menu.
-  Tap opens the detail sheet. Only transform/opacity animate.
+  One timeline event. Leading swipe → Mark reviewed (attention events). Trailing swipe: rows with a
+  quick fix reveal two buttons — [Reviewed / It's mine / Explain] [Fix] — and a full swipe runs the
+  fix (the page opens the sheet instead for hold-to-confirm fixes); rows without one keep the
+  full-swipe Explain. The parent owns which row is open (one at a time). Long-press / right-click
+  opens the context menu; tap opens the detail sheet (or closes an open row). Routine rows use a
+  regular-weight title, unreviewed problems a semibold one; details are one line (full text in the
+  sheet). Only transform/opacity animate.
 -->
 <script lang="ts">
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
   import { ago, timeOfDay } from '$lib/core/format';
   import { deviceIcon, src, type Ev } from './model';
+  import type { Fix } from './fixes';
 
   interface Props {
     e: Ev;
@@ -23,11 +29,37 @@
     first?: boolean;
     last?: boolean;
     menu: MenuItem[];
+    /** the deterministic quick fix the trailing swipe exposes */
+    fix?: Fix | null;
+    /** label for the review button when the event offers one ("It's mine") */
+    reviewLabel?: string;
+    /** trailing actions revealed (parent keeps one row open at a time) */
+    open?: boolean;
+    onopenchange?: (open: boolean) => void;
     onopen: () => void;
     onreview: () => void;
     onexplain: () => void;
+    onfix?: () => void;
   }
-  let { e, now, attention, reviewed, canExplain, highlight = false, first = false, last = false, menu, onopen, onreview, onexplain }: Props = $props();
+  let {
+    e,
+    now,
+    attention,
+    reviewed,
+    canExplain,
+    highlight = false,
+    first = false,
+    last = false,
+    menu,
+    fix = null,
+    reviewLabel,
+    open = false,
+    onopenchange,
+    onopen,
+    onreview,
+    onexplain,
+    onfix,
+  }: Props = $props();
 
   const s = $derived(src(e.source));
   const showDevice = $derived(!!e.device && !e.title.startsWith(e.device.name));
@@ -35,23 +67,59 @@
   const lvl = $derived(e.level === 'error' ? 'Problem' : e.level === 'warning' ? 'Needs attention' : '');
 
   // ------------------------------------------------------------------ swipe
+  /** leading (review) / explain full-swipe threshold */
   const COMMIT = 92;
+  /** width of one trailing action button */
+  const ACT = 78;
+
+  type Btn = { id: string; label: string; icon: IconName; run: () => void };
+  const second = $derived<Btn | null>(
+    !fix
+      ? null
+      : attention || reviewLabel
+        ? { id: 'review', label: reviewLabel ?? 'Reviewed', icon: 'check-circle', run: onreview }
+        : canExplain
+          ? { id: 'explain', label: 'Explain', icon: 'sparkle', run: onexplain }
+          : null,
+  );
+  const trail = $derived(!!fix);
+  const reveal = $derived(fix ? (second ? 2 : 1) * ACT : 0);
+
   let x = $state(0);
   let dragging = $state(false);
-  let armed = $state(false);
+  let armed = $state<'review' | 'explain' | 'fix' | null>(null);
   let sx = 0;
   let sy = 0;
+  let base = 0;
+  let lastX = 0;
+  let lastT = 0;
+  let vx = 0;
   let axis: 'x' | 'y' | null = null;
   let suppress = false;
   let width = 360;
 
   const canRight = $derived(attention);
   const canLeft = $derived(canExplain);
+  const fullAt = () => Math.max(reveal * 1.5, width * 0.5);
+
+  // follow the parent's open state when not under the finger
+  $effect(() => {
+    const target = open && trail ? -reveal : 0;
+    if (!dragging) x = target;
+  });
+
+  function setOpen(v: boolean) {
+    if (v !== open) onopenchange?.(v);
+  }
 
   function down(ev: PointerEvent) {
     if (ev.button !== 0) return;
     sx = ev.clientX;
     sy = ev.clientY;
+    base = open && trail ? -reveal : 0;
+    lastX = ev.clientX;
+    lastT = ev.timeStamp;
+    vx = 0;
     axis = null;
     width = (ev.currentTarget as HTMLElement).offsetWidth || 360;
   }
@@ -70,15 +138,22 @@
     }
     if (axis !== 'x') return;
     ev.preventDefault();
-    let nx = dx;
+    const dt = ev.timeStamp - lastT;
+    if (dt > 0) vx = vx * 0.4 + ((ev.clientX - lastX) / dt) * 0.6;
+    lastX = ev.clientX;
+    lastT = ev.timeStamp;
+
+    let nx = base + dx;
+    const max = width * 0.72;
     if (nx > 0 && !canRight) nx = rubber(nx, 200, 0.25);
-    else if (nx < 0 && !canLeft) nx = -rubber(-nx, 200, 0.25);
-    else if (Math.abs(nx) > width * 0.6) nx = Math.sign(nx) * (width * 0.6 + rubber(Math.abs(nx) - width * 0.6, width));
+    else if (nx < 0 && !trail && !canLeft) nx = -rubber(-nx, 200, 0.25);
+    else if (Math.abs(nx) > max) nx = Math.sign(nx) * (max + rubber(Math.abs(nx) - max, width));
     x = nx;
-    const nowArmed = (nx > 0 ? canRight : canLeft) && Math.abs(nx) >= COMMIT;
-    if (nowArmed !== armed) {
-      armed = nowArmed;
-      haptic(nowArmed ? 'select' : 'tick');
+
+    const next = nx > 0 ? (canRight && nx >= COMMIT ? 'review' : null) : trail ? (-nx >= fullAt() ? 'fix' : null) : canLeft && -nx >= COMMIT ? 'explain' : null;
+    if (next !== armed) {
+      armed = next;
+      haptic(next === 'fix' ? 'medium' : next ? 'select' : 'tick');
     }
   }
   function up() {
@@ -86,31 +161,47 @@
     if (!dragging) return;
     suppress = true;
     setTimeout(() => (suppress = false), 60);
+    const a = armed;
+    armed = null;
+    let stay = false;
+    if (!a && trail && x < 0) stay = vx < -0.35 || (vx < 0.35 && x < -reveal / 2);
+    x = stay ? -reveal : 0;
     dragging = false;
-    const commit = armed;
-    const dir = x > 0 ? 'right' : 'left';
-    armed = false;
-    x = 0;
-    if (!commit) return;
-    if (dir === 'right') onreview();
-    else {
+    if (stay !== open) {
+      if (stay) haptic('tick');
+      setOpen(stay);
+    }
+    if (a === 'review') onreview();
+    else if (a === 'explain') {
       haptic('light');
       onexplain();
-    }
+    } else if (a === 'fix') onfix?.();
   }
   function click() {
     if (suppress) return;
     haptic('tick');
+    if (open) return setOpen(false);
     onopen();
   }
   function key(ev: KeyboardEvent) {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
       onopen();
-    } else if ((ev.key === 'r' || ev.key === 'R') && attention) onreview();
+    } else if (ev.key === 'Escape' && open) setOpen(false);
+    else if ((ev.key === 'r' || ev.key === 'R') && attention) onreview();
+  }
+  function tapAct(b: Btn | 'fix') {
+    setOpen(false);
+    if (b === 'fix') onfix?.();
+    else {
+      haptic('light');
+      b.run();
+    }
   }
 
   const progress = $derived(Math.min(1, Math.abs(x) / COMMIT));
+  /** full-swipe: the fix label rides along with the row's edge */
+  const ride = $derived(armed === 'fix' ? Math.min(0, -(Math.abs(x) - ACT)) : 0);
 </script>
 
 <ContextMenu items={menu} title={e.rawTitle}>
@@ -121,6 +212,21 @@
           <Icon name="check-circle" size={20} stroke={2.2} />
           <span>Reviewed</span>
         </span>
+      </div>
+    {:else if x < 0 && trail && fix}
+      <div class="acts" class:danger={fix.danger} class:full={armed === 'fix'} aria-hidden={!open}>
+        {#if second}
+          <button class="act gray" tabindex={open ? 0 : -1} onclick={() => tapAct(second!)}>
+            <Icon name={second.icon} size={20} stroke={2.2} />
+            <span>{second.label}</span>
+          </button>
+        {/if}
+        <button class="act fixb" tabindex={open ? 0 : -1} aria-label={fix.label} onclick={() => tapAct('fix')}>
+          <span class="ride" style="transform:translate3d({ride}px,0,0)">
+            <Icon name={fix.icon} size={20} stroke={2.2} />
+            <span>{fix.short}</span>
+          </span>
+        </button>
       </div>
     {:else if x < 0 && canLeft}
       <div class="under accent right" aria-hidden="true">
@@ -133,11 +239,12 @@
     <div
       class="front lv-{e.level}"
       class:dragging
+      class:att={attention}
       class:reviewed={reviewed && e.level !== 'info' && e.level !== 'success'}
       style="transform:translate3d({x}px,0,0)"
       role="button"
       tabindex="0"
-      aria-label="{s.label}: {e.rawTitle}{lvl && !reviewed ? `, ${lvl}` : ''}, {when}"
+      aria-label="{s.label}: {e.rawTitle}{lvl && !reviewed ? `, ${lvl}` : ''}, {when}{fix ? `. Quick fix: ${fix.label}` : ''}"
       onpointerdown={down}
       onpointermove={move}
       onpointerup={up}
@@ -161,7 +268,7 @@
         </span>
         <span class="title">{e.title}</span>
         {#if e.detail || showDevice}
-          <span class="sub">
+          <span class="sub" title={e.detail ?? undefined}>
             {#if showDevice && e.device}
               <span class="dev" class:unknown={e.device.kind === 'unknown'}>
                 <Icon name={deviceIcon(e.device.kind)} size={12} stroke={2.2} />
@@ -229,6 +336,70 @@
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
     will-change: transform, opacity;
+  }
+  /* ---------------------------------------------------------------- trailing actions */
+  .acts {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    justify-content: flex-end;
+    background: var(--accent);
+  }
+  .acts.danger {
+    background: var(--warn);
+  }
+  .act {
+    flex: none;
+    width: 78px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 0 4px;
+    border: 0;
+    background: none;
+    color: var(--on-accent, #fff);
+    font: inherit;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    line-height: 1.15;
+    text-align: center;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity 160ms var(--ease-out);
+  }
+  .act:active {
+    opacity: 0.7;
+  }
+  .act > span,
+  .ride > span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .act.gray {
+    background: color-mix(in oklch, var(--label) 42%, var(--surface));
+    color: #fff;
+  }
+  .acts.danger .fixb {
+    color: oklch(0.22 0.03 70);
+  }
+  .acts.full .act.gray {
+    opacity: 0;
+  }
+  .ride {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    max-width: 100%;
+    will-change: transform;
+    transition: transform 220ms var(--spring-snappy, var(--ease-out));
+  }
+  .act:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: -4px;
   }
   .front {
     position: relative;
@@ -370,39 +541,50 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
+  /* 17 pt: regular for routine rows, semibold for problems still needing you */
   .title {
     font-size: var(--fs-body);
-    font-weight: var(--w-semibold);
+    font-weight: var(--w-regular, 400);
+    letter-spacing: -0.01em;
     color: var(--label);
     line-height: 1.3;
     text-wrap: pretty;
-  }
-  .reviewed .title {
-    color: var(--label-2);
-  }
-  .sub {
-    display: flex;
-    align-items: baseline;
-    flex-wrap: wrap;
-    gap: 4px 8px;
-    min-width: 0;
-  }
-  .detail {
-    min-width: 0;
-    flex: 1 1 140px;
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label-2);
-    overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
+  .front.att .title {
+    font-weight: var(--w-semibold);
+  }
+  .reviewed .title {
+    color: var(--label-2);
+  }
+  /* one line: device token + detail, ellipsised (the sheet has the full text) */
+  .sub {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .detail {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: var(--fs-subhead);
+    line-height: 1.35;
+    color: var(--label-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   /* device attribution token */
   .dev {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 70%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     align-self: center;
     display: inline-flex;
     align-items: center;
@@ -434,7 +616,8 @@
       transition: none;
     }
   }
-  :global([data-motion='reduce']) .front {
+  :global([data-motion='reduce']) .front,
+  :global([data-motion='reduce']) .ride {
     transition: none;
   }
   :global([data-motion='reduce']) .swipe.hl::after {

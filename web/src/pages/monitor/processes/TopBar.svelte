@@ -1,16 +1,20 @@
 <!--
   "Top consumers" card: the three busiest apps by the current sort metric (CPU, or memory / GPU /
   disk when sorted by those) as one stacked bar against the machine total, with an "Other" slice
-  and a legend. The headline sentence ("chrome is the busiest at 23% CPU across 11 processes") is
-  a button that filters the list to that app. Segments animate width via transform (scaleX).
+  and a one-row legend of equal-width items (value over short name). Segment colours are clearly
+  different hues whatever the accent. Below it, Headline compares apps with their own baselines
+  ("Chrome is using 4× its usual CPU…" + Ask why / End, or "Everything looks normal").
+  Segments animate width via transform (scaleX).
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { AskContext } from '$lib/core/ai';
-  import { memParts, memShort, pctShort, rateLong, sortValue, type Row, type SortKey } from './model';
+  import Headline from './Headline.svelte';
+  import { friendlyName } from './signatures';
+  import { memParts, memShort, pctShort, rateLong, sortValue, type Anomaly, type Row, type SortKey } from './model';
 
   interface Props {
     /** per-app rows (already grouped by executable) */
@@ -22,15 +26,28 @@
     scale: number | null;
     stale?: boolean;
     ai?: AskContext;
+    /** apps running above their own baseline, most unusual first */
+    unusual: { row: Row; anomaly: Anomaly }[];
+    baselined: boolean;
     /** filter the list to this app */
-    onpick: (label: string) => void;
+    onpick: (r: Row) => void;
+    onwhy: (r: Row) => void;
+    onend: (r: Row) => void;
   }
-  let { apps, sort, used, scale, stale = false, ai, onpick }: Props = $props();
+  let { apps, sort, used, scale, stale = false, ai, unusual, baselined, onpick, onwhy, onend }: Props = $props();
 
   const metric = $derived<Exclude<SortKey, 'name'>>(sort === 'name' ? 'cpu' : sort);
   const UNIT: Record<Exclude<SortKey, 'name'>, string> = { cpu: 'CPU', mem: 'memory', gpu: 'GPU', disk: 'disk' };
   const TITLE: Record<Exclude<SortKey, 'name'>, string> = { cpu: 'Top CPU users', mem: 'Top memory users', gpu: 'Top GPU users', disk: 'Top disk users' };
-  const COLORS = ['var(--accent)', 'var(--cool)', 'var(--warn)'];
+  // three clearly different hues next to whichever accent is set (--cool is blue like the default accent)
+  const VIOLET = 'oklch(var(--a-l) 0.15 300)';
+  const COLORS = $derived.by(() => {
+    const a = settings.current.accent;
+    if (a === 'graphite') return ['var(--cool)', 'var(--warn)', VIOLET];
+    if (a === 'amber' || a === 'orange') return ['var(--accent)', 'var(--cool)', VIOLET];
+    if (a === 'red' || a === 'pink') return ['var(--accent)', 'var(--cool)', 'var(--good)'];
+    return ['var(--accent)', 'var(--warn)', VIOLET];
+  });
 
   const fmt = (v: number) => (metric === 'mem' ? memShort(v) : metric === 'disk' ? rateLong(v) : pctShort(v));
 
@@ -48,8 +65,8 @@
   const other = $derived(Math.max(0, usedV - topSum));
 
   const segs = $derived([
-    ...top.map((r, i) => ({ key: r.key, label: r.label, v: sortValue(r, metric), color: COLORS[i] })),
-    { key: '_other', label: 'Other', v: other, color: 'var(--label-4)' },
+    ...top.map((r, i) => ({ key: r.key, label: friendlyName(r.name, { description: r.desc, short: true }), row: r as Row | null, v: sortValue(r, metric), color: COLORS[i] })),
+    { key: '_other', label: 'Other', row: null as Row | null, v: other, color: 'var(--label-4)' },
   ]);
   // cumulative offsets so each segment is a scaled, translated block (transform-only animation)
   const placed = $derived.by(() => {
@@ -62,7 +79,6 @@
     });
   });
 
-  const lead = $derived(top[0] ?? null);
   const hasData = $derived(apps.length > 0 && usedV > 0);
   const totalLabel = $derived(metric === 'mem' ? memParts(usedV) : null);
 </script>
@@ -90,29 +106,29 @@
       {#each segs as s (s.key)}
         {#if s.key !== '_other' || s.v > 0}
           <li>
-            <span class="dot" style="background:{s.color}"></span>
-            <span class="ll">{s.label}</span>
-            <span class="lv num">{fmt(s.v)}</span>
+            {#if s.row}
+              <button
+                class="li"
+                onclick={() => {
+                  haptic('select');
+                  onpick(s.row!);
+                }}
+                aria-label="{s.row.title}, {fmt(s.v)}. Show only {s.row.title}"
+              >
+                <span class="lv num"><span class="dot" style="background:{s.color}"></span>{fmt(s.v)}</span>
+                <span class="ll">{s.label}</span>
+              </button>
+            {:else}
+              <span class="li">
+                <span class="lv num"><span class="dot" style="background:{s.color}"></span>{fmt(s.v)}</span>
+                <span class="ll">{s.label}</span>
+              </span>
+            {/if}
           </li>
         {/if}
       {/each}
     </ul>
-    {#if lead}
-      <button
-        class="lead"
-        onclick={() => {
-          haptic('select');
-          onpick(lead.label);
-        }}
-        aria-label="Show only {lead.label}"
-      >
-        <span>
-          <strong>{lead.label}</strong> is the busiest at <span class="num">{fmt(sortValue(lead, metric))}</span>
-          {UNIT[metric]}{lead.count > 1 ? ` across ${lead.count} processes` : ''}.
-        </span>
-        <Icon name="chevron-right" size={14} stroke={2.4} />
-      </button>
-    {/if}
+    <Headline {unusual} {baselined} {onwhy} {onend} {onpick} />
   {/if}
 </Card>
 
@@ -149,65 +165,55 @@
     transition: transform 600ms var(--ease-out);
     box-shadow: inset -1.5px 0 0 var(--surface);
   }
+  /* one row of equal-width items; wraps to a second row only on very narrow screens */
   .legend {
     list-style: none;
-    margin: var(--sp-3) 0 0;
+    margin: var(--sp-2) 0 0;
     padding: 0;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px var(--sp-4);
+    grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+    gap: 0 var(--sp-2);
   }
   .legend li {
-    display: flex;
-    align-items: center;
-    gap: 7px;
     min-width: 0;
-    font-size: var(--fs-footnote);
+  }
+  .li {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    width: 100%;
+    min-height: 44px;
+    padding: 6px 0 2px;
+    text-align: left;
+    font: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button.li:active {
+    opacity: 0.6;
   }
   .dot {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     flex-shrink: 0;
   }
+  .lv {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    font-variant-numeric: tabular-nums;
+  }
   .ll {
-    flex: 1;
-    min-width: 0;
+    max-width: 100%;
+    padding-left: 14px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--label);
-  }
-  .lv {
+    font-size: var(--fs-caption1);
     color: var(--label-2);
-  }
-  .lead {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    width: 100%;
-    min-height: 44px;
-    margin: var(--sp-3) 0 calc(-1 * var(--sp-2));
-    padding: var(--sp-2) 0;
-    border-top: 0.5px solid var(--separator);
-    text-align: left;
-    font-size: var(--fs-footnote);
-    color: var(--label-2);
-    line-height: 1.35;
-    -webkit-tap-highlight-color: transparent;
-  }
-  .lead > span {
-    flex: 1;
-  }
-  .lead strong {
-    color: var(--label);
-    font-weight: var(--w-semibold);
-  }
-  .lead :global(svg) {
-    color: var(--label-4);
-    flex-shrink: 0;
-  }
-  .lead:active {
-    opacity: 0.6;
   }
 </style>

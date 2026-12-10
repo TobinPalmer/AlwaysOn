@@ -10,7 +10,7 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Button from '$lib/ui/Button.svelte';
   import BatteryChart from './BatteryChart.svelte';
-  import { LiveHistory } from '../history.svelte';
+  import { LiveHistory } from '../history.svelte.js';
   import { pref } from '../util';
   import { batteryStretchStart, classify, hm, segments, startOfToday, totals, withBattery, type BState } from './analysis';
   import type { BatteryInfo, SystemSample } from '$lib/types/system';

@@ -2,7 +2,7 @@
 // doesn't send them yet (backend gaps, see the report); the mock does, and the UI hides what's absent.
 
 import type { DiskSample, GpuInfo, SystemSample, TopProc } from '$lib/types/system';
-import type { HistPointX } from '../history.svelte';
+import type { HistPointX } from '../history.svelte.js';
 
 export interface CoreCluster {
   /** "Zen 5" / "Zen 5c" (AMD), "P-core" / "E-core" (Intel) */

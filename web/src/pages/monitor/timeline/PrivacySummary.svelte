@@ -6,21 +6,23 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { alerts } from './alerts.svelte';
+  import { alerts } from './alerts.svelte.js';
   import { deviceIcon, durationOf, PRIVACY, src, type DeviceKind, type Ev } from './model';
 
   interface Props {
     /** privacy events in the window (unmuted) */
     events: Ev[];
     window: string;
+    /** the window mid-sentence ("the last 24 hours") */
+    windowProse?: string;
     now: number;
     canAlert: boolean;
     onopen: (id: string) => void;
     onalerts: () => void;
   }
-  let { events, window, now, canAlert, onopen, onalerts }: Props = $props();
+  let { events, window, windowProse, now, canAlert, onopen, onalerts }: Props = $props();
 
   const fmtDur = (s: number) => (s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
 
@@ -64,7 +66,7 @@
     {/if}
   </header>
   {#if !rows.length}
-    <p class="none">The camera, microphone and screen weren't used in the {window.toLowerCase()}.</p>
+    <p class="none">The camera, microphone and screen weren't used in {windowProse ?? `the ${window.toLowerCase()}`}.</p>
   {:else}
     <ul class="rows">
       {#each rows as r (r.source)}

@@ -4,7 +4,7 @@
 // The real agent's `battery_w` is an absolute rate, so the direction comes from the level slope;
 // the mock's (and a future agent's) signed `battery_w` wins when present (negative = discharging).
 
-import type { HistPointX } from '../history.svelte';
+import type { HistPointX } from '../history.svelte.js';
 
 export type BState = 'charging' | 'battery' | 'ac';
 
@@ -140,6 +140,8 @@ export interface HealthHistory {
   last_calibrated_ms?: number | null;
   report_ms?: number | null;
   stats?: { window_days?: number; docked_pct?: number; time_at_full_pct?: number; avg_temp_c?: number; peak_temp_c?: number } | null;
+  /** pack identity from the Windows battery report (`powercfg /batteryreport`) */
+  pack?: { chemistry?: string | null; serial?: string | null } | null;
 }
 
 /** Wear in health-% per month (positive = losing capacity), from a least-squares fit. */

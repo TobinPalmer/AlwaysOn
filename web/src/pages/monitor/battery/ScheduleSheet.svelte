@@ -40,7 +40,7 @@
   ];
 </script>
 
-<Sheet bind:open title="Full charge in the morning" subtitle="Charges to 100% before you leave, then protects the battery again." detents={['medium', 'large']}>
+<Sheet bind:open title="Morning charge" subtitle="Charges to 100% before you leave, then protects the battery again." detents={['medium', 'large']}>
   <div class="body">
     <ListGroup header="When">
       <ListRow title="Charge to 100% from">

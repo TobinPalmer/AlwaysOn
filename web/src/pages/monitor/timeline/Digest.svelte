@@ -1,11 +1,12 @@
 <!--
   Daily digest: the page's counts (one source, passed in) + an AI summary constrained to them.
+  The three stats (Attention · Privacy · Sign-ins) are one-line, tappable filters with a pressed state.
   Clamped to a 2-line summary and 3 bullets (each links to the event it mentions) with Show more;
   the caret sits inline after the last word. After the first full view of the day it collapses to a
   single line (persisted), so the events stay above the fold.
 -->
 <script module lang="ts">
-  import { AiText } from './ai.svelte';
+  import { AiText } from './ai.svelte.js';
 
   // outlives the page: coming back doesn't re-run (or re-pay for) the digest
   const ai = new AiText();
@@ -20,7 +21,7 @@
   import { haptic } from '$lib/core/haptics';
   import { ago } from '$lib/core/format';
   import { pref } from '../util';
-  import { digestSource } from './ai.svelte';
+  import { digestSource } from './ai.svelte.js';
   import { compact, dayKey, isAttention, pl, type Ev, type Stats } from './model';
 
   interface Props {
@@ -33,7 +34,8 @@
     /** morning digest automation is on */
     morning: boolean | null;
     onopen: (id: string) => void;
-    onfilter: (id: 'all' | 'attention' | 'privacy') => void;
+    /** a stat was tapped: apply that filter (the page fires the selection haptic) */
+    onfilter: (id: 'attention' | 'privacy' | 'access') => void;
     onalerts: () => void;
   }
   let { stats, events, reviewed, aiOn, now, morning, onopen, onfilter, onalerts }: Props = $props();
@@ -45,13 +47,18 @@
   const today = $derived(dayKey(now));
   let collapsed = $state(seenPref.get() === dayKey(Date.now()));
   let more = $state(false);
-  const key = $derived(`${stats.events}/${stats.attention}/${stats.privacy}`);
+  const key = $derived(`${stats.events}/${stats.attention}/${stats.privacy}/${stats.access}`);
+  const STATS = $derived([
+    { id: 'attention' as const, n: stats.attention, label: 'Attention', a11y: `${stats.attention} ${stats.attention === 1 ? 'needs' : 'need'} attention`, warn: stats.attention > 0 },
+    { id: 'privacy' as const, n: stats.privacy, label: 'Privacy', a11y: `${pl(stats.privacy, 'camera, microphone or screen session')}`, warn: false },
+    { id: 'access' as const, n: stats.access, label: 'Sign-ins', a11y: `${pl(stats.access, 'sign-in')}`, warn: false },
+  ]);
 
   // ------------------------------------------------------------------ generate
   function question(s: Stats) {
     return [
-      `Write my PC's daily digest for the ${s.window.toLowerCase()}.`,
-      `Use ONLY these numbers, exactly as given: ${s.events} events, ${s.attention} still needing attention, ${s.privacy} camera/microphone/screen sessions.`,
+      `Write my PC's daily digest for ${s.windowProse}.`,
+      `Use ONLY these numbers, exactly as given: ${s.events} events, ${s.attention} still needing attention, ${s.privacy} camera/microphone/screen sessions, ${s.access} sign-ins.`,
       'Format: one or two short sentences, a blank line, then exactly 3 bullet lines starting with "- ".',
       'Each bullet is about one event from data.events (most important first) and ends with that event id in double brackets, e.g. [[m170]]. No headings, no other numbers.',
     ].join(' ');
@@ -65,9 +72,10 @@
     // attention first, then privacy, then the rest — capped so the prompt stays small
     const ranked = [...events].sort((a, b) => score(b) - score(a) || b.ts - a.ts).slice(0, 40);
     const data = {
-      window: s.window,
+      // prose phrase, not the UI label: the model quotes it mid-sentence ("in the last 24 hours")
+      window: s.windowProse,
       since: now - 86_400_000,
-      counts: { events: s.events, attention: s.attention, privacy: s.privacy },
+      counts: { events: s.events, attention: s.attention, privacy: s.privacy, sign_ins: s.access },
       events: ranked.map((e) => ({ ...compact(e), reviewed: reviewed(e) })),
     };
     const ok = await ai.run(digestSource(data, question(s)));
@@ -188,19 +196,13 @@
       {/if}
       <Button variant="plain" size="sm" round icon="chevron-up" label="Collapse digest" onclick={collapse} />
     {/snippet}
-    <div class="stats">
-      <button class="stat" onclick={() => onfilter('all')}>
-        <span class="sv metric">{stats.events}</span>
-        <span class="sl">Events</span>
-      </button>
-      <button class="stat" class:warn={stats.attention > 0} disabled={!stats.attention} onclick={() => onfilter('attention')}>
-        <span class="sv metric">{stats.attention}</span>
-        <span class="sl">Need attention</span>
-      </button>
-      <button class="stat" disabled={!stats.privacy} onclick={() => onfilter('privacy')}>
-        <span class="sv metric">{stats.privacy}</span>
-        <span class="sl">Camera, mic &amp; screen</span>
-      </button>
+    <div class="stats" role="group" aria-label="Filter the timeline">
+      {#each STATS as s (s.id)}
+        <button class="stat" class:warn={s.warn} class:zero={!s.n} aria-label="{s.a11y}. Show them" onclick={() => onfilter(s.id)}>
+          <span class="sv metric">{s.n}</span>
+          <span class="sl">{s.label}<Icon name="chevron-right" size={12} stroke={2.6} /></span>
+        </button>
+      {/each}
     </div>
 
     {#if aiOn}
@@ -317,33 +319,59 @@
   }
 
   /* ---------------------------------------------------------------- stats */
+  /* cells bleed 10 px so the numbers stay aligned with the card text while the pressed fill has room */
   .stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--sp-2);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--sp-1, 4px);
+    margin: -6px -10px 0;
   }
   .stat {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
-    min-height: 44px;
-    padding: 0;
+    min-height: 52px;
+    padding: 6px 10px;
     border: 0;
+    border-radius: 12px;
     background: none;
     color: inherit;
     font: inherit;
     text-align: left;
-    transition: opacity 150ms var(--ease-out);
+    cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+    transition: transform 160ms var(--ease-out);
   }
-  .stat:active:not(:disabled) {
-    opacity: 0.6;
+  /* pressed: a fill fades in under the cell (opacity only) and the cell dips */
+  .stat::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--fill);
+    opacity: 0;
+    transition: opacity 160ms var(--ease-out);
+    pointer-events: none;
   }
-  .stat:disabled {
-    cursor: default;
+  .stat:active {
+    transform: scale(0.96);
+  }
+  .stat:active::before {
+    opacity: 1;
+  }
+  @media (hover: hover) {
+    .stat:hover::before {
+      opacity: 0.6;
+    }
+  }
+  .stat:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .sv {
+    position: relative;
     font-size: var(--fs-title2, 22px);
     line-height: 1.1;
     color: var(--label);
@@ -351,10 +379,23 @@
   .stat.warn .sv {
     color: var(--warn);
   }
+  .stat.zero .sv {
+    color: var(--label-3);
+  }
   .sl {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
     font-size: var(--fs-footnote);
     color: var(--label-2);
     line-height: 1.25;
+    white-space: nowrap;
+  }
+  .sl :global(svg) {
+    flex: none;
+    color: var(--label-3);
   }
 
   /* ---------------------------------------------------------------- digest */

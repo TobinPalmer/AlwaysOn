@@ -1,6 +1,6 @@
 <!--
   A compact stat: big value over a small caption. Symbol units (% °) hug the number at full size;
-  word units (GHz, W, GB) sit after a hairline space, one step smaller.
+  word units (GHz, W, GB) sit after a thin space, a step smaller and secondary.
     <Stat label="Clock" value="4.21 GHz" />   <Stat label="Temp" value="61°" color="var(--warn)" />
 -->
 <script lang="ts">
@@ -37,10 +37,12 @@
     white-space: nowrap;
     transition: color 300ms;
   }
+  /* 0.8em + a thin space: at 0.72em with a hairline "23 W" read as "23w" */
   .u {
-    font-size: 0.72em;
+    font-size: 0.8em;
     font-weight: var(--w-semibold);
-    letter-spacing: 0;
+    letter-spacing: 0.01em;
+    color: var(--label-2);
   }
   .l {
     font-size: var(--fs-caption1);

@@ -10,18 +10,23 @@ export type RuleKey = 'low' | 'powercut';
 const isMetric = (a: Automation): a is Automation & { trigger: Extract<Automation['trigger'], { type: 'metric' }> } => a.trigger.type === 'metric';
 const alerts = (a: Automation) => a.actions.some((s) => s.action === 'alert.send');
 
-export const RULES: Record<RuleKey, { template: string; match: (a: Automation) => boolean; make: () => AutomationInput }> = {
+/** Choices offered inline on the Battery page (a value set elsewhere is added to the menu). */
+export const LOW_CHOICES = [10, 15, 20, 25];
+export const CUT_CHOICES = [5, 10, 15, 30];
+
+export const RULES: Record<RuleKey, { template: string; match: (a: Automation) => boolean; make: (v: number) => AutomationInput }> = {
   low: {
+    // the id predates the adjustable threshold; kept so existing rules are still recognised
     template: 'battery-low-20',
     match: (a) => isMetric(a) && a.trigger.path === 'system.battery.percent' && (a.trigger.op === '<' || a.trigger.op === '<=') && alerts(a),
-    make: () => ({
-      name: 'Alert when battery drops below 20%',
-      description: 'Sends an alert to your devices when the PC battery falls below 20% while unplugged.',
+    make: (pct) => ({
+      name: `Alert when battery drops below ${pct}%`,
+      description: `Sends an alert to your devices when the PC battery falls below ${pct}% while unplugged.`,
       template: 'battery-low-20',
       enabled: true,
-      trigger: { type: 'metric', path: 'system.battery.percent', op: '<', value: 20, for_s: 0 },
+      trigger: { type: 'metric', path: 'system.battery.percent', op: '<', value: pct, for_s: 0 },
       conditions: [{ type: 'power', on: 'battery' }],
-      actions: [{ action: 'alert.send', args: { title: 'PC battery below 20%', body: 'Plug it in soon — the PC is running on battery.', level: 'warning', desktop: true } }],
+      actions: [{ action: 'alert.send', args: { title: `PC battery below ${pct}%`, body: 'Plug it in soon — the PC is running on battery.', level: 'warning', desktop: true } }],
       cooldown_s: 1800,
     }),
   },
@@ -32,18 +37,48 @@ export const RULES: Record<RuleKey, { template: string; match: (a: Automation) =
       ((a.trigger.path === 'system.battery.plugged' && a.trigger.value === false) || (a.trigger.path === 'system.battery.state' && a.trigger.value === 'discharging')) &&
       (a.trigger.for_s ?? 0) >= 60 &&
       alerts(a),
-    make: () => ({
-      name: 'Alert if on battery for 10 minutes',
-      description: 'Possible power cut: alerts you when the always-on PC has been unplugged for 10 minutes.',
+    make: (min) => ({
+      name: `Alert if on battery for ${min} minutes`,
+      description: `Possible power cut: alerts you when the always-on PC has been unplugged for ${min} minutes.`,
       template: 'battery-power-cut',
       enabled: true,
-      trigger: { type: 'metric', path: 'system.battery.plugged', op: '==', value: false, for_s: 600 },
+      trigger: { type: 'metric', path: 'system.battery.plugged', op: '==', value: false, for_s: min * 60 },
       conditions: [],
-      actions: [{ action: 'alert.send', args: { title: 'PC on battery for 10 minutes', body: 'Possible power cut — the PC has been unplugged for 10 minutes.', level: 'warning' } }],
+      actions: [{ action: 'alert.send', args: { title: `PC on battery for ${min} minutes`, body: `Possible power cut — the PC has been unplugged for ${min} minutes.`, level: 'warning' } }],
       cooldown_s: 3600,
     }),
   },
 };
+
+/**
+ * The PUT body that moves an existing rule to a new threshold. Our own rules are rewritten from the
+ * template (keeping enabled); a hand-made look-alike keeps its wording, with the old number swapped
+ * for the new one in its name, description and alert text so it doesn't go stale.
+ */
+export function retune(a: Automation, key: RuleKey, v: number): Partial<AutomationInput> {
+  if (a.template === RULES[key].template) {
+    const { enabled: _enabled, ...body } = RULES[key].make(v);
+    return body;
+  }
+  if (a.trigger.type !== 'metric') return {};
+  const old = key === 'low' ? lowThreshold(a) : cutMinutes(a);
+  const re = key === 'low' ? new RegExp(`\\b${old}%`, 'g') : new RegExp(`\\b${old}(\\s?)(min|minute)`, 'g');
+  const to = key === 'low' ? `${v}%` : `${v}$1$2`;
+  const swap = (s: string | undefined) => (s == null ? s : s.replace(re, to));
+  return {
+    name: swap(a.name) ?? a.name,
+    description: swap(a.description),
+    trigger: key === 'low' ? { ...a.trigger, value: v } : { ...a.trigger, for_s: v * 60 },
+    actions: a.actions.map((s) =>
+      s.action === 'alert.send' && s.args ? { ...s, args: Object.fromEntries(Object.entries(s.args).map(([k, x]) => [k, typeof x === 'string' ? swap(x) : x])) } : s,
+    ),
+  };
+}
+
+/** The menu choices, with a value set elsewhere slotted in so it shows as checked. */
+export function choices(base: number[], current: number): number[] {
+  return base.includes(current) ? base : [...base, current].sort((x, y) => x - y);
+}
 
 /** The automation behind a rule: ours by template, else the first enabled look-alike, else any look-alike. */
 export function findRule(list: Automation[] | undefined, key: RuleKey): Automation | null {
@@ -63,7 +98,7 @@ export function lowThreshold(a: Automation | null): number {
 
 /** Minutes of a power-cut automation's `for_s`. */
 export function cutMinutes(a: Automation | null): number {
-  if (a && a.trigger.type === 'metric' && a.trigger.for_s) return Math.round(a.trigger.for_s / 60);
+  if (a && a.trigger.type === 'metric' && a.trigger.for_s) return Math.max(1, Math.round(a.trigger.for_s / 60));
   return 10;
 }
 

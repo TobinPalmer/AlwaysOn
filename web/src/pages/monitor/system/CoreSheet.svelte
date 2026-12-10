@@ -12,7 +12,7 @@
   import { pct } from '$lib/core/format';
   import { ghz } from '../util';
   import HistoryPanel from './HistoryPanel.svelte';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { COLOR, finite, localLabel, localPeriod, tone, toneColor } from './metrics';
 
   interface Props {

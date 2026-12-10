@@ -1,10 +1,12 @@
 <!--
   Process / app detail sheet (processes?pid=…). Live stats, 60 s CPU + memory sparklines
   (GET /processes/{pid}/history, falling back to samples collected while the sheet is open),
-  quick actions (Suspend/Resume, Restart, Open file location, Priority), "What is this?",
+  quick actions (Suspend/Resume, Efficiency mode, Restart, Open file location, Priority),
+  "What is this?",
   details from GET /processes/{pid} (command line, parent, start time, I/O, threads), the child
   PIDs of an app group, and a hold-to-end. Fields the agent doesn't send are simply not shown.
-  The parent owns every mutation (kill / priority / suspend / restart) so the list and the sheet
+  The hero shows the app's real icon and friendly product name, with the exe name underneath.
+  The parent owns every mutation (kill / priority / suspend / efficiency / restart) so the list and the sheet
   stay in step; this component only fetches what it displays.
 -->
 <script lang="ts" module>
@@ -12,6 +14,8 @@
     suspend: boolean;
     restart: boolean;
     priority: boolean;
+    /** POST /processes/{pid}/efficiency (gap) */
+    efficiency: boolean;
   }
 </script>
 
@@ -28,13 +32,15 @@
   import type { IconName } from '$lib/ui/icons';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { duration } from '$lib/core/format';
   import type { Proposal } from '$lib/types/ai';
   import { copyText, poll } from '../util';
+  import Switch from '$lib/ui/Switch.svelte';
   import Insight from './Insight.svelte';
+  import AppIcon from './AppIcon.svelte';
   import { signatureFor } from './signatures';
-  import { glyph, memParts, pctShort, PRIORITY_LABEL, rateLong, type Anomaly, type Baseline, type HistPoint, type ProcDetails, type ProcHistory, type Row } from './model';
+  import { times, memParts, pctShort, PRIORITY_LABEL, rateLong, type Anomaly, type Baseline, type HistPoint, type ProcDetails, type ProcHistory, type Row } from './model';
 
   interface Props {
     open?: boolean;
@@ -50,11 +56,12 @@
     onrestart: (row: Row) => void;
     onreveal: (row: Row) => void;
     onpriority: (row: Row) => void;
+    onefficiency: (row: Row, on: boolean) => void;
     /** open another process (parent / child PID) */
     onopenpid: (pid: number) => void;
     onexecuted: (p: Proposal) => void;
   }
-  let { open = $bindable(false), row, anomaly, baseline, forceAi, busy, caps, onkill, onsuspend, onrestart, onreveal, onpriority, onopenpid, onexecuted }: Props = $props();
+  let { open = $bindable(false), row, anomaly, baseline, forceAi, busy, caps, onkill, onsuspend, onrestart, onreveal, onpriority, onefficiency, onopenpid, onexecuted }: Props = $props();
 
   const key = $derived(row?.key ?? null);
   const mainPid = $derived(row?.pids[0] ?? null);
@@ -185,7 +192,6 @@
   }
 
   const sig = $derived(row ? signatureFor(row.name) : null);
-  const g = $derived(row ? glyph(row.name) : { icon: null, tint: 'neutral' });
   const start = $derived(details?.start_time_ms ?? row?.start ?? null);
   const priority = $derived(row?.priority ?? details?.priority ?? null);
   const gpu = $derived(row?.gpu ?? details?.gpu ?? null);
@@ -211,6 +217,7 @@
     const locked = !!r.prot;
     const out: QA[] = [];
     if (caps.suspend) out.push(r.suspended ? { id: 'resume', label: 'Resume', icon: 'play', run: () => onsuspend(r, false), disabled: locked } : { id: 'suspend', label: 'Suspend', icon: 'pause', run: () => onsuspend(r, true), disabled: locked });
+    if (caps.efficiency) out.push({ id: 'eco', label: 'Efficiency', sub: r.eco ? 'On' : 'Off', icon: 'leaf', run: () => onefficiency(r, !r.eco), disabled: locked });
     if (caps.restart) out.push({ id: 'restart', label: 'Restart', icon: 'restart', run: () => onrestart(r), disabled: locked || !r.exe });
     if (r.exe) out.push({ id: 'reveal', label: 'Location', icon: 'folder', run: () => onreveal(r) });
     if (caps.priority) out.push({ id: 'prio', label: 'Priority', sub: priority ? PRIORITY_LABEL[priority] : undefined, icon: 'sliders', run: () => onpriority(r), disabled: locked });
@@ -227,17 +234,20 @@
   {#if row}
     <div class="sheet">
       <div class="hero">
-        <span class="chip tint-{g.tint}">
-          {#if g.icon}<Icon name={g.icon} size={26} stroke={1.9} />{:else}<span class="initial">{row.label.charAt(0).toUpperCase()}</span>{/if}
-        </span>
+        <AppIcon name={row.name} title={row.title} inline={row.icon} size={56} />
         <div class="who">
-          <span class="nm">{sig?.title ?? row.label}</span>
+          <span class="nm">{row.title}</span>
+          {#if details?.signer || sig || (details && details.signer === null)}
+            <span class="pub">
+              {#if details?.signer}{details.signer}{:else if sig}{sig.publisher}{:else}<span class="unsigned">Unsigned</span>{/if}
+            </span>
+          {/if}
           <span class="pub">
-            {#if details?.signer}{details.signer}{:else if sig}{sig.publisher}{:else if details && details.signer === null}<span class="unsigned">Unsigned</span>{:else}{row.name}{/if}
-            · {#if row.count > 1}{row.count} processes{:else}PID <span class="mono pidv">{row.pids[0]}</span>{/if}
+            {row.name} · {#if row.count > 1}{row.count} processes{:else}PID <span class="mono pidv">{row.pids[0]}</span>{/if}
           </span>
-          {#if row.suspended || anomaly || row.prot}
+          {#if row.suspended || anomaly || row.prot || row.eco}
             <span class="badges">
+              {#if row.eco}<span class="tag eco"><Icon name="leaf" size={10} stroke={2.6} />Efficiency mode</span>{/if}
               {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
               {#if anomaly}<span class="tag unusual"><span class="adot"></span>Unusual</span>{/if}
               {#if row.prot}<span class="tag prot"><Icon name="lock" size={10} stroke={2.6} />Protected</span>{/if}
@@ -250,7 +260,8 @@
         <p class="callout" role="note">
           <span class="adot"></span>
           <span>
-            Now <strong class="num">{anomaly.kind === 'cpu' ? pctShort(row.cpu) + ' CPU' : memNow?.f(memNow.n)}</strong> — {anomaly.usual} for {row.label}.
+            {row.title} is using <strong class="num">{times(anomaly.ratio)}</strong> its usual {anomaly.kind === 'cpu' ? 'CPU' : 'memory'}: now
+            <strong class="num">{anomaly.kind === 'cpu' ? pctShort(row.cpu) : memNow?.f(memNow.n)}</strong>, {anomaly.usual}.
           </span>
         </p>
       {/if}
@@ -314,6 +325,13 @@
           />
         {/if}
         {#if priority}<ListRow title="Priority" value={PRIORITY_LABEL[priority]} onclick={row.prot || !caps.priority ? undefined : () => onpriority(row)} chevron={!row.prot && caps.priority} />{/if}
+        {#if caps.efficiency && row.eco !== null}
+          <ListRow title="Efficiency mode" subtitle={row.eco ? 'Low power, runs last when busy' : 'Windows runs it at low power, last in line'}>
+            {#snippet accessory()}
+              <Switch checked={!!row.eco} disabled={!!row.prot} label="Efficiency mode for {row.title}" tint="good" onchange={(on) => onefficiency(row, on)} />
+            {/snippet}
+          </ListRow>
+        {/if}
         {#if row.user}<ListRow title="User" value={row.user} chevron={false} />{/if}
         {#if gpu != null}<ListRow title="GPU" value={pctShort(gpu)} chevron={false} />{/if}
         {#if diskR != null || diskW != null}
@@ -353,7 +371,7 @@
       {#if row.children}
         <ListGroup header="{row.count} processes">
           {#each row.children.slice(0, 24) as c (c.key)}
-            <ListRow title={c.main ? `${c.label} (main)` : c.label} subtitle="PID {c.pids[0]}" value={pctShort(c.cpu) + ' · ' + memParts(c.mem).f(memParts(c.mem).n)} onclick={() => onopenpid(c.pids[0])} />
+            <ListRow title={c.main ? `${c.title} (main)` : c.title} subtitle="PID {c.pids[0]}" value={pctShort(c.cpu) + ' · ' + memParts(c.mem).f(memParts(c.mem).n)} onclick={() => onopenpid(c.pids[0])} />
           {/each}
         </ListGroup>
       {/if}
@@ -378,12 +396,12 @@
             full
             tone="bad"
             icon="trash"
-            label={row.count > 1 && killAll ? `Hold to end all ${row.count}` : `Hold to end ${row.label}`}
+            label={row.count > 1 && killAll ? `Hold to end all ${row.count}` : `Hold to end ${row.title}`}
             holdingLabel="Keep holding…"
             {busy}
             onconfirm={() => onkill(row, killAll && row.count > 1)}
           />
-          <p class="killnote">Unsaved work in {row.label} will be lost.</p>
+          <p class="killnote">Unsaved work in {row.title} will be lost.</p>
         </div>
       {/if}
     </div>
@@ -404,19 +422,6 @@
     display: flex;
     align-items: center;
     gap: var(--sp-4);
-  }
-  .chip {
-    width: 56px;
-    height: 56px;
-    border-radius: 14px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .initial {
-    font-family: var(--font-rounded);
-    font-weight: var(--w-bold);
-    font-size: var(--fs-title2);
   }
   .who {
     display: flex;
@@ -464,6 +469,10 @@
   .unusual {
     background: var(--warn-bg);
     color: var(--warn);
+  }
+  .eco {
+    background: var(--good-bg);
+    color: var(--good);
   }
   .prot {
     background: var(--fill);
@@ -642,30 +651,6 @@
   .cmdk {
     font-size: var(--fs-caption1);
     color: var(--label-3);
-  }
-  .tint-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .tint-good {
-    background: var(--good-bg);
-    color: var(--good);
-  }
-  .tint-warn {
-    background: var(--warn-bg);
-    color: var(--warn);
-  }
-  .tint-bad {
-    background: var(--bad-bg);
-    color: var(--bad);
-  }
-  .tint-cool {
-    background: color-mix(in oklch, var(--cool) 18%, transparent);
-    color: var(--cool);
-  }
-  .tint-neutral {
-    background: var(--fill);
-    color: var(--label-2);
   }
   .protnote {
     display: flex;

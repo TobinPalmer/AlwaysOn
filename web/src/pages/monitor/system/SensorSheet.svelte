@@ -11,11 +11,11 @@
   import Switch from '$lib/ui/Switch.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { Automation } from '$lib/types/extras';
-  import { RANGES } from '../history.svelte';
+  import { RANGES } from '../history.svelte.js';
   import HistoryPanel from './HistoryPanel.svelte';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { sensorsOf, type Sensor } from './sensors';
   import { localLabel, localPeriod, toneColor } from './metrics';
   import type { HistP } from './types';

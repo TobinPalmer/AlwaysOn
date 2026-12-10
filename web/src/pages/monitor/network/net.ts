@@ -53,7 +53,8 @@ export interface TraceResult {
 }
 
 /** ArpEntry plus the hostname/vendor the agent resolves (docs/API.md `/network/devices`). */
-export type Device = ArpEntry & { hostname?: string | null; vendor?: string | null };
+/** `first_seen_ms`: when the agent first saw this MAC on the LAN (drives the "New" badge) */
+export type Device = ArpEntry & { hostname?: string | null; vendor?: string | null; first_seen_ms?: number | null };
 
 // ------------------------------------------------------------------ formatting
 

@@ -3,6 +3,7 @@
 import { bytes } from '$lib/core/format';
 import type { IconName } from '$lib/ui/icons';
 import { LIMITS, tone, type Tone } from './metrics';
+import { friendlyName } from '../processes/signatures';
 import type { HistP, SysX } from './types';
 
 export interface Sensor {
@@ -89,7 +90,7 @@ export function thermalSummary(s: SysX) {
     gpu_power_w: s.gpu[0]?.power_w ?? null,
     fans_rpm: Object.fromEntries(s.fans.map((f) => [f.name, f.rpm])),
     cpu_usage: Math.round(s.cpu.usage),
-    top: s.top.cpu.slice(0, 5).map((p) => ({ pid: p.pid, name: p.name, cpu: p.cpu, mem: bytes(p.mem, 1) })),
-    top_gpu: (s.top.gpu ?? []).slice(0, 3).map((p) => ({ pid: p.pid, name: p.name, gpu: p.gpu })),
+    top: s.top.cpu.slice(0, 5).map((p) => ({ pid: p.pid, name: p.name, app: friendlyName(p.name, { short: true }), cpu: p.cpu, mem: bytes(p.mem, 1) })),
+    top_gpu: (s.top.gpu ?? []).slice(0, 3).map((p) => ({ pid: p.pid, name: p.name, app: friendlyName(p.name, { short: true }), gpu: p.gpu })),
   };
 }

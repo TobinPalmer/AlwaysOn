@@ -53,6 +53,7 @@ function seedTimeline(): Raw[] {
   });
   const recent: Raw[] = [
     e(2, 'ai', 'info', 'Briefing refreshed', 'gemini-3-flash · 1.4 s'),
+    e(24, 'network', 'warning', 'New device on your network: Galaxy S23', '192.168.1.84 · 5C:E9:1E:7A:22:B0 · Samsung', { data: { ip: '192.168.1.84', mac: '5C:E9:1E:7A:22:B0', vendor: 'Samsung', name: 'Galaxy S23' } }),
     e(9, 'camera', 'info', 'Camera viewed from iPhone', 'Live view · 1 min 40 s', { device: 'iPhone', data: { duration_s: 100, locked: false } }),
     e(14, 'packages', 'info', '11 updates available', 'winget 5 · apt 3 · npm 1 · Windows Update 1'),
     e(31, 'network', 'success', 'Speed test finished', '912 Mbps down · 41 Mbps up · 12 ms'),
@@ -62,10 +63,12 @@ function seedTimeline(): Raw[] {
     e(118, 'miner', 'success', 'Miner started', 'Pearl · RTX 4070 Laptop · 28.4 MH/s'),
     e(124, 'battery', 'info', 'Charge limit set to 80%', 'ASUS battery care · from Control Center', { data: { limit: 80 } }),
     e(170, 'miner', 'warning', 'Miner paused by thermal guard', 'GPU reached 83°C — resumed at 74°C after 3 min', { data: { gpu_temp_c: 83, limit_c: 83, paused_s: 180 } }),
+    e(173, 'perf', 'warning', 'CPU is thermal throttling', '97°C package · clocks held at 2.1 GHz for 4 min', { data: { cpu_temp_c: 97, clock_ghz: 2.1, duration_s: 240 } }),
     e(176, 'processes', 'info', 'Cyberpunk 2077 started', 'Steam · GPU load 98%'),
     e(240, 'perf', 'info', 'Performance mode → Balanced'),
     e(262, 'screen', 'info', 'Screen shared to iPad', '12 min · view only', { device: 'iPad', data: { duration_s: 720, locked: false } }),
     e(318, 'files', 'success', 'Received 3 files from iPhone', 'IMG_2214.HEIC, IMG_2215.HEIC, Receipt.pdf → Downloads', { device: 'iPhone' }),
+    e(352, 'system', 'warning', 'Disk almost full', 'C: · 18.4 GB free of 953 GB', { data: { drive: 'C:', free_gb: 18.4, total_gb: 953 } }),
     e(380, 'power', 'info', 'Woke from sleep', 'Lid opened · slept 7 h 12 min'),
     e(381, 'network', 'success', 'Wi-Fi reconnected', 'Lighthouse 5G · 6 GHz'),
     e(822, 'power', 'info', 'Went to sleep', 'Lid closed'),
@@ -83,6 +86,7 @@ function seedTimeline(): Raw[] {
     e(1700, 'reliability', 'warning', 'File Explorer stopped responding', 'explorer.exe · restarted automatically', { data: { module: 'shell32.dll' } }),
     e(1760, 'ai', 'info', 'Fan curve suggested', 'Quieter CPU curve for Balanced · applied'),
     e(1905, 'perf', 'info', 'Performance mode → Turbo', 'From Control Center'),
+    e(1990, 'miner', 'error', 'Miner crashed', 'pearl-miner.exe exited with 0xC0000005 · auto-restart is off', { data: { exit_code: '0xC0000005', process: 'pearl-miner.exe' } }),
     e(2040, 'miner', 'success', 'Miner started', 'Scheduled · idle for 20 min'),
     e(2220, 'battery', 'warning', 'Battery below 20%', 'Unplugged · about 35 min left'),
     e(2232, 'power', 'success', 'Charger connected', '240 W · ASUS'),
@@ -133,8 +137,8 @@ function timeline(): Raw[] {
   return tl;
 }
 
-export function addTimeline(source: string, level: string, title: string, detail?: string) {
-  const entry: Raw = { id: `m${tlId++}`, ts: now(), source, level, title, detail };
+export function addTimeline(source: string, level: string, title: string, detail?: string, data?: Record<string, unknown>) {
+  const entry: Raw = { id: `m${tlId++}`, ts: now(), source, level, title, detail, ...(data ? { data } : {}) };
   timeline().unshift(entry);
   X.publish('timeline', entry);
 }
@@ -198,6 +202,12 @@ type Ctx = {
 
 const isBad = (l?: string) => l === 'warning' || l === 'warn' || l === 'error';
 
+/** The window as a mid-sentence phrase: the page sends "the last 24 hours"; tolerate a UI label too. */
+const prose = (w?: string) => {
+  const s = (w ?? 'the last 24 hours').trim();
+  return /^the\b/i.test(s) ? s[0].toLowerCase() + s.slice(1) : `the ${s.toLowerCase().replace(/\b24 h\b/, '24 hours')}`;
+};
+
 /** Digest built from the counts and events the page passes in (never recomputed here). */
 function digestFrom(c: Ctx): string {
   const n = c.counts ?? {};
@@ -222,8 +232,8 @@ function digestFrom(c: Ctx): string {
     if (!picks.some((p) => p.includes(`[[${e.id}]]`))) picks.push(`- **${e.title}**${e.detail ? ` — ${e.detail}` : ''}. [[${e.id}]]`);
   }
   const lead = att
-    ? `**${events} events** in the ${c.window ?? 'last 24 h'}; **${att} still need${att === 1 ? 's' : ''} you**${priv ? `, and the camera or mic was used ${priv}×` : ''}.`
-    : `A quiet stretch — **${events} events** in the ${c.window ?? 'last 24 h'} and nothing that needs you${priv ? `; the camera or mic was used ${priv}×` : ''}.`;
+    ? `**${events} events** in ${prose(c.window)}; **${att} still need${att === 1 ? 's' : ''} you**${priv ? `, and the camera or mic was used ${priv}×` : ''}.`
+    : `A quiet stretch — **${events} events** in ${prose(c.window)} and nothing that needs you${priv ? `; the camera or mic was used ${priv}×` : ''}.`;
   return [lead, '', ...picks.slice(0, 3)].join('\n');
 }
 
@@ -232,7 +242,7 @@ function legacyDigest(hours: number): string {
   const since = now() - hours * 3600e3;
   const es = timeline().filter((e) => e.ts > since);
   return digestFrom({
-    window: `last ${hours} h`,
+    window: `the last ${hours} hours`,
     counts: { events: es.length, attention: es.filter((e) => isBad(e.level) && !e.acked).length, privacy: es.filter((e) => ['camera', 'mic', 'screen'].includes(e.source)).length },
     events: es.filter((e) => isBad(e.level)),
   });
@@ -458,4 +468,53 @@ export const actions: MockAction[] = [
     },
   },
   { id: 'timeline.digest.send', title: 'Send the daily digest to your devices', args: { hours: 'number?' }, dangerous: false, run: ok },
+
+  // quick fixes from the timeline (packages.upgrade is real; the rest are gaps — see the header)
+  {
+    id: 'packages.upgrade',
+    title: 'Upgrade packages',
+    args: { manager: 'string', ids: 'string[]?' },
+    dangerous: false,
+    run: (a) => {
+      const ids = Array.isArray(a.ids) ? (a.ids as string[]) : [];
+      const winup = a.manager === 'winupdate';
+      const what = ids.join(', ') || (winup ? 'Windows updates' : `${a.manager} updates`);
+      addTimeline('packages', 'info', winup ? 'Retrying Windows Update' : `Upgrading ${what}`, winup ? `${what} · downloading 412 MB` : String(a.manager));
+      setTimeout(() => addTimeline('packages', 'success', `Installed ${what}`, winup ? 'Windows Update · restart to finish' : String(a.manager)), 5200);
+      return { job: `j${Date.now().toString(36)}` };
+    },
+  },
+  {
+    id: 'pairing.block',
+    title: 'Block pairing from an address',
+    args: { ip: 'string' },
+    dangerous: false,
+    run: (a) => (addTimeline('auth', 'info', `Blocked ${a.ip}`, 'Pairing requests from it are ignored'), ok()),
+  },
+  {
+    id: 'pairing.revoke_codes',
+    title: 'Revoke pairing codes',
+    args: null,
+    dangerous: false,
+    run: () => (addTimeline('auth', 'info', 'Pairing codes revoked', 'Codes shown on the PC no longer work · paired devices stay signed in'), { ok: true, revoked: 1 }),
+  },
+  {
+    id: 'driver.rollback',
+    title: 'Roll back a driver',
+    args: { module: 'string', vendor: 'string?' },
+    dangerous: true,
+    run: async (a) => {
+      await new Promise((r) => setTimeout(r, 1400));
+      const v = a.vendor ? `${a.vendor} ` : '';
+      addTimeline('reliability', 'success', `${v}driver rolled back`, `566.14 → 565.90 · ${a.module || 'display driver'} · display restarted`);
+      return { ok: true, from: '566.14', to: '565.90' };
+    },
+  },
+  {
+    id: 'network.block_device',
+    title: 'Block a device on your network',
+    args: { mac: 'string?', ip: 'string?', name: 'string?' },
+    dangerous: false,
+    run: (a) => (addTimeline('network', 'info', `Blocked ${a.name ?? a.ip ?? a.mac}`, [a.ip, a.mac].filter(Boolean).join(' · ') || undefined), ok()),
+  },
 ];

@@ -1,5 +1,6 @@
 <!--
-  Speed test card. Idle: one compact row with the last result (912 ↓ · 41 ↑ · 12 ms, "31 min ago"),
+  Speed test card. Idle: one compact row with the last result (912 ↓ · 41 ↑ · 12 ms; "Mbps · Cloudflare"; the
+  time sits once, in the header meta),
   a 20-result trend and a "vs usual" verdict, plus Run test. Running (and for a while after): the
   gauge springs in with live ping/down/up and a Cancel button. History sheet lists every result
   and holds the nightly-test switch.
@@ -17,7 +18,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import SpeedGauge from '../SpeedGauge.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ago, dayDate, timeOfDay } from '$lib/core/format';
   import type { SpeedState } from '$lib/types/system';
@@ -34,6 +35,9 @@
     ondiagnose?: () => void;
   }
   let { speed, online, autostart = false, scheduled = null, onschedule, ondiagnose }: Props = $props();
+
+  /** "Cloudflare SJC (San Jose)" → "Cloudflare": the provider is enough on the idle row */
+  const shortServer = (s: string) => s.split(/\s+[(·–-]|\s+[A-Z]{3}\b/)[0].trim() || s;
 
   // ------------------------------------------------------------------ history
   let hist = $state<SpeedResult[]>([]);
@@ -238,7 +242,8 @@
             <span class="sep" aria-hidden="true">·</span>
             <span class="n"><b class="metric">{Math.round(last.ping_ms)}</b><small>ms</small></span>
           </div>
-          <span class="sub">Mbps · {ago(last.ts)}{last.server ? ` · ${last.server}` : ''}</span>
+          <!-- time lives in the card header; the full server name in the history sheet -->
+          <span class="sub" title={last.server ?? undefined}>Mbps{last.server ? ` · ${shortServer(last.server)}` : ''}</span>
         {:else if !histLoaded}
           <Skeleton w="70%" h="26px" />
           <Skeleton w="45%" h="13px" />

@@ -9,9 +9,9 @@
 <script lang="ts">
   import { fade } from 'svelte/transition';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { niceMax } from '$lib/ui/chart';
-  import type { HistPointX } from '../history.svelte';
+  import type { HistPointX } from '../history.svelte.js';
   import type { BState, Seg } from './analysis';
 
   interface Props {

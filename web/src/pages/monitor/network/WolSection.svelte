@@ -2,7 +2,8 @@
   Wake on LAN: saved devices (swipe to delete with Undo, Edit mode, long-press menu, tap to edit) with a
   wake flow that confirms the device came up (pings it until it answers, with a live progress state),
   `network?wake=<mac>` deep link that wakes on open + "Copy Shortcut link", and the devices discovered
-  on this network (hostname/vendor from /network/devices with a vendor glyph) — tap one to save it.
+  on this network (hostname/vendor from /network/devices with a vendor glyph, "New" when first seen in the
+  last 24 h) — one tap saves it as a Wake on LAN target, with Undo (edit it from the saved row).
   Data: GET /network/devices, POST /network/wol {mac}, POST /network/ping {host,count:1}.
 -->
 <script lang="ts">
@@ -13,12 +14,13 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import Badge from '$lib/ui/Badge.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { transport } from '$lib/core/transport';
-  import { hrefFor } from '$lib/router/router.svelte';
+  import { hrefFor } from '$lib/router/router.svelte.js';
   import type { PingResult } from '$lib/types/system';
   import { copyText, pref } from '../util';
   import WolRow from './WolRow.svelte';
@@ -78,6 +80,18 @@
     if (virt(d)) return 'Virtual adapter';
     if (v === 'Private') return 'Private device';
     return v ? `${shortVendor(v)} device` : 'Unknown device';
+  }
+  const NEW_MS = 24 * 3600e3;
+  const isNew = (d: Device) => d.first_seen_ms != null && Date.now() - d.first_seen_ms < NEW_MS && d.ip !== gateway;
+  const newCount = $derived(discovered.filter(isNew).length);
+  // one tap: save it straight away (name from hostname/vendor), Undo in the toast, edit from the saved row
+  function quickAdd(d: Device) {
+    const mac = normMac(d.mac);
+    if (saved.some((s) => normMac(s.mac) === mac)) return;
+    const entry: Saved = { name: devTitle(d), mac, ip: d.ip || null, vendor: vendorOf(d) };
+    persist([...saved, entry]);
+    haptic('success');
+    toast.undo(`Added ${entry.name} to Wake on LAN`, () => persist(saved.filter((s) => normMac(s.mac) !== mac)));
   }
   function devSub(d: Device) {
     const v = vendorOf(d);
@@ -340,20 +354,32 @@
   {/each}
 </ListGroup>
 
-<ListGroup header="On this network" footer={discovered.length ? 'Tap a device to save it for Wake on LAN.' : undefined}>
+<ListGroup
+  header="On this network"
+  footer={discovered.length
+    ? `Tap a device to add it to Wake on LAN.${newCount ? ' New devices are also posted to Timeline.' : ''}`
+    : undefined}
+>
   {#snippet action()}
     <Button variant="plain" size="sm" icon="refresh" loading={scanning && devLoaded} onclick={() => load()}>Rescan</Button>
   {/snippet}
   {#if !devLoaded}
     {#each [0, 1, 2] as k (k)}<ListRow title=" "><Skeleton w="55%" h="14px" /></ListRow>{/each}
   {:else if devFailed}
-    <ListRow title="Couldn't scan the network" subtitle="Pull down or tap Rescan to try again" icon="warning" iconTint="warn" />
+    <ListRow title="Couldn't scan the network" subtitle="Tap to try again" icon="warning" iconTint="warn" onclick={() => load()} />
   {:else if !discovered.length}
     <ListRow title="No other devices seen yet" subtitle="Devices appear after they talk on the network" icon="devices" iconTint="neutral" />
   {:else}
     {#each discovered as d (d.mac)}
       {@const g = d.ip === gateway ? { icon: 'router' as const, tint: 'accent' as const } : deviceGlyph(d.hostname, vendorOf(d), d.iface)}
-      <ListRow title={devTitle(d)} subtitle={devSub(d)} icon={g.icon} iconTint={g.tint} onclick={() => openAdd(d)} />
+      <ListRow title={devTitle(d)} subtitle={devSub(d)} icon={g.icon} iconTint={g.tint} onclick={() => quickAdd(d)}>
+        {#snippet accessory()}
+          <span class="devacc">
+            {#if isNew(d)}<Badge tone="accent">New</Badge>{/if}
+            <span class="plus" aria-hidden="true"><Icon name="plus" size={15} stroke={2.6} /></span>
+          </span>
+        {/snippet}
+      </ListRow>
     {/each}
   {/if}
 </ListGroup>
@@ -442,6 +468,20 @@
       opacity: 0;
       transform: scale(0.6);
     }
+  }
+  .devacc {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .plus {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .sheet {
     display: flex;

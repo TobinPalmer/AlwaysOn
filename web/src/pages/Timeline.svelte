@@ -2,12 +2,18 @@
   Timeline: everything the agent noticed, newest first, grouped by day — camera / mic / screen,
   sign-ins, crashes, miner runs, updates, power, network, apps and the assistant.
   Every count on the page (subtitle, chip badge, digest stats, AI prompt) comes from one `stats()`
-  over the last 24 h. Rows: tap → detail sheet, swipe right → Mark reviewed, swipe left → Explain,
-  long-press → menu (Copy, Open page, Explain, Mute). Search (`q`), date jump (`before`), infinite
-  scroll (`before` = oldest loaded). Deep links: ?id= (open event), &explain=1, ?filter=, ?q=,
-  ?date=YYYY-MM-DD, ?sheet=calendar|alerts.
+  over the last 24 h; the digest's Attention / Privacy / Sign-ins stats are tappable filters.
+  Problems get deterministic quick fixes (monitor/timeline/fixes.ts — no AI needed): in the sheet,
+  in the long-press menu and as the row's trailing swipe ([Reviewed] [Fix]; a full swipe runs the
+  fix, or opens the sheet for hold-to-confirm ones). Rows: tap → detail sheet, swipe right → Mark
+  reviewed, long-press → menu (fix, Copy, Open page, Explain, Mute). Search (`q`), date jump
+  (`before`), infinite scroll (`before` = oldest loaded).
+  Deep links: ?id= (open event, e.g. ?id=m2580 Windows Update failed, m1096 blue screen, m24 new
+  device), &explain=1, ?filter=attention|privacy|access|reliability|miner|updates|power|network|apps|ai,
+  ?q=, ?date=YYYY-MM-DD, ?sheet=calendar|alerts.
   Data: GET /timeline?limit&since&before&source&level&q, topic `timeline`; gaps (degrade quietly):
-  /timeline/ack, /timeline/{id}, /timeline/days, /timeline/mutes, /ai/explain-event.
+  /timeline/ack, /timeline/{id}, /timeline/days, /timeline/mutes, /ai/explain-event, and the fix
+  actions listed in fixes.ts (reported as "not available on this PC yet").
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -18,27 +24,29 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import SearchField from '$lib/ui/SearchField.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import { on } from '$lib/core/live.svelte';
+  import { on } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
+  import { runAction } from '$lib/core/actions';
   import { getTimeline, type TimelineQuery } from '$lib/core/timeline';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { dayDate } from '$lib/core/format';
   import type { TimelineEntry } from '$lib/types/core';
   import type { PageProps } from '$lib/router/routes';
-  import { copyText } from './monitor/util';
+  import { copyText, pref } from './monitor/util';
   import EventRow from './monitor/timeline/EventRow.svelte';
   import EventSheet from './monitor/timeline/EventSheet.svelte';
   import CalendarSheet from './monitor/timeline/CalendarSheet.svelte';
   import AlertsSheet from './monitor/timeline/AlertsSheet.svelte';
   import Digest from './monitor/timeline/Digest.svelte';
   import PrivacySummary from './monitor/timeline/PrivacySummary.svelte';
-  import { alerts } from './monitor/timeline/alerts.svelte';
-  import { reviews, mutes } from './monitor/timeline/store.svelte';
+  import { alerts } from './monitor/timeline/alerts.svelte.js';
+  import { reviews, mutes } from './monitor/timeline/store.svelte.js';
   import { CATS, PRIVACY, catOf, isAttention, kindKey, norm, pl, src, startOfDay, stats, type Ev } from './monitor/timeline/model';
+  import { fixesFor, primaryFix, type Fix } from './monitor/timeline/fixes';
 
   let { params }: PageProps = $props();
 
@@ -206,6 +214,33 @@
     document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest<HTMLElement>('[data-page-scroller]')?.scrollTo?.({ top: 0 });
   }
 
+  // chip row: fade only the edge(s) that can still scroll; keep the selected chip in view
+  let chipsEl = $state<HTMLElement>();
+  let fadeL = $state(false);
+  let fadeR = $state(false);
+  function chipEdges() {
+    const el = chipsEl;
+    if (!el) return;
+    fadeL = el.scrollLeft > 2;
+    fadeR = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+  }
+  $effect(() => {
+    const el = chipsEl;
+    if (!el) return;
+    chipEdges();
+    const ro = new ResizeObserver(chipEdges);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  $effect(() => {
+    void chips.length;
+    const id = filter;
+    requestAnimationFrame(() => {
+      chipEdges();
+      chipsEl?.querySelector<HTMLElement>(`[data-chip="${id}"]`)?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: settings.reducedMotion ? 'auto' : 'smooth' });
+    });
+  });
+
   // ------------------------------------------------------------------ visible list
   const attList = $derived(dayVis.filter((e) => needsReview(e) && textMatch(e, q)));
   const visible = $derived(filter === 'attention' ? attList : entries.filter((e) => !mutes.muted(e)));
@@ -327,15 +362,86 @@
     nav.push(s.to);
   }
 
-  function menuFor(e: Ev): MenuItem[] {
+  function menuFor(e: Ev, fx: Fix[]): MenuItem[] {
     const s = src(e.source);
+    const p = primaryFix(fx);
+    const mine = fx.find((f) => f.run.kind === 'review');
     return [
-      ...(needsReview(e) ? [{ label: 'Mark reviewed', icon: 'check-circle' as const, run: () => review(e) }] : []),
+      // dangerous fixes go through the sheet's hold-to-confirm
+      ...(p ? [{ label: p.danger ? `${p.label}…` : p.label, icon: p.icon, run: () => (p.danger ? openEvent(e.id) : runFix(e, p)) }] : []),
+      ...(needsReview(e) ? [{ label: mine ? mine.label : 'Mark reviewed', icon: 'check-circle' as const, run: () => review(e) }] : []),
       ...(aiOn ? [{ label: 'Explain', icon: 'sparkle' as const, run: () => openEvent(e.id, true) }] : []),
       { label: 'Copy', icon: 'copy', run: () => copy(e) },
       ...(s.to && s.open ? [{ label: s.open, icon: 'external' as const, run: () => openPage(e) }] : []),
       { label: 'Mute this kind of event', icon: 'bell-off', destructive: true, run: () => mute(e) },
     ];
+  }
+
+  // ------------------------------------------------------------------ quick fixes (deterministic, see fixes.ts)
+  let busyFix = $state<string | null>(null);
+  /** the one row whose trailing actions are revealed */
+  let openRow = $state<string | null>(null);
+  const wolPref = pref<{ name: string; mac: string; ip?: string | null; vendor?: string | null }[]>('network.wol', []);
+  const sheetFixes = $derived(sheetEv ? fixesFor(sheetEv) : []);
+
+  const isGap = (err: unknown) => err instanceof ApiError && (err.status === 404 || err.status === 501 || err.code === 'not_found' || err.unsupported);
+
+  async function runFix(e: Ev, f: Fix) {
+    openRow = null;
+    const r = f.run;
+    if (r.kind === 'nav') {
+      haptic('tick');
+      sheetOpen = false;
+      nav.push(r.to, r.params);
+      return;
+    }
+    if (r.kind === 'review') return review(e);
+    if (r.kind === 'wol') {
+      const list = wolPref.get();
+      if (!list.some((d) => d.mac.toUpperCase() === r.mac.toUpperCase())) wolPref.set([...list, { name: r.name, mac: r.mac, ip: r.ip, vendor: r.vendor }]);
+      reviews.mark([e.id]);
+      haptic('success');
+      toast.success(f.done ?? 'Added to Wake on LAN', { icon: 'power', detail: 'Marked reviewed · wake it from Network', action: { label: 'Open', run: () => nav.push('network') } });
+      return;
+    }
+    if (busyFix) return;
+    busyFix = f.id;
+    try {
+      await runAction(r.action, r.args ?? {}, { silent: true });
+      const marked = needsReview(e);
+      if (marked) reviews.mark([e.id]);
+      haptic('success');
+      toast.success(f.done ?? f.label, { icon: f.icon, detail: marked ? 'Marked reviewed' : undefined });
+      if (sheetEv?.id === e.id) sheetOpen = false;
+    } catch (err) {
+      if (isGap(err)) {
+        haptic('warning');
+        toast.warning(`${f.label} isn't available on this PC yet`, { detail: 'Update the AlwaysOn agent to use it.' });
+      } else {
+        haptic('error');
+        toast.error(err);
+      }
+    } finally {
+      busyFix = null;
+    }
+  }
+  // a touch anywhere outside the open row closes it (like iOS lists)
+  $effect(() => {
+    const id = openRow;
+    if (!id) return;
+    const close = (ev: PointerEvent) => {
+      if (!(ev.target as Element | null)?.closest?.(`#ev-${CSS.escape(id)}`)) openRow = null;
+    };
+    document.addEventListener('pointerdown', close, true);
+    return () => document.removeEventListener('pointerdown', close, true);
+  });
+  /** row swipe / swipe button: dangerous fixes open the sheet (hold-to-confirm) instead of running */
+  function swipeFix(e: Ev, f: Fix) {
+    if (f.danger) {
+      haptic('light');
+      openRow = null;
+      void openEvent(e.id);
+    } else void runFix(e, f);
   }
 
   function toggleSearch() {
@@ -368,9 +474,9 @@
       </div>
     {/if}
     {#if chips.length > 1}
-      <div class="chips" role="tablist" aria-label="Filter events">
+      <div class="chips" class:fl={fadeL} class:fr={fadeR} role="tablist" aria-label="Filter events" bind:this={chipsEl} onscroll={chipEdges}>
         {#each chips as c (c.id)}
-          <button class="chip" class:on={filter === c.id} class:att={c.id === 'attention'} role="tab" aria-selected={filter === c.id} onclick={() => setFilter(c.id)}>
+          <button class="chip" class:on={filter === c.id} class:att={c.id === 'attention'} data-chip={c.id} role="tab" aria-selected={filter === c.id} onclick={() => setFilter(c.id)}>
             <span class="pill">
               {#if c.id === 'attention'}<Icon name="warning" size={14} stroke={2.2} />{/if}
               {c.label}
@@ -399,7 +505,7 @@
     {/if}
 
     {#if filter === 'privacy' && dayLoaded && anchor == null}
-      <PrivacySummary events={dayVis.filter((e) => PRIVACY.includes(e.source))} window={st.window} {now} canAlert={autoOn} onopen={(id) => openEvent(id)} onalerts={() => (alertsOpen = true)} />
+      <PrivacySummary events={dayVis.filter((e) => PRIVACY.includes(e.source))} window={st.window} windowProse={st.windowProse} {now} canAlert={autoOn} onopen={(id) => openEvent(id)} onalerts={() => (alertsOpen = true)} />
     {/if}
 
     {#if filter === 'attention' && dayLoaded && attList.length}
@@ -407,7 +513,7 @@
         <span class="ai" aria-hidden="true"><Icon name="warning" size={18} stroke={2.2} /></span>
         <span class="at">
           <strong class="num">{st.attention} {needWord(st.attention)} attention</strong>
-          <span class="t-secondary">{st.window} · swipe right on one to review it</span>
+          <span class="t-secondary">{st.window} · swipe a row for its fix</span>
         </span>
         <span class="ab"><Button variant="filled" size="sm" icon="check" onclick={markAll}>Mark all reviewed</Button></span>
       </div>
@@ -432,7 +538,7 @@
       </EmptyState>
     {:else if !visible.length}
       {#if filter === 'attention'}
-        <EmptyState icon="check-circle" tone="good" title="All caught up" body="Nothing in the {st.window.toLowerCase()} needs you. New warnings and problems will show up here.">
+        <EmptyState icon="check-circle" tone="good" title="All caught up" body="Nothing in {st.windowProse} needs you. New warnings and problems will show up here.">
           {#snippet action()}<Button variant="tinted" onclick={() => setFilter('all')}>Show everything</Button>{/snippet}
         </EmptyState>
       {:else if q}
@@ -452,6 +558,8 @@
           </div>
           <ol class="rows surface">
             {#each g.items as e, i (e.id)}
+              {@const fx = fixesFor(e)}
+              {@const mine = fx.find((f) => f.run.kind === 'review')}
               <li class:fresh={e.fresh}>
                 <EventRow
                   {e}
@@ -462,10 +570,18 @@
                   highlight={hl === e.id}
                   first={i === 0}
                   last={i === g.items.length - 1}
-                  menu={menuFor(e)}
+                  menu={menuFor(e, fx)}
+                  fix={primaryFix(fx)}
+                  reviewLabel={mine && needsReview(e) ? mine.short : undefined}
+                  open={openRow === e.id}
+                  onopenchange={(v) => (openRow = v ? e.id : openRow === e.id ? null : openRow)}
                   onopen={() => openEvent(e.id)}
                   onreview={() => review(e)}
                   onexplain={() => openEvent(e.id, true)}
+                  onfix={() => {
+                    const p = primaryFix(fx);
+                    if (p) swipeFix(e, p);
+                  }}
                 />
               </li>
             {/each}
@@ -491,7 +607,7 @@
     {#if mutedCount && listLoaded}
       <button class="muted" onclick={() => (haptic('tick'), (alertsOpen = true))}>
         <Icon name="bell-off" size={14} stroke={2.2} />
-        {pl(mutedCount, 'muted event')} hidden from the {st.window.toLowerCase()} · Manage
+        {pl(mutedCount, 'muted event')} hidden from {st.windowProse} · Manage
       </button>
     {/if}
   </div>
@@ -515,6 +631,9 @@
   oncopy={() => sheetEv && copy(sheetEv)}
   onpage={() => sheetEv && openPage(sheetEv)}
   onjump={(id) => openEvent(id)}
+  fixes={sheetFixes}
+  busy={busyFix}
+  onfix={(f) => sheetEv && runFix(sheetEv, f)}
 />
 <CalendarSheet bind:open={calOpen} value={anchor} {now} onpick={pickDay} />
 <AlertsSheet bind:open={alertsOpen} {aiOn} {now} />
@@ -532,15 +651,26 @@
   .search {
     padding-bottom: var(--sp-1, 4px);
   }
+  /* edge fade only on the side(s) that can scroll, so a cut-off chip reads as "more this way" */
   .chips {
+    --fl: 0px;
+    --fr: 0px;
     display: flex;
     gap: var(--sp-2);
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin-r)) 0 calc(-1 * var(--margin));
     padding: 0 var(--margin-r) 0 var(--margin);
-    scroll-padding-inline: var(--margin);
-    mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
+    scroll-padding-inline: calc(var(--margin) + 24px) calc(var(--margin-r) + 24px);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+  }
+  .chips.fl {
+    --fl: 36px;
+  }
+  .chips.fr {
+    --fr: 48px;
   }
   .chips::-webkit-scrollbar {
     display: none;

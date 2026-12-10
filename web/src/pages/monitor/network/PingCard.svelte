@@ -1,6 +1,8 @@
 <!--
   Ping tool. Continuous (default): one ping a second for 30 s with a live latency/jitter strip and
-  packet loss; Once: a 6-ping burst. Quick targets are 44px chips. Under the result: DNS lookup
+  packet loss; Once: a 6-ping burst. Targets are one single-line segmented control (Router /
+  1.1.1.1 / Google / Custom); Custom focuses the host field, and typing a host selects it. Under the
+  result: DNS lookup
   timing per resolver and a traceroute sheet.
   Data: POST /network/ping {host,count}, POST /network/dns {host}, POST /network/traceroute {host}.
 -->
@@ -30,13 +32,37 @@
   const WINDOW = 30;
   let mode = $state<'live' | 'once'>('live');
   let host = $state('1.1.1.1');
-  const quick = $derived(
-    [
-      { label: 'Cloudflare', host: '1.1.1.1', icon: 'cloud' as const },
-      { label: 'Google', host: 'google.com', icon: 'globe' as const },
-      ...(gateway ? [{ label: 'Router', host: gateway, icon: 'router' as const }] : []),
-    ],
-  );
+  type Pick = 'router' | 'cf' | 'google' | 'custom';
+  const presets = $derived<Record<Exclude<Pick, 'custom'>, string | null>>({ router: gateway, cf: '1.1.1.1', google: 'google.com' });
+  const targetOpts = $derived<{ value: Pick; label: string }[]>([
+    ...(gateway ? [{ value: 'router' as const, label: 'Router' }] : []),
+    { value: 'cf', label: '1.1.1.1' },
+    { value: 'google', label: 'Google' },
+    { value: 'custom', label: 'Custom' },
+  ]);
+  let customPick = $state(false);
+  let field = $state<HTMLInputElement | null>(null);
+  const pick = $derived.by<Pick>(() => {
+    if (customPick) return 'custom';
+    const h = host.trim();
+    for (const k of ['router', 'cf', 'google'] as const) if (presets[k] && presets[k] === h) return k;
+    return 'custom';
+  });
+  function choose(v: Pick) {
+    if (v === 'custom') {
+      customPick = true;
+      stop();
+      host = '';
+      // focus after the segmented thumb starts moving so the keyboard doesn't fight the animation
+      requestAnimationFrame(() => field?.focus());
+      return;
+    }
+    customPick = false;
+    const h = presets[v];
+    if (!h) return;
+    if (mode === 'live') startLive(h);
+    else doOnce(h);
+  }
 
   // ------------------------------------------------------------------ continuous
   let samples = $state<{ ms: number | null }[]>([]);
@@ -235,20 +261,15 @@
       go();
     }}
   >
-    <input class="field interactive-child" bind:value={host} placeholder="Host or IP" autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" enterkeyhint="go" aria-label="Host to ping" />
+    <input class="field interactive-child" bind:this={field} bind:value={host} oninput={() => (customPick = false)} placeholder="Host or IP" autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" enterkeyhint="go" aria-label="Host to ping" />
     {#if mode === 'live' && live}
       <Button variant="gray" icon="stop" onclick={stop}>Stop</Button>
     {:else}
       <Button variant="tinted" icon={mode === 'live' ? 'play' : undefined} loading={pinging} disabled={!host.trim() || !online} onclick={() => go()}>{mode === 'live' ? 'Start' : 'Ping'}</Button>
     {/if}
   </form>
-  <div class="quick">
-    {#each quick as q (q.host)}
-      <button class="qchip interactive-child" class:on={(live || samples.length ? liveHost : host) === q.host} onclick={() => (mode === 'live' ? startLive(q.host) : doOnce(q.host))} disabled={!online}>
-        <Icon name={q.icon} size={15} stroke={2.2} />
-        {q.label}
-      </button>
-    {/each}
+  <div class="quick" class:off={!online}>
+    <Segmented options={targetOpts} value={pick} onchange={choose} label="Ping target" />
   </div>
 
   {#if err}
@@ -398,38 +419,11 @@
     color: var(--label-3);
   }
   .quick {
-    display: flex;
-    gap: var(--sp-2);
     margin-top: var(--sp-3);
-    flex-wrap: wrap;
   }
-  .qchip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    padding: 0 var(--sp-4);
-    border: 0;
-    border-radius: var(--r-pill);
-    background: var(--fill);
-    color: var(--label-2);
-    font: inherit;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    transition:
-      transform var(--dur-spring-press) var(--spring-press),
-      background-color 150ms,
-      color 150ms;
-  }
-  .qchip:active {
-    transform: scale(0.95);
-  }
-  .qchip.on {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .qchip:disabled {
+  .quick.off {
     opacity: 0.5;
+    pointer-events: none;
   }
   .pingerr {
     display: flex;

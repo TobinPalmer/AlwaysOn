@@ -10,10 +10,10 @@
 //   snap.attach()     call from a page $effect: subscribes, records, returns the cleanup
 
 import { untrack } from 'svelte';
-import { on, topic } from '$lib/core/live.svelte';
+import { on, topic } from '$lib/core/live.svelte.js';
 import type { MinerStatus } from '$lib/types/miner';
 import type { NetworkStatus, PerfState } from '$lib/types/system';
-import { LiveHistory, RANGES, type RangeKey } from '../history.svelte';
+import { LiveHistory, RANGES, type RangeKey } from '../history.svelte.js';
 import { pref } from '../util';
 import { sensorsOf } from './sensors';
 import type { SysX } from './types';

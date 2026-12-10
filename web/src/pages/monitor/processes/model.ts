@@ -3,6 +3,7 @@
 
 import type { IconName } from '$lib/ui/icons';
 import type { ProcInfo } from '$lib/types/system';
+import { friendlyName } from './signatures';
 
 export type SortKey = 'cpu' | 'mem' | 'gpu' | 'disk' | 'name';
 export const SORTS: SortKey[] = ['cpu', 'mem', 'gpu', 'disk', 'name'];
@@ -23,6 +24,19 @@ export interface ProcInfoX extends ProcInfo {
   disk_read_bytes_s?: number | null;
   disk_write_bytes_s?: number | null;
   priority?: Priority | null;
+  /** the exe's FileDescription / product name ("Steam Web Helper") (gap) */
+  description?: string | null;
+  /** app icon as a data: URL (gap; usually served once per exe by GET /processes/icons instead) */
+  icon?: string | null;
+  /** Windows efficiency mode (EcoQoS + idle priority) is on (gap) */
+  efficiency?: boolean | null;
+}
+
+/** POST /processes/{pid}/efficiency {on} (gap) */
+export interface EfficiencyResult {
+  pid: number;
+  name: string;
+  efficiency: boolean;
 }
 
 export interface ProcListX {
@@ -91,12 +105,25 @@ export interface Anomaly {
   kind: 'cpu' | 'mem';
   /** "Usually under 5% CPU" */
   usual: string;
+  /** the app's typical value (CPU % p50, or memory bytes p50) */
+  base: number;
+  /** now ÷ typical (≥ 1.5 whenever this is flagged) */
+  ratio: number;
 }
 
 export interface Row {
   key: string;
   name: string;
+  /** exe name without .exe ("steamwebhelper") */
   label: string;
+  /** friendly product name ("Steam Web Helper"): FileDescription, else the local table, else `label` */
+  title: string;
+  /** backend FileDescription, when sent */
+  desc: string | null;
+  /** data: URL from the list entry (rare; GET /processes/icons is the normal path) */
+  icon: string | null;
+  /** efficiency mode; null = the agent doesn't report it */
+  eco: boolean | null;
   count: number;
   cpu: number;
   mem: number;
@@ -195,10 +222,15 @@ export function rateLong(bps: number | null | undefined): string {
 export function toRow(p: ProcInfoX, prot: string | null, depth: 0 | 1 = 0): Row {
   const r = (p.disk_read_bytes_s ?? null) as number | null;
   const w = (p.disk_write_bytes_s ?? null) as number | null;
+  const desc = p.description?.trim() || null;
   return {
     key: `p:${p.pid}`,
     name: p.name,
     label: procLabel(p.name),
+    title: friendlyName(p.name, { description: desc }),
+    desc,
+    icon: p.icon || null,
+    eco: p.efficiency ?? null,
     count: 1,
     cpu: isSuspended(p.status) ? 0 : p.cpu,
     mem: p.mem,
@@ -248,6 +280,10 @@ export function groupRows(rows: Row[]): Row[] {
       key: `g:${k}`,
       name: main.name,
       label: main.label,
+      title: main.title,
+      desc: main.desc,
+      icon: list.map((r) => r.icon).find(Boolean) ?? null,
+      eco: list.some((r) => r.eco != null) ? list.every((r) => r.eco) : null,
       count: list.length,
       cpu: Math.round(list.reduce((a, r) => a + r.cpu, 0) * 10) / 10,
       mem: list.reduce((a, r) => a + r.mem, 0),
@@ -278,7 +314,7 @@ export function sortValue(r: Row, s: SortKey): number {
 const EPS: Record<SortKey, number> = { cpu: 0.6, gpu: 0.6, mem: 12 * MB, disk: 96 * 1024, name: 0 };
 
 function fullCompare(s: SortKey) {
-  const byName = (a: Row, b: Row) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }) || a.pids[0] - b.pids[0];
+  const byName = (a: Row, b: Row) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }) || a.pids[0] - b.pids[0];
   if (s === 'name') return byName;
   return (a: Row, b: Row) => sortValue(b, s) - sortValue(a, s) || b.mem - a.mem || byName(a, b);
 }
@@ -320,7 +356,16 @@ export function reorder(prev: readonly string[], rows: Map<string, Row>, s: Sort
 export function anomalyOf(r: Row, b: Baseline | undefined): Anomaly | null {
   if (!b || r.suspended) return null;
   const cpuLimit = Math.max(b.cpu_p95 * 1.5, b.cpu_p50 + 5);
-  if (r.cpu > cpuLimit) return { kind: 'cpu', usual: `usually under ${Math.max(1, Math.ceil(b.cpu_p95))}% CPU` };
-  if (b.mem_p50 > 0 && r.mem > b.mem_p50 * 2 && r.mem - b.mem_p50 > 300 * MB) return { kind: 'mem', usual: `usually about ${memShort(b.mem_p50)}` };
+  if (r.cpu > cpuLimit) {
+    const base = Math.max(b.cpu_p50, 0.5);
+    return { kind: 'cpu', usual: `usually under ${Math.max(1, Math.ceil(b.cpu_p95))}% CPU`, base: b.cpu_p50, ratio: r.cpu / base };
+  }
+  if (b.mem_p50 > 0 && r.mem > b.mem_p50 * 2 && r.mem - b.mem_p50 > 300 * MB) return { kind: 'mem', usual: `usually about ${memShort(b.mem_p50)}`, base: b.mem_p50, ratio: r.mem / b.mem_p50 };
   return null;
 }
+
+/** "2×", "11×", "2.5×" */
+export const times = (x: number) => `${x >= 10 ? Math.round(x) : Math.round(x * 2) / 2}×`;
+
+/** browsers: their busy child processes are tabs */
+export const isBrowser = (name: string) => /^(chrome|msedge|firefox|brave|opera|arc|vivaldi)(\.exe)?$/i.test(name);

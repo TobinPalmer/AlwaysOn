@@ -1,6 +1,8 @@
 <!--
   "Right now": a ring per resource (CPU · GPU · Memory · NPU), each in its own app-wide colour.
-  Tap a ring → the history chart switches to it and scrolls into view; hold → top consumers sheet.
+  Tap a ring → the history chart switches to it and scrolls into view. Hold → a menu titled with the
+  top consumers: Last hour / Last 24 hours (sets the range + metric and scrolls to the chart) or the
+  top-consumers sheet. The NPU has no history series, so holding it opens its sheet directly.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
@@ -8,10 +10,13 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import type { RangeKey } from '../history.svelte.js';
+  import { friendlyName } from '../processes/signatures';
   import { bytes, duration } from '$lib/core/format';
   import { ghz } from '../util';
   import type { AskContext } from '$lib/core/ai';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { COLOR, RES_LABEL, tone, toneColor, type Res } from './metrics';
 
   interface Props {
@@ -19,9 +24,26 @@
     selected?: string;
     onpick: (r: Res) => void;
     onopen: (r: Res) => void;
+    /** chart this resource over a range (hold menu) */
+    onrange: (r: Res, range: RangeKey) => void;
     ai?: AskContext;
   }
-  let { selected, onpick, onopen, ai }: Props = $props();
+  let { selected, onpick, onopen, onrange, ai }: Props = $props();
+
+  /** "Chrome 12% · VS Code 8%": the hold menu's title, so the peek already answers "what's using it?" */
+  function topLine(id: Res): string | undefined {
+    if (!s) return undefined;
+    const n = (x: string) => friendlyName(x, { short: true });
+    if (id === 'cpu') return s.top.cpu.slice(0, 3).map((p) => `${n(p.name)} ${Math.round(p.cpu)}%`).join(' · ');
+    if (id === 'mem') return s.top.mem.slice(0, 3).map((p) => `${n(p.name)} ${bytes(p.mem, 1)}`).join(' · ');
+    if (id === 'gpu') return (s.top.gpu ?? []).slice(0, 3).map((p) => `${n(p.name)} ${Math.round(p.gpu)}%`).join(' · ') || undefined;
+    return undefined;
+  }
+  const menu = (id: Res): MenuItem[] => [
+    { label: 'Last hour', icon: 'history', run: () => onrange(id, '1h') },
+    { label: 'Last 24 hours', icon: 'chart', run: () => onrange(id, '24h') },
+    { label: 'Top consumers', icon: 'apps', run: () => onopen(id) },
+  ];
 
   const s = $derived(snap.s);
   interface R {
@@ -51,21 +73,28 @@
   {#if s}
     <div class="rings" style="--n:{rings.length}">
       {#each rings as r (r.id)}
-        <Pressable
-          class="ringbtn"
-          haptic="select"
-          pressed={selected === r.id}
-          label="{RES_LABEL[r.id]} {r.value}%{r.hint ? `, ${r.hint}` : ''}. Tap to chart, hold for top processes."
-          onclick={() => onpick(r.id)}
-          onlongpress={() => onopen(r.id)}
-        >
-          <Ring value={r.value / 100} {size} stroke={size > 80 ? 9 : 8} color={COLOR[r.id]}>
-            <span class="val metric" style="font-size:{size > 80 ? 'var(--fs-title3)' : 'var(--fs-headline)'}"><NumberRoll value={r.value} />%</span>
-          </Ring>
-          <span class="lbl">{RES_LABEL[r.id]}</span>
-          <span class="sub num" style={r.subColor ? `color:${r.subColor}` : undefined}>{r.sub}</span>
-          <span class="sel" class:on={selected === r.id} style="background:{COLOR[r.id]}" aria-hidden="true"></span>
-        </Pressable>
+        {#snippet ring()}
+          <Pressable
+            class="ringbtn"
+            haptic="select"
+            pressed={selected === r.id}
+            label="{RES_LABEL[r.id]} {r.value}%{r.hint ? `, ${r.hint}` : ''}. {r.id === 'npu' ? 'Tap or hold for details.' : 'Tap to chart, hold for the last hour and top processes.'}"
+            onclick={() => onpick(r.id)}
+            onlongpress={r.id === 'npu' ? () => onopen(r.id) : undefined}
+          >
+            <Ring value={r.value / 100} {size} stroke={size > 80 ? 9 : 8} color={COLOR[r.id]}>
+              <span class="val metric" style="font-size:{size > 80 ? 'var(--fs-title3)' : 'var(--fs-headline)'}"><NumberRoll value={r.value} />%</span>
+            </Ring>
+            <span class="lbl">{RES_LABEL[r.id]}</span>
+            <span class="sub num" style={r.subColor ? `color:${r.subColor}` : undefined}>{r.sub}</span>
+            <span class="sel" class:on={selected === r.id} style="background:{COLOR[r.id]}" aria-hidden="true"></span>
+          </Pressable>
+        {/snippet}
+        {#if r.id === 'npu'}
+          {@render ring()}
+        {:else}
+          <ContextMenu items={menu(r.id)} title={topLine(r.id)}>{@render ring()}</ContextMenu>
+        {/if}
       {/each}
     </div>
     <div class="strip">
@@ -92,7 +121,10 @@
     gap: var(--sp-1);
     padding: var(--sp-1) 0 0;
   }
-  .rings :global(.ringbtn) {
+  .rings > :global(.cm-host) {
+    min-width: 0;
+  }
+  .rings :global(label.ringbtn) {
     display: flex;
     flex-direction: column;
     align-items: center;

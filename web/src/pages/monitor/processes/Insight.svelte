@@ -15,7 +15,7 @@
   import { ago } from '$lib/core/format';
   import type { Proposal } from '$lib/types/ai';
   import AiAnswer from '../AiAnswer.svelte';
-  import { AiStream } from '../stream.svelte';
+  import { AiStream } from '../stream.svelte.js';
   import { signatureFor } from './signatures';
   import type { Anomaly, Baseline, ProcDetails, Row } from './model';
 
@@ -84,13 +84,15 @@
       pid,
       pids: row.pids.slice(0, 32),
       name: row.name,
+      title: row.title,
+      description: row.desc ?? undefined,
       exe: row.exe,
       signer: details?.signer,
       cmdline: details?.cmdline ?? undefined,
       group_count: row.count,
       current: { cpu: row.cpu, mem: row.mem, gpu: row.gpu, disk: row.disk },
       baseline: baseline ? { cpu_p50: baseline.cpu_p50, cpu_p95: baseline.cpu_p95, mem_p50: baseline.mem_p50 } : null,
-      anomaly: anomaly ? { kind: anomaly.kind, usual: anomaly.usual } : null,
+      anomaly: anomaly ? { kind: anomaly.kind, usual: anomaly.usual, ratio: Math.round(anomaly.ratio * 10) / 10 } : null,
       reason,
     });
   }
@@ -133,7 +135,7 @@
 
   {#if sig}
     <div class="sig">
-      <span class="sigt">{sig.title}</span>
+      <span class="sigt">{row.title}</span>
       <span class="sigp">{sig.publisher}</span>
     </div>
     <p class="blurb">{sig.blurb}</p>
@@ -150,7 +152,7 @@
   {:else if sig}
     <Button variant="tinted" icon="sparkle" onclick={ask}>{anomaly || busy ? 'Why is it this busy?' : 'Is this normal?'}</Button>
   {:else}
-    <p class="hint">Find out what {row.label} does, whether this much use is normal for it, and if it’s safe to end.</p>
+    <p class="hint">Find out what {row.title} does, whether this much use is normal for it, and if it’s safe to end.</p>
     <Button variant="tinted" icon="sparkle" onclick={ask}>Ask AI</Button>
   {/if}
 </section>

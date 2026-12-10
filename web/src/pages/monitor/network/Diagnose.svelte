@@ -1,12 +1,21 @@
 <!--
-  AI network diagnosis ("Why is it slow?" / "Something's wrong"): runs a live checklist — Wi-Fi
-  signal, ping to the router and to 1.1.1.1, DNS timing, what's using the line, a short speed
-  test — then streams a Gemini verdict over the measurements with confirmable fixes
-  (ProposalChips; dangerous ones need a hold).
+  AI network diagnosis: one entry point. The sheet first asks what's wrong (Slow / Keeps dropping /
+  No internet / Can't reach a site) so the checks and the model start from the right hypothesis,
+  then runs a live checklist tailored to it and streams a Gemini verdict with confirmable fixes
+  (ProposalChips; dangerous ones need a hold). When the symptom is Slow/Dropping on weak Wi-Fi (or
+  a stronger saved network is in range) it offers the Wi-Fi networks sheet via `onwifi`.
+    slow:    Wi-Fi signal, ping router ×4, ping 1.1.1.1 ×4, DNS, top talkers, 5 s speed test
+    drop:    Wi-Fi signal, ping router ×10, ping 1.1.1.1 ×10, DNS
+    offline: network link, ping router, ping 1.1.1.1, DNS
+    site:    ping 1.1.1.1 (baseline), DNS lookup of the site, ping the site
   Data: POST /network/ping, POST /network/dns, GET /network/apps, POST /network/speedtest
-  {duration_s:5} + topic network.speedtest, GET /network/speedtest/history, POST /ai/ask
-  {topic:'network.diagnose'}.
+  {duration_s:5} + topic network.speedtest, GET /network/speedtest/history, GET /network/wifi,
+  POST /ai/ask {topic:'network.diagnose', data.complaint}.
 -->
+<script lang="ts" module>
+  export type Symptom = 'slow' | 'drop' | 'offline' | 'site';
+</script>
+
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
@@ -17,23 +26,38 @@
   import { api, ApiError } from '$lib/core/api';
   import { ask, type ProposedAction } from '$lib/core/ai';
   import { listActions } from '$lib/core/actions';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { procLabel } from '../util';
   import type { NetworkStatus, PingResult, SpeedState } from '$lib/types/system';
   import { bitrate, isUnsupported, median, unsupported, type AppUsage, type DnsResult, type SpeedResult } from './net';
+  import { betterKnown, barsOf, loadWifi, wifi } from './wifi.svelte.js';
+  import WifiGlyph from './WifiGlyph.svelte';
 
   interface Props {
     open?: boolean;
-    complaint?: 'slow' | 'broken';
+    /** symptom to start with; null/undefined = ask first */
+    symptom?: Symptom | null;
+    /** host for symptom 'site' (deep link) */
+    site?: string | null;
     net: NetworkStatus | null;
     speed: SpeedState | null;
     canSpeedtest?: boolean;
+    /** open the Wi-Fi networks sheet (this sheet closes first) */
+    onwifi?: () => void;
   }
-  let { open = $bindable(false), complaint = 'slow', net, speed, canSpeedtest = true }: Props = $props();
+  let { open = $bindable(false), symptom = null, site = null, net, speed, canSpeedtest = true, onwifi }: Props = $props();
+
+  const SYMPTOMS: { id: Symptom; title: string; sub: string; icon: IconName; tint: string }[] = [
+    { id: 'slow', title: 'Slow', sub: 'Pages crawl, video buffers, downloads drag', icon: 'speedtest', tint: 'accent' },
+    { id: 'drop', title: 'Keeps dropping', sub: 'Calls cut out, games lag spike, it comes and goes', icon: 'activity', tint: 'warn' },
+    { id: 'offline', title: 'No internet', sub: 'Nothing loads at all', icon: 'wifi-off', tint: 'bad' },
+    { id: 'site', title: "Can't reach a site", sub: 'One site or app won\u2019t load, the rest is fine', icon: 'globe', tint: 'cool' },
+  ];
+  const TITLE: Record<Symptom, string> = { slow: 'Why is it slow?', drop: 'Why does it keep dropping?', offline: 'Why is there no internet?', site: "Can't reach a site" };
 
   type St = 'wait' | 'run' | 'ok' | 'warn' | 'bad' | 'skip';
   interface Step {
@@ -43,16 +67,20 @@
     st: St;
     detail: string;
   }
-  const blank = (): Step[] => [
-    { id: 'wifi', title: 'Wi-Fi signal', icon: 'wifi', st: 'wait', detail: '' },
-    { id: 'gw', title: 'Ping your router', icon: 'router', st: 'wait', detail: '' },
-    { id: 'net', title: 'Ping the internet (1.1.1.1)', icon: 'globe', st: 'wait', detail: '' },
-    { id: 'dns', title: 'DNS lookup time', icon: 'server', st: 'wait', detail: '' },
-    { id: 'apps', title: "What's using the network", icon: 'apps', st: 'wait', detail: '' },
-    { id: 'speed', title: 'Short speed test', icon: 'speedtest', st: 'wait', detail: '' },
-  ];
-  let steps = $state<Step[]>(blank());
-  let phase = $state<'idle' | 'checks' | 'ai' | 'done'>('idle');
+  function blank(s: Symptom, host: string): Step[] {
+    const w = (id: string, title: string, icon: IconName): Step => ({ id, title, icon, st: 'wait', detail: '' });
+    if (s === 'drop') return [w('wifi', 'Wi-Fi signal', 'wifi'), w('gw', 'Ping your router \u00d7 10', 'router'), w('net', 'Ping the internet \u00d7 10', 'globe'), w('dns', 'DNS lookup time', 'server')];
+    if (s === 'offline') return [w('wifi', 'Network link', 'wifi'), w('gw', 'Reach your router', 'router'), w('net', 'Reach the internet (1.1.1.1)', 'globe'), w('dns', 'Look up names (DNS)', 'server')];
+    if (s === 'site') return [w('net', 'Internet connection', 'globe'), w('sdns', `Look up ${host}`, 'server'), w('sping', `Ping ${host}`, 'activity')];
+    return [w('wifi', 'Wi-Fi signal', 'wifi'), w('gw', 'Ping your router', 'router'), w('net', 'Ping the internet (1.1.1.1)', 'globe'), w('dns', 'DNS lookup time', 'server'), w('apps', "What's using the network", 'apps'), w('speed', 'Short speed test', 'speedtest')];
+  }
+
+  let sym = $state<Symptom | null>(null);
+  let host = $state('');
+  let siteField = $state<HTMLInputElement | null>(null);
+  let siteOpen = $state(false);
+  let steps = $state<Step[]>([]);
+  let phase = $state<'pick' | 'idle' | 'checks' | 'ai' | 'done'>('idle');
   let aiErr = $state<string | null>(null);
   let proposals = $state<ProposedAction[]>([]);
   let status = $state<Record<string, 'run' | 'ok' | 'err'>>({});
@@ -67,15 +95,16 @@
       s.detail = detail;
     }
   };
-  const ms = (v: number | null | undefined) => (v == null ? '–' : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+  const ms = (v: number | null | undefined) => (v == null ? '\u2013' : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+  const cleanHost = (h: string) => h.trim().replace(/^[a-z]+:\/\//i, '').replace(/[/?#].*$/, '').toLowerCase();
 
-  async function pingStep(id: string, host: string | null, good: number, c: AbortController) {
-    if (!host) return set(id, 'skip', 'No router found'), null;
-    set(id, 'run', 'Sending 4 pings…');
+  async function pingStep(id: string, target: string | null, good: number, c: AbortController, count = 4) {
+    if (!target) return set(id, 'skip', 'No router found'), null;
+    set(id, 'run', `Sending ${count} pings\u2026`);
     try {
-      const r = await api.post<PingResult>('/network/ping', { host, count: 4 }, { timeoutMs: 15000, signal: c.signal });
+      const r = await api.post<PingResult>('/network/ping', { host: target, count }, { timeoutMs: 4000 + count * 1500, signal: c.signal });
       if (!r.received) set(id, 'bad', 'No reply');
-      else set(id, r.loss_pct > 0 || (r.avg_ms ?? 0) > good * 3 ? 'bad' : (r.avg_ms ?? 0) > good ? 'warn' : 'ok', `${ms(r.avg_ms)}${r.loss_pct ? ` · ${r.loss_pct}% lost` : ''}`);
+      else set(id, r.loss_pct > 0 || (r.avg_ms ?? 0) > good * 3 ? 'bad' : (r.avg_ms ?? 0) > good ? 'warn' : 'ok', `${ms(r.avg_ms)}${r.loss_pct ? ` \u00b7 ${r.loss_pct}% lost` : count >= 10 ? ' \u00b7 none lost' : ''}`);
       return r;
     } catch (e) {
       if (!c.signal.aborted) set(id, 'bad', e instanceof ApiError ? e.message : 'Failed');
@@ -90,53 +119,106 @@
       const s = speed;
       if (s?.running) {
         seenRun = true;
-        if (s.phase === 'down' && s.down_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps)} Mbps ↓…`);
-        else if (s.phase === 'up' && s.up_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps ?? 0)} ↓ · ${Math.round(s.up_mbps)} Mbps ↑…`);
-        else set('speed', 'run', 'Measuring…');
+        if (s.phase === 'down' && s.down_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps)} Mbps \u2193\u2026`);
+        else if (s.phase === 'up' && s.up_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps ?? 0)} \u2193 \u00b7 ${Math.round(s.up_mbps)} Mbps \u2191\u2026`);
+        else set('speed', 'run', 'Measuring\u2026');
       } else if (seenRun || (s?.finished_ms && s.finished_ms > t0)) return s;
       await new Promise((r) => setTimeout(r, 200));
     }
     return null;
   }
 
+  const sleep = (t: number) => new Promise((r) => setTimeout(r, t));
+
+  function choose(s: Symptom) {
+    if (s === 'site') {
+      siteOpen = true;
+      haptic('select');
+      requestAnimationFrame(() => siteField?.focus());
+      return;
+    }
+    run(s);
+  }
+  function run(s: Symptom) {
+    if (s === 'site') {
+      const h = cleanHost(host);
+      if (!h) {
+        siteField?.focus();
+        haptic('warning');
+        return;
+      }
+      host = h;
+    }
+    sym = s;
+    start();
+  }
+  function repick() {
+    ctl?.abort();
+    ctl = null;
+    tw.reset();
+    phase = 'pick';
+    siteOpen = sym === 'site';
+    haptic('select');
+  }
+
   async function start() {
+    const s = sym;
+    if (!s) return;
     ctl?.abort();
     const c = new AbortController();
     ctl = c;
-    steps = blank();
+    steps = blank(s, host);
     tw.reset();
     aiErr = null;
     proposals = [];
     status = {};
     phase = 'checks';
     haptic('medium');
-    // opened from a deep link the network topic may not have arrived yet — give it a moment
-    if (!net) {
-      set('wifi', 'run', 'Reading connection…');
+    if (s !== 'site') loadWifi();
+    // opened from a deep link the network topic may not have arrived yet; give it a moment
+    if (!net && s !== 'site') {
+      set('wifi', 'run', 'Reading connection\u2026');
       const t0 = Date.now();
-      while (!net && !c.signal.aborted && Date.now() - t0 < 6000) await new Promise((r) => setTimeout(r, 150));
+      while (!net && !c.signal.aborted && Date.now() - t0 < 6000) await sleep(150);
       if (c.signal.aborted) return;
     }
     const n = net;
-    const data: Record<string, unknown> = { complaint };
+    const data: Record<string, unknown> = { complaint: s, online: n?.online ?? null };
 
-    // 1 — Wi-Fi
-    const wifi = n?.wifi ?? null;
-    const sig = n?.signal ?? wifi?.signal ?? null;
+    if (s === 'site') await siteChecks(data, c);
+    else await lineChecks(s, n, data, c);
+    if (c.signal.aborted) return;
+
+    const better = s === 'slow' || s === 'drop' ? betterKnown(wifi.data) : null;
+    if (better) data.better_network = better.ssid;
+    haptic(steps.some((x) => x.st === 'bad') ? 'warning' : 'success');
+    lastData = data;
+    await verdict(s, data, c);
+  }
+
+  async function lineChecks(s: Symptom, n: NetworkStatus | null, data: Record<string, unknown>, c: AbortController) {
+    // 1. Wi-Fi / link
+    const w = n?.wifi ?? null;
+    const sig = n?.signal ?? w?.signal ?? null;
     const def = n?.interfaces.find((i) => i.name === n.default_interface) ?? n?.interfaces.find((i) => i.default);
     if (!n) set('wifi', 'skip', 'Not reported');
-    else if (!n.online) set('wifi', 'bad', 'Offline');
-    else if (def && def.kind !== 'wifi') set('wifi', 'skip', `Wired · ${def.name}`);
-    else if (sig != null) set('wifi', sig >= 60 ? 'ok' : sig >= 35 ? 'warn' : 'bad', `${sig}%${wifi?.band ? ` · ${wifi.band}` : ''}`);
-    else set('wifi', 'skip', 'Not reported');
-    Object.assign(data, { signal: sig, band: wifi?.band ?? null, channel: wifi?.channel ?? null, link_mbps: wifi?.rx_mbps ?? def?.speed_mbps ?? null, kind: def?.kind ?? null });
-    await new Promise((r) => setTimeout(r, 250));
+    else if (!n.online) set('wifi', 'bad', wifi.data && !wifi.data.enabled ? 'Wi-Fi is off' : 'Not connected');
+    else if (def && def.kind !== 'wifi') set('wifi', s === 'offline' ? 'ok' : 'skip', `Wired \u00b7 ${def.name}`);
+    else if (sig != null) set('wifi', sig >= 60 ? 'ok' : sig >= 35 ? 'warn' : 'bad', `${sig}%${w?.band ? ` \u00b7 ${w.band}` : ''}${s === 'offline' && n.ssid ? ` \u00b7 ${n.ssid}` : ''}`);
+    else set('wifi', s === 'offline' ? 'ok' : 'skip', s === 'offline' ? 'Connected' : 'Not reported');
+    Object.assign(data, { signal: sig, band: w?.band ?? null, channel: w?.channel ?? null, ssid: n?.ssid ?? null, link_mbps: w?.rx_mbps ?? def?.speed_mbps ?? null, kind: def?.kind ?? null });
+    await sleep(250);
     if (c.signal.aborted) return;
 
-    // 2/3 — pings (sequential so they don't skew each other)
-    const gw = await pingStep('gw', n?.gateway ?? null, 8, c);
+    // 2/3. pings (sequential so they don't skew each other)
+    const count = s === 'drop' ? 10 : s === 'offline' ? 3 : 4;
+    if (s === 'offline' && n && !n.online) {
+      for (const id of ['gw', 'net', 'dns']) set(id, 'skip', 'Needs a network link');
+      return;
+    }
+    const gw = await pingStep('gw', n?.gateway ?? null, 8, c, count);
     if (c.signal.aborted) return;
-    const inet = await pingStep('net', '1.1.1.1', 35, c);
+    const inet = await pingStep('net', '1.1.1.1', 35, c, count);
     if (c.signal.aborted) return;
     Object.assign(data, { gateway_ms: gw?.avg_ms ?? null, gateway_loss: gw?.loss_pct ?? null, internet_ms: inet?.avg_ms ?? null, internet_loss: inet?.loss_pct ?? null });
     if (inet?.times_ms.length && inet.times_ms.length > 1) {
@@ -145,33 +227,35 @@
       data.jitter_ms = Math.round((j / (inet.times_ms.length - 1)) * 10) / 10;
     }
 
-    // 4 — DNS
+    // 4. DNS
     if (unsupported.has('dns')) set('dns', 'skip', 'Not available');
     else {
-      set('dns', 'run', 'Resolving google.com…');
+      set('dns', 'run', 'Resolving google.com\u2026');
       try {
         const r = await api.post<DnsResult>('/network/dns', { host: 'google.com' }, { timeoutMs: 10000, signal: c.signal });
         const sys = r.results[0];
         const best = r.results.reduce((a, b) => ((b.ms ?? 1e9) < (a.ms ?? 1e9) ? b : a), r.results[0]);
-        set('dns', (sys?.ms ?? 0) > 80 ? 'warn' : 'ok', `${ms(sys?.ms)}${best && best !== sys ? ` · ${best.label ?? best.server} ${ms(best.ms)}` : ''}`);
+        set('dns', sys?.ms == null ? 'bad' : sys.ms > 80 ? 'warn' : 'ok', sys?.ms == null ? 'No answer' : `${ms(sys?.ms)}${best && best !== sys ? ` \u00b7 ${best.label ?? best.server} ${ms(best.ms)}` : ''}`);
         Object.assign(data, { dns_ms: sys?.ms ?? null, dns_best: best ? { server: best.label ?? best.server, ms: best.ms } : null });
       } catch (e) {
         if (c.signal.aborted) return;
-        if (isUnsupported(e)) unsupported.add('dns');
-        set('dns', 'skip', 'Not available');
+        if (isUnsupported(e)) {
+          unsupported.add('dns');
+          set('dns', 'skip', 'Not available');
+        } else set('dns', 'bad', e instanceof ApiError ? e.message : 'Failed');
       }
     }
-    if (c.signal.aborted) return;
+    if (c.signal.aborted || s !== 'slow') return;
 
-    // 5 — top talkers
+    // 5. top talkers
     if (unsupported.has('apps')) set('apps', 'skip', 'Not available');
     else {
-      set('apps', 'run', 'Checking…');
+      set('apps', 'run', 'Checking\u2026');
       try {
         const r = await api.get<{ apps: AppUsage[] }>('/network/apps', { signal: c.signal });
         const top = (r.apps ?? []).slice().sort((a, b) => b.rx_bps + b.tx_bps - (a.rx_bps + a.tx_bps));
         const t = top[0];
-        if (t) set('apps', t.rx_bps + t.tx_bps > 20e6 ? 'warn' : 'ok', `${procLabel(t.name)} · ${bitrate(t.rx_bps + t.tx_bps)}`);
+        if (t) set('apps', t.rx_bps + t.tx_bps > 20e6 ? 'warn' : 'ok', `${procLabel(t.name)} \u00b7 ${bitrate(t.rx_bps + t.tx_bps)}`);
         else set('apps', 'ok', 'Nothing busy');
         data.top_app = t?.name ?? null;
         data.apps = top.slice(0, 4).map((a) => ({ name: a.name, rx_bps: a.rx_bps, tx_bps: a.tx_bps }));
@@ -183,10 +267,10 @@
     }
     if (c.signal.aborted) return;
 
-    // 6 — short speed test (+ usual from history)
+    // 6. short speed test (+ usual from history)
     if (!canSpeedtest || n?.online === false) set('speed', 'skip', n?.online === false ? 'Offline' : 'Not available');
     else {
-      set('speed', 'run', 'Starting…');
+      set('speed', 'run', 'Starting\u2026');
       try {
         if (!unsupported.has('speedtest.history')) {
           const h = await api.get<{ results: SpeedResult[] }>('/network/speedtest/history', { signal: c.signal }).catch(() => null);
@@ -198,51 +282,84 @@
         } catch (e) {
           if (!(e instanceof ApiError && e.status === 409)) throw e;
         }
-        const s = await waitSpeed(c);
+        const sp = await waitSpeed(c);
         if (c.signal.aborted) return;
-        if (!s || s.phase !== 'done' || s.down_mbps == null) set('speed', 'bad', s?.error ?? 'Did not finish');
+        if (!sp || sp.phase !== 'done' || sp.down_mbps == null) set('speed', 'bad', sp?.error ?? 'Did not finish');
         else {
           const usual = data.usual_down_mbps as number | null;
-          set('speed', usual && s.down_mbps < usual * 0.8 ? 'warn' : 'ok', `${Math.round(s.down_mbps)} ↓ · ${Math.round(s.up_mbps ?? 0)} ↑ Mbps`);
-          Object.assign(data, { down_mbps: s.down_mbps, up_mbps: s.up_mbps, test_ping_ms: s.ping_ms });
+          set('speed', usual && sp.down_mbps < usual * 0.8 ? 'warn' : 'ok', `${Math.round(sp.down_mbps)} \u2193 \u00b7 ${Math.round(sp.up_mbps ?? 0)} \u2191 Mbps`);
+          Object.assign(data, { down_mbps: sp.down_mbps, up_mbps: sp.up_mbps, test_ping_ms: sp.ping_ms });
         }
       } catch (e) {
         if (c.signal.aborted) return;
         set('speed', 'bad', e instanceof ApiError ? e.message : 'Failed');
       }
     }
-    if (c.signal.aborted) return;
-    haptic(steps.some((s) => s.st === 'bad') ? 'warning' : 'success');
-    lastData = data;
-    await verdict(data, c);
   }
 
-  async function verdict(data: Record<string, unknown>, c: AbortController) {
+  async function siteChecks(data: Record<string, unknown>, c: AbortController) {
+    const h = host;
+    data.site = h;
+    const inet = await pingStep('net', '1.1.1.1', 35, c, 3);
+    if (c.signal.aborted) return;
+    Object.assign(data, { internet_ms: inet?.avg_ms ?? null, internet_loss: inet?.loss_pct ?? null });
+    if (inet && inet.received) set('net', 'ok', `Working \u00b7 ${ms(inet.avg_ms)}`);
+
+    set('sdns', 'run', 'Resolving\u2026');
+    let resolved = false;
+    try {
+      const r = await api.post<DnsResult>('/network/dns', { host: h }, { timeoutMs: 10000, signal: c.signal });
+      const ok = r.results.find((x) => x.ms != null && x.addresses.length);
+      if (ok) {
+        resolved = true;
+        set('sdns', (ok.ms ?? 0) > 120 ? 'warn' : 'ok', `${ok.addresses[0]} \u00b7 ${ms(ok.ms)}`);
+        data.site_dns_ms = ok.ms;
+        data.site_ip = ok.addresses[0];
+      } else set('sdns', 'bad', r.results[0]?.error ?? "Doesn't resolve");
+    } catch (e) {
+      if (c.signal.aborted) return;
+      set('sdns', 'bad', e instanceof ApiError && e.status !== 404 ? e.message : "Doesn't resolve");
+    }
+    if (c.signal.aborted) return;
+    if (!resolved) {
+      data.site_dns_ms = null;
+      set('sping', 'skip', 'Needs an address');
+      return;
+    }
+    const p = await pingStep('sping', h, 80, c, 4);
+    if (p && !p.received) set('sping', 'warn', 'No reply (many sites block ping)');
+    Object.assign(data, { site_ms: p?.avg_ms ?? null, site_loss: p?.loss_pct ?? null });
+  }
+
+  async function verdict(s: Symptom, data: Record<string, unknown>, c: AbortController) {
     phase = 'ai';
-    const q =
-      complaint === 'slow'
-        ? 'My internet feels slow. Using these measurements, say where the bottleneck is (Wi-Fi, router, ISP, or something on this PC hogging bandwidth) and what to do. Be brief.'
-        : "Something seems wrong with my connection. Using these measurements, say what's broken (if anything) and the fix. Be brief.";
+    const Q: Record<Symptom, string> = {
+      slow: 'My internet feels slow. Using these measurements, say where the bottleneck is (Wi-Fi, router, ISP, or something on this PC hogging bandwidth) and what to do. Be brief.',
+      drop: 'My connection keeps dropping out. Using these measurements (10-ping runs to the router and the internet), say whether the drops are on the Wi-Fi hop, the router, or the ISP, and what to do. Be brief.',
+      offline: "My PC says there's no internet. Using these checks, say where the chain breaks (adapter/link, router, ISP, or DNS) and the fix. Be brief.",
+      site: `I can't reach ${host}. Using these checks, say whether it's my connection, DNS, or the site itself, and what to try. Be brief.`,
+    };
     let got: ProposedAction[] = [];
     try {
-      for await (const t of ask(q, { topic: 'network.diagnose', title: 'Network diagnosis', data }, c.signal, { onActions: (a) => (got = a) })) {
+      for await (const t of ask(Q[s], { topic: 'network.diagnose', title: 'Network diagnosis', data }, c.signal, { onActions: (a) => (got = a) })) {
         if (c.signal.aborted) return;
         tw.push(t);
       }
       tw.end();
-      proposals = got.length ? got : await fallback(data);
+      proposals = got.length ? got : await fallback(s, data);
       phase = 'done';
     } catch (e) {
       if (c.signal.aborted) return;
       tw.end();
-      aiErr = e instanceof ApiError && e.unsupported ? "AI isn't set up on this PC — the checks above still tell the story." : e instanceof Error ? e.message : 'The assistant ran into a problem.';
-      proposals = await fallback(data);
+      aiErr = e instanceof ApiError && e.unsupported ? "AI isn't set up on this PC. The checks above still tell the story." : e instanceof Error ? e.message : 'The assistant ran into a problem.';
+      proposals = await fallback(s, data);
       phase = 'done';
     }
   }
 
   /** client-side suggestions when the model returns none (only actions this PC actually has) */
-  async function fallback(d: Record<string, unknown>): Promise<ProposedAction[]> {
+  async function fallback(s: Symptom, d: Record<string, unknown>): Promise<ProposedAction[]> {
+    if (s === 'site') return [];
     let ids = new Set<string>();
     try {
       ids = new Set((await listActions()).map((a) => a.id));
@@ -251,7 +368,7 @@
     }
     const out: ProposedAction[] = [];
     const band = String(d.band ?? '');
-    if (band && !/6/.test(band) && ids.has('network.wifi_band')) out.push({ id: 'band6', action: 'network.wifi_band', title: 'Switch to 6 GHz', args: { band: '6 GHz' }, reason: 'Less crowded band' });
+    if (s !== 'offline' && band && !/6/.test(band) && ids.has('network.wifi_band')) out.push({ id: 'band6', action: 'network.wifi_band', title: 'Switch to 6 GHz', args: { band: '6 GHz' }, reason: 'Less crowded band' });
     const apps = (d.apps ?? []) as { name: string }[];
     if (apps.some((a) => /miner/i.test(a.name)) && ids.has('miner.pause')) out.push({ id: 'minerpause', action: 'miner.pause', title: 'Pause miner pool traffic', args: {} });
     if (ids.has('network.restart_adapter')) out.push({ id: 'restart', action: 'network.restart_adapter', title: 'Restart Wi-Fi adapter', args: { name: 'Wi-Fi' }, dangerous: true, reason: 'Offline for a few seconds' });
@@ -259,16 +376,49 @@
   }
 
   function followUp() {
-    const q = `About my network diagnosis: ${complaint === 'slow' ? 'why is it slow' : "what's wrong"}? Measurements: ${JSON.stringify(lastData)}`;
+    const what: Record<Symptom, string> = { slow: 'why is it slow', drop: 'why does it keep dropping', offline: 'why is there no internet', site: `why can't I reach ${host}` };
+    const q = `About my network diagnosis: ${what[sym ?? 'slow']}? Measurements: ${JSON.stringify(lastData)}`;
     open = false;
     nav.push('assistant', { ask: q });
   }
 
-  $effect(() => {
-    if (open && phase === 'idle') start();
+  // ---------------------------------------------------------------- Wi-Fi suggestion
+  const onWifi = $derived(!!net?.online && (net.interfaces.find((i) => i.name === net.default_interface)?.kind ?? (net.wifi ? 'wifi' : null)) === 'wifi');
+  const better = $derived(betterKnown(wifi.data));
+  const curSig = $derived(wifi.data?.current?.signal_pct ?? net?.signal ?? null);
+  const wifiTip = $derived.by(() => {
+    if (!onwifi || wifi.gone || !sym || phase === 'pick' || phase === 'idle') return null;
+    if (sym === 'offline' && net && !net.online) return { title: 'Join a Wi-Fi network', sub: wifi.data && !wifi.data.enabled ? 'Wi-Fi is off. Turn it on and pick a network.' : 'Pick a saved network to get this PC back online.', bars: 0 };
+    if (sym !== 'slow' && sym !== 'drop') return null;
+    if (!onWifi) return null;
+    if (better) return { title: `Switch to ${better.ssid}`, sub: `Saved \u00b7 ${better.signal_pct}%${better.band ? ` \u00b7 ${better.band}` : ''}${curSig != null ? `, vs ${curSig}% now` : ''}`, bars: barsOf(better.signal_pct) };
+    if (curSig != null && curSig < 60) return { title: 'Weak Wi-Fi signal', sub: `${curSig}% here. See other networks in range.`, bars: barsOf(curSig) };
+    return null;
   });
+  function goWifi() {
+    haptic('light');
+    open = false;
+    onwifi?.();
+  }
+
+  // ---------------------------------------------------------------- open / close
+  let wasOpen = false;
   $effect(() => {
-    if (!open) {
+    const o = open;
+    if (o && !wasOpen) {
+      wasOpen = true;
+      const want = symptom ?? null;
+      if (want === 'site' && site) host = cleanHost(site);
+      if (!want || (want === 'site' && !host)) {
+        phase = 'pick';
+        siteOpen = want === 'site';
+        if (!net || !wifi.data) loadWifi();
+      } else if (want !== sym || phase !== 'done') {
+        sym = want;
+        queueMicrotask(start);
+      }
+    } else if (!o && wasOpen) {
+      wasOpen = false;
       ctl?.abort();
       ctl = null;
       if (phase !== 'done') phase = 'idle';
@@ -277,50 +427,119 @@
 
   const done = $derived(steps.filter((s) => s.st !== 'wait' && s.st !== 'run').length);
   const ICON: Record<St, IconName> = { wait: 'clock', run: 'clock', ok: 'check-circle', warn: 'warning', bad: 'error', skip: 'minus' };
+  const connLine = $derived.by(() => {
+    if (!net) return null;
+    if (!net.online) return 'Offline right now';
+    const def = net.interfaces.find((i) => i.name === net.default_interface);
+    if (def && def.kind !== 'wifi') return `${def.name}${def.speed_mbps ? ` \u00b7 ${def.speed_mbps >= 1000 ? `${def.speed_mbps / 1000} Gb/s` : `${def.speed_mbps} Mb/s`}` : ''}`;
+    return `Wi-Fi \u00b7 ${net.ssid ?? 'connected'}${net.signal != null ? ` \u00b7 ${net.signal}%` : ''}`;
+  });
 </script>
 
-<Sheet bind:open title={complaint === 'slow' ? 'Why is it slow?' : "What's wrong?"} subtitle={phase === 'checks' ? `Checking ${done + 1} of ${steps.length}…` : phase === 'ai' ? 'Gemini is reading the results…' : phase === 'done' ? 'Diagnosis' : undefined} closeButton detents={['large']}>
+<Sheet
+  bind:open
+  title={phase === 'pick' || !sym ? 'Diagnose' : sym === 'site' ? `Can't reach ${host}` : TITLE[sym]}
+  subtitle={phase === 'pick' ? (connLine ?? undefined) : phase === 'checks' ? `Checking ${Math.min(done + 1, steps.length)} of ${steps.length}\u2026` : phase === 'ai' ? 'Gemini is reading the results\u2026' : phase === 'done' ? 'Diagnosis' : undefined}
+  closeButton
+  detents={['large']}
+>
   <div class="sheet">
-    <ol class="checks" aria-live="polite">
-      {#each steps as s, i (s.id)}
-        <li class="st-{s.st}" style="animation-delay:{i * 50}ms">
-          <span class="si">
-            {#if s.st === 'run'}<Spinner size={16} />{:else if s.st === 'wait'}<span class="ring"></span>{:else}<Icon name={ICON[s.st]} size={18} stroke={2.2} />{/if}
-          </span>
-          <span class="sn">{s.title}</span>
-          <span class="sd num">{s.detail}</span>
-        </li>
-      {/each}
-    </ol>
-
-    {#if phase === 'ai' || phase === 'done'}
-      <section class="verdict" aria-live="polite">
-        <h3><Icon name="sparkle" size={15} stroke={2.2} /> Verdict</h3>
-        {#if aiErr}
-          <p class="err"><Icon name="warning" size={15} stroke={2.2} /> {aiErr}</p>
-        {:else if !tw.shown}
-          <div class="shimmer" aria-label="Thinking" aria-busy="true"><span style="width:92%"></span><span style="width:80%"></span><span style="width:54%"></span></div>
-        {:else}
-          <div class="answer" class:typing={!tw.done}>{@html md(tw.shown)}</div>
-        {/if}
-        {#if phase === 'done' && proposals.length}
-          <div class="props">
-            <ProposalChips
-              actions={proposals}
-              bind:status
-              onran={(a) => toast.success(a.title === 'Pause miner pool traffic' ? 'Miner paused' : `${a.title} — done`)}
-              onerror={(_a, m) => toast.error(m)}
-            />
+    {#if phase === 'pick'}
+      <p class="lead">What's going on? The checks and the AI start from what you pick.</p>
+      <div class="pick" role="list">
+        {#each SYMPTOMS as s, i (s.id)}
+          <div class="popt-wrap" role="listitem" style="animation-delay:{i * 40}ms">
+            <button class="popt interactive-child" class:on={s.id === 'site' && siteOpen} onclick={() => choose(s.id)} aria-expanded={s.id === 'site' ? siteOpen : undefined}>
+              <span class="pi tint-{s.tint}"><Icon name={s.icon} size={20} stroke={2} /></span>
+              <span class="pt">
+                <span class="pn">{s.title}</span>
+                <span class="ps">{s.sub}</span>
+              </span>
+              <span class="pc" class:down={s.id === 'site' && siteOpen}><Icon name={s.id === 'site' ? 'chevron-down' : 'chevron-right'} size={16} stroke={2.4} /></span>
+            </button>
+            {#if s.id === 'site' && siteOpen}
+              <form
+                class="siteform"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  run('site');
+                }}
+              >
+                <input
+                  class="field"
+                  bind:this={siteField}
+                  bind:value={host}
+                  placeholder="netflix.com"
+                  autocapitalize="off"
+                  autocomplete="off"
+                  spellcheck="false"
+                  inputmode="url"
+                  enterkeyhint="go"
+                  aria-label="Site or app address"
+                />
+                <Button variant="filled" disabled={!host.trim()} onclick={() => run('site')}>Check</Button>
+              </form>
+            {/if}
           </div>
-        {/if}
-      </section>
-    {/if}
-
-    {#if phase === 'done'}
-      <div class="foot">
-        <Button variant="gray" icon="refresh" onclick={start}>Run again</Button>
-        <Button variant="tinted" icon="sparkle" onclick={followUp}>Ask a follow-up</Button>
+        {/each}
       </div>
+      <p class="fine">Runs a few pings, a DNS lookup and, for Slow, a 5-second speed test. Nothing changes until you confirm a fix.</p>
+    {:else}
+      <ol class="checks" aria-live="polite">
+        {#each steps as s, i (s.id)}
+          <li class="st-{s.st}" style="animation-delay:{i * 50}ms">
+            <span class="si">
+              {#if s.st === 'run'}<Spinner size={16} />{:else if s.st === 'wait'}<span class="ring"></span>{:else}<Icon name={ICON[s.st]} size={18} stroke={2.2} />{/if}
+            </span>
+            <span class="sn">{s.title}</span>
+            <span class="sd num">{s.detail}</span>
+          </li>
+        {/each}
+      </ol>
+
+      {#if wifiTip && (phase === 'ai' || phase === 'done')}
+        <button class="wtip interactive-child" onclick={goWifi}>
+          <span class="wg"><WifiGlyph bars={wifiTip.bars} size={20} /></span>
+          <span class="pt">
+            <span class="pn">{wifiTip.title}</span>
+            <span class="ps">{wifiTip.sub}</span>
+          </span>
+          <span class="wl">Wi-Fi networks<Icon name="chevron-right" size={14} stroke={2.4} /></span>
+        </button>
+      {/if}
+
+      {#if phase === 'ai' || phase === 'done'}
+        <section class="verdict" aria-live="polite">
+          <h3><Icon name="sparkle" size={15} stroke={2.2} /> Verdict</h3>
+          {#if aiErr}
+            <p class="err"><Icon name="warning" size={15} stroke={2.2} /> {aiErr}</p>
+          {:else if !tw.shown}
+            <div class="shimmer" aria-label="Thinking" aria-busy="true"><span style="width:92%"></span><span style="width:80%"></span><span style="width:54%"></span></div>
+          {:else}
+            <div class="answer" class:typing={!tw.done}>{@html md(tw.shown)}</div>
+          {/if}
+          {#if phase === 'done' && proposals.length}
+            <div class="props">
+              <ProposalChips
+                actions={proposals}
+                bind:status
+                onran={(a) => toast.success(a.title === 'Pause miner pool traffic' ? 'Miner paused' : `${a.title}: done`)}
+                onerror={(_a, m) => toast.error(m)}
+              />
+            </div>
+          {/if}
+        </section>
+      {/if}
+
+      {#if phase === 'done'}
+        <div class="foot">
+          <Button variant="gray" icon="refresh" onclick={start}>Run again</Button>
+          <Button variant="tinted" icon="sparkle" onclick={followUp}>Ask a follow-up</Button>
+        </div>
+      {/if}
+      {#if phase !== 'idle'}
+        <button class="other interactive-child" onclick={repick}>Different problem?</button>
+      {/if}
     {/if}
   </div>
 </Sheet>
@@ -331,6 +550,121 @@
     flex-direction: column;
     gap: var(--sp-4);
     padding-bottom: var(--sp-6);
+  }
+  .lead {
+    margin: 0;
+    padding: 0 var(--sp-1);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+  .pick {
+    border-radius: var(--r-card);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .popt-wrap {
+    animation: ao-rise-in 320ms var(--spring-smooth) both;
+  }
+  .popt-wrap + .popt-wrap {
+    border-top: 0.5px solid var(--separator);
+  }
+  .popt,
+  .wtip {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 64px;
+    padding: 10px var(--sp-4);
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    transition: opacity 160ms;
+  }
+  .popt:active,
+  .wtip:active {
+    opacity: 0.55;
+  }
+  .pi {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+  }
+  .tint-accent {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .tint-warn {
+    background: color-mix(in oklch, var(--warn) 18%, transparent);
+    color: var(--warn);
+  }
+  .tint-bad {
+    background: color-mix(in oklch, var(--bad) 16%, transparent);
+    color: var(--bad);
+  }
+  .tint-cool {
+    background: color-mix(in oklch, var(--cool) 18%, transparent);
+    color: var(--cool);
+  }
+  .pt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .pn {
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .ps {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.3;
+  }
+  .pc {
+    flex-shrink: 0;
+    color: var(--label-3);
+    transition: transform 240ms var(--spring-snappy);
+  }
+  .siteform {
+    display: flex;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-4) var(--sp-3) calc(var(--sp-4) + 36px + var(--sp-3));
+    animation: ao-fade-in 200ms both;
+  }
+  .field {
+    flex: 1;
+    min-width: 0;
+    height: 44px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    border-radius: var(--r-control);
+    background: var(--fill);
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-body);
+    outline: none;
+  }
+  .field:focus-visible {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  .field::placeholder {
+    color: var(--label-3);
+  }
+  .fine {
+    margin: 0;
+    padding: 0 var(--sp-1);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    line-height: 1.4;
   }
   .checks {
     list-style: none;
@@ -417,6 +751,30 @@
   .st-skip .sd {
     color: var(--label-3);
   }
+  .wtip {
+    border-radius: var(--r-card);
+    background: var(--surface);
+    animation: ao-rise-in 360ms var(--spring-smooth) both;
+  }
+  .wg {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .wl {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+  }
   .verdict {
     padding: var(--sp-4);
     border-radius: var(--r-card);
@@ -489,5 +847,30 @@
     gap: var(--sp-3);
     justify-content: center;
     flex-wrap: wrap;
+  }
+  .other {
+    align-self: center;
+    min-height: 44px;
+    padding: 0 var(--sp-4);
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium);
+  }
+  .other:active {
+    opacity: 0.55;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .popt-wrap,
+    .checks li,
+    .wtip,
+    .verdict,
+    .st-ok .si,
+    .st-warn .si,
+    .st-bad .si {
+      animation: none;
+    }
   }
 </style>

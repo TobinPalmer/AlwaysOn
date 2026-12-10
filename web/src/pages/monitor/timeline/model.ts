@@ -36,6 +36,7 @@ export const SRC: Record<string, Src> = {
   shortcuts: { label: 'Shortcuts', icon: 'shortcut', tint: 'warn', to: 'shortcuts', open: 'Open Shortcuts' },
   bluetooth: { label: 'Bluetooth', icon: 'bluetooth', tint: 'cool', to: 'airpods', open: 'Open AirPods' },
   reliability: { label: 'Reliability', icon: 'activity', tint: 'bad', to: 'system', open: 'Open System' },
+  storage: { label: 'Storage', icon: 'disk', tint: 'cool', to: 'files', open: 'Open Files' },
 };
 
 export const src = (s: string): Src => SRC[s] ?? { label: s ? s[0].toUpperCase() + s.slice(1) : 'Event', icon: 'info', tint: 'neutral' };
@@ -49,7 +50,7 @@ export const CATS: { id: string; label: string; sources: string[]; icon: IconNam
   { id: 'updates', label: 'Updates', sources: ['packages', 'agent'], icon: 'package' },
   { id: 'power', label: 'Power & battery', sources: ['power', 'perf', 'battery'], icon: 'battery' },
   { id: 'network', label: 'Network', sources: ['network', 'bluetooth'], icon: 'network' },
-  { id: 'apps', label: 'Apps & files', sources: ['processes', 'files', 'automations', 'shortcuts'], icon: 'apps' },
+  { id: 'apps', label: 'Apps & files', sources: ['processes', 'files', 'storage', 'automations', 'shortcuts'], icon: 'apps' },
   { id: 'ai', label: 'Assistant', sources: ['ai', 'usage'], icon: 'sparkle' },
 ];
 export const catOf = (s: string) => CATS.find((c) => c.sources.includes(s))?.id ?? null;
@@ -124,12 +125,31 @@ type In = TimelineEntry & { device?: string | null; acked?: boolean; body?: stri
 function refineSource(e: In): string {
   if ((e.source === 'perf' || e.source === 'power') && /charge limit|battery|charging/i.test(`${e.title} ${e.detail ?? ''}`) && !/charger connected/i.test(e.title)) return 'battery';
   if (e.source === 'system' && /blue screen|crash|stopped responding|unexpected shutdown/i.test(e.title)) return 'reliability';
+  if ((e.source === 'system' || e.source === 'files') && /\b(disk|drive|storage)\b.*\b(full|low|space)\b|\blow (disk|storage)\b/i.test(e.title)) return 'storage';
   return e.source ?? '';
 }
 
+/** "New device on your network: Galaxy S23" — the network agent's arrival notice (any level). */
+export const isNewDevice = (e: { source: string; rawTitle?: string; title?: string }) =>
+  e.source === 'network' && /^new (device|client)\b/i.test(e.rawTitle ?? e.title ?? '');
+
+/** IP / MAC / vendor / name of the device an event is about (data first, then the text). */
+export function netIdentity(e: Pick<Ev, 'rawTitle' | 'rawDetail' | 'data' | 'device'>) {
+  const d = e.data ?? {};
+  const text = `${e.rawTitle} · ${e.rawDetail ?? ''}`;
+  const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+  const ip = str(d.ip) ?? text.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/)?.[0] ?? (e.device && /^\d/.test(e.device.name) ? e.device.name : null);
+  const mac = str(d.mac) ?? text.match(/\b[0-9A-F]{2}(?:[:-][0-9A-F]{2}){5}\b/i)?.[0]?.toUpperCase().replace(/-/g, ':') ?? null;
+  const name = str(d.name) ?? str(d.hostname) ?? e.rawTitle.match(/:\s*(.+?)\s*(?:\(|$)/)?.[1] ?? ip ?? 'this device';
+  const vendor = str(d.vendor) ?? null;
+  return { ip, mac, name, vendor };
+}
+
 export function norm(r: In, fresh = false): Ev {
-  const level = normLevel(r.level);
   const source = refineSource(r);
+  // an unknown device joining the LAN is a security notice even when the agent logs it as info
+  const newDev = isNewDevice({ source, title: r.title });
+  const level = newDev && normLevel(r.level) !== 'error' ? 'warning' : normLevel(r.level);
   const device = findDevice({ ...r, source });
   const s = src(source);
   let icon = s.icon;
@@ -137,6 +157,8 @@ export function norm(r: In, fresh = false): Ev {
   if (source === 'auth') icon = device ? deviceIcon(device.kind) : 'devices';
   if (source === 'auth' && level === 'error') icon = 'shield';
   if (source === 'battery' && /charger|plugged/i.test(r.title)) icon = 'battery-charging';
+  if (newDev) icon = 'shield';
+  if (source === 'miner' && level === 'error') icon = 'warning';
   if (level === 'warning') tint = 'warn';
   if (level === 'error') tint = 'bad';
   const detail = r.detail ?? r.body ?? undefined;
@@ -164,11 +186,15 @@ export const isAttention = (e: Ev) => needsAttention(e.level);
 export const kindKey = (e: Pick<Ev, 'rawTitle'>) => e.rawTitle.replace(/\d+([.,:]\d+)*/g, '#').trim();
 
 export interface Stats {
-  /** window label shown everywhere ("Last 24 h") */
+  /** window label for UI chrome ("Last 24 h") */
   window: string;
+  /** the same window as a mid-sentence phrase for prose and AI prompts ("the last 24 hours") */
+  windowProse: string;
   events: number;
   attention: number;
   privacy: number;
+  /** sign-ins: pairing, connections, VPN */
+  access: number;
   attentionIds: string[];
 }
 
@@ -177,9 +203,11 @@ export function stats(day: Ev[], reviewed: (e: Ev) => boolean): Stats {
   const att = day.filter((e) => isAttention(e) && !reviewed(e));
   return {
     window: 'Last 24 h',
+    windowProse: 'the last 24 hours',
     events: day.length,
     attention: att.length,
     privacy: day.filter((e) => PRIVACY.includes(e.source)).length,
+    access: day.filter((e) => catOf(e.source) === 'access').length,
     attentionIds: att.map((e) => e.id),
   };
 }

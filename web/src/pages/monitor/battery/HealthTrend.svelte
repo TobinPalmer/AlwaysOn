@@ -32,11 +32,12 @@
   const barW = $derived(pts.length > 1 ? Math.max(3, Math.min(12, (w - 8) / pts.length - 3)) : 6);
 
   const monthFmt = new Intl.DateTimeFormat(undefined, { month: 'short' });
-  const yearFmt = new Intl.DateTimeFormat(undefined, { month: 'short', year: '2-digit' });
+  /** "Jul '25" (a bare "Jul 25" reads as a day of the month) */
+  const monthYear = (ts: number) => `${monthFmt.format(ts)} ’${String(new Date(ts).getFullYear()).slice(-2)}`;
   const labels = $derived.by(() => {
     if (pts.length < 2) return [];
     const idx = [0, Math.round((pts.length - 1) / 2), pts.length - 1];
-    return idx.map((i, k) => ({ x: x(i), label: k === 2 ? 'Now' : yearFmt.format(pts[i].ts), anchor: k === 0 ? 'start' : k === 2 ? 'end' : 'middle' }));
+    return idx.map((i, k) => ({ x: x(i), label: k === 2 ? 'Now' : monthYear(pts[i].ts), anchor: k === 0 ? 'start' : k === 2 ? 'end' : 'middle' }));
   });
   const desc = $derived(
     pts.length > 1

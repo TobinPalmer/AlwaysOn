@@ -10,7 +10,7 @@
   import Meter from '../Meter.svelte';
   import Stat from './Stat.svelte';
   import { ghz } from '../util';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { COLOR, avg, deg, tone, toneColor } from './metrics';
   import type { CoreCluster } from './types';
 
@@ -61,7 +61,7 @@
       <div class="group">
         <div class="ghead">
           <span class="gname">{g.name}{#if g.label}<span class="gkind">{` · ${g.label}`}</span>{/if}</span>
-          <span class="gmeta num">{g.cores} cores{#if g.max_mhz}{` · up to ${ghz(g.max_mhz)}`}{/if} · avg {Math.round(avg(loads) ?? 0)}%</span>
+          <span class="gmeta num" title={g.max_mhz ? `up to ${ghz(g.max_mhz)}` : undefined}>{g.cores} cores / {g.threads.length} threads · avg {Math.round(avg(loads) ?? 0)}%</span>
         </div>
         <div class="bars" role="group" aria-label="{g.name} threads">
           {#each g.threads as t (t)}
@@ -117,7 +117,9 @@
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: var(--sp-2);
+    flex-wrap: wrap;
+    column-gap: var(--sp-2);
+    row-gap: 2px;
     margin-bottom: 6px;
     font-size: var(--fs-caption1);
   }
@@ -133,15 +135,13 @@
   .gmeta {
     color: var(--label-3);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .bars {
     display: grid;
     grid-template-columns: repeat(8, 1fr);
     gap: 4px;
   }
-  .bars :global(.bar) {
+  .bars :global(label.bar) {
     display: block;
     height: 40px;
     padding: 0;
@@ -168,7 +168,7 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .npuwrap :global(.npu) {
+  .npuwrap :global(label.npu) {
     display: flex;
     align-items: center;
     gap: var(--sp-3);

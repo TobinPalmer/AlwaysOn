@@ -1,23 +1,51 @@
 <!--
-  Storage: machine-wide disk I/O (live + a chart for the chosen range), then each drive with free
-  space, its own read/write throughput and SMART health. Removable drives get an external-drive glyph.
+  Storage: machine-wide disk I/O (live value + a sparkline per direction for the chosen range, each
+  scaled to its own peak), then each drive with free space, its own read/write throughput and SMART
+  health. Removable drives get an external-drive glyph. The header total is never less than the sum
+  of the drives; when the agent's `disk_io` is higher (volumes we don't list), the gap is labelled.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import AreaChart from '$lib/ui/AreaChart.svelte';
   import Meter from '../Meter.svelte';
   import DriveGlyph from './DriveGlyph.svelte';
+  import IoSpark from './IoSpark.svelte';
   import { bytes } from '$lib/core/format';
-  import { RANGES } from '../history.svelte';
-  import { snap } from './snapshot.svelte';
-  import { COLOR, axisBps, bps } from './metrics';
+  import { RANGES } from '../history.svelte.js';
+  import { snap } from './snapshot.svelte.js';
+  import { COLOR, bps } from './metrics';
   import type { DiskX, HistP } from './types';
 
   const s = $derived(snap.s);
   const disks = $derived((s?.disks ?? []).slice().sort((a, b) => Number(a.removable) - Number(b.removable) || a.mount.localeCompare(b.mount)));
-  const io = $derived(s?.disk_io ?? (disks.length ? { read_bytes_s: disks.reduce((a, d) => a + (d.read_bytes_s ?? 0), 0), write_bytes_s: disks.reduce((a, d) => a + (d.write_bytes_s ?? 0), 0) } : null));
+  const perDrive = $derived(disks.some((d) => d.read_bytes_s != null || d.write_bytes_s != null));
+  const sum = $derived({
+    r: disks.reduce((a, d) => a + (d.read_bytes_s ?? 0), 0),
+    w: disks.reduce((a, d) => a + (d.write_bytes_s ?? 0), 0),
+  });
+  /** Machine total: the agent's figure, but never below what the listed drives add up to. */
+  const io = $derived.by(() => {
+    const t = s?.disk_io;
+    if (!t && !perDrive) return null;
+    return { r: Math.max(t?.read_bytes_s ?? 0, sum.r), w: Math.max(t?.write_bytes_s ?? 0, sum.w) };
+  });
+  /** Traffic the drive list doesn't account for (other volumes, network shares); hidden when it's noise. */
+  const other = $derived.by(() => {
+    if (!io || !perDrive) return null;
+    const gap = (tot: number, part: number) => (tot - part > Math.max(tot * 0.05, 100e3) ? tot - part : 0);
+    const r = gap(io.r, sum.r);
+    const w = gap(io.w, sum.w);
+    return r || w ? { r, w } : null;
+  });
   const pts = $derived((snap.hist.points as HistP[]).filter((p) => p.disk_read != null));
+  const lanes = $derived(
+    io
+      ? [
+          { key: 'r', label: 'Read', now: io.r, color: COLOR.disk, values: pts.map((p) => p.disk_read ?? 0) },
+          { key: 'w', label: 'Write', now: io.w, color: COLOR.diskw, values: pts.map((p) => p.disk_write ?? 0) },
+        ].map((l) => ({ ...l, peak: Math.max(l.now, ...l.values) }))
+      : [],
+  );
 
   const title = (d: DiskX) => {
     const m = d.mount.replace(/\\$/, '');
@@ -34,30 +62,32 @@
 {#if disks.length}
   <Card title="Storage" icon="disk" tint="neutral" padding="none" stale={snap.stale}>
     {#if io}
+      {@const chart = pts.length >= 2}
       <div class="io">
-        <div class="iohead">
-          <div class="iov">
-            <span class="iol"><span class="dot" style="background:{COLOR.disk}"></span>Read</span>
-            <span class="metric ion">{bps(io.read_bytes_s)}</span>
+        {#each lanes as l (l.key)}
+          <div class="lane">
+            <div class="iov">
+              <span class="iol"><span class="dot" style="background:{l.color}"></span>{l.label}</span>
+              <span class="metric ion">{bps(l.now)}</span>
+              {#if chart}<span class="peak num">peak {bps(l.peak)}</span>{/if}
+            </div>
+            {#if chart}
+              <IoSpark values={l.values} color={l.color} height={44} label="{l.label} throughput, {RANGES[snap.range].title}, peak {bps(l.peak)}" />
+            {/if}
           </div>
-          <div class="iov">
-            <span class="iol"><span class="dot" style="background:{COLOR.diskw}"></span>Write</span>
-            <span class="metric ion">{bps(io.write_bytes_s)}</span>
+        {/each}
+        {#if chart}
+          <div class="xax num" aria-hidden="true">
+            <span>{snap.hist.label(0, pts.length)}</span>
+            <span>{snap.hist.label(pts.length - 1, pts.length)}</span>
           </div>
-          <span class="iorange t-tertiary">{RANGES[snap.range].label}</span>
-        </div>
-        {#if pts.length >= 2}
-          <AreaChart
-            series={[
-              { label: 'Read', values: pts.map((p) => p.disk_read ?? 0), color: COLOR.disk },
-              { label: 'Write', values: pts.map((p) => p.disk_write ?? 0), color: COLOR.diskw, fill: false },
-            ]}
-            height={72}
-            grid={false}
-            format={axisBps}
-            xLabel={snap.hist.label}
-            label="Disk throughput, {RANGES[snap.range].title}"
-          />
+        {/if}
+        {#if other}
+          <p class="other num">
+            Includes other volumes:
+            {#if other.r}<Icon name="arrow-down" size={10} stroke={2.6} />{bps(other.r)}{/if}
+            {#if other.w}<Icon name="arrow-up" size={10} stroke={2.6} />{bps(other.w)}{/if}
+          </p>
         {/if}
       </div>
     {/if}
@@ -101,17 +131,46 @@
   .io {
     padding: 0 var(--card-pad) var(--sp-3);
     border-bottom: 0.5px solid var(--separator);
-  }
-  .iohead {
     display: flex;
-    align-items: flex-end;
-    gap: var(--sp-5);
-    margin-bottom: var(--sp-2);
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .lane {
+    display: grid;
+    grid-template-columns: 7.25rem minmax(0, 1fr);
+    align-items: center;
+    gap: var(--sp-3);
   }
   .iov {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
+    min-width: 0;
+  }
+  .peak {
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+    white-space: nowrap;
+  }
+  .xax {
+    display: flex;
+    justify-content: space-between;
+    margin-left: calc(7.25rem + var(--sp-3));
+    margin-top: calc(-1 * var(--sp-1));
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+  }
+  .other {
+    margin: 0;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .other :global(svg) {
+    margin-left: var(--sp-1);
   }
   .iol {
     display: inline-flex;
@@ -124,11 +183,6 @@
   .ion {
     font-size: var(--fs-title3);
     white-space: nowrap;
-  }
-  .iorange {
-    margin-left: auto;
-    font-size: var(--fs-caption1);
-    padding-bottom: 4px;
   }
   .dot {
     width: 7px;

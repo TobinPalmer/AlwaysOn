@@ -9,23 +9,26 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { bytes, pct } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
-  import { RANGES } from '../history.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { RANGES } from '../history.svelte.js';
   import { ghz } from '../util';
   import HistoryPanel from './HistoryPanel.svelte';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { COLOR, RES_LABEL, localLabel, localPeriod, type Res } from './metrics';
+  import { friendlyName } from '../processes/signatures';
 
   interface Props {
     open?: boolean;
     res: Res;
+    /** jump to the page's history chart at 1 h for this resource */
+    onhour?: (r: Res) => void;
   }
-  let { open = $bindable(false), res }: Props = $props();
+  let { open = $bindable(false), res, onhour }: Props = $props();
 
   const s = $derived(snap.s);
   const pts = $derived(snap.hist.points);
   const SORT: Record<Res, string | null> = { cpu: 'cpu', mem: 'mem', gpu: 'gpu', npu: null };
-  const clean = (n: string) => n.replace(/\.exe$/i, '');
+  const clean = (n: string) => friendlyName(n, { short: true });
 
   const value = $derived(res === 'cpu' ? snap.cpu : res === 'gpu' ? snap.gpu : res === 'mem' ? snap.mem : snap.npu);
   const caption = $derived.by(() => {
@@ -70,6 +73,9 @@
       format={(v) => pct(v)}
       xLabel={res === 'npu' ? localLabel : snap.hist.label}
     />
+    {#if res !== 'npu' && onhour}
+      <Button variant="gray" full icon="history" onclick={() => onhour(res)}>{snap.range === '1h' ? 'Open in the history chart' : 'Show the last hour'}</Button>
+    {/if}
 
     {#if res === 'npu'}
       {#if s?.npu}

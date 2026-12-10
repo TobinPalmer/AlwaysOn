@@ -68,6 +68,7 @@ export const ROUTES: RouteDef[] = [
   // ----- monitor -----
   { path: 'system', title: 'System', icon: 'cpu', group: 'monitor', cap: 'system', tint: 'accent', summary: 'CPU, memory, GPU, disks and sensors', load: () => import('$pages/System.svelte') },
   { path: 'processes', title: 'Processes', icon: 'activity', group: 'monitor', cap: 'processes', tint: 'accent', summary: 'Top apps by CPU and memory', load: () => import('$pages/Processes.svelte') },
+  { path: 'processes/startup', title: 'Startup Apps', icon: 'power', homeTab: 'more', cap: 'processes', summary: 'Apps that open when you sign in', load: () => import('$pages/monitor/processes/Startup.svelte') },
   { path: 'battery', title: 'Battery', icon: 'battery', group: 'monitor', cap: 'battery', tint: 'good', summary: 'Health, cycles and charge limit', load: () => import('$pages/Battery.svelte') },
   { path: 'network', title: 'Network', icon: 'network', group: 'monitor', cap: 'network', tint: 'cool', summary: 'Interfaces, IPs and speed test', load: () => import('$pages/Network.svelte') },
   { path: 'timeline', title: 'Timeline', icon: 'timeline', group: 'monitor', tint: 'neutral', summary: 'Everything that happened on your PC', load: () => import('$pages/Timeline.svelte') },

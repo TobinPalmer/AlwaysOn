@@ -82,9 +82,10 @@
     transition: color 300ms;
   }
   .u {
-    font-size: 0.6em;
+    font-size: 0.62em;
     font-weight: var(--w-semibold);
-    letter-spacing: 0;
+    letter-spacing: 0.01em;
+    color: var(--label-2);
   }
   .cap {
     font-size: var(--fs-subhead);

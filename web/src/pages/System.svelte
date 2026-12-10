@@ -17,17 +17,19 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import Meter from './monitor/Meter.svelte';
   import { copyText, pref } from './monitor/util';
-  import { RANGES, type RangeKey } from './monitor/history.svelte';
+  import { RANGES, type RangeKey } from './monitor/history.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { bytes, bytesParts, duration, pct, rate } from '$lib/core/format';
   import type { SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
-  import { snap } from './monitor/system/snapshot.svelte';
+  import { snap } from './monitor/system/snapshot.svelte.js';
+  import { friendlyName } from './monitor/processes/signatures';
   import { COLOR, tone, toneColor, type Res } from './monitor/system/metrics';
   import Hero from './monitor/system/Hero.svelte';
   import HistoryCard, { type ChartMetric } from './monitor/system/HistoryCard.svelte';
@@ -74,7 +76,20 @@
   function pickRing(r: Res) {
     if (r === 'npu') return openRes('npu'); // the NPU isn't in /system/history; its sheet charts it
     setMetric(r);
+    scrollToChart();
+  }
+  function scrollToChart() {
     chartEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'auto' : 'smooth', block: 'start' });
+  }
+  /** hold menu / sheet → "Last hour": chart that resource over the range and bring the chart into view */
+  function showRange(r: Res, range: RangeKey) {
+    if (r === 'npu') return openRes('npu');
+    const fromSheet = resOpen;
+    resOpen = false;
+    setMetric(r);
+    if (range !== snap.range) snap.setRange(range);
+    // let a closing sheet hand the scroll back before moving the page
+    setTimeout(scrollToChart, fromSheet ? 320 : 0);
   }
 
   // ------------------------------------------------------------------ sheets
@@ -125,24 +140,16 @@
   const memTone = $derived(tone(snap.mem, 85, 95));
 
   // ------------------------------------------------------------------ network row
-  const netValue = $derived.by(() => {
-    if (!s) return '';
-    const lat = snap.net?.latency_ms;
-    // one shared unit when both directions agree ("↓ 1.3  ↑ 0.3 Mb/s") so the row fits a phone
-    const split = (t: string) => {
-      const i = t.lastIndexOf(' ');
-      return i < 0 ? [t, ''] : [t.slice(0, i), t.slice(i + 1)];
-    };
-    const [dn, du] = split(rate(s.net.rx_bps / 8));
-    const [up, uu] = split(rate(s.net.tx_bps / 8));
-    const pair = du === uu ? `↓ ${dn}  ↑ ${up} ${uu}` : `↓ ${dn} ${du}  ↑ ${up} ${uu}`;
-    return `${pair}${lat != null ? ` · ${Math.round(lat)} ms` : ''}`;
-  });
+  // rates live in the subtitle so the title never truncates; latency is the short right-hand value
+  const netSub = $derived(s ? `↓ ${rate(s.net.rx_bps / 8)}\u2003↑ ${rate(s.net.tx_bps / 8)}` : '');
+  const netLat = $derived(snap.net?.latency_ms != null ? `${Math.round(snap.net.latency_ms)} ms` : undefined);
 
   // ------------------------------------------------------------------ about
   const cpuName = $derived((s?.cpu.name ?? info?.cpu.name ?? '').replace(/\s+/g, ' ').replace(/\(R\)|\(TM\)/g, '').trim());
+  /** Long values (model, OS, chips) stack a caption over the full value instead of truncating. */
+  const LONG = 18;
   const about = $derived.by(() => {
-    if (!info) return [] as { title: string; value: string }[];
+    if (!info) return [] as { title: string; value: string; copy?: boolean }[];
     const os = info.os;
     const osName = [os.name, os.version].filter(Boolean).join(' ') || os.family;
     return [
@@ -158,6 +165,8 @@
       { title: 'Memory', value: bytes(info.memory.total, 0) },
       ...info.gpus.map((g, i) => ({ title: info!.gpus.length > 1 ? `Graphics ${i + 1}` : 'Graphics', value: g.name + (g.vram ? ` · ${bytes(g.vram, 0)}` : '') })),
       ...(info.machine.bios ? [{ title: 'BIOS', value: info.machine.bios }] : []),
+      ...(idleText ? [{ title: 'Last input', value: idleText, copy: false }] : []),
+      ...(s ? [{ title: 'Up since', value: info.boot_time_ms ? new Date(info.boot_time_ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : duration(s.uptime_s), copy: false }] : []),
     ];
   });
 
@@ -186,7 +195,7 @@
           gpu: s.gpu[0] ? { usage: snap.gpu, temp: snap.gpuTemp, power: s.gpu[0].power_w } : null,
           npu: snap.npu,
           mem_pct: snap.mem,
-          top_cpu: s.top.cpu.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`),
+          top_cpu: s.top.cpu.slice(0, 3).map((p) => `${friendlyName(p.name, { short: true })} ${p.cpu.toFixed(0)}%`),
           uptime_h: Math.round(s.uptime_s / 3600),
           idle_min: s.idle_s != null ? Math.round(s.idle_s / 60) : null,
         }
@@ -200,7 +209,7 @@
 
 <Page title="System" subtitle={info ? info.hostname : undefined} onrefresh={refresh}>
   <div class="stack">
-    <Hero selected={metric} onpick={pickRing} onopen={openRes} ai={{ topic: 'system', title: 'System', data: aiData }} />
+    <Hero selected={metric} onpick={pickRing} onopen={openRes} onrange={showRange} ai={{ topic: 'system', title: 'System', data: aiData }} />
 
     <div class="anchor" bind:this={chartEl}>
       <HistoryCard {metric} onmetric={setMetric} />
@@ -232,7 +241,7 @@
           <Meter value={s.mem.swap_used / s.mem.swap_total} color="var(--label-3)" height={4} label="Page file used" />
         {/if}
         {#if s.top.mem.length}
-          <p class="caption">Most memory: {s.top.mem.slice(0, 3).map((p) => `${p.name.replace(/\.exe$/i, '')} ${bytes(p.mem, 1)}`).join(' · ')}</p>
+          <p class="caption">Most memory: {s.top.mem.slice(0, 3).map((p) => `${friendlyName(p.name, { short: true })} ${bytes(p.mem, 1)}`).join(' · ')}</p>
         {/if}
       {:else}
         <Skeleton lines={3} />
@@ -242,9 +251,7 @@
     <!-- network: one row, the Network page has the detail -->
     <ListGroup>
       {#if s}
-        <ListRow title="Network" icon="network" iconTint="accent" to="network">
-          {#snippet accessory()}<span class="netv num">{netValue}</span>{/snippet}
-        </ListRow>
+        <ListRow title="Network" subtitle={netSub} value={netLat} icon="network" iconTint="accent" to="network" />
       {:else}
         <ListRow title="Network" icon="network" iconTint="accent"><Skeleton w="50%" h="14px" /></ListRow>
       {/if}
@@ -258,10 +265,15 @@
     <ListGroup header="About this PC" footer={info ? 'Tap a row to copy it.' : undefined}>
       {#if info}
         {#each about as r (r.title)}
-          <ListRow title={r.title} value={r.value} onclick={() => copy(r.title, r.value)} chevron={false} />
+          {@const long = r.value.length > LONG}
+          {#if r.copy === false}
+            <div class="arow"><span class="ar" class:long><span class="ak">{r.title}</span><span class="av num">{r.value}</span></span></div>
+          {:else}
+            <Pressable class="arow" feedback="highlight" haptic="tick" label="{r.title}: {r.value}. Tap to copy" onclick={() => copy(r.title, r.value)}>
+              <span class="ar" class:long><span class="ak">{r.title}</span><span class="av num">{r.value}</span></span>
+            </Pressable>
+          {/if}
         {/each}
-        {#if idleText}<ListRow title="Last input" value={idleText} />{/if}
-        {#if s}<ListRow title="Up since" value={info.boot_time_ms ? new Date(info.boot_time_ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : duration(s.uptime_s)} />{/if}
       {:else if infoFailed}
         <ListRow title="Couldn't load PC details" subtitle="Pull down to try again" icon="warning" iconTint="warn" />
       {:else}
@@ -271,7 +283,7 @@
   </div>
 </Page>
 
-<ResourceSheet bind:open={resOpen} {res} />
+<ResourceSheet bind:open={resOpen} {res} onhour={(r) => showRange(r, '1h')} />
 <CoreSheet bind:open={coreOpen} bind:core />
 <SensorSheet bind:open={sensorOpen} id={sensorId} />
 <ThermalSheet bind:open={thermalOpen} question={thermalQ} />
@@ -299,10 +311,55 @@
     margin-bottom: 0;
     margin-top: var(--sp-1);
   }
-  .netv {
+  /* About rows: short values sit right-aligned like a ListRow; long ones (model, OS, chips) stack a
+     caption over the full value so hardware names are never ellipsized. */
+  .stack :global(label.arow.pressable),
+  .arow {
+    display: block;
+  }
+  .ar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-height: var(--row-h);
+    margin-left: var(--sp-4);
+    padding: 10px var(--sp-4) 10px 0;
+  }
+  :global(.arow + .arow) .ar::before {
+    content: '';
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .ak {
+    flex-shrink: 0;
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .av {
+    min-width: 0;
+    font-size: var(--fs-body);
+    color: var(--label-3);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+  .ar.long {
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 2px;
+  }
+  .ar.long .ak {
     font-size: var(--fs-footnote);
-    color: var(--label-2);
-    white-space: pre;
+    color: var(--label-3);
+  }
+  .ar.long .av {
+    color: var(--label);
+    text-align: left;
+    text-wrap: pretty;
   }
   .anchor {
     scroll-margin-top: calc(env(safe-area-inset-top) + 64px);

@@ -1,9 +1,12 @@
 <!--
-  Live latency strip: one slot per second for `slots` seconds. Bars are reply times (coloured by
-  latency), lost packets show a red tick, the dashed line is jitter (change from the previous reply).
+  Live latency strip: one fixed slot per second for `slots` seconds, filled from the right (newest
+  sample at the right edge, older ones slide left), so it looks alive from the first reply. Empty
+  slots show a faint baseline tick. Bars are reply times (coloured by latency), lost packets show a
+  red tick, the dashed line is jitter (change from the previous reply).
     <LatencyStrip samples={[{ ms: 12 }, { ms: null }]} slots={30} />
 -->
 <script lang="ts">
+  import { flip } from 'svelte/animate';
   import { latencyColor } from './net';
 
   interface Props {
@@ -13,7 +16,16 @@
   }
   let { samples, slots = 30, height = 72 }: Props = $props();
 
+  const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   const vals = $derived(samples.slice(-slots));
+  /** slots still waiting for a sample, on the left */
+  const pad = $derived(slots - vals.length);
+  /** absolute index of vals[0], so a bar keeps its element (and slides) as newer samples arrive */
+  const base = $derived(samples.length - vals.length);
+  const cells = $derived([
+    ...Array.from({ length: pad }, (_, k) => ({ key: `e${k}`, s: null as { ms: number | null } | null })),
+    ...vals.map((s, i) => ({ key: `s${base + i}`, s })),
+  ]);
   const top = $derived.by(() => {
     const m = Math.max(10, ...vals.map((s) => s.ms ?? 0));
     for (const t of [10, 20, 30, 40, 60, 80, 100, 150, 200, 300, 500, 1000, 2000]) if (m <= t) return t;
@@ -26,7 +38,7 @@
       if (s.ms == null) return;
       if (prev != null) {
         const j = Math.abs(s.ms - prev);
-        pts.push(`${((i + 0.5) / slots) * 100},${100 - Math.min(1, j / top) * 100}`);
+        pts.push(`${((pad + i + 0.5) / slots) * 100},${100 - Math.min(1, j / top) * 100}`);
       }
       prev = s.ms;
     });
@@ -37,13 +49,14 @@
 <div class="strip" style="--h:{height}px" role="img" aria-label="Latency over the last {vals.length} seconds">
   <div class="plot">
     <span class="grid" style="bottom:50%"></span>
-    {#each Array(slots) as _, i (i)}
-      {@const s = vals[i]}
-      <span class="slot">
-        {#if s && s.ms != null}
-          <span class="bar" style="transform:scaleY({Math.max(0.04, Math.min(1, s.ms / top))});background:{latencyColor(s.ms)}"></span>
-        {:else if s}
+    {#each cells as c (c.key)}
+      <span class="slot" animate:flip={{ duration: reduce ? 0 : 320 }}>
+        {#if c.s && c.s.ms != null}
+          <span class="bar" style="transform:scaleY({Math.max(0.04, Math.min(1, c.s.ms / top))});background:{latencyColor(c.s.ms)}"></span>
+        {:else if c.s}
           <span class="lost"></span>
+        {:else}
+          <span class="tick"></span>
         {/if}
       </span>
     {/each}
@@ -93,6 +106,15 @@
     transition: transform 360ms var(--spring-snappy);
     animation: in 360ms var(--spring-snappy) both;
   }
+  .tick {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    border-radius: 1.5px 1.5px 0 0;
+    background: var(--fill);
+  }
   .lost {
     position: absolute;
     left: 0;
@@ -107,6 +129,13 @@
   @keyframes in {
     from {
       transform: scaleY(0);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bar,
+    .lost {
+      animation: none;
+      transition: none;
     }
   }
   svg {

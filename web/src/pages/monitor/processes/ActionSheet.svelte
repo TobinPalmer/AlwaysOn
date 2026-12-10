@@ -19,7 +19,7 @@
   import { fade, fly } from 'svelte/transition';
   import { portal } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import Icon from '$lib/ui/Icon.svelte';
 
   interface Props {

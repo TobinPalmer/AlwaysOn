@@ -10,7 +10,7 @@
   import Stat from './Stat.svelte';
   import { bytes, pct } from '$lib/core/format';
   import { ghz } from '../util';
-  import { snap } from './snapshot.svelte';
+  import { snap } from './snapshot.svelte.js';
   import { COLOR, deg, tone, toneColor } from './metrics';
   import type { GpuX } from './types';
 
@@ -26,16 +26,16 @@
   const displays = $derived(g.index === 0 ? (snap.s?.displays ?? []) : []);
 
   const MODE = {
-    eco: { short: 'Eco', title: 'Eco · integrated only', body: 'The Radeon iGPU drives every screen; the dedicated GPU is powered off.' },
-    standard: { short: 'Optimus', title: 'Standard · Optimus', body: 'The iGPU drives the built-in screen; the dedicated GPU wakes for games and the miner.' },
-    ultimate: { short: 'MUX · dGPU', title: 'Ultimate · dGPU direct', body: 'The MUX switch wires the built-in screen straight to the dedicated GPU (lowest latency).' },
+    eco: { title: 'Eco · integrated only', body: 'The Radeon iGPU drives every screen; the dedicated GPU is powered off.' },
+    standard: { title: 'Standard · Optimus', body: 'The iGPU drives the built-in screen; the dedicated GPU wakes for games and the miner.' },
+    ultimate: { title: 'Ultimate · dGPU direct', body: 'The MUX switch wires the built-in screen straight to the dedicated GPU (lowest latency).' },
   } as const;
   const mode = $derived(g.index === 0 && snap.perf?.gpu_mode ? MODE[snap.perf.gpu_mode] : null);
   const name = $derived(g.name.replace(/^NVIDIA\s+/i, 'NVIDIA '));
   const vrr = (v: string | null) => (v === 'gsync' ? 'G-SYNC' : v === 'freesync' ? 'FreeSync' : v === 'vrr' ? 'VRR' : null);
 </script>
 
-<Card title={multi ? `Graphics ${g.index + 1}` : 'Graphics'} icon="gpu" tint="cool" meta={mode?.short} stale={snap.stale}>
+<Card title={multi ? `Graphics ${g.index + 1}` : 'Graphics'} icon="gpu" tint="cool" stale={snap.stale}>
   <p class="model">{name}</p>
   <div class="stats">
     <Stat label="Usage" value={pct(g.usage)} color={g.usage == null ? undefined : COLOR.gpu} />
@@ -145,7 +145,7 @@
   .rows {
     margin: var(--sp-3) calc(-1 * var(--card-pad)) calc(-1 * var(--card-pad) + 4px);
   }
-  .rows > :global(.row),
+  .rows > :global(label.row),
   .rows > .row {
     display: flex;
     align-items: center;

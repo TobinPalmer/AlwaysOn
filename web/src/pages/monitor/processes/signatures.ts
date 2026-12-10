@@ -86,7 +86,9 @@ export function signatureFor(name: string): Signature | null {
 export function friendlyName(name: string, opts: { description?: string | null; short?: boolean } = {}): string {
   const sig = signatureFor(name);
   if (opts.short && sig?.short) return sig.short;
+  // curated titles first ("Node.js", not the FileDescription "Node.js JavaScript Runtime"), then the
+  // exe's FileDescription for everything we don't know, then the bare exe name
+  if (sig?.title) return sig.title;
   const d = opts.description?.trim();
-  if (d) return d;
-  return sig?.title ?? name.replace(/\.exe$/i, '');
+  return d || name.replace(/\.exe$/i, '');
 }

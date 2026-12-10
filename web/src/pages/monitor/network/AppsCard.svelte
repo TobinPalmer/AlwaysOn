@@ -1,7 +1,9 @@
 <!--
   Bandwidth: today / this-month data totals (+ 30-day bars) and the apps using the network right
-  now (top talkers), each with Pause and Limit controls in a sheet. Hidden when the agent has
-  neither endpoint.
+  now: apps moving data right now float to the top with a live rate pill (↓ 18 Mb/s); idle apps
+  sit below, dimmed, with today's total. Each opens Pause / Limit controls in a sheet. Hidden when
+  the agent has neither endpoint. Skeleton only while the first load is pending; a failed first
+  load shows an error with Retry.
   Data: GET /network/usage, GET /network/apps (polled 3 s), actions network.app_pause /
   network.app_resume / network.app_limit (+ miner.pause for the miner).
 -->
@@ -12,11 +14,12 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import EmptyState from '$lib/ui/EmptyState.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
   import { runAction } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { bytes } from '$lib/core/format';
   import { glyph } from '../ProcRow.svelte';
   import { poll, procLabel } from '../util';
@@ -27,12 +30,21 @@
   let appsGone = $state(unsupported.has('apps'));
   let usageGone = $state(unsupported.has('usage'));
   let failed = $state(false);
+  let retrying = $state(false);
+
+  /** ≥ 50 Kb/s counts as "using the network"; below that is keep-alive chatter. */
+  const ACTIVE_BPS = 50_000;
+  const rate = (a: AppUsage) => (a.rx_bps ?? 0) + (a.tx_bps ?? 0);
+  const isActive = (a: AppUsage) => !a.paused && rate(a) >= ACTIVE_BPS;
+  // active apps first (fastest first), then idle ones by today's total
+  const order = (a: AppUsage, b: AppUsage) =>
+    Number(isActive(b)) - Number(isActive(a)) || (isActive(a) ? rate(b) - rate(a) : (b.today_bytes ?? 0) - (a.today_bytes ?? 0));
 
   async function loadApps() {
     if (appsGone) return;
     try {
       const r = await api.get<{ apps: AppUsage[] } | AppUsage[]>('/network/apps');
-      apps = (Array.isArray(r) ? r : (r?.apps ?? [])).slice().sort((a, b) => b.rx_bps + b.tx_bps - (a.rx_bps + a.tx_bps));
+      apps = (Array.isArray(r) ? r : (r?.apps ?? [])).slice().sort(order);
       failed = false;
     } catch (e) {
       if (isUnsupported(e)) {
@@ -59,11 +71,20 @@
   export function refresh() {
     return Promise.all([loadApps(), loadUsage()]);
   }
+  async function retry() {
+    haptic('light');
+    retrying = true;
+    await loadApps();
+    retrying = false;
+    if (failed) haptic('error');
+  }
 
   const NAMES: Record<string, string> = {
     steam: 'Steam',
     chrome: 'Chrome',
     msedge: 'Edge',
+    'ms-teams': 'Teams',
+    teams: 'Teams',
     firefox: 'Firefox',
     onedrive: 'OneDrive',
     svchost: 'Windows services',
@@ -76,7 +97,9 @@
   const isMiner = (n: string) => /miner|nicehash|xmrig|t-rex/i.test(n);
 
   let all = $state(false);
-  const shown = $derived((apps ?? []).slice(0, all ? 12 : 5));
+  const activeCount = $derived((apps ?? []).filter(isActive).length);
+  // always show every active app; idle ones fill up to 5 rows unless expanded
+  const shown = $derived((apps ?? []).slice(0, all ? 12 : Math.max(5, activeCount)));
   const days = $derived(usage?.days?.slice(-30) ?? []);
   const dayMax = $derived(Math.max(1, ...days.map((d) => d.rx_bytes + d.tx_bytes)));
 
@@ -135,7 +158,7 @@
 </script>
 
 {#if !(appsGone && usageGone)}
-  <Card title="Bandwidth" icon="chart" tint="cool" meta={apps ? 'Live' : undefined}>
+  <Card title="Bandwidth" icon="chart" tint="cool" meta={apps ? (activeCount ? `${activeCount} active` : 'Quiet') : undefined}>
     {#if !usageGone}
       <div class="totals">
         <div class="tcell">
@@ -168,29 +191,54 @@
     {#if !appsGone}
       <div class="apps" class:sep={!usageGone}>
         <div class="ah">
-          <span>Using the network now</span>
-          <span>Today</span>
+          <span>Apps on the network</span>
+          <span>Now</span>
         </div>
-        {#if !apps}
-          {#each [0, 1, 2] as k (k)}<div class="arow"><Skeleton w="34px" h="34px" r="9px" /><Skeleton w="50%" h="14px" /></div>{/each}
+        {#if failed && !apps}
+          <div class="err">
+            <EmptyState compact icon="warning" tone="warn" title="Couldn't read per-app traffic" body="The PC didn't answer. Totals above may still be current." action={{ label: retrying ? 'Retrying…' : 'Retry', icon: 'refresh', onclick: retry }} />
+          </div>
+        {:else if !apps}
+          <div class="skel" aria-busy="true" aria-label="Loading apps">
+            {#each [0, 1, 2] as k (k)}
+              <div class="srow"><Skeleton w="34px" h="34px" r="9px" /><span class="sl"><Skeleton w="46%" h="13px" /><Skeleton w="28%" h="11px" /></span><Skeleton w="64px" h="22px" r="11px" /></div>
+            {/each}
+          </div>
         {:else if !apps.length}
-          <p class="empty">{failed ? "Couldn't read per-app traffic." : 'Nothing is using the network right now.'}</p>
+          <p class="empty">No app has used the network today.</p>
         {:else}
+          {#if !activeCount}<p class="quiet">Nothing is using the network right now.</p>{/if}
           {#each shown as a (a.name)}
             {@const g = glyph(a.name)}
+            {@const on = isActive(a)}
+            {@const up = (a.tx_bps ?? 0) > (a.rx_bps ?? 0)}
             <ContextMenu items={menu(a)} title={nice(a.name)}>
-              <button class="arow interactive-child" class:paused={a.paused} onclick={() => open(a)}>
+              <button
+                class="arow interactive-child"
+                class:paused={a.paused}
+                class:idle={!on && !a.paused}
+                onclick={() => open(a)}
+                aria-label="{nice(a.name)}, {on ? `${up ? 'uploading' : 'downloading'} ${bitrate(up ? a.tx_bps : a.rx_bps)}` : a.paused ? 'paused' : 'idle'}, {bytes(a.today_bytes)} today"
+              >
                 <span class="chip tint-{g.tint}">
                   {#if g.icon}<Icon name={g.icon} size={18} stroke={2} />{:else}<span class="initial">{nice(a.name).charAt(0).toUpperCase()}</span>{/if}
                 </span>
                 <span class="am">
                   <span class="an">
-                    {nice(a.name)}
-                    {#if a.paused}<span class="badge">Paused</span>{:else if a.limit_bps}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
+                    <span class="nm">{nice(a.name)}</span>
+                    {#if a.limit_bps && !a.paused}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
                   </span>
-                  <span class="ar num"><span class="dn">↓</span> {bitrate(a.rx_bps)} <span class="dim">·</span> <span class="upc">↑</span> {bitrate(a.tx_bps)}</span>
+                  <span class="ar num">
+                    {#if on}<span class="dn">↓</span> {bitrate(a.rx_bps)} <span class="dim">·</span> <span class="upc">↑</span> {bitrate(a.tx_bps)} <span class="dim">·</span> {/if}{bytes(a.today_bytes)} today
+                  </span>
                 </span>
-                <span class="at num">{bytes(a.today_bytes)}</span>
+                {#if a.paused}
+                  <span class="pill paused-pill">Paused</span>
+                {:else if on}
+                  <span class="pill live" class:upl={up}><span class="ldot" aria-hidden="true"></span><span class="num">{up ? '↑' : '↓'} {bitrate(up ? a.tx_bps : a.rx_bps)}</span></span>
+                {:else}
+                  <span class="idle-l">Idle</span>
+                {/if}
               </button>
             </ContextMenu>
           {/each}
@@ -346,13 +394,87 @@
   .arow:active {
     opacity: 0.55;
   }
-  :global(* + *) > .arow,
-  .arow + .arow {
+  :global(* + *) > .arow {
     border-top: 0.5px solid var(--separator);
   }
   .arow.paused .chip,
   .arow.paused .am {
     opacity: 0.55;
+  }
+  .arow.idle .chip {
+    opacity: 0.6;
+  }
+  .arow.idle .nm {
+    color: var(--label-2);
+  }
+  .nm {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pill {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+  }
+  .pill.live {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill.live.upl {
+    background: var(--good-bg, color-mix(in oklch, var(--good) 16%, transparent));
+    color: var(--good);
+  }
+  .ldot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: ao-pulse 2s var(--ease-in-out) infinite;
+  }
+  .paused-pill {
+    background: color-mix(in oklch, var(--warn) 18%, transparent);
+    color: var(--warn);
+  }
+  .idle-l {
+    flex-shrink: 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .quiet {
+    margin: 2px 0 4px;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .skel {
+    display: flex;
+    flex-direction: column;
+  }
+  .srow {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 54px;
+  }
+  .sl {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .err {
+    padding: var(--sp-2) 0 var(--sp-1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ldot {
+      animation: none;
+    }
   }
   .chip {
     width: 34px;

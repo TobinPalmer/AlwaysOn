@@ -1,6 +1,7 @@
 // Mock: a realistic Windows process table (sort/filter/group/kill/priority) plus the backend-gap
 // endpoints the Processes page degrades without: per-process GPU / disk / network, details
-// (command line, signer), 60 s history, per-app baselines, suspend/resume and restart.
+// (command line, signer), 60 s history, per-app baselines, suspend/resume and restart, FileDescription
+// names, app icons, efficiency mode (EcoQoS) and startup-app management.
 // Helpers from $lib/mock/ext are only touched inside functions (ext.ts imports the monitor mock
 // eagerly, so module-level use would hit the circular import).
 
@@ -39,7 +40,68 @@ interface P {
   cmd: string | null;
   threads: number;
   suspended?: boolean;
+  /** efficiency mode (EcoQoS) */
+  eco?: boolean;
 }
+
+/** FileDescription / product names as Windows reports them (keyed by lower-case exe name, no .exe) */
+const DESC: Record<string, string> = {
+  chrome: 'Google Chrome',
+  code: 'Visual Studio Code',
+  steam: 'Steam',
+  steamwebhelper: 'Steam Web Helper',
+  msedgewebview2: 'Microsoft Edge WebView2',
+  phoneexperiencehost: 'Phone Link',
+  windowsterminal: 'Windows Terminal',
+  openconsole: 'Windows Terminal Console',
+  startmenuexperiencehost: 'Start',
+  searchhost: 'Search',
+  shellexperiencehost: 'Windows Shell Experience Host',
+  textinputhost: 'Windows Input Experience',
+  'alwayson-agent': 'AlwaysOn Agent',
+  discord: 'Discord',
+  spotify: 'Spotify',
+  obsidian: 'Obsidian',
+  '1password': '1Password',
+  onedrive: 'Microsoft OneDrive',
+  explorer: 'Windows Explorer',
+  msmpeng: 'Antimalware Service Executable',
+  securityhealthservice: 'Windows Security Health Service',
+  audiodg: 'Windows Audio Device Graph Isolation',
+  'nvdisplay.container': 'NVIDIA Display Container LS',
+  nvcontainer: 'NVIDIA Container',
+  'armourycrate.service': 'Armoury Crate Service',
+  armourycrate: 'Armoury Crate',
+  asusoptimization: 'ASUS Optimization',
+  tailscaled: 'Tailscale',
+  'tailscale-ipn': 'Tailscale',
+  glazewm: 'GlazeWM',
+  zebar: 'Zebar',
+  ollama: 'Ollama',
+  node: 'Node.js JavaScript Runtime',
+  pwsh: 'PowerShell 7',
+  wslservice: 'Windows Subsystem for Linux',
+  sihost: 'Shell Infrastructure Host',
+  taskhostw: 'Host Process for Windows Tasks',
+  ctfmon: 'CTF Loader',
+  runtimebroker: 'Runtime Broker',
+  conhost: 'Console Window Host',
+  svchost: 'Host Process for Windows Services',
+  dwm: 'Desktop Window Manager',
+  lsass: 'Local Security Authority Process',
+  csrss: 'Client Server Runtime Process',
+  services: 'Services and Controller app',
+  wininit: 'Windows Start-Up Application',
+  winlogon: 'Windows Logon Application',
+  smss: 'Windows Session Manager',
+  fontdrvhost: 'Usermode Font Driver Host',
+  bzminer: 'BzMiner',
+  cloudflared: 'Cloudflare Tunnel',
+};
+const descOf = (name: string) => DESC[lc(name).replace(/\.exe$/, '')] ?? null;
+
+/** apps Windows already runs in efficiency mode (Store apps in the background) */
+const ECO_DEFAULT = new Set(['msedgewebview2.exe', 'phoneexperiencehost.exe', 'searchhost.exe', 'startmenuexperiencehost.exe', 'textinputhost.exe', 'steamwebhelper.exe']);
 
 const PROTECTED = new Set(['system', 'system idle process', 'registry', 'memory compression', 'secure system', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'lsaiso', 'fontdrvhost', 'dwm', 'svchost']);
 const AGENT_PID = 18244;
@@ -109,6 +171,7 @@ function seedProcs(): P[] {
         signer,
         cmd: typeof o.cmd === 'function' ? o.cmd(i) : (o.cmd === undefined ? (exe ? `"${exe}"` : null) : o.cmd),
         threads: Math.round(rnd(4, 40) * (i === 0 ? 1.6 : 0.7)),
+        eco: ECO_DEFAULT.has(lc(name)),
       });
     }
     return first;
@@ -261,6 +324,8 @@ function liveProcs(): ProcInfoX[] {
       disk_read_bytes_s: Math.round(disk * 0.62),
       disk_write_bytes_s: Math.round(disk * 0.38),
       priority: p.prio,
+      description: descOf(p.name),
+      efficiency: !!p.eco,
     };
   });
 }
@@ -378,8 +443,92 @@ function details(pid: number): ProcDetails {
     net_rx_bytes_s: off ? 0 : Math.round(p.net[0] * rnd(0.4, 1.6)),
     net_tx_bytes_s: off ? 0 : Math.round(p.net[1] * rnd(0.4, 1.6)),
     signer: p.signer,
+    description: descOf(p.name),
     priority: p.prio,
   };
+}
+
+function setEfficiency(pid: number, on: boolean) {
+  const p = find(pid);
+  const why = isProtected(p);
+  if (why) X.fail(400, `Refusing to change ${p.name}: ${why}`);
+  p.eco = on;
+  return { pid, name: p.name, efficiency: on };
+}
+
+// ------------------------------------------------------------------------------------------ icons
+
+/** tiny brand-colour SVG app icons (the real agent would extract the exe's icon as a PNG) */
+const svg = (body: string) => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">${body}</svg>`);
+function sector(a0: number, a1: number, r: number) {
+  const pt = (a: number) => `${(24 + r * Math.cos((a * Math.PI) / 180)).toFixed(2)} ${(24 + r * Math.sin((a * Math.PI) / 180)).toFixed(2)}`;
+  return `M24 24 L${pt(a0)} A${r} ${r} 0 0 1 ${pt(a1)} Z`;
+}
+const ICONS: Record<string, string> = {
+  chrome: svg(
+    `<path d="${sector(210, 330, 22)}" fill="#DB4437"/><path d="${sector(330, 450, 22)}" fill="#F4B400"/><path d="${sector(90, 210, 22)}" fill="#0F9D58"/><circle cx="24" cy="24" r="10" fill="#fff"/><circle cx="24" cy="24" r="7.6" fill="#4285F4"/>`,
+  ),
+  code: svg(
+    `<rect x="3" y="3" width="42" height="42" rx="10" fill="#0065A9"/><path fill="#fff" fill-rule="evenodd" d="M32.5 9 37 11.2v25.6L32.5 39 19.6 27.4l-6.3 4.8L11 31V17l2.3-1.2 6.3 4.8zm0 8.6L24.4 24l8.1 6.4zM13.6 20v8l4-4z"/>`,
+  ),
+  steam: svg(
+    `<circle cx="24" cy="24" r="21" fill="#1B2838"/><circle cx="30" cy="18.5" r="6.6" fill="none" stroke="#fff" stroke-width="2.6"/><circle cx="30" cy="18.5" r="3.2" fill="#fff"/><path d="M8 27.5 17 31.4" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="18.5" cy="31.5" r="4.6" fill="#fff"/><circle cx="18.5" cy="31.5" r="2.2" fill="#1B2838"/><path d="M21.5 28.5 26 22.6" stroke="#fff" stroke-width="3" stroke-linecap="round"/>`,
+  ),
+  discord: svg(
+    `<rect x="3" y="3" width="42" height="42" rx="12" fill="#5865F2"/><path fill="#fff" d="M33.6 15.4a20 20 0 0 0-5-1.6l-.6 1.3a18.6 18.6 0 0 0-5.6 0l-.6-1.3a20 20 0 0 0-5 1.6C13.6 20.1 12.8 24.7 13.2 29.2a20.2 20.2 0 0 0 6.1 3.1l1.3-2.1c-.7-.3-1.4-.6-2-1l.5-.4a14.4 14.4 0 0 0 12.4 0l.5.4c-.6.4-1.3.7-2 1l1.3 2.1a20.1 20.1 0 0 0 6.1-3.1c.5-5.2-.8-9.8-3.8-13.8z"/><ellipse cx="20.3" cy="25.4" rx="2.1" ry="2.3" fill="#5865F2"/><ellipse cx="27.7" cy="25.4" rx="2.1" ry="2.3" fill="#5865F2"/>`,
+  ),
+  spotify: svg(
+    `<circle cx="24" cy="24" r="21" fill="#1DB954"/><g fill="none" stroke="#121212" stroke-linecap="round"><path d="M13 18.6c7.4-2.3 15.6-1.6 22 2" stroke-width="3.4"/><path d="M14.4 24.6c6.2-1.8 12.8-1.2 18.2 1.8" stroke-width="2.8"/><path d="M15.6 30.2c5-1.3 10-.9 14.4 1.4" stroke-width="2.3"/></g>`,
+  ),
+};
+ICONS.steamwebhelper = ICONS.steam;
+function icons(q: URLSearchParams) {
+  const names = (q.get('names') ?? '').split(',').map((n) => n.trim().toLowerCase()).filter(Boolean).slice(0, 64);
+  return { icons: Object.fromEntries(names.map((n) => [n, ICONS[n.replace(/\.exe$/, '')] ?? null])) };
+}
+
+// ------------------------------------------------------------------------------------------ startup apps
+
+interface StartupItem {
+  id: string;
+  name: string;
+  publisher: string | null;
+  command: string;
+  location: 'registry' | 'folder' | 'task';
+  enabled: boolean;
+  impact: 'high' | 'medium' | 'low' | 'none';
+  /** how long it delayed the last sign-in, ms (null = not measured) */
+  delay_ms: number | null;
+}
+let startup: StartupItem[] | null = null;
+function seedStartup(): StartupItem[] {
+  const RO = 'C:\\Users\\tobin\\AppData\\Roaming\\';
+  return [
+    { id: 'steam', name: 'Steam', publisher: 'Valve Corp.', command: '"C:\\Program Files (x86)\\Steam\\steam.exe" -silent', location: 'registry', enabled: true, impact: 'high', delay_ms: 3120 },
+    { id: 'discord', name: 'Discord', publisher: 'Discord Inc.', command: `"${LA}Discord\\Update.exe" --processStart Discord.exe`, location: 'registry', enabled: true, impact: 'high', delay_ms: 2480 },
+    { id: 'armourycrate', name: 'Armoury Crate', publisher: 'ASUSTeK Computer Inc.', command: 'C:\\Program Files\\WindowsApps\\B9ECED6F.ArmouryCrate_5.9.10.0_x64__qmba6cd70vzyy\\ArmouryCrate.exe', location: 'task', enabled: true, impact: 'medium', delay_ms: 1640 },
+    { id: 'spotify', name: 'Spotify', publisher: 'Spotify AB', command: `"${RO}Spotify\\Spotify.exe" --autostart --minimized`, location: 'registry', enabled: true, impact: 'medium', delay_ms: 1210 },
+    { id: 'onedrive', name: 'Microsoft OneDrive', publisher: MSC, command: `"${LA}Microsoft\\OneDrive\\OneDrive.exe" /background`, location: 'registry', enabled: true, impact: 'medium', delay_ms: 980 },
+    { id: 'ollama', name: 'Ollama', publisher: 'Ollama Inc.', command: `"${LA}Programs\\Ollama\\ollama app.exe"`, location: 'folder', enabled: true, impact: 'medium', delay_ms: 860 },
+    { id: 'teams', name: 'Microsoft Teams', publisher: MSC, command: 'ms-teams.exe msteams:system-initiated', location: 'registry', enabled: false, impact: 'high', delay_ms: null },
+    { id: '1password', name: '1Password', publisher: 'AgileBits Inc.', command: `"${LA}1Password\\app\\8\\1Password.exe" --silent`, location: 'registry', enabled: true, impact: 'low', delay_ms: 420 },
+    { id: 'tailscale', name: 'Tailscale', publisher: 'Tailscale Inc.', command: `"${PF}Tailscale\\tailscale-ipn.exe"`, location: 'registry', enabled: true, impact: 'low', delay_ms: 260 },
+    { id: 'glazewm', name: 'GlazeWM', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\GlazeWM\\glazewm.exe"`, location: 'folder', enabled: true, impact: 'low', delay_ms: 310 },
+    { id: 'nvidia', name: 'NVIDIA Broadcast', publisher: 'NVIDIA Corporation', command: `"${PF}NVIDIA Corporation\\NVIDIA Broadcast\\NVIDIA Broadcast.exe" --process-start-args "--startup"`, location: 'registry', enabled: false, impact: 'medium', delay_ms: null },
+    { id: 'securityhealth', name: 'Windows Security notification icon', publisher: MSW, command: '%windir%\\system32\\SecurityHealthSystray.exe', location: 'registry', enabled: true, impact: 'low', delay_ms: 90 },
+    { id: 'edge', name: 'Microsoft Edge', publisher: MSC, command: '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --no-startup-window --win-session-start', location: 'registry', enabled: false, impact: 'low', delay_ms: null },
+    { id: 'alwayson', name: 'AlwaysOn Agent', publisher: 'AlwaysOn', command: `"${LA}AlwaysOn\\alwayson-agent.exe" --service`, location: 'task', enabled: true, impact: 'none', delay_ms: null },
+    { id: 'zebar', name: 'Zebar', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\Zebar\\zebar.exe"`, location: 'folder', enabled: true, impact: 'none', delay_ms: null },
+  ];
+}
+const allStartup = () => (startup ??= seedStartup());
+function setStartup(id: string, enabled: unknown) {
+  const it = allStartup().find((x) => x.id === id);
+  if (!it) X.fail(404, `No startup entry ${id}`);
+  if (typeof enabled !== 'boolean') X.fail(400, 'enabled must be true or false');
+  if (it!.id === 'alwayson' && !enabled) X.fail(400, "AlwaysOn can't disable its own agent: you'd lose remote access after the next restart");
+  it!.enabled = enabled as boolean;
+  return it!;
 }
 
 /** 60 s (default) of 2 s samples around the process's current values. */
@@ -515,6 +664,7 @@ function insight(body: Body): { text: string; proposals: Proposal[]; info: ProcI
 
 export const routes: MockRoute[] = [
   ['GET', /^\/processes$/, (_b, _m, q) => listProcs(q)],
+  ['GET', /^\/processes\/icons$/, (_b, _m, q) => icons(q)],
   ['GET', /^\/processes\/baselines$/, () => ({ window_days: 30, baselines: baselines() })],
   ['GET', /^\/processes\/(\d+)$/, (_b, m) => details(Number(m[1]))],
   ['GET', /^\/processes\/(\d+)\/history$/, (_b, m, q) => history(Number(m[1]), Number(q.get('window_ms') ?? 60000))],
@@ -544,6 +694,27 @@ export const routes: MockRoute[] = [
       const r = setSuspended(Number(m[1]), m[2] === 'suspend');
       addTimeline('processes', 'info', `${r.suspended ? 'Suspended' : 'Resumed'} ${r.name}`, `pid ${r.pid} · from this device`);
       return r;
+    },
+  ],
+  [
+    'POST',
+    /^\/processes\/(\d+)\/efficiency$/,
+    async (b, m) => {
+      await X.sleep(180);
+      const r = setEfficiency(Number(m[1]), b.on === true);
+      addTimeline('processes', 'info', `Efficiency mode ${r.efficiency ? 'on' : 'off'} for ${r.name}`, `pid ${r.pid} · from this device`);
+      return r;
+    },
+  ],
+  ['GET', /^\/startup$/, async () => (await X.sleep(260), { items: allStartup().map((x) => ({ ...x })) })],
+  [
+    'POST',
+    /^\/startup\/([\w.-]+)$/,
+    async (b, m) => {
+      await X.sleep(240);
+      const r = setStartup(m[1], b.enabled);
+      addTimeline('processes', 'info', `${r.enabled ? 'Enabled' : 'Disabled'} ${r.name} at startup`, 'from this device');
+      return { ...r };
     },
   ],
   [
@@ -614,11 +785,22 @@ export const actions: MockAction[] = [
   { id: 'process.set_priority', title: 'Set process priority', args: { pid: 'number', priority: 'string' }, dangerous: false, run: (a) => setPriority(Number(a.pid), a.priority) },
   { id: 'process.suspend', title: 'Suspend process', args: { pid: 'number' }, dangerous: false, run: (a) => setSuspended(Number(a.pid), true) },
   { id: 'process.resume', title: 'Resume process', args: { pid: 'number' }, dangerous: false, run: (a) => setSuspended(Number(a.pid), false) },
+  { id: 'process.set_efficiency', title: 'Set efficiency mode', args: { pid: 'number', on: 'boolean' }, dangerous: false, run: (a) => setEfficiency(Number(a.pid), a.on === true) },
+  { id: 'startup.set_enabled', title: 'Enable or disable a startup app', args: { id: 'string', enabled: 'boolean' }, dangerous: false, run: (a) => setStartup(String(a.id), a.enabled) },
 ];
 
 export const ask: Record<string, (body: Body) => string> = {
   processes: () =>
     "**rust-analyzer** is the one outlier: it's at about 10% CPU against its usual 1%, which looks like a re-index after a cargo change. **bzminer** owns the GPU as expected, and **Chrome** and **VS Code** are the biggest memory users, which is normal for them.\n\nIf the editor feels slow, set rust-analyzer to Idle priority rather than ending it.",
+  startup: () => {
+    const on = allStartup().filter((x) => x.enabled);
+    const has = (id: string) => on.some((x) => x.id === id);
+    const off = ['steam', 'discord', 'spotify', 'ollama'].filter(has);
+    const names = off.map((id) => allStartup().find((x) => x.id === id)!.name);
+    if (!names.length) return "Your startup list is already lean. What's left (**Tailscale**, **1Password**, **GlazeWM** and the **AlwaysOn Agent**) is either needed for remote access or light enough not to matter.";
+    const saved = off.reduce((a, id) => a + (allStartup().find((x) => x.id === id)!.delay_ms ?? 0), 0);
+    return `You can safely turn off **${names.join('**, **')}**. None of them need to be running before you open them, and together they add about **${(saved / 1000).toFixed(1)} s** to sign-in.\n\n- **Steam** and **Discord** are the heaviest. Both open in a few seconds when you start them yourself.\n- **Armoury Crate** is worth keeping on this laptop: it applies your fan and performance profile.\n- Keep **Tailscale** and the **AlwaysOn Agent**. Without them you can't reach this PC remotely after a restart.`;
+  },
 };
 
 export const askActions: Record<string, (body: Body) => Proposal[]> = {

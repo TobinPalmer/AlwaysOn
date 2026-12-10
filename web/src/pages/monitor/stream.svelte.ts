@@ -3,7 +3,7 @@
 
 import { sse } from '$lib/core/sse';
 import { ApiError } from '$lib/core/api';
-import { Typewriter } from '$lib/core/typewriter.svelte';
+import { Typewriter } from '$lib/core/typewriter.svelte.js';
 import type { Proposal } from '$lib/types/ai';
 
 export class AiStream {

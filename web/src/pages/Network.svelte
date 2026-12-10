@@ -1,12 +1,14 @@
 <!--
-  Network: connection status (Wi-Fi/Ethernet, signal, latency, IPs) with an AI "Why is it slow?" /
-  "Something's wrong" diagnosis, live throughput (5 min / 1 h / 24 h, scrubbable), a compact speed test
-  with history and a nightly schedule, problem watches (automations), a continuous ping tool with DNS
-  timing + traceroute, per-app bandwidth and data totals, Wi-Fi + Internet details, every interface
-  (status here, link speed in the detail sheet) and Wake on LAN.
-  Params: `speedtest=run` starts a test, `diagnose=slow|broken` opens the diagnosis, `wake=<mac>` wakes a device.
+  Network: connection status (Wi-Fi/Ethernet, signal, latency, IPs) with ONE AI "Diagnose" entry (the sheet
+  asks for the symptom first), Wi-Fi network switching (known/nearby networks, prefer Ethernet), live
+  throughput (5 min / 1 h / 24 h, scrubbable), a compact speed test with history and a nightly schedule,
+  problem watches (automations), a continuous ping tool with DNS timing + traceroute, live per-app
+  bandwidth and data totals, Wi-Fi + Internet details, every interface and Wake on LAN (with LAN scan).
+  Params: `speedtest=run` starts a test; `diagnose=slow|broken|drop|offline|site|1` opens the diagnosis
+  (1 = symptom picker; broken maps to drop/offline), `site=<host>` for the site symptom; `wifi=1` opens
+  the Wi-Fi sheet; `wake=<mac>` wakes a device.
   Data: topics `network`, `network.speedtest`, `system`; GET /system/history, /network/speedtest,
-  /automations; the cards below fetch their own endpoints.
+  /network/wifi, /automations; the cards below fetch their own endpoints.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -22,19 +24,22 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import type { IconName } from '$lib/ui/icons';
-  import { LiveHistory, RANGES, type RangeKey } from './monitor/history.svelte';
+  import { LiveHistory, RANGES, type RangeKey } from './monitor/history.svelte.js';
   import { copyText, mbps, pref } from './monitor/util';
   import SpeedCard from './monitor/network/SpeedCard.svelte';
   import PingCard from './monitor/network/PingCard.svelte';
   import AppsCard from './monitor/network/AppsCard.svelte';
-  import Diagnose from './monitor/network/Diagnose.svelte';
+  import Diagnose, { type Symptom } from './monitor/network/Diagnose.svelte';
+  import WifiSheet from './monitor/network/WifiSheet.svelte';
+  import WifiGlyph from './monitor/network/WifiGlyph.svelte';
+  import { wifi as wifiStore, loadWifi } from './monitor/network/wifi.svelte.js';
   import WolSection from './monitor/network/WolSection.svelte';
   import { axisBits, bitrate, findWatch, latencyColor, listAutomations, setWatch, type WatchKey } from './monitor/network/net';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { Iface, IfaceKind, NetworkStatus, SpeedState, SystemSample } from '$lib/types/system';
   import type { Automation } from '$lib/types/extras';
   import type { PageProps } from '$lib/router/routes';
@@ -60,6 +65,7 @@
   $effect(() => {
     hist.load();
     loadSpeed();
+    loadWifi();
     if (has('automations')) loadWatches();
   });
   $effect(() => {
@@ -135,14 +141,27 @@
   }
 
   // ------------------------------------------------------------------ diagnose
+  // One entry point. Deep links keep working: `slow` → slow, legacy `broken` → offline when the PC is
+  // offline (else drop), `1` → symptom picker.
   const diag0 = untrack(() => params.diagnose);
-  let diagOpen = $state(diag0 === 'slow' || diag0 === 'broken' || diag0 === '1');
-  let complaint = $state<'slow' | 'broken'>(diag0 === 'broken' ? 'broken' : 'slow');
-  function diagnose(c: 'slow' | 'broken') {
-    complaint = c;
+  const SYMPTOMS: readonly Symptom[] = ['slow', 'drop', 'offline', 'site'];
+  const sym0: Symptom | null =
+    diag0 === 'broken' ? (untrack(() => net.value)?.online === false ? 'offline' : 'drop') : SYMPTOMS.includes(diag0 as Symptom) ? (diag0 as Symptom) : null;
+  let diagOpen = $state(!!sym0 || diag0 === '1');
+  let diagSymptom = $state<Symptom | null>(sym0);
+  function diagnose(s: Symptom | null) {
+    diagSymptom = s;
     haptic('medium');
     diagOpen = true;
   }
+
+  // ------------------------------------------------------------------ Wi-Fi switching
+  let wifiOpen = $state(untrack(() => params.wifi) === '1');
+  function openWifi() {
+    haptic('light');
+    wifiOpen = true;
+  }
+  const others = $derived((wifiStore.data?.networks ?? []).filter((w) => !w.current && w.ssid !== (n?.ssid ?? wifi?.ssid)).length);
 
   // ------------------------------------------------------------------ interfaces
   const KIND: Record<IfaceKind, { icon: IconName; tint: 'accent' | 'good' | 'cool' | 'neutral' | 'warn' }> = {
@@ -178,25 +197,10 @@
     return r != null && t != null && Math.round(r) === Math.round(t) ? mbps(r) : `${f(r)} / ${f(t)} Mbps`;
   };
 
-  const aiData = $derived(
-    n
-      ? {
-          online: n.online,
-          kind: defIface?.kind,
-          ssid: n.ssid,
-          signal,
-          band: wifi?.band,
-          latency_ms: n.latency_ms,
-          down_now: rx != null ? bitrate(rx) : null,
-          speedtest: speed?.phase === 'done' ? { down: speed.down_mbps, up: speed.up_mbps, ping: speed.ping_ms } : null,
-        }
-      : null,
-  );
-
   let apps = $state<AppsCard>();
   let wol = $state<WolSection>();
   async function refresh() {
-    await Promise.all([hist.load(), loadSpeed(), has('automations') ? loadWatches() : null, has('wol') ? wol?.load() : null]);
+    await Promise.all([hist.load(), loadSpeed(), loadWifi(), has('automations') ? loadWatches() : null, has('wol') ? wol?.load() : null]);
     apps?.refresh();
   }
 </script>
@@ -204,7 +208,7 @@
 <Page title="Network" subtitle={n ? (n.online ? (onWifi ? (n.ssid ?? wifi?.ssid ?? 'Wi-Fi') : (defIface?.name ?? 'Connected')) : 'Offline') : undefined} onrefresh={refresh}>
   <div class="stack">
     <!-- status -->
-    <Card title="Connection" icon={onWifi ? 'wifi' : 'ethernet'} tint={n && !n.online ? 'bad' : 'accent'} stale={net.stale} ai={{ topic: 'network', title: 'Network', data: aiData }}>
+    <Card title="Connection" icon={onWifi ? 'wifi' : 'ethernet'} tint={n && !n.online ? 'bad' : 'accent'} stale={net.stale}>
       {#if n}
         <div class="status">
           <div class="disc" class:off={!n.online}>
@@ -253,15 +257,17 @@
             <span class="cellv tnum">{publicIp ?? '–'}</span>
           </button>
         </div>
-        <div class="diag">
-          <button class="dbtn" onclick={() => diagnose('slow')}>
+        <div class="diag" class:solo={wifiStore.gone}>
+          <button class="dbtn" class:warn={!n.online} onclick={() => diagnose(n.online ? null : 'offline')}>
             <Icon name="sparkle" size={16} stroke={2.2} />
-            <span>Why is it slow?</span>
+            <span>Diagnose</span>
           </button>
-          <button class="dbtn" class:warn={!n.online} onclick={() => diagnose('broken')}>
-            <Icon name={n.online ? 'wand' : 'warning'} size={16} stroke={2.2} />
-            <span>Something's wrong</span>
-          </button>
+          {#if !wifiStore.gone}
+            <button class="dbtn alt" onclick={openWifi}>
+              <WifiGlyph bars={wifiStore.data?.enabled === false ? 0 : 4} size={16} stroke={2.4} />
+              <span>Wi-Fi networks</span>
+            </button>
+          {/if}
         </div>
       {:else}
         <div class="status"><Skeleton w="56px" h="56px" r="50%" /><div class="stext"><Skeleton w="60%" h="20px" /><Skeleton w="40%" h="14px" /></div></div>
@@ -338,6 +344,9 @@
     <!-- Wi-Fi -->
     {#if wifi && wifi.ssid}
       <ListGroup header="Wi-Fi">
+        {#snippet action()}
+          {#if !wifiStore.gone}<button class="gbtn" onclick={openWifi}>Change</button>{/if}
+        {/snippet}
         <ListRow title="Network" value={wifi.ssid} />
         {#if wifi.signal != null}<ListRow title="Signal" value="{wifi.signal}% · {signalWord}" />{/if}
         {#if wifi.band || wifi.channel}<ListRow title="Band" value={[wifi.band, wifi.channel ? `channel ${wifi.channel}` : null].filter(Boolean).join(' · ')} />{/if}
@@ -345,6 +354,9 @@
         {#if wifi.rx_mbps || wifi.tx_mbps}<ListRow title="Link speed" value={linkSpeed(wifi.rx_mbps, wifi.tx_mbps)} />{/if}
         {#if wifi.auth}<ListRow title="Security" value={wifi.auth} />{/if}
         {#if wifi.bssid}<ListRow title="BSSID" value={wifi.bssid} onclick={() => copy(wifi.bssid, 'BSSID')} chevron={false} />{/if}
+        {#if !wifiStore.gone}
+          <ListRow title="Other networks" value={wifiStore.data ? (others ? `${others} in range` : 'None in range') : undefined} onclick={openWifi} chevron />
+        {/if}
       </ListGroup>
     {/if}
 
@@ -355,23 +367,33 @@
         {#if n.public?.country || n.public?.colo}<ListRow title="Location" value={[n.public.country, n.public.colo ? `via ${n.public.colo}` : null].filter(Boolean).join(' · ')} />{/if}
         {#if n.gateway}<ListRow title="Router" value={n.gateway} onclick={() => copy(n.gateway, 'Router address')} chevron={false} />{/if}
         {#if n.dns.length}<ListRow title="DNS" value={n.dns.slice(0, 2).join(', ')} />{/if}
+        {#if !onWifi && !wifiStore.gone}
+          <ListRow
+            title="Wi-Fi networks"
+            value={wifiStore.data ? (wifiStore.data.enabled ? `${wifiStore.data.networks.length} nearby` : 'Wi-Fi off') : undefined}
+            onclick={openWifi}
+            chevron
+          />
+        {/if}
       </ListGroup>
     {/if}
 
     <!-- interfaces -->
     {#if ifaces.length}
-      <ListGroup header="Interfaces">
-        {#each ifaces as i (i.name)}
-          <ListRow
-            title={i.name}
-            subtitle={i.up ? (i.ipv4[0] ? ip4(i.ipv4[0]) : (i.description ?? undefined)) : (i.description ?? undefined)}
-            value={ifaceStatus(i)}
-            icon={ifaceIcon(i)}
-            iconTint={i.up ? (KIND[i.kind]?.tint ?? 'neutral') : 'neutral'}
-            onclick={() => openIface(i)}
-          />
-        {/each}
-      </ListGroup>
+      <div class="ifaces">
+        <ListGroup header="Interfaces">
+          {#each ifaces as i (i.name)}
+            <ListRow
+              title={i.name}
+              subtitle={[i.description, i.up && i.ipv4[0] ? ip4(i.ipv4[0]) : null].filter(Boolean).join(' · ') || undefined}
+              value={ifaceStatus(i)}
+              icon={ifaceIcon(i)}
+              iconTint={i.up ? (KIND[i.kind]?.tint ?? 'neutral') : 'neutral'}
+              onclick={() => openIface(i)}
+            />
+          {/each}
+        </ListGroup>
+      </div>
     {/if}
 
     <!-- wake on LAN -->
@@ -381,7 +403,17 @@
   </div>
 </Page>
 
-<Diagnose bind:open={diagOpen} {complaint} net={n ?? null} {speed} canSpeedtest={has('speedtest')} />
+<Diagnose
+  bind:open={diagOpen}
+  symptom={diagSymptom}
+  site={params.site ?? null}
+  net={n ?? null}
+  {speed}
+  canSpeedtest={has('speedtest')}
+  onwifi={() => setTimeout(() => (wifiOpen = true), 320)}
+/>
+
+<WifiSheet bind:open={wifiOpen} net={n ?? null} />
 
 <!-- interface detail -->
 <Sheet bind:open={ifaceOpen} title={ifaceSel?.name ?? ''} subtitle={ifaceSel?.description ?? undefined} closeButton detents={['medium', 'large']}>
@@ -538,9 +570,42 @@
   .dbtn:active {
     transform: scale(0.96);
   }
+  .diag.solo {
+    grid-template-columns: 1fr;
+  }
   .dbtn.warn {
     background: color-mix(in oklch, var(--bad) 16%, transparent);
     color: var(--bad);
+  }
+  .dbtn.alt {
+    background: var(--fill);
+    color: var(--label);
+  }
+  .dbtn.alt :global(svg) {
+    color: var(--accent);
+  }
+  .gbtn {
+    min-height: 44px;
+    margin: -12px 0;
+    padding: 0 2px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .gbtn:active {
+    opacity: 0.5;
+  }
+  /* adapter names are long ("Realtek Gaming 2.5GbE Family Controller"): let the subtitle wrap */
+  .ifaces > :global(.group) {
+    margin: var(--sp-3) 0 0;
+  }
+  .ifaces :global(.sub) {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
   }
   .dbtn:focus-visible {
     outline: 2px solid var(--accent);

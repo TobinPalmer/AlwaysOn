@@ -1,22 +1,26 @@
 <!--
-  Event detail sheet (replaces the inline slide-down): what happened, the device, an AI explanation
-  that correlates the ±10 min around it with the current system state and proposes actions
+  Event detail sheet (replaces the inline slide-down): what happened, the device, deterministic quick
+  fixes for problems (fixes.ts — always there, no AI: the primary one filled, or hold-to-confirm when
+  dangerous, with a one-line note; the rest tinted beside Mark reviewed), an AI explanation that
+  correlates the ±10 min around it with the current system state and may propose more actions
   (ProposalChips), what else happened around then, and Open page / Copy / Mute.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import HoldButton from '$lib/ui/HoldButton.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { md } from '$lib/core/md';
   import { api } from '$lib/core/api';
   import { getTimeline } from '$lib/core/timeline';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, dayDate, timeOfDay } from '$lib/core/format';
   import type { SystemSample } from '$lib/types/system';
-  import { AiText, explainSource } from './ai.svelte';
+  import { AiText, explainSource } from './ai.svelte.js';
   import { compact, deviceIcon, norm, src, startOfDay, type Ev } from './model';
+  import { primaryFix, type Fix } from './fixes';
 
   interface Props {
     open: boolean;
@@ -38,8 +42,19 @@
     oncopy: () => void;
     onpage: () => void;
     onjump: (id: string) => void;
+    /** deterministic quick fixes for this event (empty for routine ones) */
+    fixes: Fix[];
+    /** id of the fix that's running */
+    busy: string | null;
+    onfix: (f: Fix) => void;
   }
-  let { open = $bindable(), e, pool, now, reviewed, attention, muted, aiOn, explainNow, onclose, onreview, onunreview, onmute, onunmute, oncopy, onpage, onjump }: Props = $props();
+  let { open = $bindable(), e, pool, now, reviewed, attention, muted, aiOn, explainNow, onclose, onreview, onunreview, onmute, onunmute, oncopy, onpage, onjump, fixes, busy, onfix }: Props = $props();
+
+  const primary = $derived(primaryFix(fixes));
+  const rest = $derived(fixes.filter((f) => f !== primary));
+  /** "It's mine" stands in for Mark reviewed */
+  const hasReviewFix = $derived(fixes.some((f) => f.run.kind === 'review'));
+  const holdLabel = (f: Fix) => `Hold to ${f.label.charAt(0).toLowerCase()}${f.label.slice(1)}`;
 
   const WINDOW = 10 * 60_000;
   const ai = new AiText();
@@ -148,7 +163,29 @@
             </span>
           {/if}
         </div>
-        {#if attention}
+        {#if primary}
+          <div class="hact">
+            {#if primary.danger}
+              <HoldButton label={holdLabel(primary)} holdingLabel="Keep holding…" icon={primary.icon} tone="warn" full busy={busy === primary.id} onconfirm={() => onfix(primary!)} />
+            {:else}
+              <Button variant="filled" icon={primary.icon} full loading={busy === primary.id} disabled={!!busy && busy !== primary.id} onclick={() => onfix(primary!)}>{primary.label}</Button>
+            {/if}
+            {#if primary.note}<p class="fnote">{primary.note}</p>{/if}
+            {#if rest.length || (attention && !hasReviewFix)}
+              <div class="fgrid" class:odd={(rest.length + (attention && !hasReviewFix ? 1 : 0)) % 2 === 1}>
+                {#each rest as f (f.id)}
+                  <Button variant={f.run.kind === 'review' ? 'gray' : 'tinted'} icon={f.icon} full loading={busy === f.id} disabled={!!busy && busy !== f.id} onclick={() => onfix(f)}>{f.label}</Button>
+                {/each}
+                {#if attention && !hasReviewFix}
+                  <Button variant="gray" icon="check-circle" full onclick={onreview}>Mark reviewed</Button>
+                {/if}
+              </div>
+            {/if}
+            {#if reviewed && (e.level === 'warning' || e.level === 'error')}
+              <Button variant="plain" size="sm" onclick={onunreview}>Mark as not reviewed</Button>
+            {/if}
+          </div>
+        {:else if attention}
           <div class="hact">
             <Button variant="filled" icon="check-circle" full onclick={onreview}>Mark reviewed</Button>
           </div>
@@ -287,6 +324,28 @@
   .hact {
     grid-column: 1 / -1;
     margin-top: var(--sp-1, 4px);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .fnote {
+    margin: -2px 0 0;
+    padding: 0 var(--sp-1, 4px);
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--label-2);
+    text-align: center;
+    text-wrap: pretty;
+  }
+  /* secondary fixes: two per row; an odd last one spans the row */
+  .fgrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-2);
+    margin-top: var(--sp-1, 4px);
+  }
+  .fgrid.odd > :global(:last-child) {
+    grid-column: 1 / -1;
   }
   .dev {
     margin-top: 4px;

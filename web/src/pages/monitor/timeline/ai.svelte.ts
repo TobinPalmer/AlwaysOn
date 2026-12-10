@@ -5,7 +5,7 @@
 import { sse } from '$lib/core/sse';
 import { ApiError } from '$lib/core/api';
 import { ask, proposalsFrom, type ProposedAction } from '$lib/core/ai';
-import { Typewriter } from '$lib/core/typewriter.svelte';
+import { Typewriter } from '$lib/core/typewriter.svelte.js';
 
 type Source = (signal: AbortSignal, onActions: (a: ProposedAction[]) => void) => AsyncGenerator<string>;
 

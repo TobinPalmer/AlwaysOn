@@ -66,11 +66,18 @@ function synth(ts: number): Pt {
     tx_bps: Math.round(tx),
     battery: round(battery),
     battery_w: unplugged ? -round(18 + smooth(m, 14, 3) * 9) : battery < S.chargeLimit ? round(62 + smooth(m, 15, 2) * 8) : 0,
-    disk_read: Math.round(smooth(m, 16, 2) > 0.8 ? 180e6 * smooth(m, 17, 1) : 0.4e6 + smooth(m, 18, 1) * 2e6),
-    disk_write: Math.round(smooth(m, 19, 3) > 0.85 ? 90e6 * smooth(m, 20, 1) : 0.2e6 + smooth(m, 21, 1) * 1.2e6),
+    // bursts ease in and out (a hard threshold drew vertical walls that read as glitches)
+    disk_read: Math.round(ramp(smooth(m, 16, 2), 0.78, 0.86) * 180e6 * smooth(m, 17, 1) + 0.4e6 + smooth(m, 18, 1) * 2e6),
+    disk_write: Math.round(ramp(smooth(m, 19, 3), 0.83, 0.9) * 90e6 * smooth(m, 20, 1) + 0.2e6 + smooth(m, 21, 1) * 1.2e6),
     fan_cpu: fanCpu(cpuTemp),
     fan_gpu: fanGpu(gpuTemp),
   };
+}
+
+/** 0 below a, 1 above b, smoothstep between. */
+function ramp(v: number, a: number, b: number) {
+  const t = clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
 }
 
 function clamp(v: number, a: number, b: number) {
@@ -153,15 +160,25 @@ export const topics = {
     const b = baseSystem();
     const per = perCore(b.cpu.usage, b.cpu.per_core.length || 24);
     const mhz = per.map((v, i) => Math.round(i < P_THREADS ? 2000 + v * 31 : 1600 + v * 17));
+    // Per-drive rates are split from the same synthetic curve the history uses, so the live point
+    // meets the chart (no spike at "now") and the drives add up to `disk_io`. Big reads are a copy off
+    // the T7; everyday traffic is mostly C:.
+    const sy = synth(Date.now());
+    const copy = sy.disk_read > 12e6;
+    const rd = { C: copy ? 0.1 : 0.84, D: copy ? 0.04 : 0.16, E: copy ? 0.86 : 0 };
+    const wr = { C: 0.88, D: 0.12, E: 0 };
+    const share = (m: string) => (m.startsWith('C') ? 'C' : m.startsWith('D') ? 'D' : 'E') as 'C' | 'D' | 'E';
     const disks: SysX['disks'] = [
       ...b.disks.map((d) => ({
         ...d,
+        read_bytes_s: Math.round(sy.disk_read * rd[share(d.mount)]),
+        write_bytes_s: Math.round(sy.disk_write * wr[share(d.mount)]),
         smart:
           d.mount.startsWith('C')
             ? { status: 'healthy' as const, wear_pct: 3, temp_c: 41, power_on_hours: 2140, model: 'Samsung PM9A1 1TB' }
             : { status: 'healthy' as const, wear_pct: 1, temp_c: 38, power_on_hours: 1820, model: 'WD_BLACK SN850X 2TB' },
       })),
-      { name: 'T7 Shield', mount: 'E:\\', used: 388 * GB, total: 931 * GB, fs: 'exFAT', removable: true, read_bytes_s: Math.random() < 0.3 ? Math.round(rnd(20e6, 140e6)) : 0, write_bytes_s: 0, smart: null },
+      { name: 'T7 Shield', mount: 'E:\\', used: 388 * GB, total: 931 * GB, fs: 'exFAT', removable: true, read_bytes_s: Math.round(sy.disk_read * rd.E), write_bytes_s: 0, smart: null },
     ];
     const io = disks.reduce((a, d) => ({ read_bytes_s: a.read_bytes_s + (d.read_bytes_s ?? 0), write_bytes_s: a.write_bytes_s + (d.write_bytes_s ?? 0) }), { read_bytes_s: 0, write_bytes_s: 0 });
     const g = b.gpu[0];
