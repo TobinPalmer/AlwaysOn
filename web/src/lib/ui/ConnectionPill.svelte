@@ -3,7 +3,7 @@
   Hidden while live; appears after a short grace period so blips don't flash.
 -->
 <script lang="ts">
-  import { hub } from '$lib/core/live.svelte';
+  import { hub } from '$lib/core/live.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import Spinner from './Spinner.svelte';
   import Icon from './Icon.svelte';

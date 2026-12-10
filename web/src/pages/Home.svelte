@@ -17,19 +17,21 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import OfflineBanner from '$lib/ui/OfflineBanner.svelte';
+  import SearchField from '$lib/ui/SearchField.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { WIDGETS, DEFAULT_ORDER, DEFAULT_HIDDEN, widgetById, sizesOf, spanOf, SIZE_LABEL, type WidgetSize } from '$widgets/index';
-  import { settings } from '$lib/core/settings.svelte';
-  import { session, caps } from '$lib/core/session.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { topic, hub } from '$lib/core/live.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { session, caps } from '$lib/core/session.svelte.js';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { topic, hub } from '$lib/core/live.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { duration } from '$lib/core/format';
+  import { duration, ago } from '$lib/core/format';
   import { defaultFollowups } from '$lib/core/ai';
   import type { PageProps } from '$lib/router/routes';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
+  import { lastSeenAt } from './core/home/offline.svelte.js';
   import type { SystemSample } from '$lib/types/system';
   import type { CalendarTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
@@ -440,8 +442,9 @@
     return h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
   });
   let offline = $state(false);
+  const isOff = $derived(offline || params.offline === '1');
   const conn = $derived.by(() => {
-    if (offline || params.offline === '1') return { tone: 'warn', label: 'Offline' };
+    if (isOff) return { tone: 'warn', label: 'Offline' };
     switch (hub.status) {
       case 'live':
         return { tone: 'good', label: 'Connected' };
@@ -453,12 +456,34 @@
         return { tone: 'neutral', label: 'Connecting…' };
     }
   });
-  const uptime = $derived(sys.value?.uptime_s ? `${duration(sys.value.uptime_s, 1)} uptime` : null);
+  // live uptime only while connected; offline the header says when the PC was last heard from instead
+  const uptime = $derived(!isOff && sys.value?.uptime_s ? `${duration(sys.value.uptime_s, 1)} uptime` : null);
+  const seenAt = $derived(lastSeenAt(params.offline === '1'));
+  let clock = $state(Date.now());
+  $effect(() => {
+    if (!isOff) return;
+    clock = Date.now();
+    const t = setInterval(() => (clock = Date.now()), 15_000);
+    return () => clearInterval(t);
+  });
+  const seen = $derived(isOff && seenAt ? `seen ${ago(seenAt, Math.max(clock, seenAt))}` : null);
   const pcName = $derived(session.info?.name ?? 'Your PC');
 
   // ------------------------------------------------------------------ add sheet
   let pick = $state<Record<string, WidgetSize>>({});
+  let query = $state('');
   const addable = $derived(hiddenList.map((id) => widgetById.get(id)!));
+  const found = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return addable;
+    return addable.filter((w) => `${w.title} ${w.blurb ?? ''} ${w.id}`.toLowerCase().includes(q));
+  });
+  const SIZE_SHORT: Record<WidgetSize, string> = { small: 'S', medium: 'M', large: 'L' };
+  /** S/M/L always read left to right, whatever order the widget lists its sizes in */
+  const SIZE_ORDER: WidgetSize[] = ['small', 'medium', 'large'];
+  $effect(() => {
+    if (!addOpen) query = '';
+  });
 </script>
 
 <Page title={greeting} compactTitle="Home" onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
@@ -476,16 +501,17 @@
     {/if}
   {/snippet}
   {#snippet header()}
-    <p class="status" aria-label="{pcName}, {conn.label}{uptime ? `, ${uptime}` : ''}">
+    <p class="status" aria-label="{pcName}, {conn.label}{uptime ? `, ${uptime}` : ''}{seen ? `, ${seen}` : ''}">
       <span class="dot tone-{conn.tone}" aria-hidden="true"></span>
       <span class="pc">{pcName}</span>
       <span class="sep" aria-hidden="true">·</span>
       <span>{conn.label}</span>
       {#if uptime}<span class="sep" aria-hidden="true">·</span><span>{uptime}</span>{/if}
+      {#if seen}<span class="sep" aria-hidden="true">·</span><span class="seen">{seen}</span>{/if}
     </p>
   {/snippet}
 
-  <OfflineBanner force={params.offline === '1'} bind:offline />
+  <OfflineBanner force={params.offline === '1'} lastSeen={seenAt} bind:offline />
 
   {#if !editing}
     <PowerSchedulePill compact class="home-sched" onopen={() => nav.tab('control')} />
@@ -626,8 +652,14 @@
   {#if !addable.length}
     <EmptyState compact icon="check-circle" tone="good" title="Every widget is on Home" body="Remove one to see it here again." />
   {:else}
+    <div class="gsearch">
+      <SearchField bind:value={query} placeholder="Search Widgets" cancel={false} />
+    </div>
+    {#if !found.length}
+      <EmptyState compact icon="search" title="No Results for “{query.trim()}”" body="Try a widget name like Battery or Network." />
+    {/if}
     <div class="gallery">
-      {#each addable as w (w.id)}
+      {#each found as w (w.id)}
         {@const sz = sizesOf(w)}
         {@const sel = pick[w.id] ?? sizeOf(w.id)}
         <section class="gi" aria-label={w.title}>
@@ -637,16 +669,23 @@
               <strong>{w.title}</strong>
               {#if w.blurb}<span>{w.blurb}</span>{/if}
             </div>
+            {#if sz.length > 1}
+              <div class="gsize">
+                <Segmented
+                  size="sm"
+                  label="{w.title} size"
+                  options={SIZE_ORDER.filter((s) => sz.includes(s)).map((s) => ({ value: s, label: SIZE_SHORT[s] }))}
+                  value={sel}
+                  onchange={(v) => {
+                    haptic('select');
+                    pick[w.id] = v;
+                  }}
+                />
+              </div>
+            {:else}
+              <span class="gone" title="Available in one size">{SIZE_LABEL[sel]}</span>
+            {/if}
           </header>
-          {#if sz.length > 1}
-            <Segmented
-              size="sm"
-              label="{w.title} size"
-              options={sz.map((s) => ({ value: s, label: SIZE_LABEL[s] }))}
-              value={sel}
-              onchange={(v) => (pick[w.id] = v)}
-            />
-          {/if}
           <div class="pv {spanOf(sel)}" inert aria-hidden="true">
             {#key sel}
               <w.component size={sel} params={{ preview: '1' }} />
@@ -987,9 +1026,31 @@
     background: color-mix(in oklch, var(--accent) 15%, transparent);
   }
   .gt {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-width: 0;
+  }
+  .gsize {
+    flex: none;
+    width: 104px;
+  }
+  .gone {
+    flex: none;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+  }
+  .gsearch {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding: var(--sp-1) 0 var(--sp-3);
+    background: var(--bg-sheet);
+  }
+  .seen {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .gt strong {
     font-size: var(--fs-headline);

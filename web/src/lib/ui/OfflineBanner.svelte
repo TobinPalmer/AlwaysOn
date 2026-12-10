@@ -6,7 +6,11 @@
     <OfflineBanner bind:offline />    also tells the page so it can dim its last-known stats
                                       (e.g. <div class:dim={offline}> … with opacity .55)
 
-  Reads the PC name from session.info and "last seen" from hub.lastFrame. Actions:
+    <OfflineBanner lastSeen={ms} />   "Last seen" from the page's own source (Home: the last successful poll)
+
+  Reads the PC name from session.info and "last seen" from hub.lastFrame (the last frame from the PC,
+  frozen once the connection drops). The relative time is recomputed when the banner appears and every
+  15 s, so it never reads "now" for a PC that has been gone for minutes. Actions:
     Wake PC → POST /relay/wake {}  (Wake-on-LAN through a relay on the LAN — BACKEND GAP, mocked)
     Retry   → hub.connect(true)
   Topics keep their cached values while offline, so whatever the page shows stays visible.
@@ -15,13 +19,13 @@
   import { slide } from 'svelte/transition';
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
-  import { hub } from '$lib/core/live.svelte';
-  import { session } from '$lib/core/session.svelte';
+  import { hub } from '$lib/core/live.svelte.js';
+  import { session } from '$lib/core/session.svelte.js';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     /** show regardless of connection state (demos) */
@@ -30,8 +34,12 @@
     grace?: number;
     /** bindable: true while the banner is showing */
     offline?: boolean;
+    /** epoch ms the PC was last heard from (defaults to hub.lastFrame) */
+    lastSeen?: number;
   }
-  let { force = false, grace = 4000, offline = $bindable(false) }: Props = $props();
+  let { force = false, grace = 4000, offline = $bindable(false), lastSeen }: Props = $props();
+  // forced demo while the hub is actually live: a stable "a few minutes ago" instead of the live frame clock
+  const demoSeen = Date.now() - 3 * 60_000;
 
   const down = $derived(hub.status === 'offline' || hub.status === 'reconnecting');
   let pastGrace = $state(false);
@@ -45,18 +53,21 @@
     const t = setTimeout(() => (pastGrace = true), grace);
     return () => clearTimeout(t);
   });
+  const show = $derived(force || (down && pastGrace));
   $effect(() => {
+    if (!show) return;
+    now = Date.now();
     const t = setInterval(() => (now = Date.now()), 15_000);
     return () => clearInterval(t);
   });
-
-  const show = $derived(force || (down && pastGrace));
   $effect(() => {
     offline = show;
   });
 
   const name = $derived(session.info?.name ?? 'Your PC');
-  const seen = $derived(hub.lastFrame ? ago(hub.lastFrame, now) : force ? '3m ago' : null);
+  const seenAt = $derived(lastSeen || (force && hub.status === 'live' ? demoSeen : hub.lastFrame));
+  // measured against a clock that's never behind the frame (a frame can land between ticks)
+  const seen = $derived(seenAt ? ago(seenAt, Math.max(now, seenAt)) : null);
 
   let waking = $state<'idle' | 'busy' | 'sent'>('idle');
   let retrying = $state(false);

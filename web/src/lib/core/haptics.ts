@@ -6,7 +6,7 @@
 //    `haptic()` additionally tries the programmatic label.click() fallback (works before iOS 26.4;
 //    Apple reportedly patched it after). Haptics always accompany a visual change, never replace one.
 
-import { settings } from './settings.svelte';
+import { settings } from './settings.svelte.js';
 
 export type HapticKind = 'tick' | 'select' | 'light' | 'medium' | 'heavy' | 'success' | 'warning' | 'error';
 
@@ -47,11 +47,24 @@ function iosFallback() {
 }
 
 /**
- * Fire a haptic for a user-initiated action.
+ * True while the page has transient user activation (a tap/keypress within the last few seconds).
+ * Browsers without the UserActivation API (older Safari) report true and rely on their own gating.
+ */
+export function hasUserActivation(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+  return ua ? ua.isActive : true;
+}
+
+/**
+ * Fire a haptic for a user-initiated action. No-ops outside a user activation, so haptics fired from
+ * mounts, effects or background state changes (a sheet opened by URL, an error arriving late) are
+ * silently dropped instead of tripping Chrome's "Blocked call to navigator.vibrate".
  * @param native pass true when the tap already toggled a native switch (iOS buzzed by itself).
  */
 export function haptic(kind: HapticKind = 'tick', native = false) {
   if (!settings.current.haptics) return;
+  if (!hasUserActivation()) return;
   if (canVibrate) {
     try {
       navigator.vibrate(PATTERNS[kind]);

@@ -1,13 +1,24 @@
 <!--
   AI briefing: the first thing on Home. Written from the SAME live topics the widgets read (system,
-  miner, packages, calendar + recent timeline alerts) → `ask(prompt, { topic: 'home.briefing', data: facts })`,
-  so its numbers can't contradict the cards below. Streams in sentence by sentence, shows "as of 7:02",
-  and rewrites itself when the facts move past a threshold (significantChange, at most every 45 s).
-  Adaptive: mornings = overnight summary; daytime = exceptions only; nothing noteworthy = one line.
-  Each bullet deep-links (updates → Packages, miner → Miner …) and 1–2 action chips run through
-  ProposalChips (dangerous ones hold-to-confirm). Failure → inline error with Retry (falls back to the
-  legacy `ai.briefing` topic / GET /ai/briefing first).
-  Demo params: home?briefing=error | expanded | quiet
+  miner, packages, calendar + recent timeline alerts) → `ask(prompt, { topic: 'home.briefing', data: facts })`.
+  Before anything is shown, every figure in the reply is checked against those facts (reconcile): a
+  contradicting $/day, °, % or update count is corrected, and a reply that contradicts them too much is
+  replaced by the on-device composition — so the briefing can't disagree with the cards below.
+
+  Reveal: sentence by sentence as they complete, each fading in (≤ 600 ms for a whole briefing; instant
+  with reduced motion). The shimmer shows until the first sentence is on screen; "Writing…" clears the
+  moment the reply is complete. Rewrites itself when the facts move past a threshold (≤ every 45 s).
+
+  Every bullet deep-links (updates → Packages, miner → Miner …); bullets that imply an action carry a
+  one-tap chip (Install 28 updates tonight · Switch to Silent mode · Pause miner for Design review);
+  risky ones hold-to-confirm. Server proposals (ask onActions) attach to the matching bullet.
+
+  Offline: the last briefing (persisted in localStorage) with "As of 9:12 AM"; with none cached, the
+  same briefing composed from the last-known stats; with no stats, an explicit paused state. No spinner.
+  Error: message stacked above a full-width Try Again (the header refresh hides).
+  Haptics: only from taps (Retry, chips) — never from state changes.
+
+  Demo params: home?briefing=error | quiet   home?offline=1
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -16,17 +27,28 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { ask, briefing as getBriefing, type ProposedAction } from '$lib/core/ai';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
   import { getTimeline } from '$lib/core/timeline';
-  import { session, caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { session, caps } from '$lib/core/session.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { timeOfDay } from '$lib/core/format';
-  import { buildFacts, significantChange, briefingPrompt, parseBriefing, KIND_LINK, type BriefFacts } from './briefing-facts';
-  import { homeRunner, tonightLabel } from './home-actions';
+  import {
+    buildFacts,
+    significantChange,
+    briefingPrompt,
+    parseBriefing,
+    reconcile,
+    composeBriefing,
+    chipsFor,
+    kindOfAction,
+    KIND_LINK,
+    type BriefFacts,
+    type BriefKind,
+  } from './briefing-facts';
+  import { homeRunner, tonightLabel, cancelAutomation, type Scheduled } from './home-actions';
+  import { homeOffline, lastSeenAt } from '$pages/core/home/offline.svelte.js';
   import type { AiBriefing } from '$lib/types/ai';
   import type { SystemSample } from '$lib/types/system';
   import type { MinerStatus } from '$lib/types/miner';
@@ -36,6 +58,8 @@
 
   let { params = {} }: { size?: string; params?: Record<string, string> } = $props();
   const demo = $derived(params.briefing ?? '');
+  const demoOffline = $derived(params.offline === '1');
+  const offline = $derived(homeOffline(demoOffline));
 
   type Legacy = AiBriefing | { briefing: AiBriefing | null } | null;
   const sys = topic<SystemSample>('system');
@@ -58,6 +82,7 @@
   );
 
   $effect(() => {
+    if (offline) return;
     const ac = new AbortController();
     const load = () => {
       const h = new Date().getHours();
@@ -75,61 +100,102 @@
     };
   });
 
+  // ------------------------------------------------------------------ last briefing (offline)
+  const CACHE_KEY = 'ao.home.briefing';
+  type Cached = { text: string; at: number; pc?: string };
+  function readCache(): Cached | null {
+    try {
+      const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null') as Cached | null;
+      return c && typeof c.text === 'string' && c.text.trim() && c.at ? c : null;
+    } catch {
+      return null;
+    }
+  }
+  function writeCache(text: string, at: number) {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ text, at, pc: session.info?.name } satisfies Cached));
+    } catch {
+      /* storage full / private mode */
+    }
+  }
+
   // ------------------------------------------------------------------ generation
-  type Status = 'idle' | 'loading' | 'streaming' | 'done' | 'error';
+  type Status = 'idle' | 'loading' | 'done' | 'error' | 'offline';
+  type Source = 'ai' | 'local' | 'cache';
   let status = $state<Status>('idle');
+  let source = $state<Source>('ai');
   let error = $state('');
+  /** what's on screen: completed, fact-checked sentences only */
+  let text = $state('');
   let basis = $state<BriefFacts | null>(null);
   let genAt = $state(0);
-  let expanded = $state(untrack(() => params.briefing === 'expanded'));
-  const tw = new Typewriter();
+  let proposed = $state<ProposedAction[]>([]);
   let ctl: AbortController | null = null;
 
   const legacyText = (b: AiBriefing | null | undefined) => (b ? [b.text, ...b.bullets.map((x) => `- ${x}`)].join('\n') : '');
 
+  /** Length of the prefix made of complete sentences / lines (safe to fact-check and show). */
+  function completeUpTo(raw: string): number {
+    let end = 0;
+    const re = /[.!?…]["”’)]*(?=\s)|\n/g;
+    for (let m = re.exec(raw); m; m = re.exec(raw)) end = m.index + m[0].length;
+    return end;
+  }
+
+  function finish(full: string, f: BriefFacts, src: Source) {
+    const r = reconcile(full.trim(), f);
+    text = r.trusted ? r.text : composeBriefing(f);
+    source = r.trusted ? src : 'local';
+    basis = f;
+    genAt = Date.now();
+    status = 'done';
+    if (source === 'ai') writeCache(text, genAt);
+  }
+
   async function generate(_why = 'first') {
     const f = facts;
-    if (!f) return;
+    if (!f || offline) return;
     ctl?.abort();
     const ac = (ctl = new AbortController());
     status = 'loading';
     error = '';
-    tw.reset();
+    proposed = [];
+    let raw = '';
+    let replaced = false;
     try {
       if (demo === 'error') {
         await new Promise((r) => setTimeout(r, 500));
         throw new Error('The assistant didn’t answer in time.');
       }
       const data = demo === 'quiet' ? { ...f, mode: 'exceptions', noteworthy: false } : f;
-      for await (const d of ask(briefingPrompt(f), { topic: 'home.briefing', title: 'Briefing', data }, ac.signal)) {
+      const stream = ask(briefingPrompt(f), { topic: 'home.briefing', title: 'Briefing', data }, ac.signal, {
+        onActions: (list) => (proposed = list),
+      });
+      for await (const d of stream) {
         if (ac.signal.aborted) return;
-        if (status === 'loading') status = 'streaming';
-        tw.push(d);
+        raw += d;
+        const cut = completeUpTo(raw);
+        if (!cut) continue;
+        // keep the previous briefing on screen until the new one has a full first sentence
+        replaced = true;
+        text = reconcile(raw.slice(0, cut), f).text;
       }
-      if (!tw.target.trim()) throw new Error('The assistant returned an empty briefing.');
-      tw.end();
-      basis = f;
-      genAt = Date.now();
-      status = 'done';
+      if (ac.signal.aborted) return;
+      if (!raw.trim()) throw new Error('The assistant returned an empty briefing.');
+      finish(raw, f, 'ai');
     } catch (e) {
       if (ac.signal.aborted) return;
       // fall back to the server's own briefing before showing an error
       const lv = legacy.value;
-      let text = legacyText(lv ? ('briefing' in lv ? lv.briefing : lv) : null);
-      if (!text && demo !== 'error') text = legacyText(await getBriefing().catch(() => null));
-      if (text) {
-        tw.reset();
-        tw.push(text);
-        tw.end();
-        basis = f;
-        genAt = Date.now();
-        status = 'done';
-        return;
-      }
-      tw.reset();
+      let alt = legacyText(lv ? ('briefing' in lv ? lv.briefing : lv) : null);
+      if (!alt && demo !== 'error') alt = legacyText(await getBriefing().catch(() => null));
+      if (ac.signal.aborted) return;
+      if (alt) return finish(alt, f, 'ai');
+      if (replaced || demo === 'error') text = '';
       error = (e as Error).message || 'Something went wrong.';
-      status = 'error';
-      haptic('error');
+      // a background rewrite that fails keeps the previous (still fact-checked) briefing; only a blank
+      // card becomes an error
+      status = text ? 'done' : 'error';
     }
   }
 
@@ -138,13 +204,41 @@
     void generate('retry');
   }
 
-  // first briefing as soon as the topics have values
+  // offline: stop writing; show the last briefing (or compose one from the last-known stats)
+  const hasFacts = $derived(!!facts);
   $effect(() => {
-    if (facts && status === 'idle') untrack(() => void generate());
+    if (!offline) return;
+    void hasFacts;
+    untrack(() => {
+      ctl?.abort();
+      proposed = [];
+      const c = readCache();
+      if (c) {
+        text = c.text;
+        genAt = c.at;
+        source = 'cache';
+        basis = null;
+        status = 'offline';
+      } else if (facts) {
+        text = composeBriefing(facts);
+        genAt = lastSeenAt(demoOffline) || Date.now();
+        source = 'local';
+        basis = facts;
+        status = 'offline';
+      } else {
+        text = '';
+        status = 'offline';
+      }
+    });
+  });
+
+  // first briefing as soon as the topics have values (and again when the PC comes back)
+  $effect(() => {
+    if (facts && !offline && (status === 'idle' || status === 'offline')) untrack(() => void generate(status === 'offline' ? 'reconnected' : 'first'));
   });
 
   // rewrite when the facts move past a threshold (debounced, at most every 45 s)
-  const staleWhy = $derived(status === 'done' && basis && facts ? significantChange(basis, facts) : null);
+  const staleWhy = $derived(status === 'done' && basis && facts && !offline ? significantChange(basis, facts) : null);
   $effect(() => {
     const why = staleWhy;
     if (!why) return;
@@ -156,69 +250,111 @@
   $effect(() => () => ctl?.abort());
 
   // ------------------------------------------------------------------ view model
-  const parsed = $derived(parseBriefing(tw.shown));
-  const sentences = $derived(parsed.lead.match(/[^.!?…]+(?:[.!?…]+["”’)]*|$)\s*/g) ?? []);
+  const parsed = $derived(parseBriefing(text));
+  const sentences = $derived(
+    parsed.lead
+      .replace(/([.!?…]["”’)]*)\s+/g, '$1\u0000')
+      .split('\u0000')
+      .filter(Boolean)
+      .map((s, i, all) => (i < all.length - 1 ? `${s} ` : s)),
+  );
+  const writing = $derived(status === 'loading');
   const quiet = $derived(status === 'done' && !parsed.bullets.length && !!basis && !basis.noteworthy && basis.mode === 'exceptions');
-  const writing = $derived(status === 'loading' || status === 'streaming' || (status === 'done' && !tw.done));
+  const pcName = $derived(session.info?.name ?? 'your PC');
 
-  const meta = $derived(writing ? 'Writing…' : genAt && status === 'done' ? `as of ${timeOfDay(genAt)}` : undefined);
+  const meta = $derived(
+    writing ? 'Writing…' : status === 'offline' && text ? `As of ${timeOfDay(genAt)}` : status === 'done' && genAt ? `as of ${timeOfDay(genAt)}` : undefined,
+  );
 
-  const chips = $derived.by<ProposedAction[]>(() => {
+  // one-tap actions: each attached to the first bullet of a matching kind; leftovers under the text
+  type Chip = ProposedAction & { kinds: BriefKind[] };
+  const chipPlan = $derived.by(() => {
     const f = basis;
-    if (!f || writing) return [];
-    const out: ProposedAction[] = [];
-    const ev = f.calendar?.current ?? (f.calendar?.next && f.calendar.next.start_ms - Date.now() < 90 * 60e3 ? f.calendar.next : null);
-    if (ev && f.miner?.state === 'mining') out.push({ id: 'pause-miner', action: 'miner.pause', title: 'Pause miner for meeting', reason: `${ev.title} at ${timeOfDay(ev.start_ms)}` });
-    if (f.pc?.hot) out.push({ id: 'silent', action: 'perf.set_mode', args: { mode: 'silent' }, title: 'Switch to Silent mode' });
-    if (f.updates && f.updates.total > 0 && !f.updates.running)
-      out.push({ id: 'updates-tonight', action: 'packages.upgrade_all', title: `Install ${f.updates.total} updates tonight`, dangerous: true });
-    return out.slice(0, 2);
+    const byBullet = new Map<number, ProposedAction>();
+    const rest: ProposedAction[] = [];
+    if (!f || status !== 'done' || offline) return { byBullet, rest };
+    const local: Chip[] = chipsFor(f, tonightLabel());
+    const server: Chip[] = proposed.filter((p) => !local.some((l) => l.action === p.action)).map((p) => ({ ...p, kinds: kindOfAction(p.action) }));
+    for (const c of [...local, ...server]) {
+      const { kinds, ...a } = c;
+      const i = parsed.bullets.findIndex((b, j) => !!b.kind && kinds.includes(b.kind) && !byBullet.has(j));
+      if (i >= 0) byBullet.set(i, a);
+      else if (rest.length < 2) rest.push(a);
+    }
+    return { byBullet, rest };
   });
   let chipStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
 
-  function ran(a: ProposedAction) {
-    if (a.id === 'updates-tonight') toast.success(`Updates scheduled for ${tonightLabel()}`, { action: { label: 'View', run: () => nav.push('automations') } });
-    else if (a.id === 'pause-miner') miner.patch((m) => (m ? { ...m, state: 'paused' } : m));
+  function ran(a: ProposedAction, result: unknown) {
+    if (a.id === 'updates-tonight') {
+      const s = result as Scheduled | undefined;
+      toast.success(`Updates will install at ${tonightLabel()}`, {
+        action: s?.id
+          ? {
+              label: 'Undo',
+              run: () =>
+                cancelAutomation(s.id)
+                  .then(() => {
+                    delete chipStatus[a.id];
+                    toast.show('Install cancelled', { icon: 'check' });
+                  })
+                  .catch((e) => toast.error(e)),
+            }
+          : undefined,
+      });
+    } else if (a.id === 'pause-miner') miner.patch((m) => (m ? { ...m, state: 'paused' } : m));
+    else if (a.id === 'silent') toast.success('Silent mode on');
   }
 
-  function toggle() {
-    haptic('select');
-    expanded = !expanded;
-  }
+  // sentence fade: a whole briefing lands within 600 ms (280 ms fade, ≤ 320 ms of stagger)
+  const delay = (i: number) => `animation-delay: ${Math.min(i * 80, 320)}ms`;
 </script>
 
 <Card title="Briefing" icon="sparkle" {meta} stale={sys.stale && status === 'done'} class="brief">
   {#snippet accessory()}
-    <Button round variant="plain" size="sm" icon="refresh" label="Rewrite briefing" loading={writing} onclick={retry} />
+    {#if status !== 'error' && status !== 'offline'}
+      <Button round variant="plain" size="sm" icon="refresh" label="Rewrite briefing" loading={writing} disabled={!facts} onclick={retry} />
+    {/if}
   {/snippet}
 
   {#if status === 'error'}
     <div class="err" role="alert">
-      <span class="eicon"><Icon name="warning" size={18} /></span>
-      <div class="etext">
-        <strong>Couldn’t write your briefing</strong>
-        <span>{error}</span>
+      <div class="erow">
+        <span class="eicon"><Icon name="warning" size={18} /></span>
+        <div class="etext">
+          <strong>Couldn’t write your briefing</strong>
+          <span>{error}</span>
+        </div>
       </div>
-      <Button variant="tinted" size="sm" icon="refresh" onclick={retry}>Retry</Button>
+      <Button variant="tinted" full icon="refresh" onclick={retry}>Try Again</Button>
     </div>
-  {:else if !parsed.lead && !parsed.bullets.length}
+  {:else if status === 'offline' && !text}
+    <div class="paused" role="status">
+      <span class="picon"><Icon name="wifi-off" size={18} /></span>
+      <div class="etext">
+        <strong>Briefing paused while {pcName} is offline</strong>
+        <span>It’ll catch up as soon as {pcName} is back.</span>
+      </div>
+    </div>
+  {:else if !text}
     <div class="shimmer" aria-label="Writing your briefing" role="status">
       <span style="width: 92%"></span><span style="width: 78%"></span><span style="width: 54%"></span>
     </div>
   {:else if quiet}
     <p class="quiet"><Icon name="check-circle" size={17} /><span>{parsed.lead}</span></p>
   {:else}
-    <p class="lead" class:clamp={!expanded} aria-live="polite" aria-busy={writing}>
-      {#each sentences as s, i (i)}<span class="sent">{s}</span>{/each}
+    <p class="lead" aria-live="polite" aria-busy={writing}>
+      {#each sentences as s, i (i)}<span class="sent" style={delay(i)}>{s}</span>{/each}
     </p>
 
-    {#if expanded && parsed.bullets.length}
+    {#if parsed.bullets.length}
       <ul class="rows">
         {#each parsed.bullets as b, i (i)}
           {@const k = b.kind ? KIND_LINK[b.kind] : null}
-          <li>
+          {@const chip = chipPlan.byBullet.get(i)}
+          <li class="k-{b.kind ?? 'none'}" style={delay(sentences.length + i)}>
             {#if k}
-              <Pressable class="brow k-{b.kind}" feedback="highlight" to={k.to} params={k.params} label="{b.text}. {k.label}">
+              <Pressable class="brow" feedback="highlight" to={k.to} params={k.params} label="{b.text}. {k.label}">
                 <span class="bico"><Icon name={k.icon} size={15} /></span>
                 <span class="btxt">{b.text}</span>
                 <Icon name="chevron-right" size={13} class="bchev" />
@@ -230,21 +366,24 @@
                 <span class="btxt">{b.text}</span>
               </div>
             {/if}
+            {#if chip}
+              <ProposalChips actions={[chip]} bind:status={chipStatus} runner={homeRunner} onran={ran} class="bchip" />
+            {/if}
           </li>
         {/each}
       </ul>
     {/if}
 
-    {#if parsed.bullets.length && !writing}
-      <button class="more" aria-expanded={expanded} onclick={toggle}>
-        {expanded ? 'Less' : `More · ${parsed.bullets.length} detail${parsed.bullets.length === 1 ? '' : 's'}`}
-        <Icon name={expanded ? 'chevron-up' : 'chevron-down'} size={12} stroke={2.5} />
-      </button>
+    {#if chipPlan.rest.length}
+      <ProposalChips actions={chipPlan.rest} bind:status={chipStatus} runner={homeRunner} onran={ran} class="bchips" />
     {/if}
-  {/if}
 
-  {#if chips.length && status === 'done'}
-    <ProposalChips actions={chips} bind:status={chipStatus} runner={homeRunner} onran={ran} class="bchips" />
+    {#if status === 'offline'}
+      <p class="offcap">
+        <Icon name="wifi-off" size={13} stroke={2.2} />
+        <span>{pcName} is offline · {source === 'cache' ? 'showing the last briefing' : 'written from the last known stats'}</span>
+      </p>
+    {/if}
   {/if}
 </Card>
 
@@ -257,15 +396,9 @@
     text-wrap: pretty;
     margin: 0;
   }
-  .lead.clamp {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-    overflow: hidden;
-  }
-  .sent {
-    animation: sent-in 520ms var(--ease-out) both;
+  .sent,
+  .rows li {
+    animation: sent-in 280ms var(--ease-out) both;
   }
   @keyframes sent-in {
     from {
@@ -282,7 +415,7 @@
     margin: 0;
     font-size: var(--fs-subhead);
     color: var(--label-2);
-    animation: sent-in 400ms var(--ease-out) both;
+    animation: sent-in 280ms var(--ease-out) both;
   }
   .quiet :global(svg) {
     color: var(--good);
@@ -325,7 +458,6 @@
     min-height: 44px;
     padding: 6px calc(var(--card-pad) * 0.5);
     border-radius: 12px;
-    animation: sent-in 360ms var(--ease-out) both;
   }
   .bico {
     flex: none;
@@ -337,11 +469,11 @@
     color: var(--c, var(--accent));
     background: color-mix(in oklch, var(--c, var(--accent)) 16%, transparent);
   }
-  .rows :global(.k-miner) { --c: var(--good); }
-  .rows :global(.k-updates) { --c: var(--cool); }
-  .rows :global(.k-calendar) { --c: var(--bad); }
-  .rows :global(.k-system) { --c: var(--warn); }
-  .rows :global(.k-alerts) { --c: var(--warn); }
+  .k-miner { --c: var(--good); }
+  .k-updates { --c: var(--cool); }
+  .k-calendar { --c: var(--bad); }
+  .k-system { --c: var(--warn); }
+  .k-alerts { --c: var(--warn); }
   .btxt {
     flex: 1;
     min-width: 0;
@@ -354,67 +486,80 @@
     flex: none;
     color: var(--label-3);
   }
-
-  .more {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-height: 44px;
-    margin: 0 0 -10px;
-    padding: 0;
-    font: inherit;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--accent);
-    background: none;
-    border: 0;
-    cursor: pointer;
+  /* a bullet's action sits under its text, aligned with it (icon 26 + gap 10) */
+  .rows :global(.bchip) {
+    margin: 0 0 6px calc(var(--card-pad) * 0.5 + 36px);
+  }
+  :global(.brief .bchips) {
+    margin-top: var(--sp-3);
   }
 
   .err {
-    display: grid;
-    grid-template-columns: auto 1fr auto;
-    align-items: center;
-    gap: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
   }
-  .eicon {
-    width: 32px;
-    height: 32px;
+  .erow,
+  .paused {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .eicon,
+  .picon {
+    flex: none;
+    width: 34px;
+    height: 34px;
     border-radius: 10px;
     display: grid;
     place-items: center;
     color: var(--warn);
     background: color-mix(in oklch, var(--warn) 16%, transparent);
   }
+  .picon {
+    color: var(--label-2);
+    background: var(--fill);
+  }
   .etext {
     display: flex;
     flex-direction: column;
     min-width: 0;
-    gap: 1px;
+    gap: 2px;
   }
   .etext strong {
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
+    text-wrap: balance;
   }
   .etext span {
     font-size: var(--fs-footnote);
     color: var(--label-2);
+    text-wrap: pretty;
   }
-  :global(.brief .bchips) {
-    margin-top: var(--sp-3);
+  .offcap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: var(--sp-3) 0 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .offcap :global(svg) {
+    flex: none;
+    color: var(--warn);
   }
 
   :global([data-motion='reduce']) .sent,
   :global([data-motion='reduce']) .quiet,
-  :global([data-motion='reduce']) .rows :global(.brow),
+  :global([data-motion='reduce']) .rows li,
   :global([data-motion='reduce']) .shimmer span {
     animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .sent,
     .quiet,
-    .rows :global(.brow),
+    .rows li,
     .shimmer span {
       animation: none;
     }
