@@ -11,6 +11,8 @@ mod briefing;
 pub mod config;
 pub mod context;
 mod features;
+mod hints;
+mod memory;
 pub mod prompts;
 pub mod protocol;
 pub mod runner;
@@ -36,6 +38,7 @@ pub struct Ai {
     pub runner: runner::RunnerRef,
     pub proposals: protocol::Proposals,
     pub threads: threads::Threads,
+    pub memory: memory::Memory,
     pub cancels: Mutex<HashMap<String, CancellationToken>>,
     pub briefing: briefing::BriefingState,
     pub anomalies: anomalies::AnomalyState,
@@ -107,6 +110,7 @@ pub async fn start(ctx: Ctx) {
         runner,
         proposals: Default::default(),
         threads: threads::Threads::new(ctx.paths().sub("ai").join("threads")),
+        memory: memory::Memory::load(ctx.paths().sub("ai").join("memory.json")),
         cancels: Default::default(),
         briefing: briefing::BriefingState::load(&ctx),
         anomalies: Default::default(),

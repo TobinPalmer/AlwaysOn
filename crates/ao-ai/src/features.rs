@@ -9,9 +9,10 @@ use std::time::Duration;
 use crate::context::{self, clip, clip_str, DigestOpts};
 use crate::protocol::{extract_json, Proposal, Proposed};
 use crate::runner::TurnSpec;
-use crate::sse::{Finished, Job};
+use crate::sse::{Finished, Job, Tx};
+use parking_lot::Mutex;
 use crate::threads::Message;
-use crate::{prompts, Ai};
+use crate::{hints, memory, prompts, Ai};
 
 fn digest_text(ai: &Ai, opts: &DigestOpts) -> String {
     serde_json::to_string(&context::digest(&ai.ctx, opts)).unwrap_or_default()
@@ -148,9 +149,32 @@ pub(crate) fn pop_for_regenerate(msgs: &mut Vec<Message>) -> Option<String> {
     msgs.pop().map(|m| m.text)
 }
 
+/// Live step label + source id of an attachment.
+fn attachment_step(a: &Attachment) -> (&'static str, Option<&'static str>) {
+    match a {
+        Attachment::Screen => ("Capturing your screen", Some("screen")),
+        Attachment::Camera => ("Taking a camera frame", Some("camera")),
+        Attachment::Image { .. } => ("Attaching your photo", None),
+    }
+}
+
+/// Send a `step` event and remember its latest state (for the stored message).
+async fn step(tx: &Tx, steps: &Mutex<Vec<Value>>, id: usize, label: &str, state: &str) {
+    let s = json!({"id": format!("s{id}"), "label": label, "state": state});
+    {
+        let mut g = steps.lock();
+        match g.iter_mut().find(|x| x["id"] == s["id"]) {
+            Some(x) => *x = s.clone(),
+            None => g.push(s.clone()),
+        }
+    }
+    let _ = tx.send(("step", s)).await;
+}
+
 pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
     let cfg = ai.cfg();
     let mut regen_user: Option<Message> = None;
+    let fresh = req.thread_id.is_none();
     let mut thread = match &req.thread_id {
         Some(id) => ai.threads.get(id).ok_or("thread not found")?,
         None if req.regenerate => return Err("thread_id required to regenerate".into()),
@@ -168,8 +192,9 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
     if req.message.trim().is_empty() && req.attachments.is_empty() {
         return Err("message required".into());
     }
+    let thread_model = req.model.is_none() && thread.model.is_some();
     let model = req.model.clone().or(thread.model.clone()).unwrap_or_else(|| if req.attachments.is_empty() { cfg.chat_model.clone() } else { cfg.vision_model() });
-    let att_lines = stage_attachments(&ai, &req.attachments).await?;
+    let route_reason = hints::route_reason(req.model.is_some(), thread_model, !req.attachments.is_empty());
 
     let mut history = String::new();
     let msgs = &thread.messages;
@@ -178,19 +203,20 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
         let who = if m.role == "user" { "User" } else { "Assistant" };
         history.push_str(&format!("{who}: {}\n", clip_str(&m.text, 1500)));
     }
-    let digest = digest_text(&ai, &DigestOpts::default());
-    let mut prompt = format!(
-        "Live PC state (JSON):\n{digest}\n\nAvailable AlwaysOn actions (id args — title):\n{}\n\n",
-        context::actions_text(&ai.ctx)
-    );
-    if !history.is_empty() {
-        prompt.push_str(&format!("Conversation so far:\n{history}\n"));
+
+    // What the answer will draw on: attachments + the live sources the question is about.
+    let hub = ai.ctx.hub();
+    let ctx_sources: Vec<&'static hints::Source> = hints::sources_for(&req.message).into_iter().filter(|s| s.topics.iter().any(|t| hub.latest(t).is_some())).collect();
+    let mut sources: Vec<String> = Vec::new();
+    for a in req.attachments.iter().take(4) {
+        if let Some(s) = attachment_step(a).1 {
+            if !sources.iter().any(|x| x == s) {
+                sources.push(s.into());
+            }
+        }
     }
-    for l in &att_lines {
-        prompt.push_str(l);
-        prompt.push('\n');
-    }
-    prompt.push_str(&format!("User: {}", req.message));
+    sources.extend(ctx_sources.iter().map(|s| s.id.to_string()));
+    let widgets = hints::widgets_for(&req.message);
 
     let now = ao_core::now_ms();
     thread.messages.push(regen_user.unwrap_or_else(|| Message {
@@ -201,24 +227,120 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
     thread.updated_ms = now;
     ai.threads.save(&thread);
     let thread_id = thread.id.clone();
+
+    let steps: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let mut meta = json!({"thread_id": thread_id, "title": thread.title, "sources": sources});
+    if let Some(r) = &route_reason {
+        meta["route_reason"] = json!(r);
+    }
+
+    // Prompt building runs after `meta` so captures/reads show up as live steps.
+    let gather = {
+        let ai = ai.clone();
+        let steps = steps.clone();
+        let message = req.message.clone();
+        let attachments = req.attachments.clone();
+        let labels: Vec<&'static str> = ctx_sources.iter().map(|s| s.label).collect();
+        Box::new(move |tx: Tx| -> futures::future::BoxFuture<'static, Result<String, String>> {
+            Box::pin(async move {
+                let mut n = 0;
+                let mut att_lines = Vec::new();
+                for a in attachments.iter().take(4) {
+                    n += 1;
+                    let label = attachment_step(a).0;
+                    step(&tx, &steps, n, label, "running").await;
+                    match stage_attachments(&ai, std::slice::from_ref(a)).await {
+                        Ok(l) => att_lines.extend(l),
+                        Err(e) => {
+                            step(&tx, &steps, n, label, "error").await;
+                            return Err(e);
+                        }
+                    }
+                    step(&tx, &steps, n, label, "done").await;
+                }
+                let first_ctx = n + 1;
+                for label in &labels {
+                    n += 1;
+                    step(&tx, &steps, n, label, "running").await;
+                }
+                let digest = digest_text(&ai, &DigestOpts::default());
+                for (i, label) in labels.iter().enumerate() {
+                    step(&tx, &steps, first_ctx + i, label, "done").await;
+                }
+                let mut prompt = format!(
+                    "Live PC state (JSON):\n{digest}\n\nAvailable AlwaysOn actions (id args — title):\n{}\n\n",
+                    context::actions_text(&ai.ctx)
+                );
+                if let Some(mem) = memory::prompt_section(&ai.memory.list()) {
+                    prompt.push_str(&mem);
+                    prompt.push('\n');
+                }
+                if !history.is_empty() {
+                    prompt.push_str(&format!("Conversation so far:\n{history}\n"));
+                }
+                prompt.push_str(hints::META_RULES);
+                prompt.push_str("\n\n");
+                for l in &att_lines {
+                    prompt.push_str(l);
+                    prompt.push('\n');
+                }
+                prompt.push_str(&format!("User: {message}"));
+                Ok(prompt)
+            })
+        })
+    };
+
     let ai2 = ai.clone();
     let model2 = model.clone();
+    let question = req.message.clone();
     Ok(Job {
-        spec: TurnSpec { feature: "chat", model, schema: None, prompt, timeout: None },
+        spec: TurnSpec { feature: "chat", model, schema: None, prompt: String::new(), timeout: None },
         propose: true,
         source: "chat",
-        meta: json!({"thread_id": thread_id, "title": thread.title}),
+        meta,
+        gather: Some(gather),
+        memory: true,
         on_done: Some(Box::new(move |r: Result<&Finished, &str>| {
+            let steps = std::mem::take(&mut *steps.lock());
+            let mut extra = serde_json::Map::new();
+            if !steps.is_empty() {
+                extra.insert("steps".into(), json!(steps));
+            }
+            let mut done = json!({"thread_id": thread.id, "new_thread": fresh});
             let (text, actions, error) = match r {
-                Ok(f) => (f.text.clone(), f.proposals.iter().map(|p| json!(p)).collect(), None),
+                Ok(f) => {
+                    let followups = if f.meta.followups.is_empty() { hints::followups_for(&question) } else { f.meta.followups.clone() };
+                    let used: Vec<Value> = f.memories_used.iter().map(|(id, text)| json!({"id": id, "text": text})).collect();
+                    done["sources"] = json!(sources);
+                    done["followups"] = json!(followups);
+                    if !sources.is_empty() {
+                        extra.insert("sources".into(), json!(sources));
+                    }
+                    if !followups.is_empty() {
+                        extra.insert("followups".into(), json!(followups));
+                    }
+                    if !widgets.is_empty() {
+                        done["widgets"] = json!(widgets);
+                        extra.insert("widgets".into(), json!(widgets));
+                    }
+                    if !used.is_empty() {
+                        done["memories_used"] = json!(used);
+                        extra.insert("memories_used".into(), json!(used));
+                    }
+                    if let Some(rr) = &route_reason {
+                        done["route_reason"] = json!(rr);
+                        extra.insert("route_reason".into(), json!(rr));
+                    }
+                    (f.text.clone(), f.proposals.iter().map(|p| json!(p)).collect(), None)
+                }
                 Err(e) => (String::new(), vec![], Some(e.to_string())),
             };
             if error.as_deref() != Some("cancelled") || !text.is_empty() {
-                thread.messages.push(Message { actions, model: Some(model2), error, ..Message::new("assistant", text) });
+                thread.messages.push(Message { actions, model: Some(model2), error, extra, ..Message::new("assistant", text) });
                 thread.updated_ms = ao_core::now_ms();
                 ai2.threads.save(&thread);
             }
-            Some(json!({"thread_id": thread.id}))
+            Some(done)
         })),
     })
 }
@@ -247,7 +369,7 @@ pub struct AskReq {
 pub async fn ask_job(ai: Arc<Ai>, req: AskReq) -> Result<Job, String> {
     let prompt = ask_prompt(&ai, &req.topic, req.question.as_deref(), &req.data);
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "ask", model, schema: None, prompt, timeout: None }, propose: true, source: "ask", meta: json!({"topic": req.topic}), on_done: None })
+    Ok(Job { spec: TurnSpec { feature: "ask", model, schema: None, prompt, timeout: None }, propose: true, source: "ask", meta: json!({"topic": req.topic}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- vision
@@ -272,7 +394,7 @@ pub async fn vision_job(ai: Arc<Ai>, req: VisionReq) -> Result<Job, String> {
     let ask = req.prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Describe what is visible and point out anything noteworthy (errors, warnings, who/what is there).".into());
     let prompt = format!("{}\n\nAvailable AlwaysOn actions:\n{}\n\nTask: {ask}", lines.join("\n"), context::actions_text(&ai.ctx));
     let model = req.model.unwrap_or_else(|| ai.cfg().vision_model());
-    Ok(Job { spec: TurnSpec { feature: "vision", model, schema: None, prompt, timeout: None }, propose: true, source: "vision", meta: json!({"source": req.source}), on_done: None })
+    Ok(Job { spec: TurnSpec { feature: "vision", model, schema: None, prompt, timeout: None }, propose: true, source: "vision", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- timeline digest
@@ -295,7 +417,7 @@ pub async fn summarize_job(ai: Arc<Ai>, req: SummarizeReq) -> Result<Job, String
         "Activity timeline of the PC for the last {hours} hours (oldest first; t = time ago):\n{tl_text}\n\nWrite a short daily digest: 1-sentence overview, then grouped bullets (mining, updates, security/access like camera/screen/pairing, errors/warnings, other). Highlight anything that needs attention."
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().fast_model);
-    Ok(Job { spec: TurnSpec { feature: "summarize", model, schema: None, prompt, timeout: None }, propose: false, source: "summarize", meta: json!({"hours": hours, "entries": tl.len()}), on_done: None })
+    Ok(Job { spec: TurnSpec { feature: "summarize", model, schema: None, prompt, timeout: None }, propose: false, source: "summarize", meta: json!({"hours": hours, "entries": tl.len()}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- process insight
@@ -352,7 +474,7 @@ pub async fn process_job(ai: Arc<Ai>, req: ProcessReq) -> Result<Job, String> {
         context::actions_text(&ai.ctx)
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "process", model, schema: None, prompt, timeout: None }, propose: true, source: "process-insight", meta: json!({"pid": req.pid, "info": info}), on_done: None })
+    Ok(Job { spec: TurnSpec { feature: "process", model, schema: None, prompt, timeout: None }, propose: true, source: "process-insight", meta: json!({"pid": req.pid, "info": info}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- log doctor
@@ -389,7 +511,7 @@ pub async fn log_job(ai: Arc<Ai>, req: LogReq) -> Result<Job, String> {
         context::actions_text(&ai.ctx)
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, prompt, timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None })
+    Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, prompt, timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- command bar
@@ -430,6 +552,7 @@ pub async fn command(ai: Arc<Ai>, req: CommandReq) -> Result<Value, ApiError> {
                             _ => json!({}),
                         },
                         reason: x.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+                        effect: None,
                     })
                 })
                 .collect()
@@ -524,7 +647,7 @@ pub async fn fan_curve(ai: Arc<Ai>, req: FanReq) -> Result<Value, ApiError> {
     let explanation = v.get("explanation").and_then(Value::as_str).unwrap_or("").to_string();
     let curves = json!({"cpu": cpu, "gpu": gpu});
     let proposal = if spec.is_some() {
-        ai.proposals.create(&ai.ctx, "fan-curve", vec![Proposed { action: FAN_ACTION.into(), args: curves.clone(), reason: format!("AI fan curve for: {}", req.goal) }]).into_iter().next()
+        ai.proposals.create(&ai.ctx, "fan-curve", vec![Proposed::new(FAN_ACTION, curves.clone(), format!("AI fan curve for: {}", req.goal))]).into_iter().next()
     } else {
         None
     };
@@ -593,7 +716,7 @@ pub async fn automation(ai: Arc<Ai>, req: AutomationReq) -> Result<Value, ApiErr
     let proposal = AUTOMATION_ACTIONS
         .iter()
         .find(|id| ai.ctx.actions().spec(id).is_some())
-        .and_then(|id| ai.proposals.create(&ai.ctx, "automation", vec![Proposed { action: id.to_string(), args: draft.clone(), reason: req.text.clone() }]).into_iter().next());
+        .and_then(|id| ai.proposals.create(&ai.ctx, "automation", vec![Proposed::new(id.to_string(), draft.clone(), req.text.clone())]).into_iter().next());
     Ok(json!({
         "automation": draft,
         "explanation": v.get("explanation").and_then(Value::as_str).unwrap_or(""),
@@ -653,7 +776,7 @@ pub async fn shortcut(ai: Arc<Ai>, req: ShortcutReq) -> Result<Value, ApiError> 
     let proposal = SHORTCUT_ACTIONS
         .iter()
         .find(|id| ai.ctx.actions().spec(id).is_some())
-        .and_then(|id| ai.proposals.create(&ai.ctx, "shortcut", vec![Proposed { action: id.to_string(), args: draft.clone(), reason: req.text.clone() }]).into_iter().next());
+        .and_then(|id| ai.proposals.create(&ai.ctx, "shortcut", vec![Proposed::new(id.to_string(), draft.clone(), req.text.clone())]).into_iter().next());
     Ok(json!({
         "shortcut": draft,
         "explanation": v.get("explanation").and_then(Value::as_str).unwrap_or(""),

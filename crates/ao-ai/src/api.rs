@@ -22,6 +22,7 @@ pub fn router() -> ModRouter {
         .route("/ai/threads", get(h_threads))
         .route("/ai/threads/{id}", get(h_thread).patch(h_patch_thread).delete(h_delete_thread))
         .route("/ai/threads/{id}/fork", post(h_fork_thread))
+        .route("/ai/memory", get(h_memory).put(h_put_memory))
         .route("/ai/usage/history", get(h_usage_history))
         .route("/ai/shortcut", post(h_shortcut))
         .route("/ai/command", post(h_command))
@@ -316,6 +317,19 @@ async fn h_delete_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
         return Err(ApiError::NotFound(format!("thread {id}")));
     }
     Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ memory
+
+async fn h_memory() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    Ok(Json(json!({"items": ai.memory.list()})))
+}
+
+async fn h_put_memory(Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let items = ai.memory.replace(body.get("items").unwrap_or(&Value::Null)).map_err(ApiError::bad)?;
+    Ok(Json(json!({"items": items})))
 }
 
 // ------------------------------------------------------------------ briefing / anomalies

@@ -12,6 +12,14 @@ pub struct Proposed {
     pub action: String,
     pub args: Value,
     pub reason: String,
+    /// Expected effect the model predicts ("~5°C cooler · −6% hashrate").
+    pub effect: Option<String>,
+}
+
+impl Proposed {
+    pub fn new(action: impl Into<String>, args: Value, reason: impl Into<String>) -> Self {
+        Self { action: action.into(), args, reason: reason.into(), effect: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +29,8 @@ pub struct Proposal {
     pub title: String,
     pub args: Value,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
     pub dangerous: bool,
     /// `proposed | executed | failed | rejected`
     pub status: String,
@@ -85,7 +95,7 @@ fn balanced(s: &str) -> Option<Value> {
 
 /// Fenced code blocks: (lang, body, start byte, end byte). An unterminated last block runs to
 /// the end of the text.
-fn fences(text: &str) -> Vec<(String, &str, usize, usize)> {
+pub(crate) fn fences(text: &str) -> Vec<(String, &str, usize, usize)> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(i) = text[pos..].find("```") {
@@ -127,7 +137,8 @@ fn to_proposed(v: &Value) -> Vec<Proposed> {
                 args = json!({});
             }
             let reason = x.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
-            Some(Proposed { action, args, reason })
+            let effect = x.get("effect").and_then(Value::as_str).map(|s| s.trim().chars().take(120).collect::<String>()).filter(|s| !s.is_empty());
+            Some(Proposed { action, args, reason, effect })
         })
         .collect()
 }
@@ -162,14 +173,14 @@ pub fn split_actions(text: &str) -> (String, Vec<Proposed>) {
     (clean.trim().to_string(), found)
 }
 
-/// Streams deltas through while hiding a trailing ```actions block.
+/// Streams deltas through while hiding a trailing ```actions / ```meta block.
 #[derive(Default)]
 pub struct DeltaFilter {
     hold: String,
     suppressed: bool,
 }
 
-const MARKER: &str = "```actions";
+const MARKERS: [&str; 2] = ["```actions", "```meta"];
 
 impl DeltaFilter {
     pub fn push(&mut self, d: &str) -> String {
@@ -177,18 +188,20 @@ impl DeltaFilter {
             return String::new();
         }
         self.hold.push_str(d);
-        if let Some(i) = self.hold.find(MARKER) {
+        if let Some(i) = MARKERS.iter().filter_map(|m| self.hold.find(m)).min() {
             self.suppressed = true;
             let out = self.hold[..i].to_string();
             self.hold.clear();
             return out;
         }
-        // keep a suffix that could be the start of the marker
+        // keep a suffix that could be the start of a marker
         let mut keep = 0;
-        for k in (1..MARKER.len()).rev() {
-            if self.hold.ends_with(&MARKER[..k]) {
-                keep = k;
-                break;
+        for m in MARKERS {
+            for k in (1..m.len()).rev() {
+                if k > keep && self.hold.ends_with(&m[..k]) {
+                    keep = k;
+                    break;
+                }
             }
         }
         let cut = self.hold.len() - keep;
@@ -232,6 +245,7 @@ impl Proposals {
                 title: spec.title,
                 args,
                 reason: p.reason,
+                effect: p.effect,
                 dangerous: spec.dangerous,
                 status: "proposed".into(),
                 result: None,
@@ -270,10 +284,13 @@ impl Proposals {
         }
         p.status = "running".into();
         self.update(&p);
+        let before = crate::hints::Before::from_topics(|t| ctx.hub().latest(t).map(|v| (*v).clone()));
         match ctx.actions().run(ctx.clone(), &p.action, p.args.clone()).await {
             Ok(r) => {
                 p.status = "executed".into();
-                p.result = Some(r);
+                let delta = crate::hints::derive_delta(&p.action, &p.args, &before);
+                let job = crate::hints::derive_job(&p.action, &p.args, &r, &before);
+                p.result = Some(crate::hints::annotate_result(r, delta, job));
                 ctx.timeline().push("ai", ao_core::timeline::Level::Info, format!("AI action: {}", p.title), (!p.reason.is_empty()).then(|| p.reason.clone()));
             }
             Err(e) => {
@@ -302,11 +319,12 @@ mod tests {
 
     #[test]
     fn split() {
-        let t = "Sure.\n\n```actions\n[{\"action\":\"perf.set_mode\",\"args\":{\"mode\":\"silent\"},\"reason\":\"quiet\"}]\n```\n";
+        let t = "Sure.\n\n```actions\n[{\"action\":\"perf.set_mode\",\"args\":{\"mode\":\"silent\"},\"reason\":\"quiet\",\"effect\":\"~5°C cooler\"}]\n```\n";
         let (c, a) = split_actions(t);
         assert_eq!(c, "Sure.");
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].args["mode"], "silent");
+        assert_eq!(a[0].effect.as_deref(), Some("~5°C cooler"));
         // unterminated + json lang + code blocks preserved
         let t = "Run `x`:\n```bash\nls\n```\n```json\n{\"actions\":[{\"action\":\"miner.stop\"}]}";
         let (c, a) = split_actions(t);
@@ -326,6 +344,12 @@ mod tests {
         let mut f = DeltaFilter::default();
         let s = f.push("a ``") + &f.push("` code") + &f.finish();
         assert_eq!(s, "a ``` code");
+        let mut f = DeltaFilter::default();
+        let s = f.push("Done.\n```me") + &f.push("ta\nfollowup: x\n```") + &f.finish();
+        assert_eq!(s, "Done.\n");
+        let mut f = DeltaFilter::default();
+        let s = f.push("see ```m") + &f.push("ermaid\n```") + &f.finish();
+        assert_eq!(s, "see ```mermaid\n```");
     }
 
     #[test]
