@@ -13,8 +13,12 @@
     onuse: (t: TemplateCard) => void;
     /** fill the grid cell instead of the rail's fixed width */
     fluid?: boolean;
+    /** one-line backtest ("Would have run 4× this week"); undefined while it's being worked out */
+    line?: string | null;
+    /** keep the backtest line's height while it loads, so the card never grows under a finger */
+    reserve?: boolean;
   }
-  let { t, onuse, fluid = false }: Props = $props();
+  let { t, onuse, fluid = false, line, reserve = false }: Props = $props();
   const sw = $derived(PALETTE.find((p) => p.key === t.color) ?? PALETTE[0]);
 </script>
 
@@ -27,6 +31,9 @@
   {#if t.why}<span class="why"><Icon name="sparkle" size={12} stroke={2.2} /><span>{t.why}</span></span>{/if}
   <span class="ct">{t.title}</span>
   <span class="cb">{t.blurb}</span>
+  {#if line || (reserve && line === undefined)}
+    <span class="bt" class:on={!!line}><Icon name="history" size={12} stroke={2.2} /><span>{line ?? 'Checking this week…'}</span></span>
+  {/if}
 </Pressable>
 </div>
 
@@ -112,5 +119,30 @@
     line-height: 1.35;
     color: var(--label-2);
     text-wrap: pretty;
+  }
+  .bt {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: auto;
+    padding-top: 10px;
+    font-size: 12px;
+    line-height: 1.25;
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+    opacity: 0.55;
+    transition: opacity var(--dur-ui, 0.2s) var(--ease-out);
+  }
+  .bt.on {
+    opacity: 1;
+  }
+  .bt span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bt :global(svg) {
+    flex: none;
+    color: var(--label-3);
   }
 </style>

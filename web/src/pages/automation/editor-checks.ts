@@ -3,6 +3,7 @@
 //   semanticHints(draft)          "Silent mode lowers fan speed… intended for “Cool down a hot GPU”?" + one-tap fixes
 //   findConflicts(draft, others)  another enabled automation sets the opposite perf mode / miner state at an
 //                                 overlapping time or trigger
+//   selfConflicts(draft)          a condition that can never be true when its own trigger fires (+ remove fix)
 //   (failure fixes live in diagnose.ts, shared with Run Detail)
 // Fixes mutate the draft in place; the user still taps Save.
 
@@ -10,7 +11,7 @@ import type { ActionSpec } from '$lib/types/core';
 import type { ActionStep, Automation, AutomationCondition, AutomationInput, AutomationTrigger, Weekday } from '$lib/types/extras';
 import type { IconName } from '$lib/ui/icons';
 import { stepTitle } from './catalog';
-import { PATH, appName, cronText, cronToSimple, daysText, triggerText } from './triggers';
+import { PATH, appName, conditionClash, conditionText, cronText, cronToSimple, daysText, triggerText } from './triggers';
 
 export type Draft = AutomationInput & { icon?: string; color?: string; match?: 'all' | 'any'; unattended_home?: boolean };
 
@@ -230,6 +231,52 @@ export function findConflicts(d: Draft, others: Automation[], selfId?: string | 
     if (why) out.push({ id: `${o.id}:${theirs}`, other: o, theirs, why });
   }
   return out;
+}
+
+// ---------------------------------------------------------------- own trigger vs own conditions
+
+export interface SelfConflict {
+  /** stable per condition (index + content), for dismissing */
+  id: string;
+  /** which condition to remove to fix it */
+  index: number;
+  condition: AutomationCondition;
+  /** "Between 9:00 AM and 5:00 PM on weekdays" */
+  what: string;
+  /** "It runs at 11:00 PM, outside 9:00 AM–5:00 PM, so it would never run." */
+  why: string;
+}
+
+/**
+ * Conditions that can never be true when this automation's own trigger fires (a schedule at 11 PM with a
+ * 9–5 window, schedule days with no overlap, "when unplugged" + "On AC power"…). Pure: no draft mutation.
+ * With Match = Any, one clashing condition doesn't block the run unless every condition clashes.
+ */
+export function selfConflicts(d: { trigger: AutomationTrigger; conditions?: AutomationCondition[]; match?: 'all' | 'any' }): SelfConflict[] {
+  const conds = d.conditions ?? [];
+  const out: SelfConflict[] = [];
+  conds.forEach((c, index) => {
+    const why = conditionClash(d.trigger, c);
+    if (why) out.push({ id: `self:${index}:${JSON.stringify(c)}`, index, condition: c, what: conditionText(c), why });
+  });
+  if (d.match === 'any' && out.length < conds.length) return [];
+  return out;
+}
+
+/** One-tap fix: drop that condition (found by content, so an earlier edit can't remove the wrong one). */
+export function removeConditionFix(s: SelfConflict): DraftFix {
+  const sig = JSON.stringify(s.condition);
+  return {
+    id: `${s.id}:remove`,
+    label: 'Remove Condition',
+    icon: 'minus',
+    reason: `Removes “${s.what}” so it can run.`,
+    apply: (x) => {
+      const list = x.conditions ?? [];
+      const i = list.findIndex((c) => JSON.stringify(c) === sig);
+      if (i >= 0) x.conditions = list.filter((_, k) => k !== i);
+    },
+  };
 }
 
 // ---------------------------------------------------------------- duplicates

@@ -21,7 +21,8 @@
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { slide } from 'svelte/transition';
+  import { fade, fly } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import type { Shortcut, Weekday } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
   import Icon from '$lib/ui/Icon.svelte';
@@ -140,11 +141,11 @@
 </script>
 
 {#if shown.length}
-  <div transition:slide={{ duration: dur(260) }}>
+  <div in:fly={{ y: 8, duration: dur(260) }} out:fade={{ duration: dur(180) }}>
     <ListGroup header="Suggested for You" footer="Based on what you’ve done on this PC over the last 2 weeks.">
       {#each shown as s (s.id)}
         {@const sw = tintOf(s)}
-        <div class="sg" out:slide={{ duration: dur(220) }}>
+        <div class="sg" animate:flip={{ duration: dur(240) }} out:fade={{ duration: dur(160) }}>
           <span class="chip" class:ink={sw.ink} style:--sw={sw.hex}><Icon name={iconOf(s)} size={17} stroke={2.1} /></span>
           <span class="txt">
             <span class="nm">{s.title}</span>

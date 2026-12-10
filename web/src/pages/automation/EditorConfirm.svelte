@@ -17,14 +17,16 @@
     specs?: ActionSpec[];
     /** "Run Now" / "Test Run" */
     verb?: string;
+    /** title fallback when the draft has no name yet */
+    noun?: string;
     onconfirm: () => void;
   }
-  let { open = $bindable(false), name, steps, specs = [], verb = 'Run', onconfirm }: Props = $props();
+  let { open = $bindable(false), name, steps, specs = [], verb = 'Run', noun = 'Automation', onconfirm }: Props = $props();
 
   const list = $derived(steps.map((s, i) => ({ s, i })).filter(({ s }) => isDangerous(s.action, specs)));
 </script>
 
-<Sheet bind:open title="{verb} “{name || 'Automation'}”?">
+<Sheet bind:open title="{verb} “{name || noun}”?">
   <p class="lead">{list.length === 1 ? 'This step' : `These ${list.length} steps`} can’t be undone once {list.length === 1 ? 'it runs' : 'they run'}:</p>
   <div class="list">
     {#each list as { s, i } (i)}

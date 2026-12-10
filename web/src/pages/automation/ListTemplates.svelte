@@ -15,6 +15,7 @@
   import type { IconName } from '$lib/ui/icons';
   import ListTemplateCard from './ListTemplateCard.svelte';
   import { CATEGORIES, matchesTemplate, type RankedTemplate, type TemplateCard } from './templates';
+  import { canBacktest } from './template-backtest';
 
   interface Props {
     open?: boolean;
@@ -23,8 +24,10 @@
     /** how many templates are hidden because they're already in use */
     hidden?: number;
     onuse: (t: TemplateCard) => void;
+    /** one-line backtests by template id (undefined = still working it out) */
+    lines?: Record<string, string | null>;
   }
-  let { open = $bindable(false), cards, hidden = 0, onuse }: Props = $props();
+  let { open = $bindable(false), cards, hidden = 0, onuse, lines = {} }: Props = $props();
 
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
   let q = $state('');
@@ -75,7 +78,7 @@
     <div class="grid" role="list">
       {#each shown as t (t.id)}
         <div role="listitem" animate:flip={{ duration: dur(220) }} in:fade={{ duration: dur(160) }}>
-          <ListTemplateCard {t} fluid {onuse} />
+          <ListTemplateCard {t} fluid {onuse} line={lines[t.id]} reserve={canBacktest(t.input.trigger)} />
         </div>
       {/each}
     </div>

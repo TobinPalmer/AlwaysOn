@@ -1,16 +1,18 @@
 <!--
-  Instant local checks under the steps: semantic hints ("Silent mode lowers fan speed…"), conflicts with
-  other automations, and duplicates, each with one-tap fixes. Draft fixes go through `onapply`; turning
+  Instant local checks under the steps: conditions its own trigger rules out ("runs at 11 PM, outside
+  9 AM–5 PM"), semantic hints ("Silent mode lowers fan speed…"), conflicts with other automations, and
+  duplicates, each with one-tap fixes. Draft fixes go through `onapply`; turning
   the *other* automation off PUTs it directly (with Undo).
 -->
 <script lang="ts">
   import type { Automation } from '$lib/types/extras';
-  import { slide } from 'svelte/transition';
+  import { fly } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
-  import { conflictFixes, findConflicts, findDuplicates, semanticHints, type Draft, type DraftFix } from './editor-checks';
+  import { conflictFixes, findConflicts, findDuplicates, removeConditionFix, selfConflicts, semanticHints, type Draft, type DraftFix } from './editor-checks';
   import { dur } from './editor-motion';
 
   interface Props {
@@ -27,9 +29,11 @@
   const hints = $derived(semanticHints(draft).filter((h) => !dismissed.includes(h.id)));
   const conflicts = $derived(findConflicts(draft, others, selfId).filter((c) => !dismissed.includes(c.id)));
   const dupes = $derived(findDuplicates(draft, others, selfId).filter((o) => !dismissed.includes(`dup:${o.id}`)));
+  const clashes = $derived(selfConflicts(draft).filter((s) => !dismissed.includes(s.id)));
 
   type Card = { id: string; tone: 'warn' | 'info'; icon: 'warning' | 'info' | 'copy'; title?: string; text: string; fixes: DraftFix[]; other?: Automation };
   const cards = $derived<Card[]>([
+    ...clashes.map((s) => ({ id: s.id, tone: 'warn' as const, icon: 'warning' as const, title: 'It would never run', text: s.why.replace('this condition', `“${s.what}”`).replace(/, so it would never run\.$/, '.'), fixes: [removeConditionFix(s)] })),
     ...dupes.map((o) => ({ id: `dup:${o.id}`, tone: 'warn' as const, icon: 'copy' as const, title: `Same as “${o.name}”`, text: `It already ${o.enabled ? 'runs' : 'has'} the same steps on the same trigger${o.enabled ? ', so this would do everything twice' : ' (turned off)'}.`, fixes: [], other: o.enabled ? o : undefined })),
     ...conflicts.map((c) => ({ id: c.id, tone: 'warn' as const, icon: 'warning' as const, title: `Fights “${c.other.name}”`, text: `That one sets ${c.theirs}. ${c.why}`, fixes: conflictFixes(draft, c), other: c.other })),
     ...hints.map((h) => ({ id: h.id, tone: 'info' as const, icon: 'info' as const, text: h.text, fixes: h.fixes })),
@@ -70,9 +74,9 @@
 </script>
 
 {#if cards.length}
-  <div class="checks" transition:slide={{ duration: dur(200) }}>
+  <div class="checks" in:fly={{ y: 8, duration: dur(220) }} out:fly={{ y: 8, duration: dur(160) }}>
     {#each cards as c (c.id)}
-      <div class="card" class:warn={c.tone === 'warn'} transition:slide={{ duration: dur(200) }}>
+      <div class="card" class:warn={c.tone === 'warn'} in:fly={{ y: 8, duration: dur(220) }} out:fly={{ y: -4, duration: dur(140) }} animate:flip={{ duration: dur(220) }}>
         <div class="top">
           <span class="ic"><Icon name={c.icon} size={16} stroke={2.2} /></span>
           <p class="txt">
@@ -153,7 +157,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 36px;
+    min-height: 44px;
     padding: 0 var(--sp-3);
     border: 0;
     border-radius: 999px;
@@ -164,6 +168,8 @@
     cursor: pointer;
     position: relative;
     max-width: 100%;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform var(--dur-press) var(--ease-out);
   }
   .fix::after {
     content: '';
@@ -172,5 +178,8 @@
   }
   .fix:active {
     transform: scale(0.97);
+  }
+  :global([data-motion='reduce']) .fix {
+    transition: none;
   }
 </style>

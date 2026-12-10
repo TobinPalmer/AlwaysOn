@@ -5,8 +5,9 @@
 -->
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
-  import type { ActionStep, Automation, RunResult } from '$lib/types/extras';
-  import { fade, slide } from 'svelte/transition';
+  import type { ActionStep, Automation, RunResult, Shortcut } from '$lib/types/extras';
+  import { fade, fly } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { md } from '$lib/core/md';
@@ -17,7 +18,10 @@
   import { dur } from './editor-motion';
 
   interface Props {
-    automation: Automation;
+    /** the automation that failed (or pass `shortcut` instead) */
+    automation?: Automation;
+    /** a failed shortcut: diagnosed as a manual run of its steps */
+    shortcut?: Pick<Shortcut, 'name' | 'actions'>;
     result: RunResult;
     /** the draft's current steps (fixes are computed against them) */
     steps: ActionStep[];
@@ -27,7 +31,12 @@
     onrunagain: () => void;
     running?: boolean;
   }
-  let { automation, result, steps, specs = [], onfix, onrunagain, running = false }: Props = $props();
+  let { automation, shortcut, result, steps, specs = [], onfix, onrunagain, running = false }: Props = $props();
+
+  /** What Gemini sees: the automation as-is, or a shortcut framed as a manual trigger with no conditions. */
+  const source = $derived(
+    automation ?? { name: shortcut?.name ?? 'Shortcut', trigger: { type: 'manual' } as Automation['trigger'], actions: shortcut?.actions ?? steps },
+  );
 
   const fixes = $derived(fixesFor({ actions: steps }, result));
   let applied = $state<string[]>([]);
@@ -46,7 +55,7 @@
     err = null;
     asking = asked = true;
     try {
-      for await (const piece of diagnose({ ...automation, actions: steps }, result, ctl.signal)) tw.push(piece);
+      for await (const piece of diagnose({ ...source, actions: steps }, result, ctl.signal)) tw.push(piece);
     } catch (e) {
       if (!ctl.signal.aborted) err = (e as Error).message || 'Gemini couldn’t look at this right now.';
     } finally {
@@ -64,12 +73,12 @@
   $effect(() => () => ctl?.abort());
 </script>
 
-<section class="fail" role="alert" transition:slide={{ duration: dur(220) }}>
+<section class="fail" role="alert" in:fly={{ y: -8, duration: dur(220), easing: cubicOut }} out:fade={{ duration: dur(160) }}>
   <div class="head">
     <span class="ic"><Icon name="warning" size={18} stroke={2.2} /></span>
     <div class="txt">
       <p class="t">Failed {since(result.ts)}</p>
-      <p class="d">{failureSentence(automation.actions, result, specs)}.</p>
+      <p class="d">{failureSentence(source.actions, result, specs)}.</p>
     </div>
   </div>
 
@@ -227,9 +236,15 @@
     color: var(--bad);
     background: color-mix(in oklab, var(--bad) 15%, transparent);
   }
+  /* neutral fill so it doesn't fight the red-tinted card (an accent tint reads lavender-gray here) */
   .btn.ai {
     color: var(--accent);
-    background: color-mix(in oklab, var(--accent) 15%, transparent);
+    background: rgb(255 255 255 / 0.9);
+    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.06);
+  }
+  :global([data-theme='dark']) .btn.ai {
+    background: rgb(255 255 255 / 0.12);
+    box-shadow: none;
   }
   .btn::after {
     content: '';

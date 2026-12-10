@@ -701,25 +701,28 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 36px;
-    padding: 0 var(--sp-3);
-    border: 1px dashed color-mix(in oklch, var(--accent) 55%, transparent);
-    border-radius: var(--r-pill);
-    background: none;
+    min-height: 44px;
+    padding: 0 14px 0 12px;
+    /* filled tinted capsule: a one-tap suggestion */
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
     font: inherit;
     font-size: var(--fs-subhead);
     cursor: pointer;
-    position: relative;
-    transition: opacity var(--dur-press) var(--ease-out);
-  }
-  .fx::after {
-    content: '';
-    position: absolute;
-    inset: -4px 0;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      transform var(--dur-press) var(--ease-out),
+      opacity var(--dur-press) var(--ease-out);
   }
   .fx:active {
-    opacity: 0.5;
+    transform: scale(0.96);
+    opacity: 0.7;
+  }
+  .fx:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .pill {
     min-height: 36px;
@@ -793,7 +796,8 @@
     color: var(--accent);
     flex-shrink: 0;
   }
-  :global([data-motion='reduce']) .pill {
+  :global([data-motion='reduce']) .pill,
+  :global([data-motion='reduce']) .fx {
     transition: none;
   }
 </style>

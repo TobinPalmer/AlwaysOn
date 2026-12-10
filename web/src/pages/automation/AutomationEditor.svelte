@@ -6,7 +6,8 @@
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
   import type { ActionStep, Automation, AutomationInput, AutomationsTopic, RunResult } from '$lib/types/extras';
-  import { fade } from 'svelte/transition';
+  import { fade, fly } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Switch from '$lib/ui/Switch.svelte';
@@ -33,8 +34,8 @@
   import EditorShare from './EditorShare.svelte';
   import EditorProtected from './EditorProtected.svelte';
   import EditorConfirm from './EditorConfirm.svelte';
-  import { isDangerous } from './catalog';
-  import { blankAutomation } from './triggers';
+  import { isDangerous, triggerStarterSteps, type StepIdea } from './catalog';
+  import { blankAutomation, kindOf } from './triggers';
   import { automationLook, type Look } from './templates';
   import { optimizeFixes, suggestName, type Draft, type DraftFix } from './editor-checks';
   import { copyAutomationJson, importLink, shareAutomation, type ImportedAutomation } from './editor-share';
@@ -74,6 +75,7 @@
   let shareOpen = $state(false);
   let importOnly = $state(false);
   let confirmOpen = $state(false);
+  let deleteOpen = $state(false);
   let confirmVerb = $state('Run');
   let pending: (() => void) | null = null;
   let runVersion = $state(0);
@@ -139,6 +141,13 @@
   const lastResult = $derived<RunResult | null>(run.kind === 'run' && run.result ? run.result : (automation?.last_result ?? null));
   const reason = $derived(!draft.actions.length ? 'Add an action to save this automation.' : !draft.name.trim() && !suggestion ? 'Give it a name to save this automation.' : '');
   let stepList = $state<{ openPicker: () => void }>();
+  /** new automation, few steps so far: one-tap actions that fit the chosen trigger */
+  const starters = $derived(!automation && draft.actions.length < 3 ? triggerStarterSteps(kindOf(draft.trigger), specs, draft.actions) : []);
+
+  function addStarter(i: StepIdea) {
+    haptic('light');
+    draft.actions = [...draft.actions, structuredClone($state.snapshot(i.step)) as ActionStep];
+  }
 
   /** footer hint tap: jump to what's missing */
   function resolve() {
@@ -305,6 +314,13 @@
     }
   }
 
+  /** both the ⋯ menu and the bottom row confirm first (the undo toast still follows the delete) */
+  function askDelete(fromMenu = false) {
+    if (!fromMenu) haptic('light');
+    // let the ⋯ sheet finish closing before the confirm sheet rises
+    setTimeout(() => (deleteOpen = true), fromMenu ? dur(280) : 0);
+  }
+
   const shareable = $derived({ ...(draft as Draft), name: draft.name.trim() || suggestion || 'Automation' });
   const menu = $derived(
     automation
@@ -314,7 +330,7 @@
           { label: 'Copy Link', onclick: () => navigator.clipboard.writeText(importLink(shareable)).then(() => toast.success('Link copied', { icon: 'link' }), (e) => toast.error(e)) },
           { label: 'Export JSON', onclick: () => copyAutomationJson(shareable).then(() => toast.success('JSON copied', { icon: 'copy' }), (e) => toast.error(e)) },
           { label: 'Duplicate', onclick: duplicate },
-          { label: 'Delete Automation', destructive: true, onclick: remove },
+          { label: 'Delete Automation', destructive: true, onclick: () => askDelete(true) },
         ]
       : [
           { label: 'Import from Link or JSON…', onclick: () => ((importOnly = true), (shareOpen = true)) },
@@ -361,11 +377,21 @@
     <EditorInsight trigger={draft.trigger} cooldown={draft.cooldown_s ?? 0} />
   </div>
 
-  <ConditionList bind:conditions={draft.conditions!} bind:match={draft.match!} />
+  <ConditionList bind:conditions={draft.conditions!} bind:match={draft.match!} trigger={draft.trigger} actions={draft.actions} />
 
   <section class="do" class:shake bind:this={doEl}>
     <div class="gh"><h3 class="t-eyebrow">Do</h3></div>
     <StepList bind:this={stepList} bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} />
+    {#if starters.length}
+      <div class="starters" role="group" aria-label="Actions that fit this trigger" in:fly={{ y: 6, duration: dur(200) }}>
+        {#each starters as s (s.step.action)}
+          <button type="button" class="starter" onclick={() => addStarter(s)} aria-label="Add {s.label}" in:fly={{ y: 4, duration: dur(180) }} out:fade={{ duration: dur(120) }} animate:flip={{ duration: dur(200) }}>
+            <Icon name="plus" size={13} stroke={2.8} />
+            <span>{s.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if draft.actions.length}
       <div class="runs">
         <button type="button" class="rb" onclick={() => guard(automation && dirty ? 'Test Changes' : 'Test Run', testRun)} disabled={run.running}>
@@ -411,10 +437,18 @@
 
   {#if automation}
     <EditorHistory {automation} {specs} version={runVersion} onrunagain={() => guard('Run', runNow)} onfix={applyInput} />
+    <ListGroup>
+      <button type="button" class="del" onclick={() => askDelete()}>Delete Automation</button>
+    </ListGroup>
   {/if}
 </FormSheet>
 
 <EditorActionSheet bind:open={menuOpen} title={draft.name.trim() || suggestion || title} actions={menu} />
+<EditorActionSheet
+  bind:open={deleteOpen}
+  message="Delete “{draft.name.trim() || suggestion || 'this automation'}”? It stops running right away."
+  actions={[{ label: 'Delete Automation', destructive: true, onclick: remove }]}
+/>
 <EditorShare bind:open={shareOpen} automation={shareable} {importOnly} onimport={automation ? undefined : imported} />
 <EditorConfirm bind:open={confirmOpen} name={draft.name.trim() || suggestion} steps={draft.actions} {specs} verb={confirmVerb} onconfirm={() => pending?.()} />
 
@@ -471,6 +505,8 @@
     height: 1px;
     overflow: hidden;
     clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .insight {
     margin: calc(var(--sp-6) * -1 + var(--sp-2)) 0 var(--sp-6);
@@ -529,6 +565,8 @@
     color: var(--accent);
     background: var(--surface);
     cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.15s var(--ease-out);
   }
   .rb.good {
     color: var(--good);
@@ -538,6 +576,62 @@
   }
   .rb:disabled {
     opacity: 0.55;
+  }
+  .starters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    margin: var(--sp-3) 0 0;
+  }
+  .starter {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 14px 0 12px;
+    border: 0;
+    border-radius: 999px;
+    font: inherit;
+    font-size: var(--fs-subhead);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      transform 0.15s var(--ease-out),
+      opacity 0.15s var(--ease-out);
+  }
+  .starter:active {
+    transform: scale(0.96);
+    opacity: 0.7;
+  }
+  .starter:focus-visible,
+  .del:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .del {
+    display: block;
+    width: 100%;
+    min-height: 48px;
+    padding: 0 var(--sp-4);
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: var(--fs-body);
+    color: var(--bad);
+    text-align: center;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .del:active {
+    opacity: 0.55;
+  }
+  :global([data-motion='reduce']) .rb,
+  :global([data-motion='reduce']) .starter,
+  :global([data-motion='reduce']) .del {
+    transition: none;
   }
   .live {
     margin-top: var(--sp-3);

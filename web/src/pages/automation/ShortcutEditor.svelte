@@ -3,9 +3,12 @@
   searchable ShortcutIconSheet) and color swatches · ACTIONS (+ starter chips on new shortcuts; once it has a name, AI
   Suggest Actions right under them) · Ask Each Time · Test Run with per-step progress · Add to Home Screen / Copy Link / Run on a
   Schedule · Delete (confirmed by an action sheet, undo toast after; Undo hands the restored shortcut back via onrestored).
+  Saved shortcuts whose last run failed open with the red EditorFailure callout (Ask Gemini + Run Again) and list their
+  run history (EditorHistory). Protected steps are confirmed with EditorConfirm's hold-to-run, like AutomationEditor.
   Until the user picks an icon or color, both follow the name as it's typed (catalog.ts lookFromName).
 -->
 <script lang="ts">
+  import { tick } from 'svelte';
   import { fade } from 'svelte/transition';
   import type { ActionSpec } from '$lib/types/core';
   import type { ActionStep, RunResult, Shortcut, ShortcutInput } from '$lib/types/extras';
@@ -25,6 +28,10 @@
   import AiComposer from './AiComposer.svelte';
   import EditorActionSheet from './EditorActionSheet.svelte';
   import EditorRun from './EditorRun.svelte';
+  import EditorConfirm from './EditorConfirm.svelte';
+  import EditorFailure from './EditorFailure.svelte';
+  import EditorHistory from './EditorHistory.svelte';
+  import { recordRun } from './shortcut-activity.svelte.js';
   import { EditorRunState } from './editor-run.svelte.js';
   import { friendlyError } from './editor-checks';
   import { streamRun, testSteps } from './run';
@@ -59,7 +66,14 @@
   let lookChosen = $state(false);
   let iconSheet = $state(false);
   let confirmDelete = $state(false);
-  let confirmRun = $state(false);
+  /** protected steps: hold-to-run confirmation before any run (guard) */
+  let confirmOpen = $state(false);
+  let confirmVerb = $state('Run');
+  let pending: (() => void) | null = null;
+  /** the saved shortcut's latest run from this editor (feeds the failure callout + history) */
+  let savedRun = $state<RunResult | null>(null);
+  let runVersion = $state(0);
+  let doEl = $state<HTMLElement>();
   let shareOpen = $state(false);
   let swatchEls: HTMLButtonElement[] = $state([]);
 
@@ -88,6 +102,7 @@
       initial = JSON.stringify(draft);
       run.clear();
       tilePhase = null;
+      savedRun = null;
       loadSpecs();
       if (!src && !aiOn) setTimeout(() => nameEl?.focus(), 450);
     }
@@ -112,6 +127,8 @@
   const hasDanger = $derived(draft.actions.some((s) => isDangerous(s.action, specs)));
   const invalidHint = $derived(!named && !draft.actions.length ? 'Name it and add an action to save' : !named ? 'Name it to save' : !draft.actions.length ? 'Add an action to save' : '');
   const starters = $derived(!shortcut ? starterSteps(specs, draft.actions) : []);
+  /** what the failure callout explains: a run from this editor, else the saved shortcut's last run */
+  const lastResult = $derived<RunResult | null>(savedRun ?? shortcut?.last_result ?? null);
 
   function pickIcon(ic: IconName) {
     draft.icon = ic;
@@ -134,9 +151,28 @@
   function addStep(step: ActionStep) {
     draft.actions = [...draft.actions, step];
   }
-  function addStarter(i: StepIdea) {
-    haptic('select');
+  /** quick-add chip → new step: the new row flies in from the chip (FLIP, transform/opacity only) */
+  async function addStarter(i: StepIdea, e: MouseEvent) {
+    const from = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    haptic('light');
     addStep(structuredClone($state.snapshot(i.step)) as ActionStep);
+    if (!from || settings.reducedMotion) return;
+    await tick();
+    const rows = doEl?.querySelectorAll<HTMLElement>('.steps > [role="listitem"]');
+    const el = rows?.[rows.length - 1];
+    if (!el || typeof el.animate !== 'function') return;
+    const to = el.getBoundingClientRect();
+    if (!to.width || !to.height) return;
+    const s = Math.min(1, Math.max(0.35, from.height / to.height));
+    const dx = from.left + from.width / 2 - (to.left + to.width / 2);
+    const dy = from.top + from.height / 2 - (to.top + to.height / 2);
+    el.animate(
+      [
+        { transform: `translate(${dx}px, ${dy}px) scale(${s})`, opacity: 0.4 },
+        { transform: 'none', opacity: 1 },
+      ],
+      { duration: 360, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+    );
   }
 
   /** AI composer → prefill the form (never saves by itself). */
@@ -184,14 +220,24 @@
   const tileMeta = $derived(tilePhase === 'run' ? runningLabel(run.steps[Math.max(0, run.current)], specs) : tilePhase === 'ok' ? 'Done' : tilePhase === 'fail' ? 'Didn’t finish' : undefined);
   const askedCount = $derived(draft.actions.reduce((n, s) => n + (s.ask?.length ?? 0), 0));
 
-  function testRun() {
-    if (!draft.actions.length || run.running) return;
+  /** protected steps run only after EditorConfirm's hold-to-run (same as AutomationEditor) */
+  function guard(verb: string, fn: () => void) {
     if (hasDanger) {
       haptic('warning');
-      confirmRun = true;
-      return;
-    }
-    void startRun(false);
+      confirmVerb = verb;
+      pending = fn;
+      confirmOpen = true;
+    } else fn();
+  }
+
+  function testRun() {
+    if (!draft.actions.length || run.running) return;
+    guard(shortcut && dirty ? 'Test Changes' : 'Test Run', () => void startRun(hasDanger));
+  }
+
+  function runAgain() {
+    if (!draft.actions.length || run.running) return;
+    guard('Run', () => void startRun(hasDanger));
   }
 
   async function startRun(confirm: boolean) {
@@ -208,6 +254,11 @@
           if (e.type === 'step' && e.step.ok && e.index + 1 < steps.length) haptic('tick');
         }, run.signal);
         if (!res && run.running) run.finish({ ok: true, ts: Date.now(), duration_ms: Date.now() - run.started, reason: 'manual', steps: steps.map((s) => ({ action: s.action, ok: true })) } satisfies RunResult);
+        if (run.result) {
+          savedRun = run.result;
+          recordRun(shortcut.id, run.result);
+          runVersion++;
+        }
       } else {
         // an unsaved draft: each step through POST /actions/{id}
         await testSteps(steps, (e) => {
@@ -310,6 +361,18 @@
     </div>
   </div>
 
+  {#if shortcut && lastResult && !lastResult.ok}
+    <EditorFailure
+      shortcut={{ name: draft.name.trim() || shortcut.name, actions: shortcut.actions }}
+      result={lastResult}
+      steps={draft.actions}
+      {specs}
+      running={run.running}
+      onrunagain={runAgain}
+      onfix={(next) => (draft.actions = next as AskStep[])}
+    />
+  {/if}
+
   <ListGroup footer={autoLook ? 'Icon and color follow the name until you pick one.' : undefined}>
     <label class="name">
       <span class="sr-only">Name</span>
@@ -343,13 +406,13 @@
     </div>
   </ListGroup>
 
-  <section class="do">
+  <section class="do" bind:this={doEl}>
     <div class="gh"><h3 class="t-eyebrow">Actions</h3><span class="n">{draft.actions.length > 1 ? 'Runs top to bottom' : ''}</span></div>
     <StepList bind:steps={draft.actions} {specs} {specsError} exclude={['shortcut.run']} dangerNote="Asks you to confirm before running" onretry={() => loadSpecs(true)} />
     {#if starters.length}
       <div class="starters" role="group" aria-label="Common actions">
         {#each starters as s (s.step.action)}
-          <button type="button" class="starter" onclick={() => addStarter(s)} aria-label="Add {s.label}" out:fade={{ duration: dur(140) }}>
+          <button type="button" class="starter" onclick={(e) => addStarter(s, e)} aria-label="Add {s.label}" out:fade={{ duration: dur(140) }}>
             <Icon name={s.icon} size={15} stroke={2.1} />
             <span>{s.label}</span>
           </button>
@@ -388,6 +451,19 @@
   {/if}
 
   {#if shortcut}
+    <EditorHistory
+      {shortcut}
+      {specs}
+      version={runVersion}
+      onrunagain={runAgain}
+      onfix={(input) => {
+        if (!input.actions) return;
+        draft.actions = structuredClone($state.snapshot(input.actions)) as AskStep[];
+        haptic('success');
+        toast.show('Fix added to the steps. Save to keep it.', { icon: 'wand' });
+      }}
+    />
+
     <ListGroup>
       <ListRow title="Add to Home Screen" icon="plus" iconTint="accent" chevron onclick={() => (shareOpen = true)} />
       <ListRow title="Copy Link" subtitle="Opening the link runs it" icon="link" iconTint="cool" chevron={false} onclick={copyLink} />
@@ -412,12 +488,7 @@
   actions={[{ label: 'Delete Shortcut', destructive: true, onclick: remove }]}
 />
 
-<EditorActionSheet
-  bind:open={confirmRun}
-  title="Run protected steps?"
-  message="This test really runs every step on your PC, including the protected ones."
-  actions={[{ label: 'Run Test', destructive: true, onclick: () => void startRun(true) }]}
-/>
+<EditorConfirm bind:open={confirmOpen} name={draft.name.trim()} noun="Shortcut" steps={draft.actions} {specs} verb={confirmVerb} onconfirm={() => pending?.()} />
 
 <style>
   .compose {
@@ -497,15 +568,15 @@
   }
   .swatches {
     display: grid;
-    /* 8 cells, 48px tall × ~43px wide on a 393pt phone; the inset keeps the ring off the card edge */
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-    padding: 0 6px;
+    /* every cell is at least 44pt wide × 48pt tall (8 across on a 393pt phone; wraps on narrower screens) */
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+    padding: 0 4px;
   }
   .swb {
     display: grid;
     place-items: center;
     height: 48px;
-    min-width: 0;
+    min-width: 44px;
     border: 0;
     padding: 0;
     background: none;
@@ -528,13 +599,14 @@
   .swb:active .dot {
     transform: scale(0.88);
   }
-  /* selection ring: opacity/scale only */
+  /* selection ring in the label color (≥ 3:1 on the card in both themes) with a gap of card background between it and
+     the swatch; opacity/scale only */
   .dot::after {
     content: '';
     position: absolute;
     inset: -5px;
     border-radius: 50%;
-    border: 2px solid var(--sw);
+    border: 2.5px solid var(--label);
     opacity: 0;
     transform: scale(0.85);
     transition:
@@ -544,6 +616,10 @@
   .dot.on::after {
     opacity: 1;
     transform: none;
+  }
+  :global([data-motion='reduce']) .dot,
+  :global([data-motion='reduce']) .dot::after {
+    transition: none;
   }
 
   .do {
@@ -569,27 +645,32 @@
     gap: 8px;
     margin: 12px 0 0;
   }
+  /* quick-add chips: filled tinted capsules (accent at 12%, accent label), 44pt tall */
   .starter {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     min-height: 44px;
-    padding: 0 13px 0 11px;
+    padding: 0 14px 0 12px;
     border: 0;
     border-radius: 22px;
     font: inherit;
     font-size: var(--fs-subhead);
-    color: var(--label);
-    background: var(--surface);
+    font-weight: var(--w-medium, 500);
+    color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 12%, transparent);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
     transition: transform 0.15s var(--ease-out);
   }
   .starter :global(svg) {
-    color: var(--accent);
+    color: currentColor;
   }
   .starter:active {
     transform: scale(0.95);
+  }
+  :global([data-motion='reduce']) .starter {
+    transition: none;
   }
   .starter:focus-visible {
     outline: 2px solid var(--accent);

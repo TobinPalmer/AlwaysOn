@@ -13,6 +13,7 @@
   import { GROUPS, isDangerous, metaFor, stepTitle } from './catalog';
   import { TRIGGER_KINDS, conditionText, kindOf, triggerText } from './triggers';
   import { clauseOf, isPicked } from './composer-slots';
+  import { selfConflicts } from './editor-checks';
   import type { ComposerMode, DraftStage, SlotOption, UncertainSlot } from './composer-stream';
 
   interface Props {
@@ -27,8 +28,10 @@
     compact?: boolean;
     ontoken?: (path: string) => void;
     onanswer?: (slot: UncertainSlot, opt: SlotOption) => void;
+    /** a condition its own trigger rules out: one-tap remove (only offered once streaming is done) */
+    onremovecondition?: (index: number) => void;
   }
-  let { mode, draft, shown, streaming, specs, slots = [], open = null, compact = false, ontoken, onanswer }: Props = $props();
+  let { mode, draft, shown, streaming, specs, slots = [], open = null, compact = false, ontoken, onanswer, onremovecondition }: Props = $props();
 
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
   const tintOf = (id: string) => GROUPS.find((g) => g.id === metaFor(id, specs).group)?.tint ?? 'neutral';
@@ -51,6 +54,8 @@
   const showWhen = $derived(mode === 'automation');
   const showIf = $derived(mode === 'automation' && (!shown.conditions ? streaming : !!draft?.conditions?.length));
   const steps = $derived(shown.steps && draft ? draft.actions : []);
+  /** conditions the trigger contradicts (same check as the editor's) */
+  const clashes = $derived(mode === 'automation' && draft && shown.conditions && shown.trigger ? selfConflicts(draft) : []);
 </script>
 
 {#snippet token(s: UncertainSlot, inline: string | null)}
@@ -108,10 +113,19 @@
       {#if shown.conditions && draft}
         {#each draft.conditions ?? [] as c, i (i)}
           {@const s = slotFor('if', i)}
-          <div class="row" in:fly={{ y: 8, duration: dur(260), delay: dur(i * 70) }}>
-            <span class="chip" data-tint="neutral"><Icon name={c.type === 'time' ? 'clock' : c.type === 'power' ? 'bolt' : 'filter'} size={12} stroke={2.3} /></span>
+          {@const clash = clashes.find((x) => x.index === i)}
+          <div class="row" class:clash={!!clash} in:fly={{ y: 8, duration: dur(260), delay: dur(i * 70) }}>
+            <span class="chip" data-tint={clash ? 'warn' : 'neutral'}><Icon name={clash ? 'warning' : c.type === 'time' ? 'clock' : c.type === 'power' ? 'bolt' : 'filter'} size={12} stroke={2.3} /></span>
             {@render text(conditionText(c), s)}
           </div>
+          {#if clash}
+            <div class="flag" role="note" in:fly={{ y: -4, duration: dur(220) }}>
+              <p class="fw"><strong>It would never run.</strong> {clash.why.replace(/, so it would never run\.$/, '.')}</p>
+              {#if onremovecondition && !streaming}
+                <button type="button" class="fixc" onclick={() => onremovecondition(i)}><Icon name="minus" size={13} stroke={2.8} />Remove Condition</button>
+              {/if}
+            </div>
+          {/if}
           {#if isOpenAt('if', i) && openSlot}{@render ask(openSlot)}{/if}
         {/each}
       {:else}
@@ -319,6 +333,59 @@
     height: 1px;
     overflow: hidden;
     clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .row.clash .tx {
+    color: var(--label-2);
+  }
+  .flag {
+    margin: 0 0 4px 32px;
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: 12px;
+    background: color-mix(in oklch, var(--warn) 12%, transparent);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .fw {
+    margin: 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+    text-wrap: pretty;
+  }
+  .fw strong {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .fixc {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 44px;
+    margin: -4px 0 -6px -12px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: none;
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--bad);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      transform var(--dur-press) var(--ease-out),
+      opacity var(--dur-press) var(--ease-out);
+  }
+  .fixc:active {
+    transform: scale(0.96);
+    opacity: 0.6;
+  }
+  :global([data-motion='reduce']) .fixc {
+    transition: none;
   }
   :global([data-motion='reduce']) .bar::after {
     animation: none;

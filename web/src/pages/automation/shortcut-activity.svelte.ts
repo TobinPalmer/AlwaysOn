@@ -7,6 +7,9 @@
 //                              answers filled in (the agent can't take run-time values yet: see backend gaps).
 //   askFields(s, specs)        the arguments a shortcut asks for at run time (`step.ask`), with editors
 //   applyInputs(steps, inputs) the steps with the answers filled in
+//   activity.history[id]       this session's finished runs, newest first (recordRun)
+//   shortcutRuns(s)            run history: GET /shortcuts/{id}/runs?limit= when the agent has it (backend gap:
+//                              not in docs/API.md), else this session's runs + `last_result`
 //
 // Module-level on purpose: navigating away from Shortcuts doesn't lose the progress, and any page (or the app
 // shell) can mount <ShortcutActivity /> to show it.
@@ -14,6 +17,7 @@
 import type { ActionSpec } from '$lib/types/core';
 import type { ActionStep, RunResult, Shortcut } from '$lib/types/extras';
 import { haptic } from '$lib/core/haptics';
+import { api, ApiError } from '$lib/core/api';
 import { metaFor, stepTitle, type ArgField } from './catalog';
 import { streamRun, testSteps, type RunEvent } from './run';
 import { runningLabel } from './shortcutRun';
@@ -47,6 +51,8 @@ class Activity {
   now = $state(Date.now());
   /** app-wide <ShortcutActivity global /> instances: while one is mounted, page-level ones stay hidden */
   globalHosts = $state(0);
+  /** finished runs this session, per shortcut, newest first (max 10): run history when the agent has none */
+  history = $state<Record<string, RunResult[]>>({});
   #timer: ReturnType<typeof setInterval> | undefined;
 
   /** The run to show in the banner: anything running past LONG_RUN_MS, or one that just finished after a long run. */
@@ -141,6 +147,7 @@ export async function runShortcut(s: Shortcut, o: RunOpts = {}): Promise<RunResu
     const res = o.inputs
       ? { ...(await testSteps(steps, on)), reason: 'manual' }
       : await streamRun(`/shortcuts/${encodeURIComponent(s.id)}/run`, o.confirm ? { confirm: true } : {}, on);
+    if (res) recordRun(s.id, res);
     const st = mine();
     const ok = res ? res.ok : true;
     if (st) activity.runs[s.id] = { ...st, phase: ok ? 'ok' : 'fail', done: ok ? st.total : st.done, ended: Date.now() };
@@ -152,6 +159,38 @@ export async function runShortcut(s: Shortcut, o: RunOpts = {}): Promise<RunResu
     settle();
     throw e;
   }
+}
+
+/** Remember a finished run for this session's history (deduplicated by timestamp). */
+export function recordRun(id: string, res: RunResult) {
+  const cur = activity.history[id] ?? [];
+  if (cur.some((r) => r.ts === res.ts)) return;
+  activity.history[id] = [res, ...cur].slice(0, 10);
+}
+
+/** set once the agent answers 404 for /shortcuts/{id}/runs, so we stop asking */
+let runsMissing = false;
+
+/**
+ * A shortcut's recent runs, newest first. `complete` is false when the agent has no run history endpoint
+ * (GET /shortcuts/{id}/runs isn't in docs/API.md yet) and the list is only this session's runs + `last_result`.
+ */
+export async function shortcutRuns(s: Pick<Shortcut, 'id' | 'last_result'>, limit = 10, signal?: AbortSignal): Promise<{ runs: RunResult[]; complete: boolean }> {
+  if (!runsMissing) {
+    try {
+      const r = await api.get<{ runs: RunResult[] }>(`/shortcuts/${encodeURIComponent(s.id)}/runs`, { query: { limit }, signal });
+      return { runs: (r.runs ?? []).slice(0, limit), complete: true };
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      if (e instanceof ApiError && (e.status === 404 || e.status === 501 || e.code === 'not_found' || e.unsupported)) runsMissing = true;
+    }
+  }
+  const seen = new Set<number>();
+  const runs = [...(activity.history[s.id] ?? []), ...(s.last_result ? [s.last_result] : [])]
+    .filter((r) => (seen.has(r.ts) ? false : (seen.add(r.ts), true)))
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, limit);
+  return { runs, complete: false };
 }
 
 /** "Stopped at Set volume" for a failed result. */

@@ -545,6 +545,7 @@ async function scStep(s: ActionStep, depth: number, signal?: AbortSignal | null)
 function scFinish(s: Shortcut, t: number, steps: StepResult[]): RunResult {
   const res: RunResult = { ok: steps.length === s.actions.length && steps.every((x) => x.ok), ts: t, duration_ms: Date.now() - t, reason: 'manual', steps };
   shortcuts = shortcuts.map((x) => (x.id === s.id ? { ...x, last_run_ms: t, last_result: res } : x));
+  scRuns.set(s.id, [res, ...(scRuns.get(s.id) ?? [])].slice(0, 50));
   changedS();
   return res;
 }
@@ -648,6 +649,17 @@ const scPickIcon = (icons: string[], skip?: string) => {
 };
 
 const shortcutRoutes: MockRoute[] = [
+  // GET /shortcuts/{id}/runs?limit= → { runs } newest first. NOT in docs/API.md (backend gap): the app falls back to
+  // this session's runs + last_result when the agent answers 404.
+  [
+    'GET',
+    /^\/shortcuts\/([^/]+)\/runs$/,
+    (_b, m, q) => {
+      const s = findS(decodeURIComponent(m[1]));
+      const n = Math.min(50, Math.max(1, Number(q.get('limit') ?? 10) || 10));
+      return { runs: structuredClone((scRuns.get(s.id) ?? (s.last_result ? [s.last_result] : [])).slice(0, n)) };
+    },
+  ],
   [
     'POST',
     /^\/ai\/shortcut$/,
@@ -729,6 +741,16 @@ try {
   if (typeof localStorage !== 'undefined' && localStorage.getItem('ao.shortcuts.pinned') == null) localStorage.setItem('ao.shortcuts.pinned', JSON.stringify(['movie', 'gaming', 'leaving']));
 } catch {
   /* storage blocked */
+}
+// ---- shortcut run history (mock-only GET /shortcuts/{id}/runs): the last result plus a few older manual runs
+const scRuns = new Map<string, RunResult[]>();
+for (const s of shortcuts) {
+  if (!s.last_result || !s.last_run_ms) continue;
+  const older = s.id === 'mining' ? [1, 2, 3, 5, 6] : s.id === 'movie' ? [2, 6, 7, 9, 13] : s.id === 'gaming' ? [1, 3] : [3];
+  const past = older.map((d) => ok(s.actions, s.last_run_ms! - d * DAY - ((d * 37) % 90) * MIN, 'manual', 520 + s.actions.length * 180 + ((d * 53) % 200)));
+  // Mine overnight also failed two nights ago (NiceHash again), so its history shows a pattern
+  if (s.id === 'mining') past[1] = { ...past[1], ok: false, steps: [{ action: s.actions[0].action, ok: false, error: 'NiceHash isn’t responding. Is it still installed?' }] };
+  scRuns.set(s.id, [s.last_result, ...past]);
 }
 
 /** POST /ai/ask topic `shortcuts.patterns`: Gemini's routines, one compact JSON object per line (streamed word by word). */

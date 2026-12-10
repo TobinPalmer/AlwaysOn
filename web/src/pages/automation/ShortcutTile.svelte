@@ -37,6 +37,8 @@
     selected?: boolean;
     onpress?: () => void;
     pressLabel?: string;
+    /** last run failed: the warning badge becomes its own button (bottom-right, 44pt) that opens the failed run */
+    onfailed?: () => void;
     class?: string;
     overlay?: Snippet;
   }
@@ -57,6 +59,7 @@
     selected = false,
     onpress,
     pressLabel,
+    onfailed,
     class: cls = '',
     overlay,
   }: Props = $props();
@@ -64,6 +67,8 @@
   const sw = $derived(swatchFor(color));
   const countText = $derived(count === 0 ? 'No actions' : `${count} ${count === 1 ? 'action' : 'actions'}`);
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
+  /** the failed badge is a separate button (never nested inside the face's button) */
+  const failBtn = $derived(failed && !!onfailed && !phase && !meta);
   const a11y = $derived(
     [pressLabel ?? name, countText, dangerous && !/protected/i.test(pressLabel ?? '') ? 'Includes protected actions, hold to confirm' : '', failed ? 'Last run failed' : '', pinned ? 'Pinned' : ''].filter(Boolean).join('. '),
   );
@@ -92,13 +97,13 @@
       {:else}
         {#if dangerous}<span class="shield"><Icon name="shield" size={13} stroke={2.4} /></span>{/if}
         <span class="mt">{countText}</span>
-        {#if failed}<span class="fail" aria-hidden="true"><Icon name="warning" size={13} stroke={2.4} /></span>{/if}
+        {#if failed && !failBtn}<span class="fail" aria-hidden="true"><Icon name="warning" size={13} stroke={2.4} /></span>{/if}
       {/if}
     </span>
   </span>
 {/snippet}
 
-<div class="tile {size} {cls}" class:ink={sw.ink && !muted} class:muted class:running={phase === 'run'} class:selected style="--sw: {sw.hex}">
+<div class="tile {size} {cls}" class:ink={sw.ink && !muted} class:muted class:running={phase === 'run'} class:selected class:has-fail={failBtn} style="--sw: {sw.hex}">
   <!-- color changes cross-fade (opacity only): the new swatch fades in over the old one -->
   {#key muted ? 'muted' : sw.hex}
     <span class="bg" style="--sw: {sw.hex}" in:fade={{ duration: dur(320) }} out:fade={{ duration: dur(120), delay: dur(320) }} aria-hidden="true"></span>
@@ -110,6 +115,22 @@
   {/if}
 
   {@render overlay?.()}
+
+  {#if failBtn}
+    <button
+      type="button"
+      class="failb"
+      aria-label="{name}: last run failed. Show what went wrong"
+      onpointerdown={(e) => e.stopPropagation()}
+      onclick={(e) => {
+        e.stopPropagation();
+        onfailed?.();
+      }}
+      in:scale={{ start: 0.6, duration: dur(200), easing: cubicOut }}
+    >
+      <Icon name="warning" size={14} stroke={2.4} />
+    </button>
+  {/if}
 
   {#if phase}
     <span class="bar" class:done={phase !== 'run'} aria-hidden="true">
@@ -215,12 +236,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* placeholder name ("New Shortcut"): 70% of the tile's ink, never a translucent tint of the swatch */
+  /* placeholder name ("New Shortcut"): plain white at 65% (dark ink at 65% on amber), never a tint of the swatch or accent */
   .nm.ph {
-    color: rgb(255 255 255 / 0.7);
+    color: rgb(255 255 255 / 0.65);
   }
   .tile.ink .nm.ph {
-    color: rgb(29 21 3 / 0.7);
+    color: rgb(29 21 3 / 0.65);
   }
   .tile.muted .nm.ph {
     opacity: 1;
@@ -251,6 +272,46 @@
     flex: none;
     margin-left: 3px;
   }
+  /* tappable failed badge: a 26pt disc in the bottom-right corner, 44×44 hit area (the button itself) */
+  .tile.has-fail .bot {
+    padding-right: 28px;
+  }
+  .failb {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--bad);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .failb::before {
+    content: '';
+    position: absolute;
+    inset: 9px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+    transition: transform 0.16s var(--ease-out);
+  }
+  .failb:active::before {
+    transform: scale(0.88);
+  }
+  .failb :global(svg) {
+    position: relative;
+  }
+  .failb:focus-visible {
+    outline: none;
+  }
+  .failb:focus-visible::before {
+    box-shadow: 0 0 0 3px var(--accent);
+  }
 
   /* per-step progress */
   .bar {
@@ -278,6 +339,7 @@
     transition: transform 0.32s var(--ease-out);
   }
   :global([data-motion='reduce']) .tile,
+  :global([data-motion='reduce']) .failb::before,
   :global([data-motion='reduce']) .fill {
     transition: none;
   }

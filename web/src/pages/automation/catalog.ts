@@ -471,6 +471,39 @@ export function starterSteps(specs: ActionSpec[], have: ActionStep[]): StepIdea[
   return STARTER_STEPS.filter((s) => available(s.step.action, specs) && !have.some((h) => h.action === s.step.action));
 }
 
+const NOTIFY = (title: string, level = 'info') => idea('alert.send', 'Notify Me', { title, level });
+const PERF = (mode: string) => idea('perf.set_mode', 'Set Performance Mode', { mode });
+
+/** Quick-add chips under "Add Action" for a new automation, by friendly trigger kind (see triggers.ts). */
+const TRIGGER_STARTERS: Record<string, StepIdea[]> = {
+  time: [idea('miner.start', 'Start Mining'), PERF('silent'), NOTIFY('Scheduled automation ran'), idea('power.lock', 'Lock PC')],
+  tou: [idea('miner.start', 'Start Mining'), PERF('balanced'), NOTIFY('Off-peak rate started')],
+  interval: [NOTIFY('Check-in'), idea('packages.check', 'Check for Updates'), idea('network.speedtest', 'Run Speed Test')],
+  sun: [idea('display.set_brightness', 'Dim Screen', { value: 0.3 }), PERF('silent'), NOTIFY('Sun’s down')],
+  boot: [idea('miner.start', 'Start Mining'), PERF('balanced'), NOTIFY('PC started'), idea('packages.check', 'Check for Updates')],
+  idle: [idea('miner.resume', 'Resume Mining'), idea('power.display_off', 'Turn Display Off'), idea('power.lock', 'Lock PC')],
+  battery: [PERF('silent'), idea('miner.pause', 'Pause Mining'), NOTIFY('Battery is low', 'warning')],
+  temp: [PERF('balanced'), idea('miner.pause', 'Pause Mining'), NOTIFY('PC is running hot', 'warning')],
+  app: [idea('miner.pause', 'Pause Mining'), PERF('turbo'), NOTIFY('App opened')],
+  'app-close': [idea('miner.resume', 'Resume Mining'), PERF('balanced'), NOTIFY('App closed')],
+  game: [idea('miner.pause', 'Pause Mining'), PERF('turbo'), idea('audio.set_volume', 'Set Volume', { value: 0.6 })],
+  'game-launch': [idea('miner.pause', 'Pause Mining'), PERF('turbo'), idea('audio.set_volume', 'Set Volume', { value: 0.6 })],
+  miner: [NOTIFY('Miner changed state', 'warning'), idea('miner.start', 'Start Mining'), PERF('balanced')],
+  'miner-perf': [NOTIFY('Mining isn’t paying off', 'warning'), idea('miner.pause', 'Pause Mining'), PERF('silent')],
+  network: [idea('vpn.connect', 'Connect VPN'), NOTIFY('Network changed', 'warning'), idea('miner.pause', 'Pause Mining')],
+  'phone-location': [idea('power.lock', 'Lock PC'), idea('miner.start', 'Start Mining'), PERF('silent')],
+  'phone-battery': [NOTIFY('Phone battery is low', 'warning'), PERF('silent')],
+  'phone-focus': [PERF('silent'), idea('audio.mute', 'Mute', { muted: true }), idea('miner.pause', 'Pause Mining')],
+  updates: [idea('packages.upgrade_all', 'Install All Updates'), NOTIFY('Updates are waiting')],
+  event: [NOTIFY('Something happened', 'warning'), PERF('silent'), idea('miner.pause', 'Pause Mining')],
+};
+
+/** Up to `max` chips that fit this trigger kind, the PC supports, and aren't in the steps yet. */
+export function triggerStarterSteps(kind: string, specs: ActionSpec[], have: ActionStep[], max = 4): StepIdea[] {
+  const pool = TRIGGER_STARTERS[kind] ?? STARTER_STEPS;
+  return pool.filter((s) => available(s.step.action, specs) && !have.some((h) => h.action === s.step.action)).slice(0, max);
+}
+
 const MINER_QUIET = idea('miner.pause', 'Pause Mining', undefined, 'pauses the miner so the fans stay quiet');
 const SUGGEST_THEMES: { re: RegExp; ideas: StepIdea[] }[] = [
   {

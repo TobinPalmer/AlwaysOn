@@ -15,7 +15,7 @@
 //   event       event {topic, source, level, contains}         manual    manual
 // Kinds the agent can't express yet are listed with `unavailable` (shown greyed out, "Needs agent update").
 
-import type { AutomationCondition, AutomationInput, AutomationTrigger, CompareOp, Weekday } from '$lib/types/extras';
+import type { ActionStep, AutomationCondition, AutomationInput, AutomationTrigger, CompareOp, Weekday } from '$lib/types/extras';
 import type { AutomationDraft } from '$lib/types/ai';
 import type { IconName } from '$lib/ui/icons';
 import { cap } from './catalog';
@@ -576,6 +576,169 @@ export const CONDITION_PRESETS: ConditionPreset[] = [
   { id: 'vpn', title: 'VPN Is Connected', icon: 'vpn', tint: 'cool', section: 'Miner & Network', make: () => ({ type: 'metric', path: PATH.vpn, op: '==', value: true }) },
   { id: 'online', title: 'Internet Is Up', icon: 'wifi', tint: 'cool', section: 'Miner & Network', make: () => ({ type: 'metric', path: PATH.online, op: '==', value: true }) },
 ];
+
+// ---------------------------------------------------------------- trigger ↔ condition fit
+
+const toMin = (s: string | undefined) => {
+  const [h, m] = (s ?? '').split(':').map(Number);
+  return Number.isFinite(h) ? h * 60 + (m || 0) : null;
+};
+
+/** A schedule trigger reduced to one time of day + days (empty = every day), when it is one. */
+export function scheduleTime(t: AutomationTrigger): { min: number; days: Weekday[] } | null {
+  if (t.type !== 'schedule') return null;
+  const s = t.cron ? cronToSimple(t.cron) : { time: t.time ?? '', weekdays: t.weekdays ?? [] };
+  if (!s) return null;
+  const min = toMin(s.time);
+  return min === null ? null : { min, days: s.weekdays };
+}
+
+/** `min` (minutes after midnight) falls inside [from, to), windows may wrap past midnight; from == to is all day. */
+function inWindow(min: number, from: string, to: string) {
+  const a = toMin(from);
+  const b = toMin(to);
+  if (a === null || b === null || a === b) return true;
+  return a < b ? min >= a && min < b : min >= a || min < b;
+}
+
+const ALL_DAYS: Weekday[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const dayList = (d?: Weekday[]) => (d?.length ? d : ALL_DAYS);
+const windowText = (from: string, to: string) => `${hm(from)}–${hm(to)}`;
+const eqTrue = (op: CompareOp, v: unknown) => (op === '!=') === isFalse(v);
+
+/**
+ * Why this condition can never be true at the moment the trigger fires (so the automation would never run),
+ * or null when they fit. Shared by the editor checks, the composer and the condition suggestions.
+ */
+export function conditionClash(t: AutomationTrigger, c: AutomationCondition): string | null {
+  const st = scheduleTime(t);
+  if (st && c.type === 'time') {
+    const days = dayList(c.weekdays);
+    if (!dayList(st.days).some((d) => days.includes(d))) return `It runs ${daysText(st.days)}, but this condition only allows ${daysText(c.weekdays).replace(/^on /, '')}, so it would never run.`;
+    const at = `${String(Math.floor(st.min / 60)).padStart(2, '0')}:${String(st.min % 60).padStart(2, '0')}`;
+    if (!inWindow(st.min, c.from, c.to)) return `It runs at ${hm(at)}, outside ${windowText(c.from, c.to)}, so it would never run.`;
+    return null;
+  }
+  if (t.type === 'power' && c.type === 'power' && t.on !== 'change' && c.on !== 'change' && t.on !== c.on)
+    return t.on === 'battery' ? 'It runs when the PC is unplugged, but this condition needs AC power.' : 'It runs when the PC is plugged in, but this condition needs battery power.';
+  if (t.type !== 'metric' || c.type !== 'metric' || t.path !== c.path) return null;
+  // same reading on both sides
+  if (t.path === PATH.miner && t.op === '==') {
+    const ok = c.op === '!=' ? String(c.value) !== String(t.value) : c.op !== '==' || String(c.value) === String(t.value);
+    return ok ? null : `It runs when the miner ${MINER_WORD[String(t.value)] ?? `is ${t.value}`}, but this condition needs it to be ${c.op === '!=' ? `anything but ${c.value}` : c.value}.`;
+  }
+  if (t.path === PATH.idle && t.op.startsWith('>') && c.op.startsWith('<') && Number(c.value) <= Number(t.value))
+    return `It runs after ${Math.round(Number(t.value) / 60)} min idle, but this condition needs someone to have used the PC in the last ${Math.round(Number(c.value) / 60)} min.`;
+  if ((t.path === PATH.vpn || t.path === PATH.online) && (t.op === '==' || t.op === '!=') && (c.op === '==' || c.op === '!=') && eqTrue(t.op, t.value) !== eqTrue(c.op, c.value)) {
+    const what = t.path === PATH.vpn ? 'the VPN' : 'the internet';
+    return eqTrue(t.op, t.value) ? `It runs when ${what} comes up, but this condition needs it down.` : `It runs when ${what} goes down, but this condition needs it up.`;
+  }
+  if (t.path === PATH.battery && typeof t.value === 'number' && typeof c.value === 'number') {
+    if (t.op.startsWith('<') && c.op.startsWith('>') && c.value >= t.value) return `It runs when the battery drops to ${t.value}%, but this condition needs it above ${c.value}%.`;
+    if (t.op.startsWith('>') && c.op.startsWith('<') && c.value <= t.value) return `It runs when the battery reaches ${t.value}%, but this condition needs it below ${c.value}%.`;
+  }
+  return null;
+}
+
+/** Chip copy for the suggested conditions ("Only …"). */
+const SUGGEST_LABEL: Record<string, () => string> = {
+  'work-hours': () => `Only ${hm('09:00').replace(':00', '')}–${hm('17:00').replace(':00', '')}, weekdays`,
+  offpeak: () => `Only ${hm('23:00').replace(':00', '')}–${hm('07:00').replace(':00', '')}`,
+  plugged: () => 'Only on AC',
+  battery: () => 'Only on battery',
+  here: () => 'Only while I’m at the PC',
+  away: () => 'Only when I’m away',
+  mining: () => 'Only while mining',
+  game: () => 'Only while gaming',
+  vpn: () => 'Only on VPN',
+  online: () => 'Only when online',
+};
+
+const sameCondition = (a: AutomationCondition, b: AutomationCondition) => {
+  if (a.type !== b.type) return false;
+  if (a.type === 'time' && b.type === 'time') return true; // one time window is enough
+  if (a.type === 'power' && b.type === 'power') return true; // "On AC" and "On battery" exclude each other
+  return a.type === 'metric' && b.type === 'metric' && a.path === b.path;
+};
+
+export interface ConditionSuggestion {
+  preset: ConditionPreset;
+  label: string;
+}
+
+/**
+ * One-tap "Only If" ideas that fit this trigger and these steps: never one the trigger contradicts or makes
+ * pointless, never one that's already there, ranked by what the steps touch. Real condition kinds only.
+ */
+export function suggestConditions(t: AutomationTrigger | undefined, actions: ActionStep[] = [], have: AutomationCondition[] = [], max = 3): ConditionSuggestion[] {
+  const kind: TriggerKind = t ? kindOf(t) : 'custom';
+  const ids = (() => {
+    switch (kind) {
+      case 'time':
+      case 'tou':
+      case 'interval':
+        // a schedule already says when: no time windows
+        return ['plugged', 'here', 'away', 'mining'];
+      case 'sun':
+        return ['plugged', 'here', 'away', 'mining'];
+      case 'temp':
+      case 'miner-perf':
+        return ['mining', 'plugged', 'away', 'here'];
+      case 'battery':
+        return ['away', 'mining', 'here', 'work-hours'];
+      case 'idle':
+        return ['mining', 'plugged', 'offpeak', 'work-hours'];
+      case 'miner':
+        return ['plugged', 'away', 'here', 'work-hours'];
+      case 'app':
+      case 'app-close':
+      case 'game':
+      case 'game-launch':
+        return ['plugged', 'mining', 'work-hours', 'battery'];
+      case 'boot':
+        return ['work-hours', 'plugged', 'here'];
+      case 'network':
+        return ['away', 'plugged', 'work-hours', 'vpn', 'online'];
+      case 'manual':
+        return ['plugged', 'here'];
+      default:
+        return ['work-hours', 'plugged', 'here', 'away'];
+    }
+  })();
+
+  // pointless next to this trigger (the trigger itself already implies or rules it out)
+  const skip = new Set<string>();
+  if (kind === 'battery') skip.add('plugged').add('battery');
+  if (kind === 'idle') skip.add('here').add('away');
+  if (kind === 'miner' || kind === 'miner-perf') skip.add('mining');
+  if (kind === 'game' || kind === 'game-launch') skip.add('game');
+  if (t?.type === 'metric' && t.path === PATH.vpn) skip.add('vpn');
+  if (t?.type === 'metric' && t.path === PATH.online) skip.add('online');
+
+  // rank by what the steps do
+  const acts = actions.map((s) => s.action);
+  const touchesMiner = acts.some((a) => a.startsWith('miner.'));
+  const turbo = actions.some((s) => s.action === 'perf.set_mode' && s.args?.mode === 'turbo');
+  const touchesPerf = acts.some((a) => a.startsWith('perf.'));
+  const alertsOnly = acts.length > 0 && acts.every((a) => a === 'alert.send' || a === 'desktop.notify');
+  const boost: Record<string, number> = {};
+  if (touchesMiner || touchesPerf) boost.mining = 3;
+  if (turbo || acts.includes('miner.start') || acts.includes('miner.resume')) boost.plugged = 2;
+  if (alertsOnly) boost.away = 2;
+  if (acts.some((a) => a.startsWith('power.') || a.startsWith('audio.') || a.startsWith('display.'))) boost.away = (boost.away ?? 0) + 1;
+
+  return ids
+    .map((id, i) => ({ id, score: (boost[id] ?? 0) - i * 0.1 }))
+    .sort((a, b) => b.score - a.score)
+    .map(({ id }) => CONDITION_PRESETS.find((p) => p.id === id))
+    .filter((p): p is ConditionPreset => {
+      if (!p || skip.has(p.id)) return false;
+      const c = p.make();
+      return !have.some((h) => sameCondition(h, c)) && !(t && conditionClash(t, c));
+    })
+    .slice(0, max)
+    .map((preset) => ({ preset, label: SUGGEST_LABEL[preset.id]?.() ?? preset.title }));
+}
 
 // ---------------------------------------------------------------- AI drafts → native (mirrors normalize_draft in ao-extras)
 

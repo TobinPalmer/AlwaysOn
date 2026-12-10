@@ -40,6 +40,7 @@
   import { PALETTE } from './automation/catalog';
   import { reasonText, triggerText } from './automation/triggers';
   import { failureSentence, since, stamp } from './automation/failure';
+  import { backtestAll, canBacktest } from './automation/template-backtest';
   import { adoptedTemplates, automationLook, mergeTemplates, rankTemplates, shortGpu, type Hardware, type TemplateCard, type WithLook } from './automation/templates';
 
   let { params }: PageProps = $props();
@@ -211,16 +212,17 @@
   }
 
   async function toggle(a: Automation, on: boolean) {
+    // flip now and tick, like a native switch; the server only gets a say if it refuses
+    haptic('select');
     pending[a.id] = on;
     try {
       const saved = await api.put<Automation>(`/automations/${encodeURIComponent(a.id)}`, { enabled: on });
       upsertLocal(saved);
-      haptic('success');
     } catch (e) {
-      haptic('error');
+      haptic('warning');
       toast.error(e, { detail: `“${a.name}” is still ${a.enabled ? 'on' : 'off'}.` });
     } finally {
-      // dropping the optimistic flip reverts the switch when the save failed
+      // dropping the optimistic flip rolls the switch back when the save failed
       delete pending[a.id];
     }
   }
@@ -375,7 +377,22 @@
   // ---------------------------------------------------------------- pause
   let pauseOpen = $state(false);
   let paused = $state(false);
+  let pauseReady = $state(false);
   let pauser = $state<{ resume: () => Promise<void> }>();
+  /** first load done: the list and the pause state are both in (or the list failed) */
+  const ready = $derived((!!list && pauseReady) || loadError);
+
+  // ---------------------------------------------------------------- template backtests ("Would have run 4× this week")
+  let lines = $state<Record<string, string | null>>({});
+  const wantLines = $derived(galleryOpen || (few && ranked.length > 0));
+  let linesStarted = false;
+  $effect(() => {
+    if (!wantLines || linesStarted || !ranked.length) return;
+    linesStarted = true;
+    const ctl = new AbortController();
+    const cards = ranked.map((t) => ({ id: t.id, trigger: t.input.trigger, cooldown_s: t.input.cooldown_s }));
+    void backtestAll(cards, (id, line) => (lines = { ...lines, [id]: line }), ctl.signal);
+  });
 
   // deep links (once the data they need is here)
   let linked = false;
@@ -415,18 +432,21 @@
   const subtitle = $derived(list && list.length ? (paused ? `All paused · ${onCount} of ${list.length} on` : `${onCount} of ${list.length} on`) : undefined);
 </script>
 
-{#snippet row(a: Automation, fix: boolean)}
+{#snippet row(a: Automation, fix: boolean, recentRow = false)}
   {@const look = automationLook(a)}
   {@const sw = swatch(look.color)}
   {@const st = status(a)}
   {@const on = enabledOf(a)}
   {@const cc = conds(a)}
+  {@const key = recentRow ? `r:${a.id}` : a.id}
   <div class="item">
     <ListSwipe
-      open={sideOf(a.id)}
-      onopenchange={setSide(a.id)}
-      lead={{ label: 'Run', icon: 'play', tone: 'accent', run: () => runNow(a) }}
-      trail={{ label: 'Delete', icon: 'trash', tone: 'bad', destructive: true, run: () => remove(a) }}
+      open={sideOf(key)}
+      onopenchange={setSide(key)}
+      lead={{ label: recentRow ? 'Run Again' : 'Run', icon: 'play', tone: 'accent', run: () => runNow(a) }}
+      trail={recentRow
+        ? { label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }
+        : { label: 'Delete', icon: 'trash', tone: 'bad', destructive: true, run: () => remove(a) }}
     >
       <div class="arow" class:off={!on}>
         <ContextMenu
@@ -436,7 +456,7 @@
             { label: 'Edit', icon: 'edit', run: () => openEdit(a) },
             { label: 'Run History', icon: 'history', disabled: !a.last_result, run: () => showRun(a) },
             { label: 'Duplicate', icon: 'copy', run: () => duplicate(a) },
-            ...(fix ? [{ label: 'Turn Off', icon: 'pause' as const, run: () => toggle(a, false) }] : []),
+            ...(fix ? [on ? { label: 'Turn Off', icon: 'pause' as const, run: () => toggle(a, false) } : { label: 'Turn On', icon: 'play' as const, run: () => toggle(a, true) }] : []),
             { label: 'Delete', icon: 'trash', destructive: true, run: () => remove(a) },
           ]}
         >
@@ -446,7 +466,7 @@
               <span class="nm">{a.name}</span>
               {#if fix}
                 <span class="why">{failureSentence(a.actions, a.last_result, specs)}</span>
-                <span class="st"><span class="tone-bad">Failed {since(a.last_run_ms)}</span></span>
+                <span class="st"><span class="tone-bad">Failed {since(a.last_run_ms)}</span>{#if !on}<span class="cc">&nbsp;· Off</span>{/if}</span>
               {:else}
                 <span class="when">{triggerText(a.trigger)}</span>
                 <span class="st"
@@ -472,7 +492,7 @@
       {#if paused}
         <Button variant="tinted" size="sm" icon="play" label="Resume all automations" onclick={() => pauser?.resume()}>Paused</Button>
       {:else}
-        <Button variant="plain" size="sm" label="Pause all automations" onclick={() => (pauseOpen = true)}>Pause All</Button>
+        <Button variant="plain" size="sm" label="Pause all automations" disabled={!ready} onclick={() => (pauseOpen = true)}>Pause All</Button>
       {/if}
       <Button variant="plain" round icon="plus" label="New Automation" onclick={() => openNew()} />
     {/if}
@@ -504,7 +524,7 @@
   {#if gated}
     <EmptyState icon="automation" title="Automations aren’t available" body="This PC’s AlwaysOn agent was built without automations. Update the agent to turn them on." />
   {:else}
-    <ListPause bind:this={pauser} bind:open={pauseOpen} bind:paused />
+    <ListPause bind:this={pauser} bind:open={pauseOpen} bind:paused bind:ready={pauseReady} />
 
     {#if aiOn && !filtering}
       <section class="ai">
@@ -524,7 +544,7 @@
     {/if}
 
     <!-- needs attention: on, but the last run failed -->
-    {#if attention.length && !filtering}
+    {#if attention.length && !filtering && ready}
       <ListGroup header="Needs Attention" footer={attention.length === 1 ? 'Its last run failed. Fix shows what went wrong and how to stop it happening again.' : 'Their last runs failed. Fix shows what went wrong and how to stop it happening again.'}>
         {#each attention as a (a.id)}
           {@render row(a, true)}
@@ -533,7 +553,7 @@
     {/if}
 
     <!-- your automations -->
-    {#if !list}
+    {#if !ready}
       {#if loadError}
         <ListGroup>
           <EmptyState icon="warning" tone="warn" compact title="Couldn’t load automations" body="Check that your PC is awake and connected.">
@@ -541,16 +561,21 @@
           </EmptyState>
         </ListGroup>
       {:else}
-        <ListGroup header="Your Automations">
-          {#each [0, 1, 2] as i (i)}
-            <div class="sk">
-              <Skeleton w="30px" h="30px" r="8px" delay={i * 80} />
-              <div class="skl"><Skeleton w="{58 - i * 9}%" h="15px" delay={i * 80} /><Skeleton w="{78 - i * 6}%" h="12px" delay={i * 80 + 40} /></div>
-              <Skeleton w="51px" h="31px" r="16px" delay={i * 80} />
-            </div>
-          {/each}
-        </ListGroup>
+        <!-- the whole group (card included) waits 200 ms, so a fast load never flashes an empty card -->
+        <div class="skwrap" aria-busy="true" aria-label="Loading automations">
+          <ListGroup header="Your Automations">
+            {#each [0, 1, 2] as i (i)}
+              <div class="sk">
+                <Skeleton w="30px" h="30px" r="8px" delay={i * 80} />
+                <div class="skl"><Skeleton w="{58 - i * 9}%" h="15px" delay={i * 80} /><Skeleton w="{78 - i * 6}%" h="12px" delay={i * 80 + 40} /></div>
+                <Skeleton w="51px" h="31px" r="16px" delay={i * 80} />
+              </div>
+            {/each}
+          </ListGroup>
+        </div>
       {/if}
+    {:else if !list}
+      <!-- unreachable: ready implies list or loadError -->
     {:else if list.length === 0}
       <ListGroup>
         <EmptyState icon="automation" title="No automations yet" body="Make your PC react on its own — pause mining when a game starts, quiet the fans at night, or ping you when updates finish.">
@@ -593,7 +618,7 @@
           </div>
           <div class="rail" role="list">
             {#each ranked.slice(0, 8) as t (t.id)}
-              <div role="listitem"><ListTemplateCard {t} onuse={useTemplate} /></div>
+              <div role="listitem"><ListTemplateCard {t} onuse={useTemplate} line={lines[t.id]} reserve={canBacktest(t.input.trigger)} /></div>
             {/each}
           </div>
         </section>
@@ -607,17 +632,21 @@
       {#if recent.length}
         <ListGroup header="Recent Activity">
           {#each recent as a (a.id)}
-            {@const ok = a.last_result!.ok}
-            <div class="item ritem">
-              <ListSwipe
-                open={sideOf(`r:${a.id}`)}
-                onopenchange={setSide(`r:${a.id}`)}
-                lead={{ label: 'Run Again', icon: 'play', tone: 'accent', run: () => runNow(a) }}
-                trail={{ label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }}
-              >
-                <ListRow icon={ok ? 'check-circle' : 'warning'} iconTint={ok ? 'good' : 'bad'} title={a.name} subtitle={recentLine(a)} onclick={() => showRun(a)} chevron />
-              </ListSwipe>
-            </div>
+            {#if !a.last_result!.ok}
+              <!-- a failure looks the same everywhere on the page: the sentence, when, and a one-tap Fix… -->
+              {@render row(a, true, true)}
+            {:else}
+              <div class="item ritem">
+                <ListSwipe
+                  open={sideOf(`r:${a.id}`)}
+                  onopenchange={setSide(`r:${a.id}`)}
+                  lead={{ label: 'Run Again', icon: 'play', tone: 'accent', run: () => runNow(a) }}
+                  trail={{ label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }}
+                >
+                  <ListRow icon="check-circle" iconTint="good" title={a.name} subtitle={recentLine(a)} onclick={() => showRun(a)} chevron />
+                </ListSwipe>
+              </div>
+            {/if}
           {/each}
         </ListGroup>
       {/if}
@@ -641,7 +670,7 @@
   onfix={applyFix}
   onrunagain={() => runOf && runNow(runOf)}
 />
-<ListTemplates bind:open={galleryOpen} cards={ranked} hidden={adopted.size} onuse={useTemplate} />
+<ListTemplates bind:open={galleryOpen} cards={ranked} hidden={adopted.size} onuse={useTemplate} {lines} />
 
 <style>
   /* the composer card carries its own bottom margin */
@@ -821,6 +850,22 @@
   }
 
   /* skeleton rows */
+  .skwrap {
+    animation: sk-in var(--dur-ui, 0.2s) var(--ease-out) 200ms both;
+  }
+  @keyframes sk-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .skwrap {
+      animation-duration: 1ms;
+    }
+  }
   .sk {
     display: flex;
     align-items: center;

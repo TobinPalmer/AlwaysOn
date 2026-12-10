@@ -42,6 +42,7 @@
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import SearchField from '$lib/ui/SearchField.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { topic } from '$lib/core/live.svelte.js';
@@ -49,7 +50,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
-  import { since as ago } from './automation/failure';
+  import { failureSentence, since as ago } from './automation/failure';
   import { nav } from '$lib/router/router.svelte.js';
   import AiComposer from './automation/AiComposer.svelte';
   import ShortcutEditor from './automation/ShortcutEditor.svelte';
@@ -276,9 +277,30 @@
     runOpen = true;
   }
 
+  /** last run failed: floated into Needs Attention (top of the page) with a one-tap Fix…, like Automations */
+  const failing = (s: Shortcut) => !!s.last_result && !s.last_result.ok;
+  const attention = $derived((list ?? []).filter(failing).sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0)));
+
+  /** apply one of Gemini's one-tap fixes from the run sheet: saved straight to the shortcut */
+  async function applyFix(input: { actions?: ShortcutInput['actions'] }) {
+    if (!runOf) return;
+    const cur = runOf;
+    try {
+      const s = await api.put<Shortcut>(`/shortcuts/${encodeURIComponent(cur.s.id)}`, bodyOf(cur.s, input.actions ? { actions: input.actions } : {}));
+      upsertLocal(s);
+      runOf = { s, res: cur.res };
+      haptic('success');
+      toast.success('Fix applied', { detail: 'It’s used the next time you run it.' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+      throw e;
+    }
+  }
+
   const recent = $derived(
     (list ?? [])
-      .filter((s) => s.last_run_ms && s.last_result)
+      .filter((s) => s.last_run_ms && s.last_result && !failing(s))
       .sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0))
       .slice(0, 3),
   );
@@ -646,6 +668,7 @@
               ? `Run ${s.name}, asks before running`
               : `Run ${s.name}`}
         onpress={() => (editing ? (selecting ? toggleSelect(id) : openEdit(s)) : tap(s))}
+        onfailed={editing ? undefined : () => showRun(s)}
       >
         {#snippet overlay()}
           {#if editing && selecting}
@@ -731,14 +754,32 @@
       </ListGroup>
     {:else}
       {#if showSearch}
-        <label class="search">
-          <Icon name="search" size={17} stroke={2.2} />
-          <span class="sr-only">Search shortcuts</span>
-          <input type="search" bind:value={query} placeholder="Search" autocomplete="off" enterkeyhint="search" />
-          {#if query}
-            <button type="button" class="clear" aria-label="Clear search" onclick={() => (query = '')}><Icon name="close" size={13} stroke={2.8} /></button>
-          {/if}
-        </label>
+        <div class="find">
+          <SearchField bind:value={query} placeholder="Search shortcuts" cancel={false} />
+        </div>
+      {/if}
+
+      <!-- needs attention: the last run failed (same card + Fix… sheet as Automations) -->
+      {#if !editing && !q && attention.length}
+        <ListGroup
+          header="Needs Attention"
+          footer={attention.length === 1 ? 'Its last run failed. Fix shows what went wrong and how to stop it happening again.' : 'Their last runs failed. Fix shows what went wrong and how to stop it happening again.'}
+        >
+          {#each attention as s (s.id)}
+            {@const sw = swatchFor(s.color)}
+            <div class="att">
+              <Pressable class="amain" feedback="highlight" label="{s.name}: run history" onclick={() => showRun(s)}>
+                <span class="mini" class:ink={sw.ink} style="--sw: {sw.hex}"><Icon name={tileIcon(s.icon)} size={17} stroke={2.1} /></span>
+                <span class="atxt">
+                  <span class="anm">{s.name}</span>
+                  <span class="awhy">{failureSentence(s.actions, s.last_result, specs)}</span>
+                  <span class="ast">Failed {ago(s.last_run_ms)}</span>
+                </span>
+              </Pressable>
+              <div class="afix"><Button variant="tinted" size="sm" label="Fix {s.name}" onclick={() => showRun(s)}>Fix…</Button></div>
+            </div>
+          {/each}
+        </ListGroup>
       {/if}
 
       {#if shown}
@@ -749,7 +790,11 @@
             {/each}
           </div>
         {:else}
-          <p class="none">No shortcuts match “{query.trim()}”.</p>
+          <ListGroup>
+            <EmptyState icon="search" compact title="No Results for “{query.trim()}”" body="Check the spelling or try a different word. Search covers names and steps.">
+              {#snippet action()}<Button variant="tinted" size="sm" onclick={() => (query = '')}>Clear Search</Button>{/snippet}
+            </EmptyState>
+          </ListGroup>
         {/if}
       {:else if sections}
         {#each sections as [title, items] (title)}
@@ -817,12 +862,9 @@
         <ListGroup header="Recently Run">
           {#each recent as s (s.id)}
             {@const sw = swatchFor(s.color)}
-            <ListRow title={s.name} subtitle={resultLine(s)} value={ago(s.last_run_ms)} onclick={() => showRun(s)}>
+            <ListRow title={s.name} subtitle={resultLine(s)} value={ago(s.last_run_ms)} onclick={() => showRun(s)} chevron>
               {#snippet leading()}
                 <span class="mini" class:ink={sw.ink} style="--sw: {sw.hex}"><Icon name={tileIcon(s.icon)} size={16} stroke={2.2} /></span>
-              {/snippet}
-              {#snippet accessory()}
-                {#if !s.last_result?.ok}<span class="bad" aria-label="Failed"><Icon name="warning" size={16} stroke={2.2} /></span>{/if}
               {/snippet}
             </ListRow>
           {/each}
@@ -847,7 +889,16 @@
 
 <ShortcutAsk bind:open={askOpen} shortcut={askOf} {specs} onrun={(inputs) => askOf && void run(askOf, !!askOf.dangerous, inputs)} />
 
-<RunDetail bind:open={runOpen} name={runOf?.s.name ?? ''} result={runOf?.res ?? null} steps={runOf?.s.actions} {specs} onrunagain={() => runOf && tap(runOf.s)} />
+<RunDetail
+  bind:open={runOpen}
+  name={runOf?.s.name ?? ''}
+  result={runOf?.res ?? null}
+  steps={runOf?.s.actions}
+  {specs}
+  shortcutId={runOf?.s.id}
+  onfix={applyFix}
+  onrunagain={() => runOf && tap(runOf.s)}
+/>
 
 <Sheet bind:open={confirmOpen} title="Run “{confirmOf?.name ?? ''}”?" detents={['medium']} closeButton class="ao-form-sheet">
   {#if confirmOf}
@@ -880,50 +931,8 @@
     margin-bottom: 22px;
   }
 
-  .search {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    margin: -6px 0 12px;
-    padding: 0 10px;
-    border-radius: 12px;
-    background: var(--fill-3);
-    color: var(--label-2);
-  }
-  .search input {
-    flex: 1;
-    min-width: 0;
-    height: 40px;
-    border: 0;
-    background: none;
-    color: var(--label);
-    font: inherit;
-    font-size: 17px;
-    outline: none;
-  }
-  .search input::placeholder {
-    color: var(--label-2);
-  }
-  .search input::-webkit-search-cancel-button {
-    display: none;
-  }
-  .clear {
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
-    margin-right: -10px;
-    border: 0;
-    background: none;
-    color: var(--label-2);
-  }
-  .clear :global(svg) {
-    box-sizing: content-box;
-    padding: 3px;
-    border-radius: 50%;
-    background: var(--fill-2);
+  .find {
+    margin: -6px 0 14px;
   }
 
   /* one-time explainer for the first protected tile: a full-width bubble in the row under it (in flow, so it
@@ -1011,12 +1020,6 @@
     margin: 4px 16px 7px;
     font-weight: var(--w-regular);
     letter-spacing: 0.02em;
-    color: var(--label-2);
-  }
-  .none {
-    margin: 18px 16px 26px;
-    text-align: center;
-    font-size: 15px;
     color: var(--label-2);
   }
 
@@ -1183,8 +1186,9 @@
     gap: 6px;
     height: 112px;
     border-radius: 20px;
-    border: 1.5px dashed var(--separator);
-    color: var(--label-2);
+    /* filled, never dashed: reads as a tile you can tap, like the rest of the grid */
+    background: var(--fill-3);
+    color: var(--accent);
     font-size: 14px;
     font-weight: 500;
   }
@@ -1235,9 +1239,69 @@
   .mini.ink {
     color: #1d1503;
   }
-  .bad {
-    display: grid;
+
+  /* needs attention rows (mirrors Automations): name, the failure sentence, "Failed 6 hr ago" and Fix… */
+  .att {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .att + .att::before {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    left: 60px;
+    right: 0;
+    height: 0.5px;
+    background: var(--separator);
+    pointer-events: none;
+  }
+  .att > :global(:first-child) {
+    flex: 1;
+    min-width: 0;
+  }
+  .att :global(.amain) {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    width: 100%;
+    min-height: 64px;
+    padding: 12px 8px 12px 16px;
+    text-align: left;
+  }
+  .att .mini {
+    flex: none;
+    margin-top: 1px;
+  }
+  .atxt {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .anm {
+    font-size: 17px;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+    color: var(--label);
+  }
+  .awhy {
+    font-size: 14px;
+    line-height: 1.3;
+    color: var(--label);
+    text-wrap: pretty;
+  }
+  .ast {
+    margin-top: 2px;
+    font-size: 13px;
+    line-height: 1.3;
     color: var(--bad);
+    font-variant-numeric: tabular-nums;
+  }
+  .afix {
+    flex: none;
+    padding-right: 16px;
   }
 
   /* confirm sheet */

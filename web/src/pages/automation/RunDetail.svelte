@@ -6,17 +6,20 @@
   Contract (additions only): `automationId` loads GET /automations/{id}/runs?limit=10 (newest first) and
   the automation itself (for fixes + diagnosis); `onfix(input)` receives `{actions}` for the host to
   PUT /automations/{id}. Without `automationId` it shows `result` alone, like before.
+  `shortcutId` does the same for a shortcut: its runs come from shortcutRuns() (GET /shortcuts/{id}/runs when the
+  agent has it, else this session's runs + `result`), and `onfix` receives `{actions}` for PUT /shortcuts/{id}.
 -->
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
   import type { ActionStep, Automation, AutomationInput, RunResult, StepResult } from '$lib/types/extras';
-  import { slide, fade } from 'svelte/transition';
+  import { fly, fade } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
-  import { since as ago } from './failure';
+  import { since as ago, stamp } from './failure';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
@@ -25,6 +28,7 @@
   import { metaFor, stepTitle } from './catalog';
   import { triggerContext, type TriggerContext } from './reasons';
   import { diagnose, fixesFor, type Fix } from './diagnose';
+  import { shortcutRuns } from './shortcut-activity.svelte.js';
 
   /** Newer agents may add per-step `ms` and `trigger_context` (backend gap); shown only when present. */
   type RunX = Omit<RunResult, 'steps'> & { steps: (StepResult & { ms?: number })[]; trigger_context?: TriggerContext | null };
@@ -41,8 +45,10 @@
     automationId?: string;
     /** apply a one-tap fix: the host PUTs `input` to /automations/{automationId} */
     onfix?: (input: Partial<AutomationInput>) => void | Promise<void>;
+    /** a shortcut's run history (+ fixes saved to the shortcut through `onfix`) */
+    shortcutId?: string;
   }
-  let { open = $bindable(false), name, result, steps = [], specs = [], onrunagain, automationId, onfix }: Props = $props();
+  let { open = $bindable(false), name, result, steps = [], specs = [], onrunagain, automationId, onfix, shortcutId }: Props = $props();
 
   const motion = (ms: number) => (settings.reducedMotion ? 0 : ms);
   const fmt = (ms: number) => (ms < 1000 ? `${Math.max(1, Math.round(ms))} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`);
@@ -61,6 +67,32 @@
   let auto = $state<Automation | null>(null);
   let loading = $state(false);
   let sel = $state(0);
+  /** steps after a one-tap fix on a shortcut (automations reload theirs) */
+  let fixedSteps = $state<ActionStep[] | null>(null);
+  const historyOf = $derived(automationId || shortcutId);
+  /** open on the run the host asked about (a row in the editor's history), not always the newest */
+  const startAt = (list: { ts: number }[]) => Math.max(0, result ? list.findIndex((r) => r.ts === result.ts) : 0);
+
+  $effect(() => {
+    if (!open || automationId || !shortcutId) return;
+    const id = shortcutId;
+    const ctrl = new AbortController();
+    loading = true;
+    sel = 0;
+    fixedSteps = null;
+    runs = null;
+    shortcutRuns({ id, last_result: result }, 10, ctrl.signal)
+      .then((r) => {
+        if (ctrl.signal.aborted) return;
+        runs = r.runs as RunX[];
+        sel = startAt(r.runs);
+        loading = false;
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) loading = false;
+      });
+    return () => ctrl.abort();
+  });
 
   $effect(() => {
     if (!open || !automationId) return;
@@ -75,6 +107,7 @@
       if (ctrl.signal.aborted) return;
       runs = r.status === 'fulfilled' ? (r.value.runs ?? []).slice(0, 10) : null;
       auto = a.status === 'fulfilled' ? a.value : null;
+      if (runs) sel = startAt(runs);
       loading = false;
     });
     return () => ctrl.abort();
@@ -82,7 +115,7 @@
 
   const list = $derived<RunX[]>(runs?.length ? runs : result ? [result as RunX] : []);
   const run = $derived<RunX | null>(list[sel] ?? null);
-  const actions = $derived<ActionStep[]>(auto?.actions ?? steps);
+  const actions = $derived<ActionStep[]>(auto?.actions ?? fixedSteps ?? steps);
   const okCount = $derived(list.filter((r) => r.ok).length);
   const failed = $derived(run?.steps.filter((s) => !s.ok).length ?? 0);
   const ctx = $derived(run ? triggerContext(run.reason, run.trigger_context) : null);
@@ -103,7 +136,7 @@
   let ctrl: AbortController | null = null;
   let applied = $state<string | null>(null);
   let applying = $state<string | null>(null);
-  const fixes = $derived<Fix[]>(run && !run.ok && onfix && automationId ? fixesFor({ actions }, run) : []);
+  const fixes = $derived<Fix[]>(run && !run.ok && onfix && historyOf ? fixesFor({ actions }, run) : []);
   const canAsk = $derived(!!run && !run.ok && (!caps.known || caps.has('ai')));
 
   // a different run (or sheet closed) → start over
@@ -147,6 +180,7 @@
       const next = f.apply(actions);
       await onfix({ actions: next });
       if (auto) auto = { ...auto, actions: next };
+      else if (shortcutId) fixedSteps = next;
       applied = f.id;
     } catch {
       haptic('error');
@@ -163,8 +197,8 @@
 
 </script>
 
-<Sheet bind:open title={automationId ? 'Run History' : 'Last Run'} subtitle={name} detents={['medium', 'large']} closeButton class="ao-form-sheet">
-  {#if automationId && loading && !runs}
+<Sheet bind:open title={historyOf ? 'Run History' : 'Last Run'} subtitle={name} detents={['medium', 'large']} closeButton class="ao-form-sheet">
+  {#if historyOf && loading && !runs && !(shortcutId && result)}
     <div class="strip sk" aria-hidden="true">
       {#each Array(6) as _, i (i)}<Skeleton w="40px" h="52px" r="12px" delay={i * 40} />{/each}
     </div>
@@ -181,10 +215,11 @@
               class="dotb"
               class:on={i === sel}
               title="{r.ok ? 'Succeeded' : 'Failed'} · {ago(r.ts)}"
+              aria-label="{r.ok ? 'Succeeded' : 'Failed'}, {stamp(r.ts)}"
               onclick={() => pick(i)}
             >
-              <span class="dot" class:bad={!r.ok}></span>
-              <span class="age num">{short(r.ts)}</span>
+              <span class="dot" class:bad={!r.ok} aria-hidden="true"></span>
+              <span class="age num" aria-hidden="true">{short(r.ts)}</span>
             </button>
           {/each}
         </div>
@@ -218,7 +253,7 @@
           {#if !tw.shown && !asking && !askError}
             <Button variant="tinted" icon="sparkle" full onclick={askWhy}>Ask Gemini Why</Button>
           {:else}
-            <div class="answer surface" transition:slide={{ duration: motion(240) }}>
+            <div class="answer surface" in:fly={{ y: 8, duration: motion(240), easing: cubicOut }} out:fade={{ duration: motion(140) }}>
               <div class="ah"><Icon name="sparkle" size={14} stroke={2.2} /> Gemini</div>
               {#if askError}
                 <p class="aerr">{askError}</p>
@@ -242,7 +277,7 @@
                 <span class="fic"><Icon name={applied === f.id ? 'check-circle' : f.icon} size={18} stroke={2} /></span>
                 <span class="ftx">
                   <span class="ft">{f.title}</span>
-                  <span class="fd">{applied === f.id ? 'Saved to this automation' : f.detail}</span>
+                  <span class="fd">{applied === f.id ? `Saved to this ${shortcutId && !automationId ? 'shortcut' : 'automation'}` : f.detail}</span>
                 </span>
                 {#if applied === f.id}
                   <span class="fok">Applied</span>
@@ -321,17 +356,35 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
+    position: relative;
     border: 0;
     border-radius: 12px;
     background: transparent;
     color: var(--label-3);
     font: inherit;
     cursor: pointer;
-    transition: background-color 0.18s ease;
     -webkit-tap-highlight-color: transparent;
   }
-  .dotb.on {
+  /* selected run: a fill that cross-fades in (opacity only) */
+  .dotb::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
     background: var(--fill-3);
+    opacity: 0;
+    transition: opacity 0.18s var(--ease-out);
+  }
+  .dotb.on::before {
+    opacity: 1;
+  }
+  .dotb > span {
+    position: relative;
+  }
+  :global([data-motion='reduce']) .dotb::before {
+    transition: none;
+  }
+  .dotb.on {
     color: var(--label);
   }
   .dotb:focus-visible {

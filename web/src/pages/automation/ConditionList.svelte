@@ -2,10 +2,12 @@
   "Only If" section: optional conditions checked when the trigger fires, matched All or Any.
   Rows are keyed by a stable per-object id (not the index) so removing one never re-binds another's editor.
   Inline editors use Segmented / Slider / Stepper / EditorDays instead of raw selects and number inputs.
+  Suggestion chips fit the trigger + steps (suggestConditions): never one the trigger contradicts or one already added.
 -->
 <script lang="ts">
-  import { slide } from 'svelte/transition';
-  import type { AutomationCondition, CompareOp, Weekday } from '$lib/types/extras';
+  import { fly } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
+  import type { ActionStep, AutomationCondition, AutomationTrigger, CompareOp, Weekday } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -19,14 +21,17 @@
   import FormSheet from './FormSheet.svelte';
   import EditorDays from './EditorDays.svelte';
   import { dur } from './editor-motion';
-  import { CONDITION_PRESETS, PATH, conditionText, hm } from './triggers';
+  import { CONDITION_PRESETS, PATH, conditionText, suggestConditions } from './triggers';
 
   interface Props {
     conditions: AutomationCondition[];
     /** how the conditions combine (agent today: all) */
     match?: 'all' | 'any';
+    /** the automation's trigger + steps: suggestions fit them (without them: generic ideas) */
+    trigger?: AutomationTrigger;
+    actions?: ActionStep[];
   }
-  let { conditions = $bindable(), match = $bindable('all') }: Props = $props();
+  let { conditions = $bindable(), match = $bindable('all'), trigger, actions = [] }: Props = $props();
 
   let adding = $state(false);
 
@@ -90,8 +95,8 @@
     { value: '!=', label: 'Is not' },
   ];
 
-  /** quick one-tap starters shown while the list is empty */
-  const QUICK = ['work-hours', 'plugged', 'here'].map((id) => CONDITION_PRESETS.find((p) => p.id === id)!).filter(Boolean);
+  /** one-tap ideas that fit the trigger and steps (none the trigger contradicts, none already added) */
+  const quick = $derived(conditions.length < 2 ? suggestConditions(trigger, actions, conditions) : []);
   const SECTIONS = [...new Set(CONDITION_PRESETS.map((p) => p.section))];
 
   // no footer while the quick chips show: they already say what this section is for
@@ -108,7 +113,7 @@
 
 <ListGroup header="Only If" {footer}>
   {#if conditions.length > 1}
-    <div class="match" transition:slide={{ duration: dur(180) }}>
+    <div class="match" in:fly={{ y: -6, duration: dur(200) }} out:fly={{ y: -6, duration: dur(140) }}>
       <span class="ml">Match</span>
       <Segmented
         size="sm"
@@ -126,7 +131,7 @@
     </div>
   {/if}
   {#each conditions as c (keyOf(c))}
-    <div class="cond" transition:slide={{ duration: dur(200) }}>
+    <div class="cond" in:fly={{ y: 8, duration: dur(220) }} out:fly={{ y: -4, duration: dur(140) }} animate:flip={{ duration: dur(220) }}>
       <div class="ch">
         <span class="chip"><Icon name={iconFor(c)} size={16} stroke={2.1} /></span>
         <span class="ct">{conditionText(c)}</span>
@@ -219,13 +224,13 @@
       {/if}
     </div>
   {/each}
-  {#if !conditions.length}
-    <div class="quick" role="group" aria-labelledby="cond-sugg">
+  {#if quick.length}
+    <div class="quick" role="group" aria-labelledby="cond-sugg" in:fly={{ y: 6, duration: dur(200) }}>
       <span class="qh" id="cond-sugg">Suggestions</span>
-      {#each QUICK as q (q.id)}
-        <button type="button" class="qc" onclick={() => add(q.make)}>
+      {#each quick as q (q.preset.id)}
+        <button type="button" class="qc" onclick={() => add(q.preset.make)} in:fly={{ y: 4, duration: dur(180) }} animate:flip={{ duration: dur(200) }}>
           <Icon name="plus" size={13} stroke={2.8} />
-          {q.id === 'work-hours' ? `Only ${hm('09:00').replace(':00', '')}–${hm('17:00').replace(':00', '')}, weekdays` : q.title}
+          {q.label}
         </button>
       {/each}
     </div>
@@ -368,27 +373,28 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 36px;
-    padding: 0 var(--sp-3);
-    /* tinted outline: reads as an add-action, not an applied condition */
-    border: 1px dashed color-mix(in oklch, var(--accent) 55%, transparent);
-    border-radius: var(--r-pill);
-    background: none;
+    min-height: 44px;
+    padding: 0 14px 0 12px;
+    /* filled tinted capsule: reads as an add-action, not an applied condition */
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
     font: inherit;
     font-size: var(--fs-subhead);
     cursor: pointer;
-    position: relative;
     -webkit-tap-highlight-color: transparent;
-    transition: transform var(--dur-press) var(--ease-out);
-  }
-  .qc::after {
-    content: '';
-    position: absolute;
-    inset: -4px 0;
+    transition:
+      transform var(--dur-press) var(--ease-out),
+      opacity var(--dur-press) var(--ease-out);
   }
   .qc:active {
     transform: scale(0.96);
+    opacity: 0.7;
+  }
+  .qc:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .qc :global(svg) {
     color: var(--accent);

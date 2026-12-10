@@ -194,9 +194,14 @@
     font-size: 15px;
     line-height: 1.35;
     color: var(--label-2);
+    /* two lines, then an ellipsis: the reason reads as a sentence, not a clipped fragment */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    min-height: 2.7em;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    text-wrap: pretty;
   }
   .ev {
     display: flex;

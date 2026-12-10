@@ -27,7 +27,9 @@
   import ComposerClauses from './ComposerClauses.svelte';
   import ComposerReview from './ComposerReview.svelte';
   import ComposerConflict from './ComposerConflict.svelte';
-  import { applyAnswer, isPicked, pickChips, protectedSteps } from './composer-slots';
+  import { applyAnswer, clauseOf, isPicked, pickChips, protectedSteps } from './composer-slots';
+  import { selfConflicts } from './editor-checks';
+  import { conditionText } from './triggers';
   import { loadContext, streamDraft } from './composer-stream';
   import type { ComposerContextItem, ComposerResult, DraftConflict, DraftRequest, DraftStage, Look, SlotOption, UncertainSlot } from './composer-stream';
 
@@ -93,6 +95,8 @@
   const unanswered = $derived(slots.filter((s) => !s.answer));
   const sw = $derived(swatchFor(look.color));
   const noun = $derived(mode === 'automation' ? 'automation' : 'shortcut');
+  /** conditions the draft's own trigger rules out (shared with the editor's checks) */
+  const clashes = $derived(mode === 'automation' && draft && !streaming ? selfConflicts(draft) : []);
 
   onMount(() => {
     listActions()
@@ -360,6 +364,30 @@
     dismissed = [...dismissed, c.id];
   }
 
+  /** one-tap fix for a condition the trigger contradicts: drop it (guesses about later conditions shift up) */
+  function dropCondition(i: number) {
+    const removed = draft?.conditions?.[i];
+    if (!draft || !removed) return;
+    haptic('light');
+    const before = $state.snapshot(draft) as AutomationInput;
+    const beforeSlots = $state.snapshot(slots) as UncertainSlot[];
+    draft = { ...draft, conditions: (draft.conditions ?? []).filter((_, k) => k !== i) };
+    slots = slots.flatMap((s) => {
+      const c = clauseOf(s.path);
+      if (c.part !== 'if' || c.index < i) return [s];
+      if (c.index === i) return [];
+      return [{ ...s, path: s.path.replace(/^conditions\.\d+/, `conditions.${c.index - 1}`) }];
+    });
+    if (openSlot && !slots.some((s) => s.path === openSlot)) openSlot = null;
+    if (inline) prefill();
+    toast.undo(`Removed “${conditionText(removed)}”`, () => {
+      if (phase !== 'draft' && phase !== 'review') return;
+      draft = before;
+      slots = beforeSlots;
+      if (inline) prefill();
+    }, { icon: 'minus' });
+  }
+
   async function expand() {
     haptic('light');
     open = true;
@@ -503,7 +531,7 @@
     {#if draft || streaming}
       <div class="draft" in:fade={{ duration: dur(180) }}>
         {#if phase === 'review' && draft}
-          <ComposerReview {mode} {draft} {look} {specs} open={unanswered} {adding} onback={() => (haptic('light'), (phase = 'draft'))} onadd={add} />
+          <ComposerReview {mode} {draft} {look} {specs} open={unanswered} {adding} {clashes} onremovecondition={dropCondition} onback={() => (haptic('light'), (phase = 'draft'))} onadd={add} />
         {:else}
           <div class="dh">
             {#if draft && shown.name}
@@ -531,7 +559,7 @@
             <p class="hint" in:fade={{ duration: dur(200) }}><Icon name="sparkle" size={12} stroke={2.2} />Tap a highlighted word to change my guess.</p>
           {/if}
 
-          <ComposerClauses {mode} {draft} {shown} {streaming} {specs} {slots} open={openSlot} ontoken={toggleSlot} onanswer={answer} />
+          <ComposerClauses {mode} {draft} {shown} {streaming} {specs} {slots} open={openSlot} ontoken={toggleSlot} onanswer={answer} onremovecondition={dropCondition} />
 
           {#if explanation}<div class="expl">{@html md(explanation)}</div>{/if}
           {@render notes()}
@@ -632,23 +660,20 @@
     gap: 8px;
     padding: var(--sp-1) var(--sp-2) var(--sp-2);
   }
+  /* filled tinted capsules (never outlined) */
   .chips :global(.ex) {
     position: relative;
     max-width: 100%;
-    min-height: 36px;
+    min-height: 44px;
     display: inline-flex !important;
     align-items: center;
     gap: 5px;
-    padding: 0 var(--sp-3);
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    color: var(--label-2);
+    padding: 0 14px;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
     font-size: var(--fs-subhead);
-  }
-  .chips :global(.ex)::before {
-    content: '';
-    position: absolute;
-    inset: -4px 0;
   }
   .chips :global(.ex span) {
     white-space: nowrap;
@@ -656,8 +681,7 @@
     text-overflow: ellipsis;
   }
   .chips :global(.ex.sug) {
-    background: color-mix(in oklch, var(--accent) 12%, transparent);
-    color: var(--label);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
   }
   .chips :global(.ex.sug svg) {
     color: var(--accent);

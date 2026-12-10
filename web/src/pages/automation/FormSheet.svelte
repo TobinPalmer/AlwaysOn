@@ -35,6 +35,8 @@
   let { open = $bindable(false), title, doneLabel = 'Done', doneDisabled = false, busy = false, dirty = false, detents = ['large'], noDone = false, ondone, onclose, discardMessage, footer, trailing, ondisabled, children }: Props = $props();
 
   let confirmDiscard = $state(false);
+  /** content scrolled under the header: show the scroll-edge hairline + chrome material */
+  let scrolled = $state(false);
   const stop = (e: PointerEvent) => e.stopPropagation();
 
   $effect(() => {
@@ -60,9 +62,17 @@
   function scroller(node: HTMLElement) {
     const host = node.parentElement;
     host?.setAttribute('data-page-scroller', '');
+    const onScroll = () => {
+      const s = (host?.scrollTop ?? 0) > 0;
+      if (s !== scrolled) scrolled = s;
+    };
+    host?.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
     return {
       destroy() {
+        host?.removeEventListener('scroll', onScroll);
         host?.removeAttribute('data-page-scroller');
+        scrolled = false;
       },
     };
   }
@@ -77,7 +87,7 @@
   }
 </script>
 
-<Sheet bind:open {detents} dismissible={!dirty} class="ao-form-sheet" {onclose} {footer}>
+<Sheet bind:open {detents} dismissible={!dirty} class="ao-form-sheet{scrolled ? ' fs-scrolled' : ''}" {onclose} {footer}>
   {#snippet header()}
     <div class="fs-head">
       <button class="fs-btn left" onpointerdown={stop} onclick={cancel}>Cancel</button>
@@ -116,6 +126,43 @@
 
 <style>
   /* grouped background (grey sheet / white cards in light, lighter cards in dark) comes from Sheet */
+  /* Scroll-edge appearance (iOS): once the body scrolls, the header zone (grabber + bar) picks up
+     the chrome material and a bottom hairline, so content no longer clips hard under a flat header.
+     Both layers fade with opacity only. */
+  :global(.ao-form-sheet > .grab-zone) {
+    position: relative;
+    isolation: isolate;
+  }
+  :global(.ao-form-sheet > .grab-zone)::before,
+  :global(.ao-form-sheet > .grab-zone)::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--dur-ui, 0.2s) var(--ease-out);
+  }
+  :global(.ao-form-sheet > .grab-zone)::before {
+    inset: 0;
+    z-index: -1;
+    background: var(--material-chrome);
+  }
+  :global(.ao-form-sheet > .grab-zone)::after {
+    bottom: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  :global(.ao-form-sheet.fs-scrolled > .grab-zone)::before,
+  :global(.ao-form-sheet.fs-scrolled > .grab-zone)::after {
+    opacity: 1;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(.ao-form-sheet > .grab-zone)::before,
+    :global(.ao-form-sheet > .grab-zone)::after {
+      transition: none;
+    }
+  }
   .fs-head {
     display: grid;
     grid-template-columns: minmax(84px, 1fr) auto minmax(84px, 1fr);
