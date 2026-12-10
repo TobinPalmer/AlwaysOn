@@ -66,6 +66,8 @@
   }
   $effect(() => {
     loadUsage();
+    // poll() only starts the interval; fetch right away so the list doesn't sit on a skeleton for 3 s
+    void loadApps();
     return poll(loadApps, 3000);
   });
   export function refresh() {
@@ -229,7 +231,7 @@
                     {#if a.limit_bps && !a.paused}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
                   </span>
                   <span class="ar num">
-                    {#if on}<span class="dn">↓</span> {bitrate(a.rx_bps)} <span class="dim">·</span> <span class="upc">↑</span> {bitrate(a.tx_bps)} <span class="dim">·</span> {/if}{bytes(a.today_bytes)} today
+                    {bytes(a.today_bytes)} today{#if on}&nbsp;<span class="dim">·</span> {#if up}<span class="dn">↓</span> {bitrate(a.rx_bps)}{:else}<span class="upc">↑</span> {bitrate(a.tx_bps)}{/if}{/if}
                   </span>
                 </span>
                 {#if a.paused}
