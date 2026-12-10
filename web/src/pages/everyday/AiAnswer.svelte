@@ -5,7 +5,7 @@
 <script lang="ts">
   import { ask, type AskContext, type ProposedAction } from '$lib/core/ai';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -58,13 +58,24 @@
     }
   }
 
+  // Re-run only when the question or nonce changes. The context is frozen at ask time: live topic
+  // data (clocks, throughput, perf) must not abort and restart a streaming answer.
   $effect(() => {
     void nonce;
     const q = question;
-    const c = $state.snapshot(context) as AskContext;
-    void run(q, c);
+    const c = untrack(() => $state.snapshot(context) as AskContext);
+    untrack(() => void run(q, c));
     return () => ctrl?.abort();
   });
+
+  /** while streaming, hide a dangling `**` / `*` / `` ` `` so half-open markdown doesn't flash raw */
+  function balance(s: string, done: boolean) {
+    if (done) return s;
+    let out = s.replace(/\n[-*•]\s*$/, '\n');
+    if ((out.match(/\*\*/g)?.length ?? 0) % 2) out = out.replace(/\*\*(?![\s\S]*\*\*)/, '');
+    if ((out.match(/`/g)?.length ?? 0) % 2) out = out.replace(/`(?![\s\S]*`)/, '');
+    return out.replace(/\*+$/, '');
+  }
 </script>
 
 <Card class="ai-answer" padding="normal">
@@ -87,7 +98,9 @@
       <span style="width:94%"></span><span style="width:80%"></span><span style="width:58%"></span>
     </div>
   {:else}
-    <div class="answer selectable" class:typing={!tw.done} aria-live="polite">{@html md(tw.shown)}</div>
+    <div class="answer selectable" class:typing={!tw.done} aria-busy={!tw.done}>{@html md(balance(tw.shown, tw.done))}</div>
+    <!-- announce once, when the answer is complete (a live region on the stream spams screen readers) -->
+    <span class="sr-only" role="status">{tw.done ? 'Answer ready' : ''}</span>
     {#if tw.done}
       {#if proposed.length}<ProposalChips actions={proposed} {onran} class="ai-props" />{/if}
       {@render footer?.()}
