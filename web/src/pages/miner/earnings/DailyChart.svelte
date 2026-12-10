@@ -9,6 +9,7 @@
   import { money, duration } from '$lib/core/format';
   import { niceMax } from '$lib/ui/chart';
   import type { DayBar } from './data';
+  import { joinMeta } from '../shared';
 
   interface Props {
     bars: DayBar[] | null;
@@ -74,29 +75,33 @@
   <header class="top">
     <div class="sum" aria-live="polite">
       {#if cur}
-        <span class="k">{dayFmt.format(cur.day)}{cur.partial ? ' · so far' : ''}</span>
+        {@const isBest = !!best && best.net > 0 && best.day === cur.day && real.length > 1}
+        <span class="k">{joinMeta(dayFmt.format(cur.day), cur.partial && 'so far', isBest && 'best day')}</span>
         {#if cur.empty}
           <b class="v num dim">No data</b>
           <span class="sub">The agent wasn’t recording this day</span>
         {:else}
           <b class="v num" class:neg={cur.net < 0}>{money(cur.net)}<small>net</small></b>
-          <span class="sub num">{money(cur.gross)} earned · −{money(cur.power)} power · {cur.minutes ? duration(cur.minutes * 60) : 'not'} mining</span>
+          <span class="sub num">{joinMeta(`${money(cur.gross)} earned`, `−${money(cur.power)} power`)}</span>
+          <span class="sub sub2 num">{cur.minutes ? `${duration(cur.minutes * 60)} mining` : 'Not mining'}</span>
         {/if}
       {:else if bars}
-        <span class="k">{range === '7d' ? 'Last 7 days' : 'Last 30 days'} · net</span>
+        <span class="k">{joinMeta(range === '7d' ? 'Last 7 days' : 'Last 30 days', 'net')}</span>
         <b class="v num" class:neg={tot.net < 0}>{money(tot.net)}</b>
-        <span class="sub num">avg {money(avg)}/day · −{money(tot.power)} power{best && best.net > 0 ? ` · best ${md.format(best.day)}` : ''}</span>
+        <span class="sub num">{joinMeta(`avg ${money(avg)}/day`, `−${money(tot.power)} power`)}</span>
+        {#if best && best.net > 0 && real.length > 1}<span class="sub sub2 num">{joinMeta(`Best ${md.format(best.day)}`, money(best.net))}</span>{/if}
       {:else}
         <span class="k">{range === '7d' ? 'Last 7 days' : 'Last 30 days'}</span>
         <Skeleton w="120px" h={26} delay={0} />
-        <Skeleton w="200px" h={12} delay={0} />
+        <Skeleton w="170px" h={12} delay={0} />
+        <Skeleton w="110px" h={12} delay={0} />
       {/if}
     </div>
     <Segmented size="sm" label="Range" value={range} options={[{ value: '7d', label: '7D' }, { value: '30d', label: '30D' }]} onchange={(v) => onrange(v)} />
   </header>
 
   {#if error && !bars}
-    <p class="err">Couldn’t load history · {error}</p>
+    <p class="err">{joinMeta('Couldn’t load history', error)}</p>
   {:else}
     <div class="chart">
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -177,7 +182,7 @@
     flex-direction: column;
     gap: 3px;
     min-width: 0;
-    min-height: 62px;
+    min-height: 80px;
   }
   .k {
     font-size: var(--fs-caption1);
@@ -211,6 +216,10 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .sub2 {
+    margin-top: -2px;
+    color: var(--label-3);
   }
   .chart {
     position: relative;

@@ -29,6 +29,8 @@
   import type { MinerHistoryPoint, MinerLogLine } from '$lib/types/miner';
   import type { TimelineEntry } from '$lib/types/core';
   import type { IconName } from '$lib/ui/icons';
+  import { api } from '$lib/core/api';
+  import { getTimeline } from '$lib/core/timeline';
   import { totalHash, type Anomaly, type Tone } from './shared';
 
   export type CauseKind = 'thermal' | 'driver' | 'game' | 'rules' | 'restart' | 'pool' | 'unknown';
@@ -132,6 +134,25 @@
       evidence: [],
     };
   }
+  /**
+   * The same evidence + rules as the sheet, fetched up front so the home banner can name the likely
+   * cause in its subtitle ("Game launched", "GPU hit 86° · Thermal Guard eased off").
+   */
+  export async function dropCause(drop: Anomaly, o: { coin?: string; reduceC: number; signal?: AbortSignal }): Promise<Cause> {
+    const w0 = drop.start - 60e3;
+    const w1 = drop.end + 30e3;
+    const coin = o.coin ?? 'prl';
+    const [timeline, log] = await Promise.all([
+      getTimeline({ source: 'miner', since: w0, before: w1, limit: 100 }, o.signal)
+        .then((es) => es.filter((e) => e.source === 'miner' && e.ts >= w0 && e.ts <= w1))
+        .catch(() => [] as TimelineEntry[]),
+      api
+        .get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: 2000, coin }, signal: o.signal })
+        .then((r) => r.lines.filter((l) => l.ts >= w0 && l.ts <= w1 && (!l.coin || l.coin === coin)))
+        .catch(() => [] as MinerLogLine[]),
+    ]);
+    return diagnose(drop, { reduceC: o.reduceC, timeline, log, gpuPeak: drop.gpuPeak ?? null });
+  }
   const tlEv = (e: TimelineEntry): Evidence => ({ ts: e.ts, text: e.title, src: 'timeline' });
   const logEv = (l: MinerLogLine): Evidence => ({ ts: l.ts, text: l.line, src: 'log' });
 
@@ -173,12 +194,10 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import { api } from '$lib/core/api';
   import { ask, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { getTimeline } from '$lib/core/timeline';
   import { ago, duration, timeOfDay } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import HashChart from './HashChart.svelte';

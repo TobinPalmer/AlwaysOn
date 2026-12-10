@@ -1,20 +1,27 @@
 <!--
-  Explain My Miner: structured findings first (deterministic, each with a one-tap action), then a
-  short AI summary whose proposed actions render as confirmable chips. The last AI explanation is
-  cached (localStorage) with its timestamp and reused for 15 minutes.
+  Ask About My Miner — the one context-aware AI sheet for the miner tab (header Ask button,
+  `#/miner?sheet=explain`). The question is pre-filled from the miner's state and asked on open:
+    failed  → "Why did my miner crash and how do I fix it?"
+    held    → "Why is my miner paused and when will it resume?"
+    mining  → "Is my miner healthy and profitable right now?"
+  It stays editable (ask anything), with follow-up chips. Answers stream from POST /ai/ask with the
+  miner digest + the deterministic findings as context; proposed actions render as confirmable
+  ProposalChips. The answer to the default question is cached per state for 15 minutes. The
+  findings list (each with a one-tap action) sits under the answer as "What I checked".
 -->
 <script lang="ts" module>
   import type { ProposedAction } from '$lib/core/ai';
-  const KEY = 'ao.miner.explain';
+  const KEY = 'ao.miner.ask';
   interface Cached {
     ts: number;
+    q: string;
     text: string;
     actions: ProposedAction[];
   }
-  function readCache(): Cached | null {
+  function readCache(q: string): Cached | null {
     try {
       const c = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Cached | null;
-      return c && typeof c.ts === 'number' && typeof c.text === 'string' ? { ...c, actions: Array.isArray(c.actions) ? c.actions : [] } : null;
+      return c && typeof c.ts === 'number' && typeof c.text === 'string' && c.q === q ? { ...c, actions: Array.isArray(c.actions) ? c.actions : [] } : null;
     } catch {
       return null;
     }
@@ -26,6 +33,20 @@
       /* private mode */
     }
   }
+
+  export type AskKind = 'failed' | 'held' | 'mining' | 'idle';
+  export const ASK_DEFAULT: Record<AskKind, string> = {
+    failed: 'Why did my miner crash and how do I fix it?',
+    held: 'Why is my miner paused and when will it resume?',
+    mining: 'Is my miner healthy and profitable right now?',
+    idle: 'Is it worth mining right now?',
+  };
+  const FOLLOW: Record<AskKind, string[]> = {
+    failed: ['Is my overclock too aggressive?', 'Should I update the GPU driver?', 'What does the log say?'],
+    held: ['Can I mine while gaming?', 'How do I change my rules?', 'How much am I missing while paused?'],
+    mining: ['Why did the hashrate change?', 'How can I lower the temperature?', 'When is my next payout?'],
+    idle: ['Which coin pays best right now?', 'How much would I earn per day?', 'Is my GPU set up correctly?'],
+  };
 </script>
 
 <script lang="ts">
@@ -42,7 +63,7 @@
   import { money, timeOfDay, ago } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { MinerConfig, MinerStatus } from '$lib/types/miner';
-  import { primaryCoin, digest, holdText, failSummary, STATE_LABEL, type Anomaly, type Tone } from './shared';
+  import { primaryCoin, digest, holdText, failSummary, joinMeta, STATE_LABEL, type Anomaly, type Tone } from './shared';
 
   interface Props {
     open?: boolean;
@@ -53,6 +74,10 @@
     onDrop?: (a: Anomaly) => void;
   }
   let { open = $bindable(false), m, cfg, drops, onDrop }: Props = $props();
+
+  const held = $derived(!m.rules.allowed && !!m.rules.hold_reason && m.state !== 'mining');
+  const kind = $derived<AskKind>(m.state === 'failed' ? 'failed' : held ? 'held' : m.state === 'mining' ? 'mining' : 'idle');
+  const defaultQ = $derived(ASK_DEFAULT[kind]);
 
   interface Finding {
     id: string;
@@ -71,12 +96,11 @@
     const out: Finding[] = [];
     const c = primaryCoin(m);
     if (!c) return out;
-    const held = !m.rules.allowed && !!m.rules.hold_reason;
     // 1. state
-    if (m.state === 'mining') out.push({ id: 'state', tone: 'good', icon: 'miner', title: `Mining ${c.name} at ${c.hashrate_text ?? '–'}`, detail: [c.pool, c.latency_ms != null ? `${c.latency_ms} ms` : null].filter(Boolean).join(' · ') });
+    if (m.state === 'mining') out.push({ id: 'state', tone: 'good', icon: 'miner', title: `Mining ${c.name} at ${c.hashrate_text ?? '–'}`, detail: joinMeta(c.pool, c.latency_ms != null ? `${c.latency_ms} ms` : null) });
     else if (m.state === 'failed') {
       const f = failSummary(c.error, c.restarts);
-      out.push({ id: 'state', tone: 'bad', icon: 'error', title: f.title, detail: f.hint, action: { label: 'Log Doctor', run: () => go('miner/log', { doctor: '1' }) } });
+      out.push({ id: 'state', tone: 'bad', icon: 'error', title: f.title, detail: f.hint, action: { label: 'View Log', run: () => go('miner/log', { doctor: '1' }) } });
     } else if (held) out.push({ id: 'state', tone: 'warn', icon: 'clock', title: holdText(m.rules.hold_reason), detail: 'Your rules are holding the miner. It resumes on its own.', action: { label: 'Rules', run: () => go('miner/config', { section: 'rules' }) } });
     else out.push({ id: 'state', tone: m.state === 'cooling' ? 'cool' : 'neutral', icon: 'miner', title: STATE_LABEL[m.state], detail: m.message ?? '' });
     // 2. shares
@@ -123,35 +147,49 @@
     return out;
   });
 
-  // ----- AI summary (cached)
-  let cached = $state<Cached | null>(readCache());
+  // ----- the conversation (one question at a time; the default one is cached)
+  let draft = $state('');
+  let asked = $state('');
+  let answeredAt = $state<number | null>(null);
   let text = $state('');
   let actions = $state<ProposedAction[]>([]);
   let status = $state({});
   let busy = $state(false);
   let err = $state<string | null>(null);
   let ctl: AbortController | null = null;
+  let input = $state<HTMLTextAreaElement>();
 
-  async function run() {
+  async function run(q: string) {
+    q = q.trim();
+    if (!q) return;
     ctl?.abort();
     const ac = (ctl = new AbortController());
+    asked = q;
+    draft = q;
     busy = true;
     err = null;
     text = '';
     actions = [];
     status = {};
+    answeredAt = null;
     try {
-      const data = { ...digest(m), findings: findings.map((f) => ({ tone: f.tone, title: f.title, detail: f.detail })) };
-      for await (const chunk of ask(
-        'Explain my miner in 2–3 short sentences: what matters most right now and what to do about it. If a change would help, propose it as an action.',
-        { topic: 'miner', title: 'Miner', data },
-        ac.signal,
-        { onActions: (a) => (actions = a) },
-      ))
+      const c = primaryCoin(m);
+      const data = {
+        ...digest(m),
+        state: m.state,
+        held,
+        hold_reason: m.rules.hold_reason,
+        restarts: c?.restarts ?? 0,
+        error: m.state === 'failed' ? (c?.error ?? null) : undefined,
+        findings: findings.map((f) => ({ tone: f.tone, title: f.title, detail: f.detail })),
+      };
+      for await (const chunk of ask(`${q}\n\nAnswer in 2–3 short sentences, most important first. If a change would help, propose it as an action.`, { topic: 'miner', title: 'Miner', data }, ac.signal, {
+        onActions: (a) => (actions = a),
+      }))
         text += chunk;
       if (ac.signal.aborted) return;
-      cached = { ts: Date.now(), text, actions: $state.snapshot(actions) as ProposedAction[] };
-      writeCache(cached);
+      answeredAt = Date.now();
+      if (q === defaultQ) writeCache({ ts: answeredAt, q, text, actions: $state.snapshot(actions) as ProposedAction[] });
     } catch (e) {
       if (!ac.signal.aborted) err = (e as Error).message;
     } finally {
@@ -159,38 +197,90 @@
     }
   }
 
-  // on open: reuse a fresh cache, otherwise ask
+  function submit(e?: Event) {
+    e?.preventDefault();
+    if (!draft.trim() || busy) return;
+    haptic('light');
+    input?.blur();
+    run(draft);
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey) submit(e);
+  }
+
+  // on open: pre-fill the state's question and answer it (fresh cache → reuse)
   $effect(() => {
     if (!open) {
       ctl?.abort();
       return;
     }
-    const c = readCache();
+    const q = untrack(() => defaultQ);
+    const c = readCache(q);
     if (c && Date.now() - c.ts < 15 * 60e3) {
-      cached = c;
+      draft = asked = q;
       text = c.text;
       actions = c.actions;
-    } else untrack(run);
+      answeredAt = c.ts;
+      err = null;
+    } else untrack(() => run(q));
   });
+
+  const chips = $derived([...(asked !== defaultQ ? [defaultQ] : []), ...FOLLOW[kind]].filter((q) => q !== asked).slice(0, 3));
 </script>
 
-<Sheet bind:open title="Explain My Miner" subtitle={cached && !busy ? `Updated ${ago(cached.ts)}` : busy ? 'Thinking…' : undefined} detents={['auto', 'large']}>
+<Sheet bind:open title="Ask About My Miner" subtitle={busy ? 'Thinking…' : answeredAt ? `Answered ${ago(answeredAt)}` : undefined} detents={['auto', 'large']}>
   {#snippet trailing()}
     <Button
       variant="plain"
       round
       icon="refresh"
-      label="Explain again"
-      disabled={busy}
+      label="Ask again"
+      disabled={busy || !asked}
       onclick={() => {
         haptic('tick');
-        run();
+        run(asked);
       }}
     />
   {/snippet}
   <div class="wrap">
+    <form class="composer surface" onsubmit={submit}>
+      <textarea bind:this={input} bind:value={draft} rows="2" aria-label="Your question" placeholder="Ask anything about your miner" enterkeyhint="send" onkeydown={onKey}></textarea>
+      <button class="send" type="submit" aria-label="Ask" disabled={busy || !draft.trim() || draft.trim() === asked}>
+        <Icon name="arrow-up" size={18} />
+      </button>
+    </form>
+
     <section>
-      <h3 class="t-eyebrow">Findings</h3>
+      <div class="ai surface" aria-live="polite" aria-busy={busy}>
+        {#if err}
+          <p class="muted">Couldn't answer right now: {err}</p>
+          <Button size="sm" variant="tinted" onclick={() => run(asked || defaultQ)}>Try Again</Button>
+        {:else if text}
+          <div class="answer" class:typing={busy}>{@html md(text)}</div>
+        {:else}
+          <div class="skel"><Skeleton w="96%" h="13px" /><Skeleton w="88%" h="13px" /><Skeleton w="54%" h="13px" /></div>
+        {/if}
+        {#if actions.length}
+          <ProposalChips {actions} bind:status onran={() => haptic('success')} />
+        {/if}
+      </div>
+      {#if chips.length && !busy}
+        <div class="chips" role="group" aria-label="Suggested questions">
+          {#each chips as q (q)}
+            <button
+              class="chip"
+              onclick={() => {
+                haptic('tick');
+                run(q);
+              }}>{q}</button
+            >
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <section>
+      <h3 class="t-eyebrow">What I Checked</h3>
       <ul class="finds surface">
         {#each findings as f (f.id)}
           <li class="find">
@@ -211,29 +301,94 @@
           </li>
         {/each}
       </ul>
-    </section>
-
-    <section>
-      <h3 class="t-eyebrow"><Icon name="sparkle" size={12} /> AI Summary</h3>
-      <div class="ai surface" aria-live="polite" aria-busy={busy}>
-        {#if err}
-          <p class="muted">Couldn't explain right now: {err}</p>
-          <Button size="sm" variant="tinted" onclick={run}>Try Again</Button>
-        {:else if text}
-          <div class="answer" class:typing={busy}>{@html md(text)}</div>
-        {:else}
-          <div class="skel"><Skeleton w="96%" h="13px" /><Skeleton w="88%" h="13px" /><Skeleton w="54%" h="13px" /></div>
-        {/if}
-        {#if actions.length}
-          <ProposalChips {actions} bind:status onran={() => haptic('success')} />
-        {/if}
-      </div>
-      {#if cached && !busy}<p class="foot">Explained at {timeOfDay(cached.ts)} · answers are cached for 15 minutes</p>{/if}
+      {#if answeredAt && !busy && asked === defaultQ}<p class="foot">Answered at {timeOfDay(answeredAt)} · kept for 15 minutes</p>{/if}
     </section>
   </div>
 </Sheet>
 
 <style>
+  .composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 10px 10px 10px var(--sp-4);
+    border-radius: var(--r-card);
+  }
+  .composer textarea {
+    all: unset;
+    flex: 1;
+    min-width: 0;
+    min-height: 2.8em;
+    font-size: var(--fs-body);
+    line-height: 1.4;
+    color: var(--label);
+    white-space: pre-wrap;
+    field-sizing: content;
+    max-height: 7em;
+    overflow-y: auto;
+  }
+  .composer textarea::placeholder {
+    color: var(--label-3);
+  }
+  .send {
+    all: unset;
+    flex: none;
+    position: relative;
+    cursor: pointer;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: #fff;
+    background: var(--accent);
+    transition:
+      transform 150ms var(--ease-out),
+      opacity 150ms;
+  }
+  .send::before {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
+  .send:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .send:not(:disabled):active {
+    transform: scale(0.92);
+  }
+  .send:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: var(--sp-3);
+  }
+  .chip {
+    all: unset;
+    cursor: pointer;
+    min-height: 34px;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+    background: var(--accent-soft);
+    transition: transform 150ms var(--ease-out);
+  }
+  .chip:active {
+    transform: scale(0.96);
+  }
+  .chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .wrap {
     display: flex;
     flex-direction: column;

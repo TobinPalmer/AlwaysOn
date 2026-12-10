@@ -27,8 +27,12 @@
     detail?: string;
     /** makes the threshold ticks draggable; called on release with the new limits */
     onlimits?: (warn: number, bad: number) => void;
+    /** show the one-time "Drag to adjust" hint (the parent decides it's the first visit) */
+    hint?: boolean;
+    /** called the first time the user grabs a handle (so the parent can retire the hint) */
+    ondragstart?: () => void;
   }
-  let { label, value, warnAt = null, badAt = null, min = 30, max, icon, format = (v) => `${Math.round(v)}°`, warnWord = 'eases', badWord = 'stops', detail, onlimits }: Props = $props();
+  let { label, value, warnAt = null, badAt = null, min = 30, max, icon, format = (v) => `${Math.round(v)}°`, warnWord = 'eases', badWord = 'stops', detail, onlimits, hint = false, ondragstart }: Props = $props();
 
   // live drag values (null = use props)
   let dWarn = $state<number | null>(null);
@@ -54,7 +58,13 @@
   function set(which: 'warn' | 'bad', v: number) {
     const c = clampFor(which, v);
     const prev = which === 'warn' ? w : b;
-    if (c !== prev) haptic('tick');
+    if (prev != null && c !== prev) {
+      // a stronger bump when the limit crosses the current reading ("this would act right now"),
+      // a selection tick at every other 1° detent
+      const cur = value;
+      const crossed = cur != null && (prev < cur) !== (c < cur);
+      haptic(crossed ? 'medium' : 'select');
+    }
     if (which === 'warn') dWarn = c;
     else dBad = c;
   }
@@ -66,6 +76,7 @@
     dWarn = warnAt;
     dBad = badAt;
     haptic('light');
+    ondragstart?.();
   }
   function move(which: 'warn' | 'bad', e: PointerEvent) {
     if (dragging !== which || !rail) return;
@@ -145,7 +156,7 @@
   {#if has}
     <div class="cap num">
       <i class="sw warn"></i>{warnWord} {format(w!)}<span class="dot">·</span><i class="sw bad"></i>{badWord} {format(b!)}
-      {#if onlimits}<span class="drag-hint">{dragging ? 'Release to save' : 'Drag to adjust'}</span>{/if}
+      {#if onlimits && dragging}<span class="drag-hint">Release to save</span>{:else if onlimits && hint}<span class="drag-hint">Drag the marks to adjust</span>{/if}
     </div>
   {/if}
 </div>

@@ -1,15 +1,22 @@
-<!-- Launch progress: Launching → Connecting → First share → Mining. -->
-<script lang="ts">
+<!--
+  Launch progress: Launch → Connect → First Share → Mining, with the time each finished step took
+  under its label and the current step's own elapsed time in the caption ("Connecting to … · 12 s").
+  After 60 s in total a soft "taking longer than usual" note offers the log (`onlog`).
+--><script lang="ts">
+  import { untrack } from 'svelte';
   import Icon from '$lib/ui/Icon.svelte';
 
   interface Props {
     step: number;
     pool?: string;
-    /** seconds since the launch began — shown after the caption ("Connecting to … · 12 s") */
+    /** seconds since the launch began (drives the clock; the per-step times are derived from it) */
     elapsed?: number | null;
+    /** shows a "View Log" link in the slow-start note */
+    onlog?: () => void;
   }
-  let { step, pool, elapsed = null }: Props = $props();
+  let { step, pool, elapsed = null, onlog }: Props = $props();
   const STEPS = ['Launch', 'Connect', 'First Share', 'Mining'];
+  const SLOW_S = 60;
   const detail = $derived(
     [
       'Starting BzMiner',
@@ -18,20 +25,53 @@
       'Hashing',
     ][Math.min(3, step)],
   );
+
+  // the second (of `elapsed`) each step began; steps already past when we mounted share the start
+  let began = $state<number[]>([]);
+  $effect(() => {
+    const e = elapsed ?? 0;
+    const s = Math.min(3, step);
+    // untracked bookkeeping: only record the first time we see a step
+    untrack(() => {
+      if (began[s] != null) return;
+      const next = [...began];
+      // steps already past when we mounted stay unknown (no time under them); the step we mount in
+      // counts from the launch, later ones from when we saw them begin
+      next[s] = began.length || s === 0 ? e : 0;
+      next.length = Math.max(next.length, s + 1);
+      began = next;
+    });
+  });
+  const stepTime = (i: number) => {
+    const a = began[i];
+    const b = began[i + 1];
+    return a != null && b != null ? Math.max(0, Math.round(b - a)) : null;
+  };
+  const curElapsed = $derived(elapsed != null && began[Math.min(3, step)] != null ? Math.max(0, Math.round(elapsed - began[Math.min(3, step)])) : null);
+  const slow = $derived(elapsed != null && elapsed >= SLOW_S && step < 3);
 </script>
 
 <div class="stepper" role="progressbar" aria-valuemin={0} aria-valuemax={3} aria-valuenow={step} aria-valuetext={detail}>
   <ol>
     {#each STEPS as s, i}
+      {@const t = i < step ? stepTime(i) : null}
       <li class:done={i < step} class:cur={i === step}>
         <span class="dot">
           {#if i < step}<Icon name="check" size={11} stroke={3} />{/if}
         </span>
         <span class="lbl">{s}</span>
+        <span class="tm num" aria-hidden={t == null}>{t != null ? `${t} s` : ''}</span>
       </li>
     {/each}
   </ol>
-  <p class="detail">{detail}…{#if elapsed != null}<span class="el num"> · {elapsed} s</span>{/if}</p>
+  <p class="detail">{detail}…{#if curElapsed != null}<span class="el num">{' · '}{curElapsed} s</span>{/if}</p>
+  {#if slow}
+    <p class="slow" role="status">
+      <Icon name="clock" size={13} />
+      <span>Taking longer than usual{step === 1 ? ' — the pool may be slow to answer' : step === 2 ? ' — shares can take a minute on a high difficulty' : ''}.</span>
+      {#if onlog}<button class="link" onclick={onlog}>View Log</button>{/if}
+    </p>
+  {/if}
 </div>
 
 <style>
@@ -53,7 +93,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
   }
   /* connector line to the previous step */
   li + li::before {
@@ -74,6 +114,7 @@
     z-index: 1;
     width: 18px;
     height: 18px;
+    margin-bottom: 2px;
     border-radius: 50%;
     display: grid;
     place-items: center;
@@ -94,6 +135,11 @@
   :global([data-motion='reduce']) .cur .dot {
     animation: none;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .cur .dot {
+      animation: none;
+    }
+  }
   .lbl {
     font-size: var(--fs-caption2);
     font-weight: var(--w-semibold);
@@ -104,11 +150,52 @@
   .cur .lbl {
     color: var(--label);
   }
+  .tm {
+    min-height: 1.2em;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+  }
   .detail {
     margin: 0;
     text-align: center;
     font-size: var(--fs-footnote);
     color: var(--label-2);
+  }
+  .el {
+    color: var(--label-3);
+  }
+  .slow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    margin: 2px 0 0;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--fill-2);
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    text-align: center;
+    text-wrap: balance;
+    animation: ao-fade-in 300ms var(--ease-out);
+  }
+  .slow > :global(svg) {
+    flex: none;
+    color: var(--label-3);
+  }
+  .link {
+    all: unset;
+    cursor: pointer;
+    white-space: nowrap;
+    color: var(--accent);
+    font-weight: var(--w-semibold);
+    padding: 12px 2px;
+    margin: -12px 0;
+  }
+  .link:focus-visible {
+    outline: 2px solid var(--accent);
+    border-radius: 6px;
   }
   @keyframes pulse {
     50% {

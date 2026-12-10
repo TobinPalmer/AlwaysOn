@@ -6,9 +6,10 @@
     <FrontierChart points={result.points} unit="MH/s" goals={[{ goal: 'profit', label: 'Profit', p }]} selected="balanced" now={p0} reduceC={85} />
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { Goal } from './prefs.svelte';
   import { frontier, type BenchPoint } from './tune.svelte';
-  import { hashNum } from './shared';
+  import { hashNum, joinMeta } from './shared';
 
   interface Props {
     points: BenchPoint[];
@@ -78,6 +79,23 @@
     const anchor = px < PAD.l + 40 ? 'start' : px > w - PAD.r - 40 ? 'end' : 'middle';
     return { px, py: y(p.hash) - 12, anchor };
   }
+  // When "Now" moves (a goal was applied) draw a fading trail from the old spot and a landing ripple,
+  // so the eye follows the ring travelling to the chosen point.
+  let trail = $state<{ x1: number; y1: number; x2: number; y2: number; k: number } | null>(null);
+  let prevNow: BenchPoint | null = null;
+  let trailK = 0;
+  $effect(() => {
+    const n = now;
+    const p = prevNow;
+    prevNow = n;
+    if (!n || !p || p.intensity === n.intensity) return;
+    const k = ++trailK;
+    untrack(() => (trail = { x1: x(p.temp), y1: y(p.hash), x2: x(n.temp), y2: y(n.hash), k }));
+    setTimeout(() => {
+      if (trailK === k) trail = null;
+    }, 1500);
+  });
+
   const aria = $derived(
     `Hashrate versus GPU temperature, ${points.length} measured settings` +
       (sel ? `; ${selected} goal at ${Math.round(sel.temp)} degrees and ${hashNum(sel.hash, unit)} ${unit}` : ''),
@@ -114,8 +132,16 @@
     {/each}
 
     <!-- now -->
+    {#if trail}
+      {#key trail.k}
+        <line class="trail" x1={trail.x1} y1={trail.y1} x2={trail.x2} y2={trail.y2} />
+        <g style="transform:translate({trail.x2}px,{trail.y2}px)">
+          <circle class="land" r="7.5" />
+        </g>
+      {/key}
+    {/if}
     {#if now}
-      <g style="transform:translate({x(now.temp)}px,{y(now.hash)}px)">
+      <g class="nowg" style="transform:translate({x(now.temp)}px,{y(now.hash)}px)">
         <circle class="now" r="7.5" />
       </g>
     {/if}
@@ -135,7 +161,7 @@
       >
         <circle class="hit" cx={lp.px} cy={y(mk.p.hash)} r="18" />
         <circle class="gdot" cx={lp.px} cy={y(mk.p.hash)} r="5" />
-        <text class="gl" x={lp.px} y={lp.py} text-anchor={lp.anchor}>{mk.labels.join(' · ')}</text>
+        <text class="gl" x={lp.px} y={lp.py} text-anchor={lp.anchor}>{joinMeta(...mk.labels)}</text>
       </g>
     {/each}
 
@@ -223,6 +249,42 @@
     stroke-width: 1.5;
     stroke-dasharray: 2.5 2.5;
   }
+  .nowg {
+    transition: transform 0.8s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .trail {
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-dasharray: 3 4;
+    animation: fadeout 1.2s ease-out both;
+  }
+  .land {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: land 0.9s 0.55s ease-out both;
+  }
+  @keyframes fadeout {
+    from {
+      opacity: 0.9;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+  @keyframes land {
+    from {
+      transform: scale(0.6);
+      opacity: 0.6;
+    }
+    to {
+      transform: scale(2.4);
+      opacity: 0;
+    }
+  }
   .mk {
     cursor: pointer;
     outline: none;
@@ -283,6 +345,11 @@
   }
   :global([data-motion='reduce']) .pt,
   :global([data-motion='reduce']) .pulse {
+    animation: none;
+  }
+  :global([data-motion='reduce']) .trail,
+  :global([data-motion='reduce']) .land {
+    display: none;
     animation: none;
   }
 </style>

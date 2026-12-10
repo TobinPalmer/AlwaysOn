@@ -51,11 +51,26 @@ const full = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: 'numer
 export const logTimeFull = (ts: number) => full.format(ts);
 
 const p2 = (n: number) => String(n).padStart(2, '0');
-/** "12:41" (mm:ss) — compact gutter timestamp. */
+/** "19:12:41" (HH:MM:SS, 24 h, fixed width) — gutter timestamp; bursts land within one minute. */
 export const logClock = (ts: number) => {
   const d = new Date(ts);
-  return `${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+  return `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
 };
+
+/**
+ * Deep-link target for `#/miner/log?ts=<ms>&q=<text>`: the row closest in time to `ts` (± 2 min),
+ * preferring rows whose text contains `q`; with only `q`, the newest row containing it.
+ */
+export function findJumpTarget<R extends { ts: number; line: string }>(rows: R[], ts: number | null, q: string): R | null {
+  const ql = q.trim().toLowerCase();
+  const hits = ql ? rows.filter((r) => r.line.toLowerCase().includes(ql)) : rows;
+  const pool = ts != null && ql && !hits.length ? rows : hits;
+  if (!pool.length) return null;
+  if (ts == null) return pool[pool.length - 1];
+  let best: R | null = null;
+  for (const r of pool) if (!best || Math.abs(r.ts - ts) < Math.abs(best.ts - ts)) best = r;
+  return best && Math.abs(best.ts - ts) <= 120e3 ? best : null;
+}
 
 /** BzMiner's "new job #… from host:port …" chatter — collapsed into runs on the Log page. */
 export const NEW_JOB = /^new job\b/i;

@@ -31,7 +31,7 @@ export function explorerOf(c: EarningsCoinExt): { name: string; url: (tx: string
 
 // ------------------------------------------------------------------------------------ prices
 
-/** `GET /miner/prices?range=24h` (backend gap; mocked) */
+/** `GET /miner/prices?range=24h|7d|all` (backend gap; mocked). `all` = daily closes since the first payout. */
 export interface PriceSeries {
   price_usd: number | null;
   change_pct: number | null;
@@ -55,6 +55,33 @@ export interface LegacyPreview {
   new_history_points: number | null;
   first_ms?: number | null;
   last_ms?: number | null;
+}
+
+// ------------------------------------------------------------------------------------ time of use
+
+/** Time-of-use window (same shape as configStore's `TouRate`). */
+export interface Tou {
+  from: string;
+  to: string;
+  price: number;
+}
+const hm = (s: string) => {
+  const [h, m] = s.split(':').map(Number);
+  return (h || 0) * 60 + (m || 0);
+};
+export const touContains = (r: Tou, m: number) => {
+  const a = hm(r.from);
+  const b = hm(r.to);
+  return a === b ? false : a < b ? m >= a && m < b : m >= a || m < b;
+};
+/** Price at minute-of-day `m`: first matching window wins, else the standard rate. */
+export const touRateAt = (rates: Tou[], standard: number, m: number) => rates.find((r) => touContains(r, m))?.price ?? standard;
+/** 24-hour average price (the miner runs around the clock, so each minute weighs the same). */
+export function touAverage(rates: Tou[], standard: number): number {
+  if (!rates.length) return standard;
+  let s = 0;
+  for (let m = 0; m < 1440; m += 5) s += touRateAt(rates, standard, m);
+  return s / 288;
 }
 
 // ------------------------------------------------------------------------------------ daily
@@ -211,25 +238,74 @@ const isoDay = (ms: number) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
 
-export function payoutsCsv(coins: EarningsCoinExt[]): { csv: string; count: number } {
-  const rows: unknown[][] = [['Date (UTC)', 'Coin', 'Amount', 'Fee', 'Price USD (today)', 'Value USD (today)', 'Transaction ID', 'Explorer']];
+/**
+ * Price closest to `ms` from a `[ts, usd][]` series (sorted ascending), or null when the nearest
+ * sample is further than `tolMs` away (no history covering that moment).
+ */
+export function priceAt(points: [number, number][] | undefined, ms: number, tolMs = 36 * 3600e3): number | null {
+  if (!points?.length) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid][0] < ms) lo = mid + 1;
+    else hi = mid;
+  }
+  const cands = [points[lo], points[lo - 1]].filter(Boolean) as [number, number][];
+  const best = cands.reduce((a, b) => (Math.abs(b[0] - ms) < Math.abs(a[0] - ms) ? b : a));
+  return Math.abs(best[0] - ms) <= tolMs ? best[1] : null;
+}
+
+/**
+ * Tax export: one row per payout with its USD value *at receipt* (payment time × the price then,
+ * from `/miner/prices?range=all`). Without history for that moment the current price is used and
+ * the row is flagged as an estimate.
+ */
+export function payoutsCsv(coins: EarningsCoinExt[], history?: Record<string, PriceSeries> | null): { csv: string; count: number; estimated: number } {
+  const rows: unknown[][] = [['Date (UTC)', 'Coin', 'Amount', 'Fee', 'Price USD at receipt', 'Value USD at receipt', 'Price source', 'Transaction ID', 'Explorer']];
   const all: { c: EarningsCoinExt; p: MinerPayment }[] = [];
   for (const c of coins) for (const p of c.account?.payments ?? []) all.push({ c, p });
   all.sort((a, b) => b.p.ts - a.p.ts);
+  let estimated = 0;
   for (const { c, p } of all) {
     const ex = explorerOf(c);
+    const then = priceAt(history?.[c.id]?.points, p.ts * 1000);
+    const price = then ?? c.price_usd;
+    const source = then != null ? 'Historical (at receipt)' : price != null ? 'Estimate (current price)' : 'Unavailable';
+    if (then == null) estimated++;
     rows.push([
       new Date(p.ts * 1000).toISOString().replace('.000Z', 'Z'),
       c.symbol,
       p.amount,
       p.fee,
-      c.price_usd ?? '',
-      c.price_usd != null ? (p.amount * c.price_usd).toFixed(2) : '',
+      price ?? '',
+      price != null ? (p.amount * price).toFixed(2) : '',
+      source,
       p.tx,
       ex ? ex.url(p.tx) : '',
     ]);
   }
-  return { csv: toCsv(rows), count: all.length };
+  return { csv: toCsv(rows), count: all.length, estimated };
+}
+
+// ------------------------------------------------------------------------------------ last known prices
+
+/** Last price seen per coin (localStorage), shown with its timestamp when the market feed is down. */
+export type KnownPrices = Record<string, { usd: number; ms: number }>;
+const KNOWN_KEY = 'ao.miner.lastPrices';
+export function readKnown(): KnownPrices {
+  try {
+    return JSON.parse(localStorage.getItem(KNOWN_KEY) ?? '{}') as KnownPrices;
+  } catch {
+    return {};
+  }
+}
+export function writeKnown(k: KnownPrices) {
+  try {
+    localStorage.setItem(KNOWN_KEY, JSON.stringify(k));
+  } catch {
+    /* private mode */
+  }
 }
 
 export function dailyCsv(bars: DayBar[]): string {

@@ -596,7 +596,8 @@
     const r = wrap!.getBoundingClientRect();
     return Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, plotW)));
   }
-  function setScrub(f: number | null) {
+  /** `buzz`: a selection haptic when the scrub engages and a tick per sample step (touch / keys, not mouse hover) */
+  function setScrub(f: number | null, buzz = true) {
     if (f == null) {
       if (scrub != null) scrub = null;
       active = false;
@@ -605,7 +606,7 @@
     const i = idxOf(f);
     const snapped = fOfIdx(i);
     if (scrub == null || idxOf(scrub) !== i) {
-      if (scrub != null) haptic('tick');
+      if (buzz) haptic(scrub == null || !active ? 'select' : 'tick');
       scrub = snapped;
     }
     active = true;
@@ -622,7 +623,7 @@
     if (n < 2) return;
     if (e.pointerType === 'mouse') {
       if (e.clientX - wrap!.getBoundingClientRect().left > plotW) return setScrub(null);
-      return setScrub(fracAt(e.clientX));
+      return setScrub(fracAt(e.clientX), false);
     }
     if (e.pointerId !== pid) return;
     if (!decided) {

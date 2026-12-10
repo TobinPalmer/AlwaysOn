@@ -4,15 +4,16 @@
 // result on this device. Plus a "Watching results" check after applying a point, and a compact
 // history digest for the AI.
 //
-//   bench.start(cfg, coin, unit)   sweep (≈60 s per step; ≈5 s per step against the mock agent)
+//   bench.start(cfg, coin, unit)   agent-side sweep (POST /miner/benchmark, polled — the phone can lock);
+//                                  falls back to a sweep driven from this page on older agents
+//   bench.resume()                 re-attach to a sweep the agent is running (page open)
 //   bench.cancel()                 stop and put the original intensity back
 //   recommend(result, goal, econ)  pick the measured point for a goal
 //   watch.begin({...})             compare projection vs actual over 10 min (30 s on the mock)
 //
-// Server-side benchmarking (so the phone can sleep) and power-limit sweeps need agent support —
-// see the report (backend gaps).
+// The benchmark endpoints and power-limit sweeps need agent support — see the report (backend gaps).
 
-import { api } from '$lib/core/api';
+import { api, ApiError } from '$lib/core/api';
 import { on } from '$lib/core/live.svelte';
 import { transport } from '$lib/core/transport';
 import type { MinerConfig, MinerConfigSaved, MinerHistory, MinerStatus } from '$lib/types/miner';
@@ -40,7 +41,14 @@ export interface BenchResult {
   powerLimit: number | null;
   points: BenchPoint[];
   quick: boolean;
+  /** GPU driver the sweep ran on (agent field `gpu.driver_version`, backend gap) */
+  driver?: string | null;
+  /** measured by the agent (POST /miner/benchmark) rather than driven from this phone */
+  agent?: boolean;
 }
+
+/** `MinerStatus.gpu.driver_version` — not in the typed API yet (backend gap), so read it loosely. */
+export const driverOf = (m: MinerStatus | null | undefined): string | null => (m?.gpu as { driver_version?: string | null } | undefined)?.driver_version ?? null;
 
 export interface Econ {
   /** USD/day per H/s at today's price */
@@ -138,6 +146,33 @@ function sampleOf(d: MinerStatus | undefined | null, coin: string): Sample | nul
 export type BenchPhase = 'idle' | 'running' | 'done' | 'error' | 'cancelled';
 export type BenchStage = 'applying' | 'settling' | 'measuring' | 'restoring';
 
+/** GET /miner/benchmark (backend gap — see the report for the full shape). */
+interface AgentJob {
+  id?: string;
+  state: 'idle' | 'running' | 'done' | 'error' | 'cancelled';
+  coin?: string;
+  unit?: string;
+  steps?: number[];
+  idx?: number;
+  stage?: BenchStage;
+  stage_started_ms?: number;
+  stage_ends_ms?: number;
+  started_ms?: number;
+  finished_ms?: number | null;
+  baseline?: number;
+  perf_mode?: string | null;
+  power_limit_w?: number | null;
+  driver_version?: string | null;
+  points?: { intensity: number; hashrate: number; temp_c: number; power_w: number; fan_pct: number | null; hotspot_c: number | null; throttled: boolean; samples: number }[];
+  error?: string | null;
+}
+
+/** The agent doesn't have the endpoint (older build) → drive the sweep from the phone instead. */
+const missing = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501 || e.code === 'not_found' || e.code === 'unsupported');
+
+const toPoints = (j: AgentJob): BenchPoint[] =>
+  (j.points ?? []).map((p) => ({ intensity: p.intensity, hash: p.hashrate, temp: p.temp_c, power: p.power_w, fan: p.fan_pct, hotspot: p.hotspot_c, throttled: p.throttled, samples: p.samples }));
+
 class Bench {
   phase = $state<BenchPhase>('idle');
   steps = $state<number[]>([]);
@@ -150,11 +185,25 @@ class Bench {
   live = $state.raw<MinerStatus | null>(null);
   error = $state<string | null>(null);
   coin = $state('');
+  /** the sweep runs on the PC — safe to lock the phone or leave the page */
+  agent = $state(false);
   result = $state<BenchResult | null>(read<BenchResult>(BENCH_KEY));
   #ctl: AbortController | null = null;
+  #follow: ReturnType<typeof setTimeout> | undefined;
+  #unit = '';
+  #listeners = new Set<(r: BenchResult | null, phase: BenchPhase) => void>();
 
   get running() {
     return this.phase === 'running';
+  }
+
+  /** Called once when a run ends (done / error / cancelled) — for the toast + haptic. */
+  onFinish(fn: (r: BenchResult | null, phase: BenchPhase) => void) {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  }
+  #finished(phase: BenchPhase) {
+    for (const fn of this.#listeners) fn(this.result, phase);
   }
 
   /** Total expected duration (ms) — used for the "≈ 6 min" label and the ETA. */
@@ -169,10 +218,132 @@ class Bench {
   }
 
   cancel() {
+    if (this.agent && this.running) {
+      clearTimeout(this.#follow);
+      this.stage = 'restoring';
+      api
+        .del('/miner/benchmark')
+        .catch(() => {})
+        .finally(() => {
+          this.phase = 'cancelled';
+          this.#finished('cancelled');
+        });
+      return;
+    }
     this.#ctl?.abort();
   }
 
-  async start(cfg: MinerConfig, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[] } = {}) {
+  /** Re-attach to a sweep the agent is (or was) running — call when the page opens. */
+  async resume() {
+    if (this.running) return;
+    try {
+      const j = await api.get<AgentJob>('/miner/benchmark', { retries: 0 });
+      if (j.state === 'running') {
+        this.agent = true;
+        this.#apply(j);
+        this.phase = 'running';
+        this.#poll();
+      } else if (j.state === 'done' && j.finished_ms && j.points?.length && (!this.result || this.result.at < j.finished_ms)) {
+        // finished while the app was closed
+        this.#apply(j);
+        this.#store(j);
+        this.phase = 'done';
+      }
+    } catch {
+      /* older agent or offline — nothing to resume */
+    }
+  }
+
+  async start(cfg: MinerConfig, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[]; goal?: string; demoSkip?: number } = {}) {
+    if (this.running) return;
+    this.#unit = unit;
+    Object.assign(this, { phase: 'running', steps: sweepFor(cfg.coins[coin]?.gpu_intensity ?? 0), idx: 0, points: [], error: null, coin, startedAt: Date.now(), stage: 'applying', stageStart: Date.now(), stageEnd: Date.now() + 2500 });
+    try {
+      await api.post<{ id: string }>('/miner/benchmark', { coin, goal: opts.goal, ...(opts.demoSkip ? { _demo_skip: opts.demoSkip } : {}) }, { retries: 0 });
+      this.agent = true;
+      await this.#pollOnce();
+      this.#poll();
+    } catch (e) {
+      if (missing(e)) {
+        this.agent = false;
+        this.phase = 'idle';
+        return this.#client(cfg, coin, unit, opts);
+      }
+      this.phase = 'error';
+      this.error = (e as Error).message;
+      this.#finished('error');
+    }
+  }
+
+  #apply(j: AgentJob) {
+    if (j.coin) this.coin = j.coin;
+    if (j.unit) this.#unit = j.unit;
+    if (j.steps) this.steps = j.steps;
+    this.idx = Math.max(0, j.idx ?? 0);
+    if (j.stage) this.stage = j.stage;
+    if (j.stage_started_ms) this.stageStart = j.stage_started_ms;
+    if (j.stage_ends_ms) this.stageEnd = j.stage_ends_ms;
+    if (j.started_ms) this.startedAt = j.started_ms;
+    this.points = toPoints(j);
+  }
+
+  #store(j: AgentJob) {
+    this.save({ coin: j.coin ?? this.coin, unit: j.unit ?? this.#unit, at: j.finished_ms ?? Date.now(), baseline: j.baseline ?? 0, perfMode: j.perf_mode ?? null, powerLimit: j.power_limit_w ?? null, points: toPoints(j), quick: isQuick(), driver: j.driver_version ?? null, agent: true });
+  }
+
+  #fails = 0;
+  async #pollOnce() {
+    const j = await api.get<AgentJob>('/miner/benchmark', { retries: 0 });
+    this.#fails = 0;
+    if (!this.running) return;
+    // live readout for the card while the PC sweeps (non-blocking)
+    api.get<MinerStatus>('/miner', { retries: 0 }).then((d) => this.running && (this.live = d)).catch(() => {});
+    this.#apply(j);
+    if (j.state === 'running') return;
+    clearTimeout(this.#follow);
+    if (j.state === 'done') {
+      this.#store(j);
+      this.phase = 'done';
+    } else if (j.state === 'cancelled' || j.state === 'idle') {
+      this.phase = 'cancelled';
+    } else {
+      this.phase = 'error';
+      this.error = j.error ?? 'The benchmark stopped on the PC';
+    }
+    this.#finished(this.phase);
+  }
+
+  /** Follow the agent's job. Timers pause while the phone is locked; the sweep doesn't — we catch up. */
+  #poll() {
+    clearTimeout(this.#follow);
+    const every = isQuick() ? 1000 : 3000;
+    const loop = () => {
+      this.#follow = setTimeout(async () => {
+        try {
+          await this.#pollOnce();
+        } catch {
+          if (++this.#fails >= 20) {
+            this.phase = 'error';
+            this.error = 'Lost touch with the PC — the benchmark may still finish there. Open this page again to check.';
+            this.#finished('error');
+            return;
+          }
+        }
+        if (this.running) loop();
+      }, every);
+    };
+    loop();
+    if (typeof document !== 'undefined' && !this.#vis) {
+      this.#vis = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.running && this.agent) this.#pollOnce().catch(() => {});
+      });
+    }
+  }
+  #vis = false;
+
+  /** Fallback for agents without POST /miner/benchmark: drive the sweep from this page. */
+  async #client(cfg: MinerConfig, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[] } = {}) {
     if (this.running) return;
     const ctl = (this.#ctl = new AbortController());
     const { signal } = ctl;
@@ -261,7 +432,7 @@ class Bench {
           },
         ];
       }
-      this.save({ coin, unit, at: Date.now(), baseline, perfMode: opts.perfMode ?? null, powerLimit: opts.powerLimit ?? null, points: this.points, quick });
+      this.save({ coin, unit, at: Date.now(), baseline, perfMode: opts.perfMode ?? null, powerLimit: opts.powerLimit ?? null, points: this.points, quick, driver: driverOf(this.live), agent: false });
       this.phase = 'done';
     } catch (e) {
       measuring = false;
@@ -283,6 +454,7 @@ class Bench {
         }
       }
       if (this.#ctl === ctl) this.#ctl = null;
+      if (this.phase !== 'running') this.#finished(this.phase);
     }
   }
 }

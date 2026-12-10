@@ -18,7 +18,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
-  import { api } from '$lib/core/api';
+  import { api, ApiError } from '$lib/core/api';
   import { topic } from '$lib/core/live.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -34,8 +34,11 @@
   import AppPicker from './AppPicker.svelte';
   import AppTile from './AppTile.svelte';
   import { minerCfg, type MinerConfigX } from './configStore.svelte';
-  import { suggestWindow } from './ruleSuggest';
-  import { DAYS, daysText, hmText, coinColor, holdIcon, holdText, minToHm } from './shared';
+  import { suggestWindow, allowedMask } from './ruleSuggest';
+  import { DAYS, daysText, hmText, coinColor, holdIcon, holdText, minToHm, joinMeta } from './shared';
+  import { loadInstalled, appOf, appName, appIcon } from './apps.svelte';
+  import { walletError, walletHint, poolError } from './wallet';
+  import WalletScan from './WalletScan.svelte';
 
   let { params }: PageProps = $props();
 
@@ -164,6 +167,13 @@
   const suggestion = $derived(hist && cfg ? suggestWindow(hist, cfg.rules.enabled ? cfg.rules.windows : []) : null);
   const showSuggest = $derived(!!suggestion && dismissed !== `${suggestion.from}-${suggestion.to}`);
   const spanText = (from: string, to: string) => `${hmText(from)}–${hmText(to)}`;
+  // 24 h preview: today's schedule with how often mining stopped, and the schedule after the change
+  const strip = $derived.by(() => {
+    if (!suggestion || !cfg) return null;
+    const before = allowedMask(cfg.rules.enabled ? cfg.rules.windows : []);
+    const after = allowedMask(suggestion.windows);
+    return before.map((on, i) => ({ on, after: after[i], off: suggestion.profile[i] ?? 0, skip: on && !after[i] }));
+  });
   function applySuggestion() {
     if (!cfg || !suggestion) return;
     const prev = { enabled: cfg.rules.enabled, windows: $state.snapshot(cfg.rules.windows) as MinerScheduleWindow[] };
@@ -187,26 +197,16 @@
     localStorage.setItem(DISMISS_KEY, dismissed);
   }
 
-  // ----- pause-for apps
-  interface InstalledApp {
-    name: string;
-    exe: string;
-    source: string;
-    icon_url: string | null;
-  }
+  // ----- pause-for apps (names + icons from GET /apps/installed, shared with the picker)
   let pickerOpen = $state(false);
-  let installed = $state<Record<string, InstalledApp>>({});
   $effect(() => {
-    // names + icons for the list (backend gap: GET /apps/installed?kind=game)
-    api
-      .get<{ apps: InstalledApp[] }>('/apps/installed', { query: { kind: 'game' } })
-      .then((r) => (installed = Object.fromEntries(r.apps.map((a) => [a.exe.toLowerCase(), a]))))
-      .catch(() => {});
+    loadInstalled();
   });
-  const SRC: Record<string, string> = { steam: 'Steam', xbox: 'Xbox', epic: 'Epic Games' };
-  const appOf = (exe: string) => installed[exe.toLowerCase()];
-  const appName = (exe: string) => appOf(exe)?.name ?? exe.replace(/\.exe$/i, '').replace(/^./, (ch) => ch.toUpperCase());
-  const appSub = (exe: string) => (appOf(exe) ? `${SRC[appOf(exe).source] ?? 'Game'} · ${exe}` : exe);
+  const SRC: Record<string, string> = { steam: 'Steam', xbox: 'Xbox', epic: 'Epic Games', gog: 'GOG', battlenet: 'Battle.net', ea: 'EA app', ubisoft: 'Ubisoft Connect' };
+  const appSub = (exe: string) => {
+    const a = appOf(exe);
+    return a ? joinMeta(SRC[a.source] ?? 'Game', exe) : exe;
+  };
   function setApp(exe: string, on: boolean) {
     if (!cfg) return;
     const lc = exe.toLowerCase();
@@ -230,33 +230,82 @@
   let coinOpen = $state(false);
   let coinId = $state<string>('prl');
   let reveal = $state(false);
-  let drafts = $state({ wallet: '', pool: '', worker: '' });
+  type Field = 'wallet' | 'pool' | 'worker' | 'backup';
+  let drafts = $state<Record<Field, string>>({ wallet: '', pool: '', worker: '', backup: '' });
+  let errs = $state<Partial<Record<Field, string | null>>>({});
+  let scanOpen = $state(false);
   function openCoin(id: string) {
     if (!cfg) return;
     coinId = id;
     reveal = false;
     const c = cfg.coins[id];
-    drafts = { wallet: c.wallet, pool: c.pool, worker: c.worker };
+    drafts = { wallet: c.wallet, pool: c.pool, worker: c.worker, backup: c.backup_pool ?? '' };
+    errs = {};
+    tests = {};
     coinOpen = true;
   }
   const cc = $derived(cfg?.coins[coinId]);
-  function commitField(k: 'wallet' | 'pool' | 'worker') {
+  const savedOf = (k: Field) => (k === 'backup' ? (cfg?.coins[coinId].backup_pool ?? '') : (cfg?.coins[coinId][k] ?? ''));
+  function fieldError(k: Field, v: string): string | null {
+    if (k === 'wallet') return walletError(coinId, v);
+    if (k === 'pool') return v ? poolError(v) : 'A pool address is required.';
+    if (k === 'backup') return v && v === drafts.pool.trim() ? 'Use a different pool than the main one.' : poolError(v);
+    if (!v) return 'A worker name is required.';
+    return /[\s"'\\]/.test(v) ? 'Use letters, numbers, dashes or dots only.' : null;
+  }
+  function commitField(k: Field) {
     if (!cfg) return;
     const v = drafts[k].trim();
-    if (v === cfg.coins[coinId][k]) return;
-    if (k === 'pool' && !/^stratum(\+(tcp|ssl))?:\/\/[^\s:/]+:\d+$/.test(v)) {
-      toast.warning('Pool should look like stratum+tcp://host:port');
-      drafts.pool = cfg.coins[coinId].pool;
+    const err = fieldError(k, v);
+    errs[k] = err;
+    if (err) {
+      haptic('error');
       return;
     }
-    if ((k === 'worker' && !v) || /[\s"'\\]/.test(v)) {
-      toast.warning(`That ${k} has characters BzMiner can't use`);
-      drafts[k] = cfg.coins[coinId][k];
-      return;
-    }
+    if (v === savedOf(k)) return;
     const id = coinId;
-    save((c) => (c.coins[id][k] = v));
+    if (k === 'backup') save((c) => (v ? (c.coins[id].backup_pool = v) : delete c.coins[id].backup_pool));
+    else save((c) => (c.coins[id][k] = v));
+    if (k === 'pool' || k === 'backup') tests[k] = undefined;
   }
+  function onScanned(addr: string) {
+    drafts.wallet = addr;
+    reveal = true;
+    haptic('success');
+    commitField('wallet');
+  }
+
+  // pool reachability (backend gap: POST /miner/pool/test {url} → {ok, latency_ms, error?})
+  type PoolTest = { state: 'testing' | 'ok' | 'fail'; ms?: number | null; tls?: boolean; error?: string | null };
+  let tests = $state<Partial<Record<'pool' | 'backup', PoolTest>>>({});
+  let testGone = $state(false);
+  async function testPool(k: 'pool' | 'backup') {
+    const url = drafts[k].trim();
+    const err = fieldError(k, url) ?? (url ? null : 'Enter a pool address first.');
+    if (err) {
+      errs[k] = err;
+      haptic('error');
+      return;
+    }
+    haptic('light');
+    tests[k] = { state: 'testing' };
+    try {
+      const r = await api.post<{ ok: boolean; latency_ms: number | null; tls?: boolean; error?: string | null }>('/miner/pool/test', { url }, { retries: 0 });
+      tests[k] = { state: r.ok ? 'ok' : 'fail', ms: r.latency_ms, tls: r.tls, error: r.error };
+      haptic(r.ok ? 'success' : 'warning');
+    } catch (e) {
+      if (e instanceof ApiError && [404, 405, 501].includes(e.status)) {
+        testGone = true;
+        tests[k] = undefined;
+        toast.show('Testing pools needs a newer agent on your PC', { icon: 'info' });
+        return;
+      }
+      tests[k] = { state: 'fail', error: e instanceof Error ? e.message : 'Couldn’t reach your PC' };
+      haptic('error');
+    }
+  }
+  const testText = (t: PoolTest) =>
+    t.state === 'testing' ? 'Connecting…' : t.state === 'ok' ? joinMeta('Connected', t.ms != null ? `${t.ms} ms` : null, t.tls ? 'TLS' : null) : (t.error ?? 'Couldn’t connect');
   const masked = (w: string) => (w.length > 14 ? `${w.slice(0, 6)}••••••${w.slice(-6)}` : w ? '••••••' : '');
   function setCoinEnabled(id: string, v: boolean) {
     haptic('select');
@@ -273,6 +322,7 @@
   const g = $derived(st.value?.gpu);
   const unsupported = $derived(caps.known && !caps.has('miner'));
   const deg = (v: number) => `${v}°`;
+  let thermalHelp = $state(false);
   const secs = (v: number) => (v >= 120 ? duration(v, 2) : `${v}s`);
 </script>
 
@@ -316,7 +366,7 @@
       <!-- ============================================================ rules -->
       <section id="sec-rules">
         <ListGroup header="When to Mine" footer={cfg.rules.enabled ? 'Mining pauses on its own when any rule says no, and resumes after the delay once they all say yes.' : 'Turn on to mine only on a schedule, when idle, on AC power or when no game is running.'}>
-          <ListRow title="Use Rules" icon="calendar" iconTint="bad" chevron={false}>
+          <ListRow title="Use Rules" icon="calendar" iconTint="accent" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.enabled} label="Use rules" onchange={(v) => save((c) => (c.rules.enabled = v))} />{/snippet}
           </ListRow>
           {#if cfg.rules.enabled}
@@ -350,10 +400,29 @@
         <div class="suggest" role="note">
           <span class="sicon"><Icon name="sparkle" size={18} stroke={2} /></span>
           <div class="stext">
-            <p class="stitle">Mining keeps stopping {spanText(suggestion.from, suggestion.to)}</p>
-            <p class="sbody">On {suggestion.days} of the last {suggestion.total} days — probably while you game. Leave that time out of the schedule so it stops getting in your way?</p>
+            <p class="stitle">Mining keeps stopping <span class="nw">{spanText(suggestion.from, suggestion.to)}</span></p>
+            <p class="sbody">It stopped then on {suggestion.days} of the last {suggestion.total} days — most likely while you game.</p>
+            {#if strip}
+              <div class="strips" role="img" aria-label={`Schedule preview: mining would skip ${spanText(suggestion.from, suggestion.to)} every day`}>
+                <span class="slab">Now</span>
+                <div class="strip">
+                  {#each strip as c, i (i)}<span class="cell" class:on={c.on} class:stop={c.on && c.off >= 0.3} style="--o:{Math.max(0.25, c.off)}"></span>{/each}
+                </div>
+                <span class="slab">After</span>
+                <div class="strip">
+                  {#each strip as c, i (i)}<span class="cell" class:on={c.after} class:skip={c.skip}></span>{/each}
+                </div>
+                <span></span>
+                <div class="hours" aria-hidden="true"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
+              </div>
+              <div class="skeys" aria-hidden="true">
+                <span><i class="k on"></i>Mining</span>
+                <span><i class="k stop"></i>Often stopped</span>
+                <span><i class="k skip"></i>Skipped</span>
+              </div>
+            {/if}
             <div class="sacts">
-              <Button size="sm" variant="filled" icon="plus" onclick={applySuggestion}>Skip {spanText(suggestion.from, suggestion.to)}</Button>
+              <Button size="sm" variant="filled" icon="check" onclick={applySuggestion}>Update Schedule</Button>
               <Button size="sm" variant="plain" onclick={dismissSuggestion}>Not Now</Button>
             </div>
           </div>
@@ -361,22 +430,22 @@
       {/if}
 
       {#if cfg.rules.enabled}
-        <ListGroup>
-          <ListRow title="Only When Idle" subtitle="Pause while you're using the PC" icon="moon" iconTint="cool" chevron={false}>
+        <ListGroup footer={`Idle means no mouse or keyboard input. GPU Limit pauses mining while other apps push the GPU past that load. Resume Delay waits ${secs(cfg.rules.resume_delay_seconds)} after every rule says yes.`}>
+          <ListRow title="Only When Idle" icon="moon" iconTint="cool" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.require_idle} label="Only when idle" onchange={(v) => save((c) => (c.rules.require_idle = v))} />{/snippet}
           </ListRow>
           {#if cfg.rules.require_idle}
-            <ListRow title="Idle For" subtitle="No mouse or keyboard input" icon="clock" iconTint="neutral" chevron={false}>
+            <ListRow title="Idle For" icon="clock" iconTint="neutral" chevron={false}>
               {#snippet accessory()}<NumStep label="Idle minutes" value={cfg!.rules.idle_minutes} min={1} max={120} format={(v) => `${v} min`} onchange={(v) => save((c) => (c.rules.idle_minutes = v), 600)} />{/snippet}
             </ListRow>
           {/if}
-          <ListRow title="Plugged In Only" subtitle="Pause on battery" icon="battery-charging" iconTint="good" chevron={false}>
+          <ListRow title="Plugged In Only" icon="battery-charging" iconTint="good" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.require_ac_power} label="Plugged in only" onchange={(v) => save((c) => (c.rules.require_ac_power = v))} />{/snippet}
           </ListRow>
-          <ListRow title="Pause When GPU Busy" subtitle={cfg.rules.gpu_busy_pct ? 'Other apps above this load' : 'Off'} icon="gpu" iconTint="accent" chevron={false}>
+          <ListRow title="GPU Limit" icon="gpu" iconTint="accent" chevron={false}>
             {#snippet accessory()}<NumStep label="GPU busy threshold" value={cfg!.rules.gpu_busy_pct} min={0} max={95} step={5} format={(v) => (v ? `${v}%` : 'Off')} onchange={(v) => save((c) => (c.rules.gpu_busy_pct = v), 600)} />{/snippet}
           </ListRow>
-          <ListRow title="Resume Delay" subtitle="After every rule says yes" icon="history" iconTint="neutral" chevron={false}>
+          <ListRow title="Resume Delay" icon="history" iconTint="neutral" chevron={false}>
             {#snippet accessory()}<NumStep label="Resume delay" value={cfg!.rules.resume_delay_seconds} min={0} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.rules.resume_delay_seconds = v), 600)} />{/snippet}
           </ListRow>
         </ListGroup>
@@ -386,7 +455,7 @@
             {#each cfg.rules.pause_processes as p (p)}
               <ContextMenu items={[{ label: 'Remove', icon: 'trash', destructive: true, run: () => removeApp(p) }]}>
                 <ListRow title={appName(p)} subtitle={appSub(p)} chevron={false}>
-                  {#snippet leading()}<AppTile name={p} src={appOf(p)?.icon_url} size={30} />{/snippet}
+                  {#snippet leading()}<AppTile name={p} src={appIcon(p)} size={30} />{/snippet}
                   {#snippet accessory()}
                     <button class="rm press" aria-label="Remove {appName(p)}" onclick={() => removeApp(p)}><span><Icon name="close" size={12} stroke={2.8} /></span></button>
                   {/snippet}
@@ -400,7 +469,7 @@
 
       <!-- ============================================================ thermal -->
       <section id="sec-thermal">
-        <ListGroup header="Thermal Guard" footer={`Above "ease off" for ${cfg.thermal.sustain_seconds}s the guard duty-cycles mining; at "stop" it pauses for ${secs(cfg.thermal.cooldown_seconds)} and resumes once ${cfg.thermal.resume_margin_c}° cooler. Drag the marks on the bar or use the steppers.`}>
+        <ListGroup header="Thermal Guard">
           <ListRow title="Thermal Guard" icon="shield" iconTint="good" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.thermal.enabled} label="Thermal guard" onchange={(v) => save((c) => (c.thermal.enabled = v))} />{/snippet}
           </ListRow>
@@ -421,16 +490,16 @@
                   })}
               />
             </div>
-            <ListRow title="GPU Eases Off At" icon="thermometer" iconTint="warn" chevron={false}>
+            <ListRow title="GPU Ease Off" icon="thermometer" iconTint="warn" chevron={false}>
               {#snippet accessory()}<NumStep label="GPU ease off temperature" value={cfg!.thermal.gpu_reduce_c} min={60} max={cfg!.thermal.gpu_stop_c - 1} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_reduce_c = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="GPU Stops At" icon="thermometer" iconTint="bad" chevron={false}>
+            <ListRow title="GPU Stop" icon="thermometer" iconTint="bad" chevron={false}>
               {#snippet accessory()}<NumStep label="GPU stop temperature" value={cfg!.thermal.gpu_stop_c} min={cfg!.thermal.gpu_reduce_c + 1} max={95} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_stop_c = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="CPU Eases Off At" icon="cpu" iconTint="warn" chevron={false}>
+            <ListRow title="CPU Ease Off" icon="cpu" iconTint="warn" chevron={false}>
               {#snippet accessory()}<NumStep label="CPU ease off temperature" value={cfg!.thermal.cpu_reduce_c} min={60} max={cfg!.thermal.cpu_stop_c - 1} format={deg} onchange={(v) => save((c) => (c.thermal.cpu_reduce_c = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="CPU Stops At" icon="cpu" iconTint="bad" chevron={false}>
+            <ListRow title="CPU Stop" icon="cpu" iconTint="bad" chevron={false}>
               {#snippet accessory()}<NumStep label="CPU stop temperature" value={cfg!.thermal.cpu_stop_c} min={cfg!.thermal.cpu_reduce_c + 1} max={100} format={deg} onchange={(v) => save((c) => (c.thermal.cpu_stop_c = v), 700)} />{/snippet}
             </ListRow>
             <ListRow title="Sustained For" icon="clock" iconTint="neutral" chevron={false}>
@@ -439,11 +508,15 @@
             <ListRow title="Cool-Down" icon="fan" iconTint="cool" chevron={false}>
               {#snippet accessory()}<NumStep label="Cooldown seconds" value={cfg!.thermal.cooldown_seconds} min={15} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.thermal.cooldown_seconds = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="Resume When Cooler By" icon="thermometer" iconTint="good" chevron={false}>
+            <ListRow title="Resume Margin" icon="thermometer" iconTint="good" chevron={false}>
               {#snippet accessory()}<NumStep label="Resume margin" value={cfg!.thermal.resume_margin_c} min={2} max={20} format={deg} onchange={(v) => save((c) => (c.thermal.resume_margin_c = v), 700)} />{/snippet}
             </ListRow>
           {/if}
         </ListGroup>
+        <p class="gfoot">
+          Eases off when hot, pauses at the stop mark, then resumes once cooler.
+          <button class="more press" onclick={() => { haptic('light'); thermalHelp = true; }}>Learn More</button>
+        </p>
       </section>
 
       <!-- ============================================================ power -->
@@ -472,7 +545,7 @@
             >
               <ListRow
                 title={coinName(id)}
-                subtitle={`${hostOf(c.pool)} · ${deviceOf(id).toUpperCase()}`}
+                subtitle={joinMeta(hostOf(c.pool), deviceOf(id).toUpperCase())}
                 value={!c.wallet ? 'No Wallet' : c.enabled ? 'On' : 'Off'}
                 icon="coin"
                 iconTint={id === 'prl' ? 'warn' : id === 'erg' ? 'good' : 'cool'}
@@ -534,23 +607,44 @@
         </ListRow>
       </ListGroup>
       <ListGroup header="Account" footer="Wallet addresses stay on your PC and are redacted from logs.">
-        <div class="frow">
+        <div class="frow" class:bad={!!errs.wallet}>
           <span>Wallet</span>
           {#if reveal}
-            <input class="mono" bind:value={drafts.wallet} onblur={() => commitField('wallet')} placeholder="Paste address" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            <input class="mono" bind:value={drafts.wallet} oninput={() => (errs.wallet = null)} onblur={() => commitField('wallet')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} placeholder={walletHint(coinId)} aria-label="Wallet address" aria-invalid={!!errs.wallet} autocapitalize="off" autocomplete="off" spellcheck="false" />
           {:else}
             <button class="masked mono" onclick={() => (reveal = true)}>{masked(cc.wallet) || 'Add wallet address'}</button>
           {/if}
-          <Button round size="sm" variant="plain" icon={reveal ? 'eye' : 'edit'} label={reveal ? 'Hide wallet' : 'Edit wallet'} onclick={() => (reveal = !reveal)} />
+          <Button round size="sm" variant="plain" icon="qr" label="Scan wallet QR code" onclick={() => { haptic('light'); scanOpen = true; }} />
+          <Button round size="sm" variant="plain" icon={reveal ? 'eye-off' : 'eye'} label={reveal ? 'Hide wallet' : 'Show wallet'} onclick={() => (reveal = !reveal)} />
         </div>
-        <label class="frow">
+        {#if errs.wallet}<p class="ferr" role="alert"><Icon name="warning" size={13} stroke={2.4} />{errs.wallet}</p>{/if}
+        <label class="frow" class:bad={!!errs.worker}>
           <span>Worker</span>
-          <input class="mono" bind:value={drafts.worker} onblur={() => commitField('worker')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} autocapitalize="off" autocomplete="off" spellcheck="false" />
+          <input class="mono" bind:value={drafts.worker} oninput={() => (errs.worker = null)} onblur={() => commitField('worker')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} aria-invalid={!!errs.worker} autocapitalize="off" autocomplete="off" spellcheck="false" />
         </label>
-        <label class="frow">
-          <span>Pool</span>
-          <input class="mono" bind:value={drafts.pool} onblur={() => commitField('pool')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" />
-        </label>
+        {#if errs.worker}<p class="ferr" role="alert"><Icon name="warning" size={13} stroke={2.4} />{errs.worker}</p>{/if}
+      </ListGroup>
+      <ListGroup header="Pool" footer={`If the main pool goes quiet for ${cfg.restart.disconnect_seconds}s, mining switches to the backup and you get a notification. It moves back once the main pool answers again.`}>
+        {#each [{ k: 'pool', label: 'Main', ph: 'stratum+tcp://host:port' }, { k: 'backup', label: 'Backup', ph: 'Optional' }] as const as f (f.k)}
+          {@const t = tests[f.k]}
+          <div class="prow" class:bad={!!errs[f.k]}>
+            <div class="phead">
+              <label for="pool-{f.k}">{f.label}</label>
+              {#if !testGone && drafts[f.k].trim()}
+                {#if t}
+                  <button class="tres press {t.state}" onclick={() => testPool(f.k)} aria-live="polite" disabled={t.state === 'testing'} aria-label="Test again">
+                    {#if t.state === 'testing'}<Spinner size={14} />{:else}<Icon name={t.state === 'ok' ? 'check-circle' : 'warning'} size={15} stroke={2.2} />{/if}
+                    <span>{testText(t)}</span>
+                  </button>
+                {:else}
+                  <Button size="sm" variant="tinted" icon="speedtest" onclick={() => testPool(f.k)}>Test Connection</Button>
+                {/if}
+              {/if}
+            </div>
+            <input id="pool-{f.k}" bind:value={drafts[f.k]} oninput={() => { errs[f.k] = null; tests[f.k] = undefined; }} onblur={() => commitField(f.k)} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} placeholder={f.ph} aria-invalid={!!errs[f.k]} autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" />
+            {#if errs[f.k]}<p class="perr" role="alert"><Icon name="warning" size={13} stroke={2.4} />{errs[f.k]}</p>{/if}
+          </div>
+        {/each}
       </ListGroup>
       <ListGroup header="Tuning" footer={deviceOf(coinId) === 'gpu' ? 'Lower intensity runs cooler and quieter at some hashrate cost. Default lets BzMiner decide.' : 'Reserve threads keep the PC responsive while mining on the CPU.'}>
         {#if deviceOf(coinId) === 'gpu'}
@@ -573,6 +667,24 @@
 </Sheet>
 
 <!-- default coins -->
+<WalletScan bind:open={scanOpen} coin={coinId} coinName={coinName(coinId)} onscan={onScanned} />
+
+<!-- thermal guard explainer -->
+<Sheet bind:open={thermalHelp} title="How Thermal Guard Works">
+  {#if cfg}
+    <div class="sheet">
+      <ul class="explain">
+        <li><span class="xi warn"><Icon name="thermometer" size={17} stroke={2.2} /></span><div><b>Ease Off</b><p>After {secs(cfg.thermal.sustain_seconds)} above the ease-off mark, mining runs in short bursts so the GPU or CPU can cool.</p></div></li>
+        <li><span class="xi bad"><Icon name="pause" size={17} stroke={2.2} /></span><div><b>Stop</b><p>At the stop mark mining pauses for at least {secs(cfg.thermal.cooldown_seconds)}.</p></div></li>
+        <li><span class="xi good"><Icon name="play" size={17} stroke={2.2} /></span><div><b>Resume</b><p>It starts again once the temperature is {cfg.thermal.resume_margin_c}° below the mark that paused it.</p></div></li>
+      </ul>
+      <p class="hint">Drag the marks on the bar or use the steppers. The guard watches the GPU hotspot too when the driver reports it.</p>
+      <Button variant="filled" size="lg" full onclick={() => (thermalHelp = false)}>Done</Button>
+    </div>
+  {/if}
+</Sheet>
+
+<!-- default coins (picker) -->
 <Sheet bind:open={defOpen} title="Default Coins" subtitle="Mined when the miner starts on its own">
   {#if cfg}
     <div class="sheet">
@@ -707,6 +819,242 @@
     gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
+  .nw {
+    white-space: nowrap;
+  }
+  .strips {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    column-gap: var(--sp-2);
+    row-gap: 5px;
+    margin-top: var(--sp-3);
+  }
+  .slab {
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .strip {
+    display: grid;
+    grid-template-columns: repeat(48, 1fr);
+    gap: 1px;
+    height: 14px;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .cell {
+    position: relative;
+    background: var(--fill-2);
+  }
+  .cell.on {
+    background: var(--accent);
+    opacity: 0.85;
+  }
+  .cell.stop {
+    background: var(--warn);
+    opacity: var(--o);
+  }
+  .cell.skip {
+    background: var(--label-3);
+    opacity: 0.55;
+  }
+  .hours {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .skeys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin-top: 6px;
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+  }
+  .skeys span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .k {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+  }
+  .k.on {
+    background: var(--accent);
+  }
+  .k.stop {
+    background: var(--warn);
+  }
+  .k.skip {
+    background: var(--label-3);
+    opacity: 0.55;
+  }
+
+  /* thermal footer with a Learn More link (ListGroup footers are text-only) */
+  .gfoot {
+    margin: calc(7px - var(--sp-6)) 0 var(--sp-6);
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    text-wrap: pretty;
+  }
+  .more {
+    border: 0;
+    background: none;
+    padding: 6px 0;
+    margin: -6px 0;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+  .explain {
+    list-style: none;
+    margin: 0;
+    padding: var(--sp-2) var(--card-pad);
+    background: var(--surface);
+    border-radius: var(--r-card);
+  }
+  .explain li {
+    display: flex;
+    gap: var(--sp-3);
+    padding: 11px 0;
+  }
+  .explain li + li {
+    border-top: 0.5px solid var(--separator);
+  }
+  .explain b {
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .explain p {
+    margin: 2px 0 0;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.35;
+  }
+  .xi {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: #fff;
+  }
+  .xi.warn {
+    background: var(--warn);
+  }
+  .xi.bad {
+    background: var(--bad);
+  }
+  .xi.good {
+    background: var(--good);
+  }
+
+  /* coin sheet: inline validation + pool test */
+  .frow.bad input {
+    outline: 1.5px solid var(--bad);
+  }
+  .ferr {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+    margin: 0;
+    padding: 6px var(--card-pad) 8px calc(var(--card-pad) + 76px + var(--sp-3));
+    font-size: var(--fs-footnote);
+    color: var(--bad);
+    border-bottom: 0.5px solid var(--separator);
+    line-height: 1.3;
+  }
+  .ferr :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+  /* pool: stacked so the whole stratum URL fits */
+  .prow {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 2px var(--card-pad) 11px;
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .prow:last-child {
+    border-bottom: 0;
+  }
+  .phead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-height: 44px;
+  }
+  .phead label {
+    color: var(--label);
+    font-size: var(--fs-body);
+  }
+  .prow input {
+    width: 100%;
+    height: 40px;
+    border: 0;
+    background: var(--fill-3);
+    border-radius: var(--r-sm);
+    padding: 0 10px;
+    color: var(--label);
+    font-size: calc(var(--fs-subhead) - 1px);
+  }
+  .prow input:focus {
+    outline: 2px solid var(--accent-soft);
+  }
+  .prow.bad input {
+    outline: 1.5px solid var(--bad);
+  }
+  .perr {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+    margin: 2px 0 0;
+    font-size: var(--fs-footnote);
+    color: var(--bad);
+    line-height: 1.3;
+  }
+  .perr :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+  .tres {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    min-width: 0;
+    border: 0;
+    background: none;
+    padding: 0;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+    cursor: pointer;
+    text-align: right;
+  }
+  .tres.ok {
+    color: var(--good);
+  }
+  .tres.fail {
+    color: var(--bad);
+  }
+  .tres span {
+    font-weight: var(--w-regular, 400);
+  }
 
   /* pause-for apps: 44 px remove target around a small filled circle */
   .rm {
@@ -757,7 +1105,7 @@
     border-bottom: 0.5px solid var(--separator);
   }
   .frow > span {
-    width: 92px;
+    width: 76px;
     flex: none;
     color: var(--label);
     font-size: var(--fs-body);

@@ -1,15 +1,17 @@
 <!--
   Optimize: a measured auto-tune instead of guesses.
-    1. Benchmark — steps BzMiner intensity through 5–6 settings via PUT /miner/config, ~60 s each,
-       measuring hashrate, GPU °C, power and fans from the live miner status (tune.svelte.ts).
+    1. Benchmark — the agent steps BzMiner intensity through 5–6 settings (POST /miner/benchmark, polled,
+       so the phone can lock), measuring hashrate, GPU °C, power and fans; older agents fall back to a
+       sweep driven from this page via PUT /miner/config (tune.svelte.ts).
     2. Results — the hashrate-vs-temperature curve with the three goals as points; pick a goal and
        the projection rolls to the measured numbers; changes are labelled in outcome terms.
     3. Apply — a plain tap with an undo toast, then "Watching results…" compares the projection
        with what actually happens over 10 minutes and offers Revert.
     4. AI — checks the pick against the last 7 days of history (or plans from history alone).
-  Demo states on the mock agent: ?demo=intro | bench | results | watch
+  Demo states on the mock agent: ?demo=intro | bench | results | watch | driver
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
@@ -17,7 +19,6 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import Switch from '$lib/ui/Switch.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
@@ -35,9 +36,9 @@
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
   import { prefs, type Goal } from './prefs.svelte';
-  import { hashNum } from './shared';
+  import { hashNum, joinMeta } from './shared';
   import FrontierChart from './FrontierChart.svelte';
-  import { bench, watch, recommend, pointAt, loadPct, roundLoad, netOf, setIntensity, digestHistory, isQuick, sweepFor, type BenchPoint, type Econ, type HistoryDigest, type Reading } from './tune.svelte';
+  import { bench, watch, recommend, pointAt, loadPct, roundLoad, netOf, setIntensity, digestHistory, isQuick, sweepFor, driverOf, type BenchPoint, type Econ, type HistoryDigest, type Reading } from './tune.svelte';
   import { demoResult, demoWatch } from './optimizeDemo';
 
   let { params }: PageProps = $props();
@@ -96,7 +97,11 @@
     if (r !== bench.result) bench.save(r);
     if (d === 'bench') {
       bench.save(null);
-      bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, seed: r.points.slice(0, 2) });
+      bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, seed: r.points.slice(0, 2), demoSkip: 2 });
+    } else if (d === 'driver') {
+      localStorage.removeItem(DRIVER_KEY);
+      driverDismissed = null;
+      bench.save({ ...r, driver: '576.88', at: Date.now() - 23 * 86400e3 });
     } else if (d === 'watch') {
       const e: Econ = { usdPerHash: null, rate: cfg.electricity_usd_per_kwh, reduceC: cfg.thermal.gpu_reduce_c };
       const to = recommend(r, prefs.goal === 'profit' ? 'balanced' : prefs.goal, e);
@@ -110,6 +115,32 @@
 
   // ----- results
   const result = $derived(bench.result && coin && bench.result.coin === coin.id ? bench.result : null);
+
+  // ----- driver updates → suggest a re-tune (MinerStatus.gpu.driver_version is a backend gap)
+  const DRIVER_KEY = 'ao.miner.driver.dismissed';
+  let driverDismissed = $state(typeof localStorage !== 'undefined' ? localStorage.getItem(DRIVER_KEY) : null);
+  const driverNow = $derived(driverOf(m));
+  $effect(() => {
+    // results from before we tracked drivers: assume they ran on today's driver
+    const r = result;
+    const d = driverNow;
+    if (r && r.driver === undefined && d) untrack(() => bench.save({ ...r, driver: d }));
+  });
+  const driverChanged = $derived(!!result?.driver && !!driverNow && result.driver !== driverNow && driverDismissed !== driverNow);
+  function dismissDriver() {
+    haptic('light');
+    driverDismissed = driverNow;
+    if (driverNow) localStorage.setItem(DRIVER_KEY, driverNow);
+  }
+
+  /** "24h ago" — compact, so the caption never wraps mid-phrase */
+  function agoShort(ms: number) {
+    const s = Math.max(0, (Date.now() - ms) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.round(s / 60)}m ago`;
+    if (s < 48 * 3600) return `${Math.round(s / 3600)}h ago`;
+    return `${Math.round(s / 86400)}d ago`;
+  }
   const econ = $derived<Econ>({
     usdPerHash: coin?.hashrate && coin.est_daily_usd != null ? coin.est_daily_usd / coin.hashrate : null,
     rate: cfg?.electricity_usd_per_kwh ?? m?.earnings.electricity_usd_per_kwh ?? 0.15,
@@ -160,7 +191,6 @@
     if (nowPt.fan != null && target.fan != null && Math.abs(target.fan - nowPt.fan) >= 3) out.push({ icon: 'fan', label: 'Fans', from: `${nowPt.fan}%`, to: `~${target.fan}%`, sub: 'Follows the GPU’s own fan curve' });
     return out;
   });
-  const powerLimit = $derived(m?.gpu.power_limit_w ?? result?.powerLimit ?? null);
 
   // ----- apply / undo / revert
   let applying = $state(false);
@@ -174,7 +204,7 @@
       cfg = await setIntensity(coin.id, to);
       haptic('success');
       watch.begin({ coin: coin.id, unit, goal, from, to, projected: { hash: target.hash, temp: target.temp, power: target.power }, before: { hash: nowPt.hash, temp: nowPt.temp, power: nowPt.power } });
-      toast.undo(`${goalLabel(goal)} applied · GPU load ~${loadText(target)}`, () => revert(true));
+      toast.undo(joinMeta(`${goalLabel(goal)} applied`, `GPU load ~${loadText(target)}`), () => revert(true));
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -221,16 +251,21 @@
     return { tone: 'warn' as const, text: `${text}${watch.done ? '. A warm room often explains it; revert if it bothers you.' : ' so far.'}` };
   });
 
-  // ----- benchmark controls
+  // ----- benchmark controls (the sweep runs on the agent; we just follow it)
+  $effect(() => {
+    untrack(() => bench.resume());
+    return bench.onFinish((r, phase) => {
+      if (phase === 'done') {
+        haptic('success');
+        toast.success('Benchmark finished', { detail: r ? `${r.points.length} settings measured — your previous setting is back` : 'Your previous setting is back' });
+      } else if (phase === 'error') haptic('error');
+      load();
+    });
+  });
   async function runBench() {
     if (!cfg || !coin || !m) return;
     haptic('medium');
-    await bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w });
-    if (bench.phase === 'done') {
-      haptic('success');
-      toast.success('Benchmark finished', { detail: 'Your previous setting is back' });
-    } else if (bench.phase === 'error') haptic('error');
-    load();
+    await bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, goal: prefs.goal });
   }
   function stopBench() {
     haptic('warning');
@@ -305,7 +340,7 @@
             electricity_usd_per_kwh: econ.rate,
             current: nowPt ? reading(nowPt) : { intensity: curInt },
             recommended: target ? reading(target) : null,
-            benchmark: result ? { measured: ago(result.at), points: result.points.map(reading) } : null,
+            benchmark: result ? { measured: agoShort(result.at), points: result.points.map(reading) } : null,
             history: hist,
           },
         },
@@ -326,7 +361,7 @@
   const histLine = $derived.by(() => {
     if (!hist) return [];
     const out: { icon: IconName; text: string; tone?: 'warn' }[] = [];
-    if (hist.peak_gpu_temp_c != null) out.push({ icon: 'thermometer', text: `Peaked ${hist.peak_gpu_temp_c}°${hist.peak_at ? ` · ${hist.peak_at}` : ''}`, tone: hist.peak_gpu_temp_c >= econ.reduceC - 2 ? 'warn' : undefined });
+    if (hist.peak_gpu_temp_c != null) out.push({ icon: 'thermometer', text: joinMeta(`Peaked ${hist.peak_gpu_temp_c}°`, hist.peak_at), tone: hist.peak_gpu_temp_c >= econ.reduceC - 2 ? 'warn' : undefined });
     if (hist.thermal_dips) out.push({ icon: 'trending-down', text: `${hist.thermal_dips} thermal dip${hist.thermal_dips > 1 ? 's' : ''}`, tone: 'warn' });
     if (hist.hottest_hours) out.push({ icon: 'clock', text: `Hottest ${hist.hottest_hours}` });
     if (hist.mining_hours) out.push({ icon: 'pickaxe', text: `${Math.round(hist.mining_hours)} h mined` });
@@ -407,7 +442,7 @@
           </div>
           <div class="stage">
             <b>Step {Math.min(bench.idx + 1, bench.steps.length)} of {bench.steps.length}</b>
-            <span>{bench.stage === 'measuring' ? `${STAGE_TEXT.measuring} · ${Math.max(0, Math.ceil((bench.stageEnd - clock) / 1000))} s` : STAGE_TEXT[bench.stage]}</span>
+            <span>{bench.stage === 'measuring' ? joinMeta(STAGE_TEXT.measuring, `${Math.max(0, Math.ceil((bench.stageEnd - clock) / 1000))} s`) : STAGE_TEXT[bench.stage]}</span>
             <small>BzMiner {intText(bench.steps[bench.idx] ?? 0)}</small>
           </div>
           <div class="live num">
@@ -416,12 +451,25 @@
             <div><span class="k">Power</span><b><NumberRoll value={benchLive?.power ?? null} /><small>W</small></b></div>
           </div>
           <FrontierChart points={bench.points} {unit} live={benchLive} reduceC={econ.reduceC} height={150} />
-          <p class="fine">Mining continues the whole time. Your setting ({intText(curInt)}) comes back when it finishes. Keep this screen open.</p>
+          {#if bench.agent}
+            <p class="fine agentnote"><Icon name="lock" size={13} stroke={2.2} /> Runs on your PC — lock your phone or leave this page; you'll be notified when it's done. Mining continues and {intText(curInt)} comes back at the end.</p>
+          {:else}
+            <p class="fine">This PC's agent can't run the benchmark on its own yet, so this page drives it — leaving pauses it. Mining continues and {intText(curInt)} comes back at the end.</p>
+          {/if}
           <div class="apply"><Button variant="gray" icon="stop" full onclick={stopBench}>Stop Benchmark</Button></div>
         </Card>
 
         <!-- ============================================================ results -->
       {:else if result && target && nowPt && deltas}
+        {#if driverChanged}
+          <Card title="Driver Updated" icon="refresh" tint="warn" meta={driverNow ?? undefined}>
+            <p class="lead">Your GPU driver changed from {result.driver} to {driverNow} since this benchmark. New drivers can move the sweet spot — re-tune to keep the picks accurate.</p>
+            <div class="dbtns">
+              <Button variant="gray" onclick={dismissDriver}>Not Now</Button>
+              <Button variant="filled" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Re-Tune</Button>
+            </div>
+          </Card>
+        {/if}
         <Card title="Projected" icon="trending-up" tint={prefs.goal === 'profit' ? 'good' : prefs.goal === 'quiet' ? 'cool' : 'accent'} meta={coin.name}>
           <p class="blurb">{BLURB[prefs.goal]}</p>
           <FrontierChart points={result.points} {unit} goals={chartGoals} selected={prefs.goal} now={nowPt} reduceC={econ.reduceC} onpick={(g) => { haptic('select'); prefs.goal = g; }} />
@@ -448,9 +496,12 @@
               <span class="d {deltas.net.t}">{deltas.net.t === 'flat' || !deltas.net.s ? 'no change' : deltas.net.s}</span>
             </div>
           </div>
-          <p class="fine">
-            <span class="key good"></span>better <span class="key tradeoff"></span>the trade-off you chose <span class="key cost"></span>a cost · measured {ago(result.at)}{result.quick ? ' (demo run)' : ''}
-          </p>
+          <div class="keys">
+            <span class="kk"><span class="key good"></span>better</span>
+            <span class="kk"><span class="key tradeoff"></span>the trade-off you chose</span>
+            <span class="kk"><span class="key cost"></span>a cost</span>
+            <span class="when">Measured {agoShort(result.at)}{result.quick ? ' (demo)' : ''}</span>
+          </div>
         </Card>
 
         <Card title="What Changes" icon="sliders" tint="accent" meta={changes.length ? undefined : 'Nothing'}>
@@ -463,13 +514,6 @@
                   <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
                 </li>
               {/each}
-              {#if powerLimit != null}
-                <li class="dim">
-                  <span class="ci n"><Icon name="bolt" size={16} /></span>
-                  <span class="cl">Power limit<small>Unchanged · tuning it needs an agent update</small></span>
-                  <span class="cv num">{powerLimit} W</span>
-                </li>
-              {/if}
             </ul>
             <div class="apply">
               <Button variant="filled" icon="check" full loading={applying} disabled={!!w} onclick={apply}>Apply {goalLabel(prefs.goal)}</Button>
@@ -497,7 +541,7 @@
           <div class="apply">
             <Button variant="filled" icon="play" full disabled={!mining} onclick={runBench}>Run Benchmark</Button>
           </div>
-          <p class="fine center">{mining ? 'Mining continues throughout. Keep this screen open.' : `Start mining ${coin.name} first; the benchmark measures the running miner.`}</p>
+          <p class="fine center">{mining ? 'Runs on your PC — mining continues and you can lock your phone.' : `Start mining ${coin.name} first; the benchmark measures the running miner.`}</p>
         </Card>
       {/if}
 
@@ -534,8 +578,8 @@
         <Card title="Benchmark" icon="gauge" tint="neutral" meta={`${result.points.length} settings`}>
           <div class="brow">
             <div class="bmeta">
-              <b>Measured {ago(result.at)}</b>
-              <span>{new Date(result.at).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} at {timeOfDay(result.at)}{result.perfMode ? ` · ${result.perfMode[0].toUpperCase()}${result.perfMode.slice(1)} mode` : ''}</span>
+              <b>Measured {agoShort(result.at)}</b>
+              <span>{joinMeta(`${new Date(result.at).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} at ${timeOfDay(result.at)}`, result.perfMode && `${result.perfMode[0].toUpperCase()}${result.perfMode.slice(1)} mode`, result.driver && `Driver ${result.driver}`)}</span>
             </div>
             <Button size="sm" variant="tinted" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Run Again</Button>
           </div>
@@ -545,16 +589,7 @@
               {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous setting is back.
             </p>
           {/if}
-          <div class="plrow">
-            <span class="cl">Also sweep power limit<small>Needs an agent update</small></span>
-            <Switch checked={false} disabled label="Also sweep power limit" />
-          </div>
         </Card>
-      {:else if !result && !bench.running}
-        <div class="plrow solo">
-          <span class="cl">Also sweep power limit<small>Needs an agent update</small></span>
-          <Switch checked={false} disabled label="Also sweep power limit" />
-        </div>
       {/if}
     </div>
   {/if}
@@ -675,11 +710,8 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    margin: 0 3px 1px 0;
+    margin: 0 4px 1px 0;
     vertical-align: middle;
-  }
-  .key:not(:first-child) {
-    margin-left: 6px;
   }
   .key.good {
     background: var(--good);
@@ -704,7 +736,8 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    min-height: 52px;
+    min-height: 44px;
+    padding: 11px 0;
     border-bottom: 0.5px solid var(--separator);
   }
   .changes li:last-child {
@@ -719,10 +752,6 @@
     background: var(--accent-soft);
     color: var(--accent);
     flex: none;
-  }
-  .ci.n {
-    background: var(--fill-3);
-    color: var(--label-3);
   }
   .cl {
     flex: 1;
@@ -748,9 +777,6 @@
   .cv b {
     color: var(--label);
     font-weight: var(--w-semibold);
-  }
-  .dim .cl {
-    color: var(--label-2);
   }
   .done {
     display: flex;
@@ -785,25 +811,37 @@
   .berr.bad {
     color: var(--bad);
   }
-  .plrow {
+  .keys {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--sp-3);
-    min-height: 52px;
+    gap: 4px 12px;
     margin-top: var(--sp-3);
-    padding-top: var(--sp-2);
-    border-top: 0.5px solid var(--separator);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
   }
-  .plrow .cl {
-    color: var(--label-2);
+  .kk,
+  .when {
+    white-space: nowrap;
   }
-  .plrow.solo {
-    margin: 0;
-    padding: 0 var(--sp-4);
-    border: 0;
-    background: var(--surface);
-    border-radius: var(--r-card);
-    box-shadow: var(--shadow-card);
+  .when {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .agentnote {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+  }
+  .agentnote :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .dbtns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-2);
+    margin-top: var(--sp-1);
   }
   .brow {
     display: flex;

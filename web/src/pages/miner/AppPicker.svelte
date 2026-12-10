@@ -16,6 +16,8 @@
   import type { WindowsState } from '$lib/types/desktop';
   import type { ProcGroup } from '$lib/types/system';
   import AppTile from './AppTile.svelte';
+  import { loadInstalled, installed, prettyExe } from './apps.svelte';
+  import { joinMeta } from './shared';
 
   interface Props {
     open?: boolean;
@@ -34,27 +36,16 @@
     /** windowed apps first */
     rank: number;
   }
-  interface InstalledApp {
-    id: string;
-    name: string;
-    exe: string;
-    source: 'steam' | 'xbox' | 'epic' | string;
-    icon_url: string | null;
-    last_played_ms: number | null;
-  }
 
   let q = $state('');
   let running = $state<Item[] | null>(null);
-  let games = $state<Item[] | null>(null);
   let runErr = $state<string | null>(null);
-  let gamesOk = $state(true);
 
   const lc = (s: string) => s.toLowerCase();
   const isOn = (exe: string) => selected.some((s) => lc(s) === lc(exe));
-  const SRC: Record<string, string> = { steam: 'Steam', xbox: 'Xbox', epic: 'Epic Games' };
+  const SRC: Record<string, string> = { steam: 'Steam', xbox: 'Xbox', epic: 'Epic Games', gog: 'GOG', battlenet: 'Battle.net', ea: 'EA app', ubisoft: 'Ubisoft Connect' };
   // shell / helper processes nobody wants to pause for
   const NOISE = /(helper|webview|broker|host|conhost|crash|update|agent|bzminer|service|svc|daemon|ipn|container|analyzer|^node\.exe$|^pwsh\.exe$|^openconsole)/i;
-  const prettyExe = (exe: string) => exe.replace(/\.exe$/i, '').replace(/^./, (c) => c.toUpperCase());
 
   async function loadRunning() {
     runErr = null;
@@ -79,23 +70,21 @@
     if (w.status === 'rejected' && p.status === 'rejected') runErr = (p.reason as Error)?.message ?? 'Couldn’t list running apps';
     running = [...out.values()].sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
   }
-  async function loadGames() {
-    try {
-      const r = await api.get<{ apps: InstalledApp[] }>('/apps/installed', { query: { kind: 'game' }, retries: 0 });
-      games = r.apps
-        .sort((a, b) => (b.last_played_ms ?? 0) - (a.last_played_ms ?? 0))
-        .map((a) => ({ exe: a.exe, name: a.name, sub: `${SRC[a.source] ?? a.source} · ${a.exe}`, icon: a.icon_url, kind: 'game', rank: 0 }));
-      gamesOk = true;
-    } catch {
-      gamesOk = false; // older agents: no installed-games endpoint → hide the section
-      games = [];
-    }
-  }
+  // installed games come from the shared cache (GET /apps/installed, once per session)
+  const gamesOk = $derived(installed.ok);
+  const games = $derived<Item[] | null>(
+    installed.loaded
+      ? installed.all
+          .slice()
+          .sort((a, b) => (b.last_played_ms ?? 0) - (a.last_played_ms ?? 0))
+          .map((a) => ({ exe: a.exe, name: a.name, sub: joinMeta(SRC[a.source] ?? a.source, a.exe), icon: a.icon_url, kind: 'game' as const, rank: 0 }))
+      : null,
+  );
   $effect(() => {
     if (!open) return;
     q = '';
     loadRunning();
-    loadGames();
+    loadInstalled();
   });
 
   const match = (i: Item) => !q.trim() || lc(i.name).includes(lc(q.trim())) || lc(i.exe).includes(lc(q.trim()));

@@ -1,7 +1,9 @@
 <!--
   Miner earnings: today's take and run-rate after electricity, a per-day bar chart (7D / 30D),
-  per-coin pool accounts (balance → payout progress, payouts with explorer links, workers, network),
-  an All Time section with the cumulative curve + lifetime stats, payout alerts and CSV export.
+  projections with an inline electricity editor (time-of-use aware), a monthly goal, per-coin pool
+  accounts (balance → payout progress, payouts with explorer links, workers, network), an All Time
+  section, payout alerts, and CSV exports (tax export values payouts at the price when received).
+  When the price feed is down the page says so and shows the last known prices with their time.
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
@@ -24,16 +26,32 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
   import { settings } from '$lib/core/settings.svelte';
-  import { ago, dayDate, money, num } from '$lib/core/format';
+  import { ago, dayDate, money, num, timeOfDay } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { MinerEarningsCoin, MinerEarningsReport, MinerHistory, MinerPayment, MinerStatus } from '$lib/types/miner';
   import type { PageProps } from '$lib/router/routes';
-  import { autoHash, coinAmt, coinColor } from './shared';
+  import { autoHash, coinAmt, coinColor, joinMeta } from './shared';
   import { minerCfg } from './configStore.svelte';
   import { enablePush, syncPush } from '../core/settings/push';
-  import { dailyBars, dailyCsv, explorerOf, fileStamp, payoutsCsv, shareFile, sumText, type EarningsCoinExt, type MinerPrices } from './earnings/data';
+  import {
+    dailyBars,
+    dailyCsv,
+    explorerOf,
+    fileStamp,
+    payoutsCsv,
+    readKnown,
+    shareFile,
+    sumText,
+    touAverage,
+    writeKnown,
+    type EarningsCoinExt,
+    type KnownPrices,
+    type MinerPrices,
+  } from './earnings/data';
   import DailyChart from './earnings/DailyChart.svelte';
-  import ElectricitySheet from './earnings/ElectricitySheet.svelte';
+  import ElectricityRow from './earnings/ElectricityRow.svelte';
+  import GoalCard from './earnings/GoalCard.svelte';
+  import { earningsGoal } from './earnings/goal.svelte';
   import AllTime from './earnings/AllTime.svelte';
 
   let { params }: PageProps = $props();
@@ -48,6 +66,7 @@
     err = null;
     try {
       rep = await api.get<MinerEarningsReport>('/miner/earnings', refresh ? { query: { refresh: 1 } } : undefined);
+      remember(rep.coins.map((c) => [c.id, c.price_usd]), rep.price_updated_ms ?? Date.now());
     } catch (e) {
       err = (e as Error).message;
       if (refresh) toast.error(e);
@@ -56,11 +75,31 @@
 
   // ------------------------------------------------------------------ price history (backend gap)
   let prices = $state<MinerPrices | null>(null);
+  let pricesErr = $state<string | null>(null);
   async function loadPrices() {
     try {
       prices = await api.get<MinerPrices>('/miner/prices', { query: { range: '24h' } });
-    } catch {
-      prices = null; // older agent: header shows the plain price
+      pricesErr = null;
+      remember(Object.entries(prices.coins).map(([id, c]) => [id, c.price_usd]), prices.updated_ms ?? Date.now());
+    } catch (e) {
+      prices = null; // older agent (404) or feed down: header shows the plain price + its time
+      pricesErr = (e as Error).message;
+    }
+  }
+
+  // last price seen per coin, kept on this phone so a feed outage shows "last known · time", not $0
+  let known = $state<KnownPrices>(readKnown());
+  function remember(list: [string, number | null | undefined][], ms: number) {
+    let changed = false;
+    const next = { ...known };
+    for (const [id, usd] of list) {
+      if (usd == null || !(usd > 0) || (next[id] && next[id].ms > ms)) continue;
+      next[id] = { usd, ms };
+      changed = true;
+    }
+    if (changed) {
+      known = next;
+      writeKnown(next);
     }
   }
 
@@ -98,11 +137,35 @@
     return () => clearInterval(iv);
   });
 
-  const priceMap = $derived<Record<string, number | null | undefined>>({
-    ...(E?.price_usd ?? {}),
-    ...Object.fromEntries((rep?.coins ?? []).map((c) => [c.id, c.price_usd])),
+  // live prices (pool report over status); a coin without one falls back to its last known price
+  const livePrice = $derived<Record<string, number>>({
+    ...Object.fromEntries(Object.entries(E?.price_usd ?? {}).filter((e): e is [string, number] => e[1] != null)),
+    ...Object.fromEntries((rep?.coins ?? []).filter((c) => c.price_usd != null).map((c) => [c.id, c.price_usd as number])),
   });
-  const kwh = $derived(E?.electricity_usd_per_kwh ?? 0.16);
+  const priceMap = $derived<Record<string, number | null | undefined>>({
+    ...Object.fromEntries(Object.entries(known).map(([id, k]) => [id, k.usd])),
+    ...livePrice,
+  });
+  // the feed is down when the report says so or a mined coin came back without a price
+  const priceDown = $derived(!!rep && (!!rep.market_error || rep.coins.some((c) => c.wallet_configured && c.price_usd == null)));
+  const lastKnownMs = $derived.by(() => {
+    const ids = (rep?.coins ?? []).filter((c) => c.wallet_configured).map((c) => c.id);
+    const ms = ids.map((id) => known[id]?.ms).filter((v): v is number => v != null);
+    return ms.length ? Math.min(...ms) : null;
+  });
+  const whenText = (ms: number) => (Date.now() - ms < 20 * 3600e3 ? `${timeOfDay(ms)}, ${ago(ms)}` : `${dayDate(ms)}, ${timeOfDay(ms)}`);
+
+  // ------------------------------------------------------------------ electricity (time of use)
+  // The agent prices power at the flat rate; with time-of-use windows set, scale its power cost to
+  // the 24-hour average price (backend gap: agent should apply `tou_rates` itself).
+  const stdKwh = $derived(minerCfg.cfg?.electricity_usd_per_kwh ?? E?.electricity_usd_per_kwh ?? 0.16);
+  const kwh = $derived(touAverage(minerCfg.cfg?.tou_rates ?? [], stdKwh));
+  const powerDay = $derived.by(() => {
+    if (!E) return null;
+    if ((E as typeof E & { tou_applied?: boolean }).tou_applied || !(E.electricity_usd_per_kwh > 0)) return E.electricity_daily_usd;
+    return (E.electricity_daily_usd * kwh) / E.electricity_usd_per_kwh;
+  });
+  const netDay = $derived(E && powerDay != null ? E.daily_usd_estimate - powerDay : null);
   const barsFor = (r: Range) => {
     const h = hist[r];
     return h ? dailyBars(h, r === '7d' ? 7 : 30, priceMap, kwh) : null;
@@ -116,25 +179,33 @@
     ),
   );
   const proj = $derived(
-    E
+    E && powerDay != null && netDay != null
       ? [
-          { k: 'Day', gross: E.daily_usd_estimate, power: E.electricity_daily_usd, net: E.net_daily_usd },
-          { k: 'Week', gross: E.daily_usd_estimate * 7, power: E.electricity_daily_usd * 7, net: E.net_daily_usd * 7 },
-          { k: 'Month', gross: E.daily_usd_estimate * 30, power: E.electricity_daily_usd * 30, net: E.net_daily_usd * 30 },
+          { k: 'Day', gross: E.daily_usd_estimate, power: powerDay, net: netDay },
+          { k: 'Week', gross: E.daily_usd_estimate * 7, power: powerDay * 7, net: netDay * 7 },
+          { k: 'Month', gross: E.daily_usd_estimate * 30, power: powerDay * 30, net: netDay * 30 },
         ]
       : [],
   );
 
+  // monthly goal needs this month's days
+  $effect(() => {
+    if (earningsGoal.usd && !hist['30d']) void loadHist('30d');
+  });
+  const bars30 = $derived(barsFor('30d'));
+
   // ------------------------------------------------------------------ unpaid breakdown
   let unpaidOpen = $state(false);
-  const NAMES: Record<string, string> = { prl: 'Pearl', erg: 'Ergo', xmr: 'Monero' };
-  const SYM: Record<string, string> = { prl: 'PRL', erg: 'ERG', xmr: 'XMR' };
+  // names/symbols come from the agent (pool report, else the status coin list) so new coins render
+  function coinMeta(id: string): { name: string; symbol: string } {
+    const c = rep?.coins.find((x) => x.id === id) ?? st.value?.coins.find((x) => x.id === id);
+    return { name: c?.name ?? id.toUpperCase(), symbol: c?.symbol ?? id.toUpperCase() };
+  }
   const unpaidParts = $derived(
     Object.entries(E?.by_coin ?? {})
       .map(([id, b]) => ({
         id,
-        name: rep?.coins.find((c) => c.id === id)?.name ?? NAMES[id] ?? id.toUpperCase(),
-        symbol: rep?.coins.find((c) => c.id === id)?.symbol ?? SYM[id] ?? id.toUpperCase(),
+        ...coinMeta(id),
         amount: b.unpaid ?? 0,
         usd: b.unpaid_usd,
         immature: (rep?.coins.find((c) => c.id === id) as EarningsCoinExt | undefined)?.immature ?? null,
@@ -198,15 +269,28 @@
   async function exportPayouts() {
     if (!rep) await load();
     if (!rep) return;
-    const { csv, count } = payoutsCsv(rep.coins as EarningsCoinExt[]);
-    if (!count) {
-      toast.show('No payouts to export yet', { icon: 'info' });
-      return;
-    }
-    const r = await shareFile(csv, `alwayson-payouts-${fileStamp()}.csv`);
-    if (r !== 'cancelled') {
-      haptic('success');
-      toast.success(`${r === 'shared' ? 'Shared' : 'Saved'} ${count} payout${count === 1 ? '' : 's'} as CSV`);
+    exporting = true;
+    try {
+      // price at receipt needs the long price history (backend gap: GET /miner/prices?range=all,
+      // or GET /miner/payouts.csv with the price at each payout); without it rows are estimates
+      const history = await api
+        .get<MinerPrices>('/miner/prices', { query: { range: 'all' } })
+        .then((p) => p.coins)
+        .catch(() => null);
+      const { csv, count, estimated } = payoutsCsv(rep.coins as EarningsCoinExt[], history);
+      if (!count) {
+        toast.show('No payouts to export yet', { icon: 'info' });
+        return;
+      }
+      const r = await shareFile(csv, `alwayson-payouts-${fileStamp()}.csv`);
+      if (r !== 'cancelled') {
+        haptic('success');
+        const what = `${r === 'shared' ? 'Shared' : 'Saved'} ${count} payout${count === 1 ? '' : 's'}`;
+        if (estimated) toast.warning(`${what} — ${estimated === count ? 'all' : estimated} valued at today's price (no price history), marked as estimates`);
+        else toast.success(`${what} with USD value at receipt`);
+      }
+    } finally {
+      exporting = false;
     }
   }
   async function exportDaily() {
@@ -228,10 +312,18 @@
     }
   }
   let elecOpen = $state(false);
+  function showElectricity() {
+    elecOpen = true;
+    void minerCfg.load();
+    requestAnimationFrame(() =>
+      document.getElementById('electricity')?.scrollIntoView({ behavior: document.documentElement.dataset.motion === 'reduce' ? 'auto' : 'smooth', block: 'center' }),
+    );
+  }
   const menuItems = $derived<MenuItem[]>([
-    { label: 'Export Payouts (CSV)', icon: 'download', disabled: !rep, run: exportPayouts },
+    { label: 'Export for Taxes (CSV)', icon: 'download', disabled: !rep || exporting, run: exportPayouts },
     { label: 'Export Daily Earnings (CSV)', icon: 'chart', disabled: exporting, run: exportDaily },
-    { label: 'Electricity Price…', icon: 'bolt', disabled: !E, run: () => (elecOpen = true) },
+    { label: 'Electricity Price', icon: 'bolt', disabled: !E, run: showElectricity },
+    { label: earningsGoal.usd ? 'Monthly Goal' : 'Set Monthly Goal', icon: 'star', run: () => document.getElementById('goal')?.scrollIntoView({ block: 'center' }) },
     { label: 'Refresh Pool Data', icon: 'refresh', run: () => load(true) },
   ]);
 
@@ -267,9 +359,12 @@
       ? {
           today_usd: E.today_usd,
           gross_per_day: E.daily_usd_estimate,
-          electricity_per_day: E.electricity_daily_usd,
-          net_per_day: E.net_daily_usd,
-          usd_per_kwh: E.electricity_usd_per_kwh,
+          electricity_per_day: powerDay,
+          net_per_day: netDay,
+          usd_per_kwh: kwh,
+          time_of_use: (minerCfg.cfg?.tou_rates?.length ?? 0) > 0,
+          monthly_goal_usd: earningsGoal.usd,
+          prices_unavailable: priceDown,
           unpaid_usd: E.unpaid_usd,
           last_7_days_net: bars?.reduce((s, b) => s + b.net, 0),
           coins: coins.filter((c) => c.wallet_configured).map((c) => ({ coin: c.symbol, balance: c.account?.balance, min_payout: c.network?.min_payout, price: c.price_usd })),
@@ -277,7 +372,6 @@
       : null,
   );
   const unsupported = $derived(caps.known && !caps.has('miner'));
-  const kwhText = (v: number) => `$${v.toFixed(v * 100 === Math.round(v * 100) ? 2 : 3)}`;
 </script>
 
 <Page
@@ -301,15 +395,15 @@
       <div class="hero">
         <span class="k">Today</span>
         <div class="big num">
-          {#if E}<NumberRoll value={E.today_usd ?? 0} format={(v) => money(v)} label="Earned today" />{:else}<Skeleton w="150px" h="42px" r="10px" delay={0} />{/if}
+          {#if !E}<Skeleton w="150px" h="42px" r="10px" delay={0} />{:else if E.today_usd == null}<span class="na" aria-label="Earned today unavailable">–</span>{:else}<NumberRoll value={E.today_usd} format={(v) => money(v)} label="Earned today" />{/if}
         </div>
         <div class="row3">
           {#if E}
             <Pressable class="tile unpaid" feedback="scale" haptic="light" pressed={unpaidOpen} label="Unpaid {money(E.unpaid_usd)}, show breakdown" onclick={() => (unpaidOpen = !unpaidOpen)}>
-              <span class="k">Unpaid <Icon name="info" size={12} /></span>
+              <span class="k">Unpaid <span class="i"><Icon name="info" size={13} /></span></span>
               <b class="num">{money(E.unpaid_usd)}</b>
             </Pressable>
-            <div class="tile"><span class="k">Net / Day</span><b class="num" class:neg={E.net_daily_usd < 0} class:pos={E.net_daily_usd > 0}>{money(E.net_daily_usd)}</b></div>
+            <div class="tile"><span class="k">Net / Day</span><b class="num" class:neg={(netDay ?? 0) < 0} class:pos={(netDay ?? 0) > 0}>{money(netDay)}</b></div>
             <div class="tile"><span class="k">Lifetime</span><b class="num">{money(E.lifetime_usd)}</b></div>
           {:else}
             {#each ['Unpaid', 'Net / Day', 'Lifetime'] as k (k)}
@@ -337,6 +431,19 @@
         {/if}
       </div>
 
+      {#if priceDown}
+        <div class="pdown surface" role="status">
+          <span class="pdi"><Icon name="warning" size={18} /></span>
+          <div class="pdt">
+            <b>Prices unavailable</b>
+            <span>
+              {#if lastKnownMs}Using last known prices, from {whenText(lastKnownMs)}.{:else}Coin values in USD return when the feed is back.{/if}
+            </span>
+          </div>
+          <Button size="sm" variant="tinted" label="Retry prices" onclick={() => Promise.all([load(true), loadPrices()])}>Retry</Button>
+        </div>
+      {/if}
+
       <!-- daily -->
       <DailyChart {bars} {range} error={bars ? null : histErr} onrange={(r) => (range = r)} />
 
@@ -352,14 +459,9 @@
               <span class="net" class:neg={p.net < 0}>{money(p.net)}</span>
             {/each}
           </div>
-          <Pressable class="elec" feedback="highlight" haptic="light" label="Electricity price {kwhText(E.electricity_usd_per_kwh)} per kilowatt-hour, edit" onclick={() => (elecOpen = true)}>
-            <Icon name="bolt" size={17} />
-            <span class="el">Electricity</span>
-            <span class="ev num">{kwhText(E.electricity_usd_per_kwh)}/kWh</span>
-            <Icon name="chevron-right" size={15} />
-          </Pressable>
           <p class="note">Uses your current hashrate, live network difficulty and coin prices. Power is the miner's share of the PC's draw.</p>
         </Card>
+        <ElectricityRow bind:open={elecOpen} std={stdKwh} power={powerDay} />
       {:else}
         <div class="card shell" aria-hidden="true">
           <Skeleton w="38%" h="18px" delay={0} />
@@ -367,6 +469,8 @@
           <Skeleton h="44px" r="10px" delay={0} />
         </div>
       {/if}
+
+      <div id="goal" class="anchor"><GoalCard bars={bars30} {netDay} /></div>
 
       {#if err && !rep}
         <EmptyState icon="warning" tone="bad" title="Couldn't Reach the Pools" body={err}>
@@ -400,12 +504,23 @@
                   {#if ps && ps.points.length > 2}
                     <span class="spark"><Sparkline data={ps.points.map((p) => p[1])} color={up ? 'var(--good)' : 'var(--bad)'} height={22} fill={false} dot={false} strokeWidth={1.5} label="{c.name} price, last 24 hours" /></span>
                   {/if}
-                  <span class="price num">{money(c.price_usd)}</span>
+                  <span class="pcol">
+                    <span class="price num">{money(c.price_usd)}</span>
+                    {#if !ps && pricesErr && rep?.price_updated_ms}<span class="pt">as of {timeOfDay(rep.price_updated_ms)}</span>{/if}
+                  </span>
                   {#if ps?.change_pct != null}
                     <span class="chg num" class:down={!up} aria-label="{up ? 'Up' : 'Down'} {Math.abs(ps.change_pct).toFixed(1)}% in 24 hours">
                       <Icon name={up ? 'trending-up' : 'trending-down'} size={12} />{Math.abs(ps.change_pct).toFixed(1)}%
                     </span>
                   {/if}
+                </span>
+              {:else if c.wallet_configured}
+                {@const k = known[c.id]}
+                <span class="pricebox">
+                  <span class="pcol">
+                    <span class="price na num">{k ? money(k.usd) : 'No price'}</span>
+                    <span class="pt">{k ? `last known ${ago(k.ms)}` : 'Price unavailable'}</span>
+                  </span>
                 </span>
               {/if}
             </header>
@@ -435,7 +550,7 @@
                 <div class="bal">
                   <span class="k">Balance</span>
                   <span class="bv num">{coinAmt(a.balance)}<small>{c.symbol}</small></span>
-                  <span class="bu num">{money(c.balance_usd)}</span>
+                  <span class="bu num">{c.balance_usd != null ? money(c.balance_usd) : priceMap[c.id] != null ? `≈ ${money(a.balance * (priceMap[c.id] as number))} at last known price` : 'USD value unavailable'}</span>
                   {#if c.immature}
                     <span class="bfn">includes {coinAmt(c.immature)} {c.symbol} immature (awaiting confirmations)</span>
                   {:else if E && unpaidParts.length > 1 && a.balance > 0}
@@ -454,8 +569,8 @@
                   </div>
                 {/if}
                 <div class="grid num">
-                  <div><span class="k">Paid</span><b>{coinAmt(a.paid)}</b><span class="dim">{money(c.paid_usd)}</span></div>
-                  <div><span class="k">All Time</span><b>{coinAmt(a.total)}</b><span class="dim">{money(c.total_usd)}</span></div>
+                  <div><span class="k">Paid</span><b>{coinAmt(a.paid)}</b><span class="dim">{c.paid_usd != null ? money(c.paid_usd) : priceMap[c.id] != null ? `≈ ${money(a.paid * (priceMap[c.id] as number))}` : '–'}</span></div>
+                  <div><span class="k">All Time</span><b>{coinAmt(a.total)}</b><span class="dim">{c.total_usd != null ? money(c.total_usd) : priceMap[c.id] != null ? `≈ ${money(a.total * (priceMap[c.id] as number))}` : '–'}</span></div>
                   <div><span class="k">Pool Sees</span><b>{autoHash(a.hashrate)}</b><span class="dim">local {autoHash(localHash(c.id))}</span></div>
                   <div>
                     <span class="k">Good Shares</span><b>{a.shares_good != null ? num(a.shares_good) : '–'}</b><span class="dim">{a.last_share ? `last ${ago(a.last_share * 1000)}` : '–'}</span>
@@ -483,13 +598,13 @@
                 {@const list = showAll[c.id] ? a.payments : a.payments.slice(0, 5)}
                 <ListGroup
                   header="Payouts"
-                  footer={`${a.payments.length} payout${a.payments.length > 1 ? 's' : ''} · ${ex ? `tap to open in ${ex.name}, ` : ''}touch and hold for more`}
+                  footer={joinMeta(`${a.payments.length} payout${a.payments.length > 1 ? 's' : ''}`, `${ex ? `tap to open in ${ex.name}, ` : ''}touch and hold for more`)}
                 >
                   {#each list as p (p.tx)}
-                    <ContextMenu items={payMenu(c, p)} title="{coinAmt(p.amount)} {c.symbol} · {dayDate(p.ts * 1000)}">
+                    <ContextMenu items={payMenu(c, p)} title={joinMeta(`${coinAmt(p.amount)} ${c.symbol}`, dayDate(p.ts * 1000))}>
                       <ListRow
                         title={`${coinAmt(p.amount)} ${c.symbol}`}
-                        subtitle={`${dayDate(p.ts * 1000)} · ${p.tx.slice(0, 8)}…${p.tx.slice(-6)}`}
+                        subtitle={joinMeta(dayDate(p.ts * 1000), `${p.tx.slice(0, 6)}…${p.tx.slice(-4)}`)}
                         value={c.price_usd ? money(p.amount * c.price_usd) : undefined}
                         icon="arrow-down"
                         iconTint="good"
@@ -509,7 +624,7 @@
 
               {#if c.network}
                 {@const nw = c.network}
-                <ListGroup header="Network" footer={c.fetched_ms ? `${c.pool} · updated ${ago(c.fetched_ms)}` : c.pool}>
+                <ListGroup header="Network" footer={joinMeta(c.pool, c.fetched_ms ? `updated ${ago(c.fetched_ms)}` : null)}>
                   <ListRow title="Network Hashrate" value={autoHash(nw.hashps)} icon="network" iconTint="cool" chevron={false} />
                   <ListRow title="Block Reward" value={`${num(nw.reward, 2)} ${c.symbol} / ${Math.round(nw.block_seconds / 60)} min`} icon="coin" iconTint="warn" chevron={false} />
                   <ListRow title="Pool Fee" value={`${num(nw.pool_fee * 100, nw.pool_fee * 100 < 1 ? 1 : 0)}%`} icon="dollar" iconTint="neutral" chevron={false} />
@@ -535,16 +650,16 @@
 
       {#if rep}
         <p class="foot">
-          {unpaidParts.length ? `${unpaidText} unpaid · ` : ''}Prices updated {ago(rep.price_updated_ms)}{rep.market_error ? ` · ${rep.market_error}` : ''}. Pull down to refresh pool data.
+          {joinMeta(
+            unpaidParts.length ? `${unpaidText} unpaid` : null,
+            rep.price_updated_ms ? `Prices updated ${ago(rep.price_updated_ms)}` : lastKnownMs ? `Last known prices from ${ago(lastKnownMs)}` : 'Prices unavailable',
+            rep.market_error,
+          )}. Pull down to refresh pool data.
         </p>
       {/if}
     </div>
   {/if}
 </Page>
-
-{#if E}
-  <ElectricitySheet bind:open={elecOpen} kwh={E.electricity_usd_per_kwh} gross={E.daily_usd_estimate} power={E.electricity_daily_usd} />
-{/if}
 
 <style>
   .stack {
@@ -597,7 +712,14 @@
     text-align: left;
   }
   .row3 :global(.unpaid .k) {
+    color: var(--label-3);
+  }
+  .row3 :global(.unpaid .i) {
+    display: inline-flex;
     color: var(--accent);
+  }
+  .na {
+    color: var(--label-3);
   }
   .row3 b {
     font-size: var(--fs-headline);
@@ -688,36 +810,57 @@
   .dim {
     color: var(--label-3);
   }
-  :global(.elec) {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    min-height: 44px;
-    margin: var(--sp-3) calc(-1 * var(--sp-2)) 0;
-    padding: 0 var(--sp-2);
-    border-top: 0.5px solid var(--separator);
-    border-radius: 0 0 8px 8px;
-    color: var(--warn);
-    width: calc(100% + 2 * var(--sp-2));
-  }
-  .el {
-    flex: 1;
-    font-size: var(--fs-subhead);
-    color: var(--label);
-    text-align: left;
-  }
-  .ev {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-  }
-  :global(.elec) > :global(svg:last-child) {
-    color: var(--label-4);
-  }
   .note {
     margin: var(--sp-2) 0 0;
     font-size: var(--fs-footnote);
     color: var(--label-3);
     line-height: 1.4;
+  }
+  .anchor {
+    scroll-margin: 80px;
+  }
+  .anchor > :global(.group) {
+    margin-bottom: 0;
+  }
+  .pdown {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--r-card);
+  }
+  .pdi {
+    display: grid;
+    place-items: center;
+    color: var(--warn);
+    flex: none;
+  }
+  .pdt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .pdt b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .pdt span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.35;
+  }
+  .pcol {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    line-height: 1.15;
+  }
+  .pt {
+    font-size: var(--fs-caption2, 11px);
+    color: var(--label-3);
   }
   .coin {
     display: flex;

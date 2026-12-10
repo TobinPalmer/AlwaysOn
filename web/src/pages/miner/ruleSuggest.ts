@@ -14,6 +14,15 @@ export interface RuleSuggestion {
   total: number;
   /** schedule after applying */
   windows: MinerScheduleWindow[];
+  /** per 30-min slot (48, from midnight): share of days the miner was off there, 0–1 */
+  profile: number[];
+}
+
+export const SLOTS = 1440 / 30;
+
+/** Per-slot "mining allowed" mask (48 slots) for a schedule — any day, for the timeline preview. */
+export function allowedMask(windows: MinerScheduleWindow[]): boolean[] {
+  return Array.from({ length: SLOTS }, (_, s) => inWindows(windows, s * 30 + 15));
 }
 
 const SLOT = 30; // minutes
@@ -101,5 +110,5 @@ export function suggestWindow(h: MinerHistory, windows: MinerScheduleWindow[], n
   const mid = best.a + Math.floor((best.b - best.a) / 2);
   const from = minToHm(best.a * SLOT);
   const to = minToHm(best.b * SLOT);
-  return { from, to, days: off[mid], total: mined.length, windows: carve(windows, from, to) };
+  return { from, to, days: off[mid], total: mined.length, windows: carve(windows, from, to), profile: frac.map((f) => Math.round(f * 100) / 100) };
 }

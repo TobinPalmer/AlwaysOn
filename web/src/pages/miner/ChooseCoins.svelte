@@ -1,23 +1,27 @@
 <!--
   "Choose Coins" sheet (#/miner?sheet=coins): one radio group per device (GPU / CPU) because the
-  agent mines one coin per device. Every row shows $/day, the best-paying option per device gets a
-  "Best" badge, disabled / wallet-less coins get an inline "Enable" / "Add Wallet" deep link, and the
-  CTA only lights up when the selection differs ("Switch to Monero", "Mine Pearl + Monero").
-  "Auto" picks the best-paying coin for that device when applied (continuous profit switching
-  needs the agent — see backend gaps).
+  agent mines one coin per device. Every coin shows its $/day next to the name, the best payer per
+  device gets a "Best" badge, and coins that are off / wallet-less say so briefly ("Off",
+  "No wallet") with an inline "Enable" / "Add Wallet" text button. The CTA crossfades from
+  "No Changes" to the action ("Switch to Monero", "Mine Pearl + Monero") as soon as the draft differs.
+  "Auto — Most Profitable" hands the choice to the agent (`miner.auto_switch`, a proposed field —
+  backend gap); on agents without it, it picks the best payers once and says so.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
+  import { fade } from 'svelte/transition';
   import { runAction } from '$lib/core/actions';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { money } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { MinerCoin, MinerStatus } from '$lib/types/miner';
-  import { coinColor, dailyOf, deviceAlgo, STATE_LABEL } from './shared';
+  import { coinColor, dailyOf, deviceAlgo, joinMeta, STATE_LABEL } from './shared';
+  import { minerCfg, type MinerConfigX } from './configStore.svelte';
 
   interface Props {
     open: boolean;
@@ -26,62 +30,87 @@
   let { open = $bindable(), m }: Props = $props();
 
   type Dev = 'gpu' | 'cpu';
-  const AUTO = '__auto';
   const DEVS: { id: Dev; label: string }[] = [
     { id: 'gpu', label: 'Graphics Card' },
     { id: 'cpu', label: 'Processor' },
   ];
 
   const usable = (c: MinerCoin) => c.enabled && c.wallet_configured;
+  const reduce = () => document.documentElement.dataset.motion === 'reduce';
   const isOn = (c: MinerCoin) => c.desired || (c.running && c.state !== 'stopping');
   const current = $derived(m ? m.coins.filter(isOn).map((c) => c.id) : []);
 
-  /** device → coin id | AUTO | null (off) */
+  // ---- auto (profit switching): proposed config field `auto_switch`
+  type CfgAuto = MinerConfigX & { auto_switch?: boolean };
+  const supportsAuto = $derived(!!minerCfg.cfg && 'auto_switch' in minerCfg.cfg);
+  const savedAuto = $derived(!!(minerCfg.cfg as CfgAuto | null)?.auto_switch);
+
+  /** device → coin id | null (off) */
   let pick = $state<Record<Dev, string | null>>({ gpu: null, cpu: null });
+  let auto = $state(false);
   let applying = $state(false);
   let seeded = false;
+  let autoSeeded = false;
   $effect(() => {
     if (!open) {
-      seeded = false;
+      seeded = autoSeeded = false;
       return;
     }
-    if (seeded || !m) return;
+    void minerCfg.load();
+  });
+  $effect(() => {
+    if (!open || seeded || !m) return;
     seeded = true;
     const next: Record<Dev, string | null> = { gpu: null, cpu: null };
     for (const c of m.coins) if (isOn(c)) next[c.device] = c.id;
     pick = next;
   });
+  $effect(() => {
+    if (!open || autoSeeded || !minerCfg.cfg) return;
+    autoSeeded = true;
+    auto = savedAuto;
+  });
 
   const byDev = (d: Dev) => (m?.coins ?? []).filter((c) => c.device === d);
   function best(d: Dev): MinerCoin | null {
-    const cs = byDev(d).filter(usable);
     let b: MinerCoin | null = null;
-    for (const c of cs) if ((dailyOf(c) ?? -1) > (b ? (dailyOf(b) ?? -1) : -1)) b = c;
+    for (const c of byDev(d).filter(usable)) if ((dailyOf(c) ?? -1) > (b ? (dailyOf(b) ?? -1) : -1)) b = c;
     return b && dailyOf(b) != null ? b : null;
   }
-  const resolved = $derived(
-    DEVS.map((d) => (pick[d.id] === AUTO ? (best(d.id)?.id ?? null) : pick[d.id])).filter((x): x is string => !!x),
-  );
+  /** what each device will mine: the auto pick, else the manual choice */
+  const sel = (d: Dev) => (auto ? (best(d)?.id ?? null) : pick[d]);
+  const resolved = $derived(DEVS.map((d) => sel(d.id)).filter((x): x is string => !!x));
   const name = (id: string) => m?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
-  const same = $derived(resolved.length === current.length && resolved.every((id) => current.includes(id)));
+  const sameCoins = $derived(resolved.length === current.length && resolved.every((id) => current.includes(id)));
+  const autoChanged = $derived(!!minerCfg.cfg && auto !== savedAuto);
+  const same = $derived(sameCoins && !autoChanged);
   const added = $derived(resolved.filter((id) => !current.includes(id)));
   const removed = $derived(current.filter((id) => !resolved.includes(id)));
   const cta = $derived.by(() => {
     if (same) return 'No Changes';
+    if (autoChanged) return auto ? 'Turn On Auto' : sameCoins ? 'Turn Off Auto' : `Mine ${resolved.map(name).join(' + ') || 'Nothing'}`;
     if (!resolved.length) return 'Stop Mining';
     if (!removed.length) return `Mine ${resolved.map(name).join(' + ')}`;
     if (!added.length) return `Stop ${removed.map(name).join(' + ')}`;
     return `Switch to ${added.map(name).join(' + ')}`;
   });
   const total = $derived(resolved.reduce((s, id) => s + (dailyOf(m!.coins.find((c) => c.id === id)!) ?? 0), 0));
+  const autoPicks = $derived(DEVS.map((d) => best(d.id)?.name).filter(Boolean) as string[]);
 
   function choose(d: Dev, id: string | null) {
-    if (pick[d] === id) return;
+    if (auto || pick[d] === id) return;
     haptic('select');
     pick = { ...pick, [d]: id };
   }
+  function setAuto(v: boolean) {
+    haptic('select');
+    auto = v;
+    // turning auto off keeps the auto picks as the manual starting point
+    if (!v) pick = { gpu: best('gpu')?.id ?? pick.gpu, cpu: best('cpu')?.id ?? pick.cpu };
+  }
   function key(d: Dev, e: KeyboardEvent) {
-    const opts = [...byDev(d).filter(usable).map((c) => c.id), AUTO, null];
+    if (auto) return;
+    const opts = [...byDev(d).filter(usable).map((c) => c.id), null];
     const i = opts.indexOf(pick[d]);
     const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
     if (!step) return;
@@ -95,20 +124,54 @@
     nav.push('miner/config', { section: 'coins', coin: c.id });
   }
 
+  // "Enable" turns a coin that already has a wallet back on in place; otherwise it needs a wallet first
+  let enabling = $state<string | null>(null);
+  async function enable(c: MinerCoin) {
+    if (!c.wallet_configured) return fix(c);
+    enabling = c.id;
+    try {
+      if (!minerCfg.cfg) await minerCfg.load();
+      if (!minerCfg.cfg?.coins[c.id]) return fix(c);
+      minerCfg.save((x) => (x.coins[c.id].enabled = true));
+      haptic('success');
+      toast.success(`${c.name} turned on`);
+    } finally {
+      enabling = null;
+    }
+  }
+
   async function apply() {
     if (same || applying || !m) return;
     applying = true;
     const before = [...current];
+    const wasAuto = savedAuto;
     try {
-      await runAction('miner.set_coins', { coins: resolved }, { silent: true });
+      let fallback = false;
+      if (autoChanged) {
+        if (supportsAuto) minerCfg.save((c) => ((c as CfgAuto).auto_switch = auto));
+        else fallback = auto;
+      }
+      if (!sameCoins) await runAction('miner.set_coins', { coins: resolved }, { silent: true });
       haptic('success');
       open = false;
-      const msg = resolved.length ? `Mining ${resolved.map(name).join(' + ')}` : 'Mining stopped';
+      if (fallback) {
+        toast.show(`This PC's agent can't switch coins on its own yet — mining the best payers now (${resolved.map(name).join(' + ')})`, { icon: 'info' });
+        return;
+      }
+      const msg = autoChanged
+        ? auto
+          ? joinMeta('Auto on', resolved.map(name).join(' + '))
+          : 'Auto off'
+        : resolved.length
+          ? `Mining ${resolved.map(name).join(' + ')}`
+          : 'Mining stopped';
       toast.undo(msg, () => {
-        runAction('miner.set_coins', { coins: before }, { silent: true }).then(
-          () => haptic('success'),
-          (e) => toast.error(e),
-        );
+        if (autoChanged && supportsAuto) minerCfg.save((c) => ((c as CfgAuto).auto_switch = wasAuto));
+        if (!sameCoins)
+          runAction('miner.set_coins', { coins: before }, { silent: true }).then(
+            () => haptic('success'),
+            (e) => toast.error(e),
+          );
       });
     } catch (e) {
       haptic('error');
@@ -122,59 +185,71 @@
 <Sheet bind:open title="Choose Coins" subtitle="One coin per device — the GPU and CPU can mine together" detents={['auto']} closeButton>
   {#if m}
     <div class="choose">
+      <section class="grp">
+        <div class="rows surface">
+          <div class="row">
+            <span class="opt static">
+              <span class="sym auto"><Icon name="sparkle" size={16} /></span>
+              <span class="txt">
+                <span class="t">Auto — Most Profitable</span>
+                <span class="s">{auto && autoPicks.length ? `Now ${autoPicks.join(' + ')}` : 'Best payer on each device'}</span>
+              </span>
+            </span>
+            <Switch checked={auto} label="Auto — mine the most profitable coin" disabled={!minerCfg.cfg && !minerCfg.err} onchange={setAuto} />
+          </div>
+        </div>
+        {#if minerCfg.cfg && !supportsAuto}
+          <p class="gf">This PC's agent can't switch on its own yet — Auto picks the best payers when you apply.</p>
+        {/if}
+      </section>
+
       {#each DEVS as d (d.id)}
         {@const coins = byDev(d.id)}
         {@const top = best(d.id)}
         {#if coins.length}
-          <section class="grp">
-            <h3 class="t-eyebrow gh" id="grp-{d.id}"><Icon name={d.id} size={14} />{d.label}</h3>
-            <div class="rows surface" role="radiogroup" aria-labelledby="grp-{d.id}" tabindex="-1" onkeydown={(e) => key(d.id, e)}>
+          <section class="grp" class:locked={auto}>
+            <h3 class="t-eyebrow gh" id="grp-{d.id}"><Icon name={d.id} size={14} />{d.label}{#if auto}<span class="gauto">Auto</span>{/if}</h3>
+            <div class="rows surface" role="radiogroup" aria-labelledby="grp-{d.id}" aria-disabled={auto} tabindex="-1" onkeydown={(e) => key(d.id, e)}>
               {#each coins as c (c.id)}
                 {@const ok = usable(c)}
-                {@const checked = pick[d.id] === c.id}
+                {@const checked = sel(d.id) === c.id}
                 {@const daily = dailyOf(c)}
                 <div class="row" class:off={!ok}>
                   <button
                     class="opt"
                     role="radio"
                     aria-checked={checked}
-                    aria-disabled={!ok}
-                    tabindex={ok && (checked || (!pick[d.id] && c === coins.find(usable))) ? 0 : -1}
+                    aria-disabled={!ok || auto}
+                    tabindex={ok && !auto && (checked || (!pick[d.id] && c === coins.find(usable))) ? 0 : -1}
                     onclick={() => ok && choose(d.id, c.id)}
                   >
                     <span class="sym" style="--c:{ok ? coinColor(c.id) : 'var(--label-3)'}">{c.symbol}</span>
                     <span class="txt">
-                      <span class="t">{c.name}{#if top?.id === c.id && coins.filter(usable).length > 1}<Badge tone="good">Best</Badge>{/if}</span>
+                      <span class="t">
+                        <span class="nm">{c.name}</span>
+                        <span class="usd num" aria-label="{daily != null ? money(daily) : 'unknown'} per day">{daily != null ? money(daily) : '–'}<small>/day</small></span>
+                        {#if top?.id === c.id && coins.filter(usable).length > 1}<Badge tone="good">Best</Badge>{/if}
+                      </span>
                       <span class="s">
                         {#if ok}
-                          {deviceAlgo(c)}{c.running && c.state !== 'mining' ? ` · ${STATE_LABEL[c.state]}` : ''}
+                          {joinMeta(deviceAlgo(c), c.running && c.state !== 'mining' && STATE_LABEL[c.state])}
                         {:else}
-                          {c.enabled ? 'No wallet yet' : 'Turned off in settings'}
+                          {c.enabled ? 'No wallet' : 'Off'}
                         {/if}
                       </span>
                     </span>
-                    <span class="usd num" class:dim={!ok}>{daily != null ? `${money(daily)}` : '–'}<small>/day</small></span>
                     {#if ok}<span class="radio" class:on={checked} aria-hidden="true"><Icon name="check" size={13} stroke={3} /></span>{/if}
                   </button>
                   {#if !ok}
-                    <Button size="sm" variant="tinted" onclick={() => fix(c)}>{c.enabled ? 'Add Wallet' : 'Enable'}</Button>
+                    <Button size="sm" variant="plain" loading={enabling === c.id} onclick={() => (c.enabled ? fix(c) : enable(c))}>{c.enabled ? 'Add Wallet' : 'Enable'}</Button>
                   {/if}
                 </div>
               {/each}
-              {#if coins.filter(usable).length > 1}
-                <div class="row">
-                  <button class="opt" role="radio" aria-checked={pick[d.id] === AUTO} tabindex={pick[d.id] === AUTO ? 0 : -1} onclick={() => choose(d.id, AUTO)}>
-                    <span class="sym auto"><Icon name="sparkle" size={16} /></span>
-                    <span class="txt"><span class="t">Most Profitable</span><span class="s">Picks the best payer when applied{top ? ` · now ${top.name}` : ''}</span></span>
-                    <span class="radio" class:on={pick[d.id] === AUTO} aria-hidden="true"><Icon name="check" size={13} stroke={3} /></span>
-                  </button>
-                </div>
-              {/if}
               <div class="row">
-                <button class="opt" role="radio" aria-checked={pick[d.id] === null} tabindex={pick[d.id] === null ? 0 : -1} onclick={() => choose(d.id, null)}>
+                <button class="opt" role="radio" aria-checked={sel(d.id) === null} aria-disabled={auto} tabindex={!auto && pick[d.id] === null ? 0 : -1} onclick={() => choose(d.id, null)}>
                   <span class="sym none"><Icon name="minus" size={16} /></span>
                   <span class="txt"><span class="t">Don't Mine</span><span class="s">Leave the {d.id.toUpperCase()} free</span></span>
-                  <span class="radio" class:on={pick[d.id] === null} aria-hidden="true"><Icon name="check" size={13} stroke={3} /></span>
+                  <span class="radio" class:on={sel(d.id) === null} aria-hidden="true"><Icon name="check" size={13} stroke={3} /></span>
                 </button>
               </div>
             </div>
@@ -182,8 +257,24 @@
         {/if}
       {/each}
       <div class="foot">
-        {#if !same && resolved.length}<p class="est num">About <b>{money(total)}/day</b> before electricity</p>{/if}
-        <Button variant={same ? 'gray' : resolved.length ? 'filled' : 'destructive'} size="lg" full icon={same ? undefined : resolved.length ? 'play' : 'stop'} disabled={same} loading={applying} haptic={false} onclick={apply}>{cta}</Button>
+        <p class="est num" class:hide={same || !resolved.length} aria-hidden={same || !resolved.length}>About <b>{money(total)}/day</b> before electricity</p>
+        <Button
+          class="cta"
+          variant={same ? 'gray' : resolved.length || auto ? 'filled' : 'destructive'}
+          size="lg"
+          full
+          disabled={same}
+          loading={applying}
+          haptic={false}
+          label={cta}
+          onclick={apply}
+        >
+          <span class="swap">
+            {#key cta}
+              <span class="lbl" in:fade={{ duration: reduce() ? 0 : 180, delay: reduce() ? 0 : 60 }} out:fade={{ duration: reduce() ? 0 : 120 }}>{cta}</span>
+            {/key}
+          </span>
+        </Button>
       </div>
     </div>
   {/if}
@@ -203,6 +294,30 @@
     margin: 0;
     padding: 0 var(--sp-4) 7px;
     font-weight: var(--w-regular);
+  }
+  .gauto {
+    margin-left: auto;
+    color: var(--accent);
+    font-weight: var(--w-semibold);
+  }
+  .gf {
+    margin: 7px var(--sp-4) 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    line-height: 1.35;
+  }
+  .grp {
+    transition: opacity 250ms var(--ease-out);
+  }
+  .grp.locked {
+    opacity: 0.55;
+  }
+  .grp.locked .opt {
+    cursor: default;
+    pointer-events: none;
+  }
+  :global([data-motion='reduce']) .grp {
+    transition: none;
   }
   .rows {
     overflow: hidden;
@@ -241,16 +356,18 @@
     background: var(--fill-3);
     transition: none;
   }
+  .opt.static,
+  .off .opt {
+    cursor: default;
+  }
+  .opt.static:active,
+  .off .opt:active {
+    background: none;
+  }
   .opt:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
     border-radius: 10px;
-  }
-  .off .opt {
-    cursor: default;
-  }
-  .off .opt:active {
-    background: none;
   }
   .sym {
     flex: none;
@@ -282,10 +399,19 @@
   }
   .t {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: 8px;
+    min-width: 0;
     font-size: var(--fs-body);
     color: var(--label);
+  }
+  .t :global(.badge) {
+    align-self: center;
+  }
+  .nm {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .off .t {
     color: var(--label-2);
@@ -301,14 +427,14 @@
     flex: none;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
-    color: var(--label);
+    color: var(--good);
   }
   .usd small {
     font-weight: var(--w-regular);
     color: var(--label-3);
     font-size: var(--fs-caption1);
   }
-  .usd.dim {
+  .off .usd {
     color: var(--label-3);
   }
   .radio {
@@ -341,9 +467,29 @@
     text-align: center;
     font-size: var(--fs-footnote);
     color: var(--label-2);
+    transition: opacity 200ms var(--ease-out);
+  }
+  .est.hide {
+    opacity: 0;
   }
   .est b {
     color: var(--label);
     font-weight: var(--w-semibold);
+  }
+  /* CTA: tint crossfades with the label (gray "No Changes" → filled action) */
+  .foot :global(.cta) {
+    transition:
+      background-color 280ms var(--ease-out),
+      color 280ms var(--ease-out);
+  }
+  .swap {
+    display: inline-grid;
+  }
+  .lbl {
+    grid-area: 1 / 1;
+  }
+  :global([data-motion='reduce']) .foot :global(.cta),
+  :global([data-motion='reduce']) .est {
+    transition: none;
   }
 </style>

@@ -10,7 +10,7 @@ import type { MockAction, MockRaw, MockRoute, Body } from '../ext';
 import { fail, publish, sseText, sse as sseStream, sleep, registerProposal } from '../ext';
 import type { Proposal } from '$lib/types/ai';
 import { S, setMiner } from '../sim';
-import { prices as earningsPrices, legacyPreview } from '../../../pages/miner/earnings/mock';
+import { prices as earningsPrices, legacyPreview, pricesDown } from '../../../pages/miner/earnings/mock';
 import type {
   MinerCoin,
   MinerConfig,
@@ -34,20 +34,24 @@ const frac = (x: number) => x - Math.floor(x);
 const hr = (n: number) => frac(Math.sin(n * 12.9898 + 78.233) * 43758.5453);
 const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+/** NVIDIA driver the mock GPU reports (matches the BzMiner startup log line) */
+const GPU_DRIVER = '581.42';
 
 // ------------------------------------------------------------------------------------------ config
 
-const config: MinerConfig = {
+// auto_switch: proposed agent field (profit switching — the agent picks the best-paying enabled coin per device)
+const config: MinerConfig & { auto_switch?: boolean } = {
   enabled: true,
+  auto_switch: false,
   bzminer_path: '/opt/bzminer/bzminer',
   api_host: '127.0.0.1',
   auto_start: true,
   resume_after_restart: true,
   default_coins: ['prl'],
   coins: {
-    prl: { enabled: true, wallet: 'prl1qz7f3k0d9w8m2xv4c6n5t0a7l3y8e2r9u4p6s1h5j', pool: 'stratum+tcp://pearl.herominers.com:1190', api_port: 4014, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 0, extra_args: [] },
+    prl: { enabled: true, wallet: 'prl1q5feryxhrdz9m6y09mr8wrerwzgj6f8ntxvhxyrdlm5aahn0t09nldwgjgm', pool: 'stratum+tcp://pearl.herominers.com:1190', api_port: 4014, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 0, extra_args: [] },
     erg: { enabled: false, wallet: '', pool: 'stratum+tcp://erg.2miners.com:8888', api_port: 4015, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 0, extra_args: [] },
-    xmr: { enabled: true, wallet: '48Hx3QwZ9nE7vK2bJ5mT8cR4yL6pF1dA3sG9hW2kN7qB5xU8eV4tC1zM6rY3jP9oL2iK5', pool: 'stratum+tcp://gulf.moneroocean.stream:10128', api_port: 4016, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 4, extra_args: [] },
+    xmr: { enabled: true, wallet: '4AoVKf58ZTBqNAYT3j5qcdsyuMNmPfYetW5v6JXmj54omLidkuVKnRyjP2WPBg8Y4ErK9pGSSxY6BVScJy9uUxcJnTPkyRF', pool: 'stratum+tcp://gulf.moneroocean.stream:10128', api_port: 4016, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 4, extra_args: [] },
   },
   thermal: { enabled: true, gpu_reduce_c: 85, gpu_stop_c: 89, cpu_reduce_c: 88, cpu_stop_c: 95, sustain_seconds: 15, cooldown_seconds: 60, resume_margin_c: 5 },
   restart: { limit: 5, base_seconds: 10, max_seconds: 300, disconnect_seconds: 120, healthy_reset_seconds: 600 },
@@ -285,22 +289,25 @@ function rulesState(): MinerStatus['rules'] {
       return a <= b ? mins >= a && mins < b : mins >= a || mins < b;
     });
   let hold: string | null = null;
-  const overridden = overrideUntil != null && overrideUntil > now();
+  const overridden = (overrideUntil != null && overrideUntil > now()) || (overrideApp != null && scenario === 'held');
   if (overridden) hold = null;
   else if (scenario === 'held') hold = 'Game running: eldenring.exe';
   else if (r.enabled && !active) hold = `Outside mining hours (${r.windows.map((w) => `${w.start}–${w.end}`).join(', ')})`;
   else if (r.enabled && r.require_ac_power && !S.plugged) hold = 'On battery';
-  // `override_until_ms` isn't in the real API yet (backend gap: POST /miner/override {minutes})
-  return { enabled: r.enabled, allowed: !hold, hold_reason: hold, idle_s: 1260 + Math.round((now() - LOAD) / 1000), on_ac: S.plugged, schedule_active: active, override_until_ms: overridden ? overrideUntil : null } as MinerStatus['rules'];
+  // `override_until_ms` / `override_until_app` aren't in the real API yet (backend gap: POST /miner/override {minutes?|until?:'app_exit'})
+  return { enabled: r.enabled, allowed: !hold, hold_reason: hold, idle_s: 1260 + Math.round((now() - LOAD) / 1000), on_ac: S.plugged, schedule_active: active, override_until_ms: overridden && !overrideApp ? overrideUntil : null, override_until_app: overridden ? overrideApp : null } as MinerStatus['rules'];
 }
 
-/** "Mine anyway" rule override (mock-only endpoint; see backend gaps) */
+/** "Mine anyway" rule override (mock-only endpoint; see backend gaps): {minutes} or {until:'app_exit'} (until the game that holds the miner closes); {minutes:0} cancels */
 let overrideUntil: number | null = null;
+let overrideApp: string | null = null;
 function override(b: Body) {
   readScenario();
-  const min = Number(b.minutes ?? 60);
+  const untilExit = b.until === 'app_exit';
+  const min = untilExit ? 0 : Number(b.minutes ?? 60);
+  overrideApp = untilExit ? (/([\w.-]+\.exe)/i.exec(rulesState().hold_reason ?? '')?.[1] ?? 'eldenring.exe') : null;
   overrideUntil = min > 0 ? now() + min * 60e3 : null;
-  if (overrideUntil) {
+  if (overrideUntil || overrideApp) {
     for (const id of desired.size ? [...desired] : config.default_coins) {
       const r = RT[id];
       if (r && r.phase === 'paused') {
@@ -309,7 +316,7 @@ function override(b: Body) {
         startCoin(id, true);
       }
     }
-    pushLog('prl', `rules overridden for ${min} min — mining anyway`, 'stdout');
+    pushLog('prl', overrideApp ? `rules overridden until ${overrideApp} exits — mining anyway` : `rules overridden for ${min} min — mining anyway`, 'stdout');
   }
   setTimeout(() => publish('miner'), 40);
   return status();
@@ -532,6 +539,8 @@ function status(): MinerStatus {
       vram_used_mib: gpuOn ? 9216 : 1300,
       vram_total_mib: 16303,
       temp_limit_c: 87,
+      // not in the real API (backend gap): driver version, so Optimize can suggest a re-tune after updates
+      ...({ driver_version: GPU_DRIVER } as object),
     },
     cpu: { temp_c: cT, temp_limit_c: 95 },
     power_w: power,
@@ -725,7 +734,24 @@ function earnings(): MinerEarningsReport {
     },
     { id: 'erg', symbol: 'ERG', name: 'Ergo', wallet_configured: false, pool: 'erg.2miners.com', pool_api: 'https://erg.2miners.com/api', price_usd: META.erg.price, network: { hashps: 21.4e12, block_seconds: 120, reward: 6, pool_fee: 0.01, min_payout: 0.5 }, account: null, balance_usd: null, paid_usd: null, total_usd: null, fetched_ms: null, error: 'No wallet configured' },
   ];
+  if (pricesDown()) {
+    // ?mock_prices=down — price feed unreachable: amounts stay, USD goes null
+    for (const c of coins) Object.assign(c, { price_usd: null, balance_usd: null, paid_usd: null, total_usd: null });
+    return { coins, price_updated_ms: null, market_error: 'Price feed unavailable' } as unknown as MinerEarningsReport;
+  }
   return { coins, price_updated_ms: t - 212e3, market_error: null };
+}
+
+/** auto_switch: best-paying enabled coin (with a wallet) per device. */
+function autoPicks(): string[] {
+  const best: Record<string, string> = {};
+  for (const id of ORDER) {
+    const c = config.coins[id];
+    if (!c?.enabled || !c.wallet) continue;
+    const d = META[id].device;
+    if (!best[d] || META[id].dailyAt > META[best[d]].dailyAt) best[d] = id;
+  }
+  return Object.values(best);
 }
 
 // ------------------------------------------------------------------------------------------ log
@@ -816,8 +842,11 @@ function putConfig(b: Body) {
     if (changedCoin(a, c) && (RT[id].phase === 'mining' || RT[id].phase === 'starting')) restarted.push(id);
     if (!c.enabled && a.enabled) stopCoin(id);
   }
+  const wasAuto = !!config.auto_switch;
   Object.assign(config, structuredClone(next));
   config.legacy = { ...config.legacy, ...(next.legacy ?? {}) };
+  const running = ORDER.some((id) => RT[id].phase === 'mining' || RT[id].phase === 'starting');
+  if (config.auto_switch && !wasAuto && running) setTimeout(() => setCoins(autoPicks()), 60);
   for (const id of restarted) {
     RT[id].restarts++;
     RT[id].phase = 'stopped';
@@ -908,7 +937,9 @@ const logDoctor: MockRaw = [
 /** Crash diagnosis (CUDA 700 after an overclock) + `actions` as a bare Proposal[] like ao-ai sends. */
 function doctorCrash(lines: string[], signal?: AbortSignal | null): Response {
   const text = lines.join('\n');
-  const crashes = (text.match(/exited with code [1-9]/gi) ?? []).length || 1;
+  // the client sends the supervisor's restart count as a context line (doctor.ts contextLine) so the
+  // diagnosis quotes the same number as the hero; fall back to counting exit lines in the window
+  const crashes = Number(/restart count (\d+)/.exec(text)?.[1] ?? 0) || (text.match(/exited with code [1-9]/gi) ?? []).length || 1;
   const coin = 'prl';
   const c = config.coins[coin];
   const oc = c.extra_args.filter((a, i, all) => a.startsWith('--oc_') || all[i - 1]?.startsWith('--oc_'));
@@ -921,8 +952,9 @@ function doctorCrash(lines: string[], signal?: AbortSignal | null): Response {
     `- The auto-restart gave up after ${Math.max(crashes, 5)} tries, so mining is stopped right now.\n\n` +
     `**Suggested fix:** reset the overclock and lower intensity, then restart. If it still crashes, update the NVIDIA driver.`;
   const props: Proposal[] = [
-    ...(cur > 16 ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Lower GPU intensity to 16', args: { coin, gpu_intensity: 16 }, reason: 'Less memory pressure; ~4% lower hashrate', dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
-    ...(oc.length ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Reset overclock', args: { coin, extra_args: c.extra_args.filter((a) => !oc.includes(a)) }, reason: `Removes ${oc.filter((a) => a.startsWith('--')).join(', ')}`, dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
+    // root cause first: the client shows the first safe proposal as the primary fix button
+    ...(oc.length ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Reset Overclock', args: { coin, extra_args: c.extra_args.filter((a) => !oc.includes(a)) }, reason: `Removes ${oc.filter((a) => a.startsWith('--')).join(', ')}`, dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
+    ...(cur > 16 ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Lower Intensity to 16', args: { coin, gpu_intensity: 16 }, reason: 'Less memory pressure; ~4% lower hashrate', dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
     registerProposal({ proposal_id: '', action: 'miner.restart', title: 'Restart miner', args: { coins: [coin] }, reason: 'Relaunch BzMiner with the new settings', dangerous: true, status: 'proposed', source: 'log-doctor', created_ms: Date.now() }),
   ];
   return sseStream(async function* (sig) {
@@ -972,6 +1004,169 @@ function crashLog() {
   }
 }
 
+// ------------------------------------------------------------------------------------------ benchmark + pool test (backend gaps)
+// Agent-side gpu_intensity sweep (Optimize page) so it keeps running while the phone is locked:
+//   POST /miner/benchmark {coin, goal?} → {id}   GET /miner/benchmark → job   DELETE → cancel + restore
+// Steps run on the agent's clock (quick timings here); the original intensity is restored at the end.
+
+interface BenchJobPoint {
+  intensity: number;
+  hashrate: number;
+  temp_c: number;
+  power_w: number;
+  fan_pct: number | null;
+  hotspot_c: number | null;
+  throttled: boolean;
+  samples: number;
+}
+interface BenchJob {
+  id: string;
+  state: 'running' | 'done' | 'error' | 'cancelled';
+  coin: string;
+  unit: string;
+  goal: string | null;
+  steps: number[];
+  idx: number;
+  stage: 'applying' | 'settling' | 'measuring' | 'restoring';
+  stage_started_ms: number;
+  stage_ends_ms: number;
+  started_ms: number;
+  finished_ms: number | null;
+  baseline: number;
+  perf_mode: string | null;
+  power_limit_w: number | null;
+  driver_version: string | null;
+  points: BenchJobPoint[];
+  error: string | null;
+}
+const BENCH_T = { applying: 2500, settling: 1500, measuring: 4000 };
+const BENCH_STEP = BENCH_T.applying + BENCH_T.settling + BENCH_T.measuring;
+let benchJob: BenchJob | null = null;
+let benchTimer: ReturnType<typeof setInterval> | undefined;
+
+function benchSample(coin: string, intensity: number): BenchJobPoint {
+  const cc = config.coins[coin];
+  const prev = cc.gpu_intensity;
+  cc.gpu_intensity = intensity;
+  const hs: number[] = [];
+  const ps: number[] = [];
+  for (let k = 0; k < 6; k++) {
+    hs.push(coinHash(coin) ?? 0);
+    ps.push(118 * gpuPower() + (Math.random() - 0.5) * 3 + config.extra_watts);
+  }
+  const temp = gpuTemp();
+  cc.gpu_intensity = prev;
+  return {
+    intensity,
+    hashrate: Math.round(hs.reduce((s, v) => s + v, 0) / hs.length),
+    temp_c: round(temp + (Math.random() - 0.5), 1),
+    power_w: Math.round(ps.reduce((s, v) => s + v, 0) / ps.length),
+    fan_pct: Math.round(clamp((temp - 40) * 1.6, 0, 100)),
+    hotspot_c: Math.round(temp + 11),
+    throttled: temp >= config.thermal.gpu_reduce_c,
+    samples: 6,
+  };
+}
+
+function benchFinish(state: BenchJob['state'], error: string | null = null) {
+  const j = benchJob;
+  if (!j) return;
+  clearInterval(benchTimer);
+  config.coins[j.coin].gpu_intensity = j.baseline;
+  Object.assign(j, { state, error, finished_ms: now(), stage: 'restoring', stage_started_ms: now(), stage_ends_ms: now() });
+  pushLog(j.coin, state === 'done' ? `benchmark: finished ${j.points.length} steps — intensity restored to ${j.baseline || 'default'}` : `benchmark: ${state} — intensity restored to ${j.baseline || 'default'}`);
+  publish('miner');
+}
+
+function benchTick() {
+  const j = benchJob;
+  if (!j || j.state !== 'running') return;
+  if (RT[j.coin].phase !== 'mining' && RT[j.coin].phase !== 'starting') return benchFinish('error', `${META[j.coin].name} stopped during the benchmark`);
+  const el = now() - j.started_ms;
+  const step = Math.floor(el / BENCH_STEP);
+  // record every step whose measurement window has closed
+  while (j.points.length < Math.min(step, j.steps.length)) j.points.push(benchSample(j.coin, j.steps[j.points.length]));
+  if (step >= j.steps.length) return benchFinish('done');
+  const into = el - step * BENCH_STEP;
+  const stage: BenchJob['stage'] = into < BENCH_T.applying ? 'applying' : into < BENCH_T.applying + BENCH_T.settling ? 'settling' : 'measuring';
+  const t0 = j.started_ms + step * BENCH_STEP + (stage === 'applying' ? 0 : stage === 'settling' ? BENCH_T.applying : BENCH_T.applying + BENCH_T.settling);
+  if (j.idx !== step || j.stage !== stage) {
+    if (j.idx !== step || config.coins[j.coin].gpu_intensity !== j.steps[step]) {
+      config.coins[j.coin].gpu_intensity = j.steps[step];
+      pushLog(j.coin, `benchmark: step ${step + 1}/${j.steps.length} — intensity ${j.steps[step] || 'default'}`);
+    }
+    Object.assign(j, { idx: step, stage, stage_started_ms: t0, stage_ends_ms: t0 + BENCH_T[stage] });
+  }
+}
+
+function benchStart(b: Body): { id: string } {
+  const coin = String(b.coin ?? 'prl');
+  if (!config.coins[coin] || META[coin]?.device !== 'gpu') fail(400, 'The benchmark tunes GPU intensity — pick a GPU coin');
+  if (benchJob?.state === 'running') fail(409, 'A benchmark is already running');
+  if (RT[coin].phase !== 'mining') fail(409, `${META[coin].name} isn't mining — start it first`);
+  const baseline = config.coins[coin].gpu_intensity;
+  const steps = [0, 22, 18, 14, 10];
+  if (!steps.includes(baseline)) steps.push(baseline);
+  steps.sort((a, c) => (a === 0 ? -1 : c === 0 ? 1 : c - a));
+  // demo/screenshot helper: start part-way through
+  const skip = clamp(Number(b._demo_skip ?? 0) || 0, 0, steps.length - 1);
+  const t = now() - skip * BENCH_STEP - (skip ? BENCH_T.applying + 600 : 0);
+  benchJob = {
+    id: `bench-${(t % 1e8).toString(36)}`,
+    state: 'running',
+    coin,
+    unit: META[coin].unit,
+    goal: typeof b.goal === 'string' ? b.goal : null,
+    steps,
+    idx: -1,
+    stage: 'applying',
+    stage_started_ms: t,
+    stage_ends_ms: t + BENCH_T.applying,
+    started_ms: t,
+    finished_ms: null,
+    baseline,
+    perf_mode: S.perfMode ?? null,
+    power_limit_w: 175,
+    driver_version: GPU_DRIVER,
+    points: [],
+    error: null,
+  };
+  pushLog(coin, `benchmark: sweeping ${steps.length} intensity steps (agent-side)`);
+  benchTick();
+  clearInterval(benchTimer);
+  benchTimer = setInterval(benchTick, 500);
+  return { id: benchJob.id };
+}
+
+function benchGet() {
+  benchTick();
+  return benchJob ? structuredClone(benchJob) : { state: 'idle' };
+}
+
+function benchCancel() {
+  if (benchJob?.state === 'running') benchFinish('cancelled');
+  return { ok: true };
+}
+
+const KNOWN_POOLS = /(^|\.)(herominers\.com|2miners\.com|moneroocean\.stream|nanopool\.org|f2pool\.com|woolypooly\.com|kryptex\.network|hashvault\.pro|supportxmr\.com|k1pool\.com|pearlpool\.io)$/i;
+async function poolTest(b: Body) {
+  const url = String(b.url ?? '').trim();
+  const m = /^stratum(?:\+(tcp|ssl|tls))?:\/\/([^\s:/]+):(\d{2,5})$/i.exec(url);
+  if (!m) fail(400, 'Pool should look like stratum+tcp://host:port');
+  const host = m![2].toLowerCase();
+  const port = Number(m![3]);
+  const lat = Math.round(24 + hr(host.length * 7 + port) * 70);
+  if (!KNOWN_POOLS.test(host)) {
+    await sleep(2400);
+    return { ok: false, latency_ms: null, error: `No reply from ${host} — check the address and port` };
+  }
+  await sleep(250 + lat * 5);
+  if (port < 1000) return { ok: false, latency_ms: lat, error: `${host} answered, but not on port ${port}` };
+  return { ok: true, latency_ms: lat, tls: m![1] === 'ssl' || m![1] === 'tls', error: null };
+}
+
+(config.coins.prl as MinerConfig['coins'][string] & { backup_pool?: string }).backup_pool = 'stratum+tcp://de.pearl.herominers.com:1190';
+
 // ------------------------------------------------------------------------------------------ exports
 
 export const routes: MockRoute[] = [
@@ -999,23 +1194,37 @@ export const routes: MockRoute[] = [
   }],
   // backend gap: installed games for the Miner Settings "Pause for apps" picker
   ['GET', /^\/apps\/installed$/, () => ({ apps: GAMES.map(([name, exe, source, bg, glyph, daysAgo]) => ({ id: `${source}:${exe}`, name, exe, source, icon_url: gameIcon(bg, glyph), last_played_ms: daysAgo == null ? null : now() - daysAgo * 86400e3 })) })],
+  // backend gaps (Optimize + Miner Settings): agent-side benchmark, pool reachability test
+  ['POST', /^\/miner\/benchmark$/, (b) => benchStart(b)],
+  ['GET', /^\/miner\/benchmark$/, () => benchGet()],
+  ['DELETE', /^\/miner\/benchmark$/, () => benchCancel()],
+  ['POST', /^\/miner\/pool\/test$/, (b) => poolTest(b)],
 ];
 
-// [name, exe, source, tile colour, glyph, last played (days ago)] — mock icon art only
+// [name, exe, source, tile colour, glyph art (SVG, 64×64), last played (days ago)] — mock icon art only:
+// flat emblem-style tiles so the picker reads like real store icons rather than letter monograms.
 const GAMES: [string, string, 'steam' | 'xbox' | 'epic', string, string, number | null][] = [
-  ['ELDEN RING', 'eldenring.exe', 'steam', '#3b3424', 'ER', 0.2],
-  ['Counter-Strike 2', 'cs2.exe', 'steam', '#de9b35', 'CS', 1],
-  ['Cyberpunk 2077', 'Cyberpunk2077.exe', 'steam', '#f3e600', 'C', 6],
-  ["Baldur's Gate 3", 'bg3.exe', 'steam', '#7a1f1f', 'B3', 12],
-  ['HELLDIVERS 2', 'helldivers2.exe', 'steam', '#e8c547', 'H2', 3],
-  ['Forza Horizon 5', 'ForzaHorizon5.exe', 'xbox', '#d6336c', 'F5', 9],
-  ['Starfield', 'Starfield.exe', 'xbox', '#1d2b45', 'S', 40],
-  ['Fortnite', 'FortniteClient-Win64-Shipping.exe', 'epic', '#5b3ccf', 'F', 2],
-  ['Rocket League', 'RocketLeague.exe', 'epic', '#0d6efd', 'RL', null],
+  // golden intersecting rings
+  ['ELDEN RING', 'eldenring.exe', 'steam', '#1f1b12', '<g fill="none" stroke="#d9b45a" stroke-width="2.6"><circle cx="32" cy="30" r="15"/><circle cx="32" cy="21" r="8"/><path d="M14 44c6-6 12-8 18-8s12 2 18 8"/><path d="M32 6v52"/></g>', 0.2],
+  // orange crosshair on navy
+  ['Counter-Strike 2', 'cs2.exe', 'steam', '#16202d', '<g fill="none" stroke="#f0a33a" stroke-width="3.2" stroke-linecap="round"><circle cx="32" cy="32" r="14"/><path d="M32 10v10M32 44v10M10 32h10M44 32h10"/></g><circle cx="32" cy="32" r="3" fill="#f0a33a"/>', 1],
+  // glitch slashes on yellow
+  ['Cyberpunk 2077', 'Cyberpunk2077.exe', 'steam', '#f3e600', '<path d="M12 40 30 14h10L22 40z" fill="#111"/><path d="M30 50 46 24h7L37 50z" fill="#00b7c7"/><rect x="10" y="46" width="18" height="3" fill="#111"/>', 6],
+  // gold d20 on oxblood
+  ["Baldur's Gate 3", 'bg3.exe', 'steam', '#4a1111', '<g fill="none" stroke="#e2b768" stroke-width="2.4" stroke-linejoin="round"><path d="M32 9 52 20v24L32 55 12 44V20z"/><path d="M32 18 44 40H20z"/><path d="M32 9v9M12 20l8 20M52 20l-8 20M20 40l-8 4M44 40l8 4M20 40l12 15 12-15"/></g>', 12],
+  // hazard shield + chevron
+  ['HELLDIVERS 2', 'helldivers2.exe', 'steam', '#141414', '<path d="M32 8 50 15v15c0 12-8 21-18 26-10-5-18-14-18-26V15z" fill="#f2c230"/><path d="M22 24l10 8 10-8v7l-10 8-10-8z" fill="#141414"/>', 3],
+  // sun over a road
+  ['Forza Horizon 5', 'ForzaHorizon5.exe', 'xbox', '#c2255c', '<circle cx="32" cy="26" r="11" fill="#ffd8a8"/><path d="M0 40h64v24H0z" fill="#7a1239"/><path d="M28 40h8l10 24H18z" fill="#fff" opacity=".9"/><path d="M31 44h2l1 6h-4z" fill="#7a1239"/>', 9],
+  // ringed planet + star
+  ['Starfield', 'Starfield.exe', 'xbox', '#0f1a2e', '<circle cx="30" cy="34" r="12" fill="#e9eef7"/><ellipse cx="30" cy="34" rx="21" ry="6" fill="none" stroke="#9fb4d8" stroke-width="2.2" transform="rotate(-18 30 34)"/><path d="M49 10l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#fff"/>', 40],
+  // lightning bolt
+  ['Fortnite', 'FortniteClient-Win64-Shipping.exe', 'epic', '#4c2fc0', '<path d="M36 8 18 36h11l-3 20 20-30H35z" fill="#fff"/>', 2],
+  // ball with a boost trail
+  ['Rocket League', 'RocketLeague.exe', 'epic', '#0b5ed7', '<path d="M6 40l20-6v12z" fill="#ff8a3d"/><circle cx="38" cy="34" r="14" fill="#fff"/><path d="M38 20v28M24 34h28M28 24l20 20M48 24 28 44" stroke="#0b5ed7" stroke-width="1.6" opacity=".55"/>', null],
 ];
-function gameIcon(bg: string, g: string): string {
-  const light = /^#(e|f|d)/i.test(bg);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${bg}"/><text x="32" y="42" font-family="system-ui,Segoe UI,sans-serif" font-size="${g.length > 1 ? 24 : 32}" font-weight="800" text-anchor="middle" fill="${light ? '#1c1c1e' : '#ffffff'}">${g}</text></svg>`;
+function gameIcon(bg: string, art: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><clipPath id="c"><rect width="64" height="64" rx="14"/></clipPath><g clip-path="url(#c)"><rect width="64" height="64" fill="${bg}"/>${art}</g></svg>`;
   return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
 }
 

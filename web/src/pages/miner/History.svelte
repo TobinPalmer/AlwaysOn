@@ -1,9 +1,23 @@
 <!--
   Miner history: hashrate (with tappable drop bands), temperatures vs the thermal guard, power and
-  earnings rate over 1H–30D. The four charts share one x grid, the same grey "Paused" spans and one
-  crosshair (scrub any of them and all four follow, like Health / Stocks). Each drop opens a
-  DropSheet with when, how long, temperatures and the likely cause.
+  earnings rate over Live/1H/24H/7D/30D — the same range set and the same persisted pref
+  (`prefs.range`) as the Miner tab's chart. Live = the last hour from /miner/history with the
+  `miner` topic samples stitched on (aggregated to the history step, so the newest point moves
+  every few seconds). The four charts share one x grid, the same grey "Paused" spans and one
+  crosshair: drag any of them and all four show the crosshair + their value at the same instant,
+  with a selection tick per sample step and a pinned readout pill (time + all four values).
+  Each drop opens a DropSheet with when, how long, temperatures and the likely cause.
+
+  Deep links: ?range=live|1h|24h|7d|30d (also '6h', '3d', 'week'… → the nearest covering range),
+  ?drop=0|live (open a drop), ?scrub=0..1 (show the shared crosshair, e.g. for screenshots).
 -->
+<script lang="ts" module>
+  import type { MinerHistoryPoint as Pt } from '$lib/types/miner';
+  // live `miner` samples (≤ 1 h) kept across visits so Live has a tail the moment it opens
+  const liveBuf: Pt[] = [];
+  let liveLast = 0;
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
@@ -23,30 +37,32 @@
   import { dayDate, duration, money, num, timeOfDay } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
   import type { TimelineEntry } from '$lib/types/core';
-  import type { MinerConfig, MinerHistory, MinerHistoryPoint, MinerHistoryRange, MinerStatus } from '$lib/types/miner';
+  import type { MinerConfig, MinerHistory, MinerHistoryPoint, MinerStatus } from '$lib/types/miner';
   import type { IconName } from '$lib/ui/icons';
   import HashChart from './HashChart.svelte';
-  import MinerChart from './MinerChart.svelte';
+  import MinerChart, { whenText } from './MinerChart.svelte';
   import DropSheet, { dropFromInfo } from './DropSheet.svelte';
   import { bucketize, bucketValues, regionsOf, type XRegion } from './chartdata';
-  import { prefs } from './prefs.svelte';
-  import { ANOMALY_LABEL, ANOMALY_TONE, coinColor, detectAnomalies, hashNum, holdText, primaryCoin, totalHash, unitScale, type Anomaly, type AnomalyKind, type Band } from './shared';
+  import { CHART_RANGES, chartRangeOf, historyRangeOf, prefs, type ChartRange } from './prefs.svelte';
+  import { ANOMALY_LABEL, ANOMALY_TONE, coinColor, detectAnomalies, hashNum, holdText, joinMeta, primaryCoin, totalHash, unitScale, type Anomaly, type AnomalyKind, type Band } from './shared';
 
   let { params }: PageProps = $props();
 
-  const RANGES: { value: MinerHistoryRange; label: string }[] = [
-    { value: '1h', label: '1H' },
-    { value: '6h', label: '6H' },
-    { value: '24h', label: '24H' },
-    { value: '7d', label: '7D' },
-    { value: '30d', label: '30D' },
-  ];
-  const isRange = (r: string | undefined): r is MinerHistoryRange => !!r && RANGES.some((x) => x.value === r);
+  // one range set + one persisted pref, shared with the Miner tab's chart; ?range= deep links map
+  // loose values ('6h', '3d') to the nearest covering range
+  let rangeParamDone: string | undefined;
   $effect(() => {
-    if (isRange(params.range)) prefs.historyRange = params.range;
+    const p = params.range;
+    if (!p || p === rangeParamDone) return;
+    rangeParamDone = p;
+    const r = chartRangeOf(p);
+    if (r) untrack(() => (prefs.range = r));
   });
-  const range = $derived(prefs.historyRange);
-  const rangeLabel = $derived(RANGES.find((r) => r.value === range)?.label ?? '');
+  const range = $derived<ChartRange>(prefs.range);
+  const rangeLabel = $derived(CHART_RANGES.find((r) => r.value === range)?.label ?? '');
+  function pickRange(v: ChartRange) {
+    prefs.range = v;
+  }
 
   const st = topic<MinerStatus>('miner');
   const pc = $derived(primaryCoin(st.value));
@@ -65,12 +81,12 @@
   let err = $state<string | null>(null);
   let loading = $state(false);
   let reqId = 0;
-  async function load(r: MinerHistoryRange) {
+  async function load(r: ChartRange) {
     const id = ++reqId;
     loading = true;
     err = null;
     try {
-      const h = await api.get<MinerHistory>('/miner/history', { query: { range: r } });
+      const h = await api.get<MinerHistory>('/miner/history', { query: { range: historyRangeOf(r) } });
       if (id === reqId) hist = h;
     } catch (e) {
       if (id === reqId) err = (e as Error).message;
@@ -80,12 +96,79 @@
   }
   $effect(() => {
     const r = range;
-    load(r);
-    const every = r === '1h' || r === '6h' ? 30e3 : r === '24h' ? 120e3 : 0;
+    untrack(() => load(r));
+    const every = r === 'live' || r === '1h' ? 30e3 : r === '24h' ? 120e3 : 0;
     if (!every) return;
     const iv = setInterval(() => load(r), every);
     return () => clearInterval(iv);
   });
+
+  // ----- live tail: every `miner` topic update becomes a raw sample (kept for an hour, across visits)
+  let live = $state<MinerHistoryPoint[]>([...liveBuf]);
+  $effect(() => {
+    const s = st.value;
+    if (!s || s.updated_ms === liveLast) return;
+    liveLast = s.updated_ms;
+    const mining = s.state === 'mining';
+    const hashrate: Record<string, number> = {};
+    const accepted: Record<string, number> = {};
+    for (const c of s.coins) {
+      if (mining && c.hashrate != null) hashrate[c.id] = c.hashrate;
+      if (c.accepted != null) accepted[c.id] = c.accepted;
+    }
+    liveBuf.push({
+      ts: s.updated_ms,
+      hashrate,
+      accepted,
+      gpu_temp_c: s.gpu.temp_c ?? undefined,
+      cpu_temp_c: s.cpu.temp_c ?? undefined,
+      power_w: s.power_w ?? undefined,
+      est_daily_usd: mining ? s.earnings.daily_usd_estimate : 0,
+      net_daily_usd: mining ? s.earnings.net_daily_usd : 0,
+    });
+    while (liveBuf.length && liveBuf[0].ts < s.updated_ms - 3600e3) liveBuf.shift();
+    untrack(() => (live = [...liveBuf]));
+  });
+
+  /** Live: history + the live samples after it, averaged into history-step buckets, last hour only. */
+  const pts = $derived.by<MinerHistoryPoint[]>(() => {
+    const base = hist?.points ?? [];
+    if (range !== 'live' || !hist) return base;
+    const stepMs = hist.step_s * 1000;
+    const from = base.length ? base[base.length - 1].ts + stepMs : hist.from_ms;
+    const groups = new Map<number, MinerHistoryPoint[]>();
+    for (const p of live) {
+      if (p.ts < from) continue;
+      const k = Math.floor((p.ts - from) / stepMs);
+      const g = groups.get(k);
+      if (g) g.push(p);
+      else groups.set(k, [p]);
+    }
+    const extra = [...groups.entries()].sort((a, b) => a[0] - b[0]).map(([k, g]) => mergeSamples(from + k * stepMs, g));
+    const all = extra.length ? base.concat(extra) : base;
+    const end = all.length ? all[all.length - 1].ts : 0;
+    const cut = all.findIndex((p) => p.ts >= end - 3600e3 + stepMs);
+    return cut > 0 ? all.slice(cut) : all;
+  });
+  function mergeSamples(ts: number, g: MinerHistoryPoint[]): MinerHistoryPoint {
+    const avg = (f: (p: MinerHistoryPoint) => number | undefined) => {
+      const vs = g.map(f).filter((v): v is number => v != null);
+      return vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : undefined;
+    };
+    const ids = [...new Set(g.flatMap((p) => Object.keys(p.hashrate ?? {})))];
+    // a coin missing from a sample wasn't hashing then → counts as 0 in the average
+    const hashrate = Object.fromEntries(ids.map((id) => [id, g.reduce((s, p) => s + (p.hashrate?.[id] ?? 0), 0) / g.length]));
+    return {
+      ts,
+      hashrate,
+      accepted: { ...g[g.length - 1].accepted },
+      gpu_temp_c: avg((p) => p.gpu_temp_c),
+      cpu_temp_c: avg((p) => p.cpu_temp_c),
+      power_w: avg((p) => p.power_w),
+      est_daily_usd: avg((p) => p.est_daily_usd),
+      net_daily_usd: avg((p) => p.net_daily_usd),
+    };
+  }
 
   // "Mining paused: …" timeline entries → labels for the grey spans
   let holds = $state<TimelineEntry[]>([]);
@@ -101,13 +184,12 @@
 
   // ----- shared x grid: every chart is bucketed the same way with the same mining mask -----
   const N = 180;
-  const pts = $derived(hist?.points ?? []);
   const stepS = $derived(hist?.step_s ?? 30);
   const n = $derived(pts.length);
   const tsAll = $derived(pts.map((p) => p.ts));
   const hashV = $derived(pts.map((p) => totalHash(p)));
   const scale = $derived(unitScale(unit));
-  const spanMs = $derived(hist ? hist.to_ms - hist.from_ms : 0);
+  const spanMs = $derived(n > 1 ? pts[n - 1].ts - pts[0].ts : hist ? hist.to_ms - hist.from_ms : 0);
 
   const anomalies = $derived(hist ? detectAnomalies(pts, hist.step_s, reduceC) : []);
   const when = (a: Anomaly) => (spanMs > 36 * 3600e3 ? `${dayDate(a.start)}, ${timeOfDay(a.start)}` : timeOfDay(a.start));
@@ -161,6 +243,36 @@
   const grossV = $derived(bucketValues(bs, (i) => pts[i].est_daily_usd, on));
   const hasCpu = $derived(cpuT.some((v) => v != null));
   const coinsIn = $derived([...new Set(pts.flatMap((p) => Object.keys(p.hashrate ?? {})))]);
+
+  // ----- shared scrub readout: one pinned pill with the instant + every chart's value at it
+  const readout = $derived.by(() => {
+    if (scrub == null || ts.length < 2) return null;
+    const t0 = ts[0];
+    const sp = ts[ts.length - 1] - t0;
+    const t = t0 + scrub * sp;
+    let i = 0;
+    for (let k = 1; k < ts.length; k++) if (Math.abs(ts[k] - t) < Math.abs(ts[i] - t)) i = k;
+    const off = !bs[i]?.on;
+    return {
+      when: whenText(ts[i], sp),
+      off,
+      items: [
+        { c: 'var(--good)', v: hashB[i] != null ? `${hashNum((hashB[i] as number) * scale, unit)} ${unit}` : null },
+        { c: 'var(--bad)', v: gpuT[i] != null ? fmtT(gpuT[i] as number) : null },
+        { c: 'var(--warn)', v: powerV[i] != null ? fmtW(powerV[i] as number) : null },
+        { c: 'var(--good)', v: netV[i] != null ? fmtUsd(netV[i] as number) : null },
+      ].filter((x) => x.v != null),
+    };
+  });
+  // ?scrub=0..1 shows the shared crosshair (screenshots, "look at this moment" links)
+  let scrubParamDone = false;
+  $effect(() => {
+    const p = params.scrub;
+    if (p == null || scrubParamDone || ts.length < 2) return;
+    scrubParamDone = true;
+    const f = Math.max(0, Math.min(1, Number(p)));
+    if (Number.isFinite(f)) untrack(() => (scrub = f));
+  });
 
   function sharesIn(points: MinerHistoryPoint[], coin: string) {
     // accepted is cumulative per process session: sum the increases, restart = new run
@@ -265,12 +377,12 @@
   const dropCount = $derived(anomalies.length + (liveDrop && !anomalies.some((a) => a.end >= liveDrop.start - stepS * 1000) ? 1 : 0));
 </script>
 
-<Page title="History" onrefresh={() => load(range)}>
+<Page title="Miner History" onrefresh={() => load(range)}>
   {#snippet actions()}
     {#if aiData}<AIButton context={{ topic: 'miner.history', title: 'Miner History', data: aiData }} question="Summarize how my miner did over this period" />{/if}
   {/snippet}
   {#snippet header()}
-    <Segmented options={RANGES} value={range} onchange={(v) => (prefs.historyRange = v)} label="Range" />
+    <Segmented options={CHART_RANGES} value={range} onchange={pickRange} label="Range" />
   {/snippet}
 
   {#if unsupported}
@@ -291,6 +403,17 @@
     </div>
   {:else}
     <div class="stack" class:loading>
+      <!-- shared crosshair readout, pinned under the nav bar while any chart is scrubbed -->
+      <div class="scrubbar" aria-hidden="true">
+        <div class="pill material" class:show={!!readout}>
+          {#if readout}
+            <span class="pw num">{readout.when}{#if readout.off}<em>Paused</em>{/if}</span>
+            <span class="pv">
+              {#each readout.items as it, k (k)}<span class="num"><i style="background:{it.c}"></i>{it.v}</span>{/each}
+            </span>
+          {/if}
+        </div>
+      </div>
       <!-- summary -->
       <div class="sum">
         <div class="cell">
@@ -316,13 +439,13 @@
       </div>
 
       <!-- hashrate -->
-      <Card title="Hashrate" icon="chart" tint="good" meta={dropCount ? `${dropCount} drop${dropCount > 1 ? 's' : ''} · ${rangeLabel}` : `Steady · ${rangeLabel}`}>
+      <Card title="Hashrate" icon="chart" tint="good" meta={joinMeta(dropCount ? `${dropCount} drop${dropCount > 1 ? 's' : ''}` : 'Steady', range === 'live' ? 'Live' : rangeLabel)}>
         <div class="chart">
           <HashChart values={hashV} times={tsAll} {unit} {bands} height={190} points={N} paused={regions} onband={(_b, i) => openDrop(anomalies[i])} bind:scrub label="Hashrate" />
         </div>
         <div class="legend">
-          <span><i class="line" style="background:var(--good)"></i>Hashrate</span>
-          <span><i class="line dash"></i>Average</span>
+          <span>{@render sw('var(--good)', 'area')}Hashrate</span>
+          <span>{@render sw('var(--label-3)', 'dash')}Average</span>
           {#if anomalies.some((a) => a.kind !== 'outage')}<span><i style="background:var(--warn)"></i>Drop</span>{/if}
           {#if anomalies.some((a) => a.kind === 'outage')}<span><i style="background:var(--bad)"></i>Outage</span>{/if}
           {#if regions.length}<span><i class="hatch"></i>Paused</span>{/if}
@@ -359,9 +482,9 @@
           />
         </div>
         <div class="legend">
-          <span><i class="line" style="background:var(--bad)"></i>GPU</span>
-          {#if hasCpu}<span><i class="line" style="background:var(--cool)"></i>CPU</span>{/if}
-          <span><i class="line dash warn"></i>Guard eases off at {reduceC}°C</span>
+          <span>{@render sw('var(--bad)', 'area')}GPU</span>
+          {#if hasCpu}<span>{@render sw('var(--cool)', 'line')}CPU</span>{/if}
+          <span>{@render sw('var(--warn)', 'dash')}Guard eases off at {reduceC}°C</span>
         </div>
         <p class="note">
           {#if summary.hot > 0}
@@ -399,8 +522,8 @@
           />
         </div>
         <div class="legend">
-          <span><i class="line" style="background:var(--good)"></i>After electricity</span>
-          <span><i class="line dash good"></i>Gross</span>
+          <span>{@render sw('var(--good)', 'area')}After electricity</span>
+          <span>{@render sw('var(--good)', 'dash')}Gross</span>
         </div>
       </Card>
 
@@ -409,7 +532,7 @@
         {#if liveDrop}
           <ListRow
             title="Hashrate Low Now"
-            subtitle={`Since ${timeOfDay(liveDrop.start)} · ${liveDrop.minutes} min · ongoing`}
+            subtitle={joinMeta(`Since ${timeOfDay(liveDrop.start)}`, `${liveDrop.minutes} min`, 'ongoing')}
             value={`−${Math.round(liveDrop.depth * 100)}%`}
             icon="trending-down"
             iconTint="warn"
@@ -420,7 +543,7 @@
           {#each pastDrops as a (a.start)}
             <ListRow
               title={ANOMALY_LABEL[a.kind]}
-              subtitle={`${when(a)} · ${a.minutes} min${a.gpuPeak != null && a.kind === 'thermal' ? ` · GPU ${Math.round(a.gpuPeak)}°C` : ''}`}
+              subtitle={joinMeta(when(a), `${a.minutes} min`, a.gpuPeak != null && a.kind === 'thermal' && `GPU ${Math.round(a.gpuPeak)}°C`)}
               value={a.kind === 'outage' ? 'Stopped' : `−${Math.round(a.depth * 100)}%`}
               icon={KIND_ICON[a.kind]}
               iconTint={KIND_TINT[a.kind]}
@@ -437,6 +560,14 @@
 
 <DropSheet bind:open={sheetOpen} drop={sheetDrop} points={pts} {stepS} {unit} coin={pc?.id ?? 'prl'} {reduceC} live={sheetLive} hotspotC={sheetLive ? (st.value?.gpu.hotspot_c ?? null) : null} />
 
+<!-- legend swatch drawn like the series it names: solid line over its fill, plain line, or dashed line -->
+{#snippet sw(color: string, kind: 'area' | 'line' | 'dash')}
+  <svg class="sw" width="20" height="10" viewBox="0 0 20 10" aria-hidden="true">
+    {#if kind === 'area'}<rect x="1" y="5" width="18" height="5" rx="1" style="fill:{color}" opacity="0.24" />{/if}
+    <line x1={kind === 'dash' ? 1 : 2} y1="5" x2={kind === 'dash' ? 19 : 18} y2="5" style="stroke:{color}" stroke-width={kind === 'dash' ? 1.75 : 2.25} stroke-linecap={kind === 'dash' ? 'butt' : 'round'} stroke-dasharray={kind === 'dash' ? '4 3' : undefined} />
+  </svg>
+{/snippet}
+
 <style>
   .stack {
     display: flex;
@@ -447,6 +578,69 @@
   }
   .stack.loading {
     opacity: 0.7;
+  }
+  .scrubbar {
+    position: sticky;
+    top: calc(var(--safe-top) + var(--nav-h) + 6px);
+    z-index: 5;
+    height: 0;
+    margin-bottom: calc(-1 * var(--gap));
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    pointer-events: none;
+  }
+  .pill {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    padding: 6px 14px 7px;
+    border-radius: 16px;
+    border: 0.5px solid var(--separator);
+    box-shadow: var(--shadow-pop);
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+    transition:
+      opacity 160ms var(--ease-out),
+      transform 220ms var(--ease-out);
+  }
+  .pill.show {
+    opacity: 1;
+    transform: none;
+  }
+  .pw {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    white-space: nowrap;
+  }
+  .pw em {
+    font-style: normal;
+    color: var(--label-3);
+    margin-left: 6px;
+  }
+  .pv {
+    display: flex;
+    gap: 10px;
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    white-space: nowrap;
+  }
+  .pv span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .pv i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+  :global([data-motion='reduce']) .pill {
+    transition: opacity 120ms linear;
+    transform: none;
   }
   .sum {
     display: grid;
@@ -515,25 +709,9 @@
     border-radius: 3px;
     opacity: 0.6;
   }
-  .legend i.line {
-    height: 3px;
-    width: 12px;
-    border-radius: 2px;
-    opacity: 1;
-  }
-  .legend i.dash {
-    height: 0;
-    width: 12px;
-    border-radius: 0;
-    background: none;
-    border-top: 2px dashed var(--label-3);
-    opacity: 1;
-  }
-  .legend i.dash.warn {
-    border-color: var(--warn);
-  }
-  .legend i.dash.good {
-    border-color: var(--good);
+  .sw {
+    flex: none;
+    display: block;
   }
   .legend i.hatch {
     opacity: 1;

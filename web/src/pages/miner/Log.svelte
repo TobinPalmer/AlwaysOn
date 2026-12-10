@@ -3,9 +3,16 @@
   coin filter, problems filter (scrolls to + flashes the first error), wrap / no-wrap, runs of
   "new job" chatter folded into one expandable row, tap-a-line actions, Share/Export (•••) and the
   AI Log Doctor (streamed diagnosis + confirmable fixes; `?doctor=1` opens it on load).
+
+  Deep links:
+    #/miner/log?doctor=1                 open the Log Doctor on load
+    #/miner/log?ts=<unix ms>&q=<text>    jump to a line: scroll it to the centre and highlight it
+                                         (ts = the line's timestamp, nearest within ±2 min; q = text it
+                                         contains, optional; q alone = newest line containing it).
+                                         Filters that would hide it are cleared, a folded run opens.
 -->
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
@@ -28,9 +35,9 @@
   import type { MinerLogLine, MinerStatus } from '$lib/types/miner';
   import { prefs } from './prefs.svelte';
   import { logPrefs } from './logprefs.svelte';
-  import { classify, KIND_COLOR, splitMatches, logClock, logTimeFull, foldJobs, logText, NEW_JOB, type LogKind, type LogItem } from './log';
+  import { classify, KIND_COLOR, splitMatches, logClock, logTimeFull, foldJobs, logText, findJumpTarget, NEW_JOB, type LogKind, type LogItem } from './log';
   import { doctorLine } from './doctor';
-  import { coinColor } from './shared';
+  import { coinColor, joinMeta } from './shared';
   import LogDoctor from './LogDoctor.svelte';
 
   let { params }: PageProps = $props();
@@ -45,6 +52,7 @@
 
   let rows = $state<Row[]>([]);
   let loaded = $state(false);
+  let ready = $state(false); // loaded + first scroll done (deep-link jumps wait for it)
   let error = $state<string | null>(null);
   let paused = $state(false);
   let held: Row[] = [];
@@ -56,25 +64,29 @@
   let atBottom = true;
 
   let listEl = $state<HTMLDivElement>();
+  let hsEl = $state<HTMLDivElement>();
   const scroller = () => listEl?.closest<HTMLElement>('[data-page-scroller]') ?? null;
   const smooth = () => !settings.reducedMotion;
 
   async function load() {
     error = null;
     try {
-      const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: 400 } });
+      // a jump-to-line deep link may point further back than the usual tail
+      const lines = params.ts || params.q ? MAX : 400;
+      const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines } });
       rows = r.lines.map(wrapRow);
       liveFrom = seq;
       loaded = true;
       await tick();
       toBottom(false);
+      ready = true;
     } catch (e) {
       error = (e as Error).message;
     }
   }
 
   $effect(() => {
-    load();
+    untrack(load);
     return on<MinerLogLine>('miner.log', (l) => {
       if (!loaded) return;
       const r = wrapRow(l);
@@ -145,7 +157,16 @@
     return true;
   }
   const filtered = $derived(rows.filter(matches));
-  const shown = $derived(filtered.length > SHOW ? filtered.slice(filtered.length - SHOW) : filtered);
+  // a deep-linked line older than the last SHOW lines widens the window back to it
+  let pinId = $state<number | null>(null);
+  const shown = $derived.by(() => {
+    let from = Math.max(0, filtered.length - SHOW);
+    if (pinId != null && from > 0) {
+      const i = filtered.findIndex((r) => r.id === pinId);
+      if (i >= 0 && i < from) from = Math.max(0, i - 40);
+    }
+    return from ? filtered.slice(from) : filtered;
+  });
   // searching shows every matching line; otherwise runs of "new job" chatter fold into one row
   const items = $derived<LogItem<Row>[]>(query ? shown.map((r) => ({ t: 'line', r })) : foldJobs(shown));
   const problemCount = $derived(rows.filter((r) => isProblem(r) && (coinFilter === 'all' || r.coin === coinFilter)).length);
@@ -160,6 +181,7 @@
   function toggleRun(key: number) {
     haptic('tick');
     openRuns[key] = !openRuns[key];
+    tick().then(measureH);
   }
 
   // ----- problems: scroll to + flash the first error, announce the count
@@ -182,16 +204,64 @@
     const first = shown.find((r) => r.kind === 'bad') ?? shown[0];
     if (first) flashRow(first.id);
   }
-  function flashRow(id: number) {
+  let jumpId = $state<number | null>(null);
+  function flashRow(id: number, tone: 'bad' | 'accent' = 'bad', anim = smooth()) {
     const el = listEl?.querySelector<HTMLElement>(`[data-id="${id}"]`);
     if (!el) return;
-    el.scrollIntoView({ block: 'center', behavior: smooth() ? 'smooth' : 'auto' });
-    flashId = null;
+    el.scrollIntoView({ block: 'center', behavior: anim ? 'smooth' : 'auto' });
+    hsEl?.scrollTo({ left: 0 });
     clearTimeout(flashTimer);
+    if (tone === 'accent') {
+      // deep-linked line: tinted + accent bar for a few seconds, then fades back (CSS transition)
+      flashId = null;
+      jumpId = id;
+      flashTimer = setTimeout(() => (jumpId = null), 4200);
+      return;
+    }
+    flashId = null;
     requestAnimationFrame(() => {
       flashId = id;
       flashTimer = setTimeout(() => (flashId = null), 1800);
     });
+  }
+
+  // ----- jump-to-line deep link (?ts=<ms>&q=<text>, e.g. from the Miner tab's live-log tail)
+  let jumpQ = $state('');
+  let jumpedFor = '';
+  $effect(() => {
+    const tsP = params.ts;
+    const qP = params.q ?? '';
+    const key = `${tsP ?? ''}|${qP}`;
+    if ((!tsP && !qP) || !ready || key === jumpedFor) return;
+    jumpedFor = key;
+    untrack(() => jumpTo(tsP ? Number(tsP) : null, qP));
+  });
+  async function jumpTo(ts: number | null, text: string) {
+    const target = findJumpTarget(rows, ts != null && Number.isFinite(ts) ? ts : null, text);
+    if (!target) {
+      toast.show(text ? `No line matching “${text}”` : 'That line is no longer in the log');
+      return;
+    }
+    // clear filters that would hide it (search text stays: the line is highlighted, not filtered)
+    if (!matches(target)) {
+      q = '';
+      prefs.logErrorsOnly = false;
+      if (prefs.logCoin !== 'all' && prefs.logCoin !== target.coin) prefs.logCoin = 'all';
+    }
+    pinId = target.id;
+    jumpQ = text.trim();
+    selected = null;
+    await tick();
+    // inside a folded "new jobs" run → open it
+    const run = items.find((it) => it.t === 'jobs' && it.rows.some((r) => r.id === target.id));
+    if (run && run.t === 'jobs') {
+      openRuns[run.key] = true;
+      await tick();
+    }
+    atBottom = false;
+    // first paint: jump instantly; the highlight carries the motion
+    flashRow(target.id, 'accent', false);
+    announce = `Showing the line from ${logTimeFull(target.ts)}`;
   }
 
   // ----- line actions
@@ -220,6 +290,33 @@
     haptic('select');
     logPrefs.wrap = !logPrefs.wrap;
   }
+
+  // ----- no-wrap: horizontal scroll with edge fades that show there's more line to either side
+  let fadeL = $state(false);
+  let fadeR = $state(false);
+  function measureH() {
+    const el = hsEl;
+    if (!el || logPrefs.wrap) {
+      fadeL = fadeR = false;
+      return;
+    }
+    fadeL = el.scrollLeft > 2;
+    fadeR = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+  }
+  $effect(() => {
+    const el = hsEl;
+    void logPrefs.wrap;
+    if (!el) return;
+    const ro = new ResizeObserver(measureH);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    measureH();
+    return () => ro.disconnect();
+  });
+  $effect(() => {
+    void items;
+    tick().then(measureH);
+  });
 
   // ----- share / export (share sheet with a .txt file, download fallback)
   const stamp = () => {
@@ -255,7 +352,7 @@
   const menuItems = $derived<MenuItem[]>([
     { label: filtering ? `Share ${num(filtered.length)} Lines…` : 'Share Log…', icon: 'share', disabled: !filtered.length, run: share },
     { label: 'Copy All', icon: 'copy', disabled: !filtered.length, run: () => copy(logText(filtered), filtering ? 'Filtered log' : 'Log') },
-    { label: 'Wrap Long Lines', icon: 'text', checked: logPrefs.wrap, run: toggleWrap },
+    { label: 'Wrap Lines', icon: 'text', checked: logPrefs.wrap, run: toggleWrap },
   ]);
 
   // ----- Log Doctor
@@ -311,20 +408,20 @@
 
     <div class="meta">
       {#if paused}
-        <Badge tone="warn">Paused{heldCount ? ` · ${num(heldCount)} waiting` : ''}</Badge>
+        <Badge tone="warn">{joinMeta('Paused', heldCount > 0 && `${num(heldCount)} waiting`)}</Badge>
       {:else if st.value?.state === 'mining' || st.value?.state === 'starting'}
         <Badge tone="good" live>Live</Badge>
       {:else}
         <Badge tone="neutral">Idle</Badge>
       {/if}
-      <span class="num">{filtering ? `${num(filtered.length)} of ${num(rows.length)}` : num(rows.length)} lines{filtered.length > SHOW ? ` · last ${SHOW}` : ''}</span>
+      <span class="num">{joinMeta(`${filtering ? `${num(filtered.length)} of ${num(rows.length)}` : num(rows.length)} lines`, shown.length < filtered.length && `last ${num(shown.length)}`)}</span>
       <button class="wraptog press" class:on={logPrefs.wrap} aria-pressed={logPrefs.wrap} onclick={toggleWrap}>
         <Icon name="text" size={14} stroke={2.2} />
         Wrap
       </button>
     </div>
 
-    <div class="log" class:nowrap={!logPrefs.wrap} bind:this={listEl} role="log" aria-live="off" aria-label="Miner output">
+    <div class="log" class:nowrap={!logPrefs.wrap} class:fl={fadeL} class:fr={fadeR} bind:this={listEl} role="log" aria-live="off" aria-label="Miner output">
       {#if error}
         <EmptyState icon="warning" tone="bad" title="Couldn't Load the Log" body={error}>
           {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try Again</Button>{/snippet}
@@ -357,6 +454,7 @@
           {/snippet}
         </EmptyState>
       {:else}
+        <div class="hs" bind:this={hsEl} onscroll={measureH}>
         <div class="rows">
           {#each items as it (it.t === 'line' ? it.r.id : `j${it.key}`)}
             {#if it.t === 'line'}
@@ -370,8 +468,8 @@
                   <span class="ts num">{logClock(first.ts)}</span>
                   {#if showCoin}<span class="coin" style="color:{coinColor(first.coin)}">{first.coin.toUpperCase()}</span>{/if}
                   <span class="runlbl">
-                    <span class="chev" class:open><Icon name="chevron-right" size={10} stroke={2.8} /></span>
-                    <span class="n num">{it.rows.length}</span> new jobs{#if it.host}<span class="host">· {it.host}</span>{/if}
+                    <span class="chev" class:open><Icon name="chevron-right" size={9} stroke={3} /></span>
+                    <span class="runtxt">{joinMeta(`${it.rows.length} new jobs`, it.host && `from ${it.host}`)}</span>
                   </span>
                 </button>
                 {#if open}
@@ -382,6 +480,7 @@
               </div>
             {/if}
           {/each}
+        </div>
         </div>
       {/if}
     </div>
@@ -398,7 +497,7 @@
 </Page>
 
 {#snippet line(r: Row)}
-  <div class="row k-{r.kind}" class:sel={selected === r.id} class:flash={flashId === r.id} class:fresh={r.id > liveFrom} data-id={r.id}>
+  <div class="row k-{r.kind}" class:sel={selected === r.id} class:flash={flashId === r.id} class:jumped={jumpId === r.id} class:fresh={r.id > liveFrom} data-id={r.id}>
     <button
       class="line"
       title={logTimeFull(r.ts)}
@@ -411,14 +510,14 @@
       <span class="ts num">{logClock(r.ts)}</span>
       {#if showCoin}<span class="coin" style="color:{coinColor(r.coin)}">{r.coin.toUpperCase()}</span>{/if}
       <span class="txt" style="color:{r.kind === 'job' && NEW_JOB.test(r.line) ? 'var(--label-3)' : KIND_COLOR[r.kind]}">
-        {#each splitMatches(r.line, query) as p, i (i)}{#if p.hit}<mark>{p.t}</mark>{:else}{p.t}{/if}{/each}
+        {#each splitMatches(r.line, query || (r.id === pinId ? jumpQ : '')) as p, i (i)}{#if p.hit}<mark>{p.t}</mark>{:else}{p.t}{/if}{/each}
       </span>
     </button>
     {#if selected === r.id}
       <div class="acts">
         <div class="when">
           <Icon name="clock" size={12} stroke={2.2} />
-          <span>{logTimeFull(r.ts)} · {r.coin.toUpperCase()} · {r.stream}</span>
+          <span>{joinMeta(logTimeFull(r.ts), r.coin.toUpperCase(), r.stream)}</span>
         </div>
         <div class="btns">
           <Button size="sm" variant="gray" icon="copy" onclick={() => copy(r.line)}>Copy</Button>
@@ -541,20 +640,51 @@
   .log {
     background: var(--surface);
     border-radius: var(--r-card);
-    padding: 6px 0;
+    padding: 6px 0 12px;
     min-height: 240px;
+    /* caption1 monospaced: fits ~50 columns on a phone */
     font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.45;
+    font-size: var(--fs-caption1);
+    line-height: 1.42;
     overflow: hidden;
-    margin-bottom: var(--sp-6);
+    /* breathing room under the card, never closer than the home indicator */
+    margin-bottom: max(var(--sp-6), calc(var(--safe-bottom) + var(--sp-4)));
   }
-  .log.nowrap {
+  .nowrap .hs {
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
   }
-  .log.nowrap::-webkit-scrollbar {
+  /* edge fades (cheap overlays rather than a mask over the whole, very tall scroller) */
+  .log.nowrap {
+    position: relative;
+  }
+  .log.nowrap::before,
+  .log.nowrap::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 36px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s var(--ease-out);
+    z-index: 1;
+  }
+  .log.nowrap::before {
+    left: 0;
+    width: 24px;
+    background: linear-gradient(to right, var(--surface), transparent);
+  }
+  .log.nowrap::after {
+    right: 0;
+    background: linear-gradient(to left, var(--surface), transparent);
+  }
+  .log.nowrap.fl::before,
+  .log.nowrap.fr::after {
+    opacity: 1;
+  }
+  .nowrap .hs::-webkit-scrollbar {
     display: none;
   }
   .nowrap .rows {
@@ -613,6 +743,24 @@
       opacity: 0;
     }
   }
+  /* deep-linked line: tints in quickly, holds, then settles back slowly */
+  .row {
+    transition: background-color 1.1s var(--ease-out);
+  }
+  .row.jumped {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    transition-duration: 0.18s;
+  }
+  .row.jumped::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 3px;
+    bottom: 3px;
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
   .line,
   .runbtn {
     display: flex;
@@ -640,7 +788,7 @@
   .coin {
     flex: none;
     font-weight: var(--w-semibold);
-    font-size: 10.5px;
+    font-size: 0.9em;
     letter-spacing: 0.02em;
     padding-top: 1px;
   }
@@ -671,23 +819,16 @@
     width: auto;
     max-width: calc(100vw - 2 * var(--margin));
   }
+  /* folded run: same mono column as the lines, secondary colour */
   .runlbl {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     min-width: 0;
-    color: var(--label-3);
-    font-family: var(--font-ui);
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-medium);
+    color: var(--label-2);
     white-space: nowrap;
   }
-  .runlbl .n {
-    color: var(--cool);
-    font-weight: var(--w-semibold);
-  }
-  .host {
-    color: var(--label-4);
+  .runtxt {
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -695,9 +836,9 @@
     display: inline-grid;
     place-items: center;
     flex: none;
-    width: 15px;
-    height: 15px;
-    border-radius: 8px;
+    width: 14px;
+    height: 14px;
+    border-radius: 7px;
     background: var(--fill-2);
     color: var(--label-2);
     transition: transform var(--dur-ui) var(--ease-out);
@@ -724,8 +865,11 @@
     position: sticky;
     left: 0;
     max-width: calc(100vw - 2 * var(--margin));
-    padding: 2px 12px 10px 50px;
+    /* indent to the text column: 12px pad + 8ch timestamp + 8px gap (in the mono font) */
+    padding: 2px 12px 10px calc(20px + 8ch);
     animation: ao-fade-in 0.18s var(--ease-out);
+  }
+  .acts > * {
     font-family: var(--font-ui);
   }
   .when {
@@ -775,5 +919,8 @@
   :global([data-motion='reduce']) .row.flash::after {
     animation-duration: 2.4s;
     animation-timing-function: steps(3);
+  }
+  :global([data-motion='reduce']) .row {
+    transition: none;
   }
 </style>

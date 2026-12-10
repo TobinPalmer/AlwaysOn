@@ -12,7 +12,7 @@
   import { duration, money, num, temp } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { MinerCoin, MinerStatus } from '$lib/types/miner';
-  import { STATE_LABEL, stateTone, coinColor, coinAmt, dailyOf, deviceAlgo } from './shared';
+  import { STATE_LABEL, stateTone, coinColor, coinAmt, dailyOf, deviceAlgo, joinMeta } from './shared';
 
   interface Props {
     open: boolean;
@@ -62,7 +62,7 @@
   }
 </script>
 
-<Sheet bind:open title={coin?.name ?? 'Coin'} subtitle={coin ? `${coin.symbol} · ${deviceAlgo(coin)}${daily != null ? ` · ${money(daily)}/day` : ''}` : undefined} detents={['large']} closeButton>
+<Sheet bind:open title={coin?.name ?? 'Coin'} subtitle={coin ? joinMeta(coin.symbol, deviceAlgo(coin), daily != null && `${money(daily)}/day`) : undefined} detents={['large']} closeButton>
   {#if coin}
     <div class="body">
       <div class="hero">
@@ -97,14 +97,14 @@
         </ListRow>
         <ListRow title="Connection" value={coin.connected == null ? '–' : coin.connected ? (coin.latency_ms != null ? `${coin.latency_ms} ms` : 'Connected') : 'Disconnected'} icon="network" iconTint={coin.connected ? 'good' : 'neutral'} />
         <ListRow title="Worker" value={coin.worker} icon="laptop" iconTint="neutral" />
-        <ListRow title="Process" value={coin.external ? 'External session' : coin.pid != null ? `pid ${coin.pid} · API :${coin.api_port}` : `API :${coin.api_port}`} icon="terminal" iconTint="neutral" mono />
+        <ListRow title="Process" value={coin.external ? 'External session' : coin.pid != null ? joinMeta(`pid ${coin.pid}`, `API :${coin.api_port}`) : `API :${coin.api_port}`} icon="terminal" iconTint="neutral" mono />
       </ListGroup>
 
       {#if e}
         <ListGroup header="Earnings" footer={coin.price_usd != null ? `1 ${coin.symbol} = ${money(coin.price_usd)}` : undefined}>
-          {#if e.session != null}<ListRow title="This session" value="{coinAmt(e.session, coin.symbol)} · {money(e.session_usd)}" />{/if}
-          <ListRow title="Today" value="{coinAmt(e.today, coin.symbol)} · {money(e.today_usd)}" />
-          <ListRow title="Unpaid balance" value="{coinAmt(e.unpaid, coin.symbol)} · {money(e.unpaid_usd)}" />
+          {#if e.session != null}<ListRow title="This session" value={joinMeta(coinAmt(e.session, coin.symbol), money(e.session_usd))} />{/if}
+          <ListRow title="Today" value={joinMeta(coinAmt(e.today, coin.symbol), money(e.today_usd))} />
+          <ListRow title="Unpaid balance" value={joinMeta(coinAmt(e.unpaid, coin.symbol), money(e.unpaid_usd))} />
           {#if e.lifetime != null}<ListRow title="Lifetime" value={coinAmt(e.lifetime, coin.symbol)} />{/if}
           {#if daily != null}<ListRow title={coin.est_daily_usd != null ? 'Estimated' : 'Estimated if mining'} value="{money(daily)} / day" />{/if}
         </ListGroup>

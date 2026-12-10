@@ -32,6 +32,12 @@ export interface DoctorOptions {
   coin?: string;
   /** how many lines to fetch / send (default 250) */
   tail?: number;
+  /**
+   * The supervisor's restart count (`coin.restarts`). The log ring may only hold the last few
+   * crashes, so this is sent as a leading context line — the diagnosis then quotes the same number
+   * as the hero ("crashed 5 times") instead of counting exit lines itself.
+   */
+  restarts?: number;
 }
 
 export interface DoctorResult {
@@ -53,6 +59,7 @@ export async function runLogDoctor(signal: AbortSignal, h: DoctorHandlers = {}, 
     lines = r.lines.map(doctorLine);
   }
   lines = lines.slice(-tail);
+  if (opts.restarts != null && opts.restarts > 0) lines = [contextLine(opts.restarts), ...lines];
   const out: DoctorResult = { text: '', actions: [], lines: lines.length };
   const deliver = (v: unknown) => {
     if (out.actions.length) return;
@@ -96,6 +103,9 @@ export async function runLogDoctor(signal: AbortSignal, h: DoctorHandlers = {}, 
   return out;
 }
 
+/** "supervisor context: 5 crashes this session (restart count 5)" — parsed by the mock, read by the model. */
+export const contextLine = (restarts: number) => `supervisor context: ${restarts} crash${restarts === 1 ? '' : 'es'} this session (restart count ${restarts})`;
+
 /** First Markdown paragraph, stripped of formatting — a one-line diagnosis for a hero/notification. */
 export function doctorHeadline(text: string): string {
   const first = text.split(/\n\s*\n/).find((p) => p.trim()) ?? '';
@@ -103,6 +113,6 @@ export function doctorHeadline(text: string): string {
     .replace(/^\s*[-*]\s+/, '')
     .replace(/\*\*(.+?)\*\*/g, '$1')
     .replace(/[*_`]/g, '')
-    .replace(/^Summary:\s*/i, '')
+    .replace(/^(Summary|Diagnosis):\s*/i, '')
     .trim();
 }

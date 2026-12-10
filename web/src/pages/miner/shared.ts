@@ -353,3 +353,7 @@ export function failSummary(error: string | null | undefined, restarts: number):
   if (/not found|no such file|binary/.test(e)) return { title: "BzMiner couldn't start", hint: 'Check the BzMiner path in Miner Settings.' };
   return { title: `The miner stopped ${n}`, hint: 'The log has the details.' };
 }
+
+/** Join meta fragments with a spaced middle dot, skipping empty ones: joinMeta('3 rejected', '0.15%') → "3 rejected · 0.15%". */
+export const joinMeta = (...parts: (string | number | null | undefined | false)[]) =>
+  parts.filter((p) => p !== null && p !== undefined && p !== false && p !== '').join(' · ');

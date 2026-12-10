@@ -29,17 +29,30 @@
     held?: boolean;
     /** sub-reason glyph while held by rules (gamepad / battery / clock / moon) */
     holdIcon?: IconName;
+    /** app icon (installed game) shown instead of the glyph while held by an app rule */
+    holdImg?: string | null;
     size?: number;
   }
-  let { state: st, value, unit, step = 0, until = null, total = 60000, held = false, holdIcon = 'clock', size = 184 }: Props = $props();
+  let { state: st, value, unit, step = 0, until = null, total = 60000, held = false, holdIcon = 'clock', holdImg = null, size = 184 }: Props = $props();
 
-  // ring morph on every state change: the ring dips and springs back while the colour crossfades
+  // ring morph on every state change: the ring dips and springs back while the colour crossfades;
+  // starting → mining also sends one soft pulse outward (transform/opacity only)
   let ringEl = $state<HTMLDivElement>();
+  let pulseEl = $state<HTMLDivElement>();
   let prevSt: MinerState | null = null;
   $effect(() => {
     const s = st;
-    if (prevSt !== null && prevSt !== s && animate && ringEl?.animate)
+    if (prevSt !== null && prevSt !== s && animate && ringEl?.animate) {
       ringEl.animate([{ transform: 'scale(1)' }, { transform: 'scale(0.92)', offset: 0.35 }, { transform: 'scale(1)' }], { duration: 620, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1.25)' });
+      if (prevSt === 'starting' && s === 'mining')
+        pulseEl?.animate(
+          [
+            { transform: 'scale(0.96)', opacity: 0.55 },
+            { transform: 'scale(1.32)', opacity: 0 },
+          ],
+          { duration: 900, delay: 180, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)', fill: 'backwards' },
+        );
+    }
     prevSt = s;
   });
 
@@ -52,7 +65,7 @@
 
   const R = 45;
   const C = 2 * Math.PI * R;
-  const color = $derived(toneVar(stateTone(st)));
+  const color = $derived(st === 'paused' || (held && st === 'stopped') ? 'var(--orb-orange)' : toneVar(stateTone(st)));
   const left = $derived(until ? Math.max(0, until - now) : 0);
   const frac = $derived.by(() => {
     switch (st) {
@@ -101,12 +114,13 @@
   class:starting={st === 'starting'}
   class:stopping={st === 'stopping'}
   class:paused={st === 'paused'}
-  class:held
+  class:held={held && (st === 'stopped' || st === 'paused')}
   class:still={!animate}
   style="--c:{color}; --size:{size}px"
   role="img"
   aria-label="Miner {STATE_LABEL[st]}{st === 'mining' && value != null ? `, ${value.toFixed(1)} ${unit}` : ''}"
 >
+  <div class="pulse" bind:this={pulseEl} aria-hidden="true"></div>
   {#key color}
     <div class="glow" aria-hidden="true" in:fade={{ duration: animate ? 500 : 0 }} out:fade={{ duration: animate ? 500 : 0 }}></div>
   {/key}
@@ -133,7 +147,11 @@
           <span class="metric big count">{clock(left / 1000)}</span>
           <span class="unit">{st === 'cooling' ? 'Cooling' : 'Retry In'}</span>
         {:else}
-          <span class="ic"><Icon name={icon} size={30} /></span>
+          {#if holdImg && held && (st === 'stopped' || st === 'paused')}
+            <img class="app" src={holdImg} alt="" width="36" height="36" />
+          {:else}
+            <span class="ic"><Icon name={icon} size={30} /></span>
+          {/if}
           <span class="cap">{caption}</span>
         {/if}
       </div>
@@ -202,13 +220,35 @@
   .paused:not(.held) .arc {
     opacity: 0.55;
   }
-  /* light theme: the pale amber ring disappears on white; use a deeper warn for held/paused */
-  :global([data-theme='light']) .orb.paused .arc,
-  :global([data-theme='light']) .orb.held .arc {
-    stroke: color-mix(in oklch, var(--c) 78%, black);
+  /* held by rules: system orange at full saturation for the ring (the token amber reads muddy on
+     white once darkened) and a 12 % tint filling the disc */
+  .orb {
+    --orb-orange: #ff9f0a;
   }
-  :global([data-theme='light']) .orb.held .ic {
-    color: color-mix(in oklch, var(--c) 78%, black);
+  :global([data-theme='light']) .orb {
+    --orb-orange: #ff9500;
+  }
+  .held .ringbox::before {
+    content: '';
+    position: absolute;
+    inset: 3%;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--c) 12%, transparent);
+  }
+  .pulse {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 3px solid var(--good);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .app {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    margin-bottom: 4px;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.18);
   }
   .glint {
     stroke: #fff;

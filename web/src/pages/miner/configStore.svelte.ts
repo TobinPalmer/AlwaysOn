@@ -5,7 +5,7 @@
 import { api } from '$lib/core/api';
 import { toast } from '$lib/core/toast.svelte';
 import { haptic } from '$lib/core/haptics';
-import type { MinerConfig, MinerConfigSaved, MinerRestartConfig } from '$lib/types/miner';
+import type { MinerCoinConfig, MinerConfig, MinerConfigSaved, MinerRestartConfig } from '$lib/types/miner';
 
 /** Time-of-use electricity rate (backend gap: `[miner] tou_rates = [{from, to, price}]`). */
 export interface TouRate {
@@ -18,7 +18,14 @@ export interface TouRate {
  * `MinerConfig` plus fields the UI already offers but the agent doesn't store yet (they round-trip
  * through the mock; a real agent ignores them — see the backend gaps in the report).
  */
-export type MinerConfigX = Omit<MinerConfig, 'restart'> & {
+export type MinerCoinConfigX = MinerCoinConfig & {
+  /** Backup pool: switched to automatically when the main pool stays silent past
+   *  `restart.disconnect_seconds`, with a push notification (backend gap: `coins.<id>.backup_pool`). */
+  backup_pool?: string;
+};
+
+export type MinerConfigX = Omit<MinerConfig, 'restart' | 'coins'> & {
+  coins: Record<string, MinerCoinConfigX>;
   restart: MinerRestartConfig & {
     /** After giving up, retry once at lower intensity before stopping. */
     safe_fallback?: boolean;

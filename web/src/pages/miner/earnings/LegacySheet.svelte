@@ -17,6 +17,7 @@
   import type { MinerLegacyImport, MinerLegacyStatus } from '$lib/types/miner';
   import { saveLegacyResult } from '../prefs.svelte';
   import type { LegacyPreview } from './data';
+  import { joinMeta } from '../shared';
 
   interface Props {
     open?: boolean;
@@ -83,7 +84,7 @@
       <ListGroup header="Already Imported" footer={legacy.imported_ms ? `Imported ${dayDate(legacy.imported_ms)}. These are part of your All Time totals.` : undefined}>
         <ListRow title="Mining Time" value={legacy.mining_seconds ? duration(legacy.mining_seconds) : '–'} icon="clock" iconTint="good" chevron={false} />
         <ListRow title="History Points" value={legacy.history_points != null ? num(legacy.history_points) : '–'} icon="history" iconTint="cool" chevron={false} />
-        <ListRow title="Settings" value={legacy.fields != null ? `${legacy.fields} · ${coinList(legacy.coins)}` : '–'} icon="settings" iconTint="neutral" chevron={false} />
+        <ListRow title="Settings" value={legacy.fields != null ? joinMeta(legacy.fields, coinList(legacy.coins)) : '–'} icon="settings" iconTint="neutral" chevron={false} />
       </ListGroup>
     {/if}
 

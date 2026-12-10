@@ -229,8 +229,8 @@
         <ListGroup
           header="Crash Recovery"
           footer={cfg.restart.limit
-            ? `After a crash the miner retries with growing waits (${secs(cfg.restart.base_seconds)} → ${secs(cfg.restart.max_seconds)}) and gives up after ${cfg.restart.limit} ${cfg.restart.limit === 1 ? 'try' : 'tries'}${cfg.restart.safe_fallback ? ', plus one last try at lower intensity' : ''}. ${secs(cfg.restart.healthy_reset_seconds)} of healthy mining resets the count.`
-            : 'The miner stays stopped after a crash until you start it again.'}
+            ? `After a crash the miner retries with growing waits (${secs(cfg.restart.base_seconds)} → ${secs(cfg.restart.max_seconds)}) and gives up after ${cfg.restart.limit} ${cfg.restart.limit === 1 ? 'try' : 'tries'}${cfg.restart.safe_fallback ? ', plus one last try at lower intensity' : ''}. Pool Silence restarts it (or switches to a backup pool) after ${secs(cfg.restart.disconnect_seconds)} without pool contact. ${secs(cfg.restart.healthy_reset_seconds)} of healthy mining resets the count.`
+            : `The miner stays stopped after a crash until you start it again. Pool Silence restarts it (or switches to a backup pool) after ${secs(cfg.restart.disconnect_seconds)} without pool contact.`}
         >
           <ListRow title="Restart Attempts" icon="restart" iconTint="accent" chevron={false}>
             {#snippet accessory()}<NumStep label="Restart attempts" value={cfg!.restart.limit} min={0} max={20} format={(v) => (v ? String(v) : 'Never')} onchange={(v) => save((c) => (c.restart.limit = v), 600)} />{/snippet}
@@ -243,17 +243,17 @@
               {#snippet accessory()}<NumStep label="Longest retry wait" value={cfg!.restart.max_seconds} min={60} max={3600} step={60} format={secs} onchange={(v) => save((c) => (c.restart.max_seconds = v), 600)} />{/snippet}
             </ListRow>
           {/if}
-          <ListRow title="Pool Silence" subtitle="Restart after no contact" icon="network" iconTint="cool" chevron={false}>
+          <ListRow title="Pool Silence" icon="network" iconTint="cool" chevron={false}>
             {#snippet accessory()}<NumStep label="Disconnect restart" value={cfg!.restart.disconnect_seconds} min={30} max={900} step={30} format={secs} onchange={(v) => save((c) => (c.restart.disconnect_seconds = v), 600)} />{/snippet}
           </ListRow>
-          <ListRow title="Healthy Reset" subtitle="Clears the retry count" icon="check-circle" iconTint="good" chevron={false}>
+          <ListRow title="Healthy Reset" icon="check-circle" iconTint="good" chevron={false}>
             {#snippet accessory()}<NumStep label="Healthy reset" value={cfg!.restart.healthy_reset_seconds} min={60} max={3600} step={60} format={secs} onchange={(v) => save((c) => (c.restart.healthy_reset_seconds = v), 600)} />{/snippet}
           </ListRow>
         </ListGroup>
       </section>
 
       <ListGroup header="When It Gives Up" footer="The safe fallback restarts once at about 70% intensity — enough to ride out an unstable overclock or a driver hiccup. The diagnosis comes from Log Doctor reading the last crash.">
-        <ListRow title="Try a Safe Fallback" subtitle="Once, at lower intensity, before giving up" icon="shield" iconTint="good" chevron={false}>
+        <ListRow title="Try a Safe Fallback" subtitle="Once, at lower intensity" icon="shield" iconTint="good" chevron={false}>
           {#snippet accessory()}<Switch checked={!!cfg!.restart.safe_fallback} label="Try a safe fallback (lower intensity) once before giving up" onchange={(v) => save((c) => (c.restart.safe_fallback = v))} />{/snippet}
         </ListRow>
         <ListRow title="Notify Me with a Diagnosis" subtitle="What went wrong and what to try" icon="bell" iconTint="bad" chevron={false}>
@@ -264,7 +264,7 @@
       <!-- ============================================================ legacy -->
       <section id="sec-legacy">
         <ListGroup header="Legacy Pearl Setup" footer={legacy ? `Last import: ${legacy.fields} settings${legacy.mining_seconds ? `, ${duration(legacy.mining_seconds, 2)} of mining time` : ''}${legacy.history_points ? `, ${num(legacy.history_points)} history points` : ''}.` : 'Wallets, pool, mining time and history from the old pearl scripts.'}>
-          <ListRow title="Folder" value={cfg.legacy.dir || 'Not found'} mono icon="folder" iconTint="neutral" chevron={false} />
+          <ListRow title="Folder" value={cfg.legacy.dir ? cfg.legacy.dir.replace(/^[A-Za-z]:\\Users\\[^\\]+/, '~').replace(/^\/(home|Users)\/[^/]+/, '~') : 'Not found'} mono icon="folder" iconTint="neutral" chevron={false} />
           <ListRow title="Status" value={cfg.legacy.imported ? 'Imported' : 'Not imported'} icon={cfg.legacy.imported ? 'check-circle' : 'info'} iconTint={cfg.legacy.imported ? 'good' : 'neutral'} chevron={false} />
           <div class="holdrow">
             <HoldButton label={cfg.legacy.imported ? 'Hold to Re-import' : 'Hold to Import'} holdingLabel="Keep holding…" icon="download" tone="warn" full busy={importing} onconfirm={reimport} />
