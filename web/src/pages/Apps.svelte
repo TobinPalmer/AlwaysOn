@@ -427,7 +427,7 @@
     display: grid;
     border-radius: 14px;
     box-shadow: var(--shadow-card);
-    transition: transform var(--dur-spring) var(--spring);
+    transition: transform var(--dur-spring-snappy) var(--spring-snappy);
   }
   .t-ic.busy {
     transform: scale(0.9);
