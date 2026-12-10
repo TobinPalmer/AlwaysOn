@@ -215,7 +215,7 @@
     {#if mode === 'timer'}
       {@const w = relParts(targetMs!, now)}
       <Pressable class="hero {picking ? 'open' : ''}" haptic="select" pressed={picking} label="{meta.label} in {fmtDur(minutes * 60)}. Change" onclick={() => (picking = !picking)}>
-        <span class="big metric">{fmtDur(minutes * 60)}</span>
+        <span class="big metric" class:lit={picking}>{fmtDur(minutes * 60)}</span>
         <span class="at">{meta.label} {w.sep === ' · ' ? 'at' : w.lead + ' at'} <b>{w.time}</b></span>
         <span class="hint">{picking ? 'Done' : 'Tap to set a custom time'}</span>
       </Pressable>
@@ -322,7 +322,7 @@
     font-variant-numeric: tabular-nums;
     transition: color var(--dur-ui) var(--ease-out);
   }
-  .sch :global(.hero.open) .big {
+  .big.lit {
     color: var(--accent);
   }
   .at {
