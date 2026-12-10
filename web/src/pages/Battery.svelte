@@ -1,9 +1,14 @@
 <!--
-  Battery: level + charging state with time remaining, a live level/power history, the ASUS charge
-  limit (60 / 80 / 100, optimistic), health (full vs design capacity, cycles) and pack details.
-  Data: topic `system` (battery), topic `perf` (charge limit), GET /system/history, POST /perf/charge-limit.
+  Battery: level + charging state, the ASUS charge limit (60 / 80 / 100, optimistic) with
+  "Charge to 100% once" (travel mode), 24 h / 7 d history with charging / on-battery shading,
+  health with wear trend, cycle history and an AI "Battery care" insight, copyable pack details,
+  and battery alerts / a morning full-charge schedule stored as Automations.
+  Data: topics `system` (battery), `perf` (charge limit), `perf.charge_once`*, `automations`;
+  GET /system/history, POST /perf/charge-limit, GET/POST/DELETE /perf/charge-limit/once*,
+  GET /battery/health-history*, /automations.   (* proposed — hidden when the agent lacks them)
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -11,48 +16,114 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Ring from '$lib/ui/Ring.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
-  import AreaChart, { type Series } from '$lib/ui/AreaChart.svelte';
+  import Button from '$lib/ui/Button.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Meter from './monitor/Meter.svelte';
-  import { LiveHistory } from './monitor/history.svelte';
+  import PlugGlyph from './monitor/battery/PlugGlyph.svelte';
+  import HistoryCard from './monitor/battery/HistoryCard.svelte';
+  import HealthTrend from './monitor/battery/HealthTrend.svelte';
+  import CareInsight from './monitor/battery/CareInsight.svelte';
+  import AlertsGroup from './monitor/battery/AlertsGroup.svelte';
+  import { ago, hm, wearPerMonth, type ChargeOnce, type HealthHistory } from './monitor/battery/analysis';
+  import { copyText } from './monitor/util';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { duration, pct, temp } from '$lib/core/format';
   import type { BatteryInfo, PerfState, SystemSample } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
   let { params: _params }: PageProps = $props();
 
   const sys = topic<SystemSample>('system');
-  const perf = topic<PerfState>('perf');
-  const hist = new LiveHistory();
+  const perf = topic<PerfState & { charge_once?: ChargeOnce | null }>('perf');
+  const onceTopic = topic<ChargeOnce>('perf.charge_once');
   const has = (c: string) => !caps.known || caps.has(c);
-
-  $effect(() => {
-    hist.load();
-  });
-  $effect(() => {
-    const v = sys.value;
-    if (v) hist.push(v);
-  });
+  let historyCard = $state<{ reload: () => void }>();
 
   const b = $derived<BatteryInfo | null | undefined>(sys.value ? sys.value.battery : undefined);
   const limit = $derived(perf.value?.charge_limit ?? null);
   const limitSupported = $derived(has('charge_limit') && (perf.value ? perf.value.charge_limit_supported : false));
+
+  // ------------------------------------------------------------------ charge to 100% once
+  // Proposed agent feature; probed with GET once and hidden when the agent doesn't know it.
+  let onceSupported = $state(false);
+  let onceLocal = $state<ChargeOnce | null>(null);
+  async function loadOnce() {
+    try {
+      const r = await api.get<ChargeOnce>('/perf/charge-limit/once', { timeoutMs: 8000 });
+      if (r && typeof r === 'object' && 'active' in r) {
+        onceLocal = r;
+        onceSupported = true;
+      }
+    } catch {
+      onceSupported = false;
+    }
+  }
+  let probed = false;
+  $effect(() => {
+    if (limitSupported && !probed) {
+      probed = true;
+      untrack(loadOnce);
+    }
+  });
+  const onceLive = $derived(onceSupported ? onceTopic.value : undefined);
+  const once = $derived<ChargeOnce | null>(onceLive ?? perf.value?.charge_once ?? onceLocal);
+  const onceActive = $derived(onceSupported && !!once?.active);
+  /** the everyday limit (what the segmented control shows), not the temporary 100 % */
+  const baseLimit = $derived(onceActive && once?.previous != null ? once.previous : limit);
+  const target = $derived(limit ?? 100);
   const held = $derived(!!b && b.plugged && limit != null && limit < 100 && b.percent >= limit - 1 && b.state !== 'charging');
+
+  let onceBusy = $state(false);
+  function applyOnce(r: (PerfState & { charge_once?: ChargeOnce }) | null | undefined) {
+    if (r && 'charge_limit' in r) perf.patch((p) => ({ ...p, ...r }));
+    if (r?.charge_once) {
+      onceLocal = r.charge_once;
+      onceTopic.patch(() => r.charge_once!);
+    }
+  }
+  async function startOnce() {
+    onceBusy = true;
+    haptic('medium');
+    try {
+      applyOnce(await api.post<PerfState & { charge_once?: ChargeOnce }>('/perf/charge-limit/once', { hours: 12 }));
+      haptic('success');
+      toast.show(`Charging to 100% — back to ${baseLimit ?? 80}% after you unplug`, { icon: 'briefcase' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      onceBusy = false;
+    }
+  }
+  async function cancelOnce() {
+    onceBusy = true;
+    haptic('light');
+    try {
+      applyOnce(await api.del<PerfState & { charge_once?: ChargeOnce }>('/perf/charge-limit/once'));
+      haptic('success');
+      toast.show(`Charge limit back to ${once?.previous ?? baseLimit}%`, { icon: 'shield' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      onceBusy = false;
+    }
+  }
+  const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const untilLabel = $derived(once?.until_ms ? clock.format(once.until_ms) : null);
 
   // ------------------------------------------------------------------ hero
   const levelColor = $derived(!b ? 'var(--label-3)' : b.percent <= 10 ? 'var(--bad)' : b.percent <= 20 ? 'var(--warn)' : 'var(--good)');
   const headline = $derived.by(() => {
     if (!b) return '';
-    if (b.state === 'charging') return 'Charging';
+    if (b.state === 'charging') return onceActive ? 'Charging to 100%' : 'Charging';
     if (held) return 'Charge on hold';
-    if (b.state === 'full') return 'Fully charged';
+    if (b.state === 'full' || (b.plugged && b.percent >= 99)) return 'Fully charged';
     if (b.plugged) return 'Plugged in';
     if (b.percent <= 10) return 'Battery critically low';
     if (b.percent <= 20) return 'Battery low';
@@ -61,28 +132,35 @@
   const detail = $derived.by(() => {
     if (!b) return '';
     if (b.state === 'charging') {
-      const to = limit != null && limit < 100 ? `${limit}%` : 'full';
-      return b.time_to_full_s ? `${duration(b.time_to_full_s, 2)} until ${to}` : `Charging to ${to}`;
+      const to = target < 100 ? `${target}%` : 'full';
+      if (onceActive && b.time_to_full_s) return `${hm(b.time_to_full_s * 1000)} until full, then back to ${once?.previous}%`;
+      return b.time_to_full_s ? `${hm(b.time_to_full_s * 1000)} until ${to}` : `Charging to ${to}`;
     }
     if (held) return `Held at ${limit}% to protect the battery`;
+    if (onceActive && b.plugged) return `Ready to go — back to ${once?.previous}% when you unplug`;
     if (b.plugged) return 'Running on AC power';
-    return b.time_to_empty_s ? `About ${duration(b.time_to_empty_s, 2)} remaining` : 'Estimating time remaining…';
+    return b.time_to_empty_s ? `About ${hm(b.time_to_empty_s * 1000)} remaining` : 'Estimating time remaining…';
   });
+  const glyph = $derived<'charging' | 'hold' | 'plug' | null>(!b || !b.plugged ? null : b.state === 'charging' ? 'charging' : held ? 'hold' : 'plug');
+  const glyphLabel = $derived(glyph === 'charging' ? 'Charging' : glyph === 'hold' ? 'Plugged in, charging paused at the limit' : glyph === 'plug' ? 'Plugged in' : undefined);
+  const tempC = (t: number) => `${Math.round(t)}°C`;
+  const tempLevel = $derived(b?.temp_c == null ? null : b.temp_c >= 50 ? 'hot' : b.temp_c > 40 ? 'warm' : null);
 
   // ------------------------------------------------------------------ charge limit
   const PRESETS = [
     { value: 60, label: '60%', note: 'Maximum lifespan. Best if this PC almost never leaves the desk.' },
     { value: 80, label: '80%', note: 'Balanced. Keeps the cells out of high-stress charge levels while staying useful unplugged.' },
-    { value: 100, label: '100%', note: 'Full capacity. Use before a trip, then switch back — sitting at 100% ages the battery fastest.' },
+    { value: 100, label: '100%', note: 'Full capacity every time. For an occasional trip, “Charge to 100% once” is gentler.' },
   ];
   let limitDraft = $state<string>('80');
   let saving = $state(false);
   $effect(() => {
-    if (!saving && limit != null) limitDraft = String(limit);
+    if (!saving && baseLimit != null) limitDraft = String(baseLimit);
   });
   const limitOptions = $derived.by(() => {
     const opts = PRESETS.map((p) => ({ value: String(p.value), label: p.label }));
-    if (limit != null && !PRESETS.some((p) => p.value === limit)) opts.splice(PRESETS.filter((p) => p.value < limit).length, 0, { value: String(limit), label: `${limit}%` });
+    const l = baseLimit;
+    if (l != null && !PRESETS.some((p) => p.value === l)) opts.splice(PRESETS.filter((p) => p.value < l).length, 0, { value: String(l), label: `${l}%` });
     return opts;
   });
   const limitNote = $derived(PRESETS.find((p) => String(p.value) === limitDraft)?.note ?? `Custom limit set elsewhere. Charging stops at ${limitDraft}%.`);
@@ -90,18 +168,19 @@
   async function setLimit(v: string) {
     const n = Number(v);
     const prev = limit;
-    if (!Number.isFinite(n) || n === prev) return;
+    if (!Number.isFinite(n) || (n === prev && !onceActive)) return;
     saving = true;
     haptic('medium');
     perf.patch((p) => ({ ...p, charge_limit: n }));
     try {
-      const r = await api.post<PerfState>('/perf/charge-limit', { limit: n });
-      if (r && 'charge_limit' in r) perf.patch(() => r);
+      const r = await api.post<PerfState & { charge_once?: ChargeOnce }>('/perf/charge-limit', { limit: n });
+      if (r && 'charge_limit' in r) applyOnce(r);
+      if (onceActive) loadOnce();
       haptic('success');
       toast.show(`Charging will stop at ${n}%`, { icon: 'battery-charging' });
     } catch (e) {
       perf.patch((p) => ({ ...p, charge_limit: prev }));
-      limitDraft = prev == null ? limitDraft : String(prev);
+      limitDraft = baseLimit == null ? limitDraft : String(baseLimit);
       haptic('error');
       toast.error(e);
     } finally {
@@ -109,38 +188,97 @@
     }
   }
 
-  // ------------------------------------------------------------------ history
-  type HMetric = 'level' | 'power';
-  let hm = $state<HMetric>('level');
-  const pts = $derived(hist.points.filter((p) => p.battery != null));
-  const chart = $derived.by((): { series: Series[]; max?: number; format: (v: number) => string } => {
-    if (hm === 'power')
-      return {
-        series: [{ label: 'Power', values: pts.map((p) => p.battery_w ?? 0), color: 'var(--warn)' }],
-        format: (v) => `${v.toFixed(v < 10 ? 1 : 0)} W`,
-      };
-    const s: Series[] = [{ label: 'Level', values: pts.map((p) => p.battery ?? 0), color: 'var(--good)' }];
-    if (limit != null && limit < 100) s.push({ label: 'Limit', values: pts.map(() => limit), color: 'var(--label-3)', dashed: true, fill: false });
-    return { series: s, max: 100, format: (v) => pct(v) };
-  });
-  const change = $derived.by(() => {
-    if (pts.length < 2) return null;
-    const d = (pts.at(-1)!.battery ?? 0) - (pts[0].battery ?? 0);
-    const m = Math.max(1, Math.round((pts.at(-1)!.ts - pts[0].ts) / 60000));
-    return { d, m };
-  });
-
-  const span = $derived.by(() => {
-    if (pts.length < 2) return 'Last 10 minutes';
-    const m = Math.round((pts.at(-1)!.ts - pts[0].ts) / 60000);
-    return m < 2 ? 'Last minute' : `Last ${Math.min(m, 10)} minutes`;
-  });
-
   // ------------------------------------------------------------------ health
   const health = $derived(b?.health_pct ?? (b?.full_wh && b?.design_wh ? (b.full_wh / b.design_wh) * 100 : null));
   const healthWord = $derived(health == null ? '' : health >= 90 ? 'Excellent' : health >= 80 ? 'Good' : health >= 70 ? 'Worn' : 'Service recommended');
   const healthColor = $derived(health == null ? 'var(--label-3)' : health >= 80 ? 'var(--good)' : health >= 70 ? 'var(--warn)' : 'var(--bad)');
   const wh = (n: number | null | undefined) => (n == null ? '–' : `${n.toFixed(1)} Wh`);
+
+  /** undefined = loading, null = the agent doesn't keep health history */
+  let hh = $state<HealthHistory | null | undefined>(undefined);
+  async function loadHealth() {
+    try {
+      const r = await api.get<HealthHistory>('/battery/health-history', { timeoutMs: 10000 });
+      hh = r && Array.isArray(r.points) ? r : null;
+    } catch {
+      hh = null;
+    }
+  }
+  let healthAsked = false;
+  $effect(() => {
+    if (b && !healthAsked) {
+      healthAsked = true;
+      untrack(loadHealth);
+    }
+  });
+  const trend = $derived(hh?.points?.length && hh.points.length > 2 ? hh.points : null);
+  const wear = $derived(hh ? wearPerMonth(hh.points) : null);
+  const trendSummary = $derived.by(() => {
+    if (!trend) return null;
+    const first = trend[0];
+    const last = trend.at(-1)!;
+    const months = Math.max(1, Math.round((last.ts - first.ts) / (30.4 * 86400e3)));
+    const lost = (first.full_wh / first.design_wh - last.full_wh / last.design_wh) * 100;
+    const cpm = (last.cycles - first.cycles) / months;
+    return { months, lost, cpm };
+  });
+
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  const careData = $derived.by(() => {
+    if (!b || health == null || hh === undefined) return null;
+    const base = baseLimit ?? 100;
+    const yearsTo80 = wear != null && wear > 0.01 ? Math.max(0, (health - 80) / wear / 12) : null;
+    // a 60 % ceiling roughly halves calendar ageing vs 100 % and cuts it ~30 % vs 80 %
+    const gain = yearsTo80 == null || base <= 60 ? 0 : yearsTo80 * (base >= 100 ? 0.45 : 0.3);
+    return {
+      health_pct: r1(health),
+      cycles: b.cycles,
+      full_wh: b.full_wh,
+      design_wh: b.design_wh,
+      months_of_history: trendSummary?.months ?? null,
+      wear_pct_per_month: wear == null ? null : Math.round(wear * 100) / 100,
+      years_to_80: yearsTo80 == null ? null : r1(yearsTo80),
+      years_gain_at_60: r1(gain),
+      time_at_full_pct: hh?.stats?.time_at_full_pct ?? null,
+      docked_pct: hh?.stats?.docked_pct ?? null,
+      avg_temp_c: hh?.stats?.avg_temp_c ?? b.temp_c,
+      peak_temp_c: hh?.stats?.peak_temp_c ?? null,
+      charge_limit: base,
+      plugged: b.plugged,
+    };
+  });
+  const aiOn = $derived(has('ai'));
+
+  // ------------------------------------------------------------------ details
+  async function copy(label: string, v: string) {
+    if (!v || v === '–') return;
+    if (await copyText(v)) {
+      haptic('success');
+      toast.show(`${label} copied`, { icon: 'copy' });
+    } else {
+      haptic('error');
+    }
+  }
+  const details = $derived.by(() => {
+    if (!b) return [];
+    const rows: { title: string; value: string }[] = [];
+    rows.push({ title: 'Energy now', value: wh(b.energy_wh) });
+    rows.push({ title: 'Full charge capacity', value: wh(b.full_wh) });
+    rows.push({ title: 'Design capacity', value: wh(b.design_wh) });
+    const w = b.power_w ?? null;
+    if (b.state === 'charging') rows.push({ title: 'Charge rate', value: w != null ? `${w.toFixed(1)} W` : '–' });
+    else if (!b.plugged) rows.push({ title: 'Discharge rate', value: w != null ? `${w.toFixed(1)} W` : '–' });
+    else rows.push({ title: 'Charge rate', value: held ? '0 W · on hold' : '0 W' });
+    if (b.state === 'charging') rows.push({ title: target < 100 ? `Time to ${target}%` : 'Time to full', value: b.time_to_full_s ? hm(b.time_to_full_s * 1000) : 'Estimating…' });
+    else if (!b.plugged) rows.push({ title: 'Time to empty', value: b.time_to_empty_s ? hm(b.time_to_empty_s * 1000) : 'Estimating…' });
+    if (b.voltage_v != null) rows.push({ title: 'Voltage', value: `${b.voltage_v.toFixed(2)} V` });
+    if (b.temp_c != null) rows.push({ title: 'Temperature', value: tempC(b.temp_c) });
+    if (b.cycles != null) rows.push({ title: 'Cycle count', value: String(b.cycles) });
+    rows.push({ title: 'Power source', value: b.plugged ? 'AC adapter' : 'Battery' });
+    if (b.vendor) rows.push({ title: 'Manufacturer', value: b.vendor });
+    if (b.model) rows.push({ title: 'Model', value: b.model });
+    return rows;
+  });
 
   const aiData = $derived(
     b
@@ -151,21 +289,28 @@
           health_pct: health,
           cycles: b.cycles,
           charge_limit: limit,
+          charge_once: onceActive ? { previous: once?.previous, until_ms: once?.until_ms } : null,
           power_w: b.power_w,
           temp_c: b.temp_c,
         }
       : null,
   );
+
+  function refresh() {
+    historyCard?.reload();
+    loadHealth();
+    if (onceSupported) loadOnce();
+  }
 </script>
 
-<Page title="Battery" subtitle={b ? (b.vendor ?? undefined) : undefined} onrefresh={() => hist.load()}>
+<Page title="Battery" subtitle={b ? (b.vendor ?? undefined) : undefined} onrefresh={refresh}>
   {#if b === null}
     <div class="empty">
       <EmptyState icon="battery" title="No battery" body="This PC runs on mains power only, so there's nothing to show here." />
     </div>
   {:else}
     <div class="stack">
-      <!-- hero -->
+      <!-- status -->
       <Card title="Status" icon={b?.plugged ? 'battery-charging' : 'battery'} tint={levelColor === 'var(--bad)' ? 'bad' : levelColor === 'var(--warn)' ? 'warn' : 'good'} stale={sys.stale} ai={{ topic: 'battery', title: 'Battery', data: aiData }}>
         {#if b}
           <div class="hero">
@@ -173,9 +318,9 @@
               <span class="pct">
                 <span class="metric pctnum"><NumberRoll value={Math.round(b.percent)} /></span><span class="pctsign">%</span>
               </span>
-              {#if b.plugged}
-                <span class="plug" class:charging={b.state === 'charging'}>
-                  <Icon name={b.state === 'charging' ? 'bolt' : 'power'} size={15} stroke={2.4} />
+              {#if glyph}
+                <span class="glyph" class:charging={glyph === 'charging'} class:hold={glyph === 'hold'}>
+                  <PlugGlyph kind={glyph} size={glyph === 'charging' ? 15 : 16} stroke={2.2} label={glyphLabel} />
                 </span>
               {/if}
             </Ring>
@@ -183,6 +328,11 @@
               <h2 class="t-title3">{headline}</h2>
               <p class="t-subhead t-secondary">{detail}</p>
               <div class="chips">
+                {#if onceActive}
+                  <span class="chip once num" title="Returns to {once?.previous}% when you unplug{untilLabel ? ` or at ${untilLabel}` : ''}">
+                    <Icon name="briefcase" size={13} stroke={2.2} />100% once{#if untilLabel}<span class="sep">·</span>until {untilLabel}{/if}
+                  </span>
+                {/if}
                 {#if b.power_w != null && b.power_w > 0}
                   <span class="chip num"><Icon name="bolt" size={13} stroke={2.4} />{b.power_w.toFixed(1)} W {b.state === 'charging' ? 'in' : 'out'}</span>
                 {/if}
@@ -190,7 +340,9 @@
                   <span class="chip num"><Icon name="shield" size={13} stroke={2.4} />Limit {limit}%</span>
                 {/if}
                 {#if b.temp_c != null}
-                  <span class="chip num" class:warmchip={b.temp_c >= 40}><Icon name="thermometer" size={13} stroke={2.4} />{temp(b.temp_c)}</span>
+                  <span class="chip num" class:warm={tempLevel === 'warm'} class:hot={tempLevel === 'hot'} title={tempLevel ? 'Warm batteries age faster' : undefined}>
+                    <Icon name="thermometer" size={13} stroke={2.4} />{tempC(b.temp_c)}
+                  </span>
                 {/if}
               </div>
             </div>
@@ -207,36 +359,37 @@
       {#if limitSupported}
         <Card title="Charge limit" icon="shield" tint="good">
           <Segmented options={limitOptions} bind:value={limitDraft} onchange={(v) => setLimit(String(v))} label="Charge limit" />
-          <p class="note">{limitNote}</p>
+          <p class="note">{onceActive ? `Charging to 100% for now. Picking a limit ends “100% once”.` : limitNote}</p>
+          {#if onceSupported && (baseLimit ?? 100) < 100}
+            <div class="once" class:on={onceActive}>
+              <span class="oicon"><Icon name="briefcase" size={18} stroke={2} /></span>
+              <div class="otext">
+                <span class="ot">{onceActive ? (b && b.percent >= 99 ? 'Ready at 100%' : 'Charging to 100% once') : 'Charge to 100% once'}</span>
+                <span class="os">
+                  {#if onceActive}
+                    Back to {once?.previous}% when you unplug{untilLabel ? ` or at ${untilLabel}` : ''}.
+                  {:else}
+                    For a trip. Returns to {baseLimit}% when you unplug, or after 12 hours.
+                  {/if}
+                </span>
+              </div>
+              {#if onceActive}
+                <Button variant="gray" size="sm" loading={onceBusy} onclick={cancelOnce}>Cancel</Button>
+              {:else}
+                <Button variant="tinted" size="sm" loading={onceBusy} onclick={startOnce}>Charge</Button>
+              {/if}
+            </div>
+          {/if}
         </Card>
       {:else if perf.value}
         <p class="foot">This PC doesn't expose a charge limit. ASUS laptops with Armoury Crate support do.</p>
       {/if}
 
       <!-- history -->
-      <Card title={span} icon="chart" meta={change ? `${change.d > 0 ? '+' : ''}${change.d.toFixed(0)}% in ${change.m} min` : undefined}>
-        <Segmented
-          options={[
-            { value: 'level', label: 'Level' },
-            { value: 'power', label: 'Power' },
-          ]}
-          bind:value={hm}
-          size="sm"
-          label="History metric"
-        />
-        <div class="chart">
-          {#if !hist.loaded && pts.length < 2}
-            <Skeleton h="150px" r="12px" />
-          {:else if pts.length < 2}
-            <EmptyState compact icon="chart" title="Collecting samples" body="The chart fills in over the next minute." />
-          {:else}
-            <AreaChart series={chart.series} height={150} max={chart.max} format={chart.format} xLabel={(i, n) => hist.label(hist.points.length - n + i, hist.points.length)} label="Battery history" />
-          {/if}
-        </div>
-      </Card>
+      <HistoryCard bind:this={historyCard} {b} sample={sys.value} {limit} {target} />
 
       <!-- health -->
-      <Card title="Health" icon="battery" tint={health != null && health < 80 ? 'warn' : 'good'}>
+      <Card title="Health" icon="battery" tint={health != null && health < 80 ? 'warn' : 'good'} meta={b && hh?.report_ms ? `Report ${ago(hh.report_ms).toLowerCase()}` : undefined}>
         {#if b}
           <div class="health">
             <div>
@@ -259,6 +412,34 @@
               </div>
             </div>
           {/if}
+
+          {#if hh === undefined}
+            <div class="trend"><Skeleton h="92px" r="10px" /></div>
+          {:else if trend && trendSummary}
+            <div class="trend">
+              <div class="trhead">
+                <span class="t-eyebrow">Wear trend</span>
+                <span class="trsum num">−{trendSummary.lost.toFixed(1)}% in {trendSummary.months} months · ~{Math.round(trendSummary.cpm)} cycles/month</span>
+              </div>
+              <HealthTrend points={trend} />
+              <div class="legend">
+                <span><i class="lline"></i>Health</span>
+                <span><i class="lbar"></i>Cycles each month</span>
+              </div>
+            </div>
+          {/if}
+
+          {#if hh && (hh.last_calibrated_ms || hh.report_ms)}
+            <dl class="facts">
+              {#if hh.last_calibrated_ms}
+                <div><dt>Last calibrated</dt><dd>{ago(hh.last_calibrated_ms)}</dd></div>
+              {/if}
+              {#if hh.report_ms}
+                <div><dt>Battery report</dt><dd>{ago(hh.report_ms)}</dd></div>
+              {/if}
+            </dl>
+          {/if}
+
           <p class="note">
             {#if health == null}
               Windows didn't report capacity data for this pack.
@@ -268,6 +449,10 @@
               Your battery holds noticeably less charge than when new. Consider a replacement if runtime matters to you.
             {/if}
           </p>
+
+          {#if aiOn && health != null}
+            <CareInsight data={careData} limit={baseLimit} onapplied={() => loadOnce()} />
+          {/if}
         {:else}
           <Skeleton lines={3} />
         {/if}
@@ -275,16 +460,16 @@
 
       <!-- details -->
       {#if b}
-        <ListGroup header="Details">
-          <ListRow title="Energy now" value={wh(b.energy_wh)} />
-          <ListRow title="Full charge capacity" value={wh(b.full_wh)} />
-          <ListRow title="Design capacity" value={wh(b.design_wh)} />
-          {#if b.voltage_v != null}<ListRow title="Voltage" value="{b.voltage_v.toFixed(2)} V" />{/if}
-          {#if b.temp_c != null}<ListRow title="Temperature" value={temp(b.temp_c) + 'C'} />{/if}
-          <ListRow title="Power source" value={b.plugged ? 'AC adapter' : 'Battery'} />
-          {#if b.vendor}<ListRow title="Manufacturer" value={b.vendor} />{/if}
-          {#if b.model}<ListRow title="Model" value={b.model} mono />{/if}
+        <ListGroup header="Details" footer="Tap a row to copy it.">
+          {#each details as r (r.title)}
+            <ListRow title={r.title} value={r.value} onclick={() => copy(r.title, r.value)} chevron={false} />
+          {/each}
         </ListGroup>
+      {/if}
+
+      <!-- alerts & automations -->
+      {#if b && has('automations')}
+        <AlertsGroup baseLimit={baseLimit ?? 80} scheduleSupported={limitSupported} />
       {/if}
     </div>
   {/if}
@@ -326,17 +511,25 @@
     color: var(--label-2);
     margin-left: 1px;
   }
-  .plug {
+  .glyph {
     position: absolute;
     left: 50%;
-    bottom: 26px;
+    bottom: 24px;
     transform: translateX(-50%);
     color: var(--label-3);
     display: grid;
   }
-  .plug.charging {
+  .glyph.charging {
     color: var(--good);
     animation: ao-pulse 2.4s ease-in-out infinite;
+  }
+  .glyph.hold {
+    color: var(--label-2);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .glyph.charging {
+      animation: none;
+    }
   }
   .herotext {
     flex: 1;
@@ -365,9 +558,23 @@
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
     color: var(--label-2);
+    white-space: nowrap;
   }
-  .warmchip {
+  .chip.once {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .chip .sep {
+    opacity: 0.6;
+    margin: 0 1px;
+  }
+  .chip.warm {
+    background: var(--warn-bg);
     color: var(--warn);
+  }
+  .chip.hot {
+    background: var(--bad-bg);
+    color: var(--bad);
   }
 
   .note {
@@ -381,9 +588,47 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .chart {
-    margin-top: var(--sp-3);
-    min-height: 150px;
+
+  .once {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin-top: var(--sp-4);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+    min-height: 44px;
+  }
+  .oicon {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--fill);
+    color: var(--label-2);
+    flex-shrink: 0;
+    transition: background-color 0.2s, color 0.2s;
+  }
+  .once.on .oicon {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .otext {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .ot {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .os {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.35;
   }
 
   .health {
@@ -419,5 +664,66 @@
     justify-content: space-between;
     font-size: var(--fs-footnote);
     font-weight: 500;
+  }
+  .trend {
+    margin-top: var(--sp-4);
+  }
+  .trhead {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--sp-2);
+    margin-bottom: 6px;
+  }
+  .trsum {
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    font-weight: 500;
+    text-align: right;
+  }
+  .legend {
+    display: flex;
+    gap: var(--sp-4);
+    margin-top: 4px;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+    font-weight: 500;
+  }
+  .legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .lline {
+    width: 12px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--good);
+  }
+  .lbar {
+    width: 6px;
+    height: 9px;
+    border-radius: 1.5px;
+    background: var(--cool);
+    opacity: 0.55;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-3);
+    margin: var(--sp-4) 0 0;
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+  }
+  .facts dt {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    font-weight: 500;
+  }
+  .facts dd {
+    margin: 2px 0 0;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
   }
 </style>
