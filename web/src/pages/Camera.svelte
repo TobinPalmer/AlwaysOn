@@ -2,9 +2,12 @@
   Camera: Ring-style live view of the PC webcam with two-way talk. The live view runs ONLY while this
   page is on screen and the app is focused: leaving the page, backgrounding the app or locking the
   phone turns it off. The PC's camera light is hardware-wired and stays on whenever the camera is open;
-  a compact banner says so and opens the privacy details.
-  Below the view: snapshots kept on this phone, the motion-event timeline, alerts and AI watch rules.
-  Params (deep links / screenshots): ?full=1 immersive · ?event=<id|latest|person|pet> · ?sheet=snap|privacy
+  a compact banner says so and opens the privacy details. Hold the mic disc on the live view to talk.
+  Under the view: a 24 h scrubber over footage recorded on the PC, then Listen / Snapshot / Record Clip,
+  snapshots + clips kept on this phone, the motion-event timeline, alerts (with an arming schedule) and
+  AI watch rules.
+  Params (deep links / screenshots): ?full=1 immersive · ?event=<id|latest|person|pet|motion>
+    · ?sheet=snap|privacy|alerts|rule · ?scrub=<minutes ago> (recorded footage)
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -24,7 +27,7 @@
   import { caps } from '$lib/core/session.svelte';
   import type { PageProps } from '$lib/router/routes';
   import type { CameraDevice, CameraServerMsg, ViewerState } from '$lib/types/desktop';
-  import { StreamClient, shareImage, stamp } from './media/stream.svelte';
+  import { StreamClient, shareImage } from './media/stream.svelte';
   import { usePageVisible } from './media/visible.svelte';
   import { MicListener } from './media/listen.svelte';
   import { PushToTalk } from './media/talk.svelte';
@@ -36,7 +39,11 @@
   import EventSheet from './media/camera/EventSheet.svelte';
   import PrivacySheet from './media/camera/PrivacySheet.svelte';
   import AlertsWatch from './media/camera/AlertsWatch.svelte';
+  import ScrubTimeline from './media/camera/ScrubTimeline.svelte';
   import { CameraEvents } from './media/camera/events.svelte';
+  import { Footage } from './media/camera/footage.svelte';
+  import { ClipRecorder, MAX_CLIP_S, type Clip } from './media/camera/recorder.svelte';
+  import { describe } from './media/camera/describe';
   import { cameraSuggestions } from './media/camera/suggest';
   import { snaps as store, bakeFilter, luma as frameLuma, type Snap } from './media/camera/snapshots';
   import type { CameraEvent } from './media/camera/types';
@@ -160,6 +167,7 @@
       untrack(() => {
         mic.stop();
         ptt.stop();
+        if (rec.recording) void rec.stop().then(keepClip);
       });
     }
   });
@@ -196,7 +204,10 @@
 
   // ---------------------------------------------------------------- snapshots (kept on this phone)
   interface Shot extends Snap {
+    /** photo, or the clip's poster frame */
     url: string;
+    /** the clip itself */
+    clipUrl?: string;
   }
   let shots = $state<Shot[] | null>(null);
   let flash = $state(0);
@@ -205,7 +216,24 @@
   let confirmDel = $state(false);
   let taking = $state(false);
 
-  const withUrl = (s: Snap): Shot => ({ ...s, url: URL.createObjectURL(s.blob) });
+  const isClip = (s: Snap) => s.kind === 'clip';
+  const withUrl = (s: Snap): Shot => ({
+    ...s,
+    url: URL.createObjectURL(isClip(s) ? (s.poster ?? s.blob) : s.blob),
+    clipUrl: isClip(s) ? URL.createObjectURL(s.blob) : undefined,
+  });
+  const revoke = (s: Shot) => {
+    URL.revokeObjectURL(s.url);
+    if (s.clipUrl) URL.revokeObjectURL(s.clipUrl);
+  };
+  /** what gets stored (object URLs are per-session) */
+  const raw = ({ url: _u, clipUrl: _c, ...s }: Shot): Snap => s;
+  const fileName = (s: Snap) => {
+    const d = new Date(s.at);
+    const p = (n: number) => String(n).padStart(2, '0');
+    const when = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}`;
+    return isClip(s) ? `Camera clip ${when}.${s.blob.type.includes('mp4') ? 'mp4' : 'webm'}` : `Camera ${when}.jpg`;
+  };
   onMount(() => {
     void store
       .list()
@@ -227,7 +255,7 @@
       flash++;
       const s: Shot = withUrl({ id: `s${Date.now().toString(36)}`, at: Date.now(), device: devName, blob: b, night });
       shots = [s, ...(shots ?? [])];
-      await store.put(s).catch(() => toast.warning("Couldn't keep this snapshot after you leave — storage is full", { icon: 'warning' }));
+      await store.put(raw(s)).catch(() => toast.warning("Couldn't keep this snapshot after you leave — storage is full", { icon: 'warning' }));
       if (open) openSnap(s);
     } catch (e) {
       toast.error(e);
@@ -240,10 +268,74 @@
     confirmDel = false;
     snapOpen = true;
   }
-  async function saveSnap(s: Shot | null = viewing) {
+  /** share sheet (falls back to a download where sharing files isn't supported) */
+  async function shareSnap(s: Shot | null = viewing) {
     if (!s) return;
-    const r = await shareImage(s.blob, `Camera ${stamp()}.jpg`);
+    const r = await shareImage(s.blob, fileName(s));
     if (r === 'downloaded') toast.success('Saved to Downloads', { icon: 'download' });
+  }
+  /** straight to Downloads / Files */
+  function saveSnap(s: Shot | null = viewing) {
+    if (!s) return;
+    const a = document.createElement('a');
+    a.href = s.clipUrl ?? s.url;
+    a.download = fileName(s);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    haptic('success');
+    toast.success(isClip(s) ? 'Clip saved to Downloads' : 'Saved to Downloads', { icon: 'download' });
+  }
+
+  // AI description of a snapshot (or a clip's first frame), kept with it
+  let describing = $state<string | null>(null);
+  let draftCaption = $state('');
+  let descCtl: AbortController | null = null;
+  async function describeSnap(s: Shot) {
+    if (!canAi || describing === s.id) return;
+    descCtl?.abort();
+    const c = (descCtl = new AbortController());
+    if (viewing?.id !== s.id || !snapOpen) openSnap(s);
+    describing = s.id;
+    draftCaption = '';
+    haptic('light');
+    try {
+      const text = await describe(isClip(s) ? (s.poster ?? s.blob) : s.blob, (t) => (draftCaption = t), c.signal);
+      if (!text) throw new Error("The assistant didn't describe this one");
+      const upd: Shot = { ...s, caption: text };
+      shots = (shots ?? []).map((x) => (x.id === s.id ? upd : x));
+      if (viewing?.id === s.id) viewing = upd;
+      void store.put(raw(upd)).catch(() => {});
+    } catch (e) {
+      if (!c.signal.aborted) toast.error(e);
+    } finally {
+      if (describing === s.id) describing = null;
+    }
+  }
+
+  // ---------------------------------------------------------------- record a clip (on this phone)
+  const rec = new ClipRecorder();
+  async function keepClip(c: Clip | null) {
+    if (!c) {
+      toast.error("Couldn't save the clip");
+      return;
+    }
+    const s = withUrl({ id: `c${Date.now().toString(36)}`, at: Date.now() - c.duration * 1000, device: devName, blob: c.blob, poster: c.poster ?? undefined, kind: 'clip', duration: c.duration, night });
+    shots = [s, ...(shots ?? [])];
+    haptic('success');
+    toast.success(`Clip saved · ${clock(c.duration)}`, { icon: 'film' });
+    await store.put(raw(s)).catch(() => toast.warning("Couldn't keep this clip after you leave — storage is full", { icon: 'warning' }));
+  }
+  rec.onautostop = (c) => void keepClip(c);
+  async function toggleRecord() {
+    if (rec.recording) {
+      haptic('light');
+      await keepClip(await rec.stop());
+      return;
+    }
+    haptic('medium');
+    const ok = await rec.start(() => stream.lastBlob, night ? NIGHT : '').catch(() => false);
+    if (!ok) toast.error("Couldn't start recording on this device");
   }
   function deleteSnap(s: Shot | null = viewing) {
     if (!s) return;
@@ -259,13 +351,19 @@
       const list = [...(shots ?? [])];
       list.splice(Math.max(0, at), 0, s);
       shots = list;
-      void store.put(s);
+      void store.put(raw(s));
     });
-    setTimeout(() => !undone && URL.revokeObjectURL(s.url), 6500);
+    setTimeout(() => !undone && revoke(s), 6500);
   }
   const shotItems = (s: Shot): MenuItem[] => [
-    { label: 'Save to Photos', icon: 'download', run: () => void saveSnap(s) },
-    ...(canAi ? [{ label: 'Ask AI About This', icon: 'sparkle' as const, run: () => ask('What do you see?', s.blob) }] : []),
+    { label: 'Share…', icon: 'share', run: () => void shareSnap(s) },
+    { label: 'Save to Downloads', icon: 'download', run: () => saveSnap(s) },
+    ...(canAi
+      ? [
+          { label: s.caption ? 'Describe Again' : 'Describe with AI', icon: 'sparkle' as const, run: () => void describeSnap(s) },
+          { label: 'Ask AI About This', icon: 'assistant' as const, run: () => ask('What do you see?', isClip(s) ? (s.poster ?? null) : s.blob) },
+        ]
+      : []),
     { label: 'Delete', icon: 'trash', destructive: true, run: () => deleteSnap(s) },
   ];
 
@@ -292,6 +390,60 @@
     if (e) untrack(() => openEvent(e));
   });
   let watching = $state(0);
+  /** a rule's test result → open that clip */
+  function openEventId(id: string) {
+    const e = ev.list.find((x) => x.id === id);
+    if (e) openEvent(e);
+    else toast.show('That clip is no longer on your PC', { icon: 'film' });
+  }
+  const alertsDeep = untrack(() => (params.sheet === 'alerts' ? 'arming' : params.sheet === 'rule' ? 'rule' : null));
+
+  // ---------------------------------------------------------------- recorded footage + 24 h scrubber
+  const footage = new Footage();
+  $effect(() => {
+    if (canCam) {
+      const d = device;
+      untrack(() => void footage.load(d));
+    }
+  });
+  const scrubParam = untrack(() => Number(params.scrub));
+  /** epoch ms of recorded footage being viewed; null = live */
+  let scrubTs = $state<number | null>(scrubParam > 0 ? Date.now() - scrubParam * 60_000 : null);
+  let scrubSrc = $state<string | null>(null);
+  let scrubMissing = $state(false);
+  const scrubbing = $derived(scrubTs !== null);
+  $effect(() => {
+    const ts = scrubTs;
+    const d = device;
+    if (ts === null) {
+      scrubSrc = null;
+      scrubMissing = false;
+      return;
+    }
+    let gone = false;
+    const t = setTimeout(() => {
+      void footage.frame(d, ts, 960, 2000).then((u) => {
+        if (gone) return;
+        scrubMissing = !u;
+        if (u) scrubSrc = u;
+      });
+    }, 30);
+    return () => {
+      gone = true;
+      clearTimeout(t);
+    };
+  });
+  function scrub(ts: number | null) {
+    if (ts !== null && scrubTs === null) ptt.stop();
+    scrubTs = ts;
+  }
+  let camEl = $state<HTMLDivElement>();
+  function jumpTo(ts: number) {
+    eventOpen = false;
+    scrub(ts);
+    haptic('select');
+    camEl?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center' });
+  }
 
   // ---------------------------------------------------------------- AI
   let aiOpen = $state(false);
@@ -326,7 +478,11 @@
     ptt.dispose();
     mic.dispose();
     ev.dispose();
-    for (const s of shots ?? []) URL.revokeObjectURL(s.url);
+    footage.dispose();
+    descCtl?.abort();
+    // leaving mid-recording keeps the clip
+    if (rec.recording) void rec.stop().then((c) => c && store.put({ id: `c${Date.now().toString(36)}`, at: Date.now() - c.duration * 1000, device: devName, blob: c.blob, poster: c.poster ?? undefined, kind: 'clip', duration: c.duration, night }));
+    for (const s of shots ?? []) revoke(s);
   });
 
   const offline = $derived(hub.status === 'offline');
@@ -339,11 +495,14 @@
   const awayText = $derived(
     vis.reason === 'blur' ? 'Camera turned off while AlwaysOn isn’t focused' : vis.reason === 'background' ? 'Camera turned off in the background' : 'Camera turned off while you’re away',
   );
+  // calm by default: a small red "on air" dot + plain text; red tone only for something unexpected
   const banner = $derived.by(() => {
     if (phase === 'live' || phase === 'connecting') {
-      if (ptt.talking) return { tone: 'on', icon: 'volume' as const, text: 'Your voice is playing on the PC' };
+      if (others.length) return { tone: 'alert', icon: 'eye' as const, text: `${others[0]} is also watching` };
+      if (ptt.talking) return { tone: 'on', icon: 'volume' as const, text: 'Your voice is playing on your PC' };
+      if (rec.recording) return { tone: 'on', icon: 'record' as const, text: 'Recording a clip to this phone' };
       if (mic.on) return { tone: 'on', icon: 'mic' as const, text: 'Camera light and microphone are on' };
-      return { tone: 'on', icon: 'camera' as const, text: others.length ? `Camera light is on · ${others[0]} is also watching` : 'Camera light is on at your PC' };
+      return { tone: 'on', icon: 'camera' as const, text: 'Camera light is on at your PC' };
     }
     if (phase === 'away') return { tone: 'off', icon: 'camera-off' as const, text: 'Camera is off while you’re away' };
     return { tone: 'off', icon: 'camera-off' as const, text: watching ? 'Live view is off · motion alerts still on' : 'Camera is off · light is off' };
@@ -357,6 +516,7 @@
     { label: 'Night Vision', icon: 'moon', checked: night, run: toggleNight },
     ...(canTalk ? [{ label: 'Chime Before Talking', icon: 'bell' as const, checked: chime, run: toggleChime }] : []),
     { label: 'Full Screen', icon: 'maximize', disabled: phase !== 'live', run: enterFull },
+    ...(rec.supported ? [{ label: rec.recording ? 'Stop Recording' : 'Record Clip', icon: rec.recording ? ('stop' as const) : ('record' as const), disabled: phase !== 'live' || scrubbing, run: () => void toggleRecord() }] : []),
     ...(devices && devices.length > 1 ? camItems : []),
     { label: 'Privacy Details', icon: 'shield', run: () => (privacyOpen = true) },
     stopped ? { label: 'Turn On Camera', icon: 'camera', run: toggleCamera } : { label: 'Turn Off Camera', icon: 'camera-off', destructive: true, run: toggleCamera },
@@ -381,15 +541,42 @@
     </div>
   {:else}
     <div class="vwrap" style="--ar:{aspect}">
-      <div class="cam">
-        {#if stream.frame && phase !== 'off'}
-          <ZoomView bind:this={zoom} src={stream.frame} alt="Live view from {devName}" bind:scale filter={night ? NIGHT : ''} dim={phase !== 'live'} />
+      <div class="cam" bind:this={camEl}>
+        {#if scrubbing ? scrubSrc || stream.frame : stream.frame && phase !== 'off'}
+          <ZoomView
+            bind:this={zoom}
+            src={scrubbing ? (scrubSrc ?? stream.frame) : stream.frame}
+            alt={scrubbing ? `Recorded footage from ${devName}` : `Live view from ${devName}`}
+            bind:scale
+            filter={night ? NIGHT : ''}
+            dim={scrubbing ? scrubMissing || !scrubSrc : phase !== 'live'}
+          />
         {/if}
         {#key flash}{#if flash}<span class="flash" aria-hidden="true"></span>{/if}{/key}
 
-        {#if phase === 'live'}
+        {#if scrubbing && scrubTs !== null}
+          <div class="ov top">
+            <span class="pill recd"><Icon name="history" size={13} stroke={2.4} />{dayDate(scrubTs) === dayDate(now) ? 'Today' : 'Yesterday'}<span class="num">{timeOfDay(scrubTs)}</span></span>
+            <span class="grow"></span>
+          </div>
+          {#if scrubMissing}
+            <div class="veil soft">
+              <span class="veil-ic"><Icon name="film" size={22} /></span>
+              <span class="veil-t">Nothing recorded at {timeOfDay(scrubTs)}</span>
+              <span class="veil-s">Your PC was off or asleep. Drag to another time.</span>
+            </div>
+          {/if}
+          <div class="ov bottom">
+            <span class="grow"></span>
+            <button class="glass" class:on={night} onclick={toggleNight} aria-pressed={night} aria-label="Night vision"><Icon name="moon" size={16} stroke={2.2} /></button>
+            <button class="glass golive" onclick={() => (haptic('light'), scrub(null))}><span class="gl-dot" aria-hidden="true"></span>Live</button>
+          </div>
+        {:else if phase === 'live'}
           <div class="ov top">
             <span class="pill live"><span class="dot"></span>LIVE<span class="num">{clock(liveSince ? (now - liveSince) / 1000 : 0)}</span></span>
+            {#if rec.recording}
+              <span class="pill recp" aria-live="polite"><span class="rdot"></span><span class="num">{clock(rec.elapsed)}</span></span>
+            {/if}
             <span class="grow"></span>
             <ContextMenu items={camItems} title="Camera" disabled={!devices || devices.length < 2} bind:this={picker}>
               <button class="pill dev" onclick={() => devices && devices.length > 1 && picker?.show()} aria-label="Camera: {devName}{quality ? `, ${quality}` : ''}">
@@ -413,6 +600,12 @@
             </button>
             <button class="glass" onclick={enterFull} aria-label="Full screen"><Icon name="maximize" size={16} stroke={2.2} /></button>
           </div>
+          {#if canTalk}
+            <!-- Ring-style: hold the disc on the picture to talk -->
+            <div class="talk-ov">
+              <TalkTile {ptt} variant="overlay" busy={talkBusy} />
+            </div>
+          {/if}
         {:else if phase === 'off'}
           <div class="veil">
             <span class="veil-ic"><Icon name="camera-off" size={24} /></span>
@@ -447,20 +640,22 @@
     </div>
 
     <div class="col">
-      <!-- privacy: one compact line; details in a sheet -->
+      {#if !footage.unavailable}
+        <ScrubTimeline segments={footage.segments} events={ev.list} value={scrubTs} onchange={scrub} />
+      {/if}
+
+      <!-- privacy: one calm line (red only when something's unexpected); details in a sheet -->
       <button class="privacy {banner.tone}" onclick={() => (privacyOpen = true)} aria-live="polite" aria-haspopup="dialog">
-        <span class="p-ic">
-          <Icon name={banner.icon} size={15} stroke={2.2} />
-          {#if phase === 'live'}<span class="p-ring" aria-hidden="true"></span>{/if}
-        </span>
+        {#if banner.tone === 'on'}
+          <span class="p-dot" class:pulse={phase === 'live'} aria-hidden="true"></span>
+        {:else}
+          <span class="p-ic"><Icon name={banner.icon} size={15} stroke={2.2} /></span>
+        {/if}
         <span class="p-t">{banner.text}</span>
-        <Icon name="chevron-right" size={14} stroke={2.4} />
+        <span class="p-chev"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
       </button>
 
       <div class="tiles">
-        {#if canTalk}
-          <TalkTile {ptt} disabled={phase !== 'live'} busy={talkBusy} />
-        {/if}
         {#if canMic}
           <Pressable class="tile {mic.on ? 'on' : ''}" label={mic.on ? 'Stop listening' : 'Listen in'} pressed={mic.on} disabled={phase !== 'live'} haptic={false} onclick={toggleListen}>
             <span class="tile-ic">
@@ -476,9 +671,19 @@
         <Pressable class="tile" label="Take snapshot" disabled={phase !== 'live' || taking} haptic={false} onclick={() => snapshot()}>
           <span class="tile-ic"><Icon name="camera" size={22} /></span><span class="tile-l">Snapshot</span>
         </Pressable>
-        {#if canAi}
-          <Pressable class="tile" label="Ask AI what it sees" disabled={phase !== 'live'} onclick={() => ask('What do you see?')}>
-            <span class="tile-ic"><Icon name="sparkle" size={22} /></span><span class="tile-l">Ask AI</span>
+        {#if rec.supported}
+          <Pressable
+            class="tile {rec.recording ? 'rec' : ''}"
+            label={rec.recording ? 'Stop recording' : `Record a clip (up to ${MAX_CLIP_S} seconds)`}
+            pressed={rec.recording}
+            disabled={(phase !== 'live' || scrubbing) && !rec.recording}
+            haptic={false}
+            onclick={() => void toggleRecord()}
+          >
+            <span class="tile-ic">
+              {#if rec.recording}<span class="stop-sq" aria-hidden="true"></span>{:else}<Icon name="record" size={22} />{/if}
+            </span>
+            <span class="tile-l num">{rec.recording ? clock(rec.elapsed) : 'Record Clip'}</span>
           </Pressable>
         {/if}
       </div>
@@ -498,8 +703,9 @@
           <div class="strip">
             {#each shots as s (s.id)}
               <ContextMenu items={shotItems(s)} title={`${dayDate(s.at)} at ${timeOfDay(s.at)}`}>
-                <Pressable class="thumb" label="Snapshot from {dayDate(s.at)} at {timeOfDay(s.at)}" onclick={() => openSnap(s)}>
+                <Pressable class="thumb" label="{s.kind === 'clip' ? 'Clip' : 'Snapshot'} from {dayDate(s.at)} at {timeOfDay(s.at)}" onclick={() => openSnap(s)}>
                   <img src={s.url} alt="" draggable="false" />
+                  {#if s.kind === 'clip'}<span class="t-clip num"><Icon name="play" size={9} stroke={3} />{clock(s.duration ?? 0)}</span>{/if}
                   <span class="t-time num">{timeOfDay(s.at)}</span>
                   {#if s.night}<span class="t-night" aria-label="Night vision"><Icon name="moon" size={10} stroke={2.6} /></span>{/if}
                 </Pressable>
@@ -507,14 +713,14 @@
             {/each}
           </div>
         {:else}
-          <p class="empty-snaps"><Icon name="image" size={18} />Snapshots you take are saved on this phone.</p>
+          <p class="empty-snaps">No snapshots yet. Tap Snapshot to save one.</p>
         {/if}
       </section>
 
       <EventTimeline {ev} onopen={openEvent} onretry={() => ev.load(device)} />
 
       <div class="settings">
-        <AlertsWatch {canAi} desk={device === 1} onchange={(n) => (watching = n)} />
+        <AlertsWatch {canAi} desk={device === 1} onchange={(n) => (watching = n)} onmatch={openEventId} initial={alertsDeep} />
       </div>
 
       <p class="foot">
@@ -550,18 +756,45 @@
   />
 {/if}
 
-<Sheet bind:open={snapOpen} title="Snapshot" subtitle={viewing ? `${dayDate(viewing.at)} at ${timeOfDay(viewing.at)}` : undefined}>
+<Sheet bind:open={snapOpen} title={viewing?.kind === 'clip' ? 'Clip' : 'Snapshot'} subtitle={viewing ? `${dayDate(viewing.at)} at ${timeOfDay(viewing.at)}` : undefined}>
+  {#snippet trailing()}
+    {#if viewing}
+      <Button round size="sm" variant="gray" icon="share" label="Share" onclick={() => shareSnap()} />
+    {/if}
+  {/snippet}
   {#if viewing}
     <div class="shot">
-      <img src={viewing.url} alt="Camera snapshot from {viewing.device}" />
-      <p class="shot-meta">{viewing.device}{viewing.night ? ' · Night vision' : ''} · Saved on this phone</p>
+      {#if viewing.kind === 'clip' && viewing.clipUrl}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video src={viewing.clipUrl} poster={viewing.url} controls playsinline preload="metadata"></video>
+      {:else}
+        <img src={viewing.url} alt="Camera snapshot from {viewing.device}" />
+      {/if}
+      <p class="shot-meta">
+        {viewing.device}{viewing.kind === 'clip' ? ` · ${clock(viewing.duration ?? 0)}` : ''}{viewing.night ? ' · Night vision' : ''} · Saved on this phone
+      </p>
+      {#if describing === viewing.id || viewing.caption}
+        <div class="caption" aria-live="polite">
+          <span class="cap-h"><Icon name="sparkle" size={13} stroke={2.4} />AI Description</span>
+          {#if describing === viewing.id}
+            <p>{draftCaption}{#if !draftCaption}<span class="cap-wait">Looking…</span>{/if}<span class="caret" aria-hidden="true"></span></p>
+          {:else}
+            <p>{viewing.caption}</p>
+          {/if}
+        </div>
+      {/if}
       <div class="shot-actions">
-        <Button variant="filled" full icon="download" onclick={() => saveSnap()}>Save to Photos</Button>
-        {#if canAi}<Button variant="tinted" full icon="sparkle" onclick={() => ask('What do you see?', viewing?.blob ?? null)}>Ask AI About This</Button>{/if}
+        <Button variant="filled" full icon="download" onclick={() => saveSnap()}>{viewing.kind === 'clip' ? 'Save Clip' : 'Save to Downloads'}</Button>
+        {#if canAi}
+          {#if !viewing.caption}
+            <Button variant="tinted" full icon="sparkle" loading={describing === viewing.id} onclick={() => viewing && describeSnap(viewing)}>Describe with AI</Button>
+          {/if}
+          <Button variant={viewing.caption ? 'tinted' : 'gray'} full icon="assistant" onclick={() => viewing && ask('What do you see?', viewing.kind === 'clip' ? (viewing.poster ?? null) : viewing.blob)}>Ask AI About This</Button>
+        {/if}
         {#if confirmDel}
           <div class="confirm" role="group" aria-label="Confirm delete">
             <Button variant="gray" full onclick={() => (confirmDel = false)}>Cancel</Button>
-            <Button variant="destructive" full icon="trash" onclick={() => deleteSnap()}>Delete Snapshot</Button>
+            <Button variant="destructive" full icon="trash" onclick={() => deleteSnap()}>{viewing.kind === 'clip' ? 'Delete Clip' : 'Delete Snapshot'}</Button>
           </div>
         {:else}
           <Button variant="plain" full icon="trash" class="del" haptic="warning" onclick={() => (confirmDel = true)}>Delete</Button>
@@ -571,7 +804,7 @@
   {/if}
 </Sheet>
 
-<EventSheet bind:open={eventOpen} {ev} event={sel} {canAi} onask={(b, q) => ask(q, b)} />
+<EventSheet bind:open={eventOpen} {ev} {footage} event={sel} {canAi} onask={(b, q) => ask(q, b)} onjump={jumpTo} />
 
 <PrivacySheet
   bind:open={privacyOpen}
@@ -582,6 +815,7 @@
   talking={ptt.talking}
   viewers={watchers}
   {watching}
+  retention={footage.unavailable ? null : footage.retention}
   ontoggle={toggleCamera}
 />
 
@@ -705,6 +939,37 @@
   .zoomchip {
     cursor: pointer;
   }
+  /* recorded footage: neutral, never the red LIVE */
+  .pill.recd .num {
+    font-weight: var(--w-regular);
+    opacity: 0.9;
+  }
+  .pill.recp {
+    pointer-events: none;
+  }
+  .rdot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--bad);
+    animation: ao-pulse 1.6s ease-in-out infinite;
+  }
+  .glass.golive {
+    padding: 0 12px;
+  }
+  .gl-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--bad);
+  }
+  .talk-ov {
+    position: absolute;
+    left: 50%;
+    bottom: 6px;
+    translate: -50% 0;
+    z-index: 1;
+  }
   .glass {
     display: inline-flex;
     align-items: center;
@@ -820,57 +1085,59 @@
   .privacy {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
+    gap: 10px;
     min-height: 44px;
     margin-bottom: calc(-1 * var(--sp-1));
-    padding: 0 var(--sp-3);
+    padding: 0 var(--sp-3) 0 var(--sp-4);
     border: 0;
     border-radius: var(--r-control);
-    background: var(--fill-3);
-    color: var(--label-2);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    color: var(--label);
     font: inherit;
     font-size: var(--fs-subhead);
     text-align: left;
     cursor: pointer;
     transition: transform 140ms var(--ease-out);
+    -webkit-tap-highlight-color: transparent;
   }
   .privacy:active {
     transform: scale(0.985);
   }
-  .privacy.on {
-    background: var(--bad-bg);
-    color: var(--bad);
-  }
-  .p-ic {
+  /* small "on air" dot — the only red in the calm state */
+  .p-dot {
     position: relative;
     flex: none;
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
-    background: var(--fill-2);
-  }
-  .privacy.on .p-ic {
     background: var(--bad);
-    color: #fff;
   }
-  .p-ring {
+  .p-dot.pulse::after {
+    content: '';
     position: absolute;
-    inset: -3px;
+    inset: -4px;
     border-radius: 50%;
     border: 1.5px solid var(--bad);
-    animation: ring 2.2s var(--ease-out) infinite;
+    animation: ring 2.4s var(--ease-out) infinite;
   }
   @keyframes ring {
     from {
-      transform: scale(0.85);
-      opacity: 0.9;
+      transform: scale(0.6);
+      opacity: 0.8;
     }
     to {
-      transform: scale(1.4);
+      transform: scale(1.5);
       opacity: 0;
     }
+  }
+  .p-ic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    margin-left: -4px;
+    color: var(--label-3);
   }
   .p-t {
     flex: 1;
@@ -880,9 +1147,23 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .privacy:not(.on) .p-t {
-    color: var(--label);
+  .p-chev {
+    display: grid;
+    color: var(--label-3);
+  }
+  .privacy.off .p-t {
     font-weight: var(--w-medium);
+    color: var(--label-2);
+  }
+  /* genuinely unexpected (someone else is watching) */
+  .privacy.alert {
+    background: var(--bad-bg);
+    box-shadow: none;
+    color: var(--bad);
+  }
+  .privacy.alert .p-ic,
+  .privacy.alert .p-chev {
+    color: var(--bad);
   }
 
   .tiles {
@@ -905,6 +1186,16 @@
   .tiles :global(.tile.on) {
     background: var(--accent);
     color: var(--on-accent);
+  }
+  .tiles :global(.tile.rec) {
+    color: var(--bad);
+  }
+  .stop-sq {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: var(--bad);
+    animation: ao-pulse 1.6s ease-in-out infinite;
   }
   .tiles :global(.tile[aria-disabled='true']),
   .tiles :global(.tile:disabled) {
@@ -1016,17 +1307,32 @@
     background: rgb(0 0 0 / 0.5);
     color: #fff;
   }
+  /* plain inset grouped row */
   .empty-snaps {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
     margin: 0;
     min-height: 44px;
-    padding: 0 var(--sp-4);
+    padding: 11px var(--sp-4);
     border-radius: var(--r-control);
-    border: 1px dashed var(--separator);
-    color: var(--label-3);
-    font-size: var(--fs-footnote);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    color: var(--label-2);
+    font-size: var(--fs-subhead);
+  }
+  .t-clip {
+    position: absolute;
+    right: 5px;
+    bottom: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px 1px 5px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.55);
+    color: #fff;
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
   }
 
   .settings {
@@ -1043,6 +1349,44 @@
     flex-direction: column;
     gap: var(--sp-3);
     padding: 0 var(--sp-4) var(--sp-4);
+  }
+  .shot video {
+    width: 100%;
+    border-radius: var(--r-inner);
+    background: #000;
+    box-shadow: var(--shadow-card);
+    display: block;
+  }
+  .caption {
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+  }
+  .cap-h {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .caption p {
+    margin: 4px 0 0;
+    font-size: var(--fs-body);
+    line-height: 1.35;
+    color: var(--label);
+  }
+  .cap-wait {
+    color: var(--label-3);
+  }
+  .caret {
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    margin-left: 2px;
+    vertical-align: -0.15em;
+    background: var(--accent);
+    animation: ao-pulse 1s ease-in-out infinite;
   }
   .shot img {
     width: 100%;
@@ -1072,7 +1416,10 @@
 
   @media (prefers-reduced-motion: reduce) {
     .flash,
-    .p-ring,
+    .p-dot.pulse::after,
+    .stop-sq,
+    .rdot,
+    .caret,
     .pill.live .dot,
     .veil,
     .confirm,

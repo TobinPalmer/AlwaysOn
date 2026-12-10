@@ -4,13 +4,13 @@
     <EventTimeline {ev} onopen={(e) => (event = e)} />
 -->
 <script lang="ts">
-  import Pressable from '$lib/ui/Pressable.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { timeOfDay, dayDate, clock } from '$lib/core/format';
   import KindIcon from './KindIcon.svelte';
+  import SwipeDelete from './SwipeDelete.svelte';
   import type { CameraEvents } from './events.svelte';
   import type { CameraEvent, EventKind } from './types';
 
@@ -46,6 +46,32 @@
     return out;
   });
 
+  let swiped = $state<string | null>(null);
+
+  // filter chips: fade whichever edge still has chips hidden behind it
+  let fadeL = $state(false);
+  let fadeR = $state(true);
+  function edges(el: HTMLElement) {
+    fadeL = el.scrollLeft > 4;
+    fadeR = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+  }
+  function chipsAction(el: HTMLElement) {
+    const f = () => edges(el);
+    f();
+    // chips grow when their counts arrive, which doesn't resize the strip itself — watch them too
+    const ro = new ResizeObserver(f);
+    const watch = () => {
+      ro.disconnect();
+      ro.observe(el);
+      for (const c of el.children) ro.observe(c);
+    };
+    watch();
+    const mo = new MutationObserver(watch);
+    mo.observe(el, { childList: true });
+    el.addEventListener('scroll', f, { passive: true });
+    return { destroy: () => (ro.disconnect(), mo.disconnect(), el.removeEventListener('scroll', f)) };
+  }
+
   function pick(f: F) {
     if (f === filter) return;
     haptic('select');
@@ -60,7 +86,7 @@
     <h2 class="t-title3">Activity</h2>
     {#if ev.list.length}<span class="n num">{ev.list.length} events</span>{/if}
   </div>
-  <div class="chips" role="tablist" aria-label="Filter activity">
+  <div class="chips" class:fl={fadeL} class:fr={fadeR} role="tablist" aria-label="Filter activity" use:chipsAction>
     {#each FILTERS as f (f.v)}
       <button class="chip" class:on={filter === f.v} role="tab" aria-selected={filter === f.v} onclick={() => pick(f.v)}>
         {#if f.v !== 'all'}<KindIcon kind={f.v} size={14} stroke={2.2} />{/if}
@@ -69,6 +95,7 @@
       </button>
     {/each}
   </div>
+
 
   {#if ev.loading && !ev.list.length}
     <div class="rows surface" aria-busy="true">
@@ -91,24 +118,32 @@
     {#each groups as g (g.key)}
       <h3 class="t-eyebrow day">{g.label}</h3>
       <div class="rows surface">
-        {#each g.items as e (e.id)}
+        {#each g.items as e, i (e.id)}
           {@const src = ev.thumb(e)}
-          <Pressable class="row {ev.fresh === e.id ? 'fresh' : ''}" feedback="highlight" label="{e.label ?? e.kind} at {timeOfDay(e.ts)}: {e.summary}" onclick={() => onopen(e)}>
-            <span class="th">
-              {#if src}<img {src} alt="" draggable="false" />{/if}
-              <span class="dur num">{dur(e.duration_s)}</span>
-            </span>
-            <span class="tx">
-              <span class="l1">
-                <span class="k k-{e.kind}"><KindIcon kind={e.kind} size={13} stroke={2.4} /></span>
-                <span class="lab">{e.label ?? e.kind}</span>
-                {#if ev.fresh === e.id}<span class="new">New</span>{/if}
-                <span class="time num">{timeOfDay(e.ts)}</span>
+          <SwipeDelete
+            open={swiped === e.id}
+            onopenchange={(o) => (swiped = o ? e.id : null)}
+            ondelete={() => ev.remove(e)}
+            onselect={() => onopen(e)}
+            label="{e.label ?? e.kind} at {timeOfDay(e.ts)}: {e.summary}"
+          >
+            <span class="row" class:sep={i > 0} class:fresh={ev.fresh === e.id}>
+              <span class="th">
+                {#if src}<img {src} alt="" draggable="false" />{:else}<Skeleton class="fill" w="100%" h="100%" r="0" delay={0} />{/if}
+                <span class="dur num">{dur(e.duration_s)}</span>
               </span>
-              <span class="sum">{e.summary}</span>
+              <span class="tx">
+                <span class="l1">
+                  <span class="k k-{e.kind}"><KindIcon kind={e.kind} size={13} stroke={2.4} /></span>
+                  <span class="lab">{e.label ?? e.kind}</span>
+                  {#if ev.fresh === e.id}<span class="new">New</span>{/if}
+                  <span class="time num">{timeOfDay(e.ts)}</span>
+                </span>
+                <span class="sum">{e.summary}</span>
+              </span>
+              <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
             </span>
-            <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
-          </Pressable>
+          </SwipeDelete>
         {/each}
       </div>
     {/each}
@@ -142,6 +177,18 @@
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin)) var(--sp-3);
     padding: 2px var(--margin);
+  }
+  .chips {
+    --fl: 0px;
+    --fr: 0px;
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+  }
+  .chips.fl {
+    --fl: 28px;
+  }
+  .chips.fr {
+    --fr: 36px;
   }
   .chips::-webkit-scrollbar {
     display: none;
@@ -187,13 +234,15 @@
   }
   .rows {
     overflow: hidden;
+    /* a stacking context so swiped (composited) rows clip to the rounded corners */
+    isolation: isolate;
     border-radius: var(--r-card);
     margin-bottom: var(--sp-3);
   }
   .rows.pad {
     padding: var(--sp-4);
   }
-  .rows :global(.row) {
+  .row {
     position: relative;
     display: flex;
     align-items: center;
@@ -202,7 +251,7 @@
     padding: 10px var(--sp-3) 10px 12px;
     text-align: left;
   }
-  .rows :global(.row + .row)::before {
+  .row.sep::before {
     content: '';
     position: absolute;
     top: 0;
@@ -211,7 +260,7 @@
     height: 0.5px;
     background: var(--separator);
   }
-  .rows :global(.row.fresh) {
+  .row.fresh {
     animation: fresh 520ms var(--spring-bouncy, var(--ease-out)) both;
   }
   @keyframes fresh {
@@ -222,7 +271,12 @@
   }
   .sk {
     pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 10px var(--sp-3) 10px 12px;
   }
+
   .sk-t {
     flex: 1;
     display: flex;
@@ -237,6 +291,10 @@
     border-radius: 8px;
     overflow: hidden;
     background: var(--skeleton, var(--fill-2));
+  }
+  .th :global(.sk-wrap.fill) {
+    position: absolute;
+    inset: 0;
   }
   .th img {
     width: 100%;
@@ -327,7 +385,7 @@
     display: grid;
   }
   @media (prefers-reduced-motion: reduce) {
-    .rows :global(.row.fresh),
+    .row.fresh,
     .th img {
       animation: none;
     }

@@ -1,5 +1,7 @@
-// Camera snapshots kept on this phone (IndexedDB), so they survive leaving the page or closing the app.
+// Camera snapshots + recorded clips kept on this phone (IndexedDB), so they survive leaving the page or
+// closing the app.
 //   const all = await snaps.list();   await snaps.put({ id, at, device, blob });   await snaps.remove(id)
+//   clips: { kind: 'clip', blob: <video>, poster: <jpeg>, duration }
 // Falls back to an in-memory list when IndexedDB is unavailable (private mode, old WebKit).
 
 export interface Snap {
@@ -10,6 +12,14 @@ export interface Snap {
   blob: Blob;
   /** night enhancement was baked in */
   night?: boolean;
+  /** photo (default) or a short clip recorded on this phone (`blob` is then video/mp4 or webm) */
+  kind?: 'photo' | 'clip';
+  /** clip length, seconds */
+  duration?: number;
+  /** clip poster frame (JPEG) */
+  poster?: Blob;
+  /** AI description ("Describe with AI"), kept with the snapshot */
+  caption?: string;
 }
 
 const DB = 'ao-camera';

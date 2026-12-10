@@ -5,7 +5,7 @@
 import type { Body, MockRaw, MockRoute } from '$lib/mock/ext';
 import { fail, publish, sleep } from '$lib/mock/ext';
 import { timeOfDay } from '$lib/core/format';
-import type { CameraAlerts, CameraEvent, EventKind, WatchRule } from '../camera/types';
+import type { CameraAlerts, CameraArming, CameraEvent, EventKind, Recordings, RecordingSpan, WatchRule, WatchSchedule, WatchTest } from '../camera/types';
 import { renderCamera, toJpeg, type Scene } from './camera';
 
 interface MockEvent extends CameraEvent {
@@ -74,6 +74,15 @@ const rules: WatchRule[] = [
     summary: 'The cat gets off the sofa',
     created_ms: T0 - 2 * 86_400_000,
     last_match_ms: EVENTS.find((e) => e.label === 'Cat' && e.where === 'on the rug')?.ts ?? null,
+    schedule: { mode: 'always' },
+  },
+  {
+    id: 'w2',
+    prompt: 'Tell me when someone enters the room',
+    summary: 'Someone enters the room',
+    created_ms: T0 - 5 * 86_400_000,
+    last_match_ms: EVENTS.find((e) => e.kind === 'person')?.ts ?? null,
+    schedule: { mode: 'away' },
   },
 ];
 
@@ -129,6 +138,97 @@ export function cameraVision(prompt: string, dev: number): string | null {
   return null;
 }
 
+// ---------------------------------------------------------------- recordings: 24 h of continuous footage (scrubber + clip playback)
+
+const HOUR = 60 * MIN;
+/** the PC slept for a few hours overnight, so there's a gap in the footage */
+const GAP = { start_ms: T0 - 14.3 * HOUR, end_ms: T0 - 11.1 * HOUR };
+const segmentsFor = (from: number, to: number): RecordingSpan[] =>
+  [
+    { start_ms: T0 - 24 * HOUR, end_ms: GAP.start_ms },
+    { start_ms: GAP.end_ms, end_ms: Math.max(Date.now(), T0) },
+  ]
+    .map((s) => ({ start_ms: Math.max(s.start_ms, from), end_ms: Math.min(s.end_ms, to) }))
+    .filter((s) => s.end_ms > s.start_ms);
+const recorded = (ts: number) => ts >= T0 - 24 * HOUR && ts <= Date.now() + 1000 && !(ts > GAP.start_ms && ts < GAP.end_ms);
+
+const clamp = (v: number, lo = 0.06, hi = 0.94) => Math.max(lo, Math.min(hi, v));
+
+/** re-stage an event's scene at progress p (0..1) through its clip, so playback moves */
+function sceneAt(e: MockEvent, p: number): Scene {
+  const s: Scene = { ...e.scene };
+  const sits = e.where === 'on the sofa' || e.where === 'at the desk';
+  if (s.person != null && e.device === 0) s.person = sits ? clamp(0.08 + Math.min(1, p * 3) * (s.person - 0.08)) : clamp(s.person - 0.4 + p * 0.8, 0.02, 0.98);
+  if (s.vacuum != null) s.vacuum = clamp(s.vacuum - 0.35 + p * 0.7);
+  if (e.label === 'Lamp') s.lamp = p > 0.35;
+  if (e.label === 'Screen') s.glow = p < 0.3 ? 0.15 : 1;
+  if (e.label === 'Lights') s.glow = 1 - 0.6 * p;
+  if (e.label === 'Cat' && e.where === 'on the sofa' && /hopped onto/.test(e.summary)) s.cat = p < 0.22 ? 'floor' : 'sofa';
+  if (e.label === 'Cat' && e.where === 'on the rug') s.cat = p < 0.6 ? 'floor' : 'none';
+  return s;
+}
+
+/** what the room looked like at any recorded moment: inside an event → that clip, else a calm frame */
+function sceneAtTs(dev: number, ts: number): Scene | null {
+  if (!recorded(ts)) return null;
+  const e = EVENTS.find((x) => x.device === dev && ts >= x.ts && ts <= x.ts + x.duration_s * 1000);
+  if (e) return sceneAt(e, (ts - e.ts) / (e.duration_s * 1000));
+  const day = dayAt(ts);
+  if (dev === 1) return { day, glow: day ? 0.55 : 1 };
+  const prev = EVENTS.filter((x) => x.device === dev && x.ts <= ts && x.scene.cat).sort((a, b) => b.ts - a.ts)[0];
+  return { day, lamp: !day, cat: prev?.scene.cat ?? 'sofa' };
+}
+
+async function frameJpeg(dev: number, ts: number, w: number, scene: Scene) {
+  const c = document.createElement('canvas');
+  renderCamera(c, dev, ts, w, scene);
+  return new Response(await toJpeg(c, 0.78), { headers: { 'content-type': 'image/jpeg' } });
+}
+const notFound = (error: string) => new Response(JSON.stringify({ error, code: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+// ---------------------------------------------------------------- AI watch: schedule + "test on the last hour"
+
+const SPOT: Record<string, string> = { sill: 'on the windowsill', floor: 'on the rug', none: 'out of view', sofa: 'on the sofa' };
+
+function testRule(r: WatchRule, minutes: number): WatchTest {
+  const p = `${r.prompt} ${r.summary}`.toLowerCase();
+  const since = Date.now() - minutes * MIN;
+  const pool = EVENTS.filter((e) => e.device === 0 && e.ts >= since);
+  const hit = (e: MockEvent): string | null => {
+    if (/cat|pet/.test(p)) {
+      if (/leave|off|gets off|left/.test(p) && /sofa/.test(p)) {
+        const spot = e.scene.cat ?? 'sofa';
+        return spot !== 'sofa' ? `The cat was ${SPOT[spot]}, not on the sofa` : null;
+      }
+      return e.kind === 'pet' ? e.summary : null;
+    }
+    if (/window|curtain/.test(p)) return /curtain|window/i.test(e.summary) ? e.summary : null;
+    if (/lamp|light/.test(p)) return e.label === 'Lamp' || e.label === 'Lights' ? e.summary : null;
+    if (/someone|person|people|anyone|enter|sits?|walks?/.test(p)) return e.kind === 'person' ? e.summary : null;
+    return e.kind === 'motion' ? e.summary : null;
+  };
+  const matches = pool.flatMap((e) => {
+    const why = hit(e);
+    return why ? [{ event_id: e.id, ts: e.ts, why }] : [];
+  });
+  return { checked: pool.length, matches };
+}
+
+const hhmm = (s: string | undefined, d: number) => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s ?? '');
+  return m ? Number(m[1]) * 60 + Number(m[2]) : d;
+};
+function inHours(from?: string, to?: string) {
+  const d = new Date();
+  const now = d.getHours() * 60 + d.getMinutes();
+  const a = hhmm(from, 22 * 60);
+  const b = hhmm(to, 7 * 60);
+  return a <= b ? now >= a && now < b : now >= a || now < b;
+}
+/** Away Mode: the demo PC is in use right now, so "when I'm away" isn't armed */
+const arming: CameraArming = { mode: 'always', from: '22:00', to: '07:00', armed_now: true };
+const armedNow = () => (arming.mode === 'always' ? true : arming.mode === 'away' ? false : inHours(arming.from, arming.to));
+
 // ---------------------------------------------------------------- REST
 
 function normalise(prompt: string) {
@@ -144,7 +244,7 @@ async function addRule(b: Body) {
   const prompt = String(b.prompt ?? '').trim();
   if (prompt.length < 4) fail(400, 'Describe what to watch for');
   await sleep(1100);
-  const r: WatchRule = { id: 'w' + Date.now().toString(36), prompt, summary: normalise(prompt), created_ms: Date.now(), last_match_ms: null };
+  const r: WatchRule = { id: 'w' + Date.now().toString(36), prompt, summary: normalise(prompt), created_ms: Date.now(), last_match_ms: null, schedule: { mode: 'always' } };
   rules.push(r);
   return { rule: r };
 }
@@ -171,6 +271,60 @@ export const cameraRoutes: MockRoute[] = [
     },
   ],
   ['GET', /^\/camera\/watch$/, () => ({ rules })],
+  [
+    'PUT',
+    /^\/camera\/watch\/([\w-]+)$/,
+    async (b, m) => {
+      const r = rules.find((x) => x.id === m[1]);
+      if (!r) fail(404, 'That watch was removed');
+      await sleep(220);
+      const s = b.schedule as WatchSchedule | undefined;
+      if (s && ['always', 'away', 'custom'].includes(s.mode)) r!.schedule = s.mode === 'custom' ? { mode: 'custom', from: s.from ?? '22:00', to: s.to ?? '07:00' } : { mode: s.mode };
+      return { rule: r };
+    },
+  ],
+  [
+    'POST',
+    /^\/camera\/watch\/([\w-]+)\/test$/,
+    async (b, m) => {
+      const r = rules.find((x) => x.id === m[1]);
+      if (!r) fail(404, 'That watch was removed');
+      await sleep(1400);
+      return testRule(r!, Number(b.minutes ?? 60) || 60);
+    },
+  ],
+  [
+    'DELETE',
+    /^\/camera\/events\/([\w-]+)$/,
+    (_b, m) => {
+      const i = EVENTS.findIndex((e) => e.id === m[1]);
+      if (i < 0) fail(404, 'That clip was already deleted');
+      EVENTS.splice(i, 1);
+      return { ok: true };
+    },
+  ],
+  [
+    'GET',
+    /^\/camera\/recordings$/,
+    async (_b, _m, q) => {
+      await sleep(200);
+      const to = Number(q.get('to')) || Date.now();
+      const from = Number(q.get('from')) || to - 24 * HOUR;
+      return { device: Number(q.get('device') ?? 0) || 0, segments: segmentsFor(from, to), retention_h: 24 } satisfies Recordings;
+    },
+  ],
+  ['GET', /^\/camera\/arming$/, () => ({ ...arming, armed_now: armedNow() })],
+  [
+    'PUT',
+    /^\/camera\/arming$/,
+    async (b) => {
+      await sleep(220);
+      if (b.mode === 'always' || b.mode === 'away' || b.mode === 'custom') arming.mode = b.mode;
+      if (typeof b.from === 'string') arming.from = b.from;
+      if (typeof b.to === 'string') arming.to = b.to;
+      return { ...arming, armed_now: armedNow() };
+    },
+  ],
   ['POST', /^\/camera\/watch$/, (b) => addRule(b)],
   [
     'DELETE',
@@ -194,6 +348,18 @@ export const cameraRaw: MockRaw[] = [
       const c = document.createElement('canvas');
       renderCamera(c, e.device, e.ts, Number(q.get('w') ?? 960) || 960, e.scene);
       return new Response(await toJpeg(c, 0.8), { headers: { 'content-type': 'image/jpeg' } });
+    },
+  ],
+  [
+    'GET',
+    /^\/camera\/recordings\/frame$/,
+    async (_b, _i, _m, q) => {
+      const dev = Number(q.get('device') ?? 0) || 0;
+      const ts = Number(q.get('ts')) || Date.now();
+      const s = sceneAtTs(dev, ts);
+      if (!s) return notFound('Nothing was recorded then');
+      await sleep(60 + Math.random() * 90);
+      return frameJpeg(dev, ts, Number(q.get('w') ?? 640) || 640, s);
     },
   ],
 ];

@@ -15,9 +15,13 @@
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { ago, timeOfDay } from '$lib/core/format';
-  import type { CameraAlerts, WatchRule } from './types';
+  import type { CameraAlerts, CameraArming, WatchRule, WatchSchedule } from './types';
   import KindIcon from './KindIcon.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
+  import ScheduleEditor from './ScheduleEditor.svelte';
+  import RuleSheet from './RuleSheet.svelte';
+  import { scheduleLabel } from './schedule';
 
   interface Props {
     canAi: boolean;
@@ -25,11 +29,23 @@
     desk?: boolean;
     /** number of things that keep motion detection on (alerts + rules) */
     onchange?: (n: number) => void;
+    /** open a clip (from a rule's test results) */
+    onmatch?: (eventId: string) => void;
+    /** deep link: open the alert schedule or the first rule */
+    initial?: 'arming' | 'rule' | null;
   }
-  let { canAi, desk = false, onchange }: Props = $props();
+  let { canAi, desk = false, onchange, onmatch, initial = null }: Props = $props();
+
+  let arming = $state<CameraArming | null>(null);
+  let armOpen = $state(false);
+  let ruleOpen = $state(false);
+  let ruleId = $state<string | null>(null);
+  // svelte-ignore state_referenced_locally
+  let deep = initial; // one-shot deep link, read once on first load
 
   let alerts = $state<CameraAlerts | null>(null);
   let rules = $state<WatchRule[] | null>(null);
+  const rule = $derived(rules?.find((r) => r.id === ruleId) ?? null);
   let failed = $state(false);
   let draft = $state('');
   let adding = $state(false);
@@ -45,9 +61,17 @@
   async function load() {
     failed = false;
     try {
-      const [a, w] = await Promise.all([api.get<CameraAlerts>('/camera/alerts'), canAi ? api.get<{ rules: WatchRule[] }>('/camera/watch') : Promise.resolve({ rules: [] })]);
+      const [a, w, arm] = await Promise.all([
+        api.get<CameraAlerts>('/camera/alerts'),
+        canAi ? api.get<{ rules: WatchRule[] }>('/camera/watch') : Promise.resolve({ rules: [] }),
+        api.get<CameraArming>('/camera/arming').catch(() => null),
+      ]);
       alerts = a;
       rules = w.rules;
+      arming = arm;
+      if (deep === 'arming' && arm) armOpen = true;
+      if (deep === 'rule' && w.rules[0]) openRule(w.rules[0]);
+      deep = null;
     } catch {
       failed = true;
     }
@@ -90,8 +114,35 @@
       adding = false;
     }
   }
+  function openRule(r: WatchRule) {
+    ruleId = r.id;
+    ruleOpen = true;
+  }
+  async function setSchedule(r: WatchRule, schedule: WatchSchedule) {
+    const prev = r.schedule;
+    rules = (rules ?? []).map((x) => (x.id === r.id ? { ...x, schedule } : x));
+    try {
+      const res = await api.put<{ rule: WatchRule }>(`/camera/watch/${r.id}`, { schedule });
+      rules = (rules ?? []).map((x) => (x.id === r.id ? res.rule : x));
+    } catch (e) {
+      rules = (rules ?? []).map((x) => (x.id === r.id ? { ...x, schedule: prev } : x));
+      toast.error(e);
+    }
+  }
+  async function setArming(s: WatchSchedule) {
+    if (!arming) return;
+    const prev = arming;
+    arming = { ...arming, ...s };
+    try {
+      arming = await api.put<CameraArming>('/camera/arming', s);
+    } catch (e) {
+      arming = prev;
+      toast.error(e);
+    }
+  }
   async function remove(r: WatchRule) {
     haptic('medium');
+    if (ruleId === r.id) ruleOpen = false;
     rules = (rules ?? []).filter((x) => x.id !== r.id);
     try {
       await api.del(`/camera/watch/${r.id}`);
@@ -112,7 +163,7 @@
     <ListRow title="Couldn't load alert settings" icon="warning" iconTint="warn" chevron={false} onclick={load} value="Retry" />
   </ListGroup>
 {:else}
-  <ListGroup header="Notify me" footer="Alerts reach this phone even when AlwaysOn is closed.">
+  <ListGroup header="Notify me" footer={arming && arming.mode !== 'always' && !arming.armed_now ? 'Alerts are paused right now — you’re using your PC. They reach this phone even when AlwaysOn is closed.' : 'Alerts reach this phone even when AlwaysOn is closed.'}>
     {#if !alerts}
       {#each [0, 1, 2] as i (i)}<div class="sk"><Skeleton w="38%" h={14} delay={i * 60} /></div>{/each}
     {:else}
@@ -126,6 +177,9 @@
       <ListRow title="Any motion" subtitle="Lights, curtains, the robot vacuum" icon="activity" iconTint={alerts.motion ? 'cool' : 'neutral'}>
         {#snippet accessory()}<Switch checked={alerts!.motion} label="Notify me about any motion" onchange={(v: boolean) => setAlert('motion', v)} />{/snippet}
       </ListRow>
+      {#if arming}
+        <ListRow title="Active" icon="clock" iconTint="neutral" value={scheduleLabel(arming)} onclick={() => (armOpen = true)} />
+      {/if}
     {/if}
   </ListGroup>
 
@@ -137,15 +191,24 @@
           <div class="sk"><Skeleton w="60%" h={14} /></div>
         {:else}
           {#each rules as r (r.id)}
-            <ContextMenu items={[{ label: 'Stop Watching', icon: 'trash', destructive: true, run: () => remove(r) }]} title={r.prompt}>
-              <div class="rule">
+            <ContextMenu
+              items={[
+                { label: 'Edit Schedule…', icon: 'clock', run: () => openRule(r) },
+                { label: 'Stop Watching', icon: 'trash', destructive: true, run: () => remove(r) },
+              ]}
+              title={r.prompt}
+            >
+              <button class="rule" onclick={() => openRule(r)} aria-haspopup="dialog">
                 <span class="r-ic" aria-hidden="true"><Icon name="eye" size={17} stroke={2.2} /></span>
                 <span class="r-t">
                   <span class="r-title">{r.summary}</span>
-                  <span class="r-sub">{r.last_match_ms ? `Last seen ${timeOfDay(r.last_match_ms)}` : `Watching · added ${ago(r.created_ms)}`}</span>
+                  <span class="r-sub">
+                    <span class="sch" class:on={(r.schedule?.mode ?? 'always') !== 'always'}>{scheduleLabel(r.schedule, true)}</span>
+                    <span class="r-last">{r.last_match_ms ? `Last seen ${timeOfDay(r.last_match_ms)}` : `Added ${ago(r.created_ms)}`}</span>
+                  </span>
                 </span>
-                <Button round size="sm" variant="plain" icon="close" label="Stop watching {r.summary}" haptic={false} onclick={() => remove(r)} />
-              </div>
+                <span class="r-chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+              </button>
             </ContextMenu>
           {/each}
           <form class="add" onsubmit={submit}>
@@ -171,9 +234,26 @@
           {/if}
         {/if}
       </div>
-      <p class="t-footnote foot">The AI checks the camera when it sees motion and tells you in plain words. Alerts and watches keep the camera on at your PC, so its light stays on.</p>
+      <p class="t-footnote foot">Tap a watch to set when it’s active or test it on recent clips. The AI checks the camera when it sees motion and tells you in plain words. Alerts and watches keep the camera on at your PC, so its light stays on.</p>
     </section>
   {/if}
+{/if}
+
+{#if arming}
+  <Sheet bind:open={armOpen} title="Alert Schedule">
+    <div class="arm">
+      <div class="arm-now surface" class:armed={arming.armed_now}>
+        <span class="dot" aria-hidden="true"></span>
+        <span>{arming.armed_now ? 'Armed now — you’ll get alerts' : arming.mode === 'away' ? 'Not armed — you’re using your PC' : 'Not armed — outside these hours'}</span>
+      </div>
+      <ScheduleEditor value={arming} label="When alerts are active" onchange={setArming} />
+      <p class="arm-f">Applies to the People, Pets and Any motion alerts. Each AI watch has its own schedule.</p>
+    </div>
+  </Sheet>
+{/if}
+
+{#if canAi}
+  <RuleSheet bind:open={ruleOpen} {rule} onschedule={setSchedule} onremove={remove} onmatch={onmatch ? (id) => ((ruleOpen = false), onmatch(id)) : undefined} />
 {/if}
 
 <style>
@@ -209,10 +289,88 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    min-height: 56px;
-    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+    width: 100%;
+    min-height: 60px;
+    padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
+    border: 0;
     border-bottom: 0.5px solid var(--separator);
     background: var(--surface);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 200ms var(--ease-out);
+  }
+  .rule:active {
+    background: color-mix(in oklch, var(--surface), var(--label) 6%);
+    transition: none;
+  }
+  .rule:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .r-chev {
+    flex: none;
+    display: grid;
+    color: var(--label-4);
+  }
+  .sch {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+  }
+  .sch.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .r-last {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .arm {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+    padding: 0 var(--sp-4) var(--sp-5);
+  }
+  .arm-now {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 48px;
+    padding: 0 var(--sp-4);
+    border-radius: var(--r-control);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .arm-now .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--label-4);
+  }
+  .arm-now.armed {
+    color: var(--label);
+  }
+  .arm-now.armed .dot {
+    background: var(--good);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--good) 25%, transparent);
+  }
+  .arm-f {
+    margin: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
   }
   .r-ic {
     flex: none;
@@ -236,6 +394,11 @@
     color: var(--label);
   }
   .r-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    margin-top: 2px;
     font-size: var(--fs-footnote);
     color: var(--label-2);
   }

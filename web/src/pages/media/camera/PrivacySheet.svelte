@@ -20,9 +20,11 @@
     viewers: string[];
     /** AI watch rules + alert switches that are on */
     watching: number;
+    /** hours of footage the PC keeps (null = not recording) */
+    retention?: number | null;
     ontoggle: () => void;
   }
-  let { open = $bindable(), phase, since, now, micOn, talking, viewers, watching, ontoggle }: Props = $props();
+  let { open = $bindable(), phase, since, now, micOn, talking, viewers, watching, retention = null, ontoggle }: Props = $props();
 
   const on = $derived(phase === 'live' || phase === 'connecting');
 </script>
@@ -37,7 +39,7 @@
         value={on ? (since ? `On · ${clock((now - since) / 1000)}` : 'On') : 'Off'}
       />
       <ListRow title="PC microphone" icon={micOn ? 'mic' : 'mic-off'} iconTint={micOn ? 'bad' : 'neutral'} value={micOn ? 'You’re listening' : 'Off'} />
-      <ListRow title="Your voice on PC speakers" icon="volume" iconTint={talking ? 'bad' : 'neutral'} value={talking ? 'Talking now' : 'Only while you hold Talk'} />
+      <ListRow title="Talkback" icon="volume" iconTint={talking ? 'bad' : 'neutral'} value={talking ? 'Talking now' : 'While Holding'} />
       <ListRow
         title="Watching now"
         icon="eye"
@@ -48,12 +50,14 @@
 
     <ListGroup
       header="When you leave this page"
-      footer={watching
+      footer={(watching
         ? 'Alerts and AI watch keep the camera running on your PC so it can spot motion. The camera light stays on while they do.'
-        : 'Nothing keeps running. The camera and microphone turn off as soon as you leave, lock your phone or switch apps.'}
+        : 'Nothing keeps running. The camera and microphone turn off as soon as you leave, lock your phone or switch apps.') +
+        (retention ? ` Recordings stay on your PC and are deleted after ${retention} hours.` : '')}
     >
       <ListRow title="Live view" icon="video" iconTint="neutral" value="Turns off" />
       <ListRow title="Motion detection" icon="activity" iconTint={watching ? 'accent' : 'neutral'} value={watching ? `On · ${watching} ${watching === 1 ? 'rule' : 'rules'}` : 'Off'} />
+      {#if retention}<ListRow title="Recording" icon="film" iconTint="neutral" value="Last {retention} h" />{/if}
     </ListGroup>
 
     <p class="hw">

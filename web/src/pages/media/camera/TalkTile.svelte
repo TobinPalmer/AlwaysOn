@@ -4,6 +4,7 @@
   Uses the shared PushToTalk (heavy haptic on start, light on release, ducks Listen to avoid echo).
     <TalkTile {ptt} disabled={!live} busy={others[0]} />                     (tile in the control row)
     <TalkTile {ptt} variant="round" />                                        (immersive floating control)
+    <TalkTile {ptt} variant="overlay" />                                      (glass disc over the live tile)
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
@@ -14,7 +15,7 @@
     disabled?: boolean;
     /** someone else is already talking (name) */
     busy?: string | null;
-    variant?: 'tile' | 'round';
+    variant?: 'tile' | 'round' | 'overlay';
     /** called on press so a parent can keep its controls visible */
     onactivity?: () => void;
   }
@@ -22,8 +23,22 @@
 
   const off = $derived(disabled || !!busy || !ptt.supported);
   const label = $derived(
-    !ptt.supported ? 'Needs HTTPS' : busy ? 'In use' : ptt.talking ? (ptt.starting ? 'Starting…' : 'Talking') : variant === 'round' ? 'Hold to talk' : 'Talk',
+    !ptt.supported
+      ? 'Needs HTTPS'
+      : busy
+        ? 'In use'
+        : ptt.talking
+          ? ptt.starting
+            ? 'Starting…'
+            : variant === 'overlay'
+              ? 'Release to stop'
+              : 'Talking'
+          : variant === 'tile'
+            ? 'Talk'
+            : 'Hold to talk',
   );
+  /** voice-level ring, same curve as the walkie-talkie button */
+  const ringScale = $derived(variant === 'overlay' ? 1 + Math.min(1, ptt.level * 1.4) * 0.28 : 1 + ptt.level * 0.6);
 
   function start(e: PointerEvent) {
     if (off || (e.pointerType === 'mouse' && e.button !== 0)) return;
@@ -46,13 +61,14 @@
   onpointerdown={start}
   onpointerup={stop}
   onpointercancel={stop}
+  onlostpointercapture={() => ptt.talking && stop()}
   onkeydown={(e) => !off && ptt.key(e, true)}
   onkeyup={(e) => ptt.key(e, false)}
   oncontextmenu={(e) => e.preventDefault()}
 >
   <span class="ic">
-    <span class="ring" style="transform: scale({1 + ptt.level * 0.6})" aria-hidden="true"></span>
-    <Icon name={ptt.supported ? 'mic' : 'mic-off'} size={variant === 'round' ? 28 : 22} />
+    <span class="ring" style="transform: scale({ringScale})" aria-hidden="true"></span>
+    <Icon name={ptt.supported ? 'mic' : 'mic-off'} size={variant === 'round' ? 28 : variant === 'overlay' ? 24 : 22} />
   </span>
   <span class="l">{label}</span>
 </button>
@@ -166,6 +182,61 @@
   }
   .round:disabled {
     opacity: 0.45;
+    cursor: default;
+  }
+
+  /* overlay: glass disc sitting on the live tile; the caption only appears while talking */
+  .overlay {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 64px;
+    height: 64px;
+    padding: 0;
+    background: none;
+    color: #fff;
+  }
+  .overlay .ic {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    background: rgb(0 0 0 / 0.38);
+    -webkit-backdrop-filter: blur(20px) saturate(1.4);
+    backdrop-filter: blur(20px) saturate(1.4);
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 0.22),
+      0 4px 14px rgb(0 0 0 / 0.25);
+    transition: background-color 160ms var(--ease-out);
+  }
+  .overlay .ring {
+    inset: -5px;
+    border: 3px solid color-mix(in oklab, var(--accent) 80%, #fff);
+  }
+  .overlay .l {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    translate: -50% 0;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgb(0 0 0 / 0.55);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    font-size: var(--fs-caption1);
+    opacity: 0;
+    transition: opacity 160ms var(--ease-out);
+    pointer-events: none;
+  }
+  .overlay.active .ic {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .overlay.active .ring,
+  .overlay.active .l {
+    opacity: 1;
+  }
+  .overlay:disabled {
+    opacity: 0.5;
     cursor: default;
   }
   @media (prefers-reduced-motion: reduce) {

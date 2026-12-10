@@ -4,6 +4,8 @@
 
 import { api } from '$lib/core/api';
 import { on } from '$lib/core/live.svelte';
+import { toast } from '$lib/core/toast.svelte';
+import { timeOfDay } from '$lib/core/format';
 import type { CameraEvent } from './types';
 
 export class CameraEvents {
@@ -80,6 +82,31 @@ export class CameraEvents {
     } catch {
       return null;
     }
+  }
+
+  /** Optimistic delete with a 5 s Undo; the DELETE only goes out once the undo window closes. */
+  remove(e: CameraEvent) {
+    const at = this.list.findIndex((x) => x.id === e.id);
+    if (at < 0) return;
+    this.list = this.list.filter((x) => x.id !== e.id);
+    const restore = () => {
+      if (this.list.some((x) => x.id === e.id)) return;
+      const l = [...this.list];
+      l.splice(Math.min(at, l.length), 0, e);
+      this.list = l;
+    };
+    let undone = false;
+    toast.undo(`Deleted ${(e.label ?? e.kind).toLowerCase()} clip from ${timeOfDay(e.ts)}`, () => {
+      undone = true;
+      restore();
+    });
+    setTimeout(() => {
+      if (undone) return;
+      void api.del(`/camera/events/${e.id}`).catch((err) => {
+        restore();
+        toast.error(err);
+      });
+    }, 5200);
   }
 
   dispose() {
