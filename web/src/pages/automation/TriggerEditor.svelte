@@ -626,9 +626,7 @@
     color: var(--label);
     background: var(--fill-3);
     cursor: pointer;
-    transition:
-      background-color var(--dur-fast) var(--ease-out),
-      transform var(--dur-press) var(--ease-out);
+    transition: transform var(--dur-press) var(--ease-out);
   }
   .pill:active {
     transform: scale(0.95);
@@ -668,12 +666,23 @@
     text-align: left;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+    position: relative;
   }
   .opt + .opt {
     box-shadow: inset 0 0.5px 0 var(--separator);
   }
-  .opt:active {
-    background: var(--fill-3);
+  .opt::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--label);
+    opacity: 0;
+    transition: opacity var(--dur-press, 0.12s) var(--ease-out);
+    pointer-events: none;
+  }
+  .opt:active::after {
+    opacity: 0.06;
   }
   .opt :global(svg) {
     color: var(--accent);

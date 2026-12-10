@@ -94,9 +94,10 @@
   const QUICK = ['work-hours', 'plugged', 'here'].map((id) => CONDITION_PRESETS.find((p) => p.id === id)!).filter(Boolean);
   const SECTIONS = [...new Set(CONDITION_PRESETS.map((p) => p.section))];
 
+  // no footer while the quick chips show: they already say what this section is for
   const footer = $derived(
     !conditions.length
-      ? 'Optional. Add a condition to narrow when it runs.'
+      ? undefined
       : conditions.length === 1
         ? 'This must be true when it triggers.'
         : match === 'any'

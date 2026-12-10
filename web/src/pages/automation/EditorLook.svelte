@@ -1,5 +1,5 @@
 <!--
-  The automation's look: a coloured icon chip next to the name. Tap → a small sheet with ~24 icons and the
+  The automation's look: a colored icon chip next to the name. Tap → a small sheet with ~24 icons and the
   8 palette swatches. Until the user picks, the chip shows the guessed look (automationLook) and the draft
   keeps `icon` / `color` unset so the guess can follow the name and steps.
 -->
@@ -19,7 +19,7 @@
     /** accessible name prefix */
     label?: string;
   }
-  let { icon = $bindable(), color = $bindable(), fallback, label = 'Icon and colour' }: Props = $props();
+  let { icon = $bindable(), color = $bindable(), fallback, label = 'Icon and color' }: Props = $props();
 
   const ICONS: IconName[] = [
     'automation', 'moon', 'sun', 'sunrise', 'sunset', 'clock',
@@ -62,11 +62,11 @@
   <span class="edit" aria-hidden="true"><Icon name="pencil" size={9} stroke={2.6} /></span>
 </button>
 
-<FormSheet bind:open title="Icon & Colour" detents={['auto']} {dirty} ondone={done}>
+<FormSheet bind:open title="Icon & Color" detents={['auto']} {dirty} ondone={done}>
   <div class="preview">
     <span class="big" class:ink={psw.ink} style="--sw: {psw.hex}"><Icon name={pickIcon} size={34} stroke={2} /></span>
   </div>
-  <div class="card swatches" role="radiogroup" aria-label="Colour">
+  <div class="card swatches" role="radiogroup" aria-label="Color">
     {#each PALETTE as p (p.key)}
       <button
         type="button"
@@ -166,7 +166,6 @@
     color: #fff;
     background: var(--sw);
     box-shadow: 0 6px 18px color-mix(in oklab, var(--sw) 35%, transparent);
-    transition: background-color var(--dur-ui) var(--ease-out);
   }
   .card {
     margin: 0 var(--sp-4) var(--sp-4);
@@ -212,6 +211,8 @@
     justify-items: center;
   }
   .ic {
+    position: relative;
+    isolation: isolate;
     width: 46px;
     height: 46px;
     border: 0;
@@ -222,12 +223,26 @@
     color: var(--label-2);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition:
-      background-color var(--dur-fast) var(--ease-out),
-      color var(--dur-fast) var(--ease-out);
+    transition: transform var(--dur-press, 0.12s) var(--ease-out);
+  }
+  /* the picked fill fades in on its own layer (opacity only) */
+  .ic::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--psw);
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .ic:active {
+    transform: scale(calc(1 - 0.08 * var(--dur-move, 1)));
+  }
+  .ic.on::before {
+    opacity: 1;
   }
   .ic.on {
-    background: var(--psw);
     color: #fff;
   }
   .icons.ink .ic.on {

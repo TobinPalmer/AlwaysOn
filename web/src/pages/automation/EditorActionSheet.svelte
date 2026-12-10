@@ -162,13 +162,23 @@
     color: var(--accent);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color var(--dur-press) var(--ease-out);
+    position: relative;
   }
   .as-group > * + * {
     box-shadow: inset 0 0.5px 0 var(--separator);
   }
-  .as-btn:active {
-    background-color: var(--fill-2);
+  .as-btn::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--label);
+    opacity: 0;
+    transition: opacity var(--dur-press, 0.12s) var(--ease-out);
+    pointer-events: none;
+  }
+  .as-btn:active::after {
+    opacity: 0.08;
   }
   .as-btn:focus-visible {
     outline: 2px solid var(--accent);

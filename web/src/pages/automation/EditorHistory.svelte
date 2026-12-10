@@ -153,9 +153,21 @@
     color: var(--label-3);
     box-shadow: inset 0 0.5px 0 var(--separator);
     cursor: pointer;
+    position: relative;
+    -webkit-tap-highlight-color: transparent;
   }
-  .row:active {
-    background: var(--fill-3);
+  .row::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--label);
+    opacity: 0;
+    transition: opacity var(--dur-press, 0.12s) var(--ease-out);
+    pointer-events: none;
+  }
+  .row:active::after {
+    opacity: 0.06;
   }
   .st {
     display: inline-grid;

@@ -91,7 +91,7 @@
     color: var(--accent);
     background: var(--accent-soft);
     font-size: 18px;
-    font-weight: 600;
+    font-weight: var(--w-semibold);
     line-height: 1;
   }
   .sk {

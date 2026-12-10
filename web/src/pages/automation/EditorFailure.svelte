@@ -103,11 +103,11 @@
   {/if}
 
   <div class="acts">
-    <button class="btn" onclick={ask} disabled={asking}>
+    <button class="btn ai" onclick={ask} disabled={asking}>
       {#if asking}<Spinner size={14} />{:else}<Icon name="sparkle" size={15} stroke={2.2} />{/if}
       {asked ? 'Ask Again' : 'Ask Gemini'}
     </button>
-    <button class="btn" onclick={() => (haptic('medium'), onrunagain())} disabled={running}>
+    <button class="btn again" onclick={() => (haptic('medium'), onrunagain())} disabled={running}>
       {#if running}<Spinner size={14} />{:else}<Icon name="refresh" size={15} stroke={2.2} />{/if}
       Run Again
     </button>
@@ -221,12 +221,32 @@
     border-radius: 12px;
     font: inherit;
     font-size: var(--fs-subhead);
-    color: var(--label);
-    background: var(--fill-3);
+    font-weight: var(--w-semibold);
     cursor: pointer;
+    position: relative;
+    overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
   }
-  .btn:active:not(:disabled) {
-    transform: scale(0.98);
+  /* iOS tinted buttons: the colour at 15% behind a label in that colour */
+  .btn.again {
+    color: var(--bad);
+    background: color-mix(in oklab, var(--bad) 15%, transparent);
+  }
+  .btn.ai {
+    color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 15%, transparent);
+  }
+  .btn::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: currentColor;
+    opacity: 0;
+    transition: opacity var(--dur-press, 0.12s) var(--ease-out);
+    pointer-events: none;
+  }
+  .btn:active:not(:disabled)::after {
+    opacity: 0.12;
   }
   .btn:disabled {
     opacity: 0.6;

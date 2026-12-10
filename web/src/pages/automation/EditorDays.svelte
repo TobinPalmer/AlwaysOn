@@ -66,10 +66,7 @@
     font-weight: var(--w-semibold);
     color: var(--label-2);
     background: var(--fill-3);
-    transition:
-      background-color var(--dur-fast) var(--ease-out),
-      color var(--dur-fast) var(--ease-out),
-      transform var(--dur-press) var(--ease-out);
+    transition: transform var(--dur-press) var(--ease-out);
   }
   .sm .day span {
     width: 32px;
