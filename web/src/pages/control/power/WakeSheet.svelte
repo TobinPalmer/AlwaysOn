@@ -1,11 +1,12 @@
 <!--
   Wake sheet: when to wake the PC, how often, and what to do once it's up.
-    Once + "Just wake" + wake timer   → POST /power/wake-timer {at_ms}                (gap, mocked)
-    anything else                      → POST /automations (real) with a schedule trigger carrying the
-                                         gap field `wake: 'timer' | 'wol'`, then the steps — e.g. wake at
+    Once + "Just wake" + wake timer   → POST /power/wake-timer {at_ms}
+    anything else                      → POST /automations with a schedule trigger carrying
+                                         `wake: 'timer' | 'wol'`, then the steps — e.g. wake at
                                          3:00, install updates, then sleep (see `wakeAutomation`).
   The wheel opens on the next likely time (the current timer, else the usual wake time rounded to
-  5 min, else 7:00 AM) and spins endlessly.
+  5 min, else 7:00 AM) and spins endlessly. The summary + primary button are a sticky sheet footer
+  (never scrolled away, never under the tab bar / home indicator).
 -->
 <script lang="ts" module>
   import type { WakeTask as Task } from '../power';
@@ -34,7 +35,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import { timeOfDay } from '$lib/core/format';
-  import { nextAt, nextFire, minOfDay, hm, dayWord, daysLabel, whenAt, hhmm, wakeAutomation, wakeTaskText, type WakeInfo, type WakeTask, type WakeMethod } from '../power';
+  import { nextAt, nextFire, minOfDay, hm, dayWord, daysLabel, whenAt, hhmm, wakeAutomation, fmtDur, type WakeInfo, type WakeTask, type WakeMethod } from '../power';
   import type { Automation, ShortcutsTopic, Shortcut, Weekday } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
 
@@ -96,7 +97,7 @@
   const TASKS = $derived<{ id: WakeTask; icon: IconName; title: string; sub: string; off?: boolean }[]>([
     { id: 'none', icon: 'sunrise', title: 'Just wake', sub: 'Stays on 30 min, then follows the power plan' },
     { id: 'updates', icon: 'package', title: 'Install updates', sub: 'Windows Update, winget and the rest' },
-    { id: 'mine', icon: 'pickaxe', title: `Mine for ${mineHours} h`, sub: 'Cheap off-peak hours' },
+    { id: 'mine', icon: 'pickaxe', title: `Mine for ${fmtDur(mineHours * 3600)}`, sub: 'Cheap off-peak hours' },
     { id: 'shortcut', icon: 'shortcut', title: 'Run a shortcut', sub: shortcuts.length ? (shortcuts.find((s) => s.id === shortcutId)?.name ?? shortcuts[0].name) : 'No shortcuts yet', off: !shortcuts.length },
   ]);
   const shortcut = $derived(task === 'shortcut' ? (shortcuts.find((s) => s.id === shortcutId) ?? shortcuts[0] ?? null) : null);
@@ -111,7 +112,7 @@
   const wolOk = $derived(wake.wol.armed);
   const summary = $derived(
     `${repeat === 'once' ? `Wakes ${dayWord(firstMs)}` : `Wakes ${daysLabel(days).toLowerCase()}`} at ${hm(at)}` +
-      (task === 'none' ? '' : `, ${task === 'shortcut' ? `runs “${shortcut?.name ?? 'a shortcut'}”` : task === 'updates' ? 'installs updates' : `mines for ${mineHours} h`}${sleepAfter ? ', then sleeps' : ''}`) +
+      (task === 'none' ? '' : `, ${task === 'shortcut' ? `runs “${shortcut?.name ?? 'a shortcut'}”` : task === 'updates' ? 'installs updates' : `mines for ${fmtDur(mineHours * 3600)}`}${sleepAfter ? ', then sleeps' : ''}`) +
       (repeat === 'once' ? '.' : `. Next: ${whenAt(firstMs)}.`),
   );
 
@@ -177,7 +178,7 @@
       {#if task === 'mine'}
         <div class="row">
           <span class="rl">Mine for</span>
-          <Segmented options={[1, 3, 5].map((v) => ({ value: String(v), label: `${v} h` }))} value={String(mineHours)} onchange={(v) => (mineHours = Number(v))} label="Mining hours" size="sm" />
+          <Segmented options={[1, 3, 5].map((v) => ({ value: String(v), label: fmtDur(v * 3600) }))} value={String(mineHours)} onchange={(v) => (mineHours = Number(v))} label="Mining hours" size="sm" />
         </div>
       {:else if task === 'shortcut' && shortcuts.length > 1}
         <div class="chips" role="listbox" aria-label="Shortcut">
@@ -207,24 +208,14 @@
           {#if method === 'timer'}
             {wake.timers_allowed ? 'Works from Sleep and Hibernate. Not after Shut Down.' : 'Wake timers are off in this power plan — use Wake-on-LAN.'}
           {:else}
-            {wolOk ? `The relay sends the magic packet${wake.wol.from_off ? ' — works even after Shut Down' : ''}.` : 'Wake-on-LAN isn’t set up on this PC yet.'}
+            {wolOk ? `Sent over the network${wake.wol.from_off ? ' — works even after Shut Down' : ' — from Sleep and Hibernate'}.` : 'Wake-on-LAN isn’t set up on this PC yet.'}
           {/if}
         </p>
       </div>
     {/if}
 
-    <p class="cap">{summary}</p>
-
     {#if needsAuto}
-      <Button variant="filled" size="lg" full icon="automation" loading={busy === 'set'} disabled={(method === 'timer' && !wake.timers_allowed) || (method === 'wol' && !wolOk)} onclick={create}>
-        {repeat === 'once' ? 'Schedule Wake' : `Wake ${REPEATS.find((r) => r.value === repeat)?.label}`}
-      </Button>
       <p class="foot">Saved as an automation{repeat === 'once' ? ' that runs once' : ''}. Change it any time in Automations.</p>
-    {:else}
-      <Button variant="filled" size="lg" full icon="sunrise" loading={busy === 'set'} disabled={!wake.timers_allowed} onclick={() => setTimer(firstMs)}>{wake.timer ? 'Change' : 'Set'} Wake Timer</Button>
-    {/if}
-    {#if wake.timer}
-      <Button variant="plain" full loading={busy === 'clear'} onclick={() => setTimer(null)}>Turn Off Wake Timer ({hm(minOfDay(wake.timer.at_ms))})</Button>
     {/if}
 
     {#if wake.others.length}
@@ -238,6 +229,21 @@
       </div>
     {/if}
   </div>
+  {#snippet footer()}
+    <div class="cta">
+      <p class="cap">{summary}</p>
+      {#if needsAuto}
+        <Button variant="filled" size="lg" full icon="automation" loading={busy === 'set'} disabled={(method === 'timer' && !wake.timers_allowed) || (method === 'wol' && !wolOk)} onclick={create}>
+          {repeat === 'once' ? 'Schedule Wake' : `Wake ${REPEATS.find((r) => r.value === repeat)?.label}`}
+        </Button>
+      {:else}
+        <Button variant="filled" size="lg" full icon="sunrise" loading={busy === 'set'} disabled={!wake.timers_allowed} onclick={() => setTimer(firstMs)}>{wake.timer ? 'Change' : 'Set'} Wake Timer</Button>
+      {/if}
+      {#if wake.timer}
+        <Button variant="plain" size="sm" full loading={busy === 'clear'} onclick={() => setTimer(null)}>Turn Off Wake Timer ({hm(minOfDay(wake.timer.at_ms))})</Button>
+      {/if}
+    </div>
+  {/snippet}
 </Sheet>
 
 <style>
@@ -245,7 +251,12 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
-    padding-bottom: var(--sp-5);
+    padding-bottom: var(--sp-4);
+  }
+  .cta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
   }
   .sh :global(.group) {
     margin: 0;
@@ -379,7 +390,7 @@
     line-height: 1.4;
   }
   .foot {
-    margin: calc(var(--sp-2) * -1) var(--sp-2) 0;
+    margin: 0 var(--sp-2);
     text-align: center;
     font-size: var(--fs-caption1);
     color: var(--label-3);

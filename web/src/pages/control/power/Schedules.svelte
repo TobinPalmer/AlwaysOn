@@ -13,8 +13,8 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { nav } from '$lib/router/router.svelte.js';
-  import { ago, duration } from '$lib/core/format';
-  import { OPS, TEMPLATE_WHEN, automationOp, automationTitle, automationDays, triggerMin, nextFire, whenAt, upFor, type PowerJob } from '../power';
+  import { ago } from '$lib/core/format';
+  import { OPS, TEMPLATE_WHEN, automationOp, automationTitle, automationDays, triggerMin, nextFire, whenAt, upFor, fmtDur, type PowerJob } from '../power';
   import type { Automation } from '$lib/types/extras';
 
   interface Props {
@@ -66,7 +66,7 @@
     if (t.type === 'metric') {
       if (t.path === 'system.idle_s' && idle_s != null) {
         const need = Number(t.value) / 60;
-        return idle_s > 60 ? `away ${Math.min(need, Math.floor(idle_s / 60))} of ${need} min` : 'Someone is using the PC';
+        return idle_s > 60 ? `away ${fmtDur(Math.min(need * 60, idle_s))} of ${fmtDur(need * 60)}` : 'Someone is using the PC';
       }
       if (String(t.path).startsWith('system.gpu') && gpu != null) return gpu < 10 ? `GPU quiet now (${Math.round(gpu)}%)` : `GPU ${Math.round(gpu)}% now`;
       if (t.path === 'miner.state' && mining != null) return mining ? 'Miner running now' : 'Miner already stopped';
@@ -83,7 +83,7 @@
     const days = automationDays(a);
     if (!a.enabled) return `${days} · Off`;
     const next = nextFire(a.trigger as { time?: string; weekdays?: never; cron?: string });
-    return next ? `${days} · Next ${whenAt(next)}${next - Date.now() < 3 * 3600e3 ? ` (in ${duration((next - Date.now()) / 1000, 1)})` : ''}` : days;
+    return next ? `${days} · Next ${whenAt(next)}${next - Date.now() < 3 * 3600e3 ? ` (in ${fmtDur((next - Date.now()) / 1000, 1)})` : ''}` : days;
   }
 </script>
 
