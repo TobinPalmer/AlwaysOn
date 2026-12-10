@@ -297,6 +297,6 @@ export const ask: Record<string, (body: Body) => string> = {
     const top = apps[0];
     const bg = apps.find((a) => a.fg_min === 0 && a.share_pct >= 5);
     if (!top) return 'There is no on-battery session to look at yet.';
-    return `**${top.name}** used the most battery (${Math.round(top.share_pct)}%), mostly while it was on screen — video and many open tabs keep the GPU and Wi-Fi busy.${bg ? ` **${bg.name}** took ${Math.round(bg.share_pct)}% without being on screen; that's normal for Windows' compositor, but it grows with a high refresh rate.` : ''}\n\nOn battery, switching to **Silent** mode and closing Discord's overlay would add roughly 20 minutes.`;
+    return `**${top.name}** used the most battery (${Math.round(top.share_pct)}%), mostly while it was on screen — video and many open tabs keep the GPU and Wi-Fi busy.${bg ? ` **${bg.name}** took ${Math.round(bg.share_pct)}% without being on screen; that's normal for Windows' compositor, but it grows with a high refresh rate.` : ''}\n\nOn battery, switching to **Silent** mode and closing Discord's overlay would add about 20 min.`;
   },
 };

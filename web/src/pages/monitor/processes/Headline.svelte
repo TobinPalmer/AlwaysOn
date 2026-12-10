@@ -40,12 +40,8 @@
     }
     return `It's at ${pctShort(row.cpu)} now.`;
   });
-  const usual = $derived.by(() => {
-    if (!lead) return '';
-    const a = lead.anomaly;
-    if (a.kind === 'mem') return memShort(a.base);
-    return a.base < 1 ? 'under 1%' : pctShort(a.base);
-  });
+  /** the same typical value the ratio was computed from (model.ts anomalyOf) */
+  const usual = $derived(lead?.anomaly.typical ?? '');
 </script>
 
 {#if lead}

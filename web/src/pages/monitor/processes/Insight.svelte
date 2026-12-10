@@ -39,8 +39,10 @@
     onefficiency?: (row: Row, on: boolean) => unknown;
     onsetpriority?: (row: Row, p: Priority) => unknown;
     onkill?: (row: Row, all: boolean) => unknown;
+    /** efficiency mode is already offered next to the anomaly: don't repeat it as a chip */
+    skipEco?: boolean;
   }
-  let { row, details, ready, anomaly, baseline, force = false, onexecuted, caps, priority = null, onefficiency, onsetpriority, onkill }: Props = $props();
+  let { row, details, ready, anomaly, baseline, force = false, onexecuted, caps, priority = null, onefficiency, onsetpriority, onkill, skipEco = false }: Props = $props();
 
   const KEY = 'ao.monitor.processes.insights';
   const MAX = 40;
@@ -107,6 +109,12 @@
     });
   }
 
+  /** the anomaly card's "Ask why": stream unless an answer is already coming / here */
+  export function why() {
+    if (stream.running || (stream.started && !stream.error)) return;
+    ask();
+  }
+
   // auto-run once, when the reason warrants it and the cache doesn't already answer it
   let decided = false;
   $effect(() => {
@@ -138,7 +146,7 @@
     const proposed = stream.proposals.map((p) => p.action).join(' ');
     const short = friendlyName(row.name, { description: row.desc, short: true });
     const out: ProposedAction[] = [];
-    if (caps?.efficiency && onefficiency && row.eco === false && !/efficien/.test(proposed))
+    if (!skipEco && caps?.efficiency && onefficiency && row.eco === false && !/efficien/.test(proposed))
       out.push({ id: 'eco', action: 'process.set_efficiency', title: 'Efficiency mode', reason: 'Runs it at low power, last in line when the PC is busy.' });
     const lower = lowerPriority(priority);
     if (caps?.priority && onsetpriority && lower && !/priority/.test(proposed))

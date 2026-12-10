@@ -1,6 +1,9 @@
 <!--
-  "Why is it hot / loud?" (Sensors header). Shows what the assistant sees (temps, fans, miner and
-  performance mode), streams Gemini's answer, and ends it with ONE recommended fix as the primary
+  "Why is it loud?" / "Why is it hot?" (Sensors header), named after the actual symptom (sensors.ts
+  symptomOf): fans above ~3k rpm with temperatures below the warm mark → loud, led by the loudest fan;
+  otherwise hot, led by the hottest chip. The reading strip is frozen to the exact snapshot sent to
+  the assistant ("Readings at 10:42"), the question quotes those values, and the tile that decided
+  the question comes first, tinted. Streams Gemini's answer, and ends it with ONE recommended fix as the primary
   action, picked deterministically from the live state so it works without the assistant too:
     miner mining            → pause the miner for 30 min (miner.pause {minutes})
     a hot non-miner process → Efficiency mode for it (POST /processes/{pid}/efficiency)
@@ -26,12 +29,16 @@
   import { AiStream } from '../stream.svelte.js';
   import { friendlyName } from '../processes/signatures';
   import { snap } from './snapshot.svelte.js';
-  import { thermalSummary } from './sensors';
+  import { timeOfDay } from '$lib/core/format';
+  import type { MinerStatus } from '$lib/types/miner';
+  import { symptomOf, thermalSummary, type Symptom } from './sensors';
   import { LIMITS, tone, toneColor } from './metrics';
+  import type { SysX } from './types';
 
   interface Props {
     open?: boolean;
-    question: string;
+    /** override the symptom (deep link ?q=loud|hot); normally it's read from the snapshot */
+    question?: string;
   }
   let { open = $bindable(false), question }: Props = $props();
 
@@ -39,9 +46,41 @@
   const s = $derived(snap.s);
   const minerOn = $derived(snap.miner?.state === 'mining');
   const mode = $derived(snap.perf?.mode ?? null);
-  const fanMax = $derived(s?.fans.length ? Math.max(...s.fans.map((f) => f.rpm)) : null);
   const MINER = ['bzminer', 'xmrig', 'lolminer', 't-rex', 'nbminer', 'gminer'];
   const isMiner = (n: string) => MINER.some((m) => n.toLowerCase().includes(m));
+
+  /** The exact readings sent to the assistant, frozen when asked: the strip, the title and the
+   *  prompt all come from this, so the answer can't quote a newer sample than the one on screen. */
+  interface Frozen {
+    s: SysX;
+    miner: MinerStatus['state'] | null;
+    mode: string | null;
+  }
+  let at = $state.raw<Frozen | null>(null);
+  const view = $derived<Frozen | null>(at ?? (s ? { s, miner: snap.miner?.state ?? null, mode } : null));
+  const sym = $derived.by((): Symptom => {
+    const x = symptomOf(view?.s);
+    if (!question) return x;
+    const loud = /loud/i.test(question);
+    return { ...x, kind: loud ? 'loud' : 'hot', question: loud ? 'Why is it loud?' : 'Why is it hot?' };
+  });
+  const r = (v: number | null | undefined) => (v == null ? null : Math.round(v));
+  const rpm = (n: number) => `${Math.round(n).toLocaleString()} rpm`;
+
+  /** the question as sent: quotes the strip's own numbers */
+  function prompt(f: Frozen, y: Symptom): string {
+    const ct = r(f.s.cpu.temp_c);
+    const gt = r(f.s.gpu[0]?.temp_c);
+    const temps = [ct != null ? `the CPU is ${ct}°C` : null, gt != null ? `the GPU ${gt}°C` : null].filter(Boolean).join(' and ');
+    const fans = f.s.fans
+      .slice()
+      .sort((a, b) => b.rpm - a.rpm)
+      .map((x) => `${x.name} ${rpm(x.rpm)}`)
+      .join(', ');
+    return y.kind === 'loud'
+      ? `Why is my PC loud? The ${y.fan?.name ?? ''} fan is at ${rpm(y.fan?.rpm ?? 0)} (fans: ${fans}) while ${temps || 'temperatures are normal'}.`
+      : `Why is my PC hot? Right now ${temps}${fans ? `; fans: ${fans}` : ''}.`;
+  }
 
   function ask() {
     const v = snap.s;
@@ -49,15 +88,21 @@
     haptic('light');
     status = {};
     confirmKill = false;
+    const f: Frozen = { s: v, miner: snap.miner?.state ?? null, mode };
+    at = f;
+    const y = sym; // recomputed from `at` above
     stream.start('/ai/ask', {
       topic: 'system.thermal',
-      question,
+      question: prompt(f, y),
       data: {
         ...thermalSummary(v),
+        symptom: y.kind,
+        loudest_fan: y.fan,
+        snapshot_ts: v.ts,
         miner: snap.miner ? { state: snap.miner.state, power_w: snap.miner.power_w } : null,
         perf_mode: mode,
         perf_modes: snap.perf?.modes ?? [],
-        thresholds: { warm_c: LIMITS.cpu[0], hot_c: LIMITS.cpu[1] },
+        thresholds: { warm_c: LIMITS.cpu[0], hot_c: LIMITS.cpu[1], loud_rpm: 3000 },
       },
     });
   }
@@ -70,7 +115,10 @@
     }
     if (!open) {
       asked = false;
-      untrack(() => stream.cancel());
+      untrack(() => {
+        stream.cancel();
+        at = null;
+      });
     }
   });
 
@@ -177,28 +225,57 @@
     }
   });
 
-  const tiles = $derived(
-    s
-      ? [
-          { k: 'CPU', v: s.cpu.temp_c != null ? `${Math.round(s.cpu.temp_c)}°` : '–', c: toneColor(tone(s.cpu.temp_c)) },
-          ...(s.gpu[0] ? [{ k: 'GPU', v: s.gpu[0].temp_c != null ? `${Math.round(s.gpu[0].temp_c)}°` : '–', c: toneColor(tone(s.gpu[0].temp_c)) }] : []),
-          ...(fanMax != null ? [{ k: 'Fans', v: fanMax > 0 ? `${(fanMax / 1000).toFixed(1)}k` : 'Off', c: '' }] : []),
-          { k: 'Miner', v: snap.miner ? (minerOn ? 'Mining' : snap.miner.state === 'paused' ? 'Paused' : 'Off') : '–', c: minerOn ? 'var(--warn)' : '', word: true },
-          ...(mode ? [{ k: 'Mode', v: mode[0].toUpperCase() + mode.slice(1), c: '', word: true }] : []),
-        ]
-      : [],
-  );
+  interface TileT {
+    k: string;
+    v: string;
+    u?: string;
+    c: string;
+    word?: boolean;
+    /** the reading that decided the question */
+    lead?: boolean;
+  }
+  const tiles = $derived.by((): TileT[] => {
+    const f = view;
+    if (!f) return [];
+    const ct = r(f.s.cpu.temp_c);
+    const gt = r(f.s.gpu[0]?.temp_c);
+    const loud = sym.kind === 'loud';
+    const fan = sym.fan;
+    const temps: TileT[] = [
+      { k: 'CPU', v: ct != null ? `${ct}°` : '–', c: toneColor(tone(ct)), lead: !loud && sym.hottest?.name === 'CPU' },
+      ...(f.s.gpu[0] ? [{ k: 'GPU', v: gt != null ? `${gt}°` : '–', c: toneColor(tone(gt)), lead: !loud && sym.hottest?.name === 'GPU' }] : []),
+    ];
+    const fanT: TileT[] = fan ? [{ k: `${fan.name} fan`, v: fan.rpm > 0 ? Math.round(fan.rpm).toLocaleString() : 'Off', u: fan.rpm > 0 ? 'rpm' : undefined, c: loud ? 'var(--warn)' : '', lead: loud }] : [];
+    const ctx: TileT[] = [
+      { k: 'Miner', v: f.miner ? (f.miner === 'mining' ? 'Mining' : f.miner === 'paused' ? 'Paused' : 'Off') : '–', c: f.miner === 'mining' ? 'var(--warn)' : '', word: true },
+      ...(f.mode ? [{ k: 'Mode', v: f.mode[0].toUpperCase() + f.mode.slice(1), c: '', word: true }] : []),
+    ];
+    // the deciding reading first: the fan when it's loud, the hottest chip when it's hot
+    const lead = temps.filter((t) => t.lead);
+    return loud ? [...fanT, ...temps, ...ctx] : [...lead, ...temps.filter((t) => !t.lead), ...fanT, ...ctx];
+  });
+  /** why this question: the reading that decided it, in words */
+  const reason = $derived.by(() => {
+    if (!view) return undefined;
+    if (sym.kind === 'loud' && sym.fan) return `${sym.fan.name} fan at ${rpm(sym.fan.rpm)} · temperatures normal`;
+    if (sym.hottest) return `${sym.hottest.name} at ${sym.hottest.temp}°${sym.fan ? ` · ${sym.fan.name} fan ${rpm(sym.fan.rpm)}` : ''}`;
+    return undefined;
+  });
+  const atLabel = $derived(at ? `Readings at ${timeOfDay(at.s.ts)}` : 'Live readings');
 </script>
 
-<Sheet bind:open title={question} subtitle="Asks the assistant with live readings" detents={['medium', 'large']} closeButton>
+<Sheet bind:open title={sym.question} subtitle={reason} detents={['medium', 'large']} closeButton>
   <div class="sheet">
-    <div class="surface tiles" aria-label="What the assistant sees">
-      {#each tiles as t (t.k)}
-        <div class="tile">
-          <span class="tv metric" class:word={'word' in t} style={t.c ? `color:${t.c}` : undefined}>{t.v}</span>
-          <span class="tk">{t.k}</span>
-        </div>
-      {/each}
+    <div class="readings">
+      <span class="rat num">{atLabel}</span>
+      <div class="surface tiles" aria-label="What the assistant sees, {atLabel}">
+        {#each tiles as t (t.k)}
+          <div class="tile" class:lead={t.lead}>
+            <span class="tv metric" class:word={t.word} style={t.c ? `color:${t.c}` : undefined}>{t.v}{#if t.u}<span class="tu">{t.u}</span>{/if}</span>
+            <span class="tk">{t.k}</span>
+          </div>
+        {/each}
+      </div>
     </div>
 
     <section class="surface ai" aria-label="Assistant answer">
@@ -269,6 +346,37 @@
     flex-direction: column;
     gap: var(--sp-4);
     padding-bottom: var(--sp-6);
+  }
+  .readings {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .rat {
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  /* the reading that decided the question gets a soft wash behind it */
+  .tile.lead {
+    position: relative;
+  }
+  .tile.lead::before {
+    content: '';
+    position: absolute;
+    inset: -6px 4px;
+    border-radius: 10px;
+    background: var(--fill);
+    z-index: -1;
+  }
+  .tiles {
+    isolation: isolate;
+  }
+  .tu {
+    margin-left: 2px;
+    font-size: 0.62em;
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
   }
   /* flex, not equal columns: word tiles (Balanced) take what they need, numbers share the rest */
   .tiles {

@@ -6,6 +6,9 @@
   details from GET /processes/{pid} (command line, parent, start time, I/O, threads), the child
   PIDs of an app group, and a hold-to-end. Fields the agent doesn't send are simply not shown.
   The hero shows the app's real icon and friendly product name, with the exe name underneath.
+  An app above its own baseline gets one amber card (no separate pill) that carries the fix right
+  next to the AI: Ask why (streams / scrolls to the explanation) and Efficiency mode.
+  Store apps Windows parks on its own read "Suspended by Windows" (no Resume).
   The parent owns every mutation (kill / priority / suspend / efficiency / restart) so the list and the sheet
   stay in step; this component only fetches what it displays.
 -->
@@ -37,6 +40,7 @@
   import type { Proposal } from '$lib/types/ai';
   import { copyText, poll } from '../util';
   import Switch from '$lib/ui/Switch.svelte';
+  import Button from '$lib/ui/Button.svelte';
   import Insight from './Insight.svelte';
   import AppIcon from './AppIcon.svelte';
   import { signatureFor } from './signatures';
@@ -225,13 +229,24 @@
     const r = row;
     const locked = !!r.prot;
     const out: QA[] = [];
-    if (caps.suspend) out.push(r.suspended ? { id: 'resume', label: 'Resume', icon: 'play', run: () => onsuspend(r, false), disabled: locked } : { id: 'suspend', label: 'Suspend', icon: 'pause', run: () => onsuspend(r, true), disabled: locked });
+    // Windows suspends Store apps (Start, Search…) by itself: nothing to resume or suspend there
+    if (caps.suspend && !r.winSuspended) out.push(r.suspended ? { id: 'resume', label: 'Resume', icon: 'play', run: () => onsuspend(r, false), disabled: locked } : { id: 'suspend', label: 'Suspend', icon: 'pause', run: () => onsuspend(r, true), disabled: locked });
     if (caps.efficiency) out.push({ id: 'eco', label: 'Efficiency', sub: r.eco ? 'On' : 'Off', icon: 'leaf', run: () => onefficiency(r, !r.eco), disabled: locked });
     if (caps.restart) out.push({ id: 'restart', label: 'Restart', icon: 'restart', run: () => onrestart(r), disabled: locked || !r.exe });
     if (r.exe) out.push({ id: 'reveal', label: 'Location', icon: 'folder', run: () => onreveal(r) });
     if (caps.priority) out.push({ id: 'prio', label: 'Priority', sub: priority ? PRIORITY_SHORT[priority] : undefined, icon: 'sliders', run: () => onpriority(r), disabled: locked });
     return out;
   });
+
+  // ------------------------------------------------------------------ anomaly card actions
+  let insight = $state<{ why: () => void }>();
+  let insightEl = $state<HTMLElement>();
+  /** the card offers efficiency mode itself (so the AI section doesn't repeat it as a chip) */
+  const cardEco = $derived(!!anomaly && !!row && caps.efficiency && !row.prot && row.eco === false);
+  function askWhy() {
+    insight?.why();
+    insightEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 </script>
 
 <Sheet
@@ -254,11 +269,13 @@
           <span class="pub">
             {row.name} · {#if row.count > 1}{row.count} processes{:else}PID <span class="mono pidv">{row.pids[0]}</span>{/if}
           </span>
-          {#if row.suspended || anomaly || row.prot || row.eco}
+          {#if row.winSuspended}
+            <span class="pub winsus">Suspended by Windows</span>
+          {/if}
+          {#if (row.suspended && !row.winSuspended) || row.prot || row.eco}
             <span class="badges">
               {#if row.eco}<span class="tag eco"><Icon name="leaf" size={10} stroke={2.6} />Efficiency mode</span>{/if}
-              {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
-              {#if anomaly}<span class="tag unusual"><span class="adot"></span>Unusual</span>{/if}
+              {#if row.suspended && !row.winSuspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
               {#if row.prot}<span class="tag prot"><Icon name="lock" size={10} stroke={2.6} />Protected</span>{/if}
             </span>
           {/if}
@@ -266,13 +283,21 @@
       </div>
 
       {#if anomaly}
-        <p class="callout" role="note">
-          <span class="adot"></span>
-          <span>
-            {row.title} is using <strong class="num">{times(anomaly.ratio)}</strong> its usual {anomaly.kind === 'cpu' ? 'CPU' : 'memory'}: now
-            <strong class="num">{anomaly.kind === 'cpu' ? pctShort(row.cpu) : memNow?.f(memNow.n)}</strong>, {anomaly.usual}.
-          </span>
-        </p>
+        <div class="callout" role="note" aria-label="Unusual activity">
+          <p class="cl-say">
+            <span class="adot" aria-hidden="true"></span>
+            <span>
+              {row.title} is using <strong class="num">{times(anomaly.ratio)}</strong> its usual {anomaly.kind === 'cpu' ? 'CPU' : 'memory'}: now
+              <strong class="num">{anomaly.kind === 'cpu' ? pctShort(row.cpu) : memNow?.f(memNow.n)}</strong>, {anomaly.usual}.
+            </span>
+          </p>
+          <div class="cl-acts">
+            <Button variant="filled" size="md" icon="sparkle" onclick={askWhy}>Ask why</Button>
+            {#if cardEco}
+              <Button variant="gray" size="md" icon="leaf" class="ecobtn" onclick={() => onefficiency(row, true)}>Efficiency mode</Button>
+            {/if}
+          </div>
+        </div>
       {/if}
 
       <div class="stats">
@@ -317,7 +342,9 @@
       {/if}
 
       {#key row.key}
+        <div class="insw" bind:this={insightEl}>
         <Insight
+          bind:this={insight}
           {row}
           {details}
           ready={detailsReady}
@@ -330,7 +357,9 @@
           {onefficiency}
           {onsetpriority}
           {onkill}
+          skipEco={cardEco}
         />
+        </div>
       {/key}
 
       <ListGroup header="Details">
@@ -490,10 +519,6 @@
     background: var(--fill);
     color: var(--label-2);
   }
-  .unusual {
-    background: var(--warn-bg);
-    color: var(--warn);
-  }
   .eco {
     background: var(--good-bg);
     color: var(--good);
@@ -509,20 +534,42 @@
     background: var(--warn);
     flex-shrink: 0;
   }
+  .winsus {
+    color: var(--label-3);
+  }
+  /* the anomaly, and right under it the two things to do about it */
   .callout {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
-    margin: 0;
-    padding: var(--sp-3) var(--sp-4);
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4) var(--sp-4);
     border-radius: var(--r-card);
     background: var(--warn-bg);
     font-size: var(--fs-subhead);
     color: var(--label);
     line-height: 1.4;
   }
+  .cl-say {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 0;
+  }
   .callout .adot {
     transform: translateY(-1px);
+  }
+  .cl-acts {
+    display: flex;
+    gap: var(--sp-2);
+  }
+  .cl-acts > :global(.btn) {
+    flex: 1;
+  }
+  .cl-acts > :global(.btn.ecobtn) {
+    color: var(--good);
+  }
+  .insw {
+    scroll-margin-top: var(--sp-4);
   }
   .callout strong {
     font-weight: var(--w-semibold);

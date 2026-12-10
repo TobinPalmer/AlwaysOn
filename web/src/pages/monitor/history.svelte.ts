@@ -9,7 +9,7 @@ import { api } from '$lib/core/api';
 import type { HistPoint, SystemSample } from '$lib/types/system';
 
 /** HistPoint plus the disk throughput fields the agent sends (not yet in the shared type). */
-export type HistPointX = HistPoint & { disk_read?: number | null; disk_write?: number | null };
+export type HistPointX = HistPoint & { disk_read?: number | null; disk_write?: number | null; npu?: number | null };
 
 export const RANGES = {
   '5m': { ms: 5 * 60e3, label: '5 min', title: 'Last 5 minutes' },
@@ -71,7 +71,8 @@ export class LiveHistory {
     // Long windows: keep the server's spacing (a 2 s sample would squash a 24 h chart's right edge).
     if (last && this.windowMs > 600e3 && s.ts - last.ts < this.intervalMs * 0.9) return;
     const g = s.gpu?.[0];
-    const io = (s as SystemSample & { disk_io?: { read_bytes_s?: number; write_bytes_s?: number } | null }).disk_io;
+    const x = s as SystemSample & { disk_io?: { read_bytes_s?: number; write_bytes_s?: number } | null; npu?: { usage?: number | null } | null };
+    const io = x.disk_io;
     const p: HistPointX = {
       ts: s.ts,
       cpu: s.cpu.usage,
@@ -86,6 +87,7 @@ export class LiveHistory {
       battery_w: s.battery?.power_w ?? null,
       disk_read: io?.read_bytes_s ?? null,
       disk_write: io?.write_bytes_s ?? null,
+      npu: x.npu?.usage ?? null,
     };
     const cutoff = s.ts - this.windowMs;
     this.points = [...this.points, p].filter((x) => x.ts >= cutoff).slice(-Math.max(this.maxPoints, 160));

@@ -1,9 +1,9 @@
 // Wi-Fi networks state shared by the Network page, Diagnose and the Wi-Fi sheet.
-// Data: GET /network/wifi (not in docs/API.md yet — 404/501 hides the feature),
-// POST /network/wifi/connect {ssid, password?}, POST /network/wifi/enabled {on},
-// POST /network/wifi/prefs {prefer_ethernet}.
+// Data (docs/API.md "Wi-Fi"): GET /network/wifi (501 = no Wi-Fi adapter, 404 = older agent →
+// `gone`), POST /network/wifi/connect {ssid, password?} → {ok, ssid, changed},
+// POST /network/wifi/enabled {on} → {ok, enabled}, POST /network/wifi/prefs {prefer_ethernet}.
 
-import { api } from '$lib/core/api';
+import { api, ApiError } from '$lib/core/api';
 import { errText, isUnsupported } from './net';
 
 export interface WifiNetwork {
@@ -19,16 +19,29 @@ export interface WifiNetwork {
 
 export interface WifiState {
   enabled: boolean;
-  prefer_ethernet?: boolean | null;
+  /** null = no Ethernet adapter / not offered on this OS → hide the row */
+  prefer_ethernet: boolean | null;
   interface?: string | null;
   current: { ssid: string; bssid?: string | null; signal_pct: number; band: string | null; channel?: number | null; link_mbps?: number | null; secure?: boolean; auth?: string | null } | null;
   networks: WifiNetwork[];
   scanned_ms?: number | null;
+  /** the scan itself failed (radio busy, service stopped); `networks` may be stale or empty */
+  scan_error?: string | null;
 }
 
-export const wifi = $state<{ data: WifiState | null; gone: boolean; err: string | null; loading: boolean }>({
+export interface WifiConnectResult {
+  ok: boolean;
+  ssid: string;
+  /** false = the PC was already on this network */
+  changed: boolean;
+}
+
+/** `gone`: no Wi-Fi control here. `noAdapter` (501) = the PC has no Wi-Fi radio; otherwise (404) the
+ *  agent predates the endpoint and needs an update. */
+export const wifi = $state<{ data: WifiState | null; gone: boolean; noAdapter: boolean; err: string | null; loading: boolean }>({
   data: null,
   gone: false,
+  noAdapter: false,
   err: null,
   loading: false,
 });
@@ -43,7 +56,10 @@ export function loadWifi(): Promise<void> {
       wifi.data = await api.get<WifiState>('/network/wifi', { timeoutMs: 12000 });
       wifi.err = null;
     } catch (e) {
-      if (isUnsupported(e)) wifi.gone = true;
+      if (isUnsupported(e)) {
+        wifi.gone = true;
+        wifi.noAdapter = e instanceof ApiError && e.status === 501;
+      }
       else wifi.err = errText(e, "Couldn't scan for networks");
     } finally {
       wifi.loading = false;
@@ -51,6 +67,18 @@ export function loadWifi(): Promise<void> {
     }
   })();
   return inflight;
+}
+
+/** one short status line for the "Wi-Fi networks" button, before anyone taps it */
+export function wifiSummary(): string | null {
+  if (wifi.gone) return wifi.noAdapter ? 'No Wi-Fi adapter' : 'Update the agent to switch';
+  const d = wifi.data;
+  if (!d) return wifi.err ? "Couldn't scan" : wifi.loading ? 'Scanning\u2026' : null;
+  if (!d.enabled) return 'Wi-Fi is off';
+  const rest = d.networks.filter((x) => !x.current && x.ssid !== d.current?.ssid);
+  const known = rest.filter((x) => x.known).length;
+  if (!rest.length) return d.scan_error ? "Couldn't scan nearby" : 'No other networks nearby';
+  return known ? `${known} saved \u00b7 ${rest.length} nearby` : `${rest.length} nearby`;
 }
 
 /** 0–4 bars, like the menu bar glyph */

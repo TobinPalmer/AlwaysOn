@@ -60,24 +60,8 @@ export type Device = ArpEntry & { hostname?: string | null; vendor?: string | nu
 
 // ------------------------------------------------------------------ formatting
 
-/** bits/s → "1.8 Mb/s", "640 Kb/s", "1.2 Gb/s" */
-export function bitrate(bps: number | null | undefined): string {
-  if (bps == null || !isFinite(bps)) return '–';
-  if (bps < 1) return '0 b/s';
-  if (bps >= 1e9) return `${(bps / 1e9).toFixed(bps >= 1e10 ? 0 : 1)} Gb/s`;
-  if (bps >= 1e6) return `${(bps / 1e6).toFixed(bps >= 1e8 ? 0 : 1)} Mb/s`;
-  if (bps >= 1e3) return `${Math.round(bps / 1e3)} Kb/s`;
-  return `${Math.round(bps)} b/s`;
-}
-
-/** chart axis/scrub label for bits/s: "40 Mb/s", "1.5 Mb/s", "0" */
-export function axisBits(bps: number): string {
-  if (bps <= 0) return '0';
-  if (bps >= 1e9) return `${+(bps / 1e9).toFixed(1)} Gb/s`;
-  if (bps >= 1e6) return `${bps >= 1e7 ? Math.round(bps / 1e6) : +(bps / 1e6).toFixed(1)} Mb/s`;
-  if (bps >= 1e3) return `${Math.round(bps / 1e3)} Kb/s`;
-  return `${Math.round(bps)} b/s`;
-}
+/** bits/s → "1.8 Mb/s" / "640 kb/s" — re-exported from util so every page uses one formatter. */
+export { rate as bitrate, axisBps as axisBits } from '../util';
 
 /** 912 → "912", 41.2 → "41", 8.4 → "8.4" */
 export const mb = (v: number | null | undefined) => (v == null ? '–' : v >= 20 ? String(Math.round(v)) : v.toFixed(1));

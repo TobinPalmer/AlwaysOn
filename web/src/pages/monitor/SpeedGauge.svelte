@@ -1,6 +1,6 @@
 <!--
   Speed-test gauge: a 270° arc on a speedometer scale (0 · 5 · 10 · 25 · 50 · 100 · 250 · 500 · 1000
-  Mbps, evenly spaced), the live value tweened in the middle and the phase underneath.
+  Mb/s, evenly spaced), the live value tweened in the middle and the phase underneath.
     <SpeedGauge value={state.down_mbps} phase="down" />
 -->
 <script lang="ts">
@@ -24,7 +24,7 @@
   const SWEEP = 270;
   const START = 135;
 
-  /** Mbps → 0..1 on the piecewise scale */
+  /** Mb/s → 0..1 on the piecewise scale */
   function frac(v: number): number {
     if (v <= 0) return 0;
     for (let i = 1; i < TICKS.length; i++) {
@@ -84,7 +84,7 @@
   </svg>
   <div class="center">
     <span class="val metric" class:dim={idle}>{value == null && !shown.current ? '0' : display}</span>
-    <span class="unit">Mbps</span>
+    <span class="unit">Mb/s</span>
     {#if caption}<span class="cap" style="color:{idle ? 'var(--label-3)' : color}">{caption}</span>{/if}
   </div>
 </div>

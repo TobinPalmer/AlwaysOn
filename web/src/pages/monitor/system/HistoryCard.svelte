@@ -8,7 +8,7 @@
   tabs. No instructional copy: the hairline cursor and a selection tick per sample make it obvious.
 -->
 <script lang="ts" module>
-  export type ChartMetric = 'cpu' | 'gpu' | 'mem' | 'temp' | 'disk';
+  export type ChartMetric = 'cpu' | 'gpu' | 'mem' | 'npu' | 'temp' | 'disk';
 </script>
 
 <script lang="ts">
@@ -36,11 +36,13 @@
   const pts = $derived(hist.points as HistP[]);
   const hasGpu = $derived(!snap.s || snap.s.gpu.length > 0);
   const hasDisk = $derived(pts.some((p) => p.disk_read != null));
+  const hasNpu = $derived(!!snap.s?.npu);
   const options = $derived(
     [
       { value: 'cpu', label: 'CPU' },
       ...(hasGpu ? [{ value: 'gpu', label: 'GPU' }] : []),
       { value: 'mem', label: 'Memory' },
+      ...(hasNpu ? [{ value: 'npu', label: 'NPU' }] : []),
       { value: 'temp', label: 'Temp' },
       ...(hasDisk ? [{ value: 'disk', label: 'Disk' }] : []),
     ] as { value: ChartMetric; label: string }[],
@@ -85,6 +87,8 @@
         return withRefs('GPU', val(pts.map((p) => p.gpu)), COLOR.gpu);
       case 'mem':
         return { series: [{ label: 'Memory', values: pts.map((p) => p.mem), color: COLOR.mem }], refs: [], max: 100, format: percent };
+      case 'npu':
+        return withRefs('NPU', val(pts.map((p) => p.npu)), COLOR.npu);
       case 'temp':
         return {
           series: [
@@ -208,11 +212,11 @@
 
   type Cell = { id: string; k: string; v: string; c: string; on: boolean };
   /** Display order of readout cells (stable, so cells don't jump around between metrics). */
-  const ORDER = ['cpu', 'gpu', 'mem', 'cpu_temp', 'gpu_temp', 'disk_r', 'disk_w', 'fan'];
+  const ORDER = ['cpu', 'gpu', 'mem', 'npu', 'cpu_temp', 'gpu_temp', 'disk_r', 'disk_w', 'fan'];
   /** Which cells belong to each chart metric: always shown, highlighted. */
-  const PIN: Record<ChartMetric, string[]> = { cpu: ['cpu'], gpu: ['gpu'], mem: ['mem'], temp: ['cpu_temp', 'gpu_temp'], disk: ['disk_r', 'disk_w'] };
+  const PIN: Record<ChartMetric, string[]> = { cpu: ['cpu'], gpu: ['gpu'], mem: ['mem'], npu: ['npu'], temp: ['cpu_temp', 'gpu_temp'], disk: ['disk_r', 'disk_w'] };
   /** Fill priority for the remaining slots. */
-  const FILL = ['cpu', 'gpu', 'mem', 'cpu_temp', 'gpu_temp', 'fan', 'disk_r', 'disk_w'];
+  const FILL = ['cpu', 'gpu', 'mem', 'cpu_temp', 'gpu_temp', 'fan', 'disk_r', 'disk_w', 'npu'];
   const SLOTS = 6;
 
   const readout = $derived.by(() => {
@@ -226,6 +230,7 @@
       { id: 'cpu', k: 'CPU', v: n(p.cpu, percent), c: COLOR.cpu, on: false },
       ...(hasGpu ? [{ id: 'gpu', k: 'GPU', v: n(p.gpu, percent), c: COLOR.gpu, on: false }] : []),
       { id: 'mem', k: 'Memory', v: n(p.mem, percent), c: COLOR.mem, on: false },
+      ...(hasNpu ? [{ id: 'npu', k: 'NPU', v: n(p.npu, percent), c: COLOR.npu, on: false }] : []),
       { id: 'cpu_temp', k: 'CPU temp', v: n(p.cpu_temp, deg), c: metric === 'temp' ? COLOR.cpu : 'var(--label-3)', on: false },
       ...(hasGpu ? [{ id: 'gpu_temp', k: 'GPU temp', v: n(p.gpu_temp, deg), c: metric === 'temp' ? COLOR.gpu : 'var(--label-3)', on: false }] : []),
       ...(hasDisk

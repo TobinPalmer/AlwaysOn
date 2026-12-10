@@ -15,7 +15,6 @@
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Ring from '$lib/ui/Ring.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
@@ -23,6 +22,7 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import Meter from './monitor/Meter.svelte';
   import PlugGlyph from './monitor/battery/PlugGlyph.svelte';
   import HistoryCard from './monitor/battery/HistoryCard.svelte';
@@ -324,6 +324,7 @@
     if (serial) rows.push({ title: 'Serial number', value: serial, mono: true });
     return rows;
   });
+  const detailsText = $derived(details.map((r) => `${r.title}: ${r.value}`).join('\n'));
   /** Windows battery-report codes → words */
   function chemistryName(c: string): string {
     const k = c.trim().toLowerCase();
@@ -567,9 +568,18 @@
 
       <!-- details -->
       {#if b}
-        <ListGroup header="Details">
+        <ListGroup header="Details" class="bdetails">
+          <!-- copy lives in the long-press (right-click) menu, like System › About this PC -->
           {#each details as r (r.title)}
-            <ListRow title={r.title} value={r.value} mono={r.mono} onclick={() => copy(r.title, r.value)} chevron={false} />
+            <ContextMenu
+              title="{r.title}: {r.value}"
+              items={[
+                { label: `Copy ${r.title}`, icon: 'copy', run: () => copy(r.title, r.value) },
+                { label: 'Copy All Details', icon: 'clipboard', run: () => copy('Battery details', detailsText) },
+              ]}
+            >
+              <div class="ar" role="group" aria-label="{r.title}: {r.value}"><span class="ak">{r.title}</span><span class="av num" class:mono={r.mono}>{r.value}</span></div>
+            </ContextMenu>
           {/each}
         </ListGroup>
       {/if}
@@ -901,6 +911,47 @@
     border-radius: 1.5px;
     background: var(--cool);
     opacity: 0.55;
+  }
+  /* details: label / value inline like System › About this PC; long values wrap, never ellipsize */
+  .ar {
+    position: relative;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-4);
+    min-height: var(--row-h);
+    padding: 11px var(--sp-4) 11px 0;
+    margin-left: var(--sp-4);
+    box-sizing: border-box;
+  }
+  /* the lifted copy in the long-press menu needs the row's own surface */
+  :global(.lift-inner) .ar {
+    margin-left: 0;
+    padding-left: var(--sp-4);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  :global(.bdetails) :global(.cm-host + .cm-host) .ar::before {
+    content: '';
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .ak {
+    flex-shrink: 0;
+    font-size: var(--fs-body);
+    line-height: 22px;
+    color: var(--label);
+  }
+  .av {
+    min-width: 0;
+    font-size: var(--fs-body);
+    line-height: 22px;
+    color: var(--label-3);
+    text-align: right;
+    text-wrap: pretty;
+    overflow-wrap: break-word;
   }
   .facts {
     display: grid;

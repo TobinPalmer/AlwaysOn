@@ -3,7 +3,7 @@
 
 import type { IconName } from '$lib/ui/icons';
 import type { ProcInfo } from '$lib/types/system';
-import { friendlyName } from './signatures';
+import { friendlyName, signatureFor } from './signatures';
 
 export type SortKey = 'cpu' | 'mem' | 'gpu' | 'disk' | 'name';
 export const SORTS: SortKey[] = ['cpu', 'mem', 'gpu', 'disk', 'name'];
@@ -47,6 +47,10 @@ export interface ProcInfoX extends ProcInfo {
   icon?: string | null;
   /** Windows efficiency mode (EcoQoS + idle priority) is on (gap) */
   efficiency?: boolean | null;
+  /** who suspended it: 'system' = Windows parked a Store/UWP app (Start, Search…), 'user' = someone
+   *  pressed Suspend (gap; without it, shell apps under Windows\SystemApps and a few known Store
+   *  hosts count as Windows-managed) */
+  suspended_by?: 'user' | 'system' | null;
 }
 
 /** POST /processes/{pid}/efficiency {on} (gap) */
@@ -120,11 +124,13 @@ export interface ProcHistory {
 
 export interface Anomaly {
   kind: 'cpu' | 'mem';
-  /** "Usually under 5% CPU" */
+  /** the typical value as shown: "under 1%", "3.4%", "1.1 GB" */
+  typical: string;
+  /** "usually under 1% CPU" / "usually about 1.1 GB" (same statistic as `ratio`) */
   usual: string;
-  /** the app's typical value (CPU % p50, or memory bytes p50) */
+  /** the app's typical value the ratio divides by (CPU %, or memory bytes; median of its history) */
   base: number;
-  /** now ÷ typical (≥ 1.5 whenever this is flagged) */
+  /** now ÷ base (≥ 1.5 whenever this is flagged) */
   ratio: number;
 }
 
@@ -157,6 +163,8 @@ export interface Row {
   parent: number | null;
   system: boolean;
   suspended: boolean;
+  /** suspended by Windows itself (a parked Store/UWP app), not by the user: no Resume offered */
+  winSuspended: boolean;
   priority: Priority | null;
   /** per-PID rows of an app group (grouped mode, count > 1) */
   children: Row[] | null;
@@ -190,6 +198,8 @@ const APP: [RegExp, IconName, string][] = [
   [/^(svchost|services|lsass|csrss|wininit|winlogon|smss|system|registry|memory compression|dwm|fontdrvhost)/, 'settings', 'neutral'],
 ];
 export function glyph(name: string): { icon: IconName | null; tint: string } {
+  const sig = signatureFor(name)?.glyph;
+  if (sig) return { icon: sig[0], tint: sig[1] };
   const n = name.toLowerCase();
   for (const [re, icon, tint] of APP) if (re.test(n)) return { icon, tint };
   return { icon: null, tint: 'neutral' };
@@ -203,6 +213,18 @@ export const isSystemProc = (p: { user: string | null; exe: string | null; name:
   !p.user || SYS_USERS.test(p.user) || /^c:\\windows\\system32\\/i.test(p.exe ?? '');
 
 export const isSuspended = (status: string | null | undefined) => status === 'stop' || status === 'stopped' || status === 'suspended';
+
+/** Store / UWP packages Windows suspends on its own while their window is closed */
+// (only the shell's own SystemApps folder: Store apps under WindowsApps, like Windows Terminal, are
+// ordinary apps a user may well have suspended)
+const UWP_PATH = /\\windows\\systemapps\\/i;
+const UWP_NAME = /^(startmenuexperiencehost|shellexperiencehost|searchhost|searchapp|textinputhost|lockapp|phoneexperiencehost|widgets|gamebar|yourphone)(\.exe)?$/i;
+/** suspended by Windows (not by the user): the agent's `suspended_by`, else a UWP path / name heuristic */
+export function isWinSuspended(p: { status: string | null | undefined; exe: string | null | undefined; name: string; suspended_by?: 'user' | 'system' | null }): boolean {
+  if (!isSuspended(p.status)) return false;
+  if (p.suspended_by) return p.suspended_by === 'system';
+  return UWP_PATH.test(p.exe ?? '') || UWP_NAME.test(p.name);
+}
 
 // ------------------------------------------------------------------ formatting
 
@@ -262,6 +284,7 @@ export function toRow(p: ProcInfoX, prot: string | null, depth: 0 | 1 = 0): Row 
     parent: p.parent,
     system: isSystemProc(p),
     suspended: isSuspended(p.status),
+    winSuspended: isWinSuspended(p),
     priority: p.priority ?? null,
     children: null,
     depth,
@@ -315,6 +338,7 @@ export function groupRows(rows: Row[]): Row[] {
       parent: main.parent,
       system: main.system,
       suspended: list.every((r) => r.suspended),
+      winSuspended: list.every((r) => r.winSuspended),
       priority: main.priority,
       children: kids,
       depth: 0,
@@ -323,8 +347,12 @@ export function groupRows(rows: Row[]): Row[] {
   return out;
 }
 
+/** a percentage at the precision the row shows it (pctShort; under 0.1 reads as idle), so two rows
+ *  that look equal tie-break on memory and every idle row sorts below every busy one */
+const shownPct = (p: number) => (p < 0.05 ? 0 : p >= 9.95 ? Math.round(p) : Math.round(p * 10) / 10);
+
 export function sortValue(r: Row, s: SortKey): number {
-  return s === 'mem' ? r.mem : s === 'gpu' ? (r.gpu ?? 0) : s === 'disk' ? (r.disk ?? 0) : r.cpu;
+  return s === 'mem' ? r.mem : s === 'gpu' ? shownPct(r.gpu ?? 0) : s === 'disk' ? (r.disk ?? 0) : shownPct(r.cpu);
 }
 
 /** Minimum absolute gap before a row may overtake its neighbour (on top of the 15% relative rule). */
@@ -370,14 +398,25 @@ export function reorder(prev: readonly string[], rows: Map<string, Row>, s: Sort
 }
 
 /** Anomaly vs the app's own baseline. Thresholds are deliberately generous (no crying wolf). */
+/**
+ * Anomaly vs the app's own baseline. The trigger is deliberately generous (well past its 95th
+ * percentile, no crying wolf); what's *shown* (typical, usual, ratio) all comes from one number, the
+ * median, so "12× its usual" and "usually under 1%" always agree.
+ */
 export function anomalyOf(r: Row, b: Baseline | undefined): Anomaly | null {
   if (!b || r.suspended) return null;
   const cpuLimit = Math.max(b.cpu_p95 * 1.5, b.cpu_p50 + 5);
   if (r.cpu > cpuLimit) {
-    const base = Math.max(b.cpu_p50, 0.5);
-    return { kind: 'cpu', usual: `usually under ${Math.max(1, Math.ceil(b.cpu_p95))}% CPU`, base: b.cpu_p50, ratio: r.cpu / base };
+    // a median under 1% is shown (and divided) as 1%, so the ratio never exceeds what the words imply
+    const under = b.cpu_p50 < 1;
+    const base = under ? 1 : shownPct(b.cpu_p50);
+    const typical = under ? 'under 1%' : pctShort(base);
+    return { kind: 'cpu', typical, usual: `usually ${under ? '' : 'about '}${typical} CPU`, base, ratio: r.cpu / base };
   }
-  if (b.mem_p50 > 0 && r.mem > b.mem_p50 * 2 && r.mem - b.mem_p50 > 300 * MB) return { kind: 'mem', usual: `usually about ${memShort(b.mem_p50)}`, base: b.mem_p50, ratio: r.mem / b.mem_p50 };
+  if (b.mem_p50 > 0 && r.mem > b.mem_p50 * 2 && r.mem - b.mem_p50 > 300 * MB) {
+    const typical = memShort(b.mem_p50);
+    return { kind: 'mem', typical, usual: `usually about ${typical}`, base: b.mem_p50, ratio: r.mem / b.mem_p50 };
+  }
   return null;
 }
 

@@ -320,6 +320,8 @@ function liveProcs(): ProcInfoX[] {
       exe: p.exe,
       start_time_ms: p.start,
       status: p.suspended ? 'stop' : p.status,
+      // Start, Search and Shell Experience are parked by Windows itself while closed
+      suspended_by: p.suspended ? 'user' : p.status === 'stop' ? 'system' : null,
       gpu: off ? 0 : round(p.name === 'bzminer.exe' ? minerGpu : p.gpu * rnd(0.6, 1.4), 1),
       disk_read_bytes_s: Math.round(disk * 0.62),
       disk_write_bytes_s: Math.round(disk * 0.38),
@@ -496,39 +498,56 @@ interface StartupItem {
   command: string;
   location: 'registry' | 'folder' | 'task';
   enabled: boolean;
+  /** always 'none' / null from the real agent: Windows has no supported API for Task Manager's numbers */
   impact: 'high' | 'medium' | 'low' | 'none';
-  /** how long it delayed the last sign-in, ms (null = not measured) */
   delay_ms: number | null;
+  /** 'machine' = HKLM / all-users folder / system task: changing it needs an elevated agent */
+  scope: 'user' | 'machine';
 }
 let startup: StartupItem[] | null = null;
+/** the mock agent runs unelevated, like a normal sign-in session */
+const ELEVATED = false;
 function seedStartup(): StartupItem[] {
   const RO = 'C:\\Users\\tobin\\AppData\\Roaming\\';
+  const it = (id: string, name: string, publisher: string | null, command: string, location: StartupItem['location'], enabled: boolean, scope: StartupItem['scope'] = 'user'): StartupItem => ({
+    id,
+    name,
+    publisher,
+    command,
+    location,
+    enabled,
+    impact: 'none',
+    delay_ms: null,
+    scope,
+  });
   return [
-    { id: 'steam', name: 'Steam', publisher: 'Valve Corp.', command: '"C:\\Program Files (x86)\\Steam\\steam.exe" -silent', location: 'registry', enabled: true, impact: 'high', delay_ms: 3120 },
-    { id: 'discord', name: 'Discord', publisher: 'Discord Inc.', command: `"${LA}Discord\\Update.exe" --processStart Discord.exe`, location: 'registry', enabled: true, impact: 'high', delay_ms: 2480 },
-    { id: 'armourycrate', name: 'Armoury Crate', publisher: 'ASUSTeK Computer Inc.', command: 'C:\\Program Files\\WindowsApps\\B9ECED6F.ArmouryCrate_5.9.10.0_x64__qmba6cd70vzyy\\ArmouryCrate.exe', location: 'task', enabled: true, impact: 'medium', delay_ms: 1640 },
-    { id: 'spotify', name: 'Spotify', publisher: 'Spotify AB', command: `"${RO}Spotify\\Spotify.exe" --autostart --minimized`, location: 'registry', enabled: true, impact: 'medium', delay_ms: 1210 },
-    { id: 'onedrive', name: 'Microsoft OneDrive', publisher: MSC, command: `"${LA}Microsoft\\OneDrive\\OneDrive.exe" /background`, location: 'registry', enabled: true, impact: 'medium', delay_ms: 980 },
-    { id: 'ollama', name: 'Ollama', publisher: 'Ollama Inc.', command: `"${LA}Programs\\Ollama\\ollama app.exe"`, location: 'folder', enabled: true, impact: 'medium', delay_ms: 860 },
-    { id: 'teams', name: 'Microsoft Teams', publisher: MSC, command: 'ms-teams.exe msteams:system-initiated', location: 'registry', enabled: false, impact: 'high', delay_ms: null },
-    { id: '1password', name: '1Password', publisher: 'AgileBits Inc.', command: `"${LA}1Password\\app\\8\\1Password.exe" --silent`, location: 'registry', enabled: true, impact: 'low', delay_ms: 420 },
-    { id: 'tailscale', name: 'Tailscale', publisher: 'Tailscale Inc.', command: `"${PF}Tailscale\\tailscale-ipn.exe"`, location: 'registry', enabled: true, impact: 'low', delay_ms: 260 },
-    { id: 'glazewm', name: 'GlazeWM', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\GlazeWM\\glazewm.exe"`, location: 'folder', enabled: true, impact: 'low', delay_ms: 310 },
-    { id: 'nvidia', name: 'NVIDIA Broadcast', publisher: 'NVIDIA Corporation', command: `"${PF}NVIDIA Corporation\\NVIDIA Broadcast\\NVIDIA Broadcast.exe" --process-start-args "--startup"`, location: 'registry', enabled: false, impact: 'medium', delay_ms: null },
-    { id: 'securityhealth', name: 'Windows Security notification icon', publisher: MSW, command: '%windir%\\system32\\SecurityHealthSystray.exe', location: 'registry', enabled: true, impact: 'low', delay_ms: 90 },
-    { id: 'slack', name: 'Slack', publisher: 'Slack Technologies, LLC', command: `"${LA}slack\\slack.exe" --process-start-args --startup`, location: 'registry', enabled: false, impact: 'medium', delay_ms: null },
-    { id: 'zoom', name: 'Zoom Workplace', publisher: 'Zoom Video Communications, Inc.', command: `"${RO}Zoom\\bin\\Zoom.exe" --background`, location: 'registry', enabled: false, impact: 'low', delay_ms: null },
-    { id: 'edge', name: 'Microsoft Edge', publisher: MSC, command: '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --no-startup-window --win-session-start', location: 'registry', enabled: false, impact: 'low', delay_ms: null },
-    { id: 'alwayson', name: 'AlwaysOn Agent', publisher: 'AlwaysOn', command: `"${LA}AlwaysOn\\alwayson-agent.exe" --service`, location: 'task', enabled: true, impact: 'none', delay_ms: null },
-    { id: 'zebar', name: 'Zebar', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\Zebar\\zebar.exe"`, location: 'folder', enabled: true, impact: 'none', delay_ms: null },
+    it('registry-steam-4f1c2a', 'Steam', 'Valve Corp.', '"C:\\Program Files (x86)\\Steam\\steam.exe" -silent', 'registry', true),
+    it('registry-discord-9b07e3', 'Discord', 'Discord Inc.', `"${LA}Discord\\Update.exe" --processStart Discord.exe`, 'registry', true),
+    it('task-armourycrate-27d5c0', 'Armoury Crate', 'ASUSTeK Computer Inc.', 'C:\\Program Files\\WindowsApps\\B9ECED6F.ArmouryCrate_5.9.10.0_x64__qmba6cd70vzyy\\ArmouryCrate.exe', 'task', true, 'machine'),
+    it('registry-spotify-e3a810', 'Spotify', 'Spotify AB', `"${RO}Spotify\\Spotify.exe" --autostart --minimized`, 'registry', true),
+    it('registry-onedrive-5c62f9', 'Microsoft OneDrive', MSC, `"${LA}Microsoft\\OneDrive\\OneDrive.exe" /background`, 'registry', true),
+    it('folder-ollama-71be04', 'Ollama', 'Ollama Inc.', `"${LA}Programs\\Ollama\\ollama app.exe"`, 'folder', true),
+    it('registry-teams-0d93aa', 'Microsoft Teams', MSC, 'ms-teams.exe msteams:system-initiated', 'registry', false),
+    it('registry-1password-c4e217', '1Password', 'AgileBits Inc.', `"${LA}1Password\\app\\8\\1Password.exe" --silent`, 'registry', true),
+    it('registry-tailscale-8a5d31', 'Tailscale', 'Tailscale Inc.', `"${PF}Tailscale\\tailscale-ipn.exe"`, 'registry', true, 'machine'),
+    it('folder-glazewm-3f0b6e', 'GlazeWM', 'Glzr Software Pte. Ltd.', `"${PF}glzr.io\\GlazeWM\\glazewm.exe"`, 'folder', true),
+    it('registry-nvidiabroadcast-b2c94d', 'NVIDIA Broadcast', 'NVIDIA Corporation', `"${PF}NVIDIA Corporation\\NVIDIA Broadcast\\NVIDIA Broadcast.exe" --process-start-args "--startup"`, 'registry', false, 'machine'),
+    it('registry-securityhealth-6e18f2', 'Windows Security notification icon', MSW, '%windir%\\system32\\SecurityHealthSystray.exe', 'registry', true, 'machine'),
+    it('registry-slack-a90c57', 'Slack', 'Slack Technologies, LLC', `"${LA}slack\\slack.exe" --process-start-args --startup`, 'registry', false),
+    it('registry-zoom-15f7d8', 'Zoom Workplace', 'Zoom Video Communications, Inc.', `"${RO}Zoom\\bin\\Zoom.exe" --background`, 'registry', false),
+    it('registry-microsoftedgeautolaunch-d41a7b', 'Microsoft Edge', MSC, '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --no-startup-window --win-session-start', 'registry', false),
+    it('task-alwayson-agent-2e7c90', 'AlwaysOn Agent', 'AlwaysOn', `"${LA}AlwaysOn\\alwayson-agent.exe" --service`, 'task', true),
+    it('folder-zebar-f86b13', 'Zebar', 'Glzr Software Pte. Ltd.', `"${PF}glzr.io\\Zebar\\zebar.exe"`, 'folder', true),
   ];
 }
 const allStartup = () => (startup ??= seedStartup());
+const startupBy = (slug: string) => allStartup().find((x) => x.id.split('-').slice(1, -1).join('-') === slug);
 function setStartup(id: string, enabled: unknown) {
   const it = allStartup().find((x) => x.id === id);
   if (!it) X.fail(404, `No startup entry ${id}`);
   if (typeof enabled !== 'boolean') X.fail(400, 'enabled must be true or false');
-  if (it!.id === 'alwayson' && !enabled) X.fail(400, "AlwaysOn can't disable its own agent: you'd lose remote access after the next restart");
+  if (/alwayson/i.test(`${it!.id} ${it!.command}`) && !enabled) X.fail(400, "AlwaysOn can't disable its own agent: you'd lose remote access after the next restart");
+  if (it!.scope === 'machine' && !ELEVATED) X.fail(400, `${it!.name} starts for every user on this PC. Changing it needs AlwaysOn running as administrator.`);
   it!.enabled = enabled as boolean;
   return it!;
 }
@@ -639,9 +658,11 @@ function insight(body: Body): { text: string; proposals: Proposal[]; info: ProcI
   let usage = `Right now ${siblings.length > 1 ? `its ${siblings.length} processes use` : 'it uses'} **${cpu.toFixed(1)}% CPU**${gpu >= 5 ? `, **${Math.round(gpu)}% GPU**` : ''} and **${memStr(mem)}** of memory`;
   if (base) {
     const high = cpu > Math.max(base.cpu_p95 * 1.5, base.cpu_p50 + 5);
+    // Same statistic (the median) the card and headline quote, so the AI never contradicts them.
+    const typical = base.cpu_p50 < 1 ? 'under 1%' : `about ${base.cpu_p50.toFixed(base.cpu_p50 >= 9.95 ? 0 : 1)}%`;
     usage += high
-      ? ` — **unusual**: over the last month it usually sits around ${base.cpu_p50.toFixed(1)}% and stays under ${Math.ceil(base.cpu_p95)}%.`
-      : `, in line with its usual ${base.cpu_p50.toFixed(1)}% CPU / ${memStr(base.mem_p50)}.`;
+      ? ` — **unusual**: over the last month it usually sits ${typical} CPU.`
+      : `, in line with its usual ${typical} CPU / ${memStr(base.mem_p50)}.`;
     if (high && lc(name) === 'rust-analyzer') usage += ' That pattern matches a re-index after a `Cargo.lock` change; it normally settles within a few minutes.';
   } else usage += cpu > 5 ? ' — noticeably busy.' : '.';
   const what = k?.what ?? `**${name}**${p?.exe ? `, running from \`${p.exe}\`` : ''}. I don't recognise it as a Windows component, so it's most likely part of an app you installed.`;
@@ -795,13 +816,10 @@ export const ask: Record<string, (body: Body) => string> = {
   processes: () =>
     "**rust-analyzer** is the one outlier: it's at about 10% CPU against its usual 1%, which looks like a re-index after a cargo change. **bzminer** owns the GPU as expected, and **Chrome** and **VS Code** are the biggest memory users, which is normal for them.\n\nIf the editor feels slow, set rust-analyzer to Idle priority rather than ending it.",
   startup: () => {
-    const on = allStartup().filter((x) => x.enabled);
-    const has = (id: string) => on.some((x) => x.id === id);
-    const off = ['steam', 'discord', 'spotify', 'ollama'].filter(has);
-    const names = off.map((id) => allStartup().find((x) => x.id === id)!.name);
+    const off = ['steam', 'discord', 'spotify', 'ollama'].map(startupBy).filter((x): x is StartupItem => !!x && x.enabled);
+    const names = off.map((x) => x.name);
     if (!names.length) return "Your startup list is already lean. What's left (**Tailscale**, **1Password**, **GlazeWM** and the **AlwaysOn Agent**) is either needed for remote access or light enough not to matter.";
-    const saved = off.reduce((a, id) => a + (allStartup().find((x) => x.id === id)!.delay_ms ?? 0), 0);
-    return `You can safely turn off **${names.join('**, **')}**. None of them need to be running before you open them, and together they add about **${(saved / 1000).toFixed(1)} s** to sign-in.\n\n- **Steam** and **Discord** are the heaviest. Both open in a few seconds when you start them yourself.\n- **Armoury Crate** is worth keeping on this laptop: it applies your fan and performance profile.\n- Keep **Tailscale** and the **AlwaysOn Agent**. Without them you can't reach this PC remotely after a restart.`;
+    return `You can safely turn off **${names.join('**, **')}**. None of them need to be running before you open them, and each one loads its own updater and background helpers at sign-in.\n\n- **Steam** and **Discord** are the heaviest. Both open in a few seconds when you start them yourself.\n- **Armoury Crate** is worth keeping on this laptop: it applies your fan and performance profile.\n- Keep **Tailscale** and the **AlwaysOn Agent**. Without them you can't reach this PC remotely after a restart.`;
   },
 };
 
@@ -814,17 +832,17 @@ export const askActions: Record<string, (body: Body) => Proposal[]> = {
   },
   // one proposal per app the answer recommends; the Startup page turns them into "Turn off X" chips
   startup: () => {
-    const on = allStartup().filter((x) => x.enabled);
-    return ['steam', 'discord', 'spotify', 'ollama']
-      .map((id) => on.find((x) => x.id === id))
-      .filter((x): x is StartupItem => !!x)
-      .map((x) =>
+    const why: Record<string, string> = { steam: 'Updates games and opens the store at every sign-in', discord: 'Loads its updater and voice engine before you need them', spotify: 'Starts the player and its helpers in the background', ollama: 'Holds GPU memory for a model you may not use today' };
+    return Object.keys(why)
+      .map((slug) => [slug, startupBy(slug)] as const)
+      .filter((e): e is readonly [string, StartupItem] => !!e[1] && e[1].enabled)
+      .map(([slug, x]) =>
         X.registerProposal({
           proposal_id: '',
           action: 'startup.set_enabled',
           title: `Turn off ${x.name}`,
           args: { id: x.id, enabled: false },
-          reason: x.delay_ms != null ? `Adds ${(x.delay_ms / 1000).toFixed(1)} s to sign-in` : 'Not needed at sign-in',
+          reason: why[slug],
           dangerous: false,
           status: 'proposed',
           source: 'ask',

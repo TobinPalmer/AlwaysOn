@@ -21,11 +21,23 @@ export function normLevel(l: string | null | undefined): Level {
   return 'info';
 }
 
-/** Megabits per second, human. */
+/**
+ * The one bit-rate formatter for the monitor pages: bits/s → "640 kb/s", "18.4 Mb/s", "1.2 Gb/s".
+ * Every rate on screen (traffic, speed test, per-app, link speed) goes through this so units match.
+ */
+export function rate(bps: number | null | undefined): string {
+  if (bps == null || !isFinite(bps)) return '–';
+  if (bps < 1) return '0 kb/s';
+  if (bps >= 1e9) return `${(bps / 1e9).toFixed(bps >= 1e10 ? 0 : 1)} Gb/s`;
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(bps >= 1e8 ? 0 : 1)} Mb/s`;
+  if (bps >= 1e3) return `${Math.round(bps / 1e3)} kb/s`;
+  return `${Math.round(bps)} b/s`;
+}
+
+/** Megabits per second → same style as `rate` ("18.4 Mb/s", "1.2 Gb/s"). */
 export function mbps(n: number | null | undefined): string {
-  if (n == null) return '–';
-  if (n >= 1000) return `${(n / 1000).toFixed(2)} Gbps`;
-  return `${n < 10 ? n.toFixed(1) : Math.round(n)} Mbps`;
+  if (n == null || !isFinite(n)) return '–';
+  return rate(n * 1e6);
 }
 
 /** Megahertz → "4.2 GHz" / "820 MHz". */
@@ -103,12 +115,16 @@ export function poll(fn: () => unknown, ms: number): () => void {
   };
 }
 
-/** Compact bits-per-second for chart axes (bytes/s in): `80M`, `1.2G`, `500K`, `0`. */
+/** Chart axis/scrub label, bits/s in: "40 Mb/s", "1.5 Mb/s", "500 kb/s", "0". */
+export function axisBps(bps: number): string {
+  if (!(bps > 0)) return '0';
+  if (bps >= 1e9) return `${+(bps / 1e9).toFixed(1)} Gb/s`;
+  if (bps >= 1e6) return `${bps >= 1e7 ? Math.round(bps / 1e6) : +(bps / 1e6).toFixed(1)} Mb/s`;
+  if (bps >= 1e3) return `${Math.round(bps / 1e3)} kb/s`;
+  return `${Math.round(bps)} b/s`;
+}
+
+/** Chart axis label, bytes/s in (system.net rates) → same units as `rate`. */
 export function axisRate(bytesPerSec: number): string {
-  const b = bytesPerSec * 8;
-  if (b <= 0) return '0';
-  if (b >= 1e9) return `${+(b / 1e9).toFixed(1)}G`;
-  if (b >= 1e6) return `${b >= 1e7 ? Math.round(b / 1e6) : +(b / 1e6).toFixed(1)}M`;
-  if (b >= 1e3) return `${Math.round(b / 1e3)}K`;
-  return `${Math.round(b)}`;
+  return axisBps(bytesPerSec * 8);
 }

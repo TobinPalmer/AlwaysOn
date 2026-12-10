@@ -94,7 +94,7 @@ export function startOfToday(now = Date.now()) {
   return d.getTime();
 }
 
-/** "1 h 20 m", "6 min", "45 s" — the short form used in headers and stats. */
+/** "1 h 20 min", "55 min", "21 h 38 min", "2 d 3 h" — the one duration format on the Battery page. */
 export function hm(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms)) return '–';
   const s = Math.max(0, Math.round(ms / 1000));
@@ -108,7 +108,7 @@ export function hm(ms: number | null | undefined): string {
     const rh = h % 24;
     return rh ? `${d} d ${rh} h` : `${d} d`;
   }
-  return r ? `${h} h ${r} m` : `${h} h`;
+  return r ? `${h} h ${r} min` : `${h} h`;
 }
 
 /** Least-squares slope of y over x. */

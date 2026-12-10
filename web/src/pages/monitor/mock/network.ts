@@ -252,7 +252,7 @@ async function wifiConnect(body: Body) {
   if (!a) return X.fail(404, `Can't see a network called ${ssid}`);
   if (!wifiOn) X.fail(409, 'Turn Wi-Fi on first');
   if (a.secure && !a.known && !String(body.password ?? '')) X.fail(400, `${ssid} needs a password`);
-  if (a.secure && !a.known && String(body.password).length < 8) X.fail(401, `Wrong password for ${ssid}`);
+  if (a.secure && !a.known && String(body.password).length < 8) X.fail(400, `Wrong password for ${ssid}. Check it and try again.`);
   if (ssid === currentSsid()) return { ok: true, ssid, changed: false };
   const from = currentSsid();
   // the adapter drops for ~3 s while it associates with the new network
@@ -415,7 +415,8 @@ interface AppState {
   paused: boolean;
   limit_bps: number | null;
 }
-const appState: Record<string, AppState> = {};
+// seeded so the list shows both states: OneDrive's upload is capped, Teams is paused
+const appState: Record<string, AppState> = { OneDrive: { paused: false, limit_bps: 5e6 }, Teams: { paused: true, limit_bps: null } };
 const st = (name: string) => (appState[name] ??= { paused: false, limit_bps: null });
 
 // share of S.rx / S.tx (bits/s) per app; bzminer is fixed pool chatter
@@ -621,12 +622,12 @@ function diagnose(body: Body): string {
   const wifiOk = (d.signal ?? 100) >= 60;
   const lanOk = (d.gateway_ms ?? 0) < 10 && !(d.gateway_loss ?? 0);
   const netOk = (d.internet_ms ?? 0) < 40 && !(d.internet_loss ?? 0);
-  if (lanOk && netOk && !slow) parts.push(`**Your connection is healthy right now.** Wi-Fi to the router answers in ${d.gateway_ms ?? '–'} ms and Cloudflare in ${d.internet_ms ?? '–'} ms with no lost packets${down != null ? `, and the short test hit **${Math.round(down)} Mbps**${usual ? ` — in line with your usual ${Math.round(usual)}` : ''}` : ''}.`);
+  if (lanOk && netOk && !slow) parts.push(`**Your connection is healthy right now.** Wi-Fi to the router answers in ${d.gateway_ms ?? '–'} ms and Cloudflare in ${d.internet_ms ?? '–'} ms with no lost packets${down != null ? `, and the short test hit **${Math.round(down)} Mb/s**${usual ? ` — in line with your usual ${Math.round(usual)}` : ''}` : ''}.`);
   else if (!lanOk) parts.push(`**The slowdown is between this PC and your router.** Pings to the router take ${d.gateway_ms ?? '–'} ms${d.gateway_loss ? ` and ${d.gateway_loss}% are lost` : ''} — on a healthy Wi-Fi link that should be under 5 ms.`);
   else if (!netOk) parts.push(`**Your Wi-Fi is fine; the problem is past the router.** The router answers in ${d.gateway_ms} ms but Cloudflare takes ${d.internet_ms} ms${d.internet_loss ? ` with ${d.internet_loss}% loss` : ''}, which points at your ISP.`);
-  else parts.push(`**Download is below your usual.** The short test reached ${Math.round(down ?? 0)} Mbps against your usual ${Math.round(usual ?? 0)} Mbps, while latency stayed low — so the line is being shared, not failing.`);
+  else parts.push(`**Download is below your usual.** The short test reached ${Math.round(down ?? 0)} Mb/s against your usual ${Math.round(usual ?? 0)} Mb/s, while latency stayed low — so the line is being shared, not failing.`);
   if (d.top_app) parts.push(`**${d.top_app}** is the biggest user on the line right now${d.top_app === 'steam' ? ' (a game update)' : ''}; it competes with everything else for the same bandwidth.`);
-  if (S.minerOn) parts.push('The miner keeps a constant connection to its pool. It is light (well under 1 Mbps) but it does add a little latency under load; pausing it rules it out.');
+  if (S.minerOn) parts.push('The miner keeps a constant connection to its pool. It is light (well under 1 Mb/s) but it does add a little latency under load; pausing it rules it out.');
   if (d.band && !/6/.test(d.band)) parts.push(`You're on the **${d.band}** band at ${d.signal ?? '–'}% signal. Your router also broadcasts **6 GHz** (Wi-Fi 6E), which is less crowded and roughly doubles the link rate at this distance.`);
   else if (!wifiOk) parts.push(`Wi-Fi signal is only ${d.signal}%. Moving closer to the router or switching bands would help.`);
   if (d.dns_ms != null && d.dns_ms > 40) parts.push(`DNS lookups through the router take ${Math.round(d.dns_ms)} ms; Cloudflare answers much faster.`);

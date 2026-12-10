@@ -2,11 +2,12 @@
   Network: connection status (Wi-Fi/Ethernet, signal, latency, IPs) with ONE AI "Diagnose" entry (the sheet
   asks for the symptom first), Wi-Fi network switching (known/nearby networks, prefer Ethernet), live
   throughput (5 min / 1 h / 24 h, scrubbable), a compact speed test with history and a nightly schedule,
-  problem watches (automations), a continuous ping tool with DNS timing + traceroute, live per-app
-  bandwidth and data totals, Wi-Fi + Internet details, every interface and Wake on LAN (with LAN scan).
+  problem watches (automations), an on-demand ping burst (DNS timing + traceroute under "More tools"),
+  live per-app bandwidth and data totals, and Wake on LAN (with LAN scan). Wi-Fi / Internet details
+  and every interface live in a Details sheet opened from the Connection card.
   Params: `speedtest=run` starts a test; `diagnose=slow|broken|drop|offline|site|1` opens the diagnosis
   (1 = symptom picker; broken maps to drop/offline), `site=<host>` for the site symptom; `wifi=1` opens
-  the Wi-Fi sheet; `wake=<mac>` wakes a device. The last diagnosis stays on the Connection card as a
+  the Wi-Fi sheet; `details=1` opens Details; `wake=<mac>` wakes a device. The last diagnosis stays on the Connection card as a
   dismissible "Last check" row (localStorage) that reopens the stored result.
   Data: topics `network`, `network.speedtest`, `system`; GET /system/history, /network/speedtest,
   /network/wifi, /automations; the cards below fetch their own endpoints.
@@ -33,7 +34,7 @@
   import Diagnose, { type LastCheck, type Symptom } from './monitor/network/Diagnose.svelte';
   import WifiSheet from './monitor/network/WifiSheet.svelte';
   import WifiGlyph from './monitor/network/WifiGlyph.svelte';
-  import { wifi as wifiStore, loadWifi } from './monitor/network/wifi.svelte.js';
+  import { wifi as wifiStore, loadWifi, wifiSummary } from './monitor/network/wifi.svelte.js';
   import WolSection from './monitor/network/WolSection.svelte';
   import { axisBits, bitrate, findWatch, latencyColor, listAutomations, setWatch, type WatchKey } from './monitor/network/net';
   import { topic } from '$lib/core/live.svelte.js';
@@ -191,7 +192,9 @@
     haptic('light');
     wifiOpen = true;
   }
-  const others = $derived((wifiStore.data?.networks ?? []).filter((w) => !w.current && w.ssid !== (n?.ssid ?? wifi?.ssid)).length);
+  const wifiSub = $derived(wifiSummary());
+  /** hide the switcher only when the PC has no Wi-Fi radio at all (501) and isn't on Wi-Fi */
+  const showWifiRow = $derived(!(wifiStore.noAdapter && !onWifi));
 
   // ------------------------------------------------------------------ interfaces
   const KIND: Record<IfaceKind, { icon: IconName; tint: 'accent' | 'good' | 'cool' | 'neutral' | 'warn' }> = {
@@ -213,9 +216,9 @@
     if (radio && /wi-?fi \d/i.test(radio)) return radio;
     return /wi-?fi \d+e?/i.exec(desc ?? '')?.[0] ?? null;
   }
-  /** "1201" → "1.2 Gbps", "866" → "866 Mbps" */
-  const link = (m: number | null | undefined) => (m == null ? null : m >= 1000 ? `${+(m / 1000).toFixed(1)} Gbps` : `${Math.round(m)} Mbps`);
-  /** one short line per adapter: Wi-Fi 6 · 5 GHz · 1.2 Gbps; the adapter name and MAC live in the detail sheet */
+  /** "1201" → "1.2 Gb/s", "866" → "866 Mb/s" (the shared formatter) */
+  const link = (m: number | null | undefined) => (m == null ? null : mbps(m));
+  /** one short line per adapter: Wi-Fi 6 · 5 GHz · 1.2 Gb/s; the adapter name and MAC live in the detail view */
   function ifaceSub(i: Iface): string | undefined {
     if (i.kind === 'wifi') {
       const live = i.up && (i.default || i.name === n?.default_interface || !!wifi?.ssid);
@@ -229,12 +232,23 @@
   const ifaces = $derived(
     (n?.interfaces ?? []).filter((i) => i.kind !== 'loopback').slice().sort((a, b) => Number(b.default) - Number(a.default) || Number(b.up) - Number(a.up)),
   );
-  let ifaceOpen = $state(false);
+  // Details sheet: Wi-Fi, Internet and Interfaces; an interface pushes its own view inside the sheet
+  let detailsOpen = $state(untrack(() => params.details) === '1');
   let ifaceSel = $state<Iface | null>(null);
-  function openIface(i: Iface) {
-    ifaceSel = i;
-    ifaceOpen = true;
+  function openDetails() {
+    haptic('light');
+    ifaceSel = null;
+    detailsOpen = true;
   }
+  function openIface(i: Iface) {
+    haptic('select');
+    ifaceSel = i;
+  }
+  $effect(() => {
+    if (!detailsOpen) ifaceSel = null;
+  });
+  const linkWord = $derived(!n ? 'Connection' : !n.online ? 'Connection' : onWifi ? 'Wi-Fi' : defIface?.kind === 'ethernet' ? 'Ethernet' : defIface?.kind === 'cellular' ? 'Cellular' : 'Connection');
+  const wifiStdNow = $derived(wifiStd(wifi?.radio, defIface?.kind === 'wifi' ? defIface.description : null));
   async function copy(v: string | null | undefined, what: string) {
     if (!v) return;
     if (await copyText(v)) {
@@ -242,10 +256,10 @@
       toast.show(`${what} copied`, { icon: 'copy', duration: 1400 });
     }
   }
-  // "1,201 / 864 Mbps" — fits a row value where two full mbps() strings would truncate
+  // "1,201 / 864 Mb/s" — fits a row value where two full mbps() strings would truncate
   const linkSpeed = (r: number | null | undefined, t: number | null | undefined) => {
     const f = (v: number | null | undefined) => (v == null ? '–' : Math.round(v).toLocaleString());
-    return r != null && t != null && Math.round(r) === Math.round(t) ? mbps(r) : `${f(r)} / ${f(t)} Mbps`;
+    return r != null && t != null && Math.round(r) === Math.round(t) ? mbps(r) : `${f(r)} / ${f(t)} Mb/s`;
   };
 
   let apps = $state<AppsCard>();
@@ -256,10 +270,11 @@
   }
 </script>
 
-<Page title="Network" subtitle={n ? (n.online ? (onWifi ? (n.ssid ?? wifi?.ssid ?? 'Wi-Fi') : (defIface?.name ?? 'Connected')) : 'Offline') : undefined} onrefresh={refresh}>
+<Page title="Network" subtitle={n ? (n.online ? (onWifi ? (n.ssid ?? wifi?.ssid ?? 'Wi-Fi') : (defIface?.description ?? defIface?.name ?? 'Connected')) : 'Offline') : undefined} onrefresh={refresh}>
   <div class="stack">
     <!-- status -->
-    <Card title="Connection" icon={onWifi ? 'wifi' : 'ethernet'} tint={n && !n.online ? 'bad' : 'accent'} stale={net.stale}>
+    <!-- the SSID / adapter name is the page subtitle; the card says what kind of link it is -->
+    <Card title={linkWord} icon={onWifi ? 'wifi' : 'ethernet'} tint={n && !n.online ? 'bad' : 'accent'} stale={net.stale}>
       {#if n}
         <div class="status">
           <div class="disc" class:off={!n.online}>
@@ -282,14 +297,14 @@
             {/if}
           </div>
           <div class="stext">
-            <h2 class="t-title3">{n.online ? (onWifi ? (n.ssid ?? wifi?.ssid ?? 'Wi-Fi') : (defIface?.description ?? defIface?.name ?? 'Ethernet')) : 'Not connected'}</h2>
-            <p class="t-subhead t-secondary">
+            <h2 class="t-title3">{!n.online ? 'Not connected' : onWifi ? (signalWord ? `${signalWord} signal` : 'Connected') : 'Connected by cable'}</h2>
+            <p class="t-subhead t-secondary tnum">
               {#if !n.online}
                 Your PC can't reach the internet.
               {:else if onWifi}
-                {signalWord} signal{signal != null ? ` · ${signal}%` : ''}{wifi?.band ? ` · ${wifi.band}` : ''}
+                {[signal != null ? `${signal}%` : null, wifi?.band, wifiStdNow].filter(Boolean).join(' \u00b7 ') || 'Wi-Fi'}
               {:else}
-                Wired{defIface?.speed_mbps ? ` · ${mbps(defIface.speed_mbps)}` : ''}
+                {defIface?.speed_mbps ? `${mbps(defIface.speed_mbps)} link` : 'Wired'}
               {/if}
             </p>
           </div>
@@ -308,17 +323,11 @@
             <span class="cellv tnum">{publicIp ?? '–'}</span>
           </button>
         </div>
-        <div class="diag" class:solo={wifiStore.gone}>
+        <div class="diag">
           <button class="dbtn" class:warn={!n.online} onclick={() => diagnose(n.online ? null : 'offline')}>
             <Icon name="sparkle" size={16} stroke={2.2} />
             <span>Diagnose</span>
           </button>
-          {#if !wifiStore.gone}
-            <button class="dbtn alt" onclick={openWifi}>
-              <WifiGlyph bars={wifiStore.data?.enabled === false ? 0 : 4} size={16} stroke={2.4} />
-              <span>Wi-Fi networks</span>
-            </button>
-          {/if}
         </div>
         {#if lastCheck}
           {@const lc = lastCheck}
@@ -334,6 +343,26 @@
             <button class="lcx interactive-child" onclick={dismissCheck} aria-label="Dismiss last check"><Icon name="close" size={14} stroke={2.4} /></button>
           </div>
         {/if}
+        <div class="crows">
+          {#if showWifiRow}
+            <button class="crow interactive-child" onclick={openWifi} aria-label="Wi-Fi networks{wifiSub ? `, ${wifiSub}` : ''}">
+              <span class="cri" class:muted={wifiStore.gone || wifiStore.data?.enabled === false}><WifiGlyph bars={wifiStore.gone || wifiStore.data?.enabled === false ? 0 : 4} size={17} stroke={2.4} /></span>
+              <span class="crt">
+                <span class="crn">Wi-Fi networks</span>
+                {#if wifiSub}<span class="crs" class:warn={wifiStore.gone && !wifiStore.noAdapter}>{wifiSub}</span>{:else}<span class="crs"><Skeleton w="96px" h="11px" /></span>{/if}
+              </span>
+              <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+            </button>
+          {/if}
+          <button class="crow interactive-child" onclick={openDetails} aria-label="Connection details">
+            <span class="cri"><Icon name="info" size={17} stroke={2.2} /></span>
+            <span class="crt">
+              <span class="crn">Details</span>
+              <span class="crs tnum">{[n.gateway ? `Router ${n.gateway}` : null, ifaces.length ? `${ifaces.length} adapter${ifaces.length === 1 ? '' : 's'}` : null].filter(Boolean).join(' \u00b7 ') || 'Router, DNS and adapters'}</span>
+            </span>
+            <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+          </button>
+        </div>
       {:else}
         <div class="status"><Skeleton w="56px" h="56px" r="50%" /><div class="stext"><Skeleton w="60%" h="20px" /><Skeleton w="40%" h="14px" /></div></div>
         <div class="strip"><Skeleton h="36px" /></div>
@@ -405,61 +434,6 @@
     <!-- per-app bandwidth + totals -->
     <AppsCard bind:this={apps} />
 
-    <!-- Wi-Fi -->
-    {#if wifi && wifi.ssid}
-      <ListGroup header="Wi-Fi">
-        {#snippet action()}
-          {#if !wifiStore.gone}<button class="gbtn" onclick={openWifi}>Change</button>{/if}
-        {/snippet}
-        <ListRow title="Network" value={wifi.ssid} />
-        {#if wifi.signal != null}<ListRow title="Signal" value="{wifi.signal}% · {signalWord}" />{/if}
-        {#if wifi.band || wifi.channel}<ListRow title="Band" value={[wifi.band, wifi.channel ? `channel ${wifi.channel}` : null].filter(Boolean).join(' · ')} />{/if}
-        {#if wifi.radio}<ListRow title="Standard" value={wifi.radio} />{/if}
-        {#if wifi.rx_mbps || wifi.tx_mbps}<ListRow title="Link speed" value={linkSpeed(wifi.rx_mbps, wifi.tx_mbps)} />{/if}
-        {#if wifi.auth}<ListRow title="Security" value={wifi.auth} />{/if}
-        {#if wifi.bssid}<ListRow title="BSSID" value={wifi.bssid} onclick={() => copy(wifi.bssid, 'BSSID')} chevron={false} />{/if}
-        {#if !wifiStore.gone}
-          <ListRow title="Other networks" value={wifiStore.data ? (others ? `${others} in range` : 'None in range') : undefined} onclick={openWifi} chevron />
-        {/if}
-      </ListGroup>
-    {/if}
-
-    <!-- internet -->
-    {#if n}
-      <ListGroup header="Internet">
-        <ListRow title="Public IP" value={publicIp ?? 'Unknown'} onclick={() => copy(publicIp, 'Public IP')} chevron={false} />
-        {#if n.public?.country || n.public?.colo}<ListRow title="Location" value={[n.public.country, n.public.colo ? `via ${n.public.colo}` : null].filter(Boolean).join(' · ')} />{/if}
-        {#if n.gateway}<ListRow title="Router" value={n.gateway} onclick={() => copy(n.gateway, 'Router address')} chevron={false} />{/if}
-        {#if n.dns.length}<ListRow title="DNS" value={n.dns.slice(0, 2).join(', ')} />{/if}
-        {#if !onWifi && !wifiStore.gone}
-          <ListRow
-            title="Wi-Fi networks"
-            value={wifiStore.data ? (wifiStore.data.enabled ? `${wifiStore.data.networks.length} nearby` : 'Wi-Fi off') : undefined}
-            onclick={openWifi}
-            chevron
-          />
-        {/if}
-      </ListGroup>
-    {/if}
-
-    <!-- interfaces -->
-    {#if ifaces.length}
-      <div class="ifaces">
-        <ListGroup header="Interfaces">
-          {#each ifaces as i (i.name)}
-            <ListRow
-              title={i.name}
-              subtitle={ifaceSub(i)}
-              value={ifaceStatus(i)}
-              icon={ifaceIcon(i)}
-              iconTint={i.up ? (KIND[i.kind]?.tint ?? 'neutral') : 'neutral'}
-              onclick={() => openIface(i)}
-            />
-          {/each}
-        </ListGroup>
-      </div>
-    {/if}
-
     <!-- wake on LAN -->
     {#if has('wol')}
       <WolSection bind:this={wol} gateway={n?.gateway ?? null} wake={params.wake ?? null} />
@@ -481,8 +455,24 @@
 
 <WifiSheet bind:open={wifiOpen} net={n ?? null} />
 
-<!-- interface detail -->
-<Sheet bind:open={ifaceOpen} title={ifaceSel?.name ?? ''} subtitle={ifaceSel ? ifaceSub(ifaceSel) : undefined} closeButton detents={['medium', 'large']}>
+<!-- details: Wi-Fi, Internet, Interfaces (an interface pushes its own view) -->
+<Sheet
+  bind:open={detailsOpen}
+  title={ifaceSel ? ifaceSel.name : 'Details'}
+  subtitle={ifaceSel ? ifaceSub(ifaceSel) : undefined}
+  closeButton
+  detents={['large']}
+>
+  {#snippet leading()}
+    {#if ifaceSel}
+      <button class="back interactive-child" onclick={() => {
+          haptic('light');
+          ifaceSel = null;
+        }} aria-label="Back to details">
+        <Icon name="chevron-left" size={20} stroke={2.4} />
+      </button>
+    {/if}
+  {/snippet}
   {#if ifaceSel}
     {@const i = ifaceSel}
     <div class="sheet">
@@ -506,6 +496,42 @@
         </ListGroup>
       {:else}
         <EmptyState compact icon="network" title="No addresses" body={i.up ? 'This adapter is up but has no IP yet.' : 'Plug in a cable or connect to turn this adapter on.'} />
+      {/if}
+    </div>
+  {:else if n}
+    <div class="sheet">
+      <!-- network name and signal are on the card / page title; this is the rest -->
+      {#if wifi && wifi.ssid}
+        <ListGroup header="Wi-Fi">
+          {#if wifi.band || wifi.channel}<ListRow title="Band" value={[wifi.band, wifi.channel ? `channel ${wifi.channel}` : null].filter(Boolean).join(' \u00b7 ')} />{/if}
+          {#if wifi.radio}<ListRow title="Standard" value={wifiStdNow && wifiStdNow !== wifi.radio ? `${wifiStdNow} (${wifi.radio})` : wifi.radio} />{/if}
+          {#if wifi.rx_mbps || wifi.tx_mbps}<ListRow title="Link speed" value={linkSpeed(wifi.rx_mbps, wifi.tx_mbps)} />{/if}
+          {#if wifi.auth}<ListRow title="Security" value={wifi.auth} />{/if}
+          {#if wifi.bssid}<ListRow title="BSSID" value={wifi.bssid} onclick={() => copy(wifi.bssid, 'BSSID')} chevron={false} />{/if}
+        </ListGroup>
+      {/if}
+      <!-- public IP is in the card's strip -->
+      {#if n.public?.country || n.public?.colo || n.gateway || n.dns.length}
+        <ListGroup header="Internet">
+          {#if n.public?.country || n.public?.colo}<ListRow title="Location" value={[n.public.country, n.public.colo ? `via ${n.public.colo}` : null].filter(Boolean).join(' \u00b7 ')} />{/if}
+          {#if n.gateway}<ListRow title="Router" value={n.gateway} onclick={() => copy(n.gateway, 'Router address')} chevron={false} />{/if}
+          {#if n.dns.length}<ListRow title="DNS" value={n.dns.slice(0, 2).join(', ')} />{/if}
+        </ListGroup>
+      {/if}
+      {#if ifaces.length}
+        <ListGroup header="Interfaces">
+          {#each ifaces as i (i.name)}
+            <ListRow
+              title={i.name}
+              subtitle={ifaceSub(i)}
+              value={ifaceStatus(i)}
+              icon={ifaceIcon(i)}
+              iconTint={i.up ? (KIND[i.kind]?.tint ?? 'neutral') : 'neutral'}
+              onclick={() => openIface(i)}
+              chevron
+            />
+          {/each}
+        </ListGroup>
       {/if}
     </div>
   {/if}
@@ -605,8 +631,6 @@
   }
   .diag {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
   .dbtn {
@@ -638,42 +662,91 @@
   .dbtn:active {
     transform: scale(0.96);
   }
-  .diag.solo {
-    grid-template-columns: 1fr;
-  }
   .dbtn.warn {
     background: color-mix(in oklch, var(--bad) 16%, transparent);
     color: var(--bad);
   }
-  .dbtn.alt {
-    background: var(--fill);
-    color: var(--label);
+  /* Wi-Fi networks + Details: two chevron rows at the foot of the card */
+  .crows {
+    display: flex;
+    flex-direction: column;
+    margin: var(--sp-3) calc(var(--card-pad) * -1) calc(var(--card-pad) * -1);
   }
-  .dbtn.alt :global(svg) {
+  .crow {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: 6px var(--card-pad);
+    border: 0;
+    border-top: 0.5px solid var(--separator);
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 150ms;
+  }
+  .crow:active {
+    background: var(--fill);
+  }
+  .crow:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .cri {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    background: var(--accent-soft);
     color: var(--accent);
   }
-  /* header action: 44 px tall hit area, text bottom-aligned with the WI-FI eyebrow (ListGroup's
-     .ga sits 6 px below the header's content box; see the shared-issue note) */
-  .gbtn {
-    display: inline-flex;
-    align-items: flex-end;
-    min-height: 44px;
-    margin: -24px 0 -2px;
-    padding: 0 8px 8px;
-    line-height: 1.333;
+  .cri.muted {
+    background: var(--fill);
+    color: var(--label-3);
+  }
+  .crt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .crn {
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .crs {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .crs.warn {
+    color: var(--warn);
+  }
+  .chev {
+    display: flex;
+    flex-shrink: 0;
+    color: var(--label-3);
+  }
+  .back {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin-left: -10px;
     border: 0;
     background: none;
     color: var(--accent);
-    font: inherit;
-    font-size: var(--fs-subhead);
     -webkit-tap-highlight-color: transparent;
   }
-  .gbtn:active {
+  .back:active {
     opacity: 0.5;
-  }
-  /* subtitles are one short line (Wi-Fi 6 · 5 GHz · 1.2 Gbps); the long adapter name is in the sheet */
-  .ifaces > :global(.group) {
-    margin: var(--sp-3) 0 0;
   }
 
   /* last diagnosis */

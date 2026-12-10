@@ -1,14 +1,14 @@
 <!--
   System: a Zebar-level view of the PC, every number driven by one snapshot store
   (monitor/system/snapshot.svelte.ts) so the hero, cards and sheets tick together.
-    Hero rings (CPU · GPU · Memory · NPU; tap → chart, hold → top consumers) · history chart
-    (5 min / 1 h / 24 h × CPU / GPU / Memory / Temp / Disk) · Processor (clusters, per-thread sheets,
+    Hero rings (CPU · GPU · Memory · NPU; tap → that metric's history chart, hold → top consumers) ·
+    history chart (5 min / 1 h / 24 h × CPU / GPU / Memory / NPU / Temp / Disk) · Processor (clusters, per-thread sheets,
     NPU) · Graphics (NVENC/NVDEC, GPU mode, displays) · Memory · Network row · Storage (disk I/O,
-    SMART) · Sensors (threshold tiles, history sheets, "Why is it hot?") · About this PC.
+    SMART sheet) · Sensors (fans, folded "All sensors", history sheets, "Why is it loud/hot?") · About.
   Data: topic `system` (2 s), GET /system/history?window_ms= (downsampled), GET /system/static,
   topics perf / network / miner for context.
-  Deep links: ?sheet=cpu|gpu|mem|npu · ?sheet=core&core=3 · ?sheet=sensor&id=cpu-t · ?sheet=thermal
-              ?metric=cpu|gpu|mem|temp|disk · ?range=5m|1h|24h
+  Deep links: ?sheet=cpu|gpu|mem|npu · ?sheet=core&core=3 · ?sheet=sensor&id=cpu-t · ?sheet=thermal[&q=loud|hot]
+              ?sheet=smart&drive=C · ?metric=cpu|gpu|mem|npu|temp|disk · ?range=5m|1h|24h
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -25,7 +25,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte.js';
-  import { bytes, bytesParts, duration, pct, rate } from '$lib/core/format';
+  import { ago, bytes, bytesParts, duration, rate } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
   import type { StaticX } from './monitor/system/types';
   import { snap } from './monitor/system/snapshot.svelte.js';
@@ -41,6 +41,7 @@
   import CoreSheet from './monitor/system/CoreSheet.svelte';
   import SensorSheet from './monitor/system/SensorSheet.svelte';
   import ThermalSheet from './monitor/system/ThermalSheet.svelte';
+  import SmartSheet from './monitor/system/SmartSheet.svelte';
 
   let { params }: PageProps = $props();
 
@@ -63,7 +64,7 @@
   const s = $derived(snap.s);
 
   // ------------------------------------------------------------------ chart metric (hero ↔ chart)
-  const METRICS: ChartMetric[] = ['cpu', 'gpu', 'mem', 'temp', 'disk'];
+  const METRICS: ChartMetric[] = ['cpu', 'gpu', 'mem', 'npu', 'temp', 'disk'];
   const metricPref = pref<ChartMetric>('system.metric', 'cpu');
   const initial = untrack(() => (METRICS.includes(params?.metric as ChartMetric) ? (params.metric as ChartMetric) : metricPref.get()));
   let metric = $state<ChartMetric>(METRICS.includes(initial) ? initial : 'cpu');
@@ -73,8 +74,8 @@
     metric = m;
     metricPref.set(m);
   }
+  /** ring tap: select that metric in the history card and bring it into view */
   function pickRing(r: Res) {
-    if (r === 'npu') return openRes('npu'); // the NPU isn't in /system/history; its sheet charts it
     setMetric(r);
     scrollToChart();
   }
@@ -83,7 +84,6 @@
   }
   /** hold menu / sheet → "Last hour": chart that resource over the range and bring the chart into view */
   function showRange(r: Res, range: RangeKey) {
-    if (r === 'npu') return openRes('npu');
     const fromSheet = resOpen;
     resOpen = false;
     setMetric(r);
@@ -100,7 +100,10 @@
   let sensorOpen = $state(false);
   let sensorId = $state('');
   let thermalOpen = $state(false);
-  let thermalQ = $state('Why is it hot?');
+  /** only set by a ?q= deep link; otherwise the sheet names the symptom from the readings */
+  let thermalQ = $state<string | undefined>(undefined);
+  let smartOpen = $state(false);
+  let smartDrive = $state('');
 
   function openRes(r: Res) {
     res = r;
@@ -114,9 +117,13 @@
     sensorId = id;
     sensorOpen = true;
   }
-  function openThermal(q: string) {
+  function openThermal(q?: string) {
     thermalQ = q;
     thermalOpen = true;
+  }
+  function openSmart(mount: string) {
+    smartDrive = mount;
+    smartOpen = true;
   }
 
   // deep links (once)
@@ -133,7 +140,8 @@
     if (sh === 'cpu' || sh === 'gpu' || sh === 'mem' || sh === 'npu') openRes(sh);
     else if (sh === 'core') openCore(Math.max(0, (Number(params.core) || 1) - 1));
     else if (sh === 'sensor' && params.id) openSensor(params.id);
-    else if (sh === 'thermal') openThermal(params.q || 'Why is it hot?');
+    else if (sh === 'thermal') openThermal(params.q || undefined);
+    else if (sh === 'smart' && params.drive) openSmart(params.drive);
   }
 
   // ------------------------------------------------------------------ memory
@@ -178,7 +186,11 @@
       { title: 'Cores', value: `${info.cpu.cores ?? '–'} cores · ${info.cpu.threads} threads` },
       ...(s?.npu ? [{ title: 'NPU', value: `${s.npu.name}${s.npu.tops ? ` · ${s.npu.tops} TOPS` : ''}` }] : []),
       { title: 'Memory', value: bytes(info.memory.total, 0) },
-      ...info.gpus.map((g, i) => ({ title: info!.gpus.length > 1 ? `Graphics ${i + 1}` : 'Graphics', value: g.name + (g.vram ? ` · ${bytes(g.vram, 0)}` : '') })),
+      // video memory from the live sample (the Graphics card's figure), the static one only as a fallback
+      ...info.gpus.map((g, i) => {
+        const vram = s?.gpu[i]?.mem_total ?? g.vram;
+        return { title: info!.gpus.length > 1 ? `Graphics ${i + 1}` : 'Graphics', value: g.name + (vram ? ` · ${bytes(vram, 0)}` : '') };
+      }),
       ...(info.machine.bios ? [{ title: 'BIOS', value: info.machine.bios }] : []),
       ...(idleText ? [{ title: 'Last input', value: idleText, copy: false }] : []),
       ...(s ? [{ title: 'Up since', value: info.boot_time_ms ? new Date(info.boot_time_ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : duration(s.uptime_s), copy: false }] : []),
@@ -186,13 +198,13 @@
   });
   const aboutText = $derived(about.filter((r) => r.copy !== false).map((r) => `${r.title}: ${r.value}`).join('\n'));
 
-  /** seconds since the last keyboard/mouse input (null on Linux → row hidden) */
+  /** seconds since the last keyboard/mouse input (null on Linux → row hidden), in the app's shared
+   *  relative-time wording ("22 min. ago"); anchored to the sample's time, minute granularity */
   const idleText = $derived.by(() => {
     const i = s?.idle_s;
-    if (i == null) return '';
+    if (i == null || !s) return '';
     if (i < 60) return 'In use now';
-    // minute granularity so the row doesn't tick every sample
-    return `${duration(Math.floor(i / 60) * 60, i < 3600 ? 1 : 2)} ago`;
+    return ago(s.ts - Math.floor(i / 60) * 60e3, s.ts);
   });
 
   async function copy(label: string, v: string) {
@@ -257,7 +269,11 @@
           <Meter value={s.mem.swap_used / s.mem.swap_total} color="var(--label-3)" height={4} label="Page file used" />
         {/if}
         {#if s.top.mem.length}
-          <p class="caption">Most memory: {s.top.mem.slice(0, 3).map((p) => `${friendlyName(p.name, { short: true })} ${bytes(p.mem, 1)}`).join(' · ')}</p>
+          <!-- each app + size pair stays together; a pair that doesn't fit moves down whole -->
+          <p class="caption">
+            Most memory:
+            {#each s.top.mem.slice(0, 3) as p, i (p.pid)}<span class="pair">{friendlyName(p.name, { short: true })}&nbsp;<span class="num">{bytes(p.mem, 1)}</span>{#if i < Math.min(3, s.top.mem.length) - 1}&nbsp;·{/if}</span>{' '}{/each}
+          </p>
         {/if}
       {:else}
         <Skeleton lines={3} />
@@ -273,9 +289,9 @@
       {/if}
     </ListGroup>
 
-    <StorageCard />
+    <StorageCard onsmart={openSmart} />
 
-    <SensorsList onopen={openSensor} onwhy={openThermal} />
+    <SensorsList onopen={openSensor} onwhy={() => openThermal()} />
 
     <!-- about: every row is label / value inline (long values wrap, never ellipsize); copy is in the
          long-press (right-click) menu, like Settings › General › About -->
@@ -309,6 +325,7 @@
 <CoreSheet bind:open={coreOpen} bind:core />
 <SensorSheet bind:open={sensorOpen} id={sensorId} />
 <ThermalSheet bind:open={thermalOpen} question={thermalQ} />
+<SmartSheet bind:open={smartOpen} mount={smartDrive} />
 
 <style>
   /* App-wide metric hues the page needs beyond the shared palette (requested as shared tokens).
@@ -422,5 +439,8 @@
     margin: var(--sp-3) 0 0;
     font-size: var(--fs-footnote);
     color: var(--label-3);
+  }
+  .pair {
+    white-space: nowrap;
   }
 </style>

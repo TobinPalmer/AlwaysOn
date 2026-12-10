@@ -123,9 +123,9 @@ export function fixesFor(e: Ev): Fix[] {
     ];
   }
   if (e.source === 'miner' && /thermal/i.test(t)) {
-    const limit = Number(d.limit_c) || 83;
+    const limit = Number(d.limit_c) || 85;
     return [
-      { id: 'raise', label: `Raise thermal guard to ${limit + 2}°C`, short: `${limit + 2}°C`, icon: 'thermometer', run: act('miner.set_thermal', { limit_c: limit + 2 }, true), note: 'Fewer pauses; still well under the GPU throttle point (90°C).', done: `Thermal guard set to ${limit + 2}°C` },
+      { id: 'raise', label: `Raise thermal guard to ${limit + 2}°C`, short: `${limit + 2}°C`, icon: 'thermometer', run: act('miner.set_thermal', { limit_c: limit + 2 }, true), note: 'Fewer slowdowns. The guard still stops mining if the GPU reaches 89°C.', done: `Thermal guard set to ${limit + 2}°C` },
       { id: 'pause', label: 'Pause miner while gaming', short: 'Pause', icon: 'pause', run: act('miner.pause'), done: 'Miner paused' },
     ];
   }

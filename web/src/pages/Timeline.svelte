@@ -4,6 +4,9 @@
   Counts come from one `stats()` over the last 24 h and appear once each: the Needs-attention chip
   badge and the digest's Attention / Privacy / Sign-ins stats (tappable filters); the subtitle only
   names the window.
+  Unreviewed problems older than 24 h fade to the plain row style with an amber dot; Needs attention
+  lists them after the last 24 h (up to two weeks back) with "Mark all older as reviewed" at the end.
+  Digest bullets scroll to their row and flash it.
   Problems get deterministic quick fixes (monitor/timeline/fixes.ts — no AI needed): in the sheet,
   in the long-press menu and as the row's trailing swipe ([Reviewed] [Fix]; a full swipe runs the
   fix, or opens the sheet for hold-to-confirm ones). Rows: tap → detail sheet, swipe right → Mark
@@ -84,6 +87,18 @@
       dayError = errMsg(e);
     } finally {
       dayLoaded = true;
+    }
+  }
+
+  // unreviewed problems from before the window (two weeks back): faded rows, gathered at the end of Needs attention
+  let olderRaw = $state.raw<Ev[]>([]);
+  async function loadOlder() {
+    const t = Date.now() - DAY;
+    try {
+      const list = await getTimeline({ before: t, since: t - 13 * DAY, level: ['warning', 'error'], limit: 200 });
+      olderRaw = list.map((x) => norm(x));
+    } catch {
+      // the 24 h view works without it
     }
   }
 
@@ -168,6 +183,7 @@
 
   $effect(() => {
     void loadDay();
+    void loadOlder();
     void mutes.load();
     if (untrack(() => autoOn)) void alerts.load();
   });
@@ -184,7 +200,7 @@
   });
 
   function refresh() {
-    return Promise.all([loadDay(), loadList()]);
+    return Promise.all([loadDay(), loadOlder(), loadList()]);
   }
 
   // live: the agent emits each new entry on `timeline`
@@ -202,9 +218,16 @@
 
   // ------------------------------------------------------------------ chips
   const present = $derived(new Set([...day, ...entries].map((e) => catOf(e.source))));
+  /** unreviewed problems from before the 24 h window (events that slid out of it included) */
+  const olderAtt = $derived.by(() => {
+    const seen = new Set<string>();
+    return [...day, ...olderRaw]
+      .filter((e) => e.ts < now - DAY && !seen.has(e.id) && (seen.add(e.id), true) && needsReview(e) && !mutes.muted(e) && textMatch(e, q))
+      .sort((a, b) => b.ts - a.ts);
+  });
   const chips = $derived([
     { id: 'all', label: 'All', count: 0 },
-    ...(st.attention || filter === 'attention' ? [{ id: 'attention', label: 'Needs attention', count: st.attention }] : []),
+    ...(st.attention || olderAtt.length || filter === 'attention' ? [{ id: 'attention', label: 'Needs attention', count: st.attention }] : []),
     ...CATS.filter((c) => present.has(c.id) || filter === c.id).map((c) => ({ id: c.id, label: c.label, count: 0 })),
   ]);
 
@@ -212,8 +235,10 @@
     if (id === filter) return;
     haptic('select');
     filter = id;
-    document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest<HTMLElement>('[data-page-scroller]')?.scrollTo?.({ top: 0 });
+    stackEl?.closest<HTMLElement>('[data-page-scroller]')?.scrollTo({ top: 0 });
   }
+  /** the page's content column: its scrolling ancestor is the page scroller */
+  let stackEl = $state<HTMLElement>();
 
   // chip row: fade only the edge(s) that can still scroll; keep the selected chip in view
   let chipsEl = $state<HTMLElement>();
@@ -244,7 +269,8 @@
 
   // ------------------------------------------------------------------ visible list
   const attList = $derived(dayVis.filter((e) => needsReview(e) && textMatch(e, q)));
-  const visible = $derived(filter === 'attention' ? attList : entries.filter((e) => !mutes.muted(e)));
+  const isStale = (e: Ev) => e.ts < now - DAY;
+  const visible = $derived(filter === 'attention' ? [...attList, ...olderAtt] : entries.filter((e) => !mutes.muted(e)));
   const listLoaded = $derived(filter === 'attention' ? dayLoaded : loaded);
   const listError = $derived(filter === 'attention' ? dayError : error);
 
@@ -309,9 +335,18 @@
 
   function highlight(id: string) {
     clearTimeout(hlTimer);
-    hl = id;
-    requestAnimationFrame(() => document.getElementById(`ev-${id}`)?.scrollIntoView({ block: 'center', behavior: settings.reducedMotion ? 'auto' : 'smooth' }));
+    // clear first so tapping the same event again restarts the flash
+    hl = null;
+    requestAnimationFrame(() => {
+      hl = id;
+      document.getElementById(`ev-${id}`)?.scrollIntoView({ block: 'center', behavior: settings.reducedMotion ? 'auto' : 'smooth' });
+    });
     hlTimer = setTimeout(() => (hl = null), 2600);
+  }
+  /** digest bullet: scroll to the row and flash it; open the sheet when it isn't in the list */
+  function jumpTo(id: string) {
+    if (document.getElementById(`ev-${id}`)) highlight(id);
+    else void openEvent(id);
   }
 
   async function openEvent(id: string, explain = false) {
@@ -353,6 +388,15 @@
     const prev = reviews.markAll(Date.now(), ids);
     haptic('success');
     toast.undo(`${pl(ids.length, 'event')} marked reviewed`, () => reviews.unmark(ids, prev), { icon: 'check-circle', kind: 'success' });
+  }
+  function markOlder() {
+    const ids = olderAtt.map((e) => e.id);
+    if (!ids.length) return;
+    // with a search, only the matches; otherwise everything before the window (server-side too)
+    const prev = q ? undefined : reviews.markAll(now - DAY, ids);
+    if (q) reviews.mark(ids);
+    haptic('success');
+    toast.undo(`${pl(ids.length, 'older event')} marked reviewed`, () => reviews.unmark(ids, prev), { icon: 'check-circle', kind: 'success' });
   }
   async function mute(e: Ev) {
     try {
@@ -509,7 +553,7 @@
     {/if}
   {/snippet}
 
-  <div class="stack">
+  <div class="stack" bind:this={stackEl}>
     {#if anchor != null}
       <div class="banner surface">
         <Icon name="calendar" size={16} stroke={2.2} />
@@ -522,7 +566,7 @@
     {/if}
 
     {#if filter === 'all' && !q && anchor == null && dayLoaded && !dayError && st.events}
-      <Digest stats={st} events={dayVis} {reviewed} {aiOn} {now} morning={autoOn ? alerts.morning : null} onopen={(id) => openEvent(id)} onfilter={setFilter} onalerts={() => (alertsOpen = true)} />
+      <Digest stats={st} events={dayVis} {reviewed} {aiOn} {now} morning={autoOn ? alerts.morning : null} onjump={jumpTo} onfilter={setFilter} onalerts={() => (alertsOpen = true)} />
     {/if}
 
     {#if filter === 'privacy' && dayLoaded && anchor == null}
@@ -538,6 +582,8 @@
         </span>
         <span class="ab"><Button variant="filled" size="sm" icon="check" onclick={markAll}>Mark all reviewed</Button></span>
       </div>
+    {:else if filter === 'attention' && dayLoaded && olderAtt.length && !q}
+      <p class="sres t-secondary">Nothing new in {st.windowProse}.</p>
     {/if}
 
     {#if !listLoaded}
@@ -586,6 +632,7 @@
                   {e}
                   {now}
                   attention={needsReview(e)}
+                  stale={isStale(e)}
                   reviewed={reviewed(e)}
                   canExplain={aiOn}
                   highlight={hl === e.id}
@@ -610,6 +657,12 @@
         </section>
       {/each}
 
+      {#if filter === 'attention' && olderAtt.length}
+        <div class="olderall">
+          <Button variant="tinted" icon="check" onclick={markOlder}>Mark all older as reviewed</Button>
+          <span class="t-tertiary num">{pl(olderAtt.length, 'event')} from before {st.windowProse}</span>
+        </div>
+      {/if}
       {#if filter !== 'attention'}
         {#if more}
           <div class="older" bind:this={sentinel}>
@@ -881,6 +934,14 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  .olderall {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-3) 0 var(--sp-1, 4px);
+    font-size: var(--fs-footnote);
   }
   .end {
     text-align: center;

@@ -44,6 +44,13 @@ export interface SmartInfo {
   reallocated?: number | null;
   power_on_hours: number | null;
   model: string | null;
+  /** "NVMe" / "SATA" */
+  interface?: string | null;
+  /** host writes over the drive's life, bytes */
+  written_bytes?: number | null;
+  /** NVMe "Available Spare", % */
+  spare_pct?: number | null;
+  unsafe_shutdowns?: number | null;
 }
 
 export type GpuX = GpuInfo & { encoder_pct?: number | null; decoder_pct?: number | null };
@@ -65,7 +72,7 @@ export type SysX = Omit<SystemSample, 'cpu' | 'gpu' | 'disks' | 'top'> & {
 };
 
 /** History point plus the per-fan fields the System page asks the agent for (backend gap). */
-export type HistP = HistPointX & { fan_cpu?: number | null; fan_gpu?: number | null };
+export type HistP = HistPointX & { fan_cpu?: number | null; fan_gpu?: number | null; npu?: number | null };
 
 /** Where the agent process itself runs, separate from the PC's OS (backend gap: `/system/static`
  *  `os.runtime`). A Windows PC can run the agent natively or inside a WSL distro. */

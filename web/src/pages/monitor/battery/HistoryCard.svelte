@@ -70,11 +70,13 @@
     if (b.state === 'charging' && b.time_to_full_s) return `${target >= 100 ? 'Full' : `${target}%`} in ${hm(b.time_to_full_s * 1000)}`;
     if (!b.plugged) {
       const start = batteryStretchStart(segs);
-      if (start) return `On battery ${hm(now - start)}`;
+      if (start) return `${hm(now - start)} on battery`;
       return b.time_to_empty_s ? `${hm(b.time_to_empty_s * 1000)} left` : 'On battery';
     }
-    if (range === '7d') return t.battery > 60e3 ? `On battery ${hm(t.battery)} this week` : 'On AC all week';
-    return today.battery > 60e3 ? `On battery ${hm(today.battery)} today` : 'On AC all day';
+    // from the same sessions the chart and the totals row show, over the selected range
+    if (t.battery < 60e3) return range === '7d' ? 'On AC all week' : 'On AC all day';
+    const when = range === '7d' ? 'this week' : today.battery >= t.battery - 60e3 ? 'today' : 'in 24 h';
+    return `${hm(t.battery)} on battery ${when}`;
   });
 
   const title = $derived(range === '24h' ? 'Last 24 hours' : 'Last 7 days');

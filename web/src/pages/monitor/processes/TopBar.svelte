@@ -1,7 +1,8 @@
 <!--
   "Top consumers" card: the three busiest apps by the current sort metric (CPU, or memory / GPU /
   disk when sorted by those) as one stacked bar against the machine total, with an "Other" slice
-  and a one-row legend of equal-width items (value over short name). Segment colours are clearly
+  and a one-row legend (value over short name) whose items size to their content, so "rust-analyzer"
+  never truncates next to three short names. Segment colours are clearly
   different hues whatever the accent. Below it, Headline compares apps with their own baselines
   ("Chrome is using 4× its usual CPU…" + Ask why / End, or "Everything looks normal").
   Segments animate width via transform (scaleX).
@@ -14,7 +15,7 @@
   import type { AskContext } from '$lib/core/ai';
   import Headline from './Headline.svelte';
   import { friendlyName } from './signatures';
-  import { memParts, memShort, pctShort, rateLong, sortValue, type Anomaly, type Row, type SortKey } from './model';
+  import { memParts, memShort, pctShort, rateLong, type Anomaly, type Row, type SortKey } from './model';
 
   interface Props {
     /** per-app rows (already grouped by executable) */
@@ -51,21 +52,23 @@
 
   const fmt = (v: number) => (metric === 'mem' ? memShort(v) : metric === 'disk' ? rateLong(v) : pctShort(v));
 
+  /** the raw value (the list's sortValue rounds to display precision; the bar wants exact sums) */
+  const val = (r: Row) => (metric === 'mem' ? r.mem : metric === 'gpu' ? (r.gpu ?? 0) : metric === 'disk' ? (r.disk ?? 0) : r.cpu);
   const top = $derived(
     apps
-      .filter((r) => sortValue(r, metric) > 0)
+      .filter((r) => val(r) > 0)
       .slice()
-      .sort((a, b) => sortValue(b, metric) - sortValue(a, metric))
+      .sort((a, b) => val(b) - val(a))
       .slice(0, 3),
   );
-  const sumAll = $derived(apps.reduce((a, r) => a + sortValue(r, metric), 0));
-  const topSum = $derived(top.reduce((a, r) => a + sortValue(r, metric), 0));
+  const sumAll = $derived(apps.reduce((a, r) => a + val(r), 0));
+  const topSum = $derived(top.reduce((a, r) => a + val(r), 0));
   const usedV = $derived(Math.max(used ?? sumAll, topSum));
   const scaleV = $derived(Math.max(scale ?? usedV, usedV, 1e-9));
   const other = $derived(Math.max(0, usedV - topSum));
 
   const segs = $derived([
-    ...top.map((r, i) => ({ key: r.key, label: friendlyName(r.name, { description: r.desc, short: true }), row: r as Row | null, v: sortValue(r, metric), color: COLORS[i] })),
+    ...top.map((r, i) => ({ key: r.key, label: friendlyName(r.name, { description: r.desc, short: true }), row: r as Row | null, v: val(r), color: COLORS[i] })),
     { key: '_other', label: 'Other', row: null as Row | null, v: other, color: 'var(--label-4)' },
   ]);
   // cumulative offsets so each segment is a scaled, translated block (transform-only animation)
@@ -102,7 +105,7 @@
         <span class="seg" style="background:{s.color};transform:translateX({s.x * 100}%) scaleX({s.w})"></span>
       {/each}
     </div>
-    <ul class="legend">
+    <ul class="legend" style="--n:{segs.filter((s) => s.key !== '_other' || s.v > 0).length}">
       {#each segs as s (s.key)}
         {#if s.key !== '_other' || s.v > 0}
           <li>
@@ -165,14 +168,16 @@
     transition: transform 600ms var(--ease-out);
     box-shadow: inset -1.5px 0 0 var(--surface);
   }
-  /* one row of equal-width items; wraps to a second row only on very narrow screens */
+  /* one row; each item takes its natural width (spread edge to edge) and only shrinks, with an
+     ellipsis, when four long names genuinely can't fit */
   .legend {
     list-style: none;
     margin: var(--sp-2) 0 0;
     padding: 0;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
-    gap: 0 var(--sp-2);
+    grid-template-columns: repeat(var(--n), minmax(0, auto));
+    justify-content: space-between;
+    gap: 0 var(--sp-3);
   }
   .legend li {
     min-width: 0;

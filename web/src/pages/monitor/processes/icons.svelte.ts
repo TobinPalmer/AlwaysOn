@@ -1,16 +1,20 @@
-// Real app icons for process rows (backend gap):
-//   GET /processes/icons?names=chrome.exe,code.exe
+// Real app icons for process rows (docs/API.md, capability `process_icons`):
+//   GET /processes/icons?names=chrome.exe,code.exe      (at most 64 names per call)
 //     → { icons: { "chrome.exe": "data:image/png;base64,…", "svchost.exe": null } }
-// Keys are lower-case exe names; values are small (32–64 px) PNG/SVG data: URLs, or null when the exe
-// has no icon. One batched request per burst of newly visible rows; hits are cached in localStorage
-// so icons are there instantly on the next visit. A list entry's own `icon` field wins if the agent
-// ever sends one inline. 404/501 → stop asking for the session (rows keep their glyph / monogram).
+// Keys are the lower-case names as requested; values are PNG data: URLs, or null when the exe has
+// no icon (or isn't running). One batched request per burst of newly visible rows; hits are cached
+// in localStorage so icons are there instantly on the next visit. A list entry's own `icon` field
+// wins if the agent ever sends one inline. 404/405/501 (501 = not Windows) → stop asking for the
+// session (rows keep their glyph / monogram). GET /processes/icon?exe= needs the bearer header, so
+// it can't back an <img>; it isn't used.
 
 import { SvelteMap } from 'svelte/reactivity';
 import { api, ApiError } from '$lib/core/api';
 
 const KEY = 'ao.monitor.processes.icons';
 const MAX = 96;
+/** the agent's per-request cap */
+const BATCH = 64;
 
 let supported = true;
 const queue = new Set<string>();
@@ -39,7 +43,7 @@ function persist() {
 
 async function flush() {
   timer = null;
-  const names = [...queue].slice(0, 40);
+  const names = [...queue].slice(0, BATCH);
   for (const n of names) {
     queue.delete(n);
     inflight.add(n);
@@ -54,7 +58,7 @@ async function flush() {
     }
     persist();
   } catch (e) {
-    if (e instanceof ApiError && (e.unsupported || e.status === 404 || e.status === 405)) supported = false;
+    if (e instanceof ApiError && (e.unsupported || e.status === 404 || e.status === 405 || e.status === 501)) supported = false;
     // offline / transient: forget these so a later render asks again
   } finally {
     for (const n of names) inflight.delete(n);
@@ -71,7 +75,8 @@ export function appIcon(name: string, opts: { inline?: string | null; load?: boo
   const k = name.toLowerCase();
   const v = cache.get(k);
   if (v !== undefined) return v;
-  if (opts.load !== false && supported && !queue.has(k) && !inflight.has(k)) {
+  // the query is comma-separated: a name with a comma can't be asked for (and never has an icon)
+  if (opts.load !== false && supported && !k.includes(',') && !queue.has(k) && !inflight.has(k)) {
     queue.add(k);
     timer ??= setTimeout(flush, 60);
   }

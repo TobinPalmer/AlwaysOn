@@ -60,9 +60,9 @@ function seedTimeline(): Raw[] {
     e(47, 'processes', 'info', 'Ended chrome.exe from iPhone', '3 processes', { device: 'iPhone' }),
     e(52, 'auth', 'success', 'iPhone connected', 'Tailscale · 100.88.12.4', { device: 'iPhone' }),
     e(66, 'ai', 'warning', 'Unusual CPU use', 'rust-analyzer.exe held 38% CPU for 6 min while you were away', { data: { process: 'rust-analyzer.exe', cpu: 38 } }),
-    e(118, 'miner', 'success', 'Miner started', 'Pearl · RTX 4070 Laptop · 28.4 MH/s'),
+    e(312, 'miner', 'success', 'Miner started', 'Pearl · RTX 5080 Laptop GPU · 28.4 MH/s'),
     e(124, 'battery', 'info', 'Charge limit set to 80%', 'ASUS battery care · from Control Center', { data: { limit: 80 } }),
-    e(170, 'miner', 'warning', 'Miner paused by thermal guard', 'GPU reached 83°C — resumed at 74°C after 3 min', { data: { gpu_temp_c: 83, limit_c: 83, paused_s: 180 } }),
+    e(170, 'miner', 'warning', 'Miner slowed by thermal guard', 'GPU touched 86°C · hashrate trimmed for 13 min', { data: { gpu_temp_c: 86, limit_c: 85, reduced_s: 780 } }),
     e(173, 'perf', 'warning', 'CPU is thermal throttling', '97°C package · clocks held at 2.1 GHz for 4 min', { data: { cpu_temp_c: 97, clock_ghz: 2.1, duration_s: 240 } }),
     e(176, 'processes', 'info', 'Cyberpunk 2077 started', 'Steam · GPU load 98%'),
     e(240, 'perf', 'info', 'Performance mode → Balanced'),
@@ -70,13 +70,13 @@ function seedTimeline(): Raw[] {
     e(318, 'files', 'success', 'Received 3 files from iPhone', 'IMG_2214.HEIC, IMG_2215.HEIC, Receipt.pdf → Downloads', { device: 'iPhone' }),
     e(352, 'system', 'warning', 'Disk almost full', 'C: · 18.4 GB free of 953 GB', { data: { drive: 'C:', free_gb: 18.4, total_gb: 953 } }),
     e(380, 'power', 'info', 'Woke from sleep', 'Lid opened · slept 7 h 12 min'),
-    e(381, 'network', 'success', 'Wi-Fi reconnected', 'Lighthouse 5G · 6 GHz'),
+    e(381, 'network', 'success', 'Wi-Fi reconnected', 'Lighthouse 5G · 5 GHz'),
     e(822, 'power', 'info', 'Went to sleep', 'Lid closed'),
     e(850, 'miner', 'info', 'Miner stopped', 'Session 4 h 06 min · 0.18 PRL'),
     e(910, 'camera', 'warning', 'Camera accessed while locked', 'Snapshot from MacBook Air', { device: 'MacBook Air', data: { duration_s: 2, locked: true } }),
     e(1010, 'agent', 'success', 'Agent updated to 0.9.2', 'Restarted in 1.8 s'),
     e(1096, 'reliability', 'error', 'Restarted after a blue screen', 'DRIVER_IRQL_NOT_LESS_OR_EQUAL · nvlddmkm.sys', {
-      data: { stop_code: '0x000000D1', module: 'nvlddmkm.sys', module_vendor: 'NVIDIA', driver: '566.14', dump: 'C:\\Windows\\Minidump\\120925-11250-01.dmp' },
+      data: { stop_code: '0x000000D1', module: 'nvlddmkm.sys', module_vendor: 'NVIDIA', driver: '576.88', dump: 'C:\\Windows\\Minidump\\120925-11250-01.dmp' },
     }),
     e(1180, 'auth', 'error', 'Pairing code rejected', '3 wrong attempts from 192.168.1.77 · locked for 10 min', { device: '192.168.1.77', data: { attempts: 3 } }),
     e(1290, 'mic', 'info', 'Microphone streamed to iPhone', '2 min', { device: 'iPhone', data: { duration_s: 120, locked: false } }),
@@ -86,7 +86,7 @@ function seedTimeline(): Raw[] {
     e(1700, 'reliability', 'warning', 'File Explorer stopped responding', 'explorer.exe · restarted automatically', { data: { module: 'shell32.dll' } }),
     e(1760, 'ai', 'info', 'Fan curve suggested', 'Quieter CPU curve for Balanced · applied'),
     e(1905, 'perf', 'info', 'Performance mode → Turbo', 'From Control Center'),
-    e(1990, 'miner', 'error', 'Miner crashed', 'pearl-miner.exe exited with 0xC0000005 · auto-restart is off', { data: { exit_code: '0xC0000005', process: 'pearl-miner.exe' } }),
+    e(1990, 'miner', 'error', 'Miner crashed', 'bzminer.exe exited with 0xC0000005 · auto-restart is off', { data: { exit_code: '0xC0000005', process: 'bzminer.exe' } }),
     e(2040, 'miner', 'success', 'Miner started', 'Scheduled · idle for 20 min'),
     e(2220, 'battery', 'warning', 'Battery below 20%', 'Unplugged · about 35 min left'),
     e(2232, 'power', 'success', 'Charger connected', '240 W · ASUS'),
@@ -109,14 +109,14 @@ function history(before: number): Raw[] {
     ['power', 'info', 'Woke from sleep', 'Lid opened'],
     ['packages', 'info', 'Updates available', 'winget 3 · npm 2'],
     ['packages', 'success', 'Upgraded 2 packages', 'winget · Firefox, VS Code'],
-    ['network', 'success', 'Wi-Fi reconnected', 'Lighthouse 5G · 6 GHz'],
+    ['network', 'success', 'Wi-Fi reconnected', 'Lighthouse 5G · 5 GHz'],
     ['camera', 'info', 'Camera viewed from iPhone', 'Live view · 40 s', { device: 'iPhone', data: { duration_s: 40, locked: false } }],
     ['auth', 'success', 'iPhone connected', 'Tailscale · 100.88.12.4', { device: 'iPhone' }],
     ['processes', 'info', 'Ended Teams from iPhone', '4 processes', { device: 'iPhone' }],
     ['ai', 'info', 'Briefing refreshed', 'gemini-3-flash · 1.2 s'],
     ['perf', 'info', 'Performance mode → Silent', 'On battery'],
     ['files', 'success', 'Received 2 files from iPhone', 'IMG_1980.HEIC, IMG_1981.HEIC → Downloads', { device: 'iPhone' }],
-    ['miner', 'warning', 'Miner paused by thermal guard', 'GPU reached 83°C — resumed after 2 min'],
+    ['miner', 'warning', 'Miner slowed by thermal guard', 'GPU touched 85°C · hashrate trimmed for 6 min'],
     ['network', 'warning', 'Internet connection lost', 'Back after 31 s'],
     ['battery', 'warning', 'Battery below 20%', 'Unplugged · about 40 min left'],
   ];
@@ -224,7 +224,7 @@ function digestFrom(c: Ctx): string {
   const upd = find(/updates? available/i, 'packages');
   if (bsod) picks.push(`- **Blue screen** last night — the NVIDIA driver (nvlddmkm.sys) crashed; a driver update usually fixes it. [[${bsod.id}]]`);
   if (locked) picks.push(`- **Camera** took a snapshot from your MacBook Air while the PC was locked. [[${locked.id}]]`);
-  if (thermal && picks.length < 3) picks.push(`- **Miner** paused once when the GPU hit 83°C during a game, then resumed on its own. [[${thermal.id}]]`);
+  if (thermal && picks.length < 3) picks.push(`- **Miner** slowed for 13 min when the GPU touched 86°C during a game, then recovered on its own. [[${thermal.id}]]`);
   if (cpu && picks.length < 3) picks.push(`- **rust-analyzer** held 38% CPU while you were away. [[${cpu.id}]]`);
   if (upd && picks.length < 3) picks.push(`- **11 updates** are waiting, including a Windows update. [[${upd.id}]]`);
   for (const e of es) {
@@ -271,14 +271,14 @@ function explain(c: ExplainCtx): { text: string; actions: Proposal[] } {
     const gap = mins(game?.ts, e.ts);
     return {
       text: [
-        `The **thermal guard paused the miner because the GPU hit 83°C**${game ? ` ${gap} min after **${(game.title ?? '').replace(/ started$/, '')}** launched` : ''} — the game and the miner were both pushing the GPU at once.`,
+        `The **thermal guard trimmed the miner's hashrate because the GPU touched 86°C**${game ? ` ${gap} min after **${(game.title ?? '').replace(/ started$/, '')}** launched` : ''} — the game and the miner were both pushing the GPU at once.`,
         '',
-        `It cooled to 74°C and the miner **resumed on its own after 3 min**.${gpuNow != null ? ` The GPU is at ${gpuNow}°C right now.` : ''} Nothing is wrong; 83°C is the guard's default and the GPU itself only throttles at 90°C.`,
+        `It dropped back under 80°C and the miner **returned to full speed on its own after 13 min**.${gpuNow != null ? ` The GPU is at ${gpuNow}°C right now.` : ''} Nothing is wrong; the guard starts easing off at 85°C and only stops mining at 89°C.`,
         '',
-        'If the pauses bother you, raise the guard a little or let the miner sit out while you play.',
+        'If the slowdowns bother you, raise the guard a little or let the miner sit out while you play.',
       ].join('\n'),
       actions: [
-        proposal('miner.set_thermal', 'Raise thermal guard to 85°C', { limit_c: 85 }, 'Fewer pauses; still 5° under the GPU throttle point.'),
+        proposal('miner.set_thermal', 'Raise thermal guard to 87°C', { limit_c: 87 }, 'Fewer slowdowns; mining still stops at 89°C.'),
         proposal('miner.pause', 'Pause miner while gaming', {}, 'Frees the GPU now; resume it from Miner later.'),
       ],
     };

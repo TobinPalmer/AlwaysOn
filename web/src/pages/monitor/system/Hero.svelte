@@ -1,8 +1,8 @@
 <!--
   "Right now": a ring per resource (CPU · GPU · Memory · NPU), each in its own app-wide colour.
-  Tap a ring → the history chart switches to it and scrolls into view. Hold → a menu titled with the
-  top consumers: Last hour / Last 24 hours (sets the range + metric and scrolls to the chart) or the
-  top-consumers sheet. The NPU has no history series, so holding it opens its sheet directly.
+  Tap a ring (or its caption) → the history chart switches to that metric and scrolls into view; the
+  active ring wears a bar in its colour. Hold → a menu titled with the top consumers: Last hour /
+  Last 24 hours (sets the range + metric and scrolls to the chart) or the details sheet.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
@@ -42,7 +42,7 @@
   const menu = (id: Res): MenuItem[] => [
     { label: 'Last hour', icon: 'history', run: () => onrange(id, '1h') },
     { label: 'Last 24 hours', icon: 'chart', run: () => onrange(id, '24h') },
-    { label: 'Top consumers', icon: 'apps', run: () => onopen(id) },
+    { label: id === 'npu' ? 'Details' : 'Top consumers', icon: id === 'npu' ? 'info' : 'apps', run: () => onopen(id) },
   ];
 
   const s = $derived(snap.s);
@@ -78,9 +78,8 @@
             class="ringbtn"
             haptic="select"
             pressed={selected === r.id}
-            label="{RES_LABEL[r.id]} {r.value}%{r.hint ? `, ${r.hint}` : ''}. {r.id === 'npu' ? 'Tap or hold for details.' : 'Tap to chart, hold for the last hour and top processes.'}"
+            label="{RES_LABEL[r.id]} {r.value}%{r.hint ? `, ${r.hint}` : ''}. Shows its history chart."
             onclick={() => onpick(r.id)}
-            onlongpress={r.id === 'npu' ? () => onopen(r.id) : undefined}
           >
             <Ring value={r.value / 100} {size} stroke={size > 80 ? 9 : 8} color={COLOR[r.id]}>
               <span class="val metric" style="font-size:{size > 80 ? 'var(--fs-title3)' : 'var(--fs-headline)'}"><NumberRoll value={r.value} />%</span>
@@ -90,11 +89,7 @@
             <span class="sel" class:on={selected === r.id} style="background:{COLOR[r.id]}" aria-hidden="true"></span>
           </Pressable>
         {/snippet}
-        {#if r.id === 'npu'}
-          {@render ring()}
-        {:else}
-          <ContextMenu items={menu(r.id)} title={topLine(r.id)}>{@render ring()}</ContextMenu>
-        {/if}
+        <ContextMenu items={menu(r.id)} title={topLine(r.id)}>{@render ring()}</ContextMenu>
       {/each}
     </div>
     <div class="strip">
@@ -156,12 +151,12 @@
     transition: color 300ms;
   }
   .sel {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    margin-top: 2px;
+    width: 18px;
+    height: 3px;
+    border-radius: 2px;
+    margin-top: 3px;
     opacity: 0;
-    transform: scale(0.4);
+    transform: scaleX(0.3);
     transition:
       opacity 200ms,
       transform 260ms var(--ease-out);

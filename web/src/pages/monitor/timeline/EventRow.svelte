@@ -4,8 +4,9 @@
   fix (the page opens the sheet instead for hold-to-confirm fixes); rows without one keep the
   full-swipe Explain. The parent owns which row is open (one at a time). Long-press / right-click
   opens the context menu; tap opens the detail sheet (or closes an open row). Routine rows use a
-  regular-weight title, unreviewed problems a semibold one; details are one line (full text in the
-  sheet). Only transform/opacity animate.
+  regular-weight title, unreviewed problems a semibold one. Unreviewed problems older than 24 h
+  (`stale`) drop back to the plain style with a small amber dot on the icon. Details wrap to two
+  lines at word boundaries (full text in the sheet). Only transform/opacity animate.
 -->
 <script lang="ts">
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
@@ -22,6 +23,8 @@
     now: number;
     /** warning/error not yet reviewed */
     attention: boolean;
+    /** unreviewed but older than the 24 h window: plain style + amber dot */
+    stale?: boolean;
     reviewed: boolean;
     canExplain: boolean;
     highlight?: boolean;
@@ -45,6 +48,7 @@
     e,
     now,
     attention,
+    stale = false,
     reviewed,
     canExplain,
     highlight = false,
@@ -242,7 +246,8 @@
     <div
       class="front lv-{e.level}"
       class:dragging
-      class:att={attention}
+      class:att={attention && !stale}
+      class:stale={attention && stale}
       class:reviewed={reviewed && e.level !== 'info' && e.level !== 'success'}
       style="transform:translate3d({x}px,0,0)"
       role="button"
@@ -258,9 +263,10 @@
       {#if !(first && last)}<span class="rl" class:first class:last aria-hidden="true"></span>{/if}
       {#if !first}<span class="sep" aria-hidden="true"></span>{/if}
       <span class="rail" aria-hidden="true">
-        <span class="dot tint-{reviewed && e.tint !== 'neutral' && (e.level === 'warning' || e.level === 'error') ? 'neutral' : e.tint}">
+        <span class="dot tint-{(reviewed || (attention && stale)) && e.tint !== 'neutral' && (e.level === 'warning' || e.level === 'error') ? 'neutral' : e.tint}">
           <Icon name={e.icon} size={16} stroke={2} />
         </span>
+        {#if attention && stale}<span class="pip"></span>{/if}
       </span>
       <span class="main">
         <span class="top">
@@ -536,6 +542,21 @@
   .rv {
     color: var(--label-3);
   }
+  /* older than a day and still unreviewed: plain text, the amber pip carries the state */
+  .front.stale .lvl {
+    color: var(--label-3);
+    font-weight: inherit;
+  }
+  .pip {
+    position: absolute;
+    top: 1px;
+    right: -2px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--warn);
+    box-shadow: 0 0 0 2px var(--surface);
+  }
   .rv :global(svg) {
     vertical-align: -1px;
   }
@@ -564,10 +585,10 @@
   .reviewed .title {
     color: var(--label-2);
   }
-  /* one line: device token + detail, ellipsised (the sheet has the full text) */
+  /* device token + detail; the detail wraps at word boundaries to two lines (the sheet has the rest) */
   .sub {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     min-width: 0;
   }
@@ -577,9 +598,13 @@
     font-size: var(--fs-subhead);
     line-height: 1.35;
     color: var(--label-2);
-    white-space: nowrap;
+    text-wrap: pretty;
+    overflow-wrap: break-word;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
   /* device attribution token: never shrinks below its content (the detail text gives way first);
      only an extremely long name is capped, and then the name itself ellipsizes */
@@ -587,7 +612,7 @@
     flex: 0 0 auto;
     max-width: 72%;
     overflow: hidden;
-    align-self: center;
+    align-self: flex-start;
     display: inline-flex;
     align-items: center;
     gap: 4px;

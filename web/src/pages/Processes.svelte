@@ -1,9 +1,9 @@
 <!--
   Processes: what's running on the PC, live (3 s poll while visible).
   - Rows hold still while you touch or scroll the list (until 2 s after idle), while a row is swiped
-    open, and while a sheet or menu is up; otherwise a row only moves when it beats its neighbour by
-    more than 15 %, and any order that has stayed out of strict sort for 2 s snaps (with FLIP) to the
-    strict order, so the list at rest is always sorted. Values roll in place.
+    open, and while a sheet or menu is up; for 2 s after that a row only moves when it clearly beats
+    its neighbour, then one strict re-sort (with FLIP) runs and every later sample re-sorts strictly,
+    so the list at rest is always sorted (idle rows last). Values roll in place.
   - Header pull-down (…): sort by CPU / Memory / GPU / Disk / Name, group by app, show system processes.
   - Header pull-down also links Startup apps (processes/startup).
   - Top consumers card: the 3 busiest apps as a stacked bar, then a verdict against each app's own
@@ -117,6 +117,8 @@
       ...r,
       priority: o.priority ?? r.priority,
       suspended: o.suspended ?? r.suspended,
+      // a suspend / resume from here is the user's, whatever Windows had done before
+      winSuspended: o.suspended != null ? false : r.winSuspended,
       eco: o.eco ?? r.eco,
       cpu: o.suspended ? 0 : r.cpu,
     };
@@ -288,11 +290,13 @@
     if (!openKey && !detailOpen && !sheetOpen && !menuOpen) idle(700);
   });
 
-  // Hysteresis is only a short-term damper: once the visible order has disagreed with a strict sort
-  // for SETTLE_MS (and nothing is being touched), snap to the strict order so the list at rest is
-  // always truly sorted. `animate:flip` on the rows makes that final re-sort glide.
+  // Rows hold still while you interact (frozen). For SETTLE_MS after that, hysteresis damps the
+  // reshuffle (a row only moves when it clearly beats its neighbour); after that one strict re-sort
+  // runs, and from then on every new sample re-sorts strictly, so the list at rest is always truly
+  // sorted. `animate:flip` on the rows makes each re-sort glide.
   const SETTLE_MS = 2000;
-  let dirtySince = 0;
+  /** the last moment the list was held (touch, scroll, sheet, menu) */
+  let activeAt = 0;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   const sameOrder = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((k, i) => k === b[i]);
   $effect(() => () => clearTimeout(settleTimer));
@@ -302,39 +306,34 @@
     void thaw;
     const cfg = `${sort}|${grouped}|${showSystem}|${q}`;
     const order = untrack(() => current);
+    const strict = reorder([], m, sort, false);
     if (cfg !== lastCfg) {
       // the user changed what's listed: plain sort, no hysteresis, no freeze
       lastCfg = cfg;
-      dirtySince = 0;
-      current = reorder([], m, sort, false);
+      current = strict;
       return;
     }
-    const strict = reorder([], m, sort, false);
     const now = Date.now();
     if (frozen()) {
       // hold every row where it is; drop the ones that exited, append newcomers
+      activeAt = Math.max(now, idleUntil);
       const keep = order.filter((k) => m.has(k));
       const seen = new Set(keep);
       const fresh = reorder([], new Map([...m].filter(([k]) => !seen.has(k))), sort, false);
       if (fresh.length || keep.length !== order.length) current = [...keep, ...fresh];
-      if (!dirtySince && !sameOrder(current, strict)) dirtySince = now;
       return;
     }
-    const next = reorder(order, m, sort, true);
-    if (sameOrder(next, strict)) {
-      dirtySince = 0;
-    } else {
-      if (!dirtySince) dirtySince = now;
-      if (now - dirtySince >= SETTLE_MS) {
-        dirtySince = 0;
-        if (!sameOrder(order, strict)) current = strict;
-        return;
-      }
-      // re-check when the 2 s are up even if no new sample arrives in between
+    const settleAt = Math.max(activeAt, idleUntil) + SETTLE_MS;
+    if (now < settleAt) {
+      // just let go: damped moves only, then the strict pass when SETTLE_MS is up (even with no new sample)
+      const next = reorder(order, m, sort, true);
+      if (!sameOrder(next, order)) current = next;
       clearTimeout(settleTimer);
-      settleTimer = setTimeout(() => thaw++, dirtySince + SETTLE_MS - now + 30);
+      if (!sameOrder(next, strict)) settleTimer = setTimeout(() => thaw++, settleAt - now + 30);
+      return;
     }
-    if (!sameOrder(next, order)) current = next;
+    // at rest: strictly sorted, every time
+    if (!sameOrder(order, strict)) current = strict;
   });
 
   let showAll = $state(false);
@@ -601,7 +600,8 @@
       { label: 'Details', icon: 'info', run: () => openDetail(r) },
       { label: 'What is this?', icon: 'sparkle', run: () => openDetail(r, true) },
     ];
-    if (!r.prot && caps.suspend) items.push(r.suspended ? { label: 'Resume', icon: 'play', run: () => suspend(r, false) } : { label: 'Suspend', icon: 'pause', run: () => suspend(r, true) });
+    // Windows parks Store apps (Start, Search…) itself: no Suspend / Resume for those
+    if (!r.prot && caps.suspend && !r.winSuspended) items.push(r.suspended ? { label: 'Resume', icon: 'play', run: () => suspend(r, false) } : { label: 'Suspend', icon: 'pause', run: () => suspend(r, true) });
     if (!r.prot && caps.efficiency) items.push({ label: r.eco ? 'Turn off efficiency mode' : 'Efficiency mode', icon: 'leaf', checked: !!r.eco, run: () => setEfficiency(r, !r.eco) });
     if (!r.prot && caps.priority) items.push({ label: 'Change priority…', icon: 'sliders', run: () => askPriority(r) });
     if (r.exe) items.push({ label: 'Open file location', icon: 'folder', run: () => reveal(r) });
@@ -889,7 +889,7 @@
     flex: 1;
     min-width: 0;
     display: flex;
-    gap: 6px;
+    gap: 12px;
   }
   .chrow > span {
     display: flex;

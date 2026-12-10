@@ -2,8 +2,8 @@
   Live latency strip: one bar per reply, newest at the right edge. While it warms up the strip
   only holds the samples collected so far (at least 10 slots; bars narrow as replies arrive instead
   of sitting on a mostly blank 30-slot track), then settles at `slots` bars and slides left as new replies arrive.
-  Bars are reply times (coloured by latency), lost packets show a red tick, the dashed line is
-  jitter (change from the previous reply).
+  Bars are reply times (coloured by latency), lost packets show a red tick. Jitter (change from the
+  previous reply) is a separate thin grey band underneath, so it never covers the bars.
     <LatencyStrip samples={[{ ms: 12 }, { ms: null }]} slots={30} />
 -->
 <script lang="ts">
@@ -34,22 +34,22 @@
     for (const t of [10, 20, 30, 40, 60, 80, 100, 150, 200, 300, 500, 1000, 2000]) if (m <= t) return t;
     return Math.ceil(m / 1000) * 1000;
   });
-  const jitter = $derived.by(() => {
-    const pts: string[] = [];
+  /** |Δ| from the previous reply, per cell (null for blanks, losses and the first reply) */
+  const jit = $derived.by(() => {
     let prev: number | null = null;
-    vals.forEach((s, i) => {
-      if (s.ms == null) return;
-      if (prev != null) {
-        const j = Math.abs(s.ms - prev);
-        pts.push(`${((pad + i + 0.5) / n) * 100},${100 - Math.min(1, j / top) * 100}`);
-      }
-      prev = s.ms;
+    return cells.map((c) => {
+      const ms = c.s?.ms ?? null;
+      const j = ms != null && prev != null ? Math.abs(ms - prev) : null;
+      if (ms != null) prev = ms;
+      return { key: c.key, j };
     });
-    return pts.join(' ');
   });
+  const jtop = $derived(Math.max(4, ...jit.map((x) => x.j ?? 0)));
+  const showJit = $derived(jit.some((x) => x.j != null));
 </script>
 
-<div class="strip" style="--h:{height}px" role="img" aria-label="Latency over the last {vals.length} seconds">
+<div class="wrap" role="img" aria-label="Latency of the last {vals.length} replies">
+<div class="strip" style="--h:{height}px">
   <div class="plot">
     <span class="grid" style="bottom:50%"></span>
     {#each cells as c (c.key)}
@@ -61,17 +61,25 @@
         {/if}
       </span>
     {/each}
-    {#if jitter}
-      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        <polyline points={jitter} fill="none" stroke="var(--label)" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
-      </svg>
-    {/if}
   </div>
   <div class="axis num" aria-hidden="true">
     <span>{top} ms</span>
     <span>{top / 2}</span>
     <span>0</span>
   </div>
+</div>
+{#if showJit}
+  <div class="jrow" aria-hidden="true">
+    <div class="jplot">
+      {#each jit as x (x.key)}
+        <span class="jslot" animate:flip={{ duration: reduce ? 0 : 320 }}>
+          {#if x.j != null}<span class="jbar" style="transform:scaleY({Math.max(0.12, Math.min(1, x.j / jtop))})"></span>{/if}
+        </span>
+      {/each}
+    </div>
+    <span class="jax num">±{Math.round(jtop)}</span>
+  </div>
+{/if}
 </div>
 
 <style>
@@ -130,13 +138,47 @@
       transition: none;
     }
   }
-  svg {
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .jrow {
+    display: flex;
+    gap: 6px;
+    height: 10px;
+  }
+  .jplot {
+    flex: 1;
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .jslot {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+  }
+  .jbar {
     position: absolute;
     inset: 0;
-    width: 100%;
-    height: 100%;
-    overflow: visible;
-    pointer-events: none;
+    border-radius: 1px;
+    background: var(--label-3);
+    opacity: 0.7;
+    transform-origin: top;
+    transition: transform 360ms var(--spring-snappy);
+  }
+  .jax {
+    min-width: 34px;
+    text-align: right;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+    line-height: 10px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .jbar {
+      transition: none;
+    }
   }
   .axis {
     display: flex;

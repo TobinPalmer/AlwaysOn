@@ -1,8 +1,9 @@
 <!--
   Daily digest: the page's counts (one source, passed in) + an AI summary constrained to them.
   The three stats (Attention · Privacy · Sign-ins) are one-line, tappable filters with a pressed state.
-  Clamped to a 2-line summary and 3 bullets (each links to the event it mentions) with Show more;
-  the caret sits inline after the last word. After the first full view of the day it collapses to a
+  Clamped to a 2-line summary and 3 bullets with Show more; tapping a bullet scrolls to the event it
+  mentions and flashes it (the page falls back to its sheet). While streaming, the only progress
+  cue is the caret inline after the last word (no "Writing…" label over text that's already there). After the first full view of the day it collapses to a
   single line (persisted), so the events stay above the fold.
 -->
 <script module lang="ts">
@@ -34,12 +35,13 @@
     now: number;
     /** morning digest automation is on */
     morning: boolean | null;
-    onopen: (id: string) => void;
+    /** a bullet was tapped: scroll to that event's row and highlight it */
+    onjump: (id: string) => void;
     /** a stat was tapped: apply that filter (the page fires the selection haptic) */
     onfilter: (id: 'attention' | 'privacy' | 'access') => void;
     onalerts: () => void;
   }
-  let { stats, events, reviewed, aiOn, now, morning, onopen, onfilter, onalerts }: Props = $props();
+  let { stats, events, reviewed, aiOn, now, morning, onjump, onfilter, onalerts }: Props = $props();
 
   type Cache = { day: string; key: string; text: string; at: number };
   const cachePref = pref<Cache | null>('timeline.digest', null);
@@ -179,7 +181,6 @@
     more = !more;
   }
 
-  const meta = $derived(ai.running ? 'Writing…' : stats.window);
 </script>
 
 {#snippet toks(list: Tok[], caret: boolean)}{#each list as k, i (i)}{#if k.b}<strong>{k.t}</strong>{:else}{k.t}{/if}{/each}{#if caret}<span class="caret" aria-hidden="true"></span>{/if}{/snippet}
@@ -194,7 +195,7 @@
     <Icon name="chevron-down" size={16} stroke={2.2} />
   </button>
 {:else}
-  <Card title={aiOn ? 'Daily digest' : stats.window} icon={aiOn ? 'sparkle' : 'timeline'} {meta}>
+  <Card title={aiOn ? 'Daily digest' : stats.window} icon={aiOn ? 'sparkle' : 'timeline'} meta={aiOn ? stats.window : undefined}>
     {#snippet accessory()}
       {#if aiOn && ai.finishedAt && !ai.typing}
         <Button variant="plain" size="sm" round icon="refresh" label="Write a new digest" onclick={() => run(true)} />
@@ -234,10 +235,10 @@
                 {@const last = i === shownBullets.length - 1}
                 <li>
                   {#if b.ref}
-                    <button class="bl" onclick={() => (haptic('tick'), onopen(b.ref!))}>
+                    <button class="bl" onclick={() => (haptic('tick'), onjump(b.ref!))}>
                       <span class="bd" aria-hidden="true"></span>
                       <span class="bt" class:clamp={!more}>{@render toks(b.toks, last && caretAt === 'bullet')}</span>
-                      <span class="bc" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+                      <span class="bc" aria-hidden="true"><Icon name="arrow-down" size={14} stroke={2.4} /></span>
                     </button>
                   {:else}
                     <div class="bl static">

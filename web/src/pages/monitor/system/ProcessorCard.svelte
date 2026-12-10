@@ -57,10 +57,10 @@
 
     {#each groups as g (g.name)}
       {@const loads = g.threads.map((t) => cores[t] ?? 0)}
-      <div class="group">
+      <div class="group" title={g.label ? `${g.label} cores · ${g.threads.length} threads` : undefined}>
         <div class="ghead">
-          <span class="gname">{g.name}{#if g.label}<span class="gkind">{` · ${g.label}`}</span>{/if}</span>
-          <span class="gmeta num" title={g.max_mhz ? `up to ${ghz(g.max_mhz)}` : undefined}>{g.cores} cores / {g.threads.length} threads · avg {Math.round(avg(loads) ?? 0)}%</span>
+          <span class="gname">{g.name}<span class="gkind">{` · ${g.cores} cores`}</span></span>
+          <span class="gmeta num">{#if g.max_mhz}up to {ghz(g.max_mhz)} · {/if}avg {Math.round(avg(loads) ?? 0)}%</span>
         </div>
         <div class="bars" role="group" aria-label="{g.name} threads">
           {#each g.threads as t (t)}

@@ -1,5 +1,5 @@
 <!--
-  Speed test card. Idle: one compact row with the last result (912 ↓ · 41 ↑ · 12 ms; "Mbps · Cloudflare"; the
+  Speed test card. Idle: one compact row with the last result (912 ↓ · 41 ↑ · 12 ms; "Mb/s · Cloudflare"; the
   time sits once, in the header meta),
   a 20-result trend and a "vs usual" verdict, plus Run test. Running (and for a while after): the
   gauge springs in with live ping/down/up and a Cancel button. History sheet lists every result
@@ -77,9 +77,9 @@
   const vs = $derived.by(() => {
     if (!last || usual == null) return null;
     const pct = Math.round(((last.down_mbps - usual) / usual) * 100);
-    if (pct <= -20) return { tone: 'warn' as const, text: `Download is ${-pct}% below your usual ${usual} Mbps`, icon: 'trending-down' as const };
-    if (pct >= 10) return { tone: 'good' as const, text: `Download is ${pct}% above your usual ${usual} Mbps`, icon: 'trending-up' as const };
-    return { tone: 'good' as const, text: `In line with your usual ${usual} Mbps`, icon: 'check-circle' as const };
+    if (pct <= -20) return { tone: 'warn' as const, text: `Download is ${-pct}% below your usual ${usual} Mb/s`, icon: 'trending-down' as const };
+    if (pct >= 10) return { tone: 'good' as const, text: `Download is ${pct}% above your usual ${usual} Mb/s`, icon: 'trending-up' as const };
+    return { tone: 'good' as const, text: `In line with your usual ${usual} Mb/s`, icon: 'check-circle' as const };
   });
   const barMax = $derived(Math.max(1, ...results.map((r) => r.down_mbps)));
   const dip = (r: SpeedResult) => usual != null && r.down_mbps < usual * 0.8;
@@ -214,11 +214,11 @@
         </div>
         <div class:live={speed?.phase === 'down'}>
           <span class="rl"><Icon name="arrow-down" size={12} stroke={2.6} /> Download</span>
-          <span class="rv num">{#if speed?.down_mbps != null && (running || speed.phase === 'done')}{mb(speed.down_mbps)}<small>Mbps</small>{:else}<span class="nil">–</span>{/if}</span>
+          <span class="rv num">{#if speed?.down_mbps != null && (running || speed.phase === 'done')}{mb(speed.down_mbps)}<small>Mb/s</small>{:else}<span class="nil">–</span>{/if}</span>
         </div>
         <div class:live={speed?.phase === 'up'}>
           <span class="rl"><Icon name="arrow-up" size={12} stroke={2.6} /> Upload</span>
-          <span class="rv num">{#if speed?.up_mbps != null && (running || speed.phase === 'done')}{mb(speed.up_mbps)}<small>Mbps</small>{:else}<span class="nil">–</span>{/if}</span>
+          <span class="rv num">{#if speed?.up_mbps != null && (running || speed.phase === 'done')}{mb(speed.up_mbps)}<small>Mb/s</small>{:else}<span class="nil">–</span>{/if}</span>
         </div>
       </div>
       {#if speed?.phase === 'error' && speed.error}
@@ -250,7 +250,7 @@
             <span class="n"><b class="metric">{Math.round(last.ping_ms)}</b><small>ms</small></span>
           </div>
           <!-- time lives in the card header; the full server name in the history sheet -->
-          <span class="sub" title={last.server ?? undefined}>Mbps{last.server ? ` · ${shortServer(last.server)}` : ''}</span>
+          <span class="sub" title={last.server ?? undefined}>Mb/s{last.server ? ` · ${shortServer(last.server)}` : ''}</span>
         {:else if !histLoaded}
           <Skeleton w="70%" h="26px" />
           <Skeleton w="45%" h="13px" />
@@ -300,7 +300,7 @@
   {/if}
 </Card>
 
-<Sheet bind:open={histOpen} title="Speed history" subtitle={results.length ? `Last ${results.length} tests${usual ? ` · usually ${usual} Mbps` : ''}` : undefined} closeButton detents={['medium', 'large']}>
+<Sheet bind:open={histOpen} title="Speed history" subtitle={results.length ? `Last ${results.length} tests${usual ? ` · usually ${usual} Mb/s` : ''}` : undefined} closeButton detents={['medium', 'large']}>
   <div class="sheet">
     {#if results.length}
       <div class="bigbars" role="img" aria-label="Download speed of the last {results.length} tests">
@@ -334,7 +334,7 @@
     {#if results.length}
       <ListGroup header="Results">
         {#each results.slice().reverse() as r (r.ts)}
-          <ListRow title="{mb(r.down_mbps)} ↓  ·  {mb(r.up_mbps)} ↑ Mbps" subtitle="{anyNightly ? `${kind(r)} · ` : ''}{fmtWhen(r.ts)}{r.server ? ` · ${r.server}` : ''}" value="{Math.round(r.ping_ms)} ms" icon={dip(r) ? 'trending-down' : nightly(r) ? 'moon' : 'speedtest'} iconTint={dip(r) ? 'warn' : 'neutral'} />
+          <ListRow title="{mb(r.down_mbps)} ↓  ·  {mb(r.up_mbps)} ↑ Mb/s" subtitle="{anyNightly ? `${kind(r)} · ` : ''}{fmtWhen(r.ts)}{r.server ? ` · ${r.server}` : ''}" value="{Math.round(r.ping_ms)} ms" icon={dip(r) ? 'trending-down' : nightly(r) ? 'moon' : 'speedtest'} iconTint={dip(r) ? 'warn' : 'neutral'} />
         {/each}
       </ListGroup>
     {/if}

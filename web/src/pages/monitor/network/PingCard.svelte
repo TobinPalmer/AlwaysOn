@@ -1,13 +1,14 @@
 <!--
-  Ping tool. Continuous (default): one ping a second for 30 s with a live latency/jitter strip and
-  packet loss; Once: a 6-ping burst. Targets are one single-line segmented control (Router /
-  1.1.1.1 / Google / Custom); Custom focuses the host field, and typing a host selects it. Under the
-  result: DNS lookup
-  timing per resolver and a traceroute sheet.
-  Data: POST /network/ping {host,count}, POST /network/dns {host}, POST /network/traceroute {host}.
+  Ping tool, on demand: tap Ping (or a target) for a 10-reply burst that streams into the latency
+  strip and stops by itself; Stop cancels early. Nothing runs until asked. Targets are one
+  single-line segmented control (Router / 1.1.1.1 / Google / Custom); Custom focuses the host field,
+  and typing a host selects it. DNS lookup timing per resolver and the traceroute sheet sit behind a
+  "More tools" disclosure.
+  Data: POST /network/ping {host,count:1} ×10, POST /network/dns {host}, POST /network/traceroute {host}.
 -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { slide } from 'svelte/transition';
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
@@ -24,13 +25,12 @@
   interface Props {
     gateway: string | null;
     online: boolean;
-    /** start a continuous ping to 1.1.1.1 on mount */
-    autostart?: boolean;
   }
-  let { gateway, online, autostart = true }: Props = $props();
+  let { gateway, online }: Props = $props();
 
-  const WINDOW = 30;
-  let mode = $state<'live' | 'once'>('live');
+  /** replies per burst, and the gap between them */
+  const BURST = 10;
+  const GAP_MS = 500;
   let host = $state('1.1.1.1');
   type Pick = 'router' | 'cf' | 'google' | 'custom';
   const presets = $derived<Record<Exclude<Pick, 'custom'>, string | null>>({ router: gateway, cf: '1.1.1.1', google: 'google.com' });
@@ -60,18 +60,21 @@
     customPick = false;
     const h = presets[v];
     if (!h) return;
-    if (mode === 'live') startLive(h);
-    else doOnce(h);
+    host = h;
+    // a burst already on screen follows the new target; otherwise wait for Ping
+    if (samples.length || live) startBurst(h);
+    else if (toolsOpen) runDns(h);
   }
 
-  // ------------------------------------------------------------------ continuous
+  // ------------------------------------------------------------------ burst
   let samples = $state<{ ms: number | null }[]>([]);
   let liveHost = $state('');
   let liveIp = $state<string | null>(null);
   let live = $state(false);
+  let err = $state<string | null>(null);
   let ctl: AbortController | null = null;
 
-  async function startLive(h = host) {
+  async function startBurst(h = host) {
     const target = h.trim();
     if (!target) return;
     stop();
@@ -80,13 +83,12 @@
     liveIp = null;
     samples = [];
     err = null;
-    once = null;
     live = true;
     haptic('light');
     const c = new AbortController();
     ctl = c;
-    runDns(target);
-    for (let i = 0; i < WINDOW && !c.signal.aborted; i++) {
+    if (toolsOpen) runDns(target);
+    for (let i = 0; i < BURST && !c.signal.aborted; i++) {
       const t0 = performance.now();
       try {
         const r = await api.post<PingResult>('/network/ping', { host: target, count: 1 }, { timeoutMs: 4000, signal: c.signal });
@@ -102,13 +104,13 @@
         }
         samples = [...samples, { ms: null }];
       }
-      const wait = 1000 - (performance.now() - t0);
-      if (wait > 0 && i < WINDOW - 1) await new Promise((r) => setTimeout(r, wait));
+      const wait = GAP_MS - (performance.now() - t0);
+      if (wait > 0 && i < BURST - 1) await new Promise((r) => setTimeout(r, wait));
     }
     if (ctl === c) {
       ctl = null;
       live = false;
-      if (samples.length >= WINDOW) haptic(stats && stats.loss > 0 ? 'warning' : 'success');
+      if (samples.length >= BURST) haptic(stats && stats.loss > 0 ? 'warning' : 'success');
     }
   }
   function stop() {
@@ -117,7 +119,7 @@
     live = false;
   }
   onDestroy(stop);
-  // pause the loop when the page is hidden; it resumes with a fresh window on return
+  // stop when the page is hidden; Run again starts a fresh burst
   $effect(() => {
     const vis = () => {
       if (document.hidden && live) stop();
@@ -143,61 +145,28 @@
     };
   });
 
-  // ------------------------------------------------------------------ once
-  let pinging = $state(false);
-  let once = $state<PingResult | null>(null);
-  let err = $state<string | null>(null);
-  async function doOnce(h = host) {
-    const target = h.trim();
-    if (!target || pinging) return;
-    stop();
-    host = target;
-    pinging = true;
-    err = null;
-    samples = [];
-    haptic('light');
-    runDns(target);
-    try {
-      once = await api.post<PingResult>('/network/ping', { host: target, count: 6 }, { timeoutMs: 20000 });
-      haptic(once.received ? 'success' : 'warning');
-    } catch (e) {
-      once = null;
-      err = errText(e, 'Ping failed');
-      haptic('error');
-    } finally {
-      pinging = false;
-    }
+  function go() {
+    if (live) stop();
+    else startBurst(host);
   }
-  const onceMax = $derived(once ? Math.max(1, ...once.times_ms) : 1);
 
-  function go(h = host) {
-    if (mode === 'live') {
-      if (live && h === liveHost) stop();
-      else startLive(h);
-    } else doOnce(h);
-  }
-  function setMode(m: 'live' | 'once') {
-    mode = m;
-    stop();
+  // ------------------------------------------------------------------ more tools
+  let toolsOpen = $state(false);
+  const hasTools = $derived(!unsupported.has('dns') || !unsupported.has('traceroute'));
+  function toggleTools() {
+    toolsOpen = !toolsOpen;
     haptic('select');
+    if (toolsOpen) runDns(target);
   }
-
-  let auto = false;
-  $effect(() => {
-    if (autostart && !auto && online) {
-      auto = true;
-      startLive('1.1.1.1');
-    }
-  });
 
   // ------------------------------------------------------------------ DNS timing
   let dns = $state<DnsResult | null>(null);
   let dnsBusy = $state(false);
   let dnsErr = $state<string | null>(null);
   let dnsSeq = 0;
-  async function runDns(target: string) {
-    if (unsupported.has('dns')) return;
-    const name = isIp(target) ? 'google.com' : target;
+  async function runDns(t: string) {
+    if (unsupported.has('dns') || !t.trim()) return;
+    const name = isIp(t) ? 'google.com' : t.trim();
     if (dns?.host === name && !dnsErr) return;
     const seq = ++dnsSeq;
     dnsBusy = true;
@@ -222,8 +191,8 @@
   let traceErr = $state<string | null>(null);
   let traceCtl: AbortController | null = null;
   async function runTrace() {
-    const target = (live || samples.length ? liveHost : host).trim() || host.trim();
-    if (!target) return;
+    const t = target.trim();
+    if (!t) return;
     traceCtl?.abort();
     const c = new AbortController();
     traceCtl = c;
@@ -233,7 +202,7 @@
     traceErr = null;
     haptic('light');
     try {
-      trace = await api.post<TraceResult>('/network/traceroute', { host: target, max_hops: 20 }, { timeoutMs: 60000, signal: c.signal });
+      trace = await api.post<TraceResult>('/network/traceroute', { host: t, max_hops: 20 }, { timeoutMs: 60000, signal: c.signal });
       haptic('success');
     } catch (e) {
       if (c.signal.aborted) return;
@@ -247,13 +216,11 @@
     }
   }
   const hopAvg = (h: { rtt_ms: number[] | null }) => (h.rtt_ms?.length ? h.rtt_ms.reduce((a, b) => a + b, 0) / h.rtt_ms.length : null);
-  const target = $derived(samples.length || live ? liveHost : once?.host ?? host);
+  const target = $derived(samples.length || live ? liveHost : host);
+  const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 </script>
 
 <Card title="Ping" icon="activity" tint="cool">
-  {#snippet accessory()}
-    <Segmented options={[{ value: 'live', label: 'Continuous' }, { value: 'once', label: 'Once' }]} value={mode} onchange={setMode} size="sm" label="Ping mode" />
-  {/snippet}
   <form
     class="pingform"
     onsubmit={(e) => {
@@ -262,10 +229,10 @@
     }}
   >
     <input class="field interactive-child" bind:this={field} bind:value={host} oninput={() => (customPick = false)} placeholder="Host or IP" autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" enterkeyhint="go" aria-label="Host to ping" />
-    {#if mode === 'live' && live}
+    {#if live}
       <Button variant="gray" icon="stop" onclick={stop}>Stop</Button>
     {:else}
-      <Button variant="tinted" icon={mode === 'live' ? 'play' : undefined} loading={pinging} disabled={!host.trim() || !online} onclick={() => go()}>{mode === 'live' ? 'Start' : 'Ping'}</Button>
+      <Button variant="tinted" disabled={!host.trim() || !online} onclick={go}>Ping</Button>
     {/if}
   </form>
   <div class="quick" class:off={!online}>
@@ -274,14 +241,14 @@
 
   {#if err}
     <p class="pingerr"><Icon name="warning" size={14} stroke={2.2} /> {err}</p>
-  {:else if mode === 'live' && (live || samples.length)}
+  {:else if live || samples.length}
     <div class="res">
       <div class="sum">
         <div class="big">
           <span class="metric avg" style="color:{stats?.got ? latencyColor(stats.avg) : stats ? 'var(--bad)' : 'var(--label-3)'}">{stats?.avg != null ? Math.round(stats.avg) : '–'}<small>ms</small></span>
           <span class="rs">
             {#if live}<span class="livedot" aria-hidden="true"></span>{/if}
-            {live ? 'Live' : `${stats?.n ?? 0} s`} · {liveIp && liveIp !== liveHost ? `${liveHost} (${liveIp})` : liveHost}
+            {live ? `${samples.length} of ${BURST}` : `average of ${stats?.n ?? 0}`} · {liveIp && liveIp !== liveHost ? `${liveHost} (${liveIp})` : liveHost}
           </span>
         </div>
         <div class="kv num">
@@ -290,78 +257,57 @@
           <span>{stats?.min != null ? stats.min.toFixed(0) : '–'}–{stats?.max != null ? stats.max.toFixed(0) : '–'} ms</span>
         </div>
       </div>
-      <LatencyStrip {samples} slots={WINDOW} />
+      <LatencyStrip {samples} slots={BURST} />
       <div class="legend">
         <span><i class="sw bar"></i>Latency</span>
-        <span><i class="sw dash"></i>Jitter</span>
+        <span><i class="sw jit"></i>Jitter</span>
         <span><i class="sw lost"></i>Lost</span>
         <span class="grow"></span>
         {#if !live}
-          <button class="again interactive-child" onclick={() => startLive(liveHost)}><Icon name="refresh" size={13} stroke={2.4} /> Run again</button>
-        {:else}
-          <span class="num">{samples.length}/{WINDOW} s</span>
+          <button class="again interactive-child" onclick={() => startBurst(liveHost)}><Icon name="refresh" size={13} stroke={2.4} /> Run again</button>
         {/if}
       </div>
     </div>
-  {:else if mode === 'once' && once}
-    <div class="res">
-      <div class="sum">
-        <div class="big">
-          <span class="metric avg" style="color:{once.received ? latencyColor(once.avg_ms) : 'var(--bad)'}">{once.avg_ms != null ? Math.round(once.avg_ms) : '–'}<small>ms</small></span>
-          <span class="rs">average to {once.ip && once.ip !== once.host ? `${once.host} (${once.ip})` : once.host}</span>
-        </div>
-        <div class="kv num">
-          <span>min <b>{once.min_ms != null ? once.min_ms.toFixed(1) : '–'}</b></span>
-          <span>max <b>{once.max_ms != null ? once.max_ms.toFixed(1) : '–'}</b></span>
-          <span style="color:{once.loss_pct > 0 ? 'var(--bad)' : ''}"><b>{once.loss_pct}%</b> loss</span>
-        </div>
-      </div>
-      <div class="pbars" role="img" aria-label="Reply times">
-        {#each Array(once.sent) as _, i (i)}
-          {@const t = once.times_ms[i]}
-          <div class="pbar">
-            {#if t != null}
-              <span class="pfill" style="transform:scaleY({Math.max(0.06, t / onceMax)});background:{latencyColor(t)};animation-delay:{i * 60}ms"></span>
-            {:else}
-              <span class="plost"><Icon name="close" size={12} stroke={2.6} /></span>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    </div>
-  {:else if pinging}
-    <div class="pinging"><Spinner size={16} /> Pinging {host}…</div>
   {/if}
 
-  {#if (samples.length || once || live) && !err}
+  {#if hasTools}
     <div class="tools">
-      {#if !unsupported.has('dns')}
-        <div class="dns">
-          <span class="tl"><Icon name="globe" size={14} stroke={2.2} /> DNS lookup<span class="th">{dns?.host ?? ''}</span></span>
-          {#if dnsBusy && !dns}
-            <div class="dv num" aria-busy="true">
-              {#each [0, 1, 2] as k (k)}<span class="dchip sk"><span class="dl">&nbsp;</span><b>&nbsp;</b></span>{/each}
-            </div>
-          {:else if dnsErr}
-            <span class="bad">{dnsErr}</span>
-          {:else if dns}
-            <div class="dv num">
-              {#each dns.results as r (r.server)}
-                <span class="dchip" class:best={r.ms === dnsBest} title={r.server}>
-                  <span class="dl">{r.label ?? r.server}</span>
-                  <b style="color:{r.ms == null ? 'var(--bad)' : r.ms === dnsBest ? 'var(--good)' : ''}">{r.ms == null ? 'Failed' : `${Math.round(r.ms)} ms`}</b>
-                </span>
-              {/each}
+      <button class="disc interactive-child" class:open={toolsOpen} onclick={toggleTools} aria-expanded={toolsOpen}>
+        <span>More tools</span>
+        <span class="dh">DNS lookup, traceroute</span>
+        <Icon name="chevron-down" size={14} stroke={2.4} />
+      </button>
+      {#if toolsOpen}
+        <div class="tbody" transition:slide={{ duration: reduce ? 0 : 220 }}>
+          {#if !unsupported.has('dns')}
+            <div class="dns">
+              <span class="tl"><Icon name="globe" size={14} stroke={2.2} /> DNS lookup<span class="th">{dns?.host ?? ''}</span></span>
+              {#if dnsBusy && !dns}
+                <div class="dv num" aria-busy="true">
+                  {#each [0, 1, 2] as k (k)}<span class="dchip sk"><span class="dl">&nbsp;</span><b>&nbsp;</b></span>{/each}
+                </div>
+              {:else if dnsErr}
+                <span class="bad">{dnsErr}</span>
+              {:else if dns}
+                <div class="dv num">
+                  {#each dns.results as r (r.server)}
+                    <span class="dchip" class:best={r.ms === dnsBest} title={r.server}>
+                      <span class="dl">{r.label ?? r.server}</span>
+                      <b style="color:{r.ms == null ? 'var(--bad)' : r.ms === dnsBest ? 'var(--good)' : ''}">{r.ms == null ? 'Failed' : `${Math.round(r.ms)} ms`}</b>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {/if}
+          {#if !unsupported.has('traceroute')}
+            <button class="trace interactive-child" onclick={runTrace} disabled={!target.trim()}>
+              <Icon name="timeline" size={16} stroke={2.2} />
+              <span>Trace route to {target.trim() || '…'}</span>
+              <Icon name="chevron-right" size={14} stroke={2.4} />
+            </button>
+          {/if}
         </div>
-      {/if}
-      {#if !unsupported.has('traceroute')}
-        <button class="trace interactive-child" onclick={runTrace}>
-          <Icon name="timeline" size={16} stroke={2.2} />
-          <span>Trace route to {target}</span>
-          <Icon name="chevron-right" size={14} stroke={2.4} />
-        </button>
       {/if}
     </div>
   {/if}
@@ -434,14 +380,6 @@
     margin: var(--sp-3) 0 0;
     font-size: var(--fs-footnote);
     color: var(--bad);
-  }
-  .pinging {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: var(--sp-4);
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
   }
   .res {
     display: flex;
@@ -530,10 +468,11 @@
   .sw.bar {
     background: var(--good);
   }
-  .sw.dash {
-    height: 0;
-    border-top: 2px dashed var(--label-2);
-    border-radius: 0;
+  .sw.jit {
+    width: 3px;
+    height: 8px;
+    border-radius: 1px;
+    background: var(--label-3);
   }
   .sw.lost {
     background: color-mix(in oklch, var(--bad) 22%, transparent);
@@ -553,42 +492,60 @@
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
   }
-  .pbars {
-    display: flex;
-    gap: 6px;
-    height: 44px;
-  }
-  .pbar {
-    position: relative;
-    flex: 1;
-    border-radius: 4px;
-    background: var(--track);
-    overflow: hidden;
-  }
-  .pfill {
-    position: absolute;
-    inset: 0;
-    border-radius: 4px;
-    transform-origin: bottom;
-    animation: grow 500ms var(--ease-out) both;
-  }
-  .plost {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    color: var(--bad);
-  }
-  @keyframes grow {
-    from {
-      opacity: 0;
-      translate: 0 100%;
-    }
-  }
-
   .tools {
     margin-top: var(--sp-3);
     border-top: 0.5px solid var(--separator);
+  }
+  .disc {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    min-height: 44px;
+    margin-bottom: calc(var(--sp-2) * -1);
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .disc:active {
+    opacity: 0.5;
+  }
+  .disc .dh {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .disc > :global(svg) {
+    flex-shrink: 0;
+    color: var(--label-3);
+    transition: transform 220ms var(--ease-out);
+  }
+  .disc.open > :global(svg) {
+    transform: rotate(180deg);
+  }
+  .disc.open {
+    margin-bottom: 0;
+  }
+  .disc.open .dh {
+    visibility: hidden;
+  }
+  .tbody {
+    border-top: 0.5px solid var(--separator);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .disc > :global(svg) {
+      transition: none;
+    }
   }
   .dns {
     display: flex;
@@ -685,6 +642,9 @@
   }
   .trace:active {
     opacity: 0.5;
+  }
+  .trace:disabled {
+    opacity: 0.4;
   }
 
   .sheet {

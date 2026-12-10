@@ -51,7 +51,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
-  import { procLabel } from '../util';
+  import { mbps, procLabel } from '../util';
   import type { NetworkStatus, PingResult, SpeedState } from '$lib/types/system';
   import { bitrate, isUnsupported, median, unsupported, type AppUsage, type DnsResult, type SpeedResult } from './net';
   import { betterKnown, barsOf, loadWifi, wifi } from './wifi.svelte.js';
@@ -97,6 +97,21 @@
     if (s === 'offline') return [w('wifi', 'Network link', 'wifi'), w('gw', 'Reach your router', 'router'), w('net', 'Reach the internet (1.1.1.1)', 'globe'), w('dns', 'Look up names (DNS)', 'server')];
     if (s === 'site') return [w('net', 'Internet connection', 'globe'), w('sdns', `Look up ${host}`, 'server'), w('sping', `Ping ${host}`, 'activity')];
     return [w('wifi', 'Wi-Fi signal', 'wifi'), w('gw', 'Ping your router', 'router'), w('net', 'Ping the internet (1.1.1.1)', 'globe'), w('dns', 'DNS lookup time', 'server'), w('apps', "What's using the network", 'apps'), w('speed', 'Short speed test', 'speedtest')];
+  }
+
+  /** one line under the running step: why it's worth the wait */
+  function whyOf(id: string, s: Symptom | null): string {
+    const W: Record<string, string> = {
+      wifi: s === 'offline' ? 'Is the PC connected to a network at all?' : 'A weak signal is the most common cause of slow or patchy Wi-Fi.',
+      gw: s === 'drop' ? 'Lost replies here mean the problem is between the PC and the router.' : 'If the router is slow to answer, the problem is inside your home.',
+      net: s === 'drop' ? 'Drops past the router point to your internet provider.' : 'Separates a home network problem from an internet provider one.',
+      dns: 'Slow name lookups make every site feel slow to start loading.',
+      apps: 'A big download or cloud sync can use the whole connection.',
+      speed: 'Measures what you actually get, compared with your usual speed.',
+      sdns: 'Checks the name resolves, so the address itself isn\u2019t the problem.',
+      sping: 'Checks whether the site\u2019s server answers from here.',
+    };
+    return W[id] ?? '';
   }
 
   let sym = $state<Symptom | null>(null);
@@ -147,8 +162,8 @@
       const s = speed;
       if (s?.running) {
         seenRun = true;
-        if (s.phase === 'down' && s.down_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps)} Mbps \u2193\u2026`);
-        else if (s.phase === 'up' && s.up_mbps != null) set('speed', 'run', `${Math.round(s.down_mbps ?? 0)} \u2193 \u00b7 ${Math.round(s.up_mbps)} Mbps \u2191\u2026`);
+        if (s.phase === 'down' && s.down_mbps != null) set('speed', 'run', `${mbps(s.down_mbps)} \u2193\u2026`);
+        else if (s.phase === 'up' && s.up_mbps != null) set('speed', 'run', `${mbps(s.down_mbps ?? 0)} \u2193 \u00b7 ${mbps(s.up_mbps)} \u2191\u2026`);
         else set('speed', 'run', 'Measuring\u2026');
       } else if (seenRun || (s?.finished_ms && s.finished_ms > t0)) return s;
       await new Promise((r) => setTimeout(r, 200));
@@ -317,7 +332,7 @@
         if (!sp || sp.phase !== 'done' || sp.down_mbps == null) set('speed', 'bad', sp?.error ?? 'Did not finish');
         else {
           const usual = data.usual_down_mbps as number | null;
-          set('speed', usual && sp.down_mbps < usual * 0.8 ? 'warn' : 'ok', `${Math.round(sp.down_mbps)} \u2193 \u00b7 ${Math.round(sp.up_mbps ?? 0)} \u2191 Mbps`);
+          set('speed', usual && sp.down_mbps < usual * 0.8 ? 'warn' : 'ok', `${mbps(sp.down_mbps)} \u2193 \u00b7 ${mbps(sp.up_mbps ?? 0)} \u2191`);
           Object.assign(data, { down_mbps: sp.down_mbps, up_mbps: sp.up_mbps, test_ping_ms: sp.ping_ms });
         }
       } catch (e) {
@@ -507,7 +522,7 @@
     if (!net) return null;
     if (!net.online) return 'Offline right now';
     const def = net.interfaces.find((i) => i.name === net.default_interface);
-    if (def && def.kind !== 'wifi') return `${def.name}${def.speed_mbps ? ` \u00b7 ${def.speed_mbps >= 1000 ? `${def.speed_mbps / 1000} Gb/s` : `${def.speed_mbps} Mb/s`}` : ''}`;
+    if (def && def.kind !== 'wifi') return `${def.name}${def.speed_mbps ? ` \u00b7 ${mbps(def.speed_mbps)}` : ''}`;
     return `Wi-Fi \u00b7 ${net.ssid ?? 'connected'}${net.signal != null ? ` \u00b7 ${net.signal}%` : ''}`;
   });
 </script>
@@ -567,7 +582,10 @@
             <span class="si">
               {#if s.st === 'run'}<Spinner size={16} />{:else if s.st === 'wait'}<span class="ring"></span>{:else}<Icon name={ICON[s.st]} size={18} stroke={2.2} />{/if}
             </span>
-            <span class="sn">{s.title}</span>
+            <span class="sm">
+              <span class="sn">{s.title}</span>
+              {#if s.st === 'run' && whyOf(s.id, sym)}<span class="sw">{whyOf(s.id, sym)}</span>{/if}
+            </span>
             <span class="sd num">{s.detail}</span>
           </li>
         {/each}
@@ -797,8 +815,21 @@
       opacity: 0;
     }
   }
-  .sn {
+  .sm {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sw {
+    font-size: var(--fs-caption1);
+    line-height: 1.3;
+    color: var(--label-3);
+    text-wrap: pretty;
+    animation: ao-fade-in 200ms both;
+  }
+  .sn {
     min-width: 0;
     font-size: var(--fs-subhead);
     overflow: hidden;

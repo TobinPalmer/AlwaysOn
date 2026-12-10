@@ -4,6 +4,8 @@
   while the row is pulled, so it can't bleed through the card's rounded corner); long-press for a
   context menu; tap for details. App groups get an in-place disclosure ("11 processes ⌄").
   An amber "Unusual" badge marks a process running above its own baseline; tapping it explains.
+  A bold pause badge marks a process the user suspended; Store apps Windows parks on its own (Start,
+  Search…) just read "Suspended by Windows" in tertiary text. Idle values show a quiet "0%".
   The parent owns `open` (one row at a time) and `peek` (first-visit swipe hint).
   `glyph` is re-exported for other monitor pages (Network's per-app list).
 -->
@@ -199,12 +201,14 @@
   });
   const val = (c: ValueCol) => (c === 'cpu' ? row.cpu : c === 'mem' ? row.mem : c === 'gpu' ? row.gpu : row.disk);
   const fmt = (c: ValueCol) => (c === 'cpu' || c === 'gpu' ? pctShort : c === 'mem' ? memShort : rateShort);
-  /** idle values read as a quiet dash instead of a column of "0.0%" */
+  /** idle values read as a quiet tertiary "0%" instead of a column of "0.0%" (a dash before the
+      memory column would read as a minus sign); unknown values (null) get a dash */
   const idle = (c: ValueCol) => {
     const v = val(c);
     if (v == null) return true;
-    return c === 'cpu' || c === 'gpu' ? v < 0.1 : c === 'disk' ? v < 1024 : false;
+    return c === 'cpu' || c === 'gpu' ? v < 0.05 : c === 'disk' ? v < 1024 : false;
   };
+  const zero = (c: ValueCol) => (val(c) == null ? '–' : c === 'disk' ? '0' : '0%');
   const colour = (c: ValueCol) => {
     const v = val(c);
     if (v == null) return '';
@@ -220,7 +224,7 @@
       row.count > 1 && !child ? `${row.count} processes` : null,
       ...cols.map((c) => (idle(c) ? null : `${fmt(c)(val(c)!)} ${NAMES[c]}`)),
       row.eco ? 'efficiency mode' : null,
-      row.suspended ? 'suspended' : null,
+      row.winSuspended ? 'suspended by Windows' : row.suspended ? 'suspended' : null,
       anomaly ? `unusual, ${anomaly.usual}` : null,
       row.prot ? 'protected' : null,
     ]
@@ -261,7 +265,7 @@
     <div
       class="front"
       class:dragging
-      class:suspended={row.suspended}
+      class:suspended={row.suspended && !row.winSuspended}
       style="transform:translate3d({x}px,0,0)"
       role="button"
       tabindex="0"
@@ -298,13 +302,13 @@
                   <Icon name="chevron-down" size={13} stroke={2.6} />
                 </button>
               {/if}
-              {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
+              {#if row.winSuspended}<span class="subt winsus">Suspended by Windows</span>{:else if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
               {#if anomaly}
                 <button class="tag unusual" class:compact={!!row.children} aria-label="Unusual: {anomaly.usual}. Explain" onpointerdown={stop} onclick={(e) => { stop(e); haptic('light'); onanomaly?.(); }}>
                   <span class="adot" aria-hidden="true"></span>{#if !row.children}Unusual{/if}
                 </button>
               {/if}
-              {#if !child && !row.children}<span class="subt exe">{#if anomaly || row.suspended}<span class="sep" aria-hidden="true">·</span>{/if}{exe}</span>{/if}
+              {#if !child && !row.children && !row.winSuspended}<span class="subt exe">{#if anomaly || row.suspended}<span class="sep" aria-hidden="true">·</span>{/if}{exe}</span>{/if}
             </span>
           {/if}
         </span>
@@ -312,7 +316,7 @@
           {#each cols as c (c)}
             <span class="cell c-{c}" class:on={sort === c} style={colour(c)}>
               {#if idle(c)}
-                <span class="dash" aria-hidden="true">–</span>
+                <span class="zero" aria-hidden="true">{zero(c)}</span>
               {:else}
                 <NumberRoll value={val(c)} format={fmt(c)} />
               {/if}
@@ -444,11 +448,12 @@
     row-gap: 1px;
     padding: 9px var(--sp-4) 9px 0;
   }
+  /* fixed-width, right-aligned columns 12 px apart (mirrored by the header in Processes.svelte) */
   .cells {
     grid-column: 2;
     grid-row: 1;
     display: flex;
-    gap: 6px;
+    gap: 12px;
   }
   :global(.pitem + .pitem) .main::before {
     content: '';
@@ -545,6 +550,9 @@
   .paused {
     color: var(--label-2);
   }
+  .winsus {
+    color: var(--label-3);
+  }
   .unusual {
     color: var(--warn);
     padding: 12px 6px;
@@ -577,7 +585,7 @@
     color: var(--label);
     font-weight: var(--w-semibold);
   }
-  .dash {
+  .zero {
     color: var(--label-3);
     font-weight: var(--w-regular);
   }

@@ -1,7 +1,7 @@
 <!--
   Bandwidth: today / this-month data totals (+ 30-day bars) and the apps using the network right
-  now: apps moving data right now float to the top with plain tabular rates (↓ 4.2 M/s ↑ 120 K/s,
-  only the top consumer tinted); idle apps sit below, dimmed, with today's total. Rows only swap
+  now: apps moving data right now float to the top with plain tabular rates (↓ 4.2 Mb/s ↑ 120 kb/s,
+  only the top consumer tinted; a Paused / Limited badge sits next to the name); idle apps sit below, dimmed, with today's total. Rows only swap
   when one beats the other by > 20 % for two polls in a row, and the order is frozen while a
   finger is on the list (+ 2 s after), so rows never jump under a tap. Each opens Pause / Limit controls in a sheet. Hidden when
   the agent has neither endpoint. Skeleton only while the first load is pending; a failed first
@@ -12,6 +12,8 @@
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Badge from '$lib/ui/Badge.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
@@ -36,7 +38,7 @@
   let failed = $state(false);
   let retrying = $state(false);
 
-  /** ≥ 50 Kb/s counts as "using the network"; below that is keep-alive chatter. */
+  /** ≥ 50 kb/s counts as "using the network"; below that is keep-alive chatter. */
   const ACTIVE_BPS = 50_000;
   const rate = (a: AppUsage) => (a.rx_bps ?? 0) + (a.tx_bps ?? 0);
   const isActive = (a: AppUsage) => !a.paused && rate(a) >= ACTIVE_BPS;
@@ -297,18 +299,18 @@
                     class:paused={a.paused}
                     class:idle={!on && !a.paused}
                     onclick={() => open(a)}
-                    aria-label="{nice(a.name)}, {on ? `down ${bitrate(a.rx_bps)}, up ${bitrate(a.tx_bps)}` : a.paused ? 'paused' : 'idle'}, {bytes(a.today_bytes)} today"
+                    aria-label="{nice(a.name)}, {on ? `down ${bitrate(a.rx_bps)}, up ${bitrate(a.tx_bps)}` : a.paused ? 'paused' : 'idle'}{a.limit_bps && !a.paused ? `, limited to ${bitrate(a.limit_bps)}` : ''}, {bytes(a.today_bytes)} today"
                   >
                     <span class="ic"><AppIcon name={a.name} title={nice(a.name)} size={34} /></span>
                     <span class="am">
                       <span class="an">
                         <span class="nm">{nice(a.name)}</span>
-                        {#if a.limit_bps && !a.paused}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
+                        {#if a.paused}<span class="bdg"><Badge tone="warn">Paused</Badge></span>{:else if a.limit_bps}<span class="bdg"><Badge tone="accent">Limited · {bitrate(a.limit_bps)}</Badge></span>{/if}
                       </span>
                       <span class="ar num">{bytes(a.today_bytes)} today</span>
                     </span>
                     {#if a.paused}
-                      <span class="pill paused-pill">Paused</span>
+                      <span class="idle-l">No traffic</span>
                     {:else if on}
                       <span class="rates num" class:top={a.name === top}>
                         <span><span class="arr">↓</span> {bitrate(a.rx_bps)}</span>
@@ -317,6 +319,7 @@
                     {:else}
                       <span class="idle-l">Idle</span>
                     {/if}
+                    <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.25} /></span>
                   </button>
                 </ContextMenu>
               </div>
@@ -478,8 +481,25 @@
     border-top: 0.5px solid var(--separator);
   }
   .arow.paused .ic,
-  .arow.paused .am {
+  .arow.paused .nm,
+  .arow.paused .ar {
     opacity: 0.55;
+  }
+  .bdg {
+    display: inline-flex;
+    flex-shrink: 0;
+    font-size: var(--fs-caption1, 12px);
+    font-weight: var(--w-semibold);
+  }
+  .bdg :global(.badge) {
+    height: 20px;
+    padding: 0 7px;
+  }
+  .chev {
+    flex-shrink: 0;
+    display: flex;
+    margin-left: -4px;
+    color: var(--label-4, var(--label-3));
   }
   .arow.idle .ic {
     opacity: 0.6;
@@ -494,18 +514,6 @@
   .nm {
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .pill {
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 10px;
-    border-radius: var(--r-pill);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    white-space: nowrap;
   }
   .rates {
     flex-shrink: 0;
@@ -529,10 +537,6 @@
   .rates.top .arr {
     color: inherit;
     opacity: 0.7;
-  }
-  .paused-pill {
-    background: color-mix(in oklch, var(--warn) 18%, transparent);
-    color: var(--warn);
   }
   .idle-l {
     flex-shrink: 0;
@@ -578,18 +582,6 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
-  }
-  .badge {
-    padding: 1px 7px;
-    border-radius: var(--r-pill);
-    background: color-mix(in oklch, var(--warn) 18%, transparent);
-    color: var(--warn);
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-semibold);
-  }
-  .badge.lim {
-    background: var(--accent-soft);
-    color: var(--accent);
   }
   .ar {
     font-size: var(--fs-footnote);

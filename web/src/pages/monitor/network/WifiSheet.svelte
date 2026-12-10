@@ -6,9 +6,9 @@
   warning for open ones. Joining shows progress on the row and succeeds when the network topic
   reports the new SSID. Also a Wi-Fi on/off switch (blocked when Wi-Fi is the only link) and
   "Prefer Ethernet when plugged in". Polls every 6 s while open.
-  Data: GET /network/wifi, POST /network/wifi/connect {ssid,password?}, POST /network/wifi/enabled
-  {on}, POST /network/wifi/prefs {prefer_ethernet} (backend gap: none of these exist yet; 404/501
-  shows an "update the agent" state).
+  Data: GET /network/wifi, POST /network/wifi/connect {ssid,password?} → {ok,ssid,changed},
+  POST /network/wifi/enabled {on}, POST /network/wifi/prefs {prefer_ethernet} (docs/API.md "Wi-Fi").
+  An older agent (404) shows an "update the agent" state; `prefer_ethernet: null` hides that row.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
@@ -24,7 +24,8 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import type { NetworkStatus } from '$lib/types/system';
   import { errText } from './net';
-  import { barsOf, betterKnown, loadWifi, wifi, type WifiNetwork } from './wifi.svelte.js';
+  import { mbps } from '../util';
+  import { barsOf, betterKnown, loadWifi, wifi, type WifiConnectResult, type WifiNetwork } from './wifi.svelte.js';
   import WifiGlyph from './WifiGlyph.svelte';
 
   interface Props {
@@ -84,7 +85,15 @@
     joining = n.ssid;
     joinT0 = Date.now();
     try {
-      await api.post('/network/wifi/connect', needsPw ? { ssid: n.ssid, password: pw } : { ssid: n.ssid }, { timeoutMs: 30000 });
+      const r = await api.post<WifiConnectResult>('/network/wifi/connect', needsPw ? { ssid: n.ssid, password: pw } : { ssid: n.ssid }, { timeoutMs: 30000 });
+      if (r && r.changed === false) {
+        joining = null;
+        sel = null;
+        haptic('success');
+        toast.show(`Already on ${n.ssid}`, { icon: 'check', duration: 1800 });
+        loadWifi();
+        return;
+      }
       // success is confirmed by the network topic (effect below); if the topic never says so, time out
       setTimeout(() => {
         if (joining === n.ssid && Date.now() - joinT0 >= 29000) {
@@ -97,8 +106,10 @@
     } catch (e) {
       joining = null;
       haptic('error');
-      joinErr = e instanceof ApiError && e.status === 401 ? `Wrong password for ${n.ssid}.` : errText(e, `Couldn't join ${n.ssid}`);
-      if (e instanceof ApiError && e.status === 401) requestAnimationFrame(() => pwField?.select());
+      joinErr = errText(e, `Couldn't join ${n.ssid}`);
+      // the agent answers 400 "Wrong password for …" (older builds used 401): select the field to retype
+      if (e instanceof ApiError && (e.status === 401 || (e.status === 400 && /password/i.test(joinErr)))) requestAnimationFrame(() => pwField?.select());
+      if (e instanceof ApiError && e.status === 404) loadWifi();
     }
   }
   $effect(() => {
@@ -115,6 +126,7 @@
 
   // ---------------------------------------------------------------- switches
   let blockedNote = $state(false);
+  let prefKey = $state(0);
   let swKey = $state(0);
   let enBusy = $state(false);
   async function setEnabled(on: boolean) {
@@ -149,10 +161,16 @@
     d.prefer_ethernet = on;
     try {
       await api.post('/network/wifi/prefs', { prefer_ethernet: on });
+      haptic('success');
       toast.show(on ? 'Ethernet first when a cable is in' : 'Windows picks the connection', { icon: 'check', duration: 1800 });
     } catch (e) {
-      d.prefer_ethernet = before;
       haptic('error');
+      // 501: this OS can't set it; 409: no Ethernet adapter → the row goes away
+      if (e instanceof ApiError && (e.status === 501 || e.status === 409)) d.prefer_ethernet = null;
+      else {
+        d.prefer_ethernet = before;
+        prefKey++;
+      }
       toast.error(errText(e, "Couldn't save that"));
     }
   }
@@ -165,7 +183,6 @@
     }
   });
 
-  const mbps = (v: number | null | undefined) => (v == null ? null : v >= 1000 ? `${(v / 1000).toFixed(1)} Gb/s` : `${Math.round(v)} Mb/s`);
   const sub = (n: WifiNetwork) => [n.band, n.known ? 'Saved' : n.secure ? (n.auth?.replace('-Personal', '') ?? 'Secured') : 'Open'].filter(Boolean).join(' \u00b7 ');
 </script>
 
@@ -238,7 +255,7 @@
             <span class="ck"><Icon name="check" size={16} stroke={2.8} /></span>
             <span class="nm">
               <span class="ns">{cur.ssid}</span>
-              <span class="nsub num">{[cur.band, cur.channel ? `ch ${cur.channel}` : null, mbps(cur.link_mbps)].filter(Boolean).join(' \u00b7 ')}</span>
+              <span class="nsub num">{[cur.band, cur.channel ? `ch ${cur.channel}` : null, cur.link_mbps ? mbps(cur.link_mbps) : null].filter(Boolean).join(' \u00b7 ')}</span>
             </span>
             <span class="pct num">{cur.signal_pct}%</span>
             {#if cur.secure !== false}<span class="lock" aria-hidden="true"><Icon name="lock" size={14} stroke={2.2} /></span>{/if}
@@ -260,18 +277,20 @@
           {#if others.length}
             {#each others as n (n.ssid)}{@render row(n)}{/each}
           {:else}
-            <p class="none">{wifi.loading ? 'Scanning\u2026' : 'No other networks in range.'}</p>
+            <p class="none">{wifi.loading ? 'Scanning\u2026' : d.scan_error ? `Couldn't scan: ${d.scan_error}` : 'No other networks in range.'}</p>
           {/if}
         </ListGroup>
       {/if}
 
-      <ListGroup footer="When a cable is plugged in, the PC uses it instead of Wi-Fi: faster and steadier for calls and games. Wi-Fi takes over again when you unplug.">
-        <div class="trow">
-          <span class="ti eth"><Icon name="ethernet" size={18} stroke={2.2} /></span>
-          <span class="tt">Prefer Ethernet when plugged in<span class="tsub">{ethUp ? 'Cable connected' : 'No cable right now'}</span></span>
-          <Switch checked={!!d.prefer_ethernet} label="Prefer Ethernet when plugged in" onchange={setPrefer} />
-        </div>
-      </ListGroup>
+      {#if d.prefer_ethernet != null}
+        <ListGroup footer="When a cable is plugged in, the PC uses it instead of Wi-Fi: faster and steadier for calls and games. Wi-Fi takes over again when you unplug.">
+          <div class="trow">
+            <span class="ti eth"><Icon name="ethernet" size={18} stroke={2.2} /></span>
+            <span class="tt">Prefer Ethernet when plugged in<span class="tsub">{ethUp ? 'Cable connected' : 'No cable right now'}</span></span>
+            {#key prefKey}<Switch checked={!!d.prefer_ethernet} label="Prefer Ethernet when plugged in" onchange={setPrefer} />{/key}
+          </div>
+        </ListGroup>
+      {/if}
     {/if}
   </div>
 </Sheet>

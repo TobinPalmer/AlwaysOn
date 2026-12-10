@@ -25,7 +25,8 @@
   const n = $derived(s?.cpu.per_core.length ?? 0);
   const load = $derived(s?.cpu.per_core[core] ?? null);
   const mhz = $derived(s?.cpu.per_core_mhz?.[core] ?? s?.cpu.freq_mhz ?? null);
-  const cluster = $derived(s?.cpu.clusters?.find((c) => c.threads.includes(core)) ?? null);
+  const clusters = $derived(s?.cpu.clusters?.filter((c) => c.threads.length) ?? []);
+  const cluster = $derived(clusters.find((c) => c.threads.includes(core)) ?? null);
   const smt = $derived(!!s?.cpu.cores && s.cpu.threads > s.cpu.cores);
   /** physical core number across the package (SMT siblings share one) */
   const phys = $derived(smt ? Math.floor(core / 2) + 1 : core + 1);
@@ -41,12 +42,16 @@
     haptic('select');
     core = (core + d + n) % n;
   }
+  function jump(t: number) {
+    haptic('select');
+    core = t;
+  }
 </script>
 
 <Sheet
   bind:open
   title="Thread {core + 1}"
-  subtitle={cluster ? `${cluster.name} · ${cluster.kind === 'performance' ? 'performance' : 'efficiency'} core` : `of ${n}`}
+  subtitle={cluster ? `${cluster.name} · ${cluster.cores} cores${cluster.max_mhz ? ` · up to ${ghz(cluster.max_mhz)}` : ''}` : `of ${n}`}
   detents={['medium', 'large']}
   closeButton
 >
@@ -80,9 +85,25 @@
       </ListRow>
       {#if clockRange}<ListRow title="Range while open" value="{ghz(clockRange.lo)} – {ghz(clockRange.hi)}" />{/if}
       {#if cluster?.max_mhz}<ListRow title="Max boost" value={ghz(cluster.max_mhz)} />{/if}
-      {#if cluster}<ListRow title="Cluster" value="{cluster.name} · {cluster.cores} cores" />{/if}
       <ListRow title="Physical core" value="Core {phys}" />
     </ListGroup>
+
+    {#if clusters.length}
+      <ListGroup header="Clusters">
+        {#each clusters as c (c.name)}
+          {@const here = c === cluster}
+          <ListRow
+            title="{c.name} · {c.cores} cores"
+            subtitle="{c.kind === 'performance' ? 'Performance' : 'Efficiency'} · threads {c.threads[0] + 1}–{c.threads[c.threads.length - 1] + 1}"
+            value={c.max_mhz ? `up to ${ghz(c.max_mhz)}` : undefined}
+            onclick={here ? undefined : () => jump(c.threads[0])}
+            chevron={!here}
+          >
+            {#snippet leading()}<span class="dot" class:on={here} aria-label={here ? 'This thread' : undefined}></span>{/snippet}
+          </ListRow>
+        {/each}
+      </ListGroup>
+    {/if}
   </div>
 </Sheet>
 
@@ -105,6 +126,16 @@
     align-items: center;
     gap: var(--sp-2);
     color: var(--label-2);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 1.5px var(--label-3);
+  }
+  .dot.on {
+    background: var(--accent);
+    box-shadow: none;
   }
   .spark {
     width: 64px;

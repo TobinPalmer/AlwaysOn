@@ -1,14 +1,18 @@
 <!--
   Startup Apps (#/processes/startup): the programs Windows launches at sign-in, the same list as
-  Task Manager's Startup tab, with how much each one slowed the last sign-in.
+  Task Manager's Startup tab.
 
   - GET /startup → { items: StartupItem[] }; POST /startup/{id} { enabled } → StartupItem.
-    The switches flip immediately and roll back (with a haptic and a toast) if the PC says no.
-  - Sorted by impact (High → Not measured), then by measured delay, so the worst offenders lead.
+    The switches flip immediately and roll back (with a haptic and the agent's own explanation) if
+    the PC says no, e.g. an "All users" entry while the agent isn't running elevated.
+  - The agent doesn't measure sign-in impact yet (impact "none", delay_ms null on every item), so the
+    hero counts what opens at sign-in, the list is alphabetical (it never reshuffles as you toggle),
+    and no "Not measured" pills are drawn. If impact ever arrives, the hero switches to the seconds
+    added to the last sign-in, rows get impact pills, and the heaviest lead.
   - "Which can I turn off?" streams an answer through /ai/ask (topic 'startup') and ends in chips:
     "Turn off Steam", "Turn off Discord" and one "Turn off Steam & Discord". They come from the AI's
-    `startup.set_enabled` proposals when it sends them, else from a local rule (enabled, high impact,
-    not essential). A chip flips the switches straight away, with one undo toast for the batch.
+    `startup.set_enabled` proposals when it sends them, else from a local rule (enabled, known heavy
+    app or high impact, not essential). A chip flips the switches straight away, with one undo toast.
   - The AlwaysOn agent's own entry is locked on: turning it off would cut remote access after a
     restart.
   - 404/405/501 → a calm "not available on this PC yet" state instead of an error.
@@ -46,6 +50,8 @@
     impact: Impact;
     /** how long it delayed the last sign-in, ms (null = not measured / didn't run) */
     delay_ms: number | null;
+    /** 'machine' = HKLM / all-users entry (changing it needs the agent elevated) */
+    scope?: 'user' | 'machine';
   }
 
   const RANK: Record<Impact, number> = { high: 0, medium: 1, low: 2, none: 3 };
@@ -78,12 +84,18 @@
   }
   void load();
 
+  /** the agent measured sign-in impact for at least one entry (today it never does) */
+  const measured = $derived((items ?? []).some((x) => (x.impact && x.impact !== 'none') || x.delay_ms != null));
+  const byName = (a: StartupItem, b: StartupItem) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id);
   const sorted = $derived(
-    (items ?? []).slice().sort((a, b) => RANK[a.impact] - RANK[b.impact] || (b.delay_ms ?? -1) - (a.delay_ms ?? -1) || a.name.localeCompare(b.name)),
+    (items ?? []).slice().sort(measured ? (a, b) => (RANK[a.impact] ?? 3) - (RANK[b.impact] ?? 3) || (b.delay_ms ?? -1) - (a.delay_ms ?? -1) || byName(a, b) : byName),
   );
   const on = $derived(sorted.filter((x) => x.enabled));
   const delay = $derived(on.reduce((s, x) => s + (x.delay_ms ?? 0), 0));
-  const heavy = $derived(on.filter((x) => x.impact === 'high'));
+  /** apps known to be heavy at sign-in (launchers, chat, sync, local AI): the fallback when nothing is measured */
+  const HEAVY = /\b(steam|discord|spotify|teams|ollama|epic ?games|battle\.net|ea ?app|ea desktop|origin|ubisoft|gog galaxy|slack|zoom|skype|creative cloud|adobe|icue|razer|wallpaper engine|docker|nvidia broadcast|microsoftedgeautolaunch|edge)\b/i;
+  const isHeavy = (x: StartupItem) => (measured ? x.impact === 'high' : HEAVY.test(`${x.name} ${x.command}`));
+  const heavy = $derived(on.filter((x) => isHeavy(x) && !locked(x)));
 
   const secs = (ms: number) => `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
   const locked = (x: StartupItem) => /alwayson/i.test(x.id) || /alwayson/i.test(x.command);
@@ -118,6 +130,7 @@
     if (!items) return;
     haptic('light');
     aiIds = null;
+    aiWhy = {};
     picked = null;
     turnedOff = 0;
     chipStatus = {};
@@ -125,8 +138,19 @@
       topic: 'startup',
       question: 'Which startup apps can I turn off?',
       data: {
-        total_delay_ms: delay,
-        items: items.map((x) => ({ name: x.name, publisher: x.publisher, enabled: x.enabled, impact: x.impact, delay_ms: x.delay_ms, location: x.location, required: locked(x) })),
+        total_delay_ms: measured ? delay : undefined,
+        impact_measured: measured,
+        items: items.map((x) => ({
+          id: x.id,
+          name: x.name,
+          publisher: x.publisher,
+          enabled: x.enabled,
+          impact: measured ? x.impact : undefined,
+          delay_ms: measured ? x.delay_ms : undefined,
+          location: x.location,
+          scope: x.scope,
+          required: locked(x),
+        })),
       },
     });
   }
@@ -135,14 +159,17 @@
   // ------------------------------------------------------------------ "turn off" chips
   /** apps nobody should switch off from here: remote access, security, input / audio drivers */
   const ESSENTIAL = /alwayson|tailscale|security|defender|antivirus|realtek|synaptics|audio|touchpad/i;
-  const suggestable = (x: StartupItem) => x.enabled && x.impact === 'high' && !locked(x) && !ESSENTIAL.test(`${x.id} ${x.name} ${x.command}`);
+  const suggestable = (x: StartupItem) => x.enabled && isHeavy(x) && !locked(x) && !ESSENTIAL.test(`${x.id} ${x.name} ${x.command}`);
 
   /** ids from the AI's `startup.set_enabled` proposals (null = it sent none) */
   let aiIds = $state<string[] | null>(null);
+  /** the AI's one-line reason per id, shown under its chip */
+  let aiWhy: Record<string, string> = {};
   $effect(() => {
     const ps = stream.proposals;
     const mine = ps.filter((p) => p.action === 'startup.set_enabled' && p.args?.enabled === false && typeof p.args?.id === 'string');
     if (!mine.length) return;
+    for (const p of mine) if (p.reason) aiWhy[p.args.id as string] = p.reason;
     aiIds = [...new Set([...(untrack(() => aiIds) ?? []), ...mine.map((p) => p.args.id as string)])];
     // These render below as our own chips (batched, with one undo). Taking them out of the stream
     // keeps AiAnswer from drawing a second, undo-less set of buttons for the same actions.
@@ -165,7 +192,7 @@
       id: `off:${x.id}`,
       action: 'startup.set_enabled',
       title: `Turn off ${x.name}`,
-      reason: x.delay_ms != null ? `${IMPACT[x.impact].label}, adds ${secs(x.delay_ms)}` : IMPACT[x.impact].label,
+      reason: aiWhy[x.id] ?? (x.delay_ms != null ? `${IMPACT[x.impact].label}, adds ${secs(x.delay_ms)}` : x.impact !== 'none' ? IMPACT[x.impact].label : undefined),
     }));
     if (pending.length > 1)
       out.push({
@@ -224,7 +251,12 @@
     );
   }
 
-  const subtitle = $derived(items ? `${on.length} of ${items.length} open at sign-in` : undefined);
+  const subtitle = $derived(items && measured ? `${on.length} of ${items.length} open at sign-in` : undefined);
+  /** "Steam", "Steam and Discord", "Steam, Discord and Ollama" */
+  function listNames(list: StartupItem[]) {
+    const n = list.map((x) => x.name);
+    return n.length < 3 ? n.join(' and ') : `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}`;
+  }
 </script>
 
 <Page title="Startup Apps" {subtitle} onrefresh={load}>
@@ -238,14 +270,19 @@
       <Skeleton h={300} r="var(--r-card)" delay={260} />
     </div>
   {:else}
-    <section class="hero surface" aria-label="Sign-in time">
+    <section class="hero surface" aria-label={measured ? 'Sign-in time' : 'Apps at sign-in'}>
       <div class="hnum">
-        <span class="big tnum">{secs(delay)}</span>
-        <span class="t-footnote cap">added to your last sign-in</span>
+        {#if measured}
+          <span class="big tnum">{secs(delay)}</span>
+          <span class="t-footnote cap">added to your last sign-in</span>
+        {:else}
+          <span class="big tnum">{on.length}<span class="of"> of {items.length}</span></span>
+          <span class="t-footnote cap">apps open when you sign in</span>
+        {/if}
       </div>
       {#if heavy.length}
-        <span class="hpill tone-bad tnum">{heavy.length} high-impact {heavy.length === 1 ? 'app' : 'apps'}</span>
-        <p class="t-subhead lead">{heavy.map((x) => x.name).join(' and ')} {heavy.length === 1 ? 'slows' : 'slow'} sign-in the most.</p>
+        {#if measured}<span class="hpill tone-bad tnum">{heavy.length} high-impact {heavy.length === 1 ? 'app' : 'apps'}</span>{/if}
+        <p class="t-subhead lead">{listNames(heavy)} {measured ? (heavy.length === 1 ? 'slows sign-in the most.' : 'slow sign-in the most.') : heavy.length === 1 ? 'is the heaviest of these.' : 'are the heaviest of these.'}</p>
       {:else}
         <p class="t-subhead lead calm"><Icon name="check-circle" size={16} stroke={2} />Nothing heavy opens at sign-in.</p>
       {/if}
@@ -268,23 +305,24 @@
 
     <ListGroup footer="Changes apply next time you sign in to Windows.">
       {#each sorted as x (x.id)}
-        {@const imp = IMPACT[x.impact]}
+        {@const imp = IMPACT[x.impact] ?? IMPACT.none}
+        {@const all = x.scope === 'machine'}
         <div class="srow" class:off={!x.enabled}>
           <span class="ic"><AppIcon name={exeOf(x.command)} title={x.name} size={34} /></span>
           <div class="main">
             <div class="text">
               <span class="name">{x.name}</span>
-              <span class="sub" aria-label="{x.publisher ?? 'Unknown publisher'}, {WHERE_LONG[x.location]}">{shortPublisher(x.publisher) ?? 'Unknown publisher'} · {WHERE[x.location]}</span>
-              <span class="meta">
-                <span class="pill tone-{imp.tone}">{imp.label}</span>
-                {#if locked(x)}
-                  <span class="note"><Icon name="lock" size={12} stroke={2} />Needed for remote access</span>
-                {:else if x.enabled && x.delay_ms != null}
-                  <span class="note tnum">Adds {secs(x.delay_ms)}</span>
-                {:else if !x.enabled}
-                  <span class="note">Off</span>
-                {/if}
-              </span>
+              <span class="sub" aria-label="{x.publisher ?? 'Unknown publisher'}, {WHERE_LONG[x.location]}{all ? ', all users' : ''}">{shortPublisher(x.publisher) ?? 'Unknown publisher'} · {WHERE[x.location]}{all ? ' · All users' : ''}</span>
+              {#if x.impact !== 'none' || locked(x) || (x.enabled && x.delay_ms != null)}
+                <span class="meta">
+                  {#if x.impact !== 'none'}<span class="pill tone-{imp.tone}">{imp.label}</span>{/if}
+                  {#if locked(x)}
+                    <span class="note"><Icon name="lock" size={12} stroke={2} />Needed for remote access</span>
+                  {:else if x.enabled && x.delay_ms != null}
+                    <span class="note tnum">Adds {secs(x.delay_ms)}</span>
+                  {/if}
+                </span>
+              {/if}
             </div>
             <Switch
               checked={x.enabled}
@@ -330,6 +368,12 @@
   .cap {
     color: var(--label-2);
   }
+  .of {
+    font-size: 22px;
+    font-weight: var(--w-semibold);
+    letter-spacing: -0.01em;
+    color: var(--label-3);
+  }
   .hpill {
     align-self: flex-start;
     font-size: var(--fs-footnote);
@@ -372,7 +416,7 @@
     display: flex;
     align-items: center;
     padding-left: var(--sp-4);
-    min-height: 76px;
+    min-height: 64px;
   }
   .ic {
     flex: none;
@@ -388,7 +432,7 @@
     gap: var(--sp-3);
     margin-left: var(--sp-3);
     padding: 10px var(--sp-4) 10px 0;
-    min-height: 76px;
+    min-height: 64px;
   }
   .srow + .srow .main::before {
     content: '';

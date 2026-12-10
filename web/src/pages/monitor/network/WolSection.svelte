@@ -4,6 +4,8 @@
   `network?wake=<mac>` deep link that wakes on open + "Copy Shortcut link", and the devices discovered
   on this network (hostname/vendor from /network/devices with a vendor glyph, "New" when first seen in the
   last 24 h) — one tap saves it as a Wake on LAN target, with Undo (edit it from the saved row).
+  Saved rows ping their machine when they scroll into view (once a minute at most): an awake one
+  shows "Awake" (green dot) in place of Wake, an unanswered one reads "Asleep".
   Data: GET /network/devices, POST /network/wol {mac}, POST /network/ping {host,count:1}.
 -->
 <script lang="ts">
@@ -195,6 +197,7 @@
         if (r.received > 0) {
           haptic('success');
           setPhase(mac, 'up');
+          alive = { ...alive, [mac]: true };
           toast.success(`${s.name} is awake`);
           clearLater(mac, 6000);
           ctrls.delete(mac);
@@ -210,6 +213,7 @@
     if (ctrl.signal.aborted) return;
     haptic('warning');
     setPhase(mac, 'none');
+    alive = { ...alive, [mac]: false };
     toast.show(`${s.name} didn't answer — it may still be booting`, { icon: 'warning' });
     clearLater(mac, 10000);
   }
@@ -224,6 +228,42 @@
     for (const c of ctrls.values()) c.abort();
     if (ticker) clearInterval(ticker);
   });
+
+  // ------------------------------------------------------------------ presence
+  // Ping each saved machine (one echo) when its row scrolls into view, at most once a minute, so an
+  // already-awake machine shows "Awake" instead of offering Wake. Unknown (no IP / no answer yet) keeps Wake.
+  let alive = $state<Record<string, boolean>>({});
+  let probedAt = 0;
+  const ipOf = (s: Saved) => s.ip ?? devices.find((d) => normMac(d.mac) === normMac(s.mac))?.ip ?? null;
+  async function probe(force = false) {
+    if (!force && Date.now() - probedAt < 60_000) return;
+    probedAt = Date.now();
+    await Promise.all(
+      saved.map(async (s) => {
+        const mac = normMac(s.mac);
+        const ip = ipOf(s);
+        const ph = wakeSt[mac]?.phase;
+        if (!ip || !isIp(ip) || ph === 'send' || ph === 'wait') return;
+        try {
+          const r = await api.post<PingResult>('/network/ping', { host: ip, count: 1 }, { timeoutMs: 4000 });
+          alive = { ...alive, [mac]: r.received > 0 };
+        } catch {
+          /* unknown: leave Wake available */
+        }
+      }),
+    );
+  }
+  function seen(node: HTMLElement) {
+    if (typeof IntersectionObserver === 'undefined') {
+      void probe();
+      return;
+    }
+    const io = new IntersectionObserver((es) => {
+      if (es.some((e) => e.isIntersecting)) void probe();
+    });
+    io.observe(node);
+    return () => io.disconnect();
+  }
 
   // `network?wake=<mac>` (Siri Shortcut / home-screen link): wake once on open
   let wokeParam = false;
@@ -327,12 +367,13 @@
   {#each saved as s (s.mac)}
     {@const g = glyphOf(s)}
     {@const st = wakeSt[normMac(s.mac)]}
-    <div class="wolitem">
+    {@const up = alive[normMac(s.mac)]}
+    <div class="wolitem" {@attach seen}>
       <WolRow
         title={s.name}
-        subtitle={wakeLabel(s.mac) ?? [shortVendor(s.vendor), s.ip ?? normMac(s.mac)].filter(Boolean).join(' · ')}
+        subtitle={wakeLabel(s.mac) ?? [up === false ? 'Asleep' : null, shortVendor(s.vendor), s.ip ?? normMac(s.mac)].filter(Boolean).join(' · ')}
         icon={g.icon === 'devices' ? 'desktop' : g.icon}
-        tint={st?.phase === 'up' ? 'good' : st?.phase === 'none' ? 'warn' : g.tint === 'neutral' ? 'good' : g.tint}
+        tint={st?.phase === 'up' || (!st && up) ? 'good' : st?.phase === 'none' ? 'warn' : up === false ? 'neutral' : g.tint === 'neutral' ? 'good' : g.tint}
         open={openKey === s.mac}
         {editing}
         menu={menuFor(s)}
@@ -351,6 +392,8 @@
             </button>
           {:else if st?.phase === 'up'}
             <span class="ok"><Icon name="check" size={16} stroke={2.6} /> Awake</span>
+          {:else if !st && up}
+            <Badge dot tone="good">Awake</Badge>
           {:else}
             <Button variant={st?.phase === 'sent' ? 'gray' : 'tinted'} size="sm" icon={st?.phase === 'sent' ? 'check' : undefined} loading={st?.phase === 'send'} onclick={() => wake(s)}>
               {st?.phase === 'sent' ? 'Sent' : st?.phase === 'none' ? 'Retry' : 'Wake'}
