@@ -31,10 +31,12 @@ export interface MockExt {
   actions?: MockAction[];
   sockets?: MockSocketFactory[];
   caps?: Record<string, boolean>;
+  /** Mock `/ai/ask` answers by topic prefix (longest prefix wins), e.g. `{ 'miner.optimize': (b) => '…' }`. */
+  ask?: Record<string, (body: Body) => string>;
 }
 
 const mods = import.meta.glob<MockExt>('./ext/*.ts', { eager: true });
-export const EXT: Required<MockExt> = { routes: [], raw: [], topics: {}, cadence: {}, actions: [], sockets: [], caps: {} };
+export const EXT: Required<MockExt> = { routes: [], raw: [], topics: {}, cadence: {}, actions: [], sockets: [], caps: {}, ask: {} };
 for (const m of Object.values(mods)) {
   EXT.routes.push(...(m.routes ?? []));
   EXT.raw.push(...(m.raw ?? []));
@@ -43,6 +45,7 @@ for (const m of Object.values(mods)) {
   EXT.actions.push(...(m.actions ?? []));
   EXT.sockets.push(...(m.sockets ?? []));
   Object.assign(EXT.caps, m.caps ?? {});
+  Object.assign(EXT.ask, m.ask ?? {});
 }
 
 // ---------------------------------------------------------------- helpers for extension files

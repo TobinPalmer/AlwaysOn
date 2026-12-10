@@ -280,6 +280,8 @@ async function aiCommand(body: Body): Promise<AiCommandResponse> {
 function askAnswer(body: Body): string {
   const topic = String(body.topic ?? 'general');
   const q = String(body.question ?? '').trim();
+  const k = Object.keys(EXT.ask).filter((p) => topic.startsWith(p)).sort((a, b) => b.length - a.length)[0];
+  if (k) return EXT.ask[k](body);
   const sys = sim.system();
   if (/miner/.test(topic))
     return `Your miner is **${S.minerOn ? 'healthy' : 'stopped'}**. ${S.minerOn ? `It's holding ${(S.prlHash / 1e6).toFixed(1)} MH/s with ${S.rejected} rejected shares out of ${S.accepted} — well under 1%, so the pool connection is clean.\n\nThe GPU sits at ${Math.round(S.gpuTemp)}°C, comfortably below the 80°C throttle point. At today's price that's roughly **$${((S.prlHash / 28.4e6) * 3.42).toFixed(2)}/day** before electricity.` : 'Start it from the Miner tab when the PC is idle.'}`;
