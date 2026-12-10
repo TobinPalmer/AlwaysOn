@@ -14,7 +14,9 @@
 //! * files: `open_path()`, `extra_roots()`
 //! * processes: `process_priority()`, `set_process_priority()`, `process_gpu()`,
 //!   `process_extras()`, `process_handles()`, `suspend_process()`, `set_efficiency()`,
-//!   `exe_meta()`, `relaunch()`
+//!   `exe_meta()`, `relaunch()`, `exe_icon_png()`
+//! * startup apps: `startup_list()`, `startup_set()`
+//! * Wi-Fi: `wifi_state()`, `wifi_connect()`, `wifi_set_enabled()`, `wifi_prefer_ethernet()`
 use serde::Serialize;
 
 #[cfg(target_os = "windows")]

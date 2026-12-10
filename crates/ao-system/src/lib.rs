@@ -13,9 +13,12 @@ mod perf;
 mod platform;
 mod power;
 mod processes;
+mod procmeta;
 mod procstats;
+mod startup;
 mod telemetry;
 mod util;
+mod wifi;
 
 /// HTTP routes, mounted under `/api/v1` (behind auth).
 pub fn router() -> ModRouter {
@@ -24,8 +27,11 @@ pub fn router() -> ModRouter {
         .merge(perf::router())
         .merge(battery_care::router())
         .merge(processes::router())
+        .merge(procmeta::router())
+        .merge(startup::router())
         .merge(power::router())
         .merge(network::router())
+        .merge(wifi::router())
         .merge(netextra::router())
         .merge(eventlog::router())
         .merge(files::router())
@@ -37,8 +43,11 @@ pub async fn start(ctx: Ctx) {
     perf::start(&ctx);
     battery_care::start(&ctx);
     processes::start(&ctx);
+    procmeta::start(&ctx);
+    startup::start(&ctx);
     power::start(&ctx);
     network::start(&ctx);
+    wifi::start(&ctx);
     netextra::start(&ctx);
     eventlog::start(&ctx);
     files::start(&ctx);

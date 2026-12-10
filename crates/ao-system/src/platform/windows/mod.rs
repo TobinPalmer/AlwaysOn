@@ -1,8 +1,14 @@
 //! Windows implementation (primary target: ASUS ROG Zephyrus G14, agent elevated in the user session).
 mod atk;
 mod etw;
+mod procmeta;
 mod procs;
+mod startup;
+mod wlan;
+pub use procmeta::exe_icon_png;
 pub use etw::net_app_take;
+pub use startup::{startup_list, startup_set};
+pub use wlan::{wifi_connect, wifi_prefer_ethernet, wifi_set_enabled, wifi_state};
 pub use procs::{exe_meta, process_extras, process_gpu, process_handles, relaunch, set_efficiency, suspend_process};
 
 use std::path::Path;

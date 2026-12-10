@@ -566,6 +566,23 @@ pub fn extra_roots(_ctx: &Ctx) -> Vec<FileRoot> {
     v
 }
 
+// ───────────────────────────── startup apps / app icons / Wi-Fi ─────────────────────────────
+
+mod wlan;
+pub use wlan::{wifi_connect, wifi_prefer_ethernet, wifi_set_enabled, wifi_state};
+
+pub async fn startup_list() -> Result<Vec<crate::startup::StartupItem>, ApiError> {
+    Err(ApiError::unsupported("startup apps"))
+}
+
+pub async fn startup_set(_item: &crate::startup::StartupItem, _enabled: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("startup apps"))
+}
+
+pub fn exe_icon_png(_path: &str, _size: u32) -> Option<Vec<u8>> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
