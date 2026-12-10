@@ -2,14 +2,13 @@
 // structured apps + close-and-switch, Ultimate pending-on-restart), CPU boost & power limits
 // (G-Helper parity), live package power/clocks, and the streamed AI fan-curve designer.
 //
-// Backend gaps mocked here (see the Performance report): `rpm` in GET /perf/curves, `close[]` +
-// structured 409 `apps[]` + `on_restart` / `gpu_mode_pending` on /perf/gpu-mode, GET
-// /perf/dgpu-apps (who holds the dGPU, for the Eco preflight), GET/POST
-// /perf/limits, POST /perf/cpu-boost, topic `perf.sensors`, and SSE on /ai/fan-curve.
-// Round 2: `icon_url` on dGPU apps, deferred Eco (`when_free` / `cancel_deferred` →
-// `gpu_mode_deferred(_waiting)`), undervolt/clock `tuning[]` + `presets[]` + `guard` on
-// /perf/limits and POST /perf/guard, /perf/profiles CRUD (+ topic `perf.profiles`), and
-// GET /perf/sessions (typical activities with their temperatures, for noise-in-context).
+// Mirrors the real agent (docs/API.md · perf): `rpm` in GET /perf/curves, `close[]` + structured
+// 409 `apps[]` + `on_restart` / `gpu_mode_pending` / deferred Eco (`when_free`, `cancel_deferred`)
+// on /perf/gpu-mode, GET /perf/dgpu-apps, GET/POST /perf/limits (+ tuning/presets/guard),
+// POST /perf/cpu-boost, topic `perf.sensors`, /perf/profiles CRUD + override (topic
+// `perf.profiles`), GET /perf/sessions (`window_days`), and SSE on /ai/fan-curve.
+// Still a backend gap (not mocked as an endpoint): a dedicated curve test
+// (`POST /perf/curves/test`) — the client runs "Test 30 s" by applying, sampling and reverting.
 import type { CurvePoint, FanCurve, FanId, GpuMode, PerfMode, PerfState } from '$lib/types/system';
 import { publish, rememberProposals, sleep, sse, type Body, type MockAction, type MockRaw, type MockRoute } from '$lib/mock/ext';
 import * as sim from '$lib/mock/sim';
@@ -428,11 +427,12 @@ const pubProfiles = () => later(() => publish('perf.profiles'));
 // typical sessions over the last week (for "quieter than now during YouTube")
 const sessions = () => ({
   sessions: [
-    { id: 's1', label: 'YouTube', app: 'chrome.exe', icon_url: appIcon('Google Chrome'), kind: 'video', hours: 2.4, cpu_temp: 58, gpu_temp: 49 },
+    { id: 's1', label: 'YouTube', app: 'chrome.exe', icon_url: appIcon('Google Chrome'), kind: 'browse', hours: 2.4, cpu_temp: 58, gpu_temp: 49 },
     { id: 's2', label: 'Mining', kind: 'mining', hours: 9.5, cpu_temp: 62, gpu_temp: Math.round(S.gpuTemp) || 71 },
     { id: 's3', label: 'ELDEN RING', app: 'eldenring.exe', kind: 'game', hours: 1.3, cpu_temp: 86, gpu_temp: 79 },
     { id: 's4', label: 'VS Code', app: 'Code.exe', icon_url: appIcon('Visual Studio Code'), kind: 'work', hours: 4.1, cpu_temp: 64, gpu_temp: 46 },
   ],
+  window_days: 7,
 });
 
 export const topics = { perf, 'perf.sensors': sensors, 'perf.profiles': profilesState };

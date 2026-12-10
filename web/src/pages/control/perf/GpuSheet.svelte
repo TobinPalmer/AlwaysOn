@@ -1,6 +1,8 @@
 <!--
   GPU mode switch sheet. Three flows:
-   • Eco / Standard: hold to confirm. If Eco is blocked (409 lists the processes holding the dGPU),
+   • Eco / Standard: hold to confirm. The sheet then shows the switch in progress and ends on
+     "Now on Eco · iGPU" with Undo (posts the previous mode) instead of closing on a toast.
+     If Eco is blocked (409 lists the processes holding the dGPU),
      each app gets a one-tap "Close" (and "Close All and Switch"), "Switch When These Close" queues
      a deferred switch the agent performs when the last one exits; forcing stays a secondary hold.
    • Ultimate (or leaving it): the MUX flip needs a restart — "Switch Now and Restart" (hold; queues
@@ -41,6 +43,8 @@
   let busy = $state<string | null>(null);
   let apps = $state<DgpuApp[] | null>(null);
   let closing = $state<Set<string>>(new Set());
+  /** In-sheet progress/result for live (no-restart) switches. */
+  let result = $state<{ from: GpuMode; to: GpuMode; phase: 'switching' | 'done'; closing: string[]; undone?: boolean } | null>(null);
 
   // fresh state each time it opens / retargets; restart flows warn up front
   let preflight = $state(false);
@@ -50,6 +54,7 @@
     apps = null;
     closing = new Set();
     busy = null;
+    result = null;
     if (needsRestart && !queued) haptic('warning');
     // Eco: ask up front who holds the dGPU so the list shows before anything is attempted
     // (GET /perf/dgpu-apps; agents without it 404 → we fall back to the 409 on switch)
@@ -66,15 +71,10 @@
   });
 
   const title = $derived(
-    !target ? '' : queued ? `${GPU_LABEL[target]} After Restart` : needsRestart ? `${GPU_LABEL[target]} Needs a Restart` : apps ? 'Close Apps Using the GPU' : `Switch to ${GPU_LABEL[target]}?`,
+    !target ? '' : result ? (result.phase === 'switching' ? `Switching to ${GPU_LABEL[result.to]}…` : 'GPU Switched') : queued ? `${GPU_LABEL[target]} After Restart` : needsRestart ? `${GPU_LABEL[target]} Needs a Restart` : apps ? 'Close Apps Using the GPU' : `Switch to ${GPU_LABEL[target]}?`,
   );
 
-  function done(r: PerfStateX | null, msg: string, icon: IconName = 'gpu') {
-    if (r?.modes) onstate(r);
-    haptic('success');
-    toast.success(msg, { icon });
-    open = false;
-  }
+  const NOW_ON: Record<GpuMode, string> = { eco: 'Now on Eco · iGPU', standard: 'Now on Standard · dGPU on demand', ultimate: 'Now on Ultimate · dGPU' };
 
   /** Parse a 409 into the apps holding the dGPU (structured `apps` when the agent sends it). */
   function conflictApps(e: ApiError): DgpuApp[] {
@@ -89,12 +89,19 @@
   }
 
   async function switchMode(opts: { force?: boolean; close?: string[] } = {}): Promise<boolean> {
-    if (!target) return false;
+    if (!target || !current) return false;
+    const from = current;
+    const to = target;
+    result = { from, to, phase: 'switching', closing: opts.close ?? [] };
     try {
-      const r = await post({ mode: target, force: opts.force || undefined, close: opts.close?.length ? opts.close : undefined });
-      done(r, target === 'eco' ? 'Discrete GPU turned off' : 'Discrete GPU available again');
+      const r = await post({ mode: to, force: opts.force || undefined, close: opts.close?.length ? opts.close : undefined });
+      if (r?.modes) onstate(r);
+      haptic('success');
+      if (open) result = { from, to, phase: 'done', closing: [] };
+      else toast.success(NOW_ON[to], { icon: 'gpu' });
       return true;
     } catch (e) {
+      result = null;
       if (e instanceof ApiError && e.status === 409) {
         const list = conflictApps(e);
         if (!apps) haptic('warning');
@@ -104,6 +111,24 @@
         toast.error(e);
       }
       return false;
+    }
+  }
+
+  async function undo() {
+    if (!result || result.phase !== 'done') return;
+    const { from, to } = result;
+    haptic('medium');
+    result = { from: to, to: from, phase: 'switching', closing: [] };
+    try {
+      const r = await post({ mode: from });
+      if (r?.modes) onstate(r);
+      haptic('success');
+      result = { from: to, to: from, phase: 'done', closing: [], undone: true };
+    } catch (e) {
+      haptic('error');
+      // a 409 here means something grabbed the dGPU meanwhile — say so, stay on the new mode
+      toast.error(e);
+      result = { from, to, phase: 'done', closing: [] };
     }
   }
 
@@ -244,7 +269,42 @@
 <Sheet bind:open {title} subtitle={current ? `Currently ${GPU_LABEL[current]}` : undefined}>
   {#if target}
     <div class="gpu">
-      {#if queued}
+      {#if result}
+        <div class="progress" role="status" aria-live="polite">
+          {#key result.phase + result.to}
+            <span class="p-ic" class:ok={result.phase === 'done'}>
+              {#if result.phase === 'switching'}
+                <Spinner size={26} />
+              {:else}
+                <Icon name="check" size={28} stroke={2.6} />
+              {/if}
+            </span>
+          {/key}
+          {#if result.phase === 'switching'}
+            <b>{result.to === 'eco' ? 'Powering down the discrete GPU…' : 'Waking the discrete GPU…'}</b>
+            <small>
+              {result.closing.length
+                ? `Closing ${result.closing.map((n) => n.replace(/\.exe$/i, '')).join(', ')} first. `
+                : ''}This takes a few seconds; the screen may flicker once.
+            </small>
+          {:else}
+            <b>{NOW_ON[result.to]}</b>
+            <small>
+              {result.undone
+                ? 'Switched back.'
+                : result.to === 'eco'
+                  ? 'The discrete GPU is off. Games and the miner will use the integrated GPU until you switch back.'
+                  : 'Apps that need the discrete GPU wake it automatically.'}
+            </small>
+          {/if}
+        </div>
+        <div class="col">
+          {#if result.phase === 'done' && !result.undone}
+            <Button variant="gray" size="lg" full icon="history" onclick={undo}>Undo — Back to {GPU_LABEL[result.from]}</Button>
+          {/if}
+          <Button variant="filled" size="lg" full disabled={result.phase === 'switching'} onclick={() => (open = false)}>Done</Button>
+        </div>
+      {:else if queued}
         <div class="hero">
           <span class="h-ic warn"><Icon name="restart" size={22} stroke={2.1} /></span>
           <p>{GPU_LABEL[target]} is queued and turns on the next time this PC restarts. Until then you stay on {current ? GPU_LABEL[current] : 'the current mode'}.</p>
@@ -309,8 +369,18 @@
               Switch When {apps.length === 1 ? 'It Closes' : 'These Close'}
             </Button>
           {/if}
-          <HoldButton label="Force Switch" holdingLabel="Apps may crash…" icon="bolt" tone="bad" full busy={busy === 'force'} disabled={!!busy && busy !== 'force'} onconfirm={force} />
-          <p class="fine">Closing asks each app to quit. Waiting switches the moment the last one exits. Forcing leaves them running — they may crash and lose unsaved work.</p>
+          <p class="fine">Closing asks each app to quit. Waiting switches the moment the last one exits.</p>
+          <p class="force-warn">
+            <Icon name="warning" size={15} stroke={2.2} />
+            <span>
+              {#if apps.length}
+                Forcing pulls the GPU out from under <b>{apps.map(appLabel).join(', ')}</b> — {apps.length === 1 ? 'it' : 'they'} may crash and lose unsaved work.
+              {:else}
+                Forcing pulls the GPU out from under whatever is using it — it may crash and lose unsaved work.
+              {/if}
+            </span>
+          </p>
+          <HoldButton label="Hold to Force Switch" holdingLabel="Apps may crash…" icon="warning" tone="bad" full busy={busy === 'force'} disabled={!!busy && busy !== 'force'} onconfirm={force} />
         </div>
         {#if busy && busy !== 'force'}
           <p class="status" role="status"><Spinner size={14} />Closing and switching…</p>
@@ -470,6 +540,73 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
     text-align: center;
+  }
+  .force-warn {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin: var(--sp-2) 0 0;
+    padding: 10px var(--sp-3);
+    border-radius: var(--r-control);
+    background: var(--bad-bg);
+    color: var(--label);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+  }
+  .force-warn :global(svg) {
+    flex: none;
+    margin-top: 1px;
+    color: var(--bad);
+  }
+  .force-warn b {
+    font-weight: var(--w-semibold);
+  }
+  .progress {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
+    padding: var(--sp-5) var(--sp-4) var(--sp-3);
+    min-height: 168px;
+  }
+  .p-ic {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    margin-bottom: var(--sp-2);
+    background: var(--fill-3);
+    color: var(--label-2);
+    animation: pop var(--dur-ui) var(--ease-out);
+  }
+  .p-ic.ok {
+    background: var(--good-bg);
+    color: var(--good);
+  }
+  .progress b {
+    font-size: var(--fs-title3);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    font-variant-numeric: tabular-nums;
+  }
+  .progress small {
+    max-width: 34ch;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.85);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .p-ic {
+      animation: none;
+    }
   }
   .status {
     display: flex;

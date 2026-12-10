@@ -1,8 +1,11 @@
 <!--
   Performance profiles (route performance/profiles): bundles of mode + fan curve + GPU mode + power
   limits that switch on automatically when a game opens or at set times. Shows what's active now,
-  today's 24 h timeline (tap a block to edit it, tap empty time to add one), and the profile list.
-  Backend gap: /perf/profiles (see profiles.svelte.ts) — mocked in control/mock/perf.ts.
+  today's 24 h timeline (tap a block to edit it, tap empty time to add one; the next scheduled switch
+  is called out), and the profile list. Every profile has its own colour (list tile, timeline
+  block, "On now"); app triggers show one icon plus a "+N" count. The "On now" card can take over
+  for 1 hour or until tomorrow (never open-ended) and hand back early.
+  API: /perf/profiles (see profiles.svelte.ts) — mocked in control/mock/perf.ts.
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
@@ -12,14 +15,18 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import { haptic } from '$lib/core/haptics';
+  import { toast } from '$lib/core/toast.svelte.js';
   import CoachMark from '$lib/ui/CoachMark.svelte';
   import Timeline from './Timeline.svelte';
   import ProfileSheet from './ProfileSheet.svelte';
   import AppIcon from './AppIcon.svelte';
   import { topic } from '$lib/core/live.svelte.js';
   import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte.js';
-  import { MODE_META, PRESETS } from '../curve';
-  import { blockId, profiles, whenLabel, type PerfProfile, type ProfileInput } from './profiles.svelte.js';
+  import { MODE_META } from '../curve';
+  import { blockId, clockAt, overrideChoices, profileColors, profileSummary as summary, profiles, tintStyle, whenLabel, type PerfProfile, type ProfileInput, type ProfilesState } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
   import type { PerfStateX } from './types';
@@ -27,7 +34,7 @@
   let { params }: PageProps = $props();
 
   const perf = topic<PerfStateX>('perf');
-  const live = topic<{ profiles: PerfProfile[]; active: { profile_id: string | null; source: 'app' | 'schedule' | null; reason: string | null }; base_mode: PerfMode }>('perf.profiles');
+  const live = topic<ProfilesState>('perf.profiles');
   $effect(() => {
     if (!profiles.state && !profiles.loading) void profiles.load();
     void loadInstalled();
@@ -69,9 +76,40 @@
     if (params?.sheet === 'new') create();
   });
 
-  const curveName = (p: PerfProfile) => (p.curve === 'custom' ? 'AI curve' : p.curve ? `${PRESETS.find((x) => x.id === p.curve)?.label ?? p.curve} fans` : null);
-  const summary = (p: PerfProfile) =>
-    [MODE_META[p.mode].label, curveName(p), p.gpu_mode ? `${p.gpu_mode === 'eco' ? 'Eco' : 'Standard'} GPU` : null, p.limits ? `${p.limits[0].toUpperCase()}${p.limits.slice(1)} limits` : null].filter(Boolean).join(' · ');
+  const colors = $derived(profileColors(list));
+  const ov = $derived(st?.override && st.override.until > Date.now() ? st.override : null);
+
+  // take over from the profiles — always time-boxed (1 hour / until tomorrow), never open-ended
+  let ovMenu = $state<ReturnType<typeof ContextMenu>>();
+  let ovBusy = $state(false);
+  const ovItems = $derived<MenuItem[]>(
+    overrideChoices().map((c) => ({ label: `${c.label} · ${c.detail.replace('until ', '')}`, icon: 'clock' as const, run: () => void takeOver(c.minutes, c.detail) })),
+  );
+  async function takeOver(minutes: number, detail: string) {
+    ovBusy = true;
+    try {
+      await profiles.override(minutes);
+      haptic('success');
+      toast.undo(`Profiles paused ${detail}`, () => void resume(), { icon: 'hand' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      ovBusy = false;
+    }
+  }
+  async function resume() {
+    ovBusy = true;
+    try {
+      await profiles.resume();
+      haptic('success');
+      toast.show('Profiles back in control', { icon: 'check' });
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      ovBusy = false;
+    }
+  }
 
   let tlEl = $state<HTMLElement | null>(null);
 </script>
@@ -87,13 +125,24 @@
     {:else}
       <!-- active now -->
       <div class="now surface" aria-live="polite">
-        {#if active}
-          <span class="n-ic tint-{MODE_META[active.mode].tint}"><Icon name={active.icon} size={22} stroke={2.1} /></span>
+        {#if ov}
+          <span class="n-ic" style={tintStyle('var(--warn)', 16)}><Icon name="hand" size={22} stroke={2.1} /></span>
+          <span class="n-t">
+            <small>On now</small>
+            <b>You’re in control</b>
+            <span>{MODE_META[ov.mode].label} until {clockAt(ov.until)}, then profiles resume</span>
+          </span>
+          <Button size="sm" variant="tinted" loading={ovBusy} onclick={resume}>Resume</Button>
+        {:else if active}
+          <span class="n-ic" style={tintStyle(colors.get(active.id) ?? 'var(--accent)', 16)}><Icon name={active.icon} size={22} stroke={2.1} /></span>
           <span class="n-t">
             <small>On now</small>
             <b>{active.name}</b>
-            <span>{st.active.reason ?? summary(active)}</span>
+            <span>{st.active.reason ?? summary(active)}{st.active.until ? ` · until ${clockAt(st.active.until)}` : ''}</span>
           </span>
+          <ContextMenu bind:this={ovMenu} title="Pause profiles and keep {MODE_META[perf.value?.mode ?? active.mode].label}" items={ovItems}>
+            <Button size="sm" variant="gray" loading={ovBusy} onclick={() => (haptic('light'), ovMenu?.show())}>Override</Button>
+          </ContextMenu>
         {:else}
           <span class="n-ic tint-{MODE_META[st.base_mode].tint}"><Icon name={MODE_META[st.base_mode].icon} size={22} stroke={2.1} /></span>
           <span class="n-t">
@@ -107,7 +156,7 @@
       <!-- timeline -->
       <Card title="Schedule" icon="clock">
         <div bind:this={tlEl}>
-          <Timeline profiles={list} baseMode={st.base_mode} activeId={st.active.profile_id} onedit={edit} onadd={addAt} />
+          <Timeline profiles={list} baseMode={st.base_mode} activeId={st.active.profile_id} {colors} pausedUntil={ov?.until ?? null} onedit={edit} onadd={addAt} />
         </div>
       </Card>
       {#if list.some((p) => p.schedule.length)}
@@ -118,15 +167,16 @@
       {#if list.length}
         <ListGroup header="Profiles" class="wrap2" footer="A game opening wins over a scheduled time. When nothing applies, the mode you picked on Performance is used.">
           {#each list as p (p.id)}
-            <ListRow title={p.name} subtitle="{summary(p)} — {whenLabel(p)}" icon={p.icon} iconTint={MODE_META[p.mode].tint} chevron haptic="light" onclick={() => edit(p)}>
+            <ListRow title={p.name} subtitle="{summary(p)} — {whenLabel(p)}" icon={p.icon} iconColor={colors.get(p.id)} chevron haptic="light" onclick={() => edit(p)}>
               {#snippet accessory()}
                 {#if !p.enabled}
                   <span class="off">Off</span>
                 {:else if p.id === st.active.profile_id}
                   <span class="on">On</span>
                 {:else if p.apps.length}
-                  <span class="apps" aria-hidden="true">
-                    {#each p.apps.slice(0, 3) as a (a.exe)}<AppIcon src={a.icon_url ?? gameIcon(a.exe)} name={a.name} size={22} fallback="gamepad" />{/each}
+                  <span class="apps" aria-label={p.apps.map((a) => a.name).join(', ')}>
+                    <AppIcon src={p.apps[0].icon_url ?? gameIcon(p.apps[0].exe)} name={p.apps[0].name} size={22} fallback="gamepad" />
+                    {#if p.apps.length > 1}<span class="more">+{p.apps.length - 1}</span>{/if}
                   </span>
                 {/if}
               {/snippet}
@@ -146,7 +196,7 @@
   </div>
 </Page>
 
-<ProfileSheet bind:open profile={editing} {seed} {modes} gpuModes={[...gpuModes]} />
+<ProfileSheet bind:open profile={editing} {seed} {modes} gpuModes={[...gpuModes]} currentMode={perf.value?.mode ?? st?.base_mode ?? null} />
 
 <style>
   .stack {
@@ -175,6 +225,10 @@
     place-items: center;
     color: var(--tc);
     background: var(--tb);
+  }
+  .now :global(.ao-ctx),
+  .now :global(button) {
+    flex: none;
   }
   .tint-cool {
     --tc: var(--cool);
@@ -220,12 +274,15 @@
     color: var(--good);
   }
   .apps {
-    display: flex;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
   }
-  .apps :global(.aic) {
-    box-shadow: 0 0 0 2px var(--surface);
-  }
-  .apps :global(.aic + .aic) {
-    margin-left: -6px;
+  .more {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    font-variant-numeric: tabular-nums;
   }
 </style>

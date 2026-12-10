@@ -1,14 +1,16 @@
 <!--
   Today's 24-hour performance timeline: scheduled profile blocks over the base mode, with a "now"
-  marker. Tap a block to edit its profile; tap empty time to add a block there (to an existing
-  profile, or a new one). Blocks that cross midnight are drawn as two pieces.
+  marker and the next scheduled switch ("Next · Night at 11:00 PM", plus a notch on the track).
+  Each profile is drawn in its own colour (profileColors), so two Turbo profiles never look alike.
+  Tap a block to edit its profile; tap empty time to add a block there (to an existing profile, or
+  a new one). Blocks that cross midnight are drawn as two pieces.
 -->
 <script lang="ts">
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { MODE_META } from '../curve';
-  import { DAY_NAME, hhmm, span, type PerfProfile, type ScheduleBlock } from './profiles.svelte.js';
+  import { DAY_NAME, clockAt, hhmm, nextSwitch, profileColors, span, type PerfProfile, type ScheduleBlock } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
 
   interface Props {
@@ -19,8 +21,13 @@
     onedit: (p: PerfProfile) => void;
     /** add a block starting at `start` (minutes) to `p`, or to a new profile when null */
     onadd: (p: PerfProfile | null, start: number) => void;
+    /** per-profile colours (defaults to profileColors(profiles)) */
+    colors?: Map<string, string>;
+    /** profiles are paused until this time (ms) — the next switch is then the hand-back */
+    pausedUntil?: number | null;
   }
-  let { profiles, baseMode, activeId = null, miningNow = false, onedit, onadd }: Props = $props();
+  let { profiles, baseMode, activeId = null, miningNow = false, onedit, onadd, colors, pausedUntil = null }: Props = $props();
+  const tints = $derived(colors ?? profileColors(profiles));
 
   let now = $state(new Date());
   $effect(() => {
@@ -69,6 +76,20 @@
     ...profiles.map((p) => ({ label: `Add to ${p.name}`, icon: p.icon, run: () => onadd(p, at) })),
     { label: 'New Profile…', icon: 'plus' as const, run: () => onadd(null, at) },
   ]);
+  /** next change: the override ending, else the schedule's next block start/end */
+  const next = $derived.by(() => {
+    if (pausedUntil && pausedUntil > now.getTime()) return { at: pausedUntil, text: 'Profiles resume' };
+    const n = nextSwitch(profiles, now);
+    if (!n) return null;
+    const p = n.profile;
+    return { at: n.at, text: p ? `${p.name}${p.when_mining ? ' (if mining)' : ''}` : MODE_META[baseMode].label };
+  });
+  const nextMin = $derived.by(() => {
+    if (!next) return null;
+    const d = new Date(next.at);
+    return d.toDateString() === now.toDateString() ? d.getHours() * 60 + d.getMinutes() : null;
+  });
+  const nextWhen = $derived(next ? `${new Date(next.at).toDateString() === now.toDateString() ? '' : 'tomorrow '}${clockAt(next.at)}` : '');
   const pct = (m: number) => `${(m / 1440) * 100}%`;
   const TICKS = [0, 360, 720, 1080, 1440];
 </script>
@@ -76,7 +97,9 @@
 <div class="tl">
   <div class="t-head">
     <span>Today · {DAY_NAME[today]}</span>
-    <span class="base"><i class="sw tint-{MODE_META[baseMode].tint}"></i>Otherwise {MODE_META[baseMode].label}</span>
+    {#if next}
+      <span class="next-l"><Icon name="clock" size={12} stroke={2.4} />Next · <b>{next.text}</b>&nbsp;at {nextWhen}</span>
+    {/if}
   </div>
   <ContextMenu bind:this={menu} title="Add a block at {hhmm(at)}" {items}>
     <div class="track">
@@ -85,7 +108,9 @@
         {@const meta = MODE_META[s.p.mode]}
         <button
           type="button"
-          class="seg tint-{meta.tint}"
+          class="seg"
+          style:--tc={tints.get(s.p.id)}
+          style:--tb="color-mix(in srgb, {tints.get(s.p.id)} 20%, transparent)"
           class:on={activeId === s.p.id}
           class:dim={s.p.when_mining && !miningNow}
           style="left:{pct(s.from)};width:{pct(s.to - s.from)}"
@@ -95,6 +120,7 @@
           {#if s.to - s.from >= 150}<Icon name={s.p.icon} size={13} stroke={2.2} /><span>{s.p.name}</span>{/if}
         </button>
       {/each}
+      {#if nextMin != null}<i class="next" style="left:{pct(nextMin)}" aria-hidden="true"></i>{/if}
       <i class="now" style="left:{pct(nowMin)}" aria-hidden="true"></i>
     </div>
   </ContextMenu>
@@ -102,6 +128,9 @@
     {#each TICKS as t (t)}
       <span style="left:{pct(t)}">{t === 1440 ? '' : hhmm(t).replace(':00', '')}</span>
     {/each}
+  </div>
+  <div class="foot">
+    <span class="base"><i class="sw"></i>Otherwise {MODE_META[baseMode].label}</span>
   </div>
 </div>
 
@@ -185,17 +214,40 @@
   .seg:active {
     opacity: 0.7;
   }
-  .tint-cool {
-    --tc: var(--cool);
-    --tb: color-mix(in srgb, var(--cool) 20%, transparent);
+  .next-l {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    font-weight: var(--w-regular);
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .tint-accent {
-    --tc: var(--accent);
-    --tb: var(--accent-soft);
+  .next-l b {
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .tint-bad {
-    --tc: var(--bad);
-    --tb: color-mix(in srgb, var(--bad) 18%, transparent);
+  .next-l :global(svg) {
+    flex: none;
+    color: var(--label-3);
+  }
+  .next {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 0;
+    border-left: 2px dotted var(--label-3);
+    margin-left: -1px;
+    pointer-events: none;
+  }
+  .foot {
+    display: flex;
+    justify-content: flex-end;
   }
   .sw {
     width: 10px;

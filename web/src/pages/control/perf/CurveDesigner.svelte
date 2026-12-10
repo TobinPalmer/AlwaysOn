@@ -2,8 +2,14 @@
   AI fan-curve designer (sheet). Streams POST /ai/fan-curve as SSE (status → reasoning deltas →
   `curves` → `notes` → `done`): the reasoning types in as it arrives, the proposed curve morphs out
   of the current one as an overlay on the editor, 1–2 numbered notes explain the key points, and a
-  steady-state prediction (from the last 24 h of telemetry) shows peak temperature, fan RPM and the
-  noise change before anything is applied. Falls back to the plain JSON reply (typed in locally).
+  steady-state prediction (from the last days of telemetry; its basis is spelled out: "Based on 7 days
+  of telemetry at your usual 64–71° load") shows peak temperature, fan RPM and the noise change
+  before anything is applied. Falls back to the plain JSON reply (typed in locally).
+  The proposal is held to the goal (curve.ts constrainCurve): "quieter" never runs a fan faster than
+  the current curve at any temperature, "cooler" never slower. If that leaves nothing worth
+  changing, the headline says so ("Already near the quietest safe curve") and there's no Apply.
+  Apply / Edit First / Save as Profile live in the sheet's pinned footer, disabled while the
+  reply streams (Stop sits next to the goal).
   While text streams, unclosed markdown markers (`**`, `*`, `` ` ``) are held back until they close,
   so raw asterisks never flash. The chart always compares: the current curve is the dashed "Now"
   line (secondary label colour) under the proposal.
@@ -28,9 +34,9 @@
   import { settings } from '$lib/core/settings.svelte.js';
   import type { CurveLimits, CurvePoint, FanId } from '$lib/types/system';
   import type { Proposal } from '$lib/types/ai';
-  import { AI_IDEAS, FAN_LABEL, curveAt, fromPairs, rpmAt, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
+  import { AI_IDEAS, FAN_LABEL, bandGain, constrainCurve, curveAt, fromPairs, goalKind, rpmAt, same, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
   import { WATCH_MS, type PerfWatch } from './watch.svelte.js';
-  import { predict, sessionNoise, sessions, type FanPrediction, type PerfSession, type Prediction } from './predict';
+  import { basisLine, predict, sessionNoise, sessions, usualLoad, type FanPrediction, type PerfSession, type Prediction } from './predict';
   import AppIcon from './AppIcon.svelte';
   import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte.js';
   import type { IconName } from '$lib/ui/icons';
@@ -56,10 +62,29 @@
 
   // the user's real sessions ("during YouTube") — noise context for the proposal
   let sess = $state<PerfSession[]>([]);
-  const KIND_ICON: Record<PerfSession['kind'], IconName> = { video: 'film', game: 'gamepad', mining: 'pickaxe', work: 'terminal', idle: 'moon', other: 'apps' };
+  const KIND_ICON: Record<PerfSession['kind'], IconName> = { game: 'gamepad', browse: 'globe', work: 'terminal', app: 'apps', mining: 'pickaxe', idle: 'moon', video: 'film', other: 'apps' };
   let curves = $state<Record<FanId, CurvePoint[]> | null>(null);
+  /** the proposal had to be pulled back to honour the goal (shown under the chart) */
+  let clamped = $state(false);
   const noise = $derived(curves ? sessionNoise(sess, current, curves, rpm).slice(0, 4) : []);
+  const kind = $derived(goalKind(asked));
+  /** temperature band the gain is judged over: where the PC usually sits under load */
+  const band = $derived.by(() => {
+    const l = usualLoad(sess) ?? pred?.load ?? null;
+    return l ? { lo: l.lo - 5, hi: l.hi + 5 } : { lo: 50, hi: 85 };
+  });
+  /** does the (constrained) proposal actually move toward the goal? */
+  const gain = $derived.by(() => {
+    if (!curves || !kind) return true;
+    const fans = (['cpu', 'gpu'] as FanId[]).filter((f) => current[f] && curves![f]);
+    const g = fans.map((f) => bandGain(curves![f], current[f]!, rpm[f], band.lo, band.hi));
+    if (kind === 'quiet') return g.some((x) => x.quieter >= 1) || noise.some((n) => n.db <= -1) || !!(pred && ((pred.cpu?.db ?? 0) <= -1 || (pred.gpu?.db ?? 0) <= -1));
+    return g.some((x) => x.faster >= 3) || !!(pred && ((pred.cpu && pred.cpu.temp <= pred.cpu.observed - 1) || (pred.gpu && pred.gpu.temp <= pred.gpu.observed - 1)));
+  });
+  const noGain = $derived(phase === 'ready' && !!curves && !gain);
+  const basis = $derived(basisLine(pred, sess));
   const headline = $derived.by(() => {
+    if (noGain) return kind === 'quiet' ? 'Already near the quietest safe curve' : 'Already about as cool as these fans allow';
     const top = noise[0];
     if (!top) return '';
     const quieter = noise.filter((n) => n.db <= -1);
@@ -149,6 +174,7 @@
     text = '';
     status = '';
     curves = null;
+    clamped = false;
     notes = [];
     proposal = null;
     pred = null;
@@ -192,7 +218,7 @@
             text += String(j?.text ?? ev.data);
             break;
           case 'curves':
-            curves = toCurves(j);
+            curves = fit(toCurves(j));
             if (curves) onCurves(curves);
             break;
           case 'notes':
@@ -207,7 +233,7 @@
         }
       }
       if (final) {
-        const fc = toCurves(final.curves);
+        const fc = fit(toCurves(final.curves));
         if (fc && !curves) {
           curves = fc;
           onCurves(fc);
@@ -229,6 +255,20 @@
       phase = 'error';
       haptic('error');
     }
+  }
+
+  /** Hold the proposal to the goal, pointwise against the current curve (see header). */
+  function fit(c: Record<FanId, CurvePoint[]> | null): Record<FanId, CurvePoint[]> | null {
+    const k = goalKind(asked);
+    if (!c || !k) return c;
+    const out = { ...c };
+    for (const f of ['cpu', 'gpu'] as FanId[]) {
+      const cur = current[f];
+      if (!cur) continue;
+      out[f] = constrainCurve(k, c[f], cur, limits);
+      if (!same(out[f], c[f])) clamped = true;
+    }
+    return out;
   }
 
   function onCurves(c: Record<FanId, CurvePoint[]>) {
@@ -348,6 +388,45 @@
 </script>
 
 <Sheet bind:open title="Design a Fan Curve" subtitle="For {modeLabel} mode" detents={['auto']}>
+  {#snippet footer()}
+    <div class="foot">
+      {#if phase === 'idle' || phase === 'error'}
+        <Button variant="filled" size="lg" full icon="sparkle" disabled={!goal.trim()} onclick={() => design()}>Design Curve</Button>
+      {:else if phase === 'watch'}
+        {#if wState === 'watching' || wState === 'held'}
+          <div class="acts">
+            <Button variant="gray" full icon="restart" loading={reverting} onclick={revertWatch}>Revert</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else if wState === 'reverted'}
+          <div class="acts">
+            <Button variant="gray" full icon="check" onclick={() => (haptic('medium'), watch?.reapply())}>Apply Again</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else if wState === 'undone'}
+          <div class="acts">
+            <Button variant="gray" full icon="check" loading={applying} onclick={apply}>Apply Again</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else}
+          <Button variant="filled" size="lg" full onclick={done}>Done</Button>
+        {/if}
+      {:else if noGain}
+        <div class="acts">
+          <Button variant="gray" full icon="edit" onclick={edit}>Edit Anyway</Button>
+          <Button variant="filled" full onclick={() => (haptic('light'), reset())}>Try Another Goal</Button>
+        </div>
+      {:else}
+        <Button variant="filled" size="lg" full icon="check" loading={applying} disabled={streaming || !curves || !!problem} onclick={apply}>
+          {streaming ? 'Apply When Ready' : 'Apply Curves'}
+        </Button>
+        <div class="acts">
+          <Button variant="gray" full icon="edit" disabled={streaming || !curves} onclick={edit}>Edit First</Button>
+          {#if onsave}<Button variant="gray" full icon="star" disabled={streaming || !curves} onclick={save}>Save as Profile</Button>{/if}
+        </div>
+      {/if}
+    </div>
+  {/snippet}
   <div class="ai">
     {#if phase === 'idle' || phase === 'error'}
       <label class="field">
@@ -367,12 +446,15 @@
       {#if err}
         <EmptyState compact tone="bad" icon="warning" title="Couldn’t design a curve" body={err} />
       {/if}
-      <Button variant="filled" size="lg" full icon="sparkle" disabled={!goal.trim()} onclick={() => design()}>Design Curve</Button>
-      <p class="fine">Uses the last 24 hours of temperatures from this PC. Nothing changes until you apply it.</p>
+      <p class="fine">Uses the last few days of temperatures from this PC. Nothing changes until you apply it.</p>
     {:else}
       <div class="goal">
         <Icon name="sparkle" size={14} stroke={2.2} /><span>“{asked}”</span>
-        {#if phase === 'ready'}<button type="button" class="chg" onclick={() => (haptic('light'), reset())}>Change</button>{/if}
+        {#if phase === 'ready'}
+          <button type="button" class="chg" onclick={() => (haptic('light'), reset())}>Change</button>
+        {:else if streaming}
+          <button type="button" class="chg stop" onclick={() => (haptic('light'), reset())}><Icon name="stop" size={12} stroke={2.4} />Stop</button>
+        {/if}
       </div>
 
       <Segmented bind:value={fan} size="sm" label="Fan" options={[{ value: 'cpu', label: 'CPU', icon: 'cpu' }, { value: 'gpu', label: 'GPU', icon: 'gpu' }]} />
@@ -400,7 +482,7 @@
       <div class="legend">
         <span class="lg"><i class="sw now"></i>{phase === 'watch' ? 'Before' : 'Now'}</span>
         {#if shown}<span class="lg"><i class="sw {fan}"></i>{phase === 'watch' ? 'Applied' : 'Proposed'}</span>{:else if streaming}<span class="lg wait">Proposal on its way…</span>{/if}
-        {#if problem && phase !== 'watch'}<span class="lg bad">{problem}</span>{/if}
+        {#if problem && phase !== 'watch'}<span class="lg bad">{problem}</span>{:else if clamped && curves && phase !== 'watch'}<span class="lg clamp"><Icon name="check" size={12} stroke={2.6} />{kind === 'quiet' ? 'Never louder than now at any temperature' : 'Never slower than now at any temperature'}</span>{/if}
       </div>
 
       {#if phase !== 'watch'}
@@ -412,18 +494,32 @@
           </ol>
         {/if}
 
+        {#if noGain}
+          <div class="verdict" role="status">
+            <span class="v-ic"><Icon name="check-circle" size={18} stroke={2.2} /></span>
+            <div>
+              <b>{headline}</b>
+              <small>
+                {kind === 'quiet'
+                  ? 'Your fans already run at or below what this goal asks for at your usual temperatures, so there’s nothing worth applying.'
+                  : 'Your fans already ramp at least this hard at your usual temperatures, so there’s nothing worth applying.'}
+                {basis ? ` ${basis}.` : ''}
+              </small>
+            </div>
+          </div>
+        {/if}
         {#if curves}
           <div class="predict" aria-label="Predicted at steady state">
             <div class="p-head">
-              <span>Predicted at steady state</span>
-              {#if pred}<small>{FAN_LABEL[fan]} · from the {pred.basis}</small>{/if}
+              <span>Predicted at steady state · {FAN_LABEL[fan]}</span>
+              {#if basis}<small>{basis}</small>{:else if predBusy}<small>Reading telemetry…</small>{/if}
             </div>
             {#if fp}
               <div class="stats">
                 <div class="st">
                   <small>Max temp</small>
                   <b class="num">{fp.temp}°</b>
-                  <em class:up={fp.temp > fp.observed} class:down={fp.temp < fp.observed}>{fp.temp === fp.observed ? 'same as today' : `${signed(fp.temp - fp.observed, '°')} vs today`}</em>
+                  <em class:up={fp.temp > fp.observed} class:down={fp.temp < fp.observed}>{fp.temp === fp.observed ? 'same as now' : `${signed(fp.temp - fp.observed, '°')} vs now`}</em>
                 </div>
                 <div class="st">
                   <small>Fan at peak</small>
@@ -442,7 +538,7 @@
               <p class="fine">Not enough history yet to predict temperatures — the watch after applying will keep an eye on it.</p>
             {/if}
           </div>
-          {#if noise.length}
+          {#if noise.length && !noGain}
             <section class="sess" aria-label="Noise during your usual sessions">
               <h3>{headline}</h3>
               <ul>
@@ -470,15 +566,8 @@
           {#if shownText}<div class="md">{@html md(shownText)}</div>{:else if streaming}<Skeleton h={14} w="92%" /><Skeleton h={14} w="74%" />{/if}
         </div>
 
-        {#if phase === 'ready'}
+        {#if phase === 'ready' && !noGain}
           <p class="fine">Applies to both fans in {modeLabel} mode{model ? ` · ${model}` : ''}. After applying I’ll watch the temperatures for 10 minutes.</p>
-          <Button variant="filled" size="lg" full icon="check" loading={applying} disabled={!!problem} onclick={apply}>Apply Curves</Button>
-          <div class="acts">
-            <Button variant="gray" full icon="edit" onclick={edit}>Edit First</Button>
-            {#if onsave}<Button variant="gray" full icon="star" onclick={save}>Save as Profile</Button>{/if}
-          </div>
-        {:else}
-          <Button variant="gray" full onclick={() => (haptic('light'), reset())}>Stop</Button>
         {/if}
       {:else}
         <section class="wcard" class:warm class:calm={wState === 'held'} aria-label="After applying: predicted vs actual" aria-live="polite">
@@ -543,24 +632,6 @@
             {/if}
           {/if}
         </section>
-        {#if wState === 'watching' || wState === 'held'}
-          <div class="acts">
-            <Button variant="gray" full icon="restart" loading={reverting} onclick={revertWatch}>Revert</Button>
-            <Button variant="filled" full onclick={done}>Done</Button>
-          </div>
-        {:else if wState === 'reverted'}
-          <div class="acts">
-            <Button variant="gray" full icon="check" onclick={() => (haptic('medium'), watch?.reapply())}>Apply Again</Button>
-            <Button variant="filled" full onclick={done}>Done</Button>
-          </div>
-        {:else if wState === 'undone'}
-          <div class="acts">
-            <Button variant="gray" full icon="check" loading={applying} onclick={apply}>Apply Again</Button>
-            <Button variant="filled" full onclick={done}>Done</Button>
-          </div>
-        {:else}
-          <Button variant="filled" size="lg" full onclick={done}>Done</Button>
-        {/if}
       {/if}
     {/if}
   </div>
@@ -972,9 +1043,8 @@
   }
   .p-head {
     display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: var(--sp-2);
+    flex-direction: column;
+    gap: 1px;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     color: var(--label-2);
@@ -1074,5 +1144,50 @@
   .acts {
     display: flex;
     gap: var(--sp-3);
+  }
+  /* pinned below the scrolling content (Sheet footer): the sheet sits above the tab bar, and its
+     panel already pads for env(safe-area-inset-bottom), so this only needs its own rhythm */
+  .foot {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding-bottom: var(--sp-1);
+  }
+  .chg.stop {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--bad);
+    font-weight: var(--w-semibold);
+  }
+  .lg.clamp {
+    color: var(--good);
+  }
+  .verdict {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: flex-start;
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--r-control);
+    background: var(--good-bg);
+    animation: ao-rise-in 360ms var(--ease-out) both;
+  }
+  .verdict b {
+    display: block;
+    font-size: var(--fs-callout);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .verdict small {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+  .v-ic {
+    flex: none;
+    color: var(--good);
+    margin-top: 1px;
   }
 </style>

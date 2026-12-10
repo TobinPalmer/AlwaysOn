@@ -159,3 +159,52 @@ export const AI_IDEAS = [
   'Quiet at night, the miner can run warm',
   'As quiet as possible below 70°',
 ];
+
+// ------------------------------------------------------------------ goal constraints (AI designer)
+
+export type CurveGoal = 'quiet' | 'cool';
+const QUIET_RX = /\b(quiet\w*|silent\w*|silence|calm\w*|nois\w*|loud\w*|hush|whisper\w*|sleep\w*|night\w*|calls?|meetings?|library|zoom)\b/i;
+const COOL_RX = /\b(cool\w*|cold\w*|chill\w*|thermal\w*|throttl\w*|headroom|max(imum)? cooling)\b/i;
+
+/** What a free-text goal asks for, when it clearly asks for one thing ("quiet at night" → quiet). */
+export function goalKind(goal: string): CurveGoal | null {
+  const q = QUIET_RX.test(goal);
+  const c = COOL_RX.test(goal);
+  return q === c ? null : q ? 'quiet' : 'cool';
+}
+
+/**
+ * Hold a proposal to its goal against the current curve, pointwise at every temperature:
+ * quiet ⇒ never faster than now; cool ⇒ never slower. Clamps at the proposal's own points
+ * first; if the straight segments between them would still cross the current curve (convex /
+ * concave stretches), resamples at the current curve's temperatures instead, which can't.
+ * The agent's safety floors (`enforce`) always win.
+ */
+export function constrainCurve(goal: CurveGoal, prop: CurvePoint[], cur: CurvePoint[], l: CurveLimits = DEFAULT_LIMITS): CurvePoint[] {
+  const quiet = goal === 'quiet';
+  const pick = (a: number, b: number) => Math.max(0, Math.min(100, quiet ? Math.floor(Math.min(a, b)) : Math.ceil(Math.max(a, b))));
+  const holds = (pts: CurvePoint[]) => {
+    for (let t = l.min_temp; t <= l.max_temp; t++) {
+      const d = curveAt(pts, t) - curveAt(cur, t);
+      if (quiet ? d > 0.5 : d < -0.5) return false;
+    }
+    return true;
+  };
+  const a = enforce(prop.map((p) => ({ temp: p.temp, pct: pick(p.pct, curveAt(cur, p.temp)) })), l);
+  if (holds(a)) return a;
+  return enforce(cur.map((p) => ({ temp: p.temp, pct: pick(curveAt(prop, p.temp), p.pct) })), l);
+}
+
+/** Largest change a curve makes across a temperature band vs another: dB quieter (≥ 0) and
+ *  % faster (≥ 0). Below ~800 RPM a laptop fan is effectively inaudible. */
+export function bandGain(next: CurvePoint[], cur: CurvePoint[], table: RpmTable, lo: number, hi: number): { quieter: number; faster: number } {
+  let quieter = 0;
+  let faster = 0;
+  for (let t = Math.round(lo); t <= Math.round(hi); t++) {
+    const a = curveAt(cur, t);
+    const b = curveAt(next, t);
+    faster = Math.max(faster, b - a);
+    quieter = Math.max(quieter, 50 * Math.log10(Math.max(800, rpmAt(table, a)) / Math.max(800, rpmAt(table, b))));
+  }
+  return { quieter: Math.round(quieter * 10) / 10, faster: Math.round(faster) };
+}
