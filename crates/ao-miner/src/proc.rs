@@ -103,7 +103,7 @@ async fn read_lines<R: AsyncRead + Unpin>(r: R, stream: &'static str, sink: Line
 fn decode(bytes: &[u8]) -> String {
     // wsl.exe's own messages are UTF-16LE; Linux program output is UTF-8.
     if bytes.len() >= 4 && bytes.iter().skip(1).step_by(2).take(64).filter(|b| **b == 0).count() > bytes.len().min(128) / 4 {
-        let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u16s: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&u16s).trim_start_matches('\u{feff}').to_string();
     }
     String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string()

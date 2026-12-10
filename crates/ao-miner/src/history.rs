@@ -205,11 +205,11 @@ impl Store {
     /// `1h` | `24h` | `7d` | `30d` → points bucketed to ≤ ~360 entries.
     pub fn query(&self, range: &str, now: i64) -> Option<(i64, i64, Vec<Point>)> {
         let (span, fine) = match range {
-            "1h" => (3600_000, true),
-            "6h" => (6 * 3600_000, true),
-            "24h" | "1d" => (86400_000, true),
-            "7d" => (7 * 86400_000, false),
-            "30d" => (30 * 86400_000, false),
+            "1h" => (3_600_000, true),
+            "6h" => (6 * 3_600_000, true),
+            "24h" | "1d" => (86_400_000, true),
+            "7d" => (7 * 86_400_000, false),
+            "30d" => (30 * 86_400_000, false),
             _ => return None,
         };
         let since = now - span;

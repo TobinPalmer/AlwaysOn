@@ -292,7 +292,7 @@ pub fn randomx_threads(logical: usize, physical: usize, reserve: u32) -> u32 {
     let logical = logical.max(1);
     let physical = if physical == 0 { logical } else { physical };
     let avail = logical.saturating_sub(reserve as usize).max(1);
-    physical.min(avail).min(8).max(1) as u32
+    physical.min(avail).clamp(1, 8) as u32
 }
 
 /// BzMiner arguments for one coin (same flags as the Python `miner_command`).

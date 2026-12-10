@@ -108,7 +108,7 @@ pub fn parse_account(v: &Value, def: &CoinDef) -> Option<Account> {
             });
         }
     }
-    payments.sort_by(|a, b| b.ts.cmp(&a.ts));
+    payments.sort_by_key(|p| std::cmp::Reverse(p.ts));
     let workers = v
         .get("workers")
         .and_then(Value::as_array)
@@ -155,7 +155,7 @@ pub fn electricity_per_day(watts: f64, usd_per_kwh: f64) -> f64 {
 }
 
 /// Payments newer than `last_ts` (oldest first). `None` = first look: report nothing.
-pub fn new_payments<'a>(acct: &'a Account, last_ts: Option<i64>) -> Vec<&'a Payment> {
+pub fn new_payments(acct: &Account, last_ts: Option<i64>) -> Vec<&Payment> {
     let Some(last) = last_ts else { return Vec::new() };
     let mut v: Vec<&Payment> = acct.payments.iter().filter(|p| p.ts > last).collect();
     v.sort_by_key(|p| p.ts);

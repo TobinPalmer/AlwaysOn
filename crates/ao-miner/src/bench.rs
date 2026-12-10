@@ -278,10 +278,10 @@ async fn run_steps(m: &Miner) -> Result<(), String> {
             if let Some(h) = rt.sample.as_ref().and_then(|s| s.hashrate) {
                 hs.push(h);
             }
-            st.gpu.temp_c.map(|t| ts.push(t));
-            rt.sample.as_ref().and_then(|s| s.power_w).or(st.gpu.power_w).map(|p| ps.push(p));
-            st.gpu.fan_pct.map(|f| fs.push(f));
-            st.gpu.hotspot_c.map(|h| hot.push(h));
+            ts.extend(st.gpu.temp_c);
+            ps.extend(rt.sample.as_ref().and_then(|s| s.power_w).or(st.gpu.power_w));
+            fs.extend(st.gpu.fan_pct);
+            hot.extend(st.gpu.hotspot_c);
             throttled |= st.gpu_guard.state() != "normal" || st.gpu.temp_c.is_some_and(|t| t >= st.cfg.thermal.gpu_reduce_c);
         }
         let avg = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);

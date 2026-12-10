@@ -188,7 +188,7 @@ enum Op {
     Api(&'static str, u16, &'static str),
 }
 
-fn device_guard<'a>(st: &'a State, d: Device) -> &'a Guard {
+fn device_guard(st: &State, d: Device) -> &Guard {
     match d {
         Device::Gpu => &st.gpu_guard,
         Device::Cpu => &st.cpu_guard,
@@ -1514,7 +1514,7 @@ impl Miner {
             }
             // Record the price at receipt time for payouts seen within 6 h of being made.
             if let Some(p) = price {
-                for pmt in acct.payments.iter().filter(|x| x.ts * 1000 >= now - 6 * 3600_000) {
+                for pmt in acct.payments.iter().filter(|x| x.ts * 1000 >= now - 6 * 3_600_000) {
                     st.p.payment_prices.entry(format!("{id}:{}", pmt.tx)).or_insert(p);
                 }
             }

@@ -306,7 +306,7 @@ impl MinerConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         let mut ports = BTreeMap::new();
-        for (id, _) in &self.coins {
+        for id in self.coins.keys() {
             if coins::coin(id).is_none() {
                 return Err(format!("unknown coin '{id}' (supported: prl, erg, xmr)"));
             }

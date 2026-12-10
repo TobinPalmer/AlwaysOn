@@ -18,7 +18,7 @@ fn range_spec(range: &str) -> Option<(&'static str, usize, i64)> {
     match range {
         "24h" => Some(("1", 48, 10 * 60_000)),
         "7d" => Some(("7", 84, 60 * 60_000)),
-        "all" => Some(("365", 366, 6 * 3600_000)),
+        "all" => Some(("365", 366, 6 * 3_600_000)),
         _ => None,
     }
 }
