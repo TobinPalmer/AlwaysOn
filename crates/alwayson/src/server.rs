@@ -1,15 +1,23 @@
 use ao_core::{ApiResult, Ctx};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::compression::CompressionLayer;
 
-use crate::{auth, web, ws};
+use crate::{auth, timeline_ext, web, ws};
 
-async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "app": "alwayson", "version": env!("CARGO_PKG_VERSION") }))
+/// Public. `name` = friendly machine name, `addr` = primary LAN address (what pairing URLs use).
+async fn health(State(ctx): State<Ctx>) -> Json<Value> {
+    let hostname = ao_core::os::hostname();
+    Json(json!({
+        "ok": true,
+        "app": "alwayson",
+        "version": env!("CARGO_PKG_VERSION"),
+        "name": ctx.config().name.unwrap_or_else(|| hostname.clone()),
+        "hostname": hostname,
+        "addr": auth::lan_ip(),
+    }))
 }
 
 /// Everything the PWA needs at boot: machine identity + capabilities.
@@ -24,40 +32,6 @@ async fn info(State(ctx): State<Ctx>) -> Json<Value> {
         "caps": ctx.caps(),
         "wsl": { "enabled": cfg.wsl.enabled, "distro": cfg.wsl.distro },
     }))
-}
-
-#[derive(Deserialize)]
-struct TimelineParams {
-    #[serde(default = "default_limit")]
-    limit: usize,
-    since: Option<i64>,
-    before: Option<i64>,
-    /// Comma-separated sources.
-    source: Option<String>,
-    /// Comma-separated levels (`warn` = `warning`).
-    level: Option<String>,
-    q: Option<String>,
-}
-fn default_limit() -> usize {
-    100
-}
-
-fn csv(s: Option<&str>) -> impl Iterator<Item = &str> {
-    s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty())
-}
-
-/// `GET /timeline?limit=&since=&before=&source=a,b&level=warning,error&q=` → `{entries}` newest first.
-async fn timeline(State(ctx): State<Ctx>, Query(p): Query<TimelineParams>) -> Json<Value> {
-    use ao_core::timeline::{Level, TimelineQuery};
-    let q = TimelineQuery {
-        since: p.since,
-        before: p.before,
-        sources: csv(p.source.as_deref()).map(String::from).collect(),
-        levels: csv(p.level.as_deref()).filter_map(Level::parse).collect(),
-        q: p.q,
-        limit: p.limit.clamp(1, 500),
-    };
-    Json(json!({ "entries": ctx.timeline().query(&q) }))
 }
 
 async fn list_actions(State(ctx): State<Ctx>) -> Json<Value> {
@@ -79,7 +53,7 @@ async fn snapshot(State(ctx): State<Ctx>) -> Json<Value> {
 pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
     let protected = Router::new()
         .route("/info", get(info))
-        .route("/timeline", get(timeline))
+        .merge(timeline_ext::routes())
         .route("/snapshot", get(snapshot))
         .route("/actions", get(list_actions))
         .route("/actions/{id}", post(run_action))

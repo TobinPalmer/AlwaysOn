@@ -36,6 +36,84 @@ pub struct Device {
     pub last_seen: i64,
     #[serde(default)]
     pub user_agent: String,
+    /// Address the device last connected from (TCP peer; `X-Forwarded-For` only when the peer is
+    /// loopback, i.e. a local reverse proxy such as `tailscale serve`).
+    #[serde(default)]
+    pub last_ip: Option<String>,
+}
+
+impl Device {
+    fn to_json(&self, me: Option<&str>) -> serde_json::Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "created": self.created,
+            "last_seen": self.last_seen,
+            "user_agent": self.user_agent,
+            "current": me == Some(self.id.as_str()),
+            "last_ip": self.last_ip,
+            "last_network": self.last_ip.as_deref().map(classify_network),
+            // No GeoIP database on the PC; never guessed.
+            "last_location": null,
+        })
+    }
+}
+
+/// `lan` | `tailscale` | `remote` (same rules as the PWA's `classify`). Loopback counts as `lan`.
+pub fn classify_network(ip: &str) -> &'static str {
+    let ip = ip.trim().trim_start_matches("::ffff:");
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let o = v4.octets();
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                "tailscale"
+            } else if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                "lan"
+            } else {
+                "remote"
+            }
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            if s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 {
+                "tailscale"
+            } else if v6.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+                "lan"
+            } else {
+                "remote"
+            }
+        }
+        Err(_) => "remote",
+    }
+}
+
+/// Client address: the TCP peer, or the first `X-Forwarded-For` hop when the peer is loopback.
+pub fn client_ip(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> Option<String> {
+    let peer = peer?.ip();
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer),
+        p => p,
+    };
+    if peer.is_loopback() {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').map(str::trim).find(|s| s.parse::<std::net::IpAddr>().is_ok()) {
+                return Some(first.to_string());
+            }
+        }
+    }
+    Some(peer.to_string())
+}
+
+/// Primary LAN address (for pairing URLs / `GET /health`).
+pub fn lan_ip() -> Option<String> {
+    local_ip_address::local_ip().ok().map(|i| i.to_string())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Unpair devices that haven't connected for this many days (unset = never).
+    pub stale_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -163,6 +241,7 @@ async fn pair_confirm(State(ctx): State<Ctx>, headers: HeaderMap, Json(b): Json<
         created: now,
         last_seen: now,
         user_agent: ua,
+        last_ip: None,
     };
     store.devices.push(device.clone());
     save(ctx.paths(), &store);
@@ -210,23 +289,32 @@ pub struct AuthedDevice {
     pub name: String,
 }
 
-static LAST_SEEN_FLUSH: OnceLock<Mutex<i64>> = OnceLock::new();
+/// Per device: when last_seen was last written.
+static LAST_SEEN_FLUSH: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 pub async fn require_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Result<Response, ApiError> {
     let token = presented_token(&req).ok_or(ApiError::Unauthorized)?;
     let h = hash(&token);
     let store = load(ctx.paths());
     let dev = store.devices.iter().find(|d| d.token_hash == h).cloned().ok_or(ApiError::Unauthorized)?;
-    // Touch last_seen at most once a minute.
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let ip = client_ip(peer, req.headers());
+    // Touch last_seen at most once a minute per device, and immediately when the address changes.
     {
         let now = ao_core::now_ms();
         let mut last = LAST_SEEN_FLUSH.get_or_init(Default::default).lock();
-        if now - *last > 60_000 {
-            *last = now;
+        let prev = last.get(&dev.id).copied().unwrap_or(0);
+        let ip_changed = ip.is_some() && ip != dev.last_ip;
+        if now - prev > 60_000 || ip_changed {
+            last.insert(dev.id.clone(), now);
+            drop(last);
             let _g = lock();
             let mut s = load(ctx.paths());
             if let Some(d) = s.devices.iter_mut().find(|d| d.token_hash == h) {
                 d.last_seen = now;
+                if ip.is_some() {
+                    d.last_ip = ip.clone();
+                }
             }
             save(ctx.paths(), &s);
         }
@@ -241,26 +329,124 @@ async fn me(axum::Extension(d): axum::Extension<AuthedDevice>) -> Json<serde_jso
 
 async fn list_devices(State(ctx): State<Ctx>, axum::Extension(me): axum::Extension<AuthedDevice>) -> Json<serde_json::Value> {
     let s = load(ctx.paths());
-    let list: Vec<_> = s
-        .devices
-        .iter()
-        .map(|d| json!({ "id": d.id, "name": d.name, "created": d.created, "last_seen": d.last_seen, "user_agent": d.user_agent, "current": d.id == me.id }))
-        .collect();
-    Json(json!({ "devices": list }))
+    let list: Vec<_> = s.devices.iter().map(|d| d.to_json(Some(&me.id))).collect();
+    let sec: SecurityConfig = ctx.module_config("security");
+    // Tokens don't expire or rotate (revoke by unpairing), so rotation_days is honestly null.
+    Json(json!({ "devices": list, "security": { "rotation_days": null, "stale_days": sec.stale_days } }))
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+/// Pure validation for device names: trimmed, 1-40 chars, no control characters.
+pub fn valid_device_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Name can’t be empty");
+    }
+    if name.chars().count() > 40 {
+        return Err("Use 40 characters or fewer");
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Name can’t contain control characters");
+    }
+    Ok(name.to_string())
+}
+
+async fn rename_device(
+    State(ctx): State<Ctx>,
+    axum::Extension(me): axum::Extension<AuthedDevice>,
+    AxPath(id): AxPath<String>,
+    Json(b): Json<RenameBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = valid_device_name(&b.name).map_err(ApiError::bad)?;
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    let d = s.devices.iter_mut().find(|d| d.id == id).ok_or_else(|| ApiError::NotFound("Device not found".into()))?;
+    let old = std::mem::replace(&mut d.name, name.clone());
+    let out = d.to_json(Some(&me.id));
+    save(ctx.paths(), &s);
+    if old != name {
+        ctx.timeline().info("auth", format!("{old} renamed to {name}"));
+    }
+    Ok(Json(out))
+}
+
+fn remove_device(ctx: &Ctx, id: &str) -> Option<String> {
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    let name = s.devices.iter().find(|d| d.id == id).map(|d| d.name.clone())?;
+    s.devices.retain(|d| d.id != id);
+    save(ctx.paths(), &s);
+    drop(_g);
+    crate::timeline_ext::forget_device(ctx, id);
+    crate::push::forget_device(ctx, id);
+    Some(name)
 }
 
 async fn revoke_device(State(ctx): State<Ctx>, AxPath(id): AxPath<String>) -> ApiResult<Json<serde_json::Value>> {
-    let _g = lock();
-    let mut s = load(ctx.paths());
-    let before = s.devices.len();
-    let name = s.devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
-    s.devices.retain(|d| d.id != id);
-    if s.devices.len() == before {
-        return Err(ApiError::NotFound("device".into()));
-    }
-    save(ctx.paths(), &s);
-    ctx.timeline().warn("auth", format!("{} was unpaired", name.unwrap_or_default()));
+    let name = remove_device(&ctx, &id).ok_or_else(|| ApiError::NotFound("device".into()))?;
+    ctx.timeline().warn("auth", format!("{name} was unpaired"));
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Devices not seen for longer than `days` (pure).
+pub fn stale_ids(devices: &[Device], days: u32, now: i64) -> Vec<String> {
+    let limit = i64::from(days) * 86_400_000;
+    devices.iter().filter(|d| now - d.last_seen.max(d.created) > limit).map(|d| d.id.clone()).collect()
+}
+
+/// Unpair devices idle for more than `[security] stale_days` (no-op when unset). Runs hourly.
+pub async fn stale_loop(ctx: Ctx) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        let Some(days) = ctx.module_config::<SecurityConfig>("security").stale_days.filter(|d| *d > 0) else { continue };
+        let ids = stale_ids(&load(ctx.paths()).devices, days, ao_core::now_ms());
+        for id in ids {
+            if let Some(name) = remove_device(&ctx, &id) {
+                ctx.timeline().warn("auth", format!("{name} was unpaired after {days} days without connecting"));
+            }
+        }
+    }
+}
+
+// ---------- invites (pairing code created from an already-paired phone) ----------
+
+const INVITE_TTL_MS: i64 = 5 * 60 * 1000;
+static INVITE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+async fn create_invite(State(ctx): State<Ctx>, axum::Extension(me): axum::Extension<AuthedDevice>) -> Json<serde_json::Value> {
+    let code = six_digits();
+    {
+        let _g = lock();
+        let mut s = load(ctx.paths());
+        let now = ao_core::now_ms();
+        s.cli_codes.retain(|_, e| *e > now);
+        let mut cur = INVITE.get_or_init(Default::default).lock();
+        if let Some(old) = cur.replace(code.clone()) {
+            s.cli_codes.remove(&old);
+        }
+        s.cli_codes.insert(code.clone(), now + INVITE_TTL_MS);
+        save(ctx.paths(), &s);
+    }
+    let port = ctx.config().port;
+    let host = lan_ip().unwrap_or_else(|| "localhost".into());
+    let url = format!("http://{host}:{port}/#/pair?code={code}");
+    ctx.timeline().info("auth", format!("Pairing invite created from {}", me.name));
+    Json(json!({ "code": code, "expires_in": INVITE_TTL_MS / 1000, "url": url }))
+}
+
+async fn cancel_invite(State(ctx): State<Ctx>) -> Json<serde_json::Value> {
+    if let Some(code) = INVITE.get_or_init(Default::default).lock().take() {
+        let _g = lock();
+        let mut s = load(ctx.paths());
+        s.cli_codes.remove(&code);
+        save(ctx.paths(), &s);
+    }
+    Json(json!({ "ok": true }))
 }
 
 async fn logout(State(ctx): State<Ctx>, axum::Extension(me): axum::Extension<AuthedDevice>) -> Response {
@@ -281,7 +467,8 @@ pub fn routes() -> Router<Ctx> {
         .route("/auth/me", get(me))
         .route("/auth/logout", post(logout))
         .route("/devices", get(list_devices))
-        .route("/devices/{id}", delete(revoke_device))
+        .route("/devices/{id}", delete(revoke_device).patch(rename_device))
+        .route("/pair/invite", post(create_invite).delete(cancel_invite))
 }
 
 // ---------- CLI ----------
@@ -297,7 +484,7 @@ pub fn cli_pair(paths: &Paths) -> anyhow::Result<()> {
         save(paths, &s);
     }
     let cfg = ao_core::config::Config::load(&paths.config_file());
-    let ip = local_ip_address::local_ip().map(|i| i.to_string()).unwrap_or_else(|_| "localhost".into());
+    let ip = lan_ip().unwrap_or_else(|| "localhost".into());
     let url = format!("http://{ip}:{}/#/pair?code={code}", cfg.port);
     println!();
     println!("  AlwaysOn pairing code:  {}  {}", &code[..3], &code[3..]);
@@ -323,4 +510,52 @@ pub fn cli_devices(paths: &Paths) -> anyhow::Result<()> {
         println!("{}  {:<24}  last seen {}", &d.id[..8], d.name, seen);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify() {
+        assert_eq!(classify_network("192.168.1.42"), "lan");
+        assert_eq!(classify_network("10.0.0.2"), "lan");
+        assert_eq!(classify_network("127.0.0.1"), "lan");
+        assert_eq!(classify_network("::ffff:192.168.1.5"), "lan");
+        assert_eq!(classify_network("100.101.4.22"), "tailscale");
+        assert_eq!(classify_network("100.128.0.1"), "remote");
+        assert_eq!(classify_network("fd7a:115c:a1e0::1"), "tailscale");
+        assert_eq!(classify_network("fe80::1"), "lan");
+        assert_eq!(classify_network("203.0.113.18"), "remote");
+        assert_eq!(classify_network("garbage"), "remote");
+    }
+
+    #[test]
+    fn client_ip_trusts_xff_only_from_loopback() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("100.88.12.4, 127.0.0.1"));
+        let lo: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.9:5000".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:192.168.1.9]:5000".parse().unwrap();
+        assert_eq!(client_ip(Some(lo), &h).as_deref(), Some("100.88.12.4"));
+        assert_eq!(client_ip(Some(lan), &h).as_deref(), Some("192.168.1.9"));
+        assert_eq!(client_ip(Some(mapped), &HeaderMap::new()).as_deref(), Some("192.168.1.9"));
+        assert_eq!(client_ip(None, &h), None);
+    }
+
+    #[test]
+    fn device_names() {
+        assert_eq!(valid_device_name("  iPad  ").unwrap(), "iPad");
+        assert!(valid_device_name("   ").is_err());
+        assert!(valid_device_name(&"x".repeat(41)).is_err());
+        assert!(valid_device_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn stale() {
+        let d = |id: &str, seen: i64| Device { id: id.into(), name: id.into(), token_hash: String::new(), created: 0, last_seen: seen, user_agent: String::new(), last_ip: None };
+        let day = 86_400_000;
+        let ids = stale_ids(&[d("a", 100 * day), d("b", 60 * day)], 30, 100 * day);
+        assert_eq!(ids, vec!["b".to_string()]);
+    }
 }

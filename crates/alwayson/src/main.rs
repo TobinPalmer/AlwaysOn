@@ -11,7 +11,9 @@
 mod auth;
 mod install;
 mod notifier;
+mod push;
 mod server;
+mod timeline_ext;
 mod web;
 mod ws;
 
@@ -101,6 +103,7 @@ fn run(paths: Paths, port: Option<u16>) -> anyhow::Result<()> {
         ao_packages::start(ctx.clone()).await;
         ao_extras::start(ctx.clone()).await;
         ao_ai::start(ctx.clone()).await;
+        tokio::spawn(auth::stale_loop(ctx.clone()));
 
         ctx.timeline().info("agent", format!("AlwaysOn agent started on {}", ao_core::os::hostname()));
         server::serve(ctx).await
