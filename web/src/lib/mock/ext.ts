@@ -14,6 +14,7 @@
 
 import type { SocketLike } from '$lib/core/transport';
 import type { ActionSpec } from '$lib/types/core';
+import type { Proposal } from '$lib/types/ai';
 
 export type Body = Record<string, unknown>;
 export type Handler = (body: Body, m: RegExpMatchArray, q: URLSearchParams) => unknown | Promise<unknown>;
@@ -50,6 +51,44 @@ for (const m of Object.values(mods)) {
 
 // ---------------------------------------------------------------- helpers for extension files
 
+// ---------------------------------------------------------------- shared proposal registry
+// One store for every mock AI proposal (assistant chat, /ai/command, /ai/ask, process insight,
+// vision, automation drafts…) so the confirm/reject endpoints find them all. It lives on
+// globalThis so ext/assistant.ts (`registerProposal`) and index.ts share it regardless of load order.
+
+const G = globalThis as unknown as { __aoProposals?: Map<string, Proposal> };
+export const proposals: Map<string, Proposal> = (G.__aoProposals ??= new Map());
+let propSeq = 1;
+
+const isProposal = (v: unknown): v is Proposal =>
+  !!v && typeof v === 'object' && typeof (v as Proposal).action === 'string' && 'proposal_id' in (v as object);
+
+/** Store one proposal (an empty/missing id gets one) so /ai/actions/confirm can run it. */
+export function registerProposal<P extends Proposal>(p: P): P {
+  if (!p.proposal_id) p.proposal_id = `px${propSeq++}${Math.random().toString(36).slice(2, 6)}`;
+  p.status ??= 'proposed';
+  p.created_ms ??= Date.now();
+  proposals.set(p.proposal_id, p);
+  return p;
+}
+
+/**
+ * Register every proposal found in a reply: a proposal, an array of them, or an object with
+ * `actions` / `executed` / `proposal` / `proposals` (checked one level deep). Mutates objects
+ * missing an id so the id the client sees is the one stored. Returns the value for chaining.
+ */
+export function rememberProposals<T>(v: T): T {
+  const visit = (x: unknown, depth: number) => {
+    if (!x || typeof x !== 'object' || depth > 2) return;
+    if (Array.isArray(x)) return x.forEach((y) => visit(y, depth));
+    if (isProposal(x)) return void (proposals.has(x.proposal_id) || registerProposal(x));
+    const o = x as Record<string, unknown>;
+    for (const k of ['actions', 'executed', 'proposal', 'proposals']) if (k in o) visit(o[k], depth + 1);
+  };
+  visit(v, 0);
+  return v;
+}
+
 export class HttpError {
   constructor(
     readonly status: number,
@@ -82,7 +121,10 @@ export function sse(gen: (signal?: AbortSignal | null) => AsyncGenerator<[string
   const stream = new ReadableStream<Uint8Array>({
     async start(ctl) {
       try {
-        for await (const [event, data] of gen(signal)) ctl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        for await (const [event, data] of gen(signal)) {
+          rememberProposals(data); // so streamed `actions` can be confirmed
+          ctl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        }
       } catch {
         /* aborted */
       }

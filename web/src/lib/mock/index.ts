@@ -7,7 +7,7 @@ import type { Proposal, AiCommandResponse } from '$lib/types/ai';
 import type { ActionSpec } from '$lib/types/core';
 import * as sim from './sim';
 import { S } from './sim';
-import { EXT, HttpError, _setPublish } from './ext';
+import { EXT, HttpError, _setPublish, proposals, rememberProposals } from './ext';
 
 // Extension files (lib/mock/ext/*.ts) add topics/cadence/actions/routes without touching this file.
 Object.assign(sim.TOPICS, EXT.topics);
@@ -213,11 +213,11 @@ async function runActionById(id: string, args: Body) {
 
 // ------------------------------------------------------------------------------------------ AI
 
-const proposals = new Map<string, Proposal>();
+// `proposals` is the shared registry from ./ext (globalThis.__aoProposals), so ext files' proposals confirm too.
 let pid = 1;
 function propose(action: string, title: string, args: Body, reason: string): Proposal {
   const spec = ACTIONS.find((a) => a.id === action);
-  const p: Proposal = { proposal_id: `p${pid++}`, action, title, args, reason, dangerous: !!spec?.dangerous, status: 'proposed', source: 'command', created_ms: Date.now() };
+  const p: Proposal = { proposal_id: `pc${pid++}`, action, title, args, reason, dangerous: !!spec?.dangerous, status: 'proposed', source: 'command', created_ms: Date.now() };
   proposals.set(p.proposal_id, p);
   return p;
 }
@@ -285,8 +285,26 @@ function askAnswer(body: Body): string {
   return `${q ? `About “${q}”: ` : ''}everything looks normal. CPU is at **${Math.round(sys.cpu.usage)}%** and ${sys.cpu.temp_c}°C, memory is ${Math.round(sys.mem.percent)}% used, and the GPU is busy with the miner at ${sys.gpu[0].temp_c}°C.\n\nNothing needs your attention right now.`;
 }
 
+/** Suggested follow-up actions for an /ai/ask topic (the real agent returns these as `actions`). */
+function askActions(body: Body): Proposal[] {
+  const topic = String(body.topic ?? '');
+  const has = (id: string) => ACTIONS.some((a) => a.id === id);
+  const out: Proposal[] = [];
+  const add = (action: string, title: string, args: Body, reason: string) => {
+    if (!has(action)) return;
+    const p = propose(action, title, args, reason);
+    p.source = 'ask';
+    out.push(p);
+  };
+  if (/^miner(\.thermal|\.anomaly)?$/.test(topic)) add(S.minerOn ? 'miner.stop' : 'miner.start', S.minerOn ? 'Stop Miner' : 'Start Miner', {}, S.minerOn ? 'Frees the GPU and cuts about 60 W.' : 'Resumes mining with your saved coins.');
+  else if (topic === 'packages') add('packages.upgrade_all', 'Install All Updates', {}, 'Runs every package manager one after another.');
+  else if (/^(system|cpu|perf|fans|performance|thermal)/.test(topic) && S.perfMode !== 'silent') add('perf.set_mode', 'Switch to Silent', { mode: 'silent' }, 'Quieter fans; slightly lower performance.');
+  return out;
+}
+
 function aiAskStream(body: Body, signal?: AbortSignal | null): Response {
   const text = askAnswer(body);
+  const actions = askActions(body);
   const enc = new TextEncoder();
   const words = text.match(/\S+\s*/g) ?? [text];
   const stream = new ReadableStream<Uint8Array>({
@@ -299,7 +317,8 @@ function aiAskStream(body: Body, signal?: AbortSignal | null): Response {
           send('delta', { text: words.slice(i, i + 2).join('') });
           await sleep(28 + Math.random() * 40, signal);
         }
-        send('done', { request_id: 'r', text, model: 'gemini-3-flash', usage: { input_tokens: 812, output_tokens: 140, thinking_tokens: 0, cache_read_tokens: 0 }, latency_ms: 1900, first_delta_ms: 450, warm: true, actions: [] });
+        if (actions.length) send('actions', actions);
+        send('done', { request_id: 'r', text, model: 'gemini-3-flash', usage: { input_tokens: 812, output_tokens: 140, thinking_tokens: 0, cache_read_tokens: 0 }, latency_ms: 1900, first_delta_ms: 450, warm: true, actions });
         ctl.close();
       } catch {
         try {
@@ -471,7 +490,7 @@ async function handle(input: string, init: RequestInit = {}): Promise<Response> 
     const match = path.match(re);
     if (!match) continue;
     try {
-      return json(await h(body, match, u.searchParams));
+      return json(rememberProposals(await h(body, match, u.searchParams)));
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.error, code: e.code }, e.status);
       return json({ error: (e as Error).message ?? 'Mock error', code: 'internal' }, 500);
