@@ -151,6 +151,11 @@ starts at the Pair screen (code `000000` fails, any other 6 digits pairs).
 - `ext/*.ts` — per-area extensions (see `ext.ts`). Every proposal in a mock reply (JSON `actions`/
   `proposal`/`proposals`, or SSE `actions`/`done.actions` via `sse()`) is registered automatically in
   the shared store, so `/ai/actions/confirm` works for all of them.
+- `computers.ts` — multi-computer: wraps the transport so a second paired computer (MacBook Pro,
+  `https://macbook-pro.tail4c2e.ts.net`) and two discoverable tailnet peers answer with their own
+  identity and hardware. Hooks: `#/home?computers=1` (Computers screen), `?drawer=1` (sidebar),
+  `?computer=mock-macbook` (enter the Mac), `?addcomputer=1` (Add Computer), `?offline=mac`,
+  `?pair=https://macbook-air.tail4c2e.ts.net` (code step). See `lib/core/computers.svelte.ts`.
 
 Mock data must look real — plausible names, numbers that move, sensible units — because the
 screenshots are graded.
