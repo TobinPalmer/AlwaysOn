@@ -34,7 +34,7 @@ static SLEEP_GEN: AtomicU64 = AtomicU64::new(0);
 /// Longest sleep timer (10 h), as in the UI.
 const SLEEP_MAX_MIN: f64 = 600.0;
 
-fn poke() {
+pub(crate) fn poke() {
     if let Some(tx) = POKE.lock().as_ref() {
         let _ = tx.send(());
     }
@@ -57,6 +57,10 @@ fn to_json(s: Option<&MediaState>) -> Value {
         o.insert("position_ts".into(), json!(ao_core::now_ms()));
         // Always present (null = off) so clients know the sleep timer is available.
         o.insert("sleep_ends_ms".into(), json!(*SLEEP_ENDS.lock()));
+        // Known once the lyrics were looked up (GET /media/lyrics); absent = unknown.
+        if let Some(h) = crate::lyrics::known(&s.title, &s.artist) {
+            o.insert("has_lyrics".into(), json!(h));
+        }
     }
     v
 }
@@ -145,6 +149,7 @@ pub fn start(ctx: &Ctx) {
     let media = cfg!(any(windows, target_os = "macos"));
     ctx.set_cap("media", media);
     ctx.set_cap("media_sleep", media);
+    ctx.set_cap("media_lyrics", media);
     ctx.set_cap("media_like", false);
     ctx.set_cap("media_library", false);
     ctx.set_cap("media_play_uri", cfg!(any(windows, target_os = "macos")));
@@ -412,6 +417,7 @@ pub fn routes() -> ModRouter {
     Router::new()
         .route("/media", get(state))
         .route("/media/artwork", get(artwork))
+        .route("/media/lyrics", get(crate::lyrics::get_lyrics))
         .route("/media/shuffle", post(post_shuffle))
         .route("/media/repeat", post(post_repeat))
         .route("/media/sleep", post(post_sleep))

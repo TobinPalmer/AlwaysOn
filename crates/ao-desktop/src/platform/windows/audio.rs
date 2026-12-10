@@ -9,7 +9,7 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired, EDataFlow, ERole,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired, EDataFlow, ERole,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
     MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
@@ -354,4 +354,35 @@ pub fn set_default_output(id: &str) -> ApiResult<()> {
         unsafe { pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), role).ok().ae()? };
     }
     Ok(())
+}
+
+/// Executable file names of processes with an *active* capture session (an app recording from
+/// any microphone right now), across every active capture endpoint. Sorted, deduplicated.
+pub fn capture_apps() -> ApiResult<Vec<String>> {
+    let en = enumerator()?;
+    let coll = unsafe { en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE).ae()? };
+    let mut out = Vec::new();
+    for i in 0..unsafe { coll.GetCount() }.unwrap_or(0) {
+        let Ok(d) = (unsafe { coll.Item(i) }) else { continue };
+        let Ok(mgr) = (unsafe { d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else { continue };
+        let Ok(se) = (unsafe { mgr.GetSessionEnumerator() }) else { continue };
+        for j in 0..unsafe { se.GetCount() }.unwrap_or(0) {
+            let Ok(ctl) = (unsafe { se.GetSession(j) }) else { continue };
+            if unsafe { ctl.GetState() }.map(|s| s != AudioSessionStateActive).unwrap_or(true) {
+                continue;
+            }
+            let Ok(c2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+            let pid = unsafe { c2.GetProcessId() }.unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let exe = crate::platform::exe_for_pid(pid).unwrap_or_default();
+            if let Some(f) = std::path::Path::new(&exe).file_name() {
+                out.push(f.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }

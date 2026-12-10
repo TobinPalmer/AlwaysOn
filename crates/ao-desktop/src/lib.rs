@@ -17,6 +17,7 @@ mod display;
 mod input;
 mod layouts;
 mod loopback;
+mod lyrics;
 mod media;
 mod misc;
 mod notify_store;

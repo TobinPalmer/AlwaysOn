@@ -114,6 +114,7 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 |---|---|---|
 | GET | `/media` | → `MediaState` (same as topic) |
 | GET | `/media/artwork` | → image bytes of the current track's thumbnail (404 if none) |
+| GET | `/media/lyrics` | → `{synced, lines:[{t_s, text}]}` for the current track from LRCLIB (lrclib.net: exact match on title/artist/album/duration, then a search picking the closest duration). Synced LRC lines (`t_s` seconds, `text` "" = instrumental gap) when available, else plain lyrics (`synced:false`, every `t_s` 0). 404 when nothing is playing or LRCLIB has none (instrumental included). Fetched only on request (title/artist/album/duration go to lrclib.net); cached in memory per track, including misses. Cap `media_lyrics` (= `media`) |
 | POST | `/media/{play\|pause\|toggle\|next\|previous\|seek}` | seek: `{position_s}` → `{ok}` |
 | POST | `/media/shuffle` | `{on?}` (omit = toggle) → `{ok, shuffle}`. Windows: GSMTC `TryChangeShuffleActiveAsync`; macOS: Spotify / Music via AppleScript. 501 when the player doesn't expose shuffle (topic has no `shuffle`), 409 when it refuses |
 | POST | `/media/repeat` | `{mode: "off"\|"all"\|"one"}` → `{ok, repeat}` (400 `mode must be off, all or one`). GSMTC `TryChangeAutoRepeatModeAsync` (List/Track) / AppleScript |
@@ -128,8 +129,8 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | POST | `/audio/device` | `{id}` → switch default output (IPolicyConfig, undocumented API) |
 | POST | `/audio/session` | `{id, volume?: 0..1, muted?}` → `{ok, session}`; per-app volume (IAudioSessionManager2). 404 when the session has ended. Setting a volume > 0 also unmutes unless `muted` is given |
 | POST | `/audio/session/output` | `{id, device_id?}` → `{ok, id, output}`: send that app's audio to an output device (`device_id` omitted/empty = follow the default again). Windows: Settings' per-app "App volume and device preferences" through the undocumented `IAudioPolicyConfig` (persisted per app by Windows; applied for the console + multimedia roles). 400 for system sounds, 404 unknown session/device, 501 + cap `audio_app_output` false where unavailable (macOS, Linux, pre-1803 Windows) |
-| GET | `/audio/auto-switch` | `{rules:[{id, name, enabled}], ask}`. One rule per output device the agent has ever seen (new devices are added disabled). When a device with an enabled rule connects it becomes the default output; when it disconnects the previous default comes back (unless you picked a device by hand meanwhile). `ask: true` sends an `alert` (`action: {action:"audio.set_device", args:{id}}`) instead of switching. Timeline source `audio`. Config `[audio_switch]`. Cap `audio_auto_switch` |
-| PUT | `/audio/auto-switch` | `{rules?: [{id, enabled}], ask?}` → same as GET. Listed ids get their `enabled`; rules not listed are disabled |
+| GET | `/audio/auto-switch` | `{rules:[{id, name, enabled, trigger?, device_id?, app?}], ask}`. Learned rules (`{id, name, enabled}`, id = output device id): one per output device the agent has ever seen (new devices are added disabled). When a device with an enabled rule connects it becomes the default output; when it disconnects the previous default comes back (unless you picked a device by hand meanwhile). Custom rules carry `device_id` + `trigger`: `connect` (as above), `call` (a call app — Teams, Zoom, Discord, Slack, Skype, Webex, WhatsApp, Telegram, Signal… or a browser, for Meet / web calls — is recording from a mic: Windows active capture sessions; cap `audio_switch_call`) or `app` (an audio session whose name or exe matches `app`, e.g. `"Discord"` / `"Discord.exe"`; cap `audio_switch_app`). The first enabled custom rule whose trigger holds and whose device is connected switches the default output; when it stops holding the previous default comes back (unless the default was changed meanwhile). `ask: true` sends an `alert` (`action: {action:"audio.set_device", args:{id}}`) instead of switching. Timeline source `audio`. Config `[audio_switch]`. Cap `audio_auto_switch` |
+| PUT | `/audio/auto-switch` | `{rules?: [{id, enabled, name?, trigger?, device_id?, app?}], ask?}` → same as GET. Learned rules get `enabled` per listed id (not listed = disabled); entries with `device_id` replace the custom rules (so the list adds and deletes them; empty `id` → `{device_id}:{trigger}[:{app-slug}]`). 400 for an `app` rule without `app`; 501 for `call` / `app` rules when their cap is false |
 | GET/PUT | `/mic/alerts` | 501 (cap `mic_alerts` false): background sound recognition would need an always-open mic (the agent only opens it while someone listens) and a sound-classification model |
 | GET | `/display` | → `{brightness: 0..1 \| null}` |
 | POST | `/display/brightness` | `{value: 0..1}` → `{ok, brightness}` (internal panel only, WMI) |
@@ -175,6 +176,7 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | POST | `/input` | one `InputMsg` (see below) + optional `monitor` |
 | GET | `/camera/devices` | → `{devices:[{index,id,name}]}` |
 | GET | `/camera/snapshot?device=&w=&h=` | → JPEG. Opens the camera (LED on), waits ~0.7 s for exposure, grabs one frame, closes. Toasts. |
+| POST | `/camera/watch/{id}/test` | `{minutes}` → always 501: replaying a watch rule needs recorded footage or detection events, and the agent never records the camera (it is only on for snapshots and live streams) |
 
 ### Streaming WebSockets
 
@@ -204,7 +206,7 @@ and `screen` list the current viewers.
 
 | Topic | Shape | Cadence |
 |---|---|---|
-| `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek, shuffle?, repeat?, sleep_ends_ms}` (`shuffle: bool` / `repeat: "off"\|"all"\|"one"` only when the player lets them be changed — GSMTC `IsShuffleEnabled` / `IsRepeatEnabled`; `sleep_ends_ms` = epoch ms when the sleep timer pauses playback, null = off, always present) | on change (1 s poll while clients are connected) |
+| `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek, shuffle?, repeat?, has_lyrics?, sleep_ends_ms}` (`has_lyrics` once `GET /media/lyrics` looked the track up; `shuffle: bool` / `repeat: "off"\|"all"\|"one"` only when the player lets them be changed — GSMTC `IsShuffleEnabled` / `IsRepeatEnabled`; `sleep_ends_ms` = epoch ms when the sleep timer pauses playback, null = off, always present) | on change (1 s poll while clients are connected) |
 | `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted,output}]}` (`sessions` = per-app mixer entries on the default output plus apps routed to another output; `app` is the exe file name or `system`; `output` = per-app output device id or null = default) | on change (1 s poll; 2 s idle while an auto-switch rule is on) |
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
 | `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
@@ -239,9 +241,9 @@ point, else omitted.
 `notify_reply_input` / `notify_receipts` (Windows WinRT toasts only),
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists), `audio_app_output` (Windows per-app
-routing factory available), `audio_auto_switch`, `mic_alerts` (always false), `layouts` (Windows/macOS),
+routing factory available), `audio_auto_switch`, `audio_switch_call` (Windows: capture sessions readable), `audio_switch_app` (Windows), `mic_alerts` (always false), `layouts` (Windows/macOS),
 `layouts_placement` (window rects saved/restored; Windows only — macOS layouts launch/close/focus only),
-`media_sleep` (= `media`), `media_like` / `media_library` (always false: no Spotify Web API credentials),
+`media_sleep` / `media_lyrics` (= `media`), `media_like` / `media_library` (always false: no Spotify Web API credentials),
 `media_play_uri` (Windows/macOS; Linux: `xdg-open` found), `screen_audio` (PC-sound loopback: Windows with an output
 device, Linux with `parec`; macOS false).
 

@@ -11,7 +11,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -195,9 +195,17 @@ pub fn start(ctx: &Ctx) {
     }
 }
 
+/// `POST /camera/watch/{id}/test` (replay a watch rule over recent footage): the agent never
+/// records the camera — it only opens it for a snapshot or while a phone is streaming — and keeps
+/// no detection events, so there is nothing to test a rule against.
+async fn watch_test() -> ApiResult<Json<Value>> {
+    Err(ApiError::unsupported("testing a watch rule needs recorded camera footage or events, and the agent doesn't record the camera (it's only on for snapshots and live streams)"))
+}
+
 pub fn routes() -> ModRouter {
     Router::new()
         .route("/camera/devices", get(get_devices))
+        .route("/camera/watch/{id}/test", post(watch_test))
         .route("/camera/snapshot", get(get_snapshot))
         .route("/stream/camera", get(ws_camera))
 }

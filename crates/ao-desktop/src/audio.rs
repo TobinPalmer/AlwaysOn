@@ -29,9 +29,11 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
     let mut last: Option<AudioState> = None;
     let mut errors = 0u32;
     let mut switcher = audio_route::Switcher::default();
+    let mut triggers = audio_route::TriggerSwitcher::default();
     loop {
         if MANUAL.swap(false, Ordering::Relaxed) {
             switcher.manual();
+            triggers.manual();
         }
         match platform::audio_state() {
             Err(ApiError::Unsupported(_)) => {
@@ -46,6 +48,7 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
             }
             Ok(s) => {
                 errors = 0;
+                audio_route::on_tick(&ctx, &mut triggers, &s);
                 if last.as_ref() != Some(&s) {
                     if last.as_ref().map(|l| &l.devices) != Some(&s.devices) {
                         audio_route::on_devices(&ctx, &mut switcher, &s.devices);

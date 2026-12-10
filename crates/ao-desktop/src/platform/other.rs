@@ -45,6 +45,9 @@ pub fn app_output_supported() -> bool {
 pub fn set_app_output(_pid: u32, _device: Option<&str>) -> ApiResult<()> {
     nope("per-app output devices")
 }
+pub fn capture_apps() -> ApiResult<Vec<String>> {
+    nope("detecting apps using the mic")
+}
 
 pub fn monitors() -> ApiResult<Vec<Monitor>> {
     nope("screen")

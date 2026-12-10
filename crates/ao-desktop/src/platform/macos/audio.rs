@@ -221,6 +221,13 @@ pub fn set_app_output(_pid: u32, _device: Option<&str>) -> ApiResult<()> {
     Err(ApiError::unsupported("per-app output devices aren't available on macOS"))
 }
 
+/// Apps recording from a mic right now. Not implemented (candidate: CoreAudio
+/// `kAudioHardwarePropertyProcessObjectList` + `kAudioProcessPropertyIsRunningInput`, macOS 14+),
+/// so the auto-switch "call" trigger is unavailable (cap `audio_switch_call` false).
+pub fn capture_apps() -> ApiResult<Vec<String>> {
+    Err(ApiError::unsupported("detecting apps using the mic on macOS"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
