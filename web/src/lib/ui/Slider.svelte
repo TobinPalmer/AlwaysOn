@@ -222,6 +222,9 @@
   .block .track {
     border-radius: var(--r-card);
   }
+  .block .body {
+    box-shadow: var(--shadow-card);
+  }
   .block.horizontal {
     height: 52px;
   }

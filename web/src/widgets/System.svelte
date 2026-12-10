@@ -15,12 +15,22 @@
   const s = $derived(t.value);
   const gpu = $derived(s?.gpu[0]);
 
+  // Busy is fine (a mining GPU sits at 97%); colour says whether it's *hot*, not whether it's working.
+  const heat = (c: number | null | undefined) =>
+    c == null ? 'var(--accent)' : c >= 90 ? 'var(--bad)' : c >= 80 ? 'var(--warn)' : 'var(--accent)';
+
   const rings = $derived(
     s
       ? [
-          { key: 'cpu', label: 'CPU', value: s.cpu.usage, sub: temp(s.cpu.temp_c) },
-          { key: 'gpu', label: 'GPU', value: gpu?.usage ?? null, sub: temp(gpu?.temp_c) },
-          { key: 'mem', label: 'Memory', value: s.mem.percent, sub: `${(s.mem.used / 2 ** 30).toFixed(1)} GB` },
+          { key: 'cpu', label: 'CPU', value: s.cpu.usage, sub: temp(s.cpu.temp_c), color: heat(s.cpu.temp_c) },
+          { key: 'gpu', label: 'GPU', value: gpu?.usage ?? null, sub: temp(gpu?.temp_c), color: heat(gpu?.temp_c) },
+          {
+            key: 'mem',
+            label: 'Memory',
+            value: s.mem.percent,
+            sub: `${(s.mem.used / 2 ** 30).toFixed(1)} GB`,
+            color: s.mem.percent >= 95 ? 'var(--bad)' : s.mem.percent >= 85 ? 'var(--warn)' : 'var(--cool)',
+          },
         ]
       : [],
   );
@@ -31,7 +41,7 @@
     <div class="rings">
       {#each rings as r (r.key)}
         <div class="cell">
-          <Ring value={r.value == null ? null : r.value / 100} size={78} stroke={7} warn={0.75} bad={0.9} label="{r.label} usage">
+          <Ring value={r.value == null ? null : r.value / 100} size={78} stroke={7} color={r.color} label="{r.label} usage">
             <span class="rv"><NumberRoll value={r.value == null ? null : Math.round(r.value)} class="ring-num" /><span class="unit">%</span></span>
           </Ring>
           <span class="name">{r.label}</span>

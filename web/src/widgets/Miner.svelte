@@ -120,7 +120,7 @@
       </div>
     </div>
     <div class="spark">
-      <Sparkline data={series.length > 1 ? series : [0, 0]} color="var(--warn)" height={44} min={0} fill label="Hashrate, last hour" />
+      <Sparkline data={series.length > 1 ? series : [0, 0]} color="var(--warn)" height={44} min={series.length > 1 ? Math.min(...series) * 0.85 : 0} fill label="Hashrate, last hour" />
     </div>
     <div class="foot num">
       <span>GPU {temp(m.thermal_gpu?.temp_c ?? coin?.temp_c)}</span>

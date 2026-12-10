@@ -3,6 +3,7 @@
 //
 //   pnpm shots                     build, then shoot all routes in both themes
 //   pnpm shots home control        only these routes (route paths, `/` allowed: settings/devices)
+//   pnpm shots home@760            scroll the page down 760 CSS px first (→ home@760-dark.png)
 //   pnpm shots --theme dark        one theme
 //   pnpm shots --no-build          reuse the existing dist/
 //   pnpm shots --dev               shoot the running dev server on :5173 instead of a preview
@@ -21,6 +22,7 @@ const outDir = join(root, 'shots');
 const DEFAULT_ROUTES = [
   'pair',
   'home',
+  'home@760',
   'control',
   'more',
   'settings',
@@ -87,7 +89,8 @@ try {
   mkdirSync(outDir, { recursive: true });
   const browser = await chromium.launch({ executablePath: findChromium() });
   for (const theme of themes) {
-    for (const route of routes) {
+    for (const spec of routes) {
+      const [route, scrollBy] = spec.split('@');
       const pair = route === 'pair';
       const context = await browser.newContext({
         viewport: { width: 393, height: 852 },
@@ -116,9 +119,17 @@ try {
       await page.goto(url, { waitUntil: 'networkidle' });
       // let entrance springs, number rolls and sparklines settle
       await page.waitForTimeout(1600);
-      const file = join(outDir, `${route.replace(/\//g, '-')}-${theme}.png`);
-      await page.screenshot({ path: file });
-      console.log(`✓ ${route.padEnd(18)} ${theme.padEnd(5)} → shots/${route.replace(/\//g, '-')}-${theme}.png`);
+      if (scrollBy) {
+        await page.evaluate((y) => {
+          const els = [...document.querySelectorAll('[data-page-scroller]')];
+          const el = els.find((e) => e.offsetParent !== null && e.scrollHeight > e.clientHeight) ?? els.at(-1);
+          el?.scrollTo({ top: y, behavior: 'instant' });
+        }, Number(scrollBy));
+        await page.waitForTimeout(500);
+      }
+      const name = `${spec.replace(/\//g, '-')}-${theme}.png`;
+      await page.screenshot({ path: join(outDir, name) });
+      console.log(`✓ ${spec.padEnd(18)} ${theme.padEnd(5)} → shots/${name}`);
       for (const e of errors) console.warn(`  ⚠ ${e}`);
       await context.close();
     }

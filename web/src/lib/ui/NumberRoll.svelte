@@ -41,7 +41,7 @@
   .roll {
     display: inline-flex;
     align-items: flex-start;
-    white-space: pre;
+    white-space: nowrap;
     line-height: 1.1;
     vertical-align: bottom;
   }

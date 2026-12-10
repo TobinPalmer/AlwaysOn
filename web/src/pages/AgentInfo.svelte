@@ -68,12 +68,12 @@
     <span class="chip"><Icon name="laptop" size={40} stroke={1.5} /></span>
     <h2>{info?.name ?? 'Your PC'}</h2>
     <p>{[st?.machine.vendor, st?.machine.model].filter(Boolean).join(' ') || osName}</p>
-    <Badge tone={status.tone} dot live={status.tone === 'good'}>{status.label}</Badge>
+    <Badge tone={status.tone} live={status.tone === 'good'}>{status.label}</Badge>
   </div>
 
   <ListGroup header="System">
     <ListRow title="Hostname" value={st?.hostname ?? info?.hostname ?? '–'} mono />
-    <ListRow title="Operating System" value={osName} />
+    <ListRow title="Software" value={osName} />
     {#if st?.os.build}<ListRow title="Build" value={st.os.build} mono />{/if}
     {#if st}<ListRow title="Processor" subtitle={st.cpu.name} value={`${st.cpu.cores ?? '?'}C / ${st.cpu.threads}T`} />{/if}
     {#if st?.gpus.length}<ListRow title="Graphics" subtitle={st.gpus.map((g) => g.name).join(', ')} value={st.gpus[0].vram ? bytes(st.gpus[0].vram, 0) : undefined} />{/if}

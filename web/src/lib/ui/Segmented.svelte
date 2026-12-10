@@ -85,6 +85,7 @@
     height: 100%;
     border-radius: 8px;
     min-width: 0;
+    padding: 0 12px;
   }
   .lbl {
     display: inline-flex;

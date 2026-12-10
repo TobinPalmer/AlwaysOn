@@ -61,7 +61,6 @@
   icon="sparkle"
   meta={b ? ago(b.generated_ms, now) : undefined}
   stale={t.stale && !!live}
-  ai={{ topic: 'briefing', title: 'Briefing', data: b }}
 >
   {#snippet accessory()}
     <Button round variant="plain" size="sm" icon="refresh" label="Refresh briefing" loading={busy} onclick={refresh} />
@@ -93,7 +92,8 @@
   }
   ul {
     list-style: none;
-    margin-top: var(--sp-3);
+    margin: var(--sp-3) 0 0;
+    padding: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;

@@ -162,38 +162,30 @@
     gap: 6px;
   }
   .mock {
+    position: relative;
     width: 72px;
     height: 112px;
     border-radius: 14px;
     overflow: hidden;
-    display: flex;
     box-shadow:
       0 0 0 0.5px var(--separator),
       0 2px 8px oklch(0 0 0 / 0.12);
   }
+  /* each half is a full mini-screen; Automatic clips the dark one to the right half */
   .half {
-    flex: 1;
+    position: absolute;
+    inset: 0;
     display: flex;
     flex-direction: column;
     gap: 5px;
-    padding: 14px 0 0 7px;
-  }
-  .light .half,
-  .dark .half {
-    flex: 1 0 100%;
+    padding: 14px 8px 0;
   }
   .light .d,
   .dark .l {
     display: none;
   }
-  .system .half {
-    flex: 0 0 50%;
-  }
   .system .d {
-    padding-left: 0;
-  }
-  .system .l i:first-child {
-    border-radius: 3px 0 0 3px;
+    clip-path: inset(0 0 0 50%);
   }
   .l {
     background: #f2f2f7;
@@ -205,15 +197,6 @@
     display: block;
     height: 12px;
     border-radius: 3px;
-    width: calc(100% + 0px);
-    margin-right: 7px;
-  }
-  .system .l i {
-    margin-right: 0;
-    border-radius: 3px 0 0 3px;
-  }
-  .system .d i {
-    border-radius: 0 3px 3px 0;
   }
   .l i {
     background: #ffffff;
@@ -225,12 +208,6 @@
     height: 8px;
     width: 55%;
     background: var(--accent);
-  }
-  .system .d i:first-child {
-    width: 10%;
-  }
-  .system .l i:first-child {
-    width: 100%;
   }
   .half i:nth-child(3) {
     height: 30px;

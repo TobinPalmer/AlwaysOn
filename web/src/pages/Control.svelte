@@ -271,8 +271,8 @@
       <div class="span2">
         <Tile
           icon={mode ? MODES[mode].icon : 'gauge'}
-          title="Performance"
-          subtitle={mode ? MODES[mode].label : '—'}
+          title={mode ? MODES[mode].label : 'Performance'}
+          subtitle={mode ? 'Performance' : 'Unavailable'}
           on={!!mode && mode !== 'balanced'}
           tint={mode ? MODES[mode].tint === 'bad' ? 'bad' : MODES[mode].tint : 'accent'}
           disabled={!has('perf') || !perf.value?.modes.length}

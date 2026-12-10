@@ -293,6 +293,10 @@
   .w.half .inner > :global(.card) {
     height: 100%;
   }
+  /* small widgets read like iOS widgets: the whole tile is the button, no chevron eating the title */
+  .w.half :global(.card .chev) {
+    display: none;
+  }
   .inner {
     height: 100%;
   }
