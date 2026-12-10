@@ -20,7 +20,9 @@ pub fn router() -> ModRouter {
         .route("/ai/warm", post(h_warm))
         .route("/ai/chat", post(h_chat))
         .route("/ai/threads", get(h_threads))
-        .route("/ai/threads/{id}", get(h_thread).delete(h_delete_thread))
+        .route("/ai/threads/{id}", get(h_thread).patch(h_patch_thread).delete(h_delete_thread))
+        .route("/ai/usage/history", get(h_usage_history))
+        .route("/ai/shortcut", post(h_shortcut))
         .route("/ai/command", post(h_command))
         .route("/ai/ask", post(h_ask))
         .route("/ai/briefing", get(h_briefing))
@@ -225,6 +227,15 @@ async fn h_automation(Json(req): Json<AutomationReq>) -> ApiResult<Json<Value>> 
     Ok(Json(features::automation(ai, req).await?))
 }
 
+async fn h_shortcut(Json(req): Json<features::ShortcutReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    if req.text.trim().is_empty() {
+        return Err(ApiError::bad("text required"));
+    }
+    Ok(Json(features::shortcut(ai, req).await?))
+}
+
 // ------------------------------------------------------------------ threads
 
 async fn h_threads() -> ApiResult<Json<Value>> {
@@ -236,6 +247,37 @@ async fn h_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
     let t = ai.threads.get(&id).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
     Ok(Json(serde_json::to_value(t)?))
+}
+
+#[derive(Deserialize)]
+struct ThreadPatch {
+    title: Option<String>,
+    /// `null` clears the per-thread model (use the default); omit to keep it.
+    #[serde(default, deserialize_with = "double_option")]
+    model: Option<Option<String>>,
+}
+
+fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+async fn h_patch_thread(Path(id): Path<String>, Json(p): Json<ThreadPatch>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(ApiError::bad("title must not be empty"));
+    }
+    let s = ai.threads.update(&id, p.title.as_deref(), p.model).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
+    Ok(Json(serde_json::to_value(s)?))
+}
+
+#[derive(Deserialize)]
+struct HistoryQ {
+    days: Option<usize>,
+}
+
+async fn h_usage_history(Query(q): Query<HistoryQ>) -> ApiResult<Json<Value>> {
+    get_ai()?;
+    Ok(Json(crate::usage_log::history(q.days.unwrap_or(14))))
 }
 
 async fn h_delete_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {

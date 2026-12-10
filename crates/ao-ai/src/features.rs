@@ -133,17 +133,41 @@ pub struct ChatReq {
     pub model: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Re-answer the thread's last user message: drop the trailing assistant reply(ies) and
+    /// don't append a new user message. `message` may be empty (the stored text is used).
+    #[serde(default)]
+    pub regenerate: bool,
 }
 
-pub async fn chat_job(ai: Arc<Ai>, req: ChatReq) -> Result<Job, String> {
+/// For regenerate: strip trailing assistant replies and pop the last user message, returning its
+/// text (the remaining messages are the history before it).
+pub(crate) fn pop_for_regenerate(msgs: &mut Vec<Message>) -> Option<String> {
+    while msgs.last().is_some_and(|m| m.role != "user") {
+        msgs.pop();
+    }
+    msgs.pop().map(|m| m.text)
+}
+
+pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
+    let cfg = ai.cfg();
+    let mut regen_user: Option<Message> = None;
+    let mut thread = match &req.thread_id {
+        Some(id) => ai.threads.get(id).ok_or("thread not found")?,
+        None if req.regenerate => return Err("thread_id required to regenerate".into()),
+        None => ai.threads.create(&req.message, req.model.clone()),
+    };
+    if req.regenerate {
+        let idx = thread.messages.iter().rposition(|m| m.role == "user").ok_or("nothing to regenerate")?;
+        let original = thread.messages[idx].clone();
+        let text = pop_for_regenerate(&mut thread.messages).unwrap_or_default();
+        if req.message.trim().is_empty() {
+            req.message = text;
+        }
+        regen_user = Some(Message { text: req.message.clone(), ..original });
+    }
     if req.message.trim().is_empty() && req.attachments.is_empty() {
         return Err("message required".into());
     }
-    let cfg = ai.cfg();
-    let mut thread = match &req.thread_id {
-        Some(id) => ai.threads.get(id).ok_or("thread not found")?,
-        None => ai.threads.create(&req.message, req.model.clone()),
-    };
     let model = req.model.clone().or(thread.model.clone()).unwrap_or_else(|| if req.attachments.is_empty() { cfg.chat_model.clone() } else { cfg.vision_model() });
     let att_lines = stage_attachments(&ai, &req.attachments).await?;
 
@@ -169,7 +193,7 @@ pub async fn chat_job(ai: Arc<Ai>, req: ChatReq) -> Result<Job, String> {
     prompt.push_str(&format!("User: {}", req.message));
 
     let now = ao_core::now_ms();
-    thread.messages.push(Message {
+    thread.messages.push(regen_user.unwrap_or_else(|| Message {
         role: "user".into(),
         text: req.message.clone(),
         ts: now,
@@ -177,7 +201,7 @@ pub async fn chat_job(ai: Arc<Ai>, req: ChatReq) -> Result<Job, String> {
         actions: vec![],
         model: None,
         error: None,
-    });
+    }));
     thread.updated_ms = now;
     ai.threads.save(&thread);
     let thread_id = thread.id.clone();
@@ -584,6 +608,66 @@ pub async fn automation(ai: Arc<Ai>, req: AutomationReq) -> Result<Value, ApiErr
     }))
 }
 
+// ---------------------------------------------------------------- shortcut drafts
+
+const SHORTCUT_SCHEMA: &str = r##"{"name": short string, "icon": lucide icon name (e.g. "moon", "gamepad-2", "film"), "color": "#rrggbb", "actions": [{"action": id, "args": {}, "delay_s"?: number, "continue_on_error"?: bool}]}"##;
+const SHORTCUT_ACTIONS: &[&str] = &["shortcuts.create", "shortcut.create"];
+
+pub type ShortcutReq = AutomationReq;
+
+/// Draft a one-tap shortcut (name, icon, colour, ordered actions) from a description.
+pub async fn shortcut(ai: Arc<Ai>, req: ShortcutReq) -> Result<Value, ApiError> {
+    let prompt = format!(
+        "Draft an AlwaysOn one-tap shortcut (runs only when the user taps it, so it has no trigger) from this request: \"{}\"\n\nSchema: {SHORTCUT_SCHEMA}\n\nAvailable actions:\n{}\n\nReturn ONLY JSON: {{\"shortcut\": <draft>, \"explanation\": \"1-2 sentences\", \"warnings\": [strings]}}. Use only listed actions, in the order they should run; dangerous actions are allowed but add a warning.",
+        req.text,
+        context::actions_text(&ai.ctx)
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    let r = ai.generate("shortcut", model, prompt, None).await.map_err(ApiError::internal)?;
+    let v = extract_json(&r.text).ok_or_else(|| ApiError::internal("model returned no JSON"))?;
+    let mut draft = v.get("shortcut").cloned().unwrap_or(v.clone());
+    let mut warnings: Vec<Value> = v.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
+    let Some(acts) = draft.get_mut("actions").and_then(Value::as_array_mut) else {
+        return Err(ApiError::internal("draft has no actions"));
+    };
+    let mut dangerous = false;
+    acts.retain(|a| {
+        let id = a.get("action").and_then(Value::as_str).unwrap_or("");
+        match ai.ctx.actions().spec(id) {
+            Some(s) => {
+                if s.dangerous {
+                    dangerous = true;
+                    warnings.push(json!(format!("{id} is a protected action; running the shortcut will ask first")));
+                }
+                true
+            }
+            None => {
+                warnings.push(json!(format!("removed unknown action {id}")));
+                false
+            }
+        }
+    });
+    if acts.is_empty() {
+        return Err(ApiError::internal("none of the drafted actions exist"));
+    }
+    if draft.get("name").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+        draft["name"] = json!(req.text.chars().take(40).collect::<String>());
+    }
+    draft["dangerous"] = json!(dangerous);
+    let proposal = SHORTCUT_ACTIONS
+        .iter()
+        .find(|id| ai.ctx.actions().spec(id).is_some())
+        .and_then(|id| ai.proposals.create(&ai.ctx, "shortcut", vec![Proposed { action: id.to_string(), args: draft.clone(), reason: req.text.clone() }]).into_iter().next());
+    Ok(json!({
+        "shortcut": draft,
+        "explanation": v.get("explanation").and_then(Value::as_str).unwrap_or(""),
+        "warnings": warnings,
+        "proposal": proposal,
+        "model": r.model,
+        "latency_ms": r.latency_ms,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +678,17 @@ mod tests {
         let c = validate_curve(&json!([{"temp": 50, "pct": 30}, {"temp": 40, "pct": 40}, [60, 20], [70, 50], [80, 60], [85, 70], [90, 90], [95, 100]])).unwrap();
         assert!(c.windows(2).all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1]));
         assert!(validate_curve(&json!([[30, 0]])).is_err());
+    }
+
+    #[test]
+    fn regenerate_pops() {
+        let m = |role: &str, text: &str| Message { role: role.into(), text: text.into(), ts: 0, attachments: vec![], actions: vec![], model: None, error: None };
+        let mut v = vec![m("user", "a"), m("assistant", "b"), m("user", "c"), m("assistant", "d"), m("assistant", "e")];
+        assert_eq!(pop_for_regenerate(&mut v).as_deref(), Some("c"));
+        assert_eq!(v.len(), 2);
+        let mut v = vec![m("user", "only")];
+        assert_eq!(pop_for_regenerate(&mut v).as_deref(), Some("only"));
+        assert!(v.is_empty());
         assert!(validate_curve(&json!([[30, 0], [40, 0], [50, 0], [60, 0], [70, 0], [80, 0], [90, 10], [100, 20]])).is_err());
     }
 }

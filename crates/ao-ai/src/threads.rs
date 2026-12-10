@@ -51,6 +51,11 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+fn summary(t: Thread) -> ThreadSummary {
+    let preview = t.messages.last().map(|m| m.text.chars().take(100).collect()).unwrap_or_default();
+    ThreadSummary { id: t.id, title: t.title, created_ms: t.created_ms, updated_ms: t.updated_ms, messages: t.messages.len(), preview }
+}
+
 impl Threads {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
@@ -95,6 +100,23 @@ impl Threads {
         self.path(id).map(|p| std::fs::remove_file(p).is_ok()).unwrap_or(false)
     }
 
+    /// Rename / change the model of a thread → its summary.
+    pub fn update(&self, id: &str, title: Option<&str>, model: Option<Option<String>>) -> Option<ThreadSummary> {
+        let mut t = self.get(id)?;
+        if let Some(title) = title {
+            let title: String = title.trim().chars().take(120).collect();
+            if !title.is_empty() {
+                t.title = title;
+            }
+        }
+        if let Some(m) = model {
+            t.model = m;
+        }
+        t.updated_ms = ao_core::now_ms();
+        self.save(&t);
+        Some(summary(t))
+    }
+
     pub fn list(&self) -> Vec<ThreadSummary> {
         let _g = self.lock.lock();
         let mut out = Vec::new();
@@ -105,8 +127,7 @@ impl Threads {
                     continue;
                 }
                 if let Some(t) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Thread>(&s).ok()) {
-                    let preview = t.messages.last().map(|m| m.text.chars().take(100).collect()).unwrap_or_default();
-                    out.push(ThreadSummary { id: t.id, title: t.title, created_ms: t.created_ms, updated_ms: t.updated_ms, messages: t.messages.len(), preview });
+                    out.push(summary(t));
                 }
             }
         }

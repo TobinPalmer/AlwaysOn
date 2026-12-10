@@ -300,7 +300,7 @@ persisted in `<data>/extras/shortcuts.json`. Defaults: *Movie mode* (volume 40 %
 | PUT | `/shortcuts/order` | `{ids: []}` | `{ok}` |
 | GET / PUT / DELETE | `/shortcuts/{id}` | PUT = partial merge | Shortcut / `{ok}` |
 | POST | `/shortcuts/{id}/run` | `{confirm?}` — required `true` when `dangerous` | RunResult (waits) |
-Action `shortcut.run {id, confirm?}`. Timeline source `shortcuts`.
+Actions `shortcut.run {id, confirm?}`, `shortcuts.create {name, actions, icon?, color?}` (→ Shortcut). Timeline source `shortcuts`.
 
 ### Shell — topics `shell` and `shell.output` — **dangerous**
 `POST /shell/run {shell: "powershell"|"pwsh"|"cmd"|"wsl"|"bash", command, cwd?, timeout_s? (300, max 3600), confirm: true, wait?}`
@@ -452,9 +452,11 @@ normal JSON errors.
 | GET | `/ai/settings` | → full `[ai]` config |
 | PUT | `/ai/settings` | any of `{chat_model, fast_model, vision_model, effort, warm_per_model, warm_keepalive_min, briefing_interval_min, briefing_morning, anomalies_enabled, anomaly_max_per_hour, agy_path}` (`""` clears `vision_model`/`effort`/`agy_path`) → full config |
 | POST | `/ai/warm` | `{model?}` → `{ok, model, warm_sessions}` — keep a warm session for this model |
-| POST | `/ai/chat` | **SSE** `{thread_id?, message, model?, attachments?: [{kind:"image", data_base64 (raw or data URL), name?} \| {kind:"screen"} \| {kind:"camera"}]}` (max 4 images, 15 MB each). New thread when `thread_id` is omitted. |
+| POST | `/ai/chat` | **SSE** `{thread_id?, message, model?, attachments?: [{kind:"image", data_base64 (raw or data URL), name?} \| {kind:"screen"} \| {kind:"camera"}]}` (max 4 images, 15 MB each), `regenerate?: bool`. New thread when `thread_id` is omitted. `regenerate:true` (needs `thread_id`) drops the trailing assistant reply and re-answers the last user message without appending a new one (`message` may be empty; when given it replaces the stored text). |
 | GET | `/ai/threads` | → `{threads:[{id,title,created_ms,updated_ms,messages,preview}]}` |
 | GET · DELETE | `/ai/threads/{id}` | → `{id,title,created_ms,updated_ms,model?,messages:[{role,text,ts,attachments?,actions?,model?,error?}]}` · `{ok}` |
+| PATCH | `/ai/threads/{id}` | `{title?, model?: string\|null}` → thread summary `{id,title,created_ms,updated_ms,messages,preview}` (404 unknown, 400 empty title) |
+| GET | `/ai/usage/history?days=14` | → `{days:[{date:"YYYY-MM-DD" (local), calls, errors, input_tokens, output_tokens, models:{<model>:{calls,errors,input_tokens,output_tokens}}, features:{<feature>:calls}}] (oldest first, zero-filled, ends today), totals:{calls,errors,input_tokens,output_tokens}}`. Persisted in `<data>/ai/usage_daily.json` (120 days); `days` 1-120 |
 | POST | `/ai/command` | `{text, execute?: bool, model?}` → `{reply, actions: Proposal[] (awaiting confirm), executed: Proposal[] (status executed\|failed), model, latency_ms, warm}`. With `execute:true` non-dangerous actions run immediately; dangerous ones never do. |
 | POST | `/ai/ask` | **SSE** `{topic, question?, data, model?}` — "explain this" for any card |
 | GET | `/ai/briefing` | → `{briefing: {text, bullets[], generated_ms, model, kind:"morning"\|"status"} \| null}` (triggers a background refresh if stale) |
@@ -462,6 +464,7 @@ normal JSON errors.
 | POST | `/ai/vision` | **SSE** `{source:"screen"\|"camera"\|"image", prompt?, data_base64? (image), model?}` |
 | POST | `/ai/fan-curve` | `{goal, model?}` → `{curves:{cpu:[[t,pct]×8], gpu:[[t,pct]×8]}, explanation, proposal: Proposal\|null (perf.set_fan_curve), model, latency_ms}` |
 | POST | `/ai/automation` | `{text, model?}` → `{automation: AutomationDraft, explanation, warnings[], proposal: Proposal\|null (automations.create), model, latency_ms}` |
+| POST | `/ai/shortcut` | `{text, model?}` → `{shortcut:{name, icon, color, actions:[{action,args,delay_s?,continue_on_error?}], dangerous}, explanation, warnings[], proposal: Proposal\|null (shortcuts.create), model, latency_ms}`. Unknown actions are removed with a warning |
 | GET | `/ai/anomalies` | → `{enabled, interval_s, max_per_hour, recent:[{ts,flags,title,explanation,model,error}], last_check}` |
 | POST | `/ai/anomalies` | `{force?: true}` → run the heuristics now: `{ts, flags:[{key,title,detail}], new, rate_limited, explanation\|null, model?, error?}` |
 | POST | `/ai/summarize-timeline` | **SSE** `{hours?: 24, model?}` — daily digest |

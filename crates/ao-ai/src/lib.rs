@@ -16,6 +16,7 @@ pub mod protocol;
 pub mod runner;
 mod sse;
 mod threads;
+mod usage_log;
 
 use ao_core::actions::spec;
 use ao_core::{ApiError, Ctx, ModRouter};
@@ -98,6 +99,7 @@ pub async fn start(ctx: Ctx) {
     let cfg = Arc::new(RwLock::new(cfg));
     let agy = agy::Agy::new(ctx.clone());
     let runner = runner::Runner::new(agy.clone(), cfg.clone());
+    usage_log::init(ctx.paths().sub("ai").join("usage_daily.json"));
     let ai = Arc::new(Ai {
         ctx: ctx.clone(),
         cfg: cfg.clone(),

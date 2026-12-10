@@ -175,9 +175,14 @@ async fn h_get(State(_ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Jso
 }
 
 async fn h_create(State(ctx): State<Ctx>, Json(body): Json<Value>) -> ApiResult<Json<Shortcut>> {
+    create(&ctx, body).map(Json)
+}
+
+/// Validate and store a new shortcut from JSON (`POST /shortcuts`, action `shortcuts.create`).
+pub fn create(ctx: &Ctx, body: Value) -> ApiResult<Shortcut> {
     let s = st()?;
     let mut sh: Shortcut = serde_json::from_value(body).map_err(|e| ApiError::bad(format!("invalid shortcut: {e}")))?;
-    validate(&ctx, &sh)?;
+    validate(ctx, &sh)?;
     sh.id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     sh.created_ms = now_ms();
     sh.updated_ms = sh.created_ms;
@@ -187,8 +192,9 @@ async fn h_create(State(ctx): State<Ctx>, Json(body): Json<Value>) -> ApiResult<
         sh.order = s.list.lock().iter().map(|x| x.order).max().unwrap_or(0) + 1;
     }
     s.list.lock().push(sh.clone());
-    save_and_publish(&ctx, s);
-    Ok(Json(sh))
+    ctx.timeline().info("shortcuts", format!("Shortcut \"{}\" created", sh.name));
+    save_and_publish(ctx, s);
+    Ok(sh)
 }
 
 async fn h_update(State(ctx): State<Ctx>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult<Json<Shortcut>> {
@@ -288,6 +294,14 @@ pub fn start(ctx: &Ctx) {
             let id = a["id"].as_str().ok_or_else(|| ApiError::bad("id is required"))?.to_string();
             let r = run(&ctx, &id, a["confirm"].as_bool().unwrap_or(false), "action").await?;
             serde_json::to_value(r).map_err(ApiError::internal)
+        },
+    );
+    ctx.actions().register(
+        spec("shortcuts.create", "Create a one-tap shortcut")
+            .args(json!({"name": "string", "icon": "lucide icon name (optional)", "color": "#rrggbb (optional)", "actions": "[{action, args}]"})),
+        |ctx, body: Value| async move {
+            let sh = create(&ctx, body)?;
+            serde_json::to_value(sh).map_err(ApiError::internal)
         },
     );
     // other modules register their actions concurrently; publish once they've had a moment so the

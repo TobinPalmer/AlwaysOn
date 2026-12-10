@@ -545,6 +545,7 @@ impl Runner {
 
     fn record(&self, spec: &TurnSpec, ok: bool, warm: bool, t0: Instant, first: Option<u64>, usage: &Usage, error: Option<String>) {
         let latency = t0.elapsed().as_millis() as u64;
+        crate::usage_log::record(spec.feature, &spec.model, ok, usage.input_tokens + usage.cache_read_tokens, usage.output_tokens);
         {
             let mut st = self.stats.lock();
             let m = st.entry(spec.model.clone()).or_default();
