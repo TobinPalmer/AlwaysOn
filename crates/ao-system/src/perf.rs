@@ -226,6 +226,13 @@ fn current_mode(ctx: &Ctx, hw: &HwCaps) -> (Option<PerfMode>, &'static str) {
                 }
             }
         }
+        // Many Zephyrus BIOSes don't report the mode; Armoury Crate keeps the Windows power-mode
+        // overlay in sync with it, so that's the best remaining signal.
+        if hw.os_power_mode {
+            if let Some(m) = platform::os_power_mode() {
+                return (Some(m), "os");
+            }
+        }
         return (None, "unknown");
     }
     if hw.os_power_mode {

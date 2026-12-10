@@ -165,6 +165,11 @@ fn pool_of(id: &str, name: &str) -> &'static str {
 
 /// Turn `agy usage --json` output into `{available, groups, pools}`.
 pub fn parse_agy(v: &Value) -> Option<Value> {
+    if v["command"]["data"]["groups"].is_null() {
+        if let Some(tsv) = v["response"].as_str() {
+            return parse_agy(&agy_tsv_to_json(tsv));
+        }
+    }
     let data = &v["command"]["data"];
     let groups = data["groups"].as_array()?;
     let mut pools: std::collections::BTreeMap<&str, (f64, Vec<String>, Option<Value>)> = Default::default();
@@ -200,6 +205,37 @@ pub fn parse_agy(v: &Value) -> Option<Value> {
         })
         .collect();
     Some(json!({"available": true, "description": data["description"], "groups": groups, "pools": pools}))
+}
+
+/// Some `agy` builds answer `usage --json` with `{"status","response"}` where `response` is a TSV
+/// table: `group \t model name \t remaining% \t reset`. Normalise it to the structured shape.
+fn agy_tsv_to_json(tsv: &str) -> Value {
+    let mut groups: Vec<(String, Vec<Value>)> = vec![];
+    for line in tsv.lines() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 || cols[1].is_empty() {
+            continue;
+        }
+        let Ok(pct) = cols[2].trim_end_matches('%').trim().parse::<f64>() else { continue };
+        let name = cols[1];
+        let id: String = name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let reset = cols.get(3).filter(|s| !s.is_empty()).map(|s| Value::String(s.to_string())).unwrap_or(Value::Null);
+        let b = json!({"id": id, "name": name, "remaining_fraction": pct / 100.0, "reset_time": reset});
+        match groups.iter_mut().find(|(g, _)| g == cols[0]) {
+            Some((_, v)) => v.push(b),
+            None => groups.push((cols[0].to_string(), vec![b])),
+        }
+    }
+    let groups: Vec<Value> = groups.into_iter().map(|(name, buckets)| json!({"name": name, "buckets": buckets})).collect();
+    json!({"command": {"data": {"groups": groups}}})
 }
 
 async fn agy(ctx: &Ctx, c: &UsageConfig) -> Value {
@@ -352,5 +388,15 @@ mod tests {
         assert_eq!(p["pools"]["gemini_flash"]["used_pct"], 0.0);
         assert_eq!(p["pools"]["claude_gpt"]["remaining_pct"], 20.0);
         assert_eq!(p["groups"][0]["buckets"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn agy_tsv_response() {
+        let v = json!({"status": "SUCCESS", "response": "All Models\tGemini 4 Carbon (Medium)\t75%\t\nAll Models\tGemini 3.8 Flash (Low)\t100%\t\nAll Models\tClaude Opus 5.5 (Max)\t20%\tin 3h\n"});
+        let p = parse_agy(&v).unwrap();
+        assert_eq!(p["pools"]["gemini_pro"]["used_pct"], 25.0);
+        assert_eq!(p["pools"]["claude_gpt"]["remaining_pct"], 20.0);
+        assert_eq!(p["groups"][0]["buckets"][0]["id"], "gemini-4-carbon-medium");
+        assert_eq!(p["groups"][0]["buckets"][2]["reset"], "in 3h");
     }
 }
