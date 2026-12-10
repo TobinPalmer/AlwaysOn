@@ -31,7 +31,7 @@
   import { duration } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
-  import { effortLabel, tok } from '../models';
+  import { coldSecs, coldStartOf, effortLabel, tok } from '../models';
   import { PRICE_NOTE, THIN, agoShort, estCost, feature, fmtMs, fmtUsd, leftTint, poolLabel, poolOfModel } from '../usage';
   import { usageData as U, type Call } from './data.svelte.js';
   import CallSheet from './CallSheet.svelte';
@@ -77,6 +77,8 @@
     else return;
     e.preventDefault();
   }
+  // first-words time of the last cold starts: the same measured value the model sheet and Usage quote
+  const coldStart = $derived(coldStartOf(recent));
   const speed = $derived.by(() => {
     const ok = recent.filter((c) => c.ok);
     const firsts = ok.filter((c) => c.first_delta_ms != null);
@@ -318,7 +320,7 @@
       <!-- instant replies -->
       {#if st && cfg}
         <ListGroup header="Instant replies" footer="Keeps a session per model loaded for 2 hours after each use. Uses a little memory on the PC, no quota.">
-          <ListRow title="Instant replies" subtitle={speed.coldAvg != null && speed.warmAvg != null ? `Replies start in ${fmtMs(speed.warmAvg)} instead of ${fmtMs(speed.coldAvg)}` : 'Replies start in about a second'} icon="bolt" iconTint="warn" haptic={false}>
+          <ListRow title="Instant replies" subtitle={coldStart?.warmMs != null ? `First words in ~${coldSecs(coldStart.warmMs)} instead of ~${coldSecs(coldStart.coldMs)} (your last ${coldStart.n} cold starts)` : 'Replies start in about a second'} icon="bolt" iconTint="warn" haptic={false}>
             {#snippet accessory()}
               <Switch checked={instantOn} disabled={U.savingCfg} label="Instant replies" onchange={setInstant} />
             {/snippet}
@@ -417,8 +419,10 @@
 </Sheet>
 
 <style>
+  /* Until the shared nav material is thick enough (shared issue), make the collapsed bar opaque here:
+     at 94% rows still ghosted through behind the title. Remove once Page's .nav-bg is fixed. */
   :global(.usage-adv .nav.solid .nav-bg) {
-    background: color-mix(in oklab, var(--bg-grouped, var(--bg)) 94%, transparent);
+    background: var(--bg-grouped, var(--bg));
   }
   .stack {
     display: flex;

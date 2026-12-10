@@ -34,7 +34,7 @@
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { AgyPool, Automation, AutomationsTopic, UsageAiTopic } from '$lib/types/extras';
-  import { tok } from './assistant/models';
+  import { coldSecs, coldStartOf, tok } from './assistant/models';
   import {
     BUDGETS,
     POOLS,
@@ -158,11 +158,11 @@
   const headline = $derived.by(() => {
     if (!pools.length) return { title: '', sub: '' };
     if (runout) {
-      const gap = runout.resetMs ? (runout.resetMs - now) / 3600e3 - runout.hoursLeft : null;
       const others = pools.length > 1 && Object.values(forecasts).filter((f) => f.runsOut).length === 1 ? ' The others last until they reset.' : '';
       return {
         title: `At today’s pace, ${runout.label} runs out in ${approx(runout.hoursLeft)}`,
-        sub: gap != null && gap > 0.05 ? `That’s about ${hoursText(gap)} before it resets ${resetIn(runout)}.${others}` : `It resets ${resetIn(runout)}.${others}`,
+        // the run-out time is said once (here); the subline gives the reset, the ring the shortfall
+        sub: `It resets ${resetIn(runout)}.${others}`,
       };
     }
     const f = busiest ?? (tightest ? forecasts[tightest.key] : null);
@@ -173,13 +173,18 @@
       sub: `${busiest.recent} ${busiest.recent === 1 ? 'request' : 'requests'} in the last 3 hours.${pools.length > 1 ? ' The other pools are fine too.' : ''}`,
     };
   });
-  /** One caption per ring: "3h 11m to reset" (calm) or "Runs out in 1h 10m" (amber/red). */
+  /** One caption per ring: "3h 11m to reset" (calm) or "25m short of reset" (amber/red, run-out pools;
+   *  the headline already says when it runs out, so the ring adds how far short of the reset that is). */
   function ringCaption(p: (typeof pools)[number]) {
     const f = forecasts[p.key];
     const left = p.pool!.remaining_pct;
-    if (f?.runsOut && Number.isFinite(f.hoursLeft)) return { text: `Runs out in ${hoursText(f.hoursLeft)}`, color: leftTone(Math.min(left, 34)), warn: true };
     const ms = resetAt(p.pool, now);
     const d = durUntil(ms, now);
+    if (f?.runsOut && Number.isFinite(f.hoursLeft)) {
+      const gap = f.resetMs ? (f.resetMs - now) / 3600e3 - f.hoursLeft : null;
+      const text = gap != null && gap > 0.05 ? `${hoursText(gap)} short of reset` : d ? `Resets in ${d}` : `Runs out in ${hoursText(f.hoursLeft)}`;
+      return { text, color: leftTone(Math.min(left, 34)), warn: true };
+    }
     // calm states stay quiet (secondary label); only a run-out warning gets colour, like Battery
     return { text: d ? `${d} to reset` : ms ? resetText(ms, now) : 'Lasts to reset', color: 'var(--label-2)', warn: false };
   }
@@ -388,19 +393,13 @@
 
   // ------------------------------------------------------------------ cold-start nudge (keep the model warm)
   const keepWarm = $derived(!!cfg && cfg.warm_per_model > 0 && cfg.warm_keepalive_min >= 120);
+  // measured first-words time of the last cold starts: the same value (models.ts coldStartOf) the model
+  // sheet quotes, so the two can never disagree; only nudge when it's clearly slower than a warm reply
   const cold = $derived.by(() => {
-    const ok = recent.filter((c) => c.ok && c.feature !== 'briefing' && c.feature !== 'anomalies');
-    const c = ok.filter((x) => !x.warm);
-    const w = ok.filter((x) => x.warm);
-    if (c.length < 2 || w.length < 2) return null;
-    const avg = (xs: typeof ok) => xs.reduce((a, x) => a + x.latency_ms, 0) / xs.length;
-    const add = avg(c) - avg(w);
-    if (add < 1500) return null;
-    const by = new Map<string, number>();
-    for (const x of c) by.set(x.model, (by.get(x.model) ?? 0) + 1);
-    const model = [...by.entries()].sort((a, b) => b[1] - a[1])[0][0];
-    const pk = poolOfModel(model);
-    return { add, model, short: pk === 'claude_gpt' ? U.nameOf(model) : poolLabel(pk).replace(/^Gemini /, '') };
+    const cs = coldStartOf(recent);
+    if (!cs || cs.warmMs == null || cs.coldMs - cs.warmMs < 1500) return null;
+    const pk = poolOfModel(cs.model);
+    return { ...cs, short: pk === 'claude_gpt' ? U.nameOf(cs.model) : poolLabel(pk).replace(/^Gemini /, '') };
   });
   let nudgeLatched = $state(false);
   $effect(() => {
@@ -514,7 +513,10 @@
               {@const cap = ringCaption(p)}
               <Pressable class="ringcell" onclick={() => openPool(p)} label="{p.label}: {Math.round(left)}% left. {cap.text}. Show models">
                 <Ring value={left / 100} size={84} stroke={9} color={leftTone(left)} label="{p.label} {Math.round(left)}% left">
-                  <span class="ringval metric" style="--d:{i * 60}ms"><NumberRoll value={Math.round(left)} /><small>%</small></span>
+                  <span class="ringin">
+                    <span class="ringval metric" style="--d:{i * 60}ms"><NumberRoll value={Math.round(left)} /><small>%</small></span>
+                    <span class="ringleft" aria-hidden="true">left</span>
+                  </span>
                 </Ring>
                 <span class="ringlbl">{p.label}</span>
                 <span class="ringcap num" class:warn={cap.warn} style="color:{cap.color}">{cap.text}</span>
@@ -709,8 +711,8 @@
             <div class="nudge">
               <span class="fi tint-warn"><Icon name="bolt" size={16} /></span>
               <span class="fmain">
-                <span class="fl">{keepWarm ? `${cold.short} stays warm` : `Cold starts add ~${Math.max(1, Math.round(cold.add / 1000))}${THIN}s`}</span>
-                <span class="fsub">{keepWarm ? 'Instant replies are on.' : `Keep ${cold.short} warm for instant replies?`}</span>
+                <span class="fl">{keepWarm ? `${cold.short} stays warm` : `Cold starts take ~${coldSecs(cold.coldMs)}`}</span>
+                <span class="fsub">{keepWarm ? 'Instant replies are on.' : `Your last ${cold.n} cold starts averaged ${coldSecs(cold.coldMs)} to first words. Keep ${cold.short} warm?`}</span>
               </span>
               <Switch checked={keepWarm} disabled={U.savingCfg} label="Keep {cold.short} warm" onchange={setKeepWarm} />
             </div>
@@ -734,7 +736,10 @@
       {#if p}
         <div class="poolhero">
           <Ring value={p.remaining_pct / 100} size={112} stroke={11} color={leftTone(p.remaining_pct)} label="{Math.round(p.remaining_pct)}% left">
-            <span class="ringval big metric"><NumberRoll value={Math.round(p.remaining_pct)} /><small>%</small></span>
+            <span class="ringin">
+              <span class="ringval big metric"><NumberRoll value={Math.round(p.remaining_pct)} /><small>%</small></span>
+              <span class="ringleft" aria-hidden="true">left</span>
+            </span>
           </Ring>
           <div>
             <p class="t-headline">{f?.runsOut && Number.isFinite(f.hoursLeft) ? `Runs out in ${approx(f.hoursLeft)}` : 'Lasts until it resets'}</p>
@@ -769,8 +774,10 @@
 <style>
   /* The shared nav material is see-through enough that scrolled cards read through "AI Usage";
      on this page make it nearly opaque (shared issue reported). */
+  /* Until the shared nav material is thick enough (shared issue), make the collapsed bar opaque here:
+     at 94% rows still ghosted through behind the title. Remove once Page's .nav-bg is fixed. */
   :global(.usage-page .nav.solid .nav-bg) {
-    background: color-mix(in oklab, var(--bg-grouped, var(--bg)) 94%, transparent);
+    background: var(--bg-grouped, var(--bg));
   }
 
   .stack {
@@ -853,6 +860,19 @@
   }
   .ringval.big {
     font-size: 2rem;
+  }
+  /* "left" under the number, so the rings read the same way as the Codex bars ("77% left") */
+  .ringin {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+  }
+  .ringleft {
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-medium, 500);
+    color: var(--label-2);
+    line-height: 1;
   }
   .ringlbl {
     font-size: var(--fs-footnote);

@@ -5,7 +5,7 @@
   rows with hairlines inset to the text: Pinned, then Today / Yesterday / Previous 7 Days / Older once
   there are enough chats to fill them (fewer than 8 read as a single "Recent" list). Rows lead with the
   snippet (the per-chat model belongs to chat info, not the list). Chats auto-archived (Never / 30 / 90
-  days, set from the "Auto-archive" settings row at the bottom) collect in a collapsed "Archived"
+  days, set from the header's ••• menu, which keeps preferences out of the list) collect in a collapsed "Archived"
   section. The footer says how many chats there are and whether they're synced with the PC (Retry when
   it isn't). `renameId` opens the sheet straight into inline rename of that chat (the ••• menu's Rename),
   so renaming works one way everywhere.
@@ -28,7 +28,6 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ApiError } from '$lib/core/api';
@@ -286,19 +285,22 @@
     { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => del(t) },
   ];
 
-  // ------------------------------------------------------------------ settings row: auto-archive
-  let archiveMenu = $state<ReturnType<typeof ContextMenu>>();
-  const archiveItems = $derived(
-    ([0, 30, 90] as const).map((d) => ({
+  // ------------------------------------------------------------------ ••• menu: list preferences (auto-archive)
+  // Preferences live in the header's ••• menu (like Mail's "Filter"/Notes' "View as"), not in the list
+  // of chats, so the sheet stays Pinned / Recent / Archived / footer.
+  let moreMenu = $state<ReturnType<typeof ContextMenu>>();
+  const archiveItems = $derived([
+    { separator: true as const, label: 'Auto-archive Chats' },
+    ...([0, 30, 90] as const).map((d) => ({
       label: d ? `After ${d} days` : 'Never',
       checked: chat.archiveDays === d,
       run: () => {
         chat.setArchiveDays(d);
         haptic('success');
-        if (d) toast.success(`Chats untouched for ${d} days move to Archived`, { duration: 2200 });
+        toast.success(d ? `Chats untouched for ${d} days move to Archived` : 'Chats stay in the list until you delete them', { duration: 2200 });
       },
     })),
-  );
+  ]);
 
   function pick(id: string | null) {
     open = false;
@@ -373,13 +375,20 @@
       <button class="done" onclick={done}>Done</button>
       <!-- decorative: the large title below is the heading; this one fades in once it scrolls away -->
       <div class="htitle" class:show={compact || !chat.threads.length} aria-hidden="true">Chats</div>
-      <Pressable class="ts-compose" label="New chat" onclick={() => pick(null)} haptic="light">
-        <!-- square.and.pencil (no compose glyph in icons.ts yet; drawn to match Icon's stroke style) -->
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13" />
-          <path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5Z" />
-        </svg>
-      </Pressable>
+      <div class="htrail">
+        <ContextMenu bind:this={moreMenu} items={archiveItems} title="Chats">
+          <Pressable class="ts-compose" label="More: auto-archive is {chat.archiveDays ? `after ${chat.archiveDays} days` : 'off'}" onclick={() => void moreMenu?.show()} haptic="tick">
+            <Icon name="ellipsis" size={22} stroke={2} />
+          </Pressable>
+        </ContextMenu>
+        <Pressable class="ts-compose" label="New chat" onclick={() => pick(null)} haptic="light">
+          <!-- square.and.pencil (no compose glyph in icons.ts yet; drawn to match Icon's stroke style) -->
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13" />
+            <path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5Z" />
+          </svg>
+        </Pressable>
+      </div>
     </div>
   {/snippet}
 
@@ -444,21 +453,6 @@
         {/if}
       </section>
     {/if}
-    <!-- settings for the list itself, at the bottom like Mail's -->
-    <ListGroup header="Settings" footer={chat.archiveDays ? `Chats you haven’t opened for ${chat.archiveDays} days move to Archived.` : 'Chats stay in the list until you delete them.'} class="ts-group">
-      <ContextMenu bind:this={archiveMenu} items={archiveItems} title="Archive chats untouched for…">
-        <ListRow
-          title="Auto-archive"
-          icon="archive"
-          iconTint="neutral"
-          iconStyle="tinted"
-          value={chat.archiveDays ? `After ${chat.archiveDays} days` : 'Never'}
-          chevron
-          haptic="tick"
-          onclick={() => void archiveMenu?.show()}
-        />
-      </ContextMenu>
-    </ListGroup>
   {/if}
 
   {#snippet footer()}
@@ -492,8 +486,12 @@
     min-height: 48px;
     padding: 0 var(--sp-2) 4px;
   }
-  :global(.ts-compose) {
+  .htrail {
     justify-self: end;
+    display: flex;
+    align-items: center;
+  }
+  :global(.ts-compose) {
     width: 44px;
     height: 44px;
     display: grid !important;

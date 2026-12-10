@@ -23,7 +23,8 @@
   import UndoPill from './UndoPill.svelte';
   import PlanCard from './PlanCard.svelte';
   import Steps from './Steps.svelte';
-  import { secs, tok } from './models';
+  import { nickname, secs, tok } from './models';
+  import { poolLabel, poolOfModel } from './usage';
   import { tick } from 'svelte';
 
   interface Props {
@@ -58,13 +59,18 @@
   // from a different one (an older reply, a per-chat override, Auto picking Pro…). Command is always
   // labelled. The model always stays in the details sheet.
   const showModel = $derived(m.mode === 'command' || (!!m.model && (auto || modelName(m.model) !== modelName(undefined))));
-  // "Answered by Flash because it was a short question" → "short question" (Auto routing, shown next to the model)
+  // "Answered by Flash because it was a short question" → "short question"; "…: live-data lookup, no deep
+  // reasoning needed" → "live data". A short form that always fits the action row ("Flash · live data")
+  // and never ellipsizes; the full sentence, model, tokens and quota pool are one tap away (details).
   function shortReason(r: string | undefined): string {
     if (!r) return '';
     let s = r.replace(/^.*?(?:\bbecause\b|:)\s*/i, '');
-    s = s.replace(/^(?:it was|it's|it is|this was|this is)\s+/i, '').replace(/^(?:an?|the)\s+/i, '');
-    s = s.split(/[,;—–(.]/)[0].trim();
-    return s.length > 26 ? s.slice(0, 25).trimEnd() + '…' : s;
+    s = s.replace(/^(?:it was|it's|it is|it has|this was|this is|there was|there is)\s+/i, '').replace(/^(?:an?|the)\s+/i, '');
+    s = s.split(/[,;—–(.]/)[0].trim().replace(/-/g, ' ');
+    s = s.replace(/\s+(?:lookup|request|query|task|needed)$/i, '');
+    let words = s.split(/\s+/).filter(Boolean).slice(0, 3);
+    while (words.length > 1 && words.join(' ').length > 18) words = words.slice(0, -1);
+    return words.join(' ');
   }
   const why = $derived(auto && m.mode !== 'command' ? shortReason(m.routeReason) : '');
   const hasDetails = $derived(!!(m.stats || m.routeReason || m.model));
@@ -452,8 +458,8 @@
           <button class="tool" onclick={share} aria-label="Share reply"><Icon name="share" size={18} /></button>
         {/if}
         {#if hasDetails}
-          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details} aria-label={why ? `Reply details. Answered by ${modelName(m.model)}: ${why}` : 'Reply details'}>
-            {#if m.mode === 'command'}Command{:else if showModel}{modelName(m.model)}{#if why}: {why}{/if}{/if}{#if showModel && m.stats} · {/if}{#if m.stats}{secs(m.stats.latency_ms)}{:else if !showModel}<Icon name="info" size={16} />{/if}
+          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details} aria-label={why ? `Reply details. Answered by ${modelName(m.model)}: ${m.routeReason}` : 'Reply details'}>
+            {#if m.mode === 'command'}Command{:else if showModel}{why ? nickname(modelName(m.model)) : modelName(m.model)}{#if why} · {why}{/if}{/if}{#if showModel && m.stats} · {/if}{#if m.stats}{secs(m.stats.latency_ms)}{:else if !showModel}<Icon name="info" size={16} />{/if}
           </button>
         {/if}
       </div>
@@ -465,6 +471,7 @@
             <div><dt>First word</dt><dd class="num">{secs(m.stats.first_delta_ms)}</dd></div>
             <div><dt>Total</dt><dd class="num">{secs(m.stats.latency_ms)}</dd></div>
             <div><dt>Tokens</dt><dd class="num">{tok(m.stats.input)} in · {tok(m.stats.output)} out</dd></div>
+            {#if m.mode !== 'command' && m.model}<div><dt>Counts against</dt><dd>{poolLabel(poolOfModel(m.model))} quota</dd></div>{/if}
             <div><dt>Session</dt><dd>{m.stats.warm ? 'Warm' : 'Cold start'}</dd></div>
           {/if}
         </dl>
@@ -844,14 +851,21 @@
   .md :global(tr:last-child td) {
     border-bottom: 0;
   }
-  /* value + delta cells may wrap (the pill moves under the value) instead of clipping off the right edge */
+  /* value + delta cells: the value on one line, the pill always on its own line beneath it (md.ts), so
+     every row reads the same and nothing clips off the right edge */
   .md :global(td:has(.md-delta)) {
     white-space: normal;
-    min-width: 6.5em;
+  }
+  /* rows with a pill line are taller: keep every cell on the value's first line */
+  .md :global(.md-table:has(.md-delta) td) {
+    vertical-align: top;
   }
   .md :global(.md-v) {
+    display: block;
     white-space: nowrap;
-    margin-right: 6px;
+  }
+  .md :global(td .md-v + .md-delta) {
+    margin-top: 3px;
   }
   /* comparison deltas (md.ts): ↑4°C / ↓12% */
   .md :global(.md-delta) {

@@ -2,7 +2,7 @@
   Model picker. Auto (the agent's default chat model, switching to its vision model for photos) is the
   big recommended choice on top. Everything else sits under "Choose a model" (collapsed while Auto is
   selected): one row per model with a distinct line on what it's good at (derived from the agent's
-  defaults and effort range), whether a session is warm ("Ready") or cold-starts (~10 s), and the
+  defaults and effort range), whether a session is warm ("Ready") or cold-starts (measured: models.ts coldStartOf), and the
   quota left ("27% left", tinted like the Usage rings). Only the selected model shows its thinking
   effort, behind a "Thinking: Medium ›" disclosure. Picking a row confirms with a haptic and lets the
   checkmark land before the sheet closes. `#/assistant?sheet=model&models=all` opens the list expanded.
@@ -21,7 +21,7 @@
   import { session } from '$lib/core/session.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
   import type { AiModel, AiModelsResponse, AiStatus } from '$lib/types/ai';
-  import { deepestOf, effortLabel, effortShort, familyLabel, firstWords, groupByModel, isWarm, nickname, rememberModelLabel, shortName, strengths, type ModelGroup } from './models';
+  import { coldSecs, coldStartOf, deepestOf, effortLabel, effortShort, familyLabel, firstWords, groupByModel, isWarm, nickname, rememberModelLabel, shortName, strengths, type ModelGroup } from './models';
   import { leftTone } from './usage';
   import { chat } from './store.svelte.js';
 
@@ -61,11 +61,14 @@
     if (vision && groupOf(vision.id) !== groupOf(def.id)) parts.push(`${nickname(shortName(vision))} for photos`);
     return parts.join(' · ');
   });
+  const cold = $derived(coldStartOf(status?.runner?.recent));
   const foot = $derived.by(() => {
     const s: string[] = ['Auto is right for most questions.'];
     if (vision && groupOf(vision.id) !== groupOf(def?.id)) s.push(`It already switches to ${groupOf(vision.id)?.name ?? shortName(vision)} when you attach a photo or screenshot.`);
     if (deepest) s.push(`Pick ${deepest.name} for tricky troubleshooting or long scripts.`);
-    s.push('Models without a warm session take about 10 s to start.');
+    // the same measured value as each row's "Starts in ~…" and Usage's keep-warm card (models.ts coldStartOf)
+    if (cold) s.push(`Without a warm session, first words take ~${coldSecs(cold.coldMs)} (average of your last ${cold.n} cold starts).`);
+    else s.push('Models without a warm session take a few seconds longer to start.');
     return s.join(' ');
   });
 
@@ -168,7 +171,7 @@
   <span class="check" class:on aria-hidden="true">{#if on}<Icon name="check" size={19} stroke={2.6} />{/if}</span>
 {/snippet}
 
-<Sheet bind:open title="Model" subtitle="Runs through Antigravity on {pc}" detents={expanded ? ['large'] : ['medium', 'large']}>
+<Sheet bind:open title="Model" subtitle="Runs through Antigravity on {pc}" detents={['auto']}>
   {#if error && !data}
     <EmptyState icon="warning" tone="warn" title="Couldn’t load models" body={error} compact>
       {#snippet action()}<Button variant="tinted" icon="refresh" onclick={onretry}>Try again</Button>{/snippet}
@@ -349,12 +352,19 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* same capsule as "Ready", in the accent tint */
   .rec {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: var(--r-pill);
+    background: color-mix(in oklch, var(--accent) 15%, transparent);
+    color: var(--accent);
     font-size: var(--fs-caption2);
     font-weight: var(--w-semibold);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--accent);
+    letter-spacing: 0.01em;
+    flex-shrink: 0;
   }
   .str {
     font-size: var(--fs-subhead);

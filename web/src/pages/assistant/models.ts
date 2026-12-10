@@ -2,7 +2,7 @@
 // e.g. "gemini-3.8-flash-medium" → "Gemini 3.8 Flash" + effort "Medium".
 
 import { api } from '$lib/core/api';
-import type { AiModel, AiModelsResponse, AiStatus } from '$lib/types/ai';
+import type { AiModel, AiModelsResponse, AiRecentCall, AiStatus } from '$lib/types/ai';
 
 const EFFORT: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max' };
 export const effortLabel = (e: string | null | undefined) => (e ? (EFFORT[e] ?? e) : '');
@@ -184,13 +184,46 @@ export function isWarm(status: AiStatus | null | undefined, id: string): boolean
   return !!status?.runner?.warm_keys?.some((k) => k === id || k.startsWith(`${id}:`) || k.startsWith(`${id}|`));
 }
 
-/** "First words in ~0.6 s" / "~10 s to start" from the runner's averages; null when unknown. */
+/**
+ * Measured cold-start cost: time to first words of the last few calls that had to start a session,
+ * from the runner's recent calls (`/ai/status` runner.recent). The one number every cold-start line in
+ * the area quotes (model rows, the model sheet footer, Usage's keep-warm card), so they always agree.
+ */
+export interface ColdStart {
+  /** average time to first words of the last `n` cold calls */
+  coldMs: number;
+  /** average time to first words of warm calls (null when none) */
+  warmMs: number | null;
+  /** how many cold calls the average covers (at most 5) */
+  n: number;
+  /** the model most of those cold calls used */
+  model: string;
+}
+export function coldStartOf(recent: readonly AiRecentCall[] | null | undefined): ColdStart | null {
+  const ok = (recent ?? []).filter((c) => c.ok && c.first_delta_ms != null && c.first_delta_ms > 0);
+  const cold = ok.filter((c) => !c.warm).sort((a, b) => b.ts - a.ts).slice(0, 5);
+  if (cold.length < 2) return null;
+  const warm = ok.filter((c) => c.warm);
+  const avg = (xs: AiRecentCall[]) => xs.reduce((a, c) => a + (c.first_delta_ms ?? 0), 0) / xs.length;
+  const by = new Map<string, number>();
+  for (const c of cold) by.set(c.model, (by.get(c.model) ?? 0) + 1);
+  return { coldMs: avg(cold), warmMs: warm.length ? avg(warm) : null, n: cold.length, model: [...by.entries()].sort((a, b) => b[1] - a[1])[0][0] };
+}
+/** ms → "4.2 s" (thin space), the format every cold-start line uses */
+export function coldSecs(ms: number): string {
+  return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}\u2009s`;
+}
+
+/** "First words in ~0.6 s" / "Starts in ~4.2 s" from the runner's measurements; null when unknown. */
 export function firstWords(status: AiStatus | null | undefined, id: string): string | null {
   if (!status) return null;
-  if (!isWarm(status, id)) return 'Starts in about 10 s';
+  if (!isWarm(status, id)) {
+    const cs = coldStartOf(status.runner?.recent);
+    return cs ? `Starts in ~${coldSecs(cs.coldMs)}` : 'Starts a session first';
+  }
   const ms = status.runner?.stats?.[id]?.avg_first_delta_ms;
   if (!ms) return 'Answers in about a second';
-  return `First words in ~${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+  return `First words in ~${coldSecs(ms)}`;
 }
 
 let cache: Promise<AiModelsResponse> | null = null;

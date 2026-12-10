@@ -602,6 +602,12 @@
    * "Attach screen" hint, and the spacer at the end of the conversation follows it, so the last row
    * (follow-up chips included) always clears the composer and its fade scrim in every tab state.
    */
+  // will-change only while the dock's lift is animating (design rule: no permanent composited layer under the blur)
+  let dockMoving = $state(false);
+  function dockMotion(e: TransitionEvent) {
+    if (e.target !== e.currentTarget || e.propertyName !== 'transform') return;
+    dockMoving = e.type === 'transitionrun';
+  }
   function measureDock(node: HTMLElement) {
     const ro = new ResizeObserver(([e]) => {
       const h = Math.round(e.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight);
@@ -1326,7 +1332,17 @@
   {/if}
 
   {#if hasCap && !aiOff}
-    <div class="dock" class:narrow={tabsMode === 'min'} class:dictating style="transform: translateY(calc(-1 * {dockLift}))" use:measureDock>
+    <div
+      class="dock"
+      class:narrow={tabsMode === 'min'}
+      class:dictating
+      class:moving={dockMoving}
+      style="transform: translateY(calc(-1 * {dockLift}))"
+      use:measureDock
+      ontransitionrun={dockMotion}
+      ontransitionend={dockMotion}
+      ontransitioncancel={dockMotion}
+    >
       {#if tabsMode === 'min'}
         <button class="tabs-btn" onclick={showTabs} aria-label="Show tabs">
           <Icon name="assistant-fill" size={20} />
@@ -1767,13 +1783,18 @@
     line-height: 1.25;
     color: var(--label);
   }
+  /* the glyph sits on the first line of a two-line hint instead of floating between the lines */
   :global(.as-tile .t-hint) {
     display: inline-flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 4px;
     font-size: var(--fs-caption1);
     color: var(--label-2);
     line-height: 1.3;
+  }
+  :global(.as-tile .t-hint svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
   }
   :global(.as-tile .t-hint.act svg) {
     color: var(--accent);
@@ -2096,6 +2117,9 @@
     align-items: flex-end;
     gap: 8px;
     transition: transform var(--dur-spring) var(--spring-smooth);
+  }
+  /* promoted to its own layer only while it's lifting (keyboard / tab bar), not for the page's lifetime */
+  .dock.moving {
     will-change: transform;
   }
   .dock-main {

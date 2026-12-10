@@ -312,8 +312,10 @@ function render(text: string, opts: MdOptions): string {
       let j = i + 2;
       for (; j < lines.length && lines[j].includes('|') && lines[j].trim(); j++) rows.push(cells(lines[j]));
       i = j - 1;
-      // a value with a delta pill keeps itself on one line; the pill drops below it when the column is narrow
-      const td = (tag: string, c: string, k: number, extra = '') => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${extra ? `<span class="md-v">${inline(c)}</span>${extra}` : inline(c)}</${tag}>`;
+      // a value with a delta pill: the value stays on one line ("about 25.0" shortened to "~25.0") and the
+      // pill always sits on its own line under it, so every row of the column lines up the same way
+      const approx = (c: string) => c.replace(/^\s*(?:about|around|roughly|approx\.?)\s+(?=[\d~<>≈])/i, '~');
+      const td = (tag: string, c: string, k: number, extra = '') => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${extra ? `<span class="md-v">${inline(approx(c))}</span>${extra}` : inline(c)}</${tag}>`;
       entMute = true;
       const thead = head.map((c, k) => td('th', c, k)).join('');
       entMute = false;

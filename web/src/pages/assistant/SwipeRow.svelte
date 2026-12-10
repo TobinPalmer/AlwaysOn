@@ -177,6 +177,18 @@
 
   const reveal = $derived(Math.abs(x));
 
+  // Which action sits under the row. It stays mounted while the front springs back to 0, so a closing
+  // row never shows a blank strip; cleared on the front's transitionend (or at once with no animation).
+  let side = $state<'l' | 'r' | null>(null);
+  $effect(() => {
+    if (x > 0) side = 'l';
+    else if (x < 0) side = 'r';
+    else if (dragging || settings.reducedMotion) side = null;
+  });
+  function settled(e: TransitionEvent) {
+    if (e.target === e.currentTarget && e.propertyName === 'transform' && x === 0) side = null;
+  }
+
   // one-time swipe hint: the row slides open a little and springs back (transform only)
   $effect(() => {
     if (!hint || settings.reducedMotion || (!trailing && !leading)) return;
@@ -212,8 +224,8 @@
 
 <ContextMenu items={menu ?? []} title={menuTitle} disabled={!menu?.length || dragging}>
   <div class="swipe" class:gone bind:this={el}>
-    {#if leading && x > 0}{@render action(leading, 'l')}{/if}
-    {#if trailing && x < 0}{@render action(trailing, 'r')}{/if}
+    {#if leading && side === 'l'}{@render action(leading, 'l')}{/if}
+    {#if trailing && side === 'r'}{@render action(trailing, 'r')}{/if}
     <div
       class="front"
       class:dragging
@@ -229,6 +241,8 @@
       onpointercancel={up}
       onclick={tap}
       onkeydown={key}
+      ontransitionend={settled}
+      ontransitioncancel={settled}
     >
       {@render children()}
     </div>
