@@ -715,7 +715,7 @@ function calendarTopic(): CalendarTopic {
 // ============================================================================================= vpn
 
 const FLAG_CH =
-  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAMElEQVR4nGP8z8Dwn4ECwESJ5lEDRg0YNWDUgFEDRg0YNWDUgFEDRg0YNWDUgOEBAEzxAh9Kx3s0AAAAAElFTkSuQmCC';
+  'iVBORw0KGgoAAAANSUhEUgAAACEAAAAYCAIAAAD78wNdAAAALklEQVR42mO4pSlDa8Qwagct7PiPCkbtGI52/CcFjNoxasdoHhy1Y7SuHTR2AACQGn2N3mRB+wAAAABJRU5ErkJggg==';
 const V = {
   country: 'Switzerland', code: 'CH', server: 'zrh-c03', protocol: 'wireguard' as const, since: now() - 2 * HOUR - 14 * MIN,
   busy: false,
@@ -754,7 +754,64 @@ const vpnRoutes: MockRoute[] = [
   ],
   ['POST', /^\/vpn\/open$/, async () => (await sleep(300), { ok: true })],
   ['POST', /^\/vpn\/refresh$/, async () => (await sleep(500), publish('vpn', vpnTopic()), { ok: true })],
+  ['GET', /^\/vpn\/tailscale$/, () => tailscale()],
+  [
+    'POST',
+    /^\/vpn\/tailscale\/(up|down)$/,
+    async (_b, m) => {
+      await sleep(m[1] === 'up' ? 1400 : 600);
+      T.running = m[1] === 'up';
+      if (!T.running) T.exit = null;
+      return tailscale();
+    },
+  ],
+  [
+    'POST',
+    /^\/vpn\/tailscale\/exit-node$/,
+    async (b) => {
+      await sleep(900);
+      const id = (b.id as string | null | undefined) ?? null;
+      if (id && !T.peers.some((p) => p.id === id && p.exit_node_option && p.online)) fail(409, 'That device can’t be used as an exit node right now');
+      if (!T.running) fail(409, 'Turn Tailscale on first');
+      T.exit = id;
+      return tailscale();
+    },
+  ],
 ];
+
+// Tailscale: shaped like a trimmed `tailscale status --json` (no agent endpoint yet — see report).
+const T = {
+  running: true,
+  exit: null as string | null,
+  peers: [
+    { id: 'n1', name: 'tobins-iphone', os: 'iOS', ip: '100.88.12.4', online: true, last_seen_ms: 0, relay: null, exit_node_option: false, rx: 182e6, tx: 41e6 },
+    { id: 'n2', name: 'macbook-air', os: 'macOS', ip: '100.101.7.33', online: true, last_seen_ms: 0, relay: 'sfo', exit_node_option: false, rx: 2.1e9, tx: 640e6 },
+    { id: 'n3', name: 'homelab', os: 'linux', ip: '100.64.20.2', online: true, last_seen_ms: 0, relay: null, exit_node_option: true, rx: 9.4e9, tx: 3.3e9 },
+    { id: 'n4', name: 'pixel-8', os: 'android', ip: '100.92.44.18', online: false, last_seen_ms: now() - 3 * HOUR - 20 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0 },
+    { id: 'n5', name: 'nyc-vps', os: 'linux', ip: '100.70.3.91', online: true, last_seen_ms: 0, relay: 'nyc', exit_node_option: true, rx: 520e6, tx: 98e6 },
+    { id: 'n6', name: 'moms-ipad', os: 'iOS', ip: '100.79.150.6', online: false, last_seen_ms: now() - 4 * 24 * HOUR, relay: null, exit_node_option: false, rx: 0, tx: 0 },
+  ],
+};
+function tailscale() {
+  return {
+    installed: true,
+    backend_state: T.running ? 'Running' : 'Stopped',
+    tailnet: 'tobin.github',
+    user: 'tobin@github',
+    magic_dns: true,
+    self: { name: 'zephyrus', os: 'windows', ip: '100.101.4.12', dns: 'zephyrus.tail4c2e.ts.net' },
+    exit_node_id: T.exit,
+    peers: T.peers.map(({ rx, tx, ...p }) => ({
+      ...p,
+      online: T.running && p.online,
+      last_seen_ms: p.online && T.running ? now() : p.last_seen_ms || now() - 6 * MIN,
+      is_exit_node: p.id === T.exit,
+      rx_bytes: rx,
+      tx_bytes: tx,
+      dns: `${p.name}.tail4c2e.ts.net`,
+    })),
+  };
+}
 
 // ============================================================================= desktop (send to PC)
 
@@ -837,6 +894,13 @@ export const ask: Record<string, (b: Body) => string> = {
     if (d?.mode === 'speak') return `Hey! Quick heads-up: ${bare}. Come take a look when you get a sec.`;
     return t.length < 40 ? `${t.replace(/[.!]*$/, '')} — come down when you can!` : t.replace(/\s+/g, ' ').replace(/^./, (c) => c.toUpperCase());
   },
-  vpn: () =>
-    'You’re connected to **IPVanish in Zürich** over **WireGuard**, which is the fastest and most modern protocol IPVanish offers. Your traffic leaves from a Swiss IP, so sites see you in Switzerland.\n\nIf streaming sites block you, switch to a US server from the IPVanish app.',
+  vpn: (b) => {
+    const q = String(b.question ?? '').toLowerCase();
+    const d = b.data as { connected?: boolean; tailscale?: { exit_node?: string | null } | null } | null;
+    if (/tailscale|exit/.test(q))
+      return `**Tailscale** is a private network between your own devices — it doesn’t hide your traffic from websites by itself.\n\n- **homelab** and **macbook-air** are reachable from this PC right now; homelab is a **direct** connection, so it’s fast.\n- ${d?.tailscale?.exit_node ? `All internet traffic is going out through **${d.tailscale.exit_node}**, so sites see that device’s IP.` : 'No **exit node** is set, so normal internet traffic goes out your own connection (or IPVanish when it’s on).'}\n- Using an exit node **and** IPVanish together usually breaks one of them — pick one.`;
+    if (d && d.connected === false)
+      return 'You’re **not connected** to a VPN right now, so websites and your ISP can see your real IP address.\n\nThat’s fine at home. On public Wi-Fi (cafés, airports, hotels), turn **IPVanish** on first.';
+    return 'You’re connected to **IPVanish in Zürich** over **WireGuard**, which is the fastest and most modern protocol IPVanish offers. Your traffic leaves from a Swiss IP, so sites see you in Switzerland.\n\nIf streaming sites block you, switch to a US server from the IPVanish app.';
+  },
 };
