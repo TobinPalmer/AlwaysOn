@@ -7,6 +7,11 @@ import type { Proposal, AiCommandResponse } from '$lib/types/ai';
 import type { ActionSpec } from '$lib/types/core';
 import * as sim from './sim';
 import { S } from './sim';
+import { EXT, _setPublish } from './ext';
+
+// Extension files (lib/mock/ext/*.ts) add topics/cadence/actions/routes without touching this file.
+Object.assign(sim.TOPICS, EXT.topics);
+Object.assign(sim.CADENCE, EXT.cadence);
 
 // ------------------------------------------------------------------------------------------ helpers
 
@@ -66,6 +71,8 @@ function startLoop() {
 function changed(...topics: string[]) {
   setTimeout(() => topics.forEach((t) => publish(t)), 60);
 }
+
+_setPublish(publish);
 
 class MockSocket implements SocketLike {
   readyState = 0;
@@ -201,6 +208,8 @@ async function refreshBriefing() {
   return { briefing: sim.briefing() };
 }
 
+ACTIONS.push(...EXT.actions.filter((e) => !ACTIONS.some((a) => a.id === e.id)));
+
 async function runActionById(id: string, args: Body) {
   const a = ACTIONS.find((x) => x.id === id);
   if (!a) fail(404, `Unknown action ${id}`);
@@ -311,10 +320,11 @@ function aiAskStream(body: Body, signal?: AbortSignal | null): Response {
 // ------------------------------------------------------------------------------------------ routes
 
 const allCaps = Object.fromEntries(
-  'system gpu battery fans perf fan_curves charge_limit gpu_mode processes power files network speedtest media audio brightness clipboard notify tts screen screen_stream camera mic talkback input windows apps miner packages ai weather calendar usage vpn airpods automations shortcuts shell'
+  'system gpu battery fans perf fan_curves charge_limit gpu_mode processes power files network speedtest wol media audio brightness clipboard notify tts screen screen_stream camera mic talkback input windows apps miner packages ai weather calendar usage vpn airpods automations shortcuts shell'
     .split(' ')
     .map((c) => [c, true]),
 );
+Object.assign(allCaps, EXT.caps);
 
 const info = () => ({
   name: 'Zephyrus',
@@ -446,6 +456,12 @@ async function handle(input: string, init: RequestInit = {}): Promise<Response> 
       /* not json */
     }
   }
+  // extension raw handlers (SSE, binary) answer immediately
+  for (const [m, re, h] of EXT.raw) {
+    if (m !== method) continue;
+    const match = path.match(re);
+    if (match) return h(body, init, match, u.searchParams);
+  }
   // streaming endpoints answer immediately (the stream itself paces the output)
   if (method === 'POST' && path === '/ai/ask') {
     if (isUnpaired()) return json({ error: 'Not paired', code: 'unauthorized' }, 401);
@@ -454,7 +470,7 @@ async function handle(input: string, init: RequestInit = {}): Promise<Response> 
   await sleep(70 + Math.random() * 110, init.signal);
   const open = path === '/health' || path.startsWith('/pair/');
   if (!open && isUnpaired() && path !== '/info') return json({ error: 'Not paired', code: 'unauthorized' }, 401);
-  for (const [m, re, h] of routes) {
+  for (const [m, re, h] of [...EXT.routes, ...routes]) {
     if (m !== method) continue;
     const match = path.match(re);
     if (!match) continue;
@@ -474,6 +490,9 @@ export function createMockTransport(): Transport {
   return {
     kind: 'mock',
     fetch: (input, init) => handle(input, init),
-    socket: () => new MockSocket(),
+    socket: (url: string) => {
+      const f = EXT.sockets.find(([re]) => re.test(url));
+      return f ? f[1](url) : new MockSocket();
+    },
   };
 }

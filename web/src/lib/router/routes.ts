@@ -54,44 +54,44 @@ export const ROUTES: RouteDef[] = [
   // ----- tab roots -----
   { path: 'home', title: 'Home', icon: 'home', tab: 'home', load: () => import('$pages/Home.svelte') },
   { path: 'control', title: 'Control', icon: 'control', tab: 'control', load: () => import('$pages/Control.svelte') },
-  { path: 'miner', title: 'Miner', icon: 'miner', tab: 'miner', cap: 'miner', summary: 'Hashrate, earnings and thermals' },
-  { path: 'assistant', title: 'Assistant', icon: 'assistant', tab: 'assistant', cap: 'ai', summary: 'Ask anything about your PC' },
+  { path: 'miner', title: 'Miner', icon: 'miner', tab: 'miner', cap: 'miner', summary: 'Hashrate, earnings and thermals', load: () => import('$pages/Miner.svelte') },
+  { path: 'assistant', title: 'Assistant', icon: 'assistant', tab: 'assistant', cap: 'ai', summary: 'Ask anything about your PC', load: () => import('$pages/Assistant.svelte') },
   { path: 'more', title: 'More', icon: 'more', tab: 'more', load: () => import('$pages/More.svelte') },
 
   // ----- monitor -----
-  { path: 'system', title: 'System', icon: 'cpu', group: 'monitor', cap: 'system', tint: 'accent', summary: 'CPU, memory, GPU, disks and sensors' },
-  { path: 'processes', title: 'Processes', icon: 'activity', group: 'monitor', cap: 'processes', tint: 'accent', summary: 'Top apps by CPU and memory' },
-  { path: 'battery', title: 'Battery', icon: 'battery', group: 'monitor', cap: 'battery', tint: 'good', summary: 'Health, cycles and charge limit' },
-  { path: 'network', title: 'Network', icon: 'network', group: 'monitor', cap: 'network', tint: 'cool', summary: 'Interfaces, IPs and speed test' },
-  { path: 'timeline', title: 'Timeline', icon: 'timeline', group: 'monitor', tint: 'neutral', summary: 'Everything that happened on your PC' },
-  { path: 'usage', title: 'AI Usage', icon: 'chart', group: 'monitor', cap: 'usage', tint: 'neutral', summary: 'Assistant quota and spend' },
+  { path: 'system', title: 'System', icon: 'cpu', group: 'monitor', cap: 'system', tint: 'accent', summary: 'CPU, memory, GPU, disks and sensors', load: () => import('$pages/System.svelte') },
+  { path: 'processes', title: 'Processes', icon: 'activity', group: 'monitor', cap: 'processes', tint: 'accent', summary: 'Top apps by CPU and memory', load: () => import('$pages/Processes.svelte') },
+  { path: 'battery', title: 'Battery', icon: 'battery', group: 'monitor', cap: 'battery', tint: 'good', summary: 'Health, cycles and charge limit', load: () => import('$pages/Battery.svelte') },
+  { path: 'network', title: 'Network', icon: 'network', group: 'monitor', cap: 'network', tint: 'cool', summary: 'Interfaces, IPs and speed test', load: () => import('$pages/Network.svelte') },
+  { path: 'timeline', title: 'Timeline', icon: 'timeline', group: 'monitor', tint: 'neutral', summary: 'Everything that happened on your PC', load: () => import('$pages/Timeline.svelte') },
+  { path: 'usage', title: 'AI Usage', icon: 'chart', group: 'monitor', cap: 'usage', tint: 'neutral', summary: 'Assistant quota and spend', load: () => import('$pages/Usage.svelte') },
 
   // ----- control -----
-  { path: 'performance', title: 'Performance', icon: 'gauge', group: 'control', cap: 'perf', tint: 'warn', summary: 'Modes, fan curves and GPU mode' },
-  { path: 'power', title: 'Power', icon: 'power', group: 'control', cap: 'power', tint: 'bad', summary: 'Sleep, restart, shut down, schedules' },
-  { path: 'apps', title: 'Apps & Windows', icon: 'window', group: 'control', cap: 'windows', tint: 'accent', summary: 'Launch, focus and close windows' },
-  { path: 'input', title: 'Trackpad & Keyboard', icon: 'keyboard', group: 'control', cap: 'input', tint: 'neutral', summary: 'Use your phone as a remote' },
-  { path: 'files', title: 'Files', icon: 'folder', group: 'control', cap: 'files', tint: 'cool', summary: 'Browse, send and receive files' },
-  { path: 'clipboard', title: 'Clipboard', icon: 'clipboard', group: 'control', cap: 'clipboard', tint: 'neutral', summary: 'Copy between phone and PC' },
-  { path: 'packages', title: 'Updates', icon: 'package', group: 'control', cap: 'packages', tint: 'good', summary: 'winget, apt, npm and more' },
-  { path: 'terminal', title: 'Terminal', icon: 'terminal', group: 'control', cap: 'shell', tint: 'neutral', summary: 'Run commands on your PC' },
-  { path: 'vpn', title: 'VPN', icon: 'vpn', group: 'control', cap: 'vpn', tint: 'good', summary: 'Connection and exit node' },
+  { path: 'performance', title: 'Performance', icon: 'gauge', group: 'control', cap: 'perf', tint: 'warn', summary: 'Modes, fan curves and GPU mode', load: () => import('$pages/Performance.svelte') },
+  { path: 'power', title: 'Power', icon: 'power', group: 'control', cap: 'power', tint: 'bad', summary: 'Sleep, restart, shut down, schedules', load: () => import('$pages/Power.svelte') },
+  { path: 'apps', title: 'Apps & Windows', icon: 'window', group: 'control', cap: 'windows', tint: 'accent', summary: 'Launch, focus and close windows', load: () => import('$pages/Apps.svelte') },
+  { path: 'input', title: 'Trackpad & Keyboard', icon: 'keyboard', group: 'control', cap: 'input', tint: 'neutral', summary: 'Use your phone as a remote', load: () => import('$pages/Input.svelte') },
+  { path: 'files', title: 'Files', icon: 'folder', group: 'control', cap: 'files', tint: 'cool', summary: 'Browse, send and receive files', load: () => import('$pages/Files.svelte') },
+  { path: 'clipboard', title: 'Clipboard', icon: 'clipboard', group: 'control', cap: 'clipboard', tint: 'neutral', summary: 'Copy between phone and PC', load: () => import('$pages/Clipboard.svelte') },
+  { path: 'packages', title: 'Updates', icon: 'package', group: 'control', cap: 'packages', tint: 'good', summary: 'winget, apt, npm and more', load: () => import('$pages/Packages.svelte') },
+  { path: 'terminal', title: 'Terminal', icon: 'terminal', group: 'control', cap: 'shell', tint: 'neutral', summary: 'Run commands on your PC', load: () => import('$pages/Terminal.svelte') },
+  { path: 'vpn', title: 'VPN', icon: 'vpn', group: 'control', cap: 'vpn', tint: 'good', summary: 'Connection and exit node', load: () => import('$pages/Vpn.svelte') },
 
   // ----- screen & media -----
-  { path: 'media', title: 'Now Playing', icon: 'music', group: 'media', cap: 'media', tint: 'bad', summary: 'Playback and volume' },
-  { path: 'screen', title: 'Screen', icon: 'screen', group: 'media', cap: 'screen', tint: 'accent', summary: 'View your screen live' },
-  { path: 'camera', title: 'Camera', icon: 'camera', group: 'media', cap: 'camera', tint: 'neutral', summary: 'Peek through the webcam' },
-  { path: 'talkback', title: 'Talk & Listen', icon: 'mic', group: 'media', cap: 'mic', tint: 'warn', summary: 'Hear the room, speak through the PC' },
-  { path: 'airpods', title: 'AirPods', icon: 'airpods', group: 'media', cap: 'airpods', tint: 'neutral', summary: 'Battery and noise control' },
+  { path: 'media', title: 'Now Playing', icon: 'music', group: 'media', cap: 'media', tint: 'bad', summary: 'Playback and volume', load: () => import('$pages/Media.svelte') },
+  { path: 'screen', title: 'Screen', icon: 'screen', group: 'media', cap: 'screen', tint: 'accent', summary: 'View your screen live', load: () => import('$pages/Screen.svelte') },
+  { path: 'camera', title: 'Camera', icon: 'camera', group: 'media', cap: 'camera', tint: 'neutral', summary: 'Peek through the webcam', load: () => import('$pages/Camera.svelte') },
+  { path: 'talkback', title: 'Talk & Listen', icon: 'mic', group: 'media', cap: 'mic', tint: 'warn', summary: 'Hear the room, speak through the PC', load: () => import('$pages/Talkback.svelte') },
+  { path: 'airpods', title: 'AirPods', icon: 'airpods', group: 'media', cap: 'airpods', tint: 'neutral', summary: 'Battery and noise control', load: () => import('$pages/Airpods.svelte') },
 
   // ----- automation -----
-  { path: 'automations', title: 'Automations', icon: 'automation', group: 'automation', cap: 'automations', tint: 'accent', summary: 'When this happens, do that' },
-  { path: 'shortcuts', title: 'Shortcuts', icon: 'shortcut', group: 'automation', cap: 'shortcuts', tint: 'warn', summary: 'One-tap routines' },
-  { path: 'notify', title: 'Send to PC', icon: 'send', group: 'automation', cap: 'notify', tint: 'cool', summary: 'Notifications and speech' },
+  { path: 'automations', title: 'Automations', icon: 'automation', group: 'automation', cap: 'automations', tint: 'accent', summary: 'When this happens, do that', load: () => import('$pages/Automations.svelte') },
+  { path: 'shortcuts', title: 'Shortcuts', icon: 'shortcut', group: 'automation', cap: 'shortcuts', tint: 'warn', summary: 'One-tap routines', load: () => import('$pages/Shortcuts.svelte') },
+  { path: 'notify', title: 'Send to PC', icon: 'send', group: 'automation', cap: 'notify', tint: 'cool', summary: 'Notifications and speech', load: () => import('$pages/Notify.svelte') },
 
   // ----- everyday -----
-  { path: 'weather', title: 'Weather', icon: 'cloud-sun', group: 'life', cap: 'weather', tint: 'cool', summary: 'Forecast where your PC is' },
-  { path: 'calendar', title: 'Calendar', icon: 'calendar', group: 'life', cap: 'calendar', tint: 'bad', summary: 'Your next events' },
+  { path: 'weather', title: 'Weather', icon: 'cloud-sun', group: 'life', cap: 'weather', tint: 'cool', summary: 'Forecast where your PC is', load: () => import('$pages/Weather.svelte') },
+  { path: 'calendar', title: 'Calendar', icon: 'calendar', group: 'life', cap: 'calendar', tint: 'bad', summary: 'Your next events', load: () => import('$pages/Calendar.svelte') },
 
   // ----- app -----
   { path: 'settings', title: 'Settings', icon: 'settings', group: 'app', tint: 'neutral', summary: 'Appearance, haptics, devices', load: () => import('$pages/Settings.svelte') },

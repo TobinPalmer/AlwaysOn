@@ -12,7 +12,7 @@ export interface Health {
 
 export type CapName =
   | 'system' | 'gpu' | 'battery' | 'fans' | 'perf' | 'fan_curves' | 'charge_limit' | 'gpu_mode' | 'processes'
-  | 'power' | 'files' | 'network' | 'speedtest' | 'media' | 'audio' | 'brightness' | 'clipboard' | 'notify'
+  | 'power' | 'files' | 'network' | 'speedtest' | 'wol' | 'media' | 'audio' | 'brightness' | 'clipboard' | 'notify'
   | 'tts' | 'screen' | 'screen_stream' | 'camera' | 'mic' | 'talkback' | 'input' | 'windows' | 'apps' | 'miner'
   | 'packages' | 'ai' | 'weather' | 'calendar' | 'usage' | 'vpn' | 'airpods' | 'automations' | 'shortcuts'
   | 'shell' | 'glazewm' | (string & {});
