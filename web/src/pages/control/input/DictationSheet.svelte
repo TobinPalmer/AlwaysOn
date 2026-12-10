@@ -11,6 +11,7 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
+  import Target from './Target.svelte';
   import { ask } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -115,8 +116,9 @@
   <div class="body" role="radiogroup" aria-label="Text to type">
     {@render option('clean', 'Cleaned up', cleaned)}
     {@render option('raw', 'As you said it', raw)}
+    <Target lead="Will type it in" class="where" />
     <p class="foot">
-      {#if same}Nothing to fix — both read the same.{:else}Goes to whichever window has focus. Turn clean-up off in Trackpad settings.{/if}
+      {#if same}Nothing to fix — both read the same.{:else}Turn clean-up off in Trackpad settings to type straight away.{/if}
     </p>
   </div>
 
@@ -225,8 +227,11 @@
     font-size: var(--fs-subhead);
     color: var(--label-3);
   }
+  .body :global(.where) {
+    margin: var(--sp-2) var(--sp-1) 0;
+  }
   .foot {
-    margin: var(--sp-1) var(--sp-1) 0;
+    margin: 0 var(--sp-1);
     font-size: var(--fs-footnote);
     color: var(--label-3);
     line-height: 1.35;

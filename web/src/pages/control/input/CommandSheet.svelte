@@ -17,7 +17,8 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import Chord from './Chord.svelte';
-  import { describe, localPlan, planKeys, runSteps, type Plan, type Step } from './plan';
+  import Target from './Target.svelte';
+  import { describe, keyLabel, localPlan, planKeys, runSteps, type Plan, type Step } from './plan';
   import { savedShortcuts } from './saved.svelte.js';
   import type { InputLink } from '../inputLink.svelte.js';
 
@@ -108,6 +109,17 @@
   }
 
   const count = $derived(plan?.steps.filter((s) => s.kind !== 'wait').length ?? 0);
+  /** “Will press Ctrl + A, Ctrl + C in” — <Target> names the PC's focused window after it */
+  const lead = $derived.by(() => {
+    const st = phase === 'thinking' ? [] : (plan?.steps ?? []).filter((s) => s.kind !== 'wait');
+    if (!st.length) return 'Goes to';
+    if (st.every((s) => s.kind === 'key')) {
+      const keys = st.map((s) => (s.kind === 'key' ? [...(s.modifiers ?? []), s.key].map(keyLabel).join(' + ') : ''));
+      return `Will press ${keys.length > 3 ? `${keys.length} shortcuts` : keys.join(', ')} in`;
+    }
+    if (st.length === 1 && st[0].kind === 'text') return 'Will type it in';
+    return `Will send ${st.length} steps to`;
+  });
   /** the steps shown as chips (waits are implied by the arrows) */
   const shown = $derived((plan?.steps ?? []).map((s, i) => ({ s, i })).filter(({ s }) => s.kind !== 'wait'));
 
@@ -172,21 +184,22 @@
       </div>
 
       <div class="meta">
-        <p class="foot">
-          {#if source === 'saved'}
-            Saved shortcut — replayed from this phone, Gemini isn’t asked.
-          {:else if source === 'local'}
-            Recognised on this phone — nothing was sent to Gemini.
-          {:else}
-            Goes to whichever window has focus on the PC.
-          {/if}
-        </p>
+        <Target {lead} class="where" />
         {#if phase === 'ready' && plan}
           <Button variant={saved ? 'tinted' : 'gray'} size="sm" icon={saved ? 'check' : 'star'} label={saved ? 'Saved as shortcut. Remove' : 'Save as shortcut'} onclick={toggleSave}>
             {saved ? 'Saved' : 'Save'}
           </Button>
         {/if}
       </div>
+      <p class="foot">
+        {#if source === 'saved'}
+          Saved shortcut — replayed from this phone, Gemini isn’t asked.
+        {:else if source === 'local'}
+          Recognised on this phone — nothing was sent to Gemini.
+        {:else}
+          Planned by Gemini. Nothing reaches the PC until you tap Send.
+        {/if}
+      </p>
     {/if}
   </div>
 
@@ -352,8 +365,12 @@
     min-height: 44px;
     padding-left: var(--sp-1);
   }
+  .meta :global(.where) {
+    flex: 1;
+  }
   .foot {
     margin: 0;
+    padding: 0 var(--sp-1);
     font-size: var(--fs-footnote);
     line-height: 1.35;
     color: var(--label-3);

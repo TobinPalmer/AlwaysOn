@@ -17,6 +17,8 @@
   import { haptic } from '$lib/core/haptics';
   import { topic } from '$lib/core/live.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import type { IconName } from '$lib/ui/icons';
   import type { AudioState, MediaState } from '$lib/types/desktop';
   import type { Shortcut } from '../inputLink.svelte.js';
 
@@ -39,7 +41,24 @@
     if (v != null && !dragging) vol = v;
   });
   const muted = $derived(audio.value?.muted ?? false);
-  const output = $derived(audio.value?.devices.find((d) => d.default)?.name);
+  // output picker: POST /audio/device {id} (IPolicyConfig) — optimistic, the next audio frame confirms
+  const outputs = $derived(audio.value?.devices ?? []);
+  const switchable = $derived(!!audio.value?.can_switch);
+  async function pickOutput(id: string) {
+    haptic('select');
+    const before = outputs.find((d) => d.default)?.id;
+    const flip = (to: string | undefined) => audio.patch((a) => ({ ...a, devices: a.devices.map((d) => ({ ...d, default: d.id === to })) }));
+    flip(id);
+    try {
+      await api.post('/audio/device', { id });
+    } catch {
+      flip(before);
+      haptic('error');
+      toast.error('Couldn’t switch the output');
+    }
+  }
+  const deviceIcon = (name: string): IconName =>
+    /airpods/i.test(name) ? 'airpods' : /head(phone|set)|buds|wh-|qc\d|arctis|hyperx/i.test(name) ? 'headphones' : /monitor|display|hdmi|lg |dell|tv\b/i.test(name) ? 'screen' : 'speaker';
   const sendVol = coalesce((v: number) => api.post('/audio/volume', { value: +v.toFixed(3) }).catch(() => {}), 90);
   function oninputVol(v: number) {
     dragging = true;
@@ -76,7 +95,7 @@
   }
 </script>
 
-<Sheet bind:open title="Sound" subtitle={output} detents={['auto']}>
+<Sheet bind:open title="Sound" detents={['auto']}>
   {#snippet leading()}
     <span class="badge" aria-hidden="true"><Icon name={muted ? 'volume-mute' : 'volume'} size={16} /></span>
   {/snippet}
@@ -114,7 +133,6 @@
           bind:value={vol}
           showValue
           format={(v) => (muted ? 'Muted' : `${Math.round(v * 100)}%`)}
-          icon={(v) => (muted || v === 0 ? 'volume-mute' : 'volume')}
           oninput={oninputVol}
           onchange={onchangeVol}
         />
@@ -131,12 +149,26 @@
       </div>
     {/if}
 
+    {#if canAudio && outputs.length}
+      <ListGroup header="Output" class="outs">
+        {#each outputs as d (d.id)}
+          <ListRow
+            title={d.name}
+            icon={deviceIcon(d.name)}
+            iconTint={d.default ? 'accent' : 'neutral'}
+            checked={d.default}
+            chevron={false}
+            haptic={false}
+            disabled={!switchable && !d.default}
+            onclick={switchable && !d.default ? () => pickOutput(d.id) : undefined}
+          />
+        {/each}
+      </ListGroup>
+    {/if}
+
     {#if canMedia}
       <ListGroup>
-        <ListRow title="App volumes" subtitle="Mixer on the Now Playing page" icon="sliders" iconTint="accent" onclick={() => go()} />
-        {#if canAudio && audio.value?.can_switch}
-          <ListRow title="Output" value={output ?? ''} icon="speaker" iconTint="neutral" onclick={() => go({ sheet: 'output' })} />
-        {/if}
+        <ListRow title="App volumes" subtitle="Per-app mixer on Now Playing" icon="sliders" iconTint="accent" onclick={() => go()} />
       </ListGroup>
     {/if}
   </div>
@@ -160,6 +192,11 @@
   }
   .body :global(.group) {
     margin: 0;
+  }
+  /* device names like "Speakers (Realtek(R) Audio)" wrap instead of truncating */
+  .body :global(.outs .lrow .title) {
+    white-space: normal;
+    text-wrap: pretty;
   }
   .np {
     display: flex;

@@ -18,7 +18,8 @@
   import { haptic } from '$lib/core/haptics';
   import type { Monitor } from '$lib/types/desktop';
   import Chord from './Chord.svelte';
-  import { describe, planScreen, runStep, screenshot, type Plan, type Shot, type Step } from './plan';
+  import Target from './Target.svelte';
+  import { describe, keyLabel, planScreen, runStep, screenshot, type Plan, type Shot, type Step } from './plan';
   import { monitorName, type InputLink } from '../inputLink.svelte.js';
 
   interface Props {
@@ -333,9 +334,14 @@
 {#snippet foot()}
   {#if step && (phase === 'confirm' || phase === 'running')}
     <div class="next">
-      <p aria-live="polite">
-        {#if total > 1}<span>Step {index + 1} of {total}</span> · {/if}{phase === 'running' ? 'Doing it now…' : 'Nothing happens until you tap Do'}
-      </p>
+      {#if phase === 'confirm' && (step.kind === 'key' || step.kind === 'text')}
+        <!-- keys and text go to whatever has focus, so name it before you tap Do -->
+        <Target lead={step.kind === 'key' ? `Will press ${[...(step.modifiers ?? []), step.key].map(keyLabel).join(' + ')} in` : 'Will type it in'} class="tgt" />
+      {:else}
+        <p aria-live="polite">
+          {#if total > 1}<span>Step {index + 1} of {total}</span> · {/if}{phase === 'running' ? 'Doing it now…' : 'Nothing happens until you tap Do'}
+        </p>
+      {/if}
       <Button variant="plain" size="sm" label="Skip this step" disabled={phase === 'running'} onclick={() => advance(false)}>Skip</Button>
     </div>
   {/if}
@@ -744,6 +750,9 @@
     color: var(--label-2);
     line-height: 1.35;
     text-wrap: pretty;
+  }
+  .next :global(.tgt) {
+    flex: 1;
   }
   .next p span {
     color: var(--label);

@@ -82,7 +82,7 @@
           <Switch label="Natural scrolling" checked={prefs.natural} onchange={(c) => (prefs.natural = c)} />
         {/snippet}
       </ListRow>
-      <ListRow title="Tap to click" subtitle="Off: press the Left button to click" icon="hand" iconTint="good">
+      <ListRow title="Tap to click" subtitle={prefs.tapToClick ? 'Tap the pad to click' : 'Press the Left button to click'} icon="hand" iconTint="good">
         {#snippet accessory()}
           <Switch label="Tap to click" checked={prefs.tapToClick} onchange={(c) => (prefs.tapToClick = c)} />
         {/snippet}
