@@ -46,6 +46,21 @@ Add a backend like this:
 | `alwayson/src/install.rs` | LaunchAgent install/uninstall already implemented. | Consider adding `ProcessType=Interactive` and logging to `~/Library/Logs/AlwaysOn`. Grant Screen Recording, Accessibility, Camera and Microphone to the binary once (System Settings → Privacy & Security). macOS prompts the first time each API is used, and those prompts need the GUI session, which a LaunchAgent has. |
 | `ao-core/src/paths.rs` | Data dir: `~/Library/Application Support/AlwaysOn` via `dirs`. | Nothing to do. |
 
+## Platform functions added after the macOS merge
+
+The macOS bodies below were written without a Mac to compile on. They follow the existing patterns in
+`platform/macos.rs` and are kept minimal. **Check them with `cargo check` on a Mac.**
+
+| Crate / function | Windows | macOS (unverified) | Linux |
+| --- | --- | --- | --- |
+| `ao-system::platform::process_gpu()` → `pid → GPU %` | PDH `\GPU Engine(*)\Utilization Percentage`. The busiest engine type per pid, capped at 100 | empty map (cap `process_gpu` false) | empty map |
+| `process_extras()` → `pid → ProcExtra{threads, priority, efficiency}` | Toolhelp snapshot (threads, base priority) + `GetProcessInformation(ProcessPowerThrottling)` | empty map (no `/proc`; candidates: `proc_pidinfo(PROC_PIDTASKINFO)`) | `/proc/<pid>/stat` |
+| `process_handles(pid)` | `GetProcessHandleCount` | `None` | `None` |
+| `suspend_process(pid, suspend)` | `NtSuspendProcess` / `NtResumeProcess` | SIGSTOP / SIGCONT via sysinfo | same as macOS |
+| `set_efficiency(pid, on)` | EcoQoS (`SetProcessInformation`) + IDLE priority class | `Unsupported` (cap `process_efficiency` false) | `Unsupported` |
+| `exe_meta(paths)` → `path → ExeMeta{description, version, signer, signed_known}` | one PowerShell call: `VersionInfo` + `Get-AuthenticodeSignature` | empty map (candidate: `codesign -dv`, Info.plist) | empty map |
+| `relaunch(exe, args)` | `explorer.exe <exe>` (un-elevated; the original args are dropped) | spawns the binary detached, with args | same as macOS |
+
 ## Capabilities you'll gain as you go
 
 The UI reads `/info.caps` and hides missing features:

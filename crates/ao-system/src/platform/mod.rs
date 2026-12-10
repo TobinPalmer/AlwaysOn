@@ -11,6 +11,9 @@
 //!   `power_plans()`, `set_power_plan()`
 //! * network: `wifi()`, `arp_table()`, `ping_command()`
 //! * files: `open_path()`, `extra_roots()`
+//! * processes: `process_priority()`, `set_process_priority()`, `process_gpu()`,
+//!   `process_extras()`, `process_handles()`, `suspend_process()`, `set_efficiency()`,
+//!   `exe_meta()`, `relaunch()`
 use serde::Serialize;
 
 #[cfg(target_os = "windows")]
@@ -184,6 +187,26 @@ pub fn parse_powerprofilesctl(out: &str) -> Vec<PowerPlan> {
             Some(PowerPlan { id: id.to_string(), name, active })
         })
         .collect()
+}
+
+/// Per-process extras gathered in one pass over the process table.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcExtra {
+    pub threads: Option<u32>,
+    pub priority: Option<crate::processes::Priority>,
+    /// Windows 11 efficiency mode (EcoQoS) is on.
+    pub efficiency: Option<bool>,
+}
+
+/// Executable metadata (version resource + code signature).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ExeMeta {
+    pub description: Option<String>,
+    pub version: Option<String>,
+    /// Signer common name; `None` = unsigned / invalid signature.
+    pub signer: Option<String>,
+    /// Whether the signature could be checked at all.
+    pub signed_known: bool,
 }
 
 /// Keeps the machine awake while alive. Dropping it releases the request.

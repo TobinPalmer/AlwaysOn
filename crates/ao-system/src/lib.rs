@@ -10,6 +10,7 @@ mod perf;
 mod platform;
 mod power;
 mod processes;
+mod procstats;
 mod telemetry;
 mod util;
 

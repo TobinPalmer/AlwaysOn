@@ -935,6 +935,11 @@ pub fn start(ctx: &Ctx) {
     });
 }
 
+/// Current (rx, tx) bytes/s of one process, when per-app network accounting is available.
+pub fn app_rates_for_pid(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -264,6 +264,34 @@ pub async fn set_process_priority(pid: u32, p: Priority) -> Result<(), ApiError>
     crate::processes::unix_set_priority(pid, p).await
 }
 
+pub fn process_gpu() -> std::collections::HashMap<u32, f64> {
+    std::collections::HashMap::new()
+}
+
+pub fn process_extras() -> std::collections::HashMap<u32, super::ProcExtra> {
+    crate::processes::unix_process_extras()
+}
+
+pub fn process_handles(_pid: u32) -> Option<u32> {
+    None
+}
+
+pub fn suspend_process(pid: u32, suspend: bool) -> Result<(), ApiError> {
+    crate::processes::unix_suspend(pid, suspend)
+}
+
+pub fn set_efficiency(_pid: u32, _on: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("efficiency mode (Windows 11 only)"))
+}
+
+pub async fn exe_meta(_paths: &[String]) -> std::collections::HashMap<String, super::ExeMeta> {
+    std::collections::HashMap::new()
+}
+
+pub async fn relaunch(exe: &str, args: &[String]) -> Result<(), ApiError> {
+    crate::processes::unix_relaunch(exe, args)
+}
+
 pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
     ("ping".into(), vec!["-c".into(), count.to_string(), "-W".into(), "2".into(), "-i".into(), "0.2".into(), host.into()])
 }

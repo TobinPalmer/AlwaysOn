@@ -1,5 +1,7 @@
 //! Windows implementation (primary target: ASUS ROG Zephyrus G14, agent elevated in the user session).
 mod atk;
+mod procs;
+pub use procs::{exe_meta, process_extras, process_gpu, process_handles, relaunch, set_efficiency, suspend_process};
 
 use std::path::Path;
 use std::sync::OnceLock;

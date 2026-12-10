@@ -55,6 +55,12 @@ pub struct Sys {
     battery: Option<BatteryInfo>,
     /// Last full process refresh (the process API refreshes again if this is stale).
     pub last_procs: Option<Instant>,
+    /// Time between the last two process refreshes (per-process disk rates = bytes / this).
+    pub proc_dt: Option<Duration>,
+    /// Per-process GPU % from the last refresh (empty where unsupported).
+    pub proc_gpu: HashMap<u32, f64>,
+    /// Threads / priority / efficiency per pid from the last refresh.
+    pub proc_extra: HashMap<u32, platform::ProcExtra>,
 }
 
 static SYS: Lazy<Mutex<Option<Sys>>> = Lazy::new(|| {
@@ -83,6 +89,9 @@ static SYS: Lazy<Mutex<Option<Sys>>> = Lazy::new(|| {
         last_battery: None,
         battery: None,
         last_procs: None,
+        proc_dt: None,
+        proc_gpu: HashMap::new(),
+        proc_extra: HashMap::new(),
     }))
 });
 
@@ -102,12 +111,17 @@ pub fn process_refresh_kind() -> ProcessRefreshKind {
         .without_tasks()
         .with_exe(UpdateKind::OnlyIfNotSet)
         .with_user(UpdateKind::OnlyIfNotSet)
+        .with_disk_usage()
 }
 
 impl Sys {
     pub fn refresh_processes(&mut self) {
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
-        self.last_procs = Some(Instant::now());
+        let now = Instant::now();
+        self.proc_dt = self.last_procs.map(|t| now - t);
+        self.last_procs = Some(now);
+        self.proc_gpu = platform::process_gpu();
+        self.proc_extra = platform::process_extras();
     }
 
     pub fn user_name(&self, p: &sysinfo::Process) -> Option<String> {
@@ -772,11 +786,10 @@ pub fn start(ctx: &Ctx) {
                     }
                     prev_names = Some(names);
                 }
-                // Live process list, only while someone is connected (it's ~150 rows).
-                if active {
-                    if let Ok(Some(v)) = tokio::task::spawn_blocking(|| crate::processes::topic_snapshot(PROC_TOPIC_LIMIT)).await {
-                        ctx.hub().publish("processes", &v);
-                    }
+                // Per-process history / baselines, plus the live process list while someone is
+                // connected (it's ~150 rows).
+                if let Ok(Some(v)) = tokio::task::spawn_blocking(move || crate::processes::tick(active, PROC_TOPIC_LIMIT)).await {
+                    ctx.hub().publish("processes", &v);
                 }
             }
             let ms = if active { cfg.telemetry.interval_ms } else { cfg.telemetry.idle_interval_ms };

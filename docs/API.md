@@ -522,7 +522,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | Topic | Shape | Cadence |
 |---|---|---|
 | `system` | `SystemSample` = `{ts, cpu:{usage,per_core[],freq_mhz,name,cores,threads,temp_c}, mem:{used,total,available,percent,swap_used,swap_total}, gpu:[{index,name,usage,mem_used,mem_total,temp_c,power_w,power_limit_w,fan_pct,clock_mhz,mem_clock_mhz,source}], disks:[{name,mount,used,total,fs,removable,read_bytes_s,write_bytes_s}], disk_io:{read_bytes_s,write_bytes_s}, net:{rx_bps,tx_bps}, battery:{percent,state,plugged,time_to_empty_s,time_to_full_s,power_w,health_pct,cycles,design_wh,full_wh,energy_wh,voltage_v,temp_c,vendor,model}\|null, fans:[{name,rpm}], uptime_s, process_count, load:{one,five,fifteen}\|null, top:{cpu:[{pid,name,cpu,mem}×5], mem:[…×5]}, idle_s:number\|null}` | 2 s with subscribers, 10 s idle. GPU is polled every 60 s when idle so the dGPU can sleep. Disk I/O is bytes/s since the previous sample (sysinfo; 0 where the OS doesn't report it). `idle_s` = seconds since the last keyboard/mouse input (Windows `GetLastInputInfo`, macOS `HIDIdleTime`; `null` on Linux) |
-| `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}` | with the `system` sample, only while a client is connected |
+| `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}`. `ProcInfo` = the `/processes` row plus optional `gpu` (%; Windows PDH GPU Engine counters, busiest engine type), `disk_read_bytes_s`, `disk_write_bytes_s`, `priority`, `efficiency` (Windows EcoQoS), `description` (file description, filled in the background). `status:"stop"` while suspended | with the `system` sample, only while a client is connected. Per-pid history and per-app baselines are recorded on every sample, even with no client connected |
 | `process` (event, not cached) | `{event:"start"\|"exit", name, pid, title}` | when an executable name appears/disappears between samples (max 20 per sample). Use as an automation event trigger: `{type:"event", topic:"process", contains:"steam.exe"}` |
 | `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
 | `power` | `{supported, actions[], scheduled:{action,at_ms,in_s,delay_s,scheduled_ms}\|null (`delay_s` = original delay, for progress), keep_awake:{active,until_ms,display,since_ms}}` | on change |
@@ -545,6 +545,12 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | POST | `/perf/gpu-mode` | `{mode:"eco\|standard", force?}` → `PerfState`. Returns 409 when apps use the dGPU (lists them) unless `force`. Ultimate/MUX switching is refused (it needs a reboot) |
 | GET | `/processes?sort=cpu\|mem\|name\|pid\|start\|count&order=asc\|desc&filter=&limit=&group=true` | → `{total, grouped:false, processes:[{pid,parent,name,cpu,mem,user,exe,start_time_ms,status}]}` or `{total, grouped:true, groups:[{name,count,cpu,mem,pids[],exe,user}]}`. `cpu` is % of the whole machine. `filter` matches name/exe/pid |
 | POST | `/processes/{pid}/kill` | `{force?}` → `{pid,name,killed,error}`. Windows always terminates; unix sends SIGTERM (SIGKILL with `force`). Critical/system processes and the agent itself → 400 |
+| GET | `/processes/{pid}` | → `{pid, name, parent, parent_name, cmdline, exe, user, start_time_ms, status, threads, handles, cpu, mem, gpu, disk_read_bytes_s, disk_write_bytes_s, priority, efficiency, description, version, signer, net_rx_bytes_s, net_tx_bytes_s}` (unknown fields are null; `signer` comes from the Authenticode subject CN and is only set when the signature is valid). 404 if the process is gone |
+| GET | `/processes/{pid}/history?window_ms=600000` | → `{pid, interval_ms, points:[{ts, cpu, mem, gpu?}]}`. An in-memory ring of the last 10 min. 404 if never seen |
+| GET | `/processes/baselines` | → `{window_days:30, baselines:{<exe name lowercase>:{cpu_p50, cpu_p95, mem_p50, gpu_p50?, samples}}}`. Per-app log-bucket histograms take one sample per minute, decay daily (30-day half-weight), and are persisted to `system/process-baselines.json`. Only apps with ≥ 30 samples are listed |
+| POST | `/processes/{pid}/suspend` · `/processes/{pid}/resume` | → `{pid, name, suspended}`. Windows `NtSuspendProcess`/`NtResumeProcess`; unix SIGSTOP/SIGCONT. Protected processes, SYSTEM/service accounts and the agent → 400. Cap `process_suspend` |
+| POST | `/processes/{pid}/restart` | → `{pid\|null (new root pid, if found within ~5 s), name, restarted, previous_pid, args_kept}`. Ends every process with the same name, then starts the exe again. On Windows that goes through `explorer.exe`, so the app runs un-elevated and its original arguments are dropped (`args_kept:false`). Protected, SYSTEM or service processes → 400 |
+| POST | `/processes/{pid}/efficiency` | `{on}` → `{pid, name, efficiency}`. Windows EcoQoS + IDLE priority class (`on:false` → NORMAL). 501 elsewhere. Cap `process_efficiency` |
 | POST | `/processes/kill-by-name` | `{name, force?}` → `{name, killed (count), results:[KillResult]}` (case-insensitive exact name match; `.exe` optional) |
 | GET | `/processes/{pid}/priority` | → `{pid, name, priority:"idle\|below_normal\|normal\|above_normal\|high"\|null}` (Windows priority class; unix `nice` mapped to the nearest class) |
 | POST | `/processes/{pid}/priority` | `{priority}` → same shape. Windows `SetPriorityClass`; unix `renice` (idle 19, below_normal 10, normal 0, above_normal -5, high -10; raising needs root). `realtime` is not offered. Protected processes → 400 |
@@ -588,6 +594,9 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 | `process.kill` | `{pid, force?}` | ⚠️ |
 | `process.kill_by_name` | `{name, force?}` | ⚠️ |
 | `process.set_priority` | `{pid, priority}` | |
+| `process.suspend` · `process.resume` | `{pid}` | |
+| `process.set_efficiency` | `{pid, on}` | |
+| `process.restart` | `{pid}` | ⚠️ |
 | `power.lock` · `power.sleep` · `power.hibernate` · `power.display_off` | `{delay_s?}` | |
 | `power.restart` · `power.shutdown` · `power.logout` | `{delay_s?}` | ⚠️ |
 | `power.cancel` | — | |
@@ -610,4 +619,5 @@ start when `apply_on_start`). ASUS encoding (G-Helper compatible): 16 bytes, 8 t
 
 `system` (always), `gpu` (NVML or nvidia-smi found), `battery`, `fans` (ATKACPI RPM / Linux hwmon / sysinfo),
 `perf` (ASUS ATKACPI or OS power mode), `fan_curves` (ASUS, curve readable), `charge_limit`, `gpu_mode` (ASUS Eco
-device present), `processes`, `power` (false inside WSL), `files`, `network`, `speedtest`, `wol`.
+device present), `processes`, `process_gpu` (Windows), `process_suspend`, `process_efficiency` (Windows), `power` (false
+inside WSL), `files`, `network`, `speedtest`, `wol`.
