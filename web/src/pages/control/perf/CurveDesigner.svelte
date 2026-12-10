@@ -60,6 +60,22 @@
   }
   let { open = $bindable(false), modeLabel, current, limits, rpm, seed = '', initialFan = 'cpu', onapply, onedit, onsave, watch }: Props = $props();
 
+  type Phase = 'idle' | 'stream' | 'ready' | 'error' | 'watch';
+  let phase = $state<Phase>('idle');
+  let goal = $state('');
+  let asked = $state('');
+  let status = $state('');
+  let text = $state('');
+  let notes = $state<CurveNote[]>([]);
+  let proposal = $state<Proposal | null>(null);
+  let model = $state('');
+  let err = $state<string | null>(null);
+  let fan = $state<FanId>('cpu');
+  let pred = $state<Prediction | null>(null);
+  let predBusy = $state(false);
+  let applying = $state(false);
+  let ctl: AbortController | null = null;
+
   // the user's real sessions ("during YouTube") — noise context for the proposal
   let sess = $state<PerfSession[]>([]);
   const KIND_ICON: Record<PerfSession['kind'], IconName> = { game: 'gamepad', browse: 'globe', work: 'terminal', app: 'apps', mining: 'pickaxe', idle: 'moon', video: 'film', other: 'apps' };
@@ -96,21 +112,6 @@
     return 'Sounds about the same as now during your usual sessions';
   });
 
-  type Phase = 'idle' | 'stream' | 'ready' | 'error' | 'watch';
-  let phase = $state<Phase>('idle');
-  let goal = $state('');
-  let asked = $state('');
-  let status = $state('');
-  let text = $state('');
-  let notes = $state<CurveNote[]>([]);
-  let proposal = $state<Proposal | null>(null);
-  let model = $state('');
-  let err = $state<string | null>(null);
-  let fan = $state<FanId>('cpu');
-  let pred = $state<Prediction | null>(null);
-  let predBusy = $state(false);
-  let applying = $state(false);
-  let ctl: AbortController | null = null;
 
   const toCurve = (v: unknown): CurvePoint[] | null => {
     const pts = (v && typeof v === 'object' && 'points' in (v as object) ? (v as { points: unknown }).points : v) as unknown[];
