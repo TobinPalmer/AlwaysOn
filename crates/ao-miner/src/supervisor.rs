@@ -63,6 +63,19 @@ pub struct Persisted {
     pub session_baseline: BTreeMap<String, f64>,
     /// Result of the last legacy (Python pearl) import.
     pub legacy_import: Option<LegacyImport>,
+    /// "Mine Anyway": mining rules are bypassed until this time (ms) ...
+    pub override_until_ms: Option<i64>,
+    /// ... or until this game exits (exe name as shown in the hold reason).
+    pub override_app: Option<String>,
+    /// USD price at receipt time per payment (`"<coin>:<tx>"`).
+    pub payment_prices: BTreeMap<String, f64>,
+    /// Auto-switch history (newest last, capped).
+    pub switches: VecDeque<crate::switch::SwitchEvent>,
+    /// Measured hashrate/power per coin (for auto-switch profitability).
+    pub perf: BTreeMap<String, crate::switch::Perf>,
+    /// Devices auto-switch idled because nothing was profitable (`"gpu"`/`"cpu"`).
+    pub auto_idle: BTreeSet<String>,
+    pub last_switch_ms: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +114,8 @@ pub struct CoinRt {
     pub restart_pending: bool,
     pub state: &'static str,
     pub mining_since: Option<i64>,
+    /// Mining on `backup_pool` after the primary pool dropped.
+    pub use_backup: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -119,6 +134,10 @@ pub struct GpuView {
     pub vram_used_mib: Option<f64>,
     pub vram_total_mib: Option<f64>,
     pub temp_limit_c: f64,
+    pub driver_version: Option<String>,
+    pub power_limit_default_w: Option<f64>,
+    pub power_limit_min_w: Option<f64>,
+    pub power_limit_max_w: Option<f64>,
 }
 
 pub struct State {
@@ -146,6 +165,10 @@ pub struct State {
     pub was_active: bool,
     pub ready: bool,
     pub client: bzminer::Client,
+    /// Benchmark step override: GPU intensity for one coin.
+    pub bench_intensity: Option<(&'static str, u32)>,
+    /// What AlwaysOn last applied to the GPU (`[miner] gpu_oc`) and the last error.
+    pub gpu_oc: crate::gpu::OcState,
 }
 
 pub struct Miner {
@@ -272,6 +295,8 @@ impl Miner {
                 was_active: false,
                 ready: false,
                 client,
+                bench_intensity: None,
+                gpu_oc: Default::default(),
             }),
             ctx,
             dir,
@@ -370,6 +395,9 @@ impl Miner {
             let me = self.clone();
             tokio::spawn(async move { me.load_dev_fees().await });
         }
+        if self.st.lock().cfg.gpu_oc != crate::config::GpuOc::default() {
+            self.apply_gpu_oc().await;
+        }
         {
             let mut st = self.st.lock();
             let now = now_ms();
@@ -407,7 +435,10 @@ impl Miner {
         if cfg.legacy.imported && !force {
             anyhow::bail!("already imported (pass force=true to import again)");
         }
-        let res = crate::legacy::import(&self.ctx, &mut cfg).await?;
+        let mut res = crate::legacy::import(&self.ctx, &mut cfg).await?;
+        // Re-imports skip history the database already has.
+        let have = crate::extras::existing_buckets(&self.hist.lock());
+        res.history = crate::extras::new_points(&res.history, &have);
         if !res.found_any && !res.reachable {
             anyhow::bail!("could not read {} (is WSL running?)", cfg.legacy.dir);
         }
@@ -535,6 +566,7 @@ impl Miner {
                 rt.error = None;
             }
         }
+        self.clear_auto_idle(&ids);
         let names = ids.iter().map(|i| coins::coin(i).unwrap().symbol).collect::<Vec<_>>().join(", ");
         self.ctx.timeline().info("miner", format!("Mining start requested ({names})"));
         self.save_state();
@@ -566,6 +598,7 @@ impl Miner {
         for port in external {
             client.action(port, "stop").await;
         }
+        self.clear_auto_idle(&ids);
         let names = ids.iter().map(|i| coins::coin(i).unwrap().symbol).collect::<Vec<_>>().join(", ");
         self.ctx.timeline().info("miner", format!("Mining stop requested ({names})"));
         self.save_state();
@@ -663,6 +696,7 @@ impl Miner {
         new.validate().map_err(ApiError::bad)?;
         self.ctx.save_module_config("miner", &new)?;
         let mut restarted = Vec::new();
+        let oc_changed;
         {
             let mut st = self.st.lock();
             let old = std::mem::replace(&mut st.cfg, new.clone());
@@ -673,8 +707,15 @@ impl Miner {
                 st.binary_ok = None;
             }
             st.gpu.temp_limit_c = new.thermal.gpu_stop_c;
+            oc_changed = old.gpu_oc != new.gpu_oc;
+            if !new.auto_switch {
+                st.p.auto_idle.clear();
+            }
             for id in coins::ids() {
-                let changed = old.coin(id) != new.coin(id) || old.bzminer_path != new.bzminer_path;
+                let changed = !old.coin(id).same_launch(&new.coin(id)) || old.bzminer_path != new.bzminer_path;
+                if new.coin(id).backup().is_none() {
+                    st.coins.get_mut(id).unwrap().use_backup = false;
+                }
                 let rt = st.coins.get_mut(id).unwrap();
                 if changed && rt.proc.is_some() {
                     rt.restart_pending = true;
@@ -690,6 +731,9 @@ impl Miner {
             self.st.lock().binary_ok = Some(ok);
         }
         self.ctx.timeline().info("miner", "Miner settings updated");
+        if oc_changed {
+            self.apply_gpu_oc().await;
+        }
         self.reconcile().await;
         Ok(json!({ "ok": true, "config": new, "restarted": restarted }))
     }
@@ -834,6 +878,10 @@ impl Miner {
             g.vram_used_mib = s.vram_used_mib;
             g.vram_total_mib = s.vram_total_mib;
             g.mem_temp_c = s.mem_temp_c;
+            g.driver_version = s.driver_version.clone();
+            g.power_limit_default_w = s.power_default_w;
+            g.power_limit_min_w = s.power_min_w;
+            g.power_limit_max_w = s.power_max_w;
         } else if smi.is_none() && st.gpu.name.is_some() && now_ms() - st.last_smi_ms < 10_000 {
             // keep the previous nvidia-smi reading between polls
             g = st.gpu.clone();
@@ -855,6 +903,11 @@ impl Miner {
         g.power_limit_w = g.power_limit_w.or_else(|| n(&sys_gpu, "power_limit_w"));
         g.fan_pct = g.fan_pct.or_else(|| n(&sys_gpu, "fan_pct"));
         g.usage = g.usage.or_else(|| n(&sys_gpu, "usage"));
+        // Sticky between nvidia-smi polls (they don't change while running).
+        g.driver_version = g.driver_version.or_else(|| st.gpu.driver_version.clone());
+        g.power_limit_default_w = g.power_limit_default_w.or(st.gpu.power_limit_default_w);
+        g.power_limit_min_w = g.power_limit_min_w.or(st.gpu.power_limit_min_w);
+        g.power_limit_max_w = g.power_limit_max_w.or(st.gpu.power_limit_max_w);
         st.gpu = g;
         st.cpu_temp = bz_cpu.and_then(|c| c.temp_c).or_else(|| sys.as_ref().and_then(|s| s.get("cpu").and_then(|c| bzminer::num(c.get("temp_c")))));
     }
@@ -913,7 +966,22 @@ impl Miner {
             game: st.game.clone(),
             gpu_busy_pct: if gpu_mining { None } else { st.gpu.usage },
         };
-        let reason = rules::evaluate(&cfg.rules, &inputs);
+        let mut reason = rules::evaluate(&cfg.rules, &inputs);
+        // "Mine Anyway" override: expires at its time or when its game exits.
+        let game_gone = st.p.override_app.as_deref().is_some_and(|a| !st.game.as_deref().is_some_and(|g| crate::extras::same_app(g, a)));
+        if game_gone || st.p.override_until_ms.is_some_and(|u| now >= u) {
+            let what = st.p.override_app.take().map(|a| format!("{a} closed")).unwrap_or_else(|| "time's up".into());
+            st.p.override_until_ms = None;
+            st.last_save_ms = 0;
+            events.push((Level::Info, format!("Mine Anyway ended — {what}"), None, false));
+        }
+        if st.p.override_until_ms.is_some() || st.p.override_app.is_some() {
+            reason = None;
+            st.hold = None;
+            st.hold_clear_since = None;
+        }
+        st.rules.override_until_ms = st.p.override_until_ms;
+        st.rules.override_until_app = st.p.override_app.clone();
         st.rules.enabled = cfg.rules.enabled;
         st.rules.schedule_active = rules::in_schedule(&cfg.rules.windows, inputs.now.unwrap());
         match reason {
@@ -1040,7 +1108,16 @@ impl Miner {
                                 rt.healthy_since = None;
                                 if now - since > disconnect_ms {
                                     schedule_restart(rt, &rc, now, "pool disconnected", true);
-                                    events.push((Level::Warning, format!("{} pool disconnected — restarting miner", def.symbol), None, false));
+                                    // Fail over between the primary and backup pool on each disconnect.
+                                    let msg = match cc.backup() {
+                                        Some(b) => {
+                                            rt.use_backup = !rt.use_backup;
+                                            let to = if rt.use_backup { b.to_string() } else { cc.pool.clone() };
+                                            format!("{} pool disconnected — switching to {}", def.symbol, crate::config::pool_host(&to).unwrap_or(to.clone()))
+                                        }
+                                        None => format!("{} pool disconnected — restarting miner", def.symbol),
+                                    };
+                                    events.push((Level::Warning, msg, None, false));
                                     ops.push(Op::Stop(id));
                                     continue;
                                 }
@@ -1162,7 +1239,18 @@ impl Miner {
             let st = self.st.lock();
             (st.cfg.clone(), st.cfg.wallets())
         };
-        let cc = cfg.coin(id);
+        let mut cc = cfg.coin(id);
+        {
+            let st = self.st.lock();
+            if st.coins[id].use_backup {
+                if let Some(b) = cc.backup() {
+                    cc.pool = b.to_string();
+                }
+            }
+            if let Some((_, i)) = st.bench_intensity.filter(|(c, _)| *c == id) {
+                cc.gpu_intensity = i;
+            }
+        }
         let threads = if cc.cpu_threads > 0 {
             cc.cpu_threads
         } else {
@@ -1269,6 +1357,7 @@ impl Miner {
                 });
             }
         }
+        crate::switch::tick(self, now);
         if save {
             self.save_state();
         }
@@ -1423,6 +1512,15 @@ impl Miner {
             } else if last.is_none() {
                 st.p.last_payment_ts.insert(id.to_string(), 0);
             }
+            // Record the price at receipt time for payouts seen within 6 h of being made.
+            if let Some(p) = price {
+                for pmt in acct.payments.iter().filter(|x| x.ts * 1000 >= now - 6 * 3600_000) {
+                    st.p.payment_prices.entry(format!("{id}:{}", pmt.tx)).or_insert(p);
+                }
+            }
+            let keep: BTreeSet<String> = acct.payments.iter().map(|x| format!("{id}:{}", x.tx)).collect();
+            let prefix = format!("{id}:");
+            st.p.payment_prices.retain(|k, _| !k.starts_with(&prefix) || keep.contains(k));
             if st.p.session_started_ms.is_some() && !st.p.session_baseline.contains_key(id) {
                 st.p.session_baseline.insert(id.to_string(), acct.total);
             }
@@ -1460,6 +1558,16 @@ impl Miner {
             let price = st.p.market.prices.get(def.id).copied();
             let acct = st.p.accounts.get(def.id);
             let usd = |x: f64| price.map(|p| x * p);
+            let mut account = serde_json::to_value(acct).unwrap_or(Value::Null);
+            if let Some(pays) = account.get_mut("payments").and_then(Value::as_array_mut) {
+                for p in pays {
+                    let tx = p.get("tx").and_then(Value::as_str).unwrap_or_default();
+                    let at = st.p.payment_prices.get(&format!("{}:{tx}", def.id)).copied();
+                    let amount = p.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+                    p["price_usd"] = json!(at);
+                    p["usd"] = json!(at.map(|x| x * amount));
+                }
+            }
             out.push(json!({
                 "id": def.id,
                 "symbol": def.symbol,
@@ -1469,7 +1577,7 @@ impl Miner {
                 "pool_api": pool::herominers_api(def, &cc.pool),
                 "price_usd": price,
                 "network": st.p.market.network.get(def.id),
-                "account": acct,
+                "account": account,
                 "balance_usd": acct.and_then(|a| usd(a.balance)),
                 "paid_usd": acct.and_then(|a| usd(a.paid)),
                 "total_usd": acct.and_then(|a| usd(a.total)),
@@ -1666,7 +1774,8 @@ pub fn earnings(st: &State) -> Earn {
     if let Some(p) = e.power_w.as_mut() {
         *p += st.cfg.extra_watts;
     }
-    e.electricity_daily = pool::electricity_per_day(e.power_w.unwrap_or(0.0), st.cfg.electricity_usd_per_kwh);
+    // Per-day projection of round-the-clock mining: 24 h average of the time-of-use rates.
+    e.electricity_daily = pool::electricity_per_day(e.power_w.unwrap_or(0.0), crate::tou::average(&st.cfg.tou_rates, st.cfg.electricity_usd_per_kwh));
     e.net_daily = e.est_daily - e.electricity_daily;
     e
 }
@@ -1747,6 +1856,8 @@ pub fn status_json(st: &State) -> Value {
             "stale": s.map(|s| s.stale),
             "pool": crate::config::pool_host(&cc.pool),
             "pool_url": s.and_then(|s| s.pool_url.clone()).unwrap_or(cc.pool.clone()),
+            "backup_pool": cc.backup_pool,
+            "on_backup_pool": rt.use_backup,
             "connected": s.and_then(|s| s.connected),
             "latency_ms": s.and_then(|s| s.latency_ms),
             "worker": cc.worker,
@@ -1826,6 +1937,8 @@ pub fn status_json(st: &State) -> Value {
             "electricity_daily_usd": e.electricity_daily,
             "net_daily_usd": e.net_daily,
             "electricity_usd_per_kwh": cfg.electricity_usd_per_kwh,
+            "electricity_rate_now_usd_per_kwh": crate::tou::rate_now(&cfg.tou_rates, cfg.electricity_usd_per_kwh),
+            "electricity_rate_avg_usd_per_kwh": crate::tou::average(&cfg.tou_rates, cfg.electricity_usd_per_kwh),
             "by_coin": e.by_coin,
             "pool_updated_ms": st.p.accounts_ms.values().max(),
             "price_updated_ms": (st.p.market.prices_ms > 0).then_some(st.p.market.prices_ms),
@@ -1840,6 +1953,12 @@ pub fn status_json(st: &State) -> Value {
         "thermal_gpu": gv,
         "thermal_cpu": cv,
         "rules": st.rules,
+        "gpu_oc": crate::gpu::status(st),
+        "auto_switch": {
+            "enabled": cfg.auto_switch,
+            "idle": st.p.auto_idle,
+            "last": st.p.switches.back(),
+        },
         "binary_ok": st.binary_ok,
         "legacy": {
             "imported": cfg.legacy.imported,
@@ -1866,6 +1985,10 @@ pub struct SmiInfo {
     pub vram_used_mib: Option<f64>,
     pub vram_total_mib: Option<f64>,
     pub mem_temp_c: Option<f64>,
+    pub driver_version: Option<String>,
+    pub power_default_w: Option<f64>,
+    pub power_min_w: Option<f64>,
+    pub power_max_w: Option<f64>,
 }
 
 pub fn parse_smi(line: &str) -> Option<SmiInfo> {
@@ -1884,6 +2007,10 @@ pub fn parse_smi(line: &str) -> Option<SmiInfo> {
         vram_used_mib: n(f[6]),
         vram_total_mib: n(f[7]),
         mem_temp_c: f.get(8).and_then(|s| n(s)).filter(|t| *t > 0.0),
+        driver_version: f.get(9).map(|s| s.to_string()).filter(|s| !s.is_empty() && s.chars().next().is_some_and(|c| c.is_ascii_digit())),
+        power_default_w: f.get(10).and_then(|s| n(s)),
+        power_min_w: f.get(11).and_then(|s| n(s)),
+        power_max_w: f.get(12).and_then(|s| n(s)),
     })
 }
 
@@ -1897,7 +2024,7 @@ async fn nvidia_smi() -> Option<SmiInfo> {
         &[
             "-i",
             "0",
-            "--query-gpu=name,temperature.gpu,power.draw,enforced.power.limit,fan.speed,utilization.gpu,memory.used,memory.total,temperature.memory",
+            "--query-gpu=name,temperature.gpu,power.draw,enforced.power.limit,fan.speed,utilization.gpu,memory.used,memory.total,temperature.memory,driver_version,power.default_limit,power.min_limit,power.max_limit",
             "--format=csv,noheader,nounits",
         ],
         Duration::from_secs(3),
@@ -1947,5 +2074,11 @@ mod tests {
         assert_eq!(s.mem_temp_c, Some(72.0));
         let s = parse_smi("NVIDIA GeForce RTX 3080, 60, 250, 300, 40, 99, 1000, 10000, N/A\n").unwrap();
         assert_eq!(s.mem_temp_c, None);
+        assert_eq!(s.driver_version, None);
+        let s = parse_smi("NVIDIA GeForce RTX 5080 Laptop GPU, 70, 110.2, 150.00, [N/A], 99, 4341, 16303, [N/A], 581.57, 150.00, 5.00, 175.00\n").unwrap();
+        assert_eq!(s.driver_version.as_deref(), Some("581.57"));
+        assert_eq!((s.power_default_w, s.power_min_w, s.power_max_w), (Some(150.0), Some(5.0), Some(175.0)));
+        let s = parse_smi("GPU, 70, 110.2, 150.00, 0, 99, 1, 2, [N/A], [N/A], [N/A], [N/A], [N/A]\n").unwrap();
+        assert_eq!((s.driver_version, s.power_max_w), (None, None));
     }
 }

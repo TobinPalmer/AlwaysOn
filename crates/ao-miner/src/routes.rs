@@ -124,6 +124,47 @@ async fn import_legacy(body: Option<Json<ImportBody>>) -> ApiResult<Json<Value>>
     miner()?.import_legacy(force).await.map(Json).map_err(|e| ApiError::bad(e.to_string()))
 }
 
+async fn import_legacy_preview() -> ApiResult<Json<Value>> {
+    Ok(Json(miner()?.import_legacy_preview().await?))
+}
+
+#[derive(Deserialize, Default)]
+struct OverrideBody {
+    minutes: Option<f64>,
+    until: Option<String>,
+}
+
+async fn override_rules(body: Option<Json<OverrideBody>>) -> ApiResult<Json<Value>> {
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(miner()?.override_rules(b.minutes, b.until).await?))
+}
+
+async fn switches() -> ApiResult<Json<Value>> {
+    Ok(Json(miner()?.switches()))
+}
+
+#[derive(Deserialize)]
+struct PoolTestBody {
+    url: String,
+}
+
+async fn pool_test(Json(b): Json<PoolTestBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::extras::pool_test(&b.url).await?))
+}
+
+async fn bench_get() -> ApiResult<Json<Value>> {
+    Ok(Json(crate::bench::get(&*miner()?)))
+}
+
+async fn bench_start(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::bench::start(miner()?, body.map(|b| b.0).unwrap_or(Value::Null)).await?))
+}
+
+async fn bench_cancel() -> ApiResult<Json<Value>> {
+    miner()?;
+    Ok(Json(crate::bench::cancel()))
+}
+
 // ---- compatibility with the old Python dashboard (`/api/status`, Zebar widget) ----
 
 async fn compat_status() -> ApiResult<Json<Value>> {
@@ -160,6 +201,11 @@ pub fn router() -> ModRouter {
         .route("/miner/config", get(get_config).put(put_config))
         .route("/miner/log", get(log))
         .route("/miner/import-legacy", post(import_legacy))
+        .route("/miner/import-legacy/preview", get(import_legacy_preview))
+        .route("/miner/override", post(override_rules))
+        .route("/miner/switches", get(switches))
+        .route("/miner/pool/test", post(pool_test))
+        .route("/miner/benchmark", get(bench_get).post(bench_start).delete(bench_cancel))
         .route("/miner/compat/status", get(compat_status))
         .route("/miner/compat/{action}", post(compat_action))
 }

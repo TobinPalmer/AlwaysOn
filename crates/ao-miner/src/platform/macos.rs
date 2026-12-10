@@ -38,6 +38,21 @@ pub async fn on_ac_power() -> Option<bool> {
     }
 }
 
+/// Steam install root (`~/Library/Application Support/Steam`). Unverified on a real Mac.
+pub fn steam_roots() -> Vec<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| vec![std::path::PathBuf::from(h).join("Library/Application Support/Steam")]).unwrap_or_default()
+}
+
+/// Epic manifests aren't scanned on macOS (games there are app bundles, not exes).
+pub fn epic_manifest_dirs() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+/// Xbox app game folders (Windows only).
+pub fn xbox_game_dirs() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

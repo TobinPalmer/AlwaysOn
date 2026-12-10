@@ -35,6 +35,49 @@ pub struct MinerConfig {
     pub on_start_action: Option<ActionHook>,
     pub on_stop_action: Option<ActionHook>,
     pub legacy: LegacyConfig,
+    /// Profit switching: per device, mine the enabled coin (with a wallet) that nets the most
+    /// after electricity, and idle the device while electricity costs more than any coin pays.
+    pub auto_switch: bool,
+    /// GPU tuning applied live by the agent (no miner restart). `None` = driver default.
+    pub gpu_oc: GpuOc,
+    /// Time-of-use electricity windows (local time); the first matching window wins, otherwise
+    /// `electricity_usd_per_kwh` applies.
+    pub tou_rates: Vec<TouRate>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct GpuOc {
+    pub power_limit_w: Option<f64>,
+    pub core_lock_mhz: Option<f64>,
+    pub mem_offset_mhz: Option<f64>,
+}
+
+impl GpuOc {
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = |v: Option<f64>, lo: f64, hi: f64| v.is_some_and(|v| !v.is_finite() || v < lo || v > hi);
+        if bad(self.power_limit_w, 60.0, 175.0) {
+            return Err("GPU power limit must be 60–175 W".into());
+        }
+        if bad(self.core_lock_mhz, 1000.0, 2700.0) {
+            return Err("Core clock lock must be 1000–2700 MHz".into());
+        }
+        if bad(self.mem_offset_mhz, -1000.0, 2000.0) {
+            return Err("Memory offset must be between −1000 and +2000 MHz".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TouRate {
+    /// `HH:MM` local time (inclusive).
+    pub from: String,
+    /// `HH:MM` local time (exclusive); `to < from` wraps past midnight.
+    pub to: String,
+    /// USD per kWh.
+    pub price: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,6 +95,9 @@ pub struct CoinConfig {
     pub cpu_reserve_threads: u32,
     /// Extra BzMiner arguments appended verbatim.
     pub extra_args: Vec<String>,
+    /// Failover pool: used after the main pool has been unreachable for
+    /// `restart.disconnect_seconds` (switching back on the next failure).
+    pub backup_pool: Option<String>,
 }
 
 impl Default for CoinConfig {
@@ -66,11 +112,23 @@ impl Default for CoinConfig {
             cpu_threads: 0,
             cpu_reserve_threads: 4,
             extra_args: Vec::new(),
+            backup_pool: None,
         }
     }
 }
 
 impl CoinConfig {
+    /// The configured backup pool, if any (blank = none).
+    pub fn backup(&self) -> Option<&str> {
+        self.backup_pool.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Equal for launch purposes (fields that need a miner restart when changed).
+    pub fn same_launch(&self, o: &Self) -> bool {
+        let strip = |c: &Self| Self { backup_pool: None, enabled: true, ..c.clone() };
+        strip(self) == strip(o)
+    }
+
     pub fn defaults_for(def: &CoinDef) -> Self {
         Self {
             pool: def.default_pool.into(),
@@ -215,6 +273,9 @@ impl Default for MinerConfig {
             on_start_action: None,
             on_stop_action: None,
             legacy: LegacyConfig::default(),
+            auto_switch: false,
+            gpu_oc: GpuOc::default(),
+            tou_rates: Vec::new(),
         }
     }
 }
@@ -260,6 +321,11 @@ impl MinerConfig {
             {
                 return Err(format!("{}: pool must look like stratum+tcp://host:port", def.id));
             }
+            if let Some(b) = c.backup() {
+                if parse_stratum(b).is_none() {
+                    return Err(format!("{}: backup_pool must look like stratum+tcp://host:port", def.id));
+                }
+            }
             if !c.wallet.is_empty() && !valid_token(&c.wallet) {
                 return Err(format!("{}: wallet contains invalid characters", def.id));
             }
@@ -292,8 +358,20 @@ impl MinerConfig {
                 }
             }
         }
-        if self.electricity_usd_per_kwh < 0.0 {
+        if self.electricity_usd_per_kwh < 0.0 || !self.electricity_usd_per_kwh.is_finite() {
             return Err("electricity_usd_per_kwh must be >= 0".into());
+        }
+        self.gpu_oc.validate()?;
+        if self.tou_rates.len() > 24 {
+            return Err("tou_rates: at most 24 windows".into());
+        }
+        for r in &self.tou_rates {
+            if crate::rules::parse_hhmm(&r.from).is_none() || crate::rules::parse_hhmm(&r.to).is_none() {
+                return Err(format!("tou_rates: bad time '{}'-'{}' (use HH:MM)", r.from, r.to));
+            }
+            if !r.price.is_finite() || r.price < 0.0 || r.price > 10.0 {
+                return Err("tou_rates: price must be 0–10 USD/kWh".into());
+            }
         }
         Ok(())
     }
@@ -301,6 +379,22 @@ impl MinerConfig {
 
 fn valid_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-+:@/".contains(c))
+}
+
+/// Strict pool URL: `stratum(+tcp|+ssl|+tls)://host:port` → `(host, port, tls)`.
+pub fn parse_stratum(url: &str) -> Option<(String, u16, bool)> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "stratum" | "stratum+tcp" => false,
+        "stratum+ssl" | "stratum+tls" => true,
+        _ => return None,
+    };
+    let (host, port) = rest.rsplit_once(':')?;
+    let ok_host = !host.is_empty() && host.len() <= 253 && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let ok_port = (2..=5).contains(&port.len()) && port.chars().all(|c| c.is_ascii_digit());
+    let port: u16 = port.parse().ok().filter(|p| *p > 0 && ok_port)?;
+    ok_host.then(|| (host.to_ascii_lowercase(), port, tls))
 }
 
 /// `stratum+tcp://us.pearl.herominers.com:1200` → `us.pearl.herominers.com`.
@@ -332,8 +426,48 @@ mod tests {
     }
 
     #[test]
+    fn new_fields_validate() {
+        let mut c = MinerConfig::default();
+        c.gpu_oc.power_limit_w = Some(90.0);
+        c.gpu_oc.core_lock_mhz = Some(1800.0);
+        assert!(c.validate().is_ok());
+        c.gpu_oc.power_limit_w = Some(40.0);
+        assert!(c.validate().unwrap_err().contains("60–175"));
+        c.gpu_oc.power_limit_w = None;
+        c.gpu_oc.mem_offset_mhz = Some(-2000.0);
+        assert!(c.validate().is_err());
+        c.gpu_oc.mem_offset_mhz = None;
+        c.tou_rates.push(TouRate { from: "16:00".into(), to: "21:00".into(), price: 0.42 });
+        assert!(c.validate().is_ok());
+        c.tou_rates.push(TouRate { from: "25:00".into(), to: "21:00".into(), price: 0.42 });
+        assert!(c.validate().is_err());
+        c.tou_rates.pop();
+        c.coins.get_mut("prl").unwrap().backup_pool = Some("stratum+tcp://de.pearl.herominers.com:1190".into());
+        assert!(c.validate().is_ok());
+        c.coins.get_mut("prl").unwrap().backup_pool = Some("http://evil;rm".into());
+        assert!(c.validate().is_err());
+        c.coins.get_mut("prl").unwrap().backup_pool = Some("  ".into());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn stratum_urls() {
+        assert_eq!(parse_stratum("stratum+tcp://Pool.Example.com:1190"), Some(("pool.example.com".into(), 1190, false)));
+        assert_eq!(parse_stratum("stratum+ssl://x.io:443"), Some(("x.io".into(), 443, true)));
+        assert_eq!(parse_stratum("stratum://x.io:3333").map(|p| p.2), Some(false));
+        assert!(parse_stratum("stratum+tcp://x.io").is_none());
+        assert!(parse_stratum("http://x.io:80").is_none());
+        assert!(parse_stratum("stratum+tcp://x io:80").is_none());
+        assert!(parse_stratum("stratum+tcp://x.io:0").is_none());
+        assert!(parse_stratum("stratum+tcp://x.io:123456").is_none());
+    }
+
+    #[test]
     fn toml_roundtrip() {
         let mut c = MinerConfig::default();
+        c.gpu_oc.power_limit_w = Some(95.0);
+        c.tou_rates.push(TouRate { from: "21:00".into(), to: "07:00".into(), price: 0.12 });
+        c.coins.get_mut("prl").unwrap().backup_pool = Some("stratum+tcp://de.pearl.herominers.com:1190".into());
         c.rules.windows.push(ScheduleWindow { days: vec!["mon".into()], start: "22:00".into(), end: "07:00".into() });
         c.on_start_action = Some(ActionHook { id: "perf.set_mode".into(), args: serde_json::json!({"mode":"turbo"}).as_object().unwrap().clone() });
         let v = toml::Value::try_from(&c).unwrap();

@@ -27,3 +27,27 @@ pub async fn on_ac_power() -> Option<bool> {
         _ => None,
     }
 }
+
+/// Steam install roots: the default `Program Files (x86)\Steam` (plus `Program Files\Steam`).
+/// Libraries on other drives are found through `libraryfolders.vdf`.
+pub fn steam_roots() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(p) = std::env::var_os(var) {
+            v.push(std::path::PathBuf::from(p).join("Steam"));
+        }
+    }
+    v.push(std::path::PathBuf::from(r"C:\Program Files (x86)\Steam"));
+    v
+}
+
+/// `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests`.
+pub fn epic_manifest_dirs() -> Vec<std::path::PathBuf> {
+    let pd = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    vec![pd.join(r"Epic\EpicGamesLauncher\Data\Manifests")]
+}
+
+/// `X:\XboxGames` on every drive that has one (the Xbox app's default install folder).
+pub fn xbox_game_dirs() -> Vec<std::path::PathBuf> {
+    (b'C'..=b'Z').map(|d| std::path::PathBuf::from(format!("{}:\\XboxGames", d as char))).filter(|p| p.is_dir()).collect()
+}

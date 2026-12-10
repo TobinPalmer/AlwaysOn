@@ -66,6 +66,10 @@ pub struct RulesView {
     pub idle_s: Option<u64>,
     pub on_ac: Option<bool>,
     pub schedule_active: bool,
+    /// "Mine Anyway" override end time (null when not overridden or app-based).
+    pub override_until_ms: Option<i64>,
+    /// "Mine Anyway" until this game exits.
+    pub override_until_app: Option<String>,
 }
 
 /// Returns the reason mining must not run right now (`None` = allowed). Unknown inputs never block.
@@ -89,7 +93,7 @@ pub fn evaluate(cfg: &RulesConfig, i: &Inputs) -> Option<String> {
         }
     }
     if let Some(g) = &i.game {
-        return Some(format!("{g} is running"));
+        return Some(format!("{g}{} is running", if cfg!(windows) { ".exe" } else { "" }));
     }
     if cfg.gpu_busy_pct > 0.0 {
         if let Some(u) = i.gpu_busy_pct {

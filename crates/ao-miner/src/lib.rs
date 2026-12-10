@@ -10,9 +10,12 @@ use ao_core::actions::spec;
 use ao_core::{ApiError, Ctx, ModRouter};
 use serde_json::{json, Value};
 
+mod bench;
 mod bzminer;
 mod coins;
 mod config;
+mod extras;
+mod gpu;
 mod history;
 mod legacy;
 mod platform;
@@ -21,7 +24,9 @@ mod proc;
 mod routes;
 mod rules;
 mod supervisor;
+mod switch;
 mod thermal;
+mod tou;
 
 use supervisor::Miner;
 
@@ -51,6 +56,10 @@ fn coins_arg(v: &Value) -> Result<Option<Vec<String>>, ApiError> {
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
 pub async fn start(ctx: Ctx) {
     ctx.set_cap("miner", platform::SUPPORTED);
+    ctx.set_cap("miner_gpu_power_limit", gpu::available());
+    ctx.set_cap("miner_gpu_clock_lock", gpu::available());
+    ctx.set_cap("miner_gpu_mem_offset", false);
+    ctx.set_cap("miner_benchmark", platform::SUPPORTED);
     let m = Miner::new(ctx.clone());
     if MINER.set(m.clone()).is_err() {
         tracing::warn!("ao-miner started twice; ignoring");
@@ -113,6 +122,43 @@ fn register_actions(ctx: &Ctx) {
         |_ctx, v| async move {
             let coins = coins_arg(&v)?.ok_or_else(|| ApiError::bad("coins is required"))?;
             miner()?.set_coins(coins).await
+        },
+    );
+    a.register(
+        spec("miner.override", "Mine anyway (ignore the mining rules for a while)")
+            .args(json!({"minutes": "number? (default 60, 0 cancels)", "until": "string? app_exit | end_of_day"})),
+        |_ctx, v| async move {
+            let minutes = v.get("minutes").and_then(Value::as_f64);
+            let until = v.get("until").and_then(Value::as_str).map(String::from);
+            miner()?.override_rules(minutes, until).await
+        },
+    );
+    a.register(
+        spec("miner.set_config", "Change a coin's miner settings")
+            .args(json!({"coin": "prl | erg | xmr", "gpu_intensity": "number? 0-32 (0 = BzMiner default)", "extra_args": ["string? extra BzMiner arguments"]})),
+        |_ctx, v| async move { miner()?.set_coin_config(&v).await },
+    );
+    a.register(
+        spec("miner.set_thermal", "Set the miner's GPU temperature limit").args(json!({"limit_c": "number: GPU stop temperature (°C)"})),
+        |_ctx, v| async move {
+            let c = v.get("limit_c").and_then(Value::as_f64).ok_or_else(|| ApiError::bad("limit_c is required"))?;
+            miner()?.set_thermal_limit(c).await
+        },
+    );
+    a.register(
+        spec("gpu.set_power_limit", "Set the GPU power limit")
+            .args(json!({"watts": "number | null (null = driver default)", "gpu": "number? (only 0)"}))
+            .danger(),
+        |_ctx, v| async move {
+            if v.get("gpu").and_then(Value::as_u64).is_some_and(|g| g != 0) {
+                return Err(ApiError::bad("only GPU 0 is supported"));
+            }
+            let watts = match v.get("watts") {
+                None => return Err(ApiError::bad("watts is required (null = driver default)")),
+                Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or_else(|| ApiError::bad("watts must be a number"))?),
+            };
+            miner()?.set_power_limit(watts).await
         },
     );
 }
