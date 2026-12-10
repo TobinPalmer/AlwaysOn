@@ -32,7 +32,7 @@ static APPS: Mutex<Option<(Instant, Vec<App>)>> = Mutex::new(None);
 static ICONS: OnceLock<Mutex<HashMap<String, bytes::Bytes>>> = OnceLock::new();
 static POKE: OnceLock<Notify> = OnceLock::new();
 
-fn poke() {
+pub(crate) fn poke() {
     POKE.get_or_init(Notify::new).notify_one();
 }
 
@@ -96,7 +96,7 @@ async fn apps(refresh: bool) -> ApiResult<Vec<App>> {
 }
 
 /// Exact (case-insensitive) → prefix → substring match.
-fn fuzzy<'a, T>(items: &'a [T], q: &str, keys: impl Fn(&T) -> Vec<String>) -> Option<&'a T> {
+pub(crate) fn fuzzy<'a, T>(items: &'a [T], q: &str, keys: impl Fn(&T) -> Vec<String>) -> Option<&'a T> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
         return None;
@@ -104,12 +104,12 @@ fn fuzzy<'a, T>(items: &'a [T], q: &str, keys: impl Fn(&T) -> Vec<String>) -> Op
     let lower = |t: &T| keys(t).into_iter().map(|k| k.to_lowercase()).collect::<Vec<_>>();
     items
         .iter()
-        .find(|t| lower(t).iter().any(|k| *k == q))
+        .find(|t| lower(t).contains(&q))
         .or_else(|| items.iter().find(|t| lower(t).iter().any(|k| k.starts_with(&q))))
         .or_else(|| items.iter().find(|t| lower(t).iter().any(|k| k.contains(&q))))
 }
 
-async fn launch(ctx: &Ctx, id: Option<&str>, name: Option<&str>) -> ApiResult<App> {
+pub(crate) async fn launch(ctx: &Ctx, id: Option<&str>, name: Option<&str>) -> ApiResult<App> {
     let list = apps(false).await?;
     let app = match (id, name) {
         (Some(id), _) => list.iter().find(|a| a.id == id).cloned(),
@@ -205,7 +205,7 @@ async fn post_launch(State(ctx): State<Ctx>, Json(b): Json<LaunchBody>) -> ApiRe
 
 // ------------------------------------------------------------------------------------ windows
 
-async fn windows() -> ApiResult<Vec<WindowInfo>> {
+pub(crate) async fn windows() -> ApiResult<Vec<WindowInfo>> {
     blocking(platform::list_windows).await
 }
 
@@ -284,7 +284,7 @@ fn with_workspace(wins: Vec<WindowInfo>, ws: Option<&Vec<Workspace>>) -> Value {
 
 const GLAZE_URL: &str = "ws://127.0.0.1:6123";
 
-async fn glaze_request(message: &str) -> ApiResult<Value> {
+pub(crate) async fn glaze_request(message: &str) -> ApiResult<Value> {
     let fut = async {
         let (mut ws, _) = tokio_tungstenite::connect_async(GLAZE_URL).await.map_err(|e| ApiError::unsupported(format!("glazewm: {e}")))?;
         ws.send(tokio_tungstenite::tungstenite::Message::Text(message.to_string().into())).await.map_err(|e| ApiError::internal(e.to_string()))?;
@@ -337,7 +337,7 @@ async fn glaze_workspaces() -> ApiResult<Vec<Workspace>> {
         .collect())
 }
 
-async fn glaze_focus(name: &str) -> ApiResult<()> {
+pub(crate) async fn glaze_focus(name: &str) -> ApiResult<()> {
     if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return Err(ApiError::bad("invalid workspace name"));
     }

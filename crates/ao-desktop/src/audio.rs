@@ -1,5 +1,6 @@
 //! `audio` topic: master volume / mute, mic mute, output device list + switching.
 
+use crate::audio_route;
 use crate::platform::{self, AudioState};
 use crate::util::blocking;
 use ao_core::actions::spec;
@@ -10,12 +11,15 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 static POKE: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+/// Set when the default output is changed by hand (cancels an auto-switch "return").
+static MANUAL: AtomicBool = AtomicBool::new(false);
 
-fn poke() {
+pub(crate) fn poke() {
     if let Some(tx) = POKE.lock().as_ref() {
         let _ = tx.send(());
     }
@@ -24,7 +28,11 @@ fn poke() {
 fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
     let mut last: Option<AudioState> = None;
     let mut errors = 0u32;
+    let mut switcher = audio_route::Switcher::default();
     loop {
+        if MANUAL.swap(false, Ordering::Relaxed) {
+            switcher.manual();
+        }
         match platform::audio_state() {
             Err(ApiError::Unsupported(_)) => {
                 ctx.set_cap("audio", false);
@@ -32,19 +40,28 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
             }
             Err(e) => {
                 errors += 1;
-                if errors == 1 || errors % 60 == 0 {
+                if errors == 1 || errors.is_multiple_of(60) {
                     tracing::debug!("audio poll: {e}");
                 }
             }
             Ok(s) => {
                 errors = 0;
                 if last.as_ref() != Some(&s) {
+                    if last.as_ref().map(|l| &l.devices) != Some(&s.devices) {
+                        audio_route::on_devices(&ctx, &mut switcher, &s.devices);
+                    }
                     ctx.hub().publish("audio", &s);
                     last = Some(s);
                 }
             }
         }
-        let wait = if ctx.hub().receiver_count() > 0 { Duration::from_secs(1) } else { Duration::from_secs(10) };
+        let wait = if ctx.hub().receiver_count() > 0 {
+            Duration::from_secs(1)
+        } else if audio_route::AutoSwitch::load(&ctx).any_enabled() {
+            Duration::from_secs(2) // notice headphones connecting promptly
+        } else {
+            Duration::from_secs(10)
+        };
         match rx.recv_timeout(wait) {
             Ok(()) => while rx.try_recv().is_ok() {},
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -157,6 +174,7 @@ async fn post_mic_mute(State(ctx): State<Ctx>, b: Option<Json<MuteBody>>) -> Api
 async fn post_device(State(ctx): State<Ctx>, Json(b): Json<DeviceBody>) -> ApiResult<Json<Value>> {
     let id = b.id.clone();
     blocking(move || platform::set_default_output(&id)).await?;
+    MANUAL.store(true, Ordering::Relaxed);
     poke();
     ctx.timeline().info("audio", "Default audio device changed");
     Ok(Json(json!({ "ok": true })))
@@ -215,14 +233,17 @@ pub fn start(ctx: &Ctx) {
             }
         };
         blocking(move || platform::set_default_output(&id)).await?;
+        MANUAL.store(true, Ordering::Relaxed);
         poke();
         let _ = &c;
         Ok(json!({ "ok": true }))
     });
+    audio_route::start(ctx);
 }
 
 pub fn routes() -> ModRouter {
     Router::new()
+        .merge(audio_route::routes())
         .route("/audio", get(get_state))
         .route("/audio/volume", post(post_volume))
         .route("/audio/mute", post(post_mute))

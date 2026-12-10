@@ -75,7 +75,7 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
             }
             Err(e) => {
                 errors += 1;
-                if errors == 1 || errors % 60 == 0 {
+                if errors == 1 || errors.is_multiple_of(60) {
                     tracing::debug!("media poll: {e}");
                 }
             }

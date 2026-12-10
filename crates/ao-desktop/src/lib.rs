@@ -10,10 +10,12 @@ use ao_core::{Ctx, ModRouter};
 
 mod apps;
 mod audio;
+mod audio_route;
 mod camera;
 mod cliphist;
 mod display;
 mod input;
+mod layouts;
 mod media;
 mod misc;
 mod platform;
@@ -31,6 +33,7 @@ pub fn router() -> ModRouter {
         .merge(misc::routes())
         .merge(cliphist::routes())
         .merge(apps::routes())
+        .merge(layouts::routes())
         .merge(screen::routes())
         .merge(camera::routes())
         .merge(sound::routes())
@@ -45,6 +48,7 @@ pub async fn start(ctx: Ctx) {
     display::start(&ctx);
     misc::start(&ctx);
     apps::start(&ctx);
+    layouts::start(&ctx);
     screen::start(&ctx);
     camera::start(&ctx);
     sound::start(&ctx);

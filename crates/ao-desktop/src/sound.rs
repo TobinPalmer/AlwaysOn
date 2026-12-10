@@ -121,7 +121,7 @@ async fn ws_talk(State(ctx): State<Ctx>, ws: WebSocketUpgrade, headers: HeaderMa
         let jitter = player.jitter.clone();
         pump(socket, Box::pin(out), move |m| {
             if let Incoming::Binary(b) = m {
-                let samples: Vec<f32> = b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+                let samples: Vec<f32> = b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect();
                 buf.clear();
                 rs.process(&samples, &mut buf);
                 jitter.push(&buf);

@@ -70,7 +70,7 @@ pub struct AudioState {
     pub devices: Vec<AudioDevice>,
     pub inputs: Vec<AudioDevice>,
     pub can_switch: bool,
-    /// Per-app sessions on the default output device (Windows mixer).
+    /// Per-app sessions (Windows mixer): the default output's, plus apps routed elsewhere.
     pub sessions: Vec<AudioSession>,
 }
 
@@ -85,6 +85,9 @@ pub struct AudioSession {
     pub pid: u32,
     pub volume: f32,
     pub muted: bool,
+    /// Per-app output device id (Windows "App volume and device preferences"); `None` = follows
+    /// the default output.
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +122,18 @@ pub enum WindowAction {
     Minimize,
     Maximize,
     Restore,
+}
+
+/// A window's restored ("normal") rectangle in virtual-desktop pixels, plus whether it's
+/// maximized on top of that (Windows `WINDOWPLACEMENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

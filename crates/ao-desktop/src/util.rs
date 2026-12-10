@@ -174,10 +174,9 @@ pub fn ps_string(s: &str) -> String {
 /// Small FNV-1a over u64 words – cheap change detection for screen frames.
 pub fn quick_hash(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    let chunks = data.chunks_exact(8);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<8>();
     for c in chunks {
-        h ^= u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= u64::from_le_bytes(*c);
         h = h.wrapping_mul(0x100000001b3);
     }
     for b in rem {

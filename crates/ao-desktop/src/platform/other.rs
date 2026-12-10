@@ -39,6 +39,12 @@ pub fn set_default_output(_id: &str) -> ApiResult<()> {
 pub fn set_session(_id: &str, _volume: Option<f32>, _muted: Option<bool>) -> ApiResult<AudioSession> {
     nope("audio sessions")
 }
+pub fn app_output_supported() -> bool {
+    false
+}
+pub fn set_app_output(_pid: u32, _device: Option<&str>) -> ApiResult<()> {
+    nope("per-app output devices")
+}
 
 pub fn monitors() -> ApiResult<Vec<Monitor>> {
     nope("screen")
@@ -76,4 +82,10 @@ pub fn clipboard_seq() -> Option<u32> {
 }
 pub fn clipboard_private() -> bool {
     false
+}
+pub fn window_rect(_id: i64) -> ApiResult<WindowRect> {
+    nope("windows")
+}
+pub fn set_window_rect(_id: i64, _r: &WindowRect) -> ApiResult<()> {
+    nope("windows")
 }

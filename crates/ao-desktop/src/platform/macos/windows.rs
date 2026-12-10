@@ -496,3 +496,12 @@ mod tests {
         }
     }
 }
+
+/// Window placement for saved layouts — not implemented on macOS yet (candidate: AX
+/// kAXPositionAttribute / kAXSizeAttribute on the matching AXWindow).
+pub fn window_rect(_id: i64) -> ApiResult<crate::platform::WindowRect> {
+    Err(ApiError::unsupported("window placement isn't implemented on macOS yet"))
+}
+pub fn set_window_rect(_id: i64, _r: &crate::platform::WindowRect) -> ApiResult<()> {
+    Err(ApiError::unsupported("window placement isn't implemented on macOS yet"))
+}

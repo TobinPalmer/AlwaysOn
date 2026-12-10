@@ -212,6 +212,15 @@ pub fn set_session(_id: &str, _volume: Option<f32>, _muted: Option<bool>) -> Api
     Err(ApiError::unsupported("per-app volume isn't available on macOS"))
 }
 
+/// CoreAudio has no per-process output routing (apps pick their own device).
+pub fn app_output_supported() -> bool {
+    false
+}
+
+pub fn set_app_output(_pid: u32, _device: Option<&str>) -> ApiResult<()> {
+    Err(ApiError::unsupported("per-app output devices aren't available on macOS"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
