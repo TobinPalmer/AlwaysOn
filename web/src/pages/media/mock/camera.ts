@@ -2,6 +2,24 @@
 //   device 0 "Logitech BRIO"          — living room at night, lamp on, a ginger cat asleep on the sofa
 //   device 1 "USB2.0 HD UVC WebCam"   — the desk: an empty office chair, shelves, monitor glow
 // The static scene is cached; the cat breathes, the grain moves, so it reads as live video.
+// `Scene` options re-stage the same rooms for past motion events (daylight, lamp off, the cat
+// elsewhere, a person walking through, the robot vacuum) so event thumbnails look like real clips.
+
+export type CatSpot = 'sofa' | 'sill' | 'floor' | 'none';
+export interface Scene {
+  /** daylight through the window instead of night + lamp */
+  day?: boolean;
+  /** floor lamp on (default: on at night) */
+  lamp?: boolean;
+  /** where the cat is (living room) */
+  cat?: CatSpot;
+  /** a person walking through, 0..1 across the frame (living room) or sitting at the desk (desk) */
+  person?: number | null;
+  /** the robot vacuum on the rug, 0..1 across */
+  vacuum?: number | null;
+  /** desk: monitor glow 0..1 (default 1) */
+  glow?: number;
+}
 
 export const CAMERAS = [
   { index: 0, id: 'usb#vid_046d&pid_085e', name: 'Logitech BRIO' },
@@ -11,7 +29,7 @@ export const CAMERAS = [
 const W = 960;
 const H = 540;
 
-const statics = new Map<number, HTMLCanvasElement>();
+const statics = new Map<string, HTMLCanvasElement>();
 const noise: HTMLCanvasElement[] = [];
 
 function canvas(w = W, h = H) {
@@ -45,27 +63,37 @@ function grain() {
 
 // ------------------------------------------------------------------------------------- living room
 
-function room(g: CanvasRenderingContext2D) {
+function room(g: CanvasRenderingContext2D, day = false, lamp = true) {
   // wall
   const wall = g.createLinearGradient(0, 0, 0, 420);
-  wall.addColorStop(0, '#5b4c40');
-  wall.addColorStop(1, '#3f342c');
+  wall.addColorStop(0, day ? '#8d7c6b' : lamp ? '#5b4c40' : '#3a3029');
+  wall.addColorStop(1, day ? '#6f604f' : lamp ? '#3f342c' : '#272019');
   g.fillStyle = wall;
   g.fillRect(0, 0, W, 430);
-  // lamp light on the wall
-  const glow = g.createRadialGradient(820, 150, 10, 820, 170, 520);
-  glow.addColorStop(0, 'rgba(255,200,130,.75)');
-  glow.addColorStop(0.35, 'rgba(255,180,110,.28)');
-  glow.addColorStop(1, 'rgba(255,170,100,0)');
-  g.fillStyle = glow;
-  g.fillRect(0, 0, W, 430);
+  if (day) {
+    // daylight spilling from the window
+    const sun = g.createRadialGradient(175, 190, 20, 175, 220, 620);
+    sun.addColorStop(0, 'rgba(235,240,250,.45)');
+    sun.addColorStop(1, 'rgba(235,240,250,0)');
+    g.fillStyle = sun;
+    g.fillRect(0, 0, W, 430);
+  }
+  if (lamp) {
+    // lamp light on the wall
+    const glow = g.createRadialGradient(820, 150, 10, 820, 170, 520);
+    glow.addColorStop(0, `rgba(255,200,130,${day ? 0.35 : 0.75})`);
+    glow.addColorStop(0.35, `rgba(255,180,110,${day ? 0.12 : 0.28})`);
+    glow.addColorStop(1, 'rgba(255,170,100,0)');
+    g.fillStyle = glow;
+    g.fillRect(0, 0, W, 430);
+  }
   // skirting
   g.fillStyle = '#2c241e';
   g.fillRect(0, 418, W, 12);
   // floor
   const fl = g.createLinearGradient(0, 430, 0, H);
-  fl.addColorStop(0, '#3b2a1e');
-  fl.addColorStop(1, '#22170f');
+  fl.addColorStop(0, day ? '#6a4d36' : '#3b2a1e');
+  fl.addColorStop(1, day ? '#45311f' : '#22170f');
   g.fillStyle = fl;
   g.fillRect(0, 430, W, H - 430);
   g.strokeStyle = 'rgba(0,0,0,.25)';
@@ -83,8 +111,8 @@ function room(g: CanvasRenderingContext2D) {
   const ww = 230;
   const wh = 250;
   const sky = g.createLinearGradient(0, wy, 0, wy + wh);
-  sky.addColorStop(0, '#0b1626');
-  sky.addColorStop(1, '#1f3048');
+  sky.addColorStop(0, day ? '#9cc3e6' : '#0b1626');
+  sky.addColorStop(1, day ? '#dfe9f1' : '#1f3048');
   g.fillStyle = sky;
   g.fillRect(wx, wy, ww, wh);
   g.save();
@@ -94,14 +122,23 @@ function room(g: CanvasRenderingContext2D) {
   g.filter = 'blur(3px)';
   let seed = 11;
   const r = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
-  for (let i = 0; i < 46; i++) {
-    const bx = wx + r() * ww;
-    const by = wy + wh * 0.45 + r() * wh * 0.55;
-    g.fillStyle = r() > 0.6 ? `rgba(255,214,150,${0.35 + r() * 0.5})` : `rgba(200,220,255,${0.2 + r() * 0.4})`;
-    g.beginPath();
-    g.arc(bx, by, 2 + r() * 5, 0, Math.PI * 2);
-    g.fill();
-  }
+  if (day) {
+    // rooftops across the street
+    g.fillStyle = 'rgba(120,130,140,.55)';
+    for (let i = 0; i < 7; i++) {
+      const bw = 30 + r() * 30;
+      const bh = 40 + r() * 70;
+      g.fillRect(wx + i * 36 - 10, wy + wh - bh, bw, bh);
+    }
+  } else
+    for (let i = 0; i < 46; i++) {
+      const bx = wx + r() * ww;
+      const by = wy + wh * 0.45 + r() * wh * 0.55;
+      g.fillStyle = r() > 0.6 ? `rgba(255,214,150,${0.35 + r() * 0.5})` : `rgba(200,220,255,${0.2 + r() * 0.4})`;
+      g.beginPath();
+      g.arc(bx, by, 2 + r() * 5, 0, Math.PI * 2);
+      g.fill();
+    }
   g.filter = 'none';
   g.restore();
   g.strokeStyle = '#8c7e70';
@@ -148,9 +185,9 @@ function room(g: CanvasRenderingContext2D) {
   g.ellipse(820, 462, 34, 7, 0, 0, Math.PI * 2);
   g.fill();
   const shade = g.createLinearGradient(780, 0, 862, 0);
-  shade.addColorStop(0, '#f2d2a0');
-  shade.addColorStop(0.5, '#fff1d6');
-  shade.addColorStop(1, '#e9c48d');
+  shade.addColorStop(0, lamp ? '#f2d2a0' : '#a8977e');
+  shade.addColorStop(0.5, lamp ? '#fff1d6' : '#bcae98');
+  shade.addColorStop(1, lamp ? '#e9c48d' : '#9a8a72');
   g.fillStyle = shade;
   g.beginPath();
   g.moveTo(790, 104);
@@ -246,11 +283,20 @@ function room(g: CanvasRenderingContext2D) {
   }
 }
 
-function cat(g: CanvasRenderingContext2D, t: number) {
+const CAT_AT: Record<Exclude<CatSpot, 'none'>, [number, number, number]> = {
+  sofa: [452, 318, 1],
+  sill: [178, 296, 0.62],
+  floor: [560, 500, 1.12],
+};
+
+function cat(g: CanvasRenderingContext2D, t: number, spot: Exclude<CatSpot, 'none'> = 'sofa') {
   const breath = 1 + 0.035 * Math.sin((t / 3200) * Math.PI * 2);
   const cx = 452;
   const cy = 318;
+  const [ax, ay, k] = CAT_AT[spot];
   g.save();
+  g.translate(ax - cx * k, ay - cy * k);
+  g.scale(k, k);
   // shadow
   g.fillStyle = 'rgba(0,0,0,.25)';
   g.beginPath();
@@ -323,7 +369,7 @@ function cat(g: CanvasRenderingContext2D, t: number) {
 
 // ------------------------------------------------------------------------------------- desk
 
-function desk(g: CanvasRenderingContext2D) {
+function desk(g: CanvasRenderingContext2D, glow = 1) {
   const wall = g.createLinearGradient(0, 0, 0, H);
   wall.addColorStop(0, '#2a3038');
   wall.addColorStop(1, '#1b1f25');
@@ -331,7 +377,7 @@ function desk(g: CanvasRenderingContext2D) {
   g.fillRect(0, 0, W, H);
   // monitor glow from below
   const mg = g.createRadialGradient(W / 2, H + 60, 20, W / 2, H, 620);
-  mg.addColorStop(0, 'rgba(120,170,230,.45)');
+  mg.addColorStop(0, `rgba(120,170,230,${(0.45 * glow).toFixed(3)})`);
   mg.addColorStop(1, 'rgba(120,170,230,0)');
   g.fillStyle = mg;
   g.fillRect(0, 0, W, H);
@@ -392,22 +438,139 @@ function desk(g: CanvasRenderingContext2D) {
 
 // ------------------------------------------------------------------------------------- frame
 
-function staticLayer(dev: number): HTMLCanvasElement {
-  let c = statics.get(dev);
+function person(g: CanvasRenderingContext2D, x: number, t: number, warm: boolean) {
+  // an adult walking across in front of the sofa, a little motion-blurred
+  const px = 120 + x * 720;
+  const feet = 512;
+  const stride = Math.sin(t / 140) * 16;
+  const draw = (ox: number, a: number) => {
+    g.globalAlpha = a;
+    const cx = px + ox;
+    // legs
+    g.fillStyle = '#262c38';
+    rr(g, cx - 26 + stride * 0.4, feet - 140, 22, 140, 10);
+    g.fill();
+    rr(g, cx + 4 - stride * 0.4, feet - 140, 22, 140, 10);
+    g.fill();
+    g.fillStyle = '#15171b';
+    rr(g, cx - 30 + stride * 0.6, feet - 12, 32, 14, 6);
+    g.fill();
+    rr(g, cx + 2 - stride * 0.6, feet - 12, 32, 14, 6);
+    g.fill();
+    // hoodie
+    const hb = g.createLinearGradient(cx - 50, 0, cx + 50, 0);
+    hb.addColorStop(0, '#2b2f36');
+    hb.addColorStop(1, warm ? '#4a4540' : '#3a3f47');
+    g.fillStyle = hb;
+    rr(g, cx - 46, feet - 262, 92, 134, 26);
+    g.fill();
+    // arms swinging
+    g.fillStyle = '#2f333a';
+    rr(g, cx - 60 - stride * 0.3, feet - 250, 22, 112, 11);
+    g.fill();
+    rr(g, cx + 38 + stride * 0.3, feet - 250, 22, 112, 11);
+    g.fill();
+    // hood + head
+    g.fillStyle = '#25282e';
+    g.beginPath();
+    g.ellipse(cx, feet - 270, 34, 22, 0, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = warm ? '#c79a7c' : '#a8826a';
+    g.beginPath();
+    g.ellipse(cx + 3, feet - 292, 21, 25, 0, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = '#1b1714';
+    g.beginPath();
+    g.ellipse(cx + 1, feet - 306, 23, 14, 0, Math.PI, 0);
+    g.fill();
+  };
+  g.save();
+  g.filter = 'blur(1.6px)';
+  draw(-22, 0.18);
+  draw(-10, 0.35);
+  g.filter = 'blur(0.9px)';
+  draw(0, 1);
+  g.restore();
+  g.globalAlpha = 1;
+}
+
+function seated(g: CanvasRenderingContext2D) {
+  // someone at the desk, facing the webcam
+  g.save();
+  g.filter = 'blur(1px)';
+  const sh = g.createLinearGradient(0, 300, 0, H);
+  sh.addColorStop(0, '#3d4a5c');
+  sh.addColorStop(1, '#283240');
+  g.fillStyle = sh;
+  rr(g, 330, 330, 300, 260, 90);
+  g.fill();
+  g.fillStyle = '#9c7a63';
+  rr(g, 455, 280, 50, 60, 18);
+  g.fill();
+  g.fillStyle = '#b48a70';
+  g.beginPath();
+  g.ellipse(480, 236, 50, 60, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#231c18';
+  g.beginPath();
+  g.ellipse(480, 206, 54, 38, 0, Math.PI, 0);
+  g.fill();
+  // monitor light on the face
+  g.fillStyle = 'rgba(140,190,255,.16)';
+  g.beginPath();
+  g.ellipse(480, 246, 46, 50, 0, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
+}
+
+function vacuum(g: CanvasRenderingContext2D, x: number) {
+  const vx = 220 + x * 520;
+  const vy = 498;
+  g.save();
+  g.fillStyle = 'rgba(0,0,0,.35)';
+  g.beginPath();
+  g.ellipse(vx + 4, vy + 12, 52, 12, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#1c1e21';
+  g.beginPath();
+  g.ellipse(vx, vy, 48, 15, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillRect(vx - 48, vy - 8, 96, 8);
+  g.fillStyle = '#2c2f33';
+  g.beginPath();
+  g.ellipse(vx, vy - 8, 48, 15, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#3a3e43';
+  g.beginPath();
+  g.ellipse(vx, vy - 12, 16, 5, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = '#48d6e8';
+  g.beginPath();
+  g.arc(vx + 20, vy - 10, 2, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
+}
+
+function staticLayer(dev: number, o: Scene): HTMLCanvasElement {
+  const day = !!o.day;
+  const lamp = o.lamp ?? !day;
+  const glow = o.glow ?? 1;
+  const key = dev === 1 ? `1:${glow.toFixed(2)}` : `0:${+day}:${+lamp}`;
+  let c = statics.get(key);
   if (c) return c;
   const raw = canvas();
   const g0 = raw.getContext('2d')!;
-  if (dev === 1) desk(g0);
-  else room(g0);
+  if (dev === 1) desk(g0, glow);
+  else room(g0, day, lamp);
   c = canvas();
   const g = c.getContext('2d')!;
   g.filter = 'blur(0.7px) saturate(0.9)';
   g.drawImage(raw, 0, 0);
-  statics.set(dev, c);
+  statics.set(key, c);
   return c;
 }
 
-export function renderCamera(c: HTMLCanvasElement, dev: number, now = Date.now(), w = W) {
+export function renderCamera(c: HTMLCanvasElement, dev: number, now = Date.now(), w = W, o: Scene = {}) {
   const k = Math.min(1, w / W);
   const cw = Math.round(W * k);
   const ch = Math.round(H * k);
@@ -417,22 +580,27 @@ export function renderCamera(c: HTMLCanvasElement, dev: number, now = Date.now()
   }
   const g = c.getContext('2d')!;
   g.setTransform(k, 0, 0, k, 0, 0);
-  g.drawImage(staticLayer(dev), 0, 0);
+  g.drawImage(staticLayer(dev, o), 0, 0);
   if (dev !== 1) {
-    g.filter = 'blur(0.6px)';
-    cat(g, now);
-    g.filter = 'none';
-  }
+    const spot = o.cat ?? 'sofa';
+    if (o.vacuum != null) vacuum(g, o.vacuum);
+    if (spot !== 'none') {
+      g.filter = 'blur(0.6px)';
+      cat(g, now, spot);
+      g.filter = 'none';
+    }
+    if (o.person != null) person(g, o.person, now, !o.day);
+  } else if (o.person != null) seated(g);
   // sensor grain + vignette
   const n = grain()[Math.floor(now / 90) % 4];
-  g.globalAlpha = 0.07;
+  g.globalAlpha = o.day ? 0.05 : 0.07;
   g.globalCompositeOperation = 'overlay';
   g.drawImage(n, 0, 0, W, H);
   g.globalCompositeOperation = 'source-over';
   g.globalAlpha = 1;
   const v = g.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.95);
   v.addColorStop(0, 'rgba(0,0,0,0)');
-  v.addColorStop(1, 'rgba(0,0,0,.5)');
+  v.addColorStop(1, `rgba(0,0,0,${o.day ? 0.3 : 0.5})`);
   g.fillStyle = v;
   g.fillRect(0, 0, W, H);
   g.setTransform(1, 0, 0, 1, 0, 0);

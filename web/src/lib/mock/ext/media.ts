@@ -4,12 +4,16 @@
 
 import type { SocketLike } from '$lib/core/transport';
 import type { AudioState, ViewerState } from '$lib/types/desktop';
-import type { AirPodsTopic, BluetoothDevice, BluetoothTopic } from '$lib/types/extras';
+import { BT, btAsk, btDevices, btRaw, btRoutes, bluetooth, pods, podsOn as btPodsOn } from '../../../pages/media/mock/bluetooth';
 import { publish, sleep, fail, sse, type Body, type MockAction, type MockRaw, type MockRoute, type MockSocketFactory } from '../ext';
 import { S, media as simMedia, audio as simAudio, mediaPos, mediaCmd } from '../sim';
 import { artFor } from '../../../pages/media/mock/art';
-import { MONITORS, SIZE, desk, renderDesktop } from '../../../pages/media/mock/desktop';
+import { MONITORS, SIZE, desk, deskInput, renderDesktop } from '../../../pages/media/mock/desktop';
+import { otherViewers, screenActions, screenRoutes, screenVision } from '../../../pages/media/mock/screen';
 import { CAMERAS, renderCamera, toJpeg } from '../../../pages/media/mock/camera';
+import { cameraRoutes, cameraRaw, cameraVision, cameraEventsOnOpen, cameraEventsOnClose } from '../../../pages/media/mock/cameraEvents';
+import { MicFeed, talkbackAsk, talkbackRoutes } from '../../../pages/media/mock/talkback';
+import { assist, extras, npActions, npRoutes } from '../../../pages/media/mock/nowplaying';
 
 const ME = "Tobin's iPhone";
 
@@ -30,34 +34,15 @@ const M = {
   talk: new Set<object>(),
   since: { screen: 0, camera: 0, mic: 0 } as Record<string, number>,
   visual: { kind: 'screen' as 'screen' | 'camera', index: 0 },
-  bt: [
-    { address: '7C:C1:80:3A:91:0E', name: 'AirPods Pro', connected: true, battery: 79, kind: 'le' },
-    { address: 'D4:3B:04:8E:12:A7', name: 'MX Master 3S', connected: true, battery: 64, kind: 'le' },
-    { address: 'DC:2C:26:11:4F:B0', name: 'Keychron K3 Pro', connected: true, battery: 41, kind: 'classic' },
-    { address: '98:7A:14:C2:55:03', name: 'Xbox Wireless Controller', connected: false, battery: null, kind: 'le' },
-    { address: '38:18:4C:6A:E2:91', name: 'WH-1000XM4', connected: false, battery: null, kind: 'classic' },
-  ] as BluetoothDevice[],
-  btUpdated: Date.now() - 42_000,
+  /** Bluetooth / AirPods state lives in pages/media/mock/bluetooth.ts */
+  bt: btDevices,
 };
 
-const pods = (): AirPodsTopic => {
-  const on = M.bt[0].connected;
-  if (!on) return { connected: false, name: 'AirPods Pro' };
-  return {
-    connected: true,
-    name: 'AirPods Pro',
-    left: { percent: 84, charging: false },
-    right: { percent: 79, charging: false },
-    case: { percent: 62, charging: true },
-    min_percent: 79,
-  };
-};
-
-const media = () => ({ ...simMedia(), artwork_url: artFor(S.track) });
+const media = () => ({ ...simMedia(), artwork_url: artFor(S.track), ...extras() });
 
 const audio = (): AudioState & { sessions: typeof M.sessions } => {
   const a = simAudio();
-  const podsOn = M.bt[0].connected;
+  const podsOn = btPodsOn();
   if (!podsOn && M.output === 'out-airpods') M.output = 'out-speakers';
   return {
     ...a,
@@ -68,13 +53,12 @@ const audio = (): AudioState & { sessions: typeof M.sessions } => {
 
 const viewer = (kind: 'screen' | 'camera' | 'mic'): ViewerState => {
   const n = M[kind].size;
-  const v: ViewerState = { active: n > 0, viewers: n ? [ME] : [], since_ms: n ? M.since[kind] : null };
+  const v: ViewerState = { active: n > 0, viewers: n ? [ME, ...(kind === 'screen' ? otherViewers() : [])] : [], since_ms: n ? M.since[kind] : null };
   if (kind === 'screen') v.controllers = M.input.size ? [ME] : [];
   if (kind === 'mic') v.talkback = M.talk.size ? [ME] : [];
   return v;
 };
 
-const bluetooth = (): BluetoothTopic => ({ devices: M.bt, airpods: pods(), updated_ms: M.btUpdated });
 
 function join(kind: 'screen' | 'camera' | 'mic' | 'input' | 'talk', s: object) {
   if (kind in M.since && !M[kind].size) M.since[kind] = Date.now();
@@ -213,19 +197,12 @@ class ScreenSocket extends FakeSocket {
   }
 }
 
-function applyInput(m: Body) {
-  const now = Date.now();
-  if (typeof m.x === 'number' && typeof m.y === 'number') desk.cursor = { x: m.x, y: m.y, ts: now };
-  if (m.type === 'click' && desk.cursor) desk.clicks.push({ x: desk.cursor.x, y: desk.cursor.y, ts: now, right: m.button === 'right' });
-  if (m.type === 'move_rel' && typeof m.dx === 'number') {
-    const c = desk.cursor ?? { x: 0.6, y: 0.42, ts: now };
-    desk.cursor = { x: Math.max(0, Math.min(1, c.x + (m.dx as number) / 1600)), y: Math.max(0, Math.min(1, c.y + Number(m.dy ?? 0) / 900)), ts: now };
-  }
-  if (m.type === 'text') desk.typed += String(m.text ?? '');
-}
+/** remote input really drives the fake desktop (pages/media/mock/desktop.ts) */
+const applyInput = (m: Body) => deskInput(m);
 
 class InputSocket extends FakeSocket {
   start() {
+    deskInput({ type: 'monitor', index: Number(this.q.get('monitor') ?? 0) || 0 });
     join('input', this);
   }
   stop() {
@@ -243,6 +220,7 @@ class CameraSocket extends FakeSocket {
   c = scratch();
   start() {
     join('camera', this);
+    cameraEventsOnOpen(this.dev);
     M.visual = { kind: 'camera', index: this.dev };
     this.json({ type: 'info', width: 960, height: 540, fps: 12, mode: 'mjpeg', device: CAMERAS[this.dev].name });
     const tick = async () => {
@@ -259,6 +237,7 @@ class CameraSocket extends FakeSocket {
   stop() {
     clearInterval(this.timer);
     leave('camera', this);
+    cameraEventsOnClose();
   }
 }
 
@@ -270,6 +249,7 @@ class MicSocket extends FakeSocket {
   t = 0;
   tvUntil = 0;
   tvNext = Date.now() + 2500;
+  feed = new MicFeed(); // captions + sound events (Talk & Listen)
   start() {
     join('mic', this);
     this.json({ type: 'info', format: 's16le', sample_rate: 16000, channels: 1, chunk_ms: 40, device: 'Microphone Array (Intel® Smart Sound)', device_rate: 48000 });
@@ -296,6 +276,7 @@ class MicSocket extends FakeSocket {
       }
       out[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
     }
+    for (const m of this.feed.step(now, this, out, tv)) this.json(m);
     this.emit(out.buffer);
   }
   stop() {
@@ -334,7 +315,7 @@ export const topics = {
   bluetooth,
 };
 
-export const caps = { media: true, audio: true, screen: true, screen_stream: true, input: true, camera: true, mic: true, talkback: true, airpods: true, bluetooth: true, bluetooth_connect: true };
+export const caps = { media: true, audio: true, screen: true, screen_stream: true, input: true, camera: true, mic: true, talkback: true, tts: true, mic_captions: true, mic_alerts: true, airpods: true, bluetooth: true, bluetooth_connect: true };
 
 // ------------------------------------------------------------------------------------------ REST
 
@@ -354,33 +335,20 @@ function setSession(b: Body) {
   return { ok: true, session: s };
 }
 
-async function btConnect(b: Body, on: boolean) {
-  const d = M.bt.find((x) => x.address === b.address);
-  if (!d) fail(404, 'Device not found');
-  await sleep(on ? 1600 : 700);
-  if (on && d!.name.startsWith('WH-1000')) fail(504, "WH-1000XM4 didn't respond. Make sure it's on and nearby.", 'timeout');
-  d!.connected = on;
-  d!.battery = on ? (d!.name.startsWith('Xbox') ? 92 : d!.name.startsWith('AirPods') ? 79 : 70) : null;
-  M.btUpdated = Date.now();
-  publish('bluetooth');
-  if (d!.name.startsWith('AirPods')) {
-    publish('airpods');
-    publish('audio');
-  }
-  return { ok: true, device: d };
-}
-
 export const routes: MockRoute[] = [
+  ...npRoutes, // Now Playing extensions: queue, lyrics, shuffle/repeat/like, auto-switch (pages/media/mock/nowplaying.ts)
   ['GET', /^\/media$/, () => media()],
   ['GET', /^\/audio$/, () => audio()],
   ['POST', /^\/audio\/device$/, (b) => setDevice(String(b.id))],
   ['POST', /^\/audio\/session$/, (b) => setSession(b)],
   ['GET', /^\/screen\/monitors$/, () => ({ monitors: MONITORS })],
   ['GET', /^\/camera\/devices$/, () => ({ devices: CAMERAS })],
+  ...cameraRoutes,
   ['POST', /^\/input$/, (b) => (applyInput(b), { ok: true })],
   ['POST', /^\/input\/text$/, (b) => (applyInput({ type: 'text', text: b.text }), { ok: true })],
-  ['POST', /^\/input\/key$/, () => ({ ok: true })],
-  ['POST', /^\/speak$/, async (b) => (await sleep(400 + String(b.text ?? '').length * 30), { ok: true })],
+  ['POST', /^\/input\/key$/, (b) => (applyInput({ type: 'key', key: b.key, modifiers: b.modifiers }), { ok: true })],
+  ...screenRoutes, // GET /screen/windows, POST /ai/vision/suggest (mock-only)
+  ...talkbackRoutes, // GET /tts/voices, POST /speak, GET/PUT /mic/alerts
   [
     'POST',
     /^\/apps\/launch$/,
@@ -389,11 +357,7 @@ export const routes: MockRoute[] = [
       return { ok: true };
     },
   ],
-  ['GET', /^\/airpods$/, () => pods()],
-  ['GET', /^\/bluetooth$/, () => bluetooth()],
-  ['POST', /^\/bluetooth\/refresh$/, async () => (await sleep(1100), (M.btUpdated = Date.now()), publish('bluetooth'), bluetooth())],
-  ['POST', /^\/bluetooth\/connect$/, (b) => btConnect(b, true)],
-  ['POST', /^\/bluetooth\/disconnect$/, (b) => btConnect(b, false)],
+  ...btRoutes,
 ];
 
 // ------------------------------------------------------------------------------------------ raw (binary + SSE)
@@ -415,7 +379,7 @@ Everything looks calm.`,
 - The room is dim, lit by the cyan LED strip along the top of the wall and a cool glow from the monitors below.
 - Bookshelves on both sides and the blue poster in the middle look the same as usual.
 - Nothing is moving.`,
-  screen0: `You're on your main monitor (**LG ULTRAGEAR**) with three windows open:
+  screen0: `You're on your main monitor (**LG UltraGear**) with three windows open:
 
 - **VS Code** — \`crates/ao-desktop/src/camera.rs\` in the AlwaysOn repo, on \`stream_camera\`. The terminal shows a clean release build (41 s) and the agent listening on port 8787.
 - **Chrome** — GitHub pull requests for *tobin/AlwaysOn*: 2 open; **#128 "web: media, screen & camera pages"** is waiting for review.
@@ -444,11 +408,15 @@ function visionAnswer(b: Body): { text: string; actions: unknown[] } {
   const m = simMedia();
   const fill = (s: string) => s.replace('{track}', m.title).replace('{artist}', m.artist);
   if (kind === 'camera') {
+    const ev = cameraVision(p, idx);
+    if (ev) return { text: ev, actions: [] };
     if (idx === 1) return { text: VISION.desk, actions: [] };
     if (/cat|pet|dog|animal/.test(p)) return { text: VISION.roomCat, actions: [] };
     if (/safe|window|door|lock|secure/.test(p)) return { text: VISION.roomSafe, actions: [] };
     return { text: VISION.room, actions: [] };
   }
+  const sv = screenVision(p, idx); // Docker dialog on the main monitor → explain + click/close proposals
+  if (sv) return sv;
   if (/error|wrong|problem|warning/.test(p)) return { text: VISION.errors, actions: [] };
   const sum = /summar|tl;?dr|what am i doing/.test(p);
   if (idx === 1) return { text: sum ? VISION.screen1Sum : VISION.screen1, actions: [] };
@@ -459,6 +427,8 @@ function visionAnswer(b: Body): { text: string; actions: unknown[] } {
 }
 
 export const raw: MockRaw[] = [
+  ...cameraRaw,
+  ...btRaw,
   ['GET', /^\/camera\/snapshot$/, async (_b, _i, _m, q) => jpeg((await cameraJpeg(Number(q.get('device') ?? 0) || 0, Number(q.get('w') ?? 960) || 960)).blob)],
   ['GET', /^\/screen\/shot$/, async (_b, _i, _m, q) => jpeg((await desktopJpeg(Number(q.get('monitor') ?? 0) || 0, Number(q.get('max_width') ?? 1600) || 1600)).blob)],
   [
@@ -507,7 +477,16 @@ export const actions: MockAction[] = [
       return { image: r.c.toDataURL('image/jpeg', 0.85), width: r.width, height: r.height };
     },
   },
-  { id: 'bluetooth.refresh', title: 'Refresh Bluetooth', args: null, dangerous: false, run: async () => (await sleep(900), (M.btUpdated = Date.now()), publish('bluetooth'), bluetooth()) },
+  ...screenActions, // input.click (mock-only) / input.key / input.text → fake desktop
+  { id: 'bluetooth.refresh', title: 'Refresh Bluetooth', args: null, dangerous: false, run: async () => (await sleep(900), (BT.updated = Date.now()), publish('bluetooth'), bluetooth()) },
+  ...npActions, // media.queue_add, media.shuffle
+  {
+    id: 'audio.set_app_volume',
+    title: 'Set app volume',
+    args: { id: 'string?', app: 'string?', volume: 'number?', muted: 'bool?' },
+    dangerous: false,
+    run: (a) => setSession({ ...a, id: M.sessions.find((s) => s.id === a.id || (a.app && (s.app === a.app || s.name === a.app)))?.id ?? a.id }),
+  },
 ];
 
 // ------------------------------------------------------------------------------------------ /ai/ask
@@ -528,8 +507,12 @@ Try *"Pink + White"* or *"Ivy"* next.`,
 };
 
 export const ask = {
+  ...btAsk,
+  ...talkbackAsk,
   media: () => {
     const m = simMedia();
     return ABOUT[m.title] ?? `You're listening to **${m.title}** by ${m.artist}, from *${m.album}*, in ${m.app}.`;
   },
+  // Now Playing assistant. Text only until MockExt.ask can return proposals (see assist()).
+  'media.assist': (b: Body) => assist(b, M.sessions)?.text ?? ABOUT[simMedia().title] ?? `You're listening to **${simMedia().title}** by ${simMedia().artist}.`,
 };

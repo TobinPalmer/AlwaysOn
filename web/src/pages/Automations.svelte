@@ -276,7 +276,7 @@
     {:else}
       <ListGroup header="Your Automations" class={stale ? 'stale' : ''} footer={stale ? 'Showing the last known state — reconnecting to your PC.' : undefined}>
         {#each list as a (a.id)}
-          {@const look = automationLook(a.name, a.actions)}
+          {@const look = automationLook(a)}
           {@const sw = swatch(look.color)}
           {@const st = status(a)}
           {@const on = enabledOf(a)}

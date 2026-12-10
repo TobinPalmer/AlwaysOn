@@ -1,52 +1,77 @@
 <!--
-  Now Playing: large artwork over a soft single-hue wash sampled from the cover, scrubber,
-  transport, master volume, output picker and a per-app volume mixer.
+  Now Playing (Apple Music–style): the cover over a blurred, colour-matched backdrop; swipe the cover
+  to skip, hold it for more. Growing line scrubber, transport, master volume with the current output
+  named underneath, then lyrics · shuffle · love · repeat · Up Next. Below: per-app mixer with presets
+  and an assistant that proposes real changes (queue, mixer, automations) for you to confirm.
+  `#/media?sheet=queue|lyrics|output` opens a sheet directly.
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import Slider from '$lib/ui/Slider.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
-  import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import type { IconName } from '$lib/ui/icons';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { topic, hub } from '$lib/core/live.svelte';
-  import { api, authedUrl } from '$lib/core/api';
-  import { clock, clamp } from '$lib/core/format';
+  import { api } from '$lib/core/api';
+  import { artUrl } from '$lib/core/media';
+  import { clamp } from '$lib/core/format';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { optimistic, coalesce } from '$lib/core/actions';
   import { overlays } from '$lib/core/overlays.svelte';
   import { caps } from '$lib/core/session.svelte';
-  import type { AudioDevice, AudioState, MediaCommand, MediaState } from '$lib/types/desktop';
+  import type { AudioDevice, MediaCommand } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
-  import { nav } from '$lib/router/router.svelte';
   import { ambientOf, type Hsl } from './media/ambient';
+  import { shortName } from './media/audio';
+  import Artwork from './media/nowplaying/Artwork.svelte';
+  import Scrubber from './media/nowplaying/Scrubber.svelte';
+  import Transport from './media/nowplaying/Transport.svelte';
+  import Glyph from './media/nowplaying/Glyph.svelte';
+  import Mixer from './media/nowplaying/Mixer.svelte';
+  import AudioAssist from './media/nowplaying/AudioAssist.svelte';
+  import QueueSheet from './media/nowplaying/QueueSheet.svelte';
+  import LyricsSheet from './media/nowplaying/LyricsSheet.svelte';
+  import OutputSheet from './media/nowplaying/OutputSheet.svelte';
+  import { appLook, mmss } from './media/nowplaying/look';
+  import type { Audio, NowPlaying, RepeatMode } from './media/nowplaying/types';
 
   let { params }: PageProps = $props();
 
-  /** Per-app audio session (optional backend extension of the `audio` topic). */
-  interface Session {
-    id: string;
-    name: string;
-    app?: string;
-    pid?: number;
-    volume: number;
-    muted: boolean;
-  }
-  type Audio = AudioState & { sessions?: Session[] };
-
   const has = (c: string) => !caps.known || caps.has(c);
 
-  const mt = topic<MediaState>('media');
+  const mt = topic<NowPlaying>('media');
   const at = topic<Audio>('audio');
   const m = $derived(mt.value);
   const a = $derived(at.value);
   const active = $derived(!!m?.active && !!m.title);
+
+  // ---------------------------------------------------------------- reachability
+  // The topic normally answers within a second. If nothing arrives in ~6 s, ask REST directly;
+  // if that fails too, say so instead of showing a skeleton forever.
+  let failed = $state(false);
+  let probing = $state(false);
+  async function probe() {
+    probing = true;
+    try {
+      hub.inject('media', await api.get<NowPlaying>('/media'));
+      failed = false;
+    } catch {
+      failed = true;
+    } finally {
+      probing = false;
+    }
+  }
+  $effect(() => {
+    if (m) {
+      failed = false;
+      return;
+    }
+    const id = setTimeout(probe, 6000);
+    return () => clearTimeout(id);
+  });
 
   // ---------------------------------------------------------------- position
   let now = $state(Date.now());
@@ -62,14 +87,15 @@
   });
   const dur = $derived(m?.duration_s ?? null);
   let scrub = $state<number | null>(null);
+  let scrubbing = $state(false);
   const frac = $derived(scrub ?? (pos != null && dur ? pos / dur : 0));
   const shownPos = $derived(scrub != null && dur ? scrub * dur : pos);
   const canSeek = $derived(!!dur && m?.can_seek !== false);
 
-  async function seek(v: number) {
-    if (!dur || !m) return;
-    const position_s = Math.round(v * dur * 10) / 10;
+  async function seekTo(position_s: number) {
+    if (!m) return;
     const prev = m;
+    position_s = Math.round(position_s * 10) / 10;
     mt.patch((x) => ({ ...x, position_s, position_ts: Date.now() }));
     now = Date.now();
     scrub = null;
@@ -80,19 +106,13 @@
       toast.error(e);
     }
   }
+  const seek = (v: number) => (dur ? seekTo(v * dur) : undefined);
 
-  // ---------------------------------------------------------------- artwork + ambient wash
-  const art = $derived.by(() => {
-    const u = m?.artwork_url;
-    if (!u || !active) return null;
-    if (u.startsWith('data:') || u.startsWith('http') || u.startsWith('blob:')) return u;
-    return authedUrl(u.replace(/^\/api\/v1/, ''));
-  });
+  // ---------------------------------------------------------------- artwork + ambient
+  const art = $derived(active ? artUrl(m?.artwork_url) : null);
   let amb = $state<Hsl | null>(null);
-  let artLoaded = $state(false);
   $effect(() => {
     const src = art;
-    artLoaded = false;
     if (!src) {
       amb = null;
       return;
@@ -104,47 +124,105 @@
     };
   });
   const washStyle = $derived(amb ? `--h:${Math.round(amb.h * 360)};--s:${Math.round(amb.s * 100)}%;--l:${Math.round(amb.l * 100)}%` : '');
+  let artwork = $state<ReturnType<typeof Artwork>>();
 
   // ---------------------------------------------------------------- transport
-  async function cmd(c: MediaCommand) {
+  async function cmd(c: MediaCommand, times = 1) {
     if (!m) return;
     const prev = m;
     haptic(c === 'toggle' ? 'medium' : 'light');
     if (c === 'toggle') mt.patch((v) => ({ ...v, playing: !v.playing, position_s: pos, position_ts: Date.now() }));
-    if (c === 'previous' && (pos ?? 0) > 3) mt.patch((v) => ({ ...v, position_s: 0, position_ts: Date.now() }));
+    if (c === 'previous' && times === 1 && (pos ?? 0) > 3) mt.patch((v) => ({ ...v, position_s: 0, position_ts: Date.now() }));
     try {
-      await api.post(`/media/${c}`);
+      for (let i = 0; i < times; i++) await api.post(`/media/${c}`);
     } catch (e) {
       mt.patch(() => prev);
       toast.error(e);
     }
   }
+  /** previous: restart the song if we're past 3 s (no slide), else go back with the cover animation */
+  function previous() {
+    if ((pos ?? 0) > 3) void cmd('previous');
+    else artwork?.skip('previous');
+  }
+  /** from the artwork (swipe or skip()) — a swipe back always means the previous song */
+  function onskip(dir: 'next' | 'previous') {
+    if (dir === 'next') void cmd('next');
+    else void cmd('previous', (pos ?? 0) > 3 ? 2 : 1);
+  }
 
+  // ---------------------------------------------------------------- library extras (agent extension)
+  const lib = $derived(!!m && (m.shuffle !== undefined || m.repeat !== undefined));
+  function flip<K extends 'shuffle' | 'repeat' | 'liked'>(key: K, value: NowPlaying[K], path: string, body: Record<string, unknown>, msg: string) {
+    if (!m) return;
+    const old = m[key];
+    void optimistic({
+      apply: () => mt.patch((x) => ({ ...x, [key]: value })),
+      rollback: () => mt.patch((x) => ({ ...x, [key]: old })),
+      run: () => api.post(path, body),
+      errorMessage: msg,
+    });
+  }
+  function toggleShuffle() {
+    if (!m) return;
+    haptic('select');
+    flip('shuffle', !m.shuffle, '/media/shuffle', { on: !m.shuffle }, "Couldn't change shuffle");
+  }
+  const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: 'all', all: 'one', one: 'off' };
+  function cycleRepeat() {
+    if (!m) return;
+    haptic('select');
+    const to = NEXT_REPEAT[m.repeat ?? 'off'];
+    flip('repeat', to, '/media/repeat', { mode: to }, "Couldn't change repeat");
+  }
+  let heartPop = $state(0);
+  function toggleLike() {
+    if (!m) return;
+    const to = !m.liked;
+    haptic(to ? 'success' : 'light');
+    if (to) heartPop++;
+    flip('liked', to, '/media/like', { liked: to }, "Couldn't update your library");
+  }
+
+  // ---------------------------------------------------------------- menu (artwork long-press / ••• button)
   let launching = $state(false);
-  async function openSpotify() {
+  async function openApp() {
     launching = true;
     try {
-      await api.post('/apps/launch', { name: 'Spotify' });
-      toast.success('Opening Spotify on your PC', { icon: 'music' });
+      await api.post('/apps/launch', { name: m?.app || 'Spotify' });
+      toast.success(`Opening ${m?.app || 'Spotify'} on your PC`, { icon: 'music' });
     } catch (e) {
       toast.error(e);
     } finally {
       launching = false;
     }
   }
-
-  function explain() {
+  async function copyTitle() {
     if (!m) return;
-    overlays.openExplain(
-      { topic: 'media', title: 'Now Playing', data: { title: m.title, artist: m.artist, album: m.album, app: m.app } },
-      active ? `Tell me about “${m.title}” by ${m.artist}` : 'What was I listening to?',
-    );
+    try {
+      await navigator.clipboard.writeText(`${m.title} — ${m.artist}`);
+      toast.show('Copied song title', { icon: 'copy' });
+    } catch {
+      toast.error("Couldn't copy");
+    }
   }
+  function askAbout() {
+    if (!m) return;
+    overlays.openExplain({ topic: 'media', title: 'Now Playing', data: { title: m.title, artist: m.artist, album: m.album, app: m.app } }, `Tell me about “${m.title}” by ${m.artist}`);
+  }
+  const menu = $derived<MenuItem[]>([
+    { label: 'Copy Title', icon: 'copy', run: copyTitle },
+    ...(has('apps') ? [{ label: `Open in ${m?.app || 'Spotify'}`, icon: 'external' as const, run: openApp }] : []),
+    { label: 'Ask AI About This Song', icon: 'sparkle', run: askAbout },
+    ...(lib ? [{ label: m?.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs', icon: 'star' as const, run: toggleLike }] : []),
+  ]);
+  let moreMenu = $state<ReturnType<typeof ContextMenu>>();
 
   // ---------------------------------------------------------------- volume
+  let volActive = $state(false);
   const sendVol = coalesce((v: number) => api.post('/audio/volume', { value: Math.round(v * 100) / 100 }), 120);
   function setVol(v: number) {
-    at.patch((x) => ({ ...x, volume: v, muted: v === 0 ? x.muted : false }));
+    at.patch((x) => ({ ...x, volume: v, muted: false }));
     void sendVol(v);
   }
   function toggleMute() {
@@ -157,23 +235,17 @@
       run: () => api.post('/audio/mute', { muted: to }),
     });
   }
-  const volIcon = (v: number): IconName => (a?.muted || v === 0 ? 'volume-mute' : 'volume');
 
-  // ---------------------------------------------------------------- output device
+  // ---------------------------------------------------------------- sheets
   let outputOpen = $state(false);
+  let queueOpen = $state(false);
+  let lyricsOpen = $state(false);
   $effect(() => {
     if (params.sheet === 'output') outputOpen = true;
+    if (params.sheet === 'queue') queueOpen = true;
+    if (params.sheet === 'lyrics') lyricsOpen = true;
   });
   const output = $derived(a?.devices.find((d) => d.default) ?? null);
-  const devIcon = (name: string): IconName => {
-    const n = name.toLowerCase();
-    if (n.includes('airpods')) return 'airpods';
-    if (/head(phone|set)|wh-|buds|xm\d/.test(n)) return 'headphones';
-    if (/hdmi|display|monitor|nvidia|ultragear|tv/.test(n)) return 'screen';
-    return 'volume';
-  };
-  const shortName = (name: string) => name.replace(/\s*\((?:[^()]|\([^)]*\))*\)\s*$/, '').trim() || name;
-  const detail = (name: string) => name.match(/\(((?:[^()]|\([^)]*\))*)\)\s*$/)?.[1]?.replace(/\(R\)/g, '') ?? undefined;
 
   async function pickOutput(d: AudioDevice) {
     if (!a || d.default) {
@@ -191,181 +263,159 @@
     setTimeout(() => (outputOpen = false), 220);
   }
 
-  // ---------------------------------------------------------------- per-app mixer
-  const sessions = $derived(a?.sessions ?? []);
-  const sendSession = coalesce((id: string, body: Record<string, unknown>) => api.post('/audio/session', { id, ...body }), 120);
-  function setSessionVol(s: Session, v: number) {
-    at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => (y.id === s.id ? { ...y, volume: v, muted: false } : y)) }));
-    void sendSession(s.id, { volume: Math.round(v * 100) / 100, ...(s.muted ? { muted: false } : {}) });
-  }
-  function toggleSession(s: Session) {
-    const to = !s.muted;
-    haptic('select');
-    const flip = (val: boolean) => () => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => (y.id === s.id ? { ...y, muted: val } : y)) }));
-    void optimistic({ apply: flip(to), rollback: flip(!to), run: () => api.post('/audio/session', { id: s.id, muted: to }) });
-  }
-  const appLook = (s: Session): { icon: IconName; tint: string } => {
-    const n = `${s.name} ${s.app ?? ''}`.toLowerCase();
-    if (n.includes('spotify') || n.includes('music')) return { icon: 'music', tint: 'good' };
-    if (/chrome|edge|firefox|brave|browser/.test(n)) return { icon: 'network', tint: 'cool' };
-    if (/discord|teams|zoom|slack/.test(n)) return { icon: 'headphones', tint: 'accent' };
-    if (s.id === 'system' || n.includes('system')) return { icon: 'bell', tint: 'warn' };
-    if (/game|steam/.test(n)) return { icon: 'gpu', tint: 'bad' };
-    return { icon: 'volume', tint: 'neutral' };
-  };
-
   async function refresh() {
-    const [mm, aa] = await Promise.all([api.get<MediaState>('/media'), api.get<Audio>('/audio')]);
+    const [mm, aa] = await Promise.all([api.get<NowPlaying>('/media'), api.get<Audio>('/audio')]);
     hub.inject('media', mm);
     hub.inject('audio', aa);
   }
 </script>
 
 <Page title="Now Playing" large={false} bleed onrefresh={refresh}>
-  {#snippet actions()}
-    {#if active}<Button round variant="plain" icon="sparkle" label="About this song" onclick={explain} />{/if}
-  {/snippet}
-
-  <div class="stage">
-    {#if amb}
-      {#key washStyle}<div class="wash" style={washStyle} aria-hidden="true"></div>{/key}
+  <div class="stage" style={washStyle}>
+    {#if art}
+      {#key art}
+        <div class="backdrop" aria-hidden="true">
+          <img src={art} alt="" />
+          {#if amb}<div class="wash"></div>{/if}
+        </div>
+      {/key}
     {/if}
 
     <div class="col">
-      {#if !m}
-        <div class="player" aria-busy="true">
-          <div class="art-wrap"><Skeleton w="100%" h="100%" r="var(--r-card)" /></div>
-          <div class="meta"><Skeleton w="60%" h={24} /><Skeleton w="40%" h={18} /></div>
-          <Skeleton w="100%" h={6} />
+      {#if !m && failed}
+        <div class="empty">
+          <EmptyState icon="wifi-off" tone="warn" title="Can't reach media controls" body="Your PC isn't answering. Check that it's awake and the agent is running.">
+            {#snippet action()}
+              <Button variant="tinted" icon="refresh" loading={probing} onclick={probe}>Try again</Button>
+            {/snippet}
+          </EmptyState>
+        </div>
+      {:else if !m}
+        <div class="player" aria-busy="true" aria-label="Loading">
+          <div class="sk-art"><Skeleton w="100%" h="100%" r="var(--r-card)" /></div>
+          <div class="meta"><div class="titles sk-t"><Skeleton w="60%" h={22} /><Skeleton w="40%" h={17} /></div></div>
+          <div class="sk-line"><Skeleton w="100%" h={4} /></div>
         </div>
       {:else if !active}
         <div class="empty">
           <EmptyState icon="music" title="Nothing playing" body="Start music or a video on your PC and it'll show up here with controls.">
             {#snippet action()}
-              {#if has('apps')}<Button variant="tinted" icon="play" loading={launching} onclick={openSpotify}>Open Spotify</Button>{/if}
+              {#if has('apps')}<Button variant="tinted" icon="play" loading={launching} onclick={openApp}>Open Spotify</Button>{/if}
             {/snippet}
           </EmptyState>
         </div>
       {:else}
         <div class="player" class:stale={mt.stale}>
-          <div class="art-wrap">
-            <div class="art" class:paused={!m.playing} class:loaded={artLoaded || !art}>
-              {#if art}
-                <img src={art} alt="Album artwork for {m.album || m.title}" onload={() => (artLoaded = true)} draggable="false" />
-              {:else}
-                <span class="noart"><Icon name="music" size={72} stroke={1.25} /></span>
-              {/if}
-            </div>
-          </div>
+          <Artwork
+            bind:this={artwork}
+            src={art}
+            alt="{m.album || m.title} artwork"
+            track={m.title ?? ''}
+            playing={m.playing}
+            canNext={m.can_next !== false}
+            canPrevious={m.can_previous !== false}
+            {menu}
+            {onskip}
+          />
 
           <div class="meta">
             <div class="titles">
-              <h2 class="title">{m.title}</h2>
-              <p class="artist">{m.artist}{m.album ? ` — ${m.album}` : ''}</p>
+              {#key m.title}
+                <h2 class="title">{m.title}</h2>
+                <p class="artist">{m.artist}{m.album ? ` — ${m.album}` : ''}</p>
+              {/key}
             </div>
-            {#if m.app}
-              <span class="app"><Icon name={appLook({ id: '', name: m.app, volume: 0, muted: false }).icon} size={13} stroke={2.2} />{m.app}</span>
-            {/if}
+            <ContextMenu bind:this={moreMenu} items={menu} title={m.title ?? ''}>
+              <Pressable class="more" label="More" haptic="tick" onclick={() => moreMenu?.show()}>
+                <Icon name="ellipsis" size={20} stroke={2.4} />
+              </Pressable>
+            </ContextMenu>
           </div>
 
-          <div class="scrub" class:disabled={!canSeek}>
-            <Slider
-              variant="line"
+          <div class="scrub" class:active={scrubbing} class:disabled={!canSeek}>
+            <Scrubber
               label="Playback position"
               value={frac}
               disabled={!canSeek}
+              step={dur ? 5 / dur : 0.02}
+              valuetext="{mmss(shownPos)} of {mmss(dur)}"
+              bind:active={scrubbing}
               oninput={(v) => (scrub = v)}
-              onchange={(v) => seek(v)}
+              onchange={seek}
             />
             <div class="times num">
-              <span>{clock(shownPos ?? 0)}</span>
-              <span>{dur ? `-${clock(Math.max(0, dur - (shownPos ?? 0)))}` : 'Live'}</span>
+              <span class="el">{mmss(shownPos)}</span>
+              {#if m.app}
+                <span class="src"><Icon name={appLook({ name: m.app }).icon} size={11} stroke={2.4} />{m.app}</span>
+              {/if}
+              <span class="rem">{dur ? `-${mmss(Math.max(0, dur - (shownPos ?? 0)))}` : 'Live'}</span>
             </div>
           </div>
 
-          <div class="transport">
-            <Pressable class="tb" label="Previous track" disabled={m.can_previous === false} haptic={false} onclick={() => cmd('previous')}>
-              <Icon name="previous" size={34} />
-            </Pressable>
-            <Pressable class="tb play" label={m.playing ? 'Pause' : 'Play'} haptic={false} onclick={() => cmd('toggle')}>
-              {#key m.playing}<span class="pp"><Icon name={m.playing ? 'pause' : 'play'} size={46} /></span>{/key}
-            </Pressable>
-            <Pressable class="tb" label="Next track" disabled={m.can_next === false} haptic={false} onclick={() => cmd('next')}>
-              <Icon name="next" size={34} />
-            </Pressable>
-          </div>
+          <Transport playing={m.playing} canPrevious={m.can_previous !== false} canNext={m.can_next !== false} onprevious={previous} ontoggle={() => cmd('toggle')} onnext={() => artwork?.skip('next')} />
         </div>
       {/if}
 
-      {#if a}
-        <div class="vol" class:muted={a.muted}>
-          <Pressable class="mute" label={a.muted ? 'Unmute' : 'Mute'} pressed={a.muted} haptic={false} onclick={toggleMute}>
-            <Icon name={volIcon(a.volume)} size={20} />
+      {#if a && m && active}
+        <div class="vol" class:active={volActive} class:muted={a.muted}>
+          <Pressable class="vi" label={a.muted ? 'Unmute' : 'Mute'} pressed={a.muted} haptic={false} feedback="none" onclick={toggleMute}>
+            <Icon name={a.muted ? 'volume-mute' : 'speaker'} size={18} stroke={2} />
           </Pressable>
-          <div class="vs">
-            <Slider variant="line" label="Volume" value={a.muted ? 0 : a.volume} oninput={setVol} onchange={setVol} />
-          </div>
-          <span class="vp num">{a.muted ? 'Muted' : `${Math.round(a.volume * 100)}%`}</span>
+          <Scrubber class="vs" label="Volume" value={a.volume} dim={a.muted} valuetext={a.muted ? 'Muted' : `${Math.round(a.volume * 100)}%`} bind:active={volActive} oninput={setVol} />
+          <span class="vi end" aria-hidden="true"><Icon name="speaker-wave" size={18} stroke={2} /></span>
         </div>
 
-        {#if a.devices.length}
-          <div class="out-row">
-            <Pressable class="out" label="Choose output device" onclick={() => (outputOpen = true)}>
-              <Icon name={devIcon(output?.name ?? '')} size={17} />
-              <span class="on">{output ? shortName(output.name) : 'Choose output'}</span>
-              <Icon name="chevron-down" size={14} stroke={2.4} />
+        <div class="bar">
+          {#if lib}
+            <Pressable class="bb {lyricsOpen ? 'on' : ''}" label="Lyrics" disabled={m.has_lyrics === false} haptic="tick" onclick={() => (lyricsOpen = true)}>
+              <Glyph name="lyrics" size={22} />
+            </Pressable>
+            <Pressable class="bb {m.shuffle ? 'on' : ''}" label="Shuffle" pressed={!!m.shuffle} haptic={false} onclick={toggleShuffle}>
+              <Glyph name="shuffle" size={22} />
+            </Pressable>
+          {/if}
+          <Pressable class="out" label="Play on {output ? shortName(output.name) : 'another device'}" haptic="tick" onclick={() => (outputOpen = true)}>
+            <span class="oi"><Icon name="airplay" size={22} stroke={1.9} /></span>
+            <span class="on">{output ? shortName(output.name) : 'Choose output'}</span>
+          </Pressable>
+          {#if lib}
+            <Pressable class="bb {m.repeat && m.repeat !== 'off' ? 'on' : ''}" label={m.repeat === 'one' ? 'Repeat one' : m.repeat === 'all' ? 'Repeat all' : 'Repeat'} pressed={!!m.repeat && m.repeat !== 'off'} haptic={false} onclick={cycleRepeat}>
+              <Glyph name={m.repeat === 'one' ? 'repeat-1' : 'repeat'} size={22} />
+            </Pressable>
+            <Pressable class="bb" label="Up Next" haptic="tick" onclick={() => (queueOpen = true)}>
+              <Glyph name="queue" size={22} />
+            </Pressable>
+          {/if}
+        </div>
+        {#if lib}
+          <div class="love">
+            <Pressable class="heart {m.liked ? 'on' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
+              {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={20} /></span>{/key}
+              <span>{m.liked ? 'In Liked Songs' : 'Add to Liked Songs'}</span>
             </Pressable>
           </div>
         {/if}
+      {/if}
 
-        {#if sessions.length}
-          <ListGroup header="Apps" footer="Per-app volume is relative to the master volume.">
-            {#each sessions as s (s.id)}
-              {@const look = appLook(s)}
-              <div class="mix" class:muted={s.muted}>
-                <span class="chip tint-{look.tint}"><Icon name={look.icon} size={17} stroke={2} /></span>
-                <div class="mix-main">
-                  <div class="mix-top">
-                    <span class="mix-name">{s.name}</span>
-                    <span class="mix-val num">{s.muted ? 'Muted' : `${Math.round(s.volume * 100)}%`}</span>
-                  </div>
-                  <Slider variant="line" label="{s.name} volume" value={s.muted ? 0 : s.volume} oninput={(v) => setSessionVol(s, v)} />
-                </div>
-                <Pressable class="mix-mute" label={s.muted ? `Unmute ${s.name}` : `Mute ${s.name}`} pressed={s.muted} haptic={false} onclick={() => toggleSession(s)}>
-                  <Icon name={s.muted ? 'volume-mute' : 'volume'} size={19} />
-                </Pressable>
-              </div>
-            {/each}
-          </ListGroup>
-        {/if}
-      {:else}
-        <div class="vol"><Skeleton w="100%" h={20} /></div>
+      {#if a}
+        <div class="lower">
+          <Mixer />
+          <AudioAssist m={m ?? null} sessions={a.sessions ?? []} output={output ? shortName(output.name) : null} />
+        </div>
+      {:else if m}
+        <div class="sk-line"><Skeleton w="100%" h={28} /></div>
       {/if}
     </div>
   </div>
 </Page>
 
-<Sheet bind:open={outputOpen} title="Play on" subtitle={a?.can_switch === false ? "This PC can't switch outputs remotely" : 'Sound from your PC plays here'}>
-  {#if a}
-    <ListGroup>
-      {#each a.devices as d (d.id)}
-        <ListRow
-          title={shortName(d.name)}
-          subtitle={detail(d.name)}
-          icon={devIcon(d.name)}
-          iconTint={d.default ? 'accent' : 'neutral'}
-          checked={d.default}
-          disabled={a.can_switch === false && !d.default}
-          haptic={false}
-          onclick={() => pickOutput(d)}
-        />
-      {/each}
-    </ListGroup>
-    {#if has('airpods') && !a.devices.some((d) => d.name.toLowerCase().includes('airpods'))}
-      <p class="hint">AirPods not listed? Connect them on the <button class="link" onclick={() => ((outputOpen = false), nav.push('airpods'))}>AirPods</button> page.</p>
-    {/if}
-  {/if}
-</Sheet>
+{#if a}
+  <OutputSheet bind:open={outputOpen} {a} onpick={pickOutput} />
+{/if}
+{#if m && active}
+  <QueueSheet bind:open={queueOpen} {m} {art} onshuffle={toggleShuffle} onrepeat={cycleRepeat} />
+  <LyricsSheet bind:open={lyricsOpen} {m} {pos} onseek={(t) => seekTo(t)} />
+{/if}
 
 <style>
   .stage {
@@ -373,19 +423,40 @@
     min-height: 100%;
     isolation: isolate;
   }
-  /* one muted hue from the cover, fading into the page background (never a multi-colour gradient) */
+  /* the cover itself, blurred and scaled into a soft field of its colours (iOS Now Playing),
+     plus one hue sampled from it to deepen the wash; fades into the page background */
+  .backdrop {
+    position: absolute;
+    inset: -160px 0 auto 0;
+    height: 980px;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
+    animation: ao-fade-in 800ms var(--ease-out) both;
+  }
+  .backdrop img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scale(1.5);
+    filter: blur(64px) saturate(1.5);
+    opacity: 0.62;
+  }
   .wash {
     position: absolute;
-    inset: -120px 0 auto 0;
-    height: 760px;
-    z-index: -1;
-    pointer-events: none;
-    background:
-      radial-gradient(120% 70% at 50% 28%, hsl(var(--h) var(--s) var(--l) / 0.42), hsl(var(--h) var(--s) var(--l) / 0) 72%);
-    animation: ao-fade-in 700ms var(--ease-out) both;
+    inset: 0;
+    background: radial-gradient(120% 62% at 50% 34%, hsl(var(--h) var(--s) var(--l) / 0.55), hsl(var(--h) var(--s) var(--l) / 0.18) 62%, hsl(var(--h) var(--s) var(--l) / 0) 100%);
+  }
+  :global([data-theme='light']) .backdrop img {
+    opacity: 0.4;
+    filter: blur(64px) saturate(1.3) brightness(1.15);
   }
   :global([data-theme='light']) .wash {
-    background: radial-gradient(120% 70% at 50% 28%, hsl(var(--h) var(--s) 72% / 0.5), hsl(var(--h) var(--s) 80% / 0) 72%);
+    background: radial-gradient(120% 62% at 50% 34%, hsl(var(--h) var(--s) 74% / 0.5), hsl(var(--h) var(--s) 82% / 0) 80%);
   }
 
   .col {
@@ -394,60 +465,35 @@
     padding: var(--sp-3) var(--margin) var(--sp-8);
     display: flex;
     flex-direction: column;
-    gap: var(--sp-5);
   }
 
   .player {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-5);
   }
   .player.stale {
     opacity: 0.7;
   }
-  .art-wrap {
+  .sk-art {
     width: min(100%, 360px);
     aspect-ratio: 1;
-    margin: var(--sp-2) auto 0;
+    margin: 0 auto;
   }
-  .art {
-    width: 100%;
-    height: 100%;
-    border-radius: var(--r-card);
-    overflow: hidden;
-    background: var(--fill-2);
-    box-shadow: var(--shadow-float);
-    transform: scale(1);
-    transition: transform 520ms var(--spring-bouncy), box-shadow 520ms var(--ease-out), opacity 300ms var(--ease-out);
-    opacity: 0;
+  .sk-t {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
-  .art.loaded {
-    opacity: 1;
-  }
-  .art.paused {
-    transform: scale(0.84);
-    box-shadow: var(--shadow-card);
-  }
-  .art img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-    user-select: none;
-  }
-  .noart {
-    display: grid;
-    place-items: center;
-    width: 100%;
-    height: 100%;
-    color: var(--label-3);
+  .sk-line {
+    margin-top: var(--sp-5);
   }
 
+  /* ---- meta */
   .meta {
     display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: var(--sp-3);
+    align-items: center;
+    gap: var(--sp-2);
+    margin-top: var(--sp-6);
   }
   .titles {
     min-width: 0;
@@ -455,247 +501,258 @@
   }
   .title {
     margin: 0;
-    font-size: var(--fs-title2);
+    font-size: var(--fs-title3);
     font-weight: var(--w-bold);
-    letter-spacing: -0.02em;
+    letter-spacing: -0.015em;
+    line-height: 1.2;
     color: var(--label);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    animation: ao-fade-in 360ms var(--ease-out) both;
   }
   .artist {
-    margin: 2px 0 0;
+    margin: 1px 0 0;
     font-size: var(--fs-body);
     color: var(--label-2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    animation: ao-fade-in 360ms 40ms var(--ease-out) both;
   }
-  .app {
+  .meta :global(.more) {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    margin: 4px -4px 0 0;
+    border-radius: 50%;
+    color: var(--label);
+    background: color-mix(in srgb, var(--label) 12%, transparent);
+  }
+  .meta :global(.cm-host) {
     flex: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 10px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    color: var(--label-2);
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    margin-bottom: 3px;
+    border-radius: 50%;
   }
 
+  /* ---- scrubber: track → labels 6pt (the 28px hit area leaves 12px under the idle 4px line) */
   .scrub {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
+    margin-top: var(--sp-4);
   }
   .scrub.disabled {
     opacity: 0.5;
   }
   .times {
+    position: relative;
     display: flex;
     justify-content: space-between;
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-    font-weight: var(--w-semibold);
-  }
-
-  .transport {
-    display: flex;
     align-items: center;
-    justify-content: center;
-    gap: clamp(20px, 9vw, 48px);
-    margin-top: calc(-1 * var(--sp-2));
+    margin-top: -6px;
+    height: 16px;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
   }
-  .transport :global(.tb) {
-    display: grid;
-    place-items: center;
-    width: 64px;
-    height: 64px;
-    border-radius: 50%;
+  .times .el,
+  .times .rem {
+    transition:
+      transform var(--dur-spring-bouncy) var(--spring-bouncy),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .times .el {
+    transform-origin: left center;
+  }
+  .times .rem {
+    transform-origin: right center;
+  }
+  .scrub.active .el,
+  .scrub.active .rem {
+    transform: translateY(4px) scale(1.18);
     color: var(--label);
   }
-  .transport :global(.tb.play) {
-    width: 84px;
-    height: 84px;
+  .src {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--label) 10%, transparent);
+    color: var(--label-2);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    letter-spacing: 0.01em;
+    transition: opacity var(--dur-fast) var(--ease-out);
   }
-  .transport :global(.tb[aria-disabled='true']),
-  .transport :global(.tb:disabled) {
-    color: var(--label-4);
-  }
-  .pp {
-    display: grid;
-    animation: pop 260ms var(--spring-bouncy) both;
-  }
-  @keyframes pop {
-    from {
-      transform: scale(0.6);
-      opacity: 0;
-    }
+  .scrub.active .src {
+    opacity: 0;
   }
 
+  /* ---- transport: times → glyph tops ≈ 20pt (play glyph sits 14px inside its 76px circle) */
+  .player :global(.transport) {
+    margin-top: 6px;
+  }
+
+  /* ---- volume: transport glyph bottoms → volume line ≈ 24pt */
   .vol {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
-    min-height: 44px;
+    gap: 4px;
+    margin-top: 0;
   }
-  .vol :global(.mute) {
+  .vol :global(.vi) {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 44px;
+    color: var(--label-3);
+    transition:
+      transform var(--dur-spring-bouncy) var(--spring-bouncy),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .vol :global(.vi:first-child) {
+    margin-left: -6px;
+    justify-content: start;
+  }
+  .vol .end {
+    margin-right: -6px;
+    justify-content: end;
+  }
+  .vol.active :global(.vi:first-child) {
+    transform: translateX(-3px) scale(1.12);
+    color: var(--label);
+  }
+  .vol.active .end {
+    transform: translateX(3px) scale(1.12);
+    color: var(--label);
+  }
+  .vol.muted :global(.vi:first-child) {
+    color: var(--bad);
+  }
+  .vol :global(.vs) {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* ---- bottom bar: lyrics · shuffle · AirPlay + device · repeat · queue */
+  .bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr minmax(0, 1.8fr) 1fr 1fr;
+    align-items: start;
+    justify-items: center;
+    margin-top: var(--sp-3);
+  }
+  .bar :global(.bb) {
     display: grid;
     place-items: center;
     width: 44px;
     height: 44px;
-    margin-left: -10px;
-    border-radius: 50%;
+    border-radius: 12px;
     color: var(--label-2);
+    transition:
+      background-color var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
   }
-  .vol.muted :global(.mute) {
-    color: var(--bad);
+  .bar :global(.bb.on) {
+    color: var(--label);
+    background: color-mix(in srgb, var(--label) 14%, transparent);
   }
-  .vs {
-    flex: 1;
-    min-width: 0;
-  }
-  .vp {
-    width: 48px;
-    text-align: right;
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--label-3);
-  }
-
-  .out-row {
-    display: flex;
-    justify-content: center;
-    margin-top: calc(-1 * var(--sp-3));
-  }
-  .out-row :global(.out) {
-    display: inline-flex;
+  .bar :global(.out) {
+    display: flex !important;
+    flex-direction: column;
     align-items: center;
-    gap: 7px;
+    gap: 3px;
     min-height: 44px;
     max-width: 100%;
-    padding: 0 16px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
+    padding: 9px 10px 4px;
+    border-radius: 12px;
+    color: var(--label-2);
+  }
+  .oi {
+    display: grid;
     color: var(--accent);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
   }
   .on {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .mix {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    padding: 10px var(--sp-2) 8px var(--sp-4);
-    position: relative;
-  }
-  .mix + .mix::before {
-    content: '';
-    position: absolute;
-    left: calc(var(--sp-4) + 30px + var(--sp-3));
-    right: 0;
-    top: 0;
-    height: 0.5px;
-    background: var(--separator);
-  }
-  .chip {
-    flex: none;
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    display: grid;
-    place-items: center;
-    color: #fff;
-    background: var(--c);
-  }
-  .tint-good {
-    --c: var(--good);
-  }
-  .tint-cool {
-    --c: var(--cool);
-  }
-  .tint-accent {
-    --c: var(--accent);
-  }
-  .tint-warn {
-    --c: var(--warn);
-  }
-  .tint-bad {
-    --c: var(--bad);
-  }
-  .tint-neutral {
-    --c: var(--label-3);
-  }
-  .mix-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .mix-top {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--sp-2);
-  }
-  .mix-name {
-    font-size: var(--fs-subhead);
+    max-width: 100%;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
     color: var(--label);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .mix-val {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
+
+  .love {
+    display: flex;
+    justify-content: center;
+    margin-top: var(--sp-3);
   }
-  .mix.muted .mix-name,
-  .mix.muted .chip {
-    opacity: 0.55;
-  }
-  .mix :global(.mix-mute) {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
-    border-radius: 50%;
+  .love :global(.heart) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 7px;
+    min-height: 36px;
+    padding: 0 14px 0 12px;
+    border-radius: var(--r-pill);
     color: var(--label-2);
+    background: color-mix(in srgb, var(--label) 9%, transparent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    transition:
+      color var(--dur-ui) var(--ease-out),
+      background-color var(--dur-ui) var(--ease-out);
   }
-  .mix.muted :global(.mix-mute) {
+  .love :global(.heart.on) {
     color: var(--bad);
+  }
+  :global(.heart.on) span:last-child {
+    color: var(--label);
+  }
+  .hg {
+    display: grid;
+    animation: heart-pop 460ms var(--spring-bouncy) both;
+  }
+  @keyframes heart-pop {
+    0% {
+      transform: scale(0.6);
+    }
+    55% {
+      transform: scale(1.22);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .lower {
+    margin-top: var(--sp-8);
   }
 
   .empty {
     padding: var(--sp-8) 0 var(--sp-4);
   }
-  .hint {
-    margin: var(--sp-3) var(--sp-4) 0;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .link {
-    color: var(--accent);
-    font: inherit;
-    padding: 0;
-    background: none;
-    border: 0;
-  }
 
+  :global([data-motion='reduce']) .hg,
+  :global([data-motion='reduce']) .backdrop,
+  :global([data-motion='reduce']) .title,
+  :global([data-motion='reduce']) .artist {
+    animation: none;
+  }
   @media (prefers-reduced-motion: reduce) {
-    .art,
-    .pp,
-    .wash {
-      transition: none;
+    .hg,
+    .backdrop,
+    .title,
+    .artist {
       animation: none;
+    }
+    .times .el,
+    .times .rem {
+      transition: color var(--dur-fast) linear;
     }
   }
 </style>

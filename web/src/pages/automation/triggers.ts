@@ -1,25 +1,88 @@
 // Trigger + condition model for the builder. The server speaks a small generic language
-// (schedule | metric{path,op,value} | event | power | manual); the builder exposes friendly kinds
-// (Time, Battery, Temperature, Miner, App opens, Idle, Network, Something happens) and maps both ways.
-// Anything that doesn't fit a friendly kind is kept verbatim as "Custom" so nothing is ever lost.
+// (schedule | metric{path,op,value,for_s} | event{topic,source,level,contains} | power | manual); the
+// builder exposes friendly kinds (Time, Every N minutes, Sunset, PC starts, App closes, Updates…) and
+// maps both ways. Anything that doesn't fit a friendly kind is kept verbatim as "Custom" so nothing
+// is ever lost.
+//
+// How each friendly kind is expressed with what the agent supports today (crates/ao-extras/src/automations.rs):
+//   time        schedule {time, weekdays}                      interval  schedule {cron: "*/N * * * *" | "0 */H * * *"}
+//   sun         metric weather.current.is_day == false|true    boot      metric system.uptime_s < 600 (fires at agent start)
+//   battery     metric system.battery.percent / power {on}     temp      metric system.gpu.0.temp_c / system.cpu.temp_c
+//   idle        metric system.idle_s >= N                      app       metric windows contains "<name>"
+//   app-close   event process contains "<exe> exited"          game      metric miner.rules.hold_reason contains "is running"
+//   miner       metric miner.state == …                        miner-perf metric miner.coins.0.hashrate_drop == true | miner.earnings.net_daily_usd < X
+//   network     metric vpn.connected / network.online / ssid   updates   metric packages.total_updates >= N
+//   event       event {topic, source, level, contains}         manual    manual
+// Kinds the agent can't express yet are listed with `unavailable` (shown greyed out, "Needs agent update").
 
 import type { AutomationCondition, AutomationInput, AutomationTrigger, CompareOp, Weekday } from '$lib/types/extras';
 import type { AutomationDraft } from '$lib/types/ai';
 import type { IconName } from '$lib/ui/icons';
 import { cap } from './catalog';
+import { humanReason } from './reasons';
 
-export type TriggerKind = 'time' | 'battery' | 'temp' | 'miner' | 'app' | 'idle' | 'network' | 'event' | 'manual' | 'custom';
+export type TriggerKind =
+  | 'time'
+  | 'interval'
+  | 'sun'
+  | 'tou'
+  | 'boot'
+  | 'wake'
+  | 'battery'
+  | 'temp'
+  | 'idle'
+  | 'app'
+  | 'app-close'
+  | 'game'
+  | 'fullscreen'
+  | 'miner'
+  | 'miner-perf'
+  | 'network'
+  | 'geofence'
+  | 'webhook'
+  | 'updates'
+  | 'event'
+  | 'motion'
+  | 'manual'
+  | 'custom';
 
-export const TRIGGER_KINDS: { kind: Exclude<TriggerKind, 'custom'>; title: string; hint: string; icon: IconName; tint: 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral' }[] = [
-  { kind: 'time', title: 'Time of Day', hint: 'At a set time, on chosen days', icon: 'clock', tint: 'warn' },
-  { kind: 'battery', title: 'Battery', hint: 'Level or plugged in/out', icon: 'battery', tint: 'good' },
-  { kind: 'temp', title: 'Temperature', hint: 'GPU or CPU gets hot', icon: 'thermometer', tint: 'bad' },
-  { kind: 'miner', title: 'Miner', hint: 'Starts, stops or errors', icon: 'miner', tint: 'good' },
-  { kind: 'app', title: 'App Opens', hint: 'When a program starts', icon: 'apps', tint: 'cool' },
-  { kind: 'idle', title: 'Idle', hint: 'Nobody uses the PC for a while', icon: 'moon', tint: 'accent' },
-  { kind: 'network', title: 'Network', hint: 'Wi-Fi, VPN or internet changes', icon: 'wifi', tint: 'cool' },
-  { kind: 'event', title: 'Something Happens', hint: 'Updates finish, alerts…', icon: 'bell', tint: 'bad' },
-  { kind: 'manual', title: 'Only When I Run It', hint: 'No automatic trigger', icon: 'hand', tint: 'neutral' },
+type Tint = 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
+export interface TriggerKindMeta {
+  kind: Exclude<TriggerKind, 'custom'>;
+  title: string;
+  hint: string;
+  icon: IconName;
+  tint: Tint;
+  section: string;
+  /** Can't be expressed by the agent yet: shown greyed out with this note. */
+  unavailable?: string;
+}
+
+export const TRIGGER_SECTIONS = ['Time', 'This PC', 'Apps & Games', 'Miner', 'Network & Location', 'Events', 'Manual'] as const;
+
+export const TRIGGER_KINDS: TriggerKindMeta[] = [
+  { kind: 'time', title: 'Time of Day', hint: 'At a set time, on chosen days', icon: 'clock', tint: 'warn', section: 'Time' },
+  { kind: 'interval', title: 'Every Few Minutes', hint: 'Repeats on an interval', icon: 'refresh', tint: 'warn', section: 'Time' },
+  { kind: 'sun', title: 'Sunrise or Sunset', hint: 'From your local weather', icon: 'sunset', tint: 'warn', section: 'Time' },
+  { kind: 'tou', title: 'Off-Peak Electricity', hint: 'When your cheap-rate window starts', icon: 'bolt', tint: 'warn', section: 'Time' },
+  { kind: 'boot', title: 'PC Starts Up', hint: 'Shortly after boot', icon: 'power', tint: 'neutral', section: 'This PC' },
+  { kind: 'wake', title: 'PC Wakes, Sleeps or Signs In', hint: 'Power and sign-in events', icon: 'sleep', tint: 'neutral', section: 'This PC', unavailable: 'Needs agent update' },
+  { kind: 'idle', title: 'Idle', hint: 'Nobody uses the PC for a while', icon: 'moon', tint: 'accent', section: 'This PC' },
+  { kind: 'battery', title: 'Battery', hint: 'Level or plugged in/out', icon: 'battery', tint: 'good', section: 'This PC' },
+  { kind: 'temp', title: 'Temperature', hint: 'GPU or CPU gets hot', icon: 'thermometer', tint: 'bad', section: 'This PC' },
+  { kind: 'app', title: 'App Opens', hint: 'When a program starts', icon: 'apps', tint: 'cool', section: 'Apps & Games' },
+  { kind: 'app-close', title: 'App Closes', hint: 'When a program exits', icon: 'window', tint: 'cool', section: 'Apps & Games' },
+  { kind: 'game', title: 'A Game Starts', hint: 'Any game on the miner’s pause list', icon: 'gamepad', tint: 'cool', section: 'Apps & Games' },
+  { kind: 'fullscreen', title: 'Any Fullscreen Game', hint: 'Detects fullscreen apps', icon: 'screen', tint: 'cool', section: 'Apps & Games', unavailable: 'Needs agent update' },
+  { kind: 'miner', title: 'Miner', hint: 'Starts, stops or errors', icon: 'miner', tint: 'good', section: 'Miner' },
+  { kind: 'miner-perf', title: 'Hashrate or Profit Drops', hint: 'Mining stops paying off', icon: 'trending-down', tint: 'good', section: 'Miner' },
+  { kind: 'network', title: 'Network', hint: 'Wi-Fi, VPN or internet changes', icon: 'wifi', tint: 'cool', section: 'Network & Location' },
+  { kind: 'geofence', title: 'I Arrive or Leave', hint: 'Your phone’s location', icon: 'location', tint: 'cool', section: 'Network & Location', unavailable: 'Needs agent update' },
+  { kind: 'webhook', title: 'Web Request', hint: 'A URL you can call from anywhere', icon: 'link', tint: 'cool', section: 'Network & Location', unavailable: 'Needs agent update' },
+  { kind: 'updates', title: 'Updates Available', hint: 'When packages need updating', icon: 'package', tint: 'accent', section: 'Events' },
+  { kind: 'event', title: 'Something Happens', hint: 'Alerts, devices, VPN, apps…', icon: 'bell', tint: 'bad', section: 'Events' },
+  { kind: 'motion', title: 'Camera Sees Motion', hint: 'Motion or sound on the webcam', icon: 'video', tint: 'bad', section: 'Events', unavailable: 'Needs agent update' },
+  { kind: 'manual', title: 'Only When I Run It', hint: 'No automatic trigger', icon: 'hand', tint: 'neutral', section: 'Manual' },
 ];
 
 export const WEEKDAYS: { v: Weekday; s: string; l: string }[] = [
@@ -42,24 +105,126 @@ export const PATH = {
   ssid: 'network.ssid',
   online: 'network.online',
   vpn: 'vpn.connected',
+  uptime: 'system.uptime_s',
+  isDay: 'weather.current.is_day',
+  updates: 'packages.total_updates',
+  hashDrop: 'miner.coins.0.hashrate_drop',
+  profit: 'miner.earnings.net_daily_usd',
+  hold: 'miner.rules.hold_reason',
+  perf: 'perf.mode',
 };
 
-export const EVENT_PRESETS = [
-  { id: 'updates', title: 'Updates finish', topic: 'alert', source: 'packages', contains: 'finished' },
-  { id: 'updates-found', title: 'New updates are found', topic: 'alert', source: 'packages', contains: 'available' },
-  { id: 'miner-error', title: 'The miner reports an error', topic: 'alert', source: 'miner', level: 'error' },
-  { id: 'any-warning', title: 'Any warning alert', topic: 'alert', level: 'warning' },
-] as const;
+/** "PC starts up" = uptime under this many seconds (the agent also fires when it starts with the condition true). */
+export const BOOT_WINDOW_S = 600;
+
+// ---------------------------------------------------------------- event catalog
+
+export interface EventPreset {
+  id: string;
+  title: string;
+  group: string;
+  icon: IconName;
+  topic: string;
+  source?: string;
+  level?: string;
+  contains?: string;
+}
+
+/** Known events the agent publishes (hub topics `alert`, `timeline`, `process`), grouped for the picker. */
+export const EVENT_CATALOG: EventPreset[] = [
+  { id: 'updates', title: 'Updates finish', group: 'Updates', icon: 'package', topic: 'alert', source: 'packages', contains: 'finished' },
+  { id: 'updates-found', title: 'New updates are found', group: 'Updates', icon: 'package', topic: 'alert', source: 'packages', contains: 'available' },
+  { id: 'miner-error', title: 'The miner reports an error', group: 'Miner', icon: 'miner', topic: 'alert', source: 'miner', level: 'error' },
+  { id: 'miner-alert', title: 'Any miner alert', group: 'Miner', icon: 'miner', topic: 'alert', source: 'miner' },
+  { id: 'app-start', title: 'Any app starts', group: 'Apps', icon: 'apps', topic: 'process', contains: 'started' },
+  { id: 'app-exit', title: 'Any app quits', group: 'Apps', icon: 'window', topic: 'process', contains: 'exited' },
+  { id: 'vpn-on', title: 'VPN connects', group: 'Network & Devices', icon: 'vpn', topic: 'timeline', source: 'vpn', contains: 'VPN connected' },
+  { id: 'vpn-off', title: 'VPN disconnects', group: 'Network & Devices', icon: 'vpn', topic: 'timeline', source: 'vpn', contains: 'VPN disconnected' },
+  { id: 'bt-on', title: 'A Bluetooth device connects', group: 'Network & Devices', icon: 'bluetooth', topic: 'timeline', source: 'bluetooth', contains: ' connected' },
+  { id: 'bt-off', title: 'A Bluetooth device disconnects', group: 'Network & Devices', icon: 'bluetooth', topic: 'timeline', source: 'bluetooth', contains: 'disconnected' },
+  { id: 'speedtest', title: 'A speed test finishes', group: 'Network & Devices', icon: 'speedtest', topic: 'timeline', source: 'network', contains: 'Speed test' },
+  { id: 'camera-on', title: 'The camera turns on', group: 'Network & Devices', icon: 'camera', topic: 'timeline', source: 'camera', contains: 'Camera turned on' },
+  { id: 'agent-start', title: 'AlwaysOn starts on the PC', group: 'This PC', icon: 'power', topic: 'timeline', source: 'agent', contains: 'agent started' },
+  { id: 'awake-end', title: 'Keep awake ends', group: 'This PC', icon: 'sun', topic: 'timeline', source: 'power', contains: 'Keep awake expired' },
+  { id: 'auto-failed', title: 'An automation fails', group: 'Alerts', icon: 'automation', topic: 'alert', source: 'automations', level: 'error' },
+  { id: 'usage-alert', title: 'AI usage runs low', group: 'Alerts', icon: 'chart', topic: 'alert', source: 'usage' },
+  { id: 'any-warning', title: 'Any warning alert', group: 'Alerts', icon: 'warning', topic: 'alert', level: 'warning' },
+  { id: 'any-error', title: 'Any error alert', group: 'Alerts', icon: 'warning', topic: 'alert', level: 'error' },
+];
+/** @deprecated kept for older imports: use EVENT_CATALOG. */
+export const EVENT_PRESETS = EVENT_CATALOG;
+
+/** Friendly names + icons for timeline sources (used for "recent activity" event suggestions). */
+export const SOURCE_META: Record<string, { title: string; icon: IconName }> = {
+  miner: { title: 'Miner', icon: 'miner' },
+  power: { title: 'Power', icon: 'power' },
+  screen: { title: 'Screen', icon: 'screen' },
+  mic: { title: 'Microphone', icon: 'mic' },
+  ai: { title: 'AI', icon: 'sparkle' },
+  network: { title: 'Network', icon: 'network' },
+  camera: { title: 'Camera', icon: 'camera' },
+  vpn: { title: 'VPN', icon: 'vpn' },
+  perf: { title: 'Performance', icon: 'gauge' },
+  packages: { title: 'Updates', icon: 'package' },
+  automations: { title: 'Automations', icon: 'automation' },
+  processes: { title: 'Processes', icon: 'activity' },
+  desktop: { title: 'Desktop', icon: 'laptop' },
+  clipboard: { title: 'Clipboard', icon: 'clipboard' },
+  bluetooth: { title: 'Bluetooth', icon: 'bluetooth' },
+  auth: { title: 'Sign-in', icon: 'shield' },
+  shortcuts: { title: 'Shortcuts', icon: 'shortcut' },
+  shell: { title: 'Terminal', icon: 'terminal' },
+  files: { title: 'Files', icon: 'folder' },
+  windows: { title: 'Windows', icon: 'window' },
+  usage: { title: 'AI usage', icon: 'chart' },
+  audio: { title: 'Audio', icon: 'volume' },
+  apps: { title: 'Apps', icon: 'apps' },
+  alerts: { title: 'Alerts', icon: 'bell' },
+  agent: { title: 'AlwaysOn', icon: 'power' },
+};
+
+type EventLike = { topic: string; source?: string; level?: string; contains?: string };
+export function matchEvent(t: EventLike): EventPreset | undefined {
+  const eq = (a?: string, b?: string) => (a || undefined) === (b || undefined);
+  return EVENT_CATALOG.find((e) => e.topic === t.topic && eq(e.source, t.source) && eq(e.contains, t.contains) && eq(e.level, t.level));
+}
+
+/** Process event pattern for "<exe> exited". */
+export const exitPattern = (exe: string) => `${exe.trim()} exited`;
+export const exitExe = (contains?: string) => (contains ?? '').replace(/\s*exited$/i, '').trim();
+
+// ---------------------------------------------------------------- kinds
+
+/** "*\/15 * * * *" → 15, "0 *\/2 * * *" → 120, "0 * * * *" → 60. */
+export function cronInterval(cron: string | undefined): number | null {
+  const f = (cron ?? '').trim().split(/\s+/);
+  if (f.length !== 5 || f[2] !== '*' || f[3] !== '*' || f[4] !== '*') return null;
+  const m = /^\*\/(\d+)$/.exec(f[0]);
+  if (m && f[1] === '*') return Number(m[1]);
+  if (f[0] === '0' && f[1] === '*') return 60;
+  const h = /^\*\/(\d+)$/.exec(f[1]);
+  if (h && /^\d+$/.test(f[0])) return Number(h[1]) * 60;
+  return null;
+}
+export function intervalCron(min: number): string {
+  const m = Math.max(1, Math.round(min));
+  if (m < 60) return `*/${m} * * * *`;
+  const h = Math.max(1, Math.round(m / 60));
+  return h === 1 ? '0 * * * *' : `0 */${h} * * *`;
+}
+
+const isFalse = (v: unknown) => v === false || v === 'false' || v === 0;
 
 export function kindOf(t: AutomationTrigger): TriggerKind {
   switch (t.type) {
     case 'schedule':
-      return 'time';
+      return t.cron && cronInterval(t.cron) !== null ? 'interval' : 'time';
     case 'power':
       return 'battery';
     case 'manual':
       return 'manual';
     case 'event':
+      if (t.topic === 'process' && !t.source && /\S\s*exited$/i.test(t.contains ?? '') && exitExe(t.contains)) return 'app-close';
       return 'event';
     case 'metric':
       if (t.path === PATH.battery) return 'battery';
@@ -68,6 +233,11 @@ export function kindOf(t: AutomationTrigger): TriggerKind {
       if (t.path === PATH.windows && t.op === 'contains') return 'app';
       if (t.path === PATH.idle) return 'idle';
       if (t.path === PATH.ssid || t.path === PATH.online || t.path === PATH.vpn) return 'network';
+      if (t.path === PATH.isDay && (t.op === '==' || t.op === '!=')) return 'sun';
+      if (t.path === PATH.uptime && t.op.startsWith('<')) return 'boot';
+      if (t.path === PATH.updates && t.op.startsWith('>')) return 'updates';
+      if (t.path === PATH.hold && t.op === 'contains') return 'game';
+      if (t.path === PATH.hashDrop || t.path === PATH.profit) return 'miner-perf';
       return 'custom';
   }
 }
@@ -76,18 +246,34 @@ export function defaultTrigger(kind: TriggerKind): AutomationTrigger {
   switch (kind) {
     case 'time':
       return { type: 'schedule', time: '23:00', weekdays: [] };
+    case 'tou':
+      return { type: 'schedule', time: '23:00', weekdays: [] };
+    case 'interval':
+      return { type: 'schedule', cron: intervalCron(15) };
+    case 'sun':
+      return { type: 'metric', path: PATH.isDay, op: '==', value: false, for_s: 0 };
+    case 'boot':
+      return { type: 'metric', path: PATH.uptime, op: '<', value: BOOT_WINDOW_S, for_s: 0 };
     case 'battery':
       return { type: 'metric', path: PATH.battery, op: '<=', value: 20, for_s: 0 };
     case 'temp':
       return { type: 'metric', path: PATH.gpuTemp, op: '>', value: 80, for_s: 60 };
     case 'miner':
       return { type: 'metric', path: PATH.miner, op: '==', value: 'stopped', for_s: 0 };
+    case 'miner-perf':
+      return { type: 'metric', path: PATH.hashDrop, op: '==', value: true, for_s: 300 };
     case 'app':
       return { type: 'metric', path: PATH.windows, op: 'contains', value: 'steam', for_s: 0 };
+    case 'app-close':
+      return { type: 'event', topic: 'process', contains: exitPattern('steam.exe') };
+    case 'game':
+      return { type: 'metric', path: PATH.hold, op: 'contains', value: 'is running', for_s: 0 };
     case 'idle':
       return { type: 'metric', path: PATH.idle, op: '>=', value: 900, for_s: 0 };
     case 'network':
       return { type: 'metric', path: PATH.vpn, op: '==', value: false, for_s: 0 };
+    case 'updates':
+      return { type: 'metric', path: PATH.updates, op: '>=', value: 5, for_s: 0 };
     case 'event':
       return { type: 'event', topic: 'alert', source: 'packages', contains: 'finished' };
     case 'manual':
@@ -129,6 +315,14 @@ export function daysText(days: Weekday[] | undefined) {
 
 const SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DOW = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/** 15 → "15 minutes", 60 → "hour", 120 → "2 hours". */
+export function everyText(min: number) {
+  if (min < 60) return `${min} minutes`;
+  const h = Math.round(min / 60);
+  return h === 1 ? 'hour' : `${h} hours`;
+}
+
 /** Plain-English for the common 5-field crons ("0 3 * * sun" → "Sundays at 3:00 AM"). */
 export function cronText(cron: string) {
   const f = cron.trim().split(/\s+/);
@@ -144,9 +338,8 @@ export function cronText(cron: string) {
     });
     return `${cap(daysText(days as Weekday[]).replace(/^on /, ''))} at ${at}`;
   }
-  if (mi === '0' && h === '*') return 'Every hour';
-  const ev = /^\*\/(\d+)$/.exec(mi);
-  if (ev && h === '*') return `Every ${ev[1]} minutes`;
+  const every = cronInterval(cron);
+  if (every !== null) return `Every ${everyText(every)}`;
   return `Cron ${cron}`;
 }
 
@@ -180,9 +373,15 @@ export function cronToSimple(cron: string): { time: string; weekdays: Weekday[] 
 const opWord: Record<CompareOp, string> = { '>': 'above', '>=': 'at or above', '<': 'below', '<=': 'at or below', '==': 'is', '!=': 'is not', contains: 'contains' };
 const MINER_WORD: Record<string, string> = { mining: 'starts mining', stopped: 'stops', paused: 'pauses', error: 'hits an error', retrying: 'starts retrying' };
 
+/** 0 → '', 45 → ' for 45 s', 300 → ' for 5 min', 5400 → ' for 1.5 hr'. */
+export function durText(s: number) {
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return s % 60 === 0 ? `${s / 60} min` : `${Math.floor(s / 60)} min ${s % 60} s`;
+  const h = s / 3600;
+  return `${Number.isInteger(h) ? h : h.toFixed(1)} hr`;
+}
 function forText(s?: number) {
-  if (!s) return '';
-  return s % 60 === 0 ? ` for ${s / 60} min` : ` for ${s}s`;
+  return s ? ` for ${durText(s)}` : '';
 }
 
 export function triggerText(t: AutomationTrigger): string {
@@ -195,9 +394,11 @@ export function triggerText(t: AutomationTrigger): string {
     case 'manual':
       return 'Only when run manually';
     case 'event': {
-      const p = EVENT_PRESETS.find((e) => e.topic === t.topic && (e as { source?: string }).source === t.source && (e as { contains?: string }).contains === t.contains && (e as { level?: string }).level === t.level);
-      if (p) return `When ${p.title.toLowerCase()}`;
-      return `When ${t.source ?? t.topic} ${t.contains ? `mentions “${t.contains}”` : t.level ? `sends a ${t.level}` : 'posts an event'}`;
+      if (kindOf(t) === 'app-close') return `When ${appName(exitExe(t.contains))} closes`;
+      const p = matchEvent(t);
+      if (p) return `When ${p.title[0].toLowerCase()}${p.title.slice(1)}`;
+      const who = t.source ? (SOURCE_META[t.source]?.title ?? t.source) : t.topic;
+      return `When ${who} ${t.contains ? `mentions “${t.contains.trim()}”` : t.level ? `sends a ${t.level}` : 'posts an event'}`;
     }
     case 'metric': {
       const v = t.value;
@@ -206,9 +407,15 @@ export function triggerText(t: AutomationTrigger): string {
       if (t.path === PATH.miner) return `When the miner ${t.op === '!=' ? `leaves “${v}”` : (MINER_WORD[String(v)] ?? `is ${v}`)}`;
       if (t.path === PATH.windows) return `When ${appName(String(v))} opens`;
       if (t.path === PATH.idle) return `When idle for ${Math.round(Number(v) / 60)} min`;
-      if (t.path === PATH.vpn) return v === false || v === 'false' ? 'When the VPN disconnects' : 'When the VPN connects';
-      if (t.path === PATH.online) return v === false || v === 'false' ? 'When the internet goes down' : 'When the internet comes back';
+      if (t.path === PATH.vpn) return isFalse(v) ? 'When the VPN disconnects' : 'When the VPN connects';
+      if (t.path === PATH.online) return isFalse(v) ? 'When the internet goes down' : 'When the internet comes back';
       if (t.path === PATH.ssid) return `When Wi-Fi ${t.op === '!=' ? 'leaves' : 'joins'} “${v}”`;
+      if (t.path === PATH.isDay) return (t.op === '!=') !== isFalse(v) ? 'At sunset' : 'At sunrise';
+      if (t.path === PATH.uptime) return 'When the PC starts up';
+      if (t.path === PATH.updates) return `When ${v} or more updates are waiting`;
+      if (t.path === PATH.hold) return 'When a game starts';
+      if (t.path === PATH.hashDrop) return `When the hashrate drops${forText(t.for_s)}`;
+      if (t.path === PATH.profit) return `When mining profit falls below $${Number(v).toFixed(2)}/day${forText(t.for_s)}`;
       return `When ${t.path} ${opWord[t.op]} ${JSON.stringify(v)}${forText(t.for_s)}`;
     }
   }
@@ -219,30 +426,52 @@ export function appName(v: string) {
   return s ? s[0].toUpperCase() + s.slice(1) : 'an app';
 }
 
+const PERF_WORD: Record<string, string> = { silent: 'Silent', balanced: 'Balanced', turbo: 'Turbo' };
+
 export function conditionText(c: AutomationCondition): string {
   switch (c.type) {
     case 'time':
       return `Between ${hm(c.from)} and ${hm(c.to)}${c.weekdays?.length ? ` ${daysText(c.weekdays)}` : ''}`;
     case 'power':
-      return c.on === 'battery' ? 'On battery' : c.on === 'plugged' ? 'Plugged in' : 'Any power source';
+      return c.on === 'battery' ? 'On battery' : c.on === 'plugged' ? 'On AC power' : 'Any power source';
     case 'metric': {
       if (c.path === PATH.miner) return `Miner ${c.op === '!=' ? 'is not' : 'is'} ${c.value}`;
       if (c.path === PATH.battery) return `Battery ${opWord[c.op]} ${c.value}%`;
-      if (c.path === PATH.windows) return `${appName(String(c.value))} is open`;
-      if (c.path === PATH.vpn) return c.value === true ? 'VPN is connected' : 'VPN is off';
-      if (c.path === 'perf.mode') return `Performance mode is ${c.value}`;
+      if (c.path === PATH.windows) return c.op === 'contains' ? `${appName(String(c.value))} is open` : `Windows ${opWord[c.op]} ${JSON.stringify(c.value)}`;
+      if (c.path === PATH.vpn) return isFalse(c.value) !== (c.op === '!=') ? 'VPN is off' : 'VPN is connected';
+      if (c.path === PATH.online) return isFalse(c.value) ? 'Internet is down' : 'Internet is up';
+      if (c.path === PATH.perf) return `Performance mode ${c.op === '!=' ? 'is not' : 'is'} ${PERF_WORD[String(c.value)] ?? c.value}`;
+      if (c.path === PATH.idle) return c.op.startsWith('<') ? `Someone used the PC in the last ${Math.round(Number(c.value) / 60)} min` : `Away for ${Math.round(Number(c.value) / 60)} min or more`;
+      if (c.path === PATH.hold) return 'A game is running';
+      if (c.path === PATH.ssid) return `On Wi-Fi “${c.value}”`;
       return `${c.path} ${opWord[c.op]} ${JSON.stringify(c.value)}`;
     }
   }
 }
 
-export const CONDITION_PRESETS: { id: string; title: string; icon: IconName; make: () => AutomationCondition }[] = [
-  { id: 'time', title: 'Between Times', icon: 'clock', make: () => ({ type: 'time', from: '22:00', to: '07:00' }) },
-  { id: 'battery', title: 'On Battery', icon: 'battery', make: () => ({ type: 'power', on: 'battery' }) },
-  { id: 'plugged', title: 'Plugged In', icon: 'battery-charging', make: () => ({ type: 'power', on: 'plugged' }) },
-  { id: 'mining', title: 'Miner Is Mining', icon: 'miner', make: () => ({ type: 'metric', path: PATH.miner, op: '==', value: 'mining' }) },
-  { id: 'battery-above', title: 'Battery Above…', icon: 'gauge', make: () => ({ type: 'metric', path: PATH.battery, op: '>', value: 50 }) },
-  { id: 'vpn', title: 'VPN Is Connected', icon: 'vpn', make: () => ({ type: 'metric', path: PATH.vpn, op: '==', value: true }) },
+export interface ConditionPreset {
+  id: string;
+  title: string;
+  icon: IconName;
+  tint: Tint;
+  section: string;
+  make: () => AutomationCondition;
+}
+
+export const CONDITION_PRESETS: ConditionPreset[] = [
+  { id: 'time', title: 'Time Is Between', icon: 'clock', tint: 'warn', section: 'Time', make: () => ({ type: 'time', from: '22:00', to: '07:00' }) },
+  { id: 'offpeak', title: 'During Off-Peak Hours', icon: 'bolt', tint: 'warn', section: 'Time', make: () => ({ type: 'time', from: '23:00', to: '07:00' }) },
+  { id: 'away', title: 'I’m Away (PC Idle)', icon: 'moon', tint: 'accent', section: 'Me', make: () => ({ type: 'metric', path: PATH.idle, op: '>=', value: 600 }) },
+  { id: 'here', title: 'I’m Using the PC', icon: 'user', tint: 'accent', section: 'Me', make: () => ({ type: 'metric', path: PATH.idle, op: '<', value: 300 }) },
+  { id: 'plugged', title: 'On AC Power', icon: 'battery-charging', tint: 'good', section: 'Power', make: () => ({ type: 'power', on: 'plugged' }) },
+  { id: 'battery', title: 'On Battery', icon: 'battery', tint: 'good', section: 'Power', make: () => ({ type: 'power', on: 'battery' }) },
+  { id: 'battery-above', title: 'Battery Is Above…', icon: 'gauge', tint: 'good', section: 'Power', make: () => ({ type: 'metric', path: PATH.battery, op: '>', value: 50 }) },
+  { id: 'perf', title: 'Performance Mode Is…', icon: 'gauge', tint: 'warn', section: 'Power', make: () => ({ type: 'metric', path: PATH.perf, op: '==', value: 'turbo' }) },
+  { id: 'game', title: 'A Game Is Running', icon: 'gamepad', tint: 'cool', section: 'Apps', make: () => ({ type: 'metric', path: PATH.hold, op: 'contains', value: 'is running' }) },
+  { id: 'app', title: 'An App Is Open', icon: 'apps', tint: 'cool', section: 'Apps', make: () => ({ type: 'metric', path: PATH.windows, op: 'contains', value: 'steam' }) },
+  { id: 'mining', title: 'Miner Is Running', icon: 'miner', tint: 'good', section: 'Miner & Network', make: () => ({ type: 'metric', path: PATH.miner, op: '==', value: 'mining' }) },
+  { id: 'vpn', title: 'VPN Is Connected', icon: 'vpn', tint: 'cool', section: 'Miner & Network', make: () => ({ type: 'metric', path: PATH.vpn, op: '==', value: true }) },
+  { id: 'online', title: 'Internet Is Up', icon: 'wifi', tint: 'cool', section: 'Miner & Network', make: () => ({ type: 'metric', path: PATH.online, op: '==', value: true }) },
 ];
 
 // ---------------------------------------------------------------- AI drafts → native (mirrors normalize_draft in ao-extras)
@@ -285,45 +514,9 @@ export function fromDraft(d: AutomationDraft & Record<string, unknown>): Automat
   };
 }
 
-const FRIENDLY: [string, string][] = [
-  [PATH.gpuTemp, 'GPU temperature'],
-  [PATH.cpuTemp, 'CPU temperature'],
-  [PATH.battery, 'Battery'],
-  [PATH.miner, 'Miner'],
-  [PATH.idle, 'Idle time'],
-  [PATH.vpn, 'VPN'],
-  [PATH.online, 'Internet'],
-  [PATH.ssid, 'Wi-Fi'],
-  [PATH.windows, 'Open windows'],
-];
-
-/** Server run reasons ("run manually", "schedule (23:00)", "system.gpu.0.temp_c = 87 > 85 for 60s") → friendly. */
+/** Server run reasons → friendly (delegates to reasons.ts; export name kept for older callers). */
 export function reasonText(r: string): string {
-  const s = (r ?? '').trim();
-  if (/^(run manually|manual( run)?)$/i.test(s)) return 'You ran it';
-  if (/^run by action$/i.test(s)) return 'Started by a shortcut or the assistant';
-  const sch = /^schedule \((.+)\)$/i.exec(s);
-  if (sch) return `Scheduled · ${/^\d\d?:\d\d$/.test(sch[1]) ? hm(sch[1]) : cronText(sch[1])}`;
-  const ev = /^(\w+) event(?:: (.+))?$/.exec(s);
-  if (ev) return ev[2] ? `${cap(ev[1])}: ${ev[2]}` : `${cap(ev[1])} event`;
-  let out = s;
-  if (out.startsWith(`${PATH.windows} `)) {
-    const w = /contains (\S+)/.exec(out);
-    if (w) return `${appName(w[1])} opened`;
-  }
-  for (const [p, f] of FRIENDLY) out = out.replace(p, f);
-  // "GPU temperature = 87 > 85 for 60s" → "GPU temperature was 87°C (> 85 for 60s)"
-  const m = /^(.+?) = (\S+) ([<>=!]=?|contains) (\S+)(.*)$/.exec(out);
-  if (m) {
-    const unit = /temp/i.test(m[1]) ? '°C' : /battery/i.test(m[1]) ? '%' : '';
-    const OPW: Record<string, string> = { '>': 'above', '>=': 'at or above', '<': 'below', '<=': 'at or below', '==': 'is', '=': 'is', '!=': 'not', contains: 'contains' };
-    const tail = m[5].replace(/for (\d+)s\b/, (_x, n: string) => {
-      const sec = Number(n);
-      return sec >= 60 && sec % 60 === 0 ? `for ${sec / 60} min` : `for ${sec}s`;
-    });
-    return `${m[1]} was ${m[2]}${unit} (${OPW[m[3]] ?? m[3]} ${m[4]}${unit}${tail})`;
-  }
-  return cap(out);
+  return humanReason(r);
 }
 
 export function blankAutomation(): AutomationInput {

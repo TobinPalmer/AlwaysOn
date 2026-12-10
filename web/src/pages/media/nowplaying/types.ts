@@ -1,0 +1,48 @@
+// Now Playing: client-side shapes for the parts of the media/audio API the page uses.
+// Fields marked "extension" aren't in the agent yet (see the backend-gap notes in the report).
+
+import type { AudioSession, AudioState, MediaState } from '$lib/types/desktop';
+
+export type RepeatMode = 'off' | 'all' | 'one';
+
+/** `media` topic + optional library extensions (extension: shuffle/repeat/liked/has_lyrics). */
+export type NowPlaying = MediaState & {
+  shuffle?: boolean;
+  repeat?: RepeatMode;
+  liked?: boolean;
+  has_lyrics?: boolean;
+};
+
+/** Per-app audio session (`audio.sessions`, POST /audio/session). */
+export type Session = AudioSession;
+
+export type Audio = AudioState;
+
+/** GET /media/queue (extension) */
+export interface QueueItem {
+  title: string;
+  artist: string;
+  album?: string;
+  duration_s?: number;
+  artwork_url?: string | null;
+}
+export interface Queue {
+  /** "Playing from …" (playlist / album name) */
+  context?: string | null;
+  items: QueueItem[];
+  /** suggestions that play once the queue runs out */
+  autoplay?: QueueItem[];
+}
+
+/** GET /media/lyrics (extension); 404 when the track has none */
+export interface Lyrics {
+  synced: boolean;
+  lines: { t_s: number; text: string }[];
+}
+
+/** GET/PUT /audio/auto-switch (extension) */
+export interface AutoSwitch {
+  rules: { id: string; name: string; enabled: boolean }[];
+  /** ask on the phone instead of switching silently */
+  ask: boolean;
+}

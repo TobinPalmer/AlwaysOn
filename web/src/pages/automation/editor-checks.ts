@@ -1,0 +1,240 @@
+// Instant, local intelligence for the automation editor (no network):
+//   suggestName(draft)            "Every night at 11 PM → Silent mode" (placeholder + auto value when the name is empty)
+//   semanticHints(draft)          "Silent mode lowers fan speed… intended for “Cool down a hot GPU”?" + one-tap fixes
+//   findConflicts(draft, others)  another enabled automation sets the opposite perf mode / miner state at an
+//                                 overlapping time or trigger
+//   (failure fixes live in diagnose.ts, shared with Run Detail)
+// Fixes mutate the draft in place; the user still taps Save.
+
+import type { ActionSpec } from '$lib/types/core';
+import type { ActionStep, Automation, AutomationCondition, AutomationInput, AutomationTrigger, Weekday } from '$lib/types/extras';
+import type { IconName } from '$lib/ui/icons';
+import { stepTitle } from './catalog';
+import { PATH, appName, cronText, cronToSimple, daysText, triggerText } from './triggers';
+
+export type Draft = AutomationInput & { icon?: string; color?: string; match?: 'all' | 'any' };
+
+export interface DraftFix {
+  id: string;
+  label: string;
+  icon: IconName;
+  /** the edit needs "Allow Protected Actions" (e.g. a shell step) */
+  protected?: boolean;
+  /** mutate the draft; returns the index of the step to highlight (if any) */
+  apply: (d: Draft) => number | void;
+}
+
+export interface Hint {
+  id: string;
+  text: string;
+  fixes: DraftFix[];
+}
+
+export interface Conflict {
+  id: string;
+  other: Automation;
+  /** "Silent at 11 PM" */
+  theirs: string;
+  /** "Both run at 11 PM, so whichever runs last wins." */
+  why: string;
+}
+
+// ---------------------------------------------------------------- helpers
+
+const modeOf = (steps: ActionStep[]) => {
+  const s = [...steps].reverse().find((x) => x.action === 'perf.set_mode');
+  return s ? String(s.args?.mode ?? 'silent') : null;
+};
+const minerOf = (steps: ActionStep[]): 'run' | 'stop' | null => {
+  const s = [...steps].reverse().find((x) => /^miner\.(pause|stop|resume|start)$/.test(x.action));
+  if (!s) return null;
+  return /pause|stop/.test(s.action) ? 'stop' : 'run';
+};
+const MODE = (m: string) => m[0].toUpperCase() + m.slice(1);
+
+function hmShort(h: number, m: number) {
+  const d = new Date();
+  d.setHours(h, m, 0, 0);
+  return d.toLocaleTimeString(undefined, m ? { hour: 'numeric', minute: '2-digit' } : { hour: 'numeric' });
+}
+
+/** A schedule trigger reduced to a single time of day + days, when it is one. */
+function simpleTime(t: AutomationTrigger): { min: number; days: Weekday[] } | null {
+  if (t.type !== 'schedule') return null;
+  const s = t.cron ? cronToSimple(t.cron) : { time: t.time ?? '', weekdays: t.weekdays ?? [] };
+  if (!s) return null;
+  const [h, m] = s.time.split(':').map(Number);
+  if (!Number.isFinite(h)) return null;
+  return { min: h * 60 + (m || 0), days: s.weekdays };
+}
+
+const ALL_DAYS: Weekday[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const daysOverlap = (a: Weekday[], b: Weekday[]) => {
+  const A = new Set(a.length ? a : ALL_DAYS);
+  return (b.length ? b : ALL_DAYS).some((d) => A.has(d));
+};
+
+const goalOf = (d: { name: string; description?: string }) => `${d.name} ${d.description ?? ''}`.toLowerCase();
+const isTemp = (t: AutomationTrigger) => t.type === 'metric' && (t.path === PATH.gpuTemp || t.path === PATH.cpuTemp) && /^>/.test(t.op);
+const isApp = (t: AutomationTrigger) => t.type === 'metric' && t.path === PATH.windows;
+const isGameApp = (t: AutomationTrigger) => isApp(t) && /steam|game|epic|battle|riot|xbox|valorant|cs2|dota|fortnite|minecraft/i.test(String((t as { value: unknown }).value));
+const isLowBattery = (t: AutomationTrigger) => (t.type === 'metric' && t.path === PATH.battery && t.op.startsWith('<')) || (t.type === 'power' && t.on === 'battery');
+
+/** "at 11 PM" / "when Steam opens" / "when GPU is above 85°C" */
+export function whenShort(t: AutomationTrigger): string {
+  const st = simpleTime(t);
+  if (st) return `at ${hmShort(Math.floor(st.min / 60), st.min % 60)}`;
+  if (t.type === 'manual') return 'when you run it';
+  const s = triggerText(t);
+  return s.startsWith('When ') ? 'when ' + s.slice(5).replace(/ for \d+ (min|s)$/, '') : s[0].toLowerCase() + s.slice(1);
+}
+
+// ---------------------------------------------------------------- name suggestion
+
+function triggerPhrase(t: AutomationTrigger): string {
+  const st = simpleTime(t);
+  if (st) {
+    const h = Math.floor(st.min / 60);
+    const at = hmShort(h, st.min % 60);
+    const days = st.days.length && st.days.length < 7 ? daysText(st.days) : '';
+    if (days === 'on weekdays') return `Weekdays at ${at}`;
+    if (days === 'on weekends') return `Weekends at ${at}`;
+    if (days) return `${days.replace(/^on /, '').replace(/^./, (c) => c.toUpperCase())} at ${at}`;
+    const part = h >= 20 || h < 4 ? 'night' : h < 12 ? 'morning' : h < 17 ? 'afternoon' : 'evening';
+    return `Every ${part} at ${at}`;
+  }
+  if (t.type === 'schedule' && t.cron) return cronText(t.cron);
+  if (t.type === 'manual') return '';
+  if (isApp(t)) return `${appName(String((t as { value: unknown }).value))} opens`;
+  const s = triggerText(t).replace(/^When /, '').replace(/ for \d+ (min|s)$/, '');
+  return s[0].toUpperCase() + s.slice(1);
+}
+
+export function suggestName(d: Draft, specs?: ActionSpec[]): string {
+  if (!d.actions.length) return '';
+  const act = stepTitle(d.actions[0], specs);
+  const more = d.actions.length > 1 ? ` +${d.actions.length - 1}` : '';
+  const trig = triggerPhrase(d.trigger);
+  return (trig ? `${trig} → ${act}${more}` : `${act}${more}`).slice(0, 60);
+}
+
+// ---------------------------------------------------------------- semantic hints
+
+function setMode(mode: string): DraftFix['apply'] {
+  return (d) => {
+    const i = d.actions.findIndex((s) => s.action === 'perf.set_mode');
+    if (i >= 0) d.actions[i] = { ...d.actions[i], args: { ...d.actions[i].args, mode } };
+    return i;
+  };
+}
+function addStep(step: ActionStep, at: 'start' | 'end' = 'start'): DraftFix['apply'] {
+  return (d) => {
+    if (d.actions.some((s) => s.action === step.action)) return;
+    if (at === 'start') d.actions.unshift(step);
+    else d.actions.push(step);
+    return at === 'start' ? 0 : d.actions.length - 1;
+  };
+}
+
+export function semanticHints(d: Draft): Hint[] {
+  const out: Hint[] = [];
+  const goal = goalOf(d);
+  const mode = modeOf(d.actions);
+  const miner = minerOf(d.actions);
+  const quoted = d.name.trim() ? `“${d.name.trim()}”` : 'this automation';
+  const coolGoal = /\b(cool|hot|heat|temp|thermal|overheat)/.test(goal) || isTemp(d.trigger);
+  const gameGoal = /\b(game|gaming|play|steam)\b/.test(goal) || isGameApp(d.trigger);
+  const quietGoal = /\b(quiet|silent|night|sleep|bed|calm)\b/.test(goal);
+
+  if (coolGoal && mode === 'silent') {
+    const fixes: DraftFix[] = [{ id: 'balanced', label: 'Use Balanced', icon: 'gauge', apply: setMode('balanced') }];
+    if (miner !== 'stop') fixes.push({ id: 'pause-miner', label: 'Also pause mining', icon: 'pickaxe', apply: addStep({ action: 'miner.pause' }) });
+    out.push({ id: 'cool-silent', text: `Silent mode lowers fan speed, so a hot GPU can stay hot for longer. Is that intended for ${quoted}? Balanced keeps the fans up, and pausing the miner cuts the heat at the source.`, fixes });
+  }
+  if (gameGoal && mode === 'silent') out.push({ id: 'game-silent', text: `Silent mode caps performance, so games will run slower. Turbo is the usual choice for ${quoted}.`, fixes: [{ id: 'turbo', label: 'Use Turbo', icon: 'bolt', apply: setMode('turbo') }] });
+  if (gameGoal && miner === 'run')
+    out.push({
+      id: 'game-miner',
+      text: 'Mining while you play takes GPU power away from the game.',
+      fixes: [
+        {
+          id: 'pause',
+          label: 'Pause mining instead',
+          icon: 'pickaxe',
+          apply: (x) => {
+            const i = x.actions.findIndex((s) => /^miner\.(resume|start)$/.test(s.action));
+            if (i >= 0) x.actions[i] = { action: 'miner.pause' };
+            return i;
+          },
+        },
+      ],
+    });
+  if (isLowBattery(d.trigger) && (mode === 'turbo' || miner === 'run'))
+    out.push({
+      id: 'battery-drain',
+      text: `${mode === 'turbo' ? 'Turbo' : 'Mining'} drains the battery fast, the opposite of what you want when it’s low.`,
+      fixes: mode === 'turbo' ? [{ id: 'silent', label: 'Use Silent', icon: 'moon', apply: setMode('silent') }] : [{ id: 'pause', label: 'Pause mining instead', icon: 'pickaxe', apply: (x) => { const i = x.actions.findIndex((s) => /^miner\.(resume|start)$/.test(s.action)); if (i >= 0) x.actions[i] = { action: 'miner.pause' }; return i; } }],
+    });
+  if (quietGoal && !coolGoal && mode === 'turbo') out.push({ id: 'quiet-turbo', text: `Turbo spins the fans up. Is that intended for ${quoted}?`, fixes: [{ id: 'silent', label: 'Use Silent', icon: 'moon', apply: setMode('silent') }] });
+  if (d.notify && d.actions.length && d.actions.every((s) => s.action === 'alert.send'))
+    out.push({ id: 'double-alert', text: '“Notify me when it runs” plus an alert step means two notifications every time.', fixes: [{ id: 'notify-off', label: 'Turn off Notify me', icon: 'bell', apply: (x) => void (x.notify = false) }] });
+  return out;
+}
+
+// ---------------------------------------------------------------- conflicts
+
+function overlap(a: { trigger: AutomationTrigger; conditions?: AutomationCondition[] }, b: { trigger: AutomationTrigger }): string | null {
+  const ta = a.trigger;
+  const tb = b.trigger;
+  const sa = simpleTime(ta);
+  const sb = simpleTime(tb);
+  if (sa && sb) {
+    if (!daysOverlap(sa.days, sb.days)) return null;
+    const diff = Math.abs(sa.min - sb.min);
+    const d = Math.min(diff, 1440 - diff);
+    if (d === 0) return `Both run ${whenShort(ta)}, so whichever finishes last wins.`;
+    if (d <= 45) return `They run ${d} min apart, so one undoes the other.`;
+    return null;
+  }
+  if (ta.type === 'metric' && tb.type === 'metric' && ta.path === tb.path && typeof ta.value === 'number' && typeof tb.value === 'number') {
+    const up = (op: string) => op.startsWith('>');
+    if (up(ta.op) === up(tb.op)) return `Both fire as ${ta.path === PATH.gpuTemp ? 'the GPU heats up' : ta.path === PATH.battery ? 'the battery drains' : 'the same reading changes'}.`;
+    return null;
+  }
+  if ((isTemp(ta) && isGameApp(tb)) || (isGameApp(ta) && isTemp(tb))) return 'Games heat the GPU, so both can fire in the same session and keep switching modes.';
+  if (ta.type === 'power' && tb.type === 'power' && (ta.on === tb.on || ta.on === 'change' || tb.on === 'change')) return 'Both run when the power source changes.';
+  if (isLowBattery(ta) && isLowBattery(tb)) return 'Both run while the PC is on battery.';
+  if ((sa && isApp(tb)) || (sb && isApp(ta))) {
+    const app = appName(String(((isApp(ta) ? ta : tb) as { value: unknown }).value));
+    return `If ${app} is open ${whenShort(sa ? ta : tb)}, they fight over the setting.`;
+  }
+  return null;
+}
+
+export function findConflicts(d: Draft, others: Automation[], selfId?: string | null): Conflict[] {
+  const mode = modeOf(d.actions);
+  const miner = minerOf(d.actions);
+  if (!mode && !miner) return [];
+  const out: Conflict[] = [];
+  for (const o of others) {
+    if (o.id === selfId || !o.enabled) continue;
+    const om = modeOf(o.actions);
+    const on = minerOf(o.actions);
+    let theirs = '';
+    if (mode && om && om !== mode) theirs = `${MODE(om)} ${whenShort(o.trigger)}`;
+    else if (miner && on && on !== miner) theirs = `${on === 'run' ? 'Resumes mining' : 'Pauses mining'} ${whenShort(o.trigger)}`;
+    if (!theirs) continue;
+    const why = overlap(d, o);
+    if (why) out.push({ id: `${o.id}:${theirs}`, other: o, theirs, why });
+  }
+  return out;
+}
+
+/** "Armoury Crate service is not responding" → "Armoury Crate service isn't responding" */
+export function friendlyError(e: string): string {
+  return e
+    .replace(/\bis not\b/g, 'isn’t')
+    .replace(/\bdoes not\b/g, 'doesn’t')
+    .replace(/\bcannot\b/g, 'can’t')
+    .replace(/\.$/, '');
+}

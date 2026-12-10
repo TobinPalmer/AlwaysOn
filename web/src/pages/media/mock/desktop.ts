@@ -1,6 +1,9 @@
 // Demo-only fake Windows desktop, rendered to a canvas and streamed as JPEG frames by the mock
-// /stream/screen socket. Static chrome is cached per monitor; clock, Spotify progress, caret, cursor
-// and click ripples are drawn per frame. Remote-control input from the page moves the cursor here.
+// /stream/screen socket. Wallpaper and heavy windows are cached; clock, Spotify progress, caret,
+// cursor and click ripples are drawn per frame. Remote-control input from the page really drives it:
+// clicks focus windows and press dialog buttons, long-press-drag moves windows by their title bar or
+// draws a selection box, two-finger scroll scrolls the window under the cursor, keys/text type into
+// the VS Code terminal, Esc/Enter answer the dialog, Win opens Start and Alt+Tab switches windows.
 
 import { artFor } from './art';
 
@@ -24,11 +27,45 @@ export interface TrackInfo {
   playing: boolean;
 }
 
+/** A window on the fake desktop, in logical px of its monitor (see SIZE). */
+export interface Win {
+  id: string;
+  m: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  app: string;
+  title: string;
+}
+
+type Drag = { kind: 'move'; id: string; ox: number; oy: number } | { kind: 'select'; m: number; x0: number; y0: number; x1: number; y1: number };
+
 export const desk = {
-  cursor: null as { x: number; y: number; ts: number } | null,
-  clicks: [] as { x: number; y: number; ts: number; right: boolean }[],
+  /** monitor the input socket is pointed at */
+  mon: 0,
+  cursor: null as { x: number; y: number; ts: number; m?: number } | null,
+  clicks: [] as { x: number; y: number; ts: number; right: boolean; m?: number }[],
   typed: '',
+  history: [] as string[],
+  /** back → front */
+  wins: [
+    { id: 'code', m: 0, x: 34, y: 26, w: 1000, h: 700, app: 'Visual Studio Code', title: 'camera.rs — AlwaysOn — Visual Studio Code' },
+    { id: 'chrome', m: 0, x: 760, y: 92, w: 800, h: 520, app: 'Google Chrome', title: 'Pull requests · tobin/AlwaysOn — Google Chrome' },
+    { id: 'spotify', m: 0, x: 1030, y: 640, w: 530, h: 168, app: 'Spotify', title: 'Spotify Premium' },
+    { id: 'note', m: 1, x: 1010, y: 70, w: 360, h: 220, app: 'Sticky Notes', title: 'Sticky Notes' },
+    { id: 'terminal', m: 1, x: 50, y: 60, w: 900, h: 640, app: 'Windows Terminal', title: 'ao-agent — Windows Terminal' },
+  ] as Win[],
+  scroll: {} as Record<string, number>,
+  drag: null as Drag | null,
+  /** Docker's "engine stopped" dialog on the main monitor — what the AI "Fix this" chip is about */
+  dialog: { state: 'open' as 'open' | 'updating' | 'hidden', t: 0 },
+  toast: null as { title: string; body: string; ts: number } | null,
+  start: 0,
   track: (): TrackInfo => ({ index: 0, title: 'Midnight City', artist: 'M83', pos: 64, dur: 243, playing: true }),
+  /** PC clipboard bridge (wired to the clipboard mock by ext/media) */
+  getClipboard: (): string => '',
+  setClipboard: (_t: string): void => {},
 };
 
 const UI = '"Segoe UI", "Inter", system-ui, sans-serif';
@@ -144,10 +181,48 @@ const CODE: [string, string][][] = [
   [['tx', '    cam.'], ['fn', 'stop_stream'], ['tx', '()?; '], ['cm', '// LED off once the last viewer leaves']],
   [['tx', '    viewer.'], ['fn', 'leave'], ['tx', '();']],
   [['tx', '}']],
+  [],
+  [['cm', '/// Lists webcams by index; the friendly name is what the phone shows.']],
+  [['kw', 'pub fn'], ['fn', ' list_cameras'], ['tx', '() -> Result<Vec<CameraInfo>> {']],
+  [['tx', '    '], ['kw', 'let'], ['tx', ' devices = nokhwa::'], ['fn', 'query'], ['tx', '(ApiBackend::MediaFoundation)?;']],
+  [['tx', '    '], ['kw', 'Ok'], ['tx', '(devices']],
+  [['tx', '        .'], ['fn', 'into_iter'], ['tx', '()']],
+  [['tx', '        .'], ['fn', 'enumerate'], ['tx', '()']],
+  [['tx', '        .'], ['fn', 'map'], ['tx', '(|(i, d)| CameraInfo {']],
+  [['tx', '            index: i '], ['kw', 'as'], ['tx', ' u32,']],
+  [['tx', '            name: d.'], ['fn', 'human_name'], ['tx', '(),']],
+  [['tx', '            facing: '], ['fn', 'facing_from'], ['tx', '(&d),']],
+  [['tx', '        })']],
+  [['tx', '        .'], ['fn', 'collect'], ['tx', '())']],
+  [['tx', '}']],
+  [],
+  [['kw', '#[cfg(test)]']],
+  [['kw', 'mod'], ['tx', ' tests {']],
+  [['tx', '    '], ['kw', 'use super'], ['tx', '::*;']],
+  [['tx', '    '], ['kw', '#[test]']],
+  [['tx', '    '], ['kw', 'fn'], ['fn', ' interval_respects_fps'], ['tx', '() {']],
+  [['tx', '        '], ['fn', 'assert_eq!'], ['tx', '(CameraQuery { fps: '], ['st', '10'], ['tx', ', ..'], ['fn', 'Default::default'], ['tx', '() }.'], ['fn', 'interval'], ['tx', '().'], ['fn', 'as_millis'], ['tx', '(), '], ['st', '100'], ['tx', ');']],
+  [['tx', '    }']],
+  [['tx', '}']],
 ];
+const CODE_ROWS = 19;
 const TOK: Record<string, string> = { kw: '#569cd6', fn: '#dcdcaa', st: '#ce9178', cm: '#6a9955', tx: '#d4d4d4' };
 
-function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+/** caret positions computed by the last vscode() draw, relative to the window origin */
+const vsCaret = { code: null as { x: number; y: number } | null, term: { x: 0, y: 0 } };
+
+const PROMPT = 'PS C:\\Users\\tobin\\AlwaysOn> ';
+function reply(cmd: string): [string, string] | null {
+  const c = cmd.trim().toLowerCase();
+  if (!c) return null;
+  if (c.startsWith('git status')) return ['#cccccc', 'On branch main · nothing to commit, working tree clean'];
+  if (c.startsWith('git pull')) return ['#cccccc', 'Already up to date.'];
+  if (c.startsWith('cargo')) return ['#4ec9b0', '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s'];
+  if (c === 'cls' || c === 'clear') return null;
+  return null;
+}
+
+function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, first: number, typed: string, history: string[]) {
   windowFrame(g, x, y, w, h, '#1f1f1f');
   g.save();
   rr(g, x, y, w, h, 8);
@@ -222,10 +297,14 @@ function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
   text(g, 'crates › ao-desktop › src › camera.rs › stream_camera', ex + 18, y + 88, '#a9a9a9', 12);
   // code
   const top = y + 112;
-  CODE.forEach((line, i) => {
-    const ly = top + i * 19;
-    if (ly > y + h - 210) return;
-    text(g, String(i + 40), ex + 14, ly, i === 2 ? '#c6c6c6' : '#6e7681', 13, 400, MONO);
+  vsCaret.code = null;
+  for (let r = 0; r < CODE_ROWS; r++) {
+    const i = first + r;
+    const line = CODE[i];
+    if (!line) break;
+    const ly = top + r * 19;
+    text(g, String(i + 40), ex + 14, ly, i === 6 ? '#c6c6c6' : '#6e7681', 13, 400, MONO);
+    if (i === 6) vsCaret.code = { x: 62 + 276 + 8.1 * 26 - 0, y: ly - 13 - y };
     let cx = ex + 62;
     g.font = `400 13.5px ${MONO}`;
     for (const [k, s] of line) {
@@ -233,7 +312,12 @@ function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
       g.fillText(s, cx, ly);
       cx += g.measureText(s).width;
     }
-  });
+  }
+  // scrollbar thumb
+  const track = CODE_ROWS * 19;
+  const thumb = Math.max(30, (track * CODE_ROWS) / CODE.length);
+  g.fillStyle = 'rgba(121,121,121,.35)';
+  g.fillRect(x + w - 14, top - 14 + ((track - thumb) * first) / Math.max(1, CODE.length - CODE_ROWS), 10, thumb);
   // terminal panel
   const py = y + h - 196;
   g.fillStyle = '#181818';
@@ -244,13 +328,25 @@ function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
   g.fillStyle = '#e7e7e7';
   g.fillRect(ex + 268, py + 30, 62, 1.5);
   const term: [string, string][] = [
-    ['#cccccc', 'PS C:\\Users\\tobin\\AlwaysOn> cargo run -p ao-agent --release'],
+    ['#cccccc', PROMPT + 'cargo run -p ao-agent --release'],
     ['#4ec9b0', '   Compiling ao-desktop v0.4.2 (C:\\Users\\tobin\\AlwaysOn\\crates\\ao-desktop)'],
     ['#4ec9b0', '    Finished `release` profile [optimized] target(s) in 41.27s'],
     ['#cccccc', '     Running `target\\release\\ao-agent.exe`'],
     ['#9cdcfe', ' INFO ao_agent: listening on 0.0.0.0:8787 (tailscale: tobin-pc)'],
   ];
-  term.forEach(([c, s], i) => text(g, s, ex + 18, py + 54 + i * 19, c, 12.5, 400, MONO));
+  for (const cmd of history) {
+    term.push(['#cccccc', PROMPT + cmd]);
+    const r = reply(cmd);
+    if (r) term.push(r);
+  }
+  const shown = term.slice(-5);
+  shown.forEach(([c, s], i) => text(g, s, ex + 18, py + 54 + i * 19, c, 12.5, 400, MONO));
+  const pyy = py + 54 + shown.length * 19;
+  text(g, PROMPT, ex + 18, pyy, '#cccccc', 12.5, 400, MONO);
+  g.font = `400 12.5px ${MONO}`;
+  const pw = g.measureText(PROMPT).width;
+  text(g, typed, ex + 18 + pw, pyy, '#ffffff', 12.5, 400, MONO);
+  vsCaret.term = { x: ex + 18 + pw + g.measureText(typed).width + 1 - x, y: pyy - 12 - y };
   // status bar
   g.fillStyle = '#0078d4';
   g.fillRect(x, y + h - 22, w, 22);
@@ -261,7 +357,7 @@ function vscode(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
 
 // ------------------------------------------------------------------------------------- Chrome
 
-function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, scroll = 0) {
   windowFrame(g, x, y, w, h, '#dfe3e7', false);
   g.save();
   rr(g, x, y, w, h, 8);
@@ -286,6 +382,11 @@ function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
   text(g, 'github.com/tobin/AlwaysOn/pulls', x + 128, y + 61, '#202124', 13);
   g.fillStyle = '#e3e3e3';
   g.fillRect(x, y + 76, w, 1);
+  // page content scrolls under the toolbar
+  g.beginPath();
+  g.rect(x, y + 77, w, h - 77);
+  g.clip();
+  g.translate(0, -scroll);
   // GitHub header
   const gy = y + 77;
   g.fillStyle = '#f6f8fa';
@@ -316,11 +417,11 @@ function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
   g.fillRect(x, gy + 95, w, 1);
   // PR list
   g.fillStyle = '#ffffff';
-  g.fillRect(x, gy + 96, w, h - 173);
+  g.fillRect(x, gy + 96, w, CHROME_PAGE);
   const lx = x + 22;
   const ly = gy + 122;
   const lw = w - 44;
-  rr(g, lx, ly, lw, 300, 6);
+  rr(g, lx, ly, lw, 44 + 84 * 5, 6);
   g.strokeStyle = '#d1d9e0';
   g.stroke();
   g.fillStyle = '#f6f8fa';
@@ -331,12 +432,14 @@ function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
     ['web: media, screen & camera pages', '#128 opened 2 hours ago by tobin · Review required', '✓', true],
     ['desktop: per-app volume sessions', '#127 opened yesterday by tobin · Draft', '•', false],
     ['extras: AirPods battery via BLE adverts', '#124 merged 3 days ago', '✓', true],
+    ['ai: warm sessions + vision proposals', '#121 merged last week', '✓', true],
+    ['agent: tailscale-only bind by default', '#119 merged last week', '✓', true],
   ];
   prs.forEach(([t, m, ck, ok], i) => {
     const ry = ly + 44 + i * 84;
     g.fillStyle = '#d1d9e0';
     g.fillRect(lx, ry, lw, 1);
-    g.strokeStyle = i === 2 ? '#8250df' : '#1a7f37';
+    g.strokeStyle = i >= 2 ? '#8250df' : '#1a7f37';
     g.lineWidth = 1.8;
     g.beginPath();
     g.arc(lx + 24, ry + 26, 6, 0, Math.PI * 2);
@@ -345,8 +448,11 @@ function chrome(g: CanvasRenderingContext2D, x: number, y: number, w: number, h:
     text(g, m, lx + 44, ry + 54, '#59636e', 12);
     text(g, ck, lx + lw - 40, ry + 31, ok ? '#1a7f37' : '#9a6700', 16, 700);
   });
+  text(g, 'ProTip! Find all pull requests that aren’t yet reviewed with review:none.', lx + 130, ly + 44 + 84 * 5 + 36, '#59636e', 12);
   g.restore();
 }
+const CHROME_PAGE = 640;
+const CHROME_MAX = 96 + 122 + 44 + 84 * 5 + 60 - (520 - 77);
 
 // ------------------------------------------------------------------------------------- Spotify
 
@@ -418,7 +524,7 @@ function spotify(g: CanvasRenderingContext2D, x: number, y: number, w: number, h
 
 // ------------------------------------------------------------------------------------- terminal + note (monitor 2)
 
-function terminal(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, now: number) {
+function terminal(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, now: number, back = 0) {
   windowFrame(g, x, y, w, h, '#0c0c0c');
   g.save();
   rr(g, x, y, w, h, 8);
@@ -427,7 +533,7 @@ function terminal(g: CanvasRenderingContext2D, x: number, y: number, w: number, 
   g.fillStyle = '#1f1f1f';
   g.fill();
   text(g, '>_  ao-agent', x + 22, y + 24, '#ffffff', 12);
-  const base = Math.floor(now / 4000);
+  const base = Math.max(0, Math.floor(now / 4000) - back);
   const pool: [string, string][] = [
     ['#6a9955', 'INFO  ao_hub: ws client connected (Tobin\'s iPhone, 100.101.7.12)'],
     ['#9cdcfe', 'INFO  ao_desktop::screen: viewer joined monitor=0 fps=8 max_width=1600'],
@@ -596,27 +702,320 @@ function cursor(g: CanvasRenderingContext2D, x: number, y: number) {
   g.restore();
 }
 
+// ------------------------------------------------------------------------------------- dialog, toast, Start
+
+const UPDATE_MS = 3800;
+const REARM_MS = 150_000;
+type R = { x: number; y: number; w: number; h: number };
+
+/** Docker's dialog + its buttons, in logical px of monitor 0 */
+export function dialogRect() {
+  const [W, H] = SIZE[0];
+  const w = 452;
+  const h = 206;
+  const x = Math.round((W - w) / 2) + 70;
+  const y = Math.round((H - h) / 2) - 36;
+  const by = y + h - 16 - 32;
+  return {
+    x,
+    y,
+    w,
+    h,
+    update: { x: x + w - 16 - 108, y: by, w: 108, h: 32 },
+    later: { x: x + w - 16 - 108 - 8 - 108, y: by, w: 108, h: 32 },
+    close: { x: x + w - 46, y, w: 46, h: 32 },
+  };
+}
+
+/** normalized centre of a dialog control (for AI click proposals) */
+export function dialogTarget(k: 'update' | 'later' | 'close') {
+  const [W, H] = SIZE[0];
+  const r = dialogRect()[k];
+  return { x: +((r.x + r.w / 2) / W).toFixed(4), y: +((r.y + r.h / 2) / H).toFixed(4) };
+}
+
+export const dialogOpen = () => desk.dialog.state === 'open';
+
+function whale(g: CanvasRenderingContext2D, x: number, y: number, s: number) {
+  rr(g, x, y, s, s, s * 0.22);
+  g.fillStyle = '#1d63ed';
+  g.fill();
+  g.fillStyle = '#fff';
+  const b = s * 0.16;
+  for (const [cx, cy] of [
+    [0.22, 0.42],
+    [0.42, 0.42],
+    [0.62, 0.42],
+    [0.42, 0.24],
+  ])
+    g.fillRect(x + cx * s, y + cy * s, b, b);
+  g.beginPath();
+  g.moveTo(x + s * 0.14, y + s * 0.62);
+  g.quadraticCurveTo(x + s * 0.5, y + s * 0.9, x + s * 0.88, y + s * 0.6);
+  g.lineTo(x + s * 0.14, y + s * 0.62);
+  g.fill();
+}
+
+function button(g: CanvasRenderingContext2D, r: R, label: string, primary: boolean) {
+  rr(g, r.x, r.y, r.w, r.h, 4);
+  g.fillStyle = primary ? '#005fb8' : '#fdfdfd';
+  g.fill();
+  if (!primary) {
+    g.strokeStyle = 'rgba(0,0,0,.14)';
+    g.lineWidth = 1;
+    g.stroke();
+  }
+  g.textAlign = 'center';
+  text(g, label, r.x + r.w / 2, r.y + 21, primary ? '#ffffff' : '#1a1a1a', 13, primary ? 600 : 400);
+  g.textAlign = 'left';
+}
+
+function dialog(g: CanvasRenderingContext2D, now: number) {
+  const d = dialogRect();
+  const updating = desk.dialog.state === 'updating';
+  g.save();
+  g.shadowColor = 'rgba(0,0,0,.4)';
+  g.shadowBlur = 40;
+  g.shadowOffsetY = 14;
+  rr(g, d.x, d.y, d.w, d.h, 8);
+  g.fillStyle = '#fafafa';
+  g.fill();
+  g.restore();
+  g.save();
+  rr(g, d.x, d.y, d.w, d.h, 8);
+  g.clip();
+  // title bar
+  whale(g, d.x + 12, d.y + 9, 16);
+  text(g, 'Docker Desktop', d.x + 36, d.y + 21, '#1a1a1a', 12);
+  g.strokeStyle = 'rgba(0,0,0,.7)';
+  g.lineWidth = 1;
+  const cx = d.close.x + 23;
+  const cy = d.close.y + 16;
+  g.beginPath();
+  g.moveTo(cx - 5, cy - 5);
+  g.lineTo(cx + 5, cy + 5);
+  g.moveTo(cx + 5, cy - 5);
+  g.lineTo(cx - 5, cy + 5);
+  g.stroke();
+  // body
+  const ix = d.x + 40;
+  const iy = d.y + 70;
+  g.fillStyle = updating ? '#005fb8' : '#f7b500';
+  g.beginPath();
+  g.arc(ix, iy, 16, 0, Math.PI * 2);
+  g.fill();
+  g.textAlign = 'center';
+  text(g, updating ? '↓' : '!', ix, iy + 7, updating ? '#fff' : '#1a1a1a', 20, 700);
+  g.textAlign = 'left';
+  const tx = d.x + 72;
+  if (!updating) {
+    text(g, 'Docker Engine stopped unexpectedly', tx, d.y + 66, '#1a1a1a', 15, 600);
+    text(g, 'Docker Desktop 4.37.1 fixes this crash. Update now? Docker', tx, d.y + 90, '#424242', 12.5);
+    text(g, 'restarts and your containers start again.', tx, d.y + 108, '#424242', 12.5);
+  } else {
+    const fr = Math.min(1, (now - desk.dialog.t) / UPDATE_MS);
+    text(g, 'Updating Docker Desktop…', tx, d.y + 66, '#1a1a1a', 15, 600);
+    rr(g, tx, d.y + 84, d.w - 72 - 28, 4, 2);
+    g.fillStyle = '#e0e0e0';
+    g.fill();
+    rr(g, tx, d.y + 84, (d.w - 72 - 28) * fr, 4, 2);
+    g.fillStyle = '#005fb8';
+    g.fill();
+    text(g, fr < 0.7 ? `Downloading 4.37.1 · ${Math.round(fr * 214)} of 214 MB` : 'Installing and restarting the engine…', tx, d.y + 108, '#616161', 12);
+  }
+  // footer
+  g.fillStyle = '#f0f0f0';
+  g.fillRect(d.x, d.y + d.h - 64, d.w, 64);
+  g.fillStyle = 'rgba(0,0,0,.07)';
+  g.fillRect(d.x, d.y + d.h - 64, d.w, 1);
+  g.globalAlpha = updating ? 0.45 : 1;
+  button(g, d.later, 'Not now', false);
+  button(g, d.update, 'Update', true);
+  g.globalAlpha = 1;
+  g.restore();
+}
+
+function toastWin(g: CanvasRenderingContext2D, W: number, H: number, t: { title: string; body: string; ts: number }, now: number) {
+  const age = now - t.ts;
+  const slide = Math.max(0, 1 - age / 320) ** 3 * 60;
+  const w = 364;
+  const h = 100;
+  const x = W - w - 14 + slide;
+  const y = H - 46 - 14 - h;
+  g.save();
+  g.globalAlpha = Math.min(1, age / 200, (6500 - age) / 300);
+  g.shadowColor = 'rgba(0,0,0,.45)';
+  g.shadowBlur = 28;
+  g.shadowOffsetY = 8;
+  rr(g, x, y, w, h, 8);
+  g.fillStyle = '#2b2b2b';
+  g.fill();
+  g.shadowColor = 'transparent';
+  g.strokeStyle = 'rgba(255,255,255,.08)';
+  g.stroke();
+  whale(g, x + 16, y + 14, 16);
+  text(g, 'Docker Desktop', x + 40, y + 27, '#c8c8c8', 12);
+  text(g, t.title, x + 16, y + 58, '#ffffff', 14, 600);
+  text(g, t.body, x + 16, y + 80, '#c8c8c8', 12.5);
+  g.restore();
+}
+
+const PINNED: [string, string][] = [
+  ['Edge', '#0f7bd8'],
+  ['Word', '#2b5797'],
+  ['Excel', '#1e7145'],
+  ['Outlook', '#0063b1'],
+  ['Photos', '#3a8ee6'],
+  ['Settings', '#5d6b7a'],
+  ['Store', '#2a7de1'],
+  ['Spotify', '#1db954'],
+  ['VS Code', '#2489ca'],
+  ['Terminal', '#3a3a3a'],
+  ['Discord', '#5865f2'],
+  ['Steam', '#1b2838'],
+  ['Explorer', '#e3a91c'],
+  ['Calculator', '#4a4a4a'],
+  ['Docker', '#1d63ed'],
+  ['Notepad', '#3f9ed8'],
+  ['Paint', '#e3742a'],
+  ['Xbox', '#107c10'],
+];
+
+function startMenu(g: CanvasRenderingContext2D, W: number, H: number, age: number) {
+  const w = 620;
+  const h = 640;
+  const x = (W - w) / 2;
+  const rise = Math.max(0, 1 - age / 260) ** 3 * 40;
+  const y = H - 46 - 12 - h + rise;
+  g.save();
+  g.globalAlpha = Math.min(1, age / 160);
+  g.shadowColor = 'rgba(0,0,0,.5)';
+  g.shadowBlur = 40;
+  g.shadowOffsetY = 10;
+  rr(g, x, y, w, h, 10);
+  g.fillStyle = 'rgba(38,42,48,.97)';
+  g.fill();
+  g.shadowColor = 'transparent';
+  g.strokeStyle = 'rgba(255,255,255,.08)';
+  g.stroke();
+  rr(g, x + 32, y + 26, w - 64, 36, 18);
+  g.fillStyle = '#1d2026';
+  g.fill();
+  g.strokeStyle = 'rgba(255,255,255,.12)';
+  g.stroke();
+  g.strokeStyle = '#c8c8c8';
+  g.lineWidth = 1.6;
+  g.beginPath();
+  g.arc(x + 54, y + 43, 5.5, 0, Math.PI * 2);
+  g.moveTo(x + 58, y + 47);
+  g.lineTo(x + 62, y + 51);
+  g.stroke();
+  text(g, 'Search for apps, settings, and documents', x + 72, y + 49, '#9aa0a6', 13);
+  text(g, 'Pinned', x + 44, y + 100, '#ffffff', 14, 600);
+  text(g, 'All  ›', x + w - 84, y + 100, '#c8c8c8', 12);
+  PINNED.forEach(([name, col], i) => {
+    const cx = x + 44 + (i % 6) * 90 + 45;
+    const cy = y + 122 + Math.floor(i / 6) * 88;
+    rr(g, cx - 18, cy + 4, 36, 36, 8);
+    g.fillStyle = col;
+    g.fill();
+    g.textAlign = 'center';
+    text(g, name[0], cx, cy + 28, '#ffffff', 15, 700);
+    text(g, name, cx, cy + 62, '#dddddd', 11.5);
+    g.textAlign = 'left';
+  });
+  text(g, 'Recommended', x + 44, y + 418, '#ffffff', 14, 600);
+  const rec: [string, string][] = [
+    ['camera.rs', 'Just now'],
+    ['Q4 budget.xlsx', '2h ago'],
+    ['Screen.svelte', '17m ago'],
+    ['Flight confirmation.pdf', 'Yesterday'],
+  ];
+  rec.forEach(([n, t], i) => {
+    const rx = x + 44 + (i % 2) * 270;
+    const ry = y + 440 + Math.floor(i / 2) * 58;
+    rr(g, rx, ry + 6, 28, 34, 4);
+    g.fillStyle = n.endsWith('.rs') ? '#dea584' : n.endsWith('.xlsx') ? '#1e7145' : n.endsWith('.pdf') ? '#d24726' : '#ff6b3d';
+    g.fill();
+    text(g, n, rx + 40, ry + 21, '#ffffff', 12.5);
+    text(g, t, rx + 40, ry + 38, '#9aa0a6', 11.5);
+  });
+  g.fillStyle = 'rgba(0,0,0,.2)';
+  g.fillRect(x, y + h - 58, w, 58);
+  g.fillStyle = '#5a7fa8';
+  g.beginPath();
+  g.arc(x + 58, y + h - 29, 14, 0, Math.PI * 2);
+  g.fill();
+  g.textAlign = 'center';
+  text(g, 'T', x + 58, y + h - 24, '#fff', 13, 700);
+  g.textAlign = 'left';
+  text(g, 'Tobin', x + 82, y + h - 24, '#ffffff', 13);
+  g.strokeStyle = '#dddddd';
+  g.lineWidth = 1.6;
+  g.beginPath();
+  g.arc(x + w - 50, y + h - 28, 7, -Math.PI * 0.3, Math.PI * 1.3);
+  g.moveTo(x + w - 50, y + h - 38);
+  g.lineTo(x + w - 50, y + h - 29);
+  g.stroke();
+  g.restore();
+}
+
 // ------------------------------------------------------------------------------------- frame
 
-const statics = new Map<number, HTMLCanvasElement>();
-
-function staticLayer(m: number): HTMLCanvasElement {
-  let c = statics.get(m);
+const walls = new Map<number, HTMLCanvasElement>();
+function wall(m: number): HTMLCanvasElement {
+  let c = walls.get(m);
   if (c) return c;
-  const [W, H] = SIZE[m];
+  const [W, H] = SIZE[m] ?? SIZE[0];
   c = document.createElement('canvas');
   c.width = W;
   c.height = H;
-  const g = c.getContext('2d')!;
-  wallpaper(g, W, H, m);
-  if (m === 0) {
-    vscode(g, 34, 26, 1000, 700);
-    chrome(g, 760, 92, 800, 520);
-  } else {
-    note(g, 1010, 70, 360, 220);
-  }
-  statics.set(m, c);
+  wallpaper(c.getContext('2d')!, W, H, m);
+  walls.set(m, c);
   return c;
+}
+
+const PAD = 60;
+const winCache = new Map<string, { key: string; c: HTMLCanvasElement }>();
+/** heavy windows are drawn once per state into their own canvas (with room for the drop shadow) */
+function cachedWin(w: Win, key: string, draw: (g: CanvasRenderingContext2D, x: number, y: number) => void) {
+  let e = winCache.get(w.id);
+  if (!e || e.key !== key) {
+    const c = e?.c ?? document.createElement('canvas');
+    c.width = w.w + PAD * 2;
+    c.height = w.h + PAD * 2;
+    draw(c.getContext('2d')!, PAD, PAD);
+    e = { key, c };
+    winCache.set(w.id, e);
+  }
+  return e.c;
+}
+
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+const codeFirst = () => clamp(Math.round((desk.scroll.code ?? 0) / 19), 0, CODE.length - CODE_ROWS);
+const SCROLL_LIMIT: Record<string, [number, number]> = {
+  code: [0, 0], // filled below once CODE is known
+  chrome: [0, CHROME_MAX],
+  terminal: [-19 * 160, 0],
+};
+SCROLL_LIMIT.code = [0, (CODE.length - CODE_ROWS) * 19];
+
+function drawWin(g: CanvasRenderingContext2D, w: Win, now: number) {
+  if (w.id === 'code') {
+    const first = codeFirst();
+    g.drawImage(cachedWin(w, `${first}|${desk.typed}|${desk.history.length}`, (cg, x, y) => vscode(cg, x, y, w.w, w.h, first, desk.typed, desk.history)), w.x - PAD, w.y - PAD);
+    if (Math.floor(now / 530) % 2 === 0) {
+      g.fillStyle = '#aeafad';
+      if (desk.typed || desk.history.length) g.fillRect(w.x + vsCaret.term.x, w.y + vsCaret.term.y, 7, 15);
+      else if (vsCaret.code) g.fillRect(w.x + vsCaret.code.x, w.y + vsCaret.code.y, 2, 17);
+    }
+  } else if (w.id === 'chrome') {
+    const s = clamp(desk.scroll.chrome ?? 0, 0, CHROME_MAX);
+    g.drawImage(cachedWin(w, String(s), (cg, x, y) => chrome(cg, x, y, w.w, w.h, s)), w.x - PAD, w.y - PAD);
+  } else if (w.id === 'note') {
+    g.drawImage(cachedWin(w, '', (cg, x, y) => note(cg, x, y, w.w, w.h)), w.x - PAD, w.y - PAD);
+  } else if (w.id === 'spotify') spotify(g, w.x, w.y, w.w, w.h, desk.track(), now);
+  else if (w.id === 'terminal') terminal(g, w.x, w.y, w.w, w.h, now, Math.round(-(desk.scroll.terminal ?? 0) / 19));
 }
 
 /** Draw one frame of monitor `m` into `c` (resized to fit `maxWidth`). */
@@ -631,21 +1030,38 @@ export function renderDesktop(c: HTMLCanvasElement, m: number, now = Date.now(),
   }
   const g = c.getContext('2d')!;
   g.setTransform(k, 0, 0, k, 0, 0);
-  g.drawImage(staticLayer(m), 0, 0);
+  g.drawImage(wall(m), 0, 0);
+  for (const w of desk.wins) if (w.m === m) drawWin(g, w, now);
   if (m === 0) {
-    spotify(g, 1030, 640, 530, 168, desk.track(), now);
-    // blinking caret in the editor
-    if (Math.floor(now / 530) % 2 === 0) {
-      g.fillStyle = '#aeafad';
-      g.fillRect(34 + 276 + 62 + 8.1 * 26, 26 + 112 + 6 * 19 - 13, 2, 17);
-    }
-  } else terminal(g, 50, 60, 900, 640, now);
+    const d = desk.dialog;
+    if (d.state === 'updating' && now - d.t > UPDATE_MS) {
+      desk.dialog = { state: 'hidden', t: now };
+      desk.toast = { title: 'Update installed', body: 'Docker Engine is running again · 4.37.1', ts: now };
+    } else if (d.state === 'hidden' && now - d.t > REARM_MS) desk.dialog = { state: 'open', t: now };
+    if (desk.dialog.state !== 'hidden') dialog(g, now);
+    if (desk.toast && now - desk.toast.ts > 6500) desk.toast = null;
+    if (desk.toast) toastWin(g, W, H, desk.toast, now);
+  }
+  const dr = desk.drag;
+  if (dr?.kind === 'select' && dr.m === m) {
+    const x = Math.min(dr.x0, dr.x1);
+    const y = Math.min(dr.y0, dr.y1);
+    g.fillStyle = 'rgba(0,120,215,.22)';
+    g.fillRect(x, y, Math.abs(dr.x1 - dr.x0), Math.abs(dr.y1 - dr.y0));
+    g.strokeStyle = 'rgba(0,120,215,.95)';
+    g.lineWidth = 1;
+    g.strokeRect(x + 0.5, y + 0.5, Math.abs(dr.x1 - dr.x0), Math.abs(dr.y1 - dr.y0));
+  }
   taskbar(g, W, H, now, m === 0);
+  if (desk.start && desk.mon === m) {
+    if (now - desk.start > 20_000) desk.start = 0;
+    else startMenu(g, W, H, now - desk.start);
+  }
   // cursor: follows remote input, otherwise idles on the active window
-  const cur = desk.cursor && now - desk.cursor.ts < 20000 ? desk.cursor : { x: 0.6 + 0.05 * Math.sin(now / 2600), y: 0.42 + 0.04 * Math.sin(now / 1900), ts: 0 };
+  const fresh = desk.cursor && now - desk.cursor.ts < 20000 ? desk.cursor : null;
   for (const cl of desk.clicks) {
     const age = (now - cl.ts) / 600;
-    if (age > 1) continue;
+    if (age > 1 || (cl.m ?? 0) !== m) continue;
     g.strokeStyle = cl.right ? `rgba(255,190,80,${1 - age})` : `rgba(76,194,255,${1 - age})`;
     g.lineWidth = 3;
     g.beginPath();
@@ -653,6 +1069,176 @@ export function renderDesktop(c: HTMLCanvasElement, m: number, now = Date.now(),
     g.stroke();
   }
   desk.clicks = desk.clicks.filter((cl) => now - cl.ts < 700);
-  cursor(g, cur.x * W, cur.y * H);
+  if (fresh && (fresh.m ?? 0) === m) cursor(g, fresh.x * W, fresh.y * H);
+  else if (!fresh || (fresh.m ?? 0) !== m) cursor(g, (0.6 + 0.05 * Math.sin(now / 2600)) * W, (0.42 + 0.04 * Math.sin(now / 1900)) * H);
   g.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+// ------------------------------------------------------------------------------------- windows + input
+
+const inside = (p: { x: number; y: number }, r: R) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+
+function winAt(m: number, p: { x: number; y: number }) {
+  for (let i = desk.wins.length - 1; i >= 0; i--) {
+    const w = desk.wins[i];
+    if (w.m === m && inside(p, w)) return w;
+  }
+  return null;
+}
+function focus(w: Win) {
+  desk.wins = [...desk.wins.filter((x) => x !== w), w];
+}
+export function focusedWin(m: number): Win | null {
+  for (let i = desk.wins.length - 1; i >= 0; i--) if (desk.wins[i].m === m) return desk.wins[i];
+  return null;
+}
+
+/** windows on monitor `m`, front first, rects normalized to the monitor (0..1) */
+export function windowsOn(m: number) {
+  const [W, H] = SIZE[m] ?? SIZE[0];
+  const list = desk.wins.filter((w) => w.m === m).reverse();
+  const r4 = (v: number) => +v.toFixed(4);
+  return list.map((w, i) => ({
+    id: w.id,
+    app: w.app,
+    title: w.title,
+    focused: i === 0,
+    rect: { x: r4(Math.max(0, w.x) / W), y: r4(Math.max(0, w.y) / H), w: r4(Math.min(w.w, W - Math.max(0, w.x)) / W), h: r4(Math.min(w.h, H - Math.max(0, w.y)) / H) },
+  }));
+}
+
+export function pressUpdate() {
+  if (desk.dialog.state === 'open') desk.dialog = { state: 'updating', t: Date.now() };
+}
+export function dismissDialog() {
+  if (desk.dialog.state === 'open') desk.dialog = { state: 'hidden', t: Date.now() };
+}
+
+function dialogHit(m: number, p: { x: number; y: number }) {
+  if (m !== 0 || desk.dialog.state === 'hidden') return null;
+  const d = dialogRect();
+  if (!inside(p, d)) return null;
+  if (desk.dialog.state === 'updating') return 'body';
+  return inside(p, d.update) ? 'update' : inside(p, d.later) ? 'later' : inside(p, d.close) ? 'close' : 'body';
+}
+
+function clickAt(m: number, p: { x: number; y: number }) {
+  const [W, H] = SIZE[m] ?? SIZE[0];
+  const onBar = p.y > H - 46;
+  const startX = W / 2 - (7 * 42) / 2 + 21;
+  if (onBar && Math.abs(p.x - startX) < 20) {
+    desk.start = desk.start ? 0 : Date.now();
+    return;
+  }
+  if (desk.start) {
+    desk.start = 0;
+    return;
+  }
+  const h = dialogHit(m, p);
+  if (h === 'update') pressUpdate();
+  else if (h === 'later' || h === 'close') dismissDialog();
+  if (h) return;
+  const w = winAt(m, p);
+  if (w) focus(w);
+}
+
+function submit() {
+  const t = desk.typed.trim();
+  if (t === 'cls' || t === 'clear') desk.history = [];
+  else desk.history.push(desk.typed);
+  desk.typed = '';
+}
+
+function scrollBy(w: Win | null, notches: number) {
+  if (!w || !SCROLL_LIMIT[w.id]) return;
+  const per = w.id === 'chrome' ? 100 : 57;
+  const [a, b] = SCROLL_LIMIT[w.id];
+  desk.scroll[w.id] = clamp((desk.scroll[w.id] ?? 0) + notches * per, a, b);
+}
+
+function pressKey(k: string, mods: string[]) {
+  const m = desk.mon;
+  const ctrl = mods.includes('ctrl');
+  const alt = mods.includes('alt');
+  const top = focusedWin(m);
+  if (k === 'esc') {
+    if (desk.start) desk.start = 0;
+    else dismissDialog();
+  } else if (k === 'win' || k === 'meta') desk.start = desk.start ? 0 : Date.now();
+  else if (alt && k === 'tab') {
+    const list = desk.wins.filter((w) => w.m === m);
+    if (list.length > 1) focus(list[list.length - 2]);
+  } else if (ctrl && k === 'v') desk.typed = (desk.typed + desk.getClipboard().replace(/\s*\n\s*/g, ' ')).slice(-90);
+  else if (ctrl && k === 'c') {
+    desk.setClipboard(top?.id === 'chrome' ? 'https://github.com/tobin/AlwaysOn/pull/128' : top?.id === 'terminal' ? 'INFO  ao_miner: hashrate 1.92 kH/s, shares 41/41 accepted' : 'pub async fn stream_camera(ws: WebSocket, q: CameraQuery) {');
+  } else if (ctrl && alt && k === 'delete') {
+    /* the secure attention sequence can't be synthesised by SendInput — nothing visible */
+  } else if (k === 'enter') {
+    if (m === 0 && desk.dialog.state === 'open' && !desk.typed) pressUpdate();
+    else submit();
+  } else if (k === 'backspace') desk.typed = desk.typed.slice(0, -1);
+  else if (k === 'space') desk.typed += ' ';
+  else if (k === 'up' || k === 'down') scrollBy(top, k === 'up' ? -1 / 3 : 1 / 3);
+  else if (k === 'pageup' || k === 'pagedown') scrollBy(top, k === 'pageup' ? -4 : 4);
+  else if (k.length === 1 && !ctrl && !alt) desk.typed = (desk.typed + (mods.includes('shift') ? k.toUpperCase() : k)).slice(-90);
+}
+
+/** Apply one /stream/input (or POST /input) message to the fake desktop. */
+export function deskInput(msg: Record<string, unknown>) {
+  const now = Date.now();
+  const type = msg.type;
+  if (type === 'monitor') {
+    if (typeof msg.index === 'number' && MONITORS[msg.index]) desk.mon = msg.index;
+    return;
+  }
+  if (typeof msg.monitor === 'number' && MONITORS[msg.monitor]) desk.mon = msg.monitor;
+  const m = desk.mon;
+  const [W, H] = SIZE[m] ?? SIZE[0];
+  if (typeof msg.x === 'number' && typeof msg.y === 'number') desk.cursor = { x: clamp(msg.x, 0, 1), y: clamp(msg.y, 0, 1), ts: now, m };
+  if (type === 'move_rel') {
+    const c = desk.cursor ?? { x: 0.6, y: 0.42, ts: now, m };
+    desk.cursor = { x: clamp(c.x + Number(msg.dx ?? 0) / W, 0, 1), y: clamp(c.y + Number(msg.dy ?? 0) / H, 0, 1), ts: now, m };
+  }
+  const cur = desk.cursor ?? { x: 0.6, y: 0.42, ts: now, m };
+  const p = { x: cur.x * W, y: cur.y * H };
+  if (type === 'click') {
+    desk.clicks.push({ x: cur.x, y: cur.y, ts: now, right: msg.button === 'right', m });
+    if (msg.button !== 'right') clickAt(m, p);
+  } else if (type === 'down') {
+    if (msg.button === 'right') return;
+    if (dialogHit(m, p)) {
+      desk.drag = null;
+      return;
+    }
+    const w = winAt(m, p);
+    if (w) focus(w);
+    desk.drag = w && p.y - w.y < 32 && p.x < w.x + w.w - 140 ? { kind: 'move', id: w.id, ox: p.x - w.x, oy: p.y - w.y } : { kind: 'select', m, x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+  } else if (type === 'move' || type === 'move_rel') {
+    const d = desk.drag;
+    if (d?.kind === 'move') {
+      const w = desk.wins.find((x) => x.id === d.id);
+      if (w) {
+        w.x = clamp(p.x - d.ox, -w.w + 140, W - 140);
+        w.y = clamp(p.y - d.oy, 0, H - 46 - 32);
+      }
+    } else if (d?.kind === 'select') {
+      d.x1 = p.x;
+      d.y1 = p.y;
+    }
+  } else if (type === 'up') {
+    const d = desk.drag;
+    desk.drag = null;
+    if (d?.kind === 'select' && Math.hypot(d.x1 - d.x0, d.y1 - d.y0) < 6) clickAt(m, p);
+  } else if (type === 'scroll') {
+    scrollBy(winAt(m, p) ?? focusedWin(m), Number(msg.dy ?? 0));
+  } else if (type === 'text') {
+    const parts = String(msg.text ?? '').split(/\r?\n/);
+    parts.forEach((s, i) => {
+      if (i > 0) submit();
+      desk.typed = (desk.typed + s).slice(-90);
+    });
+  } else if (type === 'key') {
+    if (msg.action === 'up') return;
+    pressKey(String(msg.key ?? '').toLowerCase(), Array.isArray(msg.modifiers) ? (msg.modifiers as string[]).map((x) => x.toLowerCase()) : []);
+  }
 }

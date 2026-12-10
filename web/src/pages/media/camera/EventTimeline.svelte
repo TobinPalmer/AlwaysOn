@@ -1,0 +1,335 @@
+<!--
+  Camera activity timeline: filter chips (All / People / Pets / Motion) and day-grouped event rows,
+  each with its keyframe thumbnail, duration, time and the AI one-line summary. Tap → event sheet.
+    <EventTimeline {ev} onopen={(e) => (event = e)} />
+-->
+<script lang="ts">
+  import Pressable from '$lib/ui/Pressable.svelte';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
+  import EmptyState from '$lib/ui/EmptyState.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import { haptic } from '$lib/core/haptics';
+  import { timeOfDay, dayDate, clock } from '$lib/core/format';
+  import KindIcon from './KindIcon.svelte';
+  import type { CameraEvents } from './events.svelte';
+  import type { CameraEvent, EventKind } from './types';
+
+  interface Props {
+    ev: CameraEvents;
+    onopen: (e: CameraEvent) => void;
+    onretry: () => void;
+  }
+  let { ev, onopen, onretry }: Props = $props();
+
+  type F = 'all' | EventKind;
+  let filter = $state<F>('all');
+  const FILTERS: { v: F; l: string }[] = [
+    { v: 'all', l: 'All' },
+    { v: 'person', l: 'People' },
+    { v: 'pet', l: 'Pets' },
+    { v: 'motion', l: 'Motion' },
+  ];
+  const count = (f: F) => (f === 'all' ? ev.list.length : ev.list.filter((e) => e.kind === f).length);
+  const shown = $derived(filter === 'all' ? ev.list : ev.list.filter((e) => e.kind === filter));
+
+  const dayKey = (ts: number) => new Date(ts).toDateString();
+  const groups = $derived.by(() => {
+    const out: { key: string; label: string; items: CameraEvent[] }[] = [];
+    const today = dayKey(Date.now());
+    const yest = dayKey(Date.now() - 86_400_000);
+    for (const e of shown) {
+      const k = dayKey(e.ts);
+      let g = out.find((x) => x.key === k);
+      if (!g) out.push((g = { key: k, label: k === today ? 'Today' : k === yest ? 'Yesterday' : dayDate(e.ts), items: [] }));
+      g.items.push(e);
+    }
+    return out;
+  });
+
+  function pick(f: F) {
+    if (f === filter) return;
+    haptic('select');
+    filter = f;
+  }
+  const dur = (s: number) => (s < 60 ? `0:${String(Math.round(s)).padStart(2, '0')}` : clock(s));
+  const NONE: Record<F, string> = { all: 'No activity yet', person: 'No people', pet: 'No pets', motion: 'No other motion' };
+</script>
+
+<section class="tl" aria-label="Activity">
+  <div class="head">
+    <h2 class="t-title3">Activity</h2>
+    {#if ev.list.length}<span class="n num">{ev.list.length} events</span>{/if}
+  </div>
+  <div class="chips" role="tablist" aria-label="Filter activity">
+    {#each FILTERS as f (f.v)}
+      <button class="chip" class:on={filter === f.v} role="tab" aria-selected={filter === f.v} onclick={() => pick(f.v)}>
+        {#if f.v !== 'all'}<KindIcon kind={f.v} size={14} stroke={2.2} />{/if}
+        {f.l}
+        {#if !ev.loading && ev.list.length}<span class="c num">{count(f.v)}</span>{/if}
+      </button>
+    {/each}
+  </div>
+
+  {#if ev.loading && !ev.list.length}
+    <div class="rows surface" aria-busy="true">
+      {#each [0, 1, 2] as i (i)}
+        <div class="row sk">
+          <Skeleton w={104} h={58} r="8px" />
+          <div class="sk-t"><Skeleton w="40%" h={14} /><Skeleton w="90%" h={12} /><Skeleton w="70%" h={12} /></div>
+        </div>
+      {/each}
+    </div>
+  {:else if ev.error && !ev.list.length}
+    <div class="rows surface pad">
+      <EmptyState compact icon="warning" tone="bad" title="Couldn't load activity" body={ev.error} action={{ label: 'Try Again', icon: 'refresh', onclick: onretry, variant: 'tinted' }} />
+    </div>
+  {:else if !shown.length}
+    <div class="rows surface pad">
+      <EmptyState compact icon={filter === 'person' ? 'user' : 'activity'} title={NONE[filter]} body={filter === 'all' ? 'Motion, people and pets this camera sees will show up here with a short AI summary.' : 'Nothing like that in the last two days.'} />
+    </div>
+  {:else}
+    {#each groups as g (g.key)}
+      <h3 class="t-eyebrow day">{g.label}</h3>
+      <div class="rows surface">
+        {#each g.items as e (e.id)}
+          {@const src = ev.thumb(e)}
+          <Pressable class="row {ev.fresh === e.id ? 'fresh' : ''}" feedback="highlight" label="{e.label ?? e.kind} at {timeOfDay(e.ts)}: {e.summary}" onclick={() => onopen(e)}>
+            <span class="th">
+              {#if src}<img {src} alt="" draggable="false" />{/if}
+              <span class="dur num">{dur(e.duration_s)}</span>
+            </span>
+            <span class="tx">
+              <span class="l1">
+                <span class="k k-{e.kind}"><KindIcon kind={e.kind} size={13} stroke={2.4} /></span>
+                <span class="lab">{e.label ?? e.kind}</span>
+                {#if ev.fresh === e.id}<span class="new">New</span>{/if}
+                <span class="time num">{timeOfDay(e.ts)}</span>
+              </span>
+              <span class="sum">{e.summary}</span>
+            </span>
+            <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+          </Pressable>
+        {/each}
+      </div>
+    {/each}
+  {/if}
+</section>
+
+<style>
+  .tl {
+    display: flex;
+    flex-direction: column;
+  }
+  .head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 0 var(--sp-1);
+    margin-bottom: var(--sp-2);
+  }
+  .head h2 {
+    margin: 0;
+    font-weight: var(--w-bold);
+  }
+  .n {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .chips {
+    display: flex;
+    gap: var(--sp-2);
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 calc(-1 * var(--margin)) var(--sp-3);
+    padding: 2px var(--margin);
+  }
+  .chips::-webkit-scrollbar {
+    display: none;
+  }
+  .chip {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium, 500);
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      background-color 160ms var(--ease-out),
+      color 160ms var(--ease-out),
+      transform 120ms var(--ease-out);
+  }
+  .chip:active {
+    transform: scale(0.96);
+  }
+  .chip.on {
+    background: var(--label);
+    color: var(--bg, var(--surface));
+  }
+  .chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .c {
+    font-size: var(--fs-footnote);
+    opacity: 0.6;
+  }
+  .day {
+    margin: var(--sp-2) var(--sp-4) 7px;
+    font-weight: var(--w-regular);
+  }
+  .rows {
+    overflow: hidden;
+    border-radius: var(--r-card);
+    margin-bottom: var(--sp-3);
+  }
+  .rows.pad {
+    padding: var(--sp-4);
+  }
+  .rows :global(.row) {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    padding: 10px var(--sp-3) 10px 12px;
+    text-align: left;
+  }
+  .rows :global(.row + .row)::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: calc(12px + 104px + var(--sp-3));
+    right: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .rows :global(.row.fresh) {
+    animation: fresh 520ms var(--spring-bouncy, var(--ease-out)) both;
+  }
+  @keyframes fresh {
+    from {
+      transform: translateY(-12px) scale(0.97);
+      opacity: 0;
+    }
+  }
+  .sk {
+    pointer-events: none;
+  }
+  .sk-t {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .th {
+    position: relative;
+    flex: none;
+    width: 104px;
+    aspect-ratio: 16 / 9;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--skeleton, var(--fill-2));
+  }
+  .th img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    animation: ao-fade-in 240ms var(--ease-out) both;
+  }
+  .dur {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgb(0 0 0 / 0.6);
+    color: #fff;
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+  }
+  .tx {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .l1 {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .k {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    flex: none;
+  }
+  .k-person {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .k-pet {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .k-motion {
+    background: var(--fill-2);
+    color: var(--label-2);
+  }
+  .lab {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .new {
+    padding: 1px 6px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-bold);
+  }
+  .time {
+    margin-left: auto;
+    flex: none;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .sum {
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .chev {
+    flex: none;
+    color: var(--label-4);
+    display: grid;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .rows :global(.row.fresh),
+    .th img {
+      animation: none;
+    }
+  }
+</style>

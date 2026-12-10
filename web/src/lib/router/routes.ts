@@ -87,7 +87,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'screen', title: 'Screen', icon: 'screen', group: 'media', cap: 'screen', tint: 'accent', summary: 'View your screen live', load: () => import('$pages/Screen.svelte') },
   { path: 'camera', title: 'Camera', icon: 'camera', group: 'media', cap: 'camera', tint: 'neutral', summary: 'Peek through the webcam', load: () => import('$pages/Camera.svelte') },
   { path: 'talkback', title: 'Talk & Listen', icon: 'mic', group: 'media', cap: 'mic', tint: 'warn', summary: 'Hear the room, speak through the PC', load: () => import('$pages/Talkback.svelte') },
-  { path: 'airpods', title: 'AirPods', icon: 'airpods', group: 'media', cap: 'airpods', tint: 'neutral', summary: 'Battery and noise control', load: () => import('$pages/Airpods.svelte') },
+  { path: 'airpods', title: 'Bluetooth', icon: 'airpods', group: 'media', cap: 'airpods', tint: 'neutral', summary: 'AirPods, devices and battery', load: () => import('$pages/Airpods.svelte') },
 
   // ----- automation -----
   { path: 'automations', title: 'Automations', icon: 'automation', group: 'automation', cap: 'automations', tint: 'accent', summary: 'When this happens, do that', load: () => import('$pages/Automations.svelte') },

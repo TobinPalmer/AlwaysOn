@@ -5,13 +5,22 @@
 //   const r = new Reorder({ commit: (ids) => save(ids) });
 //   {#each r.view(ids) as id (id)} <div bind:this={r.els[id]} style={r.style(id)} animate:flip>
 //     <span onpointerdown={(e) => r.down(e, id, ids)} onpointermove={r.move} onpointerup={r.up} onpointercancel={r.up}>
+//
+// Feel: a selection haptic each time the item crosses into a new slot, and on drop the lifted item
+// springs from under the finger into its slot (instead of snapping) — skipped under reduce-motion.
 
 import { tick } from 'svelte';
 import { haptic } from '$lib/core/haptics';
+import { settings } from '$lib/core/settings.svelte';
+
+const SETTLE_MS = 520;
 
 export class Reorder {
   order = $state<string[] | null>(null);
   drag = $state<{ id: string; x: number; y: number } | null>(null);
+  /** the item that was just dropped, springing from its last finger offset into its slot */
+  settle = $state<{ id: string; x: number; y: number; go: boolean } | null>(null);
+  #settleTimer: ReturnType<typeof setTimeout> | undefined;
   els: Record<string, HTMLElement> = {};
   #ptr = { x: 0, y: 0, pid: -1, armed: false, sx: 0, sy: 0, id: '', ox: 0, oy: 0 };
   #ids: string[] = [];
@@ -31,7 +40,32 @@ export class Reorder {
 
   style(id: string) {
     const d = this.drag;
-    return d?.id === id ? `transform: translate3d(${d.x}px, ${d.y}px, 0) scale(1.03); z-index: 5; position: relative;` : '';
+    if (d?.id === id) return `transform: translate3d(${d.x}px, ${d.y}px, 0) scale(1.03); z-index: 5; position: relative;`;
+    const s = this.settle;
+    if (s?.id === id) {
+      return s.go
+        ? `transform: translate3d(0, 0, 0); transition: transform ${SETTLE_MS}ms var(--spring-bouncy); z-index: 5; position: relative;`
+        : `transform: translate3d(${s.x}px, ${s.y}px, 0) scale(1.03); transition: none; z-index: 5; position: relative;`;
+    }
+    return '';
+  }
+
+  /** Spring the dropped item from (x, y) back to its slot. */
+  #settleFrom(id: string, x: number, y: number) {
+    clearTimeout(this.#settleTimer);
+    if (settings.reducedMotion || (Math.abs(x) < 1 && Math.abs(y) < 1)) {
+      this.settle = null;
+      return;
+    }
+    this.settle = { id, x, y, go: false };
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (this.settle?.id === id) this.settle = { ...this.settle, go: true };
+      }),
+    );
+    this.#settleTimer = setTimeout(() => {
+      if (this.settle?.id === id) this.settle = null;
+    }, SETTLE_MS + 40);
   }
 
   down = (e: PointerEvent, id: string, ids: string[]) => {
@@ -67,6 +101,8 @@ export class Reorder {
     cancelAnimationFrame(this.#raf);
     const final = this.order;
     const changed = final && final.join() !== this.#ids.join();
+    const d = this.drag;
+    if (d) this.#settleFrom(d.id, d.x, d.y);
     this.drag = null;
     this.order = null;
     if (final && changed) {
@@ -121,7 +157,7 @@ export class Reorder {
         next.splice(order.indexOf(other), 0, d.id);
         if (next.join() !== order.join()) {
           this.order = next;
-          haptic('tick');
+          haptic('select');
           await tick();
         }
         break;

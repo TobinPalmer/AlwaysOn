@@ -1,13 +1,15 @@
 <!--
   Form sheet for the builders: iOS modal-sheet chrome (Cancel · Title · Done) over an
   inset-grouped background, so ListGroups and blocks read as cards inside the sheet.
-  While `dirty`, swipe-to-dismiss is disabled and Cancel asks once more ("Discard").
+  While `dirty`, swipe-to-dismiss is disabled and Cancel asks first with an iOS action sheet
+  ("Discard Changes" / "Keep Editing") and a warning haptic.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
+  import EditorActionSheet from './EditorActionSheet.svelte';
 
   interface Props {
     open?: boolean;
@@ -21,30 +23,44 @@
     noDone?: boolean;
     ondone?: () => void;
     onclose?: () => void;
+    /** text above the Discard Changes / Keep Editing choices */
+    discardMessage?: string;
     footer?: Snippet;
     children: Snippet;
   }
-  let { open = $bindable(false), title, doneLabel = 'Done', doneDisabled = false, busy = false, dirty = false, detents = ['large'], noDone = false, ondone, onclose, footer, children }: Props = $props();
+  let { open = $bindable(false), title, doneLabel = 'Done', doneDisabled = false, busy = false, dirty = false, detents = ['large'], noDone = false, ondone, onclose, discardMessage, footer, children }: Props = $props();
 
   let confirmDiscard = $state(false);
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const stop = (e: PointerEvent) => e.stopPropagation();
 
   $effect(() => {
     if (!open) confirmDiscard = false;
   });
 
+  function close() {
+    open = false;
+    onclose?.();
+  }
+
   function cancel() {
-    if (dirty && !confirmDiscard) {
-      confirmDiscard = true;
+    if (dirty) {
       haptic('warning');
-      clearTimeout(timer);
-      timer = setTimeout(() => (confirmDiscard = false), 3200);
+      confirmDiscard = true;
       return;
     }
     haptic('light');
-    open = false;
-    onclose?.();
+    close();
+  }
+
+  /** The sheet's scrolling area is the page-scroller while it's open (screenshots, scroll restoration). */
+  function scroller(node: HTMLElement) {
+    const host = node.parentElement;
+    host?.setAttribute('data-page-scroller', '');
+    return {
+      destroy() {
+        host?.removeAttribute('data-page-scroller');
+      },
+    };
   }
 
   function done() {
@@ -56,9 +72,7 @@
 <Sheet bind:open {detents} dismissible={!dirty} class="ao-form-sheet" {onclose} {footer}>
   {#snippet header()}
     <div class="fs-head">
-      <button class="fs-btn left" class:discard={confirmDiscard} onpointerdown={stop} onclick={cancel}>
-        {confirmDiscard ? 'Discard' : 'Cancel'}
-      </button>
+      <button class="fs-btn left" onpointerdown={stop} onclick={cancel}>Cancel</button>
       <h2 class="t-headline fs-title">{title}</h2>
       {#if !noDone}
         <button class="fs-btn right" onpointerdown={stop} onclick={done} disabled={doneDisabled || busy} aria-busy={busy}>
@@ -69,10 +83,17 @@
       {/if}
     </div>
   {/snippet}
-  <div class="fs-body">
+  <div class="fs-body" use:scroller>
     {@render children()}
   </div>
 </Sheet>
+
+<EditorActionSheet
+  bind:open={confirmDiscard}
+  message={discardMessage ?? 'Are you sure you want to discard your changes?'}
+  actions={[{ label: 'Discard Changes', destructive: true, onclick: close }]}
+  cancelLabel="Keep Editing"
+/>
 
 <style>
   /* grouped background (grey sheet / white cards in light, lighter cards in dark) comes from Sheet */
@@ -118,10 +139,6 @@
   .right:disabled {
     color: var(--label-4);
     cursor: default;
-  }
-  .discard {
-    color: var(--bad);
-    font-weight: var(--w-semibold);
   }
   .fs-body {
     padding-bottom: var(--sp-8);

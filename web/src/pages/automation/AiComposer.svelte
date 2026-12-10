@@ -20,21 +20,39 @@
   import { GROUPS, isDangerous, metaFor, stepTitle, swatchFor, tileIcon } from './catalog';
   import { TRIGGER_KINDS, fromDraft, kindOf, triggerText } from './triggers';
   import { guessLook } from './templates';
+  import { draftShortcut } from './shortcutRun';
 
   type Look = { icon: string; color: string };
   interface Props {
     mode?: 'automation' | 'shortcut';
     /** prefill (and immediately draft) — deep links like ?ai=… */
     seedText?: string;
+    /** names the user already has: examples that duplicate one are hidden */
+    existing?: string[];
+    /** contextual suggestions ("You often … Make a shortcut?"), shown above the examples */
+    suggestions?: { text: string; prompt: string }[];
     onedit: (input: AutomationInput, look: Look) => void;
     oncreated?: () => void;
   }
-  let { mode = 'automation', seedText, onedit, oncreated }: Props = $props();
+  let { mode = 'automation', seedText, existing = [], suggestions = [], onedit, oncreated }: Props = $props();
 
+  const STOP = new Set(['the', 'and', 'when', 'mode', 'after', 'below', 'runs', 'tell', 'start', 'with', 'for', 'night', 'day']);
+  const words = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 2 && !STOP.has(w)));
+  /** an example duplicates an existing item when most of its meaningful words appear in that item's name */
+  const dupe = (ex: string) =>
+    existing.some((n) => {
+      const a = words(ex);
+      const b = words(n);
+      if (!a.size || !b.size) return false;
+      let hit = 0;
+      for (const w of a) if ([...b].some((x) => x.startsWith(w.slice(0, 4)))) hit++;
+      return hit / a.size >= 0.5 || n.trim().toLowerCase() === ex.toLowerCase();
+    });
   const EXAMPLES = $derived(
-    mode === 'automation'
-      ? ['Pause mining when I open Steam', 'Quiet the fans after 11 PM', 'Tell me when updates finish', 'Save battery below 20%', 'Cool down if the GPU runs hot']
-      : ['Movie night', 'Start my work day', 'Gaming mode', 'Leaving the desk'],
+    (mode === 'automation'
+      ? ['Pause mining when I open Steam', 'Quiet the fans after 11 PM', 'Tell me when updates finish', 'Save battery below 20%', 'Cool down if the GPU runs hot', 'Lock the PC when I leave']
+      : ['Movie night', 'Start my work day', 'Gaming mode', 'Leaving the desk', 'Focus time']
+    ).filter((ex) => !dupe(ex)),
   );
 
   let text = $state('');
@@ -78,14 +96,25 @@
     haptic('light');
     ta?.blur();
     try {
-      const body = mode === 'shortcut' ? { text: `${q}\n\n(This is a one-tap shortcut: it runs when I tap it, so only the name and actions matter.)` } : { text: q };
-      const res = await api.post<AiAutomationResponse>('/ai/automation', body, { signal: ctrl.signal });
-      const input = fromDraft(res.automation as AutomationDraft & Record<string, unknown>);
-      if (!input.actions.length) throw new Error('The assistant couldn’t find actions for that. Try describing what the PC should do.');
-      draft = input;
-      look = guessLook(input.name, input.actions);
-      explanation = res.explanation ?? '';
-      warnings = res.warnings ?? [];
+      if (mode === 'shortcut') {
+        // POST /ai/shortcut: the agent picks the name, icon and colour too
+        const res = await draftShortcut({ text: q }, ctrl.signal);
+        const s = res.shortcut;
+        if (!s?.actions?.length) throw new Error('The assistant couldn’t find actions for that. Try describing what the PC should do.');
+        draft = { name: s.name, enabled: true, trigger: { type: 'manual' }, conditions: [], actions: s.actions, cooldown_s: 0, allow_dangerous: false, notify: false };
+        const g = guessLook(s.name, s.actions);
+        look = { icon: s.icon || g.icon, color: s.color || g.color };
+        explanation = res.explanation ?? '';
+        warnings = res.warnings ?? [];
+      } else {
+        const res = await api.post<AiAutomationResponse>('/ai/automation', { text: q }, { signal: ctrl.signal });
+        const input = fromDraft(res.automation as AutomationDraft & Record<string, unknown>);
+        if (!input.actions.length) throw new Error('The assistant couldn’t find actions for that. Try describing what the PC should do.');
+        draft = input;
+        look = guessLook(input.name, input.actions);
+        explanation = res.explanation ?? '';
+        warnings = res.warnings ?? [];
+      }
       haptic('success');
     } catch (err) {
       if (err instanceof ApiError && err.code === 'aborted') return;
@@ -184,7 +213,18 @@
     </button>
   </form>
 
-  {#if !draft && !busy && !error}
+  {#if !draft && !busy && !error && suggestions.length}
+    <div class="suggest" out:fade={{ duration: 120 }}>
+      {#each suggestions.slice(0, 2) as sg (sg.prompt)}
+        <Pressable class="sg" haptic={false} onclick={() => example(sg.prompt)} label={sg.text}>
+          <Icon name="sparkle" size={14} stroke={2.2} />
+          <span>{sg.text}</span>
+        </Pressable>
+      {/each}
+    </div>
+  {/if}
+
+  {#if !draft && !busy && !error && EXAMPLES.length}
     <div class="examples" out:fade={{ duration: 120 }}>
       {#each EXAMPLES as ex (ex)}
         <Pressable class="ex" haptic={false} onclick={() => example(ex)}>{ex}</Pressable>
@@ -327,6 +367,30 @@
   }
   .examples::-webkit-scrollbar {
     display: none;
+  }
+  .suggest {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: var(--sp-1) var(--sp-1) var(--sp-2);
+  }
+  :global(.sg) {
+    display: flex !important;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    min-height: 44px;
+    padding: 10px var(--sp-3);
+    border-radius: 12px;
+    background: color-mix(in oklch, var(--accent) 9%, transparent);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    line-height: 1.3;
+    text-align: left;
+  }
+  :global(.sg) :global(svg) {
+    color: var(--accent);
+    flex-shrink: 0;
+    margin-top: 2px;
   }
   :global(.ex) {
     flex-shrink: 0;

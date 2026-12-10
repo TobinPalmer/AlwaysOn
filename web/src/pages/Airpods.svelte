@@ -1,138 +1,308 @@
 <!--
-  AirPods & Bluetooth: L / R / case battery rings, "use for PC audio", and the PC's paired
-  Bluetooth devices with connect / disconnect (gated on the `bluetooth_connect` capability).
+  Bluetooth: AirPods hero (L / R / case battery rings, ear detection, noise control), "Use for PC
+  audio" with undo, 24 h battery history + drain forecast + AI forecast, low-battery alerts, and the
+  PC's other Bluetooth devices (connect / disconnect, auto-connect, forget, pair new).
+  Params: ?sheet=pair opens the pairing sheet, ?device=<address|airpods> opens a device's details.
+  Caps: `airpods` (hero), `bluetooth` (device list), `bluetooth_connect` (connect, pair, forget).
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Ring from '$lib/ui/Ring.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import Switch from '$lib/ui/Switch.svelte';
+  import Stepper from '$lib/ui/Stepper.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import type { IconName } from '$lib/ui/icons';
   import { topic, hub } from '$lib/core/live.svelte';
-  import { api } from '$lib/core/api';
+  import { api, ApiError } from '$lib/core/api';
   import { ago } from '$lib/core/format';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps, session } from '$lib/core/session.svelte';
   import type { AudioState } from '$lib/types/desktop';
-  import type { AirPodsTopic, BluetoothDevice, BluetoothTopic } from '$lib/types/extras';
   import type { PageProps } from '$lib/router/routes';
+  import { shortName } from './media/audio';
+  import NoiseControl from './media/airpods/NoiseControl.svelte';
+  import BatteryHistory from './media/airpods/BatteryHistory.svelte';
+  import DeviceSheet from './media/airpods/DeviceSheet.svelte';
+  import PairSheet from './media/airpods/PairSheet.svelte';
+  import { iconFor, isPods, kindLabel } from './media/airpods/device';
+  import type { Alerts, Anc, BtTopic, Device, Pods } from './media/airpods/types';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const has = (c: string) => !caps.known || caps.has(c);
+  const hasPods = $derived(has('airpods'));
+  const hasBt = $derived(has('bluetooth'));
   const canConnect = $derived(has('bluetooth_connect'));
+  /** pair / forget / auto-connect (new endpoints; also gated on `bluetooth_connect`) */
+  let manageUnsupported = $state(false);
+  const canManage = $derived(canConnect && !manageUnsupported);
 
-  const pt = topic<AirPodsTopic>('airpods');
-  const bt = topic<BluetoothTopic>('bluetooth');
+  const pt = topic<Pods>('airpods');
+  const bt = topic<BtTopic>('bluetooth');
   const at = topic<AudioState>('audio');
-  const pods = $derived(pt.value ?? bt.value?.airpods ?? null);
-  const devices = $derived(bt.value?.devices ?? []);
+  const pods = $derived<Pods | null>(pt.value ?? bt.value?.airpods ?? null);
+  const devices = $derived<Device[]>(bt.value?.devices ?? []);
   const audio = $derived(at.value);
+  const pcName = $derived(session.info?.name || session.info?.hostname || 'your PC');
+  const offline = $derived(hub.status === 'offline' || hub.status === 'reconnecting');
+  const stale = $derived(offline || (pt.value != null && pt.stale && bt.stale));
 
-  const isPods = (d: { name: string }) => /airpods/i.test(d.name);
   const podsDevice = $derived(devices.find(isPods) ?? null);
-  const others = $derived(devices.filter((d) => d !== podsDevice));
+  let alerts = $state<Alerts | null>(null);
+  let alertsUnsupported = $state(false);
+  /** the AirPods get the hero; the list shows everything else */
+  const showHero = $derived(hasPods && (pods != null || podsDevice != null));
+  const others = $derived(showHero ? devices.filter((d) => d !== podsDevice) : devices);
   const connectedCount = $derived(devices.filter((d) => d.connected).length);
 
   // ------------------------------------------------------------------ battery rings
-  type Bud = { key: string; label: string; percent: number | null; charging: boolean };
+  type Bud = { key: 'left' | 'right' | 'case'; label: string; percent: number | null; charging: boolean };
   const buds = $derived.by<Bud[]>(() => {
     if (!pods?.connected) return [];
-    const row = (key: string, label: string, b?: { percent: number | null; charging: boolean } | null): Bud[] =>
-      b ? [{ key, label, percent: b.percent, charging: b.charging }] : [];
-    return [...row('l', 'Left', pods.left), ...row('r', 'Right', pods.right), ...row('c', 'Case', pods.case)];
+    const out: Bud[] = [];
+    for (const [key, label] of [['left', 'Left'], ['right', 'Right'], ['case', 'Case']] as const) {
+      const b = pods[key];
+      if (b) out.push({ key, label, percent: b.percent, charging: b.charging });
+    }
+    return out;
   });
+  const threshold = $derived(alerts?.low_battery.enabled ? alerts.low_battery.threshold : 20);
   const budLow = $derived.by(() => {
     if (!pods?.connected) return null;
     const ear = [pods.left, pods.right].filter((b) => b && b.percent != null && !b.charging) as { percent: number }[];
     const min = pods.min_percent ?? (ear.length ? Math.min(...ear.map((b) => b.percent)) : null);
-    return min != null && min < 20 ? min : null;
+    return min != null && min < threshold ? min : null;
   });
   const ringColor = (b: Bud) =>
-    b.charging ? 'var(--good)' : b.percent == null ? 'var(--label-4)' : b.percent < 10 ? 'var(--bad)' : b.percent < 20 ? 'var(--warn)' : 'var(--good)';
+    b.charging ? 'var(--good)' : b.percent == null ? 'var(--label-4)' : b.percent < 10 ? 'var(--bad)' : b.percent < threshold ? 'var(--warn)' : 'var(--good)';
 
   // ------------------------------------------------------------------ PC audio output
-  const podsOut = $derived(audio?.devices.find(isPods) ?? null);
-  const fallbackOut = $derived(audio?.devices.find((d) => !isPods(d)) ?? null);
+  const podsOut = $derived(audio?.devices.find((d) => /airpods/i.test(d.name)) ?? null);
+  const fallbackOut = $derived(audio?.devices.find((d) => !/airpods/i.test(d.name)) ?? null);
+  const currentOut = $derived(audio?.devices.find((d) => d.default) ?? null);
   let outBusy = $state(false);
-  async function usePods(on: boolean) {
-    const target = on ? podsOut : fallbackOut;
-    if (!target || !audio) return;
+
+  async function setOutput(id: string, opts: { undo?: string } = {}) {
+    if (!audio || outBusy) return;
+    const target = audio.devices.find((d) => d.id === id);
+    if (!target) return;
+    const prev = audio.devices.find((d) => d.default) ?? null;
     outBusy = true;
     const before = audio.devices;
-    at.patch((v) => ({ ...v, devices: before.map((d) => ({ ...d, default: d.id === target.id })) }));
+    at.patch((v) => ({ ...v, devices: before.map((d) => ({ ...d, default: d.id === id })) }));
     try {
-      await api.post('/audio/device', { id: target.id });
+      await api.post('/audio/device', { id });
       haptic('success');
+      if (opts.undo !== undefined && prev && prev.id !== id) {
+        toast.undo(`PC audio now plays on ${shortName(target.name)}`, () => setOutput(prev.id), { icon: /airpods/i.test(target.name) ? 'airpods' : 'speaker' });
+      }
     } catch (e) {
       at.patch((v) => ({ ...v, devices: before }));
-      toast.error(e);
+      haptic('error');
+      toast.error(e, { action: { label: 'Retry', run: () => setOutput(id, opts) }, duration: 6000 });
     } finally {
       outBusy = false;
     }
   }
+  function usePods(on: boolean) {
+    const target = on ? podsOut : fallbackOut;
+    if (target) setOutput(target.id, { undo: '' });
+  }
 
-  // ------------------------------------------------------------------ connect / disconnect
-  let busy = $state<Record<string, 'connect' | 'disconnect'>>({});
-  async function setConnected(d: BluetoothDevice, on: boolean) {
-    if (busy[d.address]) return;
-    busy = { ...busy, [d.address]: on ? 'connect' : 'disconnect' };
-    haptic('light');
+  // ------------------------------------------------------------------ noise control
+  const ancSupported = $derived(pods?.connected === true && pods.anc != null);
+  function patchPods(fn: (p: Pods) => Pods) {
+    if (pt.value) pt.patch(fn);
+    if (bt.value?.airpods) bt.patch((v) => ({ ...v, airpods: v.airpods ? fn(v.airpods) : v.airpods }));
+  }
+  let ancSeq = 0;
+  async function setAnc(mode: Anc) {
+    const before = pods?.anc ?? null;
+    const seq = ++ancSeq;
+    patchPods((p) => ({ ...p, anc: mode }));
     try {
-      await api.post(on ? '/bluetooth/connect' : '/bluetooth/disconnect', { address: d.address }, { timeoutMs: 20_000 });
-      haptic('success');
-      if (!on) toast.show(`Disconnected ${d.name}`, { icon: 'bluetooth' });
-      await reload();
+      const r = await api.post<{ ok: boolean; anc: Anc }>('/airpods/anc', { mode });
+      if (seq === ancSeq && r?.anc) patchPods((p) => ({ ...p, anc: r.anc }));
     } catch (e) {
+      if (seq !== ancSeq) return;
+      patchPods((p) => ({ ...p, anc: before }));
       haptic('error');
-      toast.error(e, on ? { duration: 6000 } : {});
-    } finally {
-      const { [d.address]: _, ...rest } = busy;
-      busy = rest;
+      toast.error(e, { action: { label: 'Retry', run: () => setAnc(mode) }, duration: 6000 });
     }
   }
 
-  let detail = $state<BluetoothDevice | null>(null);
-  let detailOpen = $state(false);
-  const detailLive = $derived(detail ? (devices.find((d) => d.address === detail!.address) ?? detail) : null);
-  function openDetail(d: BluetoothDevice) {
-    detail = d;
-    detailOpen = true;
+  // ------------------------------------------------------------------ ear detection / in use
+  const earLine = $derived.by(() => {
+    if (!pods?.connected) return '';
+    const e = pods.in_ear;
+    const where = !e ? '' : e.left && e.right ? 'In both ears' : e.left ? 'In your left ear' : e.right ? 'In your right ear' : 'Out of your ears';
+    const playing = pods.in_use && podsOut?.default ? 'Playing from PC' : podsOut?.default ? 'PC audio' : 'Connected to your PC';
+    return where ? `${where} · ${playing}` : playing;
+  });
+
+  // ------------------------------------------------------------------ connect / disconnect
+  let busy = $state<Record<string, 'connect' | 'disconnect' | 'forget'>>({});
+  function setBusy(a: string, v: 'connect' | 'disconnect' | 'forget' | null) {
+    const { [a]: _, ...rest } = busy;
+    busy = v ? { ...rest, [a]: v } : rest;
   }
-  async function disconnectFromSheet() {
-    const d = detailLive;
-    if (!d) return;
-    detailOpen = false;
-    await setConnected(d, false);
+  async function setConnected(d: Device, on: boolean) {
+    if (busy[d.address]) return;
+    setBusy(d.address, on ? 'connect' : 'disconnect');
+    try {
+      await api.post(on ? '/bluetooth/connect' : '/bluetooth/disconnect', { address: d.address }, { timeoutMs: 20_000 });
+      haptic('success');
+      if (!on) toast.show(`Disconnected ${d.name}`, { icon: iconFor(d) });
+      await reload();
+    } catch (e) {
+      haptic('error');
+      toast.error(e, { action: { label: 'Retry', run: () => setConnected(d, on) }, duration: 6000 });
+    } finally {
+      setBusy(d.address, null);
+    }
   }
 
-  // ------------------------------------------------------------------ refresh
+  const unsupportedErr = (e: unknown) => e instanceof ApiError && (e.unsupported || e.status === 404 || e.status === 501);
+
+  // ------------------------------------------------------------------ auto-connect
+  async function setAutoConnect(d: Device, on: boolean) {
+    const patch = (v: boolean) => bt.patch((t) => ({ ...t, devices: t.devices.map((x) => (x.address === d.address ? { ...x, auto_connect: v } : x)) }));
+    patch(on);
+    try {
+      await api.put(`/bluetooth/devices/${encodeURIComponent(d.address)}`, { auto_connect: on });
+    } catch (e) {
+      patch(!on);
+      haptic('error');
+      if (unsupportedErr(e)) {
+        manageUnsupported = true;
+        toast.warning('This PC can’t manage Bluetooth devices remotely yet.');
+      } else toast.error(e, { action: { label: 'Retry', run: () => setAutoConnect(d, on) } });
+    }
+  }
+
+  // ------------------------------------------------------------------ forget
+  async function forget(d: Device) {
+    setBusy(d.address, 'forget');
+    const before = bt.value?.devices ?? [];
+    try {
+      await api.post('/bluetooth/forget', { address: d.address }, { timeoutMs: 15_000 });
+      bt.patch((t) => ({ ...t, devices: t.devices.filter((x) => x.address !== d.address) }));
+      detailOpen = false;
+      toast.show(`${d.name} was removed from ${pcName}`, { icon: 'trash' });
+      await reload();
+    } catch (e) {
+      bt.patch((t) => ({ ...t, devices: before }));
+      haptic('error');
+      if (unsupportedErr(e)) {
+        manageUnsupported = true;
+        toast.warning('Forget it in Windows Settings › Bluetooth & devices — this PC can’t do it remotely yet.');
+      } else toast.error(e, { action: { label: 'Retry', run: () => forget(d) } });
+    } finally {
+      setBusy(d.address, null);
+    }
+  }
+
+  // ------------------------------------------------------------------ detail sheet
+  let detailAddr = $state<string | null>(null);
+  let detailOpen = $state(false);
+  const detail = $derived(detailAddr ? (devices.find((d) => d.address === detailAddr) ?? null) : null);
+  function openDetail(d: Device) {
+    detailAddr = d.address;
+    detailOpen = true;
+  }
+
+  // ------------------------------------------------------------------ pairing
+  let pairOpen = $state(false);
+  async function paired(d: Device) {
+    if (d?.address) bt.patch((t) => (t.devices.some((x) => x.address === d.address) ? t : { ...t, devices: [...t.devices, d] }));
+    await reload();
+  }
+
+  // deep links: ?sheet=pair, ?device=<address|airpods>
+  let linked = false;
+  $effect(() => {
+    if (params.sheet === 'pair') pairOpen = true;
+  });
+  $effect(() => {
+    if (linked || !params.device || !devices.length) return;
+    const d = params.device === 'airpods' ? podsDevice : devices.find((x) => x.address.toLowerCase() === params.device.toLowerCase());
+    if (d) openDetail(d);
+    linked = true;
+  });
+
+  // ------------------------------------------------------------------ low-battery alerts
+  async function loadAlerts() {
+    try {
+      alerts = await api.get<Alerts>('/bluetooth/alerts');
+    } catch (e) {
+      if (unsupportedErr(e)) alertsUnsupported = true;
+    }
+  }
+  let alertTimer: ReturnType<typeof setTimeout> | undefined;
+  async function saveAlerts(next: Alerts['low_battery'], before: Alerts['low_battery'], debounce = 0) {
+    alerts = { low_battery: next };
+    clearTimeout(alertTimer);
+    const run = async () => {
+      try {
+        const r = await api.put<Alerts>('/bluetooth/alerts', { low_battery: next });
+        if (r?.low_battery && alerts?.low_battery === next) alerts = r;
+      } catch (e) {
+        alerts = { low_battery: before };
+        haptic('error');
+        toast.error(e, { action: { label: 'Retry', run: () => saveAlerts(next, before) } });
+      }
+    };
+    if (debounce) alertTimer = setTimeout(run, debounce);
+    else await run();
+  }
+  let thresholdBefore: Alerts['low_battery'] | null = null;
+  function setThreshold(v: number) {
+    if (!alerts) return;
+    thresholdBefore ??= alerts.low_battery;
+    const before = thresholdBefore;
+    saveAlerts({ ...alerts.low_battery, threshold: v }, before, 600);
+    clearTimeout(thresholdReset);
+    thresholdReset = setTimeout(() => (thresholdBefore = null), 700);
+  }
+  let thresholdReset: ReturnType<typeof setTimeout> | undefined;
+
+  // ------------------------------------------------------------------ refresh / load
   let scanning = $state(false);
+  let loadError = $state<string | null>(null);
   async function reload() {
-    const [b, p] = await Promise.allSettled([api.get<BluetoothTopic>('/bluetooth'), api.get<AirPodsTopic>('/airpods')]);
+    const [b, p] = await Promise.allSettled([hasBt ? api.get<BtTopic>('/bluetooth') : Promise.reject(null), hasPods ? api.get<Pods>('/airpods') : Promise.reject(null)]);
     if (b.status === 'fulfilled') hub.inject('bluetooth', b.value);
     if (p.status === 'fulfilled') hub.inject('airpods', p.value);
+    if (b.status === 'rejected' && p.status === 'rejected' && !bt.value && !pt.value) {
+      const e = (b.reason ?? p.reason) as unknown;
+      loadError = e instanceof ApiError && e.offline ? 'Can’t reach your PC right now.' : e instanceof Error ? e.message : 'Couldn’t load Bluetooth devices.';
+    } else loadError = null;
   }
   async function refresh() {
     scanning = true;
     try {
-      const b = await api.post<BluetoothTopic>('/bluetooth/refresh', {}, { timeoutMs: 15_000 }).catch(() => null);
+      const b = await api.post<BtTopic>('/bluetooth/refresh', {}, { timeoutMs: 15_000 }).catch(() => null);
       if (b?.devices) hub.inject('bluetooth', b);
-      await reload();
-    } catch (e) {
-      toast.error(e);
+      await Promise.all([reload(), loadAlerts()]);
+      historyKey++;
     } finally {
       scanning = false;
     }
   }
+  $effect(() => {
+    if (bt.value == null && pt.value == null) reload();
+    loadAlerts();
+  });
 
   let now = $state(Date.now());
   $effect(() => {
@@ -141,189 +311,214 @@
   });
   const updated = $derived(bt.value?.updated_ms ? `Updated ${ago(bt.value.updated_ms, now)}` : '');
 
-  // ------------------------------------------------------------------ device presentation
-  function iconFor(d: BluetoothDevice): IconName {
-    const n = d.name.toLowerCase();
-    if (/airpods/.test(n)) return 'airpods';
-    if (/(wh-|wf-|bose|headphone|buds|beats|jabra|qc\d|sony)/.test(n)) return 'headphones';
-    if (/(mouse|mx master|mx anywhere|trackpad|magic mouse)/.test(n)) return 'mouse';
-    if (/(keyboard|keychron|k\d+ pro|mx keys|magic keyboard)/.test(n)) return 'keyboard';
-    if (/(phone|iphone|pixel|galaxy)/.test(n)) return 'phone';
-    if (/(speaker|soundlink|jbl|sonos|echo)/.test(n)) return 'volume';
-    return 'devices';
-  }
-  function subtitleFor(d: BluetoothDevice) {
+  // ------------------------------------------------------------------ device rows
+  let historyKey = $state(0);
+  let historyUnsupported = $state(false);
+  function subtitleFor(d: Device) {
     const b = busy[d.address];
     if (b === 'connect') return 'Connecting…';
     if (b === 'disconnect') return 'Disconnecting…';
-    if (!d.connected) return 'Not connected';
-    return d.battery != null ? `Connected · ${d.battery}% battery` : 'Connected';
+    if (b === 'forget') return 'Forgetting…';
+    if (!d.connected) return d.auto_connect ? 'Not connected · Connects automatically' : 'Not connected';
+    if (d.battery == null) return 'Connected';
+    return d.battery < threshold ? `Connected · ${d.battery}% battery — charge soon` : `Connected · ${d.battery}% battery`;
   }
-  const batteryTone = (p: number) => (p < 10 ? 'bad' : p < 20 ? 'warn' : 'ok');
+  function menuFor(d: Device): MenuItem[] {
+    const items: MenuItem[] = [];
+    if (canConnect) items.push(d.connected ? { label: 'Disconnect', icon: 'bluetooth', run: () => setConnected(d, false) } : { label: 'Connect', icon: 'bluetooth', run: () => setConnected(d, true) });
+    if (canManage && d.auto_connect !== undefined) items.push({ label: 'Connect Automatically', icon: 'refresh', checked: !!d.auto_connect, run: () => setAutoConnect(d, !d.auto_connect) });
+    items.push({ label: 'Details', icon: 'info', run: () => openDetail(d) });
+    if (canManage) items.push({ label: 'Forget This Device…', icon: 'trash', destructive: true, run: () => openDetail(d) });
+    return items;
+  }
 
-  const loading = $derived(pt.value == null && bt.value == null);
+  const podsLive = $derived({ left: pods?.left?.percent ?? null, right: pods?.right?.percent ?? null, case: pods?.case?.percent ?? null });
+  const aiData = $derived({ left: podsLive.left, right: podsLive.right, case: podsLive.case, case_charging: pods?.case?.charging, in_ear: pods?.in_ear, threshold });
+
+  const loading = $derived(pt.value == null && bt.value == null && !loadError);
   const unsupported = $derived(caps.known && !caps.has('airpods') && !caps.has('bluetooth'));
+  const subtitle = $derived(connectedCount ? `${connectedCount} device${connectedCount === 1 ? '' : 's'} connected` : bt.value ? 'No devices connected' : undefined);
 </script>
 
-{#snippet deviceRow(d: BluetoothDevice)}
+{#snippet deviceRow(d: Device)}
   {@const b = busy[d.address]}
-  <ListRow
-    title={d.name}
-    subtitle={subtitleFor(d)}
-    icon={iconFor(d)}
-    iconTint={d.connected ? 'accent' : 'neutral'}
-    onclick={() => (d.connected ? openDetail(d) : canConnect && !b ? setConnected(d, true) : openDetail(d))}
-    chevron={d.connected && !b}
-    haptic={false}
-  >
-    {#snippet accessory()}
-      {#if b}
-        <Spinner size={18} />
-      {:else if d.connected && d.battery != null}
-        <span class="batt tone-{batteryTone(d.battery)}" aria-hidden="true">
-          <span class="cell"><span class="fill" style="transform:scaleX({Math.max(0.06, d.battery / 100)})"></span></span>
-        </span>
-      {:else if !d.connected && canConnect}
-        <span class="connect">Connect</span>
-      {/if}
-    {/snippet}
-  </ListRow>
+  <ContextMenu items={menuFor(d)} title={d.name}>
+    <ListRow
+      title={d.name}
+      subtitle={subtitleFor(d)}
+      icon={iconFor(d)}
+      iconTint={d.connected ? (d.battery != null && d.battery < threshold ? 'warn' : 'accent') : 'neutral'}
+      onclick={() => (!d.connected && canConnect && !b ? setConnected(d, true) : openDetail(d))}
+      chevron={d.connected && !b}
+      haptic="light"
+    >
+      {#snippet accessory()}
+        {#if b}
+          <Spinner size={18} />
+        {:else if !d.connected && canConnect}
+          <span class="connect">Connect</span>
+        {/if}
+      {/snippet}
+    </ListRow>
+  </ContextMenu>
 {/snippet}
 
-<Page title="AirPods" subtitle={connectedCount ? `${connectedCount} Bluetooth device${connectedCount === 1 ? '' : 's'} connected` : undefined} onrefresh={refresh}>
+<Page title="Bluetooth" {subtitle} onrefresh={refresh}>
   {#snippet actions()}
-    <Button variant="plain" icon="refresh" round label="Scan for devices" loading={scanning} onclick={refresh} />
+    {#if hasBt && canManage}
+      <Button variant="plain" icon="plus" round label="Pair new device" onclick={() => (pairOpen = true)} />
+    {:else}
+      <Button variant="plain" icon="refresh" round label="Refresh" loading={scanning} onclick={refresh} />
+    {/if}
   {/snippet}
 
   {#if unsupported}
-    <EmptyState icon="bluetooth" title="Bluetooth isn't available" body="This PC doesn't report Bluetooth devices to AlwaysOn." />
+    <EmptyState icon="bluetooth" title="Bluetooth isn’t available" body="This PC doesn’t report Bluetooth devices to AlwaysOn." />
+  {:else if loadError && !bt.value && !pt.value}
+    <EmptyState icon={offline ? 'wifi-off' : 'warning'} tone="warn" title={offline ? 'Your PC is offline' : 'Couldn’t load Bluetooth'} body={loadError} action={{ label: 'Try Again', onclick: () => reload() }} />
   {:else if loading}
     <section class="hero" aria-busy="true">
       <div class="rings">
         {#each [0, 1, 2] as i (i)}<Skeleton w="76px" h="76px" r="50%" />{/each}
       </div>
-      <Skeleton w="160px" h="18px" />
+      <Skeleton w="140px" h="20px" />
+      <Skeleton w="200px" h="14px" />
+      <Skeleton h="62px" r="14px" />
     </section>
-    <ListGroup header="Bluetooth devices">
+    <ListGroup header="My devices">
       <div class="skel"><Skeleton lines={3} /></div>
     </ListGroup>
   {:else}
-    <!-- ------------------------------------------------------------ hero -->
-    <section class="hero" class:off={!pods?.connected}>
-      {#if pods?.connected}
-        <div class="rings" role="group" aria-label="{pods.name ?? 'AirPods'} battery">
-          {#each buds as b (b.key)}
-            <div class="bud">
-              <Ring value={(b.percent ?? 0) / 100} size={76} stroke={6} color={ringColor(b)} label="{b.label} {b.percent ?? 'unknown'}%{b.charging ? ', charging' : ''}">
-                <span class="pct">
-                  {#if b.percent == null}–{:else}{b.percent}<small>%</small>{/if}
+    {#if stale}
+      <p class="stale-banner"><Icon name="wifi-off" size={14} /> Showing the last known status — your PC is offline.</p>
+    {/if}
+
+    <!-- ------------------------------------------------------------ AirPods hero -->
+    {#if showHero}
+      <section class="hero" class:off={!pods?.connected} class:dim={stale}>
+        {#if pods?.connected}
+          <div class="rings" role="group" aria-label="{pods.name ?? 'AirPods'} battery">
+            {#each buds as b (b.key)}
+              <div class="bud">
+                <Ring value={(b.percent ?? 0) / 100} size={76} stroke={6} color={ringColor(b)} label="{b.label} {b.percent ?? 'unknown'}%{b.charging ? ', charging' : ''}">
+                  <span class="pct">
+                    {#if b.percent == null}–{:else}<NumberRoll value={b.percent} /><small>%</small>{/if}
+                  </span>
+                </Ring>
+                <span class="lbl">
+                  {#if b.charging}<span class="bolt"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
+                  {b.label}
                 </span>
-              </Ring>
-              <span class="lbl">
-                {#if b.charging}<span class="bolt"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
-                {b.label}
-              </span>
-            </div>
-          {/each}
-        </div>
-        <div class="name">
-          <h2>{pods.name ?? 'AirPods'}</h2>
-          <p>
-            <span class="live-dot" aria-hidden="true"></span>
-            Connected to your PC
-          </p>
-        </div>
-        {#if budLow != null}
-          <p class="hint warn">
-            <Icon name="battery" size={16} />
-            Buds are at {budLow}% — pop them in the case soon.
-          </p>
-        {:else if pods.case?.charging}
-          <p class="hint">
-            <Icon name="battery-charging" size={16} />
-            Case is charging
-          </p>
+              </div>
+            {/each}
+          </div>
+          <Pressable class="name" label="{pods.name ?? 'AirPods'} details" onclick={() => podsDevice && openDetail(podsDevice)} haptic="light">
+            <h2>{pods.name ?? 'AirPods'} <span class="info"><Icon name="chevron-right" size={16} stroke={2.4} /></span></h2>
+            <p class="status"><span class="live-dot" class:idle={!pods.in_use} aria-hidden="true"></span>{earLine}</p>
+          </Pressable>
+
+          {#if ancSupported && pods.anc}
+            <NoiseControl value={pods.anc} disabled={stale} onchange={setAnc} />
+          {:else}
+            <p class="foot">Noise control isn’t available from this PC yet — change it on your iPhone.</p>
+          {/if}
+
+          {#if budLow != null}
+            <p class="hint warn"><Icon name="battery" size={16} /> Buds are at {budLow}% — pop them in the case soon.</p>
+          {/if}
+        {:else}
+          <div class="glyph"><Icon name="airpods" size={44} stroke={1.5} /></div>
+          <div class="name static">
+            <h2>{pods?.name ?? podsDevice?.name ?? 'AirPods'} not connected</h2>
+            <p class="status">{pods?.error ?? 'Open the case near your PC, then connect.'}</p>
+          </div>
+          {#if podsDevice && canConnect}
+            <Button icon="bluetooth" loading={busy[podsDevice.address] === 'connect'} onclick={() => podsDevice && setConnected(podsDevice, true)}>Connect to {pcName}</Button>
+          {:else if !podsDevice}
+            <p class="hint">Pair your AirPods with this PC first.</p>
+          {/if}
         {/if}
-      {:else}
-        <div class="glyph"><Icon name="airpods" size={44} stroke={1.5} /></div>
-        <div class="name">
-          <h2>{pods?.name ?? 'AirPods'} not connected</h2>
-          <p>{pods?.error ?? 'Open the case near your PC, then connect.'}</p>
-        </div>
-        {#if podsDevice && canConnect}
-          <Button
-            icon="bluetooth"
-            loading={busy[podsDevice.address] === 'connect'}
-            onclick={() => podsDevice && setConnected(podsDevice, true)}
-          >
-            Connect to PC
-          </Button>
-        {:else if !podsDevice}
-          <p class="hint">Pair your AirPods in Windows Bluetooth settings first.</p>
-        {/if}
-      {/if}
-    </section>
+      </section>
+    {/if}
 
     <!-- ------------------------------------------------------------ PC audio -->
     {#if pods?.connected && podsOut}
-      <ListGroup footer={podsOut.default ? 'Everything your PC plays — music, calls, alerts — goes to your AirPods.' : 'Switch your PC\u2019s sound output to your AirPods.'}>
-        <ListRow title="Use for PC audio" icon="volume" iconTint="accent" subtitle={podsOut.default ? undefined : fallbackOut ? `Now playing on ${fallbackOut.name}` : undefined}>
+      <ListGroup footer={podsOut.default ? 'Everything your PC plays — music, calls, alerts — goes to your AirPods.' : 'Switch your PC’s sound output to your AirPods.'}>
+        <ListRow title="Use for PC Audio" icon="volume" iconTint="accent" subtitle={podsOut.default ? undefined : currentOut ? `Now playing on ${shortName(currentOut.name)}` : undefined}>
           {#snippet accessory()}
-            <Switch
-              checked={podsOut.default}
-              label="Use AirPods for PC audio"
-              onchange={(v: boolean) => usePods(v)}
-            />
+            <Switch checked={podsOut.default} disabled={outBusy || (audio != null && audio.can_switch === false)} label="Use AirPods for PC audio" onchange={(v: boolean) => usePods(v)} />
           {/snippet}
         </ListRow>
         <ListRow title="Now Playing" icon="music" iconTint="neutral" to="media" chevron />
       </ListGroup>
-      {#if audio && !audio.can_switch}
-        <p class="note">This PC can't switch outputs remotely.</p>
+      {#if audio && audio.can_switch === false}
+        <p class="note">This PC can’t switch outputs remotely.</p>
       {/if}
     {/if}
 
-    <!-- ------------------------------------------------------------ devices -->
-    {#if devices.length}
-      <ListGroup
-        header="Bluetooth devices"
-        footer={canConnect ? `${updated}${updated ? ' · ' : ''}Pull down to rescan.` : `${updated}${updated ? ' · ' : ''}Connecting from your phone isn't supported on this PC.`}
-      >
-        {#if podsDevice}{@render deviceRow(podsDevice)}{/if}
-        {#each others as d (d.address)}{@render deviceRow(d)}{/each}
+    <!-- ------------------------------------------------------------ battery history -->
+    {#if pods?.connected && podsDevice && !historyUnsupported}
+      <Card title="Battery" icon="battery" tint="good" meta="Last 24 hours" ai={{ topic: 'bluetooth.battery', title: 'AirPods battery', data: aiData }} stale={stale}>
+        {#key historyKey}
+          <BatteryHistory address={podsDevice.address} mode="pods" name={pods.name ?? 'AirPods'} live={podsLive} threshold={alerts?.low_battery.enabled ? alerts.low_battery.threshold : null} ai onunsupported={() => (historyUnsupported = true)} />
+        {/key}
+      </Card>
+    {/if}
+
+    <!-- ------------------------------------------------------------ alerts -->
+    {#if alerts && !alertsUnsupported}
+      {@const lb = alerts.low_battery}
+      <ListGroup header="Notifications" footer={lb.enabled ? `Get a notification on this iPhone when your AirPods or any device drops below ${lb.threshold}%.` : 'Low-battery notifications are off.'}>
+        <ListRow title="Low Battery Alerts" icon="bell" iconTint="bad">
+          {#snippet accessory()}
+            <Switch checked={lb.enabled} label="Low battery alerts" onchange={(v: boolean) => saveAlerts({ ...lb, enabled: v }, lb)} />
+          {/snippet}
+        </ListRow>
+        {#if lb.enabled}
+          <ListRow title="Alert Below" icon="battery" iconTint="warn">
+            {#snippet accessory()}
+              <Stepper label="Alert threshold" value={lb.threshold} min={10} max={30} step={10} unit="%" onchange={setThreshold} />
+            {/snippet}
+          </ListRow>
+        {/if}
       </ListGroup>
-    {:else}
-      <EmptyState compact icon="bluetooth" title="No paired devices" body="Pair devices in Windows Bluetooth settings and they'll show up here." />
+    {/if}
+
+    <!-- ------------------------------------------------------------ devices -->
+    {#if hasBt}
+      {#if others.length || canManage}
+        <ListGroup
+          header={showHero ? 'Other devices' : 'My devices'}
+          footer={`${updated}${updated ? ' · ' : ''}${canConnect ? 'Touch and hold a device for more. Pull down to refresh.' : 'Connecting from your phone isn’t supported on this PC.'}`}
+        >
+          {#each others as d (d.address)}{@render deviceRow(d)}{/each}
+          {#if canManage}
+            <ListRow title="Pair New Device…" icon="plus" iconTint="none" onclick={() => (pairOpen = true)} haptic="light" />
+          {/if}
+        </ListGroup>
+      {:else if !showHero}
+        <EmptyState compact icon="bluetooth" title="No paired devices" body="Pair devices in Windows Settings › Bluetooth & devices and they’ll show up here." />
+      {/if}
     {/if}
   {/if}
 </Page>
 
-<Sheet bind:open={detailOpen} title={detailLive?.name} subtitle={detailLive ? subtitleFor(detailLive) : undefined} closeButton>
-  {#if detailLive}
-    <div class="sheet-body">
-      <ListGroup>
-        <ListRow title="Status" value={detailLive.connected ? 'Connected' : 'Not connected'} icon={iconFor(detailLive)} iconTint={detailLive.connected ? 'accent' : 'neutral'} />
-        {#if detailLive.battery != null}
-          <ListRow title="Battery" value="{detailLive.battery}%" icon="battery" iconTint={detailLive.battery < 20 ? 'warn' : 'good'} />
-        {/if}
-        <ListRow title="Type" value={detailLive.kind === 'le' ? 'Bluetooth LE' : 'Bluetooth Classic'} icon="bluetooth" iconTint="cool" />
-        <ListRow title="Address" value={detailLive.address} mono icon="info" iconTint="neutral" />
-      </ListGroup>
-      {#if canConnect}
-        {#if detailLive.connected}
-          <Button variant="destructive" full size="lg" loading={busy[detailLive.address] === 'disconnect'} onclick={disconnectFromSheet}>
-            Disconnect
-          </Button>
-          <p class="note">It stays paired — you can reconnect any time.</p>
-        {:else}
-          <Button full size="lg" icon="bluetooth" loading={busy[detailLive.address] === 'connect'} onclick={() => detailLive && setConnected(detailLive, true)}>
-            Connect
-          </Button>
-        {/if}
-      {/if}
-    </div>
-  {/if}
-</Sheet>
+<DeviceSheet
+  bind:open={detailOpen}
+  device={detail}
+  busy={detail ? (busy[detail.address] ?? null) : null}
+  {canConnect}
+  {canManage}
+  threshold={alerts?.low_battery.enabled ? alerts.low_battery.threshold : null}
+  {pcName}
+  onconnect={(d, on) => setConnected(d, on)}
+  onforget={(d) => forget(d)}
+  onautoconnect={(d, on) => setAutoConnect(d, on)}
+/>
+
+{#if canManage}
+  <PairSheet bind:open={pairOpen} onpaired={paired} />
+{/if}
 
 <style>
   .hero {
@@ -332,11 +527,15 @@
     align-items: center;
     text-align: center;
     gap: var(--sp-4);
-    padding: var(--sp-5) var(--sp-4) var(--sp-6);
+    padding: var(--sp-5) var(--sp-4);
     margin-bottom: var(--sp-5);
     background: var(--surface);
     border-radius: var(--r-card);
     box-shadow: var(--shadow-card);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .hero.dim {
+    opacity: 0.6;
   }
   .rings {
     display: flex;
@@ -350,6 +549,8 @@
     gap: var(--sp-2);
   }
   .pct {
+    display: inline-flex;
+    align-items: baseline;
     font-family: var(--font-rounded);
     font-size: var(--fs-title3);
     font-weight: var(--w-semibold);
@@ -372,13 +573,27 @@
     display: inline-flex;
     color: var(--good);
   }
-  .name h2 {
+  .hero :global(.name) {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    border-radius: var(--r-control);
+    padding: 2px var(--sp-3);
+  }
+  .hero h2 {
     margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
     font-size: var(--fs-title3);
     font-weight: var(--w-semibold);
     color: var(--label);
   }
-  .name p {
+  .info {
+    display: inline-flex;
+    color: var(--label-3);
+  }
+  .status {
     margin: 4px 0 0;
     display: inline-flex;
     align-items: center;
@@ -392,6 +607,9 @@
     border-radius: 50%;
     background: var(--good);
   }
+  .live-dot.idle {
+    background: var(--label-3);
+  }
   .glyph {
     display: grid;
     place-items: center;
@@ -399,6 +617,11 @@
     height: 84px;
     border-radius: 50%;
     background: var(--fill-3);
+    color: var(--label-3);
+  }
+  .foot {
+    margin: 0;
+    font-size: var(--fs-footnote);
     color: var(--label-3);
   }
   .hint {
@@ -421,15 +644,13 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .sheet-body .note {
-    margin: var(--sp-2) 0 0;
-    text-align: center;
-  }
-  .sheet-body {
+  .stale-banner {
     display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    padding-bottom: var(--sp-4);
+    align-items: center;
+    gap: 6px;
+    margin: 0 var(--sp-1) var(--sp-3);
+    font-size: var(--fs-footnote);
+    color: var(--warn);
   }
   .skel {
     padding: var(--sp-4);
@@ -438,49 +659,5 @@
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--accent);
-  }
-
-  /* compact battery glyph next to connected devices */
-  .batt {
-    --c: var(--label-2);
-    display: inline-flex;
-    align-items: center;
-    margin-right: var(--sp-1);
-  }
-  .batt.tone-warn {
-    --c: var(--warn);
-  }
-  .batt.tone-bad {
-    --c: var(--bad);
-  }
-  .cell {
-    position: relative;
-    width: 22px;
-    height: 11px;
-    border: 1.5px solid color-mix(in srgb, var(--c) 55%, transparent);
-    border-radius: 3.5px;
-    padding: 1px;
-    box-sizing: border-box;
-  }
-  .cell::after {
-    content: '';
-    position: absolute;
-    right: -3.5px;
-    top: 3px;
-    width: 2px;
-    height: 3px;
-    border-radius: 0 1px 1px 0;
-    background: color-mix(in srgb, var(--c) 55%, transparent);
-  }
-  .fill {
-    display: block;
-    width: 100%;
-    height: 100%;
-    border-radius: 1.5px;
-    background: var(--c);
-    transform-origin: left center;
-  }
-  .batt.tone-ok .fill {
-    background: var(--label);
   }
 </style>

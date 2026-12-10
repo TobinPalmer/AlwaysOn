@@ -3,6 +3,8 @@
 //   const mic = new MicListener();
 //   mic.start();   // call from a tap (iOS needs a gesture to start audio)
 //   mic.level, mic.history, mic.device, mic.status   mic.stop()
+//   mic.onevent = (m) => …   // other JSON frames on the stream (e.g. captions / sound events)
+//   mic.since                 // ms epoch the stream went live (null when off)
 
 import { StreamClient } from './stream.svelte';
 import { PcmPlayer } from './pcm';
@@ -17,6 +19,10 @@ export class MicListener {
   device = $state<string | null>(null);
   /** audio is arriving but the AudioContext is still suspended (needs a tap) */
   blocked = $state(false);
+  /** when the stream first went live this session (ms epoch), null while off */
+  since = $state<number | null>(null);
+  /** every JSON frame other than `info` / `pong` (captions, sound events…) */
+  onevent?: (m: { type?: string } & Record<string, unknown>) => void;
 
   #player: PcmPlayer | null = null;
   #volume = 1;
@@ -30,7 +36,9 @@ export class MicListener {
       kind: 'raw',
       onjson: (m) => {
         if (m.type === 'info') this.device = m.device;
+        else this.onevent?.(m as unknown as { type?: string } & Record<string, unknown>);
       },
+      onopen: () => (this.since ??= Date.now()),
       onbinary: (b) => this.#player?.push(b),
     });
   }
@@ -87,6 +95,7 @@ export class MicListener {
     this.level = 0;
     this.history = [];
     this.blocked = false;
+    this.since = null;
   }
 
   dispose() {

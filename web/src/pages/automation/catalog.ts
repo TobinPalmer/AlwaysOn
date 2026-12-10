@@ -247,16 +247,17 @@ export function pickerGroups(specs: ActionSpec[], opts: { exclude?: string[] } =
 
 // ---------------------------------------------------------------- shortcut tiles: icons + palette
 
-/** Restrained, equal-weight palette (hex is what's stored on the server). */
+/** Restrained, equal-weight palette (hex is what's stored on the server). Every swatch keeps white text
+ *  (and the 13px meta line) at ≥ 4.9:1; amber is too light for white, so it carries dark ink instead. */
 export const PALETTE = [
-  { key: 'blue', name: 'Blue', hex: '#2f7cf6', h: 255, c: 0.17, l: 0.6 },
-  { key: 'teal', name: 'Teal', hex: '#0e9aa7', h: 200, c: 0.11, l: 0.6 },
-  { key: 'green', name: 'Green', hex: '#2c9f5e', h: 152, c: 0.14, l: 0.6 },
-  { key: 'amber', name: 'Amber', hex: '#d99413', h: 72, c: 0.15, l: 0.7 },
-  { key: 'orange', name: 'Orange', hex: '#ec6a2c', h: 45, c: 0.17, l: 0.64 },
-  { key: 'red', name: 'Red', hex: '#e0444f', h: 22, c: 0.18, l: 0.6 },
-  { key: 'pink', name: 'Pink', hex: '#dc4686', h: 357, c: 0.17, l: 0.6 },
-  { key: 'graphite', name: 'Graphite', hex: '#6b7280', h: 260, c: 0.02, l: 0.5 },
+  { key: 'blue', name: 'Blue', hex: '#1c66d9', h: 255, c: 0.17, l: 0.52, ink: false },
+  { key: 'teal', name: 'Teal', hex: '#0a7a85', h: 200, c: 0.1, l: 0.52, ink: false },
+  { key: 'green', name: 'Green', hex: '#1a7f45', h: 152, c: 0.13, l: 0.52, ink: false },
+  { key: 'amber', name: 'Amber', hex: '#d99413', h: 72, c: 0.15, l: 0.7, ink: true },
+  { key: 'orange', name: 'Orange', hex: '#bf4c10', h: 45, c: 0.16, l: 0.55, ink: false },
+  { key: 'red', name: 'Red', hex: '#c9343f', h: 22, c: 0.17, l: 0.54, ink: false },
+  { key: 'pink', name: 'Pink', hex: '#c2366f', h: 357, c: 0.16, l: 0.54, ink: false },
+  { key: 'graphite', name: 'Graphite', hex: '#5e6573', h: 260, c: 0.02, l: 0.5, ink: false },
 ] as const;
 export type Swatch = (typeof PALETTE)[number];
 
@@ -283,20 +284,37 @@ export function swatchFor(color: string | null | undefined): Swatch {
   return PALETTE.find((p) => p.key === best[1])!;
 }
 
-export const TILE_ICONS: IconName[] = [
-  'bolt', 'moon', 'sun', 'focus', 'lock', 'screen', 'music', 'play', 'headphones', 'volume', 'mic-off', 'laptop',
-  'gauge', 'fan', 'miner', 'coin', 'power', 'sleep', 'home', 'bell', 'clock', 'calendar', 'link', 'apps',
-  'window', 'terminal', 'camera', 'wifi', 'vpn', 'shield', 'download', 'star',
-];
+/** Human labels for the tile glyphs (VoiceOver + the icon search). Order = the editor's grid order. */
+export const ICON_LABELS = {
+  film: 'Film', gamepad: 'Game controller', briefcase: 'Briefcase', coffee: 'Coffee', bed: 'Bed', sunset: 'Sunset',
+  sunrise: 'Sunrise', door: 'Door', focus: 'Focus', headphones: 'Headphones', music: 'Music', moon: 'Moon',
+  sun: 'Sun', bolt: 'Lightning bolt', lock: 'Lock', pickaxe: 'Pickaxe', gauge: 'Gauge', snowflake: 'Snowflake',
+  play: 'Play', pause: 'Pause', volume: 'Speaker', 'volume-mute': 'Speaker muted', mic: 'Microphone', 'mic-off': 'Microphone off',
+  video: 'Video camera', camera: 'Camera', screen: 'Monitor', 'display-off': 'Display off', laptop: 'Laptop', keyboard: 'Keyboard',
+  fan: 'Fan', thermometer: 'Thermometer', cpu: 'Processor', gpu: 'Graphics card', 'battery-charging': 'Battery charging', power: 'Power',
+  sleep: 'Sleep', home: 'House', bell: 'Bell', 'bell-ring': 'Ringing bell', clock: 'Clock', calendar: 'Calendar',
+  link: 'Link', globe: 'Globe', apps: 'Apps', window: 'Window', terminal: 'Terminal', wifi: 'Wi-Fi',
+  vpn: 'VPN', shield: 'Shield', key: 'Key', download: 'Download', coin: 'Coin', miner: 'Mining',
+  star: 'Star', sparkle: 'Sparkle', leaf: 'Leaf', 'cloud-sun': 'Weather', umbrella: 'Umbrella', location: 'Location',
+  phone: 'Phone', waveform: 'Waveform', chart: 'Chart', automation: 'Loop',
+} as const satisfies Partial<Record<IconName, string>>;
+
+export const TILE_ICONS = Object.keys(ICON_LABELS) as IconName[];
+
+/** Human label for a tile icon ("Microphone off"), never the raw glyph id. */
+export function iconLabel(name: IconName): string {
+  return (ICON_LABELS as Partial<Record<IconName, string>>)[name] ?? cap(name.replace(/-/g, ' '));
+}
 
 const LUCIDE: Record<string, IconName> = {
-  film: 'screen', clapperboard: 'screen', tv: 'screen', monitor: 'screen', popcorn: 'screen', 'door-open': 'lock', 'log-out': 'lock',
-  briefcase: 'laptop', 'gamepad-2': 'bolt', gamepad: 'bolt', zap: 'bolt', rocket: 'bolt', coffee: 'sun', sunrise: 'sun', bed: 'moon',
-  'moon-star': 'moon', target: 'focus', crosshair: 'focus', speaker: 'volume', 'volume-2': 'volume', 'volume-x': 'volume-mute', headset: 'headphones',
-  house: 'home', 'bell-ring': 'bell', timer: 'clock', globe: 'link', 'external-link': 'link', 'layout-grid': 'apps', pickaxe: 'miner',
-  cpu: 'cpu', shield: 'shield', 'shield-check': 'shield', star: 'star', heart: 'star', sparkles: 'sparkle', wand: 'wand', 'wand-2': 'wand',
-  'battery-charging': 'battery-charging', 'battery-low': 'battery', plug: 'bolt', wifi: 'wifi', 'refresh-cw': 'refresh', 'rotate-cw': 'restart',
-  'power-off': 'power', 'mic-off': 'mic-off', 'square-terminal': 'terminal', 'app-window': 'window', 'book-open': 'file', music: 'music',
+  clapperboard: 'film', popcorn: 'film', tv: 'film', 'tv-2': 'film', projector: 'film', monitor: 'screen',
+  'door-open': 'door', 'door-closed': 'door', 'log-out': 'door', 'gamepad-2': 'gamepad', joystick: 'gamepad', 'coffee-mug': 'coffee', cup: 'coffee',
+  'bed-double': 'bed', 'bed-single': 'bed', 'sun-dim': 'sun', 'sun-medium': 'sun', 'moon-star': 'moon', zap: 'bolt', rocket: 'bolt', plug: 'bolt',
+  target: 'focus', crosshair: 'focus', speaker: 'volume', 'volume-2': 'volume', 'volume-1': 'volume', 'volume-x': 'volume-mute', headset: 'headphones',
+  house: 'home', timer: 'clock', 'alarm-clock': 'clock', 'external-link': 'link', 'layout-grid': 'apps', 'shield-check': 'shield', heart: 'star',
+  sparkles: 'sparkle', 'battery-low': 'battery-charging', 'power-off': 'power', 'square-terminal': 'terminal', 'app-window': 'window',
+  'map-pin': 'location', 'cloud-sun': 'cloud-sun', thermometer: 'thermometer', 'graduation-cap': 'briefcase', 'mic-2': 'mic', webcam: 'video',
+  'monitor-off': 'display-off', coins: 'coin', bitcoin: 'coin', 'trees': 'leaf', 'flame': 'thermometer', 'bell-ring': 'bell-ring', 'audio-lines': 'waveform',
 };
 
 /** Shortcut icons are Lucide names on the server; map to our hand-drawn set with a safe fallback. */

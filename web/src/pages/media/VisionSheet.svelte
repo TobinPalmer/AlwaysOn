@@ -26,9 +26,11 @@
     /** the frame to send (null → the server captures `source` itself) */
     capture: () => Blob | null | Promise<Blob | null>;
     suggestions?: string[];
+    /** called after a proposed action ran successfully (e.g. refresh the page's state) */
+    onran?: (a: ProposedAction) => void;
   }
 
-  let { open = $bindable(false), source, prompt, capture, suggestions = [] }: Props = $props();
+  let { open = $bindable(false), source, prompt, capture, suggestions = [], onran }: Props = $props();
 
   interface Turn {
     q: string;
@@ -40,6 +42,8 @@
   let turns = $state<Turn[]>([]);
   let input = $state('');
   let thumb = $state<string | null>(null);
+  /** width / height of the sent frame (positions click previews) */
+  let thumbAR = $state(16 / 9);
   let model = $state<string | null>(null);
   let b64: string | null = null;
   let ctrl: AbortController | null = null;
@@ -127,6 +131,7 @@
       a.state = 'done';
       haptic('success');
       toast.success(a.title);
+      onran?.(a);
     } catch (e) {
       a.state = 'failed';
       toast.error(e);
@@ -134,6 +139,45 @@
   }
 
   const busy = $derived(turns.length > 0 && !turns[turns.length - 1].tw.done && !turns[turns.length - 1].error);
+
+  // ---------------------------------------------------------------- action previews
+  type Act = Turn['actions'][number];
+  /** normalized click target of an action (input.click {x, y}), if any */
+  function target(a: Act): { x: number; y: number } | null {
+    const g = a.args as { x?: unknown; y?: unknown } | null | undefined;
+    return typeof g?.x === 'number' && typeof g?.y === 'number' && g.x >= 0 && g.x <= 1 && g.y >= 0 && g.y <= 1 ? { x: g.x, y: g.y } : null;
+  }
+  /** CSS for a 3× crop of the frame centred (as far as possible) on the target, plus crosshair position */
+  const CROP_W = 76;
+  const CROP_H = 52;
+  const K = 3;
+  function crop(p: { x: number; y: number }) {
+    const bw = CROP_W * K;
+    const bh = bw / thumbAR;
+    const ox = Math.max(0, Math.min(bw - CROP_W, p.x * bw - CROP_W / 2));
+    const oy = Math.max(0, Math.min(bh - CROP_H, p.y * bh - CROP_H / 2));
+    return {
+      bg: `background-image:url(${thumb});background-size:${bw}px ${bh}px;background-position:${-ox}px ${-oy}px`,
+      cx: p.x * bw - ox,
+      cy: p.y * bh - oy,
+    };
+  }
+  function kindIcon(a: Act): 'cursor' | 'keyboard' | 'text' | 'wand' {
+    if (target(a)) return 'cursor';
+    if (a.action === 'input.key') return 'keyboard';
+    if (a.action === 'input.text') return 'text';
+    return 'wand';
+  }
+  function detail(a: Act): string {
+    if (a.reason) return a.reason;
+    const g = (a.args ?? {}) as { key?: string; modifiers?: string[]; text?: string };
+    if (a.action === 'input.key' && g.key) return `Presses ${[...(g.modifiers ?? []), g.key].map((k) => k.charAt(0).toUpperCase() + k.slice(1)).join('+')}`;
+    if (a.action === 'input.text' && g.text) return `Types “${g.text.length > 40 ? g.text.slice(0, 39) + '…' : g.text}”`;
+    return '';
+  }
+  const pendingTargets = $derived(
+    (turns[turns.length - 1]?.actions ?? []).filter((a) => a.state !== 'done').map(target).filter((p): p is { x: number; y: number } => !!p),
+  );
 </script>
 
 <Sheet bind:open detents={['medium', 'large']} title="" class="vision">
@@ -150,7 +194,19 @@
   <div class="convo">
     {#if thumb}
       <figure class="shot">
-        <img src={thumb} alt="Frame sent to the assistant" />
+        <span class="shot-img">
+          <img
+            src={thumb}
+            alt="Frame sent to the assistant"
+            onload={(e) => {
+              const im = e.currentTarget as HTMLImageElement;
+              if (im.naturalWidth && im.naturalHeight) thumbAR = im.naturalWidth / im.naturalHeight;
+            }}
+          />
+          {#each pendingTargets as p, i (i)}
+            <span class="mark" style="left:{p.x * 100}%;top:{p.y * 100}%" aria-hidden="true"></span>
+          {/each}
+        </span>
         <figcaption><Icon name="image" size={13} stroke={2} /> Sent this frame</figcaption>
       </figure>
     {/if}
@@ -166,16 +222,34 @@
         <div class="answer" class:typing={!t.tw.done}>{@html md(t.tw.shown)}</div>
       {/if}
       {#if t.actions.length && t.tw.done}
-        <div class="acts">
+        <div class="acts" aria-label="Suggested actions">
           {#each t.actions as a (a.id)}
-            {#if a.dangerous && a.state !== 'done'}
-              <HoldButton label={a.title} holdingLabel="Keep holding…" icon="wand" tone="bad" busy={a.state === 'running'} onconfirm={() => act(a)} />
-            {:else}
-              <Pressable class="chip {a.state ?? ''}" disabled={a.state === 'running' || a.state === 'done'} onclick={() => act(a)} label={a.title}>
-                <Icon name={a.state === 'done' ? 'check-circle' : 'wand'} size={15} stroke={2} />
-                <span>{a.title}</span>
-              </Pressable>
-            {/if}
+            {@const p = thumb ? target(a) : null}
+            {@const d = detail(a)}
+            <div class="prop" class:done={a.state === 'done'}>
+              <div class="prop-row">
+                {#if p}
+                  {@const c = crop(p)}
+                  <span class="crop" style={c.bg} role="img" aria-label="Where it will click">
+                    <span class="cross" style="left:{c.cx}px;top:{c.cy}px"></span>
+                  </span>
+                {:else}
+                  <span class="prop-ic"><Icon name={kindIcon(a)} size={18} stroke={2} /></span>
+                {/if}
+                <span class="prop-t">
+                  <strong>{a.title}</strong>
+                  {#if a.state === 'done'}<span class="ok"><Icon name="check-circle" size={13} stroke={2.2} /> Done</span>{:else if d}<span>{d}</span>{/if}
+                </span>
+                {#if !a.dangerous && a.state !== 'done'}
+                  <Pressable class="chip run" disabled={a.state === 'running'} onclick={() => act(a)} label={`Run: ${a.title}`}>
+                    {a.state === 'running' ? 'Running…' : a.state === 'failed' ? 'Retry' : 'Run'}
+                  </Pressable>
+                {/if}
+              </div>
+              {#if a.dangerous && a.state !== 'done'}
+                <HoldButton full label={`Hold to ${a.title.charAt(0).toLowerCase()}${a.title.slice(1)}`} holdingLabel="Keep holding…" icon={p ? 'cursor' : 'wand'} tone="warn" busy={a.state === 'running'} onconfirm={() => act(a)} />
+              {/if}
+            </div>
           {/each}
         </div>
       {/if}
@@ -243,13 +317,29 @@
     align-items: flex-end;
     gap: 10px;
   }
+  .shot-img {
+    position: relative;
+    flex: none;
+    width: 112px;
+    line-height: 0;
+  }
   .shot img {
     width: 112px;
-    aspect-ratio: 16 / 10;
-    object-fit: cover;
+    height: auto;
     border-radius: var(--r-inner);
     background: var(--fill);
     box-shadow: 0 0 0 0.5px var(--hairline);
+  }
+  .mark {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    margin: -6px 0 0 -6px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    background: var(--warn);
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
+    animation: ao-pulse 1.4s ease-in-out infinite;
   }
   .shot figcaption {
     display: flex;
@@ -332,7 +422,8 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .shimmer span {
+    .shimmer span,
+    .mark {
       animation: none;
     }
   }
@@ -343,12 +434,111 @@
     color: var(--warn);
     font-size: var(--fs-subhead);
   }
-  .acts,
+  .acts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 14px;
+  }
   .sugg {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
     margin-top: 14px;
+  }
+  .prop {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    border-radius: var(--r-control);
+    background: var(--surface);
+    box-shadow: 0 0 0 0.5px var(--hairline);
+  }
+  .prop-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+  }
+  .crop {
+    position: relative;
+    flex: none;
+    width: 76px;
+    height: 52px;
+    border-radius: 10px;
+    background-color: #0b0c0e;
+    background-repeat: no-repeat;
+    overflow: hidden;
+    box-shadow: 0 0 0 0.5px var(--hairline);
+  }
+  .cross {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    margin: -11px 0 0 -11px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    box-shadow: 0 0 0 1.5px var(--warn), 0 1px 4px rgb(0 0 0 / 0.5);
+  }
+  .cross::before,
+  .cross::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.4);
+  }
+  .cross::before {
+    width: 2px;
+    height: 8px;
+    margin: -4px 0 0 -1px;
+  }
+  .cross::after {
+    width: 8px;
+    height: 2px;
+    margin: -1px 0 0 -4px;
+  }
+  .prop-ic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .prop-t {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .prop-t strong {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .prop-t span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .prop-t .ok {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--good);
+  }
+  .prop.done {
+    opacity: 0.8;
+  }
+  .convo :global(.chip.run) {
+    flex: none;
+    min-height: 44px;
+    padding: 0 18px;
   }
   .convo :global(.chip) {
     display: inline-flex;

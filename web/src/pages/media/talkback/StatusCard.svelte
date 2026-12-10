@@ -1,0 +1,240 @@
+<!--
+  Talk & Listen status: one surface that is always explicit about privacy.
+    off / connecting / error → a compact row (state + Listen / Cancel / Retry)
+    listening                → waveform of what the PC mic hears, elapsed time, listening volume
+    talking                  → your own voice level (PushToTalk.history) going to the PC speakers
+-->
+<script lang="ts">
+  import Button from '$lib/ui/Button.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Slider from '$lib/ui/Slider.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
+  import { clock } from '$lib/core/format';
+  import type { MicListener } from '../listen.svelte';
+  import type { PushToTalk } from '../talk.svelte';
+  import { shortName, deviceDetail } from '../audio';
+  import Waveform from './Waveform.svelte';
+  import type { TalkMode } from './types';
+
+  interface Props {
+    mode: TalkMode;
+    mic: MicListener;
+    ptt: PushToTalk;
+    canListen: boolean;
+    volume: number;
+    /** PC output device name (where your voice plays) */
+    output?: string | null;
+    ontoggle: () => void;
+    onvolume: (v: number) => void;
+    el?: HTMLElement;
+  }
+  let { mode, mic, ptt, canListen, volume, output, ontoggle, onvolume, el = $bindable() }: Props = $props();
+
+  let now = $state(Date.now());
+  $effect(() => {
+    if (mode !== 'listening' && mode !== 'talking') return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
+  const elapsed = $derived(mic.since ? Math.max(0, Math.floor((now - mic.since) / 1000)) : 0);
+  const micName = $derived(mic.device ? shortName(mic.device) : 'PC microphone');
+  const micDetail = $derived(mic.device ? deviceDetail(mic.device)?.replace(/®/g, '') : undefined);
+  const outName = $derived(output ? shortName(output) : 'the PC speakers');
+</script>
+
+{#if mode === 'listening' || mode === 'talking'}
+  <section class="status live surface mode-{mode}" bind:this={el} aria-live="polite">
+    <div class="top">
+      <span class="tag"><span class="dot" aria-hidden="true"></span>{mode === 'talking' ? 'Talking' : 'Listening'}</span>
+      {#if mode === 'listening'}
+        <span class="time">{clock(elapsed)}</span>
+      {:else}
+        <span class="time">{ptt.status === 'live' ? `On ${outName}` : 'Connecting…'}</span>
+      {/if}
+      <span class="sp"></span>
+      {#if mic.on}
+        <Button size="sm" variant="gray" icon="stop" onclick={ontoggle}>Stop</Button>
+      {/if}
+    </div>
+    <div class="what">
+      {#if mode === 'talking'}
+        <strong>Your voice is playing on your PC</strong>
+        <span>Let go of the button to stop.</span>
+      {:else}
+        <strong>Hearing {micName}</strong>
+        <span>{micDetail ?? 'Default input device'} · nothing is recorded</span>
+      {/if}
+    </div>
+    <Waveform
+      data={mode === 'talking' ? ptt.history : mic.history}
+      color={mode === 'talking' ? 'var(--bad)' : 'var(--warn)'}
+      floor={mode === 'talking' ? 0.04 : 0.12}
+      label={mode === 'talking' ? 'Your voice level' : 'Sound level at the PC'}
+    />
+    {#if mode === 'listening'}
+      <div class="vol">
+        <Slider variant="line" label="Listening volume" icon="volume-mute" iconEnd="volume" value={volume} oninput={onvolume} onchange={onvolume} />
+      </div>
+      {#if mic.blocked}
+        <button class="unblock" onclick={() => mic.unblock()}><Icon name="volume" size={16} />Tap to hear the audio</button>
+      {/if}
+    {/if}
+  </section>
+{:else if canListen}
+  <section class="status row surface mode-{mode}" bind:this={el} aria-live="polite">
+    <span class="chip" aria-hidden="true">
+      {#if mode === 'connecting'}<Spinner size={18} />{:else if mode === 'error'}<Icon name="warning" size={20} />{:else}<Icon name="mic-off" size={20} />{/if}
+    </span>
+    <span class="txt">
+      {#if mode === 'connecting'}
+        <strong>Connecting…</strong>
+        <span>Opening {micName}</span>
+      {:else if mode === 'error'}
+        <strong>Couldn't connect</strong>
+        <span>{mic.error ?? 'The PC microphone isn’t responding'}</span>
+      {:else}
+        <strong>Not connected</strong>
+        <span>Nothing is being heard or played</span>
+      {/if}
+    </span>
+    {#if mode === 'connecting'}
+      <Button size="sm" variant="gray" onclick={ontoggle}>Cancel</Button>
+    {:else}
+      <Button size="sm" variant="filled" icon={mode === 'error' ? 'refresh' : 'headphones'} onclick={ontoggle}>{mode === 'error' ? 'Retry' : 'Listen'}</Button>
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .status {
+    --c: var(--warn);
+  }
+  .status.mode-talking {
+    --c: var(--bad);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 68px;
+    padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+  }
+  .chip {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: var(--fill-3);
+    color: var(--label-3);
+  }
+  .mode-error .chip {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .txt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .txt strong,
+  .what strong {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    letter-spacing: -0.014em;
+  }
+  .txt span,
+  .what span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .live {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-4);
+    animation: ao-fade-in 220ms var(--ease-out);
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 32px;
+  }
+  .sp {
+    flex: 1;
+  }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    background: var(--c);
+    color: oklch(0.2 0.02 60);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-bold);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .mode-talking .tag {
+    color: #fff;
+  }
+  .tag .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: ao-pulse 1.4s ease-in-out infinite;
+  }
+  .time {
+    font-size: var(--fs-subhead);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
+    font-weight: var(--w-semibold);
+  }
+  .what {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .vol {
+    padding: 0 2px;
+  }
+  .unblock {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 44px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    cursor: pointer;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .live,
+    .tag .dot {
+      animation: none;
+    }
+  }
+  :global([data-motion='reduce']) .live,
+  :global([data-motion='reduce']) .tag .dot {
+    animation: none;
+  }
+</style>
