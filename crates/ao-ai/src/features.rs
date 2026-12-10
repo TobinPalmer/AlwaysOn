@@ -1,0 +1,599 @@
+//! Feature implementations: prompt construction + post-processing.
+use ao_core::{cmd, ApiError};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::context::{self, clip, clip_str, DigestOpts};
+use crate::protocol::{extract_json, Proposal, Proposed};
+use crate::runner::TurnSpec;
+use crate::sse::{Finished, Job};
+use crate::threads::Message;
+use crate::{prompts, Ai};
+
+fn digest_text(ai: &Ai, opts: &DigestOpts) -> String {
+    serde_json::to_string(&context::digest(&ai.ctx, opts)).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- images
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Attachment {
+    Image {
+        data_base64: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    Screen,
+    Camera,
+}
+
+impl Attachment {
+    fn kind(&self) -> &'static str {
+        match self {
+            Attachment::Image { .. } => "image",
+            Attachment::Screen => "screen",
+            Attachment::Camera => "camera",
+        }
+    }
+}
+
+fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    let s = if s.starts_with("data:") { s.split_once(',').map(|x| x.1).unwrap_or(s) } else { s };
+    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()).map_err(|e| format!("invalid base64 image: {e}"))
+}
+
+fn sniff_ext(b: &[u8]) -> &'static str {
+    if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if b.starts_with(b"RIFF") && b.len() > 12 && &b[8..12] == b"WEBP" {
+        "webp"
+    } else if b.starts_with(b"GIF8") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+/// Pull image bytes out of an action result (`screen.screenshot` / `camera.snapshot`), which may
+/// return base64 (plain or data URL) under various keys, or a file path on the host.
+async fn image_from_result(v: &Value) -> Result<Vec<u8>, String> {
+    const B64_KEYS: &[&str] = &["data_base64", "jpeg_base64", "image_base64", "base64", "jpeg", "png", "image", "data", "data_url"];
+    const PATH_KEYS: &[&str] = &["path", "file", "file_path"];
+    if let Some(s) = v.as_str() {
+        if s.len() > 200 {
+            return decode_b64(s);
+        }
+        return tokio::fs::read(s).await.map_err(|e| format!("reading {s}: {e}"));
+    }
+    for k in B64_KEYS {
+        if let Some(s) = v.get(*k).and_then(Value::as_str) {
+            if s.len() > 100 {
+                return decode_b64(s);
+            }
+        }
+    }
+    for k in PATH_KEYS {
+        if let Some(p) = v.get(*k).and_then(Value::as_str) {
+            return tokio::fs::read(p).await.map_err(|e| format!("reading {p}: {e}"));
+        }
+    }
+    if let Some(inner) = v.get("result") {
+        return Box::pin(image_from_result(inner)).await;
+    }
+    Err("capture action returned no image".into())
+}
+
+const SCREEN_ACTIONS: &[&str] = &["screen.screenshot", "screen.capture", "screen.snapshot"];
+const CAMERA_ACTIONS: &[&str] = &["camera.snapshot", "camera.capture", "camera.photo"];
+
+async fn capture(ai: &Ai, source: &str) -> Result<Vec<u8>, String> {
+    let candidates = if source == "camera" { CAMERA_ACTIONS } else { SCREEN_ACTIONS };
+    let Some(id) = candidates.iter().find(|id| ai.ctx.actions().spec(id).is_some()) else {
+        return Err(format!("{source} capture is not available on this computer"));
+    };
+    let r = ai.ctx.actions().run(ai.ctx.clone(), id, json!({"format": "jpeg", "max_width": 1600, "quality": 80})).await.map_err(|e| e.to_string())?;
+    image_from_result(&r).await
+}
+
+/// Store attachments where the sandboxed agent can read them; returns prompt lines.
+async fn stage_attachments(ai: &Ai, atts: &[Attachment]) -> Result<Vec<String>, String> {
+    let cfg = ai.cfg();
+    let mut lines = Vec::new();
+    for (i, a) in atts.iter().enumerate().take(4) {
+        let (bytes, label) = match a {
+            Attachment::Image { data_base64, name } => (decode_b64(data_base64)?, name.clone().unwrap_or_else(|| "user image".into())),
+            Attachment::Screen => (capture(ai, "screen").await?, "current screenshot of the PC".into()),
+            Attachment::Camera => (capture(ai, "camera").await?, "webcam snapshot from the PC".into()),
+        };
+        if bytes.len() > 15 * 1024 * 1024 {
+            return Err("image too large (max 15 MB)".into());
+        }
+        let name = format!("{}-{i}.{}", uuid::Uuid::new_v4(), sniff_ext(&bytes));
+        let path = ai.agy.write_attachment(&cfg, &name, &bytes).await?;
+        if matches!(a, Attachment::Screen | Attachment::Camera) {
+            ai.ctx.timeline().info("ai", format!("AI looked at the {}", if matches!(a, Attachment::Camera) { "camera" } else { "screen" }));
+        }
+        lines.push(format!("[Attached image ({label}) at {path} — open exactly this file with your file viewer before answering]"));
+    }
+    Ok(lines)
+}
+
+// ---------------------------------------------------------------- chat
+
+#[derive(Debug, Deserialize)]
+pub struct ChatReq {
+    pub thread_id: Option<String>,
+    pub message: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+pub async fn chat_job(ai: Arc<Ai>, req: ChatReq) -> Result<Job, String> {
+    if req.message.trim().is_empty() && req.attachments.is_empty() {
+        return Err("message required".into());
+    }
+    let cfg = ai.cfg();
+    let mut thread = match &req.thread_id {
+        Some(id) => ai.threads.get(id).ok_or("thread not found")?,
+        None => ai.threads.create(&req.message, req.model.clone()),
+    };
+    let model = req.model.clone().or(thread.model.clone()).unwrap_or_else(|| if req.attachments.is_empty() { cfg.chat_model.clone() } else { cfg.vision_model() });
+    let att_lines = stage_attachments(&ai, &req.attachments).await?;
+
+    let mut history = String::new();
+    let msgs = &thread.messages;
+    let start = msgs.len().saturating_sub(12);
+    for m in &msgs[start..] {
+        let who = if m.role == "user" { "User" } else { "Assistant" };
+        history.push_str(&format!("{who}: {}\n", clip_str(&m.text, 1500)));
+    }
+    let digest = digest_text(&ai, &DigestOpts::default());
+    let mut prompt = format!(
+        "Live PC state (JSON):\n{digest}\n\nAvailable AlwaysOn actions (id args — title):\n{}\n\n",
+        context::actions_text(&ai.ctx)
+    );
+    if !history.is_empty() {
+        prompt.push_str(&format!("Conversation so far:\n{history}\n"));
+    }
+    for l in &att_lines {
+        prompt.push_str(l);
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("User: {}", req.message));
+
+    let now = ao_core::now_ms();
+    thread.messages.push(Message {
+        role: "user".into(),
+        text: req.message.clone(),
+        ts: now,
+        attachments: req.attachments.iter().map(|a| a.kind().to_string()).collect(),
+        actions: vec![],
+        model: None,
+        error: None,
+    });
+    thread.updated_ms = now;
+    ai.threads.save(&thread);
+    let thread_id = thread.id.clone();
+    let ai2 = ai.clone();
+    let model2 = model.clone();
+    Ok(Job {
+        spec: TurnSpec { feature: "chat", model, schema: None, prompt, timeout: None },
+        propose: true,
+        source: "chat",
+        meta: json!({"thread_id": thread_id, "title": thread.title}),
+        on_done: Some(Box::new(move |r: Result<&Finished, &str>| {
+            let (text, actions, error) = match r {
+                Ok(f) => (f.text.clone(), f.proposals.iter().map(|p| json!(p)).collect(), None),
+                Err(e) => (String::new(), vec![], Some(e.to_string())),
+            };
+            if error.as_deref() != Some("cancelled") || !text.is_empty() {
+                thread.messages.push(Message { role: "assistant".into(), text, ts: ao_core::now_ms(), attachments: vec![], actions, model: Some(model2), error });
+                thread.updated_ms = ao_core::now_ms();
+                ai2.threads.save(&thread);
+            }
+            Some(json!({"thread_id": thread.id}))
+        })),
+    })
+}
+
+// ---------------------------------------------------------------- ask / explain
+
+pub fn ask_prompt(ai: &Ai, topic: &str, question: Option<&str>, data: &Value) -> String {
+    let mini = digest_text(ai, &DigestOpts { timeline: 5, max_chars: 2500, topics: Some(&["system", "perf", "miner"]) });
+    let q = question.filter(|q| !q.trim().is_empty()).unwrap_or("Explain what this means in plain language, whether anything looks wrong, and what (if anything) I should do.");
+    format!(
+        "The user tapped \"Explain\" on a card in the app.\nTopic: {topic}\nCard data (JSON): {}\n\nBrief PC context: {mini}\n\nAvailable AlwaysOn actions:\n{}\n\nQuestion: {q}\nKeep it under ~150 words.",
+        clip(data, 6000),
+        context::actions_text(&ai.ctx)
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AskReq {
+    pub topic: String,
+    pub question: Option<String>,
+    #[serde(default)]
+    pub data: Value,
+    pub model: Option<String>,
+}
+
+pub async fn ask_job(ai: Arc<Ai>, req: AskReq) -> Result<Job, String> {
+    let prompt = ask_prompt(&ai, &req.topic, req.question.as_deref(), &req.data);
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    Ok(Job { spec: TurnSpec { feature: "ask", model, schema: None, prompt, timeout: None }, propose: true, source: "ask", meta: json!({"topic": req.topic}), on_done: None })
+}
+
+// ---------------------------------------------------------------- vision
+
+#[derive(Debug, Deserialize)]
+pub struct VisionReq {
+    /// `screen | camera | image`
+    pub source: String,
+    pub prompt: Option<String>,
+    pub data_base64: Option<String>,
+    pub model: Option<String>,
+}
+
+pub async fn vision_job(ai: Arc<Ai>, req: VisionReq) -> Result<Job, String> {
+    let att = match req.source.as_str() {
+        "screen" => Attachment::Screen,
+        "camera" => Attachment::Camera,
+        "image" => Attachment::Image { data_base64: req.data_base64.clone().ok_or("data_base64 required for source=image")?, name: None },
+        _ => return Err("source must be screen|camera|image".into()),
+    };
+    let lines = stage_attachments(&ai, &[att]).await?;
+    let ask = req.prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Describe what is visible and point out anything noteworthy (errors, warnings, who/what is there).".into());
+    let prompt = format!("{}\n\nAvailable AlwaysOn actions:\n{}\n\nTask: {ask}", lines.join("\n"), context::actions_text(&ai.ctx));
+    let model = req.model.unwrap_or_else(|| ai.cfg().vision_model());
+    Ok(Job { spec: TurnSpec { feature: "vision", model, schema: None, prompt, timeout: None }, propose: true, source: "vision", meta: json!({"source": req.source}), on_done: None })
+}
+
+// ---------------------------------------------------------------- timeline digest
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SummarizeReq {
+    pub hours: Option<u32>,
+    pub model: Option<String>,
+}
+
+pub async fn summarize_job(ai: Arc<Ai>, req: SummarizeReq) -> Result<Job, String> {
+    let hours = req.hours.unwrap_or(24).clamp(1, 24 * 7);
+    let since = ao_core::now_ms() - hours as i64 * 3_600_000;
+    let tl = context::timeline(&ai.ctx, 300, Some(since));
+    if tl.is_empty() {
+        return Err(format!("nothing happened in the last {hours} h"));
+    }
+    let tl_text = clip(&json!(tl), 9000);
+    let prompt = format!(
+        "Activity timeline of the PC for the last {hours} hours (oldest first; t = time ago):\n{tl_text}\n\nWrite a short daily digest: 1-sentence overview, then grouped bullets (mining, updates, security/access like camera/screen/pairing, errors/warnings, other). Highlight anything that needs attention."
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().fast_model);
+    Ok(Job { spec: TurnSpec { feature: "summarize", model, schema: None, prompt, timeout: None }, propose: false, source: "summarize", meta: json!({"hours": hours, "entries": tl.len()}), on_done: None })
+}
+
+// ---------------------------------------------------------------- process insight
+
+#[derive(Debug, Deserialize)]
+pub struct ProcessReq {
+    pub pid: u32,
+    pub name: Option<String>,
+    pub model: Option<String>,
+}
+
+async fn process_info(ai: &Ai, pid: u32) -> Value {
+    // 1) hub `processes` topic if a module publishes it
+    if let Some(p) = ai.ctx.hub().latest("processes") {
+        let list = p.get("processes").or(p.get("list")).cloned().unwrap_or((*p).clone());
+        if let Some(found) = list.as_array().and_then(|a| a.iter().find(|x| x.get("pid").and_then(Value::as_u64) == Some(pid as u64))) {
+            return found.clone();
+        }
+    }
+    // 2) ask the OS
+    let t = Duration::from_secs(10);
+    if cfg!(windows) {
+        let script = format!(
+            "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if($p){{$g=Get-Process -Id {pid} -ErrorAction SilentlyContinue; $par=Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\"; [pscustomobject]@{{name=$p.Name;path=$p.ExecutablePath;cmdline=$p.CommandLine;parent=$par.Name;parent_pid=$p.ParentProcessId;cpu_s=$g.CPU;ws_mb=[math]::Round($g.WorkingSet64/1MB);company=$g.Company;description=$g.Description;started=$g.StartTime}} | ConvertTo-Json -Compress}}"
+        );
+        let out = cmd::powershell(&script, t).await;
+        serde_json::from_str(out.stdout.trim()).unwrap_or(json!({"pid": pid, "error": "process not found"}))
+    } else {
+        let pid_s = pid.to_string();
+        let out = cmd::run("ps", &["-o", "pid=,ppid=,user=,%cpu=,%mem=,etime=,comm=", "-p", &pid_s], t).await;
+        let line = out.stdout.trim().to_string();
+        if line.is_empty() {
+            return json!({"pid": pid, "error": "process not found"});
+        }
+        let args = cmd::run("ps", &["-o", "args=", "-p", &pid_s], t).await;
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let ppid = f.get(1).copied().unwrap_or("");
+        let parent = cmd::run("ps", &["-o", "comm=", "-p", ppid], t).await;
+        json!({
+            "pid": pid, "ppid": ppid, "user": f.get(2), "cpu_pct": f.get(3), "mem_pct": f.get(4), "elapsed": f.get(5), "name": f.get(6),
+            "cmdline": clip_str(args.stdout.trim(), 400), "parent": parent.stdout.trim(),
+        })
+    }
+}
+
+pub async fn process_job(ai: Arc<Ai>, req: ProcessReq) -> Result<Job, String> {
+    let info = process_info(&ai, req.pid).await;
+    let mini = digest_text(&ai, &DigestOpts { timeline: 0, max_chars: 1500, topics: Some(&["system"]) });
+    let prompt = format!(
+        "Process on the user's PC (pid {}{}):\n{}\n\nSystem: {mini}\n\nAvailable AlwaysOn actions:\n{}\n\nExplain: what is this process (vendor/purpose), is it expected, is its resource use normal, is it safe to kill (what breaks), and could it be malware (only if there are real signs). End with a one-line verdict. If killing is reasonable, propose the kill action.",
+        req.pid,
+        req.name.as_deref().map(|n| format!(", {n}")).unwrap_or_default(),
+        clip(&info, 3000),
+        context::actions_text(&ai.ctx)
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    Ok(Job { spec: TurnSpec { feature: "process", model, schema: None, prompt, timeout: None }, propose: true, source: "process-insight", meta: json!({"pid": req.pid, "info": info}), on_done: None })
+}
+
+// ---------------------------------------------------------------- log doctor
+
+#[derive(Debug, Deserialize)]
+pub struct LogReq {
+    pub source: String,
+    pub lines: Value,
+    pub model: Option<String>,
+}
+
+pub async fn log_job(ai: Arc<Ai>, req: LogReq) -> Result<Job, String> {
+    let text = match &req.lines {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(|l| l.as_str().map(str::to_string).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n"),
+        _ => return Err("lines must be a string or array of strings".into()),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(150)..].join("\n");
+    let tail = if tail.len() > 9000 {
+        let mut c = tail.len() - 9000;
+        while !tail.is_char_boundary(c) {
+            c += 1;
+        }
+        tail[c..].to_string()
+    } else {
+        tail
+    };
+    let mini = digest_text(&ai, &DigestOpts { timeline: 8, max_chars: 2000, topics: Some(&["system", "miner", "packages"]) });
+    let prompt = format!(
+        "Log output from `{}` on the user's PC (last {} lines):\n```\n{tail}\n```\n\nContext: {mini}\n\nAvailable AlwaysOn actions:\n{}\n\nDiagnose: what failed (quote the key line), most likely root cause, and concrete fix steps (commands the user can run themselves are fine to show, but you cannot run them). Propose actions only if one directly fixes it.",
+        req.source,
+        lines.len().min(150),
+        context::actions_text(&ai.ctx)
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, prompt, timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None })
+}
+
+// ---------------------------------------------------------------- command bar
+
+#[derive(Debug, Deserialize)]
+pub struct CommandReq {
+    pub text: String,
+    #[serde(default)]
+    pub execute: bool,
+    pub model: Option<String>,
+}
+
+pub async fn command(ai: Arc<Ai>, req: CommandReq) -> Result<Value, ApiError> {
+    if req.text.trim().is_empty() {
+        return Err(ApiError::bad("text required"));
+    }
+    let digest = digest_text(&ai, &DigestOpts { timeline: 6, max_chars: 4500, topics: None });
+    let prompt = format!(
+        "Live PC state (JSON): {digest}\n\nAvailable AlwaysOn actions (id args — title):\n{}\n\nThe user typed into the command bar: \"{}\"\n\nRespond as JSON: `reply` = 1-2 short sentences (answer questions from the state; for commands say what will happen; actions marked dangerous only run after the user confirms, so say they are ready to confirm), `actions` = the AlwaysOn actions that fulfil the command (empty for pure questions). Use exact action ids and args.",
+        context::actions_text(&ai.ctx),
+        req.text
+    );
+    let model = req.model.clone().unwrap_or_else(|| ai.cfg().fast_model);
+    let r = ai.generate("command", model, prompt, Some(prompts::COMMAND_SCHEMA)).await.map_err(ApiError::internal)?;
+    let v = r.structured.clone().or_else(|| extract_json(&r.text)).unwrap_or_else(|| json!({"reply": r.text, "actions": []}));
+    let reply = v.get("reply").and_then(Value::as_str).unwrap_or("").to_string();
+    let items: Vec<Proposed> = v
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some(Proposed {
+                        action: x.get("action")?.as_str()?.to_string(),
+                        args: match x.get("args") {
+                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(json!({})),
+                            Some(a) if a.is_object() => a.clone(),
+                            _ => json!({}),
+                        },
+                        reason: x.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let proposals = ai.proposals.create(&ai.ctx, "command", items);
+    let mut pending: Vec<Proposal> = Vec::new();
+    let mut executed: Vec<Proposal> = Vec::new();
+    for p in proposals {
+        if req.execute && !p.dangerous {
+            match ai.proposals.execute(&ai.ctx, &p.proposal_id).await {
+                Ok(done) => executed.push(done),
+                Err(e) => {
+                    let mut f = p.clone();
+                    f.status = "failed".into();
+                    f.error = Some(e.to_string());
+                    executed.push(f);
+                }
+            }
+        } else {
+            pending.push(p);
+        }
+    }
+    Ok(json!({
+        "reply": reply,
+        "actions": pending,
+        "executed": executed,
+        "model": r.model,
+        "latency_ms": r.latency_ms,
+        "warm": r.warm,
+    }))
+}
+
+// ---------------------------------------------------------------- fan curves
+
+const FAN_ACTION: &str = "perf.set_fan_curve";
+
+/// Validate/repair an 8-point curve: `[[temp_c, pct], …]` or `[{temp, pct}, …]`.
+pub fn validate_curve(v: &Value) -> Result<Vec<[u32; 2]>, String> {
+    let arr = v.as_array().ok_or("curve must be an array")?;
+    let mut pts: Vec<[u32; 2]> = arr
+        .iter()
+        .filter_map(|p| {
+            let (t, f) = match p {
+                Value::Array(a) if a.len() >= 2 => (a[0].as_f64()?, a[1].as_f64()?),
+                Value::Object(o) => (o.get("temp").or(o.get("temp_c")).and_then(Value::as_f64)?, o.get("pct").or(o.get("fan")).or(o.get("duty")).and_then(Value::as_f64)?),
+                _ => return None,
+            };
+            Some([t.round().clamp(20.0, 110.0) as u32, f.round().clamp(0.0, 100.0) as u32])
+        })
+        .collect();
+    if pts.len() != 8 {
+        return Err(format!("curve needs exactly 8 points, got {}", pts.len()));
+    }
+    pts.sort_by_key(|p| p[0]);
+    for i in 1..8 {
+        if pts[i][0] <= pts[i - 1][0] {
+            pts[i][0] = pts[i - 1][0] + 1;
+        }
+        if pts[i][1] < pts[i - 1][1] {
+            pts[i][1] = pts[i - 1][1];
+        }
+    }
+    if pts[7][0] > 110 {
+        return Err("temperatures out of range".into());
+    }
+    if pts[7][1] < 60 {
+        return Err("unsafe curve: fans must reach at least 60% at the top temperature".into());
+    }
+    Ok(pts)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FanReq {
+    pub goal: String,
+    pub model: Option<String>,
+}
+
+pub async fn fan_curve(ai: Arc<Ai>, req: FanReq) -> Result<Value, ApiError> {
+    let digest = digest_text(&ai, &DigestOpts { timeline: 0, max_chars: 3000, topics: Some(&["system", "perf", "miner"]) });
+    let spec = ai.ctx.actions().spec(FAN_ACTION);
+    let prompt = format!(
+        "Design fan curves for this laptop. Goal: \"{}\"\nCurrent state: {digest}\n{}\nReturn ONLY JSON: {{\"cpu\": [[temp_c, fan_pct] x 8], \"gpu\": [[temp_c, fan_pct] x 8], \"explanation\": \"2-3 sentences\"}}. Exactly 8 points per curve, temperatures strictly increasing (30-100 °C), fan % non-decreasing 0-100, and at least 80% at >= 90 °C for safety.",
+        req.goal,
+        spec.as_ref().map(|s| format!("The apply action is {} with args {}.", s.id, s.args)).unwrap_or_default()
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    let r = ai.generate("fan-curve", model, prompt, None).await.map_err(ApiError::internal)?;
+    let v = extract_json(&r.text).ok_or_else(|| ApiError::internal("model returned no JSON"))?;
+    let cpu = validate_curve(v.get("cpu").unwrap_or(&Value::Null)).map_err(|e| ApiError::internal(format!("cpu curve: {e}")))?;
+    let gpu = validate_curve(v.get("gpu").unwrap_or(&Value::Null)).map_err(|e| ApiError::internal(format!("gpu curve: {e}")))?;
+    let explanation = v.get("explanation").and_then(Value::as_str).unwrap_or("").to_string();
+    let curves = json!({"cpu": cpu, "gpu": gpu});
+    let proposal = if spec.is_some() {
+        ai.proposals.create(&ai.ctx, "fan-curve", vec![Proposed { action: FAN_ACTION.into(), args: curves.clone(), reason: format!("AI fan curve for: {}", req.goal) }]).into_iter().next()
+    } else {
+        None
+    };
+    Ok(json!({"curves": curves, "explanation": explanation, "proposal": proposal, "model": r.model, "latency_ms": r.latency_ms}))
+}
+
+// ---------------------------------------------------------------- automations
+
+/// Documented automation draft schema (docs/AI.md); ao-extras' automation engine consumes it.
+const AUTOMATION_SCHEMA: &str = r#"{"name": string, "enabled": bool, "trigger": {"kind": "schedule"|"topic"|"event", "cron"?: "m h dom mon dow", "topic"?: hub topic, "condition"?: {"path": "dot.path in topic data", "op": ">"|"<"|">="|"<="|"=="|"!="|"contains", "value": any, "for_s"?: seconds condition must hold}}, "conditions"?: [same shape as condition, with "topic"], "actions": [{"action": id, "args": {}}], "cooldown_s": number, "notify": bool}"#;
+const AUTOMATION_ACTIONS: &[&str] = &["automations.create", "automation.create", "automations.add"];
+
+#[derive(Debug, Deserialize)]
+pub struct AutomationReq {
+    pub text: String,
+    pub model: Option<String>,
+}
+
+pub async fn automation(ai: Arc<Ai>, req: AutomationReq) -> Result<Value, ApiError> {
+    let snap = ai.ctx.hub().snapshot();
+    let mut topics: Vec<String> = snap
+        .iter()
+        .map(|(k, v)| {
+            let keys: Vec<String> = v.as_object().map(|o| o.keys().take(14).cloned().collect()).unwrap_or_default();
+            format!("{k}: {{{}}}", keys.join(","))
+        })
+        .collect();
+    topics.sort();
+    let prompt = format!(
+        "Draft an AlwaysOn automation from this request: \"{}\"\n\nSchema: {AUTOMATION_SCHEMA}\n\nHub topics (top-level keys): \n{}\n\nAvailable actions:\n{}\n\nReturn ONLY JSON: {{\"automation\": <draft>, \"explanation\": \"1-2 sentences\", \"warnings\": [strings]}}. Use only listed topics/actions; dangerous actions are allowed but add a warning.",
+        req.text,
+        topics.join("\n"),
+        context::actions_text(&ai.ctx)
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    let r = ai.generate("automation", model, prompt, None).await.map_err(ApiError::internal)?;
+    let v = extract_json(&r.text).ok_or_else(|| ApiError::internal("model returned no JSON"))?;
+    let mut draft = v.get("automation").cloned().unwrap_or(v.clone());
+    let mut warnings: Vec<Value> = v.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
+    // validate actions
+    if let Some(acts) = draft.get_mut("actions").and_then(Value::as_array_mut) {
+        acts.retain(|a| {
+            let id = a.get("action").and_then(Value::as_str).unwrap_or("");
+            match ai.ctx.actions().spec(id) {
+                Some(s) => {
+                    if s.dangerous {
+                        warnings.push(json!(format!("{id} is a dangerous action")));
+                    }
+                    true
+                }
+                None => {
+                    warnings.push(json!(format!("removed unknown action {id}")));
+                    false
+                }
+            }
+        });
+    } else {
+        return Err(ApiError::internal("draft has no actions"));
+    }
+    if draft.get("cooldown_s").is_none() {
+        draft["cooldown_s"] = json!(300);
+    }
+    if draft.get("enabled").is_none() {
+        draft["enabled"] = json!(false);
+    }
+    let proposal = AUTOMATION_ACTIONS
+        .iter()
+        .find(|id| ai.ctx.actions().spec(id).is_some())
+        .and_then(|id| ai.proposals.create(&ai.ctx, "automation", vec![Proposed { action: id.to_string(), args: draft.clone(), reason: req.text.clone() }]).into_iter().next());
+    Ok(json!({
+        "automation": draft,
+        "explanation": v.get("explanation").and_then(Value::as_str).unwrap_or(""),
+        "warnings": warnings,
+        "proposal": proposal,
+        "model": r.model,
+        "latency_ms": r.latency_ms,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn curves() {
+        let c = validate_curve(&json!([[30, 0], [40, 10], [50, 20], [60, 30], [70, 45], [80, 60], [90, 85], [100, 100]])).unwrap();
+        assert_eq!(c[7], [100, 100]);
+        let c = validate_curve(&json!([{"temp": 50, "pct": 30}, {"temp": 40, "pct": 40}, [60, 20], [70, 50], [80, 60], [85, 70], [90, 90], [95, 100]])).unwrap();
+        assert!(c.windows(2).all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1]));
+        assert!(validate_curve(&json!([[30, 0]])).is_err());
+        assert!(validate_curve(&json!([[30, 0], [40, 0], [50, 0], [60, 0], [70, 0], [80, 0], [90, 10], [100, 20]])).is_err());
+    }
+}

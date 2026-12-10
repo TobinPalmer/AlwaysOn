@@ -1,0 +1,333 @@
+//! HTTP routes of the AI module. See docs/API.md "AI (`ao-ai`)".
+use ao_core::{ApiError, ApiResult, ModRouter};
+use axum::extract::{Path, Query};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+use crate::config::SettingsPatch;
+use crate::features::{self, AskReq, AutomationReq, ChatReq, CommandReq, FanReq, LogReq, ProcessReq, SummarizeReq, VisionReq};
+use crate::{anomalies, briefing, get_ai, prompts, sse};
+
+pub fn router() -> ModRouter {
+    axum::Router::new()
+        .route("/ai/status", get(h_status))
+        .route("/ai/models", get(h_models))
+        .route("/ai/settings", get(h_settings).put(h_put_settings))
+        .route("/ai/warm", post(h_warm))
+        .route("/ai/chat", post(h_chat))
+        .route("/ai/threads", get(h_threads))
+        .route("/ai/threads/{id}", get(h_thread).delete(h_delete_thread))
+        .route("/ai/command", post(h_command))
+        .route("/ai/ask", post(h_ask))
+        .route("/ai/briefing", get(h_briefing))
+        .route("/ai/briefing/refresh", post(h_briefing_refresh))
+        .route("/ai/vision", post(h_vision))
+        .route("/ai/fan-curve", post(h_fan_curve))
+        .route("/ai/automation", post(h_automation))
+        .route("/ai/anomalies", get(h_anomalies).post(h_anomalies_check))
+        .route("/ai/summarize-timeline", post(h_summarize))
+        .route("/ai/process-insight", post(h_process))
+        .route("/ai/log-doctor", post(h_log))
+        .route("/ai/proposals", get(h_proposals))
+        .route("/ai/actions/confirm", post(h_confirm))
+        .route("/ai/actions/reject", post(h_reject))
+        .route("/ai/cancel", post(h_cancel))
+}
+
+// ------------------------------------------------------------------ status / settings
+
+#[derive(Deserialize, Default)]
+struct StatusQ {
+    #[serde(default)]
+    quota: Option<u8>,
+    /// `0` = don't mark the default models as in use (no pre-warm).
+    #[serde(default)]
+    warm: Option<u8>,
+}
+
+async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let cfg = ai.cfg();
+    let ready = ai.ready();
+    // Opening an AI surface → keep the default models warm (lazy pre-warm).
+    if ready && q.warm != Some(0) {
+        ai.runner.touch(&cfg.fast_model, None);
+        ai.runner.touch(&cfg.chat_model, None);
+        *ai.last_request.lock() = Some(std::time::Instant::now());
+    }
+    let quota = if ready {
+        let force = q.quota == Some(1);
+        match ai.agy.cached_quota().filter(|_| !force) {
+            Some(qv) => Some(qv),
+            None => tokio::time::timeout(Duration::from_secs(10), ai.agy.quota(&cfg, force)).await.ok().and_then(Result::ok),
+        }
+    } else {
+        None
+    };
+    let st = ai.runner.status();
+    Ok(Json(json!({
+        "ready": ready,
+        "enabled": cfg.enabled,
+        "agy_path": ai.agy.path(),
+        "defaults": {
+            "chat": cfg.chat_model,
+            "fast": cfg.fast_model,
+            "vision": cfg.vision_model(),
+            "features": {
+                "chat": cfg.chat_model, "ask": cfg.chat_model, "log_doctor": cfg.chat_model,
+                "process_insight": cfg.chat_model, "summarize_timeline": cfg.fast_model,
+                "automation": cfg.chat_model, "fan_curve": cfg.chat_model,
+                "vision": cfg.vision_model(),
+                "command": cfg.fast_model, "briefing": cfg.fast_model, "anomalies": cfg.fast_model,
+                "action_ai_ask": cfg.fast_model,
+            }
+        },
+        "effort": cfg.effort,
+        "warm_sessions": ai.runner.warm_count(),
+        "runner": st,
+        "quota": quota,
+        "briefing_generated_ms": ai.briefing.latest().and_then(|b| b.get("generated_ms").cloned()),
+        "anomalies_enabled": cfg.anomalies_enabled,
+        "uptime_s": ai.started.elapsed().as_secs(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ModelsQ {
+    #[serde(default)]
+    refresh: Option<u8>,
+}
+
+async fn h_models(Query(q): Query<ModelsQ>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let cfg = ai.cfg();
+    let models = ai.agy.models(&cfg, q.refresh == Some(1)).await.map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "models": models,
+        "defaults": {"chat": cfg.chat_model, "fast": cfg.fast_model, "vision": cfg.vision_model()},
+        "effort": cfg.effort,
+    })))
+}
+
+async fn h_settings() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    Ok(Json(serde_json::to_value(ai.cfg())?))
+}
+
+async fn h_put_settings(Json(patch): Json<SettingsPatch>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let before = ai.cfg();
+    {
+        let mut c = ai.cfg.write();
+        let mut next = c.clone();
+        patch.apply(&mut next).map_err(ApiError::bad)?;
+        *c = next;
+    }
+    let after = ai.cfg();
+    ai.save_cfg();
+    if before.effort != after.effort || before.agy_path != after.agy_path {
+        // process flags changed → restart every session
+        ai.runner.flush();
+    }
+    if before.agy_path != after.agy_path {
+        let found = ai.agy.detect(&after).await;
+        ai.ctx.set_cap("ai", found.is_some());
+    }
+    ai.ctx.timeline().info("ai", "AI settings updated");
+    Ok(Json(serde_json::to_value(after)?))
+}
+
+#[derive(Deserialize, Default)]
+struct WarmReq {
+    model: Option<String>,
+}
+
+/// Explicitly pre-warm a model (e.g. when the chat screen opens).
+async fn h_warm(body: Option<Json<WarmReq>>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let cfg = ai.cfg();
+    let model = body.and_then(|b| b.0.model).unwrap_or(cfg.chat_model);
+    ai.runner.touch(&model, None);
+    let r = ai.runner.clone();
+    tokio::spawn(async move { r.maintain().await });
+    Ok(Json(json!({"ok": true, "model": model, "warm_sessions": ai.runner.warm_count()})))
+}
+
+// ------------------------------------------------------------------ streaming features
+
+async fn h_chat(Json(req): Json<ChatReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    if req.message.trim().is_empty() && req.attachments.is_empty() {
+        return Err(ApiError::bad("message required"));
+    }
+    Ok(sse::stream(ai, move |a| features::chat_job(a, req)))
+}
+
+async fn h_ask(Json(req): Json<AskReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    Ok(sse::stream(ai, move |a| features::ask_job(a, req)))
+}
+
+async fn h_vision(Json(req): Json<VisionReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    Ok(sse::stream(ai, move |a| features::vision_job(a, req)))
+}
+
+async fn h_summarize(body: Option<Json<SummarizeReq>>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(sse::stream(ai, move |a| features::summarize_job(a, req)))
+}
+
+async fn h_process(Json(req): Json<ProcessReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    Ok(sse::stream(ai, move |a| features::process_job(a, req)))
+}
+
+async fn h_log(Json(req): Json<LogReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    Ok(sse::stream(ai, move |a| features::log_job(a, req)))
+}
+
+// ------------------------------------------------------------------ JSON features
+
+async fn h_command(Json(req): Json<CommandReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    ai.runner.touch(&req.model.clone().unwrap_or_else(|| ai.cfg().fast_model), Some(prompts::COMMAND_SCHEMA));
+    Ok(Json(features::command(ai, req).await?))
+}
+
+async fn h_fan_curve(Json(req): Json<FanReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    Ok(Json(features::fan_curve(ai, req).await?))
+}
+
+async fn h_automation(Json(req): Json<AutomationReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    if req.text.trim().is_empty() {
+        return Err(ApiError::bad("text required"));
+    }
+    Ok(Json(features::automation(ai, req).await?))
+}
+
+// ------------------------------------------------------------------ threads
+
+async fn h_threads() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    Ok(Json(json!({"threads": ai.threads.list()})))
+}
+
+async fn h_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let t = ai.threads.get(&id).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
+    Ok(Json(serde_json::to_value(t)?))
+}
+
+async fn h_delete_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    if !ai.threads.delete(&id) {
+        return Err(ApiError::NotFound(format!("thread {id}")));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------ briefing / anomalies
+
+async fn h_briefing() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    if ai.ready() {
+        briefing::refresh_if_stale(&ai);
+    }
+    Ok(Json(json!({"briefing": ai.briefing.latest()})))
+}
+
+async fn h_briefing_refresh() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let b = briefing::refresh(&ai).await.map_err(ApiError::internal)?;
+    Ok(Json(json!({"briefing": b})))
+}
+
+async fn h_anomalies() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let cfg = ai.cfg();
+    Ok(Json(json!({
+        "enabled": cfg.anomalies_enabled,
+        "interval_s": cfg.anomaly_interval_s,
+        "max_per_hour": cfg.anomaly_max_per_hour,
+        "recent": ai.anomalies.recent(),
+        "last_check": ai.anomalies.last_check(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct CheckReq {
+    #[serde(default = "yes")]
+    force: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+async fn h_anomalies_check(body: Option<Json<CheckReq>>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let force = body.map(|b| b.0.force).unwrap_or(true);
+    Ok(Json(anomalies::check_now(&ai, force).await))
+}
+
+// ------------------------------------------------------------------ proposals
+
+async fn h_proposals() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    Ok(Json(json!({"proposals": ai.proposals.recent()})))
+}
+
+#[derive(Deserialize)]
+struct ProposalReq {
+    proposal_id: String,
+}
+
+async fn h_confirm(Json(req): Json<ProposalReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let p = ai.proposals.execute(&ai.ctx, &req.proposal_id).await?;
+    Ok(Json(serde_json::to_value(p)?))
+}
+
+async fn h_reject(Json(req): Json<ProposalReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let p = ai.proposals.reject(&req.proposal_id)?;
+    Ok(Json(serde_json::to_value(p)?))
+}
+
+#[derive(Deserialize)]
+struct CancelReq {
+    request_id: String,
+}
+
+async fn h_cancel(Json(req): Json<CancelReq>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let tok = ai.cancels.lock().remove(&req.request_id);
+    match tok {
+        Some(t) => {
+            t.cancel();
+            Ok(Json(json!({"ok": true})))
+        }
+        None => Err(ApiError::NotFound(format!("request {}", req.request_id))),
+    }
+}

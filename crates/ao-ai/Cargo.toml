@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 ao-core.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,3 +17,8 @@ reqwest.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 futures.workspace = true
+uuid.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
