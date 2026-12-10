@@ -16,10 +16,10 @@
   import type { IconName } from '$lib/ui/icons';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, bytes } from '$lib/core/format';
   import type { FileEntry, FileList, FileRoot, FileRoots, FileSearchResult } from '$lib/types/system';
-  import type { Attachment } from './store.svelte';
+  import type { Attachment } from './store.svelte.js';
   import { canAttachFile, isImageFile, pcFile } from './context';
 
   interface Props {

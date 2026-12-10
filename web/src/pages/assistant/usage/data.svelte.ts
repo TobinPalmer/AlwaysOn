@@ -3,8 +3,8 @@
 // instantly instead of skeletons; each page calls `usageData.start()` in onMount and the returned stop.
 
 import { api } from '$lib/core/api';
-import { caps } from '$lib/core/session.svelte';
-import { toast } from '$lib/core/toast.svelte';
+import { caps } from '$lib/core/session.svelte.js';
+import { toast } from '$lib/core/toast.svelte.js';
 import { haptic } from '$lib/core/haptics';
 import type { AiModel, AiRecentCall, AiSettings, AiStatus } from '$lib/types/ai';
 import { loadModels, shortName, effortLabel } from '../models';

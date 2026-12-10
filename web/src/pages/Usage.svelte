@@ -26,14 +26,13 @@
   import Badge from '$lib/ui/Badge.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import { topic, hub } from '$lib/core/live.svelte';
+  import { topic, hub } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { runAction } from '$lib/core/actions';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { ago } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { AgyPool, Automation, AutomationsTopic, UsageAiTopic } from '$lib/types/extras';
   import { tok } from './assistant/models';
@@ -55,6 +54,7 @@
     forecast,
     hoursText,
     isBackground,
+    leadText,
     leftTint,
     leftTone,
     poolLabel,
@@ -71,10 +71,10 @@
     type PoolKey,
     type Series,
   } from './assistant/usage';
-  import { usageData as U } from './assistant/usage/data.svelte';
+  import { usageData as U } from './assistant/usage/data.svelte.js';
   import HistoryChart, { describe, type Bar } from './assistant/usage/HistoryChart.svelte';
   import BudgetSheet from './assistant/usage/BudgetSheet.svelte';
-  import AlertSheet, { isLowAlert, isRunoutAlert, ALERT_PREFIX } from './assistant/usage/AlertSheet.svelte';
+  import AlertSheet, { isLowAlert, isRunoutAlert, poolKeyOf } from './assistant/usage/AlertSheet.svelte';
 
   let { params }: PageProps = $props();
 
@@ -180,7 +180,8 @@
     if (f?.runsOut && Number.isFinite(f.hoursLeft)) return { text: `Runs out in ${hoursText(f.hoursLeft)}`, color: leftTone(Math.min(left, 34)), warn: true };
     const ms = resetAt(p.pool, now);
     const d = durUntil(ms, now);
-    return { text: d ? `${d} to reset` : ms ? resetText(ms, now) : 'Lasts to reset', color: 'var(--good)', warn: false };
+    // calm states stay quiet (secondary label); only a run-out warning gets colour, like Battery
+    return { text: d ? `${d} to reset` : ms ? resetText(ms, now) : 'Lasts to reset', color: 'var(--label-2)', warn: false };
   }
 
   let poolOpen = $state(false);
@@ -207,68 +208,65 @@
     return model ? { pool: alt, model: model.id } : null;
   });
   let switching = $state(false);
+  /** set right after a switch made here: the row turns into an inline confirmation with Undo */
+  let justSwitched = $state<{ prev: { background_model: string | null; background_model_until_ms: number | null } } | null>(null);
   async function switchBackground() {
     const s = switchTo;
-    if (!s || !runout) return;
+    if (!s || !runout || !cfg) return;
     switching = true;
     haptic('medium');
-    const from = runout.label;
+    const prev = { background_model: cfg.background_model ?? null, background_model_until_ms: cfg.background_model_until_ms ?? null };
     const ok = await U.saveCfg({ background_model: s.model, background_model_until_ms: runout.resetMs ?? null });
     switching = false;
     if (!ok) return;
     haptic('success');
-    toast.undo(`Background AI uses ${s.pool.label} until ${from} resets`, () => void U.saveCfg({ background_model: null, background_model_until_ms: null }, `Background AI back on ${from}`), { icon: 'check-circle' });
+    justSwitched = { prev };
+  }
+  async function undoSwitch() {
+    const j = justSwitched;
+    if (!j) return;
+    haptic('light');
+    if (await U.saveCfg(j.prev)) justSwitched = null;
   }
   async function switchBack() {
     haptic('medium');
     if (await U.saveCfg({ background_model: null, background_model_until_ms: null }, 'Background AI is back on its usual model')) haptic('success');
   }
+  // the confirmation only belongs to the override it confirms
+  $effect(() => {
+    if (justSwitched && !U.bgOverride) justSwitched = null;
+  });
+  const clock = (ms: number) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(ms);
+  const shortPool = (k: PoolKey) => poolLabel(k).replace(/^Gemini /, '');
 
   // ------------------------------------------------------------------ forecast action: notify before it runs out
-  const lowAlerts = $derived((automations ?? []).filter(isLowAlert));
-  const lowOn = $derived(lowAlerts.filter((a) => a.enabled));
-  const lowPct = $derived.by(() => {
-    const a = lowOn[0] ?? lowAlerts[0];
-    return a && a.trigger.type === 'metric' ? Number(a.trigger.value) : 15;
-  });
-  const lowPoolsText = $derived.by(() => {
-    if (!lowOn.length) return '';
-    if (lowOn.length >= pools.length) return 'All pools';
-    return lowOn.map((a) => (a.trigger.type === 'metric' ? poolLabel(a.trigger.path.slice(ALERT_PREFIX.length).split('.')[0] as PoolKey) : '')).join(', ');
-  });
-  const runoutAlert = $derived(runout ? (automations ?? []).find((a) => a.enabled && isRunoutAlert(a) && a.trigger.type === 'metric' && a.trigger.path === `${ALERT_PREFIX}${runout.key}.remaining_pct`) : undefined);
+  // One row. Its subtitle is the configured alert, else the smart default the sheet preselects: the pool
+  // that runs out first, at the % that is left ~30 min before it does (or the lowest pool under 15%).
+  const usageAlerts = $derived((automations ?? []).filter((a) => isLowAlert(a) || isRunoutAlert(a)));
+  const alertsOn = $derived(usageAlerts.filter((a) => a.enabled));
+  const alertOn = $derived(alertsOn.length > 0);
+  /** quota % per hour at the current pace (only for pools that run out before they reset) */
+  const pace = $derived<Record<string, number>>(
+    Object.fromEntries(Object.values(forecasts).filter((f) => f.runsOut && Number.isFinite(f.hoursLeft) && f.hoursLeft > 0).map((f) => [f.key, f.remaining / f.hoursLeft])),
+  );
   /** quota % that is left ~30 min before it runs out at the current pace */
   const runoutPct = $derived(runout && runout.hoursLeft > 0.6 ? Math.max(1, Math.ceil((runout.remaining / runout.hoursLeft) * 0.5)) : null);
-  let notifyBusy = $state(false);
-  async function notifyBeforeRunout() {
-    if (!runout || runoutPct == null) return;
-    notifyBusy = true;
-    haptic('medium');
-    try {
-      const label = runout.label;
-      const r = await runAction<{ automation?: Automation }>(
-        'automations.create',
-        {
-          name: `${label} about to run out`,
-          description: 'Created from AI Usage: about 30 minutes before the quota runs out at the current pace',
-          trigger: { type: 'metric', path: `${ALERT_PREFIX}${runout.key}.remaining_pct`, op: '<', value: runoutPct, for_s: 0 },
-          actions: [{ action: 'alert.send', args: { title: `${label} runs out in about 30 minutes`, body: `Under ${runoutPct}% left. Background AI may pause until it resets.`, level: 'warning' } }],
-          cooldown_s: 3 * 3600,
-        },
-        { silent: true },
-      );
-      const id = r?.automation?.id;
-      if (id) await runAction('automation.set_enabled', { id, enabled: true }, { silent: true });
-      haptic('success');
-      toast.success(`We’ll alert you about 30 min before ${label} runs out`, id ? { action: { label: 'View', run: () => nav.push('automations', { edit: id }) }, duration: 5000 } : {});
-      await loadAutomations();
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    } finally {
-      notifyBusy = false;
+  const suggest = $derived.by(() => {
+    if (runout && runoutPct != null) return { pool: runout.key as string, pct: runoutPct };
+    return tightest ? { pool: tightest.key as string, pct: 15 } : null;
+  });
+  const notifySub = $derived.by(() => {
+    const ofPool = (k: string) => poolLabel(k as PoolKey);
+    const at = (k: string, pct: number) => (pace[k] ? `${leadText(pct / pace[k])} before` : `under ${pct}%`);
+    if (alertsOn.length) {
+      const keys = [...new Set(alertsOn.map(poolKeyOf))];
+      const a = alertsOn[0];
+      const pct = a.trigger.type === 'metric' ? Number(a.trigger.value) : 15;
+      const who = keys.length >= pools.length && pools.length > 1 ? 'All pools' : keys.map(ofPool).join(', ');
+      return `${who} · ${keys.length === 1 ? at(keys[0], pct) : `under ${pct}%`}`;
     }
-  }
+    return suggest ? `${ofPool(suggest.pool)} · ${at(suggest.pool, suggest.pct)}` : 'Pick a pool and a threshold';
+  });
   let alertOpen = $state(false);
 
   // ------------------------------------------------------------------ codex (shown as % left, like the rings)
@@ -371,12 +369,18 @@
   const budget = $derived(budgetOf(cfg));
   const bgAllOff = $derived(!!cfg && !briefingOn && !cfg.anomalies_enabled);
   let budgetOpen = $state(false);
+  /** the Background AI sheet row to scroll to and highlight (briefing | anomalies) */
+  let budgetFocus = $state<string | null>(null);
+  function openBudget(focus: string | null = null) {
+    budgetFocus = focus;
+    budgetOpen = true;
+  }
+  /** where each feature is set: its own section of Assistant & Privacy, or the Background AI sheet */
+  const FEATURE_SECTION: Record<string, string> = { chat: 'chat-model', command: 'commands', ask: 'explain' };
   function openFeature(id: string) {
-    if (isBackground(id) && cfg) {
-      budgetOpen = true;
-      return;
-    }
-    nav.push(id === 'chat' || id === 'ask' || id === 'command' ? 'settings/ai' : 'settings/ai');
+    if (isBackground(id) && cfg) return openBudget(id);
+    const section = FEATURE_SECTION[id];
+    nav.push('settings/ai', section ? { section } : {});
   }
 
   // ------------------------------------------------------------------ cold-start nudge (keep the model warm)
@@ -421,7 +425,7 @@
       openPool(POOLS.find((p) => p.key === (params.pool ?? 'gemini_flash')) ?? POOLS[1]);
     } else if (s === 'budget' && cfg) {
       linked = true;
-      budgetOpen = true;
+      openBudget(params.focus === 'briefing' || params.focus === 'anomalies' ? params.focus : null);
     } else if (s === 'alert' && automations && pools.length) {
       linked = true;
       alertOpen = true;
@@ -518,7 +522,17 @@
           <!-- forecast actions -->
           {#if U.bgOverride || switchTo || (hasAutomations && automations)}
             <div class="actions">
-              {#if U.bgOverride}
+              {#if U.bgOverride && justSwitched}
+                {@const until_ = cfg?.background_model_until_ms}
+                <div class="act confirm" role="status">
+                  <span class="ai tint-good"><Icon name="check" size={15} /></span>
+                  <span class="at">
+                    <span class="att">Background AI on {poolLabel(poolOfModel(U.bgOverride))}{until_ ? ` until ${clock(until_)}` : ''}</span>
+                    <span class="ats">Chat unchanged · {U.nameOf(U.bgOverride)}</span>
+                  </span>
+                  <Button variant="gray" size="sm" haptic={false} disabled={U.savingCfg} onclick={undoSwitch}>Undo</Button>
+                </div>
+              {:else if U.bgOverride}
                 {@const until_ = cfg?.background_model_until_ms}
                 <div class="act">
                   <span class="ai tint-good"><Icon name="check" size={15} /></span>
@@ -533,33 +547,19 @@
                   <span class="ai tint-accent"><Icon name="refresh" size={15} /></span>
                   <span class="at">
                     <span class="att">Switch background AI to {switchTo.pool.label}</span>
-                    <span class="ats">Until {runout?.label} resets. Chat stays on {runout?.label}.</span>
+                    <span class="ats">Until {runout ? shortPool(runout.key) : 'it'} resets · chat unchanged</span>
                   </span>
                   {#if switching}<Spinner size={16} />{:else}<Icon name="chevron-right" size={14} />{/if}
                 </Pressable>
               {/if}
-              {#if hasAutomations && automations && runout && runoutPct != null && !runoutAlert}
-                <Pressable class="act" feedback="highlight" onclick={notifyBeforeRunout} disabled={notifyBusy} label="Notify me 30 minutes before {runout.label} runs out">
-                  <span class="ai tint-warn"><Icon name="clock" size={15} /></span>
-                  <span class="at">
-                    <span class="att">Notify me 30 min before it runs out</span>
-                    <span class="ats num">Alerts your devices when {runout.label} drops under {runoutPct}%.</span>
-                  </span>
-                  {#if notifyBusy}<Spinner size={16} />{:else}<Icon name="plus" size={15} />{/if}
-                </Pressable>
-              {/if}
               {#if hasAutomations && automations}
-                <Pressable class="act" feedback="highlight" onclick={() => (alertOpen = true)} label={lowOn.length ? `Low quota alert under ${lowPct}%. Edit` : `Notify me under ${lowPct}%`}>
-                  <span class="ai tint-{lowOn.length ? 'good' : 'neutral'}"><Icon name={lowOn.length ? 'bell-ring' : 'bell'} size={15} /></span>
+                <Pressable class="act" feedback="highlight" onclick={() => (alertOpen = true)} label="Notify me before quota runs out: {notifySub}. {alertOn ? 'On. Edit' : 'Set up'}">
+                  <span class="ai tint-{alertOn ? 'good' : 'warn'}"><Icon name={alertOn ? 'bell-ring' : 'bell'} size={15} /></span>
                   <span class="at">
-                    {#if lowOn.length}
-                      <span class="att">Alert under {lowPct}%</span>
-                      <span class="ats">{lowPoolsText}</span>
-                    {:else}
-                      <span class="att">Notify me when quota is low</span>
-                      <span class="ats">Pick a pool and a threshold.</span>
-                    {/if}
+                    <span class="att">Notify me before quota runs out</span>
+                    <span class="ats num">{notifySub}</span>
                   </span>
+                  {#if alertOn}<span class="aton">On</span>{/if}
                   <Icon name="chevron-right" size={14} />
                 </Pressable>
               {/if}
@@ -682,10 +682,18 @@
               </Pressable>
             {/each}
             {#if featMore > 0}
-              <ListRow title={featAll ? 'Show Less' : `${featMore} More`} value={featAll ? undefined : featMoreText} icon={featAll ? 'minus' : 'plus'} iconTint="neutral" onclick={() => (featAll = !featAll)} />
+              <Pressable class="frow more" feedback="highlight" haptic="select" onclick={() => (featAll = !featAll)} label={featAll ? 'Show less' : `Show ${featMore} more features, ${featMoreText}`}>
+                <span class="fmore">{featAll ? 'Show Less' : `Show ${featMore} More`}</span>
+                {#if !featAll && featMoreText}<span class="fv num">{featMoreText}</span>{/if}
+              </Pressable>
             {/if}
             {#if cfg}
-              <ListRow title="Background AI budget" icon="sliders" iconTint="cool" value={bgAllOff ? 'Off' : BUDGETS[budget].label} chevron onclick={() => (budgetOpen = true)} />
+              <Pressable class="frow budget" feedback="highlight" onclick={() => openBudget()} label="Background AI budget: {bgAllOff ? 'Off' : BUDGETS[budget].label}">
+                <span class="fi tint-cool"><Icon name="sliders" size={16} /></span>
+                <span class="fmain"><span class="fl">Background AI budget</span></span>
+                <span class="fv num">{bgAllOff ? 'Off' : BUDGETS[budget].label}</span>
+                <Icon name="chevron-right" size={14} />
+              </Pressable>
             {/if}
           </ListGroup>
         {:else if !st && !days}
@@ -707,7 +715,7 @@
         {/if}
 
         <ListGroup>
-          <ListRow title="Advanced" subtitle="Reply speed, requests, models and sessions" icon="activity" iconTint="neutral" chevron to="usage/advanced" />
+          <ListRow title="Advanced" subtitle="Reply speed, requests, models and sessions" icon="gauge" iconTint="neutral" chevron to="usage/advanced" />
         </ListGroup>
       {/if}
     </div>
@@ -752,8 +760,8 @@
   {/if}
 </Sheet>
 
-<BudgetSheet bind:open={budgetOpen} anomTypical={perDayMap.anomalies ?? 0} capacity={capacityOf(bgModel)} poolName={bgPool ? poolLabel(bgPool) : null} />
-<AlertSheet bind:open={alertOpen} pools={pools.map((p) => ({ key: p.key, label: p.label, left: p.pool!.remaining_pct }))} alerts={lowAlerts} onchanged={loadAutomations} />
+<BudgetSheet bind:open={budgetOpen} focus={budgetFocus} anomTypical={perDayMap.anomalies ?? 0} capacity={capacityOf(bgModel)} poolName={bgPool ? poolLabel(bgPool) : null} />
+<AlertSheet bind:open={alertOpen} pools={pools.map((p) => ({ key: p.key, label: p.label, left: p.pool!.remaining_pct }))} alerts={usageAlerts} {suggest} {pace} onchanged={loadAutomations} />
 
 <style>
   /* The shared nav material is see-through enough that scrolled cards read through "AI Usage";
@@ -898,6 +906,33 @@
     font-size: var(--fs-footnote);
     color: var(--label-2);
     line-height: 1.35;
+  }
+  .aton {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  /* inline confirmation after switching background AI: settles in place of the call to action */
+  .actions :global(.act.confirm) {
+    animation: settle var(--dur-ui, 280ms) var(--ease-out, ease) both;
+  }
+  .actions :global(.act.confirm .ai) {
+    animation: pop 420ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  }
+  @keyframes settle {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+  @keyframes pop {
+    from {
+      transform: scale(0.4);
+      opacity: 0;
+    }
+  }
+  :global([data-motion='reduce']) .actions :global(.act.confirm),
+  :global([data-motion='reduce']) .actions :global(.act.confirm .ai) {
+    animation: none;
   }
 
   .note {
@@ -1091,6 +1126,19 @@
   .stack :global(.frow.off .fbar),
   .stack :global(.frow.off .fi) {
     opacity: 0.45;
+  }
+  /* text-only accent row (like "Show More" in iOS Settings): no tile, aligned to the row text */
+  .stack :global(.frow.more) {
+    min-height: 44px;
+    padding-left: calc(var(--sp-4) + 30px + var(--sp-3));
+  }
+  .fmore {
+    flex: 1;
+    font-size: var(--fs-body);
+    color: var(--accent);
+  }
+  .stack :global(.frow.budget) {
+    min-height: 52px;
   }
   .fv {
     min-width: 2.4rem;

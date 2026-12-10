@@ -2,11 +2,11 @@
 // handed to the browser's print dialog, where "Save as PDF" lives on every platform). No dependencies.
 
 import { api } from '$lib/core/api';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { haptic } from '$lib/core/haptics';
 import type { AiThread } from '$lib/types/ai';
 import { renderMarkdown } from './md';
-import type { Thread } from './store.svelte';
+import type { Thread } from './store.svelte.js';
 
 interface Line {
   role: 'user' | 'assistant';

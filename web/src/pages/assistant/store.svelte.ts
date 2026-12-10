@@ -9,7 +9,7 @@ import { sse } from '$lib/core/sse';
 import { runProposed } from '$lib/core/ai';
 import { runAction } from '$lib/core/actions';
 import { haptic } from '$lib/core/haptics';
-import { Typewriter } from '$lib/core/typewriter.svelte';
+import { Typewriter } from '$lib/core/typewriter.svelte.js';
 import type { AiAttachment, AiCommandResponse, AiDoneEvent, AiMessage, AiMetaEvent, AiThread, AiThreadSummary, Proposal, ProposalStatus } from '$lib/types/ai';
 import { plainText, previewText } from './md';
 import { speak, stopSpeaking, SpeechStream } from './speech';
@@ -974,6 +974,30 @@ class ChatStore {
     }
   }
 
+  /**
+   * A one-tap tile for something that can't be undone (lock, sleep, restart…): instead of running it,
+   * post your request and a local proposal card, so it only happens after an explicit confirm (no
+   * model round-trip; confirming runs the action directly through `runProposed`).
+   */
+  proposeLocal(text: string, p: { action: string; title: string; args?: Record<string, unknown>; reason?: string; effect?: string; dangerous?: boolean }) {
+    if (this.busy) return;
+    stopSpeaking();
+    const t = this.#ensureThread(text);
+    const now = Date.now();
+    t.messages.push({ id: uid(), role: 'user', text, ts: now, status: 'done' });
+    t.messages.push({
+      id: uid(),
+      role: 'assistant',
+      text: 'This one can’t be undone, so confirm first:',
+      ts: now + 1,
+      status: 'done',
+      props: [{ id: uid(), action: p.action, title: p.title, args: p.args ?? {}, reason: p.reason ?? 'You asked for it', effect: p.effect, dangerous: !!p.dangerous, status: 'proposed' }],
+    });
+    this.#touch(t, text);
+    haptic('light');
+    this.save();
+  }
+
   /** Undo an action Command mode already ran. */
   async undoRan(m: Msg, i: number) {
     const r = m.ran?.[i];
@@ -1281,7 +1305,7 @@ function snippet(text: string, needle: string): string {
 export async function askAssistant(text: string, opts: { command?: boolean; screen?: boolean } = {}) {
   chat.init();
   chat.pending = { text, ...opts };
-  const { nav } = await import('$lib/router/router.svelte');
+  const { nav } = await import('$lib/router/router.svelte.js');
   if (nav.activeTab !== 'assistant') nav.tab('assistant');
   else if (nav.depth > 0) nav.popToRoot();
 }

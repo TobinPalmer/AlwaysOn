@@ -1,6 +1,8 @@
 <!--
-  Low-quota alert: pick the threshold (Stepper) and the pools inline, then one button creates (or
-  updates) one automation per pool: trigger `metric usage.ai.antigravity.pools.<key>.remaining_pct < N`,
+  Quota alert ("Notify me before quota runs out"): pick the threshold (Stepper) and the pools inline,
+  then one button creates (or updates) one automation per pool. With nothing configured it opens on the
+  smart default the page suggests (the pool that runs out first, at the % left ~30 min before it does),
+  and shows the lead time that threshold buys at today's pace. Each automation: trigger `metric usage.ai.antigravity.pools.<key>.remaining_pct < N`,
   action `alert.send`. Confirms with a success haptic and a toast that opens the automation.
   Data: `automations.create` / `automation.set_enabled` actions, PUT /automations/{id}.
 -->
@@ -24,33 +26,47 @@
   import Button from '$lib/ui/Button.svelte';
   import { api } from '$lib/core/api';
   import { runAction } from '$lib/core/actions';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
-  import { leftTone, listOr } from '../usage';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { leadText, leftTone, listOr } from '../usage';
 
   interface Props {
     open?: boolean;
     pools: { key: string; label: string; left: number }[];
     alerts: Automation[];
+    /** the smart default to preselect when no alert is on */
+    suggest?: { pool: string; pct: number } | null;
+    /** quota % per hour at the current pace, for pools that run out before they reset */
+    pace?: Record<string, number>;
     onchanged?: () => void;
   }
-  let { open = $bindable(false), pools, alerts, onchanged }: Props = $props();
+  let { open = $bindable(false), pools, alerts, suggest = null, pace = {}, onchanged }: Props = $props();
 
   const enabled = $derived(alerts.filter((a) => a.enabled));
   let pct = $state(15);
   let picked = $state<string[]>([]);
   let busy = $state(false);
 
-  // fresh state each time the sheet opens: the current alert, or 15% on every pool
+  // fresh state each time the sheet opens: the current alert, else the smart default, else 15% on every pool
   let wasOpen = false;
   $effect(() => {
     if (open && !wasOpen) {
       const a = enabled[0];
-      pct = a && a.trigger.type === 'metric' ? Number(a.trigger.value) || 15 : 15;
-      picked = enabled.length ? enabled.map(poolKeyOf).filter((k) => pools.some((p) => p.key === k)) : pools.map((p) => p.key);
+      const s = suggest && pools.some((p) => p.key === suggest!.pool) ? suggest : null;
+      pct = a && a.trigger.type === 'metric' ? Number(a.trigger.value) || 15 : (s?.pct ?? 15);
+      picked = enabled.length ? [...new Set(enabled.map(poolKeyOf))].filter((k) => pools.some((p) => p.key === k)) : s ? [s.pool] : pools.map((p) => p.key);
     }
     wasOpen = open;
+  });
+  // fine steps at the bottom (a ~30 min lead is often a few %), fives above
+  const step = $derived(pct < 10 ? 1 : 5);
+  /** "About 30 min before Gemini Flash runs out at today's pace" */
+  const lead = $derived.by(() => {
+    const paced = pools.filter((p) => picked.includes(p.key) && pace[p.key]);
+    if (paced.length !== 1 || picked.length !== 1) return null;
+    const p = paced[0];
+    return pct >= p.left ? `${p.label} is already under ${pct}%.` : `About ${leadText(pct / pace[p.key])} before ${p.label} runs out at today’s pace.`;
   });
 
   const all = $derived(picked.length === pools.length);
@@ -70,7 +86,8 @@
       let firstId: string | undefined;
       for (const p of pools) {
         const path = `${ALERT_PREFIX}${p.key}.remaining_pct`;
-        const existing = alerts.find((a) => a.trigger.type === 'metric' && a.trigger.path === path);
+        const same = alerts.filter((a) => a.trigger.type === 'metric' && a.trigger.path === path);
+        const existing = same.find((a) => a.enabled) ?? same[0];
         if (!picked.includes(p.key)) {
           if (existing?.enabled) await runAction('automation.set_enabled', { id: existing.id, enabled: false }, { silent: true });
           continue;
@@ -79,7 +96,7 @@
           trigger: { type: 'metric' as const, path, op: '<' as const, value: pct, for_s: 0 },
           actions: [{ action: 'alert.send', args: { title: `${p.label} quota is low`, body: `Under ${pct}% left. Background AI may pause until it resets.`, level: 'warning' } }],
         };
-        let id = existing?.id;
+        let id: string | undefined = existing?.id;
         if (existing) {
           await api.put(`/automations/${existing.id}`, { ...body, enabled: true });
         } else {
@@ -92,7 +109,7 @@
       }
       haptic('success');
       const id = firstId;
-      toast.success(`We’ll alert you when ${listOr(labels)} drops under ${pct}%`, id ? { action: { label: picked.length > 1 ? 'Automations' : 'View', run: () => nav.push('automations', picked.length > 1 ? {} : { edit: id }) }, duration: 5000 } : {});
+      toast.success(lead && !lead.includes('already') ? `We’ll alert you ${lead.replace(/^About/, 'about').replace(/\.$/, '')}` : `We’ll alert you when ${listOr(labels)} drops under ${pct}%`, id ? { action: { label: picked.length > 1 ? 'Automations' : 'View', run: () => nav.push('automations', picked.length > 1 ? {} : { edit: id }) }, duration: 5000 } : {});
       open = false;
       onchanged?.();
     } catch (e) {
@@ -108,7 +125,8 @@
     haptic('medium');
     try {
       for (const a of enabled) await runAction('automation.set_enabled', { id: a.id, enabled: false }, { silent: true });
-      toast.show('Low quota alerts off', { icon: 'bell-off' });
+      haptic('light');
+      toast.show('Quota alerts off', { icon: 'bell-off' });
       open = false;
       onchanged?.();
     } catch (e) {
@@ -120,11 +138,14 @@
   }
 </script>
 
-<Sheet bind:open title="Low Quota Alert" subtitle="Sends an alert to your devices">
+<Sheet bind:open title="Quota Alert" subtitle="Sends an alert to your devices">
   <div class="body">
     <div class="hero">
-      <span class="lbl">Alert me under</span>
-      <Stepper bind:value={pct} min={5} max={50} step={5} label="alert threshold" format={(v) => `${v}%`} size="md" />
+      <div class="herorow">
+        <span class="lbl">Alert me under</span>
+        <Stepper bind:value={pct} min={1} max={50} {step} label="alert threshold" format={(v) => `${v}%`} size="md" />
+      </div>
+      {#if lead}<p class="lead num">{lead}</p>{/if}
     </div>
 
     <ListGroup header="Pools" footer={picked.length ? `Alerts when ${listOr(labels)} drops under ${pct}%. Each pool is an automation you can edit.` : 'Pick at least one pool.'}>
@@ -161,13 +182,24 @@
   }
   .hero {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
+    flex-direction: column;
+    gap: 6px;
     min-height: 60px;
     padding: var(--sp-3) var(--sp-4);
     border-radius: var(--r-card);
     background: var(--surface);
+  }
+  .herorow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+  }
+  .lead {
+    margin: 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.4;
   }
   .lbl {
     font-size: var(--fs-body);

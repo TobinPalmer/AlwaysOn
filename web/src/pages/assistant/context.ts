@@ -8,7 +8,7 @@ import { bytes } from '$lib/core/format';
 import type { TimelineEntry } from '$lib/types/core';
 import type { ClipboardContent } from '$lib/types/desktop';
 import type { FileEntry, ProcessList } from '$lib/types/system';
-import type { Attachment, ContextType } from './store.svelte';
+import type { Attachment, ContextType } from './store.svelte.js';
 import { thumbOf } from './images';
 
 /** Max characters of context text per attachment (matches the store's cut). */

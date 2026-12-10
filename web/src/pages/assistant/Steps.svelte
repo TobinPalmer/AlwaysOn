@@ -39,7 +39,7 @@
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import type { Step } from './store.svelte';
+  import type { Step } from './store.svelte.js';
 
   interface Props {
     steps?: Step[];

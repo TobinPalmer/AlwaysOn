@@ -14,7 +14,7 @@
   import Switch from '$lib/ui/Switch.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { chat, type Msg, type Prop } from './store.svelte';
+  import { chat, type Msg, type Prop } from './store.svelte.js';
   import { iconFor, undoLeft, undoClock, doneAt } from './ProposalCard.svelte';
   import UndoPill from './UndoPill.svelte';
 

@@ -6,7 +6,8 @@
   Deep links (tab roots don't get route params, so we read the hash ourselves):
     #/assistant?ask=Why%20is%20it%20loud      ask straight away        (&cmd=1 → Auto-run, &screen=1 → attach screen)
     #/assistant?thread=<id>                   open a chat
-    #/assistant?threads=1 | sheet=model | sheet=attach | sheet=memory | sheet=allowed
+    #/assistant?threads=1 | sheet=model | sheet=attach | sheet=memory | sheet=allowed | sheet=share
+    ?share=1&title=…&text=…&url=…#/assistant  Web Share Target (manifest share_target, GET) → new chat composer
     #/assistant?demo=voice                    dictation panel with a synthetic level (screenshots)
     #/assistant?demo=live | voice=1           full voice conversation (mock transport → demo script)
   From code: `askAssistant(text, { command, screen })` in ./assistant/store.svelte.
@@ -20,6 +21,7 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
+  import ListGroup from '$lib/ui/ListGroup.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import CoachMark from '$lib/ui/CoachMark.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
@@ -27,12 +29,12 @@
   import { runAction, listActions } from '$lib/core/actions';
   import { runProposed } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { hub, topic } from '$lib/core/live.svelte';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { hub, topic } from '$lib/core/live.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { dayDate, timeOfDay } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { AiModelsResponse, AiStatus } from '$lib/types/ai';
   import type { SystemSample } from '$lib/types/system';
@@ -41,9 +43,9 @@
   import type { CalendarTopic, WeatherTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
-  import { chat, uid, type Attachment, type PinnedPrompt } from './assistant/store.svelte';
+  import { chat, uid, type Attachment, type PinnedPrompt } from './assistant/store.svelte.js';
   import { loadModels, shortName, lastModelLabel, rememberModelLabel } from './assistant/models';
-  import { insight as findInsight, suggestions, type Anomaly, type Suggestion } from './assistant/suggest';
+  import { insight as findInsight, suggestions, irreversible, type Anomaly, type Suggestion } from './assistant/suggest';
   import { reversal, snapshot } from './assistant/undo';
   import { prepareFile, thumbOf } from './assistant/images';
   import Message from './assistant/Message.svelte';
@@ -153,48 +155,142 @@
   const live = $derived({ system: sysT.value, miner: minerT.value, packages: pkgT.value, calendar: calT.value, weather: wxT.value, media: mediaT.value, screen: canScreen, anomaly, gpuHotMin });
   const insightTile = $derived(findInsight(live));
 
-  // the insight's one-tap fix ("Switch to Silent"): tap → inline confirm → runs through the proposal flow
+  // dismissing the insight: "Not now" hides that topic for 4 hours; "Don't warn about this" hides it for
+  // good on this phone and saves a note to the assistant's memory so it stops raising it in chat too.
+  // Keyed by topic (the icon: GPU heat, miner, updates…) so "GPU hot for 2 hours" stays dismissed at 3 hours.
+  const HIDE_KEY = 'ao.assistant.insight-hide';
+  const TOPIC: Partial<Record<IconName, string>> = { thermometer: 'GPU temperature', miner: 'the miner stopping', package: 'failed updates', memory: 'high memory use', disk: 'disk problems', wifi: 'network hiccups' };
+  const readHidden = (): Record<string, number> => {
+    try {
+      return JSON.parse(localStorage.getItem(HIDE_KEY) ?? '{}') ?? {};
+    } catch {
+      return {};
+    }
+  };
+  let hidden = $state<Record<string, number>>(readHidden());
+  const isHidden = (k: string) => hidden[k] != null && (hidden[k] < 0 || hidden[k] > Date.now());
+  function setHidden(k: string, until: number | null) {
+    const next = { ...hidden };
+    if (until == null) delete next[k];
+    else next[k] = until;
+    hidden = next;
+    try {
+      localStorage.setItem(HIDE_KEY, JSON.stringify(next));
+    } catch {
+      /* private mode */
+    }
+  }
+
+  // the insight's one-tap fix ("Switch to Silent"): tap → inline confirm → runs through the proposal flow,
+  // then the card itself becomes the result ("Silent on · about 5 °C cooler · Undo") instead of a toast
   let fix = $state<'idle' | 'confirm' | 'running' | 'done'>('idle');
   let fixUsed = false;
   let insightOpen = $state(false);
   let insightClamped = $state(false);
-  const fixAct = $derived(insightTile?.proposal ?? null);
+  /** the insight as it was when its fix ran (kept on screen as the result even if the live insight clears) */
+  let doneTile = $state<Suggestion | null>(null);
+  let fixUndo = $state<{ action: string; args: Record<string, unknown> } | null>(null);
+  let undoingFix = $state(false);
+  const card = $derived(doneTile ?? (insightTile && !isHidden(insightTile.icon) ? insightTile : null));
+  const fixAct = $derived(card?.proposal ?? null);
+  let dismissMenu = $state<ReturnType<typeof ContextMenu>>();
 
   function askFix() {
     if (!fixAct) return;
-    if (fixAct.dangerous) return void pickSuggestion(insightTile!);
+    if (fixAct.dangerous) return void pickSuggestion(card!);
     haptic('light');
     fix = 'confirm';
   }
   async function runFix() {
     const p = fixAct;
-    if (!p || fix === 'running') return;
+    if (!p || !card || fix === 'running') return;
     haptic('medium');
     fix = 'running';
     const undo = reversal(p.action, p.args, snapshot());
     try {
       await runProposed({ id: p.proposal_id ?? p.action, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, proposal_id: fixUsed ? undefined : p.proposal_id });
       fixUsed = true;
+      doneTile = card;
+      fixUndo = undo ?? null;
       fix = 'done';
       haptic('success');
-      if (undo)
-        toast.undo(`${p.title}: done`, async () => {
-          try {
-            await runAction(undo.action, undo.args, { silent: true });
-            fix = 'idle';
-            haptic('success');
-          } catch {
-            haptic('error');
-            toast.error('Couldn’t undo that');
-          }
-        });
-      else toast.success(`${p.title}: done`);
     } catch (e) {
       fix = 'idle';
       haptic('error');
       toast.error(e instanceof Error ? e.message : `${p.title} didn’t work`);
     }
   }
+  async function undoFix() {
+    const u = fixUndo;
+    if (!u || undoingFix) return;
+    undoingFix = true;
+    haptic('light');
+    try {
+      await runAction(u.action, u.args, { silent: true });
+      fix = 'idle';
+      doneTile = null;
+      fixUndo = null;
+      haptic('success');
+    } catch {
+      haptic('error');
+      toast.error('Couldn’t undo that');
+    } finally {
+      undoingFix = false;
+    }
+  }
+  /** \"Silent on\" + \"about 5 °C cooler…\" for the result card (falls back to the proposal's own effect line) */
+  function resultOf(p: NonNullable<typeof fixAct>): { title: string; sub?: string } {
+    const mode = typeof p.args.mode === 'string' ? p.args.mode : '';
+    const title = p.done ?? (p.action === 'perf.set_mode' && mode ? `${mode[0].toUpperCase()}${mode.slice(1)} on` : `${p.title}: done`);
+    return { title, sub: p.expect ?? p.effect };
+  }
+  /** the result card's ✕: it's handled, so just clear it */
+  function clearResult() {
+    haptic('light');
+    if (doneTile) setHidden(doneTile.icon, Date.now() + 4 * 3600e3);
+    doneTile = null;
+    fixUndo = null;
+    fix = 'idle';
+  }
+  function snoozeInsight() {
+    const s = card;
+    if (!s) return;
+    haptic('light');
+    setHidden(s.icon, Date.now() + 4 * 3600e3);
+    fix = 'idle';
+    toast.undo('Hidden for 4 hours', () => setHidden(s.icon, null));
+  }
+  async function muteInsight() {
+    const s = card;
+    if (!s) return;
+    haptic('medium');
+    setHidden(s.icon, -1);
+    fix = 'idle';
+    const topic = TOPIC[s.icon] ?? `“${s.title}”`;
+    const note = { id: uid(), text: `Don’t warn me about ${topic} unless it’s urgent.`, created_ms: Date.now(), source: 'user' as const };
+    let saved = false;
+    try {
+      const r = await api.get<{ items?: { id: string }[] }>('/ai/memory');
+      await api.put('/ai/memory', { items: [...(r.items ?? []), note] });
+      saved = true;
+    } catch {
+      /* older agents: no memory endpoint — still hidden on this phone */
+    }
+    toast.undo(saved ? 'Won’t warn about this. Saved to Memory.' : 'Won’t warn about this on this phone.', async () => {
+      setHidden(s.icon, null);
+      if (!saved) return;
+      try {
+        const r = await api.get<{ items?: { id: string }[] }>('/ai/memory');
+        await api.put('/ai/memory', { items: (r.items ?? []).filter((x) => x.id !== note.id) });
+      } catch {
+        /* left in memory; editable in the Memory sheet */
+      }
+    });
+  }
+  const dismissItems = $derived<MenuItem[]>([
+    { label: 'Not now', icon: 'clock', run: snoozeInsight },
+    { label: 'Don’t warn about this', icon: 'bell-off', run: () => void muteInsight() },
+  ]);
 
   /** shows "More" only when the insight text really runs past three lines */
   function clampWatch(node: HTMLElement) {
@@ -206,7 +302,39 @@
   }
 
   // ------------------------------------------------------------ suggestions (picked once per empty chat so they don't reshuffle; "Shuffle" pages through)
+  // The order is seeded once per session (sessionStorage): coming back to the tab shows the same grid even
+  // though live numbers moved the scores; only Shuffle pages through (and that's remembered too).
   type Tile = Suggestion & { pin?: PinnedPrompt };
+  const ORDER_KEY = 'ao.assistant.suggest-order';
+  type Seed = { order: string[]; page: number };
+  const readSeed = (): Seed | null => {
+    try {
+      return JSON.parse(sessionStorage.getItem(ORDER_KEY) ?? 'null');
+    } catch {
+      return null;
+    }
+  };
+  const writeSeed = (s: Seed) => {
+    try {
+      sessionStorage.setItem(ORDER_KEY, JSON.stringify(s));
+    } catch {
+      /* private mode */
+    }
+  };
+  /** apply this session's order (new topics go after the known ones, by score) */
+  function seeded(list: Suggestion[], persist: boolean): { list: Suggestion[]; page: number } {
+    let seed = readSeed();
+    if (!seed) {
+      if (!persist) return { list, page: 0 };
+      seed = { order: list.map((s) => s.icon), page: 0 };
+    } else {
+      const fresh = list.map((s) => s.icon).filter((k) => !seed!.order.includes(k));
+      if (fresh.length) seed = { ...seed, order: [...seed.order, ...fresh] };
+    }
+    if (persist) writeSeed(seed);
+    const at = (s: Suggestion) => seed!.order.indexOf(s.icon);
+    return { list: [...list].sort((a, b) => at(a) - at(b)), page: seed.page };
+  }
   let pool = $state<Suggestion[]>([]);
   let page = $state(0);
   let picked = $state(false);
@@ -216,8 +344,9 @@
     const st = { ...live, anomaly: null, gpuHotMin: 0 };
     untrack(() => {
       wide = typeof matchMedia !== 'undefined' && matchMedia('(min-width: 640px)').matches;
-      pool = suggestions(st);
-      page = 0;
+      const s = seeded(suggestions(st), !!st.system);
+      pool = s.list;
+      page = s.page;
       if (st.system) picked = true;
     });
   });
@@ -226,7 +355,7 @@
       icon: (p.icon as IconName) ?? 'pin',
       tint: (p.tint as Suggestion['tint']) ?? 'accent',
       title: p.title,
-      hint: p.schedule ? `${p.schedule.days === 'weekdays' ? 'Weekdays' : 'Every day'} at ${p.schedule.time}` : p.command ? 'Runs now' : 'Pinned',
+      hint: p.schedule ? `${p.schedule.days === 'weekdays' ? 'Weekdays' : 'Every day'} at ${p.schedule.time}` : p.command ? (irreversible(p.prompt) ? 'Asks first' : 'Runs now') : 'Pinned',
       prompt: p.prompt,
       command: p.command,
       screen: p.screen,
@@ -235,8 +364,8 @@
     })),
   );
   // a phone shows the insight plus four tiles; pinned ones come first and take slots from the ideas
-  const slots = $derived(wide ? (insightTile ? 3 : 6) : 4);
-  const rest = $derived(pool.filter((s) => s.icon !== insightTile?.icon && !chat.isPinned(s.prompt)));
+  const slots = $derived(wide ? (card ? 3 : 6) : 4);
+  const rest = $derived(pool.filter((s) => s.icon !== card?.icon && !chat.isPinned(s.prompt)));
   const perPage = $derived(Math.max(2, slots - pinTiles.length));
   const picks = $derived.by(() => {
     if (rest.length <= perPage) return rest;
@@ -254,12 +383,17 @@
     introTimer = setTimeout(() => (intro = false), 700 + tiles.length * 40);
   });
   let fading = $state(false);
+  function nextPage() {
+    page++;
+    const seed = readSeed();
+    if (seed) writeSeed({ ...seed, page });
+  }
   function shuffle() {
     haptic('tick');
-    if (settings.reducedMotion) return void page++;
+    if (settings.reducedMotion) return nextPage();
     fading = true;
     setTimeout(() => {
-      page++;
+      nextPage();
       fading = false;
     }, 150);
   }
@@ -425,6 +559,43 @@
   // ------------------------------------------------------------ scrolling
   const reduced = () => settings.reducedMotion;
 
+  /**
+   * The floating chrome (composer dock, plus the tab bar when it's shown) is measured with a
+   * ResizeObserver: the dock grows with multi-line text, attachments, the dictation bar and the
+   * "Attach screen" hint, and the spacer at the end of the conversation follows it, so the last row
+   * (follow-up chips included) always clears the composer and its fade scrim in every tab state.
+   */
+  function measureDock(node: HTMLElement) {
+    const ro = new ResizeObserver(([e]) => {
+      const h = Math.round(e.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight);
+      if (h && h !== dockH) dockH = h;
+    });
+    ro.observe(node);
+    return { destroy: () => ro.disconnect() };
+  }
+
+  // status chips: fade the trailing edge only when they overflow (and the leading edge once scrolled)
+  let chipsOver = $state(false);
+  let chipsScrolled = $state(false);
+  let chipsEnd = $state(false);
+  function chipScroll(node: HTMLElement) {
+    const check = () => {
+      chipsOver = node.scrollWidth > node.clientWidth + 1;
+      chipsScrolled = node.scrollLeft > 4;
+      chipsEnd = node.scrollLeft + node.clientWidth >= node.scrollWidth - 4;
+    };
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(node);
+    node.addEventListener('scroll', check, { passive: true });
+    return {
+      destroy: () => {
+        ro.disconnect();
+        node.removeEventListener('scroll', check);
+      },
+    };
+  }
+
   function measure() {
     if (!scroller) return;
     const d = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
@@ -449,7 +620,7 @@
     void queued.length;
     void msgs[msgs.length - 1]?.status;
     void msgs[msgs.length - 1]?.props?.length;
-    void dockH;
+    void spacer;
     if (untrack(() => pinned)) requestAnimationFrame(() => toBottom());
   });
 
@@ -542,7 +713,16 @@
   async function pickSuggestion(s: Suggestion) {
     haptic('light');
     if (chat.busy) return;
-    if (s.command) return runCommandTile(s.prompt);
+    if (s.command) {
+      // one tap only for things that come with an Undo; lock / sleep / restart… get a confirm card first
+      const c = s.confirm ?? irreversible(s.prompt);
+      if (c) {
+        pinned = true;
+        chat.proposeLocal(s.prompt, { ...c, reason: 'From your suggestions' });
+        return;
+      }
+      return runCommandTile(s.prompt);
+    }
     if (s.screen) {
       chat.newChat();
       const a = await captureScreen();
@@ -694,6 +874,20 @@
 
   let renameOpen = $state(false);
   let renameText = $state('');
+  let renameInput = $state<HTMLInputElement>();
+  // iOS rename: the field is focused with the whole name selected, so typing replaces it
+  $effect(() => {
+    if (!renameOpen || !renameInput) return;
+    const el = renameInput;
+    el.focus({ preventScroll: true });
+    el.select();
+    // the sheet animates in; select again once it has settled (some browsers drop the selection on transform)
+    const t = setTimeout(() => {
+      if (document.activeElement !== el) el.focus({ preventScroll: true });
+      el.select();
+    }, 320);
+    return () => clearTimeout(t);
+  });
   function openRename() {
     if (!chat.current) return;
     renameText = chat.current.title;
@@ -738,8 +932,10 @@
   }
 
   // Grouped: this chat first, then the assistant itself (ContextMenu has no separators yet — see report).
-  // New chat / Chats live in the top bar and Auto-run in the composer, so they're not repeated here.
+  // New chat lives here and in the Chats sheet (not as a 4th top-bar button), so the bar stays
+  // history · model · ••• with the model pill centred. Auto-run lives in the composer.
   const menuItems = $derived<MenuItem[]>([
+    ...(chat.current && !empty ? [{ label: 'New chat', icon: 'edit', run: newChat } satisfies MenuItem] : []),
     ...(chat.current
       ? [
           { label: 'Rename', icon: 'edit', run: openRename } satisfies MenuItem,
@@ -751,6 +947,7 @@
     { label: 'Model', icon: 'sliders', run: () => (modelOpen = true) },
     { label: 'Allowed actions', icon: 'shield', run: () => (allowedOpen = true) },
     { label: 'AI usage', icon: 'chart', run: () => nav.push('usage') },
+    { label: 'Share to the Assistant…', icon: 'shortcut', run: () => (shareHelpOpen = true) },
     { label: chat.speakReplies ? 'Stop reading replies' : 'Read replies aloud', icon: chat.speakReplies ? 'volume-mute' : 'volume', run: toggleSpeak },
   ]);
   const menuTitle = $derived(modelLabel ? `Runs on ${pcName} · ${modelLabel}` : `Runs on ${pcName}`);
@@ -780,6 +977,7 @@
     else if (sh === 'attach') attachOpen = true;
     else if (sh === 'memory') memoryOpen = true;
     else if (sh === 'allowed') allowedOpen = true;
+    else if (sh === 'share') shareHelpOpen = true;
     if (q.get('demo') === 'voice') demoVoice = true;
     // full voice conversation; `demo=live` always runs the scripted demo (screenshots)
     const liveDemo = q.get('demo') === 'live';
@@ -789,6 +987,41 @@
     }
     if (ask || q.get('voice') === '1') history.replaceState(history.state, '', '#/assistant');
   }
+
+  // ------------------------------------------------------------ share into the assistant
+  // Android / desktop installs: the manifest's share_target (GET) opens `./?share=1&title&text&url#/assistant`.
+  // The shared text / link lands in a new chat's composer so you can add your question before sending.
+  // iOS web apps can't be share targets, so the help sheet offers a Shortcut that opens `#/assistant?ask=…`.
+  let shareHelpOpen = $state(false);
+  const askUrl = $derived(`${typeof location !== 'undefined' ? location.origin + location.pathname : ''}#/assistant?ask=`);
+  function readShare() {
+    const q = new URLSearchParams(location.search);
+    if (!q.has('share') && !q.has('text') && !q.has('url')) return;
+    const title = q.get('title')?.trim() ?? '';
+    const body = q.get('text')?.trim() ?? '';
+    const url = q.get('url')?.trim() ?? '';
+    // apps put the link in `text`, `url` or both; keep it once
+    const parts = [title && !body.includes(title) ? title : '', body, url && !body.includes(url) ? url : ''].filter(Boolean);
+    history.replaceState(history.state, '', `${location.pathname}#/assistant`);
+    if (!parts.length) return;
+    const shared = parts.join('\n');
+    if (chat.current) chat.newChat();
+    picked = false;
+    text = `${shared.length > 400 ? `${shared.slice(0, 400)}…` : shared}\n\n`;
+    haptic('success');
+    toast.show('Shared to the Assistant. Add a question, then send.', { icon: 'share', duration: 3200 });
+    void tick().then(() => composer?.focus());
+  }
+  async function copyAskUrl() {
+    try {
+      await navigator.clipboard.writeText(askUrl);
+      haptic('success');
+      toast.success('Link copied');
+    } catch {
+      toast.error('Couldn’t copy on this device');
+    }
+  }
+  const isIOS = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
   // ------------------------------------------------------------ keyboard (keep the composer above it)
   function onViewport() {
@@ -814,6 +1047,7 @@
     scroller = wrap?.querySelector<HTMLElement>('[data-page-scroller]') ?? null;
     scroller?.addEventListener('scroll', measure, { passive: true });
     readHash();
+    readShare();
     addEventListener('hashchange', readHash);
     window.visualViewport?.addEventListener('resize', onViewport);
     window.visualViewport?.addEventListener('scroll', onViewport);
@@ -868,7 +1102,12 @@
   // The dock sits at the lowest spot and is lifted with a transform (GPU-only motion): above the tab bar,
   // or above the keyboard (visualViewport offset).
   const dockLift = $derived(kb ? `calc(${kb + 8}px - var(--tabbar-bottom) - 2px)` : tabsMode === 'shown' ? 'calc(var(--tabbar-h) + 6px)' : '0px');
-  const spacer = $derived(kb ? `calc(${dockH + kb + 8}px - var(--tabbar-space) + 16px)` : tabsMode !== 'shown' ? `calc(${dockH + 4}px - var(--tabbar-h))` : `${dockH}px`);
+  // `scrim` = the dock's fade (::before, 36px above it): a conversation's last row must clear it too, not
+  // just the dock (the empty hero is sized to fit the screen exactly, so it only needs a small gap)
+  const scrim = $derived(empty ? 8 : 36);
+  const spacer = $derived(
+    kb ? `calc(${dockH + kb + 8 + scrim - 16}px - var(--tabbar-space) + 16px)` : tabsMode !== 'shown' ? `calc(${dockH + scrim - 14}px - var(--tabbar-h))` : `${dockH + scrim - 8}px`,
+  );
   // offline still takes messages (they're queued); only a missing / disabled AI blocks the composer
   const composerDisabled = $derived(!hasCap || aiOff);
   const tilesOff = $derived(composerDisabled || offline || chat.busy);
@@ -916,7 +1155,7 @@
             <p class="sub">{chat.commandMode ? `Tell ${pcName} what to do.` : `Ask anything about ${pcName}.`}</p>
 
             {#if chips.length}
-              <div class="chips" role="group" aria-label="Right now on {pcName}">
+              <div class="chips" class:over={chipsOver} class:scrolled={chipsScrolled} class:end={chipsEnd} role="group" aria-label="Right now on {pcName}" use:chipScroll>
                 {#each chips as c (c.icon)}
                   <Pressable class="as-chip {c.tone}" onclick={() => openChip(c)} onlongpress={() => askChip(c)} haptic={false} label="{c.label}. Opens {c.page}. Hold to ask the assistant about it.">
                     <Icon name={c.icon} size={14} stroke={2.2} />{c.label}
@@ -925,39 +1164,56 @@
               </div>
             {/if}
 
-            {#if insightTile}
-              {@const s = insightTile}
-              <div class="as-tile insight {s.tint ?? 'warn'}" role="group" aria-label="Insight: {s.title}">
-                <span class="in-head">
-                  <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
-                  <span class="in-ttl">
-                    <span class="in-eyebrow"><Icon name="sparkle" size={11} stroke={2.4} />{s.hint}</span>
-                    <span class="t-title">{s.title}</span>
-                  </span>
-                </span>
-                <p class="in-body" class:open={insightOpen} use:clampWatch>{s.insight}</p>
-                {#if insightClamped || insightOpen}
-                  <button class="in-more" onclick={() => { haptic('tick'); insightOpen = !insightOpen; }} aria-expanded={insightOpen}>{insightOpen ? 'Less' : 'More'}</button>
-                {/if}
-                <div class="in-acts">
-                  {#if fixAct && fix === 'confirm'}
-                    <span class="in-confirm" role="status">{fixAct.effect ?? `${fixAct.title} now?`}</span>
-                    <span class="in-row">
-                      <Button size="sm" variant="gray" onclick={() => (fix = 'idle')}>Cancel</Button>
-                      <Button size="sm" variant="filled" icon="check" haptic={false} onclick={runFix}>{fixAct.title}</Button>
+            {#if card}
+              {@const s = card}
+              {#if fix === 'done' && fixAct}
+                {@const r = resultOf(fixAct)}
+                <!-- the fix ran: the card becomes its result, with Undo right there -->
+                <div class="as-tile insight resolved" role="status" aria-label="{r.title}. {r.sub ?? ''}">
+                  <span class="in-head">
+                    <span class="t-ic good"><Icon name="check" size={18} stroke={2.6} /></span>
+                    <span class="in-ttl">
+                      <span class="t-title">{r.title}</span>
+                      {#if r.sub}<span class="in-sub">{r.sub}</span>{/if}
                     </span>
-                  {:else}
-                    {#if fixAct}
-                      {#if fix === 'done'}
-                        <span class="in-done" role="status"><Icon name="check-circle" size={15} stroke={2.2} />Done</span>
-                      {:else}
-                        <Button size="sm" variant="tinted" icon="bolt" loading={fix === 'running'} disabled={tilesOff} haptic={false} onclick={askFix}>{fixAct.title}</Button>
-                      {/if}
+                    {#if fixUndo}
+                      <button class="in-undo" onclick={undoFix} disabled={undoingFix} aria-label="Undo: {fixAct.title}">{undoingFix ? 'Undoing…' : 'Undo'}</button>
                     {/if}
-                    <button class="in-cta" onclick={() => pickSuggestion(s)} disabled={tilesOff}>Ask what to do<Icon name="chevron-right" size={13} stroke={2.6} /></button>
-                  {/if}
+                    <button class="in-x" onclick={clearResult} aria-label="Close"><Icon name="close" size={13} stroke={2.6} /></button>
+                  </span>
                 </div>
-              </div>
+              {:else}
+                <div class="as-tile insight {s.tint ?? 'warn'}" role="group" aria-label="Insight: {s.title}">
+                  <span class="in-head">
+                    <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
+                    <span class="in-ttl">
+                      <span class="in-eyebrow"><Icon name="sparkle" size={11} stroke={2.4} />{s.hint}</span>
+                      <span class="t-title">{s.title}</span>
+                    </span>
+                    <ContextMenu items={dismissItems} title="Hide this insight" bind:this={dismissMenu}>
+                      <button class="in-x" onclick={() => { haptic('tick'); dismissMenu?.show(); }} aria-label="Dismiss insight" aria-haspopup="menu"><Icon name="close" size={13} stroke={2.6} /></button>
+                    </ContextMenu>
+                  </span>
+                  <p class="in-body" class:open={insightOpen} use:clampWatch>{s.insight}</p>
+                  {#if insightClamped || insightOpen}
+                    <button class="in-more" onclick={() => { haptic('tick'); insightOpen = !insightOpen; }} aria-expanded={insightOpen}>{insightOpen ? 'Less' : 'More'}</button>
+                  {/if}
+                  <div class="in-acts">
+                    {#if fixAct && fix === 'confirm'}
+                      <span class="in-confirm" role="status">{fixAct.effect ?? `${fixAct.title} now?`}</span>
+                      <span class="in-row">
+                        <Button size="sm" variant="gray" onclick={() => (fix = 'idle')}>Cancel</Button>
+                        <Button size="sm" variant="filled" icon="check" haptic={false} onclick={runFix}>{fixAct.title}</Button>
+                      </span>
+                    {:else}
+                      {#if fixAct}
+                        <Button size="sm" variant="filled" icon="bolt" loading={fix === 'running'} disabled={tilesOff} haptic={false} onclick={askFix}>{fixAct.title}</Button>
+                      {/if}
+                      <button class="in-cta" onclick={() => pickSuggestion(s)} disabled={tilesOff}>Ask what to do<Icon name="chevron-right" size={13} stroke={2.6} /></button>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
             {/if}
 
             {#if tiles.length}
@@ -975,7 +1231,7 @@
                       {#if s.pin}<span class="t-pin" aria-hidden="true"><Icon name="pin" size={13} stroke={2.2} /></span>{/if}
                       <span class="t-title">{s.title}</span>
                       <span class="t-hint" class:act={s.command}>
-                        {#if s.command}<Icon name="bolt" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{:else if s.pin?.schedule}<Icon name="clock" size={11} stroke={2.4} />{/if}
+                        {#if s.command && (s.confirm || irreversible(s.prompt))}<Icon name="shield" size={11} stroke={2.4} />{:else if s.command}<Icon name="bolt" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{:else if s.pin?.schedule}<Icon name="clock" size={11} stroke={2.4} />{/if}
                         {s.hint}
                       </span>
                     </Pressable>
@@ -1013,11 +1269,11 @@
     <div class="tb-side">
       <button class="tb-btn" onclick={() => { haptic('tick'); threadsOpen = true; }} aria-label="Chats">
         <Icon name="history" size={22} stroke={2} />
-        {#if chat.syncing && !chat.threads.length}<span class="tb-dot" aria-hidden="true"></span>{/if}
+        {#if (chat.syncing && !chat.threads.length) || chat.busy}<span class="tb-dot" class:live={chat.busy} aria-hidden="true"></span>{/if}
       </button>
     </div>
     <button class="pill" onclick={() => { haptic('tick'); modelOpen = true; }} aria-label={modelLabel ? `Model: ${modelLabel}. Change model` : 'Change model'} disabled={!hasCap || aiOff}>
-      {#if modelLabel}<span class="pill-name">{modelLabel}</span>{:else}<span class="pill-shimmer" aria-hidden="true"></span>{/if}
+      {#if modelLabel}<span class="pill-name">{modelLabel}</span>{:else if !models && !modelsError}<span class="pill-shimmer" aria-hidden="true"></span>{:else}<span class="pill-name">{chat.model?.split(/[/:]/).pop() || 'Model'}</span>{/if}
       {#if chat.commandMode}<span class="pill-cmd" title="Auto-run is on"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
       <Icon name="chevron-down" size={14} stroke={2.6} />
     </button>
@@ -1025,9 +1281,6 @@
       <ContextMenu items={menuItems} title={menuTitle} bind:this={menu}>
         <button class="tb-btn" onclick={() => menu?.show()} aria-label="More" aria-haspopup="menu"><Icon name="ellipsis" size={22} stroke={2} /></button>
       </ContextMenu>
-      {#if !empty}
-        <button class="tb-btn" onclick={newChat} aria-label="New chat"><Icon name="edit" size={21} stroke={2} /></button>
-      {/if}
     </div>
   </div>
 
@@ -1038,7 +1291,7 @@
   {/if}
 
   {#if hasCap && !aiOff}
-    <div class="dock" class:narrow={tabsMode === 'min'} class:dictating style="transform: translateY(calc(-1 * {dockLift}))" bind:clientHeight={dockH}>
+    <div class="dock" class:narrow={tabsMode === 'min'} class:dictating style="transform: translateY(calc(-1 * {dockLift}))" use:measureDock>
       {#if tabsMode === 'min'}
         <button class="tabs-btn" onclick={showTabs} aria-label="Show tabs">
           <Icon name="assistant-fill" size={20} />
@@ -1102,9 +1355,36 @@
 
 <Sheet bind:open={renameOpen} title="Rename chat" detents={['auto']}>
   <form class="sheet-form" onsubmit={saveRename}>
-    <input class="field" bind:value={renameText} maxlength="80" aria-label="Chat name" enterkeyhint="done" />
+    <input class="field" bind:value={renameText} bind:this={renameInput} maxlength="80" aria-label="Chat name" enterkeyhint="done" autocomplete="off" />
     <Button variant="filled" full disabled={!renameText.trim()} onclick={() => saveRename()}>Save</Button>
   </form>
+</Sheet>
+
+<Sheet bind:open={shareHelpOpen} title="Share to the Assistant" detents={['auto', 'large']}>
+  <div class="share-help">
+    {#snippet iosSteps()}
+      <ListGroup header="iPhone and iPad" footer="iOS doesn’t let web apps appear in the Share menu, so a Shortcut does the hand-off. The same Shortcut works from Siri and the Action button.">
+        <ol class="steps">
+          <li><span class="n">1</span><span>In <b>Shortcuts</b>, make a new shortcut and turn on <b>Show in Share Sheet</b> (accepts Text and URLs).</span></li>
+          <li><span class="n">2</span><span>Add <b>URL Encode</b> on the Shortcut Input.</span></li>
+          <li><span class="n">3</span><span>Add <b>Open URLs</b> with this link, followed by the encoded text:</span></li>
+        </ol>
+        <div class="url-row">
+          <code>{askUrl}</code>
+          <Button size="sm" variant="gray" icon="copy" onclick={copyAskUrl}>Copy</Button>
+        </div>
+      </ListGroup>
+    {/snippet}
+    {#snippet otherSteps()}
+      <ListGroup header="Android and computers" footer="Text and links open in a new chat with your words ready to send. Add a question first if you like.">
+        <ol class="steps">
+          <li><span class="n">1</span><span>Install AlwaysOn from the browser menu (<b>Install app</b> or <b>Add to Home screen</b>).</span></li>
+          <li><span class="n">2</span><span>In any app, tap <b>Share</b> and pick <b>AlwaysOn</b>.</span></li>
+        </ol>
+      </ListGroup>
+    {/snippet}
+    {#if isIOS}{@render iosSteps()}{@render otherSteps()}{:else}{@render otherSteps()}{@render iosSteps()}{/if}
+  </div>
 </Sheet>
 
 <Sheet bind:open={scheduleOpen} title="Schedule prompt" subtitle={scheduleFor?.title} detents={['auto']}>
@@ -1198,6 +1478,9 @@
     height: 6px;
     border-radius: 50%;
     background: var(--accent);
+  }
+  /* a reply is streaming: the only time the dot moves */
+  .tb-dot.live {
     animation: ao-pulse 1.2s ease-in-out infinite;
   }
   .pill {
@@ -1230,7 +1513,8 @@
     text-overflow: ellipsis;
     animation: ao-fade-in var(--dur-ui) var(--ease-out);
   }
-  /* models still loading and nothing remembered yet: a quiet placeholder, never a generic label */
+  /* models still loading and nothing remembered yet: a quiet placeholder, never a generic label.
+     Only rendered while the request is in flight (an error falls back to the model id). */
   .pill-shimmer {
     width: 92px;
     height: 14px;
@@ -1289,11 +1573,11 @@
     margin-bottom: 8px;
     background: var(--accent-soft);
     color: var(--accent);
-    animation: mark-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
+    animation: mark-in var(--dur-spring) var(--spring-smooth) both;
   }
   @keyframes mark-in {
     from {
-      transform: scale(0.6);
+      transform: scale(0.95);
       opacity: 0;
     }
   }
@@ -1322,9 +1606,21 @@
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
-    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--margin), #000 calc(100% - var(--margin-r)), transparent);
-    mask-image: linear-gradient(to right, transparent, #000 var(--margin), #000 calc(100% - var(--margin-r)), transparent);
     animation: ao-fade-in var(--dur-ui) var(--ease-out) 120ms both;
+  }
+  /* overflowing: the trailing edge fades so the row reads as scrollable, not cut off; the leading edge
+     fades too once scrolled, and the trailing fade goes away at the end */
+  .chips.over {
+    -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
+    mask-image: linear-gradient(90deg, #000 85%, transparent);
+  }
+  .chips.over.scrolled {
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
+  }
+  .chips.over.scrolled.end {
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%);
+    mask-image: linear-gradient(90deg, transparent, #000 15%);
   }
   .chips::-webkit-scrollbar {
     display: none;
@@ -1434,20 +1730,85 @@
     color: var(--accent);
   }
 
-  /* proactive insight: full width, tinted by severity, three lines max with a one-tap fix */
+  /* proactive insight: full width, a flat severity tint (fill only, like iOS), three lines max with a one-tap fix */
   .insight {
     align-self: stretch;
     width: auto;
     height: auto;
     min-height: 0;
     margin-top: 6px;
-    background: color-mix(in oklab, var(--warn) 9%, var(--surface));
-    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--warn) 28%, transparent);
+    background: color-mix(in oklab, var(--warn) 10%, var(--surface));
     animation: ao-rise-in var(--dur-spring) var(--spring-smooth) 140ms both;
   }
   .insight.bad {
-    background: color-mix(in oklab, var(--bad) 9%, var(--surface));
-    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--bad) 28%, transparent);
+    background: color-mix(in oklab, var(--bad) 10%, var(--surface));
+  }
+  /* after the fix: the same card, now the result (a crossfade, nothing slides) */
+  .insight.resolved {
+    background: color-mix(in oklab, var(--good) 10%, var(--surface));
+    animation: ao-fade-in var(--dur-ui) var(--ease-out) both;
+  }
+  .insight.resolved .in-head {
+    margin-bottom: 0;
+  }
+  .in-sub {
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+  }
+  .in-undo {
+    position: relative;
+    flex: none;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--fill-2);
+    color: var(--label);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .in-undo::before {
+    content: '';
+    position: absolute;
+    inset: -7px -2px;
+  }
+  .in-undo:active {
+    opacity: 0.5;
+  }
+  .in-undo:disabled {
+    opacity: 0.5;
+  }
+  /* trailing ✕: a small grey disc with a 44pt hit area */
+  .in-head :global(.cm-host) {
+    margin-left: auto;
+    flex: none;
+    align-self: flex-start;
+  }
+  .in-x {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    margin: -2px -4px 0 0;
+    border-radius: 50%;
+    background: var(--fill-3);
+    color: var(--label-2);
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .resolved .in-x {
+    margin: 0 -4px 0 0;
+    align-self: center;
+  }
+  .in-x::before {
+    content: '';
+    position: absolute;
+    inset: -10px;
+  }
+  .in-x:active {
+    opacity: 0.5;
   }
   .in-head {
     display: flex;
@@ -1460,6 +1821,7 @@
     margin-bottom: 0;
   }
   .in-ttl {
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -1520,15 +1882,6 @@
   .in-row {
     display: flex;
     gap: 8px;
-  }
-  .in-done {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--good);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    animation: ao-fade-in var(--dur-ui) var(--ease-out);
   }
   .in-cta {
     position: relative;
@@ -1787,6 +2140,63 @@
     border: 0.5px solid var(--separator);
     animation: ao-fade-in var(--dur-ui) var(--ease-out) both;
     transition: transform var(--dur-spring) var(--spring-smooth);
+  }
+
+  /* ----- share help ----- */
+  .share-help {
+    padding: 4px 0 8px;
+  }
+  .steps {
+    list-style: none;
+    margin: 0;
+    padding: 6px 16px;
+  }
+  .steps li {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 8px 0;
+    font-size: var(--fs-subhead);
+    line-height: 1.35;
+    color: var(--label);
+  }
+  .steps li + li {
+    border-top: 0.5px solid var(--separator);
+  }
+  .steps .n {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+  }
+  .steps b {
+    font-weight: var(--w-semibold);
+  }
+  .url-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 16px 12px;
+    padding: 8px 8px 8px 12px;
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+  }
+  .url-row code {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
 
   /* ----- sheets ----- */

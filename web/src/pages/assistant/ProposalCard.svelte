@@ -111,8 +111,8 @@
   import UndoPill from './UndoPill.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { chat, type Prop } from './store.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { chat, type Prop } from './store.svelte.js';
   import { jobProgress } from './delta';
 
   interface Props {

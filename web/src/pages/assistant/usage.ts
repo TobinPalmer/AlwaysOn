@@ -349,6 +349,12 @@ export function durUntil(ms: number | null | undefined, now = Date.now()): strin
 /** hours → "1h 10m" / "45m" / "2d 4h" (rounded to 5 min, no tilde) */
 export const hoursText = (h: number) => approx(h).replace(/^~/, '');
 
+/** a lead time for alerts: "30 min", "1h 10m" (rounded to 5 min) */
+export const leadText = (h: number) => {
+  const t = hoursText(h);
+  return /^\d+m$/.test(t) ? `${t.slice(0, -1)} min` : t;
+};
+
 /**
  * "Nice" axis maximum with fine steps (1, 2, 2.5, 3, 4, 5, 6, 8, 10 × 10ⁿ), so a 7-request peak gets an
  * 8 axis, not 10. Never below `min`.

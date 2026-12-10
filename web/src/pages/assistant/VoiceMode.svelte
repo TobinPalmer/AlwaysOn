@@ -23,8 +23,8 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { onFrame, portal } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
-  import { chat, type Msg, type Prop } from './store.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { chat, type Msg, type Prop } from './store.svelte.js';
   import { plainText } from './md';
   import { Dictation, MicMeter, SpeechStream, canDictate, canSpeak, clock, isIOSDevice } from './speech';
   import VoiceSettings from './VoiceSettings.svelte';
@@ -885,7 +885,7 @@
     position: relative;
     width: 200px;
     height: 200px;
-    animation: orb-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
+    animation: orb-in var(--dur-spring-smooth) var(--spring-smooth) both;
     transition: filter 450ms var(--ease-out);
   }
   .halo {
@@ -999,9 +999,10 @@
       transform: scale(1.04);
     }
   }
+  /* the orb settles in (≥0.95, no overshoot); the living --lvl scale is on .halo/.core, not here */
   @keyframes orb-in {
     from {
-      transform: scale(0.6);
+      transform: scale(0.95);
       opacity: 0;
     }
   }

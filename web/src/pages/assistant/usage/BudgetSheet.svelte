@@ -3,8 +3,11 @@
   Anomaly watch). Low / Balanced / Max map onto the real /ai/settings fields `briefing_interval_min`
   and `anomaly_max_per_hour`; "Auto-throttle when quota is low" sets `pause_background_below_pct`
   (backend gap, disabled when the agent doesn't send it) to the level's threshold.
+  `focus` (briefing | anomalies) scrolls that row into view and briefly highlights it, for the
+  per-feature rows on AI Usage and `usage?sheet=budget&focus=anomalies` links.
 -->
 <script lang="ts">
+  import { tick } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -12,7 +15,8 @@
   import Switch from '$lib/ui/Switch.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { BUDGETS, BUDGET_KEYS, budgetOf, budgetPerDay, fmtPoolPct, poolPct, type Budget } from '../usage';
-  import { usageData as U } from './data.svelte';
+  import { usageData as U } from './data.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     open?: boolean;
@@ -22,8 +26,37 @@
     capacity: number | null;
     /** e.g. "Gemini Flash" */
     poolName: string | null;
+    /** row to bring into view and highlight when the sheet opens */
+    focus?: string | null;
   }
-  let { open = $bindable(false), anomTypical, capacity, poolName }: Props = $props();
+  let { open = $bindable(false), anomTypical, capacity, poolName, focus = null }: Props = $props();
+
+  // focus: once per opening, after the sheet has slid up
+  let included = $state<HTMLDivElement>();
+  let focusedFor = false;
+  $effect(() => {
+    if (!open) {
+      focusedFor = false;
+      return;
+    }
+    const f = focus;
+    const host = included;
+    if (focusedFor || !f || !host) return;
+    focusedFor = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    tick().then(() => {
+      timer = setTimeout(() => {
+        const row = host.querySelectorAll('.lrow')[f === 'anomalies' ? 1 : 0];
+        if (!row) return;
+        row.scrollIntoView({ block: 'center', behavior: settings.reducedMotion ? 'auto' : 'smooth' });
+        row.classList.remove('flash');
+        void (row as HTMLElement).offsetWidth;
+        row.classList.add('flash');
+        setTimeout(() => row.classList.remove('flash'), 1800);
+      }, 360);
+    });
+    return () => clearTimeout(timer);
+  });
 
   const cfg = $derived(U.cfg);
   const briefingOn = $derived(!!cfg && cfg.briefing_interval_min > 0);
@@ -98,6 +131,7 @@
         </ListRow>
       </ListGroup>
 
+      <div class="included" bind:this={included}>
       <ListGroup header="Included" footer="Briefings only run while a device is connected, so most days use less than the estimate.">
         <ListRow title="Home briefing" subtitle={briefingOn ? `${every(cfg.briefing_interval_min)}${morning ? ` · plus ${cfg.briefing_morning} morning` : ''} · ≈${cur.briefing}/day` : 'Paused. Home only updates when you open it.'} icon="sparkle" iconTint="accent" haptic={false}>
           {#snippet accessory()}
@@ -110,6 +144,7 @@
           {/snippet}
         </ListRow>
       </ListGroup>
+      </div>
     </div>
   {/if}
 </Sheet>
@@ -121,8 +156,38 @@
     gap: var(--sp-4);
     padding-bottom: var(--sp-4);
   }
-  .body > :global(.group) {
+  .body > :global(.group),
+  .included > :global(.group) {
     margin: 0;
+  }
+  /* focus highlight: a tinted wash that pulses twice and fades (opacity only) */
+  .included :global(.lrow) {
+    position: relative;
+  }
+  .included :global(.lrow.flash)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--accent);
+    pointer-events: none;
+    animation: flash 1.8s var(--ease-out, ease) both;
+  }
+  @keyframes flash {
+    0%,
+    45% {
+      opacity: 0;
+    }
+    15%,
+    60% {
+      opacity: 0.16;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  :global([data-motion='reduce']) .included :global(.lrow.flash)::after {
+    animation: none;
+    opacity: 0.12;
   }
   .hero {
     display: flex;

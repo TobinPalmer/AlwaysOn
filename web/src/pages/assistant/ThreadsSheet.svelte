@@ -1,10 +1,12 @@
 <!--
   Chats list (Messages / Notes style). A compact header (compose on the leading side like Mail, Done on
   the trailing side), a large "Chats" title that hands off to the small centred one as you scroll, and
-  inset-grouped sections — Pinned, Today, Yesterday, Previous 7 Days, Older — of two-line rows with
-  hairlines inset to the text. Chats auto-archived (Off / 30 / 90 days, set from the footer) collect in
-  a collapsed "Archived" section at the bottom. The footer says how many chats there are and whether
-  they're synced with the PC (Retry when it isn't).
+  one inset-grouped list (ListGroup) per section of two-line rows with hairlines inset to the text:
+  Pinned, then Today / Yesterday / Previous 7 Days / Older once there are enough chats to fill them
+  (fewer than 8 read as a single "Recent" list). A chat on a non-default model starts its preview with
+  the model name in tertiary text. Chats auto-archived (Off / 30 / 90 days, set from the footer's
+  Auto-archive button) collect in a collapsed "Archived" section at the bottom. The footer says how
+  many chats there are and whether they're synced with the PC (Retry when it isn't).
   Swipe right to pin, swipe left to delete (a full swipe deletes straight away, with undo; the first
   time the sheet opens one row peeks its actions to teach the gesture); long-press for Rename, Generate
   title, Pin, Share as Markdown, Export PDF and Delete. Search matches titles and message text: chats
@@ -23,12 +25,13 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import ListGroup from '$lib/ui/ListGroup.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ApiError } from '$lib/core/api';
-  import { session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { chat, type Thread, type ThreadMatch } from './store.svelte';
+  import { session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { chat, type Thread, type ThreadMatch } from './store.svelte.js';
   import { previewText } from './md';
   import { loadModels, shortName } from './models';
   import { exportMarkdown, exportPdf } from './export';
@@ -49,6 +52,8 @@
   let titling = $state<string | null>(null);
 
   const DAY = 86400e3;
+  /** below this many unpinned chats there are no date sections, just one list */
+  const SECTION_MIN = 8;
   const needle = $derived(q.trim());
   const pc = $derived(session.info?.name || session.info?.hostname || 'your PC');
 
@@ -70,12 +75,16 @@
       const i = t.pinned ? 0 : t.updated_ms >= today ? 1 : t.updated_ms >= today - DAY ? 2 : t.updated_ms >= today - 7 * DAY ? 3 : 4;
       g[i].items.push(t);
     }
+    // A handful of chats reads best as one list (Messages): date sections only pay off once there are
+    // enough rows to fill them, otherwise each header holds a lone row and the list breaks into tiles.
+    const rest = g.slice(1).flatMap((x) => x.items);
+    if (rest.length < SECTION_MIN) return [g[0], { label: g[0].items.length ? 'Recent' : '', items: rest }].filter((x) => x.items.length);
     return g.filter((x) => x.items.length);
   });
   const archived = $derived([...chat.threads].filter((t) => chat.isArchived(t)).sort((a, b) => b.updated_ms - a.updated_ms));
   let archivedOpen = $state(false);
 
-  // ------------------------------------------------------------------ per-chat model override badge
+  // ------------------------------------------------------------------ per-chat model override (preview prefix)
   let defaultModel = $state<string | null>(null);
   let names = $state<Record<string, string>>({});
   $effect(() => {
@@ -327,10 +336,10 @@
               <span class="tt">{t.title}</span>
             {/if}
           </span>
-          {#if badge}<span class="badge" title="This chat uses {badge}"><Icon name="sparkle" size={10} stroke={2.4} />{badge}</span>{/if}
           <span class="time num">{stamp(t.updated_ms)}</span>
         </div>
         <p class="prev">
+          {#if badge}<span class="via" title="This chat uses {badge}">{badge} · </span>{/if}
           {#if snippet !== null}
             {#each parts(previewText(snippet, 220), needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}
           {:else}
@@ -371,10 +380,9 @@
     </EmptyState>
   {:else if needle}
     {#if results.length}
-      <h3 class="gh">{results.length} {results.length === 1 ? 'Chat' : 'Chats'}</h3>
-      <div class="list surface">
+      <ListGroup header="{results.length} {results.length === 1 ? 'Chat' : 'Chats'}" class="ts-group">
         {#each results as r (r.t.id)}{@render row(r.t, r.m.text)}{/each}
-      </div>
+      </ListGroup>
       {#if searching}
         <p class="foot"><Spinner size={13} /> Searching older chats on your PC…</p>
       {:else if searchError}
@@ -398,16 +406,14 @@
       </div>
     {/if}
     {#each groups as g (g.label)}
-      <section class="group" aria-label={g.label}>
-        <h3 class="gh">{#if g.label === 'Pinned'}<span class="pinned"><Icon name="pin" size={12} stroke={2.4} /></span>{/if}{g.label}</h3>
-        <div class="list surface">
-          {#each g.items as t (t.id)}{@render row(t, null)}{/each}
-        </div>
-      </section>
+      <!-- one inset-grouped list per section; rows are divided by inset hairlines, not split into cards -->
+      <ListGroup header={g.label || undefined} class="ts-group">
+        {#each g.items as t (t.id)}{@render row(t, null)}{/each}
+      </ListGroup>
     {/each}
     {#if archived.length}
-      <section class="group" aria-label="Archived">
-        <button class="gh ah" onclick={() => { haptic('tick'); archivedOpen = !archivedOpen; }} aria-expanded={archivedOpen}>
+      <section class="archived" aria-label="Archived">
+        <button class="ah t-eyebrow" onclick={() => { haptic('tick'); archivedOpen = !archivedOpen; }} aria-expanded={archivedOpen}>
           <span>Archived</span><span class="acount num">{archived.length}</span>
           <span class="chev" class:open={archivedOpen}><Icon name="chevron-right" size={14} stroke={2.6} /></span>
         </button>
@@ -425,13 +431,22 @@
       <div class="tb">
         <ContextMenu bind:this={archiveMenu} items={archiveItems} title="Archive chats untouched for…">
           <button
-            class="tb-btn"
+            class="arch"
             class:on={!!chat.archiveDays}
             onclick={() => { haptic('tick'); void archiveMenu?.show(); }}
-            aria-label="Auto-archive: {chat.archiveDays ? `after ${chat.archiveDays} days` : 'never'}"
+            aria-label="Auto-archive chats: {chat.archiveDays ? `after ${chat.archiveDays} days untouched` : 'off'}"
             aria-haspopup="menu"
           >
-            <Icon name="history" size={21} stroke={2} />
+            <!-- archive box (no `archive` glyph in icons.ts; drawn to match Icon's stroke style) -->
+            <svg class="arch-ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="5" rx="1.5" />
+              <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9" />
+              <path d="M10 13h4" />
+            </svg>
+            <span class="arch-txt" aria-hidden="true">
+              <span class="arch-k">Auto-archive</span>
+              <span class="arch-v">{chat.archiveDays ? `${chat.archiveDays} days` : 'Off'}</span>
+            </span>
           </button>
         </ContextMenu>
         <div class="status" role="status">
@@ -447,8 +462,6 @@
           <button class="tb-btn retry" onclick={() => { haptic('light'); void chat.refresh(); }} disabled={chat.syncing}>
             {#if chat.syncing}<Spinner size={14} />{:else}Retry{/if}
           </button>
-        {:else}
-          <span class="tb-btn" aria-hidden="true"></span>
         {/if}
       </div>
     {/if}
@@ -509,28 +522,21 @@
     margin: 0 0 var(--sp-5, 20px);
   }
 
-  /* ---------------- inset-grouped sections ---------------- */
-  .group {
-    margin: 0 0 var(--sp-5, 20px);
-  }
-  .gh {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    margin: 0;
-    padding: 0 var(--sp-4) 6px;
-    color: var(--label-2);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    text-transform: none;
-    letter-spacing: 0;
+  /* ---------------- inset-grouped sections (ListGroup) ---------------- */
+  .archived {
+    margin: 0 0 var(--sp-6);
   }
   .ah {
+    display: flex;
+    align-items: flex-end;
+    gap: 5px;
     width: 100%;
     min-height: 44px;
-    padding-bottom: 0;
-    margin-bottom: 2px;
+    margin: -17px 0 0; /* a 44pt target whose text sits where a ListGroup header would */
+    padding: 0 var(--sp-4) 7px;
     text-align: left;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
   }
   .acount {
     color: var(--label-3);
@@ -600,25 +606,8 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .badge {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 5px;
-    background: var(--fill-3);
-    color: var(--label-2);
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-semibold);
-    max-width: 38%;
-    overflow: hidden;
-    white-space: nowrap;
-  }
-  .badge :global(svg) {
-    flex: none;
-    color: var(--accent);
+  .via {
+    color: var(--label-3);
   }
   .time {
     flex-shrink: 0;
@@ -743,7 +732,8 @@
   /* ---------------- footer toolbar (Mail) ---------------- */
   .tb {
     display: grid;
-    grid-template-columns: 44px 1fr 44px;
+    /* equal side columns keep the status centred under the sheet whatever the button says */
+    grid-template-columns: 1fr minmax(0, max-content) 1fr;
     align-items: center;
     gap: var(--sp-2);
     margin: calc(-1 * var(--sp-3)) calc(-1 * var(--sp-5)) calc(-1 * var(--sp-2));
@@ -751,10 +741,55 @@
     border-top: 0.5px solid var(--separator);
     min-height: 52px;
   }
+  .tb > :global(.cm-host) {
+    justify-self: start;
+    min-width: 0;
+  }
+  .arch {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 0 8px 0 6px;
+    border-radius: 12px;
+    color: var(--accent);
+    text-align: left;
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .arch:active {
+    transform: scale(0.96);
+  }
+  .arch:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .arch-ic {
+    flex: none;
+  }
+  .arch-txt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .arch-k {
+    color: var(--label-3);
+    font-size: var(--fs-caption2);
+  }
+  .arch-v {
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  .arch.on .arch-v {
+    color: var(--accent);
+  }
   .tb-btn {
+    justify-self: end;
     display: grid;
     place-items: center;
-    width: 44px;
     height: 44px;
     border-radius: 12px;
     color: var(--accent);
@@ -763,17 +798,14 @@
   button.tb-btn:active {
     transform: scale(0.9);
   }
-  .tb-btn.on {
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
   .tb-btn:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
   }
   .retry {
-    width: auto;
+    grid-column: 3;
     min-width: 44px;
+    padding: 0 6px;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
   }

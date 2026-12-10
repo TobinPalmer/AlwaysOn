@@ -25,6 +25,8 @@ export interface Suggestion {
   tint?: 'accent' | 'good' | 'warn' | 'bad' | 'cool';
   /** a one-tap fix offered right on an insight tile (runs through the proposal flow, with confirm) */
   proposal?: InsightAction;
+  /** a command that can't be undone (lock, sleep, restart…): tapping posts a proposal card to confirm instead of running */
+  confirm?: InsightAction;
   score: number;
 }
 
@@ -34,6 +36,10 @@ export interface InsightAction {
   title: string;
   /** what confirming does, in one line ("Fans quieter, about 5°C cooler") */
   effect?: string;
+  /** the result line once it ran ("Silent on") */
+  done?: string;
+  /** what to expect after it ran ("about 5 °C cooler soon") */
+  expect?: string;
   action: string;
   args: Record<string, unknown>;
   /** the agent's proposal id when it came from `/ai/anomalies` */
@@ -70,7 +76,7 @@ const ago = (ms: number) => {
   return m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
 };
 /** the default cool-down fix (there's no GPU power-limit action yet — backend gap) */
-const SILENT: InsightAction = { title: 'Switch to Silent', effect: 'Quieter fans, a few degrees cooler, slightly lower hashrate', action: 'perf.set_mode', args: { mode: 'silent' } };
+const SILENT: InsightAction = { title: 'Switch to Silent', effect: 'Quieter fans, a few degrees cooler, slightly lower hashrate', done: 'Silent on', expect: 'about 5 °C cooler in a few minutes', action: 'perf.set_mode', args: { mode: 'silent' } };
 const hours = (min: number) => (min >= 90 ? `${Math.round(min / 60)} hours` : `${Math.round(min)} min`);
 
 /**
@@ -96,6 +102,21 @@ export function insight(s: LiveState): Suggestion | null {
   if (gpu?.temp_c != null && gpu.temp_c >= 80 && (s.gpuHotMin ?? 0) >= 45)
     return { icon: 'thermometer', tint: gpu.temp_c >= 85 ? 'bad' : 'warn', title: `GPU hot for ${hours(s.gpuHotMin!)}`, insight: `It’s been at ${Math.round(gpu.temp_c)}°C or close to it the whole time. Silent mode trades a little hashrate for a cooler card.`, hint: 'Ongoing', prompt: `My GPU has been above 80°C for ${hours(s.gpuHotMin!)}. Is that a problem, and what should I change?`, proposal: SILENT, score: 700 };
   return null;
+}
+
+/**
+ * Commands that can't be put back (there's no Undo for a locked / sleeping / restarted PC). Tiles and
+ * pinned prompts for these go through a confirm card; everything else runs in one tap with an Undo.
+ */
+const IRREVERSIBLE: [RegExp, InsightAction][] = [
+  [/\block\b/i, { title: 'Lock PC', action: 'power.lock', args: {}, effect: 'Locks immediately · apps keep running' }],
+  [/\b(sleep|suspend)\b/i, { title: 'Sleep', action: 'power.sleep', args: {}, effect: 'Sleeps now · the miner and downloads pause' }],
+  [/\bhibernate\b/i, { title: 'Hibernate', action: 'power.hibernate', args: {}, effect: 'Saves everything to disk and powers off' }],
+  [/\b(restart|reboot)\b/i, { title: 'Restart', action: 'power.restart', args: {}, effect: 'Closes every app and restarts', dangerous: true }],
+  [/\b(shut ?down|power off|turn off (my |the )?pc)\b/i, { title: 'Shut down', action: 'power.shutdown', args: {}, effect: 'Closes every app and powers off', dangerous: true }],
+];
+export function irreversible(prompt: string): InsightAction | null {
+  return IRREVERSIBLE.find(([re]) => re.test(prompt))?.[1] ?? null;
 }
 
 export function suggestions(s: LiveState): Suggestion[] {
@@ -148,7 +169,7 @@ export function suggestions(s: LiveState): Suggestion[] {
     out.push({ icon: 'music', tint: 'accent', title: 'Play something similar', hint: `${s.media.title} · ${s.media.artist}`, prompt: `What should I listen to next if I like "${s.media.title}" by ${s.media.artist}?`, score: 12 });
   if (s.screen) out.push({ icon: 'screen', tint: 'accent', title: 'What’s on my screen?', hint: 'Attaches a screenshot', prompt: 'What’s on my screen right now? Summarize it.', screen: true, score: 28 });
   out.push({ icon: 'moon', tint: 'accent', title: 'Make it quiet for the night', hint: 'Runs now · Silent fans, volume down', consequence: 'Runs right away', prompt: 'Switch to silent mode and turn the volume down', command: true, score: new Date().getHours() >= 21 || new Date().getHours() < 6 ? 60 : 18 });
-  out.push({ icon: 'lock', tint: 'accent', title: 'Lock my PC', hint: 'Runs now · Locks immediately', consequence: 'Locks immediately', prompt: 'Lock my PC', command: true, score: 10 });
+  out.push({ icon: 'lock', tint: 'accent', title: 'Lock my PC', hint: 'Asks first · can’t be undone', consequence: 'Asks you to confirm, then locks', prompt: 'Lock my PC', command: true, confirm: irreversible('Lock my PC') ?? undefined, score: 10 });
   // one tile per topic: the insight replaces the plain prompt about the same thing
   const seen = new Set<string>();
   return out

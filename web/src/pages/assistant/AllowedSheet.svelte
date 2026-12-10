@@ -10,8 +10,8 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { chat } from './store.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { chat } from './store.svelte.js';
   import { iconFor, actionLabel } from './ProposalCard.svelte';
   import SwipeRow from './SwipeRow.svelte';
 

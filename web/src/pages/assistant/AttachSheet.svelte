@@ -13,13 +13,15 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
   import type { IconName } from '$lib/ui/icons';
-  import { ApiError } from '$lib/core/api';
+  import { api, ApiError } from '$lib/core/api';
+  import { topic } from '$lib/core/live.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { session } from '$lib/core/session.svelte';
-  import type { Attachment } from './store.svelte';
+  import { session } from '$lib/core/session.svelte.js';
+  import type { Attachment } from './store.svelte.js';
   import { pcClipboard, recentErrors, runningApps } from './context';
   import PcFilePicker from './PcFilePicker.svelte';
 
@@ -66,6 +68,49 @@
     if (open) return;
     page = 'main';
     folder = null;
+  });
+
+  // ------------------------------------------------------------------ live previews (what will be sent)
+  // Small frames fetched only while the sheet is open; object URLs are revoked when it closes.
+  // Screen: GET /screen/shot (cheap, invisible at the PC). PC camera: GET /camera/snapshot turns the
+  // webcam light on and toasts at the PC, so it's only previewed while the camera is already in use
+  // (light already on); otherwise the row stays a plain row, exactly as before.
+  type Preview = { state: 'loading' } | { state: 'ok'; url: string } | { state: 'error' };
+  let screenPrev = $state<Preview | null>(null);
+  let camPrev = $state<Preview | null>(null);
+  const camT = topic<{ active?: boolean }>('camera');
+  const camLive = $derived(!!camT.value?.active);
+
+  function preview(path: string, query: Record<string, number>, set: (p: Preview | null) => void) {
+    const ac = new AbortController();
+    let url: string | null = null;
+    set({ state: 'loading' });
+    void (async () => {
+      try {
+        const res = await api.get<Response>(path, { query, raw: true, signal: ac.signal, retries: 0, timeoutMs: 8000 });
+        const blob = await res.blob();
+        if (ac.signal.aborted) return;
+        if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) throw new Error('not an image');
+        url = URL.createObjectURL(blob);
+        set({ state: 'ok', url });
+      } catch {
+        if (!ac.signal.aborted) set({ state: 'error' });
+      }
+    })();
+    return () => {
+      ac.abort();
+      if (url) URL.revokeObjectURL(url);
+      set(null);
+    };
+  }
+  // 44×28 pt at 3× → ~132×84 px; ask for a little more so object-fit: cover stays sharp
+  $effect(() => {
+    if (!open || !canScreen) return;
+    return preview('/screen/shot', { monitor: 0, max_width: 176, quality: 60 }, (p) => (screenPrev = p));
+  });
+  $effect(() => {
+    if (!open || !canCamera || !camLive) return;
+    return preview('/camera/snapshot', { w: 176, h: 112 }, (p) => (camPrev = p));
   });
 
   function picked(e: Event) {
@@ -137,7 +182,7 @@
       icon: 'screen',
       tint: 'var(--cool)',
       title: 'Screen',
-      sub: !canScreen ? 'Not available on this PC' : capturing === 'screen' ? 'Capturing…' : full ? FULL : shot ? `Last captured ${ago(shot.ts, now)}` : `Screenshot of ${pc}`,
+      sub: !canScreen ? 'Not available on this PC' : capturing === 'screen' ? 'Capturing…' : full ? FULL : shot && screenPrev?.state !== 'ok' ? `Last captured ${ago(shot.ts, now)}` : `Screenshot of ${pc}`,
       disabled: !canScreen || full,
       run: () => ((open = false), onscreen()),
     },
@@ -171,7 +216,7 @@
   {/if}
 {/snippet}
 
-{#snippet row(r: Row, spin: boolean, thumb?: string)}
+{#snippet row(r: Row, spin: boolean, prev?: Preview | null)}
   <Pressable class="arow" disabled={r.disabled || (!!loading && loading !== r.id)} onclick={r.run} haptic={r.id === 'screen' || r.id === 'pccam' || r.id === 'photos' || r.id === 'take' ? 'select' : false} feedback="highlight" label="{r.title}: {r.sub}">
     <span class="glyph" class:off={r.disabled} style="--c:{r.tint}" aria-hidden="true"><Icon name={r.icon} size={20} stroke={2} /></span>
     <span class="txt">
@@ -180,8 +225,10 @@
     </span>
     {#if spin}
       <Spinner size={18} />
-    {:else if thumb}
-      <img class="thumb" src={thumb} alt="" />
+    {:else if prev?.state === 'ok'}
+      <img class="thumb" class:off={r.disabled} src={prev.url} alt="" />
+    {:else if prev?.state === 'loading'}
+      <span class="thumb-sk"><Skeleton w={44} h={28} r="6px" delay={0} /></span>
     {:else if r.id === 'file'}
       <Icon name="chevron-right" size={14} stroke={2.6} />
     {/if}
@@ -196,7 +243,7 @@
       <h3 class="gh t-eyebrow">Pictures</h3>
       <div class="list surface">
         {#each pictures as r (r.id)}
-          {@render row(r, (r.id === 'screen' && capturing === 'screen') || (r.id === 'pccam' && capturing === 'camera'), r.id === 'screen' && !full && canScreen ? shot?.thumb : undefined)}
+          {@render row(r, (r.id === 'screen' && capturing === 'screen') || (r.id === 'pccam' && capturing === 'camera'), r.id === 'screen' ? (screenPrev?.state === 'error' && shot?.thumb ? { state: 'ok', url: shot.thumb } : screenPrev) : r.id === 'pccam' ? camPrev : null)}
         {/each}
       </div>
     </section>
@@ -287,10 +334,28 @@
   .thumb {
     flex: none;
     width: 44px;
-    height: 30px;
+    height: 28px;
     object-fit: cover;
-    border-radius: 5px;
+    border-radius: 6px;
+    background: var(--fill-3);
     box-shadow: 0 0 0 0.5px var(--separator);
+    animation: thumb-in 200ms var(--ease-out) both;
+  }
+  .thumb.off {
+    opacity: 0.4;
+    animation: none;
+  }
+  .thumb-sk {
+    flex: none;
+    width: 44px;
+  }
+  @keyframes thumb-in {
+    from {
+      opacity: 0;
+    }
+  }
+  :global([data-motion='reduce']) .thumb {
+    animation: none;
   }
   :global(.att-back) {
     display: grid;

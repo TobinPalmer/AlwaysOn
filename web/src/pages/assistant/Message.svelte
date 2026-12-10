@@ -14,11 +14,11 @@
   import ReplyWidget from './ReplyWidget.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { TabId } from '$lib/router/routes';
   import { renderMarkdown, plainText } from './md';
-  import { chat, type Msg, type Attachment } from './store.svelte';
+  import { chat, type Msg, type Attachment } from './store.svelte.js';
   import ProposalCard, { undoClock, undoLeft } from './ProposalCard.svelte';
   import UndoPill from './UndoPill.svelte';
   import PlanCard from './PlanCard.svelte';
@@ -114,28 +114,42 @@
     void copyText(text, 'Copied — paste it anywhere');
   }
 
-  // copy buttons in code blocks + entity deep links
-  function mdClick(e: MouseEvent) {
-    const t = e.target as HTMLElement;
-    const ent = t.closest<HTMLAnchorElement>('a.md-ent');
-    if (ent) {
-      e.preventDefault();
-      haptic('tick');
-      const route = ent.dataset.route ?? '';
-      if (ent.dataset.tab !== undefined) nav.tab(route as TabId);
-      else {
-        let params: Record<string, string> = {};
-        try {
-          params = ent.dataset.params ? JSON.parse(ent.dataset.params) : {};
-        } catch {
-          /* ignore */
-        }
-        nav.push(route, params);
+  // entity deep links (real <a href> from md.ts) + copy buttons in code blocks (real <button>s): each
+  // element gets its own listener, so keyboard activation (Enter / Space) works natively and screen
+  // readers announce them as links / buttons
+  function openEntity(e: MouseEvent) {
+    const ent = e.currentTarget as HTMLAnchorElement;
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    haptic('tick');
+    const route = ent.dataset.route ?? '';
+    if (ent.dataset.tab !== undefined) nav.tab(route as TabId);
+    else {
+      let params: Record<string, string> = {};
+      try {
+        params = ent.dataset.params ? JSON.parse(ent.dataset.params) : {};
+      } catch {
+        /* ignore */
       }
-      return;
+      nav.push(route, params);
     }
-    const btn = t.closest<HTMLButtonElement>('[data-md-copy]');
-    if (!btn) return;
+  }
+  function mdWire(node: HTMLElement, _html: string) {
+    const wire = () => {
+      for (const a of node.querySelectorAll<HTMLAnchorElement>('a.md-ent:not([data-wired])')) {
+        a.dataset.wired = '';
+        a.addEventListener('click', openEntity);
+      }
+      for (const b of node.querySelectorAll<HTMLButtonElement>('[data-md-copy]:not([data-wired])')) {
+        b.dataset.wired = '';
+        b.addEventListener('click', copyCode);
+      }
+    };
+    wire();
+    return { update: () => queueMicrotask(wire) };
+  }
+  function copyCode(e: MouseEvent) {
+    const btn = e.currentTarget as HTMLButtonElement;
     const code = btn.closest('.md-code')?.querySelector('code')?.textContent ?? '';
     void navigator.clipboard?.writeText(code).then(
       () => {
@@ -309,8 +323,7 @@
     {/if}
 
     {#if shown}
-      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div class="md selectable" class:typing onclick={mdClick}>{@html html}</div>
+      <div class="md selectable" class:typing use:mdWire={html}>{@html html}</div>
     {/if}
 
     {#if m.ran?.length}

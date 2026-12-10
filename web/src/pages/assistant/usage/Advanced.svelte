@@ -23,17 +23,17 @@
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { hub } from '$lib/core/live.svelte';
+  import { hub } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { ago, duration } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import { effortLabel, tok } from '../models';
   import { PRICE_NOTE, THIN, estCost, feature, fmtMs, fmtUsd, leftTint, poolLabel, poolOfModel } from '../usage';
-  import { usageData as U, type Call } from './data.svelte';
+  import { usageData as U, type Call } from './data.svelte.js';
   import CallSheet from './CallSheet.svelte';
 
   let { params }: PageProps = $props();

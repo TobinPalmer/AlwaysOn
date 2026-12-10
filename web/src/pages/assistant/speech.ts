@@ -16,7 +16,7 @@
 
 import { plainText } from './md';
 import { api } from '$lib/core/api';
-import { caps } from '$lib/core/session.svelte';
+import { caps } from '$lib/core/session.svelte.js';
 
 type Rec = {
   lang: string;

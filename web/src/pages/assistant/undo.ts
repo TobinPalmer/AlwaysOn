@@ -2,7 +2,7 @@
 // *before* the action runs (perf mode, volume, miner, media, brightness, VPN), so "Undo" puts things
 // back exactly as they were. Actions without a safe inverse return undefined (no Undo offered).
 
-import { topic } from '$lib/core/live.svelte';
+import { topic } from '$lib/core/live.svelte.js';
 import type { PerfState } from '$lib/types/system';
 import type { AudioState, DisplayState, MediaState } from '$lib/types/desktop';
 import type { MinerStatus } from '$lib/types/miner';

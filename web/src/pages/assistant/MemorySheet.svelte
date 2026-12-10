@@ -1,7 +1,9 @@
 <!--
   Assistant memory: short facts the assistant keeps in mind in every chat ("I mine at night",
-  "Prefer Silent fans after 11 pm"). Add, edit (tap), forget (swipe or long-press, with undo).
-  Stored on the PC: GET/PUT /ai/memory → {items:[{id,text,created_ms,source:'user'|'ai'}]}.
+  "Prefer Silent fans after 11 pm"). Add, edit (tap or long-press › Edit), forget (swipe or long-press, with
+  undo). Things the assistant learned name their chat ("Learned from “Loud fans” ›"): tap it, or
+  long-press › Open Chat, to close the sheet and open that chat.
+  Stored on the PC: GET/PUT /ai/memory → {items:[{id,text,created_ms,source:'user'|'ai',thread_id?}]}.
   Saves are optimistic and roll back with a toast when the PC refuses.
 -->
 <script lang="ts" module>
@@ -10,6 +12,8 @@
     text: string;
     created_ms: number;
     source: 'user' | 'ai';
+    /** the chat an AI-learned memory came from (tap "Learned from …" to open it) */
+    thread_id?: string;
   }
 </script>
 
@@ -22,10 +26,11 @@
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ago } from '$lib/core/format';
   import SwipeRow from './SwipeRow.svelte';
+  import { chat } from './store.svelte.js';
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -160,11 +165,24 @@
     }
   }
 
-  const menu = (m: MemoryItem) => [
-    { label: 'Edit', icon: 'edit' as const, run: () => startEdit(m) },
-    { label: 'Copy', icon: 'copy' as const, run: () => void navigator.clipboard?.writeText(m.text).then(() => toast.success('Copied')) },
-    { label: 'Forget', icon: 'trash' as const, destructive: true, run: () => forget(m) },
-  ];
+  /** the source chat of an AI-learned memory, when this device knows it */
+  const sourceOf = (m: MemoryItem) => (m.source === 'ai' && m.thread_id ? (chat.threads.find((t) => t.id === m.thread_id) ?? null) : null);
+
+  function openSource(id: string) {
+    haptic('light');
+    open = false;
+    if (id !== chat.currentId) void chat.open(id);
+  }
+
+  const menu = (m: MemoryItem) => {
+    const src = sourceOf(m);
+    return [
+      { label: 'Edit', icon: 'edit' as const, run: () => startEdit(m) },
+      ...(src ? [{ label: 'Open Chat', icon: 'assistant' as const, run: () => openSource(src.id) }] : []),
+      { label: 'Copy', icon: 'copy' as const, run: () => void navigator.clipboard?.writeText(m.text).then(() => toast.success('Copied')) },
+      { label: 'Forget', icon: 'trash' as const, destructive: true, run: () => forget(m) },
+    ];
+  };
 
   const subtitle = $derived(items ? (items.length ? `${items.length} thing${items.length === 1 ? '' : 's'} remembered` : 'Nothing remembered yet') : 'Used in every chat');
 </script>
@@ -218,6 +236,7 @@
             ></textarea>
           </div>
         {:else}
+          {@const src = sourceOf(m)}
           <SwipeRow
             label="{m.text}. Tap to edit."
             menu={menu(m)}
@@ -229,7 +248,18 @@
               <span class="ic" class:ai={m.source === 'ai'}><Icon name={m.source === 'ai' ? 'sparkle' : 'user'} size={15} stroke={2.1} /></span>
               <span class="body">
                 <span class="text">{m.text}</span>
-                <span class="meta">{m.source === 'ai' ? 'Learned from a chat' : 'Added by you'} · {ago(m.created_ms)}</span>
+                {#if src}
+                  <span class="meta">
+                    <button
+                      class="src"
+                      onclick={(e) => (e.stopPropagation(), openSource(src.id))}
+                      aria-label="Learned from the chat {src.title}, {ago(m.created_ms)}. Open chat."
+                    ><span class="src-t">Learned from “{src.title}”</span><Icon name="chevron-right" size={11} stroke={2.6} /></button>
+                    <span aria-hidden="true">· {ago(m.created_ms)}</span>
+                  </span>
+                {:else}
+                  <span class="meta">{m.source === 'ai' ? 'Learned from a chat' : 'Added by you'} · {ago(m.created_ms)}</span>
+                {/if}
               </span>
             </div>
           </SwipeRow>
@@ -356,8 +386,46 @@
     overflow-wrap: anywhere;
   }
   .meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
     font-size: var(--fs-footnote);
     color: var(--label-3);
+  }
+  .meta > span {
+    flex: none;
+  }
+  .src {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 0;
+    color: var(--accent);
+    font: inherit;
+    border-radius: 4px;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  /* a taller hit area than the footnote line (rows have ~11pt of padding below it) */
+  .src::after {
+    content: '';
+    position: absolute;
+    inset: -11px -6px;
+  }
+  .src:active {
+    opacity: 0.5;
+  }
+  .src:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .src-t {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
   .edit {
     padding: 8px 10px;

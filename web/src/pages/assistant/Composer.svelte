@@ -3,7 +3,12 @@
   auto-growing field, and a bottom row with [+] attach, "Run without asking" toggle, mic and
   send / stop / voice mode.
 
-  Mic: tap = dictation you finish with Done (back to the field) or the send arrow (or cancel with ×). Press and hold = talk while held,
+  Resting (empty or one short line, not focused, no attachments) it is ONE row like iMessage:
+  [+] [Ask anything] [mic] [voice] (+ the Auto-run capsule while that's on). Focus, multi-line text or
+  attachments expand it to the field-over-toolbar layout; the switch is FLIP-animated (controls glide
+  with transforms, the glass box eases its height, anchored at the bottom).
+
+  Mic: tap = dictation you finish with ■ (stop and edit) or the send arrow (or cancel with ×). Press and hold = talk while held,
   release to send, slide left to cancel. Interim words show in a lighter label and settle into the
   primary label as recognition finalises them.
 
@@ -14,11 +19,12 @@
   import Icon from '$lib/ui/Icon.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { tick, onDestroy } from 'svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { tick, onDestroy, untrack } from 'svelte';
   import Waveform from './Waveform.svelte';
   import { Dictation, canDictate, clock, primeSpeech } from './speech';
-  import type { Attachment } from './store.svelte';
+  import type { Attachment } from './store.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     text?: string;
@@ -155,7 +161,11 @@
 
   // ------------------------------------------------------------ focus (lets the page hide the tab bar)
   let focused = false;
-  function focusIn() {
+  /** the field has been focused and focus hasn't left the composer since (drives the expanded layout;
+   *  tapping + or ⚡ never expands it, so the button can't move out from under the finger) */
+  let active = $state(false);
+  function focusIn(e: FocusEvent) {
+    if (e.target === field) active = true;
     if (focused) return;
     focused = true;
     onfocuschange?.(true);
@@ -163,10 +173,87 @@
   function focusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
     if (next && root?.contains(next)) return;
+    active = false;
     if (!focused) return;
     focused = false;
     onfocuschange?.(false);
   }
+
+  // ------------------------------------------------------------ one-row (resting) ⇄ two-row (composing)
+  let compact = $state(true);
+  let measureCtx: CanvasRenderingContext2D | null = null;
+  /** would this (single-line) text fit the one-row field? Measured off the expanded layout's metrics */
+  function fitsOneRow(t: string): boolean {
+    if (!field || !root) return t.length < 18;
+    const cs = getComputedStyle(field);
+    measureCtx ??= document.createElement('canvas').getContext('2d');
+    if (!measureCtx) return t.length < 18;
+    measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const w = measureCtx.measureText(t).width;
+    const autoW = commandMode ? (root.querySelector<HTMLElement>('.auto')?.offsetWidth ?? 96) + 4 : 0;
+    // composer padding 12 + [+] 44 + mic 44 + send 44 + gaps 12 + field padding 8
+    const room = root.clientWidth - 164 - autoW;
+    return w + 6 <= room;
+  }
+
+  const reduce = () => settings.reducedMotion || (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  /** FLIP: snapshot the controls, flip the layout, then glide them from where they were */
+  let running: Animation[] = [];
+  let primed = false;
+  async function setCompact(next: boolean) {
+    if (next === compact) return;
+    if (!root || !primed || reduce()) {
+      compact = next;
+      await tick();
+      grow();
+      return;
+    }
+    // measured mid-flight too (rects include transforms), so an interrupted switch reverses smoothly
+    const r0 = root.getBoundingClientRect();
+    const els = [...root.querySelectorAll<HTMLElement>('[data-flip]')];
+    const first = new Map(els.map((el) => [el, el.getBoundingClientRect()]));
+    for (const a of running) a.cancel();
+    running = [];
+    compact = next;
+    await tick();
+    grow();
+    const box = root;
+    const r1 = box.getBoundingClientRect();
+    const opts: KeyframeAnimationOptions = { duration: 360, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' };
+    if (Math.abs(r1.height - r0.height) > 0.5) {
+      box.style.overflow = 'clip';
+      const h = box.animate({ height: [`${r0.height}px`, `${r1.height}px`] }, opts);
+      h.onfinish = h.oncancel = () => (box.style.overflow = '');
+      running.push(h);
+    }
+    for (const el of box.querySelectorAll<HTMLElement>('[data-flip]')) {
+      const a = first.get(el);
+      const b = el.getBoundingClientRect();
+      if (!b.width) continue; // hidden in this layout
+      if (!a || !a.width) {
+        // appears in this layout (the ⚡ toggle): fade + scale up in place
+        running.push(el.animate({ opacity: [0, 1], transform: ['scale(0.6)', 'none'] }, { ...opts, duration: 280, delay: 70, fill: 'backwards' }));
+        continue;
+      }
+      // positions relative to the composer's left / bottom edge (it grows upward from the dock)
+      const dx = a.left - r0.left - (b.left - r1.left);
+      const dy = a.bottom - r0.bottom - (b.bottom - r1.bottom);
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      running.push(el.animate({ transform: [`translate(${dx}px, ${dy}px)`, 'none'] }, opts));
+    }
+  }
+
+  $effect(() => {
+    const t = text;
+    void commandMode;
+    const want =
+      !listening && !active && !atts.length && !capturing && !t.includes('\n') && (!t.trim() || untrack(() => fitsOneRow(t)));
+    untrack(() => {
+      void setCompact(want);
+      primed = true; // the first layout (e.g. a restored draft) is set without animating
+    });
+  });
 
   // ------------------------------------------------------------ dictation
   async function startVoice() {
@@ -351,6 +438,7 @@
   class:holding={holdMode}
   class:armed
   class:disabled
+  class:compact
   bind:this={root}
   onfocusin={focusIn}
   onfocusout={focusOut}
@@ -406,20 +494,6 @@
         <span class="int">Start talking…</span>
       {/if}
     </p>
-  {:else}
-    <textarea
-      bind:this={field}
-      bind:value={text}
-      rows="1"
-      placeholder={hint}
-      aria-label={hint}
-      enterkeyhint={fine ? 'send' : 'enter'}
-      autocomplete="off"
-      spellcheck="true"
-      {disabled}
-      onkeydown={keydown}
-      oninput={grow}
-    ></textarea>
   {/if}
 
   <div class="bar">
@@ -433,15 +507,31 @@
       {#if holdMode}
         <span class="go held" aria-hidden="true"><Icon name="mic" size={20} stroke={2.4} /></span>
       {:else}
-        <button class="done" onclick={() => { haptic('tick'); stopVoice(false); }} aria-label="Done dictating, keep editing">Done</button>
+        <button class="ic halt" onclick={() => { haptic('tick'); stopVoice(false); }} aria-label="Stop and edit" title="Stop and edit"><Icon name="stop" size={20} /></button>
         <button class="go" onclick={finishAndSend} aria-label={commandMode ? 'Stop dictating and run' : 'Stop dictating and send'}><Icon name="arrow-up" size={20} stroke={2.8} /></button>
       {/if}
     {:else}
-      <button class="ic plus" onclick={() => { haptic('tick'); onattach(); }} disabled={disabled || atts.filter((a) => a.kind !== 'context').length >= 4} aria-label="Add attachment"><Icon name="plus" size={22} stroke={2.2} /></button>
+      <!-- one row: [+] [field] [mic] [send]; two rows: the field wraps above [+] [⚡] … [mic] [send] -->
+      <textarea
+        bind:this={field}
+        bind:value={text}
+        data-flip
+        rows="1"
+        placeholder={hint}
+        aria-label={hint}
+        enterkeyhint={fine ? 'send' : 'enter'}
+        autocomplete="off"
+        spellcheck="true"
+        {disabled}
+        onkeydown={keydown}
+        oninput={grow}
+      ></textarea>
+      <button class="ic plus" data-flip onclick={() => { haptic('tick'); onattach(); }} disabled={disabled || atts.filter((a) => a.kind !== 'context').length >= 4} aria-label="Add attachment"><Icon name="plus" size={22} stroke={2.2} /></button>
       {#if oncommand}
         <button
           class="auto"
           class:on={commandMode}
+          data-flip
           onclick={() => { haptic('select'); oncommand?.(!commandMode); }}
           aria-pressed={commandMode}
           aria-label="Auto-run safe actions without asking"
@@ -454,6 +544,7 @@
       <span class="sp"></span>
       <button
         class="ic mic"
+        data-flip
         onpointerdown={micDown}
         onclick={micClick}
         oncontextmenu={(e) => e.preventDefault()}
@@ -463,11 +554,11 @@
         <Icon name="mic" size={21} />
       </button>
       {#if busy}
-        <button class="go stop" onclick={onstop} aria-label="Stop generating"><span class="sq"></span></button>
+        <button class="go stop" data-flip onclick={onstop} aria-label="Stop generating"><span class="sq"></span></button>
       {:else if showVoiceMode}
-        <button class="go ready" onclick={voiceMode} {disabled} aria-label="Start a voice conversation"><Icon name="waveform" size={20} stroke={2.4} /></button>
+        <button class="go ready" data-flip onclick={voiceMode} {disabled} aria-label="Start a voice conversation"><Icon name="waveform" size={20} stroke={2.4} /></button>
       {:else}
-        <button class="go" class:ready={canSend} onclick={send} disabled={!canSend} aria-label={commandMode ? 'Run' : 'Send'}>
+        <button class="go" data-flip class:ready={canSend} onclick={send} disabled={!canSend} aria-label={commandMode ? 'Run' : 'Send'}>
           <Icon name="arrow-up" size={20} stroke={2.8} />
         </button>
       {/if}
@@ -480,6 +571,8 @@
     position: relative;
     display: flex;
     flex-direction: column;
+    /* bottom-anchored content: while the height eases, the toolbar stays put and the top reveals */
+    justify-content: flex-end;
     border-radius: 26px;
     border: 0.5px solid var(--separator);
     background: var(--material-thick);
@@ -579,10 +672,12 @@
 
   textarea {
     display: block;
+    flex: 1 0 100%;
     width: 100%;
+    min-width: 0;
     min-height: 46px;
     max-height: 168px;
-    padding: 13px 16px 4px;
+    padding: 13px 10px 4px;
     border: 0;
     outline: none;
     resize: none;
@@ -597,12 +692,40 @@
   textarea::placeholder {
     color: var(--label-3);
   }
+  /* the field wraps onto its own line above the toolbar (two rows) */
   .bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    padding: 4px 6px 6px;
+    padding: 0 6px 6px;
     min-height: 52px;
+  }
+  .listening .bar {
+    padding-top: 4px;
+  }
+  /* resting: one row, [+] [field] [mic] [send] */
+  .compact .bar {
+    flex-wrap: nowrap;
+    padding: 6px;
+  }
+  .compact textarea {
+    flex: 1 1 0;
+    min-height: 44px;
+    padding: 11px 4px 10px;
+  }
+  .compact textarea::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .compact .plus,
+  .compact .auto {
+    order: -1;
+  }
+  .compact .sp,
+  .compact .auto:not(.on) {
+    display: none;
   }
   .sp {
     flex: 1;
@@ -691,19 +814,21 @@
       width: 32px;
     }
   }
-  /* dictation: "Done" keeps the words in the field; the arrow sends them */
-  .done {
-    flex: none;
-    height: 44px;
-    padding: 0 10px;
-    border-radius: var(--r-pill);
-    color: var(--accent);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    transition: opacity var(--dur-fast) var(--ease-out);
+  /* dictation: ■ stops and keeps the words in the field to edit (secondary); the filled ↑ sends now */
+  .halt {
+    position: relative;
+    color: var(--label);
   }
-  .done:active {
-    opacity: 0.5;
+  .halt::before {
+    content: '';
+    position: absolute;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: var(--fill-2);
+  }
+  .halt :global(svg) {
+    position: relative;
   }
   .go {
     display: grid;

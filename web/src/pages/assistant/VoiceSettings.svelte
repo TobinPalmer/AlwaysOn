@@ -13,8 +13,8 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { canSpeak, currentPhoneVoice, onVoicesChanged, phoneVoices, previewVoice, setVoicePrefs, speechEngine, stopSpeaking, voicePrefs, voiceQuality, type VoiceEngine } from './speech';
 
   interface Props {

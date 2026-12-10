@@ -742,10 +742,12 @@ interface MemoryItem {
   text: string;
   created_ms: number;
   source: 'user' | 'ai';
+  /** the chat an AI-learned memory came from */
+  thread_id?: string;
 }
 let MEMORY: MemoryItem[] = [
   { id: 'm-night', text: 'I mine overnight, so don’t suggest stopping the miner after 11 pm.', created_ms: now() - 12 * 86400e3, source: 'user' },
-  { id: 'm-fans', text: 'Prefers Silent fan mode in the evening, even if the hashrate drops a little.', created_ms: now() - 5 * 86400e3, source: 'ai' },
+  { id: 'm-fans', text: 'Prefers Silent fan mode in the evening, even if the hashrate drops a little.', created_ms: now() - 5 * 86400e3, source: 'ai', thread_id: 'th-fans' },
   { id: 'm-pc', text: 'My PC is an ASUS ROG Zephyrus with an RTX 5080 Laptop GPU.', created_ms: now() - 30 * 86400e3, source: 'user' },
 ];
 
@@ -831,7 +833,7 @@ function chatStream(b: Body, init: RequestInit): Response {
       if (props.length) yield ['actions', props];
       // the assistant saves a memory mid-chat (backend gap: `memory` event)
       if (a.remember && !MEMORY.some((m) => m.text === a.remember)) {
-        const remembered: MemoryItem = { id: 'm-' + Math.random().toString(36).slice(2, 8), text: a.remember, created_ms: now(), source: 'ai' };
+        const remembered: MemoryItem = { id: 'm-' + Math.random().toString(36).slice(2, 8), text: a.remember, created_ms: now(), source: 'ai', thread_id: thread.id };
         MEMORY = [remembered, ...MEMORY];
         yield ['memory', remembered];
       }

@@ -9,9 +9,9 @@
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic, isIOS } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { portal, spring, rubber, VelocityTracker } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { tick } from 'svelte';
 
   interface Props {

@@ -18,12 +18,12 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { AiModel, AiModelsResponse, AiStatus } from '$lib/types/ai';
   import { capsOf, effortLabel, effortShort, familyLabel, firstWords, groupByModel, isWarm, nickname, rememberModelLabel, shortName, strengths, type ModelGroup } from './models';
   import { leftTone } from './usage';
-  import { chat } from './store.svelte';
+  import { chat } from './store.svelte.js';
 
   interface Props {
     open?: boolean;
@@ -427,11 +427,12 @@
     color: var(--accent);
   }
   .check.on :global(svg) {
-    animation: pop 420ms var(--spring-bouncy, cubic-bezier(0.34, 1.56, 0.64, 1)) both;
+    animation: pop 150ms var(--ease-out) both;
   }
+  /* iOS checkmarks just appear: a quick fade with the faintest settle, no bounce */
   @keyframes pop {
     from {
-      transform: scale(0.3);
+      transform: scale(0.9);
       opacity: 0;
     }
     to {

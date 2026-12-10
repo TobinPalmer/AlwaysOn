@@ -9,11 +9,11 @@
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { HistPoint, SystemSample } from '$lib/types/system';
-  import type { Widget } from './store.svelte';
+  import type { Widget } from './store.svelte.js';
 
   interface Props {
     w: Widget;
