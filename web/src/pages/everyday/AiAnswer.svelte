@@ -1,0 +1,175 @@
+<!-- Inline streamed AI answer card (used by Weather / Calendar / Files / Updates for one-tap prompts).
+     Re-runs whenever `nonce` changes; shimmer until the first token, typewriter while streaming. -->
+<script lang="ts">
+  import { ask, type AskContext } from '$lib/core/ai';
+  import { md } from '$lib/core/md';
+  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { haptic } from '$lib/core/haptics';
+  import { overlays } from '$lib/core/overlays.svelte';
+  import Card from '$lib/ui/Card.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
+
+  interface Props {
+    context: AskContext;
+    question: string;
+    /** change to re-run (e.g. Date.now() on each tap) */
+    nonce: number;
+    title?: string;
+    onclose?: () => void;
+  }
+  let { context, question, nonce, title, onclose }: Props = $props();
+
+  let tw = $state(new Typewriter());
+  let error = $state<string | null>(null);
+  let ctrl: AbortController | null = null;
+
+  async function run(q: string, c: AskContext) {
+    ctrl?.abort();
+    const my = new AbortController();
+    ctrl = my;
+    const t = new Typewriter();
+    tw = t;
+    error = null;
+    try {
+      for await (const piece of ask(q, c, my.signal)) t.push(piece);
+      if (!my.signal.aborted) haptic('light');
+    } catch (e) {
+      if (!my.signal.aborted) error = (e as Error).message || 'The assistant is unavailable right now.';
+    } finally {
+      t.end();
+    }
+  }
+
+  $effect(() => {
+    void nonce;
+    const q = question;
+    const c = $state.snapshot(context) as AskContext;
+    void run(q, c);
+    return () => ctrl?.abort();
+  });
+</script>
+
+<Card class="ai-answer" padding="normal">
+  <div class="head">
+    <span class="spark"><Icon name="sparkle" size={15} stroke={2.1} /></span>
+    <span class="q">{title ?? question}</span>
+    <Pressable class="x" label="Ask a follow-up" onclick={() => overlays.openExplain(context, question)}>
+      <Icon name="ellipsis" size={18} />
+    </Pressable>
+    {#if onclose}
+      <Pressable class="x" label="Dismiss" onclick={() => (ctrl?.abort(), onclose?.())}>
+        <Icon name="close" size={16} stroke={2.2} />
+      </Pressable>
+    {/if}
+  </div>
+  {#if error}
+    <p class="err"><Icon name="warning" size={16} stroke={2} /> {error}</p>
+  {:else if !tw.shown}
+    <div class="shimmer" aria-label="Thinking">
+      <span style="width:94%"></span><span style="width:80%"></span><span style="width:58%"></span>
+    </div>
+  {:else}
+    <div class="answer selectable" class:typing={!tw.done} aria-live="polite">{@html md(tw.shown)}</div>
+  {/if}
+</Card>
+
+<style>
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: -6px -10px 6px 0;
+  }
+  .spark {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .q {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .head :global(.x) {
+    width: 40px;
+    height: 40px;
+    display: grid !important;
+    place-items: center;
+    border-radius: 50%;
+    color: var(--label-3);
+  }
+  .answer {
+    font-size: var(--fs-callout);
+    line-height: 1.5;
+    color: var(--label);
+    text-wrap: pretty;
+  }
+  .answer :global(p + p),
+  .answer :global(ul),
+  .answer :global(ol) {
+    margin-top: 0.65em;
+  }
+  .answer :global(ul),
+  .answer :global(ol) {
+    padding-left: 1.2em;
+  }
+  .answer :global(li + li) {
+    margin-top: 0.3em;
+  }
+  .answer :global(strong) {
+    font-weight: var(--w-semibold);
+  }
+  .answer :global(code) {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--fill);
+  }
+  .answer.typing > :global(:last-child)::after {
+    content: '';
+    display: inline-block;
+    width: 0.5em;
+    height: 0.5em;
+    margin-left: 4px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: middle;
+    animation: ao-pulse 1s infinite;
+  }
+  .err {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    color: var(--bad);
+    font-size: var(--fs-subhead);
+  }
+  .shimmer {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 4px 0 2px;
+  }
+  .shimmer span {
+    height: 12px;
+    border-radius: 6px;
+    background: linear-gradient(90deg, var(--skeleton) 0%, var(--accent-softer) 40%, var(--skeleton) 80%);
+    background-size: 300% 100%;
+    animation: think 1.6s linear infinite;
+  }
+  @keyframes think {
+    from { background-position: 100% 0; }
+    to { background-position: -200% 0; }
+  }
+  :global([data-motion='reduce']) .shimmer span {
+    animation: none;
+  }
+</style>
