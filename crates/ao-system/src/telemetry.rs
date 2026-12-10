@@ -307,7 +307,7 @@ fn interval_of(pts: &[HistPoint], fallback: i64) -> i64 {
 
 // ───────────────────────────── sampling ─────────────────────────────
 
-fn skip_net_iface(name: &str) -> bool {
+pub(crate) fn skip_net_iface(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n == "lo"
         || n.starts_with("loopback")

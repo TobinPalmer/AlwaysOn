@@ -301,6 +301,46 @@ pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
     ("ping".into(), vec!["-c".into(), count.to_string(), "-W".into(), "2".into(), "-i".into(), "0.2".into(), host.into()])
 }
 
+pub fn traceroute_command(host: &str) -> (String, Vec<String>) {
+    let v = ["-n", "-q", "3", "-w", "1", "-m", "20"];
+    ("traceroute".into(), v.iter().map(|s| s.to_string()).chain(std::iter::once(host.to_string())).collect())
+}
+
+/// Per-process byte counters need packet capture on Linux (nethogs-style); not offered.
+pub fn net_app_take() -> Result<std::collections::HashMap<u32, (u64, u64)>, String> {
+    Err("per-app network usage isn't available on Linux".into())
+}
+
+pub async fn net_block_app(_app: &str, _exe: &Path, _block: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("pausing an app's network isn't available on Linux"))
+}
+
+pub async fn net_limit_app(_app: &str, _exe: &Path, _bps: Option<u64>) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("limiting an app's bandwidth isn't available on Linux"))
+}
+
+pub async fn restart_adapter(_name: &str) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("restarting an adapter isn't available on Linux"))
+}
+
+/// systemd journal (`journalctl -o json`), newest first.
+pub async fn event_log(levels: &[crate::eventlog::Level], hours: u32, limit: usize) -> Result<Vec<crate::eventlog::EventEntry>, ApiError> {
+    let since = format!("-{hours}h");
+    let (lo, hi) = crate::eventlog::syslog_range(levels);
+    let prio = format!("{lo}..{hi}");
+    let n = limit.to_string();
+    let out = ao_core::cmd::run(
+        "journalctl",
+        &["--no-pager", "-o", "json", "-r", "--since", &since, "-p", &prio, "-n", &n],
+        Duration::from_secs(20),
+    )
+    .await;
+    if !out.ok() && out.stdout.trim().is_empty() {
+        return Err(ApiError::unsupported(format!("journalctl failed: {}", out.stderr.trim())));
+    }
+    Ok(crate::eventlog::parse_journal(&out.stdout).into_iter().filter(|e| levels.iter().any(|l| l.as_str() == e.level)).collect())
+}
+
 // ───────────────────────────── files ─────────────────────────────
 
 pub async fn open_path(path: &Path) -> Result<(), ApiError> {

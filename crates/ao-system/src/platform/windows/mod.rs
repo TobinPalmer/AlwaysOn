@@ -1,6 +1,8 @@
 //! Windows implementation (primary target: ASUS ROG Zephyrus G14, agent elevated in the user session).
 mod atk;
+mod etw;
 mod procs;
+pub use etw::net_app_take;
 pub use procs::{exe_meta, process_extras, process_gpu, process_handles, relaunch, set_efficiency, suspend_process};
 
 use std::path::Path;
@@ -439,6 +441,108 @@ fn reverse_dns_blocking(ip: std::net::IpAddr) -> Option<String> {
 
 pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
     ("ping.exe".into(), vec!["-n".into(), count.to_string(), "-w".into(), "2000".into(), host.into()])
+}
+
+/// Numeric traceroute (names are resolved by the caller, with a cache).
+pub fn traceroute_command(host: &str) -> (String, Vec<String>) {
+    ("tracert.exe".into(), vec!["-d".into(), "-h".into(), "20".into(), "-w".into(), "800".into(), host.into()])
+}
+
+fn net_rule_name(app: &str) -> String {
+    format!("AlwaysOn block {app}")
+}
+
+/// Block (or unblock) all traffic of one program with a Windows Firewall rule pair.
+pub async fn net_block_app(app: &str, exe: &Path, block: bool) -> Result<(), ApiError> {
+    let name = format!("name={}", net_rule_name(app));
+    // Always remove first so repeated pauses don't stack rules.
+    ao_core::cmd::run("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &name], Duration::from_secs(15)).await;
+    if !block {
+        return Ok(());
+    }
+    let program = format!("program={}", exe.display());
+    for dir in ["dir=out", "dir=in"] {
+        let out = ao_core::cmd::run(
+            "netsh.exe",
+            &["advfirewall", "firewall", "add", "rule", &name, dir, "action=block", &program, "enable=yes"],
+            Duration::from_secs(15),
+        )
+        .await;
+        if !out.ok() {
+            let msg = format!("{} {}", out.stdout.trim(), out.stderr.trim());
+            return Err(if msg.contains("elevation") || msg.contains("Access is denied") {
+                ApiError::unsupported("pausing an app's network needs the agent to run elevated")
+            } else {
+                ApiError::internal(format!("netsh: {}", msg.trim()))
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Cap one program's upload rate with a QoS policy (Windows can only throttle outbound traffic).
+/// `None` removes the policy.
+pub async fn net_limit_app(app: &str, exe: &Path, bps: Option<u64>) -> Result<(), ApiError> {
+    let policy = ps_quote(&format!("AlwaysOn {app}"));
+    let mut script = format!("Remove-NetQosPolicy -Name {policy} -Confirm:$false -ErrorAction SilentlyContinue;");
+    if let Some(bps) = bps {
+        let file = exe.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| app.to_string());
+        script.push_str(&format!(
+            " New-NetQosPolicy -Name {policy} -AppPathNameMatchCondition {} -ThrottleRateActionBitsPerSecond {bps} -ErrorAction Stop | Out-Null",
+            ps_quote(&file)
+        ));
+    }
+    let out = ao_core::cmd::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script], Duration::from_secs(20)).await;
+    if !out.ok() {
+        let msg = out.stderr.trim().to_string();
+        return Err(if msg.contains("Access") || msg.contains("denied") {
+            ApiError::unsupported("limiting an app's bandwidth needs the agent to run elevated")
+        } else {
+            ApiError::internal(format!("QoS policy: {msg}"))
+        });
+    }
+    Ok(())
+}
+
+/// Disable and re-enable a network adapter (drops the link for a few seconds).
+pub async fn restart_adapter(name: &str) -> Result<(), ApiError> {
+    let arg = format!("name={name}");
+    let off = ao_core::cmd::run("netsh.exe", &["interface", "set", "interface", &arg, "admin=disabled"], Duration::from_secs(20)).await;
+    if !off.ok() {
+        return Err(ApiError::internal(format!("netsh: {} {}", off.stdout.trim(), off.stderr.trim())));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let on = ao_core::cmd::run("netsh.exe", &["interface", "set", "interface", &arg, "admin=enabled"], Duration::from_secs(20)).await;
+    if !on.ok() {
+        return Err(ApiError::internal(format!("adapter disabled but re-enabling failed: {} {}", on.stdout.trim(), on.stderr.trim())));
+    }
+    Ok(())
+}
+
+// ───────────────────────────── event log ─────────────────────────────
+
+/// System + Application logs through `Get-WinEvent`, newest first.
+pub async fn event_log(levels: &[crate::eventlog::Level], hours: u32, limit: usize) -> Result<Vec<crate::eventlog::EventEntry>, ApiError> {
+    let lv: Vec<String> = levels.iter().flat_map(|l| l.windows_levels()).map(|n| n.to_string()).collect();
+    if lv.is_empty() {
+        return Ok(Vec::new());
+    }
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='SilentlyContinue'; \
+         Get-WinEvent -FilterHashtable @{{LogName='System','Application'; Level={}; StartTime=(Get-Date).AddHours(-{hours})}} -MaxEvents {limit} | \
+         ForEach-Object {{ [pscustomobject]@{{ ts=[DateTimeOffset]::new($_.TimeCreated).ToUnixTimeMilliseconds(); level=[int]$_.Level; log=$_.LogName; source=$_.ProviderName; id=$_.Id; msg=$(if ($_.Message) {{ $_.Message }} else {{ '' }}) }} }} | \
+         ConvertTo-Json -Compress",
+        lv.join(",")
+    );
+    let out = ao_core::cmd::run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script], Duration::from_secs(30)).await;
+    if !out.ok() && out.stdout.trim().is_empty() {
+        return Err(ApiError::internal(format!("Get-WinEvent: {}", out.stderr.trim())));
+    }
+    Ok(crate::eventlog::parse_winevent(&out.stdout))
 }
 
 // ───────────────────────────── processes ─────────────────────────────

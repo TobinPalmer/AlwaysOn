@@ -86,6 +86,10 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | POST | `/audio/mic-mute` | `{muted?}` (omit = toggle) → `{ok, mic_muted}` (default capture device) |
 | POST | `/audio/device` | `{id}` → switch default output (IPolicyConfig, undocumented API) |
 | POST | `/audio/session` | `{id, volume?: 0..1, muted?}` → `{ok, session}`; per-app volume (IAudioSessionManager2). 404 when the session has ended. Setting a volume > 0 also unmutes unless `muted` is given |
+| POST | `/audio/session/output` | `{id, device_id?}` → `{ok, id, output}`: send that app's audio to an output device (`device_id` omitted/empty = follow the default again). Windows: Settings' per-app "App volume and device preferences" through the undocumented `IAudioPolicyConfig` (persisted per app by Windows; applied for the console + multimedia roles). 400 for system sounds, 404 unknown session/device, 501 + cap `audio_app_output` false where unavailable (macOS, Linux, pre-1803 Windows) |
+| GET | `/audio/auto-switch` | `{rules:[{id, name, enabled}], ask}`. One rule per output device the agent has ever seen (new devices are added disabled). When a device with an enabled rule connects it becomes the default output; when it disconnects the previous default comes back (unless you picked a device by hand meanwhile). `ask: true` sends an `alert` (`action: {action:"audio.set_device", args:{id}}`) instead of switching. Timeline source `audio`. Config `[audio_switch]`. Cap `audio_auto_switch` |
+| PUT | `/audio/auto-switch` | `{rules?: [{id, enabled}], ask?}` → same as GET. Listed ids get their `enabled`; rules not listed are disabled |
+| GET/PUT | `/mic/alerts` | 501 (cap `mic_alerts` false): background sound recognition would need an always-open mic (the agent only opens it while someone listens) and a sound-classification model |
 | GET | `/display` | → `{brightness: 0..1 \| null}` |
 | POST | `/display/brightness` | `{value: 0..1}` → `{ok, brightness}` (internal panel only, WMI) |
 | GET | `/clipboard` | → `{kind:"text",text,truncated} \| {kind:"image",image:dataURL,width,height} \| {kind:"empty"}` |
@@ -143,7 +147,7 @@ and `screen` list the current viewers.
 | Topic | Shape | Cadence |
 |---|---|---|
 | `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek}` | on change (1 s poll while clients are connected) |
-| `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted}]}` (`sessions` = per-app mixer entries on the default output; `app` is the exe file name or `system`) | on change (1 s poll) |
+| `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted,output}]}` (`sessions` = per-app mixer entries on the default output plus apps routed to another output; `app` is the exe file name or `system`; `output` = per-app output device id or null = default) | on change (1 s poll; 2 s idle while an auto-switch rule is on) |
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
 | `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
 | `camera` / `mic` / `screen` | `{active, viewers:[name], since_ms, controllers?:[name] (screen), talkback?:[name] (mic)}` | on change |
@@ -153,6 +157,7 @@ and `screen` list the current viewers.
 
 `media.play`, `media.pause`, `media.toggle`, `media.next`, `media.previous`, `media.seek {position_s}`,
 `audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
+`audio.route_app {id, device_id?}`, `audio.auto_switch {id, enabled?=true}`,
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
 `desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
@@ -163,7 +168,8 @@ and `screen` list the current viewers.
 
 `media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `clipboard_history`, `notify`, `tts`,
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
-`camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists).
+`camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists), `audio_app_output` (Windows per-app
+routing factory available), `audio_auto_switch`, `mic_alerts` (always false).
 
 ## Packages (`ao-packages`)
 
@@ -278,7 +284,10 @@ Config `[bluetooth]`: `interval_s`, `airpods_interval_s`, `start_airpods_helper 
 
 ### Action steps (shared by automations and shortcuts)
 `{action: "<id from GET /actions>", args: {}, delay_s?: number, continue_on_error?: bool}`. A run produces
-`RunResult {ok, ts, duration_ms, reason, steps:[{action, ok, result?, error?}]}`.
+`RunResult {ok, ts, duration_ms, reason, steps:[{action, ok, result?, error?, ms?}], summary?, trigger_context?}`.
+`ms` = how long the step took (excluding `delay_s`); `summary` (failed runs only) = plain-English sentence, e.g.
+"Step 2 of 3 (Set the performance mode) failed: Armoury Crate service not responding."; `trigger_context`
+(automation runs fired by a metric trigger) = `{path, value, threshold, held_s|null}`.
 
 ### Automations — topic `automations` (on change)
 Persisted in `<data>/extras/automations.json`. First run seeds disabled templates: *Pause mining when on battery*,
@@ -311,11 +320,44 @@ Engine-owned fields: `id, created_ms, updated_ms, last_run_ms, last_result, run_
 | GET / PUT / DELETE | `/automations/{id}` | PUT = partial merge | Automation / `{ok}` |
 | POST | `/automations/{id}/run` | | `{ok, started}` (skips enabled/cooldown/conditions) |
 | GET | `/automations/{id}/runs?limit=` | | `{runs: RunResult[]}` newest first; last 50 runs per automation, persisted in `extras/automation_runs.json` |
+| GET | `/automations/pause` | | `Pause {paused, until_ms\|null, while: "gaming"\|null, indefinite, since_ms\|null, game\|null}` |
+| PUT | `/automations/pause` | `{until_ms?}` \| `{minutes?}` \| `{while: "gaming"}` \| `{indefinite: true}` | `Pause`; 400 "until_ms, while or indefinite is required" (also for a past `until_ms` or another `while`) |
+| DELETE | `/automations/pause` | | `Pause` (resumed) |
+| GET | `/automations/suggestions` | | `{suggestions:[{id, title, why, evidence:{count, days, label}, icon, color, input: AutomationInput}]}` (cap `automation_suggestions`) |
+| POST | `/automations/suggestions/{id}/dismiss` | | `{ok}`; persisted in `extras/suggestions_dismissed.json` |
+
+**Global pause.** While paused the engine fires nothing automatically (schedules, metrics, events, power); manual runs
+(`POST …/run`, `automation.run`) still work. Persisted in `extras/automation_pause.json` (survives restarts); the
+`automations` topic carries it as `pause`. An `until_ms` pause clears itself (timeline "Automations resumed (pause ended)").
+`while: "gaming"` holds while a game runs and resumes when it exits (or after 30 min if no game ever started); `game`
+names the game. Game detection (`ao-extras::platform::game_running`, polled every 20 s only while a gaming pause is set):
+Windows = an exclusive-fullscreen Direct3D app (`SHQueryUserNotificationState` = `QUNS_RUNNING_D3D_FULL_SCREEN`), a process from
+the miner's game list (`[miner] rules.pause_processes`) or anything running from a launcher's game folder (Steam
+`steamapps\common`, Epic, Xbox, GOG, Riot, EA, Ubisoft; launcher helpers excluded); Linux = the same lists via `/proc`;
+macOS = `ps` process names (list match only).
+
+**Suggestions** are mined from what the user does by hand, recorded in `extras/usage_log.jsonl` (28 days; seeded from the
+persisted timeline on first run): shortcut runs, performance-mode changes, miner start/stop/pause/resume and VPN connects
+(from their timeline entries) plus app starts (the `process` hub event, deduped per 10 min, system/helper processes ignored).
+Actions within 2 min before an `Automation "…" ran|failed` entry (or a shortcut's own steps) are not manual and are skipped.
+Patterns: the same action at a similar local time (±45 min) on ≥4 days, on weekdays hit ≥2× and ≥40% of the time, overall
+≥50% of the eligible days and seen in the last 10 days → schedule trigger (`time` = median rounded to 5 min; 6+ weekdays =
+every day). Titles from the schedule: "Movie night Fridays & Saturdays", "Turbo mode on weekdays", "Stop mining every day";
+`why` e.g. 'You run “Movie night” around 8 PM on Fridays and Saturdays.'; evidence label "seen 9× in 2 weeks". And: an
+action done 5 s–3 min after an app started, on ≥3 days and after ≥50% of that app's starts → `event` trigger
+`{topic:"process", contains:"<exe> started"}` ("Turbo mode when Cyberpunk2077 opens"; miner actions for games already in
+the miner's pause list are skipped). Up to 6, strongest first. Hidden when dismissed, when an automation with the same name exists,
+or when an automation already runs the same action+args from the same kind of trigger. Shortcut suggestions use the shortcut's
+icon/colour and `shortcut.run {id}` (shortcuts with dangerous steps are never suggested); other icons are `bolt`/`leaf`/`gauge`
+(perf), `stop`/`pause`/`pickaxe` (miner), `shield` (VPN) with palette colours. `input` = `{name, description, trigger,
+conditions:[], actions:[{action,args}], cooldown_s}` plus `allow_dangerous: true` when the action is dangerous (miner.start/resume),
+ready for `POST /automations` (created disabled unless the client sets `enabled`).
 
 Actions: `automation.run {id}`, `automation.set_enabled {id, enabled}`, `automations.create {<automation or AI draft>}`
 → `{ok, automation, warnings}` (unknown actions dropped with a warning; drafts containing dangerous actions are created
 disabled with `allow_dangerous: false`, so the user must review them in the editor), `alert.send {title, body?, level?, desktop?}`
-(emits `alert` + timeline; `desktop: true` also shows a desktop toast). Timeline source `automations` per run.
+(emits `alert` + timeline; `desktop: true` also shows a desktop toast), `automations.pause {minutes?|until_ms?|while?|indefinite?}`
+→ `Pause`, `automations.resume` → `Pause`. Timeline source `automations` per run and on pause/resume.
 
 ### Shortcuts — topic `shortcuts` (on change)
 `{id, name, icon (lucide name), color, actions: Step[], order, created_ms, updated_ms, last_run_ms, last_result, dangerous}`,
@@ -630,6 +672,14 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | POST | `/network/speedtest` | → `{ok, started:true, topic:"network.speedtest"}` (409 if one is already running). The test uses Cloudflare: 10 pings, 10 s download (6 streams), 8 s upload (4 streams) |
 | GET | `/network/speedtest` | → current/last `SpeedState` |
 | POST | `/network/speedtest/cancel` | → `{ok, cancelled}` (`cancelled:false` when nothing was running) |
+| GET | `/network/speedtest/history` | → `{results:[{ts, down_mbps, up_mbps, ping_ms, jitter_ms, server}]}`: the last 20 finished tests, oldest first (50 kept in `system/speedtest-history.json`) |
+| GET | `/network/usage` | → `{today:{rx_bytes,tx_bytes}, month:{rx_bytes,tx_bytes,start:"YYYY-MM-01"}, days:[{date,rx_bytes,tx_bytes}]×30 (oldest first, zero-filled), cap_bytes\|null}`. Counted by the agent every 30 s over physical/VPN adapters (virtual adapters skipped), by local date; data before the agent was installed isn't known. 400 days kept in `system/net-usage.json` |
+| PUT | `/network/usage` | `{cap_bytes\|null}` (monthly data cap for the UI) → the usage payload |
+| GET | `/network/apps` | → `{apps:[{name (no .exe), pid (busiest pid), rx_bps, tx_bps (bits/s, smoothed over ~2 s), today_bytes (rx+tx since local midnight), paused, limit_bps\|null}], limit_scope:"upload"}`, busiest first (≤ 60). Windows only: Microsoft-Windows-Kernel-Network ETW session, needs the agent elevated; otherwise 501 with the reason and cap `network_apps` false |
+| POST | `/network/apps/{pause\|resume\|limit}` | `{name, limit_bps?}`: same as the `network.app_*` actions |
+| POST | `/network/dns` | `{host}` → `{host, results:[{server, label:"Router\|System\|Cloudflare\|Google", ms\|null, addresses[], error\|null}]}`: one A query to each of the default interface's IPv4 DNS servers (≤ 2; "Router" when it is the gateway), 1.1.1.1 and 8.8.8.8, 2 s timeout each. IP literals → 400 |
+| POST | `/network/traceroute` | `{host}` → `{host, ip, hops:[{hop, ip\|null, host\|null, rtt_ms:[…]\|null}]}` (Windows `tracert -d -h 20 -w 800`, Unix `traceroute -n -q 3 -w 1 -m 20`; can take up to ~60 s). `host` = cached reverse DNS (≤ 2 s); `<1 ms` reads as 0.5. Timed-out hops have `ip:null, rtt_ms:null` |
+| GET | `/system/eventlog?level=critical,error,warning&hours=24&limit=40` | → `{entries:[{ts, level:"critical\|error\|warning\|information", log, source, event_id\|null, message}]}` newest first. Windows: System + Application logs (`Get-WinEvent`; `source` drops the `Microsoft-Windows-` prefix). Linux: systemd journal (`log` = `journal\|kernel`, `event_id` null). macOS: 501. `hours` 1-720, `limit` 1-500, messages clipped to 600 chars |
 | GET | `/files/roots` | → `{quick:[FileRoot], drives:[FileRoot], other:[FileRoot] (e.g. WSL home \\wsl.localhost\<distro>\home\<user>), home, separator}`, where `FileRoot = {id, name, path\|null, kind:"folder\|recent\|drive\|removable\|wsl", total, free}`. `recent` is virtual (path null): use `/files/recent` |
 | GET | `/files/recent?limit=60` | → `{entries:[Entry]}` (newest files in Desktop/Documents/Downloads/…) |
 | GET | `/files/list?path=&hidden=false` | → `{path, parent, entries:[{name,path,kind:"dir\|file\|symlink",size,modified_ms,hidden,ext,mime}]}` (dirs first) |
@@ -670,6 +720,11 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 | `network.speedtest` | — | |
 | `network.speedtest_cancel` | — | |
 | `network.wol` | `{mac, broadcast?, port?}` | |
+| `network.dns` · `network.traceroute` | `{host}` | |
+| `network.app_pause` | `{name}`: Windows Firewall block rule pair (in + out) for the app's exe, named `AlwaysOn block <name>`; persists until resumed. The app must have used the network since the agent started | |
+| `network.app_resume` | `{name}`: removes the block rule and any limit | |
+| `network.app_limit` | `{name, limit_bps\|null}`: Windows QoS policy `AlwaysOn <name>` (`New-NetQosPolicy -ThrottleRateActionBitsPerSecond`); Windows can only throttle **upload**. Also un-pauses | |
+| `network.restart_adapter` | `{name}` (an adapter from `/network`): `netsh interface set interface … admin=disabled/enabled` (Windows only) | ⚠️ |
 | `files.open` | `{path}` | |
 | `files.delete` | `{paths[], permanent?}` | ⚠️ |
 
@@ -685,4 +740,5 @@ start when `apply_on_start`). ASUS encoding (G-Helper compatible): 16 bytes, 8 t
 `system` (always), `gpu` (NVML or nvidia-smi found), `battery`, `fans` (ATKACPI RPM / Linux hwmon / sysinfo),
 `perf` (ASUS ATKACPI or OS power mode), `fan_curves` (ASUS, curve readable), `charge_limit`, `gpu_mode` (ASUS Eco
 device present), `processes`, `process_gpu` (Windows), `process_suspend`, `process_efficiency` (Windows), `power` (false
-inside WSL), `files`, `network`, `speedtest`, `wol`.
+inside WSL), `files`, `network`, `speedtest`, `wol`, `network_dns`, `traceroute`, `network_usage`, `network_apps` (ETW
+session running), `network_app_control` (Windows + `network_apps`), `eventlog` (Windows, Linux).

@@ -4,8 +4,10 @@ use ao_core::{Ctx, ModRouter};
 mod battery;
 mod battery_care;
 mod config;
+mod eventlog;
 mod files;
 mod gpu;
+mod netextra;
 mod network;
 mod perf;
 mod platform;
@@ -24,6 +26,8 @@ pub fn router() -> ModRouter {
         .merge(processes::router())
         .merge(power::router())
         .merge(network::router())
+        .merge(netextra::router())
+        .merge(eventlog::router())
         .merge(files::router())
 }
 
@@ -35,6 +39,8 @@ pub async fn start(ctx: Ctx) {
     processes::start(&ctx);
     power::start(&ctx);
     network::start(&ctx);
+    netextra::start(&ctx);
+    eventlog::start(&ctx);
     files::start(&ctx);
 }
 

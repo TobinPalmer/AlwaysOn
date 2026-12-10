@@ -301,7 +301,7 @@ static RDNS: Lazy<Mutex<RdnsCache>> = Lazy::new(Default::default);
 
 /// Cached reverse lookup. The lookup keeps running in the background after `wait` so a slow
 /// resolver still fills the cache for the next request.
-async fn hostname_for(ip: IpAddr, wait: Duration) -> Option<String> {
+pub(crate) async fn hostname_for(ip: IpAddr, wait: Duration) -> Option<String> {
     if let Some((t, v)) = RDNS.lock().get(&ip) {
         if t.elapsed() < RDNS_TTL {
             return v.clone();
@@ -767,6 +767,7 @@ async fn run_speedtest(ctx: Ctx) {
             s.running = false;
             s.finished_ms = Some(now_ms());
         });
+        crate::netextra::record_speed(&SPEED.lock().clone());
         ctx.timeline().success("network", format!("Speed test: ↓ {down} Mbps  ↑ {up} Mbps  ping {ping} ms"));
         Ok(())
     }
@@ -936,8 +937,8 @@ pub fn start(ctx: &Ctx) {
 }
 
 /// Current (rx, tx) bytes/s of one process, when per-app network accounting is available.
-pub fn app_rates_for_pid(_pid: u32) -> Option<(u64, u64)> {
-    None
+pub fn app_rates_for_pid(pid: u32) -> Option<(u64, u64)> {
+    crate::netextra::app_rates_for_pid(pid)
 }
 
 #[cfg(test)]

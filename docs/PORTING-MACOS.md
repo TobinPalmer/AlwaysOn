@@ -61,6 +61,13 @@ The macOS bodies below were written without a Mac to compile on. They follow the
 | `exe_meta(paths)` → `path → ExeMeta{description, version, signer, signed_known}` | one PowerShell call: `VersionInfo` + `Get-AuthenticodeSignature` | empty map (candidate: `codesign -dv`, Info.plist) | empty map |
 | `relaunch(exe, args)` | `explorer.exe <exe>` (un-elevated; the original args are dropped) | spawns the binary detached, with args | same as macOS |
 | `battery_report(dir)` → battery-report XML | `powercfg /batteryreport /xml /output <dir>\battery-report.xml` (design vs full-charge capacity history) | `None` (health history uses only the agent's own samples; candidate: `ioreg -rc AppleSmartBattery`) | `None` |
+| `traceroute_command(host)` | `tracert -d -h 20 -w 800` | `/usr/sbin/traceroute -n -q 3 -w 1 -m 20` (same parser as Linux) | `traceroute -n …` |
+| `net_app_take()` → pid → (rx, tx) bytes since last call | ETW real-time session on Microsoft-Windows-Kernel-Network (`platform/windows/etw.rs`; elevated only) | `Err` (cap `network_apps` false; candidate: `nettop -P -L 1 -J bytes_in,bytes_out`) | `Err` |
+| `net_block_app(app, exe, block)` / `net_limit_app(app, exe, bps)` | `netsh advfirewall` rule pair / `New-NetQosPolicy` (upload only) | `Unsupported` (candidate: `pf` anchors; needs root) | `Unsupported` |
+| `restart_adapter(name)` | `netsh interface set interface admin=disabled/enabled` | `Unsupported` (candidate: `networksetup -setairportpower`) | `Unsupported` |
+| `event_log(levels, hours, limit)` | `Get-WinEvent` System + Application → JSON | `Unsupported` (501; `log show` is too slow for a phone request) | `journalctl -o json -r -p …` |
+| `ao-desktop::platform::app_output_supported()` / `set_app_output(pid, device?)` | undocumented `IAudioPolicyConfig` WinRT factory (`Windows.Media.Internal.AudioPolicyConfig`, EarTrumpet's approach; two IIDs, pre/post build 21390) | `false` / `Unsupported` — CoreAudio has no per-process routing (cap `audio_app_output` false) | same as macOS |
+| `AudioSession.output` (field) | `GetPersistedDefaultAudioEndpoint` per pid; the mixer also lists apps routed to non-default outputs | always `None` (no sessions on macOS) | — |
 
 ## Capabilities you'll gain as you go
 

@@ -514,6 +514,33 @@ pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
     ("ping".into(), vec!["-c".into(), count.to_string(), "-W".into(), "2000".into(), host.into()])
 }
 
+pub fn traceroute_command(host: &str) -> (String, Vec<String>) {
+    let v = ["-n", "-q", "3", "-w", "1", "-m", "20"];
+    ("/usr/sbin/traceroute".into(), v.iter().map(|s| s.to_string()).chain(std::iter::once(host.to_string())).collect())
+}
+
+/// Not offered yet (candidate: `nettop -P -L 1 -J bytes_in,bytes_out`).
+pub fn net_app_take() -> Result<std::collections::HashMap<u32, (u64, u64)>, String> {
+    Err("per-app network usage isn't available on macOS yet".into())
+}
+
+pub async fn net_block_app(_app: &str, _exe: &Path, _block: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("pausing an app's network isn't available on macOS"))
+}
+
+pub async fn net_limit_app(_app: &str, _exe: &Path, _bps: Option<u64>) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("limiting an app's bandwidth isn't available on macOS"))
+}
+
+pub async fn restart_adapter(_name: &str) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("restarting an adapter isn't available on macOS"))
+}
+
+/// Not offered (candidate: `log show --predicate 'messageType == error'`, which is slow).
+pub async fn event_log(_levels: &[crate::eventlog::Level], _hours: u32, _limit: usize) -> Result<Vec<crate::eventlog::EventEntry>, ApiError> {
+    Err(ApiError::unsupported("the system event log isn't available on macOS"))
+}
+
 pub async fn open_path(path: &Path) -> Result<(), ApiError> {
     let mut c = ao_core::cmd::command("open");
     c.arg(path).kill_on_drop(false);
