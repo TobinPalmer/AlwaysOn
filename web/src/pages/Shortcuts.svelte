@@ -622,7 +622,11 @@
       if (!s) toast.warning('That shortcut no longer exists');
       else if (params.edit) openEdit(s);
       else tap(s);
-    } else linked = true;
+    } else {
+      linked = true;
+      // ?q= opens with that search filled in (Spotlight-style deep link)
+      if (params.q) query = String(params.q);
+    }
   });
 
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);

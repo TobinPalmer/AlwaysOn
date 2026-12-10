@@ -568,15 +568,15 @@
   }
   .swatches {
     display: grid;
-    /* every cell is at least 44pt wide × 48pt tall (8 across on a 393pt phone; wraps on narrower screens) */
-    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
-    padding: 0 4px;
+    /* one row of 8, edge to edge: each cell is the whole 1/8 of the card (44pt × 48pt on a 393pt phone) */
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    padding: 0;
   }
   .swb {
     display: grid;
     place-items: center;
     height: 48px;
-    min-width: 44px;
+    min-width: 0;
     border: 0;
     padding: 0;
     background: none;
