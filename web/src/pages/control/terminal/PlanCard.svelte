@@ -13,6 +13,7 @@
   import { md } from '$lib/core/md';
   import { isDangerous, shellMeta, statusText } from '../term';
   import DangerNote from './DangerNote.svelte';
+  import { fadeEnd, softBreaks } from './fade';
   import type { FixPlan, Step } from './plan.svelte.js';
   import type { Job } from './model';
 
@@ -63,7 +64,7 @@
           {:else}
             {#if s.text}<div class="md selectable" class:typing={s.state === 'thinking' && !s.preview}>{@html md(s.text)}</div>{/if}
             {#if s.preview && s.state !== 'final'}
-              <div class="code mono selectable" class:typing={s.state === 'thinking'} class:muted={s.state === 'skipped'}><span class="p">{shellMeta(s.shell).prompt}</span> {s.preview}</div>
+              <div class="code mono selectable" class:typing={s.state === 'thinking'} class:muted={s.state === 'skipped'} use:fadeEnd><span class="p">{shellMeta(s.shell).prompt}</span> {#each softBreaks(s.preview) as seg, i (i)}{seg}<wbr />{/each}</div>
             {/if}
             {#if s.state === 'proposed'}
               {#if danger && s.command}<DangerNote command={s.command} showCommand={false} />{/if}
@@ -207,7 +208,18 @@
     line-height: 1.5;
     color: var(--label);
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    /* wrap at spaces and after / ; | , (the <wbr>s), never mid-word; scroll if a token is too long */
+    overflow-wrap: normal;
+    word-break: keep-all;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .code::-webkit-scrollbar {
+    display: none;
+  }
+  .code:global([data-more]) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
   .code.muted {
     color: var(--label-3);

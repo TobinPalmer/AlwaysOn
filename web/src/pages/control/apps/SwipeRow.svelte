@@ -19,6 +19,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     actions: SwipeAction[];
@@ -115,7 +116,7 @@
 </script>
 
 <ContextMenu items={menu} {title}>
-  <div class="swipe">
+  <div class="swipe" class:rm={settings.reducedMotion} class:revealed={open || dragging || x < 0}>
     <div class="act" class:dragging style="width:{W}px" aria-hidden={!open}>
       {#each actions as a, i (a.label)}
         <button
@@ -219,5 +220,17 @@
   .front:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
+  }
+  /* Reduce Motion: the row snaps open/closed and the actions cross-fade instead of sliding */
+  .rm .act {
+    opacity: 0;
+    transition: opacity 160ms var(--ease-out);
+  }
+  .rm.revealed .act {
+    opacity: 1;
+  }
+  .rm .front,
+  .rm .front:active:not(.dragging) {
+    transition: background-color 0ms;
   }
 </style>

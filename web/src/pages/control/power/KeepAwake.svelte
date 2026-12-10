@@ -134,9 +134,12 @@
         </div>
       {/if}
     {/if}
-    <div class="row">
-      <span><Icon name="screen" size={16} stroke={2} />Keep display on</span>
-      <Switch checked={ka.active && ka.display} tint="accent" disabled={busy || !ka.active} label="Keep display on" onchange={(on) => set(true, lit && lit > 0 ? lit : lit === 0 ? 0 : lastMin, on, ka.until ?? null)} />
+    <div class="disp" class:off={!ka.active}>
+      <div class="row">
+        <span><Icon name="screen" size={16} stroke={2} />Keep display on</span>
+        <Switch checked={ka.active && ka.display} tint="accent" disabled={busy || !ka.active} label="Keep display on" onchange={(on) => set(true, lit && lit > 0 ? lit : lit === 0 ? 0 : lastMin, on, ka.until ?? null)} />
+      </div>
+      {#if !ka.active}<p class="foot">Turn on Keep Awake first.</p>{/if}
     </div>
   </div>
 </Card>
@@ -247,15 +250,30 @@
   .ulist :global(.uopt.on) {
     color: var(--accent);
   }
+  .disp {
+    border-top: 0.5px solid var(--separator);
+    padding-top: var(--sp-2);
+  }
   .row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     min-height: 44px;
-    border-top: 0.5px solid var(--separator);
-    padding-top: var(--sp-2);
     font-size: var(--fs-body);
     color: var(--label);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  /* standard disabled look on the whole row (the switch inside is not dimmed twice) */
+  .disp.off .row {
+    opacity: 0.4;
+  }
+  .disp.off .row :global(.switch.disabled) {
+    opacity: 1;
+  }
+  .foot {
+    margin: 2px 0 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
   }
   .row span {
     display: inline-flex;

@@ -9,6 +9,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     id: string;
@@ -22,7 +23,7 @@
 </script>
 
 {#if show}
-  <div class="tip" role="note" aria-label="Tip: {title}">
+  <div class="tip" class:rm={settings.reducedMotion} role="note" aria-label="Tip: {title}">
     <span class="ic" aria-hidden="true"><Icon name={icon} size={18} stroke={2} /></span>
     <span class="txt">
       <b>{title}</b>
@@ -90,6 +91,9 @@
   .x:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -6px;
+  }
+  .tip.rm {
+    animation-name: ao-fade-in;
   }
   @media (prefers-reduced-motion: reduce) {
     .tip {

@@ -19,7 +19,7 @@
   import type { Monitor } from '$lib/types/desktop';
   import Chord from './Chord.svelte';
   import { describe, planScreen, runStep, screenshot, type Plan, type Shot, type Step } from './plan';
-  import type { InputLink } from '../inputLink.svelte.js';
+  import { monitorName, type InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;
@@ -46,6 +46,11 @@
   let status = $state<('todo' | 'done' | 'skipped')[]>([]);
   let error = $state('');
   let refreshing = $state(false);
+  /** a fresh screenshot arrived after a step ran (drives the "Updated" chip + crossfade) */
+  let fresh = $state(0);
+  /** where the last click landed, kept on the fresh screenshot so you can check it hit the right thing */
+  let landed = $state<{ x: number; y: number; target?: string } | null>(null);
+  let freshTimer: ReturnType<typeof setTimeout> | undefined;
   /** the user stopped part-way through a plan */
   let stopped = $state(false);
   let ctl: AbortController | null = null;
@@ -54,6 +59,7 @@
   const real = $derived(monitor ? { width: monitor.width, height: monitor.height } : shot ? { width: shot.width, height: shot.height } : { width: 1920, height: 1080 });
   const step = $derived<Step | null>(plan && index < plan.steps.length ? plan.steps[index] : null);
   const ready = $derived(canAi && canShot);
+  const screenName = $derived(monitorName(monitor?.name, 'your PC'));
 
   function setShot(s: Shot | null) {
     if (shot) URL.revokeObjectURL(shot.url);
@@ -68,6 +74,8 @@
     index = 0;
     status = [];
     stopped = false;
+    landed = null;
+    fresh = 0;
   }
   /** Stop: cancel planning, or end a plan part-way (keeping what was done visible) */
   function stop() {
@@ -91,6 +99,8 @@
     error = '';
     index = 0;
     stopped = false;
+    landed = null;
+    fresh = 0;
     haptic('light');
     field?.blur();
     try {
@@ -111,16 +121,27 @@
     }
   }
 
-  async function refresh(c: AbortController) {
+  /** Re-capture the screen (after a step, or when you tap Retake) so you can see what actually happened. */
+  async function refresh(c: AbortController = new AbortController()) {
+    if (refreshing) return;
     refreshing = true;
     try {
       const s = await screenshot(monitor?.index ?? link?.monitor ?? 0, c.signal);
       if (c.signal.aborted) URL.revokeObjectURL(s.url);
-      else setShot(s);
+      else {
+        setShot(s);
+        fresh++;
+        clearTimeout(freshTimer);
+        freshTimer = setTimeout(() => (fresh = 0), 4000);
+      }
     } catch {
       /* keep the old one */
     }
     refreshing = false;
+  }
+  function retake() {
+    haptic('light');
+    void refresh();
   }
 
   async function advance(run: boolean) {
@@ -129,9 +150,11 @@
     if (run) {
       phase = 'running';
       haptic('medium');
-      await runStep(link, step);
+      const ran = step;
+      await runStep(link, ran);
       if (c.signal.aborted) return;
       status[index] = 'done';
+      landed = ran.kind === 'click' ? { x: ran.x, y: ran.y, target: ran.target } : null;
     } else {
       status[index] = 'skipped';
       haptic('select');
@@ -159,14 +182,17 @@
   });
   onDestroy(() => {
     ctl?.abort();
+    clearTimeout(freshTimer);
     setShot(null);
   });
 
-  const at = (s: Step) => (s.kind === 'click' ? `(${Math.round(s.x * real.width)}, ${Math.round(s.y * real.height)})` : '');
   const done = $derived(status.filter((s) => s === 'done').length);
+  /** the previous step ran and we're waiting on you: check the fresh screenshot before the next one */
+  const verify = $derived(phase === 'confirm' && index > 0 && status[index - 1] === 'done');
+  const total = $derived(plan?.steps.length ?? 0);
 </script>
 
-<Sheet bind:open title="Do it on screen" subtitle={monitor ? monitor.name : undefined} detents={['auto']} footer={ready && phase !== 'idle' ? foot : undefined}>
+<Sheet bind:open title="Do it on screen" subtitle={monitor ? screenName : undefined} detents={['auto']} footer={ready && phase !== 'idle' ? foot : undefined}>
   {#snippet leading()}
     <span class="badge" aria-hidden="true"><Icon name="wand" size={16} /></span>
   {/snippet}
@@ -208,17 +234,33 @@
             <Pressable class="chip" haptic="select" onclick={() => start(s)}>{s}</Pressable>
           {/each}
         </div>
-        <p class="fine">Gemini looks at a screenshot of {monitor?.name ?? 'your PC'} and proposes clicks and keys. Every step waits for your OK.</p>
+        <p class="fine">Gemini looks at a screenshot of {screenName} and proposes clicks and keys. Every step waits for your OK.</p>
       {:else}
         <figure class="shot" style:aspect-ratio={shot ? `${shot.width} / ${shot.height}` : `${real.width} / ${real.height}`}>
           {#if shot}
-            <img src={shot.url} alt="Screenshot of {monitor?.name ?? 'the PC'}" />
+            {#key shot.url}
+              <img class:in={fresh > 0} src={shot.url} alt="Screenshot of {monitor ? screenName : 'the PC'}{fresh ? ', taken just now' : ''}" />
+            {/key}
           {/if}
           {#if phase === 'looking'}
             <div class="scan" aria-hidden="true"></div>
           {/if}
+          {#if landed && phase !== 'running' && !refreshing}
+            <!-- where the last click went, on the screenshot taken after it -->
+            <div class="landed" style:left="{landed.x * 100}%" style:top="{landed.y * 100}%" aria-hidden="true">
+              <i><Icon name="check" size={12} /></i>
+            </div>
+          {/if}
           {#if refreshing}
-            <span class="fresh"><Spinner size={12} /> Updating</span>
+            <span class="fresh" role="status"><Spinner size={12} /> Taking a new screenshot…</span>
+          {:else if fresh && phase !== 'looking'}
+            {#key fresh}
+              <span class="fresh ok" role="status"><Icon name="check" size={12} /> Updated just now</span>
+            {/key}
+          {:else if shot && phase !== 'looking' && phase !== 'running'}
+            <button type="button" class="fresh btn" aria-label="Take a new screenshot" onclick={retake}>
+              <Icon name="refresh" size={12} /> Retake
+            </button>
           {/if}
           {#if step?.kind === 'click' && (phase === 'confirm' || phase === 'running')}
             <div class="mark" style:left="{step.x * 100}%" style:top="{step.y * 100}%" aria-hidden="true">
@@ -255,9 +297,6 @@
                     {#if s.kind === 'key'}
                       <span class="verb">Press</span>
                       <Chord key={s.key} modifiers={s.modifiers} size="sm" />
-                    {:else if s.kind === 'click'}
-                      <span class="verb">{describe(s).replace(/ at .*$/, '')}</span>
-                      <span class="metric">{at(s)}</span>
                     {:else}
                       <span class="verb">{describe(s)}</span>
                     {/if}
@@ -271,6 +310,12 @@
               <Icon name="shield" size={20} />
               <p>Nothing to do — Gemini didn’t find a safe way to do that from here.</p>
             </div>
+          {/if}
+          {#if verify}
+            <p class="check" role="status">
+              <Icon name="eye" size={16} />
+              <span>Step {index} sent. {refreshing ? 'Taking a new screenshot…' : 'Check the screenshot above shows it worked, then do the next step.'}</span>
+            </p>
           {/if}
           {#if phase === 'done' && plan.steps.length}
             <p class="fine" role="status">
@@ -289,8 +334,7 @@
   {#if step && (phase === 'confirm' || phase === 'running')}
     <div class="next">
       <p aria-live="polite">
-        <span>Step {index + 1} of {plan?.steps.length ?? 1}</span>
-        {phase === 'running' ? ' · doing it now…' : ' · nothing happens on the PC until you tap'}
+        {#if total > 1}<span>Step {index + 1} of {total}</span> · {/if}{phase === 'running' ? 'Doing it now…' : 'Nothing happens until you tap Do'}
       </p>
       <Button variant="plain" size="sm" label="Skip this step" disabled={phase === 'running'} onclick={() => advance(false)}>Skip</Button>
     </div>
@@ -298,7 +342,7 @@
   <div class="actions" class:one={phase === 'looking'}>
     {#if phase === 'confirm' || phase === 'running'}
       <Button variant="gray" full icon="stop" label="Stop" onclick={stop}>Stop</Button>
-      <Button variant="filled" full icon={step?.kind === 'click' ? 'cursor' : 'keyboard'} label="Do step {index + 1}: {step ? describe(step, real) : ''}" loading={phase === 'running'} disabled={!link} onclick={() => advance(true)}>
+      <Button variant="filled" full icon={step?.kind === 'click' ? 'cursor' : 'keyboard'} label="Do step {index + 1}: {step ? describe(step) : ''}" loading={phase === 'running'} disabled={!link} onclick={() => advance(true)}>
         Do step {index + 1}{plan && plan.steps.length > 1 ? ` of ${plan.steps.length}` : ''}
       </Button>
     {:else if phase === 'looking'}
@@ -401,6 +445,15 @@
     width: 100%;
     height: 100%;
   }
+  /* the screenshot taken after a step fades in over the old one */
+  .shot img.in {
+    animation: shot-in 420ms var(--ease-out);
+  }
+  @keyframes shot-in {
+    from {
+      opacity: 0.35;
+    }
+  }
   .scan {
     position: absolute;
     inset: 0;
@@ -426,6 +479,80 @@
     color: #fff;
     font-size: var(--fs-caption2);
     font-weight: var(--w-semibold);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  .fresh.ok {
+    animation: chip-in var(--dur-spring-snappy) var(--spring-snappy) both;
+  }
+  .fresh.ok :global(svg) {
+    color: oklch(0.82 0.17 150);
+  }
+  .fresh.btn {
+    border: 0;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  /* the visible chip is small; the hit area is 44 pt */
+  .fresh.btn::before {
+    content: '';
+    position: absolute;
+    inset: -10px -6px;
+  }
+  .fresh.btn:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+  }
+  @keyframes chip-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.92);
+    }
+  }
+  /* where the last click landed, shown on the screenshot taken after it */
+  .landed {
+    position: absolute;
+    width: 0;
+    height: 0;
+  }
+  .landed i {
+    position: absolute;
+    left: -12px;
+    top: -12px;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--good);
+    color: #fff;
+    box-shadow:
+      0 0 0 2.5px rgb(255 255 255 / 0.9),
+      0 2px 8px rgb(0 0 0 / 0.35);
+    animation: landed-in var(--dur-spring-snappy) var(--spring-snappy) both;
+  }
+  @keyframes landed-in {
+    from {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+  }
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    margin: 0;
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--r-card);
+    background: var(--good-bg);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    line-height: 1.4;
+  }
+  .check :global(svg) {
+    flex: none;
+    margin-top: 2px;
+    color: var(--good);
   }
   .mark {
     position: absolute;
@@ -587,10 +714,6 @@
     font-size: var(--fs-subhead);
     color: var(--label);
   }
-  .what .metric {
-    font-size: var(--fs-footnote);
-    color: var(--label-2);
-  }
   .sub {
     flex-basis: 100%;
     font-size: var(--fs-footnote);
@@ -619,9 +742,8 @@
     margin: 0;
     font-size: var(--fs-footnote);
     color: var(--label-2);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.35;
+    text-wrap: pretty;
   }
   .next p span {
     color: var(--label);
@@ -630,13 +752,19 @@
   }
   :global([data-motion='reduce']) .scan,
   :global([data-motion='reduce']) .mark i,
-  :global([data-motion='reduce']) .ripple {
+  :global([data-motion='reduce']) .ripple,
+  :global([data-motion='reduce']) .shot img.in,
+  :global([data-motion='reduce']) .fresh.ok,
+  :global([data-motion='reduce']) .landed i {
     animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .scan,
     .mark i,
-    .ripple {
+    .ripple,
+    .shot img.in,
+    .fresh.ok,
+    .landed i {
       animation: none;
     }
   }

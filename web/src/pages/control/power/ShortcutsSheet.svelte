@@ -12,24 +12,34 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { IconName } from '$lib/ui/icons';
+  import { hm } from '../power';
 
   interface Props {
     open: boolean;
   }
   let { open = $bindable(false) }: Props = $props();
 
+  /**
+   * Every link performs (or directly stages) its action:
+   *   lock / sleep&run=1 / awake / wake=HH:MM  run straight away and confirm with a toast
+   *   restart / shut down                      land on hold-to-confirm with the time already picked
+   *   shut down when the download finishes     lands on Schedule with that download chosen — one tap arms it
+   */
   const LINKS: { name: string; q: string; icon: IconName; tint: 'accent' | 'cool' | 'warn' | 'bad' | 'good' }[] = [
     { name: 'Lock My PC', q: 'op=lock', icon: 'lock', tint: 'accent' },
-    { name: 'Put My PC to Sleep', q: 'op=sleep', icon: 'sleep', tint: 'cool' },
+    { name: 'Turn Off My PC’s Display', q: 'op=display_off', icon: 'display-off', tint: 'accent' },
+    { name: 'Put My PC to Sleep', q: 'op=sleep&run=1', icon: 'sleep', tint: 'cool' },
     { name: 'Restart My PC in 30 Minutes', q: 'op=restart&in=30', icon: 'restart', tint: 'warn' },
     { name: 'Shut Down My PC in an Hour', q: 'op=shutdown&in=60', icon: 'power', tint: 'bad' },
     { name: 'Shut Down When the Download Finishes', q: 'op=shutdown&when=job', icon: 'download', tint: 'bad' },
     { name: 'Keep My PC Awake for an Hour', q: 'awake=60', icon: 'sun', tint: 'warn' },
     { name: 'Keep My PC Awake Until the Download Finishes', q: 'awake=until', icon: 'sun', tint: 'warn' },
-    { name: 'Wake My PC Tomorrow', q: 'sheet=wake', icon: 'sunrise', tint: 'warn' },
+    { name: `Wake My PC at ${hm(7 * 60)}`, q: 'wake=07:00', icon: 'sunrise', tint: 'warn' },
   ];
   const base = () => `${location.origin}${location.pathname.replace(/index\.html$/, '')}`;
   const url = (q: string) => `${base()}#/power?${q}`;
+  /** the full link without the scheme, so the row shows which host it opens */
+  const shown = (q: string) => url(q).replace(/^https?:\/\//, '');
 
   async function copy(l: (typeof LINKS)[number]) {
     try {
@@ -59,9 +69,9 @@
       <li>Name the shortcut — say <b>“Hey Siri, restart my PC in 30 minutes”</b>.</li>
     </ol>
     <div class="wrap">
-      <ListGroup footer="Restart, shut down and sleep links open the hold-to-confirm sheet with the time already picked, so nothing runs by accident.">
+      <ListGroup footer="Lock, sleep, keep-awake and wake links run right away. Restart and shut-down links open with the time or download already picked — one hold or tap confirms, so nothing destructive runs by accident.">
         {#each LINKS as l (l.q)}
-          <ListRow title={l.name} subtitle={`power?${l.q}`} icon={l.icon} iconTint={l.tint} onclick={() => copy(l)} haptic={false}>
+          <ListRow title={l.name} subtitle={shown(l.q)} icon={l.icon} iconTint={l.tint} onclick={() => copy(l)} haptic={false}>
             {#snippet accessory()}
               {#if canShare}
                 <Button variant="plain" size="sm" round icon="share" label="Share {l.name}" onclick={(e) => (e.stopPropagation(), share(l))} />
@@ -109,6 +119,8 @@
   .wrap :global(.lrow .sub) {
     font-family: var(--font-mono, ui-monospace, monospace);
     font-size: var(--fs-caption1);
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .gap {
     margin: 0 var(--sp-3);

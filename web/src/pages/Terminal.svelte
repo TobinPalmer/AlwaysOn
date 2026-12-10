@@ -22,6 +22,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { hrefFor, nav } from '$lib/router/router.svelte.js';
   import { ago } from '$lib/core/format';
   import {
@@ -61,6 +62,7 @@
   import ParamSheet from './control/terminal/ParamSheet.svelte';
   import SavedSheet from './control/terminal/SavedSheet.svelte';
   import RunPill from './control/terminal/RunPill.svelte';
+  import { fadeEnd, softBreaks } from './control/terminal/fade';
   import type { ShellJob, ShellKind, ShellOutput, ShellTopic } from '$lib/types/extras';
   import type { PageProps } from '$lib/router/routes';
 
@@ -70,7 +72,7 @@
   const enabled = $derived(has('shell'));
   const aiOn = $derived(has('ai'));
   const filesOn = $derived(has('files'));
-  const reduce = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reduce = () => settings.reducedMotion;
   const into = (el: HTMLElement | undefined) => el?.scrollIntoView({ behavior: reduce() ? 'auto' : 'smooth', block: 'start' });
   const uid = () => Math.random().toString(36).slice(2, 9);
 
@@ -145,6 +147,9 @@
   // recent list
   let openRow = $state<string | null>(null);
   let allTabs = $state(false);
+  let listEl = $state<HTMLElement>();
+  /** ids of recent rows currently on screen (the pill hides for a run whose row you can see) */
+  let rowsOnScreen = $state<string[]>([]);
 
   // ================================================================== derived
   const jobs = $derived((live.value?.jobs ?? fetched) as Job[] | null);
@@ -158,7 +163,16 @@
   const dInfo = $derived(trimmed ? dangerInfo(trimmed) : null);
   const danger = $derived(!!dInfo);
   const readOnly = $derived(!!trimmed && isReadOnly(trimmed));
-  const history = $derived(enabled ? (void jobs, loadHistory(shell)) : []);
+  /** this tab's earlier commands, newest first: its runs on the PC (so it works on first open), then what this phone remembers */
+  const history = $derived.by(() => {
+    if (!enabled) return [];
+    const runs = (shown ?? [])
+      .filter((j) => sessions.of(j) === sess?.id || j.shell === shell)
+      .sort((a, b) => b.started_ms - a.started_ms)
+      .map((j) => j.command.trim())
+      .filter(Boolean);
+    return [...new Set([...runs, ...loadHistory(shell)])];
+  });
   const pDanger = $derived(!!pending && isDangerous(pending.command));
   const elapsed = $derived(active ? (active.ended_ms ?? now) - active.started_ms : 0);
   const isRunning = $derived(active?.status === 'running');
@@ -183,10 +197,14 @@
     return m;
   });
   /** runs in progress for the floating pill (the one on screen in the output card doesn't count) */
-  const pill = $derived.by(() => {
+  const pillRuns = $derived.by(() => {
     const list = (jobs ?? []).filter((j) => j.status === 'running').map((j) => (active?.id === j.id ? { ...j, ...active } : j));
     if (active?.status === 'running' && !list.some((j) => j.id === active!.id)) list.unshift(active);
-    const off = list.filter((j) => !(active?.id === j.id && outVisible));
+    return list.filter((j) => !(active?.id === j.id && outVisible));
+  });
+  /** …nor one whose row in Recent is on screen */
+  const pill = $derived.by(() => {
+    const off = pillRuns.filter((j) => !rowsOnScreen.includes(j.id));
     return off.length ? { job: off[0], more: off.length - 1 } : null;
   });
   const suggestions = ['What’s using all my RAM?', 'Free space on each drive', 'Which app is using port 8080?'];
@@ -245,7 +263,7 @@
   }
 
   function recall(dir: 1 | -1) {
-    const list = loadHistory(shell);
+    const list = history;
     if (!list.length) {
       haptic('warning');
       return;
@@ -806,6 +824,37 @@
     io.observe(el);
     return () => io.disconnect();
   });
+  // which recent rows are on screen (above the tab bar)? A running job's pill hides while its row shows.
+  $effect(() => {
+    const root = listEl;
+    void listed;
+    if (!root) {
+      rowsOnScreen = [];
+      return;
+    }
+    // the tab bar covers the bottom of the viewport: a row behind it isn't "visible"
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;height:var(--tabbar-inset)';
+    document.body.append(probe);
+    const bottom = Math.round(probe.getBoundingClientRect().height) || 0;
+    probe.remove();
+    const seen = new Set<string>();
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const id = (e.target as HTMLElement).dataset.job;
+          if (!id) continue;
+          const on = e.isIntersecting && e.intersectionRect.height >= Math.min(44, e.boundingClientRect.height * 0.5);
+          if (on) seen.add(id);
+          else seen.delete(id);
+        }
+        rowsOnScreen = [...seen];
+      },
+      { rootMargin: `0px 0px -${bottom}px 0px`, threshold: [0, 0.25, 0.5, 0.75, 1] },
+    );
+    tick().then(() => root.querySelectorAll<HTMLElement>('[data-job]').forEach((r) => io.observe(r)));
+    return () => io.disconnect();
+  });
   $effect(() => {
     const p = plan;
     const js = jobs;
@@ -830,7 +879,7 @@
   {#if !enabled}
     <EmptyState icon="terminal" title="Terminal unavailable" body="Shell access is turned off in the agent on this PC." />
   {:else}
-    <div class="stack" class:pilled={!!pill}>
+    <div class="stack" class:pilled={pillRuns.length > 0}>
       {#if sessions.list.length}
         <SessionTabs {sessions} running={runningBy} />
       {/if}
@@ -932,7 +981,7 @@
               {/if}
             </div>
             {#if saved.length}
-              <div class="chips" role="list" aria-label="Saved commands">
+              <div class="chips" role="list" aria-label="Saved commands" use:fadeEnd>
                 {#each saved as s (s.id)}
                   {@const asks = paramsOf(s.command).length > 0}
                   <ContextMenu items={savedMenu(s)} title={s.command}>
@@ -957,7 +1006,7 @@
               {:else}
                 {@const sh = aiParsed?.shell ?? shell}
                 {@const cmd = aiParsed?.command ?? aiPreview}
-                <div class="s-code mono selectable" class:typing={!aiTw.done}><span class="p">{shellMeta(sh).prompt}</span> {cmd}</div>
+                <div class="s-code mono selectable" class:typing={!aiTw.done}><span class="p">{shellMeta(sh).prompt}</span> {#each softBreaks(cmd) as seg, i (i)}{seg}<wbr />{/each}</div>
                 {#if aiParsed}
                   {#if aiParsed.note}<p class="s-note">{aiParsed.note}</p>{/if}
                   <Parts command={aiParsed.command} shell={sh} ai={aiParsed.parts} />
@@ -980,7 +1029,7 @@
               {/if}
             </div>
           {:else}
-            <div class="ideas" role="list" aria-label="Ideas">
+            <div class="ideas" role="list" aria-label="Ideas" use:fadeEnd>
               {#each suggestions as s (s)}
                 <Pressable class="idea" haptic="select" label={s} onclick={() => ((aiQ = s), suggest())}>{s}</Pressable>
               {/each}
@@ -1087,31 +1136,34 @@
           {/snippet}
         </EmptyState>
       {:else if listed && listed.length}
-        <Tip id="terminal-swipe" icon="hand" text="Swipe left on a run to run it again, copy or delete it. Touch and hold for more. Swipe up on the command field to bring back earlier commands." />
-        <ListGroup header={allTabs ? 'Recent in All Tabs' : `Recent in ${sess?.name ?? meta.label}`}>
-          {#snippet action()}
-            {#if elsewhere > 0 || allTabs}
-              <button type="button" class="hdr-btn" onclick={() => ((allTabs = !allTabs), haptic('select'))}>{allTabs ? 'This Tab' : `All Tabs (${shown?.length ?? 0})`}</button>
-            {/if}
-          {/snippet}
-          {#each listed as j (j.id)}
-            <HistoryRow
-              job={j}
-              {now}
-              active={active?.id === j.id}
-              open={openRow === j.id}
-              {aiOn}
-              menu={jobMenu(j)}
-              {runner}
-              onopenchange={(o) => (openRow = o ? j.id : null)}
-              onselect={() => openJob(j)}
-              onrunagain={() => runOrConfirm(j.shell, j.command, j.cwd)}
-              oncopy={() => copyOutput(j)}
-              ondelete={() => remove(j)}
-              onadopt={adopt}
-            />
-          {/each}
-        </ListGroup>
+        <!-- one line, once; out of the way while a run's output or a Fix It plan is open -->
+        <Tip id="terminal-swipe" icon="hand" text="Swipe left on a run for quick actions" hidden={!!active || !!plan} />
+        <div class="recent" bind:this={listEl}>
+          <ListGroup header={allTabs ? 'Recent in All Tabs' : `Recent in ${sess?.name ?? meta.label}`}>
+            {#snippet action()}
+              {#if elsewhere > 0 || allTabs}
+                <button type="button" class="hdr-btn" onclick={() => ((allTabs = !allTabs), haptic('select'))}>{allTabs ? 'This Tab' : `All Tabs (${shown?.length ?? 0})`}</button>
+              {/if}
+            {/snippet}
+            {#each listed as j (j.id)}
+              <HistoryRow
+                job={j}
+                {now}
+                active={active?.id === j.id}
+                open={openRow === j.id}
+                {aiOn}
+                menu={jobMenu(j)}
+                {runner}
+                onopenchange={(o) => (openRow = o ? j.id : null)}
+                onselect={() => openJob(j)}
+                onrunagain={() => runOrConfirm(j.shell, j.command, j.cwd)}
+                oncopy={() => copyOutput(j)}
+                ondelete={() => remove(j)}
+                onadopt={adopt}
+              />
+            {/each}
+          </ListGroup>
+        </div>
       {:else}
         <EmptyState compact icon="terminal" title="No commands in this tab yet" body={elsewhere > 0 ? `Runs here show up with their output. ${elsewhere} earlier run${elsewhere === 1 ? ' is' : 's are'} in other tabs.` : 'Commands you run show up here with their output.'}>
           {#snippet action()}
@@ -1163,7 +1215,7 @@
       {#if pDanger}
         <DangerNote command={pending.command} shell={pending.shell} />
       {:else}
-        <div class="c-code mono selectable"><span class="p">{shellMeta(pending.shell).prompt}</span> {pending.command}</div>
+        <div class="c-code mono selectable"><span class="p">{shellMeta(pending.shell).prompt}</span> {#each softBreaks(pending.command) as seg, i (i)}{seg}<wbr />{/each}</div>
       {/if}
       {#if pending.cwd}<p class="c-cwd"><Icon name="folder" size={13} /> <span class="mono">{pending.cwd}</span></p>{/if}
       <Parts command={pending.command} shell={pending.shell} max={4} />
@@ -1187,8 +1239,10 @@
     flex-direction: column;
     gap: var(--gap);
   }
+  /* Page already pads the bottom by --tabbar-space; add the floating run pill (52px) and a gap so the
+     last recent rows can scroll clear of pill + tab bar */
   .stack.pilled {
-    padding-bottom: 60px;
+    padding-bottom: calc(52px + var(--sp-3));
   }
   .stack :global(.group) {
     margin: 0;
@@ -1461,6 +1515,16 @@
   .ideas::-webkit-scrollbar {
     display: none;
   }
+  .chips,
+  .ideas {
+    scroll-padding-inline: var(--card-pad) calc(var(--card-pad) + 28px);
+  }
+  /* more chips off to the right: fade the edge instead of hard-clipping one */
+  .chips:global([data-more]),
+  .ideas:global([data-more]) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
   .chips :global(.chip),
   .ideas :global(.idea) {
     flex: none;
@@ -1519,7 +1583,13 @@
     line-height: 1.5;
     color: var(--label);
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    /* wrap at spaces and after / ; | , (the <wbr>s), never mid-word */
+    overflow-wrap: normal;
+    word-break: keep-all;
+  }
+  .s-code {
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .p {
     color: var(--accent);
@@ -1674,6 +1744,11 @@
   }
 
   /* recent */
+  /* keep the swipe-action layers inside the rounded card (own stacking context + clip) */
+  .recent :global(.rows) {
+    overflow: hidden;
+    isolation: isolate;
+  }
   .hdr-btn {
     position: relative;
     padding: 4px 0;

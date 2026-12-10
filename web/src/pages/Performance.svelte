@@ -34,8 +34,10 @@
   import PlanSheet from './control/PlanSheet.svelte';
   import AutoSwitch from './control/perf/AutoSwitch.svelte';
   import ProfileSheet from './control/perf/ProfileSheet.svelte';
+  import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { PerfWatch, systemNotify } from './control/perf/watch.svelte.js';
-  import type { ProfileInput } from './control/perf/profiles.svelte.js';
+  import { clockAt, profiles, type ProfileInput, type ProfilesState } from './control/perf/profiles.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { runProposed } from '$lib/core/ai';
@@ -55,6 +57,7 @@
   const sys = topic<SystemSample>('system');
   const sensors = topic<PerfSensors>('perf.sensors');
   const autos = topic<AutomationsTopic>('automations');
+  const profLive = topic<ProfilesState>('perf.profiles');
   const has = (c: string) => !caps.known || caps.has(c);
 
   const p = $derived(perf.value ?? null);
@@ -64,10 +67,82 @@
   const modeList = $derived(p?.modes.length ? p.modes : FALLBACK_MODES);
   const unsupported = $derived(!has('perf') || (p && !p.modes.length && !p.fan_curves_supported && !p.gpu_mode_supported));
 
-  // ------------------------------------------------------------------ modes
   let pendingMode = $state<PerfMode | null>(null);
+
+  // ------------------------------------------------------------------ profiles in control
+  // When an app/schedule profile drives the PC, the mode cards show the profile's mode and a footer
+  // says who is in control (and until when), with a 1-hour Override; manual and automatic never
+  // look contradictory. A manual pick while a profile is in control is that same 1-hour override.
+  $effect(() => {
+    const v = profLive.value;
+    if (v?.profiles) untrack(() => (profiles.state = v));
+  });
+  $effect(() => {
+    if (has('perf') && !untrack(() => profiles.state || profiles.loading)) void profiles.load();
+  });
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(t);
+  });
+  const ctrl = $derived.by(() => {
+    const s = profiles.state;
+    const a = s?.active;
+    if (!s || !a?.profile_id || (s.override && s.override.until > now)) return null;
+    const profile = s.profiles.find((x) => x.id === a.profile_id);
+    return profile ? { profile, until: a.until ?? null, source: a.source } : null;
+  });
+  const paused = $derived.by(() => {
+    const o = profiles.state?.override;
+    if (!o || o.until <= now) return null;
+    return { until: o.until, profile: profiles.state?.profiles.find((x) => x.id === o.profile_id) ?? null };
+  });
+  /** the mode the PC is actually in: the profile's while one is in control */
+  const shownMode = $derived<PerfMode | null>(pendingMode ?? ctrl?.profile.mode ?? mode);
+  let overriding = $state(false);
+  let ctrlMenu = $state<ContextMenu>();
+  async function overrideFor(minutes: number, m?: PerfMode) {
+    const name = ctrl?.profile.name ?? 'Profile';
+    overriding = true;
+    if (m) pendingMode = m;
+    haptic('medium');
+    try {
+      const s = await profiles.override(minutes, m);
+      if (m) perf.patch((v) => ({ ...v, mode: m }));
+      draft = { cpu: null, gpu: null };
+      await reload(true);
+      const until = s?.override?.until ?? Date.now() + minutes * 60_000;
+      const md = s?.override?.mode ?? m ?? mode;
+      toast.undo(`${name} paused for ${minutes >= 60 ? `${Math.round(minutes / 60)} h` : `${minutes} min`}`, () => void resumeProfiles(), {
+        icon: 'clock',
+        detail: `${md ? `${MODE_META[md].label} ` : 'Manual '}until ${clockAt(until)}`,
+      });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      overriding = false;
+      pendingMode = null;
+    }
+  }
+  async function resumeProfiles() {
+    overriding = true;
+    try {
+      await profiles.resume();
+      draft = { cpu: null, gpu: null };
+      await reload(true);
+      haptic('success');
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      overriding = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ modes
   async function setMode(m: PerfMode) {
-    if (!p || m === mode || pendingMode) return;
+    if (!p || m === shownMode || pendingMode || overriding) return;
+    if (ctrl) return void overrideFor(60, m);
     const prev = p.mode;
     pendingMode = m;
     haptic('medium');
@@ -121,7 +196,9 @@
   const problem = $derived(shownPts ? validate(shownPts, limits) : null);
   const cpuTemp = $derived(sys.value?.cpu.temp_c ?? null);
   const gpuTemp = $derived(sys.value?.gpu?.[0]?.temp_c ?? null);
-  const liveTemp = $derived(fan === 'cpu' ? cpuTemp : gpuTemp);
+  /** one live reading per sensor, shared by the fan tiles and the curve's "now" chip */
+  const temps = $derived<Record<FanId, number | null>>({ cpu: cpuTemp, gpu: gpuTemp });
+  const liveTemp = $derived(temps[fan]);
   const activePreset = $derived(PRESETS.find((x) => shownPts && same(fromPairs(x[fan]), shownPts))?.id ?? null);
 
   let editPts = $state<CurvePoint[]>([]);
@@ -210,7 +287,8 @@
     fedTs = s.ts;
     const m = mode;
     const hs = sensors.value?.gpu_hotspot_c ?? null;
-    untrack(() => void watch.feed({ cpu: s.cpu.temp_c ?? null, gpu: s.gpu?.[0]?.temp_c ?? null, hotspot: hs }, m));
+    const fanRpm = (k: FanId) => s.fans?.find((f) => f.name.toLowerCase().includes(k))?.rpm ?? null;
+    untrack(() => void watch.feed({ cpu: s.cpu.temp_c ?? null, gpu: s.gpu?.[0]?.temp_c ?? null, hotspot: hs, cpu_rpm: fanRpm('cpu'), gpu_rpm: fanRpm('gpu') }, m));
   });
 
   // ------------------------------------------------------------------ AI designer
@@ -241,7 +319,7 @@
         ok = false;
       }
     } else ok = await save(r.curves, 'AI fan curves applied');
-    if (ok) watch.start(m, r.curves, before, r.predicted);
+    if (ok) watch.start(m, r.curves, before, r.predicted, r.noise);
     return ok;
   }
   // ------------------------------------------------------------------ profiles (Save as Profile from the designer)
@@ -355,11 +433,11 @@
         {#each modeList as m (m)}
           {@const meta = MODE_META[m]}
           <Pressable
-            class="mode surface tint-{meta.tint} {mode === m ? 'on' : ''}"
+            class="mode surface tint-{meta.tint} {shownMode === m ? 'on' : ''}"
             role="option"
-            selected={mode === m}
+            selected={shownMode === m}
             label="{meta.label} mode"
-            disabled={!p || !!pendingMode}
+            disabled={!p || !!pendingMode || overriding}
             onclick={() => setMode(m)}
           >
             <span class="m-ic">
@@ -367,17 +445,38 @@
             </span>
             <span class="m-chk" aria-hidden="true"><Icon name="check-circle" size={20} stroke={2.2} /></span>
             <span class="m-l">{meta.label}</span>
-            <span class="m-s">{p?.custom_curve_modes.includes(m) ? 'Custom curve' : meta.blurb}</span>
+            <span class="m-s">{ctrl && ctrl.profile.mode === m ? `${ctrl.profile.name} profile` : p?.custom_curve_modes.includes(m) ? 'Custom curve' : meta.blurb}</span>
           </Pressable>
         {/each}
       </div>
+      {#if ctrl || paused}
+        <div class="ctrl" role="status">
+          <span class="c-ic"><Icon name={ctrl ? (ctrl.profile.icon ?? 'timeline') : 'clock'} size={15} stroke={2.2} /></span>
+          {#if ctrl}
+            <p>
+              <b>{ctrl.profile.name} profile</b> is in control {ctrl.source === 'app' ? 'while its app is open' : ctrl.until ? `until ${clockAt(ctrl.until)}` : 'for now'}
+            </p>
+            <ContextMenu bind:this={ctrlMenu} title="{ctrl.profile.name} profile" items={[
+              { label: 'Override for 1 h', icon: 'clock', run: () => void overrideFor(60) },
+              { label: 'Edit Schedule…', icon: 'timeline', run: () => nav.push('performance/profiles') },
+            ]}>
+              <Button size="sm" variant="plain" loading={overriding} onclick={() => (haptic('light'), ctrlMenu?.show())}>Override</Button>
+            </ContextMenu>
+          {:else if paused}
+            <p>
+              <b>Manual until {clockAt(paused.until)}</b>{paused.profile ? ` · ${paused.profile.name} resumes after` : ' · profiles resume after'}
+            </p>
+            <Button size="sm" variant="plain" loading={overriding} onclick={resumeProfiles}>Resume Now</Button>
+          {/if}
+        </div>
+      {/if}
 
       {#if has('automations')}
         <AutoSwitch automations={autos.value?.automations ?? null} modes={modeList} onlocal={upsertAuto} />
       {/if}
 
       <!-- live fans -->
-      <FansCard sys={sys.value ?? null} sensors={sensors.value ?? null} stale={sys.stale} gpuMode={p?.gpu_mode ?? null} {rpm} ondesign={p?.fan_curves_supported !== false ? openDesign : undefined} designDisabled={!p} />
+      <FansCard sys={sys.value ?? null} sensors={sensors.value ?? null} stale={sys.stale} gpuMode={p?.gpu_mode ?? null} {rpm} {temps} curves={server} ondesign={p?.fan_curves_supported !== false ? openDesign : undefined} designDisabled={!p} />
 
       <WatchBanner {watch} />
 
@@ -410,6 +509,7 @@
                   rpm={rpm[fan]}
                   {limits}
                   live={liveTemp}
+                  liveLabel={FAN_LABEL[fan]}
                   tint={fan === 'cpu' ? 'accent' : 'cool'}
                   label="{FAN_LABEL[fan]} fan curve"
                   disabled={saving}
@@ -519,7 +619,7 @@
           {:else if p.os_power_mode}
             <ListRow title="Windows Power Mode" icon="bolt" iconTint="warn" value={({ silent: 'Efficiency', balanced: 'Balanced', turbo: 'Performance' } as const)[p.os_power_mode]} />
           {/if}
-          <ListRow title="Power Options" subtitle="Sleep, lid and battery settings" icon="power" iconTint="neutral" to="power" />
+          <ListRow title="Sleep & Wake" subtitle="Scheduled shut down, keep awake and wake timers" icon="power" iconTint="neutral" to="power" />
         </ListGroup>
       {/if}
     </div>
@@ -537,6 +637,7 @@
   onapply={applyDesign}
   onedit={editDesign}
   onsave={saveDesignAsProfile}
+  {watch}
 />
 
 <GpuSheet bind:open={gpuOpen} target={gpuTarget} state={p} onstate={(s) => perf.patch(() => s)} />
@@ -557,9 +658,6 @@
   .stack > :global(.group) {
     margin-bottom: 0;
     margin-top: var(--sp-3);
-  }
-  .stack > :global(.group.rules) {
-    margin-top: 0;
   }
   .add {
     font-size: var(--fs-subhead);
@@ -663,6 +761,50 @@
   }
   .modes :global(.mode.on .m-s) {
     color: var(--c);
+  }
+  /* who is in control: a profile (with Override) or a manual override (with Resume) */
+  .ctrl {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin-top: calc(var(--sp-2) - var(--gap));
+    padding: 6px 6px 6px var(--sp-3);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    animation: ao-rise-in 320ms var(--ease-out) both;
+  }
+  .c-ic {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+    background: var(--accent-softer);
+  }
+  .ctrl p {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+    color: var(--label-2);
+  }
+  .ctrl b {
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .ctrl :global(.btn) {
+    flex: none;
+  }
+  :global([data-motion='reduce']) .ctrl {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ctrl {
+      animation: none;
+    }
   }
 
   /* curve */

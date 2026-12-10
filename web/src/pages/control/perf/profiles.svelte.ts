@@ -8,6 +8,9 @@
 //   PUT    /perf/profiles/{id}   Partial<ProfileInput> → PerfProfile
 //   DELETE /perf/profiles/{id}   → { ok: true }
 //   topic  `perf.profiles`       ProfilesState (on change / when the active profile switches)
+//   POST   /perf/profiles/override  { minutes (1-720), mode? } → ProfilesState: pause automatic
+//          profiles (the PC stays on `mode`, or the current mode) until `override.until`
+//   DELETE /perf/profiles/override  → ProfilesState: hand control back to profiles now
 import { api } from '$lib/core/api';
 import type { GpuMode, PerfMode } from '$lib/types/system';
 import type { Pair } from '../curve';
@@ -44,20 +47,28 @@ export interface PerfProfile {
 export type ProfileInput = Omit<PerfProfile, 'id'>;
 export interface ProfilesState {
   profiles: PerfProfile[];
-  active: { profile_id: string | null; source: 'app' | 'schedule' | null; reason: string | null };
+  /** `until` = ms epoch when the profile stops applying (end of its schedule block); null for apps */
+  active: { profile_id: string | null; source: 'app' | 'schedule' | null; reason: string | null; until?: number | null };
   base_mode: PerfMode;
+  /** manual override: profiles are paused until `until` (ms epoch); `profile_id` = the one it paused */
+  override?: { until: number; profile_id: string | null; mode: PerfMode } | null;
 }
 
 export const PROFILE_ICONS: PerfProfile['icon'][] = ['gamepad', 'moon', 'pickaxe', 'film', 'coffee', 'bolt'];
 export const DAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 export const DAY_NAME = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+/** Glue a time together ("11:00 PM" never wraps before PM): every space → no-break space. */
+const glue = (s: string) => s.replace(/[\s\u202f]+/g, '\u00a0');
 export function hhmm(min: number): string {
   const m = ((min % 1440) + 1440) % 1440;
   const d = new Date(2000, 0, 1, Math.floor(m / 60), m % 60);
-  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return glue(d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }));
 }
-export const span = (b: ScheduleBlock) => `${hhmm(b.start)}–${hhmm(b.end)}`;
+/** A wall-clock time from an epoch ms ("7:00 AM"). */
+export const clockAt = (ms: number) => glue(new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }));
+/** "11:00 PM – 7:00 AM": the whole range stays on one line. */
+export const span = (b: ScheduleBlock) => `${hhmm(b.start)}\u00a0\u2060–\u2060\u00a0${hhmm(b.end)}`;
 export function daysLabel(days?: number[]): string {
   if (!days?.length || days.length === 7) return 'Every day';
   const k = [...days].sort().join('');
@@ -103,6 +114,16 @@ class ProfilesStore {
     } finally {
       void this.load();
     }
+  }
+  /** Pause automatic profiles for `minutes` (optionally switching to `mode`). */
+  async override(minutes: number, mode?: PerfMode) {
+    this.state = await api.post<ProfilesState>('/perf/profiles/override', mode ? { minutes, mode } : { minutes });
+    return this.state;
+  }
+  /** Hand control back to the profiles now. */
+  async resume() {
+    this.state = await api.del<ProfilesState>('/perf/profiles/override');
+    return this.state;
   }
   async remove(id: string) {
     if (this.state) this.state = { ...this.state, profiles: this.state.profiles.filter((x) => x.id !== id) };

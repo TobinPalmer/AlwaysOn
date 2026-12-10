@@ -115,6 +115,7 @@ function cancelDeferred() {
 }
 
 function perf(): PerfState & { gpu_mode_pending: GpuMode | null; gpu_mode_deferred: GpuMode | null; gpu_mode_deferred_waiting: string[] } {
+  syncProfiles();
   return {
     ...sim.perf(),
     curves: { mode: S.perfMode, cpu: fanCurve(S.perfMode, 'cpu'), gpu: fanCurve(S.perfMode, 'gpu') },
@@ -346,16 +347,73 @@ function inBlock(b: ProfileM['schedule'][number], d: Date) {
   const on = (x: number) => !b.days?.length || b.days.includes(x);
   return b.end > b.start ? on(day) && m >= b.start && m < b.end : (on(day) && m >= b.start) || (on((day + 6) % 7) && m < b.end);
 }
+// games first (the mock pretends nothing is running), then the first matching schedule
+const matchProfile = (now = new Date()) => profs.find((p) => p.enabled && p.schedule.some((b) => inBlock(b, now)) && (!p.when_mining || S.minerOn)) ?? null;
+/** ms epoch at which a block that is running now ends */
+function blockEnd(b: ProfileM['schedule'][number], now = new Date()) {
+  const end = new Date(now);
+  end.setHours(Math.floor(b.end / 60), b.end % 60, 0, 0);
+  if (end.getTime() <= now.getTime()) end.setDate(end.getDate() + 1);
+  return end.getTime();
+}
+
+// The agent drives the mode while a profile applies: it remembers the mode you picked (`baseMode`)
+// and puts it back when the profile ends. A manual override pauses profiles for a while.
+let baseMode: PerfMode = S.perfMode;
+let applied: string | null = null;
+let override: { until: number; profile_id: string | null; mode: PerfMode } | null = null;
+function syncProfiles() {
+  const before = S.perfMode;
+  if (override && Date.now() >= override.until) {
+    baseMode = override.mode;
+    override = null;
+  }
+  const hit = override ? null : matchProfile();
+  if (hit && applied !== hit.id) {
+    if (!applied) baseMode = S.perfMode;
+    applied = hit.id;
+    S.perfMode = hit.mode;
+  } else if (!hit && applied) {
+    applied = null;
+    if (!override) S.perfMode = baseMode;
+  }
+  if (S.perfMode !== before) later(() => publish('perf'));
+  return hit;
+}
+function setOverride(minutes: number, mode?: PerfMode) {
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > 720) throw new Error('Override for 1 minute to 12 hours');
+  if (mode && !['silent', 'balanced', 'turbo'].includes(mode)) throw new Error('Unknown mode');
+  const paused = override?.profile_id ?? applied ?? matchProfile()?.id ?? null;
+  override = { until: Date.now() + minutes * 60_000, profile_id: paused, mode: mode ?? override?.mode ?? baseMode };
+  applied = null;
+  S.perfMode = override.mode;
+  later(() => publish('perf'));
+  pubProfiles();
+  return profilesState();
+}
+function setMode(m: PerfMode) {
+  if (!['silent', 'balanced', 'turbo'].includes(m)) throw new Error('Unknown mode');
+  syncProfiles();
+  // a manual change while a profile is in control pauses profiles for an hour (like the agent does)
+  if (applied || override) setOverride(override ? Math.max(1, Math.round((override.until - Date.now()) / 60_000)) : 60, m);
+  else baseMode = m;
+  S.perfMode = m;
+  later(() => publish('perf'));
+  return perf();
+}
+
 function profilesState() {
   const now = new Date();
-  // games first (the mock pretends nothing is running), then the first matching schedule
-  const hit = profs.find((p) => p.enabled && p.schedule.some((b) => inBlock(b, now)) && (!p.when_mining || S.minerOn));
+  const hit = syncProfiles();
   const b = hit?.schedule.find((x) => inBlock(x, now));
   const fmt = (m: number) => new Date(2000, 0, 1, Math.floor(m / 60), m % 60).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   return {
     profiles: profs,
-    active: hit ? { profile_id: hit.id, source: 'schedule', reason: `Until ${fmt(b!.end)}${hit.when_mining ? ' · mining' : ''}` } : { profile_id: null, source: null, reason: null },
-    base_mode: S.perfMode,
+    active: hit
+      ? { profile_id: hit.id, source: 'schedule', reason: `Until ${fmt(b!.end)}${hit.when_mining ? ' · mining' : ''}`, until: b ? blockEnd(b, now) : null }
+      : { profile_id: null, source: null, reason: null, until: null },
+    base_mode: override ? override.mode : baseMode,
+    override: override ? { ...override } : null,
   };
 }
 function profileBody(b: Body, base?: ProfileM): ProfileM {
@@ -378,10 +436,11 @@ const sessions = () => ({
 });
 
 export const topics = { perf, 'perf.sensors': sensors, 'perf.profiles': profilesState };
-export const cadence = { 'perf.sensors': 2000 };
+// profiles: re-evaluated every 30 s so a block starting/ending or an override running out shows up
+export const cadence = { 'perf.sensors': 2000, 'perf.profiles': 30_000 };
 export const routes: MockRoute[] = [
   ['GET', /^\/perf$/, () => perf()],
-  ['POST', /^\/perf\/mode$/, (b) => ((S.perfMode = b.mode as PerfMode), later(() => publish('perf')), perf())],
+  ['POST', /^\/perf\/mode$/, (b) => setMode(b.mode as PerfMode)],
   ['GET', /^\/perf\/curves$/, (_b, _m, q) => {
     const mode = (q.get('mode') as PerfMode) || S.perfMode;
     return { mode, cpu: fanCurve(mode, 'cpu'), gpu: fanCurve(mode, 'gpu'), limits: LIMITS, rpm: RPM };
@@ -402,6 +461,15 @@ export const routes: MockRoute[] = [
   ['POST', /^\/perf\/guard$/, async (b) => (await sleep(250), (guard.enabled = !!b.enabled), { ...guard })],
   ['GET', /^\/perf\/sessions$/, async () => (await sleep(400), sessions())],
   ['GET', /^\/perf\/profiles$/, async () => (await sleep(300), profilesState())],
+  ['POST', /^\/perf\/profiles\/override$/, async (b) => (await sleep(300), setOverride(Number(b.minutes ?? 60), b.mode as PerfMode | undefined))],
+  ['DELETE', /^\/perf\/profiles\/override$/, async () => {
+    await sleep(250);
+    if (override) baseMode = override.mode;
+    override = null;
+    syncProfiles();
+    pubProfiles();
+    return profilesState();
+  }],
   ['POST', /^\/perf\/profiles$/, async (b) => {
     await sleep(350);
     const p = { ...profileBody(b), id: `p${profSeq++}` };

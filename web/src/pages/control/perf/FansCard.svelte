@@ -1,8 +1,13 @@
 <!--
   Live fans: per fan a spinning glyph (speed ∝ RPM, paused offscreen / reduced motion), the current
-  RPM as a large tabular numeral over one sparkline of recent RPM (history is padded so the line is
-  there from the first sample), then the matching chip's package power and clock (topic
-  `perf.sensors`, falling back to the system sample). The header button opens the AI curve designer.
+  RPM as a large tabular numeral over one sparkline of the last ~3 minutes of RPM, then the matching
+  chip's package power and clock (topic `perf.sensors`, falling back to the system sample). The header
+  button opens the AI curve designer.
+  The sparkline is seeded on mount from GET /system/history (the same 2 s ring Home's trend uses).
+  History points carry temperatures but no fan speed yet, so each point's RPM is estimated through
+  the active curve + RPM table and scaled so the newest estimate meets the live reading; a future
+  per-point `cpu_fan_rpm` / `gpu_fan_rpm` is used as-is when present. Live samples append after.
+  `temps` (shared with the curve editor's "now" marker) keeps both views on one sensor value.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
@@ -11,8 +16,9 @@
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import FanGlyph from './FanGlyph.svelte';
-  import { FAN_LABEL, type RpmTable } from '../curve';
-  import type { FanId, GpuMode, SystemSample } from '$lib/types/system';
+  import { api } from '$lib/core/api';
+  import { FAN_LABEL, curveAt, rpmAt, type RpmTable } from '../curve';
+  import type { CurvePoint, FanId, GpuMode, HistPoint, SystemSample } from '$lib/types/system';
   import type { PerfSensors } from './types';
 
   interface Props {
@@ -21,17 +27,25 @@
     stale?: boolean;
     gpuMode?: GpuMode | null;
     rpm: Record<FanId, RpmTable>;
+    /** active fan curves, used to estimate RPM for the seeded history */
+    curves?: Partial<Record<FanId, CurvePoint[] | null>>;
+    /** live temperature per fan's sensor (same value the curve editor marks as "now") */
+    temps?: Partial<Record<FanId, number | null>>;
     /** opens the AI fan-curve designer (header button hidden when absent) */
     ondesign?: () => void;
     designDisabled?: boolean;
   }
-  let { sys, sensors, stale = false, gpuMode = null, rpm, ondesign, designDisabled = false }: Props = $props();
+  let { sys, sensors, stale = false, gpuMode = null, rpm, curves = {}, temps, ondesign, designDisabled = false }: Props = $props();
 
-  const MIN_POINTS = 16;
+  const KEEP = 90; // 3 min at the 2 s cadence
+  const MIN_POINTS = 8;
   const fanRpm = (id: FanId) => sys?.fans.find((f) => f.name.toLowerCase().includes(id))?.rpm ?? null;
   const maxRpm = (id: FanId) => rpm[id]?.[rpm[id].length - 1]?.[1] || 6400;
 
-  let hist = $state<Record<FanId, number[]>>({ cpu: [], gpu: [] });
+  type Pt = { ts: number; v: number };
+  let live = $state.raw<Record<FanId, Pt[]>>({ cpu: [], gpu: [] });
+  let seed = $state.raw<Record<FanId, Pt[]>>({ cpu: [], gpu: [] });
+  let seedRaw = $state.raw<HistPoint[] | null>(null);
   let lastTs = 0;
   $effect(() => {
     const s = sys;
@@ -39,15 +53,66 @@
     lastTs = s.ts;
     const c = fanRpm('cpu');
     const g = fanRpm('gpu');
-    hist = {
-      cpu: c == null ? hist.cpu : [...hist.cpu, c].slice(-48),
-      gpu: g == null ? hist.gpu : [...hist.gpu, g].slice(-48),
+    live = {
+      cpu: c == null ? live.cpu : [...live.cpu, { ts: s.ts, v: c }].slice(-KEEP),
+      gpu: g == null ? live.gpu : [...live.gpu, { ts: s.ts, v: g }].slice(-KEEP),
     };
   });
-  // pad on the left with the first reading so the line is there from the very first sample
-  const padded = (h: number[]) => (h.length >= MIN_POINTS ? h : [...Array(MIN_POINTS - h.length).fill(h[0] ?? 0), ...h]);
 
-  const temp = (id: FanId) => (id === 'cpu' ? (sys?.cpu.temp_c ?? null) : (sys?.gpu?.[0]?.temp_c ?? null));
+  // seed once from the system history ring (same source as Home's trend)
+  $effect(() => {
+    let gone = false;
+    api
+      .get<{ points?: HistPoint[] }>('/system/history', { query: { window_ms: 180_000, points: KEEP } })
+      .then((r) => {
+        if (gone) return;
+        const pts = (r?.points ?? []).filter((p) => p && typeof p.ts === 'number');
+        if (pts.length) seedRaw = pts;
+      })
+      .catch(() => {});
+    return () => (gone = true);
+  });
+
+  /** estimated RPM for a history point: reported fan speed if the agent sends it, else temp → curve → RPM */
+  function estimate(p: HistPoint, id: FanId): number | null {
+    const reported = (p as unknown as Record<string, unknown>)[`${id}_fan_rpm`];
+    if (typeof reported === 'number') return reported;
+    const t = id === 'cpu' ? p.cpu_temp : p.gpu_temp;
+    if (t == null) return null;
+    const c = curves[id];
+    // without a curve, fall back to a linear ramp from 40 °C (silent) to 95 °C (max)
+    const pct = c?.length ? curveAt(c, t) : Math.max(0, Math.min(100, ((t - 40) / 55) * 100));
+    return rpmAt(rpm[id], pct);
+  }
+  // build the seeded series once a live reading is in, scaling estimates to meet it
+  const anchorCpu = $derived(live.cpu[0]?.v ?? null);
+  const anchorGpu = $derived(live.gpu[0]?.v ?? null);
+  $effect(() => {
+    const pts = seedRaw;
+    if (!pts) return;
+    const anchor = { cpu: anchorCpu, gpu: anchorGpu };
+    const out: Record<FanId, Pt[]> = { cpu: [], gpu: [] };
+    for (const id of ['cpu', 'gpu'] as const) {
+      const est = pts.map((p) => ({ ts: p.ts, v: estimate(p, id) })).filter((x): x is Pt => x.v != null);
+      if (!est.length) continue;
+      const now = anchor[id];
+      const lastEst = est[est.length - 1].v;
+      const k = now != null && lastEst > 0 ? Math.max(0.5, Math.min(2, now / lastEst)) : 1;
+      const cap = maxRpm(id);
+      out[id] = est.map((x) => ({ ts: x.ts, v: Math.max(0, Math.min(cap, Math.round(x.v * k))) }));
+    }
+    seed = out;
+  });
+
+  const series = (id: FanId) => {
+    const l = live[id];
+    const first = l[0]?.ts ?? Infinity;
+    const merged = [...seed[id].filter((p) => p.ts < first), ...l].slice(-KEEP).map((p) => p.v);
+    // very first paint with no history at all: hold the line at the first reading
+    return merged.length >= MIN_POINTS || !merged.length ? merged : [...Array(MIN_POINTS - merged.length).fill(merged[0]), ...merged];
+  };
+
+  const temp = (id: FanId) => temps?.[id] ?? (id === 'cpu' ? (sys?.cpu.temp_c ?? null) : (sys?.gpu?.[0]?.temp_c ?? null));
   const watts = (id: FanId) => (id === 'cpu' ? (sensors?.cpu_w ?? null) : (sensors?.gpu_w ?? sys?.gpu?.[0]?.power_w ?? null));
   const mhz = (id: FanId) => (id === 'cpu' ? (sensors?.cpu_mhz ?? sys?.cpu.freq_mhz ?? null) : (sensors?.gpu_mhz ?? sys?.gpu?.[0]?.clock_mhz ?? null));
   const gpuOff = $derived(gpuMode === 'eco');
@@ -77,7 +142,7 @@
             <NumberRoll value={r} format={(n) => Math.round(n).toLocaleString()} placeholder="—" /><small>RPM</small>
           </div>
           <div class="spark" aria-hidden="true">
-            <Sparkline data={padded(hist[id])} color={id === 'cpu' ? 'var(--accent)' : 'var(--cool)'} height={36} min={0} max={maxRpm(id)} fill />
+            <Sparkline data={series(id)} color={id === 'cpu' ? 'var(--accent)' : 'var(--cool)'} height={36} min={0} max={maxRpm(id)} fill />
           </div>
           <dl class="chip">
             {#if id === 'gpu' && gpuOff}

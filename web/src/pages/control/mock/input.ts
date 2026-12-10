@@ -8,9 +8,63 @@
 //                   capitals, fillers and stutters removed), nothing else.
 //   /ai/vision      prompts tagged with AGENT_MARK get a computer-use plan grounded in the fake desktop's
 //                   layout (monitor 0); every other vision prompt falls through to the media mock.
+//   Effects         the fake desktop (pages/media/mock/desktop.ts) draws Spotify's mini player from the shared
+//                   media state but doesn't wire its buttons. Here a left click on its ⏮ ⏯ ⏭ buttons (and the
+//                   playpause / next / prev media keys) goes through POST /media/{toggle|next|previous}, like
+//                   the real Spotify would, so the agent's fresh screenshot after “Pause the music” really shows
+//                   the track paused and the Media page / Now Playing update too.
 import type { SocketLike } from '$lib/core/transport';
 import { EXT, sleep, sse, type Body, type MockRaw, type MockSocketFactory, type RawHandler } from '$lib/mock/ext';
+import { desk, SIZE } from '../../media/mock/desktop';
 import { AGENT_MARK } from '../input/mark';
+
+// ------------------------------------------------------------------------------------------ desktop effects
+
+type MediaCmd = 'toggle' | 'next' | 'previous';
+
+function media(cmd: MediaCmd) {
+  // through the mock transport, so the media topic, Now Playing and the desktop's player all agree
+  void import('$lib/core/api').then(({ api }) => api.post(`/media/${cmd}`).catch(() => {}));
+}
+
+/** Spotify mini-player button under a click on monitor 0 (same geometry as desktop.ts draws it). */
+function spotifyButton(x: number, y: number): MediaCmd | null {
+  if (desk.mon !== 0) return null;
+  const [W, H] = SIZE[0];
+  const p = { x: x * W, y: y * H };
+  const on = (w: { x: number; y: number; w: number; h: number }) => p.x >= w.x && p.x <= w.x + w.w && p.y >= w.y && p.y <= w.y + w.h;
+  // topmost window under the click (wins are back → front)
+  const top = [...desk.wins].reverse().find((w) => w.m === 0 && on(w));
+  if (top?.id !== 'spotify') return null;
+  const s = top.h - 52;
+  const tx = top.x + 36 + s;
+  const cx = tx + (top.w - (tx - top.x) - 20) / 2;
+  const cy = top.y + top.h - 52;
+  const near = (bx: number, r: number) => Math.hypot(p.x - bx, p.y - cy) <= r;
+  return near(cx, 22) ? 'toggle' : near(cx - 46, 16) ? 'previous' : near(cx + 46, 16) ? 'next' : null;
+}
+
+const MEDIA_KEYS: Record<string, MediaCmd> = { playpause: 'toggle', next: 'next', prev: 'previous' };
+
+/** Side effects a message has on the PC beyond what the desktop mock models. */
+function effects(raw: string) {
+  let m: Body;
+  try {
+    m = JSON.parse(raw) as Body;
+  } catch {
+    return;
+  }
+  if (m.type === 'click' && (m.button ?? 'left') === 'left') {
+    // absolute clicks carry x/y; relative ones land wherever the desktop's cursor is
+    const x = typeof m.x === 'number' ? m.x : desk.cursor?.x;
+    const y = typeof m.y === 'number' ? m.y : desk.cursor?.y;
+    const cmd = x != null && y != null ? spotifyButton(x, y) : null;
+    if (cmd) media(cmd);
+  } else if (m.type === 'key' && m.action !== 'up' && !(m.modifiers as unknown[] | undefined)?.length) {
+    const cmd = MEDIA_KEYS[String(m.key ?? '').toLowerCase()];
+    if (cmd) media(cmd);
+  }
+}
 
 // ------------------------------------------------------------------------------------------ socket
 
@@ -40,6 +94,7 @@ class LatencySocket implements SocketLike {
   }
   send(data: string) {
     this.#inner.send(data);
+    if (this.readyState === 1) effects(data);
   }
   close() {
     this.#inner.close();

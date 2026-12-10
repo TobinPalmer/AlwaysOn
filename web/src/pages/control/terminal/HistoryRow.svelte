@@ -19,6 +19,8 @@
   import type { ShellJob } from '$lib/types/extras';
   import { STATUS, dirLabel, isDangerous, joinMeta, shellMeta, statusText } from '../term';
   import { stripAnsi } from './ansi';
+  import { fadeEnd, softBreaks } from './fade';
+  import { markCoach } from '$lib/ui/CoachMark.svelte';
   import { FixPlan, type Runner } from './plan.svelte.js';
   import type { Job } from './model';
   import DangerNote from './DangerNote.svelte';
@@ -106,6 +108,8 @@
       haptic(shouldOpen ? 'tick' : 'light');
       onopenchange(shouldOpen);
     }
+    // they found the gesture: the swipe tip has done its job
+    if (shouldOpen) markCoach('terminal-swipe');
   }
   function click(e: MouseEvent) {
     if (suppress || (e.target as HTMLElement).closest('.ai-btns')) return;
@@ -214,10 +218,11 @@
   const stepText = $derived(step ? step.text.replace(fence, '').trim() : '');
 </script>
 
-<div class="hrow" class:active>
+<div class="hrow" class:active data-job={job.id}>
   <ContextMenu items={menu} title={job.command}>
     <div class="swipe">
-      <div class="acts" style="width:{ACT}px" aria-hidden={!open}>
+      <!-- the action layer stays invisible until a swipe starts, so it can never peek past the rounded clip -->
+      <div class="acts" class:on={dragging || open || x < 0} style="width:{ACT}px" aria-hidden={!open}>
         <button type="button" class="a run" tabindex={open ? 0 : -1} onclick={() => act(onrunagain)}><Icon name="restart" size={19} stroke={2.2} /><span>Run Again</span></button>
         <button type="button" class="a copy" tabindex={open ? 0 : -1} onclick={() => act(oncopy)}><Icon name="copy" size={19} stroke={2.2} /><span>Copy Output</span></button>
         {#if !running}
@@ -292,7 +297,7 @@
       {:else}
         {#if stepText}<div class="md selectable" class:typing={step.state === 'thinking' && !step.preview}>{@html md(stepText)}</div>{/if}
         {#if step.preview && step.state !== 'final'}
-          <div class="code mono selectable" class:typing={step.state === 'thinking'}><span class="p">{shellMeta(step.shell).prompt}</span> {step.preview}</div>
+          <div class="code mono selectable" class:typing={step.state === 'thinking'} use:fadeEnd><span class="p">{shellMeta(step.shell).prompt}</span> {#each softBreaks(step.preview) as seg, i (i)}{seg}<wbr />{/each}</div>
         {/if}
         {#if step.state === 'proposed'}
           {#if danger && step.command}<DangerNote command={step.command} showCommand={false} />{/if}
@@ -337,6 +342,17 @@
     right: 0;
     bottom: 0;
     display: flex;
+    opacity: 0;
+    visibility: hidden;
+    /* hide only after the row has sprung shut */
+    transition:
+      opacity 0s linear 440ms,
+      visibility 0s linear 440ms;
+  }
+  .acts.on {
+    opacity: 1;
+    visibility: visible;
+    transition: none;
   }
   .a {
     flex: 1;
@@ -576,7 +592,18 @@
     font-size: var(--fs-footnote);
     line-height: 1.5;
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    /* wrap at spaces and after / ; | , (the <wbr>s), never mid-word; scroll if a token is too long */
+    overflow-wrap: normal;
+    word-break: keep-all;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .code::-webkit-scrollbar {
+    display: none;
+  }
+  .code:global([data-more]) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
   .p {
     color: var(--accent);

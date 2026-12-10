@@ -41,6 +41,11 @@
     limits?: CurveLimits;
     /** live temperature °C → marker */
     live?: number | null;
+    /** sensor name shown in the live chip ("CPU 57° · 40%") so it reads like the matching tile */
+    liveLabel?: string;
+    /** comparison view: draw `points` as the dashed "now" line (secondary label colour) under the
+        proposal, even before a proposal arrives */
+    compare?: boolean;
     tint?: 'accent' | 'cool' | 'warn' | 'bad';
     disabled?: boolean;
     /** show draggable handles (false = read-only preview) */
@@ -58,6 +63,8 @@
     rpm = null,
     limits = { points: 8, min_temp: 20, max_temp: 100, min_last_pct: 50, hot_temp: 80, hot_min_pct: 40 },
     live = null,
+    liveLabel = '',
+    compare = false,
     tint = 'accent',
     disabled = false,
     handles = true,
@@ -353,8 +360,8 @@
 
     {#if baseLine}<path class="base" d={baseLine} />{/if}
     {#if ghostLine}<path class="ghost" d={ghostLine} />{/if}
-    <path class="area" class:dim={!!aiLine} d={area} fill="url(#fill-{uid})" />
-    <path class="line" class:dim={!!aiLine} d={line} />
+    <path class="area" class:dim={!!aiLine || compare} d={area} fill="url(#fill-{uid})" />
+    <path class="line" class:dim={!!aiLine || compare} d={line} />
 
     <!-- AI proposal overlay -->
     {#if aiLine}
@@ -408,8 +415,8 @@
   </svg>
 
   {#if liveT != null}
-    <div class="chip live-chip num" style="transform: translate(calc({x(liveT)}px - 50%), 0)">
-      {Math.round(liveT)}° · {Math.round(livePct)}%
+    <div class="chip live-chip num" style="transform: translate(calc({clamp(x(liveT), liveLabel ? 56 : 40, W - (liveLabel ? 56 : 40))}px - 50%), 0)">
+      {#if liveLabel}<span class="lv-l">{liveLabel}</span>{/if}{Math.round(live ?? liveT)}° · {Math.round(livePct)}%
     </div>
   {/if}
   {#if bubble}
@@ -497,10 +504,10 @@
     transition: opacity var(--dur-ui) var(--ease-out);
   }
   .line.dim {
-    stroke: var(--label-3);
+    stroke: var(--label-2);
     stroke-width: 2;
-    stroke-dasharray: 4 5;
-    opacity: 0.8;
+    stroke-dasharray: 5 5;
+    opacity: 0.75;
   }
   .area.dim {
     opacity: 0;
@@ -617,6 +624,11 @@
   }
   .dragging .live-chip {
     transition: none;
+  }
+  .lv-l {
+    margin-right: 4px;
+    color: var(--label-3);
+    font-weight: var(--w-semibold);
   }
   .bubble {
     display: flex;

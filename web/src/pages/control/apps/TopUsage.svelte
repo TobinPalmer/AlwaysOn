@@ -20,7 +20,9 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import SwipeRow from './SwipeRow.svelte';
+  import ProcTile from './ProcTile.svelte';
   import { iconSrc } from './util';
+  import { procKey as key, procLook } from './proc';
 
   interface Props {
     windows: WindowInfo[];
@@ -35,10 +37,10 @@
   let open = $state<string | null>(null);
   const pending = new Map<string, { p: TopProc; timer: ReturnType<typeof setTimeout> }>();
 
-  const key = (n: string) => n.toLowerCase().replace(/\.exe$/, '');
   const procs = $derived((sys.value?.top?.cpu ?? []).filter((p) => !ended[key(p.name)] && p.cpu > 0.05).slice(0, 3));
   const winFor = (p: TopProc) => windows.find((w) => key(w.exe) === key(p.name));
-  const label = (p: TopProc) => winFor(p)?.app ?? (key(p.name) === 'bzminer' ? 'BzMiner' : key(p.name) === 'vmmem' ? 'WSL (vmmem)' : p.name);
+  // processes without a window get a known name (BzMiner, Ollama, WSL…) and their own tile
+  const label = (p: TopProc) => winFor(p)?.app ?? procLook(p.name).name;
   const gb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
   // the agent reports % of the whole machine; one decimal below 10 reads better
   const pct = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
@@ -121,7 +123,7 @@
           onclick={() => details(p)}
         >
           <div class="row">
-            {#if w}<img class="ic" src={iconSrc(w.icon_url, 48)} alt="" />{:else}<span class="ic glyph"><Icon name={k === 'bzminer' ? 'pickaxe' : k === 'vmmem' ? 'terminal' : 'cpu'} size={16} stroke={2} /></span>{/if}
+            {#if w}<img class="ic" src={iconSrc(w.icon_url, 48)} alt="" />{:else}<ProcTile name={p.name} />{/if}
             <span class="grow">
               <span class="nm">{label(p)}</span>
               <span class="meta num"><b class={heat(p.cpu)}>{pct(p.cpu)}%</b> CPU · {gb(p.mem)}</span>
@@ -181,12 +183,6 @@
     height: 30px;
     border-radius: 7px;
     flex: none;
-  }
-  .glyph {
-    display: grid;
-    place-items: center;
-    background: var(--fill-2);
-    color: var(--label-2);
   }
   .grow {
     flex: 1;

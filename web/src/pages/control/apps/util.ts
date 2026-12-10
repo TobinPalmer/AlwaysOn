@@ -27,6 +27,20 @@ const TILE: Record<string, string> = {
 };
 export const tileName = (name: string) => TILE[name.toLowerCase()] ?? name.replace(/^Microsoft /, '');
 
+/**
+ * Window title without the app suffix Windows apps append ("Pull requests — Google Chrome" →
+ * "Pull requests") and without an unsaved-changes dot, for lines that already name the app.
+ * Falls back to the app name when nothing else is left.
+ */
+export function bareTitle(title: string, app: string): string {
+  const t = title.replace(/^\s*[●•*]\s*/, '').trim();
+  if (!t || t.toLowerCase() === app.toLowerCase()) return app;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const names = [...new Set([app, shortApp(app), app.replace(/^(Google|Microsoft|Mozilla) /, '')])].map(esc).join('|');
+  const bare = t.replace(new RegExp(`\\s+[—–-]\\s+(?:${names})\\s*$`, 'i'), '').trim();
+  return bare || app;
+}
+
 export const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 
 /** "Workspace 2 · web" */

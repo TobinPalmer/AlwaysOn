@@ -17,7 +17,7 @@
   import { haptic } from '$lib/core/haptics';
   import { topic } from '$lib/core/live.svelte.js';
   import type { AudioState, MediaState } from '$lib/types/desktop';
-  import { FKEYS, SHORTCUT_GROUPS, type GroupId, type Shortcut } from '../inputLink.svelte.js';
+  import { FKEYS, NAVKEYS, SHORTCUT_GROUPS, type GroupId, type Shortcut } from '../inputLink.svelte.js';
 
   interface Props {
     group: GroupId;
@@ -121,6 +121,11 @@
       <div class="frow" role="group" aria-label="Function keys">
         {#each FKEYS as k (k.id)}
           <KeyCap label={k.label} glyph={k.glyph} compact caption={false} onpress={() => onkey(k)} />
+        {/each}
+      </div>
+      <div class="frow nav" role="group" aria-label="Navigation keys">
+        {#each NAVKEYS as k (k.id)}
+          <KeyCap label={k.label} glyph={k.glyph} repeat={k.repeat} compact caption={false} onpress={() => onkey(k)} />
         {/each}
       </div>
       <div class="grid three">
@@ -254,6 +259,11 @@
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 6px;
+  }
+  /* Ins / Home / End / PgUp / PgDn / PrtSc: longer words, so a slightly smaller glyph keeps them on one line */
+  .frow.nav :global(.cap .g) {
+    font-size: var(--fs-footnote);
+    letter-spacing: -0.01em;
   }
 
   .np {

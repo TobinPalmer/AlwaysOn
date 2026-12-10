@@ -9,6 +9,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import { cleanTitle } from './WindowRow.svelte';
   import { iconSrc } from './util';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     spaces: GlazeWorkspace[];
@@ -56,6 +57,7 @@
   class="spaces"
   class:fl={fadeL}
   class:fr={fadeR}
+  class:rm={settings.reducedMotion}
   class:dragging
   bind:this={el}
   onscroll={edges}
@@ -116,15 +118,13 @@
     scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + var(--fade));
     overscroll-behavior-x: contain;
     --l: 0px;
-    --r: 0px;
+    /* the trailing fade is always on: at the very end it only covers the spacer + padding */
+    --r: var(--fade);
     -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--l), #000 calc(100% - var(--r)), transparent 100%);
     mask-image: linear-gradient(to right, transparent 0, #000 var(--l), #000 calc(100% - var(--r)), transparent 100%);
   }
   .spaces.fl {
     --l: var(--fade);
-  }
-  .spaces.fr {
-    --r: calc(var(--fade) + 16px);
   }
   .spaces::-webkit-scrollbar {
     display: none;
@@ -133,7 +133,7 @@
   .spaces::after {
     content: '';
     flex: none;
-    width: calc(var(--fade) - var(--sp-2));
+    width: calc(var(--fade) - var(--sp-2) + 8px);
   }
   .spaces > :global(.cm-host) {
     flex: none;
@@ -148,6 +148,13 @@
   }
   .slot.over {
     transform: scale(1.06);
+  }
+  /* Reduce Motion: the drop target is marked by its ring only, no grow */
+  .spaces.rm .slot {
+    transition: none;
+  }
+  .spaces.rm .slot.over {
+    transform: none;
   }
   .slot :global(.space) {
     width: 96px;

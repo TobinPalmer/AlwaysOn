@@ -14,6 +14,7 @@
   import { STATUS, dirLabel, duration, isProcessRelated, shellMeta, statusText } from '../term';
   import { highlight, type Tok } from './ansi';
   import { detectPrompt } from './prompts';
+  import { fadeEnd } from './fade';
   import type { Job, Row } from './model';
 
   interface Props {
@@ -243,26 +244,28 @@
     </form>
   {/if}
 
-  <div class="term" class:nowrap={!wrap} bind:this={termEl} onscroll={onScroll} role="log" aria-label="Command output" aria-live={running ? 'polite' : 'off'}>
-    <div class="cmdline">
-      {#if job.cwd}<span class="cwd">{dirLabel(job.cwd)}</span>{/if}<span class="p">{meta.prompt}</span>
-      {job.command}
-    </div>
-    {#if loading && !rows.length}
-      <div class="t-sk"><Skeleton lines={3} /></div>
-    {:else}
-      {#each view.lines as toks, i (i)}
-        {@const r = rows[i]}
-        <div class="ln" class:err={r?.stream === 'stderr'} class:in={r?.stream === 'stdin'}>
-          {#if r?.stream === 'stdin'}<span class="in-mark" aria-label="You typed">›</span>{/if}{#each toks as t, k (k)}{#if t.hit != null}<mark class="hit {t.cls}" class:cur={t.hit === cur} style={t.style} data-hit={t.hit}>{t.text}</mark>{:else if t.style || t.cls}<span class={t.cls} style={t.style}>{t.text}</span>{:else}{t.text}{/if}{/each}{#if !toks.length}&nbsp;{/if}
-        </div>
-      {/each}
-      {#if running && !prompt}
-        <span class="cursor" aria-hidden="true"></span>
-      {:else if !running && !rows.length}
-        <div class="ln dim">(no output)</div>
+  <div class="tw">
+    <div class="term" class:nowrap={!wrap} bind:this={termEl} use:fadeEnd onscroll={onScroll} role="log" aria-label="Command output" aria-live={running ? 'polite' : 'off'}>
+      <div class="cmdline">
+        {#if job.cwd}<span class="cwd">{dirLabel(job.cwd)}</span>{/if}<span class="p">{meta.prompt}</span>
+        {job.command}
+      </div>
+      {#if loading && !rows.length}
+        <div class="t-sk"><Skeleton lines={3} /></div>
+      {:else}
+        {#each view.lines as toks, i (i)}
+          {@const r = rows[i]}
+          <div class="ln" class:err={r?.stream === 'stderr'} class:in={r?.stream === 'stdin'}>
+            {#if r?.stream === 'stdin'}<span class="in-mark" aria-label="You typed">›</span>{/if}{#each toks as t, k (k)}{#if t.hit != null}<mark class="hit {t.cls}" class:cur={t.hit === cur} style={t.style} data-hit={t.hit}>{t.text}</mark>{:else if t.style || t.cls}<span class={t.cls} style={t.style}>{t.text}</span>{:else}{t.text}{/if}{/each}{#if !toks.length}&nbsp;{/if}
+          </div>
+        {/each}
+        {#if running && !prompt}
+          <span class="cursor" aria-hidden="true"></span>
+        {:else if !running && !rows.length}
+          <div class="ln dim">(no output)</div>
+        {/if}
       {/if}
-    {/if}
+    </div>
   </div>
 
   {#if running}
@@ -478,7 +481,12 @@
     }
   }
 
-  /* terminal */
+  /* terminal: the wrapper carries the background so the scroller's edge fade only fades text */
+  .tw {
+    border-radius: var(--r-inner);
+    background: var(--fill-3);
+    overflow: hidden;
+  }
   .term {
     --term-bg: var(--surface);
     --ansi-0: var(--label-2);
@@ -502,8 +510,7 @@
     overflow: auto;
     overscroll-behavior: contain;
     padding: 12px;
-    border-radius: var(--r-inner);
-    background: var(--fill-3);
+    scroll-padding-inline-end: 28px;
     font-family: var(--font-mono);
     font-size: var(--fs-footnote);
     line-height: 1.5;
@@ -511,6 +518,11 @@
     tab-size: 4;
     -webkit-user-select: text;
     user-select: text;
+  }
+  /* Wrap off: long lines scroll sideways; fade the right edge while there's more to see */
+  .term.nowrap:global([data-more]) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
   :global([data-theme='light']) .term {
     --ansi-4: oklch(0.5 0.17 258);

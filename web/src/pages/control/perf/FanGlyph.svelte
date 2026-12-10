@@ -1,7 +1,9 @@
 <!--
   Spinning fan glyph whose speed tracks the real RPM. Uses one Web Animation so speed changes are
   seamless (updatePlaybackRate keeps the blade's angle), stops at 0 RPM, pauses while offscreen
-  (IntersectionObserver) or the tab is hidden, and is static under reduced motion.
+  (IntersectionObserver) or the tab is hidden, and is static under reduced motion (settings.reducedMotion
+  covers the in-app toggle, html[data-motion=reduce] and the system prefers-reduced-motion).
+  Transform only: playbackRate = RPM / 1000 (clamped 0.25–6), so 2 000 RPM turns twice as fast as 1 000.
 
     <FanGlyph rpm={3120} />
 -->
@@ -61,6 +63,8 @@
     place-items: center;
     color: var(--label-2);
     will-change: transform;
+    transform-origin: 50% 50%;
+    transform-box: fill-box;
     transition: color var(--dur-ui) var(--ease-out);
   }
   .still {

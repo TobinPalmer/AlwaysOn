@@ -97,12 +97,14 @@
         <Button variant={test ? 'gray' : 'tinted'} full icon="ethernet" loading={testing} onclick={runTest}>{test ? 'Test Again' : 'Test Wake-on-LAN'}</Button>
       </div>
 
-      <ListGroup>
-        {#if wol.iface}<ListRow title="Adapter" value={wol.iface} />{/if}
-        {#if wol.mac}<ListRow title="MAC Address" value={wol.mac} mono onclick={copyMac} haptic="tick" />{/if}
-        <ListRow title="Wakes After Shut Down" value={wol.from_off ? 'Yes' : 'No'} />
-        {#if wol.relay}<ListRow title="Relay" value={wol.relay} />{/if}
-      </ListGroup>
+      <div class="wrap">
+        <ListGroup>
+          {#if wol.iface}<ListRow title="Adapter" subtitle={wol.iface} />{/if}
+          {#if wol.mac}<ListRow title="MAC Address" value={wol.mac} mono onclick={copyMac} haptic="tick" />{/if}
+          <ListRow title="Wakes After Shut Down" value={wol.from_off ? 'Yes' : 'No'} />
+          {#if wol.relay}<ListRow title="Relay" subtitle={wol.relay} />{/if}
+        </ListGroup>
+      </div>
     {/if}
   </div>
 </Sheet>
@@ -116,6 +118,12 @@
   }
   .sh :global(.group) {
     margin: 0;
+  }
+  /* long values (adapter, relay) wrap under their label instead of truncating */
+  .wrap :global(.lrow .sub) {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
   }
   .hero {
     --c: var(--label-3);

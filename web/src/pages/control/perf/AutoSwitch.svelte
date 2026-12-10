@@ -15,7 +15,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import { MODE_META } from '../curve';
-  import { profiles, whenLabel } from './profiles.svelte.js';
+  import { clockAt, profiles, whenLabel } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
   import type { Automation, AutomationInput } from '$lib/types/extras';
 
@@ -102,8 +102,15 @@
   });
   const ps = $derived(profiles.state?.profiles.filter((p) => p.enabled) ?? []);
   const activeP = $derived(profiles.state?.profiles.find((p) => p.id === profiles.state?.active.profile_id) ?? null);
+  const ov = $derived(profiles.state?.override && profiles.state.override.until > Date.now() ? profiles.state.override : null);
+  const pausedP = $derived(ov ? (profiles.state?.profiles.find((p) => p.id === ov.profile_id) ?? null) : null);
+  const until = $derived(profiles.state?.active.until ?? null);
   const profSub = $derived(
-    activeP ? `${activeP.name} is on now · ${profiles.state?.active.reason ?? MODE_META[activeP.mode].label}` : ps.length ? ps.slice(0, 2).map((p) => `${p.name}: ${whenLabel(p)}`).join(' · ') : 'Switch when a game opens, or on a schedule',
+    ov
+      ? `${pausedP ? `${pausedP.name} paused` : 'Profiles paused'} until ${clockAt(ov.until)} · ${MODE_META[ov.mode].label} for now`
+      : activeP
+        ? `${activeP.name} is on now · ${until ? `until ${clockAt(until)}` : (profiles.state?.active.reason ?? MODE_META[activeP.mode].label)}`
+        : ps.length ? ps.slice(0, 2).map((p) => `${p.name}: ${whenLabel(p)}`).join(' · ') : 'Switch when a game opens, or on a schedule',
   );
 </script>
 

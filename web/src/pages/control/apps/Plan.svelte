@@ -23,6 +23,10 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import LayoutDiff, { planDiff } from './LayoutDiff.svelte';
+  import ProcTile from './ProcTile.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { fadeIn } from './transitions';
+  import type { Display } from './displays.svelte.js';
   import { iconSrc, plural, sameApp, shortApp } from './util';
 
   interface Props {
@@ -41,8 +45,10 @@
     /** hide / unhide windows whose close is pending (the page owns the hidden set) */
     onhide?: (ids: number[], hidden: boolean) => void;
     onclose: () => void;
+    /** the PC's displays (with the workspace each shows): "Display 2" in the summary / checks */
+    displays?: Display[];
   }
-  let { question, topic, title, data, nonce, mode = 'chips', windows, spaces = null, apps = null, onhide, onclose }: Props = $props();
+  let { question, topic, title, data, nonce, mode = 'chips', windows, spaces = null, apps = null, onhide, onclose, displays = [] }: Props = $props();
 
   type St = 'run' | 'ok' | 'err';
   type Phase = 'review' | 'applying' | 'applied' | 'undoing' | 'undone';
@@ -88,7 +94,7 @@
 
   // ------------------------------------------------------------------ review
   const winOf = (a: ProposedAction) => windows.find((w) => w.id === Number(a.args?.id)) ?? snap?.wins.find((w) => w.id === Number(a.args?.id));
-  type Verb = 'close' | 'minimize' | 'move' | 'open' | 'switch' | 'other';
+  type Verb = 'close' | 'minimize' | 'move' | 'open' | 'show' | 'pause' | 'switch' | 'other';
   const verb = (a: ProposedAction): Verb =>
     a.action === 'windows.close'
       ? 'close'
@@ -98,14 +104,20 @@
           ? 'move'
           : a.action === 'apps.launch'
             ? 'open'
-            : a.action === 'glazewm.focus_workspace'
-              ? 'switch'
-              : 'other';
+            : a.action === 'windows.focus' || a.action === 'windows.restore'
+              ? 'show'
+              : a.action === 'miner.pause' || a.action === 'miner.stop'
+                ? 'pause'
+                : a.action === 'glazewm.focus_workspace'
+                  ? 'switch'
+                  : 'other';
   const VERB: Record<Verb, { label: string; icon: IconName }> = {
     close: { label: 'Close', icon: 'close' },
     minimize: { label: 'Minimize', icon: 'minimize' },
     move: { label: 'Move', icon: 'sidebar' },
     open: { label: 'Open', icon: 'external' },
+    show: { label: 'Show', icon: 'window' },
+    pause: { label: 'Pause', icon: 'pause' },
     switch: { label: 'Switch', icon: 'screen' },
     other: { label: 'Run', icon: 'sparkle' },
   };
@@ -121,9 +133,140 @@
   };
   const selected = $derived(actions.filter((a) => !skip[a.id]));
   const closes = $derived(selected.filter((a) => verb(a) === 'close'));
-  const showDiff = $derived(!!spaces && (mode === 'list' || actions.some((a) => verb(a) === 'move' || verb(a) === 'open')));
+  const showDiff = $derived(!!spaces && (mode === 'list' || actions.some((a) => verb(a) === 'move' || verb(a) === 'open' || verb(a) === 'show')));
   const diff = $derived(showDiff && phase === 'review' ? planDiff(windows, spaces, selected, apps) : []);
   const ready = $derived(ended && !error);
+
+  // ------------------------------------------------------------------ narrative ↔ steps
+  // Gemini's prose and its steps come from the same answer but can still disagree ("Discord on the
+  // second monitor" while the step leaves it minimized on workspace 4). The steps are what runs and
+  // what the diagram shows, so they win: the prose is checked against them, and when it claims
+  // something they don't do (or the user has edited the selection) a summary written from the
+  // selected steps replaces it.
+  const nameOf = (a: ProposedAction) => {
+    const w = winOf(a);
+    if (w) return w.app;
+    if (verb(a) === 'open') return String(a.args?.name ?? apps?.find((x) => x.id === a.args?.id)?.name ?? a.title.replace(/^Open\s+/, ''));
+    if (verb(a) === 'pause') return 'the miner';
+    return a.title.replace(/^\S+\s+/, '').replace(/\s+(?:to|on)\s+workspace.*$/i, '');
+  };
+  const procOf = (a: ProposedAction) => (verb(a) === 'pause' ? String(a.args?.name ?? 'bzminer') : null);
+  /** display index a workspace is on (only known for workspaces currently shown) */
+  const displayOf = (ws: string) => (displays.length > 1 ? displays.find((d) => d.workspace === ws)?.index : undefined);
+  const list = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+  const targetWs = (a: ProposedAction) => String(a.args?.workspace ?? (verb(a) === 'open' ? (spaces?.find((s) => s.focused)?.name ?? '') : ''));
+
+  /** after the selected steps run: is this window minimized? */
+  function endsMinimized(id: number, sel: ProposedAction[]): boolean {
+    let min = !!windows.find((w) => w.id === id)?.minimized;
+    for (const a of sel) {
+      if (Number(a.args?.id) !== id) continue;
+      if (verb(a) === 'minimize') min = true;
+      else if (verb(a) === 'show') min = false;
+    }
+    return min;
+  }
+
+  /** Plain-language summary of exactly what the selected steps do. */
+  function summarize(sel: ProposedAction[]): string {
+    const of = (v: Verb) => sel.filter((a) => verb(a) === v);
+    const on = (ws: string) => {
+      const d = displayOf(ws);
+      return d != null ? ` (Display ${d + 1})` : '';
+    };
+    const parts: string[] = [];
+    const shows = new Set(of('show').map((a) => Number(a.args?.id)));
+    for (const a of of('open')) parts.push(`**${shortApp(nameOf(a))} opens on workspace ${targetWs(a)}**${on(targetWs(a))}`);
+    for (const a of of('move')) {
+      const id = Number(a.args?.id);
+      const ws = targetWs(a);
+      const tail = shows.has(id) ? ' and is restored there' : endsMinimized(id, sel) ? ', staying minimized' : '';
+      parts.push(`**${shortApp(nameOf(a))} moves to workspace ${ws}**${on(ws)}${tail}`);
+      shows.delete(id);
+    }
+    for (const id of shows) {
+      const w = windows.find((x) => x.id === id);
+      if (w) parts.push(`**${shortApp(w.app)} ${w.minimized ? 'is restored' : 'comes to the front'}**`);
+    }
+    const mins = of('minimize').map((a) => shortApp(nameOf(a)));
+    if (mins.length) parts.push(`**${list(mins)} ${mins.length === 1 ? 'is' : 'are'} minimized**`);
+    const cls = of('close').map((a) => shortApp(nameOf(a)));
+    if (cls.length) parts.push(`**${list(cls)} ${cls.length === 1 ? 'closes' : 'close'}**`);
+    if (of('pause').length) parts.push(`**the miner pauses** until you undo`);
+    const sw = of('switch')[0];
+    if (sw) parts.push(`you end up on **workspace ${String(sw.args?.name)}**${on(String(sw.args?.name))}`);
+    for (const a of of('other')) parts.push(a.title.replace(/^./, (c) => c.toLowerCase()));
+    if (!parts.length) return 'Nothing selected.';
+    const s = list(parts);
+    return s.replace(/^(\**)(.)/, (_, b: string, c: string) => b + c.toUpperCase()) + '.';
+  }
+
+  /** Claims in the prose that the selected steps contradict (empty = consistent). */
+  function conflicts(text: string, sel: ProposedAction[]): string[] {
+    const out: string[] = [];
+    const plain = text.replace(/[*_`]/g, '');
+    const sentences = plain.split(/(?<=[.!?])\s+|\n+/);
+    const named = [...new Set(sel.map((a) => nameOf(a)).filter((n) => n && n !== 'the miner'))];
+    const alias = (n: string) => [n, shortApp(n), n.replace(/ Studio$/, '')].map((x) => x.toLowerCase());
+    /** the part of a sentence about `app`: from its name up to the next app named (or the end) */
+    const clauseFor = (s: string, app: string): string | null => {
+      const low = s.toLowerCase();
+      const at = Math.min(...alias(app).map((x) => low.indexOf(x)).filter((i) => i >= 0));
+      if (!Number.isFinite(at)) return null;
+      const next = named
+        .filter((n) => n !== app)
+        .flatMap(alias)
+        .map((x) => low.indexOf(x, at + 1))
+        .filter((i) => i > at);
+      return low.slice(at, next.length ? Math.min(...next) : undefined);
+    };
+    const claimedDisplay = (c: string): number | null => {
+      const m = c.match(/\b(?:display|monitor|screen)\s+(\d)\b/);
+      if (m) return Number(m[1]) - 1;
+      if (/\b(second|2nd|other|secondary|right|left)\s+(?:monitor|display|screen)\b/.test(c)) return 1;
+      if (/\b(main|primary|first)\s+(?:monitor|display|screen)\b/.test(c)) return 0;
+      return null;
+    };
+    for (const a of sel) {
+      const v = verb(a);
+      if (v !== 'move' && v !== 'open') continue;
+      const app = nameOf(a);
+      const ws = targetWs(a);
+      for (const s of sentences) {
+        const c = clauseFor(s, app);
+        if (!c) continue;
+        const wsClaim = c.match(/\bworkspace\s+(\d+)\b/);
+        if (wsClaim && ws && wsClaim[1] !== ws) out.push(`${app}: says workspace ${wsClaim[1]}, step uses ${ws}`);
+        const dc = claimedDisplay(c);
+        const real = ws ? displayOf(ws) : undefined;
+        if (dc != null && real != null && dc !== real) out.push(`${app}: says display ${dc + 1}, workspace ${ws} is on display ${real + 1}`);
+        const visible = dc != null || /\b(visible|readable|on screen|in view|up front)\b/.test(c);
+        if (visible && v === 'move' && endsMinimized(Number(a.args?.id), sel)) out.push(`${app}: described as on screen but stays minimized`);
+      }
+    }
+    // "I'll close X" for a window no selected step closes
+    const closing = new Set(sel.filter((a) => verb(a) === 'close').map((a) => nameOf(a).toLowerCase()));
+    for (const s of sentences) {
+      const low = s.toLowerCase();
+      const i = low.search(/\bclos(?:e|es|ing)\b/);
+      if (i < 0) continue;
+      for (const w of windows) if (alias(w.app).some((x) => low.indexOf(x, i) > i) && !closing.has(w.app.toLowerCase())) out.push(`says ${w.app} closes, no step does`);
+    }
+    // advice to go do something elsewhere while a step here does it ("pause it from the Miner tab")
+    if (/\bfrom the \w+ (?:tab|page)\b/i.test(plain) && sel.some((a) => verb(a) === 'pause')) out.push('points elsewhere for a step the plan already runs');
+    // promises a pause the selection doesn't include
+    if (/\bpaus(?:e|ing)\b/i.test(plain) && /\bminer\b/i.test(plain) && !sel.some((a) => verb(a) === 'pause') && actions.some((a) => verb(a) === 'pause')) out.push('says the miner pauses, step is off');
+    return [...new Set(out)];
+  }
+
+  const edited = $derived(actions.some((a) => skip[a.id]));
+  const issues = $derived(ready && actions.length ? conflicts(tw.shown, selected) : []);
+  /** show the step-derived summary instead of Gemini's prose */
+  const useSummary = $derived(ready && actions.length > 0 && tw.done && (edited || issues.length > 0));
+  const summary = $derived(useSummary ? summarize(selected) : '');
+  $effect(() => {
+    if (import.meta.env.DEV && issues.length) console.warn('[apps plan] narrative disagrees with its steps — showing a summary of the steps instead:', issues);
+  });
 
   function toggle(a: ProposedAction) {
     if (phase !== 'review') return;
@@ -232,6 +375,8 @@
       const v = verb(a);
       if (v === 'move' && was(id)?.workspace) jobs.push(api.post(`/windows/${id}/move`, { workspace: was(id)!.workspace }));
       else if (v === 'minimize' && was(id) && !was(id)!.minimized) jobs.push(api.post(`/windows/${id}/restore`));
+      else if (v === 'show' && was(id)?.minimized) jobs.push(api.post(`/windows/${id}/minimize`));
+      else if (v === 'pause') jobs.push(api.post('/miner/resume'));
       else if (v === 'open') {
         const n = String(a.args?.name ?? a.title.replace(/^Open\s+/, ''));
         for (const w of windows) if (sameApp(w, n) && !was(w.id)) jobs.push(api.post(`/windows/${w.id}/close`));
@@ -258,7 +403,7 @@
   const closeNote = $derived(closes.length ? `Closes ${closes.map((a) => shortApp(winOf(a)?.app ?? a.title.replace(/^Close\s+/, ''))).join(', ')}. You can undo for 5 seconds after.` : '');
 </script>
 
-<section class="plan surface" aria-label="Gemini">
+<section class="plan surface" class:rm={settings.reducedMotion} aria-label="Gemini">
   <header class="head">
     <span class="spark" aria-hidden="true"><Icon name="sparkle" size={15} stroke={2.1} /></span>
     <span class="q">{title ?? question}</span>
@@ -273,23 +418,32 @@
     <div class="shimmer" aria-label="Thinking">
       <span style="width:92%"></span><span style="width:76%"></span><span style="width:54%"></span>
     </div>
+  {:else if useSummary}
+    <div class="answer selectable" aria-live="polite" in:fadeIn={{ duration: 220 }}>
+      {@html md(summary)}
+      <p class="src">
+        <Icon name="check-circle" size={12} stroke={2.2} />
+        {edited ? 'Summary of the steps you kept' : 'Written from the steps below so it matches the preview'}
+      </p>
+    </div>
   {:else}
     <div class="answer selectable" class:typing={!tw.done} aria-live="polite">{@html md(tw.shown)}</div>
   {/if}
 
   {#if ready && actions.length}
     {#if diff.length}
-      <LayoutDiff rows={diff} {spaces} />
+      <LayoutDiff rows={diff} {spaces} {displays} />
     {/if}
     <ul class="list" aria-label="Proposed steps">
       {#each actions as a, i (a.id)}
         {@const st = status[a.id]}
         {@const v = verb(a)}
         {@const ic = appIcon(a)}
+        {@const proc = procOf(a)}
         <li style="animation-delay:{i * 40}ms">
           <button class="item" class:off={skip[a.id]} role="checkbox" aria-checked={!skip[a.id]} aria-disabled={phase !== 'review'} onclick={() => toggle(a)}>
             <span class="ico">
-              {#if ic}<img src={ic} alt="" />{:else}<span class="ph"><Icon name={VERB[v].icon} size={15} stroke={2} /></span>{/if}
+              {#if proc}<ProcTile name={proc} />{:else if ic}<img src={ic} alt="" />{:else}<span class="ph"><Icon name={VERB[v].icon} size={15} stroke={2} /></span>{/if}
             </span>
             <span class="tx">
               <span class="t">{a.title}</span>
@@ -481,9 +635,30 @@
     color: var(--bad);
   }
   .tag.open,
-  .tag.move {
+  .tag.move,
+  .tag.show {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+  .tag.pause {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    color: var(--warn);
+  }
+  :global([data-theme='light']) .tag.pause {
+    color: color-mix(in srgb, var(--warn) 70%, #000);
+  }
+  .src {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  /* Reduce Motion: the card and its rows fade in instead of rising */
+  .plan.rm,
+  .plan.rm .list li {
+    animation-name: ao-fade-in;
   }
   .ck {
     width: 22px;

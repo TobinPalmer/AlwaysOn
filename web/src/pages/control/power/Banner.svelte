@@ -9,7 +9,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { timeOfDay } from '$lib/core/format';
-  import { OPS, bigClock, dayWord, type PowerScheduledX, type WakeInfo } from '../power';
+  import { OPS, bigClock, dayWord, relParts, type PowerScheduledX, type WakeInfo } from '../power';
 
   interface Props {
     sched: PowerScheduledX;
@@ -28,6 +28,11 @@
   // real agents report the original delay (`delay_s`); older ones only `in_s` (time left when published)
   const total = $derived(Math.max(1, sched.delay_s ?? sched.in_s, remain));
   const tone = $derived(meta.danger ? 'var(--bad)' : meta.tone === 'cool' ? 'var(--cool)' : 'var(--accent)');
+  /** the countdown carries the relative part, so the headline is just the clock time — "tomorrow" only past a night / beyond 6 h */
+  const headline = $derived.by(() => {
+    const p = relParts(sched.at_ms, now);
+    return p.sep === ' · ' ? `${meta.label} at ${p.time}`.replace(' at tomorrow ', ' tomorrow at ') : `${meta.label} ${p.lead} at ${p.time}`;
+  });
   const after = $derived.by(() => {
     const bits: string[] = [];
     if (sched.require_idle_s) bits.push('waits until you’re away');
@@ -42,7 +47,7 @@
     <span class="ic"><Icon name={meta.icon} size={24} stroke={2.1} /></span>
   </Ring>
   <div class="body" aria-live="off">
-    <span class="k">{meta.label} {dayWord(sched.at_ms, now)} at {timeOfDay(sched.at_ms)}</span>
+    <span class="k">{headline}</span>
     <span class="t metric" role="timer" aria-label="{bigClock(remain)} left">{bigClock(remain)}</span>
     {#if after}<span class="a">{after}</span>{/if}
   </div>

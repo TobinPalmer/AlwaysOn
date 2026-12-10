@@ -15,8 +15,8 @@
   import Thumb from './Thumb.svelte';
   import AppVolume from './AppVolume.svelte';
   import type { Display } from './displays.svelte.js';
-  import { cleanTitle, unsaved } from './WindowRow.svelte';
-  import { iconSrc, plural } from './util';
+  import { unsaved } from './WindowRow.svelte';
+  import { bareTitle, iconSrc, plural } from './util';
 
   interface Props {
     w: WindowInfo | null;
@@ -45,6 +45,12 @@
   });
   const cur = $derived(w ? (windows.find((x) => x.id === w.id) ?? w) : last);
   const onMon = $derived(cur?.workspace ? displays.find((m) => m.workspace === cur.workspace)?.index : undefined);
+  /** a fresh frame has arrived; until then the last cached one shows under a shimmer */
+  let live = $state(false);
+  $effect(() => {
+    void cur?.id;
+    live = false;
+  });
   const appsOn = (name: string) => [...new Set(windows.filter((x) => x.workspace === name).map((x) => x.app))];
 
   type Act = { icon: IconName; label: string; run: () => void; tone?: 'bad' };
@@ -65,8 +71,9 @@
     <div class="pv">
       {#if section === 'preview'}
         <div class="shot">
-          <Thumb id={cur.id} icon={iconSrc(cur.icon_url, 128)} minimized={cur.minimized} w={720} every={2000} r="12px" />
-          {#if cur.minimized}<span class="minbadge"><Icon name="minimize" size={13} stroke={2.4} /> Minimized</span>{/if}
+          <Thumb id={cur.id} icon={iconSrc(cur.icon_url, 128)} minimized={cur.minimized} w={720} every={2000} r="12px" eager connecting bind:live />
+          {#if cur.minimized}<span class="minbadge"><Icon name="minimize" size={13} stroke={2.4} /> Minimized</span>
+          {:else if !live}<span class="minbadge conn" role="status"><i aria-hidden="true"></i> Connecting…</span>{/if}
           {#if onlive}
             <Pressable class="livebtn" label="Live View of {onMon != null ? `Display ${onMon + 1}` : 'the screen'}" haptic="tick" onclick={() => onlive(cur)}>
               <i aria-hidden="true"></i> Live View
@@ -75,7 +82,7 @@
         </div>
         <p class="ttl">
           {#if unsaved(cur.title)}<span class="ed">Edited</span>{/if}
-          {cleanTitle(cur.title) || cur.app}
+          {bareTitle(cur.title, cur.app)}
         </p>
         <div class="acts">
           {#each acts as a (a.label)}
@@ -157,6 +164,13 @@
     font-weight: var(--w-semibold);
     -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
+  }
+  .minbadge.conn i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: ao-pulse 1.2s ease-in-out infinite;
   }
   .shot :global(.livebtn) {
     position: absolute !important;

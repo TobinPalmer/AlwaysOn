@@ -14,7 +14,7 @@
     app: string;
     icon: string;
     minimized: boolean;
-    mark?: 'close' | 'out' | 'new' | 'min';
+    mark?: 'close' | 'out' | 'new' | 'min' | 'up';
   }
   export interface DiffRow {
     ws: string;
@@ -47,6 +47,13 @@
         st.ws = String(a.args.workspace);
         if (w.workspace) touched.add(w.workspace);
         touched.add(st.ws);
+      } else if ((a.action === 'windows.focus' || a.action === 'windows.restore') && w && st) {
+        // bring up: no longer minimized, and its workspace gets focus (until a later switch)
+        st.minimized = false;
+        if (st.ws) {
+          touched.add(st.ws);
+          focusAfter = st.ws;
+        }
       } else if (a.action === 'apps.launch') {
         const name = String(a.args?.name ?? apps?.find((x) => x.id === a.args?.id)?.name ?? a.title.replace(/^Open\s+/, ''));
         const ws = String(a.args?.workspace ?? focused ?? '');
@@ -77,7 +84,7 @@
           })
           .map((w) => {
             const st = after.get(w.id)!;
-            return { key: `w${w.id}`, app: w.app, icon: w.icon_url, minimized: st.minimized, mark: w.workspace !== ws ? 'new' : st.minimized && !w.minimized ? 'min' : undefined };
+            return { key: `w${w.id}`, app: w.app, icon: w.icon_url, minimized: st.minimized, mark: w.workspace !== ws ? 'new' : st.minimized && !w.minimized ? 'min' : !st.minimized && w.minimized ? 'up' : undefined };
           });
         for (const [i, l] of launches.entries()) if (l.ws === ws) aft.push({ key: `l${i}`, app: l.name, icon: appIcon(l.name), minimized: false, mark: 'new' });
         return { ws, before, after: aft, focusBefore: ws === focused, focusAfter: ws === focusAfter };
@@ -86,14 +93,20 @@
 </script>
 
 <script lang="ts">
+  import { flip } from 'svelte/animate';
   import Icon from '$lib/ui/Icon.svelte';
   import { iconSrc, shortApp } from './util';
+  import { flipMs, tileIn, tileOut } from './transitions';
+  import type { Display } from './displays.svelte.js';
 
   interface Props {
     rows: DiffRow[];
     spaces: GlazeWorkspace[] | null;
+    /** the PC's displays: each row says which display shows that workspace */
+    displays?: Display[];
   }
-  let { rows, spaces }: Props = $props();
+  let { rows, spaces, displays = [] }: Props = $props();
+  const dispOf = (ws: string) => (displays.length > 1 ? displays.find((d) => d.workspace === ws)?.index : undefined);
 </script>
 
 {#snippet screen(tiles: DiffTile[], focus: boolean, side: 'before' | 'after')}
@@ -105,7 +118,7 @@
         <span class="empty">Empty</span>
       {:else}
         {#each up as t (t.key)}
-          <span class="tile {t.mark ?? ''}" title={shortApp(t.app)}>
+          <span class="tile {t.mark ?? ''}" title={shortApp(t.app)} in:tileIn out:tileOut animate:flip={{ duration: flipMs(260) }}>
             {#if t.icon}<img src={iconSrc(t.icon, 48)} alt="" />{:else}<Icon name="apps" size={13} stroke={2} />{/if}
             {#if t.mark === 'close'}<i class="mk bad"><Icon name="minus" size={8} stroke={3.4} /></i>{:else if t.mark === 'new' && side === 'after'}<i class="mk add"><Icon name="plus" size={8} stroke={3.4} /></i>{/if}
           </span>
@@ -114,7 +127,7 @@
     </span>
     <span class="shelf" aria-hidden={!down.length}>
       {#each down as t (t.key)}
-        <span class="mini {t.mark ?? ''}"><img src={iconSrc(t.icon, 32)} alt="" /></span>
+        <span class="mini {t.mark ?? ''}" in:tileIn out:tileOut animate:flip={{ duration: flipMs(260) }}><img src={iconSrc(t.icon, 32)} alt="" /></span>
       {/each}
     </span>
   </span>
@@ -128,6 +141,7 @@
       <span class="ws">
         <b class="num">{r.ws}</b>
         <span class="nm">{spaces?.find((s) => s.name === r.ws)?.display_name ?? ''}</span>
+        {#if dispOf(r.ws) != null}<span class="dp">Display {dispOf(r.ws)! + 1}</span>{/if}
       </span>
       {@render screen(r.before, r.focusBefore, 'before')}
       <span class="arrow" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.6} /></span>
@@ -181,12 +195,17 @@
     font-weight: var(--w-bold);
     color: var(--label);
   }
-  .ws .nm {
+  .ws .nm,
+  .ws .dp {
     font-size: 10px;
     color: var(--label-3);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .ws .dp {
+    color: var(--label-2);
+    font-weight: var(--w-medium);
   }
   .col {
     display: flex;
@@ -195,6 +214,7 @@
     min-width: 0;
   }
   .scr {
+    position: relative;
     aspect-ratio: 16 / 9;
     display: flex;
     gap: 2px;
@@ -236,7 +256,8 @@
   .tile.out {
     opacity: 0.4;
   }
-  .tile.new {
+  .tile.new,
+  .tile.up {
     background: color-mix(in srgb, var(--accent) 20%, transparent);
     box-shadow: inset 0 0 0 1px var(--accent);
   }
@@ -259,6 +280,7 @@
     color: var(--on-accent);
   }
   .shelf {
+    position: relative;
     display: flex;
     gap: 3px;
     min-height: 12px;

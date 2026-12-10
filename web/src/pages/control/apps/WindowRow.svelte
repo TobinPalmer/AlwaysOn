@@ -17,6 +17,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
+  import { settings } from '$lib/core/settings.svelte.js';
   import Thumb from './Thumb.svelte';
   import { iconSrc } from './util';
 
@@ -49,6 +50,7 @@
   let dragging = $state(false);
   let armed = $state(false);
   let flying = $state(false);
+  let fading = $state(false);
   $effect(() => {
     if (!dragging && !flying) x = open ? -ACT : 0;
   });
@@ -122,12 +124,15 @@
   }
   function fullClose() {
     flying = true;
-    x = -width - 24;
+    // Reduce Motion: the row fades out in place instead of flying off to the left
+    if (settings.reducedMotion) fading = true;
+    else x = -width - 24;
     setTimeout(() => {
       onclose();
       // still here (save prompt / failure): slide back
       setTimeout(() => {
         flying = false;
+        fading = false;
         x = 0;
         onopenchange(false);
       }, 120);
@@ -198,7 +203,7 @@
 </script>
 
 <ContextMenu items={menu} title={w.app}>
-  <div class="swipe" class:busy class:lifted bind:this={host}>
+  <div class="swipe" class:busy class:lifted class:rm={settings.reducedMotion} class:revealed={open || dragging || x < 0} bind:this={host}>
     <div class="act" class:dragging style="width:{W}px" aria-hidden={!open}>
       <button
         class="b close"
@@ -232,6 +237,7 @@
     <div
       class="front"
       class:dragging
+      class:fading
       style="transform:translate3d({x}px,0,0)"
       role="button"
       tabindex="0"
@@ -378,6 +384,40 @@
   .front:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
+  }
+  /* Reduce Motion: no sliding or springing; the actions cross-fade in and a full-swipe close
+     fades the row instead of flying it off (the finger-driven drag itself still tracks) */
+  .rm,
+  .rm .act,
+  .rm .close .lbl,
+  .rm .mini {
+    transition: opacity 160ms var(--ease-out);
+  }
+  .rm .act {
+    opacity: 0;
+  }
+  .rm.revealed .act {
+    opacity: 1;
+  }
+  .rm .mini.gone {
+    transform: none;
+    opacity: 0;
+  }
+  .rm .front {
+    transition:
+      opacity 180ms var(--ease-out),
+      background-color 250ms;
+  }
+  .rm .front:active:not(.dragging) {
+    transition:
+      opacity 180ms var(--ease-out),
+      background-color 0ms;
+  }
+  .rm .front.dragging {
+    transition: none;
+  }
+  .front.fading {
+    opacity: 0;
   }
   .tw {
     position: relative;

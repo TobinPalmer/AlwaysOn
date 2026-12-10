@@ -17,6 +17,9 @@ export interface WatchSample {
   cpu: number | null;
   gpu: number | null;
   hotspot: number | null;
+  /** live fan speeds (for the actual-vs-predicted noise readout) */
+  cpu_rpm?: number | null;
+  gpu_rpm?: number | null;
 }
 
 export interface Stored {
@@ -33,6 +36,10 @@ export interface Stored {
   last?: WatchSample;
   reverted?: { sensor: string; temp: number; limit: number; at: number };
   finished?: boolean;
+  /** predicted noise change in dB per fan at steady state (from the designer) */
+  noise?: Partial<Record<FanId, number | null>>;
+  /** temperature trace: [seconds since start, cpu °C, gpu °C] every sample (≤ ~300) */
+  trace?: [number, number | null, number | null][];
 }
 
 /** Writes curves for the watched mode; resolves false on failure. */
@@ -72,7 +79,7 @@ export class PerfWatch {
     return this.s ? Math.min(1, (this.now - this.s.start) / WATCH_MS) : 0;
   }
 
-  start(mode: string, curves: Partial<Record<FanId, CurvePoint[]>>, before: Partial<Record<FanId, CurvePoint[] | null>>, predicted: Partial<Record<FanId, number | null>>) {
+  start(mode: string, curves: Partial<Record<FanId, CurvePoint[]>>, before: Partial<Record<FanId, CurvePoint[] | null>>, predicted: Partial<Record<FanId, number | null>>, noise?: Partial<Record<FanId, number | null>>) {
     const c: Partial<Record<FanId, Pair[]>> = {};
     const b: Partial<Record<FanId, Pair[]>> = {};
     for (const k of Object.keys(curves) as FanId[]) {
@@ -80,7 +87,7 @@ export class PerfWatch {
       c[k] = toPairs(curves[k]!);
       if (before[k]) b[k] = toPairs(before[k]!);
     }
-    this.s = { start: Date.now(), mode, curves: c, before: b, predicted, max: { cpu: 0, gpu: 0 }, hotspotMax: 0 };
+    this.s = { start: Date.now(), mode, curves: c, before: b, predicted, noise, max: { cpu: 0, gpu: 0 }, hotspotMax: 0, trace: [] };
     this.#streak = {};
     this.#save();
     this.#tick();
@@ -103,6 +110,8 @@ export class PerfWatch {
     if (mode && mode !== s.mode) return this.stop(); // mode changed → the watched curve isn't active
     this.now = Date.now();
     s.last = x;
+    const r1 = (v: number | null) => (v == null ? null : Math.round(v * 10) / 10);
+    s.trace = [...(s.trace ?? []), [Math.round((this.now - s.start) / 1000), r1(x.cpu), r1(x.gpu)] as [number, number | null, number | null]].slice(-320);
     if (x.cpu != null) s.max.cpu = Math.max(s.max.cpu, Math.round(x.cpu));
     if (x.gpu != null) s.max.gpu = Math.max(s.max.gpu, Math.round(x.gpu));
     if (x.hotspot != null) s.hotspotMax = Math.max(s.hotspotMax, Math.round(x.hotspot));
@@ -153,6 +162,22 @@ export class PerfWatch {
     }
   }
 
+  /** One-tap revert by the user: put the curves from before the change back and end the watch. */
+  async revertNow() {
+    const s = this.s;
+    if (!s || this.busy) return false;
+    const back: Partial<Record<FanId, CurvePoint[]>> = {};
+    for (const k of Object.keys(s.before) as FanId[]) if (s.before[k]) back[k] = fromPairs(s.before[k]!);
+    this.busy = true;
+    try {
+      if (Object.keys(back).length && !(await this.#apply(back))) return false;
+    } finally {
+      this.busy = false;
+    }
+    this.stop();
+    return true;
+  }
+
   /** Re-apply the curve the watch reverted (user override) and watch again. */
   async reapply() {
     const s = this.s;
@@ -169,7 +194,7 @@ export class PerfWatch {
     for (const k of Object.keys(s.before) as FanId[]) if (s.before[k]) before[k] = fromPairs(s.before[k]!);
     // allow 4° more this time: the user chose to keep it
     const pred = Object.fromEntries(Object.entries(s.predicted).map(([k, v]) => [k, v != null ? v + 4 : v]));
-    this.start(s.mode, c, before, pred);
+    this.start(s.mode, c, before, pred, s.noise);
     return true;
   }
 

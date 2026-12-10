@@ -20,10 +20,11 @@
   import type { IconName } from '$lib/ui/icons';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { Monitor, MouseButton, ScreenServerMsg } from '$lib/types/desktop';
   import { StreamClient } from '../../media/stream.svelte.js';
   import { usePageVisible } from '../../media/visible.svelte.js';
-  import { GESTURES, type InputLink, type InputPrefs } from '../inputLink.svelte.js';
+  import { GESTURES, monitorName, type InputLink, type InputPrefs } from '../inputLink.svelte.js';
 
   interface Props {
     link: InputLink | null;
@@ -31,13 +32,16 @@
     monitor?: Monitor;
     /** keyboard open: shrink to a strip so typing and pointing fit together */
     compact?: boolean;
+    /** a little shorter (Gemini mode: room for the command field, chips and their explainer) */
+    short?: boolean;
     /** the agent can stream / capture the screen (direct mode picture) */
     canStream?: boolean;
     canShot?: boolean;
     /** id of the element describing the connection state (aria-describedby) */
     describedby?: string;
   }
-  let { link, prefs, monitor, compact = false, canStream = true, canShot = true, describedby }: Props = $props();
+  let { link, prefs, monitor, compact = false, short = false, canStream = true, canShot = true, describedby }: Props = $props();
+  const screenName = $derived(monitorName(monitor?.name, 'the display'));
 
   const direct = $derived(prefs.mode === 'direct');
   /** trackpad mode can show the PC's screen as a dimmed backdrop (pref), hidden while typing */
@@ -173,7 +177,30 @@
     releaseCtrl();
     clearTimeout(holdTimer);
     clearTimeout(hudTimer);
+    for (const t of ripTimers) clearTimeout(t);
   });
+
+  // ------------------------------------------------------------------ touch feedback
+  // Finger dots follow each touch; when a tap becomes a click on the PC a ripple spreads from where it
+  // landed (two rings for a right / middle click), and a lifted finger's dot fades instead of vanishing.
+  // transform + opacity only; none of it under reduced motion (the dots alone still show the touch).
+  type RipKind = 'tap' | 'right' | 'lift';
+  let ripples = $state<{ id: number; x: number; y: number; kind: RipKind }[]>([]);
+  let ripId = 0;
+  const ripTimers = new Set<ReturnType<typeof setTimeout>>();
+  function ripple(x: number, y: number, kind: RipKind) {
+    if (settings.reducedMotion) return;
+    const id = ++ripId;
+    ripples = [...ripples.slice(-5), { id, x, y, kind }];
+    const t = setTimeout(
+      () => {
+        ripTimers.delete(t);
+        ripples = ripples.filter((r) => r.id !== id);
+      },
+      kind === 'lift' ? 260 : 720,
+    );
+    ripTimers.add(t);
+  }
 
   // ------------------------------------------------------------------ HUD
   let hud = $state<{ label: string; icon: IconName; n: number } | null>(null);
@@ -218,6 +245,8 @@
     cl: { x: number; y: number };
     fired: boolean;
     zoomDir: number;
+    /** where each finger lifted (the ripple for a multi-finger tap sits at their centre) */
+    lifts: { x: number; y: number }[];
   }
   const pts = new Map<number, Pt>();
   let g: G | null = null;
@@ -267,7 +296,7 @@
     dots = [...dots, { id: e.pointerId, ...l }];
 
     if (pts.size === 1) {
-      g = { t0: now, max: 1, moved: false, drag: false, down: false, rc: false, at: null, kind: 'none', d0: 0, dl: 0, c0: l, cl: l, fired: false, zoomDir: 0 };
+      g = { t0: now, max: 1, moved: false, drag: false, down: false, rc: false, at: null, kind: 'none', d0: 0, dl: 0, c0: l, cl: l, fired: false, zoomDir: 0, lifts: [] };
       if (direct) {
         g.at = toScreen(l.x, l.y);
         if (g.at) link.moveTo(g.at.x, g.at.y);
@@ -283,6 +312,8 @@
         } else if (g.at) {
           g.rc = true;
           click('right', g.at);
+          const p = pts.values().next().value;
+          if (p) ripple(p.x, p.y, 'right');
           showHud('Right-click', 'cursor', 700);
           haptic('medium');
         }
@@ -410,8 +441,10 @@
   }
 
   function pup(e: PointerEvent) {
-    if (!pts.delete(e.pointerId)) return;
+    const lp = pts.get(e.pointerId);
+    if (!lp || !pts.delete(e.pointerId)) return;
     dots = dots.filter((d) => d.id !== e.pointerId);
+    g?.lifts.push({ x: lp.x, y: lp.y });
     if (g?.kind === 'pinch' && pts.size < 2) {
       releaseCtrl();
       if (direct && z < 1.04) resetView();
@@ -421,19 +454,27 @@
       g.c0 = g.cl = centroid();
       g.d0 = g.dl = spread();
     }
-    if (pts.size || !g || !link) return;
+    if (pts.size || !g || !link) {
+      if (lp && g?.moved) ripple(lp.x, lp.y, 'lift');
+      return;
+    }
     clearTimeout(holdTimer);
     const gg = g;
     g = null;
     dragging = false;
+    const at = gg.lifts.reduce((a, p) => ({ x: a.x + p.x / gg.lifts.length, y: a.y + p.y / gg.lifts.length }), { x: 0, y: 0 });
     if (gg.drag || gg.down) {
       link.send({ type: 'up', button: 'left', ...(gg.down && gg.at ? gg.at : {}) });
+      ripple(lp.x, lp.y, 'lift');
       haptic('light');
       return;
     }
     if (gg.rc || gg.fired) return;
     const quick = performance.now() - gg.t0 < (gg.max > 1 ? TAP_MS + 100 : TAP_MS);
-    if (gg.moved || !quick || e.type === 'pointercancel') return;
+    if (gg.moved || !quick || e.type === 'pointercancel') {
+      if (gg.moved) ripple(lp.x, lp.y, 'lift');
+      return;
+    }
     if (gg.max >= 4) {
       if (prefs.gestures) gesture('tap4');
       return;
@@ -441,10 +482,12 @@
     if (gg.max === 1) {
       if (direct ? !gg.at : !prefs.tapToClick) return;
       click('left', direct ? gg.at : undefined);
+      ripple(at.x, at.y, 'tap');
       haptic('light');
       return;
     }
     click(gg.max === 2 ? 'right' : 'middle', direct ? gg.at : undefined);
+    ripple(at.x, at.y, 'right');
     haptic('medium');
   }
 
@@ -459,9 +502,11 @@
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       click('left');
+      ripple(W / 2, H / 2, 'tap');
     } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault();
       click('right');
+      ripple(W / 2, H / 2, 'right');
     }
   }
 
@@ -479,6 +524,7 @@
   class="pad"
   class:direct
   class:compact
+  class:short
   class:dragging
   class:backdrop
   style:--fit-h={fitH ? `${fitH}px` : undefined}
@@ -487,7 +533,7 @@
   bind:clientHeight={H}
   role="application"
   aria-roledescription="trackpad"
-  aria-label={direct ? `Direct touch: ${monitor?.name ?? 'PC screen'}` : 'Trackpad'}
+  aria-label={direct ? `Direct touch: ${monitor ? screenName : 'PC screen'}` : 'Trackpad'}
   aria-describedby={describedby}
   tabindex="0"
   onpointerdown={pdown}
@@ -514,7 +560,7 @@
       <div class="veil" aria-hidden={pictureState === 'loading'}>
         {#if pictureState === 'loading'}
           <Spinner size={22} />
-          <span>Connecting to {monitor?.name ?? 'the display'}…</span>
+          <span>Connecting to {screenName}…</span>
         {:else if pictureState === 'error'}
           <Icon name="screen" size={26} />
           <span>{capErr ?? 'The screen picture isn’t available.'}<br />Touches still land on the PC.</span>
@@ -582,6 +628,12 @@
     {/key}
   </div>
 
+  {#each ripples as r (r.id)}
+    <span class="rip {r.kind}" style:transform="translate3d({r.x}px, {r.y}px, 0)" aria-hidden="true">
+      <i></i>
+      {#if r.kind === 'right'}<i class="late"></i>{/if}
+    </span>
+  {/each}
   {#each dots as d (d.id)}
     <i class="dot" style:transform="translate3d({d.x}px, {d.y}px, 0)" aria-hidden="true"></i>
   {/each}
@@ -614,8 +666,14 @@
   .pad.compact {
     height: 132px;
   }
+  .pad.short:not(.compact) {
+    height: clamp(220px, 40dvh, 460px);
+  }
   .pad.direct:not(.compact) {
     height: min(clamp(260px, 46dvh, 520px), var(--fit-h, 100vh));
+  }
+  .pad.direct.short:not(.compact) {
+    height: min(clamp(220px, 40dvh, 460px), var(--fit-h, 100vh));
   }
   /* trackpad over a dimmed live view of the PC */
   .bd {
@@ -854,13 +912,80 @@
     box-shadow: inset 0 0 0 1.5px var(--accent);
     pointer-events: none;
     will-change: transform;
-    animation: touch var(--dur-fast) var(--ease-out);
+    animation: touch var(--dur-spring-snappy) var(--spring-snappy);
   }
   @keyframes touch {
     from {
       opacity: 0;
       scale: 0.5;
     }
+  }
+  /* tap → click ripple, right/middle click (two rings), lifted finger fading out */
+  .rip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+  }
+  .rip i {
+    position: absolute;
+    left: -22px;
+    top: -22px;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+  .rip.tap i {
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
+    box-shadow: inset 0 0 0 2px var(--accent);
+    animation: rip 620ms var(--ease-out) both;
+  }
+  .rip.right i {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    animation: rip 620ms var(--ease-out) both;
+  }
+  .rip.right i.late {
+    animation-delay: 110ms;
+  }
+  .rip.lift i {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+    animation: lift 240ms var(--ease-out) both;
+  }
+  @keyframes rip {
+    0% {
+      opacity: 0.95;
+      transform: scale(0.55);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(2.3);
+    }
+  }
+  @keyframes lift {
+    0% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.3);
+    }
+  }
+  .pad.direct .rip.tap i {
+    background: rgb(255 255 255 / 0.22);
+    box-shadow:
+      inset 0 0 0 2px #fff,
+      0 0 0 1px rgb(0 0 0 / 0.25);
+  }
+  .pad.direct .rip.right i {
+    box-shadow:
+      inset 0 0 0 2px #fff,
+      0 0 0 1px rgb(0 0 0 / 0.25);
   }
   @keyframes pop {
     from {
@@ -877,6 +1002,23 @@
   :global([data-motion='reduce']) .stage {
     transition: none;
     animation: none;
+  }
+  :global([data-motion='reduce']) .rip {
+    display: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hint,
+    .dot,
+    .badge,
+    .link-chip,
+    .zoom,
+    .stage {
+      transition: none;
+      animation: none;
+    }
+    .rip {
+      display: none;
+    }
   }
   :global([data-motion='reduce']) .hud {
     animation: hud-fade 900ms linear both;

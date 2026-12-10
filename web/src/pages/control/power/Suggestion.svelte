@@ -12,7 +12,8 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { ask } from '$lib/core/ai';
-  import { hm, nextAt, dayWord, type Signal } from '../power';
+  import { haptic } from '$lib/core/haptics';
+  import { hm, nextAt, dayWord, relParts, type Signal } from '../power';
 
   interface Props {
     signals: Signal[];
@@ -27,6 +28,7 @@
   let { signals, uptime_s, idle_s, at = 240, busy = false, onaccept, ondismiss }: Props = $props();
 
   const when = $derived(nextAt(at));
+  const rel = $derived(relParts(when));
   const lead = $derived(signals.find((s) => s.applies) ?? signals[0]);
   const count = $derived(signals.filter((s) => s.applies).length);
 
@@ -36,6 +38,7 @@
   let aiErr = $state(false);
   let ctl: AbortController | null = null;
   async function explain() {
+    haptic('light');
     ctl?.abort();
     ctl = new AbortController();
     aiText = '';
@@ -59,7 +62,10 @@
   <p class="txt">
     <b>{lead.title}.</b>
     {#if count > 1}Plus {count - 1} more reason{count === 2 ? '' : 's'} below.{/if}
-    Restart at <b>{hm(at)}</b> {dayWord(when)}, once you’re away?
+    Restart {#if rel.sep === ' · '}at <b>{rel.time}</b> ({rel.lead}){:else}{rel.lead} at <b>{rel.time}</b>{/if}, once you’re away?
+    {#if !aiText && !aiBusy}
+      <button type="button" class="why" onclick={explain}><Icon name="sparkle" size={13} stroke={2.2} />Ask Gemini why</button>
+    {/if}
   </p>
 
   <ul class="sig" aria-label="Signals">
@@ -89,9 +95,6 @@
   <div class="acts">
     <Button variant="filled" size="sm" icon="clock" loading={busy} onclick={() => onaccept(Math.round((when - Date.now()) / 1000))}>Schedule for {hm(at)}</Button>
     <Button variant="plain" size="sm" onclick={ondismiss}>Not Now</Button>
-    {#if !aiText && !aiBusy}
-      <Button variant="plain" size="sm" class="why" onclick={explain}>Ask Gemini Why</Button>
-    {/if}
   </div>
 </Card>
 
@@ -189,7 +192,34 @@
     gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
-  .acts :global(.why) {
-    margin-left: auto;
+  /* inline sparkle link at the end of the reason sentence */
+  .why {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin: 0;
+    padding: 6px 2px;
+    margin-block: -6px;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+    white-space: nowrap;
+    vertical-align: baseline;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .why:active {
+    opacity: 0.5;
+  }
+  .why:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  .why :global(svg) {
+    align-self: center;
   }
 </style>

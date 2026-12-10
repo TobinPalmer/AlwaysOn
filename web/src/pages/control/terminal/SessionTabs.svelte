@@ -12,6 +12,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { SHELLS, dirLabel } from '../term';
+  import { fadeEnd } from './fade';
   import type { Session, Sessions } from './sessions.svelte.js';
   import type { ShellKind } from '$lib/types/extras';
 
@@ -70,7 +71,7 @@
   }
 </script>
 
-<div class="tabs" role="tablist" aria-label="Shell sessions" bind:this={strip}>
+<div class="tabs" role="tablist" aria-label="Shell sessions" bind:this={strip} use:fadeEnd>
   {#each sessions.list as s (s.id)}
     {@const on = s.id === sessions.active?.id}
     <ContextMenu
@@ -125,7 +126,12 @@
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin-r)) 0 calc(-1 * var(--margin));
     padding: 2px var(--margin-r) 2px var(--margin);
-    scroll-padding-inline: var(--margin);
+    scroll-padding-inline: var(--margin) calc(var(--margin-r) + 28px);
+  }
+  /* more tabs off to the right: fade the edge instead of hard-clipping a pill */
+  .tabs:global([data-more]) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
   .tabs::-webkit-scrollbar {
     display: none;

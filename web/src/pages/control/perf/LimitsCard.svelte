@@ -1,7 +1,9 @@
 <!--
   CPU boost + power limits (G-Helper parity), per performance mode, as a grouped list:
     · CPU Boost: a row with a menu; applies at once with Undo.
-    · Power Limits: a disclosure row summarising SPL · sPPT · fPPT. Open it for Quiet / Stock / Max
+    · Power Limits: a disclosure row (summary "50 W sustained · 54/65 W boost" in the subtitle, so the
+      title never truncates). When the applied limits are above stock, a one-line note under it
+      estimates the heat and battery cost, with a one-tap "Back to Stock" (Undo in the toast). Open it for Quiet / Stock / Max
       presets, the four limits (each with a trailing "+N W" badge when above the BIOS default), CPU
       undervolt and GPU clock offsets, and the Stability Guard (auto-revert to Stock after a crash,
       driver reset or WHEA error).
@@ -105,13 +107,60 @@
   const activePreset = $derived(presets.find(matches)?.id ?? null);
   const shownPreset = $derived(presets.find((x) => x.id === activePreset) ?? null);
 
-  // summary for the collapsed row (applied values, not the draft)
+  // summary for the collapsed row (applied values, not the draft). Lives in the subtitle so the
+  // title never has to share its line with the numbers and the badge.
   const summary = $derived.by(() => {
     if (!data) return '';
-    const w = ORDER.map((id) => data!.limits.find((l) => l.id === id)?.value).filter((v) => v != null);
-    return `${w.join(' · ')} W`;
+    const at = (id: LimitId) => data!.limits.find((l) => l.id === id)?.value;
+    const [spl, sppt, fppt] = ORDER.map(at);
+    if (spl == null) return '';
+    const boost = [sppt, fppt].filter((v) => v != null && v !== spl);
+    return boost.length ? `${spl}\u00a0W sustained · ${boost.join('/')}\u00a0W boost` : `${spl}\u00a0W sustained`;
   });
-  const appliedAbove = $derived(!!data && data.limits.some((l) => l.value > l.default));
+  const aboveLimits = $derived(data ? data.limits.filter((l) => l.value > l.default) : []);
+  const appliedAbove = $derived(aboveLimits.length > 0);
+  /** rough cost of running above stock: extra watts → °C under load and battery life lost */
+  const cost = $derived.by(() => {
+    if (!data || !aboveLimits.length) return null;
+    const extra = (id: LimitId) => {
+      const l = aboveLimits.find((x) => x.id === id);
+      return l ? l.value - l.default : 0;
+    };
+    const eS = extra('spl');
+    const eB = Math.max(extra('sppt'), extra('fppt'));
+    const eG = extra('gpu_boost');
+    const base = data.limits.find((l) => l.id === 'spl')?.default ?? 45;
+    const watts = Math.max(eS, eB, eG);
+    const deg = Math.max(1, Math.round(eS * 0.55 + eB * 0.2 + eG * 0.3));
+    const pct = Math.max(2, Math.round((100 * (eS + eB * 0.25 + eG * 0.5)) / (base + 15)));
+    return { watts, deg, pct };
+  });
+  let stocking = $state(false);
+  async function backToStock() {
+    if (!data || !mode || !aboveLimits.length || stocking) return;
+    const m = mode;
+    const body: Record<string, unknown> = { mode: m };
+    const prev: Record<string, unknown> = { mode: m };
+    for (const l of aboveLimits) {
+      body[l.id] = l.default;
+      prev[l.id] = l.value;
+    }
+    stocking = true;
+    try {
+      const r = await api.post<PerfLimits>('/perf/limits', body);
+      if (r && mode === m) data = r;
+      draft = {};
+      haptic('success');
+      toast.undo(`${modeLabel || 'This mode'} is back to stock power limits`, () =>
+        void api.post<PerfLimits>('/perf/limits', prev).then((x) => x && mode === m && (data = x)),
+      );
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      stocking = false;
+    }
+  }
   const tunedApplied = $derived(knobs.some((k) => k.value !== k.default));
 
   function usePreset(pr: LimitPreset) {
@@ -203,12 +252,19 @@
       <ContextMenu bind:this={boostMenu} title="CPU Boost" items={data.cpu_boost_modes.map((b) => ({ label: b === data!.cpu_boost_default ? `${BOOST[b]} (Default)` : BOOST[b], checked: b === data!.cpu_boost, run: () => void setBoost(b) }))}>
         <ListRow title="CPU Boost" icon="cpu" iconTint="accent" value={BOOST[data.cpu_boost]} chevron haptic="light" onclick={() => boostMenu?.show()} />
       </ContextMenu>
-      <ListRow title="Power Limits" icon="bolt" iconTint="warn" value={summary} haptic={false} onclick={toggle}>
+      <ListRow title="Power Limits" subtitle={summary} icon="bolt" iconTint="warn" haptic={false} onclick={toggle}>
         {#snippet accessory()}
           {#if appliedAbove}<Badge tone="warn">Above Stock</Badge>{:else if tunedApplied}<Badge tone="accent">Tuned</Badge>{/if}
           <span class="disc" class:open aria-hidden="true"><Icon name="chevron-down" size={15} stroke={2.4} /></span>
         {/snippet}
       </ListRow>
+      {#if cost && !changed}
+        <div class="cost" role="note">
+          <span class="c-ic" aria-hidden="true"><Icon name="thermometer" size={14} stroke={2.2} /></span>
+          <p>+{cost.watts}&nbsp;W over stock: about {cost.deg}°&nbsp;hotter and {cost.pct}%&nbsp;less battery under load.</p>
+          <Button size="sm" variant="tinted" loading={stocking} onclick={backToStock}>Back to Stock</Button>
+        </div>
+      {/if}
       {#if open}
         <div class="panel">
           {#if presets.length}
@@ -307,6 +363,36 @@
   }
   .disc.open {
     transform: rotate(180deg);
+  }
+  .cost {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-4) var(--sp-3) calc(var(--sp-4) + 41px);
+    margin-top: -2px;
+  }
+  .c-ic {
+    flex: none;
+    align-self: flex-start;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+  }
+  .cost p {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+  }
+  .cost :global(button) {
+    flex: none;
   }
   .panel {
     position: relative;

@@ -14,6 +14,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { iconSrc, tileName } from './util';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     app: App;
@@ -38,7 +39,7 @@
 
 <ContextMenu items={menu} title={app.name}>
   <Pressable class="tile" label={label} haptic={false} onclick={onlaunch}>
-    <span class="ic" class:busy={launch === 'launching'} class:fail={launch === 'timeout'}>
+    <span class="ic" class:busy={launch === 'launching'} class:fail={launch === 'timeout'} class:rm={settings.reducedMotion}>
       {#if !broken}
         <img src={src} alt="" width="58" height="58" loading="lazy" draggable="false" onerror={() => (broken = true)} />
       {:else}
@@ -56,7 +57,7 @@
     </span>
     <span class="nm">{tileName(app.name)}</span>
     {#if note}<span class="note">{note}</span>{/if}
-    <i class="run" class:on={running} role={running ? 'img' : 'presentation'} aria-label={running ? 'running' : undefined}></i>
+    <i class="run" class:on={running} class:rm={settings.reducedMotion} role={running ? 'img' : 'presentation'} aria-label={running ? 'running' : undefined}></i>
   </Pressable>
 </ContextMenu>
 
@@ -210,5 +211,18 @@
   .run.on {
     opacity: 1;
     transform: none;
+  }
+  /* Reduce Motion: no shrink while launching, the running dot and warning badge just fade */
+  .ic.rm,
+  .ic.rm.busy {
+    transform: none;
+    transition: none;
+  }
+  .ic.rm .warn {
+    animation-name: ao-fade-in;
+  }
+  .run.rm {
+    transform: none;
+    transition: opacity var(--dur-ui) var(--ease-out);
   }
 </style>

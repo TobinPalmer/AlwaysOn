@@ -8,6 +8,7 @@
   import type { WindowInfo } from '$lib/types/desktop';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { Display } from './displays.svelte.js';
   import { iconSrc, plural, shortApp } from './util';
 
@@ -36,7 +37,7 @@
   const on = (d: Display) => windows.filter((w) => d.workspace && w.workspace === d.workspace && !w.minimized);
 </script>
 
-<div class="map surface" class:dragging bind:clientWidth={width}>
+<div class="map surface" class:dragging class:rm={settings.reducedMotion} bind:clientWidth={width}>
   <div class="stage" style="width:{box.w}px;height:{box.h}px">
     {#each displays as d (d.index)}
       {@const ws = on(d)}
@@ -185,5 +186,11 @@
   }
   .mon.cur {
     opacity: 0.45;
+  }
+  /* Reduce Motion: press / drop-target states change colour only, no scaling */
+  .rm .mon::before,
+  .rm .mon:active::before,
+  .rm .mon.over::before {
+    transform: none;
   }
 </style>

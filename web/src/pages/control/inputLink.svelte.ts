@@ -213,6 +213,22 @@ export class InputLink {
   }
 }
 
+// ---------------------------------------------------------------------------- display names
+
+/**
+ * Monitors report their EDID name, which is often shouted ("LG ULTRAGEAR", "DELL U2723QE"). Title-case
+ * long all-caps words, keep short brand acronyms and model numbers as they are:
+ * "LG ULTRAGEAR" → "LG Ultragear", "DELL U2723QE" → "Dell U2723QE", "Built-in Display" unchanged.
+ */
+export function monitorName(name: string | undefined, fallback = 'your PC'): string {
+  if (!name?.trim()) return fallback;
+  return name
+    .trim()
+    .split(/(\s+)/)
+    .map((w) => (/^[A-Z]{4,}$/.test(w) ? w[0] + w.slice(1).toLowerCase() : w))
+    .join('');
+}
+
 // ---------------------------------------------------------------------------- keys
 
 export type Mod = 'ctrl' | 'alt' | 'shift' | 'win';
@@ -241,19 +257,30 @@ export type GroupId = 'keys' | 'num' | 'edit' | 'win' | 'media';
 /** F1–F12, shown as a scrolling strip above the navigation keys. */
 export const FKEYS: Shortcut[] = Array.from({ length: 12 }, (_, i) => ({ id: `f${i + 1}`, label: `F${i + 1}`, glyph: `F${i + 1}`, key: `f${i + 1}` }));
 
+/** The navigation block (Ins / Home / PgUp …), shown as a compact row under the F-keys. Glyphs use the
+ *  same title-case abbreviations as every other key cap (Esc, Tab, Del, PgUp …). */
+export const NAVKEYS: Shortcut[] = [
+  { id: 'ins', label: 'Insert', glyph: 'Ins', key: 'insert' },
+  { id: 'home', label: 'Home', glyph: 'Home', key: 'home' },
+  { id: 'end', label: 'End', glyph: 'End', key: 'end' },
+  { id: 'pgup', label: 'Page Up', glyph: 'PgUp', key: 'pageup', repeat: true },
+  { id: 'pgdn', label: 'Page Down', glyph: 'PgDn', key: 'pagedown', repeat: true },
+  { id: 'prtsc', label: 'Print Screen', glyph: 'PrtSc', key: 'printscreen' },
+];
+
 export const SHORTCUT_GROUPS: { id: GroupId; label: string; keys: Shortcut[] }[] = [
   {
     id: 'keys',
     label: 'Keys',
     keys: [
-      { id: 'esc', label: 'Escape', glyph: 'esc', key: 'esc' },
+      { id: 'esc', label: 'Escape', glyph: 'Esc', key: 'esc' },
       { id: 'up', label: 'Up', icon: 'chevron-up', key: 'up', repeat: true },
-      { id: 'tab', label: 'Tab', glyph: 'tab', key: 'tab' },
+      { id: 'tab', label: 'Tab', glyph: 'Tab', key: 'tab' },
       { id: 'left', label: 'Left', icon: 'chevron-left', key: 'left', repeat: true },
       { id: 'down', label: 'Down', icon: 'chevron-down', key: 'down', repeat: true },
       { id: 'right', label: 'Right', icon: 'chevron-right', key: 'right', repeat: true },
       { id: 'bksp', label: 'Backspace', icon: 'backspace', key: 'backspace', repeat: true },
-      { id: 'del', label: 'Delete', glyph: 'del', key: 'delete', repeat: true },
+      { id: 'del', label: 'Delete', glyph: 'Del', key: 'delete', repeat: true },
       { id: 'enter', label: 'Enter', glyph: '↵', key: 'enter' },
     ],
   },

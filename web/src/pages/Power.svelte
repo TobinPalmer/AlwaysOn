@@ -14,6 +14,11 @@
     ?awake=60 | ?awake=until                                      keep awake 60 min / until the download finishes
     ?sheet=schedule | plan | wake | wol | shortcuts               open that sheet (&task=updates&repeat=daily for wake)
 -->
+<script lang="ts" module>
+  /** params objects whose action links already ran (a remount of the same stack entry must not repeat them) */
+  const doneLinks = new WeakSet<object>();
+</script>
+
 <script lang="ts">
   import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
@@ -47,8 +52,9 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
   import { timeOfDay } from '$lib/core/format';
+  import { hrefFor } from '$lib/router/router.svelte.js';
   import {
-    OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, TEMPLATE_EVERY,
+    OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, minOfDay, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, relDur, relParts, relWhen, TEMPLATE_EVERY,
     type OpMeta, type PowerX, type Mode, type Extra, type WhenKind, type PowerJob, type KeepUntil, type WakeTask,
   } from './control/power';
   import type { HistPoint, PerfState, PowerOp, SystemSample, SystemStatic } from '$lib/types/system';
@@ -155,8 +161,9 @@
   let wakeOn = $state(false);
   let wakeMin = $state(7 * 60);
   const CHIPS = [0, 15, 30, 60];
-  const chipLabel = (m: number) => (m === 0 ? 'Now' : m % 60 === 0 ? `${m / 60} hour${m === 60 ? '' : 's'}` : m > 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
-  const confirmChips = $derived(CHIPS.includes(confirmDelay) ? CHIPS : [...CHIPS, confirmDelay].sort((a, b) => a - b));
+  /** compact chip label so Now / 15 m / 30 m / 1 h / More… always fit one row */
+  const chipLabel = (m: number) => (m === 0 ? 'Now' : m < 60 ? `${m} m` : m % 60 === 0 ? `${m / 60} h` : `${Math.floor(m / 60)} h ${m % 60} m`);
+  const customDelay = $derived(!CHIPS.includes(confirmDelay));
 
   async function run(op: PowerOp, extra: Extra = {}) {
     busy = op;
@@ -208,7 +215,7 @@
       adopt(await api.post('/power/' + op, { delay_s: s, ...extra }));
       haptic('success');
       const at = Date.now() + s * 1000;
-      toast[announce ? 'success' : 'show'](`${OPS[op].label} ${dayWord(at)} at ${timeOfDay(at)}${extra.require_idle_s ? ', once you’re away' : ''}`, { icon: 'clock' });
+      toast[announce ? 'success' : 'show'](`${OPS[op].label} ${relWhen(at)}${extra.require_idle_s ? ', once you’re away' : ''}`, { icon: 'clock' });
       confirmOpen = false;
       return true;
     } catch (e) {
@@ -224,6 +231,11 @@
     const at = Date.now() + confirmDelay * 60e3;
     const extra: Extra = sleepy && wakeOn ? { wake_at_ms: nextAt(wakeMin, at) } : {};
     return confirmDelay ? schedule(m.op, confirmDelay * 60, extra) : run(m.op, extra);
+  }
+  /** the restart suggestion: next 4:00 AM, postponed until the user has been away 15 min (same as the Suggestion card) */
+  const SUGGEST_AT = 240;
+  function acceptSuggestion() {
+    return schedule('restart', (nextAt(SUGGEST_AT) - Date.now()) / 1000, { require_idle_s: 900 });
   }
 
   let cancelling = $state(false);
@@ -284,7 +296,7 @@
     try {
       adopt(await api.post('/power/keep-awake', { enabled: true, minutes: until ? undefined : minutes, until: until ?? undefined }));
       haptic('success');
-      toast.success(until ? `Keeping the PC awake until ${jobPhrase(until.title)} finishes` : `Keeping the PC awake for ${chipLabel(minutes as number)}`, { icon: 'sun' });
+      toast.success(until ? `Keeping the PC awake until ${jobPhrase(until.title)} finishes` : `Keeping the PC awake for ${relDur((minutes as number) * 60e3)}`, { icon: 'sun' });
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -309,6 +321,10 @@
       const at = parseHhmm(p.at) ?? undefined;
       const when = WHENS.includes(p.when as WhenKind) ? (p.when as WhenKind) : undefined;
       const mode = MODES.includes(p.mode as Mode) ? (p.mode as Mode) : at != null ? 'at' : when ? 'when' : undefined;
+      // links that *do* something (not just open a sheet) run once per navigation, then leave the URL
+      const fresh = !doneLinks.has(p);
+      doneLinks.add(p);
+      const ran: string[] = [];
       if (p.sheet === 'plan') planOpen = true;
       else if (p.sheet === 'wake') {
         wakePreset = { task: TASKS.includes(p.task as WakeTask) ? (p.task as WakeTask) : undefined, repeat: REPEATS.includes(p.repeat as Repeat) ? (p.repeat as Repeat) : undefined, at };
@@ -316,10 +332,43 @@
       } else if (p.sheet === 'wol') wolOpen = true;
       else if (p.sheet === 'shortcuts') shortcutsOpen = true;
       else if (p.sheet === 'schedule' || (op && SCHEDULABLE.includes(op) && mode)) openSchedule({ op, mode: mode ?? 'timer', minutes, at, when });
-      else if (op) openConfirm(op, minutes);
-      if (p.awake) keepAwake(p.awake === 'until' ? 'until' : Math.max(5, Math.min(1440, Number(p.awake) || 60)));
+      else if (op && (OPS[op].instant || (p.run === '1' && !OPS[op].danger && !minutes))) {
+        // harmless ops (lock, display off; sleep/hibernate with &run=1) run straight from Siri / a shortcut
+        if (fresh) run(op);
+        ran.push('op', 'run');
+      } else if (op) openConfirm(op, minutes);
+      if (p.awake) {
+        if (fresh) keepAwake(p.awake === 'until' ? 'until' : Math.max(5, Math.min(1440, Number(p.awake) || 60)));
+        ran.push('awake');
+      }
+      const wakeMin = parseHhmm(p.wake);
+      if (wakeMin != null) {
+        if (fresh) wakeAtLink(wakeMin);
+        ran.push('wake');
+      }
+      if (ran.length) {
+        const rest = Object.fromEntries(Object.entries(p).filter(([k]) => !ran.includes(k)));
+        history.replaceState(history.state, '', hrefFor('power', rest));
+      }
     });
   });
+
+  /** ?wake=07:00 — arm the wake timer for the next 7:00 (POST /power/wake-timer, gap) and confirm with a toast */
+  async function wakeAtLink(min: number) {
+    const at_ms = nextAt(min);
+    if (wake && !wake.timers_allowed) {
+      haptic('warning');
+      return toast.show('Wake timers are off in this power plan', { icon: 'sunrise', action: { label: 'Wake-on-LAN', run: () => (wolOpen = true) } });
+    }
+    try {
+      adopt(await api.post('/power/wake-timer', { at_ms }));
+      haptic('success');
+      toast.success(`Wake timer set — wakes ${relWhen(at_ms)}`, { icon: 'sunrise', action: { label: 'Change', run: () => ((wakePreset = { at: min }), (wakeTimerOpen = true)) } });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
+  }
 
   // ------------------------------------------------------------------ automations (power schedules + wakes)
   let overrides = $state<Record<string, Automation>>({});
@@ -347,6 +396,8 @@
   const SNOOZE = 'ao.power.restart-snooze';
   let snoozed = $state(Number(globalThis.localStorage?.getItem(SNOOZE) ?? 0) > Date.now());
   const showSugg = $derived(can('restart') && !!st && !sched && !nightly && !snoozed && signals.some((s) => s.applies));
+  /** the op sheet offers the suggested 4:00 AM restart as a chip whenever a restart is suggested or pending (even if the card is snoozed) */
+  const suggestRestart = $derived(can('restart') && !!st && sched?.action !== 'restart' && !nightly && (signals.some((s) => s.applies) || !!st.reboot?.pending));
   function snooze() {
     haptic('light');
     snoozed = true;
@@ -362,8 +413,8 @@
   const p = $derived(perf.value);
   function subFor(m: OpMeta): string {
     if (sched?.action === m.op) return `In ${bigClock(remain)}`;
-    if (m.op === 'sleep' && wake?.timer) return `Wakes ${dayWord(wake.timer.at_ms)} ${timeOfDay(wake.timer.at_ms)}`;
-    if (m.op === 'shutdown' && wake?.wol.armed) return 'Wake-on-LAN ready';
+    if (m.op === 'sleep' && wake?.timer) return `Wakes ${hm(minOfDay(wake.timer.at_ms))}`;
+    if (m.op === 'shutdown' && wake?.wol.armed) return 'Remote wake on';
     if (m.op === 'restart' && (st?.reboot?.pending || winup)) return 'Finishes updates';
     return m.blurb;
   }
@@ -385,7 +436,7 @@
         {#if woke}<span><Icon name="sunrise" size={13} stroke={2.2} />Woke by {WAKE_LABEL[woke.source]}</span>{/if}
       </p>
     {:else if !loadErr}
-      <p class="meta" aria-hidden="true"><Skeleton w={220} h={13} delay={0} /></p>
+      <p class="meta sk" aria-hidden="true"><Skeleton w={220} h={13} delay={0} /></p>
     {/if}
   {/snippet}
 
@@ -408,7 +459,7 @@
       {/if}
 
       {#if showSugg}
-        <Suggestion {signals} uptime_s={uptime} idle_s={system.value?.idle_s ?? null} busy={busy === 'restart'} onaccept={(d) => schedule('restart', d, { require_idle_s: 900 })} ondismiss={snooze} />
+        <Suggestion {signals} uptime_s={uptime} idle_s={system.value?.idle_s ?? null} at={SUGGEST_AT} busy={busy === 'restart'} onaccept={acceptSuggestion} ondismiss={snooze} />
       {/if}
 
       <div class="tiles" role="group" aria-label="Power actions">
@@ -456,7 +507,7 @@
       <PowerMode perf={p ?? null} bind:planOpen />
 
       <ListGroup>
-        <ListRow title="Add to Siri & Shortcuts" subtitle="Lock, restart in 30 min or keep awake by voice" icon="shortcut" iconTint="accent" chevron onclick={() => (shortcutsOpen = true)} />
+        <ListRow title="Add to Siri & Shortcuts" subtitle="Lock, restart or sleep by voice" icon="shortcut" iconTint="accent" chevron onclick={() => (shortcutsOpen = true)} />
         {#if can('logout')}
           <ListRow title="Sign Out…" subtitle="End the Windows session" icon="sign-out" iconTint="warn" chevron onclick={() => openConfirm('logout')} />
         {/if}
@@ -486,15 +537,22 @@
           <p class="note ok"><Icon name="package" size={15} stroke={2.2} />Finishes installing {pending} pending update{pending === 1 ? '' : 's'}.</p>
         {/if}
         {#if m.schedulable}
+          {#if m.op === 'restart' && suggestRestart}
+            <Pressable class="sugg-chip" haptic="light" disabled={!!busy} label="Restart at {hm(SUGGEST_AT)}, once I’m away — suggested" onclick={acceptSuggestion}>
+              <Icon name="clock" size={15} stroke={2.2} />
+              <span>{hm(SUGGEST_AT)}, once I’m away</span>
+              <em>Suggested</em>
+            </Pressable>
+          {/if}
           <div class="later" role="listbox" aria-label="When">
-            {#each confirmChips as d (d)}
-              <Pressable class="chip {confirmDelay === d ? 'on' : ''}" role="option" selected={confirmDelay === d} haptic="select" onclick={() => (confirmDelay = d)}>{chipLabel(d)}</Pressable>
+            {#each CHIPS as d (d)}
+              <Pressable class="chip {confirmDelay === d ? 'on' : ''}" role="option" selected={confirmDelay === d} label={d ? `In ${relDur(d * 60e3)}` : 'Now'} haptic="select" onclick={() => (confirmDelay = d)}>{chipLabel(d)}</Pressable>
             {/each}
-            <Pressable class="chip" haptic="select" onclick={() => openSchedule({ op: m.op, minutes: confirmDelay || 60 })}>More…</Pressable>
+            <Pressable class="chip {customDelay ? 'on' : ''}" role="option" selected={customDelay} label={customDelay ? `In ${relDur(confirmDelay * 60e3)}. More times` : 'More times'} haptic="select" onclick={() => openSchedule({ op: m.op, minutes: confirmDelay || 60 })}>{customDelay ? chipLabel(confirmDelay) : 'More…'}</Pressable>
           </div>
           {#if confirmDelay}
-            {@const at = Date.now() + confirmDelay * 60e3}
-            <p class="when">{m.label} {dayWord(at)} at <b>{timeOfDay(at)}</b> — you can cancel until then.</p>
+            {@const w = relParts(Date.now() + confirmDelay * 60e3)}
+            <p class="when">{m.label} {w.lead}{w.sep}<b>{w.time}</b><span>You can cancel until then.</span></p>
           {/if}
         {/if}
         {#if sleepy && wake}
@@ -505,7 +563,7 @@
           </div>
         {/if}
         <HoldButton
-          label={confirmDelay ? `Hold to ${m.label} in ${chipLabel(confirmDelay)}` : `Hold to ${m.label}`}
+          label={confirmDelay ? `Hold to ${m.label} in ${relDur(confirmDelay * 60e3)}` : `Hold to ${m.label}`}
           holdingLabel="Keep holding…"
           icon={confirmDelay ? 'clock' : m.icon}
           tone={toneOf(m)}
@@ -533,25 +591,39 @@
 <ShortcutsSheet bind:open={shortcutsOpen} />
 
 <style>
+  /* Separators belong to the item they precede and sit in its left padding; the row is pulled
+     left by that padding and clipped, so an item that wraps to the start of a line loses its dot
+     (no dangling "·" at a line end, none leading the next line). */
   .meta {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 2px var(--sp-2);
-    margin: calc(var(--sp-1) * -1) 0 0;
+    row-gap: 2px;
+    /* the pulled-out 14px (where a line-leading dot sits) is clipped away */
+    clip-path: inset(-4px -4px -4px 14px);
+    margin: calc(var(--sp-1) * -1) 0 0 -14px;
     font-size: var(--fs-footnote);
     color: var(--label-2);
   }
   .meta span {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    padding-left: 14px;
     white-space: nowrap;
   }
-  .meta span:not(:last-child)::after {
+  .meta span::before {
     content: '·';
-    margin-left: var(--sp-1);
+    position: absolute;
+    left: 0;
+    width: 14px;
+    text-align: center;
     color: var(--label-3);
+  }
+  .meta.sk {
+    margin-left: 0;
+    clip-path: none;
   }
   .meta :global(svg) {
     color: var(--label-3);
@@ -629,10 +701,14 @@
   }
   .t-tx span {
     font-size: var(--fs-caption1);
+    line-height: 1.3;
     color: var(--label-3);
-    white-space: nowrap;
+    /* copy is written to fit one line on a 390 pt phone; a long live value may take a second */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
   .t-tx span.metric {
     color: var(--c);
@@ -713,32 +789,76 @@
     color: var(--label-3);
   }
   .later {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: var(--sp-2);
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
+    align-self: stretch;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
   }
   .later :global(.chip) {
-    min-height: 36px;
-    padding: 0 14px;
-    display: inline-flex !important;
-    align-items: center;
+    min-height: 40px;
+    min-width: 0;
+    padding: 0 4px;
+    display: grid !important;
+    place-items: center;
     border-radius: var(--r-pill);
     background: var(--fill-2);
     color: var(--label);
     font-weight: var(--w-semibold);
     font-size: var(--fs-footnote);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    transition:
+      background var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
   }
   .later :global(.chip.on) {
     background: var(--accent);
     color: var(--on-accent, #fff);
   }
+  /* the suggested restart: one tap schedules it (same as the Suggestion card) */
+  .confirm :global(.sugg-chip) {
+    align-self: stretch;
+    display: flex !important;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    text-align: left;
+  }
+  .confirm :global(.sugg-chip svg) {
+    flex: none;
+    color: var(--warn);
+  }
+  .confirm :global(.sugg-chip span) {
+    flex: 1;
+    min-width: 0;
+  }
+  .confirm :global(.sugg-chip em) {
+    flex: none;
+    font-style: normal;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--warn);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .confirm p.when {
+    margin-top: calc(var(--sp-2) * -1);
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
   .when {
     margin: 0;
     font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .when span {
+    display: block;
     color: var(--label-3);
   }
   .when b {

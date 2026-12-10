@@ -293,7 +293,7 @@
     tick().then(() => {
       grow();
       sendEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'center' });
-      ta?.focus();
+      ta?.focus({ preventScroll: true });
     });
   }
 
@@ -586,6 +586,8 @@
   const tw = new Typewriter();
   let ctrl: AbortController | null = null;
   let resEl = $state<HTMLDivElement>();
+  /** set by the ?action= deep link: run without scrolling the page on load */
+  let autoStart = false;
 
   const FORMAT: Partial<Record<ActId, Result['format']>> = { cleanup: 'plain', translate: 'plain', ocr: 'plain', 'format-code': 'mono', 'pretty-json': 'mono', 'minify-json': 'mono', 'clean-link': 'mono' };
 
@@ -637,7 +639,8 @@
     tw.reset();
     const fresh = !res;
     res = { act: a, source, format: FORMAT[a.id] ?? 'md', origin, err: null };
-    if (fresh) tick().then(() => resEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'nearest' }));
+    if (fresh && !autoStart) tick().then(() => resEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'nearest' }));
+    autoStart = false;
     return ctrl;
   }
 
@@ -728,8 +731,24 @@
     await sendText(text, { paste, source: 'ai' });
   }
 
+  // ?action=<id> (cleanup, translate, summarize, explain-code, pretty-json, ocr, …): run one of the
+  // current clip's actions as soon as it has loaded, e.g. from a Shortcut — once per link
+  let autoRan = '';
+  $effect(() => {
+    const id = params.action;
+    if (!id || id === autoRan || !clip) return;
+    const a = [...smart.primary, ...smart.more].find((x) => x.id === id);
+    if (!a) return;
+    autoRan = id;
+    untrack(() => {
+      autoStart = true;
+      run(a); // start() runs synchronously inside run(), so the flag is consumed here
+      autoStart = false;
+    });
+  });
+
   // ------------------------------------------------------------------ Share Sheet / Shortcuts
-  // ?text= [&send=1 | &paste=1]   ·   ?image=<data URL>&send=1   ·   ?file=<data URL>&name=<file name>
+  // ?text= [&send=1 | &paste=1]   ·   ?image=<data URL>&send=1   ·   ?file=<data URL>&name=<file name>   ·   ?action=<id>
   interface Banner {
     mode: 'send' | 'paste' | 'image' | 'file';
     text: string;
@@ -781,11 +800,13 @@
 
     if (!go || dup || !enabled) {
       if (text) {
+        // prefill only: never scroll the page on load (it would half-collapse the large title over
+        // the back button); the "From Share Sheet" draft is visible in the Send card as it is
         draft = text;
         fromShare = true;
         await tick();
         grow();
-        sendEl?.scrollIntoView({ behavior: 'instant', block: 'center' });
+        ta?.focus({ preventScroll: true });
       } else if (image && !go) {
         toast.show('Add send=1 to the link to copy the image to the PC', { icon: 'image' });
       }
@@ -936,11 +957,13 @@
               <Button variant="plain" size="sm" icon="close" round label="Clear text" onclick={() => ((draft = ''), (fromShare = false), tick().then(grow))} />
             {/if}
           </div>
-          <!-- Send & Paste is the primary (filled); Copy to PC is the quieter secondary -->
-          <div class="row two">
-            <Button variant={canPaste ? 'gray' : 'filled'} icon="clipboard" full disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
+          <!-- Send & Paste is the primary (filled); Copy to PC is the quieter secondary. With nothing
+               to send, the whole row fades as one (same disabled look for both variants); while one
+               is sending, it keeps its colour + spinner and only the other one dims. -->
+          <div class="row two" class:off={!draft.trim()}>
+            <Button variant={canPaste ? 'gray' : 'filled'} icon="clipboard" full class={sending === 'paste' ? 'dim' : ''} disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
             {#if canPaste}
-              <Button variant="filled" icon="keyboard" full disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send &amp; Paste</Button>
+              <Button variant="filled" icon="keyboard" full class={sending === 'send' ? 'dim' : ''} disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send &amp; Paste</Button>
             {/if}
           </div>
 
@@ -1032,6 +1055,12 @@
     display: flex;
     flex-direction: column;
     gap: var(--gap);
+    /* the Send card's chips + buttons and the last Recent rows must always scroll clear of the
+       floating tab bar */
+    padding-bottom: var(--tabbar-space);
+  }
+  .send {
+    scroll-margin-bottom: var(--tabbar-space);
   }
   .stack :global(.group) {
     margin: 0;
@@ -1160,6 +1189,25 @@
   }
   .row.two > :global(*) {
     flex: 1;
+  }
+  /* one disabled treatment for both buttons: keep each variant's own colours and fade the row
+     (the shared Button greys a disabled *filled* button but only fades a gray one) */
+  .row.two {
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .row.two.off {
+    opacity: 0.4;
+  }
+  .row.two :global(.btn.disabled) {
+    opacity: 1;
+  }
+  .row.two :global(.btn.filled.off.disabled) {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .row.two :global(.btn.dim) {
+    opacity: 0.4;
+    transition: opacity var(--dur-ui) var(--ease-out);
   }
 
   .xfers {

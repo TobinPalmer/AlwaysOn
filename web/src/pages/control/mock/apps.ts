@@ -243,6 +243,44 @@ const gb = (n: number) => (n / GB >= 1 ? `${(n / GB).toFixed(1)} GB` : `${Math.r
 const idleMin = (w: MW) => Math.round((Date.now() - w.seen) / 60_000);
 const idleTxt = (w: MW) => (idleMin(w) >= 60 ? `${Math.round(idleMin(w) / 60)} h` : `${idleMin(w)} min`);
 
+const list = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+/**
+ * The plan's prose, written from its steps (opens / moves / restores / closes / pauses / switches),
+ * so what Gemini says and what the NOW → AFTER diagram shows always agree.
+ */
+function narrate(actions: Proposal[], o: { freed?: number; minerGpu?: number } = {}): string {
+  const app = (p: Proposal) => {
+    const id = Number(p.args?.id);
+    return p.action === 'apps.launch' ? String(p.args?.name ?? '') : (wins.find((w) => w.id === id)?.app ?? p.title.replace(/^\w+ /, ''));
+  };
+  const of = (a: string) => actions.filter((p) => p.action === a);
+  const opens = of('apps.launch');
+  const moves = of('windows.move');
+  const shows = new Set(of('windows.focus').map((p) => Number(p.args?.id)));
+  const closes = of('windows.close');
+  const ws = of('glazewm.focus_workspace')[0]?.args?.name as string | undefined;
+  const mon = (w: string) => ((WS_MON[w] ?? 0) > 0 ? ` on Display ${(WS_MON[w] ?? 0) + 1}` : '');
+  const parts: string[] = [];
+  // apps that are already on the target desk ride along ("OBS opens on 3 next to Spotify")
+  if (opens.length) {
+    const at = String(opens[0].args?.workspace ?? ws ?? focusedWs);
+    const there = wins.filter((w) => w.workspace === at && !moves.some((m) => Number(m.args?.id) === w.id)).map(short);
+    parts.push(`**${list(opens.map(app))} ${opens.length === 1 ? 'opens' : 'open'} on workspace ${at}**${there.length ? ` next to ${list([...new Set(there)])}` : ''}`);
+  }
+  for (const m of moves) {
+    const to = String(m.args?.workspace);
+    const id = Number(m.args?.id);
+    parts.push(`**${app(m)} moves to workspace ${to}**${mon(to)}${shows.has(id) ? ' and is restored so chat stays readable, off-camera' : ''}`);
+    shows.delete(id);
+  }
+  for (const id of shows) parts.push(`**${wins.find((w) => w.id === id)?.app ?? 'the window'} is restored**`);
+  if (closes.length) parts.push(`I'll close ${list(closes.map(app))}${o.freed ? ` to free **${gb(o.freed)}**` : ''}`);
+  let text = parts.length ? `Here's a streaming setup: ${list(parts)}.` : 'Your desk is already set up for streaming.';
+  if (of('miner.pause').length) text += `\n\nBzMiner is using ${o.minerGpu ? `~${o.minerGpu}% of` : 'most of'} the GPU, so I'll **pause it while you stream** — Undo All resumes it.`;
+  if (ws) text += ` Then I'll switch to **workspace ${ws}**.`;
+  return text;
+}
+
 function planFor(q: string): { text: string; actions: Proposal[] } {
   const s = q.toLowerCase();
   const except = s.match(/close (?:everything|all(?: windows)?|all apps) (?:except|but) (.+)/);
@@ -261,6 +299,8 @@ function planFor(q: string): { text: string; actions: Proposal[] } {
     return { text, actions };
   }
   if (/stream|go live|obs/.test(s)) {
+    // Steps first, then the narrative is written from those steps (`narrate`), so the prose can
+    // never promise something the before/after diagram doesn't show.
     const actions: Proposal[] = [];
     for (const name of ['OBS Studio', 'Spotify']) {
       const w = wins.find((x) => x.app === name);
@@ -268,13 +308,18 @@ function planFor(q: string): { text: string; actions: Proposal[] } {
       else if (w.workspace !== '3') actions.push(prop('windows.move', `Move ${name} to workspace 3`, { id: w.id, workspace: '3' }, `Currently on workspace ${w.workspace}`));
     }
     const d = wins.find((x) => x.app === 'Discord');
-    if (d && d.workspace !== '4') actions.push(prop('windows.move', 'Move Discord to workspace 4', { id: d.id, workspace: '4' }, 'Keeps chat on the second monitor, off the stream'));
+    const chatWs = '4';
+    const chatMon = `Display ${(WS_MON[chatWs] ?? 0) + 1}`;
+    if (d && d.workspace !== chatWs) actions.push(prop('windows.move', `Move Discord to workspace ${chatWs}`, { id: d.id, workspace: chatWs }, `${chatMon} · off the stream`));
+    // a minimized window would land in workspace 4's tray: bring it up so chat is actually readable
+    if (d?.minimized) actions.push(prop('windows.focus', 'Restore Discord', { id: d.id }, `Shows chat on ${chatMon}, off-camera`));
     const heavy = wins.filter((w) => ['Figma', 'Steam'].includes(w.app));
     for (const w of heavy) actions.push(prop('windows.close', `Close ${short(w)}`, { id: w.id }, `Idle ${idleTxt(w)} · ${gb(w.mem)}${w.gpu ? ` · ${w.gpu}% GPU` : ''}`, true));
+    const miner = S.minerOn ? gpuProcs().processes.find((p) => p.name === 'bzminer.exe') : undefined;
+    if (miner) actions.push(prop('miner.pause', 'Pause Miner while streaming', {}, `BzMiner is using ~${miner.gpu}% of the GPU · frees the encoder · Undo All resumes it`));
     actions.push(prop('glazewm.focus_workspace', 'Switch to workspace 3', { name: '3' }, 'Your streaming desk'));
     const freed = heavy.reduce((n, w) => n + w.mem, 0);
-    const text = `Here's a streaming setup: **OBS and Spotify on workspace 3**, Discord over on the second monitor so it stays off-camera${heavy.length ? `, and I'll close ${heavy.map(short).join(' and ')} to free **${gb(freed)}** and some GPU encoder headroom` : ''}.${S.minerOn ? '\n\nThe miner is still using most of the GPU — pause it from the Miner tab if the stream stutters.' : ''}`;
-    return { text, actions };
+    return { text: narrate(actions, { freed, minerGpu: miner?.gpu }), actions };
   }
   const open = s.match(/^(?:open|launch|start)\s+(.+)/);
   if (open) {
@@ -374,8 +419,10 @@ export const raw: MockRaw[] = [
   [
     'GET',
     /^\/windows\/(\d+)\/thumb$/,
-    async (_b, init, m) => {
-      await X.sleep(90 + Math.random() * 120, init.signal);
+    async (_b, init, m, q) => {
+      // a big preview frame (the preview sheet asks for 720 px) takes a real capture + encode
+      const big = Number(q.get('w') ?? 240) >= 600;
+      await X.sleep(big ? 450 + Math.random() * 250 : 90 + Math.random() * 120, init.signal);
       const w = wins.find((x) => x.id === Number(m[1]));
       if (!w) return new Response(JSON.stringify({ error: 'That window has closed', code: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
       return new Response(windowThumb({ id: w.id, app: w.app, title: w.title, minimized: w.minimized, t: Date.now() }), { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'no-store' } });

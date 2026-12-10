@@ -28,13 +28,24 @@ const STREET =
   /\b\d{1,6}[a-z]?\s+(?:[A-Za-zÀ-ÿ0-9.'-]+\s){0,4}(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|way|ct|court|pl|place|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|sq|square|calle|rue|straße|strasse|weg)\b\.?/i;
 const POSTAL = /\b(?:[A-Z]{2}\s+\d{5}(?:-\d{4})?|\d{5}\s+[A-ZÀ-ÿ][a-zà-ÿ]+|[A-Z]\d[A-Z]\s?\d[A-Z]\d|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b/;
 
+// PowerShell: approved Verb-Noun cmdlets, pipes into the object cmdlets, and the `$_` pipeline variable
+const PS_VERBS =
+  'Get|Set|New|Remove|Add|Clear|Start|Stop|Restart|Invoke|Test|Enable|Disable|Import|Export|Select|Where|ForEach|Sort|Format|Out|Write|Read|Measure|Copy|Move|Rename|Resolve|Update|Install|Uninstall|Find|Wait|Show|Join|Split|ConvertTo|ConvertFrom|Convert|Register|Unregister|Push|Pop|Group|Compare|Expand|Mount|Dismount|Suspend|Resume|Connect|Disconnect|Reset|Repair|Unblock|Tee|Receive|Send';
+const PS_CMDLET = new RegExp(`\\b(?:${PS_VERBS})-[A-Z][A-Za-z]+\\b`);
+const PS_PIPE = /\|\s*(?:Where-Object|Select-Object|Format-Table|Format-List|Sort-Object|ForEach-Object|Group-Object|Measure-Object|Out-File|Out-GridView|Export-Csv)\b/i;
+/** a line that starts with a cmdlet followed by a -Parameter, a pipe or nothing ("Get-Process") */
+const PS_LINE = new RegExp(`^\\s*(?:${PS_VERBS})-[A-Z][A-Za-z]+(?:\\s+-[A-Za-z]|\\s*\\||\\s*$)`, 'm');
+
+/** one unambiguous PowerShell signal is enough (prose never pipes into Where-Object or uses `$_`) */
+const isPowerShell = (t: string) => PS_PIPE.test(t) || /\$_\b|\$PSItem\b/.test(t) || PS_LINE.test(t);
+
 const CODE_LANGS: [string, RegExp[]][] = [
   ['Rust', [/\bfn\s+\w+\s*\(/, /\blet\s+mut\b/, /\bimpl\b/, /::\w+/, /->\s*[A-Z&]/, /\bpub\s+(fn|struct|enum)\b/]],
   ['TypeScript', [/\binterface\s+\w+/, /:\s*(string|number|boolean)\b/, /\bexport\s+(const|function|type)\b/, /\bas\s+const\b/]],
   ['JavaScript', [/\bconst\s+\w+\s*=/, /=>\s*[{(]?/, /\bfunction\s*\w*\s*\(/, /\bimport\s+.+\s+from\s+['"]/, /\bconsole\.\w+\(/, /\bawait\s+\w+/]],
   ['Python', [/^\s*def\s+\w+\s*\(.*\)\s*:/m, /^\s*(from\s+\w+\s+)?import\s+\w+/m, /\bself\.\w+/, /^\s*elif\b/m, /\bprint\(/, /:\s*$/m]],
   ['Shell', [/^\s*\$\s+\w+/m, /\bsudo\s+\w+/, /\|\s*(grep|awk|sed|xargs)\b/, /\s&&\s/, /^\s*(cd|ls|export|echo)\s/m]],
-  ['PowerShell', [/\$\w+\s*=/, /\b(Get|Set|New|Remove)-[A-Z]\w+/, /-ErrorAction\b/]],
+  ['PowerShell', [/\$\w+\s*=/, PS_CMDLET, PS_PIPE, /\$_\b|\$PSItem\b/, /\s-(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|in)\s/i, /-ErrorAction\b/]],
   ['SQL', [/\bSELECT\b[\s\S]+\bFROM\b/i, /\bINSERT\s+INTO\b/i, /\bWHERE\b/i, /\bJOIN\b/i]],
   // selector words must be separated by whitespace or a combinator/punctuation, so the engine can't
   // split one long word run 2^n ways (the old `([\w-]+)*` form froze the page on ordinary prose)
@@ -42,7 +53,8 @@ const CODE_LANGS: [string, RegExp[]][] = [
   ['HTML', [/<\/?(div|span|a|p|section|head|body|script|ul|li)\b[^>]*>/i]],
 ];
 
-function guessCode(t: string): string | null {
+export function guessCode(t: string): string | null {
+  if (isPowerShell(t)) return 'PowerShell';
   const lines = t.split(/\r?\n/);
   let best: [string, number] = ['', 0];
   for (const [lang, res] of CODE_LANGS) {
@@ -62,7 +74,9 @@ export function findOtp(t: string): string | null {
   const m = t.match(OTP_ONLY);
   if (m) return m[1] + m[2];
   if (t.length > 220 || !OTP_HINT.test(t)) return null;
-  const all = t.match(/(?<![\d.,:/-])\d{6}(?![\d.,:/-])/g);
+  // exactly six digits, not part of a longer number, date, time or decimal ("12.482913", "482913/7"),
+  // but a sentence's own punctuation around the code is fine ("…code is 482913. It expires…")
+  const all = t.match(/(?<!\d|\d[.,:/-])\d{6}(?!\d|[.,:/-]\d)/g);
   return all && all.length === 1 ? all[0] : null;
 }
 

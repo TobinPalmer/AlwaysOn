@@ -273,9 +273,10 @@
 
 <style>
   .layouts {
-    --fade: 32px;
+    --fade: 28px;
     --l: 0px;
-    --r: 0px;
+    /* trailing fade always on: at the end it only covers the spacer + padding */
+    --r: var(--fade);
     display: flex;
     gap: var(--sp-2);
     overflow-x: auto;
@@ -290,16 +291,13 @@
   .layouts:global(.fade-l) {
     --l: var(--fade);
   }
-  .layouts:global(.fade-r) {
-    --r: var(--fade);
-  }
   .layouts::-webkit-scrollbar {
     display: none;
   }
   .layouts::after {
     content: '';
     flex: none;
-    width: calc(var(--fade) - var(--sp-2));
+    width: calc(var(--fade) - var(--sp-2) + 8px);
   }
   .layouts > div {
     flex: none;

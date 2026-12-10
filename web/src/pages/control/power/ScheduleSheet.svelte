@@ -27,7 +27,7 @@
   import { duration, timeOfDay } from '$lib/core/format';
   import { ticker } from './clock.svelte.js';
   import {
-    OPS, DELAYS, WEEKDAYS, nextAt, hm, dayWord, daysLabel, whenText, whenAt, whenAutomation, everyAutomation, selfDisarm,
+    OPS, DELAYS, WEEKDAYS, nextAt, hm, hhmm, nextFire, relWhen, relParts, daysLabel, whenText, whenAt, whenAutomation, everyAutomation, selfDisarm,
     type PowerX, type WhenSpec, type WhenKind, type PowerJob, type Mode, type Extra,
   } from '../power';
   import type { PowerOp, SystemSample } from '$lib/types/system';
@@ -207,7 +207,7 @@
     {#if mode === 'timer'}
       <div class="readout">
         <span class="big metric">{duration(minutes * 60, 2)}</span>
-        <span class="at">{meta.label} {dayWord(targetMs!, now)} at {timeOfDay(targetMs!)}</span>
+        <span class="at">{meta.label} {relWhen(targetMs!, now)}</span>
       </div>
       <div class="delays" role="listbox" aria-label="Delay">
         {#each DELAYS as d (d.min)}
@@ -220,7 +220,8 @@
       </div>
     {:else if mode === 'at'}
       <div class="wheel"><TimeWheel bind:value={atMin} label="{meta.label} at" /></div>
-      <p class="cap">{meta.label} {dayWord(targetMs!, now)} at <b>{hm(atMin)}</b> · in {duration(delayS, 2)}</p>
+      {@const w = relParts(targetMs!, now)}
+      <p class="cap">{meta.label} {w.lead}{w.sep}<b>{w.time}</b></p>
     {:else if mode === 'when'}
       <div class="list" role="listbox" aria-label="Condition">
         {#if jobs === null}
@@ -260,7 +261,7 @@
           <Pressable class="day {on ? 'on' : ''}" pressed={on} label={d.long} haptic="select" onclick={() => toggleDay(d.id)}>{d.short}</Pressable>
         {/each}
       </div>
-      <p class="cap"><b>{daysLabel(days)}</b> at {hm(atMin)} · next {dayWord(nextAt(atMin, now), now)}</p>
+      <p class="cap"><b>{daysLabel(days)}</b> at {hm(atMin)} · next {relWhen(nextFire({ time: hhmm(atMin), weekdays: days }, now) ?? nextAt(atMin, now), now)}</p>
       <div class="row sw">
         <span class="rl"><Icon name="hand" size={16} stroke={2} /> Only if no one’s using it</span>
         <Switch checked={idleOnly} label="Only when idle" onchange={(v) => (idleOnly = v)} />
@@ -275,7 +276,7 @@
         {/if}
         <Switch checked={wakeOn} disabled={!wakeOk} label="Wake up automatically" onchange={(v) => (wakeOn = v)} />
       </div>
-      {#if wakeOn && wakeAt}<p class="cap">Wakes {dayWord(wakeAt, now)} at {timeOfDay(wakeAt)}, back online in about 10 s.</p>{/if}
+      {#if wakeOn && wakeAt}<p class="cap">Wakes {relWhen(wakeAt, now)}, back online in about 10 s.</p>{/if}
       {#if !wakeOk}<p class="cap">Wake timers are off in this power plan.</p>{/if}
     {:else if (mode === 'timer' || mode === 'at') && meta.danger}
       <div class="row sw">

@@ -96,4 +96,6 @@ export interface DesignResult {
   proposal: Proposal | null;
   /** predicted steady-state peak °C per fan (seeds the post-apply watch) */
   predicted: Partial<Record<FanId, number | null>>;
+  /** predicted steady-state noise change per fan, dB (shown against the measured change while watching) */
+  noise?: Partial<Record<FanId, number | null>>;
 }

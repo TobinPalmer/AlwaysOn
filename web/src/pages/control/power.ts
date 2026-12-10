@@ -36,7 +36,7 @@ export const OPS: Record<PowerOp, OpMeta> = {
     done: 'Going to sleep…',
   }),
   hibernate: m({
-    op: 'hibernate', label: 'Hibernate', verb: 'hibernate', blurb: 'Saves session to disk', short: 'Hibernate', icon: 'moon', tone: 'cool', instant: false, danger: false, schedulable: true,
+    op: 'hibernate', label: 'Hibernate', verb: 'hibernate', blurb: 'Saves to disk', short: 'Hibernate', icon: 'moon', tone: 'cool', instant: false, danger: false, schedulable: true,
     warning: 'Your session is saved to disk and the PC powers off. It resumes at the power button or a wake timer.',
     done: 'Hibernating…',
   }),
@@ -173,6 +173,37 @@ export function dayWord(ms: number, now = Date.now()): string {
   if (diff === 1) return 'tomorrow';
   return b.toLocaleDateString(undefined, { weekday: 'short' });
 }
+/** "30 min" / "1 h" / "1 h 30 min" (rounded to the minute, at least 1 min). Number and unit are glued
+ *  with no-break spaces so a line never ends on a bare "1". */
+export function relDur(ms: number): string {
+  const t = Math.max(1, Math.round(ms / 60e3));
+  const h = Math.floor(t / 60);
+  const mm = t % 60;
+  return h ? `${h}\u00a0h${mm ? ` ${mm}\u00a0min` : ''}` : `${mm}\u00a0min`;
+}
+/**
+ * Relative-first "when" for a moment in the near future:
+ *   ≤ 6 h away  → "in 30 min · 12:22 AM" (adds "tomorrow" only once it crosses a night — i.e. lands on
+ *                 the next calendar day at 5 AM or later)
+ *   further     → "tomorrow at 7:00 AM" / "tonight at 9:00 PM" / "Sat at 4:00 AM"
+ * `lead` / `time` are the two halves so callers can bold the clock time.
+ */
+export function relParts(ms: number, now = Date.now()): { lead: string; time: string; sep: string } {
+  const d = ms - now;
+  const time = hm(minOfDay(ms));
+  if (d <= 6 * 3600e3) {
+    const a = new Date(now);
+    const b = new Date(ms);
+    const nextDay = b.getDate() !== a.getDate();
+    const overnight = nextDay && b.getHours() >= 5;
+    return { lead: `in ${relDur(d)}`, time: overnight ? `tomorrow ${time}` : time, sep: ' · ' };
+  }
+  return { lead: dayWord(ms, now), time, sep: ' at ' };
+}
+export const relWhen = (ms: number, now = Date.now()) => {
+  const p = relParts(ms, now);
+  return `${p.lead}${p.sep}${p.time}`;
+};
 /** uptime "3 d 7 h" / "5 h 12 m" / "14 m" */
 export function upFor(s: number): string {
   const d = Math.floor(s / 86400);

@@ -39,6 +39,7 @@
 
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     id: number;
@@ -52,8 +53,28 @@
     /** corner radius */
     r?: string;
     class?: string;
+    /** start pulling at once instead of waiting for the IntersectionObserver (sheets, overlays) */
+    eager?: boolean;
+    /**
+     * show a shimmer over the last cached frame (or a blurred-icon placeholder) until this
+     * instance has its own fresh frame, i.e. while the live preview connects
+     */
+    connecting?: boolean;
+    /** true once a fresh frame has arrived in this instance */
+    live?: boolean;
   }
-  let { id, icon, minimized = false, every = 5000, w = 240, r = '8px', class: cls = '' }: Props = $props();
+  let {
+    id,
+    icon,
+    minimized = false,
+    every = 5000,
+    w = 240,
+    r = '8px',
+    class: cls = '',
+    eager = false,
+    connecting = false,
+    live = $bindable(false),
+  }: Props = $props();
 
   let el = $state<HTMLElement>();
   const cached = () => latest.get(id) ?? null;
@@ -74,6 +95,7 @@
         under = url;
         url = u;
       }
+      if (u) live = true;
       failed = !u && !url;
     }
     if (visible) timer = setTimeout(pull, every);
@@ -81,10 +103,16 @@
 
   $effect(() => {
     if (!el) return;
+    // eager: on screen by definition (inside a sheet the IO can miss the first intersection
+    // while the sheet is still transformed off-screen)
+    if (eager) {
+      visible = true;
+      pull();
+    }
     const io = new IntersectionObserver(
       ([e]) => {
         const was = visible;
-        visible = e.isIntersecting;
+        visible = eager || e.isIntersecting;
         if (visible && !was) pull();
         if (!visible) clearTimeout(timer);
       },
@@ -104,6 +132,7 @@
     void id;
     url = latest.get(id) ?? null;
     under = null;
+    live = false;
     if (visible) pull();
   });
   onDestroy(() => {
@@ -112,15 +141,19 @@
   });
 </script>
 
-<span bind:this={el} class="thumb {cls}" class:min={minimized} style="--r:{r}" aria-hidden="true">
+<span bind:this={el} class="thumb {cls}" class:min={minimized} class:rm={settings.reducedMotion} style="--r:{r}" aria-hidden="true">
   {#if url && !missing}
     {#if under}<img class="shot" src={under} alt="" draggable="false" />{/if}
-    {#key url}<img class="shot fresh" src={url} alt="" draggable="false" onload={() => (under = null)} />{/key}
+    {#key url}<img class="shot fresh" class:stale={connecting && !live} src={url} alt="" draggable="false" onload={() => (under = null)} />{/key}
+  {:else if icon && connecting}
+    <!-- no cached frame yet: the app's colours (blurred icon) behind its icon, not a flat grey box -->
+    <span class="ph wash"><img class="bg" src={icon} alt="" draggable="false" /><img class="ico" src={icon} alt="" draggable="false" /></span>
   {:else if icon}
     <span class="ph" class:loading={!failed && !missing}><img class="ico" src={icon} alt="" draggable="false" /></span>
   {:else}
     <span class="ph" class:loading={!failed && !missing}></span>
   {/if}
+  {#if connecting && !live && !failed && !missing}<span class="shimmer"></span>{/if}
 </span>
 
 <style>
@@ -165,7 +198,60 @@
     aspect-ratio: 1;
     border-radius: 22%;
   }
-  :global([data-motion='reduce']) .ph.loading {
+  :global([data-motion='reduce']) .ph.loading,
+  .rm .ph.loading {
     animation: none;
+  }
+  /* last cached frame while the live one loads: slightly dimmed, brightens when fresh */
+  .shot.stale {
+    filter: saturate(0.85) brightness(0.9);
+  }
+  .wash {
+    overflow: hidden;
+    background: var(--fill-3);
+  }
+  .wash .bg {
+    position: absolute;
+    inset: -20%;
+    width: 140%;
+    height: 140%;
+    object-fit: cover;
+    filter: blur(36px) saturate(1.4);
+    opacity: 0.45;
+  }
+  .wash .ico {
+    position: relative;
+    box-shadow: 0 6px 18px rgb(0 0 0 / 0.25);
+  }
+  /* light sweep while connecting (transform only); a gentle opacity pulse with Reduce Motion */
+  .shimmer {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .shimmer::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(100deg, transparent 20%, rgb(255 255 255 / 0.22) 50%, transparent 80%);
+    animation: ao-shimmer 1.5s var(--ease-in-out, ease-in-out) infinite;
+    will-change: transform;
+  }
+  :global([data-theme='light']) .shimmer::before {
+    background: linear-gradient(100deg, transparent 20%, rgb(255 255 255 / 0.45) 50%, transparent 80%);
+  }
+  :global([data-motion='reduce']) .shimmer::before,
+  .rm .shimmer::before {
+    transform: none;
+    background: rgb(255 255 255 / 0.12);
+    animation: ao-pulse 1.6s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .shimmer::before {
+      transform: none;
+      background: rgb(255 255 255 / 0.12);
+      animation: ao-pulse 1.6s ease-in-out infinite;
+    }
   }
 </style>

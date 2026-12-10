@@ -39,7 +39,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { caps } from '$lib/core/session.svelte.js';
-  import { InputLink, MODS, diffText, loadPrefs, savePrefs, type GroupId, type Mod, type Shortcut } from './control/inputLink.svelte.js';
+  import { InputLink, MODS, diffText, loadPrefs, monitorName, savePrefs, type GroupId, type Mod, type Shortcut } from './control/inputLink.svelte.js';
   import type { Monitor } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
 
@@ -404,14 +404,14 @@
           {#each monitors as m (m.index)}
             <Pressable class="mon {m.index === monitorIdx ? 'on' : ''}" role="option" selected={m.index === monitorIdx} haptic={false} onclick={() => pickMonitor(m.index)}>
               <Icon name={m.primary ? 'desktop' : 'laptop'} size={16} />
-              <span>{m.name}</span>
+              <span>{monitorName(m.name, `Display ${m.index + 1}`)}</span>
             </Pressable>
           {/each}
         </div>
       {/if}
 
       <div class="combo" bind:this={combo}>
-        <Surface {link} {prefs} {monitor} compact={typing} {canStream} {canShot} describedby="input-status" />
+        <Surface {link} {prefs} {monitor} compact={typing} short={aiMode} {canStream} {canShot} describedby="input-status" />
 
         <!-- buttons -->
         <div class="clicks">
@@ -791,8 +791,17 @@
     gap: var(--sp-2);
     overflow-x: auto;
     scrollbar-width: none;
+    overscroll-behavior-x: contain;
     margin: 0 calc(var(--sp-4) * -1);
-    padding: 2px var(--sp-4);
+    padding: 2px 0;
+    padding-inline: var(--sp-4) 36px;
+    scroll-padding-inline: var(--sp-4) 36px;
+    /* trailing fade: says “more this way” instead of chopping the last chip at the screen edge */
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+  .chips::-webkit-scrollbar {
+    display: none;
   }
   .chips :global(.chip) {
     display: inline-flex !important;
@@ -826,6 +835,7 @@
     font-size: var(--fs-footnote);
     color: var(--label-2);
     line-height: 1.4;
+    scroll-margin-bottom: var(--tabbar-space);
   }
 
   :global([data-motion='reduce']) .cb {

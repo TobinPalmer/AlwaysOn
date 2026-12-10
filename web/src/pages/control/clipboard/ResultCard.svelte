@@ -89,15 +89,17 @@
         {/each}
       </div>
     {/if}
-    <div class="send">
+    <!-- the round trip ends on the PC: Paste Result on PC puts the text on the PC clipboard and
+         presses Ctrl+V there (the same send + paste path as the Send card's Send & Paste) -->
+    <div class="send" role="group" aria-label="Use the result">
       {#if canPaste}
-        <Button variant="filled" icon="keyboard" full size="lg" loading={sending === 'paste'} disabled={!!sending} onclick={() => onsend(out, true)}>Paste Result on PC</Button>
+        <Button variant="filled" icon="keyboard" full size="lg" class={sending === 'send' ? 'dim' : ''} loading={sending === 'paste'} disabled={!!sending} onclick={() => onsend(out, true)}>Paste Result on PC</Button>
       {:else}
-        <Button variant="filled" icon="laptop" full size="lg" loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy Result to PC</Button>
+        <Button variant="filled" icon="laptop" full size="lg" class={sending === 'paste' ? 'dim' : ''} loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy Result to PC</Button>
       {/if}
       <div class="two">
         {#if canPaste}
-          <Button variant="gray" icon="laptop" full loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy to PC</Button>
+          <Button variant="gray" icon="laptop" full class={sending === 'paste' ? 'dim' : ''} loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy to PC</Button>
         {/if}
         <Button variant="gray" icon="copy" full onclick={() => oncopy(out)}>Copy to iPhone</Button>
       </div>
@@ -227,6 +229,18 @@
   .two {
     display: flex;
     gap: var(--sp-2);
+  }
+  /* same disabled look for every variant while one send is in flight: the busy button keeps its
+     colour + spinner, the others fade (the shared Button would grey a disabled filled one) */
+  .send :global(.btn.disabled) {
+    opacity: 1;
+  }
+  .send :global(.btn.filled.off.disabled) {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .send :global(.btn.dim) {
+    opacity: 0.4;
   }
   .two > :global(*) {
     flex: 1;

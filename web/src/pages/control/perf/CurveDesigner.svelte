@@ -4,6 +4,12 @@
   of the current one as an overlay on the editor, 1–2 numbered notes explain the key points, and a
   steady-state prediction (from the last 24 h of telemetry) shows peak temperature, fan RPM and the
   noise change before anything is applied. Falls back to the plain JSON reply (typed in locally).
+  While text streams, unclosed markdown markers (`**`, `*`, `` ` ``) are held back until they close,
+  so raw asterisks never flash. The chart always compares: the current curve is the dashed "Now"
+  line (secondary label colour) under the proposal.
+  After Apply the sheet stays open on the post-apply watch (PerfWatch): 10 minutes of predicted vs
+  actual temperature (with a live trace) and noise (measured RPM vs what the old curve would run),
+  with one-tap Revert. Done closes the sheet; the watch carries on in the page's pill.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
@@ -18,10 +24,12 @@
   import { ApiError } from '$lib/core/api';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
   import type { CurveLimits, CurvePoint, FanId } from '$lib/types/system';
   import type { Proposal } from '$lib/types/ai';
-  import { AI_IDEAS, FAN_LABEL, fromPairs, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
+  import { AI_IDEAS, FAN_LABEL, curveAt, fromPairs, rpmAt, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
+  import { WATCH_MS, type PerfWatch } from './watch.svelte.js';
   import { predict, sessionNoise, sessions, type FanPrediction, type PerfSession, type Prediction } from './predict';
   import AppIcon from './AppIcon.svelte';
   import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte.js';
@@ -41,8 +49,10 @@
     onedit: (curves: Record<FanId, CurvePoint[]>, fan: FanId) => void;
     /** save the proposal as a named profile (tied to an app or schedule) instead of applying it now */
     onsave?: (curves: Record<FanId, CurvePoint[]>, goal: string) => void;
+    /** the page's post-apply watch: after Apply the sheet shows predicted vs actual from it */
+    watch?: PerfWatch;
   }
-  let { open = $bindable(false), modeLabel, current, limits, rpm, seed = '', initialFan = 'cpu', onapply, onedit, onsave }: Props = $props();
+  let { open = $bindable(false), modeLabel, current, limits, rpm, seed = '', initialFan = 'cpu', onapply, onedit, onsave, watch }: Props = $props();
 
   // the user's real sessions ("during YouTube") — noise context for the proposal
   let sess = $state<PerfSession[]>([]);
@@ -61,7 +71,7 @@
     return 'Sounds about the same as now during your usual sessions';
   });
 
-  type Phase = 'idle' | 'stream' | 'ready' | 'error';
+  type Phase = 'idle' | 'stream' | 'ready' | 'error' | 'watch';
   let phase = $state<Phase>('idle');
   let goal = $state('');
   let asked = $state('');
@@ -100,6 +110,38 @@
   $effect(() => {
     if (!open) ctl?.abort();
   });
+  // closing the sheet after Apply: start fresh next time (the watch carries on in the page pill)
+  $effect(() => {
+    if (open || phase !== 'watch') return;
+    const t = setTimeout(() => {
+      reset();
+      goal = '';
+    }, 450);
+    return () => clearTimeout(t);
+  });
+
+  /**
+   * Streaming markdown: drop a trailing marker that hasn't been closed yet ("fans **under 35%")
+   * so it never shows as raw asterisks; it reappears, formatted, once the closing marker arrives.
+   */
+  function holdBack(s: string): string {
+    let out = s;
+    for (const mk of ['**', '`']) {
+      if ((out.split(mk).length - 1) % 2) out = out.slice(0, out.lastIndexOf(mk));
+    }
+    // single-star italics (ignore '**' runs and "* " list bullets); a trailing lone '*' (half of a
+    // '**' still on its way) is dropped by the same rule
+    const singles: number[] = [];
+    for (const m of out.matchAll(/\*+/g)) {
+      if (m[0].length !== 1) continue;
+      const i = m.index ?? 0;
+      const bullet = /(^|\n)[ \t]*$/.test(out.slice(0, i)) && /\s/.test(out[i + 1] ?? '');
+      if (!bullet) singles.push(i);
+    }
+    if (singles.length % 2) out = out.slice(0, singles[singles.length - 1]);
+    return out;
+  }
+  const shownText = $derived(phase === 'stream' ? holdBack(text) : text);
 
   function reset() {
     ctl?.abort();
@@ -111,6 +153,8 @@
     proposal = null;
     pred = null;
     err = null;
+    undone = false;
+    beforeC = null;
   }
 
   async function typeIn(full: string, sig: AbortSignal) {
@@ -209,13 +253,85 @@
   async function apply() {
     if (!curves) return;
     applying = true;
-    const ok = await onapply({ curves, proposal, predicted: { cpu: pred?.cpu?.temp ?? null, gpu: pred?.gpu?.temp ?? null } });
+    const before = { cpu: current.cpu, gpu: current.gpu };
+    const ok = await onapply({
+      curves,
+      proposal,
+      predicted: { cpu: pred?.cpu?.temp ?? null, gpu: pred?.gpu?.temp ?? null },
+      noise: { cpu: pred?.cpu?.db ?? null, gpu: pred?.gpu?.db ?? null },
+    });
     applying = false;
-    if (ok) {
+    if (!ok) return;
+    if (watch) {
+      // stay open: show how the new curve does against the prediction
+      beforeC = before;
+      undone = false;
+      phase = 'watch';
+    } else {
       open = false;
       reset();
       goal = '';
     }
+  }
+
+  // ------------------------------------------------------------------ post-apply watch (phase 'watch')
+  let beforeC = $state<Record<FanId, CurvePoint[] | null> | null>(null);
+  let undone = $state(false);
+  let reverting = $state(false);
+  const ws = $derived(watch?.s ?? null);
+  const wPred = $derived(ws?.predicted[fan] ?? fp?.temp ?? null);
+  const wNow = $derived(ws?.last?.[fan] ?? null);
+  const wPeak = $derived(ws?.max[fan] || null);
+  const wNoisePred = $derived(ws?.noise?.[fan] ?? fp?.db ?? null);
+  /** measured noise change: live RPM vs what the previous curve would run at the same temperature */
+  const wNoiseNow = $derived.by(() => {
+    const l = ws?.last;
+    const b = beforeC?.[fan];
+    if (!l || !b) return null;
+    const t = l[fan];
+    const r = fan === 'cpu' ? l.cpu_rpm : l.gpu_rpm;
+    if (t == null || r == null) return null;
+    const r0 = rpmAt(rpm[fan], curveAt(b, t));
+    if (!r0 && !r) return 0;
+    const db = 50 * Math.log10(Math.max(300, r) / Math.max(300, r0));
+    return Math.max(-20, Math.min(20, Math.round(db * 10) / 10));
+  });
+  const warm = $derived(wPred != null && wPeak != null && wPeak > wPred + 1);
+  const wState = $derived<'undone' | 'reverted' | 'held' | 'stopped' | 'watching'>(
+    undone ? 'undone' : ws?.reverted ? 'reverted' : ws?.finished ? 'held' : ws ? 'watching' : 'stopped',
+  );
+  const mmss = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}`;
+  /** trace of the selected fan's temperature against the prediction, as SVG paths (300×64 box) */
+  const trace = $derived.by(() => {
+    const tr = (ws?.trace ?? []).map(([s, c, g]) => [s, fan === 'cpu' ? c : g] as const).filter((p): p is readonly [number, number] => p[1] != null);
+    const vals = [...tr.map((p) => p[1]), ...(wPred != null ? [wPred] : [])];
+    if (!vals.length) return null;
+    const lo = Math.floor(Math.min(...vals) - 3);
+    const hi = Math.ceil(Math.max(...vals) + 3);
+    const X = (s: number) => Math.min(300, (s * 1000 * 300) / WATCH_MS);
+    const Y = (v: number) => 4 + (1 - (v - lo) / Math.max(1, hi - lo)) * 56;
+    const line = tr.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(' ');
+    const last = tr[tr.length - 1];
+    return { line, predY: wPred != null ? Y(wPred) : null, dot: last ? { x: X(last[0]), y: Y(last[1]) } : null };
+  });
+
+  async function revertWatch() {
+    if (!watch || reverting) return;
+    reverting = true;
+    haptic('medium');
+    try {
+      if (await watch.revertNow()) {
+        undone = true;
+        haptic('success');
+        toast.show('Previous fan curves restored', { icon: 'restart' });
+      }
+    } finally {
+      reverting = false;
+    }
+  }
+  function done() {
+    haptic('light');
+    open = false;
   }
   function edit() {
     if (!curves) return;
@@ -262,16 +378,17 @@
       <Segmented bind:value={fan} size="sm" label="Fan" options={[{ value: 'cpu', label: 'CPU', icon: 'cpu' }, { value: 'gpu', label: 'GPU', icon: 'gpu' }]} />
 
       <div class="chart" class:busy={streaming && !curves}>
-        {#if current[fan]}
+        {#if current[fan] || beforeC?.[fan]}
           <FanCurveEditor
-            points={current[fan]!}
+            points={(phase === 'watch' ? beforeC?.[fan] : null) ?? current[fan]!}
             proposal={shown}
-            notes={phase === 'ready' || notes.length ? fanNotes : []}
+            notes={phase === 'ready' || (phase === 'stream' && notes.length) ? fanNotes : []}
             rpm={rpm[fan]}
             {limits}
             handles={false}
+            compare
             tint={fan === 'cpu' ? 'accent' : 'cool'}
-            label="Proposed {FAN_LABEL[fan]} curve"
+            label="{phase === 'watch' ? 'Applied' : 'Proposed'} {FAN_LABEL[fan]} curve"
           />
         {:else}
           <Skeleton h={230} r="14px" />
@@ -281,86 +398,169 @@
         {/if}
       </div>
       <div class="legend">
-        <span class="lg"><i class="sw now"></i>Now</span>
-        <span class="lg"><i class="sw {fan}"></i>Proposed</span>
-        {#if problem}<span class="lg bad">{problem}</span>{/if}
+        <span class="lg"><i class="sw now"></i>{phase === 'watch' ? 'Before' : 'Now'}</span>
+        {#if shown}<span class="lg"><i class="sw {fan}"></i>{phase === 'watch' ? 'Applied' : 'Proposed'}</span>{:else if streaming}<span class="lg wait">Proposal on its way…</span>{/if}
+        {#if problem && phase !== 'watch'}<span class="lg bad">{problem}</span>{/if}
       </div>
 
-      {#if fanNotes.length}
-        <ol class="notes">
-          {#each fanNotes as n, i (n.text)}
-            <li style="--i:{i}"><span class="num-badge">{i + 1}</span><span>{n.text}</span></li>
-          {/each}
-        </ol>
-      {/if}
+      {#if phase !== 'watch'}
+        {#if fanNotes.length}
+          <ol class="notes">
+            {#each fanNotes as n, i (n.text)}
+              <li style="--i:{i}"><span class="num-badge">{i + 1}</span><span>{n.text}</span></li>
+            {/each}
+          </ol>
+        {/if}
 
-      {#if curves}
-        <div class="predict" aria-label="Predicted at steady state">
-          <div class="p-head">
-            <span>Predicted at steady state</span>
-            {#if pred}<small>{FAN_LABEL[fan]} · from the {pred.basis}</small>{/if}
+        {#if curves}
+          <div class="predict" aria-label="Predicted at steady state">
+            <div class="p-head">
+              <span>Predicted at steady state</span>
+              {#if pred}<small>{FAN_LABEL[fan]} · from the {pred.basis}</small>{/if}
+            </div>
+            {#if fp}
+              <div class="stats">
+                <div class="st">
+                  <small>Max temp</small>
+                  <b class="num">{fp.temp}°</b>
+                  <em class:up={fp.temp > fp.observed} class:down={fp.temp < fp.observed}>{fp.temp === fp.observed ? 'same as today' : `${signed(fp.temp - fp.observed, '°')} vs today`}</em>
+                </div>
+                <div class="st">
+                  <small>Fan at peak</small>
+                  <b class="num">{fp.rpm.toLocaleString()}<span>RPM</span></b>
+                  <em>{fp.rpmNow ? `${signed(fp.rpm - fp.rpmNow)} RPM` : 'was off'}</em>
+                </div>
+                <div class="st">
+                  <small>Noise</small>
+                  <b class="num">{signed(fp.db)}<span>dB</span></b>
+                  <em class:down={fp.db < -0.5} class:up={fp.db > 0.5}>{fp.db < -0.5 ? 'quieter' : fp.db > 0.5 ? 'louder' : 'about the same'}</em>
+                </div>
+              </div>
+            {:else if predBusy}
+              <Skeleton h={58} r="12px" />
+            {:else}
+              <p class="fine">Not enough history yet to predict temperatures — the watch after applying will keep an eye on it.</p>
+            {/if}
           </div>
-          {#if fp}
-            <div class="stats">
-              <div class="st">
-                <small>Max temp</small>
-                <b class="num">{fp.temp}°</b>
-                <em class:up={fp.temp > fp.observed} class:down={fp.temp < fp.observed}>{fp.temp === fp.observed ? 'same as today' : `${signed(fp.temp - fp.observed, '°')} vs today`}</em>
+          {#if noise.length}
+            <section class="sess" aria-label="Noise during your usual sessions">
+              <h3>{headline}</h3>
+              <ul>
+                {#each noise as n, i (n.session.id)}
+                  {@const src = n.session.icon_url ?? (n.session.app ? gameIcon(n.session.app) : null)}
+                  <li style="--i:{i}">
+                    {#if src}
+                      <AppIcon {src} name={n.session.label} size={26} fallback={KIND_ICON[n.session.kind]} />
+                    {:else}
+                      <span class="k"><Icon name={KIND_ICON[n.session.kind]} size={15} stroke={2} /></span>
+                    {/if}
+                    <span class="s-l">{n.session.label}<small>{n.session.hours < 1 ? `${Math.round(n.session.hours * 60)} min` : `${n.session.hours.toFixed(1)} h`} a day</small></span>
+                    <b class="num" class:down={n.db <= -1} class:up={n.db >= 1}>{Math.abs(n.db) < 1 ? 'Same' : `${signed(Math.round(n.db))} dB`}</b>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/if}
+        {/if}
+
+        <div class="explain" class:streaming>
+          {#if streaming}
+            <p class="status" role="status"><span class="spark"><Icon name="sparkle" size={15} stroke={2.2} /></span>{status}</p>
+          {/if}
+          {#if shownText}<div class="md">{@html md(shownText)}</div>{:else if streaming}<Skeleton h={14} w="92%" /><Skeleton h={14} w="74%" />{/if}
+        </div>
+
+        {#if phase === 'ready'}
+          <p class="fine">Applies to both fans in {modeLabel} mode{model ? ` · ${model}` : ''}. After applying I’ll watch the temperatures for 10 minutes.</p>
+          <Button variant="filled" size="lg" full icon="check" loading={applying} disabled={!!problem} onclick={apply}>Apply Curves</Button>
+          <div class="acts">
+            <Button variant="gray" full icon="edit" onclick={edit}>Edit First</Button>
+            {#if onsave}<Button variant="gray" full icon="star" onclick={save}>Save as Profile</Button>{/if}
+          </div>
+        {:else}
+          <Button variant="gray" full onclick={() => (haptic('light'), reset())}>Stop</Button>
+        {/if}
+      {:else}
+        <section class="wcard" class:warm class:calm={wState === 'held'} aria-label="After applying: predicted vs actual" aria-live="polite">
+          <div class="w-head">
+            <span class="w-ic" class:bad={wState === 'reverted'} class:good={wState === 'held' || wState === 'undone'}>
+              <Icon name={wState === 'reverted' || wState === 'undone' ? 'restart' : wState === 'held' ? 'check-circle' : warm ? 'thermometer' : 'timeline'} size={16} stroke={2.2} />
+            </span>
+            <div class="w-t">
+              {#if wState === 'watching'}
+                <b>{warm ? 'Running warmer than predicted' : 'On track so far'}</b>
+                <small>{mmss(watch?.left ?? 0)} left of the 10-minute watch</small>
+              {:else if wState === 'held'}
+                <b>The new curve held up</b>
+                <small>{wPeak != null && wPred != null ? `Peak ${wPeak}° vs ${wPred}° predicted over 10 minutes` : 'Finished the 10-minute watch'}</small>
+              {:else if wState === 'reverted'}
+                <b>Reverted automatically</b>
+                <small>{ws?.reverted ? `${ws.reverted.sensor} reached ${ws.reverted.temp}°, past the ${ws.reverted.limit}° limit` : 'It ran too hot'}</small>
+              {:else if wState === 'undone'}
+                <b>Previous curves restored</b>
+                <small>The fans are back on the curves you had before</small>
+              {:else}
+                <b>Applied</b>
+                <small>Not watching this change</small>
+              {/if}
+            </div>
+          </div>
+          {#if wState === 'watching'}
+            <div class="w-bar" aria-hidden="true"><i style="transform: scaleX({watch?.progress ?? 0})"></i></div>
+          {/if}
+          {#if wState !== 'undone'}
+            <div class="w-cols">
+              <div class="w-col">
+                <small>Temperature · {FAN_LABEL[fan]}</small>
+                <div class="w-vals">
+                  <span><em>Predicted</em><b class="num">{wPred != null ? `${wPred}°` : '—'}</b></span>
+                  <span><em>Actual</em><b class="num" class:up={warm}>{wNow != null ? `${Math.round(wNow)}°` : '—'}</b></span>
+                </div>
+                {#if wPeak != null}<em class="w-fine">Peak so far {wPeak}°</em>{/if}
               </div>
-              <div class="st">
-                <small>Fan at peak</small>
-                <b class="num">{fp.rpm.toLocaleString()}<span>RPM</span></b>
-                <em>{fp.rpmNow ? `${signed(fp.rpm - fp.rpmNow)} RPM` : 'was off'}</em>
-              </div>
-              <div class="st">
-                <small>Noise</small>
-                <b class="num">{signed(fp.db)}<span>dB</span></b>
-                <em class:down={fp.db < -0.5} class:up={fp.db > 0.5}>{fp.db < -0.5 ? 'quieter' : fp.db > 0.5 ? 'louder' : 'about the same'}</em>
+              <div class="w-col">
+                <small>Noise vs before</small>
+                <div class="w-vals">
+                  <span><em>Predicted</em><b class="num">{wNoisePred != null ? `${signed(Math.round(wNoisePred))} dB` : '—'}</b></span>
+                  <span><em>Actual</em><b class="num" class:down={wNoiseNow != null && wNoiseNow <= -1} class:up={wNoiseNow != null && wNoiseNow >= 1}>{wNoiseNow != null ? `${signed(Math.round(wNoiseNow))} dB` : '—'}</b></span>
+                </div>
+                <em class="w-fine">From measured fan speed</em>
               </div>
             </div>
-          {:else if predBusy}
-            <Skeleton h={58} r="12px" />
-          {:else}
-            <p class="fine">Not enough history yet to predict temperatures — the watch after applying will keep an eye on it.</p>
+            {#if trace}
+              <div class="w-trace" class:cool={fan === 'gpu'}>
+                <svg viewBox="0 0 300 64" preserveAspectRatio="none" aria-hidden="true">
+                  {#if trace.predY != null}<line class="pl" x1="0" x2="300" y1={trace.predY} y2={trace.predY} />{/if}
+                  {#if trace.line}<path class="al" d={trace.line} />{/if}
+                </svg>
+                {#if trace.dot}<i class="w-dot" style="left: {(trace.dot.x / 300) * 100}%; top: {(trace.dot.y / 64) * 100}%"></i>{/if}
+                <div class="w-ax"><span>Applied</span><span>+5 min</span><span>+10 min</span></div>
+              </div>
+              <div class="legend w-lg">
+                <span class="lg"><i class="sw now"></i>Predicted</span>
+                <span class="lg"><i class="sw {fan}"></i>Actual</span>
+              </div>
+            {/if}
           {/if}
-        </div>
-        {#if noise.length}
-          <section class="sess" aria-label="Noise during your usual sessions">
-            <h3>{headline}</h3>
-            <ul>
-              {#each noise as n, i (n.session.id)}
-                {@const src = n.session.icon_url ?? (n.session.app ? gameIcon(n.session.app) : null)}
-                <li style="--i:{i}">
-                  {#if src}
-                    <AppIcon {src} name={n.session.label} size={26} fallback={KIND_ICON[n.session.kind]} />
-                  {:else}
-                    <span class="k"><Icon name={KIND_ICON[n.session.kind]} size={15} stroke={2} /></span>
-                  {/if}
-                  <span class="s-l">{n.session.label}<small>{n.session.hours < 1 ? `${Math.round(n.session.hours * 60)} min` : `${n.session.hours.toFixed(1)} h`} a day</small></span>
-                  <b class="num" class:down={n.db <= -1} class:up={n.db >= 1}>{Math.abs(n.db) < 1 ? 'Same' : `${signed(Math.round(n.db))} dB`}</b>
-                </li>
-              {/each}
-            </ul>
-          </section>
+        </section>
+        {#if wState === 'watching' || wState === 'held'}
+          <div class="acts">
+            <Button variant="gray" full icon="restart" loading={reverting} onclick={revertWatch}>Revert</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else if wState === 'reverted'}
+          <div class="acts">
+            <Button variant="gray" full icon="check" onclick={() => (haptic('medium'), watch?.reapply())}>Apply Again</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else if wState === 'undone'}
+          <div class="acts">
+            <Button variant="gray" full icon="check" loading={applying} onclick={apply}>Apply Again</Button>
+            <Button variant="filled" full onclick={done}>Done</Button>
+          </div>
+        {:else}
+          <Button variant="filled" size="lg" full onclick={done}>Done</Button>
         {/if}
-      {/if}
-
-      <div class="explain" class:streaming>
-        {#if streaming}
-          <p class="status" role="status"><span class="spark"><Icon name="sparkle" size={15} stroke={2.2} /></span>{status}</p>
-        {/if}
-        {#if text}<div class="md">{@html md(text)}</div>{:else if streaming}<Skeleton h={14} w="92%" /><Skeleton h={14} w="74%" />{/if}
-      </div>
-
-      {#if phase === 'ready'}
-        <p class="fine">Applies to both fans in {modeLabel} mode{model ? ` · ${model}` : ''}. After applying I’ll watch the temperatures for 10 minutes.</p>
-        <Button variant="filled" size="lg" full icon="check" loading={applying} disabled={!!problem} onclick={apply}>Apply Curves</Button>
-        <div class="acts">
-          <Button variant="gray" full icon="edit" onclick={edit}>Edit First</Button>
-          {#if onsave}<Button variant="gray" full icon="star" onclick={save}>Save as Profile</Button>{/if}
-        </div>
-      {:else}
-        <Button variant="gray" full onclick={() => (haptic('light'), reset())}>Stop</Button>
       {/if}
     {/if}
   </div>
@@ -550,8 +750,185 @@
     background: var(--cool);
   }
   .sw.now {
-    background: var(--label-3);
-    opacity: 0.6;
+    background: repeating-linear-gradient(90deg, var(--label-2) 0 4px, transparent 4px 7px);
+  }
+  .lg.wait {
+    color: var(--label-3);
+    animation: ao-pulse 1.4s ease-in-out infinite;
+  }
+  :global([data-motion='reduce']) .lg.wait {
+    animation: none;
+  }
+  /* ---------------------------------------------------------------- post-apply watch */
+  .wcard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-3) var(--sp-4) var(--sp-4);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    animation: ao-rise-in 360ms var(--ease-out) both;
+  }
+  .w-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+  .w-ic {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+    background: var(--accent-softer);
+  }
+  .warm .w-ic {
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+  }
+  .w-ic.good {
+    color: var(--good);
+    background: color-mix(in srgb, var(--good) 14%, transparent);
+  }
+  .w-ic.bad {
+    color: var(--bad);
+    background: color-mix(in srgb, var(--bad) 14%, transparent);
+  }
+  .w-t {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .w-t b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .w-t small {
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .w-bar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--fill-2);
+    overflow: hidden;
+  }
+  .w-bar i {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: 0 50%;
+    transition: transform 1s linear;
+  }
+  .warm .w-bar i {
+    background: var(--warn);
+  }
+  .w-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-3);
+  }
+  .w-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .w-col + .w-col {
+    padding-left: var(--sp-3);
+    border-left: 0.5px solid var(--separator);
+  }
+  .w-col > small {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .w-vals {
+    display: flex;
+    gap: var(--sp-3);
+  }
+  .w-vals span {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .w-vals em,
+  .w-fine {
+    font-style: normal;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+  }
+  .w-vals b {
+    font-size: var(--fs-title3);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    white-space: nowrap;
+  }
+  .w-vals span:first-child b {
+    color: var(--label-2);
+  }
+  .w-vals b.up {
+    color: var(--warn);
+  }
+  .w-vals b.down {
+    color: var(--good);
+  }
+  .w-trace {
+    position: relative;
+    --tc: var(--accent);
+  }
+  .w-trace.cool {
+    --tc: var(--cool);
+  }
+  .w-trace svg {
+    display: block;
+    width: 100%;
+    height: 64px;
+    overflow: visible;
+  }
+  .w-trace .pl {
+    stroke: var(--label-2);
+    stroke-width: 1.5;
+    stroke-dasharray: 4 3;
+    opacity: 0.8;
+    vector-effect: non-scaling-stroke;
+  }
+  .w-trace .al {
+    fill: none;
+    stroke: var(--tc);
+    stroke-width: 2.25;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+  }
+  .w-dot {
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    margin: -4.5px 0 0 -4.5px;
+    border-radius: 50%;
+    background: var(--tc);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--tc) 25%, transparent);
+  }
+  .w-ax {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 4px;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+  }
+  .w-lg {
+    margin-top: -4px;
+  }
+  :global([data-motion='reduce']) .wcard {
+    animation: none;
+  }
+  :global([data-motion='reduce']) .w-bar i {
+    transition: none;
   }
   .notes {
     list-style: none;

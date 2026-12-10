@@ -16,6 +16,8 @@
 -->
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import { flip } from 'svelte/animate';
+  import { settings } from '$lib/core/settings.svelte.js';
   import Page from '$lib/ui/Page.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -53,6 +55,7 @@
   import { history } from './control/apps/history.svelte.js';
   import { displaysFor, loadDisplays } from './control/apps/displays.svelte.js';
   import { edgeFade } from './control/apps/scroller';
+  import { fadeIn, flipMs, rowOut } from './control/apps/transitions';
   import { iconSrc, plural, sameApp, shortApp } from './control/apps/util';
 
   let { params }: PageProps = $props();
@@ -343,7 +346,7 @@
       { label: open.length ? 'Switch To' : 'Open', icon: open.length ? 'window' : 'external', run: () => launch(a) },
       { label: 'Open with Arguments…', icon: 'terminal', run: () => (launchOpen = { app: a }) },
       {
-        label: pinned ? 'Unpin from Home' : 'Pin to Home',
+        label: pinned ? 'Unpin from Suggested' : 'Pin to Suggested',
         icon: pinned ? 'pin-off' : 'pin',
         run: () => {
           const on = history.togglePin(a.id);
@@ -414,7 +417,7 @@
       <SearchField bind:value={q} placeholder="Search apps or ask Gemini" onsubmit={(v) => v.trim() && !shownWins.length && !shownApps.length && askPlan(v.trim())} />
     </div>
     {#if !needle && !plan && has('windows')}
-      <div class="ideas" role="list" aria-label="Ask Gemini" use:edgeFade>
+      <div class="ideas" role="list" aria-label="Ask Gemini" use:edgeFade in:fadeIn={{ duration: 200 }}>
         {#each IDEAS as idea (idea)}
           <div role="listitem">
             <Pressable class="idea" label="Ask Gemini: {idea}" onclick={() => askPlan(idea)}>
@@ -438,7 +441,7 @@
       {/if}
       {#if plan}
         {#key plan.nonce}
-          <Plan question={plan.question} topic={plan.topic} title={plan.title} mode={plan.mode} nonce={plan.nonce} data={aiData()} windows={allWins} {spaces} {apps} onhide={hideWins} onclose={() => (plan = null)} />
+          <Plan question={plan.question} topic={plan.topic} title={plan.title} mode={plan.mode} nonce={plan.nonce} data={aiData()} windows={allWins} {spaces} {apps} {displays} onhide={hideWins} onclose={() => (plan = null)} />
         {/key}
       {/if}
 
@@ -478,8 +481,10 @@
                 <Pressable class="hdr-btn" label="Tidy up with Gemini" onclick={tidy}><Icon name="sparkle" size={14} stroke={2.2} /> Tidy Up</Pressable>
               {/if}
             {/snippet}
+            <!-- closed / hidden rows collapse out and the rest FLIP up; with Reduce Motion the row
+                 just fades and the list reflows instantly -->
             {#each shownWins as w (w.id)}
-              <div class="wrow">
+              <div class="wrow" animate:flip={{ duration: flipMs(320) }} out:rowOut>
                 <WindowRow
                   {w}
                   sub={sub(w)}
@@ -556,11 +561,11 @@
 <!-- drag a window onto a workspace: ghost + a drop tray that's always reachable -->
 {#if drag.w}
   {@const d = drag.w}
-  <div class="ghost" style="width:{drag.gw}px;transform:translate3d({drag.x - drag.ox}px,{drag.y - drag.oy}px,0)" aria-hidden="true">
+  <div class="ghost" class:rm={settings.reducedMotion} style="width:{drag.gw}px;transform:translate3d({drag.x - drag.ox}px,{drag.y - drag.oy}px,0)" aria-hidden="true">
     <Thumb id={d.id} icon={iconSrc(d.icon_url, 96)} w={200} r="9px" />
   </div>
   {#if spaces}
-    <div class="tray material" role="listbox" aria-label="Drop on a workspace">
+    <div class="tray material" class:rm={settings.reducedMotion} role="listbox" aria-label="Drop on a workspace">
       <p class="tray-l">Move {shortApp(d.app)} to</p>
       <div class="tray-row">
         {#each spaces as s (s.name)}
@@ -614,22 +619,21 @@
     padding: 2px var(--sp-4) var(--sp-2);
     scroll-snap-type: x proximity;
     /* the last chip can scroll fully clear of the trailing fade */
-    scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + 36px);
+    scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + 28px);
+    padding-inline-end: var(--sp-4);
     --l: 0px;
-    --r: 0px;
-    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent);
-    mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent);
+    /* trailing 28px fade always on (it only covers the spacer once scrolled to the end); the
+       leading fade appears once the row is scrolled */
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - 28px), transparent);
   }
   .ideas:global(.fade-l) {
     --l: 24px;
   }
-  .ideas:global(.fade-r) {
-    --r: 40px;
-  }
   .ideas::after {
     content: '';
     flex: none;
-    width: 24px;
+    width: 20px;
   }
   .ideas::-webkit-scrollbar {
     display: none;
@@ -792,5 +796,18 @@
     background: var(--accent);
     color: var(--on-accent);
     transform: scale(1.08);
+  }
+  /* Reduce Motion: the drag ghost and drop tray fade in, drop targets light up without growing */
+  .ghost.rm,
+  .tray.rm {
+    animation: ao-fade-in 160ms var(--ease-out) both;
+  }
+  .tray.rm .drop {
+    transition:
+      background var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
+  }
+  .tray.rm .drop.over:not(.cur) {
+    transform: none;
   }
 </style>
