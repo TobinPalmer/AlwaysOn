@@ -2,7 +2,7 @@
 // drops silent clients after 10 s), measures round-trip latency, coalesces pointer motion per animation frame,
 // and falls back to REST (`POST /input`) for discrete events while the socket is down.
 
-import { api, getToken, url } from '$lib/core/api';
+import { api, wsUrl } from '$lib/core/api';
 import { transport, type SocketLike } from '$lib/core/transport';
 import type { InputMsg } from '$lib/types/desktop';
 import type { IconName } from '$lib/ui/icons';
@@ -52,10 +52,9 @@ export class InputLink {
     clearTimeout(this.#retry);
     this.#drop();
     this.status = 'connecting';
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     let ws: SocketLike;
     try {
-      ws = transport().socket(proto + location.host + url('/stream/input', { token: getToken(), monitor: this.#monitor }));
+      ws = transport().socket(wsUrl('/stream/input', { monitor: this.#monitor }));
     } catch {
       this.#schedule();
       return;

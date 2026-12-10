@@ -66,8 +66,8 @@ export async function chooseTransport(): Promise<Transport['kind']> {
     }
   }
   if (want) {
-    const { createMockTransport } = await import('../mock');
-    useTransport(createMockTransport());
+    const [{ createMockTransport }, { withMockComputers }] = await Promise.all([import('../mock'), import('../mock/computers')]);
+    useTransport(withMockComputers(createMockTransport()));
     return 'mock';
   }
   return 'real';

@@ -6,15 +6,15 @@
 //   caps.known           false until /info has been seen at least once
 
 import type { Info, PairConfirmResponse } from '$lib/types/core';
-import { api, ApiError, getToken, onUnauthorized, setToken } from './api';
-import { hub } from './live.svelte';
-import { settings } from './settings.svelte';
+import { api, ApiError, getTarget, getToken, onUnauthorized, setToken } from './api';
+import { hub } from './live.svelte.js';
+import { settings } from './settings.svelte.js';
 
 const INFO_KEY = 'ao.info';
 
-function cachedInfo(): Info | null {
+function cachedInfo(key = INFO_KEY): Info | null {
   try {
-    return JSON.parse(localStorage.getItem(INFO_KEY) || 'null');
+    return JSON.parse(localStorage.getItem(key) || 'null');
   } catch {
     return null;
   }
@@ -24,11 +24,32 @@ class Session {
   state = $state<'booting' | 'paired' | 'unpaired'>('booting');
   info = $state<Info | null>(cachedInfo());
   error = $state<string | null>(null);
+  /** localStorage key of the active computer's cached /info (`ao.info` = the serving agent). */
+  #infoKey = INFO_KEY;
+  /**
+   * Multi-computer (lib/core/computers): called when the active computer rejects our token. Returns
+   * true when another paired computer exists and the registry took over (Computers screen) — then
+   * we stay 'paired' instead of dropping the whole app to the pairing screen.
+   */
+  #unpairHook: (() => boolean) | null = null;
 
   constructor() {
-    onUnauthorized(() => {
+    onUnauthorized((e) => {
+      // a background poll of another computer must never unpair the one on screen
+      if (e.computer && e.computer !== getTarget()?.id) return;
       if (this.state === 'paired') this.#unpair();
     });
+  }
+
+  setUnpairHook(fn: () => boolean) {
+    this.#unpairHook = fn;
+  }
+
+  /** Multi-computer switch: show the new computer's cached /info instantly (refresh() follows). */
+  switchInfo(key: string) {
+    this.#infoKey = key;
+    this.info = cachedInfo(key);
+    this.error = null;
   }
 
   async boot() {
@@ -40,7 +61,13 @@ class Session {
     } catch (e) {
       const err = e as ApiError;
       if (err.unauthorized) {
-        this.state = 'unpaired';
+        // the user picked another computer on the Computers screen while this boot was in flight
+        const switched = !!err.computer && err.computer !== getTarget()?.id;
+        if (switched || this.#unpairHook?.()) {
+          this.state = 'paired';
+          await this.#launchPrefs();
+          hub.start();
+        } else this.state = 'unpaired';
       } else if (getToken() || this.info) {
         // Offline but previously paired: show the last known state and keep trying.
         this.state = 'paired';
@@ -82,11 +109,13 @@ class Session {
   }
 
   async refresh() {
+    const key = this.#infoKey;
     const info = await api.get<Info>('/info', { retries: 1, timeoutMs: 6000 });
+    if (key !== this.#infoKey) return info; // switched computers mid-flight
     this.info = info;
     this.error = null;
     try {
-      localStorage.setItem(INFO_KEY, JSON.stringify(info));
+      localStorage.setItem(key, JSON.stringify(info));
     } catch {
       /* ignore */
     }
@@ -114,9 +143,10 @@ class Session {
 
   #unpair() {
     setToken(null);
+    if (this.#unpairHook?.()) return;
     hub.stop();
-    localStorage.removeItem(INFO_KEY);
-    localStorage.removeItem('ao.live-cache');
+    localStorage.removeItem(this.#infoKey);
+    localStorage.removeItem(this.#infoKey === INFO_KEY ? 'ao.live-cache' : this.#infoKey.replace(INFO_KEY, 'ao.live-cache'));
     this.info = null;
     this.state = 'unpaired';
   }

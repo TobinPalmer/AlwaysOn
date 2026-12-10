@@ -24,6 +24,7 @@
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
   import { overlays } from '$lib/core/overlays.svelte.js';
+  import { computers } from '$lib/core/computers.svelte.js';
   import type { IconName } from './icons';
 
   interface Props {
@@ -48,6 +49,8 @@
     commandPull?: boolean;
     /** no horizontal padding on the body (full-bleed content) */
     bleed?: boolean;
+    /** tab roots with 2+ computers show the current computer's chip (opens the sidebar); false hides it */
+    computerChip?: boolean;
     class?: string;
     children: Snippet;
   }
@@ -67,12 +70,14 @@
     pullLabel,
     commandPull = true,
     bleed = false,
+    computerChip = true,
     class: cls = '',
     children,
   }: Props = $props();
 
   const layer = getLayer();
   const showBack = $derived(back ?? !!layer?.prevTitle);
+  const showChip = $derived(computerChip && computers.multiple && !!layer?.entry.route.tab && !layer?.prevTitle && !showBack);
   const backLabel = $derived(layer?.prevTitle ?? 'Back');
 
   let scroller = $state<HTMLDivElement>();
@@ -193,6 +198,12 @@
           <button class="backbtn" onclick={() => { haptic('tick'); nav.back(); }} aria-label="Back to {backLabel}">
             <Icon name="chevron-left" size={24} stroke={2.4} />
             <span class="backlbl">{backLabel}</span>
+          </button>
+        {/if}
+        {#if showChip}
+          <button class="pcchip" onclick={() => { haptic('tick'); computers.drawer = true; }} aria-label="{computers.active?.name ?? 'Computer'}. Switch computer" aria-haspopup="dialog">
+            <Icon name="sidebar" size={20} stroke={1.9} />
+            <span class="pcname">{computers.active?.name ?? ''}</span>
           </button>
         {/if}
         {#if leading}{@render leading()}{/if}
@@ -318,6 +329,34 @@
   .trail :global(.btn.disabled:has(> .inner.round)) {
     color: var(--label-4) !important;
     opacity: 1;
+  }
+  /* current computer (multi-computer): sidebar glyph + name, accent like a bar button */
+  .pcchip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    height: 44px;
+    padding: 0 8px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-body);
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .pcchip:active {
+    opacity: 0.45;
+  }
+  .pcchip :global(svg) {
+    flex: none;
+  }
+  .pcname {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .backbtn {
     display: flex;

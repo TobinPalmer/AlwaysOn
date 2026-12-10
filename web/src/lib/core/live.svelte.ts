@@ -10,7 +10,7 @@
 
 import { createSubscriber } from 'svelte/reactivity';
 import type { WsFrame } from '$lib/types/core';
-import { getToken, url } from './api';
+import { wsUrl } from './api';
 import { transport, type SocketLike } from './transport';
 
 export type ConnStatus = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline';
@@ -33,12 +33,53 @@ class Hub {
   #started = false;
   #cacheTimer: ReturnType<typeof setTimeout> | undefined;
   #cache: Record<string, { d: unknown; ts: number }> = {};
+  /** localStorage key of the active computer's offline cache (`ao.live-cache` = the serving agent). */
+  #cacheKey = CACHE_KEY;
 
   constructor() {
+    this.#cache = this.#load();
+  }
+
+  #load(): Record<string, { d: unknown; ts: number }> {
     try {
-      this.#cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}');
+      return JSON.parse(localStorage.getItem(this.#cacheKey) || '{}');
     } catch {
-      this.#cache = {};
+      return {};
+    }
+  }
+
+  /**
+   * Switch computers (lib/core/computers): drop the socket, flush the old computer's cache, re-seed
+   * every topic from the new computer's cache (instant, honest-stale paint) and reconnect.
+   */
+  switchTo(cacheKey: string) {
+    if (cacheKey === this.#cacheKey) return;
+    this.#flush();
+    this.#cacheKey = cacheKey;
+    this.#cache = this.#load();
+    for (const [name, t] of this.#topics) {
+      const c = this.#cache[name];
+      if (c) t._seed(c.d, c.ts);
+      else t._clear();
+    }
+    clearTimeout(this.#retryTimer);
+    clearInterval(this.#pingTimer);
+    const ws = this.#ws;
+    this.#ws = null;
+    ws?.close();
+    this.lastFrame = 0;
+    this.attempts = 0;
+    if (this.#started) this.connect(true);
+  }
+
+  #flush() {
+    if (!this.#cacheTimer) return;
+    clearTimeout(this.#cacheTimer);
+    this.#cacheTimer = undefined;
+    try {
+      localStorage.setItem(this.#cacheKey, JSON.stringify(this.#cache));
+    } catch {
+      /* quota */
     }
   }
 
@@ -80,12 +121,10 @@ class Hub {
       return;
     }
     this.status = this.attempts === 0 && this.lastFrame === 0 ? 'connecting' : 'reconnecting';
-    const token = getToken();
-    const path = url('/ws', token ? { token } : undefined);
-    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + path;
+    const ws_url = wsUrl('/ws');
     let ws: SocketLike;
     try {
-      ws = transport().socket(wsUrl);
+      ws = transport().socket(ws_url);
     } catch {
       this.#scheduleRetry();
       return;
@@ -156,7 +195,7 @@ class Hub {
     this.#cacheTimer = setTimeout(() => {
       this.#cacheTimer = undefined;
       try {
-        localStorage.setItem(CACHE_KEY, JSON.stringify(this.#cache));
+        localStorage.setItem(this.#cacheKey, JSON.stringify(this.#cache));
       } catch {
         /* quota */
       }
@@ -250,6 +289,12 @@ export class Topic<T> {
   _seed(d: T, ts: number) {
     this.#value = d;
     this.#ts = ts;
+    this.#fromCache = true;
+  }
+  /** Computer switched and the new one has nothing cached for this topic. */
+  _clear() {
+    this.#value = undefined;
+    this.#ts = 0;
     this.#fromCache = true;
   }
 }

@@ -32,6 +32,7 @@
   import { nav } from '$lib/router/router.svelte.js';
   import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
   import { lastSeenAt } from './core/home/offline.svelte.js';
+  import { computers } from '$lib/core/computers.svelte.js';
   import type { SystemSample } from '$lib/types/system';
   import type { CalendarTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
@@ -467,7 +468,7 @@
     return () => clearInterval(t);
   });
   const seen = $derived(isOff && seenAt ? `seen ${ago(seenAt, Math.max(clock, seenAt))}` : null);
-  const pcName = $derived(session.info?.name ?? 'Your PC');
+  const pcName = $derived(computers.active?.name ?? session.info?.name ?? 'Your PC');
 
   // ------------------------------------------------------------------ add sheet
   let pick = $state<Record<string, WidgetSize>>({});
@@ -486,7 +487,7 @@
   });
 </script>
 
-<Page title={greeting} compactTitle="Home" onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
+<Page title={greeting} compactTitle="Home" computerChip={false} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
   {#snippet leading()}
     {#if editing}
       <Button round variant="gray" size="sm" icon="plus" label="Add widget" onclick={() => (addOpen = true)} />
@@ -503,7 +504,10 @@
   {#snippet header()}
     <p class="status" aria-label="{pcName}, {conn.label}{uptime ? `, ${uptime}` : ''}{seen ? `, ${seen}` : ''}">
       <span class="dot tone-{conn.tone}" aria-hidden="true"></span>
-      <span class="pc">{pcName}</span>
+      <!-- the computer chip: opens the sidebar (switch / add / manage computers) -->
+      <button class="pc" onclick={() => (haptic('tick'), (computers.drawer = true))} aria-label="{pcName}. Switch computer" aria-haspopup="dialog">
+        <span class="pcn">{pcName}</span><Icon name="chevron-down" size={13} stroke={2.6} />
+      </button>
       <span class="sep" aria-hidden="true">·</span>
       <span>{conn.label}</span>
       {#if uptime}<span class="sep" aria-hidden="true">·</span><span>{uptime}</span>{/if}
@@ -715,15 +719,43 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    margin: 1px 0 0;
+    /* 12px of invisible padding each way so the computer chip's 44pt hit area isn't clipped */
+    margin: -11px 0 -12px;
+    padding: 12px 0;
     font-size: var(--fs-subhead);
     color: var(--label-2);
     white-space: nowrap;
     overflow: hidden;
   }
   .status .pc {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
     color: var(--label);
     font-weight: var(--w-semibold);
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  /* 44pt hit area around the compact chip */
+  .status .pc::after {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
+  }
+  .status .pc:active {
+    opacity: 0.5;
+  }
+  .status .pc :global(svg) {
+    flex: none;
+    color: var(--label-2);
+  }
+  .pcn {
     overflow: hidden;
     text-overflow: ellipsis;
   }
