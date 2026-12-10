@@ -10,7 +10,7 @@
 //
 // Output: web/shots/<route with / → ->-<theme>.png  (git-ignored)
 import { spawn, execSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -111,6 +111,26 @@ try {
           /* ignore */
         }
       }, theme);
+      // Headless Linux has no SF Pro; substitute Inter (closest metrics) so shots resemble iOS.
+      // Drop InterVariable.woff2 into scripts/.fonts/ (git-ignored); falls back silently if absent.
+      const fontFile = join(root, 'scripts/.fonts/InterVariable.woff2');
+      if (existsSync(fontFile)) {
+        const font = readFileSync(fontFile);
+        await context.route('**/__shots/inter.woff2', (r) =>
+          r.fulfill({ body: font, contentType: 'font/woff2' }),
+        );
+        await context.addInitScript(() => {
+          const css = `@font-face{font-family:'ShotSans';src:url('/__shots/inter.woff2') format('woff2');font-weight:100 900;font-display:block}
+:root{--font-ui:'ShotSans',sans-serif !important;--font-rounded:'ShotSans',sans-serif !important}`;
+          const add = () => {
+            const st = document.createElement('style');
+            st.textContent = css;
+            document.head.appendChild(st);
+          };
+          if (document.head) add();
+          else document.addEventListener('DOMContentLoaded', add);
+        });
+      }
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
