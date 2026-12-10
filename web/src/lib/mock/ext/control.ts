@@ -4,7 +4,7 @@ import type { SocketLike } from '$lib/core/transport';
 import type { CurvePoint, FanCurve, FanId, PerfMode, PerfState, PowerOp, PowerState } from '$lib/types/system';
 import type { App, ClipboardContent, GlazeWorkspace, WindowInfo, WindowsState } from '$lib/types/desktop';
 import type { ShellJob, ShellJobStatus, ShellKind, ShellTopic } from '$lib/types/extras';
-import { publish, sleep, sseText, type Body, type MockAction, type MockRaw, type MockRoute, type MockSocketFactory } from '$lib/mock/ext';
+import { EXT, publish, sleep, sseText, type Body, type MockAction, type MockRaw, type MockRoute, type MockSocketFactory } from '$lib/mock/ext';
 import * as sim from '$lib/mock/sim';
 import { S } from '$lib/mock/sim';
 
@@ -459,7 +459,12 @@ export const raw: MockRaw[] = [
   [
     'POST',
     /^\/ai\/log-doctor$/,
-    (b, init) => {
+    function shellDoctor(b, init, m, q) {
+      // Shared endpoint: the Terminal sends the command as `source`; defer other sources (e.g. 'miner') to their own mock.
+      if (b.source === 'miner') {
+        const next = EXT.raw.find(([meth, re, h]) => h !== shellDoctor && meth === 'POST' && re.test('/ai/log-doctor'));
+        if (next) return next[2](b, init, m, q);
+      }
       const lines = Array.isArray(b.lines) ? b.lines.join('\n') : String(b.lines ?? '');
       return sseText(/E:|error|err:|fail|denied|not found|exception/i.test(lines) ? DOCTOR : DOCTOR_OK, init.signal, { feature: 'log-doctor', source: b.source });
     },
