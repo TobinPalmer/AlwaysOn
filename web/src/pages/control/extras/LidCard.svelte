@@ -16,7 +16,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { settings } from '$lib/core/settings.svelte';
-  import type { LightingCtl } from './lighting.svelte';
+  import type { LightingCtl } from './lighting.svelte.js';
   import type { LidLighting } from './types';
 
   interface Props {

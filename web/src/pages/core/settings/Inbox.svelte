@@ -32,7 +32,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { ago, timeOfDay } from '$lib/core/format';
-  import { inbox, SOURCE_ICON, SOURCE_LABEL, SOURCE_ROUTE } from './inbox.svelte';
+  import { inbox, SOURCE_ICON, SOURCE_LABEL, SOURCE_ROUTE } from './inbox.svelte.js';
   import type { TimelineEntry } from '$lib/types/core';
 
   let { params }: PageProps = $props();

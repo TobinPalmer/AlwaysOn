@@ -19,7 +19,7 @@
   import { enablePush, disablePush, permission, sendTest, support, syncPush, type PushPermission } from './push';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
-  import { inbox } from './inbox.svelte';
+  import { inbox } from './inbox.svelte.js';
 
   let { params: _params }: PageProps = $props();
 

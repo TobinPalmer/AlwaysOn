@@ -17,7 +17,7 @@
   import MonitorCard from './MonitorCard.svelte';
   import GraphicsCard from './GraphicsCard.svelte';
   import DisplayAssist from './DisplayAssist.svelte';
-  import { DisplayCtl, has } from './display.svelte';
+  import { DisplayCtl, has } from './display.svelte.js';
   import type { PageProps } from '$lib/router/routes';
 
   let { params: _params }: PageProps = $props();

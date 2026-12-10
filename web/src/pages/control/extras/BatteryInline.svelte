@@ -18,7 +18,7 @@
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import { has } from './display.svelte';
+  import { has } from './display.svelte.js';
   import type { BatteryInfo, PerfState, SystemSample } from '$lib/types/system';
   import type { ChargeOnce } from '../../monitor/battery/analysis';
 

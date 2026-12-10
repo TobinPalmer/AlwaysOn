@@ -20,7 +20,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { MODE_META, PRESETS } from '../curve';
   import { appIcon as gameIcon, installed, loadInstalled } from '../../miner/apps.svelte';
-  import { DAY_NAME, DAY_SHORT, PROFILE_ICONS, blockId, daysLabel, hhmm, profiles, type PerfProfile, type ProfileInput, type ScheduleBlock } from './profiles.svelte';
+  import { DAY_NAME, DAY_SHORT, PROFILE_ICONS, blockId, daysLabel, hhmm, profiles, type PerfProfile, type ProfileInput, type ScheduleBlock } from './profiles.svelte.js';
   import type { GpuMode, PerfMode } from '$lib/types/system';
   import type { LimitPresetId } from './types';
 

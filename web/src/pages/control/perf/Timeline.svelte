@@ -8,7 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { MODE_META } from '../curve';
-  import { DAY_NAME, hhmm, span, type PerfProfile, type ScheduleBlock } from './profiles.svelte';
+  import { DAY_NAME, hhmm, span, type PerfProfile, type ScheduleBlock } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
 
   interface Props {

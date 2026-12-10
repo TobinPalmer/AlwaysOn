@@ -18,8 +18,8 @@
   import ColorPicker from './ColorPicker.svelte';
   import LidCard from './LidCard.svelte';
   import LightingAssist from './LightingAssist.svelte';
-  import { LightingCtl } from './lighting.svelte';
-  import { has } from './display.svelte';
+  import { LightingCtl } from './lighting.svelte.js';
+  import { has } from './display.svelte.js';
   import { coalesce } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';

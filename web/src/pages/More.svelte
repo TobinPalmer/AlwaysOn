@@ -33,7 +33,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { runAction } from '$lib/core/actions';
   import { search, loadActions, cachedActions, routeColor, allowed, type Hit } from '$lib/core/search';
-  import { inbox } from './core/settings/inbox.svelte';
+  import { inbox } from './core/settings/inbox.svelte.js';
   import type { ActionSpec } from '$lib/types/core';
   import type { SystemSample, PerfState, NetworkStatus } from '$lib/types/system';
   import type { MediaState, ViewerState } from '$lib/types/desktop';

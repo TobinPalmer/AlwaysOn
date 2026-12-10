@@ -10,8 +10,8 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { DisplayCtl, MUX_LABEL, has, hzLabel, pctLabel } from './display.svelte';
-  import { LightingCtl } from './lighting.svelte';
+  import { DisplayCtl, MUX_LABEL, has, hzLabel, pctLabel } from './display.svelte.js';
+  import { LightingCtl } from './lighting.svelte.js';
   import { AURA_META, LEVEL_LABEL, colorName, isNeutral } from './types';
 
   interface Props {

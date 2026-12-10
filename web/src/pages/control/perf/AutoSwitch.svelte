@@ -15,7 +15,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { nav } from '$lib/router/router.svelte';
   import { MODE_META } from '../curve';
-  import { profiles, whenLabel } from './profiles.svelte';
+  import { profiles, whenLabel } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
   import type { Automation, AutomationInput } from '$lib/types/extras';
 

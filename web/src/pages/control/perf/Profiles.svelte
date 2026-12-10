@@ -19,7 +19,7 @@
   import { topic } from '$lib/core/live.svelte';
   import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte';
   import { MODE_META, PRESETS } from '../curve';
-  import { blockId, profiles, whenLabel, type PerfProfile, type ProfileInput } from './profiles.svelte';
+  import { blockId, profiles, whenLabel, type PerfProfile, type ProfileInput } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
   import type { PerfStateX } from './types';

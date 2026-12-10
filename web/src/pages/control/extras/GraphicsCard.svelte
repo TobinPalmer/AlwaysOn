@@ -16,7 +16,7 @@
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import { MUX_LABEL, RESTART_DELAY, has, type DisplayCtl, type MuxPos } from './display.svelte';
+  import { MUX_LABEL, RESTART_DELAY, has, type DisplayCtl, type MuxPos } from './display.svelte.js';
 
   interface Props {
     ctl: DisplayCtl;

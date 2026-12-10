@@ -14,7 +14,7 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import type { AskContext } from '$lib/core/ai';
-  import { has, hzLabel, pctLabel, type DisplayCtl } from './display.svelte';
+  import { has, hzLabel, pctLabel, type DisplayCtl } from './display.svelte.js';
   import type { DisplayMonitor } from './types';
 
   interface Props {

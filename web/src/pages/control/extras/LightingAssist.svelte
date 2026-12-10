@@ -16,7 +16,7 @@
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import type { LightingCtl } from './lighting.svelte';
+  import type { LightingCtl } from './lighting.svelte.js';
   import { AURA_META, LEVEL_LABEL, SPEED_LABEL, colorName, splitPlan, type LightingLook } from './types';
 
   interface Props {

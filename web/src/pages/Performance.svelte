@@ -35,7 +35,7 @@
   import AutoSwitch from './control/perf/AutoSwitch.svelte';
   import ProfileSheet from './control/perf/ProfileSheet.svelte';
   import { PerfWatch, systemNotify } from './control/perf/watch.svelte';
-  import type { ProfileInput } from './control/perf/profiles.svelte';
+  import type { ProfileInput } from './control/perf/profiles.svelte.js';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { runProposed } from '$lib/core/ai';
