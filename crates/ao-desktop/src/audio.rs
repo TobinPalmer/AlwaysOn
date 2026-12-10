@@ -53,7 +53,7 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
     }
 }
 
-async fn current(ctx: &Ctx) -> ApiResult<AudioState> {
+pub(crate) async fn current(ctx: &Ctx) -> ApiResult<AudioState> {
     if let Some(v) = ctx.hub().latest("audio") {
         if let Ok(s) = serde_json::from_value::<Value>((*v).clone()) {
             // Cached topic is authoritative enough for relative changes.

@@ -9,6 +9,7 @@ pub mod platform;
 pub mod shell;
 pub mod shortcuts;
 pub mod steps;
+pub mod tailscale;
 pub mod usage;
 pub mod vpn;
 pub mod weather;
@@ -20,6 +21,7 @@ pub fn router() -> ModRouter {
         .merge(calendar::router())
         .merge(usage::router())
         .merge(vpn::router())
+        .merge(tailscale::router())
         .merge(bluetooth::router())
         .merge(automations::router())
         .merge(shortcuts::router())
@@ -32,6 +34,7 @@ pub async fn start(ctx: Ctx) {
     calendar::start(&ctx);
     usage::start(&ctx);
     vpn::start(&ctx);
+    tailscale::start(&ctx);
     bluetooth::start(&ctx);
     shortcuts::start(&ctx);
     shell::start(&ctx);

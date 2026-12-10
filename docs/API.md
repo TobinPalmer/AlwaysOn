@@ -84,7 +84,9 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | GET | `/clipboard/image` | → PNG |
 | POST | `/clipboard` | `{text}` or `{image: base64/data URL (png/jpeg)}` |
 | POST | `/notify` | `{title, body}` → desktop toast |
-| POST | `/speak` | `{text, rate?: -10..10, voice?}` → TTS (System.Speech), returns immediately |
+| POST | `/speak` | `{text, rate?: -10..10, voice?}` → TTS (System.Speech; `say` on macOS), returns immediately |
+| GET | `/tts/voices` | → `{voices:[{name, lang, gender: "female"\|"male"\|null}], default: name\|null}` (installed SAPI voices on Windows, `say -v ?` on macOS; 501 elsewhere). Pass a `name` as `voice` to `/speak` |
+| POST | `/find-pc` | `{message?, volume?: 0.1..1 (default 1)}` → `{ok, spoke, notified, restore:{volume, muted}\|null}`. Unmutes, sets the volume, speaks the message (default "Over here! …"), shows a toast and writes a timeline entry. `restore` is the previous volume so the phone can put it back with `/audio/volume` + `/audio/mute`. 501 if neither audio nor TTS works |
 | POST | `/open-url` | `{url}` (http/https/mailto/tel/spotify/steam/discord/ms-settings/zoommtg/msteams/slack/obsidian) — launched un-elevated via explorer.exe |
 | GET | `/apps?refresh=1` | → `{apps:[{id,name,icon_url}]}` (Get-StartApps, cached 10 min) |
 | GET | `/apps/icon?id=&size=` | → PNG (shell icon, 16–256 px) |
@@ -140,7 +142,7 @@ and `screen` list the current viewers.
 `media.play`, `media.pause`, `media.toggle`, `media.next`, `media.previous`, `media.seek {position_s}`,
 `audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
-`desktop.speak {text, rate?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
+`desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
 `screen.screenshot {monitor?, max_width?}` → `{image: data URL, width, height}`, `input.text {text}`,
 `input.key {key, modifiers?}`.
@@ -192,7 +194,7 @@ Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`,
 
 ## Extras (`ao-extras`)
 
-Caps: `weather`, `calendar`, `usage`, `vpn`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `shortcuts`, `shell`.
+Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `shortcuts`, `shell`.
 TS types: `web/src/lib/types/extras.ts`.
 
 ### Weather — topic `weather` (15 min)
@@ -200,7 +202,7 @@ TS types: `web/src/lib/types/extras.ts`.
 Open-Meteo forecast + air quality. Payload: `{location:{latitude,longitude,name,source,fetched_ms}, units:{temp,wind,precip,system},
 timezone, current:{time,temp,feels_like,humidity,precip,code,condition,icon,cloud_cover,wind,wind_dir,gust,pressure,visibility,uv,is_day},
 today: Day, hourly:[24 × {time,temp,feels_like,precip_prob,precip,code,condition,icon,wind,humidity,uv}],
-daily:[7 × Day{date,code,condition,icon,max,min,sunrise,sunset,precip_prob,precip_sum,uv_max,wind_max}],
+daily:[10 × Day{date,code,condition,icon,max,min,sunrise,sunset,precip_prob,precip_sum,uv_max,wind_max}],
 aqi:{us_aqi,category,pm2_5,pm10,ozone,no2}|null, updated_ms}`. Action `weather.refresh`.
 Config `[weather]`: `enabled`, `latitude`/`longitude`/`location_name` (else IP location via ipwho.is → ip-api, cached 24 h),
 `units = "imperial"|"metric"`, `interval_min = 15`.
@@ -210,7 +212,7 @@ Sources: Zebar's `calendar-events.json` (auto-discovered under `~/.glzr/zebar/sk
 (RRULE daily/weekly/monthly/yearly, EXDATE, RECURRENCE-ID, TZID incl. Windows zone names). Duplicates
 (same title+start+end) are merged.
 `GET /calendar?from=&to=` (RFC 3339 or unix ms; default today → +days_ahead) → `{events, range}`; `POST /calendar/refresh`.
-Topic: `{events:[{id,title,start,end,all_day,location?,url?,calendar,color?,start_ms,end_ms}], next, sources:[{name,kind,ok,count,error?}], range:{from_ms,to_ms}, updated_ms}`.
+Topic: `{events:[{id,title,start,end,all_day,location?,url?,calendar,color?,start_ms,end_ms}], next: Event|null (next timed event that hasn't ended), upcoming: Event[] (up to 5), sources:[{name,kind,ok,count,error?}], range:{from_ms,to_ms}, updated_ms}`.
 Action `calendar.refresh`. Config `[calendar]`: `zebar_events_file`, `ics = [{url,name,color}]`, `days_ahead = 14`, `interval_min = 10`.
 
 ### AI usage — topic `usage.ai` (10 min)
@@ -225,7 +227,8 @@ Action `usage.refresh`. Config `[usage]`: `interval_min = 10`, `codex_dirs = []`
 ### VPN — topic `vpn` (15 s watched / 120 s idle)
 IPVanish status ported from Zebar's ipvanish-status.ps1 (app settings + `Get-VpnConnection` + IPVanish TAP/DCO/WireGuard
 adapters) plus all Windows RAS VPN profiles (NetworkManager `vpn`/`wireguard` connections on Linux).
-Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,country_code,server,flag_png_base64,requires_windows_dialog,can_reconnect,can_disconnect}, profiles:[{name,server,tunnel,status,remember_credential}], updated_ms}`.
+Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,country_code,server,flag_png_base64,requires_windows_dialog,can_reconnect,can_disconnect}, profiles:[{name,server,tunnel,status,remember_credential}], since_ms, updated_ms}`.
+`since_ms` = when the current connection was first seen coming up (carried across polls while the same connection stays up); null when disconnected or when it was already connected before the agent started.
 | Method | Path | Body | Notes |
 |---|---|---|---|
 | GET | `/vpn` | | |
@@ -235,6 +238,19 @@ Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,count
 | POST | `/vpn/open` | | launches the IPVanish app |
 Actions `vpn.connect {name?}`, `vpn.disconnect {name?}`, `vpn.refresh`. Timeline on connect/disconnect.
 Config `[vpn]`: `interval_s = 15`, `idle_interval_s = 120`.
+
+### Tailscale (cap `tailscale` = CLI found)
+Uses the `tailscale` CLI (PATH, else `C:\Program Files\Tailscale\tailscale.exe`, the macOS app bundle, or `/usr/bin`).
+`TailscaleStatus` (trimmed `tailscale status --json`): `{installed, backend_state: "Running"|"Stopped"|"NeedsLogin"|"Starting"|…, tailnet, user,
+magic_dns, self:{name, os, ip, dns}, exit_node_id, peers:[{id, name, dns, os, ip, online, last_seen_ms, relay (DERP region when relayed, null when direct or offline),
+exit_node_option, is_exit_node, rx_bytes, tx_bytes}]}`. `name` = first label of the MagicDNS name; `os` lowercased except `iOS`; `ip` prefers IPv4.
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/vpn/tailscale` | | `TailscaleStatus`; `{installed:false, backend_state:"NoState", peers:[], …}` when the CLI isn't there |
+| POST | `/vpn/tailscale/up` | | `tailscale up` (no flags, so saved prefs are kept) → `TailscaleStatus`. 409 when signed out ("Sign in to Tailscale on the PC first") or when the CLI refuses (message = its first output line, e.g. Linux operator permissions) |
+| POST | `/vpn/tailscale/down` | | `tailscale down` → `TailscaleStatus`. Devices that reach this PC over the tailnet lose access |
+| POST | `/vpn/tailscale/exit-node` | `{id: peer id\|name\|ip \| null}` | `tailscale set --exit-node=<ip>` (null clears it) → `TailscaleStatus`. 409 "Turn Tailscale on first" / "That device can’t be used as an exit node right now" (not offered or offline); 404 unknown peer |
+Actions `tailscale.up`, `tailscale.down` (danger), `tailscale.exit_node {id|name}` (danger). Timeline source `vpn`.
 
 ### Bluetooth & AirPods — topics `bluetooth` (60 s watched) and `airpods` (10 s watched)
 Devices from PnP (`BTHENUM`/`BTHLE` nodes grouped by address; connected = DEVPKEY `{83DA6326…} 15`, battery = `{104EA319…} 2`)

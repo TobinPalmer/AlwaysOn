@@ -593,8 +593,8 @@ async fn refresh(ctx: &Ctx) -> Value {
     let from = today_start_ms();
     let to = from + c.days_ahead.max(1) * 86_400_000;
     let win = window(&events, from, to);
-    let next: Vec<&Event> = win.iter().filter(|e| e.end_ms > now && !e.all_day).take(5).collect();
-    let v = json!({ "events": win, "next": next, "sources": sources, "range": {"from_ms": from, "to_ms": to}, "updated_ms": now });
+    let upcoming: Vec<&Event> = win.iter().filter(|e| e.end_ms > now && !e.all_day).take(5).collect();
+    let v = json!({ "events": win, "next": upcoming.first(), "upcoming": upcoming, "sources": sources, "range": {"from_ms": from, "to_ms": to}, "updated_ms": now });
     *all().lock() = events;
     ctx.hub().publish("calendar", &v);
     v
@@ -641,7 +641,7 @@ pub fn start(ctx: &Ctx) {
     ctx.set_cap("calendar", has_source);
     ctx.actions().register(ao_core::actions::spec("calendar.refresh", "Refresh calendar events"), |ctx, _| async move {
         let v = refresh(&ctx).await;
-        Ok(json!({"next": v["next"], "sources": v["sources"]}))
+        Ok(json!({"next": v["next"], "upcoming": v["upcoming"], "sources": v["sources"]}))
     });
     let ctx = ctx.clone();
     tokio::spawn(async move {

@@ -47,10 +47,24 @@ fn shape(raw: Value) -> Value {
     })
 }
 
+/// When the current connection started: carried over while the same connection stays up, `now` when a
+/// connect is observed, null when it was already up before the agent first looked.
+fn since_ms(prev: Option<&Value>, v: &Value, now: i64) -> Value {
+    if v["connected"].as_bool() != Some(true) {
+        return Value::Null;
+    }
+    match prev.filter(|p| p.get("connected").is_some()) {
+        None => Value::Null,
+        Some(p) if p["connected"].as_bool() == Some(true) && p["name"] == v["name"] => p.get("since_ms").cloned().unwrap_or(Value::Null),
+        Some(_) => json!(now),
+    }
+}
+
 pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
     let raw = platform::vpn_status().await?;
-    let v = shape(raw);
+    let mut v = shape(raw);
     let prev = ctx.hub().latest("vpn");
+    v["since_ms"] = since_ms(prev.as_deref(), &v, now_ms());
     if let Some(p) = prev.as_ref().filter(|p| p.get("connected").is_some()) {
         if p["connected"] != v["connected"] {
             if v["connected"].as_bool() == Some(true) {
@@ -166,4 +180,22 @@ pub fn start(ctx: &Ctx) {
             tokio::time::sleep(Duration::from_secs(secs.max(5) * (1 + failures.min(4) as u64))).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_tracking() {
+        let on = json!({"connected": true, "name": "IPVanish"});
+        let off = json!({"connected": false, "name": null});
+        assert_eq!(since_ms(None, &on, 5), Value::Null); // already up at first look
+        assert_eq!(since_ms(Some(&off), &on, 5), json!(5)); // connect observed
+        let up = json!({"connected": true, "name": "IPVanish", "since_ms": 5});
+        assert_eq!(since_ms(Some(&up), &on, 9), json!(5)); // carried over
+        let other = json!({"connected": true, "name": "Work"});
+        assert_eq!(since_ms(Some(&up), &other, 9), json!(9)); // switched connection
+        assert_eq!(since_ms(Some(&up), &off, 9), Value::Null);
+    }
 }

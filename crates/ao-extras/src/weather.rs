@@ -127,7 +127,7 @@ pub async fn fetch(ctx: &Ctx) -> anyhow::Result<Value> {
         ("hourly", "temperature_2m,apparent_temperature,precipitation_probability,precipitation,weather_code,wind_speed_10m,relative_humidity_2m,uv_index,is_day".into()),
         ("daily", "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,precipitation_sum,uv_index_max,wind_speed_10m_max".into()),
         ("timezone", "auto".into()),
-        ("forecast_days", "7".into()),
+        ("forecast_days", "10".into()),
     ];
     if imperial {
         q.push(("temperature_unit", "fahrenheit".into()));

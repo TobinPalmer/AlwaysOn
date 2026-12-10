@@ -136,6 +136,13 @@ pub async fn speak(text: &str, rate: Option<i32>, voice: Option<&str>) -> ApiRes
         Ok(())
     } else if cfg!(target_os = "macos") {
         let mut c = cmd::command("say");
+        if let Some(v) = voice.filter(|v| !v.trim().is_empty()) {
+            c.arg("-v").arg(v);
+        }
+        if let Some(r) = rate {
+            // SAPI-style -10..10 → words per minute around the default 175.
+            c.arg("-r").arg((175 + r.clamp(-10, 10) * 12).to_string());
+        }
         c.arg(text);
         tokio::spawn(async move {
             let _ = cmd::run_cmd(c, Duration::from_secs(300)).await;
@@ -156,6 +163,105 @@ struct SpeakBody {
 async fn post_speak(Json(b): Json<SpeakBody>) -> ApiResult<Json<Value>> {
     speak(&b.text, b.rate, b.voice.as_deref()).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------- voices
+
+/// Parse `say -v '?'` lines: `Name With Spaces   en_US    # sample sentence`.
+pub fn parse_say_voices(out: &str) -> Vec<Value> {
+    out.lines()
+        .filter_map(|l| {
+            let left = l.split('#').next()?.trim_end();
+            let (name, lang) = left.rsplit_once(char::is_whitespace)?;
+            let name = name.trim();
+            (!name.is_empty() && lang.contains(['_', '-'])).then(|| json!({ "name": name, "lang": lang.replace('_', "-"), "gender": null }))
+        })
+        .collect()
+}
+
+/// Parse the PowerShell voice dump (one object or an array of `{name, culture, gender}`).
+pub fn parse_sapi_voices(out: &str) -> Vec<Value> {
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or(Value::Null);
+    let items = match v {
+        Value::Array(a) => a,
+        Value::Object(_) => vec![v],
+        _ => Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|x| {
+            let name = x.get("name").and_then(Value::as_str)?.to_string();
+            let gender = x.get("gender").and_then(Value::as_str).filter(|g| !g.is_empty() && *g != "NotSet").map(str::to_ascii_lowercase);
+            Some(json!({ "name": name, "lang": x.get("culture").and_then(Value::as_str).unwrap_or(""), "gender": gender }))
+        })
+        .collect()
+}
+
+pub async fn voices() -> ApiResult<Value> {
+    if cfg!(windows) {
+        let script = "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+            Write-Output $s.Voice.Name; \
+            @($s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $v = $_.VoiceInfo; \
+            [pscustomobject]@{ name = $v.Name; culture = $v.Culture.Name; gender = \"$($v.Gender)\" } }) | ConvertTo-Json -Compress";
+        let o = cmd::powershell(script, Duration::from_secs(20)).await;
+        if !o.ok() {
+            return Err(ApiError::Internal(anyhow::anyhow!("listing voices failed: {}", o.stderr.trim())));
+        }
+        let (default, rest) = o.stdout.trim().split_once('\n').unwrap_or(("", o.stdout.trim()));
+        Ok(json!({ "voices": parse_sapi_voices(rest), "default": Some(default.trim()).filter(|d| !d.is_empty()) }))
+    } else if cfg!(target_os = "macos") {
+        let o = cmd::run("say", &["-v", "?"], Duration::from_secs(10)).await;
+        Ok(json!({ "voices": parse_say_voices(&o.stdout), "default": null }))
+    } else {
+        Err(ApiError::unsupported("tts"))
+    }
+}
+
+async fn get_voices() -> ApiResult<Json<Value>> {
+    Ok(Json(voices().await?))
+}
+
+// ---------------------------------------------------------------- find my PC
+
+#[derive(Deserialize, Default)]
+struct FindBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    volume: Option<f64>,
+}
+
+const FIND_TEXT: &str = "Over here! I'm over here! Over here!";
+
+/// Unmute, turn the volume up, say something and pop a notification. Returns the previous
+/// volume so the phone can restore it.
+pub async fn find_pc(ctx: &Ctx, message: Option<String>, volume: Option<f64>) -> ApiResult<Value> {
+    let prev = crate::audio::current(ctx).await.ok();
+    let mut audio_ok = true;
+    if crate::audio::set_mute(ctx, Some(false)).await.is_err() {
+        audio_ok = false;
+    }
+    if crate::audio::set_volume(ctx, Some(volume.unwrap_or(1.0).clamp(0.1, 1.0)), None).await.is_err() {
+        audio_ok = false;
+    }
+    let text = message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| FIND_TEXT.into());
+    let spoke = speak(&text, Some(0), None).await.is_ok();
+    ctx.notify_desktop("Find My PC", "Someone is looking for this PC from their phone.");
+    ctx.timeline().info("desktop", "Find My PC triggered");
+    if !spoke && !audio_ok {
+        return Err(ApiError::unsupported("find my PC (no audio or text-to-speech on this computer)"));
+    }
+    Ok(json!({
+        "ok": true,
+        "spoke": spoke,
+        "notified": true,
+        "restore": prev.map(|p| json!({ "volume": p.volume, "muted": p.muted })),
+    }))
+}
+
+async fn post_find_pc(State(ctx): State<Ctx>, body: Option<Json<FindBody>>) -> ApiResult<Json<Value>> {
+    let b = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(find_pc(&ctx, b.message, b.volume).await?))
 }
 
 const URL_SCHEMES: &[&str] = &[
@@ -213,6 +319,10 @@ pub fn start(ctx: &Ctx) {
         Ok(json!({ "ok": true }))
     });
     a.register(spec("clipboard.get", "Read the computer's clipboard"), |_c, _a| async move { clipboard_get().await });
+    a.register(
+        spec("desktop.find_pc", "Make the computer speak out loud at full volume so you can find it").args(json!({ "message": "optional text to say" })),
+        |c, a: Value| async move { find_pc(&c, a.get("message").and_then(|x| x.as_str()).map(String::from), None).await },
+    );
     a.register(spec("desktop.notify", "Show a notification on the computer").args(json!({ "title": "string", "body": "string" })), |c, a: Value| async move {
         let title = a.get("title").and_then(|x| x.as_str()).unwrap_or("AlwaysOn");
         let body = a.get("body").and_then(|x| x.as_str()).unwrap_or("");
@@ -238,5 +348,32 @@ pub fn routes() -> ModRouter {
         .route("/clipboard/image", get(get_clipboard_image))
         .route("/notify", post(post_notify))
         .route("/speak", post(post_speak))
+        .route("/tts/voices", get(get_voices))
+        .route("/find-pc", post(post_find_pc))
         .route("/open-url", post(post_open_url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_say_voices() {
+        let out = "Alex                en_US    # Most people recognize me by my voice.\nGood News           en_US    # Hello!\nAmélie              fr_CA    # Bonjour\n";
+        let v = parse_say_voices(out);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[1]["name"], "Good News");
+        assert_eq!(v[2]["lang"], "fr-CA");
+    }
+
+    #[test]
+    fn parses_sapi_voices() {
+        let one = r#"{"name":"Microsoft Zira Desktop","culture":"en-US","gender":"Female"}"#;
+        assert_eq!(parse_sapi_voices(one)[0]["gender"], "female");
+        let many = r#"[{"name":"A","culture":"en-US","gender":"Male"},{"name":"B","culture":"en-GB","gender":"NotSet"}]"#;
+        let v = parse_sapi_voices(many);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1]["gender"], Value::Null);
+        assert!(parse_sapi_voices("").is_empty());
+    }
 }
