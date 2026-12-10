@@ -1,18 +1,57 @@
 <!--
   Floating capsule tab bar with a sliding selection pill. Re-tapping the active tab pops to its
   root, or scrolls to the top when already there. Long-press anywhere on the bar → a sparkle pops
-  out of the finger and the command bar opens (ask / search / jump anywhere).
+  out of the finger and the command bar opens (ask / search / jump anywhere); a one-time coach mark
+  teaches the gesture. Selected tabs swap to a filled glyph with identical geometry (no weight jump).
+  Live badges: More shows the pending update count, Miner a dot when it's stopped or overheating.
 -->
 <script lang="ts">
   import { nav, TABS } from '$lib/router/router.svelte';
   import type { TabId } from '$lib/router/routes';
   import Pressable from './Pressable.svelte';
   import Icon from './Icon.svelte';
+  import CoachMark, { markCoach } from './CoachMark.svelte';
+  import type { IconName } from './icons';
   import { longpress } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
   import { overlays } from '$lib/core/overlays.svelte';
+  import { topic } from '$lib/core/live.svelte';
+  import { caps } from '$lib/core/session.svelte';
+  import type { PackagesTopic } from '$lib/types/packages';
+  import type { MinerStatus } from '$lib/types/miner';
 
+  const COACH = 'tabbar-longpress';
   const index = $derived(Math.max(0, TABS.findIndex((t) => t.id === nav.activeTab)));
+
+  // live badges (only subscribe when the PC has the feature)
+  const pkgT = topic<PackagesTopic>('packages');
+  const minerT = topic<MinerStatus>('miner');
+  const updates = $derived(caps.known && !caps.has('packages') ? 0 : (pkgT.value?.total_updates ?? 0));
+  const minerAlert = $derived.by((): { level: 'bad' | 'warn'; label: string } | null => {
+    if (caps.known && !caps.has('miner')) return null;
+    const m = minerT.value;
+    if (!m) return null;
+    const th = m.thermal?.state;
+    if (m.state === 'failed') return { level: 'bad', label: 'miner failed' };
+    if (m.state === 'cooling' || th === 'stopped' || th === 'cooling') return { level: 'bad', label: 'miner overheating' };
+    if (th === 'reducing') return { level: 'warn', label: 'miner throttled for heat' };
+    if (m.state === 'stopped' || m.state === 'paused') return { level: 'warn', label: `miner ${m.state}` };
+    return null;
+  });
+
+  const filled: Record<TabId, IconName> = {
+    home: 'home-fill',
+    control: 'control-fill',
+    miner: 'miner-fill',
+    assistant: 'assistant-fill',
+    more: 'more-fill',
+  };
+
+  function ariaLabel(id: TabId, title: string) {
+    if (id === 'more' && updates) return `${title}, ${updates} update${updates === 1 ? '' : 's'}`;
+    if (id === 'miner' && minerAlert) return `${title}, ${minerAlert.label}`;
+    return title;
+  }
 
   function select(id: TabId) {
     if (id === nav.activeTab && nav.depth === 0) {
@@ -30,6 +69,7 @@
     const r = bar?.getBoundingClientRect();
     spark = { x: r ? e.clientX - r.left : 0, k: (spark?.k ?? 0) + 1 };
     haptic('medium');
+    markCoach(COACH);
     setTimeout(() => overlays.openCommand(''), 140);
     setTimeout(() => (spark = null), 700);
   }
@@ -45,13 +85,33 @@
   <div class="items" role="tablist">
     {#each TABS as t (t.id)}
       {@const sel = nav.activeTab === t.id}
-      <Pressable class="tabitem {sel ? 'sel' : ''}" role="tab" selected={sel} haptic="select" label={t.title} onclick={() => select(t.id)}>
-        <span class="ic"><Icon name={t.icon} size={23} stroke={sel ? 2.1 : 1.85} /></span>
+      <Pressable class="tabitem {sel ? 'sel' : ''}" role="tab" selected={sel} haptic="select" label={ariaLabel(t.id, t.title)} onclick={() => select(t.id)}>
+        <span class="ic">
+          <Icon name={sel ? filled[t.id] : t.icon} size={23} stroke={1.85} />
+          {#if t.id === 'more' && updates}
+            <span class="badge" aria-hidden="true">{updates > 99 ? '99+' : updates}</span>
+          {:else if t.id === 'miner' && minerAlert}
+            <span class="dot {minerAlert.level}" aria-hidden="true"></span>
+          {/if}
+        </span>
         <span class="lbl">{t.title}</span>
       </Pressable>
     {/each}
   </div>
 </nav>
+
+{#if bar}
+  <CoachMark
+    id={COACH}
+    anchor={bar}
+    icon="sparkle"
+    title="Ask or jump anywhere"
+    body="Touch and hold the tab bar to search every page, run quick actions or ask Gemini."
+    action="Try It"
+    onaction={() => overlays.openCommand('')}
+    delay={1800}
+  />
+{/if}
 
 <style>
   .tabbar {
@@ -71,7 +131,7 @@
   .items {
     position: relative;
     display: grid;
-    grid-template-columns: repeat(var(--n), 1fr);
+    grid-template-columns: repeat(var(--n), minmax(0, 1fr));
     height: 100%;
   }
   .pill {
@@ -91,6 +151,7 @@
     align-items: center;
     justify-content: center;
     gap: 1px;
+    min-width: 0;
     border-radius: var(--r-pill);
     color: var(--label-2);
     transition: color var(--dur-ui) var(--ease-out);
@@ -99,6 +160,7 @@
     color: var(--accent);
   }
   .ic {
+    position: relative;
     display: grid;
     place-items: center;
     height: 26px;
@@ -106,6 +168,45 @@
   }
   :global(.tabitem[data-pressed]) .ic {
     transform: scale(0.88);
+  }
+  .badge {
+    position: absolute;
+    top: -3px;
+    left: calc(50% + 5px);
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: var(--bad);
+    color: #fff;
+    font-size: 11px;
+    font-weight: var(--w-semibold);
+    line-height: 18px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0 0 2px var(--bg);
+    animation: badge-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
+  }
+  .dot {
+    position: absolute;
+    top: 0;
+    left: calc(50% + 7px);
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--bg);
+    animation: badge-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
+  }
+  .dot.bad {
+    background: var(--bad);
+  }
+  .dot.warn {
+    background: var(--warn);
+  }
+  @keyframes badge-in {
+    from {
+      transform: scale(calc(1 - var(--dur-move)));
+    }
   }
   .spark {
     position: absolute;
@@ -138,9 +239,33 @@
     }
   }
   .lbl {
-    font-size: 10.5px;
+    max-width: 100%;
+    padding: 0 2px;
+    /* 11px floor, grows with the root text size, capped so five labels still fit */
+    font-size: clamp(11px, 0.6875rem, 13px);
     font-weight: var(--w-semibold);
-    letter-spacing: 0.01em;
-    line-height: 1.1;
+    letter-spacing: 0.005em;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :global([data-motion='reduce']) .pill,
+  :global([data-motion='reduce']) .ic {
+    transition: none;
+  }
+  :global([data-motion='reduce']) .spark {
+    animation: none;
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pill,
+    .ic {
+      transition: none;
+    }
+    .spark {
+      animation: none;
+      opacity: 0;
+    }
   }
 </style>

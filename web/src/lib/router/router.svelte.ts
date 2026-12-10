@@ -17,6 +17,17 @@
 // re-trigger them.
 
 import { findRoute, ROUTES, TABS, type RouteDef, type TabId } from './routes';
+import { settings } from '$lib/core/settings.svelte';
+
+const RECENTS_MAX = 8;
+
+/** Remember visits to More destinations (settings.recents, newest first) for More's Recent section. */
+function track(route: RouteDef) {
+  if (!route.group || route.public || route.path === 'settings') return;
+  const prev = settings.current.recents ?? [];
+  if (prev[0] === route.path) return;
+  settings.set('recents', [route.path, ...prev.filter((p) => p !== route.path)].slice(0, RECENTS_MAX));
+}
 
 export interface Entry {
   key: number;
@@ -132,6 +143,7 @@ class Router {
     this.stacks[tab] = [...this.stacks[tab], to];
     history.pushState({ ao: this.stacks[tab].length - 1 }, '', hrefFor(route.path, p));
     this.event = { type: 'push', tab, from, to };
+    track(route);
   }
 
   /** Pop the top page. `gesture` = the swipe already animated it out. */
@@ -258,6 +270,7 @@ class Router {
       history.replaceState({ ao: 0 }, '', hrefFor(rootEntry.route.path));
       for (let i = 0; i < extra.length; i++) history.pushState({ ao: i + 1 }, '', hrefFor(extra[i].route.path));
       history.pushState({ ao: this.stacks[tab].length - 1 }, '', hrefFor(route.path, params));
+      track(route);
       return;
     }
     // a link (href) to a new page → push (pushState already happened via the hash change)
@@ -266,6 +279,7 @@ class Router {
     this.stacks[this.activeTab] = [...s, to];
     history.replaceState({ ao: this.stacks[this.activeTab].length - 1 }, '', location.hash);
     this.event = { type: 'push', tab: this.activeTab, from, to };
+    track(route);
   }
 }
 

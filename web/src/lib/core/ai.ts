@@ -23,6 +23,24 @@ export interface AskContext {
   title?: string;
   /** the data shown on the card (kept small) */
   data?: unknown;
+  /** suggested follow-up questions shown as chips under the first answer (ExplainSheet) */
+  followups?: string[];
+}
+
+/** Generic follow-ups for a topic when the caller didn't supply any (ExplainSheet chips). */
+export function defaultFollowups(topic: string | undefined): string[] {
+  const t = (topic ?? '').toLowerCase();
+  if (t.startsWith('system') || t === 'processes') return ['What is using the most CPU?', 'Are these temperatures safe?', 'How do I make it quieter?'];
+  if (t.startsWith('miner')) return ['Is mining worth it today?', 'Why did the hashrate change?', 'How can I lower the temperature?'];
+  if (t.startsWith('packages') || t.startsWith('updates')) return ['Which updates matter most?', 'Do any need a restart?', 'Is it safe to install all?'];
+  if (t.startsWith('calendar')) return ['What else is on today?', 'When am I free next?'];
+  if (t.startsWith('weather')) return ['Will it rain later?', 'What about tomorrow?'];
+  if (t.startsWith('battery')) return ['How is my battery health?', 'Should I keep the 80% limit?'];
+  if (t.startsWith('media')) return ['What else is playing?', 'Switch output to headphones?'];
+  if (t.startsWith('network')) return ['Is anything hogging bandwidth?', 'Is my connection healthy?'];
+  if (t.startsWith('storage') || t.startsWith('disk')) return ['What is filling my disk?', 'What can I safely delete?'];
+  if (t.startsWith('alerts') || t.startsWith('timeline')) return ['Do any of these need action?', 'What happened overnight?'];
+  return ['What should I do about this?', 'Is anything unusual?'];
 }
 
 export interface AskOptions {

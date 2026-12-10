@@ -103,6 +103,11 @@ export const ROUTES: RouteDef[] = [
   { path: 'settings', title: 'Settings', icon: 'settings', group: 'app', tint: 'neutral', summary: 'Appearance, haptics, devices', load: () => import('$pages/Settings.svelte') },
   { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', load: () => import('$pages/Devices.svelte') },
   { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', load: () => import('$pages/AgentInfo.svelte') },
+  { path: 'settings/logs', title: 'Agent Logs', icon: 'terminal', homeTab: 'more', load: () => import('$pages/core/settings/Logs.svelte') },
+  { path: 'settings/notifications', title: 'Notifications', icon: 'bell', homeTab: 'more', load: () => import('$pages/core/settings/Notifications.svelte') },
+  { path: 'settings/ai', title: 'Assistant & Privacy', icon: 'sparkle', homeTab: 'more', load: () => import('$pages/core/settings/AiPrivacy.svelte') },
+  { path: 'settings/security', title: 'Face ID & Security', icon: 'lock', homeTab: 'more', load: () => import('$pages/core/settings/Security.svelte') },
+  { path: 'settings/connection', title: 'Connection', icon: 'network', homeTab: 'more', load: () => import('$pages/core/settings/Connection.svelte') },
 
   // ----- public -----
   { path: 'pair', title: 'Pair', icon: 'qr', public: true, load: () => import('$pages/Pair.svelte') },

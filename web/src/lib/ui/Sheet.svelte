@@ -12,9 +12,11 @@
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { portal, spring, SPRINGS, VelocityTracker, rubber } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
+  import { getLayer } from '$lib/router/layer';
+  import { nav } from '$lib/router/router.svelte';
   import Icon from './Icon.svelte';
   import Pressable from './Pressable.svelte';
 
@@ -77,8 +79,13 @@
   const scrim = $derived(Math.max(0, Math.min(1, 1 - (y - restY) / Math.max(1, closedY - restY))));
 
   $effect(() => {
-    if (open && !mounted) show();
-    else if (!open && mounted) hide();
+    const o = open;
+    const m = mounted;
+    // untracked: show/hide read `y` — tracking it would restart the spring on every frame
+    untrack(() => {
+      if (o && !m) show();
+      else if (!o && m) hide();
+    });
   });
 
   async function show() {
@@ -110,6 +117,34 @@
     onclose?.();
     hide(velocity);
   }
+
+  // A sheet belongs to the page (layer) and tab it was opened on: switching tabs, pushing a page on
+  // top or popping its page dismisses it (even non-dismissible ones — they'd otherwise float over
+  // an unrelated screen). Global sheets (no layer, e.g. ExplainSheet) close on tab change.
+  const layer = getLayer();
+  let openedOn: string | null = null;
+  $effect(() => {
+    const isOpen = open;
+    const tab = nav.activeTab;
+    const visible = layer ? layer.active : true;
+    untrack(() => {
+      if (!isOpen) {
+        openedOn = null;
+        return;
+      }
+      if (openedOn === null && visible) {
+        openedOn = tab;
+        return;
+      }
+      // switched tab / covered / popped — or asked to open while its page is hidden (e.g. a lazy
+      // page's ?sheet= deep link resolving after the user already moved to another tab)
+      if (openedOn === null || tab !== openedOn || !visible) {
+        openedOn = null;
+        open = false;
+        onclose?.(); // the open/mounted effect above animates it out
+      }
+    });
+  });
 
   function animateTo(target: number, velocity: number, done?: () => void) {
     anim?.cancel();

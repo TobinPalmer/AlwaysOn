@@ -5,6 +5,9 @@
     <Slider bind:value variant="line" />               // thin media-scrubber style
     <Slider bind:value variant="line" icon="volume-mute" iconEnd="volume" />   // line with end glyphs
     <Slider bind:value showLabel showValue label="Brightness" icon="sun" />    // visible label + value
+    <Slider bind:value tone="accent" … />              // accent-coloured fill instead of the CC white
+  In dark mode the block fill is a translucent ~0.86 white (iOS Control Center), not a glaring slab.
+  Hitting 0 % / 100 % gives a firmer haptic once (drag and keyboard).
   value is 0..1. `oninput` fires while dragging (coalesce network calls), `onchange` on release.
 -->
 <script lang="ts">
@@ -27,6 +30,8 @@
     /** show `label` as visible text after the icon (block horizontal). Truncates before it can hit the value. */
     showLabel?: boolean;
     format?: (v: number) => string;
+    /** fill colour: neutral (CC white / dark label) or the accent */
+    tone?: 'neutral' | 'accent';
     step?: number;
     disabled?: boolean;
     oninput?: (v: number) => void;
@@ -45,6 +50,7 @@
     showValue = false,
     showLabel = false,
     format = (v: number) => `${Math.round(v * 100)}%`,
+    tone = 'neutral',
     step = 0.01,
     disabled = false,
     oninput,
@@ -103,7 +109,7 @@
       value = next;
       oninput?.(next);
       const bucket = Math.round(next * 10);
-      if ((next === 0 || next === 1) && prev !== next) haptic('light');
+      if ((next === 0 || next === 1) && prev !== next) haptic('medium');
       else if (bucket !== lastBucket) haptic('tick');
       lastBucket = bucket;
     }
@@ -127,7 +133,11 @@
     else if (e.key === 'End') next = 1;
     if (next === undefined) return;
     e.preventDefault();
+    const prev = value;
     value = Math.round(next / step) * step;
+    if (value === prev) return;
+    if (value === 0 || value === 1) haptic('medium');
+    else if (Math.round(value * 10) !== Math.round((prev ?? 0) * 10)) haptic('tick');
     oninput?.(value);
     onchange?.(value);
   }
@@ -139,6 +149,7 @@
 <div
   bind:this={el}
   class="slider {orientation} {variant} {cls}"
+  class:accent={tone === 'accent'}
   class:has-icon={thin && !vert && !!iconName}
   class:has-end={thin && !vert && !!iconEnd}
   class:dragging
@@ -231,6 +242,18 @@
   }
   .dragging .fill {
     transition: none;
+  }
+  /* dark: translucent white on the material, like iOS Control Center, instead of a pure-white slab */
+  :global([data-theme='dark']) .block .fill {
+    background: oklch(1 0 0 / 0.84);
+  }
+  .block.accent .fill,
+  :global([data-theme='dark']) .block.accent .fill {
+    background: var(--accent);
+  }
+  .block.accent .icon.on,
+  .block.accent .text.over {
+    color: var(--on-accent);
   }
   .horizontal .fill {
     transform: translateX(calc((var(--v) - 1) * 100%));

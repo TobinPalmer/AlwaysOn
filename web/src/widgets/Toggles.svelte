@@ -11,6 +11,10 @@
   import { haptic } from '$lib/core/haptics';
   import type { PerfState, PowerState } from '$lib/types/system';
   import type { AudioState } from '$lib/types/desktop';
+  import type { WidgetProps } from './index';
+
+  // single size (full width); accepts the registry props so Home can pass them uniformly
+  let _props: WidgetProps = $props();
 
   const power = topic<PowerState>('power');
   const audio = topic<AudioState>('audio');

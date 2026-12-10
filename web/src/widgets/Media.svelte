@@ -10,6 +10,10 @@
   import { clock } from '$lib/core/format';
   import { toast } from '$lib/core/toast.svelte';
   import type { MediaCommand, MediaState } from '$lib/types/desktop';
+  import type { WidgetProps } from './index';
+
+  // single size (full width); accepts the registry props so Home can pass them uniformly
+  let _props: WidgetProps = $props();
 
   const t = topic<MediaState>('media');
   const m = $derived(t.value);

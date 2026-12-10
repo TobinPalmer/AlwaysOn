@@ -21,6 +21,10 @@
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import type { MinerHistoryPoint, MinerState, MinerStatus } from '$lib/types/miner';
+  import type { WidgetProps } from './index';
+
+  // single size (full width); accepts the registry props so Home can pass them uniformly
+  let _props: WidgetProps = $props();
 
   const t = topic<MinerStatus>('miner');
   const m = $derived(t.value);

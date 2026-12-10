@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { overlays } from '$lib/core/overlays.svelte';
-  import { ask, type AskContext, type ProposedAction } from '$lib/core/ai';
+  import { ask, defaultFollowups, type AskContext, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -68,6 +68,26 @@
   }
 
   const title = $derived(overlays.explain.context?.title ?? 'Assistant');
+
+  // Suggested follow-ups: caller-supplied (context.followups) or generic for the topic; ones already
+  // asked drop out. Shown once the latest answer has finished.
+  const asked = $derived(new Set(turns.map((t) => t.q)));
+  const followups = $derived.by(() => {
+    const c = overlays.explain.context;
+    const list = c?.followups?.length ? c.followups : defaultFollowups(c?.topic ?? c?.title);
+    return list.filter((q) => !asked.has(q)).slice(0, 3);
+  });
+  const last = $derived(turns.at(-1));
+  const idle = $derived(!!last && (last.tw.done || !!last.error));
+
+  function follow(q: string) {
+    haptic('tick');
+    void run(q);
+    requestAnimationFrame(() => {
+      const sc = scroller?.parentElement;
+      sc?.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
+    });
+  }
 </script>
 
 <Sheet bind:open={overlays.explain.open} detents={['medium', 'large']} title="" class="explain">
@@ -94,6 +114,13 @@
         {#if t.tw.done && t.actions.length}<ProposalChips actions={t.actions} />{/if}
       {/if}
     {/each}
+    {#if idle && followups.length}
+      <div class="sugg" role="group" aria-label="Suggested follow-ups">
+        {#each followups as q (q)}
+          <button class="sq" onclick={() => follow(q)}><Icon name="sparkle" size={13} stroke={2} /><span>{q}</span></button>
+        {/each}
+      </div>
+    {/if}
   </div>
   {#snippet footer()}
     <form class="follow" onsubmit={send}>
@@ -205,6 +232,40 @@
   @keyframes think {
     from { background-position: 100% 0; }
     to { background-position: -200% 0; }
+  }
+  .sugg {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 18px;
+    animation: ao-rise-in 320ms var(--ease-out) both;
+  }
+  .sq {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    background: var(--fill);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    text-align: left;
+    transition: transform var(--dur-spring-press) var(--spring-press);
+  }
+  .sq::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .sq :global(svg) {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .sq:active {
+    transform: scale(0.96);
   }
   .err {
     display: flex;

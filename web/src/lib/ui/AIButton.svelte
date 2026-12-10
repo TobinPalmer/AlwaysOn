@@ -1,4 +1,8 @@
-<!-- Sparkle affordance: opens the AI explanation sheet for whatever card it sits on. -->
+<!--
+  Sparkle affordance: opens the AI explanation sheet for whatever card it sits on.
+  The visible glyph stays small (`size`, default 30) so headers don't grow; an invisible
+  ::after pad extends the hit area to 44×44.
+-->
 <script lang="ts">
   import type { AskContext } from '$lib/core/ai';
   import { overlays } from '$lib/core/overlays.svelte';
@@ -17,11 +21,22 @@
 
 <style>
   :global(.ai-btn) {
-    width: 44px;
-    height: 44px;
+    position: relative;
+    width: var(--s);
+    height: var(--s);
     display: grid !important;
     place-items: center;
     border-radius: 50%;
+  }
+  :global(.ai-btn)::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
   }
   .glyph {
     width: var(--s);

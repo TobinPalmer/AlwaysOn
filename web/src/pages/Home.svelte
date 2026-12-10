@@ -1,55 +1,105 @@
 <!--
-  Home: AI briefing on top, then a two-column widget grid (full + half widgets, dense packing).
-  Long-press any widget (or tap Edit) → jiggle mode: drag to reorder, minus to hide, "Add widgets"
-  list to bring them back. Layout persists in settings.widgets. Pull down opens the command bar.
+  Home: status line + AI briefing on top, then a two-column widget grid (full + half widgets, dense
+  packing, optional swipeable stacks). Long-press any widget (or tap Edit) → jiggle mode: drag (or
+  focus the grip and use the arrow keys / Move buttons) to reorder, minus to remove (with Undo), "+"
+  opens the Add sheet with live previews and a size picker. Layout persists in settings.widgets
+  ({ order, hidden, sizes, stacks }). Pull down (or the search button) opens the command bar.
+  Demo params: ?edit=1  ?empty=1  ?offline=1  ?add=1  ?briefing=error|expanded|quiet
 -->
 <script lang="ts">
   import { flip } from 'svelte/animate';
   import { fade, scale } from 'svelte/transition';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
+  import EmptyState from '$lib/ui/EmptyState.svelte';
+  import OfflineBanner from '$lib/ui/OfflineBanner.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import { nav } from '$lib/router/router.svelte';
-  import { WIDGETS, DEFAULT_ORDER, widgetById } from '$widgets/index';
+  import { WIDGETS, DEFAULT_ORDER, DEFAULT_HIDDEN, widgetById, sizesOf, spanOf, SIZE_LABEL, type WidgetSize } from '$widgets/index';
   import { settings } from '$lib/core/settings.svelte';
   import { session, caps } from '$lib/core/session.svelte';
   import { overlays } from '$lib/core/overlays.svelte';
+  import { topic, hub } from '$lib/core/live.svelte';
+  import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { dayDate } from '$lib/core/format';
+  import { duration } from '$lib/core/format';
+  import { defaultFollowups } from '$lib/core/ai';
   import type { PageProps } from '$lib/router/routes';
+  import type { SystemSample } from '$lib/types/system';
+  import type { CalendarTopic } from '$lib/types/extras';
+  import type { MediaState } from '$lib/types/desktop';
 
-  let { params: _params }: PageProps = $props();
+  let { params = {} }: PageProps = $props();
+  const wparams = $derived(params as Record<string, string>);
 
   // ------------------------------------------------------------------ layout model
-  const saved = $derived(settings.current.widgets);
+  type Layout = { order: string[]; hidden: string[]; sizes?: Record<string, WidgetSize>; stacks?: string[][] };
+  const saved = $derived(settings.current.widgets as Layout | undefined);
   const order = $derived.by(() => {
     const o = (saved?.order ?? DEFAULT_ORDER).filter((id) => widgetById.has(id));
     for (const id of DEFAULT_ORDER) if (!o.includes(id)) o.push(id);
     return o;
   });
-  const hidden = $derived(new Set(saved?.hidden ?? []));
+  // widgets the user has never seen (added in an update) start hidden if they're in DEFAULT_HIDDEN
+  const hidden = $derived(new Set([...(saved?.hidden ?? []), ...DEFAULT_HIDDEN.filter((id) => !saved?.order?.includes(id))]));
+  const sizes = $derived<Record<string, WidgetSize>>(saved?.sizes ?? {});
+  const stacksRaw = $derived<string[][]>(saved?.stacks ?? []);
+
   const available = (id: string) => {
     const w = widgetById.get(id);
     return !!w && (!w.cap || !caps.known || caps.has(w.cap));
   };
-  const visible = $derived(order.filter((id) => !hidden.has(id) && available(id)));
+  const visible = $derived(wparams.empty === '1' ? [] : order.filter((id) => !hidden.has(id) && available(id)));
   const hiddenList = $derived(order.filter((id) => hidden.has(id) && available(id)));
 
-  let dragOrder = $state<string[] | null>(null);
-  const shown = $derived(dragOrder ?? visible);
+  const sizeOf = (id: string): WidgetSize => {
+    const w = widgetById.get(id)!;
+    const s = sizes[id];
+    return s && sizesOf(w).includes(s) ? s : sizesOf(w)[0];
+  };
 
-  function save(nextVisible: string[], nextHidden: string[]) {
-    const rest = order.filter((id) => !nextVisible.includes(id));
-    settings.set('widgets', { order: [...nextVisible, ...rest], hidden: nextHidden });
+  type Slot = { key: string; ids: string[]; span: 'full' | 'half'; title: string };
+  const slots = $derived.by<Slot[]>(() => {
+    const vis = new Set(visible);
+    const stacks = stacksRaw.map((s) => s.filter((id) => vis.has(id))).filter((s) => s.length > 1);
+    const out: Slot[] = [];
+    const used = new Set<string>();
+    for (const id of visible) {
+      if (used.has(id)) continue;
+      const st = stacks.find((s) => s.includes(id));
+      const ids = st ?? [id];
+      ids.forEach((x) => used.add(x));
+      out.push({
+        key: st ? `stack:${ids.join('+')}` : id,
+        ids,
+        span: ids.some((x) => spanOf(sizeOf(x)) === 'full') ? 'full' : 'half',
+        title: st ? `Stack: ${ids.map((x) => widgetById.get(x)!.title).join(', ')}` : widgetById.get(id)!.title,
+      });
+    }
+    return out;
+  });
+  const slotByKey = $derived(new Map(slots.map((s) => [s.key, s])));
+
+  let dragOrder = $state<string[] | null>(null);
+  const shownSlots = $derived(dragOrder ? dragOrder.map((k) => slotByKey.get(k)).filter((s): s is Slot => !!s) : slots);
+
+  const current = (): Layout => ({ order: [...order], hidden: [...hidden], sizes: { ...sizes }, stacks: stacksRaw.map((s) => [...s]) });
+  function commit(patch: Partial<Layout>) {
+    settings.set('widgets', { ...current(), ...patch });
+  }
+  function saveSlots(keys: string[]) {
+    const ids = keys.flatMap((k) => slotByKey.get(k)?.ids ?? []);
+    commit({ order: [...ids, ...order.filter((id) => !ids.includes(id))] });
   }
 
   // ------------------------------------------------------------------ edit mode
-  let editing = $state(false);
+  let editing = $state(untrack(() => params.edit === '1'));
   let entered = $state(false);
+  let addOpen = $state(untrack(() => params.add === '1'));
+  let liveMsg = $state('');
   $effect(() => {
     const t = setTimeout(() => (entered = true), 900);
     return () => clearTimeout(t);
@@ -64,43 +114,210 @@
     editing = false;
     haptic('light');
   }
-  function hide(id: string) {
-    haptic('light');
-    save(
-      visible.filter((v) => v !== id),
-      [...(saved?.hidden ?? []), id],
-    );
-  }
-  function unhide(id: string) {
-    haptic('select');
-    save(
-      [...visible, id],
-      (saved?.hidden ?? []).filter((h) => h !== id),
-    );
+  function say(msg: string) {
+    liveMsg = '';
+    void tick().then(() => (liveMsg = msg));
   }
 
-  // ------------------------------------------------------------------ long-press menu
-  // "Ask about this" hands the widget's visible text to the Assistant as context.
-  // textContent, not innerText: while the context menu is open the widget is visibility:hidden (lifted copy shown).
-  function widgetText(id: string) {
-    const t = (els[id]?.textContent ?? '').replace(/\s+/g, ' ').trim();
-    return t.length > 220 ? t.slice(0, 217).trimEnd() + '…' : t;
-  }
-  function widgetMenu(id: string, title: string): MenuItem[] {
-    return [
-      {
-        label: 'Ask about this',
-        icon: 'sparkle',
+  function hide(id: string) {
+    const w = widgetById.get(id)!;
+    const prev = current();
+    haptic('light');
+    commit({ hidden: [...hidden, id], stacks: stacksRaw.map((s) => s.filter((x) => x !== id)).filter((s) => s.length > 1) });
+    say(`${w.title} removed`);
+    toast.show(`Removed ${w.title}`, {
+      icon: 'minus',
+      duration: 5000,
+      action: {
+        label: 'Undo',
         run: () => {
-          const shown = widgetText(id);
-          const q = `What should I know about my ${title.toLowerCase()}?${shown ? ` My ${title} widget shows: “${shown}”` : ''}`;
-          nav.push('assistant', { ask: q });
+          settings.set('widgets', prev);
+          haptic('select');
+          say(`${w.title} restored`);
         },
       },
-      { label: 'Explain', icon: 'info', run: () => overlays.openExplain({ title, topic: id, data: widgetText(id) || null }) },
-      { label: 'Edit Home Screen', icon: 'edit', run: startEditing },
-      { label: 'Remove Widget', icon: 'minus', destructive: true, run: () => hide(id) },
+    });
+  }
+  function add(id: string, size: WidgetSize) {
+    const w = widgetById.get(id)!;
+    haptic('success');
+    commit({
+      hidden: [...hidden].filter((h) => h !== id),
+      order: [...visible, id, ...order.filter((x) => x !== id && !visible.includes(x))],
+      sizes: { ...sizes, [id]: size },
+    });
+    say(`${w.title} added at the end`);
+    addOpen = false;
+  }
+  function resize(id: string, size: WidgetSize) {
+    haptic('select');
+    commit({ sizes: { ...sizes, [id]: size } });
+  }
+
+  // ------------------------------------------------------------------ stacks
+  function stackWithNext(key: string) {
+    const i = slots.findIndex((s) => s.key === key);
+    const a = slots[i];
+    const b = slots[i + 1];
+    if (!a || !b) return;
+    const merged = [...a.ids, ...b.ids];
+    haptic('medium');
+    commit({ stacks: [...stacksRaw.filter((s) => !s.some((x) => merged.includes(x))), merged] });
+    say(`Stacked ${merged.map((x) => widgetById.get(x)!.title).join(' and ')}`);
+  }
+  function unstack(id: string) {
+    haptic('light');
+    commit({ stacks: stacksRaw.filter((s) => !s.includes(id)) });
+    say('Stack split');
+  }
+  function removeFromStack(id: string) {
+    haptic('light');
+    commit({ stacks: stacksRaw.map((s) => s.filter((x) => x !== id)).filter((s) => s.length > 1) });
+  }
+
+  const stackEls: Record<string, HTMLDivElement> = {};
+  let stackIdx = $state<Record<string, number>>({});
+  let touchedAt: Record<string, number> = {};
+  function onStackScroll(key: string) {
+    const el = stackEls[key];
+    if (!el) return;
+    const i = Math.round(el.scrollLeft / Math.max(1, el.clientWidth));
+    if (stackIdx[key] !== i) {
+      stackIdx[key] = i;
+      haptic('tick');
+    }
+  }
+  function goStack(key: string, i: number, smooth = true) {
+    const el = stackEls[key];
+    if (!el) return;
+    el.scrollTo({ left: i * el.clientWidth, behavior: smooth && !settings.reducedMotion ? 'smooth' : 'auto' });
+  }
+  // smart rotate: surface what matters (an event starting soon, something playing), otherwise rotate
+  const calT = topic<CalendarTopic>('calendar');
+  const mediaT = topic<MediaState>('media');
+  function smartPick(ids: string[]): string | null {
+    const now = Date.now();
+    if (ids.includes('calendar') && calT.value?.events.some((e) => !e.all_day && e.start_ms - now < 30 * 60e3 && e.end_ms > now)) return 'calendar';
+    if (ids.includes('media') && (mediaT.value as { playing?: boolean } | undefined)?.playing) return 'media';
+    return null;
+  }
+  $effect(() => {
+    if (editing) return;
+    const t = setInterval(() => {
+      if (settings.reducedMotion || document.hidden) return;
+      for (const s of slots) {
+        if (s.ids.length < 2 || Date.now() - (touchedAt[s.key] ?? 0) < 20_000) continue;
+        const cur = stackIdx[s.key] ?? 0;
+        const pick = smartPick(s.ids);
+        const next = pick ? s.ids.indexOf(pick) : (cur + 1) % s.ids.length;
+        if (next !== cur) goStack(s.key, next);
+      }
+    }, 10_000);
+    return () => clearInterval(t);
+  });
+
+  // ------------------------------------------------------------------ AI context (long-press menu)
+  // Visible text, walked node by node so adjacent lines don't run together ("a day.Design review").
+  // textContent-based: while the context menu is open the widget is visibility:hidden (lifted copy shown).
+  const wEls: Record<string, HTMLElement> = {};
+  function widgetText(id: string) {
+    const root = wEls[id];
+    if (!root) return '';
+    const parts: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) =>
+        // decorative (aria-hidden) and non-visual nodes are skipped; screen-reader-only text is kept
+        n.parentElement?.closest('style, script, [aria-hidden="true"]') && !n.parentElement?.closest('.sr-only')
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const t = (n.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      // units and punctuation stick to the value before them ("72" "°" → "72°")
+      if (parts.length && /^[%°$€£.,:;!?)\]/]/.test(t)) parts[parts.length - 1] += t;
+      else if (parts.length && /[($/]$/.test(parts[parts.length - 1])) parts[parts.length - 1] += t;
+      else parts.push(t);
+    }
+    const s = parts.join('\n');
+    return s.length > 320 ? s.slice(0, 317).trimEnd() + '…' : s;
+  }
+  // Compact copy of a live topic value: small enough to send, rich enough to reason about.
+  function compact(v: unknown, depth = 0): unknown {
+    if (v == null || typeof v === 'number' || typeof v === 'boolean') return v;
+    if (typeof v === 'string') return v.length > 140 ? v.slice(0, 137) + '…' : v;
+    if (depth > 3) return undefined;
+    if (Array.isArray(v)) return v.slice(0, 6).map((x) => compact(x, depth + 1));
+    if (typeof v === 'object') {
+      const o: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v as Record<string, unknown>).slice(0, 24)) {
+        if (/history|samples|series|points|_b64|art|icon|thumbnail/i.test(k)) continue;
+        const c = compact(x, depth + 1);
+        if (c !== undefined) o[k] = c;
+      }
+      return o;
+    }
+    return undefined;
+  }
+  function snapshot(id: string) {
+    const w = widgetById.get(id)!;
+    const live: Record<string, unknown> = {};
+    for (const t of w.topics ?? []) {
+      const v = topic(t).value;
+      if (v != null) live[t] = compact(v);
+    }
+    return { shown: widgetText(id) || null, size: sizeOf(id), live, at: new Date().toISOString() };
+  }
+  function explain(id: string, question?: string) {
+    const w = widgetById.get(id)!;
+    overlays.openExplain({ title: w.title, topic: id, data: snapshot(id), followups: defaultFollowups(id) }, question);
+  }
+
+  function widgetMenu(id: string, slot: Slot): MenuItem[] {
+    const w = widgetById.get(id)!;
+    const sz = sizesOf(w);
+    const i = slots.findIndex((s) => s.key === slot.key);
+    const next = slots[i + 1];
+    const items: MenuItem[] = [
+      { label: 'Ask about this', icon: 'sparkle', run: () => explain(id, `What should I know about my ${w.title.toLowerCase()} right now?`) },
+      { label: 'Explain', icon: 'info', run: () => explain(id) },
     ];
+    if (sz.length > 1) for (const s of sz) items.push({ label: SIZE_LABEL[s], icon: s === 'small' ? 'minimize' : 'maximize', checked: sizeOf(id) === s, run: () => resize(id, s) });
+    if (slot.ids.length > 1) {
+      items.push({ label: 'Remove from Stack', icon: 'minus', run: () => removeFromStack(id) });
+      items.push({ label: 'Split Stack', icon: 'apps', run: () => unstack(id) });
+      // stacks rotate on their own; long-press a page to pull it out
+    } else if (next && next.span === slot.span) {
+      items.push({ label: `Stack with ${next.ids.length > 1 ? 'Stack' : widgetById.get(next.ids[0])!.title}`, icon: 'copy', run: () => stackWithNext(slot.key) });
+    }
+    items.push({ label: 'Edit Home Screen', icon: 'edit', run: startEditing });
+    items.push({ label: 'Remove Widget', icon: 'minus', destructive: true, run: () => hide(id) });
+    return items;
+  }
+
+  // ------------------------------------------------------------------ keyboard / VoiceOver reorder
+  async function moveSlot(key: string, delta: number) {
+    const keys = slots.map((s) => s.key);
+    const i = keys.indexOf(key);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= keys.length) {
+      haptic('warning');
+      say(`${slotByKey.get(key)?.title} is already ${delta < 0 ? 'first' : 'last'}`);
+      return;
+    }
+    keys.splice(i, 1);
+    keys.splice(j, 0, key);
+    saveSlots(keys);
+    haptic('tick');
+    say(`${slotByKey.get(key)?.title} moved to position ${j + 1} of ${keys.length}`);
+    await tick();
+    (document.querySelector(`[data-handle="${CSS.escape(key)}"]`) as HTMLElement | null)?.focus();
+  }
+  function handleKey(e: KeyboardEvent, key: string) {
+    const d = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : 0;
+    if (!d) return;
+    e.preventDefault();
+    void moveSlot(key, d);
   }
 
   // ------------------------------------------------------------------ drag to reorder
@@ -115,7 +332,6 @@
     const r = grid!.getBoundingClientRect();
     return { x: cx - r.left, y: cy - r.top };
   }
-
   function place() {
     if (!drag || !grid) return;
     const el = els[drag.id];
@@ -123,17 +339,15 @@
     const p = gridPoint(ptr.x, ptr.y);
     drag = { id: drag.id, x: p.x - ptr.gx - el.offsetLeft, y: p.y - ptr.gy - el.offsetTop };
   }
-
-  function down(e: PointerEvent, id: string) {
+  function down(e: PointerEvent, key: string) {
     if (!editing || e.button > 0) return;
-    const el = els[id];
+    const el = els[key];
     if (!el || !grid) return;
     const p = gridPoint(e.clientX, e.clientY);
-    ptr = { x: e.clientX, y: e.clientY, gx: p.x - el.offsetLeft, gy: p.y - el.offsetTop, pid: e.pointerId, armed: false, sx: e.clientX, sy: e.clientY, id };
+    ptr = { x: e.clientX, y: e.clientY, gx: p.x - el.offsetLeft, gy: p.y - el.offsetTop, pid: e.pointerId, armed: false, sx: e.clientX, sy: e.clientY, id: key };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     scroller = grid.closest('[data-page-scroller]');
   }
-
   async function move(e: PointerEvent) {
     if (e.pointerId !== ptr.pid) return;
     ptr.x = e.clientX;
@@ -141,14 +355,13 @@
     if (!ptr.armed) {
       if (Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) < 6) return;
       ptr.armed = true;
-      dragOrder = [...visible];
+      dragOrder = slots.map((s) => s.key);
       drag = { id: ptr.id, x: 0, y: 0 };
       haptic('light');
       loop();
     }
     await reorder();
   }
-
   async function reorder() {
     if (!drag || !dragOrder) return;
     const id = drag.id;
@@ -172,7 +385,6 @@
     }
     place();
   }
-
   function loop() {
     cancelAnimationFrame(raf);
     const stepFn = () => {
@@ -193,77 +405,192 @@
     };
     raf = requestAnimationFrame(stepFn);
   }
-
   function up(e: PointerEvent) {
     if (e.pointerId !== ptr.pid) return;
     ptr.pid = -1;
     cancelAnimationFrame(raf);
     if (drag && dragOrder) {
       const final = dragOrder;
-      save(final, saved?.hidden ?? []);
+      const key = drag.id;
+      saveSlots(final);
       haptic('select');
+      say(`${slotByKey.get(key)?.title} moved to position ${final.indexOf(key) + 1} of ${final.length}`);
     }
     drag = null;
     dragOrder = null;
   }
 
+  // SpringBoard-style jiggle: every tile gets its own (stable) phase and a ±15% duration.
+  function rnd(s: string, salt: number) {
+    let h = 2166136261 ^ salt;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return ((h >>> 0) % 10000) / 10000;
+  }
+  const jiggle = (key: string) => {
+    const dur = 0.34 * (0.85 + rnd(key, 7) * 0.3);
+    return `--jd: ${dur.toFixed(3)}s; --d: ${(-rnd(key, 13) * dur).toFixed(3)}s; --dir: ${rnd(key, 29) > 0.5 ? 1 : -1}`;
+  };
+
   // ------------------------------------------------------------------ header
+  const sys = topic<SystemSample>('system');
   const greeting = $derived.by(() => {
     const h = new Date().getHours();
     return h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
   });
-  const subtitle = $derived(`${dayDate(Date.now())} · ${session.info?.name ?? 'Your PC'}`);
+  let offline = $state(false);
+  const conn = $derived.by(() => {
+    if (offline || params.offline === '1') return { tone: 'warn', label: 'Offline' };
+    switch (hub.status) {
+      case 'live':
+        return { tone: 'good', label: 'Connected' };
+      case 'reconnecting':
+        return { tone: 'warn', label: 'Reconnecting…' };
+      case 'offline':
+        return { tone: 'bad', label: 'Offline' };
+      default:
+        return { tone: 'neutral', label: 'Connecting…' };
+    }
+  });
+  const uptime = $derived(sys.value?.uptime_s ? `${duration(sys.value.uptime_s, 1)} uptime` : null);
+  const pcName = $derived(session.info?.name ?? 'Your PC');
+
+  // ------------------------------------------------------------------ add sheet
+  let pick = $state<Record<string, WidgetSize>>({});
+  const addable = $derived(hiddenList.map((id) => widgetById.get(id)!));
 </script>
 
-<Page title={greeting} {subtitle} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search">
+<Page title={greeting} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
+  {#snippet leading()}
+    {#if editing}
+      <Button round variant="gray" size="sm" icon="plus" label="Add widget" onclick={() => (addOpen = true)} />
+    {/if}
+  {/snippet}
   {#snippet actions()}
     {#if editing}
       <Button variant="plain" onclick={stopEditing}><span class="done">Done</span></Button>
     {:else}
+      <Button round variant="gray" size="sm" icon="search" label="Search or ask" haptic="tick" onclick={() => overlays.openCommand('')} />
       <Button variant="plain" onclick={startEditing}>Edit</Button>
     {/if}
   {/snippet}
+  {#snippet header()}
+    <p class="status" aria-label="{pcName}, {conn.label}{uptime ? `, ${uptime}` : ''}">
+      <span class="dot tone-{conn.tone}" aria-hidden="true"></span>
+      <span class="pc">{pcName}</span>
+      <span class="sep" aria-hidden="true">·</span>
+      <span>{conn.label}</span>
+      {#if uptime}<span class="sep" aria-hidden="true">·</span><span>{uptime}</span>{/if}
+    </p>
+  {/snippet}
+
+  <OfflineBanner force={params.offline === '1'} bind:offline />
+
+  <div class="sr-only" aria-live="assertive" role="status">{liveMsg}</div>
 
   <div
     class="grid"
     class:stagger={!entered}
     class:editing
     class:dragging={!!drag}
+    class:dim={offline}
     bind:this={grid}
     role="list"
     aria-label="Widgets"
   >
-    {#each shown as id, i (id)}
-      {@const w = widgetById.get(id)!}
+    {#each shownSlots as slot, i (slot.key)}
+      {@const stacked = slot.ids.length > 1}
       <div
-        class="w {w.size}"
-        class:lifted={drag?.id === id}
+        class="w {slot.span}"
+        class:lifted={drag?.id === slot.key}
         role="listitem"
-        aria-label={w.title}
-        bind:this={els[id]}
-        style={drag?.id === id ? `transform: translate3d(${drag.x}px, ${drag.y}px, 0) scale(1.03)` : ''}
-        animate:flip={{ duration: drag?.id === id ? 0 : 320, easing: (t) => 1 - Math.pow(1 - t, 3) }}
+        aria-label={slot.title}
+        bind:this={() => els[slot.key], (el) => (els[slot.key] = el)}
+        style={drag?.id === slot.key ? `transform: translate3d(${drag.x}px, ${drag.y}px, 0) scale(1.03)` : ''}
+        animate:flip={{ duration: drag?.id === slot.key || settings.reducedMotion ? 0 : 320, easing: (t) => 1 - Math.pow(1 - t, 3) }}
       >
-        <div class="inner" style="--d: {(i % 4) * -0.11}s; --dir: {i % 2 ? -1 : 1}">
-          <ContextMenu items={widgetMenu(id, w.title)} title={w.title} disabled={editing}>
-            <w.component />
-          </ContextMenu>
+        <div class="inner" style={jiggle(slot.key)}>
+          {#if stacked}
+            <div
+              class="stack"
+              role="group"
+              aria-roledescription="widget stack"
+              aria-label={slot.title}
+              bind:this={() => stackEls[slot.key], (el) => (stackEls[slot.key] = el)}
+              onscroll={() => onStackScroll(slot.key)}
+              onpointerdown={() => (touchedAt[slot.key] = Date.now())}
+            >
+              {#each slot.ids as id, j (id)}
+                {@const w = widgetById.get(id)!}
+                <div class="spage" bind:this={() => wEls[id], (el) => (wEls[id] = el)} aria-hidden={(stackIdx[slot.key] ?? 0) !== j}>
+                  <ContextMenu items={widgetMenu(id, slot)} title={w.title} disabled={editing}>
+                    <w.component size={sizeOf(id)} params={wparams} />
+                  </ContextMenu>
+                </div>
+              {/each}
+            </div>
+            <div class="dots" role="tablist" aria-label="Stack pages">
+              {#each slot.ids as id, j (id)}
+                <button
+                  class="sd"
+                  class:on={(stackIdx[slot.key] ?? 0) === j}
+                  role="tab"
+                  aria-selected={(stackIdx[slot.key] ?? 0) === j}
+                  aria-label="Show {widgetById.get(id)!.title}"
+                  onclick={() => {
+                    touchedAt[slot.key] = Date.now();
+                    goStack(slot.key, j);
+                  }}
+                ></button>
+              {/each}
+            </div>
+          {:else}
+            {@const id = slot.ids[0]}
+            {@const w = widgetById.get(id)!}
+            <div class="single" bind:this={() => wEls[id], (el) => (wEls[id] = el)}>
+              <ContextMenu items={widgetMenu(id, slot)} title={w.title} disabled={editing}>
+                <w.component size={sizeOf(id)} params={wparams} />
+              </ContextMenu>
+            </div>
+          {/if}
         </div>
         {#if editing}
+          <!-- pointer-only drag surface; keyboard / VoiceOver use the grip + Move buttons below -->
           <div
             class="shield"
-            role="button"
-            tabindex="-1"
-            aria-label="Drag {w.title}"
-            onpointerdown={(e) => down(e, id)}
+            aria-hidden="true"
+            onpointerdown={(e) => down(e, slot.key)}
             onpointermove={move}
             onpointerup={up}
             onpointercancel={up}
             transition:fade={{ duration: 120 }}
           ></div>
-          <button class="minus" aria-label="Remove {w.title}" onclick={() => hide(id)} transition:scale={{ duration: 220, start: 0.4 }}>
+          <button
+            class="minus"
+            aria-label="Remove {stacked ? widgetById.get(slot.ids[stackIdx[slot.key] ?? 0])!.title : slot.title}"
+            onclick={() => hide(slot.ids[stacked ? (stackIdx[slot.key] ?? 0) : 0])}
+            transition:scale={{ duration: 220, start: 0.4 }}
+          >
             <Icon name="minus" size={14} stroke={3} />
           </button>
+          <button
+            class="grip"
+            data-handle={slot.key}
+            aria-label="Reorder {slot.title}, position {i + 1} of {shownSlots.length}"
+            aria-describedby="reorder-hint"
+            onkeydown={(e) => handleKey(e, slot.key)}
+            onclick={() => say(`${slot.title}, position ${i + 1} of ${shownSlots.length}. Use arrow keys or the Move buttons to reorder.`)}
+            transition:scale={{ duration: 220, start: 0.4 }}
+          >
+            <Icon name="grip" size={14} stroke={2.5} />
+          </button>
+          <div class="movers">
+            <button class="mv" aria-label="Move {slot.title} up" disabled={i === 0} onclick={() => moveSlot(slot.key, -1)}>
+              <Icon name="chevron-up" size={14} stroke={2.6} />
+            </button>
+            <button class="mv" aria-label="Move {slot.title} down" disabled={i === shownSlots.length - 1} onclick={() => moveSlot(slot.key, 1)}>
+              <Icon name="chevron-down" size={14} stroke={2.6} />
+            </button>
+          </div>
         {/if}
       </div>
     {/each}
@@ -271,40 +598,121 @@
 
   {#if editing}
     <div class="add" transition:fade={{ duration: 180 }}>
-      {#if hiddenList.length}
-        <ListGroup header="Add Widgets">
-          {#each hiddenList as id (id)}
-            {@const w = widgetById.get(id)!}
-            <ListRow title={w.title} icon={w.icon} iconTint="neutral" onclick={() => unhide(id)} haptic={false}>
-              {#snippet accessory()}<span class="plus"><Icon name="plus" size={14} stroke={3} /></span>{/snippet}
-            </ListRow>
-          {/each}
-        </ListGroup>
-      {:else}
-        <p class="hint">Drag widgets to rearrange them. Tap <span class="mi"><Icon name="minus" size={9} stroke={3.5} /></span> to remove one.</p>
-      {/if}
+      <Button variant="tinted" full icon="plus" onclick={() => (addOpen = true)}>Add Widgets{addable.length ? ` (${addable.length})` : ''}</Button>
+      <p class="hint" id="reorder-hint">
+        Drag widgets to rearrange them, or focus <span class="mi"><Icon name="grip" size={9} stroke={3} /></span> and use the arrow keys. Tap
+        <span class="mi"><Icon name="minus" size={9} stroke={3.5} /></span> to remove one. Long-press a widget to resize or stack it.
+      </p>
     </div>
   {/if}
 
   {#if !visible.length && !editing}
-    <div class="empty">
-      <p>Your Home is empty.</p>
-      <Button variant="tinted" onclick={startEditing}>Add Widgets</Button>
-    </div>
+    <EmptyState
+      icon="apps"
+      title="No widgets on Home"
+      body="Add widgets to see your PC at a glance — stats, media, the miner, your next event and more."
+      action={{ label: 'Add Widgets', icon: 'plus', variant: 'filled', onclick: () => (addOpen = true) }}
+    />
   {/if}
 </Page>
 
+<Sheet bind:open={addOpen} title="Add Widgets" detents={['large']}>
+  {#if !addable.length}
+    <EmptyState compact icon="check-circle" tone="good" title="Every widget is on Home" body="Remove one to see it here again." />
+  {:else}
+    <div class="gallery">
+      {#each addable as w (w.id)}
+        {@const sz = sizesOf(w)}
+        {@const sel = pick[w.id] ?? sizeOf(w.id)}
+        <section class="gi" aria-label={w.title}>
+          <header class="gh">
+            <span class="gico"><Icon name={w.icon} size={18} /></span>
+            <div class="gt">
+              <strong>{w.title}</strong>
+              {#if w.blurb}<span>{w.blurb}</span>{/if}
+            </div>
+          </header>
+          {#if sz.length > 1}
+            <Segmented
+              size="sm"
+              label="{w.title} size"
+              options={sz.map((s) => ({ value: s, label: SIZE_LABEL[s] }))}
+              value={sel}
+              onchange={(v) => (pick[w.id] = v)}
+            />
+          {/if}
+          <div class="pv {spanOf(sel)}" inert aria-hidden="true">
+            {#key sel}
+              <w.component size={sel} params={{ preview: '1' }} />
+            {/key}
+          </div>
+          <Button variant="filled" full icon="plus" onclick={() => add(w.id, sel)}>Add {SIZE_LABEL[sel]} Widget</Button>
+        </section>
+      {/each}
+    </div>
+  {/if}
+</Sheet>
+
 <style>
+  /* tighter large title: Home's greeting sits right under the nav row */
+  :global(.home-page .large) {
+    margin-top: -6px;
+    padding-bottom: 0 !important;
+  }
+  :global(.home-page .pheader) {
+    padding-bottom: 10px !important;
+  }
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 1px 0 0;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .status .pc {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sep {
+    color: var(--label-3);
+  }
+  .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--label-3);
+  }
+  .dot.tone-good {
+    background: var(--good);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--good) 22%, transparent);
+  }
+  .dot.tone-warn {
+    background: var(--warn);
+  }
+  .dot.tone-bad {
+    background: var(--bad);
+  }
+
   .grid {
     position: relative;
     display: grid;
     grid-template-columns: 1fr 1fr;
     grid-auto-flow: row dense;
     gap: var(--gap);
-    padding-top: var(--sp-1);
     -webkit-touch-callout: none;
     user-select: none;
     -webkit-user-select: none;
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .grid.dim .inner {
+    opacity: 0.55;
+    filter: saturate(0.6);
   }
   .w {
     position: relative;
@@ -315,12 +723,15 @@
     grid-column: span 1;
     aspect-ratio: 1;
   }
-  .w.half .inner,
-  .w.half .inner > :global(.card),
-  .w.half .inner > :global(.cm-host > .card) {
+  .single,
+  .spage {
     height: 100%;
   }
-  .inner > :global(.cm-host) {
+  .w.half .single > :global(.cm-host),
+  .w.half .single > :global(.cm-host > .card),
+  .w.half .single > :global(.card),
+  .spage > :global(.cm-host),
+  .spage > :global(.cm-host > .card) {
     height: 100%;
   }
   /* small widgets read like iOS widgets: the whole tile is the button, no chevron eating the title */
@@ -328,6 +739,7 @@
     display: none;
   }
   .inner {
+    position: relative;
     height: 100%;
   }
   .w.lifted {
@@ -339,21 +751,83 @@
     filter: drop-shadow(0 14px 28px oklch(0 0 0 / 0.28));
   }
 
-  /* jiggle */
+  /* stacks: swipe sideways, snap per widget; dots below */
+  .stack {
+    display: flex;
+    height: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+    border-radius: var(--r-card);
+    overscroll-behavior-x: contain;
+  }
+  .stack::-webkit-scrollbar {
+    display: none;
+  }
+  .spage {
+    flex: 0 0 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+  }
+  .dots {
+    position: absolute;
+    left: 50%;
+    bottom: -11px;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 2px;
+    z-index: 2;
+  }
+  .sd {
+    position: relative;
+    width: 12px;
+    height: 10px;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+  .sd::before {
+    content: '';
+    position: absolute;
+    inset: 2.5px 3.5px;
+    border-radius: 50%;
+    background: var(--label-3);
+    transition: background-color var(--dur-fast) var(--ease-out);
+  }
+  .sd.on::before {
+    background: var(--label);
+  }
+  .sd::after {
+    content: '';
+    position: absolute;
+    inset: -14px -4px;
+  }
+
+  /* jiggle: per-tile phase (--d) and ±15% duration (--jd) */
   .editing .inner {
-    animation: jiggle 0.36s ease-in-out infinite alternate;
+    animation: jiggle var(--jd, 0.34s) ease-in-out infinite alternate;
     animation-delay: var(--d);
   }
   .editing .w.half .inner {
     animation-name: jiggle-small;
   }
   @keyframes jiggle {
-    from { transform: rotate(calc(var(--dir) * -0.35deg)); }
-    to { transform: rotate(calc(var(--dir) * 0.35deg)); }
+    from {
+      transform: rotate(calc(var(--dir) * -0.35deg));
+    }
+    to {
+      transform: rotate(calc(var(--dir) * 0.35deg));
+    }
   }
   @keyframes jiggle-small {
-    from { transform: rotate(calc(var(--dir) * -1deg)); }
-    to { transform: rotate(calc(var(--dir) * 1deg)); }
+    from {
+      transform: rotate(calc(var(--dir) * -1deg));
+    }
+    to {
+      transform: rotate(calc(var(--dir) * 1deg));
+    }
   }
   :global([data-motion='reduce']) .editing .inner {
     animation: none;
@@ -361,6 +835,9 @@
   @media (prefers-reduced-motion: reduce) {
     .editing .inner {
       animation: none;
+    }
+    .grid {
+      transition: none;
     }
   }
   .editing.dragging {
@@ -378,13 +855,15 @@
   .lifted .shield {
     cursor: grabbing;
   }
-  .minus {
+  .minus,
+  .grip {
     position: absolute;
     z-index: 6;
     top: -7px;
-    left: -7px;
     width: 26px;
     height: 26px;
+    border: 0;
+    padding: 0;
     border-radius: 50%;
     display: grid;
     place-items: center;
@@ -393,30 +872,69 @@
     box-shadow:
       0 0 0 0.5px var(--separator),
       0 2px 8px oklch(0 0 0 / 0.22);
+    cursor: pointer;
   }
-  .minus::after {
+  .minus {
+    left: -7px;
+  }
+  .grip {
+    right: -7px;
+    cursor: grab;
+  }
+  .minus::after,
+  .grip::after {
     content: '';
     position: absolute;
     inset: -9px;
   }
-
-  .add {
-    margin-top: var(--sp-6);
+  .minus:focus-visible,
+  .grip:focus-visible,
+  .mv:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
-  .plus {
-    width: 22px;
-    height: 22px;
+  /* Move up/down: visually hidden until focused (VoiceOver swipes to them; keyboard tabs to them) */
+  .movers {
+    position: absolute;
+    z-index: 7;
+    right: 8px;
+    bottom: 8px;
+    display: flex;
+    gap: 6px;
+  }
+  .mv {
+    width: 44px;
+    height: 44px;
+    border: 0;
     border-radius: 50%;
     display: grid;
     place-items: center;
-    background: var(--good);
-    color: oklch(0.99 0 0);
+    color: var(--label);
+    background: var(--surface-3, var(--fill));
+    box-shadow: 0 2px 8px oklch(0 0 0 / 0.22);
+    clip-path: inset(50%);
+    opacity: 0;
+  }
+  .mv:focus-visible {
+    clip-path: none;
+    opacity: 1;
+  }
+  .mv:disabled {
+    display: none;
+  }
+
+  .add {
+    margin-top: var(--sp-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
   }
   .hint {
     text-align: center;
     font-size: var(--fs-footnote);
     color: var(--label-3);
-    padding: 0 var(--sp-6);
+    padding: 0 var(--sp-4);
+    line-height: 1.45;
   }
   .mi {
     display: inline-grid;
@@ -428,15 +946,59 @@
     color: var(--label);
     vertical-align: -2px;
   }
-  .empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--sp-3);
-    padding: 18vh 0 0;
-    color: var(--label-2);
-  }
   .done {
     font-weight: var(--w-semibold);
+  }
+
+  /* add sheet */
+  .gallery {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-6);
+    padding: var(--sp-2) 0 var(--sp-6);
+  }
+  .gi {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+  .gh {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .gico {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+    background: color-mix(in oklch, var(--accent) 15%, transparent);
+  }
+  .gt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .gt strong {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+  }
+  .gt span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .pv {
+    pointer-events: none;
+    align-self: center;
+    width: 100%;
+  }
+  .pv.half {
+    width: calc(50% - var(--gap) / 2);
+    aspect-ratio: 1;
+  }
+  .pv.half > :global(.card) {
+    height: 100%;
   }
 </style>

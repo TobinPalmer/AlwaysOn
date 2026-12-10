@@ -1,17 +1,29 @@
 <!--
-  Up Next (half): the next timed event with a live countdown.
+  Up Next: the next timed event with a live countdown (topic `calendar`).
+  small  — countdown, title, time range.
+  medium — while an event runs: "Now · 18 min left" with a progress bar; plus the following event.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { topic } from '$lib/core/live.svelte';
   import { timeOfDay } from '$lib/core/format';
-  import type { CalendarTopic } from '$lib/types/extras';
+  import type { CalendarEvent, CalendarTopic } from '$lib/types/extras';
+  import type { WidgetProps } from './index';
+
+  let { size = 'small' }: WidgetProps = $props();
+  const small = $derived(size === 'small');
 
   const t = topic<CalendarTopic>('calendar');
   const c = $derived(t.value);
   const next = $derived(c?.next ?? null);
   const later = $derived(c ? c.events.filter((e) => !e.all_day && e.start_ms > (next?.start_ms ?? 0)).length : 0);
+  const after = $derived.by((): CalendarEvent | null => {
+    if (!c || !next) return null;
+    const pool = c.upcoming?.length ? c.upcoming : c.events;
+    return pool.filter((e) => !e.all_day && e.id !== next.id && e.start_ms >= next.start_ms).sort((a, b) => a.start_ms - b.start_ms)[0] ?? null;
+  });
 
   let now = $state(Date.now());
   $effect(() => {
@@ -19,31 +31,71 @@
     return () => clearInterval(id);
   });
 
+  const dayLabel = (ms: number) => {
+    const d = new Date(ms);
+    const today = new Date(now);
+    if (d.toDateString() === today.toDateString()) return timeOfDay(ms);
+    const tmr = new Date(now + 86_400_000);
+    if (d.toDateString() === tmr.toDateString()) return `Tomorrow ${timeOfDay(ms)}`;
+    return d.toLocaleDateString([], { weekday: 'short' }) + ' ' + timeOfDay(ms);
+  };
+  const mins = (ms: number) => {
+    const m = Math.max(1, Math.round(ms / 60e3));
+    return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  };
+
+  const running = $derived(!!next && next.start_ms <= now && now < next.end_ms);
+  const progress = $derived(running && next ? (now - next.start_ms) / Math.max(1, next.end_ms - next.start_ms) : 0);
   const when = $derived.by(() => {
     if (!next) return '';
-    if (next.start_ms <= now) return 'Now';
+    if (next.start_ms <= now) return small ? 'Now' : `Now · ${mins(next.end_ms - now)} left`;
     const min = Math.round((next.start_ms - now) / 60e3);
-    if (min < 60) return `in ${min} min`;
-    const d = new Date(next.start_ms);
-    const today = new Date(now);
-    if (d.toDateString() === today.toDateString()) return timeOfDay(next.start_ms);
-    return d.toLocaleDateString([], { weekday: 'short' }) + ' ' + timeOfDay(next.start_ms);
+    if (min < 60) return `in ${Math.max(1, min)} min`;
+    return dayLabel(next.start_ms);
   });
   const soon = $derived(!!next && next.start_ms - now < 15 * 60e3);
 </script>
 
-<Card title="Up Next" icon="calendar" tint="bad" to="calendar" stale={t.stale} class="half">
+<Card title="Up Next" icon="calendar" tint="bad" to="calendar" stale={t.stale} class={small ? 'half' : ''}>
   {#if c}
     {#if next}
-      <span class="when num" class:soon>{when}</span>
-      <span class="title" style:--dot={next.color ?? 'var(--bad)'}>{next.title}</span>
-      <span class="sub num">{timeOfDay(next.start_ms)} – {timeOfDay(next.end_ms)}{later ? ` · ${later} more` : ''}</span>
-    {:else}
+      {#if small}
+        <span class="when num" class:soon>{when}</span>
+        <span class="title" style:--dot={next.color ?? 'var(--bad)'}>{next.title}</span>
+        <span class="sub num">{timeOfDay(next.start_ms)} – {timeOfDay(next.end_ms)}{later ? ` · ${later} more` : ''}</span>
+      {:else}
+        <div class="ev" style:--ev={next.color ?? 'var(--bad)'}>
+          <span class="when num" class:soon>{when}</span>
+          <span class="title">{next.title}</span>
+          <span class="sub num">{timeOfDay(next.start_ms)} – {timeOfDay(next.end_ms)}{next.location ? ` · ${next.location}` : ''}</span>
+          {#if running}
+            <div class="prog" role="progressbar" aria-label="{Math.round(progress * 100)}% through" aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+              <span style="transform: scaleX({progress})"></span>
+            </div>
+          {/if}
+        </div>
+        <div class="then">
+          <span class="tlab">Then</span>
+          {#if after}
+            <span class="tdot" style:background={after.color ?? 'var(--label-3)'} aria-hidden="true"></span>
+            <span class="ttitle">{after.title}</span>
+            <span class="ttime num">{dayLabel(after.start_ms)}</span>
+          {:else}
+            <span class="ttitle muted">Nothing else scheduled</span>
+          {/if}
+        </div>
+      {/if}
+    {:else if small}
       <span class="when">Clear</span>
       <span class="sub">Nothing else today</span>
+    {:else}
+      <div class="clear">
+        <span class="cico"><Icon name="check-circle" size={20} /></span>
+        <span class="ctxt"><span class="title">You’re free</span><span class="sub">Nothing else on your calendar today</span></span>
+      </div>
     {/if}
   {:else}
-    <Skeleton lines={2} />
+    <Skeleton lines={small ? 2 : 3} />
   {/if}
 </Card>
 
@@ -75,5 +127,111 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* medium */
+  .ev {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding-left: 12px;
+  }
+  .ev::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 2px;
+    bottom: 2px;
+    width: 4px;
+    border-radius: 2px;
+    background: var(--ev);
+  }
+  .ev .when {
+    margin-top: 0;
+  }
+  .ev .title {
+    margin-top: 4px;
+    font-size: var(--fs-headline);
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+  .ev .sub {
+    margin-top: 2px;
+  }
+  .prog {
+    position: relative;
+    height: 4px;
+    margin-top: var(--sp-3);
+    border-radius: 2px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .prog span {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--ev);
+    transform-origin: left;
+    transition: transform 900ms var(--ease-out);
+  }
+  .then {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+    font-size: var(--fs-footnote);
+    min-width: 0;
+  }
+  .tlab {
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    flex-shrink: 0;
+  }
+  .tdot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .ttitle {
+    flex: 1;
+    min-width: 0;
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ttitle.muted {
+    font-weight: var(--w-regular);
+    color: var(--label-2);
+  }
+  .ttime {
+    flex-shrink: 0;
+    color: var(--label-2);
+  }
+  .clear {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+  .cico {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--good);
+    background: color-mix(in oklch, var(--good) 16%, transparent);
+  }
+  .ctxt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .ctxt .title {
+    margin-top: 0;
   }
 </style>

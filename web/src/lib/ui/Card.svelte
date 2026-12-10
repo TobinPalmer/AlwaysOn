@@ -70,7 +70,7 @@
       <span class="spacer"></span>
       {#if meta}<span class="meta num">{meta}</span>{/if}
       {#if accessory}<span class="acc">{@render accessory()}</span>{/if}
-      {#if aiCtx}<span class="acc"><AIButton context={aiCtx} /></span>{/if}
+      {#if aiCtx}<span class="acc ai"><AIButton context={aiCtx} size={28} /></span>{/if}
       {#if interactive && !accessory && !aiCtx}<span class="chev"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
     </header>
   {/if}
@@ -169,6 +169,10 @@
   .acc {
     display: flex;
     margin: -6px -6px -6px 0;
+  }
+  /* sparkle: small glyph, 44pt hit pad via AIButton's ::after; doesn't grow the header */
+  .acc.ai {
+    margin: -3px -2px -3px 2px;
   }
   .chev {
     color: var(--label-4);

@@ -7,7 +7,10 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Badge from '$lib/ui/Badge.svelte';
-  import { api } from '$lib/core/api';
+  import HoldButton from '$lib/ui/HoldButton.svelte';
+  import { api, ApiError } from '$lib/core/api';
+  import { toast } from '$lib/core/toast.svelte';
+  import { copyValue, timedHealth } from './core/settings/util';
   import { hub, topic } from '$lib/core/live.svelte';
   import { session } from '$lib/core/session.svelte';
   import { bytes, duration } from '$lib/core/format';
@@ -25,6 +28,69 @@
       .then((r) => (st = r))
       .catch(() => {});
   });
+
+  /** GET /agent/status — agent process details (optional: older agents return 404/501). */
+  interface AgentStatus {
+    pid: number | null;
+    version?: string;
+    started_ms: number;
+    memory_bytes: number;
+    cpu_pct: number;
+    threads?: number;
+    bind?: string;
+    tls?: boolean;
+    log_path?: string;
+    config_path?: string;
+    reboot_pending?: boolean;
+    last_error?: string | null;
+    restarting?: boolean;
+  }
+  let agent = $state<AgentStatus | null>(null);
+  let restarting = $state(false);
+  async function loadAgent() {
+    try {
+      agent = await api.get<AgentStatus>('/agent/status');
+    } catch (e) {
+      if (e instanceof ApiError && (e.unsupported || e.status === 404)) agent = null;
+    }
+  }
+  $effect(() => {
+    void loadAgent();
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible' && !restarting) void loadAgent();
+    }, 5000);
+    return () => clearInterval(id);
+  });
+
+  async function restartAgent() {
+    restarting = true;
+    try {
+      const r = await api.post<{ ok: boolean; eta_s?: number }>('/agent/restart');
+      // Wait for the old process to go away, then for /health to answer again.
+      await new Promise((res) => setTimeout(res, 900));
+      const deadline = Date.now() + Math.max(30, (r.eta_s ?? 5) * 6) * 1000;
+      let back = false;
+      while (Date.now() < deadline) {
+        const h = await timedHealth('', 2500);
+        if (h.ok) {
+          back = true;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 800));
+      }
+      if (back) {
+        await loadAgent();
+        toast.success('Agent restarted');
+      } else {
+        toast.warning('Agent hasn’t come back yet', { detail: 'It may still be starting. Check the PC if this persists.' });
+      }
+    } catch (e) {
+      toast.error(e, { detail: 'Couldn’t restart the agent' });
+    } finally {
+      restarting = false;
+    }
+  }
+  const startedAt = $derived(agent?.started_ms ?? info?.started);
 
   let now = $state(Date.now());
   $effect(() => {
@@ -83,9 +149,24 @@
   </ListGroup>
 
   <ListGroup header="AlwaysOn Agent">
-    <ListRow title="Version" value={info?.version ?? '–'} mono />
-    <ListRow title="Running For" value={info?.started ? duration((now - info.started) / 1000) : '–'} />
-    <ListRow title="Address" value={location.host} mono />
+    <ListRow title="Version" value={agent?.version ?? info?.version ?? '–'} mono />
+    <ListRow title="Running For" value={restarting ? 'Restarting…' : startedAt && startedAt <= now ? duration((now - startedAt) / 1000) : '–'} />
+    {#if agent && !restarting}
+      <ListRow title="Memory" value={bytes(agent.memory_bytes)} />
+      <ListRow title="CPU" value={`${agent.cpu_pct.toFixed(1)}%`} />
+      {#if agent.pid != null}<ListRow title="Process ID" value={String(agent.pid)} mono />{/if}
+    {/if}
+    <ListRow title="Address" value={location.host} mono onclick={() => copyValue('Address', location.host)} />
+    {#if agent?.reboot_pending}
+      <ListRow icon="restart" iconTint="warn" title="PC Restart Pending" subtitle="An update will finish when the PC restarts." />
+    {/if}
+    {#if agent?.last_error}
+      <ListRow icon="warning" iconTint="bad" title="Last Error" subtitle={agent.last_error} to="settings/logs" params={{ level: 'error' }} chevron />
+    {/if}
+  </ListGroup>
+
+  <ListGroup footer={agent?.log_path ? `Saved on the PC at ${agent.log_path}` : 'What the agent has been doing, live.'}>
+    <ListRow icon="terminal" iconTint="neutral" title="Agent Logs" to="settings/logs" chevron />
   </ListGroup>
 
   {#if caps.length}
@@ -95,6 +176,20 @@
       </div>
     </ListGroup>
   {/if}
+
+  <div class="restart">
+    <HoldButton
+      label="Hold to Restart Agent"
+      holdingLabel="Keep holding…"
+      icon="restart"
+      tone="warn"
+      full
+      busy={restarting}
+      disabled={restarting || hub.status === 'offline'}
+      onconfirm={restartAgent}
+    />
+    <p class="note">The app reconnects by itself in a few seconds. Your PC keeps running.</p>
+  </div>
 </Page>
 
 <style>
@@ -126,6 +221,15 @@
     font-size: var(--fs-subhead);
     color: var(--label-2);
     margin-bottom: var(--sp-2);
+  }
+  .restart {
+    padding: 0 var(--sp-4) var(--sp-7);
+  }
+  .note {
+    margin: var(--sp-2) 0 0;
+    text-align: center;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
   .caps {
     display: flex;

@@ -17,6 +17,8 @@
     icon?: IconName;
     /** filled icon chip colour (iOS Settings style) */
     iconTint?: 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral' | 'none';
+    /** any CSS colour for the icon chip (overrides iconTint; glyph is white) — e.g. a per-page hue */
+    iconColor?: string;
     to?: string;
     params?: Record<string, string | number | undefined>;
     onclick?: (e: MouseEvent | KeyboardEvent) => void;
@@ -39,6 +41,7 @@
     value,
     icon,
     iconTint = 'accent',
+    iconColor,
     to,
     params,
     onclick,
@@ -62,6 +65,8 @@
   <span class="row" class:has-icon={!!icon || !!leading} class:destructive>
     {#if leading}
       <span class="lead">{@render leading()}</span>
+    {:else if icon && iconColor}
+      <span class="chip custom" style="--chip:{iconColor}"><Icon name={icon} size={18} stroke={2} /></span>
     {:else if icon}
       <span class="chip tint-{iconTint}"><Icon name={icon} size={iconTint === 'none' ? 22 : 18} stroke={iconTint === 'none' ? 1.75 : 2} /></span>
     {/if}
@@ -198,4 +203,5 @@
   .tint-cool { background: oklch(0.64 0.13 235); }
   .tint-neutral { background: oklch(0.56 0.012 var(--hue)); }
   .tint-none { background: none; color: var(--accent); width: 28px; }
+  .custom { background: var(--chip); color: #fff; }
 </style>

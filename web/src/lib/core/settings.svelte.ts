@@ -66,9 +66,25 @@ export interface SecurityPrefs {
   autoLockMin: number;
   /** WebAuthn credential id (base64url) registered for app lock */
   credentialId?: string;
+  /** host name the passkey was created on (passkeys are scoped to it) */
+  credentialHost?: string;
   /** require hold/confirm for power + camera actions */
   confirmSensitive: boolean;
 }
+
+/** Defaults for the optional nested prefs (read through `settings.notifications` etc.). */
+export const NOTIFICATION_DEFAULTS: NotificationPrefs = {
+  enabled: false,
+  categories: { temps: true, miner: true, updates: false, camera: true, offline: true },
+  quiet: { enabled: false, from: '22:00', to: '07:00' },
+};
+export const AI_DEFAULTS: AiPrefs = {
+  share: { screenshots: true, files: false, camera: false },
+  briefing: { enabled: true, morning: true, sections: { system: true, miner: true, calendar: true, weather: true, updates: true } },
+};
+export const SECURITY_DEFAULTS: SecurityPrefs = { lock: false, autoLockMin: 5, confirmSensitive: true };
+export type ConnectionPrefs = NonNullable<Settings['connection']>;
+export const CONNECTION_DEFAULTS: ConnectionPrefs = { remoteUrl: '', prefer: 'auto' };
 
 const KEY = 'ao.settings';
 const DEFAULTS: Settings = {
@@ -122,6 +138,39 @@ class SettingsStore {
   get reducedMotion(): boolean {
     const r = this.current.reduceMotion;
     return r === 'on' || (r === 'system' && this.#systemReduce);
+  }
+
+  /** Notification prefs merged over defaults (never undefined). */
+  get notifications(): NotificationPrefs {
+    const n = this.current.notifications;
+    return {
+      ...NOTIFICATION_DEFAULTS,
+      ...n,
+      categories: { ...NOTIFICATION_DEFAULTS.categories, ...n?.categories },
+      quiet: { ...NOTIFICATION_DEFAULTS.quiet!, ...n?.quiet },
+    };
+  }
+
+  get ai(): AiPrefs {
+    const a = this.current.ai;
+    return {
+      share: { ...AI_DEFAULTS.share, ...a?.share },
+      briefing: { ...AI_DEFAULTS.briefing, ...a?.briefing, sections: { ...AI_DEFAULTS.briefing.sections, ...a?.briefing?.sections } },
+    };
+  }
+
+  get security(): SecurityPrefs {
+    return { ...SECURITY_DEFAULTS, ...this.current.security };
+  }
+
+  get connection(): ConnectionPrefs {
+    return { ...CONNECTION_DEFAULTS, ...this.current.connection };
+  }
+
+  /** Shallow-merge a partial into one of the nested prefs objects and persist. */
+  patch<K extends 'notifications' | 'ai' | 'security' | 'connection'>(key: K, partial: Partial<NonNullable<Settings[K]>>) {
+    const base = this[key] as NonNullable<Settings[K]>;
+    this.set(key, { ...base, ...partial } as Settings[K]);
   }
 
   set<K extends keyof Settings>(key: K, value: Settings[K]) {

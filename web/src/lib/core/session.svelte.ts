@@ -8,6 +8,7 @@
 import type { Info, PairConfirmResponse } from '$lib/types/core';
 import { api, ApiError, getToken, onUnauthorized, setToken } from './api';
 import { hub } from './live.svelte';
+import { settings } from './settings.svelte';
 
 const INFO_KEY = 'ao.info';
 
@@ -34,6 +35,7 @@ class Session {
     try {
       await this.refresh();
       this.state = 'paired';
+      await this.#launchPrefs();
       hub.start();
     } catch (e) {
       const err = e as ApiError;
@@ -43,10 +45,39 @@ class Session {
         // Offline but previously paired: show the last known state and keep trying.
         this.state = 'paired';
         this.error = err.message;
+        await this.#launchPrefs();
         hub.start();
       } else {
         this.state = 'unpaired';
       }
+    }
+  }
+
+  /**
+   * Runs once a paired session starts, before the router reads the URL (App: boot → nav.start):
+   * - Settings › Default Tab: a fresh launch at the start URL (#/home or no hash) opens the chosen
+   *   tab instead. Reloads, back/forward and deep links are left alone.
+   * - Settings › Face ID & Security: arm the app lock (lazy, so the lock code only loads when used).
+   */
+  async #launchPrefs() {
+    try {
+      const tab = settings.current.defaultTab;
+      const navType = (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.type;
+      const atStart = location.hash === '' || location.hash === '#/' || location.hash === '#/home';
+      const capOk = tab === 'miner' ? caps.has('miner') : tab === 'assistant' ? caps.has('ai') : true;
+      if (tab && tab !== 'home' && atStart && capOk && navType !== 'reload' && navType !== 'back_forward') {
+        history.replaceState(history.state, '', `${location.pathname}${location.search}#/${tab}`);
+      }
+    } catch {
+      /* never block boot */
+    }
+    if (settings.current.security?.lock && settings.current.security.credentialId) {
+      // awaited so the overlay is up before the first page paints
+      await import('$pages/core/settings/lock.svelte')
+        .then((m) => m.armLock())
+        .catch(() => {
+          /* lock module failed to load: leave the app usable */
+        });
     }
   }
 

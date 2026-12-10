@@ -43,6 +43,19 @@ export const icons = {
     '<path d="M10 5C10.44 10.33 12.67 12.56 18 13C12.67 13.44 10.44 15.67 10 21C9.56 15.67 7.33 13.44 2 13C7.33 12.56 9.56 10.33 10 5Z"/><path d="M18.5 2.25C18.68 4.42 19.58 5.32 21.75 5.5C19.58 5.68 18.68 6.58 18.5 8.75C18.32 6.58 17.42 5.68 15.25 5.5C17.42 5.32 18.32 4.42 18.5 2.25Z"/>',
   more: '<rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/>',
   sparkle: `<path d="${SPARKLE}"/>`,
+  // Selected-tab variants: the same outlines (same stroke, same bounds) with solid interiors, so
+  // switching tabs never shifts or re-weights the glyph — only the fill changes.
+  'home-fill':
+    '<path d="M12 4.75 5.5 10.2V19a1.5 1.5 0 0 0 1.5 1.5h3V16a2 2 0 0 1 4 0v4.5h3a1.5 1.5 0 0 0 1.5-1.5v-8.8Z" fill="currentColor"/><path d="M3 11 12 3.5l9 7.5"/>',
+  'control-fill':
+    '<path fill="currentColor" fill-rule="evenodd" d="M6.25 4.5h11.5a3.25 3.25 0 0 1 0 6.5H6.25a3.25 3.25 0 0 1 0-6.5ZM17.75 5.35a2.4 2.4 0 1 0 0 4.8a2.4 2.4 0 1 0 0-4.8Z"/><path fill="currentColor" fill-rule="evenodd" d="M6.25 13h11.5a3.25 3.25 0 0 1 0 6.5H6.25a3.25 3.25 0 0 1 0-6.5ZM6.25 13.95a2.3 2.3 0 1 0 0 4.6a2.3 2.3 0 1 0 0-4.6Z"/>',
+  'miner-fill': '<path d="M10 4Q19.75 4.25 20 14Q15.75 8.25 10 4Z" fill="currentColor"/><path d="M4 20 14.75 9.25"/>',
+  'assistant-fill':
+    '<path fill="currentColor" d="M10 5C10.44 10.33 12.67 12.56 18 13C12.67 13.44 10.44 15.67 10 21C9.56 15.67 7.33 13.44 2 13C7.33 12.56 9.56 10.33 10 5Z"/><path fill="currentColor" d="M18.5 2.25C18.68 4.42 19.58 5.32 21.75 5.5C19.58 5.68 18.68 6.58 18.5 8.75C18.32 6.58 17.42 5.68 15.25 5.5C17.42 5.32 18.32 4.42 18.5 2.25Z"/>',
+  'more-fill':
+    '<g fill="currentColor"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></g>',
+  pin: '<path d="M9.25 3.5h5.5l-.9 5.4 3.4 3.35v1.75H6.75v-1.75l3.4-3.35Z"/><path d="M12 14v6.5"/>',
+  'pin-off': '<path d="M9.25 3.5h5.5l-.9 5.4 3.4 3.35v1.75H6.75v-1.75l3.4-3.35Z"/><path d="M12 14v6.5"/>' + SLASH,
 
   // ── Hardware ────────────────────────────────────────────────────────
   cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18v3.5M14.5 18v3.5M2.5 9.5H6M2.5 14.5H6M18 9.5h3.5M18 14.5h3.5"/>',
@@ -102,6 +115,10 @@ export const icons = {
   mouse: '<rect x="6" y="2.5" width="12" height="19" rx="6"/><path d="M12 6.5V10"/>',
   laptop: '<rect x="4.5" y="5" width="15" height="10.5" rx="1.5"/><path d="M2 18.5h20"/>',
   phone: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.75"/><path d="M10.5 18.5h3"/>',
+  tablet: '<rect x="4" y="2.5" width="16" height="19" rx="2.5"/><path d="M10.75 18.5h2.5"/>',
+  desktop: '<rect x="2.5" y="4" width="13" height="10" rx="1.75"/><path d="M6.5 18.5h5M9 14v4.5"/><rect x="17.5" y="4" width="4" height="14.5" rx="1.25"/><path d="M19.5 7.5h.01"/>',
+  scan: '<path d="M3.5 8V6A2.5 2.5 0 0 1 6 3.5h2M16 3.5h2A2.5 2.5 0 0 1 20.5 6v2M20.5 16v2a2.5 2.5 0 0 1-2.5 2.5h-2M8 20.5H6A2.5 2.5 0 0 1 3.5 18v-2M7 12h10"/>',
+  'face-id': '<path d="M3.5 8V6A2.5 2.5 0 0 1 6 3.5h2M16 3.5h2A2.5 2.5 0 0 1 20.5 6v2M20.5 16v2a2.5 2.5 0 0 1-2.5 2.5h-2M8 20.5H6A2.5 2.5 0 0 1 3.5 18v-2M9 9v1.5M15 9v1.5M12 9v4h-1M9.25 15.75a4 4 0 0 0 5.5 0"/>',
   devices:
     '<path d="M18 8V6a1.5 1.5 0 0 0-1.5-1.5h-12A1.5 1.5 0 0 0 3 6v8a1.5 1.5 0 0 0 1.5 1.5H13M2 19h11"/><rect x="15.5" y="10" width="6.5" height="11" rx="1.5"/>',
   headphones:

@@ -21,9 +21,11 @@
     status?: Record<string, St>;
     onran?: (a: ProposedAction, result: unknown) => void;
     onerror?: (a: ProposedAction, message: string) => void;
+    /** custom executor (client-built chips that need more than one call); defaults to runProposed */
+    runner?: (a: ProposedAction) => Promise<unknown>;
     class?: string;
   }
-  let { actions, status = $bindable({}), onran, onerror, class: cls = '' }: Props = $props();
+  let { actions, status = $bindable({}), onran, onerror, runner, class: cls = '' }: Props = $props();
 
   let confirming = $state<ProposedAction | null>(null);
   let error = $state<string | null>(null);
@@ -37,7 +39,7 @@
     status[a.id] = 'run';
     error = null;
     try {
-      const r = await runProposed(a);
+      const r = await (runner ?? runProposed)(a);
       status[a.id] = 'ok';
       haptic('success');
       if (confirming?.id === a.id) confirming = null;
@@ -113,6 +115,15 @@
       transform var(--dur-spring-press) var(--spring-press),
       background-color var(--dur-ui) var(--ease-out),
       box-shadow var(--dur-ui) var(--ease-out);
+  }
+  /* 36px pill, 44px hit area */
+  .chip {
+    position: relative;
+  }
+  .chip::after {
+    content: '';
+    position: absolute;
+    inset: -4px -2px;
   }
   .chip:active {
     transform: scale(0.95);
