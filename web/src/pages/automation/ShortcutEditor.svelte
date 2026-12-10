@@ -1,9 +1,9 @@
 <!--
   Shortcut editor sheet. Order: (new: AI "Describe it" composer) · live tile preview · name, icon row (opens the
-  searchable ShortcutIconSheet) and colour swatches · ACTIONS (+ starter chips on new shortcuts, + AI Suggest
-  Actions) · Ask Each Time · Test Run with per-step progress · Add to Home Screen / Copy Link / Run on a
-  Schedule · Delete (confirmed by an action sheet, undo toast after).
-  Until the user picks an icon or colour, both follow the name as it's typed (catalog.ts lookFromName).
+  searchable ShortcutIconSheet) and color swatches · ACTIONS (+ starter chips on new shortcuts; once it has a name, AI
+  Suggest Actions right under them) · Ask Each Time · Test Run with per-step progress · Add to Home Screen / Copy Link / Run on a
+  Schedule · Delete (confirmed by an action sheet, undo toast after; Undo hands the restored shortcut back via onrestored).
+  Until the user picks an icon or color, both follow the name as it's typed (catalog.ts lookFromName).
 -->
 <script lang="ts">
   import { fade } from 'svelte/transition';
@@ -16,16 +16,16 @@
   import { api, ApiError } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import FormSheet from './FormSheet.svelte';
   import StepList from './StepList.svelte';
   import AiComposer from './AiComposer.svelte';
   import EditorActionSheet from './EditorActionSheet.svelte';
   import EditorRun from './EditorRun.svelte';
-  import { EditorRunState } from './editor-run.svelte';
+  import { EditorRunState } from './editor-run.svelte.js';
   import { friendlyError } from './editor-checks';
   import { streamRun, testSteps } from './run';
   import { copyText, runLink, runningLabel } from './shortcutRun';
@@ -42,8 +42,10 @@
     seed?: ShortcutInput | null;
     onsaved?: (s: Shortcut) => void;
     ondeleted?: (s: Shortcut) => void;
+    /** Undo after Delete re-created the shortcut (it comes back with a new id) */
+    onrestored?: (s: Shortcut) => void;
   }
-  let { open = $bindable(false), shortcut = null, seed = null, onsaved, ondeleted }: Props = $props();
+  let { open = $bindable(false), shortcut = null, seed = null, onsaved, ondeleted, onrestored }: Props = $props();
 
   const DEFAULT_ICON: IconName = 'bolt';
   type Draft = { name: string; icon: IconName; color: string; actions: AskStep[] };
@@ -93,7 +95,7 @@
     wasOpen = open;
   });
 
-  // icon + colour follow the name until one is picked
+  // icon + color follow the name until one is picked
   const guess = $derived(lookChosen ? null : lookFromName(draft.name));
   const autoLook = $derived(!lookChosen && !!guess);
   $effect(() => {
@@ -261,8 +263,15 @@
       haptic('success');
       open = false;
       ondeleted?.(s);
-      toast.undo(`Deleted “${s.name}”`, () => {
-        api.post('/shortcuts', { name: s.name, icon: s.icon, color: s.color, actions: s.actions, order: s.order }).catch((e) => toast.error(e));
+      toast.undo(`Deleted “${s.name}”`, async () => {
+        try {
+          const back = await api.post<Shortcut>('/shortcuts', { name: s.name, icon: s.icon, color: s.color, actions: $state.snapshot(s.actions), order: s.order } satisfies ShortcutInput);
+          haptic('success');
+          onrestored?.(back);
+        } catch (e) {
+          haptic('error');
+          toast.error(e, { detail: `“${s.name}” couldn’t be put back.` });
+        }
       });
     } catch (e) {
       haptic('error');
@@ -301,7 +310,7 @@
     </div>
   </div>
 
-  <ListGroup footer={autoLook ? 'Icon and colour follow the name until you pick one.' : undefined}>
+  <ListGroup footer={autoLook ? 'Icon and color follow the name until you pick one.' : undefined}>
     <label class="name">
       <span class="sr-only">Name</span>
       <input bind:this={nameEl} bind:value={draft.name} type="text" placeholder="Name" maxlength="40" enterkeyhint="done" autocomplete="off" />
@@ -312,8 +321,8 @@
       {/snippet}
     </ListRow>
     <div class="color">
-      <span class="cl">Colour</span>
-      <div class="swatches" role="radiogroup" aria-label="Colour">
+      <span class="cl">Color</span>
+      <div class="swatches" role="radiogroup" aria-label="Color">
         {#each PALETTE as p, i (p.key)}
           {@const on = sw.key === p.key}
           <button
@@ -347,18 +356,18 @@
         {/each}
       </div>
     {/if}
+    {#if aiOn && named}
+      <!-- AI help sits where the shortcut is being built, as soon as it has a name to go on -->
+      <div class="suggest" transition:fade={{ duration: dur(160) }}>
+        <ShortcutEditorSuggest name={draft.name} steps={draft.actions} {specs} onadd={addStep} />
+      </div>
+    {/if}
     {#if invalidHint}
       <p class="hint" transition:fade={{ duration: dur(150) }}>{invalidHint}</p>
     {:else if hasDanger}
       <p class="fine"><Icon name="shield" size={14} stroke={2.2} /> This shortcut has protected steps, so you’ll hold to confirm each time you run it.</p>
     {/if}
   </section>
-
-  {#if aiOn}
-    <div class="suggest">
-      <ShortcutEditorSuggest name={draft.name} steps={draft.actions} {specs} onadd={addStep} />
-    </div>
-  {/if}
 
   <ShortcutEditorAsk bind:steps={draft.actions} {specs} />
 
@@ -606,6 +615,6 @@
     color: var(--warn);
   }
   .suggest {
-    margin: 0 0 var(--sp-6);
+    margin: 12px 0 0;
   }
 </style>

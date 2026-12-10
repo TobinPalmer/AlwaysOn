@@ -16,12 +16,12 @@
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
-  import { ago } from '$lib/core/format';
+  import { since as ago } from './failure';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { metaFor, stepTitle } from './catalog';
   import { triggerContext, type TriggerContext } from './reasons';
   import { diagnose, fixesFor, type Fix } from './diagnose';

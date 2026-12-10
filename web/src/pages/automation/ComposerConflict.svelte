@@ -7,7 +7,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { md } from '$lib/core/md';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { DraftConflict } from './composer-stream';
 
   interface Props {

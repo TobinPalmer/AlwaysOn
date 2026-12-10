@@ -1,8 +1,9 @@
 <!--
   Action blocks for the builders (Shortcuts-app style): each step is a card with its own inline
-  editors; drag the grip to reorder, × to remove (with Undo), ⋯ for per-step options (wait first,
-  keep going if it fails, duplicate). The options line only shows when a step has non-default options.
-  "Add Action" opens the searchable picker.
+  editors (no subtitle while the inline editor shows the same value). ⋯ holds per-step options (wait
+  first, keep going if it fails, duplicate, move, remove with Undo). Long-press a step header — or
+  ⋯ → Reorder Steps — to enter reorder mode (iOS Shortcuts style): steps collapse to one line with a
+  grip, and Done leaves. "Add Action" opens the searchable picker; parents can call `openPicker()`.
 -->
 <script lang="ts">
   import { flip } from 'svelte/animate';
@@ -14,13 +15,13 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import EditorActionSheet from './EditorActionSheet.svelte';
   import { dur } from './editor-motion';
   import { GROUPS, defaultArgs, isDangerous, metaFor, stepTitle } from './catalog';
   import ActionPicker from './ActionPicker.svelte';
   import ArgInput from './ArgInput.svelte';
-  import { Reorder } from './reorder.svelte';
+  import { Reorder } from './reorder.svelte.js';
 
   interface Props {
     steps: ActionStep[];
@@ -37,6 +38,42 @@
   let keys = $state<string[]>([]);
   let expanded = $state<Record<string, boolean>>({});
   let picker = $state(false);
+  let reordering = $state(false);
+
+  /** lets the parent jump straight to the picker (e.g. from "Add an action to save…") */
+  export function openPicker() {
+    picker = true;
+  }
+
+  $effect(() => {
+    if (steps.length < 2) reordering = false;
+  });
+
+  // long-press a step header → reorder mode
+  let lpTimer: ReturnType<typeof setTimeout> | undefined;
+  let lpAt = { x: 0, y: 0 };
+  function lpDown(e: PointerEvent) {
+    if (reordering || steps.length < 2 || (e.target as HTMLElement).closest('button,[role="button"]')) return;
+    lpAt = { x: e.clientX, y: e.clientY };
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(startReorder, 480);
+  }
+  function lpMove(e: PointerEvent) {
+    if (lpTimer && Math.hypot(e.clientX - lpAt.x, e.clientY - lpAt.y) > 8) lpCancel();
+  }
+  function lpCancel() {
+    clearTimeout(lpTimer);
+    lpTimer = undefined;
+  }
+  function startReorder() {
+    lpTimer = undefined;
+    haptic('medium');
+    reordering = true;
+  }
+  function endReorder() {
+    haptic('light');
+    reordering = false;
+  }
 
   // keep one stable key per step (steps may be replaced wholesale by the parent)
   $effect.pre(() => {
@@ -114,6 +151,9 @@
         ? { label: 'Stop If It Fails', onclick: () => setOpt(i, { continue_on_error: false }) }
         : { label: 'Keep Going If It Fails', onclick: () => setOpt(i, { continue_on_error: true }) },
       { label: 'Duplicate Step', onclick: () => duplicate(i) },
+      ...(i > 0 ? [{ label: 'Move Up', onclick: () => (haptic('select'), r.nudge(keys, k, -1)) }] : []),
+      ...(i < steps.length - 1 ? [{ label: 'Move Down', onclick: () => (haptic('select'), r.nudge(keys, k, 1)) }] : []),
+      ...(steps.length > 1 ? [{ label: 'Reorder Steps', onclick: startReorder }] : []),
       { label: 'Remove Step', destructive: true, onclick: () => remove(i) },
     ];
   });
@@ -155,7 +195,7 @@
   const view = $derived(r.view(keys));
 </script>
 
-<div class="steps" class:dragging={!!r.drag} role="list" aria-label="Actions">
+<div class="steps" class:dragging={!!r.drag} class:reordering role="list" aria-label="Actions">
   {#each view as key, vi (key)}
     {@const i = keys.indexOf(key)}
     {@const s = steps[i] ?? { action: '' }}
@@ -165,7 +205,8 @@
       <div class="block-wrap" role="listitem" bind:this={r.els[key]} style={r.style(key)} animate:flip={{ duration: r.drag?.id === key ? 0 : dur(280) }}>
         {#if vi > 0}<span class="connector" aria-hidden="true"></span>{/if}
         <div class="block surface" class:lifted={r.drag?.id === key} class:invalid={unknown} in:scale={{ start: 0.94, duration: dur(220) }}>
-          <div class="bh">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="bh" onpointerdown={lpDown} onpointermove={lpMove} onpointerup={lpCancel} onpointercancel={lpCancel} onpointerleave={lpCancel}>
             <span class="chip" data-tint={tintOf(s.action)}><Icon name={meta.icon} size={16} stroke={2.1} /></span>
             <span class="bt">
               <span class="title">{meta.title}</span>
@@ -173,12 +214,14 @@
                 <span class="sub bad">Not available on this PC</span>
               {:else if danger}
                 <span class="sub warn"><Icon name="shield" size={12} stroke={2.2} /> Protected action</span>
-              {:else if meta.fields?.length}
+              {:else if reordering && meta.fields?.length}
                 <span class="sub">{stepTitle(s, specs)}</span>
               {/if}
             </span>
+            {#if reordering}
             <span
               class="grip"
+              transition:fade={{ duration: dur(140) }}
               role="button"
               tabindex="0"
               aria-label="Reorder {meta.title}. Use arrow keys to move."
@@ -195,17 +238,22 @@
             >
               <Icon name="grip" size={18} />
             </span>
+            {:else}
             <button type="button" class="more" aria-label="Options for {meta.title}" onclick={() => openMenu(key)}><Icon name="ellipsis" size={18} stroke={2.2} /></button>
-            <button type="button" class="rm" aria-label="Remove {meta.title}" onclick={() => remove(i)}><span><Icon name="close" size={11} stroke={3} /></span></button>
+            {/if}
           </div>
-          {#if meta.fields?.length}
+          {#if reordering}
+            <span class="pad" aria-hidden="true"></span>
+          {:else if meta.fields?.length}
             <div class="bf">
               {#each meta.fields as f (f.key)}
                 <ArgInput field={f} args={s.args ?? {}} onchange={(k, v) => setArg(i, k, v)} />
               {/each}
             </div>
           {/if}
-          {#if optText(s)}
+          {#if reordering}
+            <!-- collapsed while reordering -->
+          {:else if optText(s)}
             <Pressable class="opts" feedback="highlight" haptic="tick" onclick={() => (expanded[key] = !expanded[key])} label="Step options for {meta.title}: {optText(s)}">
               <Icon name={s.delay_s ? 'clock' : 'refresh'} size={13} stroke={2} />
               <span>{optText(s)}</span>
@@ -214,7 +262,7 @@
           {:else if !meta.fields?.length}
             <span class="pad" aria-hidden="true"></span>
           {/if}
-          {#if expanded[key]}
+          {#if expanded[key] && !reordering}
             <div class="bo" transition:fade={{ duration: dur(140) }}>
               <span class="bo-label">Wait before running</span>
               <Segmented size="sm" label="Wait before running" options={DELAYS} value={String(s.delay_s ?? 0)} onchange={(v) => setOpt(i, { delay_s: Number(v) })} />
@@ -230,10 +278,18 @@
 
   <div class="add-wrap">
     {#if steps.length}<span class="connector dashed" aria-hidden="true"></span>{/if}
-    <Pressable class="add surface" onclick={() => (picker = true)} haptic="light">
-      <span class="plus"><Icon name="plus" size={16} stroke={2.6} /></span>
-      <span>{steps.length ? 'Add Action' : 'Add an Action'}</span>
-    </Pressable>
+    {#if reordering}
+      <Pressable class="add surface done" onclick={endReorder} haptic={false}>
+        <span class="plus"><Icon name="check" size={16} stroke={2.6} /></span>
+        <span>Done Reordering</span>
+      </Pressable>
+    {:else}
+      <Pressable class="add surface" onclick={() => (picker = true)} haptic="light">
+        <span class="plus"><Icon name="plus" size={16} stroke={2.6} /></span>
+        <span>Add Action</span>
+      </Pressable>
+    {/if}
+    {#if !reordering && steps.length > 1}<p class="hint">Touch and hold a step to reorder.</p>{/if}
   </div>
   {#if dangerNote && steps.some((s) => isDangerous(s.action, specs))}
     <p class="note" transition:fade={{ duration: dur(150) }}><Icon name="shield" size={13} stroke={2.2} /> {dangerNote}</p>
@@ -357,8 +413,7 @@
     color: var(--bad);
   }
   .grip,
-  .more,
-  .rm {
+  .more {
     width: 40px;
     height: 44px;
     display: grid;
@@ -373,22 +428,25 @@
     -webkit-tap-highlight-color: transparent;
   }
   .grip:focus-visible,
-  .more:focus-visible,
-  .rm:focus-visible {
+  .more:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -4px;
     border-radius: 10px;
   }
-  .rm,
   .more {
     cursor: pointer;
     touch-action: manipulation;
   }
-  .rm {
-    margin-left: -6px;
-  }
   .grip {
-    width: 32px;
+    width: 40px;
+    margin-right: -4px;
+  }
+  .reordering .bh {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .bh {
+    -webkit-touch-callout: none;
   }
   .more {
     width: 34px;
@@ -401,19 +459,6 @@
   .pad {
     display: block;
     height: var(--sp-2);
-  }
-  .rm span {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    background: var(--fill-2);
-    color: var(--label-2);
-    transition: transform 0.15s var(--ease-out);
-  }
-  .rm:active span {
-    transform: scale(0.88);
   }
   .bf {
     display: flex;
@@ -480,6 +525,12 @@
     place-items: center;
     background: var(--accent-soft);
   }
+  .hint {
+    margin: var(--sp-2) var(--sp-4) 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    text-align: center;
+  }
   .note {
     display: flex;
     gap: 6px;
@@ -496,7 +547,6 @@
   }
   :global([data-motion='reduce']) .chev,
   :global([data-motion='reduce']) .more,
-  :global([data-motion='reduce']) .rm span,
   :global([data-motion='reduce']) .block {
     transition: none;
   }

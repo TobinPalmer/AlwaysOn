@@ -4,8 +4,9 @@
   meta line ("Dimming the screen…"), a Live Activity banner for long runs (<ShortcutActivity>) and Undo
   afterwards for reversible shortcuts. Shortcuts with ask-at-run steps ask for those values first.
   ⋯ / long-press for Pin, Copy Link, Run on a Schedule…, Add to Home Screen / iOS Shortcuts and more ·
-  Edit to jiggle, drag (or ←/→) to reorder, Select several to recolour or delete · Pinned row on top ·
-  "Suggested for You" routines Gemini noticed in the timeline · search once the list grows, sections past 12.
+  Edit to jiggle, drag (or ←/→) to reorder, Select several to recolor or delete · pinned tiles wear a pin badge
+  (pins feed Home and the app-icon shortcuts) · − / Delete confirm in an action sheet, then remove optimistically
+  with Undo · "Suggested for You" routines Gemini noticed in the timeline · search once the list grows, sections past 12.
   Deep links: ?new=1 · ?edit=<id> · ?run=<id> · ?ai=<text>
 -->
 <script lang="ts" module>
@@ -43,28 +44,28 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { ago } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { since as ago } from './automation/failure';
+  import { nav } from '$lib/router/router.svelte.js';
   import AiComposer from './automation/AiComposer.svelte';
   import ShortcutEditor from './automation/ShortcutEditor.svelte';
   import ShortcutTile from './automation/ShortcutTile.svelte';
   import ShortcutShare from './automation/ShortcutShare.svelte';
   import ShortcutActivity from './automation/ShortcutActivity.svelte';
-  import ShortcutPinned from './automation/ShortcutPinned.svelte';
   import ShortcutAsk from './automation/ShortcutAsk.svelte';
   import ShortcutPatterns from './automation/ShortcutPatterns.svelte';
+  import EditorActionSheet from './automation/EditorActionSheet.svelte';
   import RunDetail from './automation/RunDetail.svelte';
   import { GROUPS, PALETTE, isDangerous, metaFor, stepTitle, swatchFor, tileIcon } from './automation/catalog';
-  import { Reorder } from './automation/reorder.svelte';
+  import { Reorder } from './automation/reorder.svelte.js';
   import { copyText, draftShortcut, isReversible, restoreSnapshot, runLink, takeSnapshot } from './automation/shortcutRun';
-  import { activity, applyInputs, asksAtRun, failedStep, runShortcut, type RunInputs } from './automation/shortcut-activity.svelte';
-  import { pins, syncManifestShortcuts } from './automation/shortcut-pins.svelte';
-  import { asSuggestion, findPatterns, patterns as patternStore, shortcutPrompt, type Pattern } from './automation/shortcut-patterns.svelte';
+  import { activity, applyInputs, asksAtRun, failedStep, runShortcut, type RunInputs } from './automation/shortcut-activity.svelte.js';
+  import { pins, syncManifestShortcuts } from './automation/shortcut-pins.svelte.js';
+  import { asSuggestion, findPatterns, patterns as patternStore, shortcutPrompt, type Pattern } from './automation/shortcut-patterns.svelte.js';
 
   let { params }: PageProps = $props();
 
@@ -75,11 +76,13 @@
   let specs = $state<ActionSpec[]>([]);
   /** optimistic order while a PUT /shortcuts/order is in flight */
   let localOrder = $state<string[] | null>(null);
+  /** optimistically deleted while the DELETE is in flight (a live push mid-flight can't bring them back) */
+  let deleting = $state<string[]>([]);
 
   const raw = $derived.by<Shortcut[] | null>(() => {
     const t = live.value;
-    if (t && (!fetched || live.ts >= fetchedAt)) return t.shortcuts;
-    return fetched;
+    const src = t && (!fetched || live.ts >= fetchedAt) ? t.shortcuts : fetched;
+    return src && deleting.length ? src.filter((s) => !deleting.includes(s.id)) : src;
   });
   const list = $derived.by(() => {
     if (!raw) return null;
@@ -154,7 +157,7 @@
   function togglePin(s: Shortcut) {
     const on = pins.toggle(s.id);
     haptic('select');
-    toast.show(on ? `Pinned “${s.name}”` : `Unpinned “${s.name}”`, { icon: on ? 'pin' : 'pin-off', detail: on ? 'It’s in Pinned at the top, and one tap away on Home.' : undefined, duration: 2600 });
+    toast.show(on ? `Pinned “${s.name}”` : `Unpinned “${s.name}”`, { icon: on ? 'pin' : 'pin-off', detail: on ? 'It’s one tap away on Home and from the app icon.' : undefined, duration: 2600 });
   }
   // pinned shortcuts also become app-icon shortcuts (long-press the installed app)
   let manifestFor = '';
@@ -174,13 +177,25 @@
     localStorage.setItem(TIP_KEY, String(Date.now()));
     haptic('light');
   }
-  /** keeps the bubble inside the page: anchored to the tile's left edge, or its right edge for right-hand tiles */
-  function tipSide(node: HTMLElement) {
-    const r = node.parentElement?.getBoundingClientRect();
-    if (r) {
-      node.dataset.side = r.left + r.width / 2 > innerWidth / 2 ? 'right' : 'left';
-      node.style.setProperty('--tile-w', `${r.width}px`);
-    }
+  /** points the in-flow bubble's arrow at the protected tile's shield (bottom-left of that tile), whatever column it's in */
+  function tipArrow(node: HTMLElement, id: string) {
+    let cur = id;
+    const place = () => {
+      const cell = r.els[cur];
+      if (!cell) return;
+      const x = cell.getBoundingClientRect().left - node.getBoundingClientRect().left;
+      node.style.setProperty('--ax', `${Math.max(14, x + 20)}px`);
+    };
+    const ro = new ResizeObserver(place);
+    if (node.parentElement) ro.observe(node.parentElement);
+    requestAnimationFrame(place);
+    return {
+      update(next: string) {
+        cur = next;
+        place();
+      },
+      destroy: () => ro.disconnect(),
+    };
   }
 
   // ---------------------------------------------------------------- running (real per-step progress, kept in `activity`)
@@ -301,6 +316,7 @@
   });
   /** the shield popover sits on the first protected tile of the plain grid */
   const tipFor = $derived(!tipSeen && !editing && !shown && !sections ? (list?.find((s) => s.dangerous)?.id ?? null) : null);
+  const tipIndex = $derived.by(() => (tipFor ? view.indexOf(tipFor) : -1));
 
   // ---------------------------------------------------------------- edit mode, reorder, multi-select
   let selecting = $state(false);
@@ -439,21 +455,47 @@
   }
 
   async function remove(s: Shortcut) {
+    // optimistic: the tile scales out and its neighbours flip into place now; it comes back if the server says no
+    deleting = [...deleting, s.id];
+    removeLocal(s.id);
+    haptic('success');
+    if (list && list.length === 0 && editing) setEditing(false);
+    const req = api.del(`/shortcuts/${encodeURIComponent(s.id)}`);
+    toast.undo(`Deleted “${s.name}”`, async () => {
+      try {
+        await req;
+      } catch {
+        return; // never deleted: the rollback below already put it back
+      }
+      restore(s);
+    });
     try {
-      await api.del(`/shortcuts/${encodeURIComponent(s.id)}`);
-      removeLocal(s.id);
-      haptic('success');
-      toast.undo(`Deleted “${s.name}”`, () => {
-        api
-          .post<Shortcut>('/shortcuts', bodyOf(s))
-          .then(upsertLocal)
-          .catch((e) => toast.error(e));
-      });
-      if (list && list.length <= 1) editing = false;
+      await req;
     } catch (e) {
+      upsertLocal(s);
       haptic('error');
-      toast.error(e);
+      toast.error(e, { detail: `“${s.name}” wasn’t deleted.` });
+    } finally {
+      deleting = deleting.filter((id) => id !== s.id);
     }
+  }
+  function restore(s: Shortcut) {
+    api
+      .post<Shortcut>('/shortcuts', bodyOf(s))
+      .then((back) => {
+        haptic('success');
+        upsertLocal(back);
+      })
+      .catch((e) => toast.error(e, { detail: `“${s.name}” couldn’t be put back.` }));
+  }
+
+  // − in edit mode and Delete in the ⋯ menu confirm first (iOS action sheet)
+  let delOpen = $state(false);
+  let delOf = $state<Shortcut | null>(null);
+  function askRemove(s: Shortcut) {
+    haptic('warning');
+    delOf = s;
+    delOpen = true;
   }
 
   // ---------------------------------------------------------------- sharing (?run= deep link)
@@ -491,7 +533,7 @@
       { label: 'Add to iOS Shortcuts', icon: 'shortcut' as const, run: () => share(s, 'ios') },
       { label: 'Last Run', icon: 'history' as const, disabled: !s.last_result, run: () => showRun(s) },
       { label: 'Rearrange', icon: 'drag-handle' as const, run: () => setEditing(true) },
-      { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => remove(s) },
+      { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => askRemove(s) },
     ];
   }
 
@@ -525,10 +567,13 @@
   });
   onDestroy(() => patsCtl?.abort());
   const livePats = $derived(pats.filter((p) => !patternStore.dismissed.includes(p.key)));
-  /** cards show the first two; the composer gets the rest as "You often…" chips (it fills up to three) */
-  const CARDS = 2;
-  const chipPool = $derived(livePats.slice(CARDS).map(asSuggestion));
+  /** cards show the first three; the composer gets the rest as "You often…" chips (it fills up to three) */
+  const CARDS = 3;
   const existingNames = $derived((list ?? []).map((s) => s.name));
+  /** the composer appears once the list has loaded (it filters example chips against existing names); its chip pool
+   *  waits for the patterns too, so the chips never reflow or suggest a shortcut that already exists */
+  const chipsReady = $derived(!!list && !patsLoading);
+  const chipPool = $derived(chipsReady ? livePats.slice(CARDS).map(asSuggestion) : []);
 
   async function fromPattern(p: Pattern) {
     haptic('light');
@@ -607,7 +652,7 @@
             <span class="check" class:on={isSel} aria-hidden="true"><Icon name="check" size={14} stroke={3} /></span>
           {:else if editing}
             <span class="del-wrap" in:scale={{ start: 0.4, duration: dur(180) }}>
-              <Pressable class="del" label="Delete {s.name}" haptic="warning" onclick={() => remove(s)}><Icon name="minus" size={14} stroke={3} /></Pressable>
+              <Pressable class="del" label="Delete {s.name}" haptic={false} onclick={() => askRemove(s)}><Icon name="minus" size={14} stroke={3} /></Pressable>
             </span>
           {:else}
             <Pressable class="more" feedback="none" label="More for {s.name}" haptic="light" onclick={() => menus[id]?.show()}><Icon name="ellipsis" size={18} stroke={2.4} /></Pressable>
@@ -641,24 +686,24 @@
   {#if gated}
     <EmptyState icon="shortcut" title="Shortcuts aren’t available" body="This PC’s AlwaysOn agent was built without shortcuts. Update the agent to turn them on." />
   {:else}
-    {#if list && !editing && !q}
-      <ShortcutPinned shortcuts={list} onpress={tap} />
-    {/if}
-
     {#if aiOn && !editing}
       <section class="ai">
-        <AiComposer
-          bind:this={composer}
-          mode="shortcut"
-          seedText={params.ai}
-          existing={existingNames}
-          suggestions={chipPool}
-          onedit={(input, look) => {
-            fromAi = true;
-            openNew({ name: input.name, actions: input.actions, icon: look.icon, color: look.color });
-          }}
-          oncreated={() => void load()}
-        />
+        {#if list}
+          <AiComposer
+            bind:this={composer}
+            mode="shortcut"
+            seedText={params.ai}
+            existing={existingNames}
+            suggestions={chipPool}
+            onedit={(input, look) => {
+              fromAi = true;
+              openNew({ name: input.name, actions: input.actions, icon: look.icon, color: look.color });
+            }}
+            oncreated={() => void load()}
+          />
+        {:else}
+          <Skeleton h="52px" r="var(--r-card, 16px)" />
+        {/if}
       </section>
     {/if}
 
@@ -680,7 +725,7 @@
           {#snippet action()}<Button variant="filled" size="sm" icon="plus" onclick={() => openNew()}>New Shortcut</Button>{/snippet}
         </EmptyState>
       </ListGroup>
-      <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} />
+      <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} ai={aiOn} />
       <ListGroup footer="Shortcuts run when you tap them. Automations run actions for you when something happens: at a time, when a game starts, when the GPU gets hot.">
         <ListRow icon="automation" iconTint="accent" title="Automations" to="automations" />
       </ListGroup>
@@ -716,27 +761,35 @@
           </div>
         {/each}
       {:else}
-        <div class="grid" class:enter={entering} class:stale class:editing class:selecting class:dragging={!!r.drag} role="list" aria-label="Shortcuts">
+        <div class="grid" class:enter={entering} class:stale class:editing class:selecting class:dragging={!!r.drag} class:has-tip={tipIndex >= 0} role="list" aria-label="Shortcuts">
           {#each view as id, i (id)}
             {@const s = byId.get(id)!}
-            <div class="cell" class:tipped={tipFor === id} role="listitem" bind:this={r.els[id]} style="--i: {i}; {r.style(id)}" animate:flip={{ duration: r.drag?.id === id ? 0 : dur(300) }}>
+            <div
+              class="cell"
+              role="listitem"
+              bind:this={r.els[id]}
+              style="--i: {i}; order: {i * 2}; {r.style(id)}"
+              animate:flip={{ duration: r.drag?.id === id ? 0 : dur(300) }}
+              out:scale={{ start: 0.5, duration: dur(220) }}
+            >
               {@render tile(s, true)}
-              {#if tipFor === id}
-                <div class="tip" role="note" use:tipSide in:fade={{ duration: dur(200), delay: dur(500) }} out:fade={{ duration: dur(140) }}>
-                  <span class="arrow" aria-hidden="true"></span>
-                  <span class="tip-ic"><Icon name="shield" size={16} stroke={2.3} /></span>
-                  <p>The shield means it includes protected actions, like Shut Down. You’ll hold to run it.</p>
-                  <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
-                </div>
-              {/if}
             </div>
           {/each}
           {#if !editing}
-            <div class="cell" style="--i: {view.length}">
+            <div class="cell" style="--i: {view.length}; order: {view.length * 2}">
               <Pressable class="add" label="New Shortcut" onclick={() => openNew()}>
                 <Icon name="plus" size={22} stroke={2.2} />
                 <span>New Shortcut</span>
               </Pressable>
+            </div>
+          {/if}
+          {#if tipFor && tipIndex >= 0}
+            <!-- in flow, in the row right under the protected tile (grid order + dense packing), so it never covers a control -->
+            <div class="tip" role="note" style="order: {tipIndex * 2 + 1}" use:tipArrow={tipFor} in:fade={{ duration: dur(200), delay: dur(300) }} out:fade={{ duration: dur(140) }}>
+              <span class="arrow" aria-hidden="true"></span>
+              <span class="tip-ic"><Icon name="shield" size={16} stroke={2.3} /></span>
+              <p>The shield means it includes protected actions, like Shut Down. You’ll hold to run it.</p>
+              <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
             </div>
           {/if}
         </div>
@@ -747,7 +800,7 @@
 
       {#if editing && selecting}
         <div class="selbar surface" transition:fade={{ duration: dur(160) }}>
-          <div class="sw-row" role="group" aria-label="Change colour of selected shortcuts">
+          <div class="sw-row" role="group" aria-label="Change color of selected shortcuts">
             {#each PALETTE as p (p.key)}
               <button type="button" class="sw" style="--sw: {p.hex}" aria-label="Make selected {p.name}" disabled={!selected.length} onclick={() => recolorSelected(p.hex)}></button>
             {/each}
@@ -757,7 +810,7 @@
       {/if}
 
       {#if !editing && !q}
-        <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} />
+        <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} ai={aiOn} />
       {/if}
 
       {#if !editing && !q && recent.length}
@@ -781,7 +834,14 @@
 
 <ShortcutActivity />
 
-<ShortcutEditor bind:open={editorOpen} shortcut={editingShortcut} {seed} onsaved={saved} ondeleted={(s) => removeLocal(s.id)} />
+<ShortcutEditor bind:open={editorOpen} shortcut={editingShortcut} {seed} onsaved={saved} ondeleted={(s) => removeLocal(s.id)} onrestored={upsertLocal} />
+
+<EditorActionSheet
+  bind:open={delOpen}
+  title={`Delete “${delOf?.name ?? ''}”?`}
+  message="It’s removed from every paired device. You can undo right after."
+  actions={[{ label: 'Delete', destructive: true, onclick: () => delOf && void remove(delOf) }]}
+/>
 
 <ShortcutShare bind:open={shareOpen} shortcut={shareOf} mode={shareMode} />
 
@@ -866,50 +926,39 @@
     background: var(--fill-2);
   }
 
-  /* one-time popover on the first protected tile, pointing at its shield */
+  /* one-time explainer for the first protected tile: a full-width bubble in the row under it (in flow, so it
+     pushes the tiles below down instead of covering them); dense packing backfills the rest of the tile's row */
   .cell {
     position: relative;
   }
-  .cell.tipped {
-    z-index: 6;
+  .grid.has-tip {
+    grid-auto-flow: row dense;
   }
   .tip {
-    position: absolute;
-    top: calc(100% + 10px);
-    left: 0;
+    position: relative;
+    grid-column: 1 / -1;
     display: flex;
     align-items: center;
     gap: 10px;
-    width: min(300px, calc(100vw - 32px));
+    margin-top: 2px;
     padding: 10px 4px 10px 12px;
     border-radius: 16px;
     background: var(--surface-2, var(--surface));
-    box-shadow:
-      0 0 0 0.5px var(--separator),
-      0 14px 34px -10px rgb(0 0 0 / 0.42);
+    box-shadow: 0 0 0 0.5px var(--separator);
   }
   :global([data-theme='light']) .tip {
     background: var(--surface);
   }
-  .tip:global([data-side='right']) {
-    left: auto;
-    right: 0;
-  }
   .arrow {
     position: absolute;
     top: -6px;
-    left: 20px;
+    left: var(--ax, 20px);
     width: 12px;
     height: 12px;
     border-radius: 2px;
     background: inherit;
     box-shadow: -0.5px -0.5px 0 0 var(--separator);
     transform: rotate(45deg);
-  }
-  /* right-hand tiles: the bubble hangs left, the arrow still points at the shield (bottom-left of the tile) */
-  .tip:global([data-side='right']) .arrow {
-    left: auto;
-    right: calc(var(--tile-w, 100%) - 32px);
   }
   .tip p {
     flex: 1;
@@ -955,7 +1004,7 @@
   .cell {
     min-width: 0;
   }
-  .cell > :global(:not(.tip)) {
+  .cell > :global(*) {
     height: 100%;
   }
   .sh {
@@ -997,7 +1046,7 @@
     height: 44px;
     color: inherit;
   }
-  /* the circle's colour never changes; pressing only scales it and raises its opacity */
+  /* the circle's color never changes; pressing only scales it and raises its opacity */
   .jig :global(.more)::before {
     content: '';
     position: absolute;

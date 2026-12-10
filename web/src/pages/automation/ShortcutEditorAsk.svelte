@@ -8,7 +8,7 @@
   import type { ActionStep } from '$lib/types/extras';
   import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
-  import { askableFields, metaFor, type AskStep } from './catalog';
+  import { askableFields, metaFor, type ArgField, type AskStep } from './catalog';
 
   interface Props {
     steps: ActionStep[];
@@ -18,9 +18,30 @@
 
   const rows = $derived(
     steps.flatMap((s, i) =>
-      askableFields(s, specs).map((f) => ({ i, key: f.key, label: f.label, meta: metaFor(s.action, specs), on: !!(s as AskStep).ask?.includes(f.key) })),
+      askableFields(s, specs).map((f) => ({ i, key: f.key, label: f.label, start: startText(f, s.args?.[f.key]), meta: metaFor(s.action, specs), on: !!(s as AskStep).ask?.includes(f.key) })),
     ),
   );
+
+  /** "Starts at 40%" / "Starts at Silent": the value set in the step, which the run-time prompt starts from */
+  function startText(f: ArgField, raw: unknown): string {
+    const v = raw ?? f.def;
+    switch (f.kind) {
+      case 'percent':
+        return `Starts at ${Math.round(Number(v) * 100)}%`;
+      case 'choice':
+        return `Starts at ${f.options.find((o) => o.value === v)?.label ?? String(v)}`;
+      case 'number':
+        return v === undefined || v === null || v === '' ? 'No starting value' : `Starts at ${v}${f.unit ? ` ${f.unit}` : ''}`;
+      case 'text': {
+        const t = String(v ?? '').trim();
+        return t ? `Starts as “${t.replace(/^https?:\/\//, '')}”` : 'Starts empty';
+      }
+      default:
+        return '';
+    }
+  }
+  /** two askable rows from the same kind of step need the step number to tell them apart */
+  const ambiguous = (r: { i: number }) => steps.filter((s) => s.action === steps[r.i].action).length > 1;
   const count = $derived(rows.filter((r) => r.on).length);
 
   function toggle(i: number, key: string, on: boolean) {
@@ -45,7 +66,7 @@
           <span class="ic" aria-hidden="true"><Icon name={r.meta.icon} size={16} stroke={2.1} /></span>
           <span class="tx">
             <span class="t">{r.label}</span>
-            <span class="s">{r.meta.title}{rows.filter((x) => x.i === r.i).length > 1 || steps.filter((s) => s.action === steps[r.i].action).length > 1 ? ` · step ${r.i + 1}` : ''}</span>
+            <span class="s">{r.start}{ambiguous(r) ? ` · step ${r.i + 1}` : ''}</span>
           </span>
           <Switch checked={r.on} label="Ask for {r.label} each time ({r.meta.title})" tint="accent" onchange={(v) => toggle(r.i, r.key, v)} />
         </div>

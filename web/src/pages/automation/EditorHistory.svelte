@@ -10,7 +10,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import { api } from '$lib/core/api';
-  import { ago } from '$lib/core/format';
+  import { since as ago } from './failure';
   import { haptic } from '$lib/core/haptics';
   import RunDetail from './RunDetail.svelte';
   import { friendlyError } from './editor-checks';

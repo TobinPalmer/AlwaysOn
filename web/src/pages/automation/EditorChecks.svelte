@@ -9,7 +9,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { conflictFixes, findConflicts, findDuplicates, semanticHints, type Draft, type DraftFix } from './editor-checks';
   import { dur } from './editor-motion';
 

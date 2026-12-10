@@ -22,13 +22,13 @@
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import SearchField from '$lib/ui/SearchField.svelte';
   import { api } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { ago } from '$lib/core/format';
+  import { toast } from '$lib/core/toast.svelte.js';
   import AiComposer from './automation/AiComposer.svelte';
   import AutomationEditor from './automation/AutomationEditor.svelte';
   import RunDetail from './automation/RunDetail.svelte';
@@ -39,6 +39,7 @@
   import ListTemplateCard from './automation/ListTemplateCard.svelte';
   import { PALETTE } from './automation/catalog';
   import { reasonText, triggerText } from './automation/triggers';
+  import { failureSentence, since, stamp } from './automation/failure';
   import { adoptedTemplates, automationLook, mergeTemplates, rankTemplates, shortGpu, type Hardware, type TemplateCard, type WithLook } from './automation/templates';
 
   let { params }: PageProps = $props();
@@ -102,13 +103,56 @@
     }
   }
   const runKey = (a: Automation) => `${a.id}:${a.last_run_ms}`;
+  /** on, and the last run failed: floated into Needs Attention with a one-tap Fix */
+  const failing = (a: Automation) => enabledOf(a) && !!a.last_result && !a.last_result.ok;
+  const attention = $derived((list ?? []).filter(failing));
   const recent = $derived.by(() => {
-    const since = Date.now() - 86400_000;
+    const cutoff = Date.now() - 86400_000;
     return (list ?? [])
-      .filter((a) => a.last_run_ms && a.last_result && (!a.last_result.ok || a.last_run_ms > since) && !hiddenRuns.has(runKey(a)))
+      .filter((a) => a.last_run_ms && a.last_result && !failing(a) && (!a.last_result.ok || a.last_run_ms > cutoff) && !hiddenRuns.has(runKey(a)))
       .sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0))
       .slice(0, 5);
   });
+  /** Recent Activity line: 'Yesterday, 11:00 PM' (+ why, unless the why is just its schedule) */
+  function recentLine(a: Automation): string {
+    const r = a.last_result!;
+    if (!r.ok) return `${stamp(a.last_run_ms!)} · ${failureSentence(a.actions, r, specs)}`;
+    const why = reasonText(r.reason);
+    return /^(Scheduled for|On its schedule)/.test(why) ? stamp(a.last_run_ms!) : `${stamp(a.last_run_ms!)} · ${why}`;
+  }
+
+  // ---------------------------------------------------------------- search + filter (8 or more)
+  type Kind = 'all' | 'time' | 'app' | 'sensor' | 'miner';
+  const KINDS: { value: Kind; label: string }[] = [
+    { value: 'all', label: 'All' },
+    { value: 'time', label: 'Time' },
+    { value: 'app', label: 'App' },
+    { value: 'sensor', label: 'Sensor' },
+    { value: 'miner', label: 'Miner' },
+  ];
+  function kindOf(a: Automation): Kind {
+    const t = a.trigger;
+    if (t.type === 'schedule') return 'time';
+    if (t.type === 'metric') {
+      if (/^(system\.)?miner|hashrate/.test(t.path)) return 'miner';
+      if (t.path === 'windows' || t.path.endsWith('.windows')) return 'app';
+      return 'sensor';
+    }
+    if (t.type === 'event') return t.topic === 'miner' ? 'miner' : t.topic === 'process' || t.topic === 'windows' ? 'app' : 'sensor';
+    if (t.type === 'power') return 'sensor';
+    return 'all';
+  }
+  let query = $state('');
+  let kind = $state<Kind>('all');
+  const searchable = $derived(!!list && list.length >= 8);
+  const kindsPresent = $derived(KINDS.filter((k) => k.value === 'all' || (list ?? []).some((a) => kindOf(a) === k.value)));
+  const shownList = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    return (list ?? []).filter(
+      (a) => !failing(a) && (kind === 'all' || kindOf(a) === kind) && (!q || a.name.toLowerCase().includes(q) || triggerText(a.trigger).toLowerCase().includes(q)),
+    );
+  });
+  const filtering = $derived(!!query.trim() || kind !== 'all');
   function hideRun(a: Automation) {
     hiddenRuns = new Set([...hiddenRuns, runKey(a)]);
     try {
@@ -362,24 +406,98 @@
 
   // ---------------------------------------------------------------- row bits
   function status(a: Automation): { text: string; tone: 'good' | 'bad' | 'off' | 'idle' } {
-    if (!enabledOf(a)) return { text: a.last_run_ms ? `Off · last ran ${ago(a.last_run_ms)}` : 'Off', tone: 'off' };
+    if (!enabledOf(a)) return { text: a.last_run_ms ? `Off · last ran ${since(a.last_run_ms)}` : 'Off', tone: 'off' };
     if (!a.last_run_ms || !a.last_result) return { text: 'Hasn’t run yet', tone: 'idle' };
-    return a.last_result.ok ? { text: `Ran ${ago(a.last_run_ms)}`, tone: 'good' } : { text: `Failed ${ago(a.last_run_ms)}`, tone: 'bad' };
+    return a.last_result.ok ? { text: `Ran ${since(a.last_run_ms)}`, tone: 'good' } : { text: `Failed ${since(a.last_run_ms)}`, tone: 'bad' };
   }
   const swatch = (key: string) => PALETTE.find((p) => p.key === key) ?? PALETTE[0];
   const conds = (a: Automation) => (a.conditions.length ? `${a.conditions.length} ${a.conditions.length === 1 ? 'condition' : 'conditions'}` : '');
   const subtitle = $derived(list && list.length ? (paused ? `All paused · ${onCount} of ${list.length} on` : `${onCount} of ${list.length} on`) : undefined);
 </script>
 
+{#snippet row(a: Automation, fix: boolean)}
+  {@const look = automationLook(a)}
+  {@const sw = swatch(look.color)}
+  {@const st = status(a)}
+  {@const on = enabledOf(a)}
+  {@const cc = conds(a)}
+  <div class="item">
+    <ListSwipe
+      open={sideOf(a.id)}
+      onopenchange={setSide(a.id)}
+      lead={{ label: 'Run', icon: 'play', tone: 'accent', run: () => runNow(a) }}
+      trail={{ label: 'Delete', icon: 'trash', tone: 'bad', destructive: true, run: () => remove(a) }}
+    >
+      <div class="arow" class:off={!on}>
+        <ContextMenu
+          title={a.name}
+          items={[
+            { label: 'Run Now', icon: 'play', run: () => runNow(a) },
+            { label: 'Edit', icon: 'edit', run: () => openEdit(a) },
+            { label: 'Run History', icon: 'history', disabled: !a.last_result, run: () => showRun(a) },
+            { label: 'Duplicate', icon: 'copy', run: () => duplicate(a) },
+            ...(fix ? [{ label: 'Turn Off', icon: 'pause' as const, run: () => toggle(a, false) }] : []),
+            { label: 'Delete', icon: 'trash', destructive: true, run: () => remove(a) },
+          ]}
+        >
+          <Pressable class="amain" feedback="highlight" label="Edit {a.name}" onclick={() => openEdit(a)}>
+            <span class="chip" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}"><Icon name={look.icon} size={17} stroke={2.1} /></span>
+            <span class="txt">
+              <span class="nm">{a.name}</span>
+              {#if fix}
+                <span class="why">{failureSentence(a.actions, a.last_result, specs)}</span>
+                <span class="st"><span class="tone-bad">Failed {since(a.last_run_ms)}</span></span>
+              {:else}
+                <span class="when">{triggerText(a.trigger)}</span>
+                <span class="st"
+                  ><span class="tone-{st.tone}"><span class="dot"></span>{st.text}</span>{#if cc}<span class="cc">&nbsp;· {cc}</span>{/if}</span
+                >
+              {/if}
+            </span>
+          </Pressable>
+        </ContextMenu>
+        {#if fix}
+          <div class="sw noswipe"><Button variant="tinted" size="sm" label="Fix {a.name}" onclick={() => showRun(a)}>Fix…</Button></div>
+        {:else}
+          <div class="sw noswipe"><Switch checked={on} label="{a.name} enabled" onchange={(v) => toggle(a, v)} /></div>
+        {/if}
+      </div>
+    </ListSwipe>
+  </div>
+{/snippet}
+
 <Page title="Automations" {subtitle} onrefresh={load}>
   {#snippet actions()}
     {#if !gated}
       {#if paused}
-        <Button variant="plain" round icon="play" label="Resume Automations" onclick={() => pauser?.resume()} />
+        <Button variant="tinted" size="sm" icon="play" label="Resume all automations" onclick={() => pauser?.resume()}>Paused</Button>
       {:else}
-        <Button variant="plain" round icon="pause" label="Pause All Automations" onclick={() => (pauseOpen = true)} />
+        <Button variant="plain" size="sm" label="Pause all automations" onclick={() => (pauseOpen = true)}>Pause All</Button>
       {/if}
       <Button variant="plain" round icon="plus" label="New Automation" onclick={() => openNew()} />
+    {/if}
+  {/snippet}
+
+  {#snippet header()}
+    {#if searchable && !gated}
+      <div class="find">
+        <SearchField bind:value={query} placeholder="Search automations" cancel={false} />
+        <div class="kinds" role="radiogroup" aria-label="Filter by trigger">
+          {#each kindsPresent as k (k.value)}
+            <button
+              type="button"
+              class="kind"
+              class:on={kind === k.value}
+              role="radio"
+              aria-checked={kind === k.value}
+              onclick={() => {
+                haptic('select');
+                kind = k.value;
+              }}>{k.label}</button
+            >
+          {/each}
+        </div>
+      </div>
     {/if}
   {/snippet}
 
@@ -388,7 +506,7 @@
   {:else}
     <ListPause bind:this={pauser} bind:open={pauseOpen} bind:paused />
 
-    {#if aiOn}
+    {#if aiOn && !filtering}
       <section class="ai">
         <AiComposer
           bind:this={composer}
@@ -405,28 +523,14 @@
       </section>
     {/if}
 
-    <!-- templates rail: right under the composer while you have only a few automations -->
-    {#if few && ranked.length}
-      <section class="tpl">
-        <div class="gh">
-          <h3 class="t-eyebrow">{recCount && hw?.gpu ? `Picked for Your ${hw.gpu}` : 'Start From a Template'}</h3>
-          <button type="button" class="see" onclick={() => (galleryOpen = true)}>See All</button>
-        </div>
-        <div class="rail" role="list">
-          {#each ranked.slice(0, 8) as t (t.id)}
-            <div role="listitem"><ListTemplateCard {t} onuse={useTemplate} /></div>
-          {/each}
-        </div>
-      </section>
+    <!-- needs attention: on, but the last run failed -->
+    {#if attention.length && !filtering}
+      <ListGroup header="Needs Attention" footer={attention.length === 1 ? 'Its last run failed. Fix shows what went wrong and how to stop it happening again.' : 'Their last runs failed. Fix shows what went wrong and how to stop it happening again.'}>
+        {#each attention as a (a.id)}
+          {@render row(a, true)}
+        {/each}
+      </ListGroup>
     {/if}
-
-    <ListSuggest
-      existing={names}
-      oncreate={(input) => {
-        fromAi = false;
-        openNew(input);
-      }}
-    />
 
     <!-- your automations -->
     {#if !list}
@@ -453,87 +557,76 @@
           {#snippet action()}<Button variant="filled" size="sm" icon="plus" onclick={() => openNew()}>New Automation</Button>{/snippet}
         </EmptyState>
       </ListGroup>
-    {:else}
-      <ListGroup header="Your Automations" class={stale ? 'stale' : ''} footer={stale ? 'Showing the last known state — reconnecting to your PC.' : undefined}>
-        {#each list as a (a.id)}
-          {@const look = automationLook(a)}
-          {@const sw = swatch(look.color)}
-          {@const st = status(a)}
-          {@const on = enabledOf(a)}
-          {@const cc = conds(a)}
-          <div class="item">
-            <ListSwipe
-              open={sideOf(a.id)}
-              onopenchange={setSide(a.id)}
-              lead={{ label: 'Run', icon: 'play', tone: 'accent', run: () => runNow(a) }}
-              trail={{ label: 'Delete', icon: 'trash', tone: 'bad', destructive: true, run: () => remove(a) }}
-            >
-              <div class="arow" class:off={!on}>
-                <ContextMenu
-                  title={a.name}
-                  items={[
-                    { label: 'Run Now', icon: 'play', run: () => runNow(a) },
-                    { label: 'Edit', icon: 'edit', run: () => openEdit(a) },
-                    { label: 'Run History', icon: 'history', disabled: !a.last_result, run: () => showRun(a) },
-                    { label: 'Duplicate', icon: 'copy', run: () => duplicate(a) },
-                    { label: 'Delete', icon: 'trash', destructive: true, run: () => remove(a) },
-                  ]}
-                >
-                  <Pressable class="amain" feedback="highlight" label="Edit {a.name}" onclick={() => openEdit(a)}>
-                    <span class="chip" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}"><Icon name={look.icon} size={17} stroke={2.1} /></span>
-                    <span class="txt">
-                      <span class="nm">{a.name}</span>
-                      <span class="when">{triggerText(a.trigger)}</span>
-                      <span class="st"
-                        ><span class="tone-{st.tone}"><span class="dot"></span>{st.text}</span>{#if cc}<span class="cc">&nbsp;· {cc}</span>{/if}</span
-                      >
-                    </span>
-                  </Pressable>
-                </ContextMenu>
-                <div class="sw noswipe"><Switch checked={on} label="{a.name} enabled" onchange={(v) => toggle(a, v)} /></div>
-              </div>
-            </ListSwipe>
-          </div>
-        {/each}
-      </ListGroup>
-    {/if}
-
-    {#if list && !few && ranked.length}
+    {:else if filtering && !shownList.length}
       <ListGroup>
-        <ListRow icon="apps" iconTint="accent" title="Browse Templates" subtitle={browseSub} onclick={() => (galleryOpen = true)} chevron />
+        <EmptyState icon="search" compact title="No matches" body={query.trim() ? `Nothing called “${query.trim()}”${kind !== 'all' ? ` in ${KINDS.find((k) => k.value === kind)?.label}` : ''}.` : 'None of your automations use this kind of trigger.'}>
+          {#snippet action()}<Button variant="tinted" size="sm" onclick={() => ((query = ''), (kind = 'all'))}>Show All</Button>{/snippet}
+        </EmptyState>
       </ListGroup>
-    {/if}
-
-    <!-- recent activity: failures and the last 24 hours -->
-    {#if recent.length}
-      <ListGroup header="Recent Activity">
-        {#each recent as a (a.id)}
-          {@const ok = a.last_result!.ok}
-          <div class="item ritem">
-            <ListSwipe
-              open={sideOf(`r:${a.id}`)}
-              onopenchange={setSide(`r:${a.id}`)}
-              lead={{ label: 'Run Again', icon: 'play', tone: 'accent', run: () => runNow(a) }}
-              trail={{ label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }}
-            >
-              <ListRow
-                icon={ok ? 'check-circle' : 'warning'}
-                iconTint={ok ? 'good' : 'bad'}
-                title={a.name}
-                subtitle={`${ago(a.last_run_ms)} · ${ok ? reasonText(a.last_result!.reason) : (a.last_result!.steps.find((s) => !s.ok)?.error ?? 'A step failed')}`}
-                onclick={() => showRun(a)}
-                chevron
-              />
-            </ListSwipe>
-          </div>
+    {:else if shownList.length}
+      <ListGroup
+        header={filtering ? `${shownList.length} ${shownList.length === 1 ? 'Result' : 'Results'}` : 'Your Automations'}
+        class={stale ? 'stale' : ''}
+        footer={stale ? 'Showing the last known state — reconnecting to your PC.' : undefined}
+      >
+        {#each shownList as a (a.id)}
+          {@render row(a, false)}
         {/each}
       </ListGroup>
     {/if}
 
-    <ListGroup footer="Shortcuts are one-tap action lists you run yourself.">
-      <ListRow icon="shortcut" iconTint="accent" title="Shortcuts" to="shortcuts" />
-      <ListRow icon="timeline" iconTint="neutral" title="Full History" to="timeline" />
-    </ListGroup>
+    {#if !filtering}
+      <!-- suggestions + templates sit below the list, so late data never pushes it down -->
+      <ListSuggest
+        existing={names}
+        oncreate={(input) => {
+          fromAi = false;
+          openNew(input);
+        }}
+      />
+
+      {#if few && ranked.length}
+        <section class="tpl">
+          <div class="gh">
+            <h3 class="t-eyebrow">{recCount && hw?.gpu ? `Picked for Your ${hw.gpu}` : 'Start From a Template'}</h3>
+            <button type="button" class="see" onclick={() => (galleryOpen = true)}>See All</button>
+          </div>
+          <div class="rail" role="list">
+            {#each ranked.slice(0, 8) as t (t.id)}
+              <div role="listitem"><ListTemplateCard {t} onuse={useTemplate} /></div>
+            {/each}
+          </div>
+        </section>
+      {:else if list && ranked.length}
+        <ListGroup>
+          <ListRow icon="apps" iconTint="accent" title="Browse Templates" subtitle={browseSub} onclick={() => (galleryOpen = true)} chevron />
+        </ListGroup>
+      {/if}
+
+      <!-- recent activity: the last 24 hours (failures of automations that are on live in Needs Attention) -->
+      {#if recent.length}
+        <ListGroup header="Recent Activity">
+          {#each recent as a (a.id)}
+            {@const ok = a.last_result!.ok}
+            <div class="item ritem">
+              <ListSwipe
+                open={sideOf(`r:${a.id}`)}
+                onopenchange={setSide(`r:${a.id}`)}
+                lead={{ label: 'Run Again', icon: 'play', tone: 'accent', run: () => runNow(a) }}
+                trail={{ label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }}
+              >
+                <ListRow icon={ok ? 'check-circle' : 'warning'} iconTint={ok ? 'good' : 'bad'} title={a.name} subtitle={recentLine(a)} onclick={() => showRun(a)} chevron />
+              </ListSwipe>
+            </div>
+          {/each}
+        </ListGroup>
+      {/if}
+
+      <ListGroup footer="Shortcuts are one-tap action lists you run yourself.">
+        <ListRow icon="shortcut" iconTint="accent" title="Shortcuts" to="shortcuts" />
+        <ListRow icon="timeline" iconTint="neutral" title="Full History" to="timeline" />
+      </ListGroup>
+    {/if}
   {/if}
 </Page>
 
@@ -551,8 +644,66 @@
 <ListTemplates bind:open={galleryOpen} cards={ranked} hidden={adopted.size} onuse={useTemplate} />
 
 <style>
+  /* the composer card carries its own bottom margin */
   .ai {
-    margin-bottom: 22px;
+    margin-bottom: -4px;
+  }
+
+  /* --- search + trigger filter (8 or more) --- */
+  .find {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kinds {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 -16px;
+    padding: 0 16px;
+  }
+  .kinds::-webkit-scrollbar {
+    display: none;
+  }
+  .kind {
+    flex: none;
+    position: relative;
+    min-height: 32px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .kind::after {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+  }
+  .kind:active {
+    transform: scale(calc(1 - 0.05 * var(--dur-move)));
+  }
+  .kind.on {
+    background: var(--label);
+    color: var(--bg);
+    font-weight: var(--w-semibold);
+  }
+  .kind:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .why {
+    font-size: 14px;
+    color: var(--label);
+    line-height: 1.3;
+    text-wrap: pretty;
   }
 
   /* --- rows (each wrapped in a swipe container) --- */

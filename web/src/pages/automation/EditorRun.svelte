@@ -8,7 +8,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { stepTitle } from './catalog';
   import { friendlyError } from './editor-checks';
-  import type { EditorRunState } from './editor-run.svelte';
+  import type { EditorRunState } from './editor-run.svelte.js';
 
   interface Props {
     run: EditorRunState;

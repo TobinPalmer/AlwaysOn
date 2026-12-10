@@ -12,7 +12,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ArgInput from './ArgInput.svelte';
   import { metaFor, swatchFor, tileIcon } from './catalog';
-  import { askFields, type AskStep, type RunInputs } from './shortcut-activity.svelte';
+  import { askFields, type AskStep, type RunInputs } from './shortcut-activity.svelte.js';
 
   interface Props {
     open?: boolean;

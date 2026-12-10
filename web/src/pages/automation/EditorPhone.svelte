@@ -9,7 +9,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
 
   interface Props {
     /** location | battery | focus */

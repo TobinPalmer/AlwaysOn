@@ -1,6 +1,6 @@
 <!--
-  "Explain This Automation" and "Optimise" chips. Both stream a short answer from /ai/ask
-  (topics automation.explain / automation.optimize). Optimise also offers ProposalChips built from local
+  "Explain This Automation" and "Optimize" chips. Both stream a short answer from /ai/ask
+  (topics automation.explain / automation.optimize). Optimize also offers ProposalChips built from local
   rules (editor-checks optimizeFixes) plus any proposals the model returns; tapping one applies it to
   the draft (apply-on-confirm: nothing is saved until Save).
 -->
@@ -13,7 +13,7 @@
   import { ask, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { isDangerous, metaFor } from './catalog';
   import { optimizeFixes, type Draft, type DraftFix } from './editor-checks';
   import { dur } from './editor-motion';
@@ -87,7 +87,7 @@
     </button>
     <button class="chip" class:on={mode === 'optimize'} onclick={() => go('optimize')} disabled={!draft.actions.length}>
       {#if busy && mode === 'optimize'}<Spinner size={14} />{:else}<Icon name="wand" size={15} stroke={2.2} />{/if}
-      Optimise
+      Optimize
     </button>
   </div>
 

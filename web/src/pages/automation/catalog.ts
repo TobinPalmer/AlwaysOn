@@ -455,7 +455,7 @@ const idea = (action: string, label: string, args?: Record<string, unknown>, why
   why,
 });
 
-/** The most common steps, one tap away under "Add an Action". */
+/** The most common steps, one tap away under "Add Action". */
 export const STARTER_STEPS: StepIdea[] = [
   // ordered so the chips pair up into two even rows on a phone
   idea('perf.set_mode', 'Set Performance Mode', { mode: 'silent' }),

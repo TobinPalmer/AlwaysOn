@@ -9,7 +9,7 @@
   import type { AutomationInput } from '$lib/types/extras';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { GROUPS, isDangerous, metaFor, stepTitle } from './catalog';
   import { TRIGGER_KINDS, conditionText, kindOf, triggerText } from './triggers';
   import { clauseOf, isPicked } from './composer-slots';

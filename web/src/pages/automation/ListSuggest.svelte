@@ -30,7 +30,7 @@
   import { api, ApiError } from '$lib/core/api';
   import { getTimeline } from '$lib/core/timeline';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { swatchFor } from './catalog';
 
   interface Props {
@@ -98,15 +98,18 @@
           const weekdays = g.days.size >= 6 ? [] : [...g.days].sort().map((i) => WD[i]);
           const time = `${String(g.hour).padStart(2, '0')}:00`;
           const h12 = `${g.hour % 12 || 12} ${g.hour >= 12 ? 'PM' : 'AM'}`;
+          // the title says exactly what the evidence found: 'Movie night Fri & Sat at 8 PM'
+          const NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+          const daysTxt = !weekdays.length ? 'daily' : weekdays.join() === 'mon,tue,wed,thu,fri' ? 'weekdays' : [...g.days].sort().map((i) => NAMES[i]).join(' & ');
           return [
             {
               id: `tl-${s.id}-${g.hour}`,
-              title: `${s.name} at ${h12}`,
-              why: `You run “${s.name}” around ${h12}.`,
+              title: `${s.name} ${daysTxt} at ${h12}`,
+              why: `You run “${s.name}” around ${h12}${weekdays.length ? ` on ${daysTxt}` : ' most days'}.`,
               evidence: { count: g.n, days: 14, label: `seen ${g.n}× in 2 weeks` },
               icon: s.icon,
               color: s.color,
-              input: { name: `${s.name} at ${h12}`, trigger: { type: 'schedule', time, weekdays }, actions: [{ action: 'shortcut.run', args: { id: s.id } }] },
+              input: { name: `${s.name} ${daysTxt} at ${h12}`, trigger: { type: 'schedule', time, weekdays }, actions: [{ action: 'shortcut.run', args: { id: s.id } }] },
             } satisfies Suggestion,
           ];
         });

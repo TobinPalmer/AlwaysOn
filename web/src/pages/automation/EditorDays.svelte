@@ -76,9 +76,10 @@
   .day:active span {
     transform: scale(0.9);
   }
+  /* iOS Clock repeat picker: on = filled accent, off = neutral fill */
   .day.on span {
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent, #fff);
   }
   .day:focus-visible {
     outline: none;

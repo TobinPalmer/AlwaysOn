@@ -1,7 +1,7 @@
 <!--
   Automation builder sheet (new / edit / from template / from an AI draft / imported):
   Describe it (AI) · look + name · failed-run callout · When (+ insight) · Only If (Any/All) · Do (+ Test Run,
-  Run Now, live progress) · checks · Explain / Optimise · Options · Protected Actions · History · ⋯ menu.
+  Run Now, live progress) · checks · Explain / Optimize · Options · Protected Actions · History · ⋯ menu.
 -->
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
@@ -10,11 +10,12 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Switch from '$lib/ui/Switch.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import FormSheet from './FormSheet.svelte';
   import TriggerEditor from './TriggerEditor.svelte';
   import ConditionList from './ConditionList.svelte';
@@ -35,9 +36,9 @@
   import { isDangerous } from './catalog';
   import { blankAutomation } from './triggers';
   import { automationLook, type Look } from './templates';
-  import { suggestName, type Draft, type DraftFix } from './editor-checks';
+  import { optimizeFixes, suggestName, type Draft, type DraftFix } from './editor-checks';
   import { copyAutomationJson, importLink, shareAutomation, type ImportedAutomation } from './editor-share';
-  import { EditorRunState } from './editor-run.svelte';
+  import { EditorRunState } from './editor-run.svelte.js';
   import { streamRun, testSteps } from './run';
   import { dur } from './editor-motion';
 
@@ -123,10 +124,30 @@
   const suggestion = $derived(suggestName(draft, specs));
   const valid = $derived(draft.actions.length > 0 && !!(draft.name.trim() || suggestion));
   const title = $derived(automation ? 'Edit Automation' : 'New Automation');
-  const look = $derived<Look>(automationLook({ ...draft, icon: undefined, color: undefined }));
+  // until the name/steps suggest a look, show the neutral automation glyph — the trigger's own icon
+  // (e.g. the orange clock) sits right below, so deriving from it would stack two clocks
+  const look = $derived<Look>(
+    automationLook({ name: draft.name, actions: draft.actions, template: draft.template }).icon === 'automation'
+      ? { icon: 'automation', color: 'graphite' }
+      : automationLook({ ...draft, icon: undefined, color: undefined }),
+  );
+  /** temperature-trigger tweaks shown right under the threshold slider */
+  const triggerFixes = $derived(optimizeFixes(draft as Draft).filter((f) => f.id === 'opt-hold' || f.id === 'opt-cool'));
+  /** cooldown only matters for triggers that can re-fire (sensor, event, power) */
+  const canRefire = $derived(draft.trigger.type !== 'schedule' && draft.trigger.type !== 'manual');
   const context = $derived(others.map((o) => ({ id: o.id, name: o.name, trigger: o.trigger, actions: o.actions })));
   const lastResult = $derived<RunResult | null>(run.kind === 'run' && run.result ? run.result : (automation?.last_result ?? null));
-  const reason = $derived(!draft.actions.length ? 'Add a step under Do to turn on Add.' : !draft.name.trim() && !suggestion ? 'Give it a name to turn on Add.' : '');
+  const reason = $derived(!draft.actions.length ? 'Add an action to save this automation.' : !draft.name.trim() && !suggestion ? 'Give it a name to save this automation.' : '');
+  let stepList = $state<{ openPicker: () => void }>();
+
+  /** footer hint tap: jump to what's missing */
+  function resolve() {
+    haptic('light');
+    if (!draft.actions.length) {
+      doEl?.scrollIntoView({ behavior: dur(1) ? 'smooth' : 'auto', block: 'center' });
+      setTimeout(() => stepList?.openPicker(), dur(1) ? 280 : 0);
+    } else nameEl?.focus();
+  }
 
   function bodyOf(): AutomationInput & Extra {
     const s = $state.snapshot(draft) as Draft;
@@ -303,10 +324,12 @@
 </script>
 
 {#snippet trailing()}
-  <button class="more" aria-label="More" onclick={() => (haptic('light'), (menuOpen = true))}><Icon name="ellipsis" size={20} stroke={2.2} /></button>
+  <button type="button" class="more" aria-label="More" onclick={() => (haptic('light'), (menuOpen = true))}><Icon name="ellipsis" size={20} stroke={2.2} /></button>
 {/snippet}
 {#snippet why()}
-  <p class="why" in:fade={{ duration: dur(150) }}><Icon name="info" size={14} stroke={2.2} /> {reason}</p>
+  <button type="button" class="why" in:fade={{ duration: dur(150) }} onclick={resolve}>
+    <Icon name={draft.actions.length ? 'pencil' : 'plus'} size={14} stroke={2.4} /> {reason}
+  </button>
 {/snippet}
 
 <FormSheet bind:open {title} doneLabel={automation ? 'Save' : 'Add'} busy={saving} {dirty} ondone={save} doneDisabled={!valid} ondisabled={explain} {trailing} footer={valid ? undefined : why}>
@@ -323,7 +346,7 @@
       <input bind:this={nameEl} bind:value={draft.name} type="text" placeholder={suggestion || 'Name'} maxlength="60" enterkeyhint="done" autocomplete="off" />
     </label>
     {#if !draft.name.trim() && suggestion}
-      <button class="use" onclick={() => (haptic('tick'), (draft.name = suggestion))} transition:fade={{ duration: dur(120) }}>Use</button>
+      <button type="button" class="use" onclick={() => (haptic('tick'), (draft.name = suggestion))} transition:fade={{ duration: dur(120) }}>Use</button>
     {:else if draft.template}
       <span class="from" title="Started from a template"><Icon name="star" size={14} stroke={2} /></span>
     {/if}
@@ -333,7 +356,7 @@
     <EditorFailure {automation} result={lastResult} steps={draft.actions} {specs} running={run.running} onrunagain={() => guard('Run', runNow)} onfix={(next) => (draft.actions = next)} />
   {/if}
 
-  <TriggerEditor bind:trigger={draft.trigger} />
+  <TriggerEditor bind:trigger={draft.trigger} fixes={triggerFixes} onfix={applyFix} />
   <div class="insight">
     <EditorInsight trigger={draft.trigger} cooldown={draft.cooldown_s ?? 0} />
   </div>
@@ -342,20 +365,25 @@
 
   <section class="do" class:shake bind:this={doEl}>
     <div class="gh"><h3 class="t-eyebrow">Do</h3></div>
-    <StepList bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} />
+    <StepList bind:this={stepList} bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} />
     {#if draft.actions.length}
       <div class="runs">
-        <button class="rb" onclick={() => guard(automation && dirty ? 'Test Changes' : 'Test Run', testRun)} disabled={run.running}>
+        <button type="button" class="rb" onclick={() => guard(automation && dirty ? 'Test Changes' : 'Test Run', testRun)} disabled={run.running}>
           {#if run.running && run.kind === 'test'}<Spinner size={14} />{:else}<Icon name="play" size={15} stroke={2.2} />{/if}
           {automation && dirty ? 'Test Changes' : 'Test Run'}
         </button>
         {#if automation}
-          <button class="rb good" onclick={() => guard('Run', runNow)} disabled={run.running}>
+          <button type="button" class="rb good" onclick={() => guard('Run', runNow)} disabled={run.running}>
             {#if run.running && run.kind === 'run'}<Spinner size={14} />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
             Run Now
           </button>
         {/if}
       </div>
+      {#if !run.kind}
+        <p class="note">
+          {automation ? 'Test Run tries your unsaved changes and saves nothing. Run Now runs the saved automation.' : 'Test Run tries these steps now. Nothing is saved.'}
+        </p>
+      {/if}
       {#if run.kind}
         <div class="live" transition:fade={{ duration: dur(160) }}>
           <EditorRun {run} {specs} />
@@ -371,11 +399,12 @@
   {/if}
 
   <ListGroup header="Options">
-    <div class="opt">
-      <span class="ot"><Icon name="bell" size={18} stroke={2} /> Notify me when it runs</span>
-      <Switch checked={!!draft.notify} label="Notify me when it runs" onchange={(v) => (draft.notify = v)} />
-    </div>
-    <EditorCooldown value={draft.cooldown_s ?? 0} onchange={(s) => (draft.cooldown_s = s)} />
+    <ListRow icon="bell" iconTint="bad" title="Notify When It Runs">
+      {#snippet accessory()}<Switch checked={!!draft.notify} label="Notify when it runs" onchange={(v) => (draft.notify = v)} />{/snippet}
+    </ListRow>
+    {#if canRefire}
+      <EditorCooldown value={draft.cooldown_s ?? 0} onchange={(s) => (draft.cooldown_s = s)} />
+    {/if}
   </ListGroup>
 
   <EditorProtected steps={draft.actions} {specs} bind:allow={draft.allow_dangerous!} bind:home={draft.unattended_home!} />
@@ -519,23 +548,6 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .opt {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
-    min-height: 52px;
-    padding: 0 var(--sp-4);
-  }
-  .ot {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-3);
-    font-size: var(--fs-body);
-  }
-  .ot :global(svg) {
-    color: var(--label-3);
-  }
   .more {
     display: grid;
     place-items: center;
@@ -555,9 +567,19 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
+    width: 100%;
+    min-height: 44px;
     margin: 0;
     padding: var(--sp-2) var(--sp-4);
+    border: 0;
+    background: none;
+    font: inherit;
     font-size: var(--fs-footnote);
-    color: var(--label-3);
+    color: var(--accent);
+    cursor: pointer;
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .why:active {
+    opacity: 0.5;
   }
 </style>

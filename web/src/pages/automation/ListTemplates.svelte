@@ -11,7 +11,7 @@
   import SearchField from '$lib/ui/SearchField.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { IconName } from '$lib/ui/icons';
   import ListTemplateCard from './ListTemplateCard.svelte';
   import { CATEGORIES, matchesTemplate, type RankedTemplate, type TemplateCard } from './templates';

@@ -13,7 +13,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { ask } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { CATALOG, defaultArgs, metaFor, stepTitle, suggestSteps, type StepIdea } from './catalog';
 
   interface Props {

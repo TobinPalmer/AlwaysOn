@@ -15,7 +15,7 @@
   import Slider from '$lib/ui/Slider.svelte';
   import Stepper from '$lib/ui/Stepper.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import FormSheet from './FormSheet.svelte';
   import EditorDays from './EditorDays.svelte';
   import { dur } from './editor-motion';
@@ -220,10 +220,11 @@
     </div>
   {/each}
   {#if !conditions.length}
-    <div class="quick" aria-label="Common conditions">
+    <div class="quick" role="group" aria-labelledby="cond-sugg">
+      <span class="qh" id="cond-sugg">Suggestions</span>
       {#each QUICK as q (q.id)}
         <button type="button" class="qc" onclick={() => add(q.make)}>
-          <Icon name={q.icon} size={14} stroke={2.2} />
+          <Icon name="plus" size={13} stroke={2.8} />
           {q.id === 'work-hours' ? `Only ${hm('09:00').replace(':00', '')}–${hm('17:00').replace(':00', '')}, weekdays` : q.title}
         </button>
       {/each}
@@ -369,10 +370,11 @@
     gap: 6px;
     min-height: 36px;
     padding: 0 var(--sp-3);
-    border: 0;
+    /* tinted outline: reads as an add-action, not an applied condition */
+    border: 1px dashed color-mix(in oklch, var(--accent) 55%, transparent);
     border-radius: var(--r-pill);
-    background: var(--fill-3);
-    color: var(--label);
+    background: none;
+    color: var(--accent);
     font: inherit;
     font-size: var(--fs-subhead);
     cursor: pointer;
@@ -389,6 +391,11 @@
     transform: scale(0.96);
   }
   .qc :global(svg) {
+    color: var(--accent);
+  }
+  .qh {
+    flex-basis: 100%;
+    font-size: var(--fs-footnote);
     color: var(--label-3);
   }
   :global(.cond-add) {

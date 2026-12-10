@@ -20,9 +20,9 @@
   import { api, ApiError } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { md } from '$lib/core/md';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { swatchFor, tileIcon } from './catalog';
   import ComposerClauses from './ComposerClauses.svelte';
   import ComposerReview from './ComposerReview.svelte';
@@ -78,6 +78,9 @@
   let specs = $state<ActionSpec[]>([]);
   let fetched = $state<ComposerContextItem[]>([]);
   let ta = $state<HTMLTextAreaElement>();
+  /** card: example chips only show while the field has focus (one scrolling row) */
+  let focused = $state(false);
+  let blurT: ReturnType<typeof setTimeout> | undefined;
   let lastPrompt = $state('');
   let ctrl: AbortController | null = null;
 
@@ -106,7 +109,7 @@
       void submit();
     }
   });
-  onDestroy(() => ctrl?.abort());
+  onDestroy(() => (ctrl?.abort(), clearTimeout(blurT)));
 
   /** the draft name wraps instead of clipping: size the textarea to its content */
   function fit(el: HTMLTextAreaElement, _v?: string) {
@@ -364,6 +367,13 @@
     ta?.focus();
   }
 
+  /** Stop while the draft streams: abort the request and go back to the field (text kept). */
+  function stop() {
+    haptic('light');
+    reset(true);
+    tick().then(() => ta?.focus());
+  }
+
   /** after the full editor saves, the parent clears the composer */
   export function clear() {
     reset();
@@ -382,6 +392,8 @@
       bind:this={ta}
       bind:value={text}
       oninput={grow}
+      onfocus={() => (clearTimeout(blurT), (focused = true))}
+      onblur={() => (blurT = setTimeout(() => (focused = false), 320))}
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey) submit(e);
         if (e.key === 'Escape' && inline && !text) open = false;
@@ -392,16 +404,22 @@
       aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}
       disabled={busy}
     ></textarea>
-    <button class="send" type="submit" disabled={!text.trim() || busy} aria-label="Draft it">
-      <Icon name="arrow-up" size={18} stroke={2.6} />
-    </button>
+    {#if busy}
+      <button class="send stop" type="button" onclick={stop} aria-label="Stop drafting">
+        <Icon name="stop" size={14} stroke={2.6} />
+      </button>
+    {:else}
+      <button class="send" type="submit" disabled={!text.trim()} aria-label="Draft it">
+        <Icon name="arrow-up" size={18} stroke={2.6} />
+      </button>
+    {/if}
   </form>
 {/snippet}
 
 {#snippet chipRow()}
-  <div class="chips" out:fade={{ duration: dur(120) }}>
+  <div class="chips" class:scroll={!inline} transition:fade={{ duration: dur(140) }}>
     {#each chips as c (c.prompt)}
-      <Pressable class="ex {c.suggested ? 'sug' : ''}" haptic={false} label={c.detail} onclick={() => example(c.prompt)}>
+      <Pressable class="ex {c.suggested ? 'sug' : ''}" haptic={false} label={c.detail ? `${c.label}. ${c.detail}` : c.label} onclick={() => example(c.prompt)}>
         {#if c.suggested}<Icon name="sparkle" size={13} stroke={2.2} />{/if}
         <span>{c.label}</span>
       </Pressable>
@@ -479,7 +497,7 @@
   <!-- ======================================================= card: list page -->
   <section class="ai surface" aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}>
     {@render field()}
-    {#if phase === 'idle' && !draft}{@render chipRow()}{/if}
+    {#if phase === 'idle' && !draft && !text.trim() && focused}{@render chipRow()}{/if}
     {@render problems()}
 
     {#if draft || streaming}
@@ -531,7 +549,7 @@
 
 <style>
   .ai {
-    padding: var(--sp-2);
+    padding: 4px;
     margin: 0 0 var(--sp-6);
     overflow: hidden;
   }
@@ -645,6 +663,24 @@
     color: var(--accent);
     flex-shrink: 0;
   }
+  /* card (list page): one horizontally scrolling row, revealed on focus */
+  .chips.scroll {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px var(--sp-2) var(--sp-2);
+  }
+  .chips.scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .chips.scroll :global(.ex) {
+    flex: none;
+    max-width: none;
+  }
+  .send.stop {
+    background: var(--fill-2);
+    color: var(--label);
+  }
 
   /* ---- states */
   .err {
@@ -685,7 +721,7 @@
   /* ---- draft card */
   .draft {
     border-top: 0.5px solid var(--separator);
-    margin: var(--sp-1) calc(var(--sp-2) * -1) calc(var(--sp-2) * -1);
+    margin: var(--sp-1) -4px -4px;
     padding: var(--sp-3) var(--sp-4) var(--sp-4);
     display: flex;
     flex-direction: column;

@@ -11,15 +11,15 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { swatchFor, tileIcon } from './catalog';
-  import { activity, asksAtRun, failedStep, runShortcut } from './shortcut-activity.svelte';
-  import { pinnedShortcuts, pins } from './shortcut-pins.svelte';
+  import { activity, asksAtRun, failedStep, runShortcut } from './shortcut-activity.svelte.js';
+  import { pinnedShortcuts, pins } from './shortcut-pins.svelte.js';
 
   interface Props {
     /** the list, if the host already has it (otherwise it subscribes to `shortcuts`) */

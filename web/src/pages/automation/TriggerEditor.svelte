@@ -14,7 +14,7 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Slider from '$lib/ui/Slider.svelte';
   import Stepper from '$lib/ui/Stepper.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import FormSheet from './FormSheet.svelte';
   import EditorDays from './EditorDays.svelte';
@@ -38,11 +38,15 @@
     triggerText,
     type TriggerKind,
   } from './triggers';
+  import type { DraftFix } from './editor-checks';
 
   interface Props {
     trigger: AutomationTrigger;
+    /** one-tap tweaks for the current trigger (editor-checks optimizeFixes), shown under its controls */
+    fixes?: DraftFix[];
+    onfix?: (f: DraftFix) => void;
   }
-  let { trigger = $bindable() }: Props = $props();
+  let { trigger = $bindable(), fixes = [], onfix }: Props = $props();
 
   let picking = $state(false);
   const kind = $derived(kindOf(trigger));
@@ -115,6 +119,19 @@
     { value: '60', label: '1 min' },
     { value: '300', label: '5 min' },
   ];
+
+  // live reading for the threshold slider's "now" tick (system.gpu.0.temp_c / system.cpu.temp_c)
+  function readPath(root: unknown, path: string): number | null {
+    let cur: unknown = root;
+    for (const part of path.replace(/^system\./, '').split('.')) {
+      if (cur == null || typeof cur !== 'object') return null;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return typeof cur === 'number' && Number.isFinite(cur) ? cur : null;
+  }
+  const nowTemp = $derived(metric && kind === 'temp' ? readPath(system.value, metric.path) : null);
+  /** 50–100 °C slider → 0..1 */
+  const tempPos = (c: number) => Math.max(0, Math.min(1, (c - 50) / 50));
 
   // ---- miner
   const MINER = [
@@ -226,18 +243,37 @@
         {:else if kind === 'temp' && metric}
           <Segmented size="sm" label="Sensor" value={metric.path === PATH.cpuTemp ? 'cpu' : 'gpu'} onchange={(v) => setMetric({ path: v === 'cpu' ? PATH.cpuTemp : PATH.gpuTemp })} options={[{ value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} />
           <span class="lbl sub">Goes above</span>
-          <Slider
-            label="Temperature threshold"
-            icon="thermometer"
-            tone="accent"
-            showValue
-            step={0.02}
-            value={(n(metric.value, 80) - 50) / 50}
-            format={(v) => `${Math.round(50 + v * 50)}°C`}
-            onchange={(v) => setMetric({ op: '>', value: Math.round(50 + v * 50) })}
-          />
+          <div class="thr" class:hot={n(metric.value, 80) >= 85}>
+            <Slider
+              label="Temperature threshold"
+              icon="thermometer"
+              tone="accent"
+              showValue
+              step={0.02}
+              value={(n(metric.value, 80) - 50) / 50}
+              format={(v) => `${Math.round(50 + v * 50)}°C`}
+              valueText={(v) => `${Math.round(50 + v * 50)} degrees${nowTemp != null ? `, now ${Math.round(nowTemp)} degrees` : ''}`}
+              onchange={(v) => setMetric({ op: '>', value: Math.round(50 + v * 50) })}
+            />
+            {#if nowTemp != null}
+              <span class="now" style="--p:{tempPos(nowTemp)}" aria-hidden="true">
+                <i></i>
+                <b>now {Math.round(nowTemp)}°C</b>
+              </span>
+            {/if}
+          </div>
           <span class="lbl sub">For at least</span>
           <Segmented size="sm" label="For at least" value={String(metric.for_s ?? 0)} onchange={(v) => setMetric({ for_s: Number(v) })} options={FOR} />
+          {#if fixes.length}
+            <div class="fixes" role="group" aria-label="Suggested tweaks" transition:fade={{ duration: dur(150) }}>
+              {#each fixes as f (f.id)}
+                <button type="button" class="fx" title={f.reason} onclick={() => (haptic('select'), onfix?.(f))}>
+                  <Icon name="plus" size={13} stroke={2.8} />
+                  {f.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
         {:else if kind === 'miner' && metric}
           <Segmented size="sm" label="When the miner" value={String(metric.value)} onchange={(v) => setMetric({ op: '==', value: v })} options={MINER} />
         {:else if kind === 'app' && metric}
@@ -615,6 +651,75 @@
   .chips .lbl.sub {
     width: 100%;
     margin-bottom: 0;
+  }
+  /* threshold slider: warm fill ("goes above" = getting hot) + a tick at the live reading */
+  .thr {
+    position: relative;
+    --accent: var(--warn);
+    --on-accent: #fff;
+  }
+  .thr.hot {
+    --accent: var(--bad);
+  }
+  .now {
+    position: absolute;
+    inset: 0 0 auto;
+    height: 52px;
+    pointer-events: none;
+  }
+  .now i {
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    left: calc(var(--p) * 100%);
+    width: 2px;
+    margin-left: -1px;
+    border-radius: 1px;
+    background: var(--label);
+    opacity: 0.55;
+  }
+  .now b {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: clamp(0px, calc(var(--p) * 100% - 34px), calc(100% - 68px));
+    width: 68px;
+    text-align: center;
+    font-size: var(--fs-caption, 12px);
+    font-weight: var(--w-medium, 500);
+    color: var(--label-3);
+    white-space: nowrap;
+  }
+  .thr:has(.now) {
+    padding-bottom: 20px;
+  }
+  .fixes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+  .fx {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 var(--sp-3);
+    border: 1px dashed color-mix(in oklch, var(--accent) 55%, transparent);
+    border-radius: var(--r-pill);
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    cursor: pointer;
+    position: relative;
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .fx::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .fx:active {
+    opacity: 0.5;
   }
   .pill {
     min-height: 36px;

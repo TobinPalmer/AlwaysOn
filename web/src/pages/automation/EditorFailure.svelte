@@ -1,6 +1,6 @@
 <!--
   Red callout at the top of the editor when the last run failed:
-  "Failed 6 hr. ago · Armoury Crate service isn’t responding" + Ask Gemini (streamed diagnosis with
+  "Failed 6 hr ago · Couldn’t switch to Silent: Armoury Crate isn’t responding." + Ask Gemini (streamed diagnosis with
   one-tap fixes that edit the draft) + Run Again.
 -->
 <script lang="ts">
@@ -9,13 +9,11 @@
   import { fade, slide } from 'svelte/transition';
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import { ago } from '$lib/core/format';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
-  import { stepTitle } from './catalog';
-  import { diagnose, failedIndex, fixesFor, type Fix } from './diagnose';
-  import { friendlyError } from './editor-checks';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
+  import { diagnose, fixesFor, type Fix } from './diagnose';
+  import { failureSentence, since } from './failure';
   import { dur } from './editor-motion';
 
   interface Props {
@@ -31,9 +29,6 @@
   }
   let { automation, result, steps, specs = [], onfix, onrunagain, running = false }: Props = $props();
 
-  const failed = $derived(result.steps.find((s) => !s.ok));
-  const idx = $derived(failedIndex(automation.actions, result));
-  const stepName = $derived(idx >= 0 ? stepTitle(automation.actions[idx], specs) : failed?.action);
   const fixes = $derived(fixesFor({ actions: steps }, result));
   let applied = $state<string[]>([]);
 
@@ -73,8 +68,8 @@
   <div class="head">
     <span class="ic"><Icon name="warning" size={18} stroke={2.2} /></span>
     <div class="txt">
-      <p class="t">Failed {ago(result.ts)}</p>
-      <p class="d">{friendlyError(failed?.error ?? 'A step failed')}{stepName ? ` at “${stepName}”` : ''}.</p>
+      <p class="t">Failed {since(result.ts)}</p>
+      <p class="d">{failureSentence(automation.actions, result, specs)}.</p>
     </div>
   </div>
 

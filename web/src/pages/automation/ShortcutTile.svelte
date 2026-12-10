@@ -12,7 +12,7 @@
   import type { IconName } from '$lib/ui/icons';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { swatchFor } from './catalog';
 
   interface Props {
@@ -21,7 +21,7 @@
     color: string;
     count: number;
     dangerous?: boolean;
-    /** last run failed → small dot after the count */
+    /** last run failed → small warning triangle after the count */
     failed?: boolean;
     pinned?: boolean;
     phase?: 'run' | 'ok' | 'fail' | null;
@@ -62,7 +62,7 @@
   }: Props = $props();
 
   const sw = $derived(swatchFor(color));
-  const countText = $derived(`${count} ${count === 1 ? 'action' : 'actions'}`);
+  const countText = $derived(count === 0 ? 'No actions' : `${count} ${count === 1 ? 'action' : 'actions'}`);
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
   const a11y = $derived(
     [pressLabel ?? name, countText, dangerous && !/protected/i.test(pressLabel ?? '') ? 'Includes protected actions, hold to confirm' : '', failed ? 'Last run failed' : '', pinned ? 'Pinned' : ''].filter(Boolean).join('. '),
@@ -92,14 +92,14 @@
       {:else}
         {#if dangerous}<span class="shield"><Icon name="shield" size={13} stroke={2.4} /></span>{/if}
         <span class="mt">{countText}</span>
-        {#if failed}<span class="fdot"></span>{/if}
+        {#if failed}<span class="fail" aria-hidden="true"><Icon name="warning" size={13} stroke={2.4} /></span>{/if}
       {/if}
     </span>
   </span>
 {/snippet}
 
 <div class="tile {size} {cls}" class:ink={sw.ink && !muted} class:muted class:running={phase === 'run'} class:selected style="--sw: {sw.hex}">
-  <!-- colour changes cross-fade (opacity only): the new swatch fades in over the old one -->
+  <!-- color changes cross-fade (opacity only): the new swatch fades in over the old one -->
   {#key muted ? 'muted' : sw.hex}
     <span class="bg" style="--sw: {sw.hex}" in:fade={{ duration: dur(320) }} out:fade={{ duration: dur(120), delay: dur(320) }} aria-hidden="true"></span>
   {/key}
@@ -215,8 +215,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* placeholder name ("New Shortcut"): 70% of the tile's ink, never a translucent tint of the swatch */
   .nm.ph {
-    opacity: 0.7;
+    color: rgb(255 255 255 / 0.7);
+  }
+  .tile.ink .nm.ph {
+    color: rgb(29 21 3 / 0.7);
   }
   .tile.muted .nm.ph {
     opacity: 1;
@@ -241,14 +245,11 @@
     display: grid;
     flex: none;
   }
-  .fdot {
+  /* failed last run: a small warning triangle after the count (the tile's ink, so it reads on every swatch) */
+  .fail {
+    display: grid;
     flex: none;
-    width: 7px;
-    height: 7px;
-    margin-left: 2px;
-    border-radius: 50%;
-    background: currentColor;
-    box-shadow: 0 0 0 1.5px rgb(0 0 0 / 0.18);
+    margin-left: 3px;
   }
 
   /* per-step progress */

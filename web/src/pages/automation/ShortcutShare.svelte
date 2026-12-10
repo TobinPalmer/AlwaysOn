@@ -10,7 +10,7 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import ShortcutTile from './ShortcutTile.svelte';
   import { tileIcon } from './catalog';
   import { copyText, runLink } from './shortcutRun';

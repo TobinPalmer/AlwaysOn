@@ -3,7 +3,7 @@
   options sheet (portaled). The host owns the nav-bar button and binds `open`; `paused` is bindable
   so the host can swap that button to Resume.
   API (backend gap, mocked): GET/PUT/DELETE /automations/pause → {paused, until_ms, while, since_ms}
-    PUT body: {until_ms} | {while: 'gaming'}
+    PUT body: {until_ms} | {while: 'gaming'} | {indefinite: true}
 -->
 <script lang="ts" module>
   export interface PauseState {
@@ -11,6 +11,8 @@
     until_ms: number | null;
     while: 'gaming' | null;
     since_ms: number | null;
+    /** paused until the user resumes (no end time) */
+    indefinite?: boolean;
   }
 </script>
 
@@ -24,8 +26,8 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { duration, timeOfDay } from '$lib/core/format';
 
   interface Props {
@@ -66,7 +68,7 @@
   const tomorrow = $derived(morning());
   const tomorrowLabel = $derived(new Date(tomorrow).toDateString() === new Date(now).toDateString() ? `Until ${timeOfDay(tomorrow)}` : `Until ${timeOfDay(tomorrow)} tomorrow`);
 
-  async function pause(body: { until_ms: number } | { while: 'gaming' }, label: string) {
+  async function pause(body: { until_ms: number } | { while: 'gaming' } | { indefinite: true }, label: string) {
     if (busy) return;
     busy = true;
     try {
@@ -104,6 +106,7 @@
   const detail = $derived.by(() => {
     if (!st?.paused) return '';
     if (st.while === 'gaming') return 'While you’re gaming · resumes when the game closes';
+    if (st.indefinite) return st.since_ms ? `Since ${timeOfDay(st.since_ms)} · until you resume them` : 'Until you resume them';
     if (st.until_ms) {
       const left = Math.max(60, Math.round((st.until_ms - now) / 1000));
       const sameDay = new Date(st.until_ms).toDateString() === new Date(now).toDateString();
@@ -131,6 +134,7 @@
     <ListRow icon="clock" iconTint="accent" title="For 1 Hour" subtitle="Until {timeOfDay(inHour)}" disabled={busy} onclick={() => pause({ until_ms: inHour }, `Until ${timeOfDay(inHour)}`)} />
     <ListRow icon="moon" iconTint="cool" title="Until Tomorrow Morning" subtitle={tomorrowLabel} disabled={busy} onclick={() => pause({ until_ms: tomorrow }, tomorrowLabel)} />
     <ListRow icon="gamepad" iconTint="good" title="While I’m Gaming" subtitle="Resumes when your game closes" disabled={busy} onclick={() => pause({ while: 'gaming' }, 'Resumes when your game closes')} />
+    <ListRow icon="pause" iconTint="neutral" title="Until I Resume" subtitle="No end time" disabled={busy} onclick={() => pause({ indefinite: true }, 'Until you resume them')} />
   </ListGroup>
 </Sheet>
 

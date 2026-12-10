@@ -9,7 +9,7 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { copyAutomationJson, importLink, parseAutomationJson, shareAutomation, type ImportedAutomation, type ShareableAutomation } from './editor-share';
   import { qrSvg } from './editor-qr';
 

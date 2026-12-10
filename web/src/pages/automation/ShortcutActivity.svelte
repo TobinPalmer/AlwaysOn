@@ -11,9 +11,9 @@
   import { cubicOut } from 'svelte/easing';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
-  import { activity } from './shortcut-activity.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { activity } from './shortcut-activity.svelte.js';
   import { swatchFor, tileIcon } from './catalog';
 
   interface Props {

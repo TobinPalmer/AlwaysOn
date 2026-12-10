@@ -7,7 +7,7 @@ import type { AudioState, DisplayState, MediaState } from '$lib/types/desktop';
 import type { PerfState } from '$lib/types/system';
 import type { MinerStatus } from '$lib/types/miner';
 import type { IconName } from '$lib/ui/icons';
-import { hrefFor } from '$lib/router/router.svelte';
+import { hrefFor } from '$lib/router/router.svelte.js';
 import { api } from '$lib/core/api';
 import { runAction } from '$lib/core/actions';
 import { getTimeline } from '$lib/core/timeline';

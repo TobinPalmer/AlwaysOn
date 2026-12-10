@@ -11,7 +11,7 @@
 
 import { tick } from 'svelte';
 import { haptic } from '$lib/core/haptics';
-import { settings } from '$lib/core/settings.svelte';
+import { settings } from '$lib/core/settings.svelte.js';
 
 const SETTLE_MS = 520;
 

@@ -10,7 +10,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { stepTitle, swatchFor, tileIcon } from './catalog';
   import { protectedSteps, sentence } from './composer-slots';
   import type { ComposerMode, Look, UncertainSlot } from './composer-stream';

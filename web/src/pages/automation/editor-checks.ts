@@ -20,7 +20,7 @@ export interface DraftFix {
   icon: IconName;
   /** the edit needs "Allow Protected Actions" (e.g. a shell step) */
   protected?: boolean;
-  /** why this helps (shown as the chip's tooltip / under Optimise) */
+  /** why this helps (shown as the chip's tooltip / under Optimize) */
   reason?: string;
   /** mutate the draft; returns the index of the step to highlight (if any) */
   apply: (d: Draft) => number | void;
@@ -281,9 +281,9 @@ export function conflictFixes(d: Draft, c: Conflict): DraftFix[] {
   return out;
 }
 
-// ---------------------------------------------------------------- optimise
+// ---------------------------------------------------------------- optimize
 
-/** Local "Optimise" suggestions: hysteresis / cooldowns for noisy triggers, alerts that always arrive. */
+/** Local "Optimize" suggestions: hysteresis / cooldowns for noisy triggers, alerts that always arrive. */
 export function optimizeFixes(d: Draft): DraftFix[] {
   const out: DraftFix[] = [];
   const t = d.trigger;

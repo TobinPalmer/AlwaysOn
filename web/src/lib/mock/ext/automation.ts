@@ -1021,10 +1021,10 @@ function enrichRun(r: RunResult) {
 }
 
 // ---- global pause (backend gap: GET/PUT/DELETE /automations/pause)
-const pauseState: { until_ms: number | null; while: 'gaming' | null; since_ms: number | null } = { until_ms: null, while: null, since_ms: null };
+const pauseState: { until_ms: number | null; while: 'gaming' | null; since_ms: number | null; indefinite: boolean } = { until_ms: null, while: null, since_ms: null, indefinite: false };
 const pauseView = () => {
-  if (pauseState.until_ms && pauseState.until_ms <= Date.now()) Object.assign(pauseState, { until_ms: null, while: null, since_ms: null });
-  return { paused: !!(pauseState.until_ms || pauseState.while), ...pauseState };
+  if (pauseState.until_ms && pauseState.until_ms <= Date.now()) Object.assign(pauseState, { until_ms: null, while: null, since_ms: null, indefinite: false });
+  return { paused: !!(pauseState.until_ms || pauseState.while || pauseState.indefinite), ...pauseState };
 };
 
 // ---- suggestions from usage patterns (backend gap: GET /automations/suggestions, POST …/{id}/dismiss)
@@ -1032,12 +1032,12 @@ const sugDismissed = new Set<string>();
 const SUGGESTIONS = [
   {
     id: 'sg-movie',
-    title: 'Movie night on Fridays',
+    title: 'Movie night Fridays & Saturdays',
     why: 'You run “Movie night” around 8 PM on Fridays and Saturdays.',
     evidence: { count: 9, days: 14, label: 'seen 9× in 2 weeks' },
     icon: 'film',
     color: 'orange',
-    input: { name: 'Movie night on Fridays', trigger: { type: 'schedule', time: '20:00', weekdays: ['fri', 'sat'] }, actions: [{ action: 'shortcut.run', args: { id: 'movie' } }] },
+    input: { name: 'Movie night Fridays & Saturdays', trigger: { type: 'schedule', time: '20:00', weekdays: ['fri', 'sat'] }, actions: [{ action: 'shortcut.run', args: { id: 'movie' } }] },
   },
   {
     id: 'sg-zoom',
@@ -1076,8 +1076,9 @@ const pageRoutes: MockRoute[] = [
     (b) => {
       const until = Number(b.until_ms) || null;
       const wh = b.while === 'gaming' ? 'gaming' : null;
-      if (!until && !wh) fail(400, 'until_ms or while is required');
-      Object.assign(pauseState, { until_ms: until, while: wh, since_ms: Date.now() });
+      const indefinite = b.indefinite === true;
+      if (!until && !wh && !indefinite) fail(400, 'until_ms, while or indefinite is required');
+      Object.assign(pauseState, { until_ms: until, while: wh, indefinite: !until && !wh && indefinite, since_ms: Date.now() });
       return pauseView();
     },
   ],
@@ -1085,7 +1086,7 @@ const pageRoutes: MockRoute[] = [
     'DELETE',
     /^\/automations\/pause$/,
     () => {
-      Object.assign(pauseState, { until_ms: null, while: null, since_ms: null });
+      Object.assign(pauseState, { until_ms: null, while: null, since_ms: null, indefinite: false });
       return pauseView();
     },
   ],
