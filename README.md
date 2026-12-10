@@ -1,0 +1,96 @@
+# AlwaysOn
+
+Your PC in your pocket. **AlwaysOn** is a small Rust agent that starts with Windows and keeps running when no
+window is open (like T3 Code's background connector), plus an installable **phone PWA** that does everything
+with the computer except write code: watch it, mine on it, update it, cool it, see through its camera, and ask
+Gemini about it.
+
+<p align="center">
+  <img src="docs/screenshots/home-dark.png" width="230" alt="Home">
+  <img src="docs/screenshots/miner-dark.png" width="230" alt="Miner">
+  <img src="docs/screenshots/assistant-dark.png" width="230" alt="Assistant">
+</p>
+
+## Features
+
+| Area | What you can do from the phone |
+|---|---|
+| **Home** | Live widgets you can rearrange (CPU/GPU/RAM, temps, miner, battery, weather, calendar, AI briefing). Long-press a widget to ask about it, explain it, edit it or remove it. Long-press the tab bar to open the command palette. |
+| **Miner** | Replaces the old hand-started dashboard. Start, stop and restart, pick a coin, see hashrate, shares, temps and earnings, read the live log, edit config. "Optimize" asks Gemini to tune it. Watchdog, idle-only and thermal rules. |
+| **System** | Everything Zebar shows: CPU, GPU, RAM, disks, disk I/O, network, battery, uptime, processes (kill, set priority, AI "what is this?"), timeline of everything that happened. |
+| **Performance** | ASUS performance modes (falls back to the Windows power mode), fan curves (AI fan-curve designer), Windows power plans, sleep/restart/shut down with a delay. |
+| **Packages** | Windows Update, winget, apt (WSL), npm/pnpm, cargo, rustup, agy (Windows + WSL), brew on macOS: upgrade one or all, live logs, AI log doctor when an upgrade fails. |
+| **Camera & mic** | Ring-style live view and talkback. Streams only while you're watching, through the real OS camera APIs, so **the camera LED is always on while it streams**. The PC shows a toast and the timeline records every session. |
+| **Media & screen** | Now playing, volume per app, audio outputs, Bluetooth/AirPods, screenshots and live screen view. |
+| **Everyday** | Files (browse, search, download, upload), clipboard sync and history, Tailscale/VPN, notifications, weather, calendar, find-my-PC, text-to-speech, Wake-on-LAN, remote keyboard/trackpad, terminal. |
+| **Automations** | "When X, do Y" rules and one-tap shortcuts. Gemini drafts them from a sentence. |
+| **AI everywhere** | Gemini through your **enterprise subscription** (via the official `agy` CLI, every model it offers): chat with screen/camera/image attachments, a command bar ("silent fans and pause mining"), "Explain this" on any card, briefings, anomaly watcher, daily digest, vision. The AI only *proposes* actions; you confirm them (hold-to-confirm for dangerous ones). |
+
+<p align="center">
+  <img src="docs/screenshots/system-dark.png" width="200" alt="System">
+  <img src="docs/screenshots/performance-dark.png" width="200" alt="Performance">
+  <img src="docs/screenshots/camera-dark.png" width="200" alt="Camera">
+  <img src="docs/screenshots/packages-dark.png" width="200" alt="Packages">
+</p>
+<p align="center">
+  <img src="docs/screenshots/automations-dark.png" width="200" alt="Automations">
+  <img src="docs/screenshots/media-dark.png" width="200" alt="Media">
+  <img src="docs/screenshots/weather-dark.png" width="200" alt="Weather">
+  <img src="docs/screenshots/home-light.png" width="200" alt="Home (light)">
+</p>
+
+Design: Apple-style, with spring physics, swipe-back, haptics and live motion. You get a few good choices instead of a
+wall of switches (appearance, accent, density, motion, haptics, widget layout). The design research behind it
+is in [`docs/DESIGN-RESEARCH.md`](docs/DESIGN-RESEARCH.md).
+
+## Architecture
+
+```
+phone (PWA, Svelte 5)  ──HTTPS (Tailscale)──▶  alwayson.exe  (Rust, axum, one binary, serves the PWA too)
+                                                 ├─ ao-system    telemetry, processes, battery, network
+                                                 ├─ ao-desktop   camera/mic, screen, media, input, clipboard, power
+                                                 ├─ ao-miner     miner supervisor (replaces the manual dashboard)
+                                                 ├─ ao-packages  Windows Update, winget, apt, npm, cargo, …
+                                                 ├─ ao-extras    files, weather, calendar, VPN, automations, …
+                                                 ├─ ao-ai        Gemini via `agy` (enterprise subscription)
+                                                 └─ ao-core      config, auth, events, platform helpers
+```
+
+- **One binary.** `alwayson.exe` runs at login as a scheduled task with highest privileges. It serves the
+  REST/WebSocket API and the built PWA on port 7777.
+- **Pairing.** The phone asks to pair, the PC shows a 6-digit code, and the phone gets a device token.
+  Manage devices in Settings → Devices or with `alwayson devices`.
+- **Platform code is isolated** in each crate's `platform/` module, with capability flags (`caps`) that the
+  UI respects. See [`docs/PORTING-MACOS.md`](docs/PORTING-MACOS.md) for adding macOS.
+
+Docs: [API](docs/API.md) · [AI](docs/AI.md) · [Miner](docs/MINER.md) · [Agent rules](docs/AGENT-RULES.md) ·
+[Web app](web/README.md)
+
+## Setup (Windows)
+
+```sh
+# from WSL or Git Bash; needs Rust on Windows and pnpm
+scripts/build-windows.sh release      # builds web/ then alwayson.exe → dist/alwayson.exe
+```
+
+```powershell
+# PowerShell as admin
+dist\alwayson.exe install             # scheduled task at login (highest privileges), starts it now
+tailscale serve --bg 7777             # https://<pc>.<tailnet>.ts.net
+dist\alwayson.exe status
+```
+
+**On the phone:** install Tailscale with the same account, open `https://<pc>.<tailnet>.ts.net` in Safari,
+enter the 6-digit code shown on the PC, then Share → **Add to Home Screen**.
+For a quick test on the same Wi-Fi, `http://<pc-ip>:7777` also works (no HTTPS, so no camera or install).
+
+Other commands: `alwayson run [--port N]`, `alwayson pair`, `alwayson devices`, `alwayson uninstall`.
+
+## Development
+
+```sh
+cargo test --workspace && cargo clippy --workspace
+cd web && pnpm install && pnpm dev    # open http://localhost:5173/?mock=1 for a fully simulated PC
+pnpm check                            # svelte-check, 0 errors / 0 warnings
+pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
+```
