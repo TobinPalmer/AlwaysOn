@@ -289,7 +289,7 @@
     margin-top: var(--sp-1);
   }
   .netv {
-    font-size: var(--fs-subhead);
+    font-size: var(--fs-footnote);
     color: var(--label-2);
     white-space: pre;
   }
