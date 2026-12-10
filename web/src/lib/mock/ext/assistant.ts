@@ -553,8 +553,19 @@ function answer(msg: string, kinds: string[], alt: number): Answer {
     return { steps: ['Checking the forecast'], sources: ['weather'], followups: ['What about tomorrow?', 'Will it rain this weekend?'], text: `It’s **${Math.round(w.current.temp)}°** and ${w.current.condition.toLowerCase()} in ${w.location.name}. Today’s high is ${w.today?.max}° and the low is ${w.today?.min}°.\n\n${rain >= 40 ? `**Yes, take an umbrella.** There’s a ${Math.round(rain)}% chance of rain later today.` : `Rain is unlikely (${Math.round(rain)}%), so you can leave the umbrella at home.`}` };
   }
 
-  if (/memory|ram/.test(q))
-    return { steps: ['Reading memory use', 'Listing busy apps'], sources: ['sensors', 'processes'], followups: ['Show processes by memory', 'Is anything leaking?'], text: `Memory is **${Math.round(sys.mem.percent)}% used**. The biggest users are usually browsers. Chrome tabs add up fast, and **Discord** and **VS Code** hold a few hundred MB each.\n\nNothing is leaking. If it goes over 90%, closing a browser window gives back the most memory.` };
+  if (/memory|ram/.test(q)) {
+    // real numbers from the same sample the Processes page shows (sizes in bytes → GB/MB, never %)
+    const hogs = sys.top.mem.slice(0, 3);
+    const nice = (n: string) => ({ chrome: 'Chrome', Code: 'VS Code', vmmem: 'WSL', bzminer: 'the miner' } as Record<string, string>)[n] ?? n;
+    const free = sys.mem.total != null && sys.mem.used != null ? sys.mem.total - sys.mem.used : null;
+    return {
+      steps: ['Reading memory use', 'Listing busy apps'],
+      sources: ['sensors', 'processes'],
+      followups: ['Is anything leaking?', 'Can I close Chrome safely?', 'Show all processes'],
+      widgets: [{ kind: 'processes', sort: 'mem', limit: 5, label: 'Most memory' }],
+      text: `Memory is **${Math.round(sys.mem.percent)}% used**${free != null ? ` with ${bytes(free)} free` : ''}. The biggest users are ${hogs.map((p, i) => `${i === hogs.length - 1 ? 'and ' : ''}**${nice(p.name)}** (${bytes(p.mem)})`).join(', ')}.\n\nNothing is leaking. If it goes over 90%, closing a browser window gives back the most memory.`,
+    };
+  }
 
   if (/battery|charge/.test(q))
     return { steps: ['Reading battery'], sources: ['battery'], followups: ['Set the charge limit to 80%', 'How long will it last?'], text: `The battery is at **${Math.round(sys.battery?.percent ?? 80)}%**${sys.battery?.plugged ? ', plugged in' : ''}. Battery health is **94%** after 87 cycles, which is excellent.\n\n- Keep the **80% charge limit** on while you’re mostly plugged in\n- Use **Silent** mode on battery; Turbo drains it about twice as fast` };
@@ -984,7 +995,8 @@ export const routes: MockRoute[] = [
         if (!title) return fail(400, 'title must not be empty');
         t.title = title.slice(0, 80);
       }
-      if (typeof b.model === 'string') t.model = b.model;
+      if (typeof b.model === 'string') t.model = b.model || undefined;
+      else if (b.model === null) t.model = undefined; // back to the default chat model
       if (typeof b.pinned === 'boolean') (b.pinned ? PINNED.add(t.id) : PINNED.delete(t.id));
       await sleep(120);
       return summary(t);

@@ -72,7 +72,12 @@
   const procs = $derived(w.kind === 'processes' ? ((w.sort === 'mem' ? sys.value?.top?.mem : sys.value?.top?.cpu) ?? []).slice(0, Math.min(8, w.limit ?? 5)) : []);
   const gb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
   const cpuPct = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
-  const appName = (n: string) => n.replace(/\.exe$/i, '');
+  // friendly names for the usual suspects (the agent reports image names: chrome, Code, vmmem…)
+  const FRIENDLY: Record<string, string> = { chrome: 'Chrome', msedge: 'Edge', firefox: 'Firefox', code: 'VS Code', vmmem: 'WSL', vmmemwsl: 'WSL', discord: 'Discord', bzminer: 'BzMiner', dwm: 'Desktop Window Manager', explorer: 'File Explorer', msmpeng: 'Defender', spotify: 'Spotify', steam: 'Steam' };
+  const appName = (n: string) => {
+    const base = n.replace(/\.exe$/i, '');
+    return FRIENDLY[base.toLowerCase()] ?? base;
+  };
 
   function open() {
     haptic('tick');

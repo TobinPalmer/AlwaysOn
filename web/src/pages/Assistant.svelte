@@ -731,6 +731,7 @@
     if (id === chat.model) return;
     chat.model = id;
     chat.savePrefs();
+    chat.setThreadModel(id);
     haptic('select');
     const target = id || models?.defaults.chat;
     if (target) void api.post('/ai/warm', { model: target }).catch(() => {});

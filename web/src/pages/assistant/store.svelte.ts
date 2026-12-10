@@ -667,14 +667,17 @@ class ChatStore {
           // the assistant saved something to memory while answering: {id, text, source: 'ai'}
           const mem = j as { id?: unknown; text?: unknown } | undefined;
           if (!mem?.text) continue;
-          (bot.memory ??= []).push({ id: String(mem.id ?? uid()), text: String(mem.text) });
+          // assign then re-read: `??=` on a $state proxy yields the raw array, and pushes to it aren't seen
+          bot.memory ??= [];
+          bot.memory.push({ id: String(mem.id ?? uid()), text: String(mem.text) });
           haptic('light');
         } else if (ev.event === 'step') {
           // tool progress: {id, label, state: running|done|error}
           const s = j as unknown as Partial<Step> | undefined;
           if (!s?.label && !s?.id) continue;
           const id = String(s.id ?? s.label);
-          const steps = (bot.steps ??= []);
+          bot.steps ??= [];
+          const steps = bot.steps;
           const cur = steps.find((x) => x.id === id);
           const state = s.state === 'done' || s.state === 'error' ? s.state : 'running';
           if (cur) {
@@ -1090,7 +1093,7 @@ class ChatStore {
   // ------------------------------------------------------------ threads
 
   /** PATCH /ai/threads/{id} (title / pinned). Local-only threads just stay local. */
-  #patchThread(t: Thread, body: { title?: string; pinned?: boolean }) {
+  #patchThread(t: Thread, body: { title?: string; pinned?: boolean; model?: string | null }) {
     if (!t.synced) return Promise.resolve();
     return api.patch(`/ai/threads/${encodeURIComponent(t.id)}`, body);
   }
@@ -1113,6 +1116,22 @@ class ChatStore {
       this.save();
       throw e;
     }
+  }
+
+  /**
+   * Remember the model on the open chat (PATCH /ai/threads/{id} `{model}`; null = back to the default)
+   * so reopening it on any device answers with the same model. Best effort: the local pick still applies.
+   */
+  setThreadModel(model: string) {
+    const t = this.current;
+    if (!t || !t.messages.length) return;
+    const prev = t.model;
+    t.model = model || undefined;
+    this.save();
+    void this.#patchThread(t, { model: model || null }).catch(() => {
+      t.model = prev;
+      this.save();
+    });
   }
 
   /** Pin is kept locally (works offline) and mirrored to the agent when it supports `pinned`. */
