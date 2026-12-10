@@ -22,6 +22,60 @@ pub struct Update {
     /// Extra info (Windows Update KB / size, rustup toolchain…).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Release notes / KB article.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_url: Option<String>,
+    /// Installing needs a restart (Windows Update `RebootRequired`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reboot: bool,
+    /// Installing interrupts the GPU (display driver) — mining pauses meanwhile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stops_miner: bool,
+    /// BIOS / UEFI / firmware — never part of a bulk update.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub firmware: bool,
+    /// Vendor-flagged security fix (MSRC severity / security category).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub security: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Why this one is risky, in plain words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    /// A previous version can be restored (drivers: `POST /packages/rollback`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rollback: bool,
+}
+
+/// Leading major version number (`"10.0.404"` → 10, `"v2.1"` → 2).
+fn major(v: &str) -> Option<u64> {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let d: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok()
+}
+
+/// Fill the plain-words `risk` note for one update of manager `mgr` (pure; deterministic).
+pub fn annotate(mgr: &str, u: &mut Update) {
+    if u.risk.is_some() {
+        return;
+    }
+    let semver = !matches!(mgr, "winupdate" | "rustup");
+    u.risk = if u.firmware {
+        Some("Firmware update: a failed flash can stop the PC from starting. Install it by hand with the vendor tool.".into())
+    } else if u.truncated {
+        Some("winget shortened this package id, so it can only be updated with Update All.".into())
+    } else if u.explicit {
+        Some("Pinned in winget: it is held back from Update All on purpose.".into())
+    } else if u.stops_miner {
+        Some("Display driver: the screen flickers and mining pauses while it installs.".into())
+    } else if semver && matches!((major(&u.current), major(&u.latest)), (Some(a), Some(b)) if b > a) {
+        Some(match mgr {
+            "node" | "npm" => format!("Major version {} → {}: global npm packages may need reinstalling.", u.current, u.latest),
+            _ => format!("Major version {} → {}: may change behaviour or settings.", u.current, u.latest),
+        })
+    } else {
+        None
+    };
 }
 
 /// A search hit.
@@ -181,7 +235,7 @@ pub fn parse_winget_upgrade(out: &str) -> Vec<Update> {
                 latest: available,
                 source,
                 explicit: t > 0,
-                detail: None,
+                ..Default::default()
             });
         }
     }
@@ -393,13 +447,24 @@ pub fn parse_winupdate_json(out: &str) -> Vec<Update> {
             if o.get("reboot").and_then(|x| x.as_bool()).unwrap_or(false) {
                 detail.push("reboot".into());
             }
+            let category = o.get("category").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let severity = o.get("severity").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let low = format!("{title} {category}").to_lowercase();
+            let driver = category.eq_ignore_ascii_case("Drivers") || low.contains(" driver");
+            let display = driver && (low.contains("display") || low.contains("nvidia") || low.contains("advanced micro devices") || low.contains("amd ") || low.contains("intel corporation - display"));
             Some(Update {
-                id,
-                name: title,
+                name: title.clone(),
                 current: String::new(),
                 latest: if kb.is_empty() { "new".into() } else { format!("KB{kb}") },
-                source: o.get("category").and_then(|x| x.as_str()).map(String::from),
+                source: Some(category.clone()).filter(|s| !s.is_empty()),
                 detail: Some(detail.join(" · ")).filter(|s| !s.is_empty()),
+                notes_url: (!kb.is_empty()).then(|| format!("https://support.microsoft.com/help/{kb}")),
+                reboot: o.get("reboot").and_then(|x| x.as_bool()).unwrap_or(false),
+                security: !severity.is_empty() || low.contains("security") || category.eq_ignore_ascii_case("Definition Updates"),
+                firmware: ["firmware", "bios", "uefi"].iter().any(|k| low.contains(k)),
+                stops_miner: display,
+                size_bytes: (size > 0.0).then_some(size as u64),
+                id,
                 ..Default::default()
             })
         })
@@ -531,5 +596,31 @@ N: There is 1 additional version. Please use the '-a' switch to see it\n";
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].latest, "KB5048685");
         assert_eq!(u[0].detail.as_deref(), Some("KB5048685 · 100 MB · reboot"));
+        assert!(u[0].reboot && u[0].security && !u[0].firmware && !u[0].stops_miner);
+        assert_eq!(u[0].size_bytes, Some(104857600));
+        assert_eq!(u[0].notes_url.as_deref(), Some("https://support.microsoft.com/help/5048685"));
+        let out = r#"[{"id":"d1","title":"NVIDIA - Display - 32.0.15.9200","kb":"","size":0,"reboot":false,"severity":"","category":"Drivers"},
+            {"id":"f1","title":"ASUSTeK COMPUTER INC. - Firmware - 317.0.0.0","kb":"","size":0,"reboot":true,"severity":"","category":"Drivers"}]"#;
+        let u = parse_winupdate_json(out);
+        assert!(u[0].stops_miner && !u[0].firmware && !u[0].security);
+        assert!(u[1].firmware && !u[1].stops_miner);
+        assert_eq!(u[0].size_bytes, None);
+    }
+
+    #[test]
+    fn risk_notes() {
+        let mut u = Update { current: "20.11.0".into(), latest: "22.1.0".into(), ..Default::default() };
+        annotate("node", &mut u);
+        assert!(u.risk.as_deref().unwrap().contains("npm packages"));
+        let mut u = Update { current: "1.2".into(), latest: "1.3".into(), ..Default::default() };
+        annotate("winget", &mut u);
+        assert_eq!(u.risk, None);
+        let mut u = Update { current: "1.2".into(), latest: "1.3".into(), explicit: true, ..Default::default() };
+        annotate("winget", &mut u);
+        assert!(u.risk.as_deref().unwrap().contains("Pinned"));
+        let mut u = Update { current: "".into(), latest: "KB5".into(), firmware: true, ..Default::default() };
+        annotate("winupdate", &mut u);
+        assert!(u.risk.as_deref().unwrap().contains("flash"));
+        assert_eq!(major("v12.0"), Some(12));
     }
 }

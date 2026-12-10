@@ -1,9 +1,9 @@
 //! Package managers: winget, Windows Update, apt (WSL), cargo, npm/pnpm, rustup, agy, brew (mac).
 //! Lists upgrades, runs upgrade/install/uninstall jobs with logs streamed on `packages.log`.
+mod maint;
 pub mod managers;
 pub mod parse;
-#[cfg(target_os = "macos")]
-mod platform;
+pub mod platform;
 
 use ao_core::actions::spec;
 use ao_core::timeline::Level;
@@ -186,6 +186,7 @@ fn snapshot(ctx: &Ctx) -> Value {
     let job = jobs.iter().find(|j| j.status == JobStatus::Running).or(jobs.first()).cloned();
     let total: usize = managers.iter().filter(|m| m.available).map(|m| m.updates.len()).sum();
     let checking = managers.iter().any(|m| m.checking);
+    let sys = SYS.lock().clone();
     json!({
         "managers": managers,
         "total_updates": total,
@@ -195,7 +196,28 @@ fn snapshot(ctx: &Ctx) -> Value {
             "finished_ms": j.finished_ms, "steps_total": j.steps_total, "steps_done": j.steps_done, "current": j.current})),
         "jobs": jobs.into_iter().map(|mut j| { j.log_tail.clear(); j }).collect::<Vec<_>>(),
         "upgrade_all_running": *st().upgrade_all_running.lock(),
+        "policy": maint::get(ctx).policy,
+        "maintenance": maint::view(ctx),
+        "restore_point": {"supported": platform::RESTORE_POINTS, "last_ms": sys.restore_last},
+        "disk": sys.disk.map(|(drive, free)| json!({"drive": drive, "free_bytes": free})),
+        "winupdate_paused_until_ms": sys.wu_paused,
     })
+}
+
+/// Slow-changing system facts, refreshed in the background (`snapshot` is sync).
+#[derive(Debug, Clone, Default)]
+struct SysInfo {
+    restore_last: Option<i64>,
+    disk: Option<(String, u64)>,
+    wu_paused: Option<i64>,
+}
+
+static SYS: Mutex<SysInfo> = Mutex::new(SysInfo { restore_last: None, disk: None, wu_paused: None });
+
+async fn refresh_sys(ctx: &Ctx) {
+    let (restore_last, disk, wu_paused) = tokio::join!(platform::restore_point_last(), platform::disk_free(), platform::winupdate_paused_until());
+    *SYS.lock() = SysInfo { restore_last, disk, wu_paused };
+    publish(ctx);
 }
 
 fn publish(ctx: &Ctx) {
@@ -238,7 +260,12 @@ async fn check_one(ctx: &Ctx, m: Arc<dyn Manager>) {
             }
             e.last_check_ms = Some(now_ms());
             match res {
-                Some(Ok(u)) => {
+                Some(Ok(mut u)) => {
+                    for x in &mut u {
+                        parse::annotate(&id, x);
+                        // Windows keeps the replaced display driver in the driver store → rollback works
+                        x.rollback = x.stops_miner && platform::DRIVER_ROLLBACK;
+                    }
                     e.updates = u;
                     e.error = None;
                 }
@@ -317,18 +344,34 @@ fn push_line(ctx: &Ctx, job: &Job, line: &str, stream: &str) {
 type JobHandle = (String, tokio::sync::watch::Receiver<bool>);
 
 fn start_job(ctx: &Ctx, m: &Arc<dyn Manager>, kind: &str, ids: Vec<String>, steps: Vec<Step>) -> ApiResult<JobHandle> {
-    let mid = m.id().to_string();
+    if st().status.read().get(m.id()).is_none() {
+        return Err(ApiError::NotFound(m.id().into()));
+    }
+    start_job_named(ctx, m.id(), m.name(), kind, ids, steps)
+}
+
+/// Start a job for a manager id — or for a pseudo-manager without a status entry (`drivers`).
+fn start_job_named(ctx: &Ctx, mid: &str, name: &str, kind: &str, ids: Vec<String>, steps: Vec<Step>) -> ApiResult<JobHandle> {
+    let mid = mid.to_string();
     if steps.is_empty() {
         return Err(ApiError::bad("nothing to do"));
     }
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     {
         let mut s = st().status.write();
-        let e = s.get_mut(&mid).ok_or_else(|| ApiError::NotFound(mid.clone()))?;
-        if let Some(j) = &e.busy_job {
-            return Err(ApiError::Conflict(format!("{} already has a running job ({j})", m.name())));
+        match s.get_mut(&mid) {
+            Some(e) => {
+                if let Some(j) = &e.busy_job {
+                    return Err(ApiError::Conflict(format!("{name} already has a running job ({j})")));
+                }
+                e.busy_job = Some(id.clone());
+            }
+            None => {
+                if st().jobs.read().values().any(|j| { let i = j.info.lock(); i.manager == mid && i.status == JobStatus::Running }) {
+                    return Err(ApiError::Conflict(format!("{name} already has a running job")));
+                }
+            }
         }
-        e.busy_job = Some(id.clone());
     }
     let (tx, rx) = tokio::sync::watch::channel(false);
     let n_steps = steps.len();
@@ -365,7 +408,7 @@ fn start_job(ctx: &Ctx, m: &Arc<dyn Manager>, kind: &str, ids: Vec<String>, step
         }
         jobs.insert(id.clone(), job.clone());
     }
-    let name = m.name().to_string();
+    let name = name.to_string();
     ctx.timeline().info("packages", format!("{name}: {kind} started ({n_steps} step{})", if n_steps == 1 { "" } else { "s" }));
     publish(ctx);
     let ctx = ctx.clone();
@@ -537,6 +580,10 @@ pub fn router() -> ModRouter {
         .route("/packages/search", get(h_search))
         .route("/packages/install", post(h_install))
         .route("/packages/uninstall", post(h_uninstall))
+        .route("/packages/maintenance", get(h_maint_get).put(h_maint_put).delete(h_maint_del))
+        .route("/packages/restore_point", post(h_restore_point))
+        .route("/packages/versions", get(h_versions))
+        .route("/packages/rollback", post(h_rollback))
 }
 
 async fn h_get(State(ctx): State<Ctx>) -> Json<Value> {
@@ -666,6 +713,120 @@ async fn h_uninstall(State(ctx): State<Ctx>, Json(r): Json<InstallReq>) -> ApiRe
 }
 
 // ---------------------------------------------------------------------------------------------
+// maintenance window, restore point, driver rollback
+
+async fn h_maint_get(State(ctx): State<Ctx>) -> Json<Value> {
+    Json(maint::view(&ctx))
+}
+
+async fn h_maint_put(State(ctx): State<Ctx>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(maint::put(&ctx, &b)?))
+}
+
+async fn h_maint_del(State(ctx): State<Ctx>) -> Json<Value> {
+    Json(maint::disable(&ctx))
+}
+
+/// Create a System Restore point (Windows; needs an elevated agent — never elevates).
+async fn restore_point(ctx: &Ctx, desc: &str) -> ApiResult<i64> {
+    if !platform::RESTORE_POINTS {
+        return Err(ApiError::unsupported("restore points are a Windows feature"));
+    }
+    platform::restore_point_create(desc).await.map_err(ApiError::Conflict)?;
+    let ts = now_ms();
+    SYS.lock().restore_last = Some(ts);
+    ctx.timeline().info("packages", "Restore point created");
+    publish(ctx);
+    Ok(ts)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RestoreReq {
+    description: Option<String>,
+}
+
+async fn h_restore_point(State(ctx): State<Ctx>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let d = serde_json::from_slice::<RestoreReq>(&body).ok().and_then(|b| b.description).filter(|d| !d.trim().is_empty() && d.len() <= 200).unwrap_or_else(|| "AlwaysOn: before updates".into());
+    let ts = restore_point(&ctx, &d).await?;
+    Ok(Json(json!({"ok": true, "ts": ts})))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DriverQ {
+    /// Kernel module from a crash / timeline entry (`nvlddmkm.sys`).
+    module: Option<String>,
+    /// `nvidia | amd | intel` (or a manufacturer name).
+    vendor: Option<String>,
+    /// Alias for `vendor` (the phone passes the driver row's manager id).
+    manager: Option<String>,
+    version: Option<String>,
+    confirm: bool,
+}
+
+impl DriverQ {
+    fn vendor(&self) -> Option<&str> {
+        self.vendor.as_deref().or(self.manager.as_deref()).filter(|v| platform::vendor_key(v).is_some())
+    }
+}
+
+async fn driver_device(q: &DriverQ) -> ApiResult<platform::DriverDevice> {
+    if !platform::DRIVER_ROLLBACK {
+        return Err(ApiError::unsupported("driver history / rollback needs the Windows driver store"));
+    }
+    if q.module.is_none() && q.vendor().is_none() {
+        return Err(ApiError::bad("module (e.g. nvlddmkm.sys) or vendor (nvidia|amd|intel) required"));
+    }
+    if q.module.as_deref().is_some_and(|m| platform::module_service(m).is_none()) {
+        return Err(ApiError::bad("bad module name"));
+    }
+    platform::driver_devices(q.module.as_deref(), q.vendor()).await.into_iter().next().ok_or_else(|| ApiError::NotFound("no device uses that driver".into()))
+}
+
+async fn h_versions(Query(q): Query<DriverQ>) -> ApiResult<Json<Value>> {
+    let d = driver_device(&q).await?;
+    Ok(Json(json!(platform::version_entries(&d))))
+}
+
+struct Rollback {
+    job: JobHandle,
+    device: String,
+    from: String,
+    to: String,
+}
+
+/// Roll a device back to the previous driver package in the driver store: remove the current
+/// package (`pnputil /delete-driver oemNN.inf /uninstall`) so Windows reinstalls the best remaining
+/// one — the same end state as Device Manager's "Roll Back Driver".
+async fn rollback(ctx: &Ctx, q: &DriverQ) -> ApiResult<Rollback> {
+    let d = driver_device(q).await?;
+    let (cur, prev) = platform::rollback_target(&d).map_err(ApiError::Conflict)?;
+    if let Some(v) = q.version.as_deref().filter(|v| !v.is_empty()) {
+        if v != prev.version {
+            return Err(ApiError::Conflict(format!("Windows can only fall back to {} (the next package in the driver store), not {v}", prev.version)));
+        }
+    }
+    if !platform::elevated().await {
+        return Err(ApiError::Conflict("Rolling back a driver needs administrator rights and the agent isn't elevated. AlwaysOn won't elevate itself: use Device Manager → Roll Back Driver on the PC.".into()));
+    }
+    let cmd = platform::driver_delete_cmd(&cur.inf).ok_or_else(|| ApiError::bad(format!("{} isn't a removable driver package", cur.inf)))?;
+    let label = format!("Roll back {}: {} → {}", d.description, cur.version, prev.version);
+    // 3010 = done, restart required
+    let steps = vec![Step { label, cmd: Some(cmd), pkgs: vec![cur.inf.clone()], ok_codes: vec![3010] }];
+    let job = start_job_named(ctx, "drivers", "Drivers", "rollback", vec![d.description.clone()], steps)?;
+    Ok(Rollback { job, device: d.description, from: cur.version, to: prev.version })
+}
+
+async fn h_rollback(State(ctx): State<Ctx>, Json(q): Json<DriverQ>) -> ApiResult<Json<Value>> {
+    if !q.confirm {
+        return Err(ApiError::bad("rolling back a driver uninstalls the current one: send confirm: true"));
+    }
+    let r = rollback(&ctx, &q).await?;
+    Ok(Json(json!({"job": r.job.0, "device": r.device, "from": r.from, "to": r.to})))
+}
+
+// ---------------------------------------------------------------------------------------------
 // start
 
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
@@ -678,8 +839,19 @@ pub async fn start(ctx: Ctx) {
         }
     }
     ctx.set_cap("packages", true);
+    ctx.set_cap("packages_maintenance", true);
+    ctx.set_cap("restore_point", platform::RESTORE_POINTS);
+    ctx.set_cap("driver_rollback", platform::DRIVER_ROLLBACK);
     publish(&ctx);
     register_actions(&ctx);
+    maint::spawn(&ctx);
+    let ctx3 = ctx.clone();
+    tokio::spawn(async move {
+        loop {
+            refresh_sys(&ctx3).await;
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
 
     let ctx2 = ctx.clone();
     tokio::spawn(async move {
@@ -702,6 +874,14 @@ pub async fn start(ctx: Ctx) {
             tokio::time::sleep(Duration::from_secs_f64((h * 3600.0).max(600.0))).await;
         }
     });
+}
+
+async fn maint_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 fn register_actions(ctx: &Ctx) {
@@ -738,4 +918,26 @@ fn register_actions(ctx: &Ctx) {
         let managers = upgrade_all(&ctx)?;
         Ok(json!({"managers": managers}))
     });
+    a.register(spec("packages.restore_point", "Create a Windows System Restore point (needs an elevated agent)"), |ctx, args| async move {
+        let d = args.get("description").and_then(|v| v.as_str()).unwrap_or("AlwaysOn restore point").chars().take(200).collect::<String>();
+        let ts = restore_point(&ctx, &d).await?;
+        Ok(json!({"ok": true, "ts": ts}))
+    });
+    a.register(
+        spec("driver.rollback", "Roll a driver back to the previous version in the driver store (removes the current package)")
+            .args(json!({"module": "kernel module from the crash, e.g. nvlddmkm.sys", "vendor": "optional: nvidia|amd|intel"}))
+            .danger(),
+        |ctx, args| async move {
+            let q = DriverQ {
+                module: args.get("module").and_then(|v| v.as_str()).map(String::from),
+                vendor: args.get("vendor").and_then(|v| v.as_str()).map(String::from),
+                ..Default::default()
+            };
+            let r = rollback(&ctx, &q).await?;
+            let (id, rx) = r.job;
+            maint_wait(rx).await;
+            let ok = st().history.lock().iter().rev().find(|j| j.id == id).is_some_and(|j| j.status == JobStatus::Success);
+            Ok(json!({"ok": ok, "from": r.from, "to": r.to, "device": r.device, "job": id}))
+        },
+    );
 }
