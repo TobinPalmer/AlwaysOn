@@ -153,7 +153,7 @@ pub async fn start(ctx: Ctx) {
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 a3.runner.maintain().await;
                 tick += 1;
-                if tick % 90 == 0 {
+                if tick.is_multiple_of(90) {
                     let c = a3.cfg();
                     a3.agy.cleanup_attachments(&c, 60).await;
                 }

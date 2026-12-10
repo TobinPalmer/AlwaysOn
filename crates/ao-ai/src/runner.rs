@@ -254,6 +254,9 @@ pub struct SessionInfo {
     pub idle_s: u64,
 }
 
+/// `(model, schema, last used)` of a recently used session key.
+type RecentKey = (String, Option<Schema>, Instant);
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RunnerStatus {
     pub sessions: Vec<SessionInfo>,
@@ -278,7 +281,7 @@ pub struct Runner {
     queued: AtomicUsize,
     next_id: AtomicU64,
     /// key → (model, schema, last used)
-    recent_keys: Mutex<HashMap<String, (String, Option<Schema>, Instant)>>,
+    recent_keys: Mutex<HashMap<String, RecentKey>>,
     stats: Mutex<HashMap<String, ModelStats>>,
     recent: Mutex<VecDeque<RecentCall>>,
 }
@@ -543,6 +546,7 @@ impl Runner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(&self, spec: &TurnSpec, ok: bool, warm: bool, t0: Instant, first: Option<u64>, usage: &Usage, error: Option<String>) {
         let latency = t0.elapsed().as_millis() as u64;
         crate::usage_log::record(spec.feature, &spec.model, ok, usage.input_tokens + usage.cache_read_tokens, usage.output_tokens);

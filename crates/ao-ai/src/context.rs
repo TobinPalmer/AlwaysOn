@@ -93,8 +93,8 @@ fn shape(topic: &str, v: &Value) -> Value {
                     cpu.insert("max_core".into(), json!(max));
                 }
             }
-            for key in ["mem"] {
-                if let Some(m) = s.get_mut(key).and_then(Value::as_object_mut) {
+            {
+                if let Some(m) = s.get_mut("mem").and_then(Value::as_object_mut) {
                     if let (Some(u), Some(t)) = (m.get("used").and_then(Value::as_f64), m.get("total").and_then(Value::as_f64)) {
                         if t > 0.0 {
                             m.insert("used_pct".into(), json!((u / t * 1000.0).round() / 10.0));

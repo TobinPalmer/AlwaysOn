@@ -22,6 +22,9 @@ use crate::Ai;
 
 pub type Tx = mpsc::Sender<(&'static str, Value)>;
 
+/// Boxed job preparation (`stream`'s `prep`).
+type Prep = Box<dyn FnOnce(Arc<Ai>) -> BoxFuture<'static, Result<Job, String>> + Send>;
+
 pub struct Finished {
     pub result: TurnResult,
     /// Text without the actions / meta blocks.
@@ -72,13 +75,13 @@ where
     F: FnOnce(Arc<Ai>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Job, String>> + Send + 'static,
 {
-    let prep: Box<dyn FnOnce(Arc<Ai>) -> BoxFuture<'static, Result<Job, String>> + Send> = Box::new(move |a| Box::pin(prep(a)));
+    let prep: Prep = Box::new(move |a| Box::pin(prep(a)));
     let (tx, rx) = mpsc::channel::<(&'static str, Value)>(256);
     tokio::spawn(run_stream(ai, prep, tx));
     response(rx)
 }
 
-async fn run_stream(ai: Arc<Ai>, prep: Box<dyn FnOnce(Arc<Ai>) -> BoxFuture<'static, Result<Job, String>> + Send>, tx: Tx) {
+async fn run_stream(ai: Arc<Ai>, prep: Prep, tx: Tx) {
     let request_id = uuid::Uuid::new_v4().to_string();
     let cancel = CancellationToken::new();
     ai.cancels.lock().insert(request_id.clone(), cancel.clone());
