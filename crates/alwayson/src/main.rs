@@ -10,6 +10,7 @@
 
 mod auth;
 mod install;
+mod multi;
 mod notifier;
 mod push;
 mod server;

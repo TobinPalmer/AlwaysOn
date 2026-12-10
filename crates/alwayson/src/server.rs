@@ -17,6 +17,9 @@ async fn health(State(ctx): State<Ctx>) -> Json<Value> {
         "name": ctx.config().name.unwrap_or_else(|| hostname.clone()),
         "hostname": hostname,
         "addr": auth::lan_ip(),
+        // Discovery for the PWA's computers registry (no secrets: a random install id + OS).
+        "machine_id": crate::multi::machine_id(&ctx),
+        "platform": ao_core::os::OS,
     }))
 }
 
@@ -26,6 +29,7 @@ async fn info(State(ctx): State<Ctx>) -> Json<Value> {
     Json(json!({
         "name": cfg.name.clone().unwrap_or_else(ao_core::os::hostname),
         "hostname": ao_core::os::hostname(),
+        "machine_id": crate::multi::machine_id(&ctx),
         "os": ao_core::os::OS,
         "version": env!("CARGO_PKG_VERSION"),
         "started": ctx.started_ms(),
@@ -55,6 +59,7 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .route("/info", get(info))
         .merge(timeline_ext::routes())
         .route("/snapshot", get(snapshot))
+        .route("/summary", get(crate::multi::summary))
         .route("/actions", get(list_actions))
         .route("/actions/{id}", post(run_action))
         .route("/ws", get(ws::handler))
@@ -73,6 +78,8 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .nest("/api/v1", api)
         .fallback(web::static_handler)
         .layer(CompressionLayer::new())
+        // Outermost so preflights never hit auth; lets a PWA served by a sibling agent call us.
+        .layer(crate::multi::cors_layer(&ctx))
         .with_state(ctx.clone());
 
     let cfg = ctx.config();
