@@ -1,59 +1,76 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack, tick } from 'svelte';
+  import { fly } from 'svelte/transition';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import Spinner from '$lib/ui/Spinner.svelte';
-  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
+  import { sse } from '$lib/core/sse';
+  import { topic, hub } from '$lib/core/live.svelte';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
+  import { settings } from '$lib/core/settings.svelte';
   import { ago } from '$lib/core/format';
-  import { AI_KINDS, LANGS, PROMPTS, firstLine, loadHistory, remember, saveHistory, stats, type AiKind, type ClipEntry } from './control/clip';
-  import type { ClipboardContent } from '$lib/types/desktop';
+  import { dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, saveHidden, saveHistory, saveLang, type ClipEntry, type Row, type Source } from './control/clip';
+  import { GENERIC, IMAGE_ACTIONS, PROMPTS, actionsFor, cleanLink, detect, mapsUrl, minifyJson, prettyJson, type ActId, type SmartAction } from './control/clipboard/detect';
+  import PcCard from './control/clipboard/PcCard.svelte';
+  import SmartTiles from './control/clipboard/SmartTiles.svelte';
+  import ResultCard from './control/clipboard/ResultCard.svelte';
+  import RecentList from './control/clipboard/RecentList.svelte';
+  import ShortcutSheet from './control/clipboard/ShortcutSheet.svelte';
+  import type { ClipboardContent, ClipboardHistory, ClipboardHistoryEntry, ClipboardTopic } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const has = (c: string) => !caps.known || caps.has(c);
   const enabled = $derived(has('clipboard'));
-  const aiOn = $derived(!caps.known || caps.has('ai'));
+  const aiOn = $derived(has('ai'));
+  const canPaste = $derived(has('input'));
+  const synced = $derived(has('clipboard_history'));
 
-  // ------------------------------------------------------------------ PC clipboard
+  // ------------------------------------------------------------------ PC clipboard (live)
+  const live = topic<ClipboardTopic>('clipboard');
   let clip = $state<ClipboardContent | null>(null);
   let err = $state<string | null>(null);
   let fetchedAt = $state(0);
   let refreshing = $state(false);
-  let expanded = $state(false);
+  let revealed = $state(false);
   let now = $state(Date.now());
 
-  let history = $state<ClipEntry[]>(loadHistory());
-  $effect(() => saveHistory($state.snapshot(history)));
+  const isPrivate = $derived(!!live.value?.private);
+  const hidden = $derived(isPrivate && !revealed);
+  const pcText = $derived(!hidden && clip?.kind === 'text' ? clip.text : '');
+  const detected = $derived(pcText.trim() ? detect(pcText) : null);
+  const changedMs = $derived(live.value?.changed_ms || 0);
+  const isLive = $derived(hub.status === 'live' && !!live.value);
 
-  const pcText = $derived(clip?.kind === 'text' ? clip.text : '');
+  function rel(ms: number): string {
+    const s = Math.max(0, Math.floor((now - ms) / 1000));
+    if (s < 3) return 'just now';
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    return ago(ms, now);
+  }
+  const meta = $derived(changedMs ? `Updated ${rel(changedMs)}` : fetchedAt ? `Checked ${rel(fetchedAt)}` : undefined);
 
   async function load(quiet = false) {
     if (!enabled) return;
     if (!quiet) refreshing = true;
     try {
       const c = await api.get<ClipboardContent>('/clipboard', { timeoutMs: 8000 });
-      const changed = c.kind !== clip?.kind || (c.kind === 'text' && clip?.kind === 'text' && c.text !== clip.text) || (c.kind === 'image' && clip?.kind === 'image' && c.image !== clip.image);
-      if (changed) {
-        clip = c;
-        expanded = false;
-        if (c.kind === 'text') history = remember(history, c.text, 'pc');
-      }
+      clip = c;
       fetchedAt = Date.now();
       err = null;
+      // agents without the history endpoint: remember PC copies on this phone instead
+      if (!synced && c.kind === 'text' && !live.value?.private) history = remember(history, c.text, 'pc');
     } catch (e) {
       err = e instanceof ApiError ? e.message : 'Couldn’t read the PC clipboard';
     } finally {
@@ -61,19 +78,47 @@
     }
   }
 
+  // The `clipboard` topic only says *that* the clipboard changed; fetch the content on each change.
+  let lastMs: number | null | undefined;
+  let selfUntil = 0; // our own sends also publish a change — no haptic for those
+  $effect(() => {
+    const v = live.value;
+    if (!v) return;
+    untrack(() => {
+      const first = lastMs === undefined;
+      const changed = !first && v.changed_ms !== lastMs;
+      lastMs = v.changed_ms;
+      if (changed) {
+        revealed = false;
+        if (Date.now() > selfUntil) haptic('select');
+        if (!v.private) load(true);
+      }
+      if (first || changed || v.count !== pcHist.length) loadHist();
+    });
+  });
+
   onMount(() => {
     load(true);
-    const poll = setInterval(() => {
+    const t = setInterval(() => !document.hidden && (now = Date.now()), 1000);
+    const vis = () => {
+      if (document.hidden) return;
       now = Date.now();
-      if (!document.hidden) load(true);
-    }, 5000);
-    const vis = () => !document.hidden && load(true);
+      load(true);
+      loadHist();
+    };
     document.addEventListener('visibilitychange', vis);
     return () => {
-      clearInterval(poll);
+      clearInterval(t);
       document.removeEventListener('visibilitychange', vis);
+      ctrl?.abort();
     };
   });
+
+  function reveal() {
+    revealed = true;
+    haptic('light');
+    load(true);
+  }
 
   async function copyToPhone(text: string, what = 'Copied to this phone') {
     try {
@@ -85,9 +130,9 @@
     }
   }
 
-  async function copyImageToPhone(dataUrl: string) {
+  async function copyImageToPhone(url: string) {
     try {
-      const blob = await (await fetch(dataUrl)).blob();
+      const blob = await (await fetch(url)).blob();
       await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
       haptic('success');
       toast.success('Image copied to this phone', { icon: 'image' });
@@ -96,30 +141,167 @@
     }
   }
 
+  function copyCurrent() {
+    if (clip?.kind === 'image') return copyImageToPhone(clip.image);
+    if (detected?.kind === 'otp' && detected.otp) return copyToPhone(detected.otp, 'Code copied — paste it on this phone');
+    if (pcText) copyToPhone(pcText);
+  }
+
+  // ------------------------------------------------------------------ history
+  let history = $state<ClipEntry[]>(loadHistory());
+  $effect(() => saveHistory($state.snapshot(history)));
+  let hiddenKeys = $state<string[]>(loadHidden());
+  $effect(() => saveHidden($state.snapshot(hiddenKeys)));
+  let pcHist = $state<ClipboardHistoryEntry[]>([]);
+  let pcMax = $state(25);
+  let clearTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function loadHist() {
+    if (!enabled || !synced || clearTimer) return;
+    try {
+      const h = await api.get<ClipboardHistory>('/clipboard/history', { timeoutMs: 8000 });
+      pcHist = h.entries ?? [];
+      pcMax = h.max || 25;
+    } catch {
+      /* keep what we have; the PC card shows connection problems */
+    }
+  }
+
+  const hiddenSet = $derived(new Set(hiddenKeys));
+  const rows = $derived(merge(history, pcHist, hiddenSet));
+  const latestId = $derived(live.value?.latest?.id != null ? String(live.value.latest.id) : null);
+
+  function togglePin(r: Row) {
+    if (r.local) {
+      const id = r.local.id;
+      history = history.map((e) => (e.id === id ? { ...e, pinned: !e.pinned } : e));
+    } else {
+      // pinning a PC-only clip keeps a copy on this phone (pins outlive the PC's 25-entry history)
+      history = [{ id: Math.random().toString(36).slice(2, 10), text: r.text, source: 'pc', at: r.at, pinned: true }, ...history];
+    }
+    toast.show(r.pinned ? 'Unpinned' : 'Pinned to the top', { icon: 'pin' });
+  }
+
+  function removeRow(r: Row) {
+    const before = { history, hiddenKeys };
+    if (r.local) history = history.filter((e) => e.id !== r.local!.id);
+    if (r.pcKey) hiddenKeys = [...hiddenKeys, r.pcKey];
+    toast.undo('Removed from Recent', () => {
+      history = before.history;
+      hiddenKeys = before.hiddenKeys;
+    });
+  }
+
+  function clearAll() {
+    const before = { history, hiddenKeys, pcHist };
+    history = history.filter((e) => e.pinned);
+    pcHist = [];
+    haptic('warning');
+    clearTimeout(clearTimer);
+    // give the undo toast its 5 s before wiping the PC's history for real
+    clearTimer = setTimeout(async () => {
+      clearTimer = undefined;
+      if (!synced) return;
+      try {
+        await api.del('/clipboard/history');
+        hiddenKeys = [];
+      } catch (e) {
+        toast.error(e instanceof ApiError ? e.message : 'Couldn’t clear the PC’s history');
+        loadHist();
+      }
+    }, 5200);
+    toast.undo('Recent cleared', () => {
+      clearTimeout(clearTimer);
+      clearTimer = undefined;
+      history = before.history;
+      hiddenKeys = before.hiddenKeys;
+      pcHist = before.pcHist;
+    });
+  }
+
+  async function restore(r: Row) {
+    if (r.kind !== 'text') return;
+    if (r.pcId && synced) {
+      try {
+        selfUntil = Date.now() + 2500;
+        await api.post(`/clipboard/history/${encodeURIComponent(r.pcId)}/copy`);
+        haptic('success');
+        toast.success('Back on the PC clipboard', { icon: 'laptop' });
+        load(true);
+        return;
+      } catch {
+        /* fall back to sending the text */
+      }
+    }
+    sendText(r.text, { source: r.source });
+  }
+
+  function editRow(r: Row) {
+    draft = r.text;
+    tick().then(() => {
+      grow();
+      sendEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'center' });
+      ta?.focus();
+    });
+  }
+
+  function copyRow(r: Row) {
+    if (r.kind === 'text') return copyToPhone(r.text);
+    if (clip?.kind === 'image' && r.pcId === latestId) return copyImageToPhone(clip.image);
+    toast.show('Only the image on the PC right now can be copied', { icon: 'image' });
+  }
+
   // ------------------------------------------------------------------ send to PC
   let draft = $state('');
   let sending = $state<'send' | 'paste' | 'image' | null>(null);
   let photoInput = $state<HTMLInputElement>();
   let ta = $state<HTMLTextAreaElement>();
+  let sendEl = $state<HTMLDivElement>();
+  let fromShare = $state(false);
 
-  async function sendText(text: string, opts: { paste?: boolean; source?: ClipEntry['source']; clearDraft?: boolean } = {}) {
-    const t = text;
-    if (!t.trim()) return;
+  async function sendText(text: string, opts: { paste?: boolean; source?: Source; clearDraft?: boolean; quiet?: boolean } = {}): Promise<boolean> {
+    if (!text.trim() || sending) return false;
     sending = opts.paste ? 'paste' : 'send';
     const prev = clip;
-    clip = { kind: 'text', text: t, truncated: false }; // optimistic
+    selfUntil = Date.now() + 2500;
+    clip = { kind: 'text', text, truncated: false }; // optimistic
+    revealed = true;
     try {
-      await api.post('/clipboard', { text: t });
-      history = remember(history, t, opts.source ?? 'phone');
+      await api.post('/clipboard', { text });
+      history = remember(history, text, opts.source ?? 'phone');
       if (opts.paste) await api.post('/input/key', { key: 'v', modifiers: ['ctrl'] });
       haptic('success');
-      toast.success(opts.paste ? 'Pasted on PC' : 'Copied to PC clipboard', { icon: opts.paste ? 'keyboard' : 'clipboard' });
-      if (opts.clearDraft) draft = '';
+      if (!opts.quiet) toast.success(opts.paste ? 'Pasted on your PC' : 'On your PC’s clipboard', { icon: opts.paste ? 'keyboard' : 'clipboard' });
+      if (opts.clearDraft) {
+        draft = '';
+        fromShare = false;
+        tick().then(grow);
+      }
       fetchedAt = Date.now();
+      return true;
     } catch (e) {
       clip = prev;
       haptic('error');
       toast.error(e instanceof ApiError ? e.message : 'Couldn’t reach the PC');
+      return false;
+    } finally {
+      sending = null;
+    }
+  }
+
+  async function sendImage(data: string, quiet = false): Promise<boolean> {
+    sending = 'image';
+    selfUntil = Date.now() + 2500;
+    try {
+      await api.post('/clipboard', { image: data }, { timeoutMs: 30000 });
+      haptic('success');
+      if (!quiet) toast.success('Image on your PC’s clipboard', { icon: 'image' });
+      load(true);
+      return true;
+    } catch (e) {
+      haptic('error');
+      toast.error(e instanceof ApiError ? e.message : 'Couldn’t send the image');
+      return false;
     } finally {
       sending = null;
     }
@@ -131,7 +313,7 @@
       if (!t) return toast.show('This phone’s clipboard is empty');
       draft = t;
       haptic('light');
-      queueMicrotask(grow);
+      tick().then(grow);
     } catch {
       toast.show('Touch and hold in the box, then tap Paste', { icon: 'clipboard' });
       ta?.focus();
@@ -139,28 +321,12 @@
   }
 
   async function sendPhoto(e: Event) {
-    const file = (e.currentTarget as HTMLInputElement).files?.[0];
-    (e.currentTarget as HTMLInputElement).value = '';
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
     if (!file) return;
     if (file.size > 12 * 1024 * 1024) return toast.error('That image is too large (12 MB max)');
-    sending = 'image';
-    try {
-      const data = await new Promise<string>((res, rej) => {
-        const r = new FileReader();
-        r.onload = () => res(String(r.result));
-        r.onerror = () => rej(r.error);
-        r.readAsDataURL(file);
-      });
-      await api.post('/clipboard', { image: data }, { timeoutMs: 30000 });
-      haptic('success');
-      toast.success('Image copied to PC clipboard', { icon: 'image' });
-      load(true);
-    } catch (err) {
-      haptic('error');
-      toast.error(err instanceof ApiError ? err.message : 'Couldn’t send the image');
-    } finally {
-      sending = null;
-    }
+    sendImage(await dataUrl(file));
   }
 
   function grow() {
@@ -169,238 +335,349 @@
     ta.style.height = Math.min(ta.scrollHeight, 260) + 'px';
   }
 
-  // ------------------------------------------------------------------ AI
-  let aiKind = $state<AiKind | null>(null);
-  let aiSource = $state('');
-  let aiErr = $state<string | null>(null);
-  let lang = $state(localStorage.getItem('ao.clipboard.lang') ?? 'Spanish');
+  // ------------------------------------------------------------------ smart actions + AI
+  let lang = $state(loadLang());
+  const smart = $derived.by((): { primary: SmartAction[]; more: SmartAction[] } => {
+    if (hidden || !clip) return { primary: [], more: [] };
+    if (clip.kind === 'image') return { primary: aiOn ? IMAGE_ACTIONS : [], more: [] };
+    if (!detected) return { primary: [], more: [] };
+    const base = actionsFor(detected, lang, { ai: aiOn, openPc: has('apps') });
+    if (detected.kind === 'otp') return { primary: [], more: [] }; // the card's big Copy Code is the action
+    const gen = aiOn ? GENERIC(lang) : [];
+    const more = detected.kind === 'code' || detected.kind === 'json' ? gen.filter((g) => g.id !== 'cleanup') : base.more;
+    return { primary: base.primary, more };
+  });
+
+  interface Result {
+    act: SmartAction;
+    source: string;
+    format: 'md' | 'plain' | 'mono';
+    origin?: string;
+    err: string | null;
+  }
+  let res = $state<Result | null>(null);
   const tw = new Typewriter();
   let ctrl: AbortController | null = null;
+  let resEl = $state<HTMLDivElement>();
 
-  async function runAi(kind: AiKind, text = pcText) {
-    if (!text.trim()) return;
+  const FORMAT: Partial<Record<ActId, Result['format']>> = { cleanup: 'plain', translate: 'plain', ocr: 'plain', 'format-code': 'mono', 'pretty-json': 'mono', 'minify-json': 'mono', 'clean-link': 'mono' };
+
+  function openUrl(url: string) {
+    const w = window.open(url, '_blank', 'noopener');
+    if (!w) location.href = url;
+  }
+
+  async function run(a: SmartAction, input = pcText, origin?: string) {
+    const d = detected;
+    switch (a.mode) {
+      case 'effect':
+        if (a.id === 'copy-code' && d?.otp) return copyToPhone(d.otp, 'Code copied');
+        if (a.id === 'open-phone' && d?.url) return openUrl(d.url.href);
+        if (a.id === 'open-pc' && d?.url) {
+          try {
+            await api.post('/open-url', { url: d.url.href });
+            haptic('success');
+            toast.success(`Opened on your PC`, { icon: 'laptop' });
+          } catch (e) {
+            toast.error(e instanceof ApiError ? e.message : 'Couldn’t open it on the PC');
+          }
+          return;
+        }
+        if (a.id === 'maps' || a.id === 'directions') return openUrl(mapsUrl(pcText.trim(), a.id === 'directions'));
+        if (a.id === 'compose') return openUrl(`mailto:${pcText.trim()}`);
+        return;
+      case 'local': {
+        start(a, input, origin);
+        let out = '';
+        if (a.id === 'clean-link' && d?.url) out = cleanLink(d.url);
+        else if (a.id === 'pretty-json' && d?.json !== undefined) out = prettyJson(d.json);
+        else if (a.id === 'minify-json' && d?.json !== undefined) out = minifyJson(d.json);
+        tw.push(out);
+        tw.end();
+        haptic('success');
+        return;
+      }
+      case 'vision':
+        return runVision(a);
+      case 'ai':
+        return runAi(a, input, origin);
+    }
+  }
+
+  function start(a: SmartAction, source: string, origin?: string): AbortController {
     ctrl?.abort();
     ctrl = new AbortController();
-    const my = ctrl;
-    aiKind = kind;
-    aiSource = text;
-    aiErr = null;
     tw.reset();
-    haptic('light');
+    const fresh = !res;
+    res = { act: a, source, format: FORMAT[a.id] ?? 'md', origin, err: null };
+    if (fresh) tick().then(() => resEl?.scrollIntoView({ behavior: settings.reducedMotion ? 'instant' : 'smooth', block: 'nearest' }));
+    return ctrl;
+  }
+
+  async function runAi(a: SmartAction, text: string, origin?: string) {
+    if (!text.trim()) return;
+    const my = start(a, text, origin);
+    const prompt = PROMPTS[a.id]?.(lang, detected ?? undefined) ?? a.label;
     try {
-      for await (const d of ask(PROMPTS[kind](lang), { topic: `clipboard.${kind}`, title: 'Clipboard', data: { text, language: kind === 'translate' ? lang : undefined } }, my.signal)) {
+      for await (const chunk of ask(prompt, { topic: `clipboard.${a.id}`, title: 'Clipboard', data: { text, language: a.id === 'translate' ? lang : undefined } }, my.signal)) {
         if (my !== ctrl) return;
-        tw.push(d);
+        tw.push(chunk);
+      }
+      if (my === ctrl) tw.end();
+    } catch (e) {
+      if (my !== ctrl || (e as Error).name === 'AbortError') return;
+      tw.end();
+      if (res) res.err = (e as Error).message || 'The assistant ran into a problem';
+    }
+  }
+
+  async function runVision(a: SmartAction) {
+    if (clip?.kind !== 'image') return;
+    const image = clip.image;
+    const my = start(a, '', 'From the image');
+    try {
+      for await (const ev of sse('/ai/vision', { source: 'image', data_base64: image, prompt: PROMPTS[a.id]?.(lang) }, { signal: my.signal })) {
+        if (my !== ctrl) return;
+        const j = ev.json as { text?: string; delta?: string; error?: string } | string | undefined;
+        if (ev.event === 'delta') {
+          const t = typeof j === 'string' ? j : (j?.text ?? j?.delta);
+          if (t) tw.push(t);
+        } else if (ev.event === 'error') {
+          const m = typeof j === 'object' ? j?.error : ev.data;
+          if (m !== 'cancelled' && res) res.err = m || 'The assistant couldn’t read the image';
+          break;
+        } else if (ev.event === 'done') {
+          const t = typeof j === 'object' ? j?.text : undefined;
+          if (!tw.target && t) tw.push(t);
+          break;
+        }
       }
       if (my === ctrl) {
         tw.end();
-        if (!tw.target.trim()) aiErr = 'The assistant returned nothing.';
+        if (res) res.source = tw.target.trim();
       }
     } catch (e) {
       if (my !== ctrl || (e as Error).name === 'AbortError') return;
       tw.end();
-      aiErr = (e as Error).message || 'The assistant ran into a problem';
+      if (res) res.err = (e as Error).message || 'Image reading is unavailable right now';
     }
   }
 
   function pickLang(l: string) {
     lang = l;
-    localStorage.setItem('ao.clipboard.lang', l);
-    haptic('select');
-    runAi('translate', aiSource);
+    saveLang(l);
+    if (res) runAi(res.act, res.source, res.origin);
   }
 
-  function closeAi() {
+  function retry() {
+    if (!res) return;
+    if (res.act.mode === 'vision') runVision(res.act);
+    else run(res.act, res.source, res.origin);
+  }
+
+  function closeResult() {
     ctrl?.abort();
     ctrl = null;
-    aiKind = null;
+    res = null;
     tw.reset();
   }
 
-  const aiMeta = $derived(AI_KINDS.find((k) => k.id === aiKind));
-  const aiBusy = $derived(!!aiKind && !aiErr && !tw.done);
+  /** follow-ups on a finished result: translate the text read from an image, etc. */
+  const chain = $derived.by((): SmartAction[] => {
+    if (!res || !aiOn || res.err) return [];
+    const g = GENERIC(lang);
+    if (res.act.id === 'ocr') return res.source && !/^No text found/i.test(res.source) ? g.filter((x) => x.id === 'translate' || x.id === 'summarize' || x.id === 'cleanup') : [];
+    if (res.act.id === 'describe') return g.filter((x) => x.id === 'translate');
+    return [];
+  });
 
-  // ------------------------------------------------------------------ history
-  function entryMenu(e: ClipEntry): MenuItem[] {
-    return [
-      { label: 'Copy to This Phone', icon: 'copy', run: () => copyToPhone(e.text) },
-      { label: 'Send to PC', icon: 'laptop', run: () => sendText(e.text, { source: e.source }) },
-      { label: 'Edit Before Sending', icon: 'edit', run: () => ((draft = e.text), queueMicrotask(grow), ta?.focus()) },
-      { label: e.pinned ? 'Unpin' : 'Pin', icon: 'star', run: () => togglePin(e) },
-      { label: 'Delete', icon: 'trash', destructive: true, run: () => removeEntry(e) },
-    ];
-  }
-  function togglePin(e: ClipEntry) {
-    const list = history.map((x) => (x.id === e.id ? { ...x, pinned: !x.pinned } : x));
-    history = [...list.filter((x) => x.pinned), ...list.filter((x) => !x.pinned)];
-    haptic('select');
-  }
-  function removeEntry(e: ClipEntry) {
-    const before = history;
-    history = history.filter((x) => x.id !== e.id);
-    toast.undo('Removed from history', () => (history = before));
-  }
-  function clearHistory() {
-    const before = history;
-    history = history.filter((x) => x.pinned);
-    haptic('warning');
-    toast.undo('History cleared', () => (history = before));
+  function runChain(a: SmartAction) {
+    if (!res) return;
+    const from = res.act.id === 'ocr' ? 'From Extract Text' : 'From Describe';
+    runAi(a, tw.target.trim(), from);
   }
 
-  const SRC: Record<ClipEntry['source'], { label: string; icon: 'laptop' | 'phone' | 'sparkle'; tint: 'accent' | 'good' | 'cool' }> = {
-    pc: { label: 'From PC', icon: 'laptop', tint: 'accent' },
-    phone: { label: 'From phone', icon: 'phone', tint: 'good' },
-    ai: { label: 'AI result', icon: 'sparkle', tint: 'cool' },
-  };
+  async function sendResult(text: string, paste: boolean) {
+    await sendText(text, { paste, source: 'ai' });
+  }
+
+  // ------------------------------------------------------------------ Share Sheet / Shortcuts: ?text= &send=1 &paste=1 &image=
+  interface Banner {
+    mode: 'send' | 'paste' | 'image';
+    text: string;
+    prev: ClipboardContent | null;
+  }
+  let banner = $state<Banner | null>(null);
+  let shortcutOpen = $state(false);
+  const SIG_KEY = 'ao.clipboard.share';
+
+  $effect(() => {
+    const p = { text: params.text, send: params.send, paste: params.paste, image: params.image };
+    if (!p.text && !p.image) return;
+    untrack(() => handleShare(p));
+  });
+
+  async function handleShare(p: { text?: string; send?: string; paste?: string; image?: string }) {
+    const text = p.text ?? '';
+    const image = p.image && /^data:image\/[\w.+-]+;base64,/.test(p.image) ? p.image : '';
+    const go = p.send === '1' || p.paste === '1';
+    // a reload of the same share link must not send it twice
+    const sig = `${go}|${p.paste}|${text.length}:${text.slice(0, 64)}|${image.length}`;
+    let dup = false;
+    try {
+      const last = JSON.parse(sessionStorage.getItem(SIG_KEY) ?? 'null') as { sig: string; at: number } | null;
+      dup = !!last && last.sig === sig && Date.now() - last.at < 120_000;
+      sessionStorage.setItem(SIG_KEY, JSON.stringify({ sig, at: Date.now() }));
+    } catch {
+      /* private mode */
+    }
+
+    if (!go || dup || !enabled) {
+      if (text) {
+        draft = text;
+        fromShare = true;
+        await tick();
+        grow();
+        sendEl?.scrollIntoView({ behavior: 'instant', block: 'center' });
+      } else if (image && !go) {
+        toast.show('Add send=1 to the link to copy the image to the PC', { icon: 'image' });
+      }
+      return;
+    }
+    const prev = clip ?? (await api.get<ClipboardContent>('/clipboard').catch(() => null));
+    if (image) {
+      if (await sendImage(image, true)) banner = { mode: 'image', text: '', prev };
+    } else if (text && (await sendText(text, { paste: p.paste === '1', source: 'phone', quiet: true }))) {
+      banner = { mode: p.paste === '1' ? 'paste' : 'send', text, prev };
+    }
+  }
+
+  async function undoShare() {
+    const b = banner;
+    banner = null;
+    if (b?.prev?.kind === 'text') await sendText(b.prev.text, { quiet: true });
+    else if (b?.prev?.kind === 'image') await sendImage(b.prev.image, true);
+    toast.show('Put back what was on the PC', { icon: 'arrow-up-circle' });
+  }
+
+  const bannerTitle = $derived(banner?.mode === 'paste' ? 'Pasted on your PC' : banner?.mode === 'image' ? 'Image sent to your PC' : 'Sent to your PC clipboard');
 </script>
 
-<Page title="Clipboard" onrefresh={() => load()}>
+<Page
+  title="Clipboard"
+  onrefresh={async () => {
+    await Promise.all([load(), loadHist()]);
+  }}
+>
+  {#snippet actions()}
+    <Button variant="plain" icon="shortcut" round label="Share Sheet shortcut" onclick={() => (shortcutOpen = true)} />
+  {/snippet}
+
   {#if !enabled}
     <EmptyState icon="clipboard" title="Clipboard unavailable" body="The agent on this PC can’t read or set the clipboard." />
   {:else}
     <div class="stack">
-      <!-- PC clipboard -->
-      <Card title="On Your PC" icon="laptop" tint="accent" meta={fetchedAt ? (now - fetchedAt < 8000 ? 'Live' : ago(fetchedAt, now)) : undefined} stale={!!err && !!clip}>
-        {#snippet accessory()}
-          <Button variant="plain" size="sm" icon="refresh" round label="Refresh" loading={refreshing} onclick={() => load()} />
-        {/snippet}
-
-        {#if !clip && !err}
-          <div class="sk">
-            <Skeleton lines={3} />
-          </div>
-        {:else if !clip && err}
-          <EmptyState compact tone="bad" icon="warning" title="Couldn’t read the clipboard" body={err}>
-            {#snippet action()}
-              <Button variant="tinted" size="sm" onclick={() => load()}>Try Again</Button>
-            {/snippet}
-          </EmptyState>
-        {:else if clip?.kind === 'empty'}
-          <EmptyState compact icon="clipboard" title="Nothing copied" body="Copy something on your PC and it shows up here." />
-        {:else if clip?.kind === 'image'}
-          <figure class="img">
-            <img src={clip.image} alt="Copied on the PC" style:aspect-ratio="{clip.width} / {clip.height}" />
-            <figcaption>Image · {clip.width}×{clip.height}</figcaption>
-          </figure>
-          <div class="row">
-            <Button variant="tinted" icon="copy" full onclick={() => clip?.kind === 'image' && copyImageToPhone(clip.image)}>Copy to Phone</Button>
-          </div>
-        {:else if clip?.kind === 'text'}
-          {@const long = clip.text.length > 280 || clip.text.split('\n').length > 6}
-          <div class="text selectable" class:clamp={long && !expanded}>{clip.text}</div>
-          <div class="foot">
-            <span>{stats(clip.text)}{clip.truncated ? ' · truncated' : ''}</span>
-            {#if long}
-              <button type="button" class="more" onclick={() => (expanded = !expanded)}>{expanded ? 'Show Less' : 'Show All'}</button>
-            {/if}
-          </div>
-          <div class="row">
-            <Button variant="tinted" icon="copy" full onclick={() => copyToPhone(pcText)}>Copy to Phone</Button>
-          </div>
-        {/if}
-      </Card>
-
-      <!-- AI -->
-      {#if aiOn && clip?.kind === 'text' && pcText.trim()}
-        <section class="ai" aria-label="AI tools">
-          {#each AI_KINDS as k (k.id)}
-            <Pressable class="ai-t {aiKind === k.id ? 'on' : ''}" label="{k.label} the PC clipboard" haptic={false} onclick={() => runAi(k.id)}>
-              <span class="ai-ic"><Icon name={k.icon} size={18} /></span>
-              <span class="ai-l">{k.label}</span>
-            </Pressable>
-          {/each}
-        </section>
+      {#if banner}
+        <div class="banner" role="status" transition:fly={{ y: -8, duration: settings.reducedMotion ? 0 : 240 }}>
+          <span class="b-ic"><Icon name="check-circle" size={22} /></span>
+          <span class="b-t">
+            <strong>{bannerTitle}</strong>
+            <span>{banner.mode === 'image' ? 'From the Share Sheet' : `“${firstLine(banner.text, 60)}”`}</span>
+          </span>
+          {#if banner.prev && banner.prev.kind !== 'empty'}
+            <Button variant="tinted" size="sm" onclick={undoShare}>Undo</Button>
+          {/if}
+          <Button variant="plain" size="sm" icon="close" round label="Dismiss" onclick={() => (banner = null)} />
+        </div>
       {/if}
 
-      {#if aiKind && aiMeta}
-        <Card title={aiMeta.label} icon="sparkle" tint="cool" meta={aiBusy ? `${aiMeta.verb}…` : undefined}>
-          {#snippet accessory()}
-            <Button variant="plain" size="sm" icon="close" round label="Discard" onclick={closeAi} />
-          {/snippet}
-          {#if aiKind === 'translate'}
-            <div class="langs" role="listbox" aria-label="Language">
-              {#each LANGS as l (l)}
-                <Pressable class="lang {l === lang ? 'on' : ''}" role="option" selected={l === lang} haptic={false} onclick={() => l !== lang && pickLang(l)}>{l}</Pressable>
-              {/each}
-            </div>
-          {/if}
-          {#if aiErr}
-            <EmptyState compact tone="bad" icon="warning" title="Couldn’t finish" body={aiErr}>
-              {#snippet action()}
-                <Button variant="tinted" size="sm" onclick={() => aiKind && runAi(aiKind, aiSource)}>Try Again</Button>
-              {/snippet}
-            </EmptyState>
-          {:else if !tw.shown}
-            <div class="sk ai-sk">
-              <Skeleton lines={3} />
-            </div>
-          {:else}
-            <div class="text result selectable" class:typing={!tw.done} aria-live="polite">{tw.shown}</div>
-          {/if}
-          {#if tw.done && !aiErr}
-            <div class="row two">
-              <Button variant="gray" icon="copy" full onclick={() => copyToPhone(tw.target.trim())}>Copy</Button>
-              <Button variant="filled" icon="laptop" full loading={sending === 'send'} onclick={() => sendText(tw.target.trim(), { source: 'ai' })}>Send to PC</Button>
-            </div>
-            <p class="fine">AI can make mistakes — check it before you paste.</p>
-          {/if}
-        </Card>
+      <PcCard {clip} {detected} {err} {hidden} {meta} live={isLive} stale={live.stale && !!clip} {refreshing} onrefresh={() => load()} oncopy={copyCurrent} onreveal={reveal} />
+
+      <SmartTiles primary={smart.primary} more={smart.more} active={res?.act.id} busy={res && !res.err && !tw.done && !tw.shown ? res.act.id : null} label={clip?.kind === 'image' ? 'Image tools' : `Actions for this ${detected?.label.toLowerCase() ?? 'clip'}`} onrun={(a) => run(a)} />
+
+      {#if res}
+        <div bind:this={resEl} class="res" in:fly={{ y: 10, duration: settings.reducedMotion ? 0 : 260 }}>
+          <ResultCard
+            act={res.act}
+            {tw}
+            err={res.err}
+            format={res.format}
+            origin={res.origin}
+            {lang}
+            sending={sending === 'send' || sending === 'paste' ? sending : null}
+            {canPaste}
+            {chain}
+            onlang={pickLang}
+            onretry={retry}
+            onclose={closeResult}
+            oncopy={(t) => copyToPhone(t)}
+            onsend={sendResult}
+            onchain={runChain}
+          />
+        </div>
       {/if}
 
       <!-- send -->
-      <Card title="Send to PC" icon="phone" tint="good">
-        <textarea
-          bind:this={ta}
-          bind:value={draft}
-          oninput={grow}
-          rows="3"
-          placeholder="Type or paste text for your PC’s clipboard"
-          aria-label="Text to send to the PC"
-        ></textarea>
-        <div class="send-row">
-          <Button variant="gray" size="sm" icon="clipboard" onclick={pasteFromPhone}>Paste</Button>
-          <Button variant="gray" size="sm" icon="image" loading={sending === 'image'} onclick={() => photoInput?.click()}>Photo</Button>
-          <span class="spacer"></span>
-          {#if draft}
-            <span class="count metric">{draft.length.toLocaleString()}</span>
-          {/if}
-        </div>
-        <div class="row two">
-          <Button variant="tinted" icon="keyboard" full disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send & Paste</Button>
-          <Button variant="filled" icon="send" full disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
-        </div>
-        <input bind:this={photoInput} type="file" accept="image/*" hidden onchange={sendPhoto} />
-      </Card>
-
-      <!-- history -->
-      {#if history.length}
-        <ListGroup header="Recent" footer="Kept on this phone. Tap to copy, touch and hold for more.">
-          {#snippet action()}
-            {#if history.some((e) => !e.pinned)}
-              <button type="button" class="clear" onclick={clearHistory}>Clear</button>
+      <div bind:this={sendEl}>
+        <Card title="Send to PC" icon="phone" tint="good" meta={fromShare && draft ? 'From Share Sheet' : undefined}>
+          <textarea
+            bind:this={ta}
+            bind:value={draft}
+            oninput={grow}
+            rows="3"
+            placeholder="Type or paste text for your PC’s clipboard"
+            aria-label="Text to send to the PC"
+          ></textarea>
+          <div class="send-row">
+            <Button variant="gray" size="sm" icon="clipboard" onclick={pasteFromPhone}>Paste</Button>
+            <Button variant="gray" size="sm" icon="image" loading={sending === 'image'} disabled={!!sending && sending !== 'image'} onclick={() => photoInput?.click()}>Photo</Button>
+            <span class="spacer"></span>
+            {#if draft}
+              <span class="count metric">{draft.length.toLocaleString()}</span>
+              <Button variant="plain" size="sm" icon="close" round label="Clear text" onclick={() => ((draft = ''), (fromShare = false), tick().then(grow))} />
             {/if}
-          {/snippet}
-          {#each history as e (e.id)}
-            <ContextMenu items={entryMenu(e)} title={firstLine(e.text, 40)}>
-              <ListRow title={firstLine(e.text) || '(whitespace)'} subtitle="{SRC[e.source].label} · {ago(e.at, now)}" icon={SRC[e.source].icon} iconTint={SRC[e.source].tint} haptic={false} onclick={() => copyToPhone(e.text)}>
-                {#snippet accessory()}
-                  {#if e.pinned}<span class="pin"><Icon name="star" size={14} /></span>{/if}
-                  {#if pcText && e.text === pcText}<span class="now">On PC</span>{/if}
-                {/snippet}
-              </ListRow>
-            </ContextMenu>
-          {/each}
-        </ListGroup>
+          </div>
+          <!-- both buttons share the same disabled look; once there's text, Send & Paste is the filled primary -->
+          <div class="row two">
+            <Button variant={draft.trim() && canPaste ? 'gray' : 'filled'} icon="clipboard" full disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
+            {#if canPaste}
+              <Button variant="filled" icon="keyboard" full disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send &amp; Paste</Button>
+            {/if}
+          </div>
+          <input bind:this={photoInput} type="file" accept="image/*" hidden onchange={sendPhoto} />
+        </Card>
+      </div>
+
+      <!-- recent -->
+      {#if rows.length}
+        <RecentList
+          {rows}
+          {pcText}
+          {latestId}
+          {now}
+          {canPaste}
+          {synced}
+          max={pcMax}
+          oncopy={copyRow}
+          onrestore={restore}
+          onpaste={(r) => sendText(r.text, { paste: true, source: r.source })}
+          onedit={editRow}
+          onpin={togglePin}
+          ondelete={removeRow}
+          onclear={clearAll}
+        />
       {:else if clip}
         <p class="empty-h">Things you copy on either device show up here.</p>
       {/if}
 
-      {#if sending && sending !== 'image'}
-        <span class="sr" role="status"><Spinner size={12} /> Sending…</span>
-      {/if}
+      <ListGroup footer="Send text, links or photos from any app’s Share button straight to your PC.">
+        <ListRow title="Share Sheet Shortcut" subtitle="Add “Send to PC” to Shortcuts" icon="shortcut" iconTint="cool" chevron onclick={() => (shortcutOpen = true)} />
+      </ListGroup>
     </div>
   {/if}
 </Page>
+
+<ShortcutSheet bind:open={shortcutOpen} />
 
 <style>
   .stack {
@@ -411,168 +688,44 @@
   .stack :global(.group) {
     margin: 0;
   }
-  .sk {
-    padding: var(--sp-1) 0 var(--sp-2);
-  }
-  .ai-sk {
-    padding-top: var(--sp-3);
+  .res {
+    scroll-margin: 80px;
   }
 
-  .text {
-    font-size: var(--fs-callout);
-    line-height: 1.45;
-    color: var(--label);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    max-height: none;
-  }
-  .text.clamp {
-    max-height: calc(1.45em * 6);
-    overflow: hidden;
-    mask-image: linear-gradient(to bottom, black 60%, transparent);
-    -webkit-mask-image: linear-gradient(to bottom, black 60%, transparent);
-  }
-  .result {
-    margin-top: var(--sp-3);
-  }
-  .text.typing::after {
-    content: '';
-    display: inline-block;
-    width: 0.5em;
-    height: 0.5em;
-    margin-left: 4px;
-    border-radius: 50%;
-    background: var(--accent);
-    vertical-align: middle;
-    animation: ao-pulse 1s infinite;
-  }
-  .foot {
+  .banner {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: var(--sp-3);
-    margin-top: var(--sp-2);
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .more,
-  .clear {
-    appearance: none;
-    border: 0;
-    background: none;
-    padding: 6px 0;
-    font: inherit;
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--accent);
-  }
-  .clear {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-regular);
-  }
-  .row {
-    display: flex;
-    gap: var(--sp-2);
-    margin-top: var(--sp-3);
-  }
-  .row.two > :global(*) {
-    flex: 1;
-  }
-  .img {
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-  .img img {
-    display: block;
-    width: 100%;
-    max-height: 320px;
-    object-fit: contain;
-    border-radius: var(--r-inner);
-    background: var(--fill-3);
-  }
-  .img figcaption {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-
-  /* AI tiles */
-  .ai {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--sp-2);
-  }
-  .ai :global(.ai-t) {
-    display: flex !important;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--sp-2);
-    padding: 12px;
+    padding: 10px 8px 10px 14px;
     border-radius: var(--r-card);
-    background: var(--surface);
+    background: color-mix(in oklch, var(--good) 13%, var(--surface));
     box-shadow: var(--shadow-card);
-    min-height: 80px;
-    transition: box-shadow var(--dur-ui) var(--ease-out);
   }
-  .ai :global(.ai-t.on) {
-    box-shadow:
-      var(--shadow-card),
-      inset 0 0 0 2px var(--cool);
+  .b-ic {
+    flex: none;
+    display: inline-grid;
+    color: var(--good);
   }
-  .ai-ic {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    background: color-mix(in oklch, var(--cool) 16%, transparent);
-    color: var(--cool);
+  .b-t {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
-  .ai-l {
+  .b-t strong {
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
   }
-
-  .langs {
-    display: flex;
-    gap: 6px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    margin: 0 calc(-1 * var(--card-pad));
-    padding: 2px var(--card-pad);
-  }
-  .langs::-webkit-scrollbar {
-    display: none;
-  }
-  .langs :global(.lang) {
-    flex: none;
-    display: inline-flex !important;
-    align-items: center;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
+  .b-t span {
     font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-    transition:
-      background var(--dur-ui) var(--ease-out),
-      color var(--dur-ui) var(--ease-out);
-  }
-  .langs :global(.lang.on) {
-    background: var(--cool);
-    color: var(--on-accent);
-  }
-  .fine {
-    margin: var(--sp-2) 0 0;
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-    text-align: center;
+    color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  /* send */
   textarea {
     display: block;
     width: 100%;
@@ -608,34 +761,18 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-
-  .pin {
-    color: var(--warn);
-    display: inline-grid;
+  .row {
+    display: flex;
+    gap: var(--sp-2);
+    margin-top: var(--sp-3);
   }
-  .now {
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 2px 8px;
-    border-radius: var(--r-pill);
-    white-space: nowrap;
+  .row.two > :global(*) {
+    flex: 1;
   }
   .empty-h {
     margin: 0 var(--sp-4);
     font-size: var(--fs-footnote);
     color: var(--label-3);
     text-align: center;
-  }
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  :global([data-motion='reduce']) .text.typing::after {
-    animation: none;
   }
 </style>

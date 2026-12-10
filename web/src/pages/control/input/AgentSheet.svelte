@@ -1,0 +1,567 @@
+<!--
+  "Do it on screen" — a small computer-use agent for the Input page. Takes a screenshot of the selected
+  monitor, asks the vision model (POST /ai/vision) for a plan of clicks / keys / text, then walks through it
+  one step at a time: each step is drawn on the screenshot ('Click at (1361, 756) on “Pause”') and only runs
+  when you tap "Run step". After every step it takes a fresh screenshot so you can see what happened.
+
+  <AgentSheet bind:open {link} {monitor} goal="Pause the music" autostart />
+-->
+<script lang="ts">
+  import { onDestroy, tick, untrack } from 'svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
+  import { haptic } from '$lib/core/haptics';
+  import type { Monitor } from '$lib/types/desktop';
+  import Chord from './Chord.svelte';
+  import { describe, planScreen, runStep, screenshot, type Plan, type Shot, type Step } from './plan';
+  import type { InputLink } from '../inputLink.svelte';
+
+  interface Props {
+    open: boolean;
+    link: InputLink | null;
+    monitor?: Monitor;
+    goal?: string;
+    /** start planning `goal` as soon as the sheet opens (deep link) */
+    autostart?: boolean;
+    canAi?: boolean;
+    canShot?: boolean;
+  }
+  let { open = $bindable(), link, monitor, goal: initial = '', autostart = false, canAi = true, canShot = true }: Props = $props();
+
+  const SUGGESTIONS = ['Pause the music', 'Open PR #128', 'Close Chrome', 'Accept the UAC prompt', 'Close the Steam popup'];
+
+  type Phase = 'idle' | 'looking' | 'confirm' | 'running' | 'done' | 'error';
+  let phase = $state<Phase>('idle');
+  let goal = $state('');
+  let asked = $state('');
+  let shot = $state<Shot | null>(null);
+  let thought = $state('');
+  let plan = $state<Plan | null>(null);
+  let index = $state(0);
+  let status = $state<('todo' | 'done' | 'skipped')[]>([]);
+  let error = $state('');
+  let refreshing = $state(false);
+  let ctl: AbortController | null = null;
+  let field = $state<HTMLInputElement>();
+
+  const real = $derived(monitor ? { width: monitor.width, height: monitor.height } : shot ? { width: shot.width, height: shot.height } : { width: 1920, height: 1080 });
+  const step = $derived<Step | null>(plan && index < plan.steps.length ? plan.steps[index] : null);
+  const ready = $derived(canAi && canShot);
+
+  function setShot(s: Shot | null) {
+    if (shot) URL.revokeObjectURL(shot.url);
+    shot = s;
+  }
+  function reset() {
+    ctl?.abort();
+    phase = 'idle';
+    plan = null;
+    thought = '';
+    error = '';
+    index = 0;
+    status = [];
+  }
+
+  async function start(q = goal) {
+    q = q.trim();
+    if (!q || !ready) return;
+    ctl?.abort();
+    const c = (ctl = new AbortController());
+    goal = q;
+    asked = q;
+    phase = 'looking';
+    plan = null;
+    thought = '';
+    error = '';
+    index = 0;
+    haptic('light');
+    field?.blur();
+    try {
+      const s = await screenshot(monitor?.index ?? link?.monitor ?? 0, c.signal);
+      if (c.signal.aborted) return URL.revokeObjectURL(s.url);
+      setShot(s);
+      const p = await planScreen(q, s, real, c.signal, (t) => (thought = t));
+      if (c.signal.aborted) return;
+      plan = p;
+      status = p.steps.map(() => 'todo');
+      phase = p.steps.length ? 'confirm' : 'done';
+      haptic(p.steps.length ? 'light' : 'warning');
+    } catch (e) {
+      if (c.signal.aborted) return;
+      error = (e as Error).message || 'Something went wrong.';
+      phase = 'error';
+      haptic('error');
+    }
+  }
+
+  async function refresh(c: AbortController) {
+    refreshing = true;
+    try {
+      const s = await screenshot(monitor?.index ?? link?.monitor ?? 0, c.signal);
+      if (c.signal.aborted) URL.revokeObjectURL(s.url);
+      else setShot(s);
+    } catch {
+      /* keep the old one */
+    }
+    refreshing = false;
+  }
+
+  async function advance(run: boolean) {
+    if (!plan || !step || !link) return;
+    const c = (ctl = new AbortController());
+    if (run) {
+      phase = 'running';
+      haptic('medium');
+      await runStep(link, step);
+      if (c.signal.aborted) return;
+      status[index] = 'done';
+    } else {
+      status[index] = 'skipped';
+      haptic('select');
+    }
+    index++;
+    const last = index >= plan.steps.length;
+    if (run) await new Promise((r) => setTimeout(r, step?.kind === 'wait' ? 0 : 650));
+    if (c.signal.aborted) return;
+    if (run) await refresh(c);
+    if (c.signal.aborted) return;
+    phase = last ? 'done' : 'confirm';
+    if (last) haptic('success');
+  }
+
+  $effect(() => {
+    if (!open) {
+      untrack(reset);
+      return;
+    }
+    untrack(() => {
+      goal = initial;
+      if (autostart && initial) void start(initial);
+      else void tick().then(() => !initial && field?.focus());
+    });
+  });
+  onDestroy(() => {
+    ctl?.abort();
+    setShot(null);
+  });
+
+  const at = (s: Step) => (s.kind === 'click' ? `(${Math.round(s.x * real.width)}, ${Math.round(s.y * real.height)})` : '');
+  const done = $derived(status.filter((s) => s === 'done').length);
+</script>
+
+<Sheet bind:open title="Do it on screen" subtitle={monitor ? monitor.name : undefined} detents={['large']} footer={ready && phase !== 'idle' ? foot : undefined}>
+  {#snippet leading()}
+    <span class="badge" aria-hidden="true"><Icon name="wand" size={16} /></span>
+  {/snippet}
+
+  <div class="body">
+    {#if !ready}
+      <div class="note">
+        <Icon name="info" size={20} />
+        <p>{!canAi ? 'Gemini isn’t set up on this PC.' : 'This agent can’t capture the screen.'} The on-screen agent needs both a screenshot and the vision model.</p>
+      </div>
+    {:else}
+      <form
+        class="ask"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void start();
+        }}
+      >
+        <Icon name="sparkle" size={18} />
+        <input
+          bind:this={field}
+          bind:value={goal}
+          placeholder="What should happen on screen?"
+          aria-label="Goal"
+          enterkeyhint="go"
+          autocomplete="off"
+          disabled={phase === 'looking' || phase === 'running'}
+        />
+        {#if goal.trim() && phase !== 'looking' && phase !== 'running'}
+          <button class="go" type="submit" aria-label="Look at the screen and plan">
+            <Icon name="arrow-up" size={18} />
+          </button>
+        {/if}
+      </form>
+
+      {#if phase === 'idle'}
+        <div class="chips" role="group" aria-label="Suggestions">
+          {#each SUGGESTIONS as s (s)}
+            <Pressable class="chip" haptic="select" onclick={() => start(s)}>{s}</Pressable>
+          {/each}
+        </div>
+        <p class="fine">Gemini looks at a screenshot of {monitor?.name ?? 'your PC'} and proposes clicks and keys. Every step waits for your OK.</p>
+      {:else}
+        <figure class="shot" style:aspect-ratio={shot ? `${shot.width} / ${shot.height}` : `${real.width} / ${real.height}`}>
+          {#if shot}
+            <img src={shot.url} alt="Screenshot of {monitor?.name ?? 'the PC'}" />
+          {/if}
+          {#if phase === 'looking'}
+            <div class="scan" aria-hidden="true"></div>
+          {/if}
+          {#if refreshing}
+            <span class="fresh"><Spinner size={12} /> Updating</span>
+          {/if}
+          {#if step?.kind === 'click' && (phase === 'confirm' || phase === 'running')}
+            <div class="mark" style:left="{step.x * 100}%" style:top="{step.y * 100}%" aria-hidden="true">
+              <i></i>
+              {#if step.target}<span class:below={step.y < 0.18} class:left={step.x > 0.8} class:right={step.x < 0.2}>{step.target}</span>{/if}
+            </div>
+          {/if}
+        </figure>
+
+        {#if phase === 'looking'}
+          <div class="thinking" role="status">
+            <Spinner size={18} />
+            <p>{thought || (shot ? 'Looking at the screen…' : 'Taking a screenshot…')}</p>
+          </div>
+        {:else if phase === 'error'}
+          <div class="note bad" role="alert">
+            <Icon name="warning" size={20} />
+            <p>{error}</p>
+          </div>
+        {:else if plan}
+          {#if thought || plan.summary}
+            <p class="thought">{thought || plan.summary}</p>
+          {/if}
+          {#if plan.steps.length}
+            <ol class="steps" aria-label="Plan">
+              {#each plan.steps as s, i (i)}
+                <li class={status[i]} class:now={i === index && phase !== 'done'}>
+                  <span class="n" aria-hidden="true">
+                    {#if status[i] === 'done'}<Icon name="check" size={12} />{:else if status[i] === 'skipped'}<Icon name="minus" size={12} />{:else}{i + 1}{/if}
+                  </span>
+                  <span class="what">
+                    {#if s.kind === 'key'}
+                      <span class="verb">Press</span>
+                      <Chord key={s.key} modifiers={s.modifiers} size="sm" />
+                    {:else if s.kind === 'click'}
+                      <span class="verb">{describe(s).replace(/ at .*$/, '')}</span>
+                      <span class="metric">{at(s)}</span>
+                    {:else}
+                      <span class="verb">{describe(s)}</span>
+                    {/if}
+                    {#if s.note}<span class="sub">{s.note}</span>{/if}
+                  </span>
+                </li>
+              {/each}
+            </ol>
+          {:else}
+            <div class="note">
+              <Icon name="shield" size={20} />
+              <p>Nothing to do — Gemini didn’t find a safe way to do that from here.</p>
+            </div>
+          {/if}
+          {#if phase === 'done' && plan.steps.length}
+            <p class="fine" role="status">{done === plan.steps.length ? 'All steps sent.' : `${done} of ${plan.steps.length} steps sent.`} The screenshot above is fresh — check it worked.</p>
+          {/if}
+        {/if}
+      {/if}
+    {/if}
+  </div>
+
+</Sheet>
+
+{#snippet foot()}
+  <div class="actions">
+    {#if phase === 'confirm' || phase === 'running'}
+      <Button variant="gray" full label="Skip step" disabled={phase === 'running'} onclick={() => advance(false)}>Skip</Button>
+      <Button variant="filled" full icon={step?.kind === 'click' ? 'cursor' : 'keyboard'} label={step ? describe(step, real) : 'Run step'} loading={phase === 'running'} disabled={!link} onclick={() => advance(true)}>
+        Run step {index + 1}
+      </Button>
+    {:else if phase === 'looking'}
+      <Button variant="gray" full label="Stop" onclick={reset}>Stop</Button>
+    {:else}
+      <Button variant="gray" full label="New task" onclick={() => (reset(), (goal = ''), tick().then(() => field?.focus()))}>New task</Button>
+      {#if phase === 'error'}
+        <Button variant="filled" full icon="refresh" label="Try again" onclick={() => start(asked)}>Try again</Button>
+      {:else}
+        <Button variant="filled" full label="Done" onclick={() => (open = false)}>Done</Button>
+      {/if}
+    {/if}
+  </div>
+  {#if step && (phase === 'confirm' || phase === 'running')}
+    <p class="next" aria-live="polite">{describe(step, real)}</p>
+  {/if}
+{/snippet}
+
+<style>
+  .badge {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding-bottom: var(--sp-4);
+  }
+  .ask {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 52px;
+    padding: 0 6px 0 var(--sp-4);
+    border-radius: var(--r-control);
+    background: var(--surface);
+    color: var(--accent);
+  }
+  .ask input {
+    flex: 1;
+    min-width: 0;
+    height: 44px;
+    border: 0;
+    outline: none;
+    background: none;
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-body);
+  }
+  .ask input::placeholder {
+    color: var(--label-3);
+  }
+  .go {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+    flex: none;
+    transform: scale(0.82);
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+  .chips :global(.chip) {
+    display: inline-flex !important;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium);
+  }
+  .fine {
+    margin: 0 var(--sp-1);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    line-height: 1.45;
+  }
+  .shot {
+    position: relative;
+    margin: 0;
+    border-radius: var(--r-card);
+    overflow: hidden;
+    background: #0b0c0e;
+    box-shadow: inset 0 0 0 0.5px var(--separator);
+  }
+  .shot img {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .scan {
+    position: absolute;
+    inset: 0;
+    background: var(--accent);
+    opacity: 0;
+    animation: scan 1.4s var(--ease-in-out) infinite alternate;
+  }
+  @keyframes scan {
+    to {
+      opacity: 0.16;
+    }
+  }
+  .fresh {
+    position: absolute;
+    top: var(--sp-2);
+    right: var(--sp-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.6);
+    color: #fff;
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+  }
+  .mark {
+    position: absolute;
+    width: 0;
+    height: 0;
+  }
+  .mark i {
+    position: absolute;
+    left: -16px;
+    top: -16px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 2.5px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    box-shadow: 0 0 0 3px rgb(255 255 255 / 0.85);
+    animation: ring 1.2s var(--ease-out) infinite;
+  }
+  @keyframes ring {
+    0% {
+      transform: scale(0.85);
+    }
+    50% {
+      transform: scale(1.08);
+    }
+    100% {
+      transform: scale(0.85);
+    }
+  }
+  .mark span {
+    position: absolute;
+    bottom: 22px;
+    left: 0;
+    translate: -50% 0;
+    padding: 4px 10px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+  }
+  .mark span.below {
+    bottom: auto;
+    top: 22px;
+  }
+  .mark span.left {
+    translate: -100% 0;
+  }
+  .mark span.right {
+    translate: 0 0;
+  }
+  .thinking,
+  .note {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-3);
+    padding: var(--sp-4);
+    border-radius: var(--r-card);
+    background: var(--surface);
+    color: var(--label-2);
+  }
+  .note :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+  .note.bad :global(svg) {
+    color: var(--warn);
+  }
+  .thinking p,
+  .note p {
+    margin: 0;
+    font-size: var(--fs-subhead);
+    line-height: 1.45;
+    color: var(--label);
+  }
+  .thought {
+    margin: 0 var(--sp-1);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.45;
+  }
+  .steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .steps li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: var(--sp-2) var(--sp-4);
+    transition: background var(--dur-ui) var(--ease-out);
+  }
+  .steps li + li {
+    box-shadow: inset 0 0.5px 0 var(--separator);
+  }
+  .steps li.now {
+    background: var(--accent-soft);
+  }
+  .steps li.skipped .what {
+    opacity: 0.5;
+  }
+  .n {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    flex: none;
+  }
+  .steps li.now .n,
+  .steps li.done .n {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .what {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px var(--sp-2);
+    min-width: 0;
+  }
+  .verb {
+    font-size: var(--fs-subhead);
+    color: var(--label);
+  }
+  .what .metric {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .sub {
+    flex-basis: 100%;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-2);
+  }
+  .next {
+    margin: var(--sp-2) 0 0;
+    text-align: center;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  :global([data-motion='reduce']) .scan,
+  :global([data-motion='reduce']) .mark i {
+    animation: none;
+  }
+  :global([data-motion='reduce']) .scan {
+    opacity: 0.12;
+  }
+</style>

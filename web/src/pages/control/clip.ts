@@ -1,43 +1,135 @@
-// Local clipboard history (the agent has no history endpoint): last 30 text items, newest first.
+// Clipboard history: per-phone entries (things sent from this phone, AI results, pins) kept in
+// localStorage, merged with the PC's own history (GET /clipboard/history, in memory on the agent).
+// Pins and "deleted" PC rows are local (the agent has no per-entry DELETE).
+
+import type { ClipboardHistoryEntry } from '$lib/types/desktop';
+
+export type Source = 'pc' | 'phone' | 'ai';
 
 export interface ClipEntry {
   id: string;
   text: string;
-  source: 'pc' | 'phone' | 'ai';
+  source: Source;
   at: number;
   pinned?: boolean;
 }
 
-const KEY = 'ao.clipboard.history';
-const MAX = 30;
-
-export function loadHistory(): ClipEntry[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? '[]') as ClipEntry[];
-    return Array.isArray(v) ? v.filter((e) => typeof e?.text === 'string') : [];
-  } catch {
-    return [];
-  }
+/** One row of the merged Recent list. */
+export interface Row {
+  key: string;
+  kind: 'text' | 'image';
+  text: string;
+  source: Source;
+  at: number;
+  pinned: boolean;
+  /** id in the PC's history (restorable with POST /clipboard/history/{id}/copy) */
+  pcId?: string;
+  /** PC-history key used to hide it locally */
+  pcKey?: string;
+  local?: ClipEntry;
+  chars?: number;
+  width?: number;
+  height?: number;
 }
 
-export function saveHistory(list: ClipEntry[]) {
+const KEY = 'ao.clipboard.history';
+const HIDDEN_KEY = 'ao.clipboard.hidden';
+const LANG_KEY = 'ao.clipboard.lang';
+const MAX = 40;
+
+function read<T>(k: string, fallback: T): T {
   try {
-    localStorage.setItem(KEY, JSON.stringify(list.slice(0, MAX)));
+    const v = JSON.parse(localStorage.getItem(k) ?? 'null');
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function write(k: string, v: unknown) {
+  try {
+    localStorage.setItem(k, JSON.stringify(v));
   } catch {
     /* quota / private mode */
   }
 }
 
+export function loadHistory(): ClipEntry[] {
+  const v = read<ClipEntry[]>(KEY, []);
+  return Array.isArray(v) ? v.filter((e) => typeof e?.text === 'string' && e.id) : [];
+}
+export function saveHistory(list: ClipEntry[]) {
+  // pinned entries never fall off the end
+  const pinned = list.filter((e) => e.pinned);
+  const rest = list.filter((e) => !e.pinned).slice(0, Math.max(0, MAX - pinned.length));
+  write(KEY, [...pinned, ...rest]);
+}
+
+export const loadHidden = (): string[] => {
+  const v = read<string[]>(HIDDEN_KEY, []);
+  return Array.isArray(v) ? v : [];
+};
+export const saveHidden = (v: string[]) => write(HIDDEN_KEY, v.slice(-200));
+
+/** Last-used translation language (the default next time). */
+export const loadLang = () => {
+  try {
+    return localStorage.getItem(LANG_KEY) || 'Spanish';
+  } catch {
+    return 'Spanish';
+  }
+};
+export const saveLang = (l: string) => {
+  try {
+    localStorage.setItem(LANG_KEY, l);
+  } catch {
+    /* private mode */
+  }
+};
+
+const norm = (t: string) => t.trim().replace(/\s+/g, ' ');
+const uid = () => Math.random().toString(36).slice(2, 10);
+
 /** Adds (or bumps) an entry; identical text moves to the top instead of duplicating. */
-export function remember(list: ClipEntry[], text: string, source: ClipEntry['source']): ClipEntry[] {
-  const t = text.trim();
+export function remember(list: ClipEntry[], text: string, source: Source): ClipEntry[] {
+  const t = norm(text);
   if (!t) return list;
-  const old = list.find((e) => e.text.trim() === t);
+  const old = list.find((e) => norm(e.text) === t);
   const rest = list.filter((e) => e !== old);
-  const entry: ClipEntry = { id: old?.id ?? Math.random().toString(36).slice(2, 10), text, source: old?.source === 'ai' ? 'ai' : source, at: Date.now(), pinned: old?.pinned };
-  const pinned = rest.filter((e) => e.pinned);
-  const others = rest.filter((e) => !e.pinned);
-  return entry.pinned ? [entry, ...pinned, ...others].slice(0, MAX) : [...pinned, entry, ...others].slice(0, MAX);
+  const entry: ClipEntry = { id: old?.id ?? uid(), text, source: old?.source === 'ai' ? 'ai' : source, at: Date.now(), pinned: old?.pinned };
+  return [entry, ...rest];
+}
+
+export const pcKeyOf = (e: ClipboardHistoryEntry) => `${e.kind}:${e.ts}:${e.kind === 'text' ? norm(e.text ?? '').slice(0, 64) : `${e.width}x${e.height}`}`;
+
+/** Merge local entries with the PC's history: one row per distinct text, pinned first, newest first. */
+export function merge(local: ClipEntry[], pc: ClipboardHistoryEntry[], hidden: Set<string>): Row[] {
+  const rows: Row[] = [];
+  const byText = new Map<string, Row>();
+  for (const e of local) {
+    const r: Row = { key: `l:${e.id}`, kind: 'text', text: e.text, source: e.source, at: e.at, pinned: !!e.pinned, local: e, chars: e.text.length };
+    rows.push(r);
+    byText.set(norm(e.text), r);
+  }
+  for (const e of pc) {
+    const pcKey = pcKeyOf(e);
+    if (hidden.has(pcKey)) continue;
+    if (e.kind === 'text') {
+      const t = e.text ?? '';
+      const same = byText.get(norm(t));
+      if (same) {
+        same.pcId = String(e.id);
+        same.pcKey = pcKey;
+        same.at = Math.max(same.at, e.ts);
+        continue;
+      }
+      const r: Row = { key: `p:${pcKey}`, kind: 'text', text: t, source: 'pc', at: e.ts, pinned: false, pcId: String(e.id), pcKey, chars: e.chars ?? t.length };
+      rows.push(r);
+      byText.set(norm(t), r);
+    } else {
+      rows.push({ key: `p:${pcKey}`, kind: 'image', text: '', source: 'pc', at: e.ts, pinned: false, pcId: String(e.id), pcKey, width: e.width, height: e.height });
+    }
+  }
+  return rows.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.at - a.at);
 }
 
 export function firstLine(text: string, max = 80): string {
@@ -46,26 +138,22 @@ export function firstLine(text: string, max = 80): string {
   return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
-export function stats(text: string): string {
+export function stats(text: string, total?: number): string {
   const words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const lines = text.split(/\r?\n/).length;
-  const parts = [`${words.toLocaleString()} word${words === 1 ? '' : 's'}`, `${text.length.toLocaleString()} characters`];
+  const chars = total ?? text.length;
+  const parts = [`${words.toLocaleString()} word${words === 1 ? '' : 's'}`, `${chars.toLocaleString()} characters`];
   if (lines > 1) parts.push(`${lines} lines`);
   return parts.join(' · ');
 }
 
-export type AiKind = 'cleanup' | 'translate' | 'summarize';
+export const LANGS = ['English', 'Spanish', 'French', 'German', 'Italian', 'Portuguese', 'Japanese', 'Chinese', 'Korean'];
 
-export const AI_KINDS: { id: AiKind; label: string; verb: string; icon: import('$lib/ui/icons').IconName; blurb: string }[] = [
-  { id: 'cleanup', label: 'Clean Up', verb: 'Cleaning up', icon: 'wand', blurb: 'Fix spelling, spacing and punctuation' },
-  { id: 'translate', label: 'Translate', verb: 'Translating', icon: 'text', blurb: 'Into another language' },
-  { id: 'summarize', label: 'Summarize', verb: 'Summarizing', icon: 'sparkle', blurb: 'The key points, briefly' },
-];
-
-export const LANGS = ['English', 'Spanish', 'French', 'German', 'Portuguese', 'Japanese', 'Chinese', 'Korean'];
-
-export const PROMPTS: Record<AiKind, (lang: string) => string> = {
-  cleanup: () => 'Clean up this text: fix spelling, grammar, spacing and punctuation, keep the meaning, tone and structure. Reply with only the cleaned text.',
-  translate: (lang) => `Translate this text into ${lang}. Keep formatting and line breaks. Reply with only the translation.`,
-  summarize: () => 'Summarize this text in a few short bullet points. Reply with only the summary.',
-};
+/** Read a File / Blob as a data URL. */
+export const dataUrl = (b: Blob) =>
+  new Promise<string>((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result));
+    r.onerror = () => rej(r.error);
+    r.readAsDataURL(b);
+  });

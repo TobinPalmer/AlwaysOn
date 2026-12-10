@@ -175,6 +175,15 @@ export class InputLink {
     }
   }
 
+  get monitor() {
+    return this.#monitor;
+  }
+
+  /** Hold / release a key (pinch-zoom holds Ctrl while wheeling). */
+  hold(key: string, down: boolean) {
+    this.send({ type: 'key', key, action: down ? 'down' : 'up' });
+  }
+
   setMonitor(index: number) {
     this.#monitor = index;
     if (!this.#raw({ type: 'monitor', index })) this.connect();
@@ -217,20 +226,49 @@ export interface Shortcut {
   repeat?: boolean;
 }
 
-export const SHORTCUT_GROUPS: { id: string; label: string; keys: Shortcut[] }[] = [
+export type GroupId = 'keys' | 'num' | 'edit' | 'win' | 'media';
+
+/** F1–F12, shown as a scrolling strip above the navigation keys. */
+export const FKEYS: Shortcut[] = Array.from({ length: 12 }, (_, i) => ({ id: `f${i + 1}`, label: `F${i + 1}`, glyph: `F${i + 1}`, key: `f${i + 1}` }));
+
+export const SHORTCUT_GROUPS: { id: GroupId; label: string; keys: Shortcut[] }[] = [
   {
-    id: 'nav',
+    id: 'keys',
     label: 'Keys',
     keys: [
-      { id: 'esc', label: 'Escape', glyph: 'esc', key: 'escape' },
+      { id: 'esc', label: 'Escape', glyph: 'esc', key: 'esc' },
       { id: 'up', label: 'Up', icon: 'chevron-up', key: 'up', repeat: true },
       { id: 'tab', label: 'Tab', glyph: 'tab', key: 'tab' },
       { id: 'left', label: 'Left', icon: 'chevron-left', key: 'left', repeat: true },
       { id: 'down', label: 'Down', icon: 'chevron-down', key: 'down', repeat: true },
       { id: 'right', label: 'Right', icon: 'chevron-right', key: 'right', repeat: true },
-      { id: 'bksp', label: 'Backspace', glyph: '⌫', key: 'backspace', repeat: true },
+      { id: 'bksp', label: 'Backspace', icon: 'backspace', key: 'backspace', repeat: true },
       { id: 'del', label: 'Delete', glyph: 'del', key: 'delete', repeat: true },
       { id: 'enter', label: 'Enter', glyph: '↵', key: 'enter' },
+    ],
+  },
+  {
+    // The agent has no numpad virtual keys yet (backend gap), so digits and operators are typed as
+    // characters — identical for text fields, spreadsheets and calculators.
+    id: 'num',
+    label: 'Numpad',
+    keys: [
+      { id: 'n7', label: '7', glyph: '7', key: '7' },
+      { id: 'n8', label: '8', glyph: '8', key: '8' },
+      { id: 'n9', label: '9', glyph: '9', key: '9' },
+      { id: 'ndiv', label: 'Divide', glyph: '÷', key: '/' },
+      { id: 'n4', label: '4', glyph: '4', key: '4' },
+      { id: 'n5', label: '5', glyph: '5', key: '5' },
+      { id: 'n6', label: '6', glyph: '6', key: '6' },
+      { id: 'nmul', label: 'Multiply', glyph: '×', key: '*' },
+      { id: 'n1', label: '1', glyph: '1', key: '1' },
+      { id: 'n2', label: '2', glyph: '2', key: '2' },
+      { id: 'n3', label: '3', glyph: '3', key: '3' },
+      { id: 'nsub', label: 'Minus', glyph: '−', key: '-' },
+      { id: 'n0', label: '0', glyph: '0', key: '0' },
+      { id: 'ndot', label: 'Decimal point', glyph: '.', key: '.' },
+      { id: 'nent', label: 'Enter', glyph: '↵', key: 'enter' },
+      { id: 'nadd', label: 'Plus', glyph: '+', key: '+' },
     ],
   },
   {
@@ -241,7 +279,7 @@ export const SHORTCUT_GROUPS: { id: string; label: string; keys: Shortcut[] }[] 
       { id: 'paste', label: 'Paste', icon: 'clipboard', key: 'v', modifiers: ['ctrl'] },
       { id: 'cut', label: 'Cut', glyph: '✂', key: 'x', modifiers: ['ctrl'] },
       { id: 'undo', label: 'Undo', icon: 'history', key: 'z', modifiers: ['ctrl'] },
-      { id: 'all', label: 'Select All', glyph: 'A', key: 'a', modifiers: ['ctrl'] },
+      { id: 'all', label: 'Select All', icon: 'text', key: 'a', modifiers: ['ctrl'] },
       { id: 'find', label: 'Find', icon: 'search', key: 'f', modifiers: ['ctrl'] },
     ],
   },
@@ -261,15 +299,21 @@ export const SHORTCUT_GROUPS: { id: string; label: string; keys: Shortcut[] }[] 
     id: 'media',
     label: 'Media',
     keys: [
-      { id: 'voldown', label: 'Volume Down', icon: 'minus', key: 'volumedown', repeat: true },
-      { id: 'mute', label: 'Mute', icon: 'volume-mute', key: 'volumemute' },
-      { id: 'volup', label: 'Volume Up', icon: 'plus', key: 'volumeup', repeat: true },
       { id: 'prev', label: 'Previous', icon: 'previous', key: 'prev' },
       { id: 'play', label: 'Play/Pause', icon: 'play', key: 'playpause' },
       { id: 'next', label: 'Next', icon: 'next', key: 'next' },
     ],
   },
 ];
+
+/** System gestures on the pad (3/4 fingers) → Windows shortcuts, with the HUD label shown. */
+export const GESTURES = {
+  up: { label: 'Task View', icon: 'apps', key: 'tab', modifiers: ['win'] },
+  down: { label: 'Show Desktop', icon: 'screen', key: 'd', modifiers: ['win'] },
+  left: { label: 'Next Desktop', icon: 'chevron-right', key: 'right', modifiers: ['ctrl', 'win'] },
+  right: { label: 'Previous Desktop', icon: 'chevron-left', key: 'left', modifiers: ['ctrl', 'win'] },
+  tap4: { label: 'Quick Settings', icon: 'sliders', key: 'a', modifiers: ['win'] },
+} satisfies Record<string, { label: string; icon: IconName; key: string; modifiers: Mod[] }>;
 
 /** Minimal edit script between two strings: delete `del` chars from the end of the common prefix, then insert. */
 export function diffText(prev: string, next: string): { del: number; ins: string } {
@@ -286,12 +330,14 @@ export interface InputPrefs {
   natural: boolean;
   tapToClick: boolean;
   mode: 'trackpad' | 'direct';
+  /** three/four-finger swipes and taps send Windows shortcuts */
+  gestures: boolean;
 }
 
 const PREFS_KEY = 'ao.input.prefs';
 
 export function loadPrefs(): InputPrefs {
-  const d: InputPrefs = { speed: 0.5, natural: true, tapToClick: true, mode: 'trackpad' };
+  const d: InputPrefs = { speed: 0.5, natural: true, tapToClick: true, mode: 'trackpad', gestures: true };
   try {
     return { ...d, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<InputPrefs>) };
   } catch {

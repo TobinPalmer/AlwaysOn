@@ -1,4 +1,9 @@
-<!-- A keyboard key cap: fires on press (not release) for low latency, auto-repeats while held when `repeat`. -->
+<!--
+  A keyboard key cap for the Input page: fires on press (not release) for low latency, auto-repeats while
+  held when `repeat`, and shows a pressed fill + haptic tick. `compact` = 44 pt tall row keys (F-row, numpad).
+
+  <KeyCap label="Copy" icon="copy" onpress={() => …} />   <KeyCap label="F5" glyph="F5" compact caption={false} … />
+-->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import type { IconName } from '$lib/ui/icons';
@@ -11,10 +16,12 @@
     repeat?: boolean;
     /** show the label under the glyph */
     caption?: boolean;
+    /** 44 pt tall, smaller glyph (F-row, numpad) */
+    compact?: boolean;
     disabled?: boolean;
     onpress: () => void;
   }
-  let { label, glyph, icon, repeat = false, caption = true, disabled = false, onpress }: Props = $props();
+  let { label, glyph, icon, repeat = false, caption = true, compact = false, disabled = false, onpress }: Props = $props();
 
   let down = $state(false);
   let delay: ReturnType<typeof setTimeout> | undefined;
@@ -47,6 +54,7 @@
   class="cap"
   class:down
   class:bare={!caption}
+  class:compact
   aria-label={label}
   {disabled}
   onpointerdown={start}
@@ -59,7 +67,7 @@
   }}
 >
   <span class="g" aria-hidden="true">
-    {#if icon}<Icon name={icon} size={20} />{:else}{glyph}{/if}
+    {#if icon}<Icon name={icon} size={compact ? 18 : 20} />{:else}{glyph}{/if}
   </span>
   {#if caption}<span class="l">{label}</span>{/if}
 </button>
@@ -93,9 +101,20 @@
   .cap.bare {
     min-height: 48px;
   }
+  .cap.compact {
+    min-height: 44px;
+    padding: 4px 2px;
+  }
+  .cap.compact .g {
+    font-size: var(--fs-subhead);
+  }
   .cap.down {
     transform: scale(0.94);
-    background: var(--fill-2);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .cap.down .l {
+    color: var(--accent);
   }
   .cap:disabled {
     opacity: 0.4;
