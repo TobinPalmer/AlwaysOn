@@ -174,6 +174,18 @@ async fn get_snapshot(State(ctx): State<Ctx>, headers: HeaderMap, RawQuery(raw):
 
 pub fn start(ctx: &Ctx) {
     ctx.set_cap("camera", false);
+    // Same privacy path as GET /camera/snapshot: toast, timeline, LED on while capturing.
+    ctx.actions().register(
+        ao_core::actions::spec("camera.snapshot", "Take a photo with the computer's camera (shows camera light + toast)")
+            .args(json!({ "device": "optional camera index/name" })),
+        |c, a: Value| async move {
+            let q = CamQuery { device: a.get("device").and_then(|x| x.as_str()).map(String::from), w: Some(1280), h: Some(720), ..Default::default() };
+            let jpg = snapshot(&c, Req::from(&q), "AlwaysOn AI").await?;
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+            Ok(json!({ "image": format!("data:image/jpeg;base64,{b64}") }))
+        },
+    );
     if cfg!(windows) {
         let c = ctx.clone();
         tokio::spawn(async move {
