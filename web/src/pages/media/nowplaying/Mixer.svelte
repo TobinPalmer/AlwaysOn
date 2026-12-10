@@ -77,13 +77,6 @@
   const own = (e: Event) => e.stopPropagation();
   /** where the app actually plays: its own route, else the system default */
   const playsOn = (s: Session) => routedTo(s) ?? defDev;
-  let addMenu = $state<ReturnType<typeof ContextMenu>>();
-  /** "+": make a new profile, or save the current mix into an existing one */
-  const addItems = $derived<MenuEntry[]>([
-    { label: 'New Profile from Current Mix…', icon: 'plus', run: () => openSheet(null) },
-    { separator: true, label: 'Save Current Mix As' },
-    ...list.map((p) => ({ label: p.label, icon: p.icon, run: () => saveCurrent(p) })),
-  ]);
 
   // ---------------------------------------------------------------- rows
   const sendSession = coalesce((id: string, body: Record<string, unknown>) => api.post('/audio/session', { id, ...body }), 120);
@@ -113,6 +106,13 @@
   const gameId = $derived(game?.session.id ?? null);
   const list = $derived(profiles.all);
   const activeP = $derived(list.find((p) => isActive(p, sessions, gameId)) ?? null);
+  let addMenu = $state<ReturnType<typeof ContextMenu>>();
+  /** "+": make a new profile, or save the current mix into an existing one */
+  const addItems = $derived<MenuEntry[]>([
+    { label: 'New Profile from Current Mix…', icon: 'plus', run: () => openSheet(null) },
+    { separator: true, label: 'Save Current Mix As' },
+    ...list.map((p) => ({ label: p.label, icon: p.icon, run: () => saveCurrent(p) })),
+  ]);
 
   const sessionsPatch = (fn: (y: Session) => Session) => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => fn(y as Session)) }));
 
