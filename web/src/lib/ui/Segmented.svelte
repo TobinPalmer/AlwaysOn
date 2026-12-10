@@ -2,7 +2,7 @@
   Segmented control with a sliding thumb.
   <Segmented bind:value options={[{ value: 'day', label: 'Day' }, ...]} />
 -->
-<script lang="ts" generics="T extends string">
+<script lang="ts" generics="T extends string | number">
   import { haptic } from '$lib/core/haptics';
   import Pressable from './Pressable.svelte';
   import Icon from './Icon.svelte';
