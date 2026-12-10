@@ -102,6 +102,8 @@ pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/bluetooth", get(h_get))
         .route("/bluetooth/refresh", post(h_refresh))
+        .route("/bluetooth/connect", post(h_connect))
+        .route("/bluetooth/disconnect", post(h_disconnect))
         .route("/airpods", get(h_airpods))
 }
 
@@ -115,6 +117,38 @@ async fn h_refresh(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     refresh_airpods(&ctx);
     Ok(Json(refresh_devices(&ctx).await?))
 }
+#[derive(serde::Deserialize)]
+struct AddrBody {
+    address: String,
+}
+
+/// Connect or disconnect a paired device, then refresh the list → `{ok, device}`.
+pub async fn connect(ctx: &Ctx, address: &str, on: bool) -> ApiResult<Value> {
+    let addr = address.trim().to_uppercase();
+    let list = match ctx.hub().latest("bluetooth") {
+        Some(v) => (*v).clone(),
+        None => refresh_devices(ctx).await?,
+    };
+    let find = |v: &Value| v["devices"].as_array().and_then(|a| a.iter().find(|d| d["address"].as_str() == Some(addr.as_str())).cloned());
+    let Some(dev) = find(&list) else { return Err(ApiError::NotFound("Device not found".into())) };
+    platform::bt_connect(&addr, on).await?;
+    let name = dev["name"].as_str().unwrap_or("Bluetooth device").to_string();
+    ctx.timeline().info("bluetooth", format!("{name} {}", if on { "connected" } else { "disconnected" }));
+    refresh_airpods(ctx);
+    let fresh = refresh_devices(ctx).await.unwrap_or(list);
+    let mut device = find(&fresh).unwrap_or(dev);
+    // BlueZ can lag a moment behind the command's success; report the requested state.
+    device["connected"] = json!(on);
+    Ok(json!({"ok": true, "device": device}))
+}
+
+async fn h_connect(State(ctx): State<Ctx>, Json(b): Json<AddrBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(connect(&ctx, &b.address, true).await?))
+}
+async fn h_disconnect(State(ctx): State<Ctx>, Json(b): Json<AddrBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(connect(&ctx, &b.address, false).await?))
+}
+
 async fn h_airpods(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     refresh_airpods(&ctx).map(Json).ok_or_else(|| ApiError::unsupported("AirPods helper not available"))
 }
@@ -123,10 +157,35 @@ pub fn start(ctx: &Ctx) {
     let c: BluetoothConfig = ctx.module_config("bluetooth");
     let supported = c.enabled && cfg!(any(windows, target_os = "linux"));
     ctx.set_cap("bluetooth", supported);
+    ctx.set_cap("bluetooth_connect", supported && platform::bt_can_connect());
     let helper = helper_path(&c);
     ctx.set_cap("airpods", c.enabled && (helper.is_some() || platform::airpods_status().is_some()));
     if !supported {
         return;
+    }
+    if platform::bt_can_connect() {
+        ctx.actions().register(
+            spec("bluetooth.connect", "Connect or disconnect a paired Bluetooth device").args(json!({"address": "device address from the bluetooth topic", "name": "or part of the device name", "connected": "bool (default true)"})),
+            |ctx, a: Value| async move {
+                let on = a["connected"].as_bool().unwrap_or(true);
+                let addr = match a["address"].as_str() {
+                    Some(x) => x.to_string(),
+                    None => {
+                        let q = a["name"].as_str().ok_or_else(|| ApiError::bad("address or name required"))?.to_lowercase();
+                        let list = match ctx.hub().latest("bluetooth") {
+                            Some(v) => (*v).clone(),
+                            None => refresh_devices(&ctx).await?,
+                        };
+                        list["devices"]
+                            .as_array()
+                            .and_then(|d| d.iter().find(|d| d["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&q))))
+                            .and_then(|d| d["address"].as_str().map(String::from))
+                            .ok_or_else(|| ApiError::NotFound("Device not found".into()))?
+                    }
+                };
+                connect(&ctx, &addr, on).await
+            },
+        );
     }
     ctx.actions().register(spec("bluetooth.refresh", "Refresh Bluetooth devices and AirPods battery"), |ctx, _| async move {
         refresh_airpods(&ctx);

@@ -192,7 +192,7 @@ Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`,
 
 ## Extras (`ao-extras`)
 
-Caps: `weather`, `calendar`, `usage`, `vpn`, `bluetooth`, `airpods`, `automations`, `shortcuts`, `shell`.
+Caps: `weather`, `calendar`, `usage`, `vpn`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `shortcuts`, `shell`.
 TS types: `web/src/lib/types/extras.ts`.
 
 ### Weather — topic `weather` (15 min)
@@ -241,8 +241,11 @@ Devices from PnP (`BTHENUM`/`BTHLE` nodes grouped by address; connected = DEVPKE
 or `bluetoothctl` on Linux. AirPods from the Zebar AirPods helper's `%LOCALAPPDATA%\ZebarAirPods\status.json`
 (the helper is started hidden if not running and `start_airpods_helper = true`).
 `GET /bluetooth` → `{devices:[{address,name,connected,battery,kind:"classic"|"le"}], airpods, updated_ms}`,
-`POST /bluetooth/refresh`, `GET /airpods` → `{connected, name?, left?:{percent,charging}, right?, case?, min_percent?, stale?}`.
-Action `bluetooth.refresh`. Low-battery timeline/alert below `low_battery_pct` (15).
+`POST /bluetooth/refresh` (re-reads devices + AirPods, returns the same shape as `GET /bluetooth`),
+`POST /bluetooth/connect` / `POST /bluetooth/disconnect` `{address}` → `{ok, device}` (404 `Device not found`, 409 with
+the BlueZ reason on failure; cap `bluetooth_connect`, Linux/bluetoothctl only: Windows has no public API to reconnect a paired
+device, so it reports Unsupported), `GET /airpods` → `{connected, name?, left?:{percent,charging}, right?, case?, min_percent?, stale?}`.
+Actions `bluetooth.refresh`, `bluetooth.connect {address|name, connected?=true}` (when `bluetooth_connect`). Low-battery timeline/alert below `low_battery_pct` (15).
 Config `[bluetooth]`: `interval_s`, `airpods_interval_s`, `start_airpods_helper = true`, `airpods_helper` (path), `low_battery_pct`.
 
 ### Action steps (shared by automations and shortcuts)

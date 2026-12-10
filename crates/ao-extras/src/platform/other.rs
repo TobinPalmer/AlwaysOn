@@ -18,6 +18,12 @@ pub async fn vpn_open_app() -> Result<Value, ApiError> {
 pub async fn bt_nodes() -> Result<Vec<BtNode>, ApiError> {
     Err(ApiError::unsupported("Bluetooth is not implemented on this OS"))
 }
+pub fn bt_can_connect() -> bool {
+    false
+}
+pub async fn bt_connect(_address: &str, _on: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("Bluetooth connect is not implemented on this OS"))
+}
 pub fn airpods_status() -> Option<Value> {
     None
 }

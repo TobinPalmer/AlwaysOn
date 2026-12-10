@@ -74,6 +74,25 @@ pub async fn bt_nodes() -> Result<Vec<BtNode>, ApiError> {
     Ok(nodes)
 }
 
+/// Whether connect/disconnect works on this machine.
+pub fn bt_can_connect() -> bool {
+    cmd::which("bluetoothctl")
+}
+
+/// Connect (`on`) or disconnect a paired device by address via BlueZ.
+pub async fn bt_connect(address: &str, on: bool) -> Result<(), ApiError> {
+    if !bt_can_connect() {
+        return Err(ApiError::unsupported("bluetoothctl not available"));
+    }
+    let out = cmd::run("bluetoothctl", &[if on { "connect" } else { "disconnect" }, address], T).await;
+    let text = format!("{}\n{}", out.stdout, out.stderr);
+    if out.ok() && !text.contains("Failed") && !text.contains("not available") {
+        return Ok(());
+    }
+    let reason = text.lines().map(str::trim).find(|l| l.contains("Failed") || l.contains("not available")).unwrap_or("no response").to_string();
+    Err(ApiError::Conflict(format!("Bluetooth {} failed: {reason}", if on { "connect" } else { "disconnect" })))
+}
+
 pub fn airpods_status() -> Option<Value> {
     None
 }

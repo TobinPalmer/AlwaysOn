@@ -169,6 +169,17 @@ pub async fn bt_nodes() -> Result<Vec<BtNode>, ApiError> {
         .collect())
 }
 
+/// Windows has no public API to (re)connect an already-paired classic/LE device: the
+/// WinRT Bluetooth APIs only open GATT/RFCOMM channels and the audio profiles are owned
+/// by the system. Toggling the PnP node or `BluetoothSetServiceState` needs admin and is
+/// unreliable, so connect/disconnect is reported as unsupported (cap `bluetooth_connect`).
+pub fn bt_can_connect() -> bool {
+    false
+}
+pub async fn bt_connect(_address: &str, _on: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("Connecting Bluetooth devices isn't possible from AlwaysOn on Windows; use the Bluetooth settings"))
+}
+
 fn local_appdata() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(dirs::data_local_dir)
 }
