@@ -7,7 +7,7 @@ import type { Proposal, AiCommandResponse } from '$lib/types/ai';
 import type { ActionSpec } from '$lib/types/core';
 import * as sim from './sim';
 import { S } from './sim';
-import { EXT, _setPublish } from './ext';
+import { EXT, HttpError, _setPublish } from './ext';
 
 // Extension files (lib/mock/ext/*.ts) add topics/cadence/actions/routes without touching this file.
 Object.assign(sim.TOPICS, EXT.topics);
@@ -18,13 +18,7 @@ Object.assign(sim.CADENCE, EXT.cadence);
 type Body = Record<string, unknown>;
 type Handler = (body: Body, m: RegExpMatchArray, q: URLSearchParams) => unknown | Promise<unknown>;
 
-class HttpError {
-  constructor(
-    readonly status: number,
-    readonly error: string,
-    readonly code: string,
-  ) {}
-}
+// One HttpError class shared with extension files (`ext.ts`), so `fail()` from either maps to its status.
 const fail = (status: number, error: string, code = status === 501 ? 'unsupported' : status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'bad_request') => {
   throw new HttpError(status, error, code);
 };
