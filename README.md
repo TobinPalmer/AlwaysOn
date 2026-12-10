@@ -56,12 +56,14 @@ phone (PWA, Svelte 5)  ──HTTPS (Tailscale)──▶  alwayson.exe  (Rust, ax
                                                  └─ ao-core      config, auth, events, platform helpers
 ```
 
-- **One binary.** `alwayson.exe` runs at login as a scheduled task with highest privileges. It serves the
-  REST/WebSocket API and the built PWA on port 7777.
+- **One binary.** `alwayson.exe` runs at login as a scheduled task with highest privileges (on macOS,
+  `alwayson` runs as a LaunchAgent in your login session). It serves the REST/WebSocket API and the built
+  PWA on port 7777.
 - **Pairing.** The phone asks to pair, the PC shows a 6-digit code, and the phone gets a device token.
   Manage devices in Settings → Devices or with `alwayson devices`.
 - **Platform code is isolated** in each crate's `platform/` module, with capability flags (`caps`) that the
-  UI respects. See [`docs/PORTING-MACOS.md`](docs/PORTING-MACOS.md) for adding macOS.
+  UI respects. Windows and macOS backends live side by side (`#[cfg(...)]`); see
+  [`docs/PORTING-MACOS.md`](docs/PORTING-MACOS.md).
 
 Docs: [API](docs/API.md) · [AI](docs/AI.md) · [Miner](docs/MINER.md) · [Agent rules](docs/AGENT-RULES.md) ·
 [Web app](web/README.md)
@@ -79,6 +81,22 @@ dist\alwayson.exe install             # scheduled task at login (highest privile
 tailscale serve --bg 7777             # https://<pc>.<tailnet>.ts.net
 dist\alwayson.exe status
 ```
+
+## Setup (macOS)
+
+```sh
+# on the Mac; needs Rust (rustup or Homebrew), pnpm and the Xcode command line tools
+scripts/build-macos.sh release        # builds web/ then alwayson → dist/alwayson (ad-hoc signed)
+dist/alwayson install                 # LaunchAgent ~/Library/LaunchAgents/com.alwayson.agent.plist, starts it now
+tailscale serve --bg 7777             # https://<mac>.<tailnet>.ts.net
+dist/alwayson status                  # logs: ~/Library/Logs/AlwaysOn/
+```
+
+macOS asks for Camera, Microphone, Screen Recording, Accessibility and Automation the first time each
+feature is used (System Settings → Privacy & Security). Set `SIGN_IDENTITY="Apple Development: …"` when
+building so these grants survive rebuilds. Features macOS can't do (fan control on Apple Silicon, charge
+limit, GPU mode, power plans, GlazeWM, the miner) report `false` in `caps` and are hidden in the app.
+Optional helpers: `brew install blueutil mas` (Bluetooth connect, Mac App Store updates).
 
 **On the phone:** install Tailscale with the same account, open `https://<pc>.<tailnet>.ts.net` in Safari,
 enter the 6-digit code shown on the PC, then Share → **Add to Home Screen**.
