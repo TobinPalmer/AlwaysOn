@@ -24,7 +24,11 @@ use crate::util::{args, blocking};
 
 mod ops;
 mod scan;
-pub use ops::{parse_pdfinfo_pages, parse_seconds, Poster, PosterKind, TempDir};
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use ops::parse_pdfinfo_pages;
+pub use ops::{Poster, PosterKind};
+#[cfg(not(windows))]
+pub use ops::{parse_seconds, TempDir};
 
 const THUMB_MAX_FILE: u64 = 64 * 1024 * 1024;
 const THUMB_CACHE_ENTRIES: usize = 300;
@@ -527,8 +531,10 @@ pub async fn delete(ctx: &Ctx, paths: Vec<String>, permanent: bool) -> Result<Va
             }
             Ok(())
         } else {
-            trash::delete_all(&resolved).map_err(|e| {
-                ApiError::bad(format!("moving to the recycle bin failed ({e}); retry with permanent=true to delete permanently"))
+            ops::on_fresh_thread(move || {
+                trash::delete_all(&resolved).map_err(|e| {
+                    ApiError::bad(format!("moving to the recycle bin failed ({e}); retry with permanent=true to delete permanently"))
+                })
             })
         }
     })

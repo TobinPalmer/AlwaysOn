@@ -81,6 +81,18 @@ fn pick_newest(wanted: &[String], candidates: &[(String, i64)]) -> Vec<usize> {
     out
 }
 
+/// Run a `trash` crate call on a brand-new OS thread. On Windows it initializes COM as STA and
+/// panics if the thread already has another apartment (e.g. a tokio blocking thread that ran
+/// MTA COM code elsewhere), so it must never run on a pooled thread. A panic becomes a 500.
+pub(crate) fn on_fresh_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
+    std::thread::Builder::new()
+        .name("ao-trash".into())
+        .spawn(f)
+        .map_err(|e| ApiError::internal(format!("cannot start worker thread: {e}")))?
+        .join()
+        .map_err(|_| ApiError::internal("the recycle bin call crashed"))?
+}
+
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 fn restore_blocking(wanted: Vec<PathBuf>) -> Result<Vec<PathBuf>, ApiError> {
     use trash::os_limited;
@@ -115,7 +127,7 @@ pub async fn restore(ctx: &Ctx, paths: Vec<String>) -> Result<Value, ApiError> {
         return Err(ApiError::bad("too many paths (max 1000)"));
     }
     let wanted = paths.iter().map(|p| original_path(p)).collect::<Result<Vec<_>, _>>()?;
-    let entries: Vec<Entry> = blocking(move || Ok(restore_blocking(wanted)?.iter().map(|p| stat(p)).collect())).await?;
+    let entries: Vec<Entry> = blocking(move || Ok(on_fresh_thread(move || restore_blocking(wanted))?.iter().map(|p| stat(p)).collect())).await?;
     let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
     ctx.timeline().info("files", format!("Restored {} from the recycle bin", what(&names)));
     Ok(json!({ "ok": true, "restored": entries.len(), "entries": entries }))
@@ -433,6 +445,12 @@ mod tests {
         assert_eq!(pick_newest(&["/a/x".into(), "/a/z".into()], &c), vec![2]);
         assert_eq!(pick_newest(&["/a/y".into(), "/a/x".into(), "/a/y".into()], &c), vec![1, 2]);
         assert!(pick_newest(&["/nope".into()], &c).is_empty());
+    }
+
+    #[test]
+    fn fresh_thread_contains_panics() {
+        assert_eq!(on_fresh_thread(|| Ok(7)).unwrap(), 7);
+        assert!(on_fresh_thread::<()>(|| panic!("boom")).is_err());
     }
 
     #[test]
