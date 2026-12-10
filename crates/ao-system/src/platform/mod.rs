@@ -7,7 +7,8 @@
 //!   `hw_read_curve()`, `hw_write_curve()`, `charge_limit_supported()`, `hw_charge_limit()`,
 //!   `hw_set_charge_limit()`, `hw_gpu_mode()`, `hw_set_gpu_eco()`, `os_power_mode()`,
 //!   `set_os_power_mode()`, `os_power_mode_supported()`
-//! * power: `power_supported()`, `power_op()`, `cancel_os_shutdown()`, `keep_awake()`
+//! * power: `power_supported()`, `power_op()`, `cancel_os_shutdown()`, `keep_awake()`,
+//!   `power_plans()`, `set_power_plan()`
 //! * network: `wifi()`, `arp_table()`, `ping_command()`
 //! * files: `open_path()`, `extra_roots()`
 use serde::Serialize;
@@ -121,7 +122,98 @@ impl PowerOp {
     }
 }
 
+/// An OS power plan / profile (Windows power scheme, Linux power-profiles-daemon profile).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PowerPlan {
+    /// Windows scheme GUID or Linux profile name; pass back to `POST /power/plan`.
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+}
+
+/// `powercfg /list`: `Power Scheme GUID: <guid>  (<name>) *` (the label text is localized, the
+/// GUID / parentheses / trailing `*` are not).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_powercfg_list(out: &str) -> Vec<PowerPlan> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (open, close) = (l.find('(')?, l.rfind(')')?);
+            if close < open {
+                return None;
+            }
+            let id = l[..open].split_whitespace().rev().find(|w| is_guid(w))?.to_lowercase();
+            let name = l[open + 1..close].trim().to_string();
+            Some(PowerPlan { id, name, active: l[close + 1..].trim_start().starts_with('*') })
+        })
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_guid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && parts.iter().zip([8, 4, 4, 4, 12]).all(|(p, n)| p.len() == n && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// `powerprofilesctl list`: profile headers are unindented-ish `name:` lines, the active one
+/// prefixed with `* `; detail lines are indented further and contain a value after the colon.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_powerprofilesctl(out: &str) -> Vec<PowerPlan> {
+    out.lines()
+        .filter_map(|l| {
+            let t = l.trim_end();
+            let active = t.trim_start().starts_with('*');
+            let body = t.trim_start().trim_start_matches('*').trim();
+            let id = body.strip_suffix(':')?;
+            if id.is_empty() || id.contains(char::is_whitespace) || l.starts_with("    ") {
+                return None;
+            }
+            let name = id
+                .split('-')
+                .enumerate()
+                .map(|(i, w)| {
+                    let mut c = w.chars();
+                    match (i, c.next()) {
+                        (0, Some(f)) => f.to_uppercase().chain(c).collect::<String>(),
+                        _ => w.to_string(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(PowerPlan { id: id.to_string(), name, active })
+        })
+        .collect()
+}
+
 /// Keeps the machine awake while alive. Dropping it releases the request.
 pub struct KeepAwake {
     pub(crate) _inner: Box<dyn Send + Sync>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powercfg_list() {
+        let out = "\nExisting Power Schemes (* Active)\n-----------------------------------\nPower Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced) *\nPower Scheme GUID: 8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C  (High performance)\nGUID du mode de gestion de l'alimentation : a1841308-3541-4fab-bc81-f71556f20b4a  (Économie d'énergie)\n";
+        let v = parse_powercfg_list(out);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], PowerPlan { id: "381b4222-f694-41f0-9685-ff5bb260df2e".into(), name: "Balanced".into(), active: true });
+        assert_eq!(v[1].id, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+        assert!(!v[1].active);
+        assert_eq!(v[2].name, "Économie d'énergie");
+        assert!(is_guid("381b4222-f694-41f0-9685-ff5bb260df2e"));
+        assert!(!is_guid("381b4222-f694-41f0-9685"));
+    }
+
+    #[test]
+    fn powerprofilesctl_list() {
+        let out = "  performance:\n    CpuDriver:\tamd_pstate\n    Degraded:   no\n\n* balanced:\n    CpuDriver:\tamd_pstate\n    PlatformDriver:\tplatform_profile\n\n  power-saver:\n    CpuDriver:\tamd_pstate\n";
+        let v = parse_powerprofilesctl(out);
+        assert_eq!(v.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["performance", "balanced", "power-saver"]);
+        assert!(v[1].active && !v[0].active);
+        assert_eq!(v[2].name, "Power saver");
+    }
 }

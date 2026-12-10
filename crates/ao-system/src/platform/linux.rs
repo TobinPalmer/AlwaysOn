@@ -201,6 +201,30 @@ pub fn keep_awake(display: bool) -> Result<KeepAwake, ApiError> {
     Ok(KeepAwake { _inner: Box::new(ChildGuard(std::sync::Mutex::new(child))) })
 }
 
+/// power-profiles-daemon profiles (performance / balanced / power-saver).
+pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
+    if !ao_core::cmd::which("powerprofilesctl") {
+        return Err(ApiError::unsupported("power plans (no powerprofilesctl)"));
+    }
+    let out = ao_core::cmd::run("powerprofilesctl", &["list"], Duration::from_secs(8)).await;
+    if !out.ok() {
+        return Err(ApiError::internal(format!("powerprofilesctl: {}", out.stderr.trim())));
+    }
+    Ok(super::parse_powerprofilesctl(&out.stdout))
+}
+
+pub async fn set_power_plan(id: &str) -> Result<(), ApiError> {
+    if !ao_core::cmd::which("powerprofilesctl") {
+        return Err(ApiError::unsupported("power plans (no powerprofilesctl)"));
+    }
+    let out = ao_core::cmd::run("powerprofilesctl", &["set", id], Duration::from_secs(8)).await;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(ApiError::internal(format!("powerprofilesctl: {}", out.stderr.trim())))
+    }
+}
+
 // ───────────────────────────── network ─────────────────────────────
 
 pub async fn wifi() -> Option<WifiInfo> {

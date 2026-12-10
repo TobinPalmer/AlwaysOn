@@ -319,6 +319,26 @@ pub async fn cancel_os_shutdown() {
     let _ = ao_core::cmd::run("shutdown.exe", &["/a"], Duration::from_secs(10)).await;
 }
 
+pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
+    let out = ao_core::cmd::run("powercfg.exe", &["/list"], Duration::from_secs(10)).await;
+    if !out.ok() {
+        return Err(ApiError::internal(format!("powercfg /list failed: {}", out.stderr.trim())));
+    }
+    Ok(super::parse_powercfg_list(&out.stdout))
+}
+
+pub async fn set_power_plan(id: &str) -> Result<(), ApiError> {
+    if !super::is_guid(id) {
+        return Err(ApiError::bad("plan id must be a power scheme GUID"));
+    }
+    let out = ao_core::cmd::run("powercfg.exe", &["/setactive", id], Duration::from_secs(10)).await;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(ApiError::internal(format!("powercfg /setactive failed: {} {}", out.stdout.trim(), out.stderr.trim())))
+    }
+}
+
 /// Holds the sender; dropping it ends the keep-awake thread (which then clears the request).
 #[allow(dead_code)]
 struct KeepAwakeThread(std::sync::Mutex<std::sync::mpsc::Sender<()>>);

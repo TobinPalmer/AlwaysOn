@@ -521,7 +521,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}` | with the `system` sample, only while a client is connected |
 | `process` (event, not cached) | `{event:"start"\|"exit", name, pid, title}` | when an executable name appears/disappears between samples (max 20 per sample). Use as an automation event trigger: `{type:"event", topic:"process", contains:"steam.exe"}` |
 | `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
-| `power` | `{supported, actions[], scheduled:{action,at_ms,in_s}\|null, keep_awake:{active,until_ms,display,since_ms}}` | on change |
+| `power` | `{supported, actions[], scheduled:{action,at_ms,in_s,delay_s,scheduled_ms}\|null (`delay_s` = original delay, for progress), keep_awake:{active,until_ms,display,since_ms}}` | on change |
 | `network` | `{online, interfaces:[{name,description,kind:"ethernet\|wifi\|cellular\|vpn\|virtual\|loopback\|other",up,mac,ipv4[] (CIDR),ipv6[],gateway,dns[],speed_mbps,default}], default_interface, local_ip, gateway, dns[], wifi:{ssid,signal (0-100),bssid,radio,band,channel,rx_mbps,tx_mbps,auth,state,interface}\|null, ssid, signal, public_ip, public:{ip,country,colo,fetched_ms}\|null, latency_ms (TCP to 1.1.1.1:443), ts}` | 15 s with subscribers, 60 s idle. Public IP is cached 10 min |
 | `network.speedtest` | `{running, phase:"idle\|ping\|down\|up\|done\|error", ping_ms, jitter_ms, down_mbps, up_mbps, progress (0-1), server, error, started_ms, finished_ms}` (after a cancel: `phase:"idle", error:"cancelled"`, partial results kept) | ~4×/s during a test |
 
@@ -545,6 +545,8 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | GET | `/processes/{pid}/priority` | → `{pid, name, priority:"idle\|below_normal\|normal\|above_normal\|high"\|null}` (Windows priority class; unix `nice` mapped to the nearest class) |
 | POST | `/processes/{pid}/priority` | `{priority}` → same shape. Windows `SetPriorityClass`; unix `renice` (idle 19, below_normal 10, normal 0, above_normal -5, high -10; raising needs root). `realtime` is not offered. Protected processes → 400 |
 | GET | `/power` | → `power` topic payload |
+| GET | `/power/plans` | OS power plans → `{plans:[{id, name, active}], active: id\|null}`. Windows: `powercfg /list` (id = scheme GUID); Linux: power-profiles-daemon (id = profile name); 501 elsewhere. Cap `power_plans` |
+| POST | `/power/plan` | `{id}` (id or plan name, case-insensitive) → same as GET after switching; 404 unknown plan. Action `power.set_plan` |
 | POST | `/power/{lock\|sleep\|hibernate\|restart\|shutdown\|logout\|display_off}` | `{delay_s?}` (≤ 7 days) → `{ok, action, scheduled:false}`, or with a delay the `power` payload + `ok`. A new schedule replaces the old one. Sleep/restart/… run ~0.6 s after the reply. The PC gets a desktop toast when scheduling and 1 min before |
 | POST | `/power/cancel` | → `power` payload (also runs `shutdown /a` on Windows) |
 | POST | `/power/keep-awake` | `{enabled, minutes? (≤ 10080), display?}` → `power` payload |

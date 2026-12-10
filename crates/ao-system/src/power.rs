@@ -24,6 +24,9 @@ const MAX_KEEP_AWAKE_MIN: u64 = 7 * 24 * 60;
 struct Scheduled {
     op: PowerOp,
     at_ms: i64,
+    /// Original delay and when it was scheduled, so clients can draw progress.
+    delay_s: u64,
+    scheduled_ms: i64,
     task: JoinHandle<()>,
 }
 
@@ -50,6 +53,8 @@ struct ScheduledView {
     action: PowerOp,
     at_ms: i64,
     in_s: i64,
+    delay_s: u64,
+    scheduled_ms: i64,
 }
 
 fn state_json() -> Value {
@@ -58,7 +63,13 @@ fn state_json() -> Value {
     json!({
         "supported": platform::power_supported(),
         "actions": ["lock", "sleep", "hibernate", "restart", "shutdown", "logout", "display_off"],
-        "scheduled": s.scheduled.as_ref().map(|x| ScheduledView { action: x.op, at_ms: x.at_ms, in_s: ((x.at_ms - now) / 1000).max(0) }),
+        "scheduled": s.scheduled.as_ref().map(|x| ScheduledView {
+            action: x.op,
+            at_ms: x.at_ms,
+            in_s: ((x.at_ms - now) / 1000).max(0),
+            delay_s: x.delay_s,
+            scheduled_ms: x.scheduled_ms,
+        }),
         "keep_awake": match &s.awake {
             Some(a) => json!({ "active": true, "until_ms": a.until_ms, "display": a.display, "since_ms": a.since_ms }),
             None => json!({ "active": false, "until_ms": null, "display": false, "since_ms": null }),
@@ -161,7 +172,7 @@ pub async fn run(ctx: &Ctx, op: PowerOp, delay_s: Option<u64>) -> Result<Value, 
         if let Some(prev) = s.scheduled.take() {
             prev.task.abort();
         }
-        s.scheduled = Some(Scheduled { op, at_ms, task });
+        s.scheduled = Some(Scheduled { op, at_ms, delay_s: delay, scheduled_ms: at_ms - (delay as i64) * 1000, task });
     }
     ctx.timeline().info("power", format!("{} scheduled in {}", label(op), fmt_delay(delay)));
     ctx.notify_desktop("AlwaysOn", &format!("{} scheduled in {}", label(op), fmt_delay(delay)));
@@ -273,6 +284,37 @@ async fn post_op(State(ctx): State<Ctx>, Path(op): Path<String>, body: Option<Js
     Ok(Json(run(&ctx, op, delay).await?))
 }
 
+async fn plans_json() -> Result<Value, ApiError> {
+    let plans = platform::power_plans().await?;
+    let active = plans.iter().find(|p| p.active).map(|p| p.id.clone());
+    Ok(json!({ "plans": plans, "active": active }))
+}
+
+pub async fn set_plan(ctx: &Ctx, id: &str) -> Result<Value, ApiError> {
+    let id = id.trim();
+    let plans = platform::power_plans().await?;
+    let plan = plans
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id) || p.name.eq_ignore_ascii_case(id))
+        .ok_or_else(|| ApiError::NotFound(format!("no power plan '{id}'")))?;
+    platform::set_power_plan(&plan.id).await?;
+    ctx.timeline().info("power", format!("Power plan set to {}", plan.name));
+    plans_json().await
+}
+
+#[derive(Deserialize)]
+struct PlanBody {
+    id: String,
+}
+
+async fn get_plans() -> ApiResult<Json<Value>> {
+    Ok(Json(plans_json().await?))
+}
+
+async fn post_plan(State(ctx): State<Ctx>, Json(b): Json<PlanBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(set_plan(&ctx, &b.id).await?))
+}
+
 async fn post_keep_awake(State(ctx): State<Ctx>, Json(b): Json<KeepAwakeBody>) -> ApiResult<Json<Value>> {
     Ok(Json(set_keep_awake(&ctx, b.enabled, b.minutes, b.display)?))
 }
@@ -281,11 +323,14 @@ pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/power", get(get_power))
         .route("/power/keep-awake", post(post_keep_awake))
+        .route("/power/plans", get(get_plans))
+        .route("/power/plan", post(post_plan))
         .route("/power/{op}", post(post_op))
 }
 
 pub fn start(ctx: &Ctx) {
     ctx.set_cap("power", platform::power_supported());
+    ctx.set_cap("power_plans", cfg!(windows) || (cfg!(target_os = "linux") && ao_core::cmd::which("powerprofilesctl")));
     publish(ctx);
     let a = ctx.actions();
     for op in [
@@ -307,6 +352,14 @@ pub fn start(ctx: &Ctx) {
             run(&ctx, op, b.delay_s).await
         });
     }
+    a.register(
+        spec("power.set_plan", "Switch the OS power plan (Windows power scheme / Linux power profile)")
+            .args(json!({"id": "plan GUID/profile id or name, from GET /power/plans"})),
+        |ctx, v| async move {
+            let b: PlanBody = args(v)?;
+            set_plan(&ctx, &b.id).await
+        },
+    );
     a.register(spec("power.cancel", "Cancel a scheduled power action"), |ctx, _v| async move { Ok(cancel(&ctx).await) });
     a.register(
         spec("power.keep_awake", "Keep the PC awake (optionally for N minutes)")

@@ -99,6 +99,14 @@ pub async fn power_op(op: PowerOp) -> Result<(), ApiError> {
 
 pub async fn cancel_os_shutdown() {}
 
+pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
+    Err(ApiError::unsupported("power plans on macOS"))
+}
+
+pub async fn set_power_plan(_id: &str) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("power plans on macOS"))
+}
+
 struct ChildGuard(std::sync::Mutex<std::process::Child>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
