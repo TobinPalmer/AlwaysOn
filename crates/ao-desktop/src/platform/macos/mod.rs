@@ -16,6 +16,7 @@
 mod audio;
 mod capture;
 mod clip;
+mod display;
 mod media;
 mod screen;
 mod toast;
@@ -24,6 +25,7 @@ mod windows;
 pub use audio::*;
 pub use capture::*;
 pub use clip::*;
+pub use display::*;
 pub use media::*;
 pub use screen::*;
 pub use toast::*;

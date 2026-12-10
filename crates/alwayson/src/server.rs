@@ -8,9 +8,11 @@ use tower_http::compression::CompressionLayer;
 use crate::{auth, timeline_ext, web, ws};
 
 /// Public. `name` = friendly machine name, `addr` = primary LAN address (what pairing URLs use).
-async fn health(State(ctx): State<Ctx>) -> Json<Value> {
+/// Paired callers also get `mac` / `wake` (Wake-on-LAN targets) so a relay can wake this PC later;
+/// anonymous callers don't (hardware addresses aren't handed to strangers).
+async fn health(State(ctx): State<Ctx>, req: axum::extract::Request) -> Json<Value> {
     let hostname = ao_core::os::hostname();
-    Json(json!({
+    let mut v = json!({
         "ok": true,
         "app": "alwayson",
         "version": env!("CARGO_PKG_VERSION"),
@@ -20,7 +22,13 @@ async fn health(State(ctx): State<Ctx>) -> Json<Value> {
         // Discovery for the PWA's computers registry (no secrets: a random install id + OS).
         "machine_id": crate::multi::machine_id(&ctx),
         "platform": ao_core::os::OS,
-    }))
+    });
+    if auth::is_paired(&ctx, &req) {
+        let macs = crate::multi::wake_macs(ctx.hub().latest("network").as_deref());
+        v["mac"] = macs.first().and_then(|m| m.get("mac")).cloned().unwrap_or(Value::Null);
+        v["wake"] = json!({ "macs": macs, "lan_ip": auth::lan_ip() });
+    }
+    Json(v)
 }
 
 /// Everything the PWA needs at boot: machine identity + capabilities.

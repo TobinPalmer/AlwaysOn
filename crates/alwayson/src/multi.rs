@@ -136,7 +136,7 @@ fn f(v: &Value, path: &[&str]) -> Value {
 }
 
 /// MACs this machine can be woken on (wired first). Taken from the cached `network` topic.
-fn wake_macs(net: Option<&Value>) -> Vec<Value> {
+pub(crate) fn wake_macs(net: Option<&Value>) -> Vec<Value> {
     let Some(ifaces) = net.and_then(|n| n.get("interfaces")).and_then(|i| i.as_array()) else { return vec![] };
     let mut out: Vec<(u8, Value)> = ifaces
         .iter()
@@ -177,6 +177,7 @@ pub async fn summary(State(ctx): State<Ctx>) -> Json<Value> {
         json!({ "state": m.get("state"), "message": m.get("message"), "power_w": m.get("power_w"), "coins": coins, "net_daily_usd": f(m, &["earnings", "net_daily_usd"]) })
     });
     let started = ctx.started_ms();
+    let macs = wake_macs(net.as_deref());
     Json(json!({
         "machine_id": machine_id(&ctx),
         "name": cfg.name.clone().unwrap_or_else(ao_core::os::hostname),
@@ -191,7 +192,8 @@ pub async fn summary(State(ctx): State<Ctx>) -> Json<Value> {
         "gpu": gpu,
         "battery": battery,
         "miner": miner,
-        "wake": { "macs": wake_macs(net.as_deref()), "lan_ip": crate::auth::lan_ip() },
+        "mac": macs.first().and_then(|m| m.get("mac")),
+        "wake": { "macs": macs, "lan_ip": crate::auth::lan_ip() },
         "caps": {
             "miner": caps.get("miner").copied().unwrap_or(false),
             "battery": caps.get("battery").copied().unwrap_or(false),

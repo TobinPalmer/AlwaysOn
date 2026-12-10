@@ -10,7 +10,7 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/health` | `{ok, app, version, name, hostname, addr, machine_id, platform}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null), `machine_id` = random per-install id (uuid in `<data>/machine-id`, not derived from hardware), `platform` = `windows\|macos\|linux`. Used by the PWA to discover and dedupe computers on the tailnet |
+| GET | `/health` | `{ok, app, version, name, hostname, addr, machine_id, platform}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null), `machine_id` = random per-install id (uuid in `<data>/machine-id`, not derived from hardware), `platform` = `windows\|macos\|linux`. Used by the PWA to discover and dedupe computers on the tailnet. Callers presenting a valid device token additionally get `mac` (preferred Wake-on-LAN MAC: wired first, or null) and `wake:{macs:[{mac, kind, name}], lan_ip}` so a relay can wake this PC later; anonymous callers never see hardware addresses |
 | POST | `/pair/request` | `{device}` → `{request_id}`; PC shows a toast with a 6-digit code. 409 "Pairing isn't available from this network." when the caller's address is on the pairing block list (no toast, no timeline entry) |
 | POST | `/pair/confirm` | `{code, device, request_id?}` → `{token, device_id}` + cookie. Same block-list check |
 | POST | `/pair/revoke` | (authed) → `{ok, revoked}`: invalidates every outstanding code (phone requests, `alwayson pair` codes, invites); paired devices stay signed in. Action `pairing.revoke_codes` |
@@ -21,7 +21,7 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 | PATCH | `/devices/{id}` | `{name?, permissions?: {camera?, mic?, screen?}}` (name 1-40 chars, no control chars; permission `false` denies, `true` allows again) → device. 404 unknown id. Action `devices.set_permission {device (id or unambiguous name), camera?, mic?, screen?}` ⚠️ → `{ok, device}`; changes write an `auth` timeline entry |
 | DELETE | `/devices/{id}` | unpair (also drops its timeline ack state and push subscriptions) |
 | GET | `/info` | `{name, hostname, os, version, caps: {<cap>: bool}, wsl, started, machine_id}` (`started` = agent start, epoch ms) |
-| GET | `/summary` | One-shot status card for the PWA's Computers screen (polled every 5 s for computers that aren't on screen, instead of a WebSocket): `{machine_id, name, hostname, platform, version, started, uptime_s, idle_s, cpu:{usage, temp_c, name}, mem:{percent}, gpu:{name, usage, temp_c, power_w}\|null, battery:{percent, state, plugged, time_to_empty_s, time_to_full_s}\|null, miner:{state, message, power_w, coins:[{id, symbol, device, state, hashrate_text}], net_daily_usd}\|null, wake:{macs:[{mac, kind: ethernet\|wifi, name}] (wired first), lan_ip}, caps:{miner, battery, gpu, wol}, ts}`. Built from the cached hub topics (no extra sampling) |
+| GET | `/summary` | One-shot status card for the PWA's Computers screen (polled every 5 s for computers that aren't on screen, instead of a WebSocket): `{machine_id, name, hostname, platform, version, started, uptime_s, idle_s, cpu:{usage, temp_c, name}, mem:{percent}, gpu:{name, usage, temp_c, power_w}\|null, battery:{percent, state, plugged, time_to_empty_s, time_to_full_s}\|null, miner:{state, message, power_w, coins:[{id, symbol, device, state, hashrate_text}], net_daily_usd}\|null, mac (= `wake.macs[0].mac`: preferred WoL MAC, wired first; null if unknown), wake:{macs:[{mac, kind: ethernet\|wifi, name}] (wired first), lan_ip}, caps:{miner, battery, gpu, wol}, ts}`. Built from the cached hub topics (no extra sampling) |
 | GET | `/snapshot` | latest value of every hub topic `{topic: data}` |
 | GET | `/timeline?limit=&since=&before=&source=&level=&q=&acked=&muted=` | `{entries:[{id, ts, level, source, title, detail?, acked, muted}], unread}` newest first. `limit` 1-500 (default 100); `since`/`before` epoch ms (exclusive); `source`/`level` comma lists; `q` case-insensitive substring of title/detail/source; `acked=false` only entries the calling device hasn't reviewed (`true` the opposite); `muted=false` hides muted entries. `unread` = warning/error entries in the in-memory ring (last 500) that this device hasn't acked and that aren't muted. Ack state is per paired device |
 | POST | `/timeline/ack` | `{ids?: [id], all_before_ms? (alias before_ts), acked? = true}` → `{ok, count, unread}`. `all_before_ms` marks everything up to that time; `acked: false` un-acks the listed ids. Emits `timeline.ack {device, count, unread}` |
@@ -46,7 +46,9 @@ subscription, and the same title only once per 2 min. Categories: `miner` (sourc
 hibernate power entries). 404/410 from the push service drops the subscription. **Daily recap:** with
 `recap.morning` / `recap.evening`, a deterministic summary of the timeline (last 11 h / 13 h: event count, warnings
 and errors by source, the device's unread count, latest warning) is pushed at 08:00 / 21:00 in `recap.tz` (sent up
-to 90 min late if the agent was asleep; once per slot). Actions `push.test`, `push.recap {period?: morning\|evening}`.
+to 90 min late if the agent was asleep; once per slot). Actions `push.test`, `push.recap {period?: morning\|evening}`, `timeline.digest.send {hours?: 1-168 (24)}` → `{ok, sent, hours}`
+("Daily digest — {pc}" summary of the last `hours` to every subscription now, regardless of recap toggles / quiet hours;
+tag `ao-recap-digest`; 400 with no subscriptions, 500 if every push service rejected it).
 Caps `push`, `push_recap` (always true), `push_subscribed` (≥ 1 subscription).
 | WS | `/ws` | see below |
 
@@ -132,8 +134,12 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | GET | `/audio/auto-switch` | `{rules:[{id, name, enabled, trigger?, device_id?, app?}], ask}`. Learned rules (`{id, name, enabled}`, id = output device id): one per output device the agent has ever seen (new devices are added disabled). When a device with an enabled rule connects it becomes the default output; when it disconnects the previous default comes back (unless you picked a device by hand meanwhile). Custom rules carry `device_id` + `trigger`: `connect` (as above), `call` (a call app — Teams, Zoom, Discord, Slack, Skype, Webex, WhatsApp, Telegram, Signal… or a browser, for Meet / web calls — is recording from a mic: Windows active capture sessions; cap `audio_switch_call`) or `app` (an audio session whose name or exe matches `app`, e.g. `"Discord"` / `"Discord.exe"`; cap `audio_switch_app`). The first enabled custom rule whose trigger holds and whose device is connected switches the default output; when it stops holding the previous default comes back (unless the default was changed meanwhile). `ask: true` sends an `alert` (`action: {action:"audio.set_device", args:{id}}`) instead of switching. Timeline source `audio`. Config `[audio_switch]`. Cap `audio_auto_switch` |
 | PUT | `/audio/auto-switch` | `{rules?: [{id, enabled, name?, trigger?, device_id?, app?}], ask?}` → same as GET. Learned rules get `enabled` per listed id (not listed = disabled); entries with `device_id` replace the custom rules (so the list adds and deletes them; empty `id` → `{device_id}:{trigger}[:{app-slug}]`). 400 for an `app` rule without `app`; 501 for `call` / `app` rules when their cap is false |
 | GET/PUT | `/mic/alerts` | 501 (cap `mic_alerts` false): background sound recognition would need an always-open mic (the agent only opens it while someone listens) and a sound-classification model |
-| GET | `/display` | → `{brightness: 0..1 \| null}` |
-| POST | `/display/brightness` | `{value: 0..1}` → `{ok, brightness}` (internal panel only, WMI) |
+| GET | `/display` | → `{brightness: 0..1 \| null (built-in panel), monitors:[{id, name, internal, primary, width, height, size_in: null, panel: null, vrr: null, brightness: 0..1\|null, brightness_via: "wmi"\|"ddc"\|null, hz, modes:[hz] (ascending, at the current resolution + depth), hdr_supported, hdr, auto_hz? (built-in only: AC = max / battery = 60 policy on)}], advanced_optimus: null}`. `id` = GDI name without `\\.\` (e.g. `DISPLAY1`). Windows: `QueryDisplayConfig` (names, built-in = internal/embedded output technology, Advanced Color state) + `EnumDisplaySettingsEx` (modes); external brightness via DDC/CI (VCP 0x10, cached and re-read every 10 polls, null when the monitor doesn't answer). `size_in` / `panel` / `vrr` aren't read (always null); `advanced_optimus` is null (unknown). Falls back to `{brightness}` where display enumeration is unsupported (macOS, Linux) |
+| POST | `/display/brightness` | `{value: 0..1, monitor?}` → `{ok, brightness, monitor?}`. No `monitor` = built-in panel (WMI); an external monitor → DDC/CI `SetVCPFeature(0x10)` (501 if it doesn't speak DDC/CI). `monitor` = id or name (case-insensitive); 404 unknown |
+| POST | `/display/refresh` | `{hz, monitor?}` → `display` payload. `ChangeDisplaySettingsEx` with `CDS_TEST` first, then `CDS_UPDATEREGISTRY` (persists). 400 for a rate not in `modes`, 409 if Windows rejects the mode. Default monitor = built-in, else primary. Action `display.set_refresh` |
+| POST | `/display/hdr` | `{on, monitor?}` → `display` payload. Windows Advanced Color via `DisplayConfigSetDeviceInfo(DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE)` (what Settings' "Use HDR" toggles). 501 when `hdr_supported` is false. Action `display.set_hdr` |
+| POST | `/display/auto-refresh` | `{enabled, monitor?}` → `display` payload. Built-in display only (501 for externals): while on, every 15 s the panel is put on its highest rate on AC and 60 Hz on battery (else the lowest rate ≥ 48 Hz). Persisted in `<data>/display.json`. Note: Armoury Crate's "Panel Power Saver" does the same and may fight it — use one. Action `display.set_auto_refresh` |
+| POST | `/display/advanced-optimus` | 501 (cap `advanced_optimus` false): NVIDIA exposes no public API for the Advanced Optimus / dGPU-direct display switch |
 | GET | `/clipboard` | → `{kind:"text",text,truncated} \| {kind:"image",image:dataURL,width,height} \| {kind:"empty"}` |
 | GET | `/clipboard/image` | → PNG |
 | POST | `/clipboard` | `{text}` or `{image: base64/data URL (png/jpeg)}` |
@@ -208,7 +214,7 @@ and `screen` list the current viewers.
 |---|---|---|
 | `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek, shuffle?, repeat?, has_lyrics?, sleep_ends_ms}` (`has_lyrics` once `GET /media/lyrics` looked the track up; `shuffle: bool` / `repeat: "off"\|"all"\|"one"` only when the player lets them be changed — GSMTC `IsShuffleEnabled` / `IsRepeatEnabled`; `sleep_ends_ms` = epoch ms when the sleep timer pauses playback, null = off, always present) | on change (1 s poll while clients are connected) |
 | `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted,output}]}` (`sessions` = per-app mixer entries on the default output plus apps routed to another output; `app` is the exe file name or `system`; `output` = per-app output device id or null = default) | on change (1 s poll; 2 s idle while an auto-switch rule is on) |
-| `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
+| `display` | same as `GET /display` | on change (20 s poll; DDC brightness re-read every 10th poll) |
 | `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
 | `camera` / `mic` / `screen` | `{active, viewers:[name], since_ms, controllers?:[name] (screen), talkback?:[name] (mic)}` | on change |
 | `windows` | `{windows:[{id,title,app,exe,pid,focused,minimized,maximized,icon_url,workspace}], workspaces:[{name,display_name,focused,displayed,window_count}] \| null, glazewm}` (`workspace` = GlazeWM workspace name holding that window, null if unmanaged / no GlazeWM) | 3 s while clients are connected (30 s otherwise), on change only |
@@ -219,7 +225,8 @@ and `screen` list the current viewers.
 `media.shuffle {on?}`, `media.repeat {mode}`, `media.sleep_timer {minutes?}` (omit = cancel), `media.play_uri {uri?, context_uri?, shuffle?}`,
 `audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
 `audio.route_app {id, device_id?}`, `audio.auto_switch {id, enabled?=true}`,
-`display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`, `desktop.stop_speaking`,
+`display.set_brightness {value, monitor?}`, `display.set_refresh {hz, monitor?}`, `display.set_hdr {on, monitor?}`,
+`display.set_auto_refresh {enabled}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`, `desktop.stop_speaking`,
 `notify.scheduled`, `notify.unschedule {id}`,
 `desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.restore {id|query}` → `{ok, id, restored}` (un-minimizes if minimized, then focuses), `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
@@ -236,7 +243,8 @@ point, else omitted.
 
 ### Caps
 
-`media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `clipboard_history`, `notify`, `tts`,
+`media`, `audio`, `brightness` (true only after a successful WMI read), `display_modes` (Windows: ≥ 1 display enumerated),
+`hdr` (a display reports Advanced Color support), `advanced_optimus` (always false), `clipboard`, `clipboard_history`, `notify`, `tts`,
 `tts_stop` (Windows/macOS), `notify_history`, `notify_schedule`, `notify_repeat` (always true), `notify_actions` /
 `notify_reply_input` / `notify_receipts` (Windows WinRT toasts only),
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,

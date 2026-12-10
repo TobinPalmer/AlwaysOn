@@ -355,6 +355,14 @@ pub struct AuthedDevice {
     pub name: String,
 }
 
+/// Whether a request on a *public* route carries a valid device token (no side effects).
+pub fn is_paired(ctx: &Ctx, req: &Request) -> bool {
+    presented_token(req).is_some_and(|t| {
+        let h = hash(&t);
+        load(ctx.paths()).devices.iter().any(|d| d.token_hash == h)
+    })
+}
+
 /// Per device: when last_seen was last written.
 static LAST_SEEN_FLUSH: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 

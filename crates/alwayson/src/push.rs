@@ -294,7 +294,11 @@ pub fn recap_message(period: &str, pc: &str, entries: &[TimelineEntry], since_ms
     }
     by_src.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let errors = attention.iter().filter(|e| matches!(e.level, Level::Error)).count();
-    let title = if period == "morning" { format!("Good morning — {pc} overnight") } else { format!("{pc} today") };
+    let title = match period {
+        "morning" => format!("Good morning — {pc} overnight"),
+        "digest" => format!("Daily digest — {pc}"),
+        _ => format!("{pc} today"),
+    };
     let mut parts: Vec<String> = Vec::new();
     if attention.is_empty() {
         parts.push(if win.is_empty() { "All quiet, nothing happened".into() } else { format!("All good — {} events, no warnings", win.len()) });
@@ -596,9 +600,10 @@ async fn forward_loop(ctx: Ctx) {
     }
 }
 
-fn recap_for(ctx: &Ctx, sub: &Sub, period: &str) -> Message {
+/// `hours` overrides the window (default: 11 h for the morning recap, 13 h for the evening one).
+fn recap_for(ctx: &Ctx, sub: &Sub, period: &str, hours: Option<i64>) -> Message {
     let now = now_ms();
-    let since = now - if period == "morning" { 11 * 3_600_000 } else { 13 * 3_600_000 };
+    let since = now - hours.unwrap_or(if period == "morning" { 11 } else { 13 }) * 3_600_000;
     let mutes = timeline_ext::mutes(ctx);
     let visible: Vec<TimelineEntry> = ctx.timeline().recent(100_000).into_iter().filter(|e| !timeline_ext::is_muted(&mutes, &e.source, &e.title)).collect();
     let unread = timeline_ext::unread(&visible, &timeline_ext::ack_state(ctx, &sub.device), &mutes);
@@ -622,7 +627,7 @@ async fn recap_loop(ctx: Ctx) {
                 }
                 ((), true)
             });
-            let m = recap_for(&ctx, &sub, period);
+            let m = recap_for(&ctx, &sub, period, None);
             deliver(&ctx, vec![sub], &m, "normal").await;
         }
     }
@@ -802,18 +807,40 @@ pub fn start(ctx: &Ctx) {
                 None if chrono::Local::now().hour() < 15 => "morning",
                 None => "evening",
             };
-            let targets = subs(&c);
-            if targets.is_empty() {
-                return Err(ApiError::bad("no push subscriptions"));
-            }
-            let mut sent = 0;
-            for s in targets {
-                let m = recap_for(&c, &s, period);
-                sent += deliver(&c, vec![s], &m, "normal").await;
-            }
+            let sent = recap_all(&c, period, None).await?;
             Ok(json!({ "ok": true, "sent": sent }))
         },
     );
+    a.register(
+        spec("timeline.digest.send", "Send the daily digest to your devices").args(json!({ "hours": "number? (1-168, default 24)" })),
+        |c, a: Value| async move {
+            let hours = match a.get("hours") {
+                None | Some(Value::Null) => 24,
+                Some(h) => h.as_f64().filter(|h| (1.0..=168.0).contains(h)).ok_or_else(|| ApiError::bad("hours must be 1-168"))?.round() as i64,
+            };
+            let sent = recap_all(&c, "digest", Some(hours)).await?;
+            Ok(json!({ "ok": true, "sent": sent, "hours": hours }))
+        },
+    );
+}
+
+/// Push a recap / digest (personalised unread count) to every subscription. Explicit sends ignore
+/// the per-subscription recap toggles and quiet hours.
+async fn recap_all(ctx: &Ctx, period: &str, hours: Option<i64>) -> ApiResult<usize> {
+    let targets = subs(ctx);
+    if targets.is_empty() {
+        return Err(ApiError::bad("no push subscriptions — turn notifications on in the app first"));
+    }
+    let n = targets.len();
+    let mut sent = 0;
+    for s in targets {
+        let m = recap_for(ctx, &s, period, hours);
+        sent += deliver(ctx, vec![s], &m, "normal").await;
+    }
+    if sent == 0 {
+        return Err(ApiError::internal(format!("the push service rejected {n} subscription(s) — see the agent log")));
+    }
+    Ok(sent)
 }
 
 pub fn routes() -> Router<Ctx> {
@@ -987,6 +1014,8 @@ mod tests {
         assert_eq!(quiet.title, "PC today");
         assert_eq!(quiet.body, "All good — 1 events, no warnings");
         assert_eq!(recap_message("evening", "PC", &[], 0, 0, 0).body, "All quiet, nothing happened");
+        let d = recap_message("digest", "PC", &es, 0, 0, 1000);
+        assert_eq!((d.title.as_str(), d.tag.as_str()), ("Daily digest — PC", "ao-recap-digest"));
     }
 
     #[test]

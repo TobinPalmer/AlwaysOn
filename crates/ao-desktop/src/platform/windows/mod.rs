@@ -3,6 +3,7 @@
 mod audio;
 mod camera;
 mod clip;
+mod display;
 mod loopback;
 mod media;
 mod screen;
@@ -14,6 +15,7 @@ mod win;
 pub use audio::*;
 pub use camera::*;
 pub use clip::*;
+pub use display::*;
 pub use loopback::*;
 pub use media::*;
 pub use screen::*;

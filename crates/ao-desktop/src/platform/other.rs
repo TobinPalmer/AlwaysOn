@@ -100,6 +100,22 @@ pub fn toast_supported() -> bool {
 pub fn toast_show(_tag: &str, _xml: &str, _cb: ToastCallback) -> ApiResult<()> {
     nope("interactive notifications")
 }
+/// Display modes / HDR / DDC: candidates are XRandR (`xrandr --rate`) and `ddcutil`; not wired up.
+pub fn displays() -> ApiResult<Vec<DisplayInfo>> {
+    nope("display modes")
+}
+pub fn set_display_refresh(_id: &str, _hz: u32) -> ApiResult<()> {
+    nope("refresh rate changes")
+}
+pub fn set_display_hdr(_id: &str, _on: bool) -> ApiResult<()> {
+    nope("HDR switching")
+}
+pub fn display_ddc_brightness(_id: &str) -> ApiResult<f32> {
+    nope("DDC/CI")
+}
+pub fn set_display_ddc_brightness(_id: &str, _value: f32) -> ApiResult<f32> {
+    nope("DDC/CI")
+}
 pub fn window_rect(_id: i64) -> ApiResult<WindowRect> {
     nope("windows")
 }

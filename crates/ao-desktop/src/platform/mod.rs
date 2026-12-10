@@ -230,3 +230,20 @@ pub enum ToastEvent {
 }
 
 pub type ToastCallback = std::sync::Arc<dyn Fn(ToastEvent) + Send + Sync>;
+
+/// One active display output (GET /display `monitors[]`; brightness is filled in by display.rs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayInfo {
+    /// GDI device name without the `\\.\` prefix, e.g. `DISPLAY1`.
+    pub id: String,
+    pub name: String,
+    pub internal: bool,
+    pub primary: bool,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    /// Refresh rates offered at the current resolution + colour depth, ascending.
+    pub modes: Vec<u32>,
+    pub hdr_supported: bool,
+    pub hdr: bool,
+}
