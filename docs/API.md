@@ -10,7 +10,7 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/health` | `{ok, app, version, name, hostname, addr}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null) |
+| GET | `/health` | `{ok, app, version, name, hostname, addr, machine_id, platform}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null), `machine_id` = random per-install id (uuid in `<data>/machine-id`, not derived from hardware), `platform` = `windows\|macos\|linux`. Used by the PWA to discover and dedupe computers on the tailnet |
 | POST | `/pair/request` | `{device}` → `{request_id}`; PC shows a toast with a 6-digit code |
 | POST | `/pair/confirm` | `{code, device, request_id?}` → `{token, device_id}` + cookie |
 | POST | `/pair/invite` | (authed) → `{code, expires_in: 300, url}`: a one-time code a paired phone can show/share so another phone pairs without a toast on the PC. `url` = `http://<lan ip>:<port>/#/pair?code=…`. A new invite replaces the previous one; `DELETE /pair/invite` revokes it |
@@ -18,7 +18,8 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 | GET | `/devices` | `{devices:[{id, name, created, last_seen, user_agent, current, last_ip, last_network, last_location}], security:{rotation_days, stale_days}}`. `last_ip` = peer address of the last authenticated request (`X-Forwarded-For` only honoured from loopback); `last_network` = `lan\|tailscale\|remote` classified from it; `last_location` always null (no GeoIP). `rotation_days` null (tokens don't rotate); `stale_days` from config `[security] stale_days` (unset = never) — devices unseen for longer are unpaired hourly (timeline entry) |
 | PATCH | `/devices/{id}` | `{name}` (1-40 chars, no control chars) → device. 404 unknown id |
 | DELETE | `/devices/{id}` | unpair (also drops its timeline ack state and push subscriptions) |
-| GET | `/info` | `{name, os, version, caps: {<cap>: bool}, wsl, started_ms}` |
+| GET | `/info` | `{name, hostname, os, version, caps: {<cap>: bool}, wsl, started, machine_id}` (`started` = agent start, epoch ms) |
+| GET | `/summary` | One-shot status card for the PWA's Computers screen (polled every 5 s for computers that aren't on screen, instead of a WebSocket): `{machine_id, name, hostname, platform, version, started, uptime_s, idle_s, cpu:{usage, temp_c, name}, mem:{percent}, gpu:{name, usage, temp_c, power_w}\|null, battery:{percent, state, plugged, time_to_empty_s, time_to_full_s}\|null, miner:{state, message, power_w, coins:[{id, symbol, device, state, hashrate_text}], net_daily_usd}\|null, wake:{macs:[{mac, kind: ethernet\|wifi, name}] (wired first), lan_ip}, caps:{miner, battery, gpu, wol}, ts}`. Built from the cached hub topics (no extra sampling) |
 | GET | `/snapshot` | latest value of every hub topic `{topic: data}` |
 | GET | `/timeline?limit=&since=&before=&source=&level=&q=&acked=&muted=` | `{entries:[{id, ts, level, source, title, detail?, acked, muted}], unread}` newest first. `limit` 1-500 (default 100); `since`/`before` epoch ms (exclusive); `source`/`level` comma lists; `q` case-insensitive substring of title/detail/source; `acked=false` only entries the calling device hasn't reviewed (`true` the opposite); `muted=false` hides muted entries. `unread` = warning/error entries in the in-memory ring (last 500) that this device hasn't acked and that aren't muted. Ack state is per paired device |
 | POST | `/timeline/ack` | `{ids?: [id], all_before_ms? (alias before_ts), acked? = true}` → `{ok, count, unread}`. `all_before_ms` marks everything up to that time; `acked: false` un-acks the listed ids. Emits `timeline.ack {device, count, unread}` |
@@ -31,6 +32,19 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 ### WebSocket `/ws`
 Client → `{"op":"sub","topics":["system","miner","packages.*"]}` / `unsub` / `ping`.
 Server → `{"t": topic, "d": data, "ts": ms}`. On subscribe the cached latest value is sent immediately.
+
+### Multiple computers & CORS
+The PWA served by one agent (e.g. `https://laptop.tailnet.ts.net`) talks to the user's other agents
+directly with absolute URLs and a per-computer bearer token (pairing: `POST {url}/api/v1/pair/request`
+→ code on that computer → `POST {url}/api/v1/pair/confirm`). Every agent therefore answers CORS for:
+- `https://*.ts.net` (any port), `https://localhost[:port]`, `http://localhost[:port]`, `http://127.0.0.1[:port]`;
+- anything in config `[server] allowed_origins = ["https://pc.example.com", "https://*.example.org"]`
+  (exact origins or `scheme://*.domain`; `"*"` allows any origin). Read per request — no restart needed.
+
+Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `Authorization, Content-Type, Accept,
+Cache-Control, Last-Event-ID`; exposed `Content-Disposition, Content-Length, Retry-After`; preflight cached
+24 h; no credentials (cross-origin calls use the bearer token, never the cookie). WebSockets don't check
+`Origin` (auth is the `?token=`). `/pair/request` stays rate-limited.
 
 ### Capabilities (`caps`)
 Modules call `ctx.set_cap(name, bool)` on start. Names in use:
@@ -80,6 +94,12 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | GET | `/media` | → `MediaState` (same as topic) |
 | GET | `/media/artwork` | → image bytes of the current track's thumbnail (404 if none) |
 | POST | `/media/{play\|pause\|toggle\|next\|previous\|seek}` | seek: `{position_s}` → `{ok}` |
+| POST | `/media/shuffle` | `{on?}` (omit = toggle) → `{ok, shuffle}`. Windows: GSMTC `TryChangeShuffleActiveAsync`; macOS: Spotify / Music via AppleScript. 501 when the player doesn't expose shuffle (topic has no `shuffle`), 409 when it refuses |
+| POST | `/media/repeat` | `{mode: "off"\|"all"\|"one"}` → `{ok, repeat}` (400 `mode must be off, all or one`). GSMTC `TryChangeAutoRepeatModeAsync` (List/Track) / AppleScript |
+| POST | `/media/sleep` | `{minutes \| null}` (fractional ok, capped at 600; null/0 = cancel) → `{ok, sleep_ends_ms \| null}`. Pauses playback when it fires (timeline source `media`); replacing the timer cancels the old one. In memory (lost on restart). "End of song" = `minutes` = time left in the track. Cap `media_sleep` |
+| POST | `/media/like` | 501 (cap `media_like` false): saving to Liked Songs needs the Spotify Web API (OAuth); AlwaysOn has no Spotify account connection |
+| POST | `/media/play` | `{uri?, context_uri?, shuffle?}` → `{ok, opened, playing: null, context: null}`. No `uri`/`context_uri` = plain resume (`{ok}`). Otherwise `uri` (else `context_uri`) must be a `spotify:` URI or an `open.spotify.com` link (normalized to `spotify:kind:id`, 400 otherwise) and is opened with the Spotify app's URI handler (explorer.exe / `open` / `xdg-open`, as `/open-url`): Spotify navigates to it; whether playback starts is up to Spotify. `shuffle` is applied best-effort ~1.5 s later via `/media/shuffle`. Cap `media_play_uri` |
+| GET | `/media/library?source=` · `/media/library/list?uri=` · `/media/library/search?q=` | 501 (cap `media_library` false): browsing / searching the Spotify library needs the Spotify Web API (OAuth); no credentials exist |
 | GET | `/audio` | → `AudioState` |
 | POST | `/audio/volume` | `{value: 0..1}` or `{delta: -1..1}` → `{ok, volume}` |
 | POST | `/audio/mute` | `{muted?}` (omit = toggle) → `{ok, muted}` |
@@ -138,6 +158,7 @@ Optional `?client=<label>` names the viewer if the token can't be mapped to a pa
 | `/stream/camera?device=&w=&h=&fps=` | S→C binary JPEG | defaults 1280×720 @ 15 fps; `device` = index, id, or name substring (default: first non-IR camera). First text frame `{type:"info",width,height,fps,mode:"mjpeg"\|"raw",device}`. One shared capture; the first viewer's parameters win. |
 | `/stream/mic` | S→C binary PCM | s16le mono 16 kHz, 640 samples (40 ms) per frame, default input device. Text `{type:"info",format,sample_rate,channels,chunk_ms,device,device_rate}`. |
 | `/stream/talk` | C→S binary PCM | s16le mono 16 kHz from the phone, played on the default output (linear resample, ~150 ms jitter buffer, latency capped ~1 s). One talker at a time (409 otherwise). Server sends `{type:"info",...,device,device_rate}` on open. |
+| `/stream/audio?rate=&channels=` | S→C binary PCM | PC sound (what's playing on the default output): s16le interleaved, `rate` 16000/24000/44100/48000 (default 24000), `channels` 1/2 (default 2), 40 ms chunks. First text `{type:"info",format:"s16le",sample_rate,channels,chunk_ms:40,device,device_rate,source:"loopback"}`; `{type:"silent",silent}` when nothing has played for 1 s (repeated every 5 s while silent) and when sound returns — Windows sends no chunks while silent. One shared capture: the first listener picks rate/channels, later ones get the actual format in `info`. Windows: WASAPI loopback of the default render endpoint (cpal); Linux: `parec` on `@DEFAULT_MONITOR@` (PulseAudio / PipeWire); macOS: 501 (needs ScreenCaptureKit audio). Timeline source `screen`. Cap `screen_audio` |
 
 **Privacy (camera / mic / screen):** devices are opened only while ≥1 viewer is connected and are
 released within one frame (~50 ms) after the last viewer disconnects or times out. Camera uses
@@ -151,7 +172,7 @@ and `screen` list the current viewers.
 
 | Topic | Shape | Cadence |
 |---|---|---|
-| `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek}` | on change (1 s poll while clients are connected) |
+| `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek, shuffle?, repeat?, sleep_ends_ms}` (`shuffle: bool` / `repeat: "off"\|"all"\|"one"` only when the player lets them be changed — GSMTC `IsShuffleEnabled` / `IsRepeatEnabled`; `sleep_ends_ms` = epoch ms when the sleep timer pauses playback, null = off, always present) | on change (1 s poll while clients are connected) |
 | `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted,output}]}` (`sessions` = per-app mixer entries on the default output plus apps routed to another output; `app` is the exe file name or `system`; `output` = per-app output device id or null = default) | on change (1 s poll; 2 s idle while an auto-switch rule is on) |
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
 | `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
@@ -161,6 +182,7 @@ and `screen` list the current viewers.
 ### Actions
 
 `media.play`, `media.pause`, `media.toggle`, `media.next`, `media.previous`, `media.seek {position_s}`,
+`media.shuffle {on?}`, `media.repeat {mode}`, `media.sleep_timer {minutes?}` (omit = cancel), `media.play_uri {uri?, context_uri?, shuffle?}`,
 `audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
 `audio.route_app {id, device_id?}`, `audio.auto_switch {id, enabled?=true}`,
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
@@ -168,7 +190,14 @@ and `screen` list the current viewers.
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
 `layouts.list`, `layouts.restore {id|name}` (danger: may close apps),
 `screen.screenshot {monitor?, max_width?}` → `{image: data URL, width, height}`, `input.text {text}`,
-`input.key {key, modifiers?}`.
+`input.key {key, modifiers?}`, `input.click {x, y (0..1 of the monitor), monitor? (0), button?, double?, bounds?}` (danger;
+`bounds` is display-only), `input.element_at {x, y, monitor?}` → `{bounds:{x,y,w,h} (0..1 of the monitor) | null, name, control}`
+(Windows UI Automation element under the point, walking up from a label to its button / list item; bounds null if it doesn't
+contain the point or covers > ¼ of the monitor; 501 elsewhere).
+
+AI proposals (`/ai/vision`, chat) of `input.click` carry `args.bounds {x,y,w,h}` (0..1 of the monitor) outlining the control
+about to be clicked: from `input.element_at` when it resolves, else the model's own `bounds` if valid and containing the
+point, else omitted.
 
 ### Caps
 
@@ -176,7 +205,10 @@ and `screen` list the current viewers.
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists), `audio_app_output` (Windows per-app
 routing factory available), `audio_auto_switch`, `mic_alerts` (always false), `layouts` (Windows/macOS),
-`layouts_placement` (window rects saved/restored; Windows only — macOS layouts launch/close/focus only).
+`layouts_placement` (window rects saved/restored; Windows only — macOS layouts launch/close/focus only),
+`media_sleep` (= `media`), `media_like` / `media_library` (always false: no Spotify Web API credentials),
+`media_play_uri` (Windows/macOS; Linux: `xdg-open` found), `screen_audio` (PC-sound loopback: Windows with an output
+device, Linux with `parec`; macOS false).
 
 ## Packages (`ao-packages`)
 
@@ -508,6 +540,16 @@ below `reduce_c − resume_margin_c`).
 | PUT | `/miner/config` | full `MinerConfig` → `{ok, config, restarted:[coin]}` (validated; running coins whose launch args changed are restarted) |
 | GET | `/miner/log?lines=200&coin=prl` | → `{lines:[{ts, coin, stream, line}]}` (ring buffer, max 2000) |
 | POST | `/miner/import-legacy` | `{force?: bool}` → `{found, coins, fields, mining_seconds, history_points}` — re-run the Python-project import |
+| GET | `/miner/import-legacy/preview` | → `{found, reachable, dir, already_imported, coins, fields, mining_seconds, history_points, new_history_points, first_ms, last_ms}` — dry run of `import-legacy {force:true}`, writes nothing (`new_history_points` = points not already stored; re-import skips duplicates) |
+| POST | `/miner/override` | `{minutes?: 0–1440}` (default 60; `0` cancels) or `{until: "app_exit"\|"end_of_day"}` → `MinerStatus`. "Mine anyway": bypasses the rules hold until then (`rules.override_until_ms` / `rules.override_until_app`). `app_exit` needs a running game (`409` otherwise) |
+| GET | `/miner/switches` | → `{switches:[{ts_ms, device, from, to, gain_usd_day, reason}]}` newest first (auto-switch history, persisted, max 200; `to: null` = idled because every coin loses money) |
+| GET | `/miner/prices?range=24h\|7d\|all` | → `{range, updated_ms, coins:{id:{price_usd, change_pct, points:[[ts_ms, usd]]}}}` (CoinGecko `market_chart`, 48 / 84 / 366 points, cached 10 min / 1 h / 6 h). `503 {code:"unavailable"}` when the feed is down and nothing is cached |
+| POST | `/miner/pool/test` | `{url}` → `{ok, latency_ms, tls, stratum, error}` — TCP connect (5 s) + `mining.subscribe` probe on plain stratum (`stratum`: true = JSON-RPC reply, false = answered with something else, null = no reply / TLS not probed). `400` if the URL isn't `stratum+tcp\|ssl://host:port` |
+| GET | `/miner/benchmark` | → current or last benchmark `Job` (`bench-last.json`), or `{state:"idle"}` |
+| POST | `/miner/benchmark` | `{coin?: gpu coin (default prl), sweep?: [{gpu_intensity?, power_limit_w?, core_lock_mhz?, mem_offset_mhz?}], goal?}` → `Job {id, state:"running"\|"done"\|"cancelled"\|"failed", coin, unit, goal, steps, idx, stage:"applying"\|"settling"\|"measuring"\|"restoring", stage_started_ms, stage_ends_ms, started_ms, finished_ms, baseline, perf_mode, power_limit_w, driver_version, points:[{gpu_intensity, power_limit_w, core_lock_mhz, mem_offset_mhz, hashrate, temp_c, power_w, fan_pct, hotspot_c, throttled, samples, note}], error}`. Max 12 steps (+ baseline restore); each applies the tune, settles 30 s, measures 60 s. `400` CPU coin, `409` already running / coin not mining, `501` without GPU tuning |
+| DELETE | `/miner/benchmark` | cancel → `Job` (settings are restored) |
+| GET | `/apps/installed?kind=game` | → `{apps:[{id: "<source>:<exe lowercased>", name, exe, source: "steam"\|"epic"\|"xbox", icon_url, last_played_ms}]}` — installed games for the rules AppPicker, most recently played first (Steam libraries + LastPlayed, Epic manifests, Xbox `XboxGames` folders; cached 10 min). Only `kind=game` (`400` otherwise) |
+| GET | `/apps/installed/icon?id=` | → JPEG/PNG icon found by the last scan (Steam library cache, Xbox logo; Epic has none → `icon_url: null`). `404` for anything else. Needs the auth token like other `<img>` URLs |
 | GET | `/miner/compat/status` | → old Python dashboard `/api/status` shape (`state, message, uptime_s, total_mining_seconds, earnings{session,lifetime,unpaid:{prl,usd},…}, gpu{gpu,gpu_c,gpu_w,…}, coins[{ticker,state,hashrate,accepted,rejected,connected}], can_start, can_stop`) for the Zebar widget |
 | POST | `/miner/compat/{start\|stop}` | → `{ok, message?}` (never an HTTP error, like the old dashboard) |
 
@@ -517,11 +559,19 @@ Errors: `400` unknown coin / invalid config / miner disabled / no wallet; `409` 
 ### Actions
 
 `miner.start {coins?}` (danger), `miner.stop {coins?}`, `miner.restart {coins?}` (danger), `miner.pause {coins?}`, `miner.resume {coins?}` (danger),
-`miner.set_coins {coins}` (danger — changes which coins mine; starts/stops accordingly).
+`miner.set_coins {coins}` (danger — changes which coins mine; starts/stops accordingly),
+`miner.override {minutes?, until?}` (danger — same as `POST /miner/override`),
+`miner.set_config {coin, gpu_intensity?: 0–32, extra_args?: [..]}` (danger — tune one coin; `extra_args` are passed as argv
+(never a shell), max 32 tokens of `[A-Za-z0-9._:=,+-]`, and may not set pool/wallet/config/log/update flags),
+`miner.set_thermal {limit_c: 50–100}` (danger — sets `thermal.gpu_stop_c`, keeps `gpu_reduce_c ≤ limit − 5`; persisted),
+`gpu.set_power_limit {watts: 60–175 \| null (driver default), gpu?: 0}` (danger — sets `gpu_oc.power_limit_w` live via
+`nvidia-smi -pl`; `409` with the driver's message when it refuses, e.g. needs admin or laptop GPU — never elevates; `501` without nvidia-smi).
 
 ### Caps
 
-`miner` — true on Windows (WSL) and Linux.
+`miner` — true on Windows (WSL) and Linux. `miner_gpu_power_limit`, `miner_gpu_clock_lock` — host `nvidia-smi` found
+(Windows/Linux). `miner_gpu_mem_offset` — always false (nvidia-smi has no memory offset; NVAPI/Afterburner-style
+OC isn't used). `miner_benchmark` — same as `miner`. `miner_installed_games` — `/apps/installed` can scan (Windows, Linux).
 
 ### Config (`[miner]` in config.toml)
 
@@ -529,7 +579,20 @@ See `MinerConfig` in `web/src/lib/types/miner.ts` and `docs/MINER.md`. Key field
 `auto_start`, `resume_after_restart`, `default_coins`, `[miner.coins.<id>] wallet/pool/api_port/worker/gpu_intensity/cpu_threads`,
 `[miner.thermal]`, `[miner.restart]`, `[miner.rules]` (schedule `windows`, `require_idle`, `require_ac_power`,
 `pause_processes`, `gpu_busy_pct`), `electricity_usd_per_kwh`, `extra_watts`, `notify_desktop`,
-`on_start_action`/`on_stop_action` (`{id, args}` — run any registered action, e.g. a fan profile).
+`on_start_action`/`on_stop_action` (`{id, args}` — run any registered action, e.g. a fan profile),
+`auto_switch` (bool: every 60 s switch each device to the most profitable measured coin; 30 min cooldown, needs
++max($0.02, 5 %)/day; idles when every coin loses money), `gpu_oc {power_limit_w?: 60–175, core_lock_mhz?: 1000–2700,
+mem_offset_mhz?}` (applied live with `nvidia-smi -pl` / `-lgc`, no miner restart; reset to driver defaults when
+cleared; `mem_offset_mhz` is reported unsupported in `gpu_oc.error`), `tou_rates [{from:"HH:MM", to:"HH:MM", price}]`
+(time-of-use $/kWh; `electricity_usd_per_kwh` outside them; electricity cost uses the 24 h average),
+`coins.<id>.backup_pool` (alternates between `pool` and `backup_pool` on each sustained pool disconnect).
+
+Status additions: `rules.override_until_ms`, `rules.override_until_app`; `gpu.driver_version`,
+`gpu.power_limit_default_w/min_w/max_w`; `gpu_oc {power_limit_w, core_lock_mhz, mem_offset_mhz:null, configured,
+error, applied_ms, supported:{power_limit, core_lock, mem_offset}}`; `auto_switch {enabled, idle:[coin], last}`;
+`earnings.electricity_rate_now_usd_per_kwh`, `earnings.electricity_rate_avg_usd_per_kwh`; per coin `backup_pool`,
+`on_backup_pool`. `/miner/earnings` payments gain `price_usd` (price when the agent first saw the payout, within 6 h)
+and `usd` (null for older payouts).
 
 ## AI (`ao-ai`)
 
@@ -633,7 +696,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}`. `ProcInfo` = the `/processes` row plus optional `gpu` (%; Windows PDH GPU Engine counters, busiest engine type), `disk_read_bytes_s`, `disk_write_bytes_s`, `priority`, `efficiency` (Windows EcoQoS), `description` (file description, filled in the background). `status:"stop"` while suspended | with the `system` sample, only while a client is connected. Per-pid history and per-app baselines are recorded on every sample, even with no client connected |
 | `process` (event, not cached) | `{event:"start"\|"exit", name, pid, title}` | when an executable name appears/disappears between samples (max 20 per sample). Use as an automation event trigger: `{type:"event", topic:"process", contains:"steam.exe"}` |
 | `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], charge_once:ChargeOnce, gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
-| `power` | `{supported, actions[], scheduled:{action,at_ms,in_s,delay_s,scheduled_ms}\|null (`delay_s` = original delay, for progress), keep_awake:{active,until_ms,display,since_ms}}` | on change |
+| `power` | `{supported, actions[], scheduled:{action,at_ms,in_s,delay_s,scheduled_ms,require_idle_s,wake_at_ms}\|null (`delay_s` = original delay, for progress; `at_ms` moves 15 min at a time while an idle-gated action waits), keep_awake:{active,until_ms,display,since_ms,until:{kind:'process',app,title}\|{kind:'job',job_id,app,title}\|null}, wake: WakeInfo\|null (see `GET /power/wake`), reboot:{pending, reasons:['windows_update'\|'cbs'\|'file_rename'\|'packages'], since_ms, updates:[title]}\|null, mem_trend:{pct_per_day, since_ms, now_pct, top:[{name, grew_mb}]}\|null (least-squares fit of memory % since boot; null until ≥ 6 h of samples)}`. Wake/reboot/memory refresh every 5 min (reboot every 30 min) | on change |
 | `network` | `{online, interfaces:[{name,description,kind:"ethernet\|wifi\|cellular\|vpn\|virtual\|loopback\|other",up,mac,ipv4[] (CIDR),ipv6[],gateway,dns[],speed_mbps,default}], default_interface, local_ip, gateway, dns[], wifi:{ssid,signal (0-100),bssid,radio,band,channel,rx_mbps,tx_mbps,auth,state,interface}\|null, ssid, signal, public_ip, public:{ip,country,colo,fetched_ms}\|null, latency_ms (TCP to 1.1.1.1:443), ts}` | 15 s with subscribers, 60 s idle. Public IP is cached 10 min |
 | `network.speedtest` | `{running, phase:"idle\|ping\|down\|up\|done\|error", ping_ms, jitter_ms, down_mbps, up_mbps, progress (0-1), server, error, started_ms, finished_ms}` (after a cancel: `phase:"idle", error:"cancelled"`, partial results kept) | ~4×/s during a test |
 
@@ -642,7 +705,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | Method | Path | Body / query → response |
 |---|---|---|
 | GET | `/system` | → latest `SystemSample` (409 until the first sample, ~1 s after start) |
-| GET | `/system/history?points=150&since=<ms>&window_ms=600000` | → `{window_ms, interval_ms, points:[{ts,cpu,mem,cpu_temp,gpu,gpu_temp,gpu_power,rx_bps,tx_bps,battery,battery_w,disk_read,disk_write}]}`. `window_ms` ≤ 600000 reads the 2 s ring; up to 86400000 (24 h) reads per-minute averages kept in memory since agent start. Points are downsampled (averaged) to ≤ `points` (1-1500); `interval_ms` is the mean spacing of the returned points |
+| GET | `/system/history?points=150&since=<ms>&window_ms=600000` | → `{window_ms, interval_ms, points:[{ts,cpu,mem,cpu_temp,gpu,gpu_temp,gpu_power,rx_bps,tx_bps,battery,battery_w,disk_read,disk_write}]}`. `window_ms` ≤ 600000 reads the 2 s ring; up to 86400000 (24 h) reads per-minute averages kept in memory since agent start; up to 604800000 (7 days) reads 10-minute averages persisted in `system/history-week.json` (survives restarts) plus the current bucket. Points are downsampled (averaged) to ≤ `points` (1-1500); `interval_ms` is the mean spacing of the returned points |
 | GET | `/system/static` | → `{hostname, os:{family,name,version,build,kernel,arch,wsl}, machine:{vendor,model,family,bios}, cpu:{name,vendor,cores,threads}, memory:{total,swap_total}, gpus:[{name,vram,vendor,source}], boot_time_ms, agent_pid}` |
 | GET | `/perf` | → `PerfState` |
 | POST | `/perf/mode` | `{mode:"silent\|balanced\|turbo"}` → `PerfState`. ASUS: ATKACPI DEVS 0x00120075 (also syncs the Windows power mode overlay); otherwise the OS power mode (Windows overlay / Linux `platform_profile`). Re-applies saved custom curves for that mode |
@@ -666,12 +729,20 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | POST | `/processes/kill-by-name` | `{name, force?}` → `{name, killed (count), results:[KillResult]}` (case-insensitive exact name match; `.exe` optional) |
 | GET | `/processes/{pid}/priority` | → `{pid, name, priority:"idle\|below_normal\|normal\|above_normal\|high"\|null}` (Windows priority class; unix `nice` mapped to the nearest class) |
 | POST | `/processes/{pid}/priority` | `{priority}` → same shape. Windows `SetPriorityClass`; unix `renice` (idle 19, below_normal 10, normal 0, above_normal -5, high -10; raising needs root). `realtime` is not offered. Protected processes → 400 |
+| GET | `/processes/icons?names=chrome.exe,code.exe` | → `{icons:{<name as requested, lower-case>: "data:image/png;base64,…"\|null}}` (≤ 64 names; `.exe` optional). Each name is mapped to a running process's exe; the exe's main icon is extracted at 48×48 (`SHDefExtractIconW` → PNG) and cached in memory per exe path. `null` = not running / no icon. 501 off Windows. Cap `process_icons` |
+| GET | `/processes/icon?exe=<full path>` | → `image/png` (48×48, `Cache-Control: private, max-age=86400`); 404 if the file is missing or has no icon; 501 off Windows. (No `icon_url` on `/processes` entries: an `<img>` can't send the bearer token, so the client uses the batched endpoint above.) |
+| GET | `/startup` | → `{items:[{id, name, publisher\|null, command, location:"registry\|folder\|task", enabled, impact:"none", delay_ms:null, scope:"user\|machine"}]}`. Windows sources: HKCU/HKLM `…\CurrentVersion\Run` (+ HKLM WOW6432Node), the user and all-users Startup folders (`.lnk` targets are read), and non-`\Microsoft\` scheduled tasks with a logon trigger. Enabled state for Run/folder entries = Task Manager's `Explorer\StartupApproved\{Run,Run32,StartupFolder}` blobs (byte 0 even = enabled). `publisher` = Authenticode signer of the exe (task author as a fallback). `impact` is always `none` ("Not measured") and `delay_ms` null: Windows keeps Task Manager's impact numbers in a private diagnostics store with no supported API. `id` is stable (`<source>-<slug>-<hash>`). 501 off Windows. Cap `startup` |
+| POST | `/startup/{id}` | `{enabled}` → the updated item. Run/folder entries: writes the `StartupApproved` value like Task Manager (`02…` / `03…`+FILETIME). Tasks: `Enable-/Disable-ScheduledTask`. `scope:"machine"` entries (HKLM, all-users folder, system tasks) need an elevated agent → 400 with an explanation. Disabling the AlwaysOn agent's own entry → 400; unknown id → 404. Action `startup.set_enabled` |
 | GET | `/power` | → `power` topic payload |
 | GET | `/power/plans` | OS power plans → `{plans:[{id, name, active}], active: id\|null}`. Windows: `powercfg /list` (id = scheme GUID); Linux: power-profiles-daemon (id = profile name); 501 elsewhere. Cap `power_plans` |
 | POST | `/power/plan` | `{id}` (id or plan name, case-insensitive) → same as GET after switching; 404 unknown plan. Action `power.set_plan` |
-| POST | `/power/{lock\|sleep\|hibernate\|restart\|shutdown\|logout\|display_off}` | `{delay_s?}` (≤ 7 days) → `{ok, action, scheduled:false}`, or with a delay the `power` payload + `ok`. A new schedule replaces the old one. Sleep/restart/… run ~0.6 s after the reply. The PC gets a desktop toast when scheduling and 1 min before |
+| POST | `/power/{lock\|sleep\|hibernate\|restart\|shutdown\|logout\|display_off}` | `{delay_s?, require_idle_s?, wake_at_ms?}` (delay ≤ 7 days) → `{ok, action, scheduled:false}`, or with a delay / idle gate the `power` payload + `ok`. A new schedule replaces the old one. Sleep/restart/… run ~0.6 s after the reply. The PC gets a desktop toast when scheduling and 1 min before. `require_idle_s` (1-86400; 400 if the OS can't report idle time): when due, the action is postponed 15 min at a time until the user has been idle that long (gives up after a day with a timeline warning). `wake_at_ms` (sleep/hibernate only, 1 min-7 days after the action; else 400 "Pick a wake time between 1 minute and 7 days from now"): arms the AlwaysOn wake timer right before sleeping; if arming fails the sleep is cancelled (timeline error) |
 | POST | `/power/cancel` | → `power` payload (also runs `shutdown /a` on Windows) |
-| POST | `/power/keep-awake` | `{enabled, minutes? (≤ 10080), display?}` → `power` payload |
+| POST | `/power/keep-awake` | `{enabled, minutes? (≤ 10080), display?, until?}` → `power` payload. `until: {kind:'process', app, title}` ends keep-awake once the process has been gone ~20 s (400 if it isn't running); `{kind:'job', job_id, app, title}` (a `GET /power/jobs` id) ends it after the job has been undetected for 3 checks 30 s apart. `until` replaces `minutes`; timeline "Keep awake ended — {title} finished" |
+| GET | `/power/wake` | Refreshes and returns WakeInfo `{last_wake:{ts, source:'power_button'\|'wake_timer'\|'wol'\|'keyboard'\|'mouse'\|'lid'\|'usb'\|'scheduled_task'\|'unknown', detail}\|null, last_sleep_ms, wol:{supported, armed, iface, mac, from_off, relay:null}, timers_allowed, timer:{at_ms,label}\|null (ours), others:[{at_ms,label}]}`. Windows: `powercfg /lastwake`, Power-Troubleshooter event 1, Kernel-Power 42, `/devicequery wake_armed`, RTCWAKE plan setting, `Get-NetAdapter(PowerManagement)`, Fast Startup registry, `/waketimers`. `from_off` = wired NIC armed + Fast Startup on (wake from full S5 depends on BIOS settings Windows can't read). Linux: sysfs/ethtool/rtc0. 501 on macOS. Cap `power_wake` |
+| POST | `/power/wake-timer` | `{at_ms\|null}` (1 min-7 days ahead) → `power` payload. One AlwaysOn wake timer at a time (`CreateWaitableTimer` + `SetWaitableTimer(fResume)`; Linux `/sys/class/rtc/rtc0/wakealarm`). 501 if the firmware can't resume from timers or on macOS. Note: the plan's "Allow wake timers" must be on (`wake.timers_allowed`). Action `power.wake_timer` |
+| GET | `/power/jobs` | → `{jobs:[{id:'proc:<group>', kind:'render'\|'download'\|'encode'\|'build'\|'other', app, title, detail, progress:null, eta_s:null}]}`: long-running work detected from known process names (Blender, Resolve, ffmpeg, HandBrake, cargo/MSBuild, Steam/Epic/… downloads, Windows Update, installers) that are actually busy (CPU ≥ 5 % / GPU ≥ 15 %, downloads ≥ 0.5 MB/s rx or 2 MB/s disk writes). No progress/ETA (no honest source) |
+| POST | `/power/wol/test` | → `{ok, checks:[{id:'nic'\|'armed'\|'fast_startup'\|'from_off'\|'relay'\|'packet', label, ok:bool\|null, detail}], packet:{sent_via, received, ms}\|null, ts}`. Sends a real magic packet for this PC's wired MAC to the broadcast address while listening on UDP 9. 501 where wake info isn't available |
 | GET | `/network` | → `network` payload (fresh) |
 | POST | `/network/ping` | `{host, count? (1-20, default 4)}` → `{host,sent,received,loss_pct,times_ms[],min_ms,avg_ms,max_ms,ip}` |
 | GET | `/network/devices` | → `{devices:[{ip,mac,kind,iface,hostname,vendor}]}` (ARP/neighbour table; multicast and broadcast are filtered out). `hostname` = reverse lookup (Windows resolver incl. NetBIOS/LLMNR, Linux `getent hosts`, macOS `host`), cached 10 min, ≤ 2.5 s wait (slow lookups fill the cache for next time). `vendor` from a small built-in OUI table; locally administered (randomised) MACs → `"Private"`; otherwise null |
@@ -686,6 +757,10 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | POST | `/network/apps/{pause\|resume\|limit}` | `{name, limit_bps?}`: same as the `network.app_*` actions |
 | POST | `/network/dns` | `{host}` → `{host, results:[{server, label:"Router\|System\|Cloudflare\|Google", ms\|null, addresses[], error\|null}]}`: one A query to each of the default interface's IPv4 DNS servers (≤ 2; "Router" when it is the gateway), 1.1.1.1 and 8.8.8.8, 2 s timeout each. IP literals → 400 |
 | POST | `/network/traceroute` | `{host}` → `{host, ip, hops:[{hop, ip\|null, host\|null, rtt_ms:[…]\|null}]}` (Windows `tracert -d -h 20 -w 800`, Unix `traceroute -n -q 3 -w 1 -m 20`; can take up to ~60 s). `host` = cached reverse DNS (≤ 2 s); `<1 ms` reads as 0.5. Timed-out hops have `ip:null, rtt_ms:null` |
+| GET | `/network/wifi` | → `{enabled, prefer_ethernet: bool\|null (null = no Ethernet adapter / not offered), interface, current:{ssid, bssid, signal_pct, band:"2.4 GHz\|5 GHz\|6 GHz", channel, link_mbps, secure, auth}\|null, networks:[{ssid, signal_pct, secure, known, band, auth, current}] (one per SSID, strongest first; hidden networks skipped), scanned_ms, scan_error?}`. Windows: `netsh wlan show interfaces / networks mode=bssid / profiles` (English output) + `Get-NetAdapter`/`Get-NetIPInterface`; Windows 11 24H2 refuses WLAN queries without Location access → `networks:[]` and `scan_error` says how to allow it. Linux: `nmcli`. macOS: `networksetup` (no nearby-network scan → `scan_error`). 501 when there is no Wi-Fi adapter / NetworkManager. Cap `wifi` |
+| POST | `/network/wifi/connect` | `{ssid, password?}` → `{ok, ssid, changed}` (`changed:false` = already on it). Errors: 400 `ssid is required`, 404 `Can't see a network called X`, 409 `Turn Wi-Fi on first`, 400 `X needs a password`, 400 `Wrong password for X…` (Windows: the new profile is removed again), 400 for enterprise/WEP networks. Windows: a saved profile → `netsh wlan connect`; otherwise a WLAN profile XML (WPA2PSK/WPA3SAE/WPAPSK/open, from the scan's authentication) is written to a temp file, added with `netsh wlan add profile` (then deleted) and connected; waits ≤ 20 s for the association. Linux: `nmcli connection up` / `nmcli dev wifi connect`. Action `wifi.connect` ⚠️. Cap `wifi_control` |
+| POST | `/network/wifi/enabled` | `{on}` → `{ok, enabled}`. 409 when turning off would leave the PC without another link (or when that can't be determined). Windows: `netsh interface set interface admin=…` (needs an elevated agent → 400; a radio switched off in Quick Settings → 409). Linux: `nmcli radio wifi`. macOS: `networksetup -setairportpower`. Action `wifi.set_enabled` ⚠️ |
+| POST | `/network/wifi/prefs` | `{prefer_ethernet}` → `{ok, prefer_ethernet}`. Windows: pins interface metrics (`Set-NetIPInterface`: Ethernet 5, Wi-Fi 50, automatic metric off; `false` restores automatic metrics). Needs an elevated agent (→ 400); no Ethernet adapter → 409; 501 on Linux/macOS. Action `network.prefer_ethernet` |
 | GET | `/system/eventlog?level=critical,error,warning&hours=24&limit=40` | → `{entries:[{ts, level:"critical\|error\|warning\|information", log, source, event_id\|null, message}]}` newest first. Windows: System + Application logs (`Get-WinEvent`; `source` drops the `Microsoft-Windows-` prefix). Linux: systemd journal (`log` = `journal\|kernel`, `event_id` null). macOS: 501. `hours` 1-720, `limit` 1-500, messages clipped to 600 chars |
 | GET | `/files/roots` | → `{quick:[FileRoot], drives:[FileRoot], other:[FileRoot] (e.g. WSL home \\wsl.localhost\<distro>\home\<user>), home, separator}`, where `FileRoot = {id, name, path\|null, kind:"folder\|recent\|drive\|removable\|wsl", total, free}`. `recent` is virtual (path null): use `/files/recent` |
 | GET | `/files/recent?limit=60` | → `{entries:[Entry]}` (newest files in Desktop/Documents/Downloads/…) |
@@ -719,10 +794,11 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 | `process.suspend` · `process.resume` | `{pid}` | |
 | `process.set_efficiency` | `{pid, on}` | |
 | `process.restart` | `{pid}` | ⚠️ |
-| `power.lock` · `power.sleep` · `power.hibernate` · `power.display_off` | `{delay_s?}` | |
-| `power.restart` · `power.shutdown` · `power.logout` | `{delay_s?}` | ⚠️ |
+| `power.lock` · `power.sleep` · `power.hibernate` · `power.display_off` | `{delay_s?, require_idle_s?, wake_at_ms? (sleep/hibernate)}` | |
+| `power.restart` · `power.shutdown` · `power.logout` | `{delay_s?, require_idle_s?}` | ⚠️ |
 | `power.cancel` | — | |
-| `power.keep_awake` | `{enabled, minutes?, display?}` | |
+| `power.keep_awake` | `{enabled, minutes?, display?, until?}` | |
+| `power.wake_timer` | `{at_ms\|null}` | |
 | `network.ping` | `{host, count?}` | |
 | `network.speedtest` | — | |
 | `network.speedtest_cancel` | — | |
@@ -732,6 +808,10 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 | `network.app_resume` | `{name}`: removes the block rule and any limit | |
 | `network.app_limit` | `{name, limit_bps\|null}`: Windows QoS policy `AlwaysOn <name>` (`New-NetQosPolicy -ThrottleRateActionBitsPerSecond`); Windows can only throttle **upload**. Also un-pauses | |
 | `network.restart_adapter` | `{name}` (an adapter from `/network`): `netsh interface set interface … admin=disabled/enabled` (Windows only) | ⚠️ |
+| `startup.set_enabled` | `{id, enabled}` (see `POST /startup/{id}`) | |
+| `wifi.connect` | `{ssid, password?}` (see `POST /network/wifi/connect`) | ⚠️ |
+| `wifi.set_enabled` | `{on}` | ⚠️ |
+| `network.prefer_ethernet` | `{on}` (alias `prefer_ethernet`) | |
 | `files.open` | `{path}` | |
 | `files.delete` | `{paths[], permanent?}` | ⚠️ |
 
@@ -748,4 +828,6 @@ start when `apply_on_start`). ASUS encoding (G-Helper compatible): 16 bytes, 8 t
 `perf` (ASUS ATKACPI or OS power mode), `fan_curves` (ASUS, curve readable), `charge_limit`, `gpu_mode` (ASUS Eco
 device present), `processes`, `process_gpu` (Windows), `process_suspend`, `process_efficiency` (Windows), `power` (false
 inside WSL), `files`, `network`, `speedtest`, `wol`, `network_dns`, `traceroute`, `network_usage`, `network_apps` (ETW
-session running), `network_app_control` (Windows + `network_apps`), `eventlog` (Windows, Linux).
+session running), `network_app_control` (Windows + `network_apps`), `eventlog` (Windows, Linux), `startup` (Windows), `process_icons`
+(Windows), `wifi` / `wifi_control` (Windows, Linux, macOS; the endpoints still 501 without a Wi-Fi adapter), `power_wake` (Windows; Linux with
+`/sys/class/rtc/rtc0/wakealarm`).

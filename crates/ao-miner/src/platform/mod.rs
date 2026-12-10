@@ -19,3 +19,7 @@ pub const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 /// Whether GPU tuning (power limit / clock lock through the host's `nvidia-smi`) can work at all.
 /// macOS has no NVIDIA driver.
 pub const GPU_TUNING: bool = cfg!(any(windows, target_os = "linux"));
+
+/// Whether `/apps/installed` can find games: Steam/Epic/Xbox on Windows, Steam on Linux.
+/// macOS only checks the default Steam folder (unverified), so it reports false.
+pub const INSTALLED_GAMES: bool = cfg!(any(windows, target_os = "linux"));

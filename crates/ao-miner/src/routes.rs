@@ -152,6 +152,30 @@ async fn pool_test(Json(b): Json<PoolTestBody>) -> ApiResult<Json<Value>> {
     Ok(Json(crate::extras::pool_test(&b.url).await?))
 }
 
+async fn prices(Query(q): Query<RangeQ>) -> Result<Json<Value>, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let m = miner().map_err(|e| e.into_response())?;
+    crate::prices::get(m, q.range.as_deref().unwrap_or("24h")).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct KindQ {
+    kind: Option<String>,
+}
+
+async fn installed_apps(Query(q): Query<KindQ>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::games::installed(q.kind.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+struct IdQ {
+    id: String,
+}
+
+async fn installed_icon(Query(q): Query<IdQ>) -> ApiResult<axum::response::Response> {
+    crate::games::icon(&q.id).await
+}
+
 async fn bench_get() -> ApiResult<Json<Value>> {
     Ok(Json(crate::bench::get(&*miner()?)))
 }
@@ -204,6 +228,9 @@ pub fn router() -> ModRouter {
         .route("/miner/import-legacy/preview", get(import_legacy_preview))
         .route("/miner/override", post(override_rules))
         .route("/miner/switches", get(switches))
+        .route("/miner/prices", get(prices))
+        .route("/apps/installed", get(installed_apps))
+        .route("/apps/installed/icon", get(installed_icon))
         .route("/miner/pool/test", post(pool_test))
         .route("/miner/benchmark", get(bench_get).post(bench_start).delete(bench_cancel))
         .route("/miner/compat/status", get(compat_status))
