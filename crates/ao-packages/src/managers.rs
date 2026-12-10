@@ -766,6 +766,11 @@ pub fn all(include_unknown: bool) -> Vec<std::sync::Arc<dyn Manager>> {
         let side = if cfg!(target_os = "macos") { Side::Host } else { Side::Linux };
         if cfg!(target_os = "macos") {
             v.push(Arc::new(Brew));
+            #[cfg(target_os = "macos")]
+            {
+                v.push(Arc::new(crate::platform::macos::SoftwareUpdate));
+                v.push(Arc::new(crate::platform::macos::Mas));
+            }
         } else {
             v.push(Arc::new(Apt));
         }

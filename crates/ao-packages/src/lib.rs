@@ -2,6 +2,8 @@
 //! Lists upgrades, runs upgrade/install/uninstall jobs with logs streamed on `packages.log`.
 pub mod managers;
 pub mod parse;
+#[cfg(target_os = "macos")]
+mod platform;
 
 use ao_core::actions::spec;
 use ao_core::timeline::Level;
