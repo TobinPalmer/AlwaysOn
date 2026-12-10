@@ -1,20 +1,23 @@
 <!--
   AI explanation sheet (mounted once in App; opened by <AIButton> via overlays.openExplain()).
   Streams POST /ai/ask with a typewriter, shimmer lines until the first token, follow-up questions.
+  Actions the AI proposes show under the answer as confirmable chips (hold for dangerous ones).
 -->
 <script lang="ts">
   import { overlays } from '$lib/core/overlays.svelte';
-  import { ask, type AskContext } from '$lib/core/ai';
+  import { ask, type AskContext, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
   import Sheet from './Sheet.svelte';
   import Icon from './Icon.svelte';
+  import ProposalChips from './ProposalChips.svelte';
 
   interface Turn {
     q: string;
     tw: Typewriter;
     error?: string;
+    actions: ProposedAction[];
   }
 
   let turns = $state<Turn[]>([]);
@@ -39,10 +42,11 @@
   async function run(q: string) {
     ctrl?.abort();
     ctrl = new AbortController();
-    const turn: Turn = $state({ q, tw: new Typewriter() });
+    const turn: Turn = $state({ q, tw: new Typewriter(), actions: [] });
     turns = [...turns, turn];
     try {
-      for await (const piece of ask(q, ctx ?? undefined, ctrl.signal)) turn.tw.push(piece);
+      const opts = { onActions: (a: ProposedAction[]) => (turn.actions = a) };
+      for await (const piece of ask(q, ctx ?? undefined, ctrl.signal, opts)) turn.tw.push(piece);
     } catch (e) {
       if ((e as Error).name !== 'AbortError' && !ctrl.signal.aborted) turn.error = (e as Error).message || 'The assistant is unavailable right now.';
     } finally {
@@ -87,6 +91,7 @@
         </div>
       {:else}
         <div class="answer" class:typing={!t.tw.done}>{@html md(t.tw.shown)}</div>
+        {#if t.tw.done && t.actions.length}<ProposalChips actions={t.actions} />{/if}
       {/if}
     {/each}
   </div>

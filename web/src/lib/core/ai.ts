@@ -1,6 +1,9 @@
 // AI helpers (ao-ai, docs/API.md "AI"). Thin, typed wrappers over the agent endpoints:
 //
-//   ask(question, {topic, data})   POST /ai/ask  → SSE  meta → delta* → actions? → done | error
+//   ask(question, {topic, data}, signal?, {onActions?})
+//                                  POST /ai/ask  → SSE  meta → delta* → actions? → done | error
+//                                  yields text; proposals (from `actions` or `done.actions`) go to
+//                                  onActions once — render them with <ProposalChips>
 //   command(text)                  POST /ai/command → {reply, actions (need confirm), executed}
 //   confirmProposal(id)            POST /ai/actions/confirm {proposal_id}
 //
@@ -22,15 +25,41 @@ export interface AskContext {
   data?: unknown;
 }
 
-export async function* ask(question: string, context?: AskContext, signal?: AbortSignal): AsyncGenerator<string> {
+export interface AskOptions {
+  /** proposals the model returned (status 'proposed'), delivered once before the generator ends */
+  onActions?: (actions: ProposedAction[]) => void;
+}
+
+/** Normalise a Proposal[] (or anything else) from an SSE payload into pending ProposedActions. */
+export function proposalsFrom(v: unknown): ProposedAction[] {
+  const arr = Array.isArray(v) ? v : v && typeof v === 'object' && Array.isArray((v as { actions?: unknown }).actions) ? (v as { actions: unknown[] }).actions : [];
+  return (arr as Proposal[]).filter((p) => p && typeof p === 'object' && p.action && (!p.status || p.status === 'proposed')).map(fromProposal);
+}
+
+export async function* ask(question: string, context?: AskContext, signal?: AbortSignal, opts?: AskOptions): AsyncGenerator<string> {
   const body = {
     topic: context?.topic ?? context?.title ?? 'general',
     question: question || undefined,
     data: context?.data ?? null,
   };
+  let delivered = false;
+  const deliver = (v: unknown) => {
+    if (delivered || !opts?.onActions) return;
+    const list = proposalsFrom(v);
+    if (!list.length) return;
+    delivered = true;
+    opts.onActions(list);
+  };
   for await (const ev of sse('/ai/ask', body, { signal })) {
-    if (ev.event === 'done') return;
-    if (ev.event === 'meta' || ev.event === 'actions') continue;
+    if (ev.event === 'done') {
+      deliver(ev.json);
+      return;
+    }
+    if (ev.event === 'actions') {
+      deliver(ev.json);
+      continue;
+    }
+    if (ev.event === 'meta') continue;
     if (ev.event === 'error') {
       const j = ev.json as { error?: string } | undefined;
       if (j?.error === 'cancelled') return;
@@ -64,14 +93,14 @@ export interface CommandResult {
   ran: { id: string; ok: boolean; title?: string }[];
 }
 
-const fromProposal = (p: Proposal): ProposedAction => ({
-  id: p.proposal_id,
+export const fromProposal = (p: Proposal): ProposedAction => ({
+  id: p.proposal_id ?? p.action,
   action: p.action,
   title: p.title,
   args: p.args,
   dangerous: p.dangerous,
   reason: p.reason,
-  proposal_id: p.proposal_id,
+  proposal_id: p.proposal_id || undefined,
 });
 
 export async function command(text: string, signal?: AbortSignal): Promise<CommandResult> {
