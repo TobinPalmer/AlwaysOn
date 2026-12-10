@@ -6,19 +6,21 @@
   grip, and Done leaves. "Add Action" opens the searchable picker; parents can call `openPicker()`.
 -->
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { flip } from 'svelte/animate';
   import { fade, scale } from 'svelte/transition';
   import type { ActionSpec } from '$lib/types/core';
-  import type { ActionStep } from '$lib/types/extras';
+  import type { ActionStep, ShortcutsTopic } from '$lib/types/extras';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
+  import { topic } from '$lib/core/live.svelte.js';
   import EditorActionSheet from './EditorActionSheet.svelte';
   import { dur } from './editor-motion';
-  import { GROUPS, defaultArgs, isDangerous, metaFor, stepTitle } from './catalog';
+  import { GROUPS, askableFields, defaultArgs, isDangerous, metaFor, rememberShortcutNames, runsProtected, stepIssue, stepTitle, type ActionMeta, type AskStep, type ShortcutOption, type ShortcutRef } from './catalog';
   import ActionPicker from './ActionPicker.svelte';
   import ArgInput from './ArgInput.svelte';
   import { Reorder } from './reorder.svelte.js';
@@ -31,8 +33,18 @@
     /** dangerous steps are allowed (automations need allow_dangerous; shortcuts confirm on run) */
     dangerNote?: string;
     onretry?: () => void;
+    /** one-tap starter chips shown inside the Add Action card, above the button */
+    starters?: Snippet;
+    /** hidden-by-default actions this builder offers in the picker (shortcuts: ['shortcut.run']) */
+    include?: string[];
+    /** "Ask Each Time" in each step's ⋯ menu (shortcuts): stored on the step as `ask: string[]` (arg names) */
+    ask?: boolean;
+    /** shortcuts a Run Shortcut step can pick; leave undefined to read the live `shortcuts` topic */
+    shortcuts?: ShortcutRef[] | null;
+    /** the shortcut being edited (Run Shortcut steps can't loop back to it) */
+    selfId?: string;
   }
-  let { steps = $bindable(), specs, specsError = false, exclude = [], dangerNote, onretry }: Props = $props();
+  let { steps = $bindable(), specs, specsError = false, exclude = [], dangerNote, onretry, starters, include = [], ask = false, shortcuts, selfId }: Props = $props();
 
   let seq = 0;
   let keys = $state<string[]>([]);
@@ -91,6 +103,40 @@
 
   const tintOf = (id: string) => GROUPS.find((g) => g.id === metaFor(id, specs).group)?.tint ?? 'neutral';
 
+  // ---- Run Shortcut steps: the shortcut list (from the parent, else the live topic, read only when needed)
+  const scTopic = topic<ShortcutsTopic>('shortcuts');
+  const runsShortcut = $derived(steps.some((s) => s.action === 'shortcut.run'));
+  const scAll = $derived<ShortcutRef[] | null>(shortcuts !== undefined ? shortcuts : runsShortcut ? (scTopic.value?.shortcuts ?? null) : null);
+  $effect.pre(() => rememberShortcutNames(scAll));
+  const scOptions = $derived<ShortcutOption[] | null>(
+    scAll
+      ? scAll
+          .filter((s) => s.id !== selfId)
+          .map((s) => ({ id: s.id, name: s.name, icon: s.icon, color: s.color, blocked: stepIssue({ action: 'shortcut.run', args: { id: s.id } }, { selfId, shortcuts: scAll }) }))
+      : null,
+  );
+  /** the step's inline problem (a Run Shortcut that's gone or would loop); an unchosen one just shows "Choose Shortcut" */
+  const issueOf = (s: ActionStep) => (s.action === 'shortcut.run' && s.args?.id ? stepIssue(s, { selfId, shortcuts: scAll }) : null);
+  function titleOf(s: ActionStep, meta: ActionMeta) {
+    if (s.action !== 'shortcut.run') return meta.title;
+    const n = scAll?.find((x) => x.id === s.args?.id)?.name;
+    return n ? `Run “${n}”` : 'Run Shortcut';
+  }
+
+  // ---- Ask Each Time (shortcuts)
+  const canAsk = (s: ActionStep) => ask && askableFields(s, specs).length > 0;
+  const asks = (s: ActionStep) => ask && !!(s as AskStep).ask?.length;
+  function setAsk(i: number, on: boolean) {
+    haptic('select');
+    steps = steps.map((x, j) => {
+      if (j !== i) return x;
+      const n: AskStep = { ...x };
+      if (on) n.ask = askableFields(x, specs).map((f) => f.key);
+      else delete n.ask;
+      return n;
+    });
+  }
+
   function add(id: string) {
     const meta = metaFor(id, specs);
     const args = defaultArgs(meta);
@@ -146,6 +192,9 @@
     if (i < 0 || !st) return [];
     const k = menuKey!;
     return [
+      ...(canAsk(st)
+        ? [asks(st) ? { label: 'Don’t Ask Each Time', onclick: () => setAsk(i, false) } : { label: 'Ask Each Time', onclick: () => setAsk(i, true) }]
+        : []),
       { label: st.delay_s ? 'Change Wait…' : 'Wait Before Running…', onclick: () => (expanded[k] = true) },
       st.continue_on_error
         ? { label: 'Stop If It Fails', onclick: () => setOpt(i, { continue_on_error: false }) }
@@ -200,20 +249,31 @@
     {@const i = keys.indexOf(key)}
     {@const s = steps[i] ?? { action: '' }}
       {@const meta = metaFor(s.action, specs)}
-      {@const danger = isDangerous(s.action, specs)}
+      {@const danger = isDangerous(s.action, specs) || runsProtected(s, scAll, specs)}
       {@const unknown = specs.length > 0 && !specs.some((x) => x.id === s.action)}
+      {@const err = unknown ? null : issueOf(s)}
+      {@const title = titleOf(s, meta)}
       <div class="block-wrap" role="listitem" bind:this={r.els[key]} style={r.style(key)} animate:flip={{ duration: r.drag?.id === key ? 0 : dur(280) }}>
         {#if vi > 0}<span class="connector" aria-hidden="true"></span>{/if}
-        <div class="block surface" class:lifted={r.drag?.id === key} class:invalid={unknown} in:scale={{ start: 0.94, duration: dur(220) }}>
+        <div class="block surface" class:lifted={r.drag?.id === key} class:invalid={unknown || !!err} in:scale={{ start: 0.94, duration: dur(220) }}>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="bh" onpointerdown={lpDown} onpointermove={lpMove} onpointerup={lpCancel} onpointercancel={lpCancel} onpointerleave={lpCancel}>
             <span class="chip" data-tint={tintOf(s.action)}><Icon name={meta.icon} size={16} stroke={2.1} /></span>
             <span class="bt">
-              <span class="title">{meta.title}</span>
+              <span class="tl">
+                <span class="title">{title}</span>
+                {#if asks(s)}
+                  <span class="asks" title="Asks each time it runs" transition:scale={{ start: 0.8, duration: dur(160) }}>
+                    <Icon name="edit" size={11} stroke={2.4} /><span>Asks</span><span class="sr-only"> each time it runs</span>
+                  </span>
+                {/if}
+              </span>
               {#if unknown}
                 <span class="sub bad">Not available on this PC</span>
+              {:else if err}
+                <span class="sub bad wrap" role="alert"><Icon name="warning" size={12} stroke={2.2} /> {err}</span>
               {:else if danger}
-                <span class="sub warn"><Icon name="shield" size={12} stroke={2.2} /> Protected action</span>
+                <span class="sub warn"><Icon name="shield" size={12} stroke={2.2} /> {s.action === 'shortcut.run' ? 'Runs protected steps' : 'Protected action'}</span>
               {:else if reordering && meta.fields?.length}
                 <span class="sub">{stepTitle(s, specs)}</span>
               {/if}
@@ -224,7 +284,7 @@
               transition:fade={{ duration: dur(140) }}
               role="button"
               tabindex="0"
-              aria-label="Reorder {meta.title}. Use arrow keys to move."
+              aria-label="Reorder {title}. Use arrow keys to move."
               onpointerdown={(e) => r.down(e, key, keys)}
               onpointermove={r.move}
               onpointerup={r.up}
@@ -239,7 +299,7 @@
               <Icon name="grip" size={18} />
             </span>
             {:else}
-            <button type="button" class="more" aria-label="Options for {meta.title}" onclick={() => openMenu(key)}><Icon name="ellipsis" size={18} stroke={2.2} /></button>
+            <button type="button" class="more" aria-label="Options for {title}" onclick={() => openMenu(key)}><Icon name="ellipsis" size={18} stroke={2.2} /></button>
             {/if}
           </div>
           {#if reordering}
@@ -247,7 +307,7 @@
           {:else if meta.fields?.length}
             <div class="bf">
               {#each meta.fields as f (f.key)}
-                <ArgInput field={f} args={s.args ?? {}} onchange={(k, v) => setArg(i, k, v)} />
+                <ArgInput field={f} args={s.args ?? {}} onchange={(k, v) => setArg(i, k, v)} shortcuts={f.kind === 'shortcut' ? scOptions : undefined} />
               {/each}
             </div>
           {/if}
@@ -278,17 +338,22 @@
 
   <div class="add-wrap">
     {#if steps.length}<span class="connector dashed" aria-hidden="true"></span>{/if}
-    {#if reordering}
-      <Pressable class="add surface done" onclick={endReorder} haptic={false}>
-        <span class="plus"><Icon name="check" size={16} stroke={2.6} /></span>
-        <span>Done Reordering</span>
-      </Pressable>
-    {:else}
-      <Pressable class="add surface" onclick={() => (picker = true)} haptic="light">
-        <span class="plus"><Icon name="plus" size={16} stroke={2.6} /></span>
-        <span>Add Action</span>
-      </Pressable>
-    {/if}
+    <div class="add-card surface">
+      {#if starters && !reordering}
+        <div class="starters">{@render starters()}</div>
+      {/if}
+      {#if reordering}
+        <Pressable class="sl-add done" onclick={endReorder} haptic={false}>
+          <span class="plus"><Icon name="check" size={16} stroke={2.6} /></span>
+          <span>Done Reordering</span>
+        </Pressable>
+      {:else}
+        <Pressable class="sl-add" onclick={() => (picker = true)} haptic="light">
+          <span class="plus"><Icon name="plus" size={16} stroke={2.6} /></span>
+          <span>Add Action</span>
+        </Pressable>
+      {/if}
+    </div>
     {#if !reordering && steps.length > 1}<p class="hint">Touch and hold a step to reorder.</p>{/if}
   </div>
   {#if dangerNote && steps.some((s) => isDangerous(s.action, specs))}
@@ -296,8 +361,8 @@
   {/if}
 </div>
 
-<ActionPicker bind:open={picker} {specs} error={specsError} {exclude} onpick={add} {onretry} />
-<EditorActionSheet bind:open={menuOpen} title={menuStep ? metaFor(menuStep.action, specs).title : undefined} actions={menuActions} />
+<ActionPicker bind:open={picker} {specs} error={specsError} {exclude} {include} onpick={add} {onretry} />
+<EditorActionSheet bind:open={menuOpen} title={menuStep ? titleOf(menuStep, metaFor(menuStep.action, specs)) : undefined} actions={menuActions} />
 
 <style>
   .steps {
@@ -412,6 +477,39 @@
   .sub.bad {
     color: var(--bad);
   }
+  .sub.wrap {
+    white-space: normal;
+    align-items: flex-start;
+    text-wrap: pretty;
+  }
+  .sub.wrap :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .tl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .tl .title {
+    min-width: 0;
+  }
+  /* "Asks": this step's value is asked for each time the shortcut runs */
+  .asks {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 7px 0 6px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: var(--w-semibold);
+    letter-spacing: 0.01em;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
   .grip,
   .more {
     width: 40px;
@@ -508,10 +606,21 @@
     flex-direction: column;
     align-items: stretch;
   }
-  :global(.add.surface) {
+  .add-card {
+    overflow: hidden;
+  }
+  .starters {
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .starters:empty {
+    display: none;
+  }
+  .add-card :global(.sl-add) {
     display: flex !important;
     align-items: center;
     gap: var(--sp-3);
+    width: 100%;
     min-height: 52px;
     padding: 0 var(--sp-4);
     color: var(--accent);

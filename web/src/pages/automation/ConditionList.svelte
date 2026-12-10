@@ -20,6 +20,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import FormSheet from './FormSheet.svelte';
   import EditorDays from './EditorDays.svelte';
+  import AddChips from './AddChips.svelte';
   import { dur } from './editor-motion';
   import { CONDITION_PRESETS, PATH, conditionText, suggestConditions } from './triggers';
 
@@ -225,18 +226,12 @@
     </div>
   {/each}
   {#if quick.length}
-    <div class="quick" role="group" aria-labelledby="cond-sugg" in:fly={{ y: 6, duration: dur(200) }}>
-      <span class="qh" id="cond-sugg">Suggestions</span>
-      {#each quick as q (q.preset.id)}
-        <button type="button" class="qc" onclick={() => add(q.preset.make)} in:fly={{ y: 4, duration: dur(180) }} animate:flip={{ duration: dur(200) }}>
-          <Icon name="plus" size={13} stroke={2.8} />
-          {q.label}
-        </button>
-      {/each}
+    <div class="quick">
+      <AddChips items={quick} key={(q) => q.preset.id} text={(q) => q.label} label="Suggested conditions" onadd={(q) => add(q.preset.make)} />
     </div>
   {/if}
   <Pressable class="cond-add" feedback="highlight" haptic="light" onclick={() => (adding = true)}>
-    <span class="plus"><Icon name="plus" size={14} stroke={2.6} /></span>
+    <span class="plus"><Icon name="plus" size={16} stroke={2.6} /></span>
     <span>Add Condition</span>
   </Pressable>
 </ListGroup>
@@ -363,69 +358,28 @@
     box-shadow: 0 0 0 2px var(--accent);
   }
   .quick {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-    padding: var(--sp-3) var(--sp-4);
+    padding: var(--sp-2) var(--sp-4);
     border-bottom: 0.5px solid var(--separator);
   }
-  .qc {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    padding: 0 14px 0 12px;
-    /* filled tinted capsule: reads as an add-action, not an applied condition */
-    border: 0;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-    color: var(--accent);
-    font: inherit;
-    font-size: var(--fs-subhead);
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition:
-      transform var(--dur-press) var(--ease-out),
-      opacity var(--dur-press) var(--ease-out);
-  }
-  .qc:active {
-    transform: scale(0.96);
-    opacity: 0.7;
-  }
-  .qc:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .qc :global(svg) {
-    color: var(--accent);
-  }
-  .qh {
-    flex-basis: 100%;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
+  /* same add affordance as Do's Add Action (StepList): 30pt tinted rounded square */
   :global(.cond-add) {
     display: flex !important;
     align-items: center;
     gap: var(--sp-3);
-    min-height: 48px;
+    min-height: 52px;
     padding: 0 var(--sp-4);
     color: var(--accent);
     font-size: var(--fs-body);
   }
   .plus {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
     display: grid;
     place-items: center;
-    background: var(--good);
-    color: #fff;
+    flex-shrink: 0;
+    background: var(--accent-soft);
   }
-  :global([data-theme='dark']) .plus {
-    color: oklch(0.16 0.01 260);
-  }
-  :global([data-motion='reduce']) .qc,
   :global([data-motion='reduce']) .rm span {
     transition: none;
   }

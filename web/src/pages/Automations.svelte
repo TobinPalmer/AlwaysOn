@@ -34,12 +34,15 @@
   import RunDetail from './automation/RunDetail.svelte';
   import ListSwipe from './automation/ListSwipe.svelte';
   import ListPause from './automation/ListPause.svelte';
-  import ListSuggest from './automation/ListSuggest.svelte';
+  import ListSuggest, { type SuggestItem } from './automation/ListSuggest.svelte';
   import ListTemplates from './automation/ListTemplates.svelte';
   import ListTemplateCard from './automation/ListTemplateCard.svelte';
   import { PALETTE } from './automation/catalog';
-  import { reasonText, triggerText } from './automation/triggers';
-  import { failureSentence, since, stamp } from './automation/failure';
+  import { triggerText } from './automation/triggers';
+  import { didText, failureSentence, since } from './automation/failure';
+  import { remedyFor, type Remedy } from './automation/diagnose';
+  import { automationSeed, shortcutSeed, stashShortcutSeed, suggestions, toItem } from './automation/automation-suggestions.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { backtestAll, canBacktest } from './automation/template-backtest';
   import { adoptedTemplates, automationLook, mergeTemplates, rankTemplates, shortGpu, type Hardware, type TemplateCard, type WithLook } from './automation/templates';
 
@@ -114,12 +117,37 @@
       .sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0))
       .slice(0, 5);
   });
-  /** Recent Activity line: 'Yesterday, 11:00 PM' (+ why, unless the why is just its schedule) */
-  function recentLine(a: Automation): string {
-    const r = a.last_result!;
-    if (!r.ok) return `${stamp(a.last_run_ms!)} · ${failureSentence(a.actions, r, specs)}`;
-    const why = reasonText(r.reason);
-    return /^(Scheduled for|On its schedule)/.test(why) ? stamp(a.last_run_ms!) : `${stamp(a.last_run_ms!)} · ${why}`;
+  /** Recent Activity trailing time: the section only holds the last 24 h, so the time of day is the precise part */
+  const timeOfDay = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+
+  // ---------------------------------------------------------------- Needs Attention: one-tap remedies
+  let remedying = $state<string | null>(null);
+  async function applyRemedy(a: Automation, rem: Remedy) {
+    if (remedying) return;
+    haptic('medium');
+    remedying = a.id;
+    try {
+      const r = await rem.run();
+      haptic('success');
+      toast.success(r.message, { detail: r.detail, duration: 6000, action: { label: 'Run Again', run: () => void runNow(a) } });
+    } catch (e) {
+      haptic('error');
+      toast.error(e, { detail: `Couldn’t ${rem.label.charAt(0).toLowerCase()}${rem.label.slice(1)}.`, action: { label: 'Details', run: () => showRun(a) } });
+    } finally {
+      remedying = null;
+    }
+  }
+
+  // ---------------------------------------------------------------- Suggested for You (shared ListSuggest)
+  const sugg = $derived(list ? suggestions.shown(names) : []);
+  const suggItems = $derived(sugg.map(toItem));
+  const suggOf = (s: SuggestItem) => sugg.find((x) => x.id === s.key);
+  function dismissSuggestion(s: SuggestItem) {
+    haptic('light');
+    suggestions.dismiss(s.key);
+    toast.undo(`Won’t suggest “${s.title}” again`, () => suggestions.undismiss(s.key), { icon: 'eye-off' });
+    // after the Undo window, tell the agent too (a no-op if it was undone)
+    setTimeout(() => suggestions.commitDismiss(s.key), 5400);
   }
 
   // ---------------------------------------------------------------- search + filter (8 or more)
@@ -180,6 +208,7 @@
 
   onMount(() => {
     void load();
+    void suggestions.load();
     listActions()
       .then((s) => (specs = s))
       .catch(() => {});
@@ -429,6 +458,8 @@
   }
   const swatch = (key: string) => PALETTE.find((p) => p.key === key) ?? PALETTE[0];
   const conds = (a: Automation) => (a.conditions.length ? `${a.conditions.length} ${a.conditions.length === 1 ? 'condition' : 'conditions'}` : '');
+  /** healthy rows are two lines (name / trigger) with the last run as trailing text; the status line only when it matters */
+  const needsStatus = (a: Automation) => !enabledOf(a) || a.conditions.length > 0;
   const subtitle = $derived(list && list.length ? (paused ? `All paused · ${onCount} of ${list.length} on` : `${onCount} of ${list.length} on`) : undefined);
 </script>
 
@@ -439,6 +470,9 @@
   {@const on = enabledOf(a)}
   {@const cc = conds(a)}
   {@const key = recentRow ? `r:${a.id}` : a.id}
+  {@const rem = fix ? remedyFor(a.last_result) : null}
+  {@const showSt = !fix && needsStatus(a)}
+  {@const ago = !fix && on && a.last_run_ms && a.last_result ? since(a.last_run_ms) : ''}
   <div class="item">
     <ListSwipe
       open={sideOf(key)}
@@ -454,14 +488,16 @@
           items={[
             { label: 'Run Now', icon: 'play', run: () => runNow(a) },
             { label: 'Edit', icon: 'edit', run: () => openEdit(a) },
-            { label: 'Run History', icon: 'history', disabled: !a.last_result, run: () => showRun(a) },
+            fix ? { label: 'What Went Wrong…', icon: 'wand', run: () => showRun(a) } : { label: 'Run History', icon: 'history', disabled: !a.last_result, run: () => showRun(a) },
             { label: 'Duplicate', icon: 'copy', run: () => duplicate(a) },
             ...(fix ? [on ? { label: 'Turn Off', icon: 'pause' as const, run: () => toggle(a, false) } : { label: 'Turn On', icon: 'play' as const, run: () => toggle(a, true) }] : []),
             { label: 'Delete', icon: 'trash', destructive: true, run: () => remove(a) },
           ]}
         >
           <Pressable class="amain" feedback="highlight" label="Edit {a.name}" onclick={() => openEdit(a)}>
-            <span class="chip" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}"><Icon name={look.icon} size={17} stroke={2.1} /></span>
+            <span class="chip" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}"
+              ><Icon name={look.icon} size={17} stroke={2.1} />{#if recentRow}<span class="badge bad" aria-hidden="true"><Icon name="close" size={8} stroke={3.4} /></span>{/if}</span
+            >
             <span class="txt">
               <span class="nm">{a.name}</span>
               {#if fix}
@@ -469,15 +505,28 @@
                 <span class="st"><span class="tone-bad">Failed {since(a.last_run_ms)}</span>{#if !on}<span class="cc">&nbsp;· Off</span>{/if}</span>
               {:else}
                 <span class="when">{triggerText(a.trigger)}</span>
-                <span class="st"
-                  ><span class="tone-{st.tone}"><span class="dot"></span>{st.text}</span>{#if cc}<span class="cc">&nbsp;· {cc}</span>{/if}</span
-                >
+                {#if showSt}
+                  <span class="st">
+                    {#if !on}<span class="tone-off"><span class="dot"></span>{st.text}</span>{/if}
+                    {#if cc}<span class="cc">{#if !on}&nbsp;·&nbsp;{:else}<Icon name="filter" size={12} stroke={2.2} />&nbsp;{/if}{cc}</span>{/if}
+                  </span>
+                {/if}
               {/if}
             </span>
+            {#if ago}<span class="ago">{ago}</span>{/if}
           </Pressable>
         </ContextMenu>
         {#if fix}
-          <div class="sw noswipe"><Button variant="tinted" size="sm" label="Fix {a.name}" onclick={() => showRun(a)}>Fix…</Button></div>
+          <div class="sw noswipe">
+            {#if rem}
+              <!-- the diagnosis has a one-tap remedy: offer it here; the full sheet stays one tap away (row menu · Details) -->
+              <Button variant="tinted" size="sm" label="{rem.label} for {a.name}" loading={remedying === a.id} disabled={!!remedying && remedying !== a.id} onclick={() => applyRemedy(a, rem)}
+                >{rem.short}</Button
+              >
+            {:else}
+              <Button variant="tinted" size="sm" label="Fix {a.name}" onclick={() => showRun(a)}>Fix…</Button>
+            {/if}
+          </div>
         {:else}
           <div class="sw noswipe"><Switch checked={on} label="{a.name} enabled" onchange={(v) => toggle(a, v)} /></div>
         {/if}
@@ -545,7 +594,7 @@
 
     <!-- needs attention: on, but the last run failed -->
     {#if attention.length && !filtering && ready}
-      <ListGroup header="Needs Attention" footer={attention.length === 1 ? 'Its last run failed. Fix shows what went wrong and how to stop it happening again.' : 'Their last runs failed. Fix shows what went wrong and how to stop it happening again.'}>
+      <ListGroup header="Needs Attention">
         {#each attention as a (a.id)}
           {@render row(a, true)}
         {/each}
@@ -603,18 +652,29 @@
     {#if !filtering}
       <!-- suggestions + templates sit below the list, so late data never pushes it down -->
       <ListSuggest
-        existing={names}
-        oncreate={(input) => {
+        items={suggItems}
+        loading={suggestions.loading && !!list}
+        primary="automation"
+        onautomation={(s) => {
+          const x = suggOf(s);
+          if (!x) return;
           fromAi = false;
-          openNew(input);
+          openNew(automationSeed(x));
         }}
+        onshortcut={(s) => {
+          const x = suggOf(s);
+          if (!x) return;
+          stashShortcutSeed(shortcutSeed(x));
+          nav.push('shortcuts', { new: '1', seed: '1' });
+        }}
+        ondismiss={dismissSuggestion}
       />
 
       {#if few && ranked.length}
         <section class="tpl">
           <div class="gh">
             <h3 class="t-eyebrow">{recCount && hw?.gpu ? `Picked for Your ${hw.gpu}` : 'Start From a Template'}</h3>
-            <button type="button" class="see" onclick={() => (galleryOpen = true)}>See All</button>
+            <button type="button" class="see" onclick={() => (haptic('tick'), (galleryOpen = true))}>See All</button>
           </div>
           <div class="rail" role="list">
             {#each ranked.slice(0, 8) as t (t.id)}
@@ -643,7 +703,19 @@
                   lead={{ label: 'Run Again', icon: 'play', tone: 'accent', run: () => runNow(a) }}
                   trail={{ label: 'Hide', icon: 'eye-off', tone: 'gray', destructive: true, run: () => hideRun(a) }}
                 >
-                  <ListRow icon="check-circle" iconTint="good" title={a.name} subtitle={recentLine(a)} onclick={() => showRun(a)} chevron />
+                  {@const look = automationLook(a)}
+                  {@const sw = swatch(look.color)}
+                  <Pressable class="amain rmain" feedback="highlight" label="{a.name}: last run" onclick={() => showRun(a)}>
+                    <span class="chip" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}"
+                      ><Icon name={look.icon} size={17} stroke={2.1} /><span class="badge good" aria-hidden="true"><Icon name="check" size={8} stroke={3.4} /></span></span
+                    >
+                    <span class="txt">
+                      <span class="nm">{a.name}</span>
+                      <span class="when">{didText(a.actions, a.last_result, specs)}</span>
+                    </span>
+                    <span class="ago">{timeOfDay.format(a.last_run_ms!)}</span>
+                    <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.6} /></span>
+                  </Pressable>
                 </ListSwipe>
               </div>
             {/if}
@@ -786,6 +858,54 @@
   .chip.ink {
     color: #1d1503;
   }
+  /* run status in the look chip's corner (Recent Activity) */
+  .chip {
+    position: relative;
+  }
+  .badge {
+    position: absolute;
+    right: -4px;
+    bottom: -4px;
+    display: grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    color: #fff;
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .badge.good {
+    background: var(--good);
+  }
+  .badge.bad {
+    background: var(--bad);
+  }
+  :global([data-theme='dark']) .badge.good {
+    color: oklch(0.18 0.02 150);
+  }
+  /* trailing secondary text on the title line ('yesterday', '10:53 PM') */
+  .ago {
+    flex: none;
+    margin-left: auto;
+    padding-left: 8px;
+    font-size: 15px;
+    line-height: 21px;
+    color: var(--label-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .arow :global(.rmain) {
+    padding-right: 16px;
+    min-height: 60px;
+  }
+  .chev {
+    flex: none;
+    display: grid;
+    height: 21px;
+    place-items: center;
+    margin-left: 6px;
+    color: var(--label-4, var(--label-3));
+  }
   .txt {
     display: flex;
     flex-direction: column;
@@ -821,6 +941,8 @@
     gap: 6px;
   }
   .cc {
+    display: inline-flex;
+    align-items: center;
     color: var(--label-3);
   }
   .dot {
@@ -829,14 +951,8 @@
     border-radius: 50%;
     background: var(--label-4);
   }
-  .tone-good .dot {
-    background: var(--good);
-  }
   .tone-bad {
     color: var(--bad);
-  }
-  .tone-bad .dot {
-    background: var(--bad);
   }
   /* off: monochrome chip, dimmed name; the row itself stays fully opaque */
   .arow.off .chip {
@@ -906,6 +1022,14 @@
     font-size: var(--fs-subhead);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+  }
+  .see:active {
+    opacity: 0.5;
+  }
+  .see:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -6px;
+    border-radius: 10px;
   }
   .rail {
     display: flex;

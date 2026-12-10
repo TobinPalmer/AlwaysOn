@@ -448,6 +448,24 @@ export function triggerText(t: AutomationTrigger): string {
   }
 }
 
+/**
+ * One-line header for the When card while its inline controls are showing: the controls already
+ * spell out the details (hold time, exact op), so the header only names the gist ("GPU above 85°C").
+ * Falls back to the full sentence for kinds whose controls don't repeat it.
+ */
+export function triggerHeadline(t: AutomationTrigger): string {
+  if (t.type === 'metric') {
+    const v = t.value;
+    const below = t.op.startsWith('<');
+    if (t.path === PATH.gpuTemp || t.path === PATH.cpuTemp) return `${t.path === PATH.gpuTemp ? 'GPU' : 'CPU'} ${below ? 'below' : 'above'} ${v}°C`;
+    if (t.path === PATH.battery) return `Battery ${below ? 'drops to' : 'reaches'} ${v}%`;
+    if (t.path === PATH.idle) return `Idle for ${Math.round(Number(v) / 60)} min`;
+    if (t.path === PATH.profit) return `Profit below $${Number(v).toFixed(2)}/day`;
+    if (t.path === PATH.hashDrop) return 'Hashrate drops';
+  }
+  return triggerText(t);
+}
+
 /** Process / window names → how the app spells itself (instead of title-casing "obs64" into "Obs64"). */
 const APP_NAMES: [RegExp, string][] = [
   [/^obs(64|32)?$|^obs[ -]?studio$/, 'OBS'],
@@ -642,16 +660,17 @@ export function conditionClash(t: AutomationTrigger, c: AutomationCondition): st
 
 /** Chip copy for the suggested conditions ("Only …"). */
 const SUGGEST_LABEL: Record<string, () => string> = {
-  'work-hours': () => `Only ${hm('09:00').replace(':00', '')}–${hm('17:00').replace(':00', '')}, weekdays`,
-  offpeak: () => `Only ${hm('23:00').replace(':00', '')}–${hm('07:00').replace(':00', '')}`,
-  plugged: () => 'Only on AC',
-  battery: () => 'Only on battery',
-  here: () => 'Only while I’m at the PC',
-  away: () => 'Only when I’m away',
-  mining: () => 'Only while mining',
-  game: () => 'Only while gaming',
-  vpn: () => 'Only on VPN',
-  online: () => 'Only when online',
+  // short chip labels (the section header already says "Only If"): three fit on one line
+  'work-hours': () => 'Work Hours',
+  offpeak: () => 'Off-Peak',
+  plugged: () => 'On AC',
+  battery: () => 'On Battery',
+  here: () => 'At the PC',
+  away: () => 'Away',
+  mining: () => 'While Mining',
+  game: () => 'While Gaming',
+  vpn: () => 'On VPN',
+  online: () => 'Online',
 };
 
 const sameCondition = (a: AutomationCondition, b: AutomationCondition) => {

@@ -9,12 +9,15 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { canEstimate, estimateMetric, nextRuns, runsText, windowText, type Estimate } from './editor-insights';
+  import { TRIGGER_KINDS, kindOf } from './triggers';
 
   interface Props {
     trigger: AutomationTrigger;
     cooldown: number;
+    /** one-sentence summary of what's shown (for the Gemini context) */
+    summary?: string;
   }
-  let { trigger, cooldown }: Props = $props();
+  let { trigger, cooldown, summary = $bindable('') }: Props = $props();
 
   // re-evaluate "Tonight" etc. once a minute while open
   let now = $state(new Date());
@@ -76,6 +79,14 @@
     return est.fires.map((ts) => Math.max(0, Math.min(1, (ts - start) / est!.windowMs)));
   });
   const days = $derived(est && !est.short ? Math.round(est.windowMs / 86400e3) : 0);
+  $effect(() => {
+    summary = runs.length ? `Next runs: ${runs.join(', ')}.` : est ? `Backtest: ${headline.toLowerCase()}${detail ? ` (${detail})` : ''}.` : '';
+  });
+  /** ticks wear the trigger's own colour (the red thermometer chip → red ticks) */
+  const tickColor = $derived.by(() => {
+    const tint = TRIGGER_KINDS.find((k) => k.kind === kindOf(trigger))?.tint;
+    return tint === 'good' || tint === 'warn' || tint === 'bad' || tint === 'cool' ? `var(--${tint})` : 'var(--accent)';
+  });
 </script>
 
 {#if runs.length}
@@ -98,7 +109,7 @@
         <p><span class="k">{headline}</span>{#if detail}<br /><span class="d">{detail}</span>{/if}</p>
       </div>
       {#if ticks.length}
-        <div class="strip" aria-hidden="true" style="--days: {days || 1}" class:days={days > 1}>
+        <div class="strip" aria-hidden="true" style="--days: {days || 1}; --tick: {tickColor}" class:days={days > 1}>
           {#each ticks as x, i (i)}<span class="tick" style="left: {x * 100}%"></span>{/each}
         </div>
       {/if}
@@ -163,6 +174,6 @@
     width: 4px;
     margin-left: -2px;
     border-radius: 2px;
-    background: var(--warn);
+    background: var(--tick, var(--accent));
   }
 </style>

@@ -1,13 +1,13 @@
 <!--
   Automation builder sheet (new / edit / from template / from an AI draft / imported):
-  Describe it (AI) · look + name · failed-run callout · When (+ insight) · Only If (Any/All) · Do (+ Test Run,
-  Run Now, live progress) · checks · Explain / Optimize · Options · Protected Actions · History · ⋯ menu.
+  Describe it (AI) · look + name · failed-run callout · When (+ insight) · Only If (Any/All) · Do (+ one run
+  button: Test Run / Test Changes / Run Now, live progress) · N Suggestions (+ Ask Gemini) · Options (Notify,
+  Cooldown) · Protected Actions · History · ⋯ menu.
 -->
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
   import type { ActionStep, Automation, AutomationInput, AutomationsTopic, RunResult } from '$lib/types/extras';
-  import { fade, fly } from 'svelte/transition';
-  import { flip } from 'svelte/animate';
+  import { fade } from 'svelte/transition';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Switch from '$lib/ui/Switch.svelte';
@@ -34,10 +34,12 @@
   import EditorShare from './EditorShare.svelte';
   import EditorProtected from './EditorProtected.svelte';
   import EditorConfirm from './EditorConfirm.svelte';
+  import EditorHint from './EditorHint.svelte';
+  import AddChips from './AddChips.svelte';
   import { isDangerous, triggerStarterSteps, type StepIdea } from './catalog';
-  import { blankAutomation, kindOf } from './triggers';
+  import { blankAutomation, kindOf, reasonText } from './triggers';
   import { automationLook, type Look } from './templates';
-  import { optimizeFixes, suggestName, type Draft, type DraftFix } from './editor-checks';
+  import { findConflicts, findDuplicates, optimizeFixes, suggestName, type Draft, type DraftFix } from './editor-checks';
   import { copyAutomationJson, importLink, shareAutomation, type ImportedAutomation } from './editor-share';
   import { EditorRunState } from './editor-run.svelte.js';
   import { streamRun, testSteps } from './run';
@@ -135,8 +137,45 @@
   );
   /** temperature-trigger tweaks shown right under the threshold slider */
   const triggerFixes = $derived(optimizeFixes(draft as Draft).filter((f) => f.id === 'opt-hold' || f.id === 'opt-cool'));
-  /** cooldown only matters for triggers that can re-fire (sensor, event, power) */
-  const canRefire = $derived(draft.trigger.type !== 'schedule' && draft.trigger.type !== 'manual');
+  /** cooldown: shown for every trigger (new and edit match); new drafts get a default that fits the trigger */
+  const defaultCooldown = (type: string) => (type === 'metric' ? 300 : 60);
+  let lastType = '';
+  $effect(() => {
+    const type = draft.trigger.type;
+    if (!open) {
+      lastType = '';
+      return;
+    }
+    // only re-default while the user hasn't picked a cooldown of their own (it still equals the old default)
+    if (!automation && lastType && type !== lastType && (draft.cooldown_s ?? 0) === defaultCooldown(lastType)) draft.cooldown_s = defaultCooldown(type);
+    lastType = type;
+  });
+  /** one run button: saved + clean → Run Now (the saved automation); dirty → Test Changes; new → Test Run */
+  const runSaved = $derived(!!automation && !dirty);
+  const runLabel = $derived(!automation ? 'Test Run' : dirty ? 'Test Changes' : 'Run Now');
+  function runPrimary() {
+    if (runSaved) guard('Run', runNow);
+    else guard(runLabel, testRun);
+  }
+  // ---- Ask Gemini (context the model can't see in the draft itself)
+  let askOpen = $state(false);
+  let insightSummary = $state('');
+  const facts = $derived.by(() => {
+    const out: string[] = [];
+    if (insightSummary) out.push(insightSummary);
+    if (automation) {
+      out.push(automation.run_count ? `It has run ${automation.run_count} time${automation.run_count === 1 ? '' : 's'}${automation.last_run_ms ? `, last on ${new Date(automation.last_run_ms).toLocaleString()}` : ''}.` : 'It hasn’t run yet.');
+      const lr = automation.last_result;
+      if (lr) out.push(lr.ok ? 'The last run succeeded.' : `The last run failed: ${reasonText(lr.reason)}.`);
+    }
+    for (const c of findConflicts(draft as Draft, others, automation?.id)) out.push(`It may fight “${c.other.name}”, which sets ${c.theirs}: ${c.why}`);
+    for (const o of findDuplicates(draft as Draft, others, automation?.id)) out.push(`“${o.name}” already has the same trigger and steps.`);
+    if (automation && dirty) out.push('The draft has unsaved edits.');
+    return out;
+  });
+  function openAsk() {
+    askOpen = true;
+  }
   const context = $derived(others.map((o) => ({ id: o.id, name: o.name, trigger: o.trigger, actions: o.actions })));
   const lastResult = $derived<RunResult | null>(run.kind === 'run' && run.result ? run.result : (automation?.last_result ?? null));
   const reason = $derived(!draft.actions.length ? 'Add an action to save this automation.' : !draft.name.trim() && !suggestion ? 'Give it a name to save this automation.' : '');
@@ -343,9 +382,10 @@
   <button type="button" class="more" aria-label="More" onclick={() => (haptic('light'), (menuOpen = true))}><Icon name="ellipsis" size={20} stroke={2.2} /></button>
 {/snippet}
 {#snippet why()}
-  <button type="button" class="why" in:fade={{ duration: dur(150) }} onclick={resolve}>
-    <Icon name={draft.actions.length ? 'pencil' : 'plus'} size={14} stroke={2.4} /> {reason}
-  </button>
+  <EditorHint text={reason} icon={draft.actions.length ? 'pencil' : 'plus'} onclick={resolve} />
+{/snippet}
+{#snippet starterChips()}
+  <AddChips items={starters} key={(s) => s.step.action} text={(s) => s.label} label="Actions that fit this trigger" onadd={(s) => addStarter(s)} />
 {/snippet}
 
 <FormSheet bind:open {title} doneLabel={automation ? 'Save' : 'Add'} busy={saving} {dirty} ondone={save} doneDisabled={!valid} ondisabled={explain} {trailing} footer={valid ? undefined : why}>
@@ -374,63 +414,37 @@
 
   <TriggerEditor bind:trigger={draft.trigger} fixes={triggerFixes} onfix={applyFix} />
   <div class="insight">
-    <EditorInsight trigger={draft.trigger} cooldown={draft.cooldown_s ?? 0} />
+    <EditorInsight trigger={draft.trigger} cooldown={draft.cooldown_s ?? 0} bind:summary={insightSummary} />
   </div>
 
   <ConditionList bind:conditions={draft.conditions!} bind:match={draft.match!} trigger={draft.trigger} actions={draft.actions} />
 
   <section class="do" class:shake bind:this={doEl}>
     <div class="gh"><h3 class="t-eyebrow">Do</h3></div>
-    <StepList bind:this={stepList} bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} />
-    {#if starters.length}
-      <div class="starters" role="group" aria-label="Actions that fit this trigger" in:fly={{ y: 6, duration: dur(200) }}>
-        {#each starters as s (s.step.action)}
-          <button type="button" class="starter" onclick={() => addStarter(s)} aria-label="Add {s.label}" in:fly={{ y: 4, duration: dur(180) }} out:fade={{ duration: dur(120) }} animate:flip={{ duration: dur(200) }}>
-            <Icon name="plus" size={13} stroke={2.8} />
-            <span>{s.label}</span>
-          </button>
-        {/each}
-      </div>
-    {/if}
+    <StepList bind:this={stepList} bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} starters={starters.length ? starterChips : undefined} />
     {#if draft.actions.length}
+      <!-- one button: runs the saved automation when clean, tries the edits when dirty, tries the steps when new -->
       <div class="runs">
-        <button type="button" class="rb" onclick={() => guard(automation && dirty ? 'Test Changes' : 'Test Run', testRun)} disabled={run.running}>
-          {#if run.running && run.kind === 'test'}<Spinner size={14} />{:else}<Icon name="play" size={15} stroke={2.2} />{/if}
-          {automation && dirty ? 'Test Changes' : 'Test Run'}
+        <button type="button" class="rb" class:good={runSaved} onclick={runPrimary} disabled={run.running}>
+          {#if run.running}<Spinner size={14} />{:else}<Icon name={runSaved ? 'bolt' : 'play'} size={15} stroke={2.2} />{/if}
+          {run.running ? 'Running…' : runLabel}
         </button>
-        {#if automation}
-          <button type="button" class="rb good" onclick={() => guard('Run', runNow)} disabled={run.running}>
-            {#if run.running && run.kind === 'run'}<Spinner size={14} />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
-            Run Now
-          </button>
-        {/if}
       </div>
-      {#if !run.kind}
-        <p class="note">
-          {automation ? 'Test Run tries your unsaved changes and saves nothing. Run Now runs the saved automation.' : 'Test Run tries these steps now. Nothing is saved.'}
-        </p>
-      {/if}
       {#if run.kind}
         <div class="live" transition:fade={{ duration: dur(160) }}>
           <EditorRun {run} {specs} />
-          {#if run.kind === 'run' && dirty}<p class="note">Run Now uses the saved version. Test Changes tries your edits.</p>{/if}
         </div>
       {/if}
     {/if}
   </section>
 
-  <EditorChecks {draft} {others} selfId={automation?.id} onapply={applyFix} onother={otherChanged} />
-  {#if draft.actions.length}
-    <EditorAI {draft} {specs} onapply={applyFix} />
-  {/if}
+  <EditorChecks {draft} {others} selfId={automation?.id} onapply={applyFix} onother={otherChanged} onask={draft.actions.length ? openAsk : undefined} />
 
   <ListGroup header="Options">
     <ListRow icon="bell" iconTint="bad" title="Notify When It Runs">
       {#snippet accessory()}<Switch checked={!!draft.notify} label="Notify when it runs" onchange={(v) => (draft.notify = v)} />{/snippet}
     </ListRow>
-    {#if canRefire}
-      <EditorCooldown value={draft.cooldown_s ?? 0} onchange={(s) => (draft.cooldown_s = s)} />
-    {/if}
+    <EditorCooldown value={draft.cooldown_s ?? 0} onchange={(s) => (draft.cooldown_s = s)} />
   </ListGroup>
 
   <EditorProtected steps={draft.actions} {specs} bind:allow={draft.allow_dangerous!} bind:home={draft.unattended_home!} />
@@ -451,6 +465,7 @@
 />
 <EditorShare bind:open={shareOpen} automation={shareable} {importOnly} onimport={automation ? undefined : imported} />
 <EditorConfirm bind:open={confirmOpen} name={draft.name.trim() || suggestion} steps={draft.actions} {specs} verb={confirmVerb} onconfirm={() => pending?.()} />
+<EditorAI bind:open={askOpen} {draft} {specs} {facts} {dirty} onleave={() => (open = false)} onapply={applyFix} />
 
 <style>
   .describe {
@@ -577,35 +592,6 @@
   .rb:disabled {
     opacity: 0.55;
   }
-  .starters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-    margin: var(--sp-3) 0 0;
-  }
-  .starter {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    padding: 0 14px 0 12px;
-    border: 0;
-    border-radius: 999px;
-    font: inherit;
-    font-size: var(--fs-subhead);
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition:
-      transform 0.15s var(--ease-out),
-      opacity 0.15s var(--ease-out);
-  }
-  .starter:active {
-    transform: scale(0.96);
-    opacity: 0.7;
-  }
-  .starter:focus-visible,
   .del:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -629,18 +615,11 @@
     opacity: 0.55;
   }
   :global([data-motion='reduce']) .rb,
-  :global([data-motion='reduce']) .starter,
   :global([data-motion='reduce']) .del {
     transition: none;
   }
   .live {
     margin-top: var(--sp-3);
-  }
-  .note {
-    margin: var(--sp-2) 0 0;
-    padding: 0 var(--sp-4);
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
   }
   .more {
     display: grid;
@@ -655,25 +634,5 @@
   }
   .more:active {
     background: var(--fill-3);
-  }
-  .why {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    width: 100%;
-    min-height: 44px;
-    margin: 0;
-    padding: var(--sp-2) var(--sp-4);
-    border: 0;
-    background: none;
-    font: inherit;
-    font-size: var(--fs-footnote);
-    color: var(--accent);
-    cursor: pointer;
-    transition: opacity var(--dur-press) var(--ease-out);
-  }
-  .why:active {
-    opacity: 0.5;
   }
 </style>

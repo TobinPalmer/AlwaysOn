@@ -6,7 +6,8 @@
 //                                    wait) or `{ok, started}` (automations, fire-and-forget) — returned as-is so the
 //                                    caller can fall back to watching the topic.
 //   testSteps(steps, onEvent)        Run a draft's steps once, in order, through POST /actions/{id} (real calls),
-//                                    ignoring trigger, conditions and delays. Honours continue_on_error.
+//                                    ignoring trigger, conditions and delays. Honours continue_on_error. Run Shortcut steps
+//                                    run the nested shortcut's steps too when the caller can look shortcuts up.
 //   waitForRun(get, since)           Poll a getter (e.g. the live topic's last_run_ms) until a run newer than `since`.
 
 import type { ActionStep, RunResult, StepResult } from '$lib/types/extras';
@@ -43,8 +44,37 @@ export async function streamRun(path: string, body: unknown, on: (e: RunEvent) =
   return final;
 }
 
-/** Run steps one by one via the actions registry (what "Test Now" does for unsaved drafts). */
-export async function testSteps(steps: ActionStep[], on: (e: RunEvent) => void, signal?: AbortSignal): Promise<RunResult> {
+/** Nested Run Shortcut steps go this deep at most (the editor already refuses loops; this is the backstop). */
+const MAX_DEPTH = 4;
+
+export interface TestOpts {
+  /** look up a shortcut by id: Run Shortcut steps then run its steps here, one by one, instead of asking the agent */
+  shortcut?: (id: string) => { name: string; actions: ActionStep[] } | undefined;
+}
+
+async function testStep(s: ActionStep, o: TestOpts, depth: number, seen: string[], signal?: AbortSignal): Promise<StepResult> {
+  if (s.action === 'shortcut.run' && o.shortcut) {
+    const id = String(s.args?.id ?? '');
+    const t = o.shortcut(id);
+    if (!t) return { action: s.action, ok: false, error: id ? 'That shortcut doesn’t exist any more' : 'Choose a shortcut to run' };
+    if (seen.includes(id)) return { action: s.action, ok: false, error: `“${t.name}” would run itself again, so it stopped` };
+    if (depth >= MAX_DEPTH) return { action: s.action, ok: false, error: 'Shortcuts are nested too deeply' };
+    let done = 0;
+    for (const a of t.actions) {
+      if (signal?.aborted) throw new ApiError(0, 'aborted', 'Cancelled');
+      const r = await testStep(a, o, depth + 1, [...seen, id], signal);
+      done++;
+      if (!r.ok && !a.continue_on_error) return { action: s.action, ok: false, result: { shortcut: t.name, steps: done }, error: `${t.name}: ${r.error ?? 'a step failed'}` };
+    }
+    return { action: s.action, ok: true, result: { shortcut: t.name, steps: done } };
+  }
+  const res = await api.post<{ result?: unknown }>(`/actions/${encodeURIComponent(s.action)}`, s.args ?? {}, { signal });
+  return { action: s.action, ok: true, result: res?.result };
+}
+
+/** Run steps one by one via the actions registry (what "Test Now" does for unsaved drafts). With `opts.shortcut`, Run
+ *  Shortcut steps run the nested shortcut's steps here too (depth-guarded), reported as one step. */
+export async function testSteps(steps: ActionStep[], on: (e: RunEvent) => void, signal?: AbortSignal, opts: TestOpts = {}): Promise<RunResult> {
   const t0 = Date.now();
   const out: StepResult[] = [];
   for (let i = 0; i < steps.length; i++) {
@@ -53,8 +83,7 @@ export async function testSteps(steps: ActionStep[], on: (e: RunEvent) => void, 
     on({ type: 'start', index: i, action: s.action, total: steps.length });
     let r: StepResult;
     try {
-      const res = await api.post<{ result?: unknown }>(`/actions/${encodeURIComponent(s.action)}`, s.args ?? {}, { signal });
-      r = { action: s.action, ok: true, result: res?.result };
+      r = await testStep(s, opts, 0, [], signal);
     } catch (e) {
       if (e instanceof ApiError && e.code === 'aborted') break;
       r = { action: s.action, ok: false, error: e instanceof Error ? e.message : String(e) };

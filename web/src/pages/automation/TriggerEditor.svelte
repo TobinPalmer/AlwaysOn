@@ -35,6 +35,7 @@
     exitPattern,
     intervalCron,
     kindOf,
+    triggerHeadline,
     triggerText,
     type TriggerKind,
   } from './triggers';
@@ -188,6 +189,8 @@
   }
 
   const idleKnown = $derived(system.value === undefined || 'idle_s' in (system.value ?? {}));
+  /** the inline controls below already show every detail: the header only names the gist */
+  const headline = $derived(triggerHeadline(trigger));
 </script>
 
 <ListGroup header="When">
@@ -196,7 +199,7 @@
       <span class="chip" data-tint={meta.tint}><Icon name={meta.icon} size={18} stroke={2} /></span>
       <span class="tw-text">
         <span class="tw-kind">{meta.title}</span>
-        <span class="tw-sentence">{triggerText(trigger)}</span>
+        <span class="tw-sentence" class:one={headline !== triggerText(trigger)}>{headline}</span>
       </span>
       <span class="tw-change">Change <Icon name="chevron-right" size={14} stroke={2.4} /></span>
     </Pressable>
@@ -243,7 +246,7 @@
         {:else if kind === 'temp' && metric}
           <Segmented size="sm" label="Sensor" value={metric.path === PATH.cpuTemp ? 'cpu' : 'gpu'} onchange={(v) => setMetric({ path: v === 'cpu' ? PATH.cpuTemp : PATH.gpuTemp })} options={[{ value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }]} />
           <span class="lbl sub">Goes above</span>
-          <div class="thr" class:hot={n(metric.value, 80) >= 85}>
+          <div class="thr">
             <Slider
               label="Temperature threshold"
               icon="thermometer"
@@ -540,6 +543,11 @@
     letter-spacing: -0.01em;
     text-wrap: balance;
   }
+  .tw-sentence.one {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .tw-change {
     display: inline-flex;
     align-items: center;
@@ -652,14 +660,18 @@
     width: 100%;
     margin-bottom: 0;
   }
-  /* threshold slider: warm fill ("goes above" = getting hot) + a tick at the live reading */
+  /* threshold slider: neutral fill up to the threshold (safe), red tint only on the track above it
+     (where it would fire), plus a tick at the live reading. The tint is the track's own background,
+     so it always starts exactly at the fill edge, even mid-drag. */
   .thr {
     position: relative;
-    --accent: var(--warn);
-    --on-accent: #fff;
+    --accent: oklch(0.86 0.006 260);
+    --on-accent: var(--label);
+    --fill: color-mix(in srgb, var(--bad) 16%, transparent);
   }
-  .thr.hot {
-    --accent: var(--bad);
+  :global([data-theme='dark']) .thr {
+    --accent: oklch(0.4 0.008 260);
+    --fill: color-mix(in srgb, var(--bad) 26%, transparent);
   }
   .now {
     position: absolute;

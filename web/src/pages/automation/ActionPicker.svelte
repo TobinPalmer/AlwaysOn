@@ -18,17 +18,19 @@
     specs: ActionSpec[];
     error?: boolean;
     exclude?: string[];
+    /** actions that are hidden by default but belong in this builder (e.g. shortcut.run in shortcuts) */
+    include?: string[];
     onpick: (id: string) => void;
     onretry?: () => void;
   }
-  let { open = $bindable(false), specs, error = false, exclude = [], onpick, onretry }: Props = $props();
+  let { open = $bindable(false), specs, error = false, exclude = [], include = [], onpick, onretry }: Props = $props();
 
   let query = $state('');
   $effect(() => {
     if (!open) query = '';
   });
 
-  const groups = $derived(pickerGroups(specs, { exclude }));
+  const groups = $derived(pickerGroups(specs, { exclude, include }));
   const filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
     if (!q) return groups;

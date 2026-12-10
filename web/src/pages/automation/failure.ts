@@ -79,6 +79,70 @@ export function failureSentence(actions: ActionStep[] | undefined, r: RunResult 
   return `Couldn’t ${attempt(step, failed.action, specs)}: ${clause(errorTitle(failed.error))}`;
 }
 
+// ---------------------------------------------------------------- what a run did
+/** one finished step in the past tense ('Switched to Silent'); null for steps not worth naming */
+function did(step: ActionStep, specs?: ActionSpec[]): string {
+  const a = step.args ?? {};
+  const pct = (v: unknown) => (typeof v === 'number' ? ` to ${Math.round(v)}%` : '');
+  switch (step.action) {
+    case 'perf.set_mode':
+      return `Switched to ${cap(String(a.mode ?? 'silent'))}`;
+    case 'perf.set_gpu_mode':
+      return `Put the GPU in ${a.mode === 'standard' ? 'Standard' : 'Eco'} mode`;
+    case 'power.set_plan':
+      return a.id ? `Switched to ${a.id}` : 'Changed the power plan';
+    case 'miner.restart':
+      return 'Restarted the miner';
+    case 'miner.stop':
+      return 'Stopped the miner';
+    case 'miner.start':
+      return 'Started the miner';
+    case 'miner.pause':
+      return 'Paused mining';
+    case 'miner.resume':
+      return 'Resumed mining';
+    case 'alert.send':
+      return a.title ? `Sent “${a.title}”` : 'Sent an alert';
+    case 'audio.set_volume':
+      return `Set the volume${pct(a.level ?? a.volume ?? a.value)}`;
+    case 'audio.mute':
+      return 'Muted the sound';
+    case 'display.set_brightness':
+      return `Set the brightness${pct(a.level ?? a.brightness ?? a.value)}`;
+    case 'apps.launch':
+      return a.name ? `Opened ${a.name}` : 'Opened an app';
+    case 'shortcut.run':
+      return 'Ran a shortcut';
+    case 'power.lock':
+      return 'Locked the PC';
+    case 'power.sleep':
+      return 'Put the PC to sleep';
+    case 'packages.check':
+      return 'Checked for updates';
+    case 'vpn.connect':
+      return 'Connected the VPN';
+    case 'vpn.disconnect':
+      return 'Disconnected the VPN';
+  }
+  return metaFor(step.action, specs).title;
+}
+
+/**
+ * What a successful run did, for Recent Activity: 'Switched to Silent · 2 steps'. The headline is the
+ * first step that changed something (an alert only leads when it's all the run did).
+ */
+export function didText(actions: ActionStep[] | undefined, r: RunResult | null | undefined, specs?: ActionSpec[]): string {
+  const done: ActionStep[] = r?.steps.length
+    ? r.steps
+        .map((s, i) => (s.ok ? (actions?.[i]?.action === s.action ? actions[i] : (actions?.find((x) => x.action === s.action) ?? { action: s.action })) : null))
+        .filter((s): s is ActionStep => !!s)
+    : (actions ?? []);
+  if (!done.length) return 'Ran';
+  const lead = done.find((s) => s.action !== 'alert.send') ?? done[0];
+  const n = r?.steps.length ?? done.length;
+  return n > 1 ? `${did(lead, specs)} · ${n} steps` : did(lead, specs);
+}
+
 // ---------------------------------------------------------------- time
 const startOfDay = (ms: number) => {
   const d = new Date(ms);
@@ -105,6 +169,11 @@ export function since(ms: number | null | undefined, now = Date.now()): string {
   if (d === 1) return 'yesterday';
   if (d < 7) return weekdayLong.format(ms);
   return monthDay.format(ms);
+}
+
+/** time of day for today, else with the day: '10:53 PM' · 'Yesterday, 10:53 PM' · 'Mon, 10:53 PM' · 'Dec 3, 10:53 PM' */
+export function clock(ms: number, now = Date.now()): string {
+  return daysAgo(ms, now) <= 0 ? timeFmt.format(ms) : stamp(ms, now);
 }
 
 /** absolute with day: 'Today, 9:14 AM' · 'Yesterday, 11:00 PM' · 'Mon, 11:00 PM' · 'Dec 3, 11:00 PM' */

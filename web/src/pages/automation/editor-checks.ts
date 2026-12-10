@@ -374,6 +374,37 @@ export function optimizeFixes(d: Draft): DraftFix[] {
   return out;
 }
 
+export interface FixDiff {
+  what: string;
+  before: string;
+  after: string;
+}
+
+const secs = (s: number) => (s <= 0 ? 'Off' : s % 3600 === 0 ? `${s / 3600} hr` : s % 60 === 0 ? `${s / 60} min` : `${s} s`);
+
+/**
+ * What a fix would change, as before → after pairs ("Cooldown  1 min → 15 min"), by applying it to a
+ * copy of the draft and comparing the fields fixes touch. Empty when nothing comparable changes.
+ */
+export function fixDiff(d: Draft, f: DraftFix): FixDiff[] {
+  // JSON round-trip, not structuredClone: the draft is usually a Svelte $state proxy
+  const next = JSON.parse(JSON.stringify(d)) as Draft;
+  f.apply(next);
+  const out: FixDiff[] = [];
+  const a = d.cooldown_s ?? 0;
+  const b = next.cooldown_s ?? 0;
+  if (a !== b) out.push({ what: 'Cooldown', before: secs(a), after: secs(b) });
+  if (!!d.notify !== !!next.notify) out.push({ what: 'Notify', before: d.notify ? 'On' : 'Off', after: next.notify ? 'On' : 'Off' });
+  const fa = d.trigger.type === 'metric' ? (d.trigger.for_s ?? 0) : 0;
+  const fb = next.trigger.type === 'metric' ? (next.trigger.for_s ?? 0) : 0;
+  if (fa !== fb) out.push({ what: 'Hold for', before: fa ? secs(fa) : 'Instantly', after: secs(fb) });
+  const ka = d.actions.filter((s) => s.continue_on_error).length;
+  const kb = next.actions.filter((s) => s.continue_on_error).length;
+  if (ka !== kb) out.push({ what: 'If a step fails', before: 'Stop', after: 'Keep going' });
+  if (d.actions.length !== next.actions.length) out.push({ what: 'Steps', before: String(d.actions.length), after: String(next.actions.length) });
+  return out;
+}
+
 /** "Armoury Crate service is not responding" → "Armoury Crate service isn't responding" */
 export function friendlyError(e: string): string {
   return e

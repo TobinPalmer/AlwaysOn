@@ -236,12 +236,13 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* placeholder name ("New Shortcut"): plain white at 65% (dark ink at 65% on amber), never a tint of the swatch or accent */
+  /* placeholder name ("New Shortcut"): plain white at 80% (dark ink at 75% on amber), never a tint of the swatch or
+     accent; dim enough to read as a hint, strong enough to stay legible on every swatch */
   .nm.ph {
-    color: rgb(255 255 255 / 0.65);
+    color: rgb(255 255 255 / 0.8);
   }
   .tile.ink .nm.ph {
-    color: rgb(29 21 3 / 0.65);
+    color: rgb(29 21 3 / 0.75);
   }
   .tile.muted .nm.ph {
     opacity: 1;

@@ -1,6 +1,6 @@
 <!--
   Weekday circles for the builder (trigger "Time of Day" and the time-window condition).
-  37px circles, accent-tinted when on, --fill-3 when off; each button pads out to a 44px hit area.
+  37px circles, accent 15% tint + accent label when on, --fill-3 + secondary label when off; each button pads out to a 44px hit area.
   `days` empty = every day (that's how the agent stores it); at least one day stays on.
 -->
 <script lang="ts">
@@ -76,10 +76,11 @@
   .day:active span {
     transform: scale(0.9);
   }
-  /* iOS Clock repeat picker: on = filled accent, off = neutral fill */
+  /* iOS Clock repeat style: on = accent tint with accent label, off = neutral fill with secondary label.
+     Kept light so seven days never outweigh the rest of the sheet. */
   .day.on span {
-    background: var(--accent);
-    color: var(--on-accent, #fff);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    color: var(--accent);
   }
   .day:focus-visible {
     outline: none;

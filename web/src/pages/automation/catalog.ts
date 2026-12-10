@@ -11,7 +11,9 @@ export type ArgField =
   | { key: string; label: string; kind: 'choice'; def: string; options: { value: string; label: string }[] }
   | { key: string; label: string; kind: 'text'; def: string; placeholder?: string; optional?: boolean; type?: 'url' | 'text' }
   | { key: string; label: string; kind: 'number'; def: number; unit?: string; min?: number; max?: number; optional?: boolean }
-  | { key: string; label: string; kind: 'bool'; def: boolean };
+  | { key: string; label: string; kind: 'bool'; def: boolean }
+  /** another shortcut, by id (Run Shortcut); ArgInput lists them by name */
+  | { key: string; label: string; kind: 'shortcut'; def: string };
 
 export interface ActionMeta {
   id: string;
@@ -147,7 +149,19 @@ const LIST: ActionMeta[] = [
   { id: 'automation.run', title: 'Run automation', icon: 'automation', group: 'automation', hidden: true },
   { id: 'automation.set_enabled', title: 'Turn automation on/off', icon: 'automation', group: 'automation', hidden: true },
   { id: 'automations.create', title: 'Create automation', icon: 'automation', group: 'automation', hidden: true },
-  { id: 'shortcut.run', title: 'Run shortcut', icon: 'shortcut', group: 'automation', hidden: true },
+  // hidden from the picker by default; the shortcut editor opts in (`include`) so routines can reuse each other
+  {
+    id: 'shortcut.run',
+    title: 'Run shortcut',
+    icon: 'shortcut',
+    group: 'automation',
+    hidden: true,
+    fields: [{ key: 'id', label: 'Shortcut', kind: 'shortcut', def: '' }],
+    say: (a) => {
+      const n = SHORTCUT_NAMES.get(String(a.id ?? ''));
+      return n ? `Run ${q(n, 26)}` : 'Run shortcut';
+    },
+  },
 
   // ai + refreshes
   { id: 'ai.briefing.refresh', title: 'Refresh AI briefing', icon: 'sparkle', group: 'ai' },
@@ -158,6 +172,13 @@ const LIST: ActionMeta[] = [
 ];
 
 export const CATALOG: Record<string, ActionMeta> = Object.fromEntries(LIST.map((m) => [m.id, m]));
+
+/** Shortcut names by id, so "Run “Leaving”" reads right in every step label (EditorRun, confirm sheets, history).
+ *  Filled by whoever has the shortcut list (StepList / the shortcut editor). */
+const SHORTCUT_NAMES = new Map<string, string>();
+export function rememberShortcutNames(list: { id: string; name: string }[] | null | undefined) {
+  for (const s of list ?? []) SHORTCUT_NAMES.set(s.id, s.name);
+}
 
 const DOMAIN_GROUP: Record<string, GroupId> = {
   alert: 'notify', desktop: 'notify', perf: 'perf', audio: 'sound', display: 'sound', media: 'media', miner: 'miner',
@@ -226,13 +247,14 @@ export function isDangerous(id: string, specs?: ActionSpec[]) {
 }
 
 /** Pickable actions grouped for the picker, registry-driven (only actions the PC actually has). */
-export function pickerGroups(specs: ActionSpec[], opts: { exclude?: string[] } = {}) {
+export function pickerGroups(specs: ActionSpec[], opts: { exclude?: string[]; include?: string[] } = {}) {
   const ex = new Set(opts.exclude ?? []);
+  const inc = new Set(opts.include ?? []);
   const by = new Map<GroupId, { meta: ActionMeta; spec: ActionSpec }[]>();
   for (const spec of specs) {
     if (ex.has(spec.id)) continue;
     const meta = metaFor(spec.id, specs);
-    if (meta.hidden) continue;
+    if (meta.hidden && !inc.has(spec.id)) continue;
     if (!CATALOG[spec.id] && /\.(list|get)$/.test(spec.id)) continue; // read-only queries aren't useful steps
     const arr = by.get(meta.group) ?? [];
     arr.push({ meta, spec });
@@ -592,7 +614,76 @@ export function suggestSteps(name: string, have: ActionStep[], specs: ActionSpec
  *  `ask` is a client-side extension of ActionStep until lib/types adds it. */
 export type AskStep = ActionStep & { ask?: string[] };
 
-/** Argument fields of a step that can be asked for at run time (values, not on/off toggles). */
+/** Argument fields of a step that can be asked for at run time (values, not on/off toggles or which shortcut to run). */
 export function askableFields(step: ActionStep, specs?: ActionSpec[]): ArgField[] {
-  return (metaFor(step.action, specs).fields ?? []).filter((f) => f.kind !== 'bool');
+  return (metaFor(step.action, specs).fields ?? []).filter((f) => f.kind !== 'bool' && f.kind !== 'shortcut');
+}
+
+// ---------------------------------------------------------------- shortcut editor: Run Shortcut steps
+
+/** What the Run Shortcut step needs to know about the other shortcuts. */
+export interface ShortcutRef {
+  id: string;
+  name: string;
+  icon?: string;
+  color?: string;
+  actions: ActionStep[];
+  dangerous?: boolean;
+}
+
+const runTarget = (s: ActionStep) => (s.action === 'shortcut.run' ? String(s.args?.id ?? '') : '');
+
+/** A shortcut the Run Shortcut field can pick; `blocked` says why it can't be (it would loop). */
+export interface ShortcutOption {
+  id: string;
+  name: string;
+  icon?: string;
+  color?: string;
+  blocked?: string | null;
+}
+
+/** Running `target` from shortcut `selfId`: the chain of shortcut ids that comes back round (to `selfId`, or into a loop
+ *  the saved shortcuts already have), at any depth. `null` when it's safe. A new shortcut has no id yet, so nothing
+ *  saved can run it. */
+export function shortcutLoop(target: string, selfId: string | undefined, all: ShortcutRef[]): string[] | null {
+  const by = new Map(all.map((s) => [s.id, s]));
+  const walk = (id: string, path: string[]): string[] | null => {
+    if (id === selfId || path.includes(id)) return [...path, id];
+    const s = by.get(id);
+    if (!s) return null;
+    for (const a of s.actions) {
+      const t = runTarget(a);
+      if (!t) continue;
+      const hit = walk(t, [...path, id]);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(target, []);
+}
+
+export const LOOP_TEXT = 'Runs this shortcut again, which would loop';
+
+/** Inline problem with a step, if any (only Run Shortcut steps have one): nothing chosen, gone, or a loop.
+ *  `shortcuts` is null until the list has loaded (then "gone" can't be told yet). */
+export function stepIssue(step: ActionStep, ctx: { selfId?: string; shortcuts: ShortcutRef[] | null }): string | null {
+  if (step.action !== 'shortcut.run') return null;
+  const id = runTarget(step);
+  if (!id) return 'Choose a shortcut to run';
+  if (id === ctx.selfId) return LOOP_TEXT;
+  const all = ctx.shortcuts;
+  if (!all) return null;
+  if (!all.some((s) => s.id === id)) return 'That shortcut doesn’t exist any more';
+  const path = shortcutLoop(id, ctx.selfId, all);
+  if (!path) return null;
+  const name = (sid: string) => `“${all.find((s) => s.id === sid)?.name ?? sid}”`;
+  if (path[path.length - 1] !== ctx.selfId) return `${name(id)} already loops back on itself`;
+  const via = path.length > 2 ? ` (through ${path.slice(1, -1).map(name).join(', ')})` : '';
+  return `${name(id)} runs this shortcut again${via}, which would loop`;
+}
+
+/** A shortcut the step runs is protected (its own flag from the agent, else its steps). */
+export function runsProtected(step: ActionStep, all: ShortcutRef[] | null, specs?: ActionSpec[]): boolean {
+  const t = runTarget(step) && all?.find((s) => s.id === runTarget(step));
+  return !!t && (t.dangerous ?? t.actions.some((a) => isDangerous(a.action, specs)));
 }

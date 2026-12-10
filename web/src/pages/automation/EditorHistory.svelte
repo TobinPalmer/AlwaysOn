@@ -1,5 +1,6 @@
 <!--
-  Run history in the editor: the last 10 runs as status dots (5 or more) plus rows; tapping one opens RunDetail.
+  Run history in the editor: the last 10 runs as status dots (5 or more; 28pt pitch, overlapping 44pt targets,
+  the header tally counts exactly the dots drawn) plus rows; tapping one opens RunDetail.
   Automations: GET /automations/{id}/runs?limit=10 → { runs: RunResult[] } (falls back to last_result).
   Shortcuts (pass `shortcut` instead of `automation`): shortcutRuns(): GET /shortcuts/{id}/runs when the agent has it,
   else this session's runs + last_result.
@@ -70,7 +71,12 @@
   });
 
   const list = $derived(runs ?? []);
-  const okCount = $derived(list.filter((r) => r.ok).length);
+  /** dots drawn at a 28pt pitch; on a narrow sheet only the newest that fit are drawn, and the label counts those */
+  const PITCH = 28;
+  let stripW = $state(0);
+  const fit = $derived(stripW ? Math.max(1, Math.floor(stripW / PITCH)) : 10);
+  const drawn = $derived(list.slice(0, fit));
+  const drawnOk = $derived(drawn.filter((r) => r.ok).length);
   const rows = $derived(showAll ? list : list.slice(0, 3));
   const footer = $derived(failedLoad && list.length ? (list.length > 1 ? 'Older runs aren’t available from this PC.' : 'Only the last run is available from this PC.') : undefined);
 
@@ -82,18 +88,21 @@
   const secs = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`);
 </script>
 
-<ListGroup header="History" {footer}>
+{#snippet tally()}
+  {#if list.length >= DOTS_MIN}<span class="sum num">{drawnOk} of {drawn.length} succeeded</span>{/if}
+{/snippet}
+
+<ListGroup header="History" {footer} action={tally}>
   {#if runs === null}
     <div class="pad"><Skeleton w="60%" h="14px" /></div>
   {:else if !list.length}
     <p class="empty">Hasn’t run yet. Use Test Run to try the steps now.</p>
   {:else}
     {#if list.length >= DOTS_MIN}
+      <!-- oldest on the left, newest on the right; 28pt pitch with overlapping 44pt hit areas so up to 10 fit -->
       <div class="dots">
-        <span class="sum num">{okCount} of {list.length} succeeded</span>
-        <!-- newest on the right; on narrow screens the oldest dots clip off the left so every dot keeps a 44×44 target -->
-        <div class="strip" role="group" aria-label="Last {list.length} runs, {okCount} succeeded">
-          {#each list as r (r.ts)}
+        <div class="strip" bind:clientWidth={stripW} role="group" aria-label="Last {drawn.length} runs, {drawnOk} succeeded">
+          {#each drawn as r (r.ts)}
             <button type="button" class="dot" class:bad={!r.ok} aria-label="{r.ok ? 'Succeeded' : 'Failed'}, {stamp(r.ts)}" onclick={() => pick(r)} in:fade={{ duration: dur(140) }}>
               <span></span>
             </button>
@@ -144,36 +153,39 @@
     font-size: var(--fs-subhead);
   }
   .dots {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
     min-height: 44px;
-    padding: 0 var(--sp-2) 0 var(--sp-4);
+    padding: 0 var(--sp-4);
   }
   .sum {
-    flex: none;
     font-size: var(--fs-footnote);
     color: var(--label-3);
+    letter-spacing: 0;
+    text-transform: none;
   }
   .strip {
-    flex: 1;
-    min-width: 0;
     display: flex;
-    /* newest first in the DOM, laid out right to left: overflow (the oldest) clips off the left edge */
+    /* newest first in the DOM, drawn oldest → newest left to right */
     flex-direction: row-reverse;
-    overflow: clip;
+    justify-content: flex-end;
   }
   .dot {
-    flex: 0 0 44px;
+    flex: 0 0 28px;
+    position: relative;
     display: grid;
     place-items: center;
-    width: 44px;
+    width: 28px;
     height: 44px;
     padding: 0;
     border: 0;
     background: none;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+  }
+  /* 44pt-wide target that overlaps its neighbours' (the dot itself sits at a 28pt pitch) */
+  .dot::before {
+    content: '';
+    position: absolute;
+    inset: 0 -8px;
   }
   .dot span {
     width: 12px;
@@ -190,7 +202,7 @@
   }
   .dot:focus-visible {
     outline: 2px solid var(--accent);
-    outline-offset: -6px;
+    outline-offset: -8px;
     border-radius: 50%;
   }
   :global([data-motion='reduce']) .dot span {

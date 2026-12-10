@@ -31,6 +31,7 @@
   import { selfConflicts } from './editor-checks';
   import { conditionText } from './triggers';
   import { loadContext, streamDraft } from './composer-stream';
+  import { complete, loadCompletionData, type Completion, type CompletionData } from './composer-complete';
   import type { ComposerContextItem, ComposerResult, DraftConflict, DraftRequest, DraftStage, Look, SlotOption, UncertainSlot } from './composer-stream';
 
   interface Props {
@@ -258,6 +259,24 @@
     onedit($state.snapshot(draft) as AutomationInput, { ...look });
   }
 
+  // typing completions grounded in this PC (apps with a window, live sensors, the user's shortcuts)
+  let cdata = $state<CompletionData | null>(null);
+  function warmCompletions() {
+    if (!cdata) void loadCompletionData().then((d) => (cdata = d));
+  }
+  const completions = $derived<Completion[]>(
+    cdata && focused && phase === 'idle' && !draft && text.trim().length >= 2 ? complete(text, cdata, mode, 3) : [],
+  );
+  function acceptCompletion(c: Completion) {
+    haptic('tick');
+    text = c.next.endsWith(' ') ? c.next : `${c.next} `;
+    tick().then(() => {
+      grow();
+      ta?.focus();
+      ta?.setSelectionRange(text.length, text.length);
+    });
+  }
+
   function example(prompt: string) {
     haptic('tick');
     text = prompt;
@@ -420,7 +439,7 @@
       bind:this={ta}
       bind:value={text}
       oninput={grow}
-      onfocus={() => (clearTimeout(blurT), (focused = true))}
+      onfocus={() => (clearTimeout(blurT), (focused = true), warmCompletions())}
       onblur={() => (blurT = setTimeout(() => (focused = false), 320))}
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey) submit(e);
@@ -453,6 +472,18 @@
       </Pressable>
     {/each}
   </div>
+{/snippet}
+
+{#snippet completeRow()}
+  {#if completions.length}
+    <div class="chips comp" role="group" aria-label="Suggested endings" transition:fade={{ duration: dur(120) }}>
+      {#each completions as c (c.next)}
+        <Pressable class="ex cmp" haptic={false} label="Add {c.label.replace(/^…/, '')}" onclick={() => acceptCompletion(c)}>
+          <span>{c.label}</span>
+        </Pressable>
+      {/each}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet problems()}
@@ -490,7 +521,7 @@
       <div in:fade={{ duration: dur(160) }}>
         {#if !filled || streaming}
           {@render field()}
-          {#if phase === 'idle' && !text.trim()}{@render chipRow()}{/if}
+          {#if phase === 'idle' && !text.trim()}{@render chipRow()}{:else}{@render completeRow()}{/if}
         {/if}
         {@render problems()}
         {#if streaming && draft !== undefined}
@@ -525,7 +556,7 @@
   <!-- ======================================================= card: list page -->
   <section class="ai surface" aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}>
     {@render field()}
-    {#if phase === 'idle' && !draft && !text.trim() && focused}{@render chipRow()}{/if}
+    {#if phase === 'idle' && !draft && !text.trim() && focused}{@render chipRow()}{:else}{@render completeRow()}{/if}
     {@render problems()}
 
     {#if draft || streaming}
@@ -686,6 +717,22 @@
   .chips :global(.ex.sug svg) {
     color: var(--accent);
     flex-shrink: 0;
+  }
+  /* typing completions: quieter than the starter chips (neutral fill, label text), one scrolling row */
+  .chips.comp {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px var(--sp-2) var(--sp-2);
+  }
+  .chips.comp::-webkit-scrollbar {
+    display: none;
+  }
+  .chips :global(.ex.cmp) {
+    flex: none;
+    max-width: none;
+    background: var(--fill-3);
+    color: var(--label);
   }
   /* card (list page): one horizontally scrolling row, revealed on focus */
   .chips.scroll {

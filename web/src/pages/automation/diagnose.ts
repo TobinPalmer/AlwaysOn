@@ -5,6 +5,8 @@
 import type { ActionStep, Automation, AutomationInput, RunResult } from '$lib/types/extras';
 import type { IconName } from '$lib/ui/icons';
 import { ask } from '$lib/core/ai';
+import { api } from '$lib/core/api';
+import { runAction } from '$lib/core/actions';
 import { errorTitle, humanReason } from './reasons';
 
 export interface Fix {
@@ -28,12 +30,68 @@ export function failedIndex(steps: ActionStep[], r: RunResult | null | undefined
   return steps.findIndex((s) => s.action === id);
 }
 
-const APP_FOR: { re: RegExp; app: string }[] = [
-  { re: /armoury crate/i, app: 'Armoury Crate' },
-  { re: /afterburner/i, app: 'MSI Afterburner' },
-  { re: /g-?helper/i, app: 'G-Helper' },
-  { re: /spotify/i, app: 'Spotify' },
+/** apps named in error messages; `proc` matches their process name for GET /processes?filter= */
+const APP_FOR: { re: RegExp; app: string; proc: string }[] = [
+  { re: /armoury ?crate/i, app: 'Armoury Crate', proc: 'armourycrate' },
+  { re: /nicehash/i, app: 'NiceHash', proc: 'nicehash' },
+  { re: /afterburner/i, app: 'MSI Afterburner', proc: 'afterburner' },
+  { re: /g-?helper/i, app: 'G-Helper', proc: 'ghelper' },
+  { re: /spotify/i, app: 'Spotify', proc: 'spotify' },
 ];
+
+// ---------------------------------------------------------------- one-tap remedies
+/**
+ * Something to do right now about a failed run, without editing the automation (Needs Attention's
+ * trailing button): restart the app the error names, or restart the miner. `run` resolves with the
+ * toast text; it throws (ApiError) when the remedy itself fails.
+ */
+export interface Remedy {
+  id: string;
+  /** button label: 'Restart Armoury Crate' */
+  label: string;
+  /** when space is tight: 'Restart' (the row's subtitle already names the app) */
+  short: string;
+  run: () => Promise<{ message: string; detail?: string }>;
+}
+
+interface ProcGroup {
+  name: string;
+  pids: number[];
+  user?: string | null;
+}
+
+async function restartApp(app: string, proc: string): Promise<{ message: string; detail?: string }> {
+  const res = await api.get<{ groups?: ProcGroup[] }>(`/processes?filter=${encodeURIComponent(proc)}&group=true`).catch(() => null);
+  // the user-session app, not its SYSTEM service (POST /processes/{pid}/restart refuses services)
+  const g = res?.groups?.find((x) => x.pids.length && !/service/i.test(x.name) && !/^(system|local service|network service)$/i.test(x.user ?? ''));
+  if (g) {
+    await api.post(`/processes/${g.pids[0]}/restart`);
+    return { message: `Restarted ${app}`, detail: 'Run it again once it’s back up.' };
+  }
+  await runAction('apps.launch', { name: app }, { silent: true });
+  return { message: `Started ${app}`, detail: 'It wasn’t running. Run it again once it’s open.' };
+}
+
+/** The one-tap remedy for a failed run, or null (then the list offers “Fix…”, the full diagnosis). */
+export function remedyFor(r: RunResult | null | undefined): Remedy | null {
+  const failed = r?.steps.find((s) => !s.ok);
+  if (!r || r.ok || !failed) return null;
+  const err = failed.error ?? '';
+  const app = APP_FOR.find((x) => x.re.test(err));
+  if (app) return { id: `restart-${app.proc}`, label: `Restart ${app.app}`, short: 'Restart', run: () => restartApp(app.app, app.proc) };
+  if (failed.action.startsWith('miner.') && /time(d)? ?out|not respond|didn.t exit|stuck|crash/i.test(err)) {
+    return {
+      id: 'restart-miner',
+      label: 'Restart Miner',
+      short: 'Restart',
+      run: async () => {
+        await api.post('/miner/restart');
+        return { message: 'Restarted the miner', detail: 'It’s mining again.' };
+      },
+    };
+  }
+  return null;
+}
 
 /** Concrete fixes for a failed run, best first. Empty when the run succeeded or nothing obvious applies. */
 export function fixesFor(a: Pick<Automation, 'actions'>, r: RunResult | null | undefined): Fix[] {

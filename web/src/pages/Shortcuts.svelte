@@ -50,7 +50,9 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
-  import { failureSentence, since as ago } from './automation/failure';
+  import { clock, failureSentence, since as ago } from './automation/failure';
+  import { remedyFor, type Remedy } from './automation/diagnose';
+  import { takeShortcutSeed } from './automation/automation-suggestions.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import AiComposer from './automation/AiComposer.svelte';
   import ShortcutEditor from './automation/ShortcutEditor.svelte';
@@ -170,33 +172,13 @@
     void syncManifestShortcuts(list);
   });
 
-  // first-run explainer for the shield badge: a popover on the first protected tile
+  // first-run explainer for the shield badge: a note above the grid (it never pushes tiles around)
   const TIP_KEY = 'ao.shortcuts.shieldTip';
   let tipSeen = $state(!!localStorage.getItem(TIP_KEY));
   function dismissTip() {
     tipSeen = true;
     localStorage.setItem(TIP_KEY, String(Date.now()));
     haptic('light');
-  }
-  /** points the in-flow bubble's arrow at the protected tile's shield (bottom-left of that tile), whatever column it's in */
-  function tipArrow(node: HTMLElement, id: string) {
-    let cur = id;
-    const place = () => {
-      const cell = r.els[cur];
-      if (!cell) return;
-      const x = cell.getBoundingClientRect().left - node.getBoundingClientRect().left;
-      node.style.setProperty('--ax', `${Math.max(14, x + 20)}px`);
-    };
-    const ro = new ResizeObserver(place);
-    if (node.parentElement) ro.observe(node.parentElement);
-    requestAnimationFrame(place);
-    return {
-      update(next: string) {
-        cur = next;
-        place();
-      },
-      destroy: () => ro.disconnect(),
-    };
   }
 
   // ---------------------------------------------------------------- running (real per-step progress, kept in `activity`)
@@ -281,6 +263,24 @@
   const failing = (s: Shortcut) => !!s.last_result && !s.last_result.ok;
   const attention = $derived((list ?? []).filter(failing).sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0)));
 
+  /** Needs Attention: when the diagnosis has a one-tap remedy (restart the app the error names, restart the miner) */
+  let remedying = $state<string | null>(null);
+  async function applyRemedy(s: Shortcut, rem: Remedy) {
+    if (remedying) return;
+    haptic('medium');
+    remedying = s.id;
+    try {
+      const r = await rem.run();
+      haptic('success');
+      toast.success(r.message, { detail: r.detail, duration: 6000, action: { label: 'Run Again', run: () => tap(s) } });
+    } catch (e) {
+      haptic('error');
+      toast.error(e, { action: { label: 'Details', run: () => showRun(s) } });
+    } finally {
+      remedying = null;
+    }
+  }
+
   /** apply one of Gemini's one-tap fixes from the run sheet: saved straight to the shortcut */
   async function applyFix(input: { actions?: ShortcutInput['actions'] }) {
     if (!runOf) return;
@@ -304,11 +304,13 @@
       .sort((a, b) => (b.last_run_ms ?? 0) - (a.last_run_ms ?? 0))
       .slice(0, 3),
   );
+  /** 'Finished · 3 actions · 10:53 PM' (the precise time lives in the subtitle, not a heavy trailing value) */
   function resultLine(s: Shortcut) {
     const r = s.last_result!;
-    if (r.ok) return `Finished · ${s.actions.length === 1 ? '1 action' : `${s.actions.length} actions`}`;
+    const at = s.last_run_ms ? ` · ${clock(s.last_run_ms)}` : '';
+    if (r.ok) return `Finished · ${s.actions.length === 1 ? '1 action' : `${s.actions.length} actions`}${at}`;
     const bad = r.steps.find((x) => !x.ok);
-    return bad ? `Stopped at ${metaFor(bad.action, specs).title}` : 'Didn’t finish';
+    return (bad ? `Stopped at ${metaFor(bad.action, specs).title}` : 'Didn’t finish') + at;
   }
 
   /** edit mode (jiggle, drag to reorder, multi-select) */
@@ -336,9 +338,8 @@
     }
     return [...by];
   });
-  /** the shield popover sits on the first protected tile of the plain grid */
+  /** the shield note shows above the plain grid while it has a protected tile */
   const tipFor = $derived(!tipSeen && !editing && !shown && !sections ? (list?.find((s) => s.dangerous)?.id ?? null) : null);
-  const tipIndex = $derived.by(() => (tipFor ? view.indexOf(tipFor) : -1));
 
   // ---------------------------------------------------------------- edit mode, reorder, multi-select
   let selecting = $state(false);
@@ -409,13 +410,41 @@
   const bodyOf = (s: Shortcut, patch: Partial<ShortcutInput> = {}): ShortcutInput => ({ name: s.name, icon: s.icon, color: s.color, actions: $state.snapshot(s.actions), order: s.order, ...patch });
 
   async function recolorSelected(hex: string) {
-    const items = selected.map((id) => byId.get(id)).filter((s): s is Shortcut => !!s);
+    const items = selected.map((id) => byId.get(id)).filter((s): s is Shortcut => !!s && s.color !== hex);
+    if (!items.length) {
+      haptic('tick');
+      return;
+    }
     haptic('select');
-    const res = await Promise.allSettled(items.map((s) => api.put<Shortcut>(`/shortcuts/${encodeURIComponent(s.id)}`, bodyOf(s, { color: hex }))));
+    // snapshot first: Undo puts every color back exactly as it was
+    const before = items.map((s) => $state.snapshot(s) as Shortcut);
+    before.forEach((s) => upsertLocal({ ...s, color: hex }));
+    const res = await Promise.allSettled(before.map((s) => api.put<Shortcut>(`/shortcuts/${encodeURIComponent(s.id)}`, bodyOf(s, { color: hex }))));
+    const ok: Shortcut[] = [];
+    res.forEach((x, i) => {
+      if (x.status === 'fulfilled') {
+        upsertLocal(x.value);
+        ok.push(before[i]);
+      } else upsertLocal(before[i]);
+    });
+    const bad = res.length - ok.length;
+    if (!ok.length) {
+      haptic('error');
+      toast.error(new Error('The colors weren’t changed'));
+      return;
+    }
+    haptic('success');
+    toast.undo(`Recolored ${ok.length === 1 ? `“${ok[0].name}”` : `${ok.length} shortcuts`}`, () => void restoreColors(ok), {
+      icon: 'check',
+      detail: bad ? `${bad} couldn’t be changed.` : undefined,
+    });
+  }
+  async function restoreColors(items: Shortcut[]) {
+    items.forEach((s) => upsertLocal(s));
+    const res = await Promise.allSettled(items.map((s) => api.put<Shortcut>(`/shortcuts/${encodeURIComponent(s.id)}`, bodyOf(s))));
     res.forEach((x) => x.status === 'fulfilled' && upsertLocal(x.value));
-    const bad = res.filter((x) => x.status === 'rejected').length;
-    if (bad) toast.warning(`${bad} couldn’t be changed`);
-    else toast.success(`Changed ${items.length === 1 ? '1 shortcut' : `${items.length} shortcuts`}`, { icon: 'check' });
+    if (res.some((x) => x.status === 'rejected')) toast.warning('Some colors couldn’t be put back');
+    else haptic('success');
   }
 
   async function deleteSelected() {
@@ -614,7 +643,8 @@
     if (linked) return;
     if (params.new) {
       linked = true;
-      openNew();
+      // ?seed=1: Automations' "Make Shortcut" handed over a prefilled draft
+      openNew(params.seed ? takeShortcutSeed() : null);
     } else if (params.edit || params.run) {
       if (!list) return;
       linked = true;
@@ -765,12 +795,10 @@
 
       <!-- needs attention: the last run failed (same card + Fix… sheet as Automations) -->
       {#if !editing && !q && attention.length}
-        <ListGroup
-          header="Needs Attention"
-          footer={attention.length === 1 ? 'Its last run failed. Fix shows what went wrong and how to stop it happening again.' : 'Their last runs failed. Fix shows what went wrong and how to stop it happening again.'}
-        >
+        <ListGroup header="Needs Attention">
           {#each attention as s (s.id)}
             {@const sw = swatchFor(s.color)}
+            {@const rem = remedyFor(s.last_result)}
             <div class="att">
               <Pressable class="amain" feedback="highlight" label="{s.name}: run history" onclick={() => showRun(s)}>
                 <span class="mini" class:ink={sw.ink} style="--sw: {sw.hex}"><Icon name={tileIcon(s.icon)} size={17} stroke={2.1} /></span>
@@ -780,7 +808,13 @@
                   <span class="ast">Failed {ago(s.last_run_ms)}</span>
                 </span>
               </Pressable>
-              <div class="afix"><Button variant="tinted" size="sm" label="Fix {s.name}" onclick={() => showRun(s)}>Fix…</Button></div>
+              <div class="afix">
+                {#if rem}
+                  <Button variant="tinted" size="sm" label="{rem.label} to fix {s.name}" loading={remedying === s.id} onclick={() => applyRemedy(s, rem)}>{rem.short}</Button>
+                {:else}
+                  <Button variant="tinted" size="sm" label="Fix {s.name}" onclick={() => showRun(s)}>Fix…</Button>
+                {/if}
+              </div>
             </div>
           {/each}
         </ListGroup>
@@ -810,37 +844,28 @@
           </div>
         {/each}
       {:else}
-        <div class="grid" class:enter={entering} class:stale class:editing class:selecting class:dragging={!!r.drag} class:has-tip={tipIndex >= 0} role="list" aria-label="Shortcuts">
+        {#if tipFor && !editing}
+          <!-- above the grid, so it never wedges between tiles or covers a control -->
+          <div class="tip" role="note" in:fade={{ duration: dur(200), delay: dur(300) }} out:fade={{ duration: dur(140) }}>
+            <span class="tip-ic"><Icon name="shield" size={16} stroke={2.3} /></span>
+            <p>The shield means a shortcut includes protected actions, like Shut Down. You’ll hold to run it.</p>
+            <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
+          </div>
+        {/if}
+        <div class="grid" class:enter={entering} class:stale class:editing class:selecting class:dragging={!!r.drag} role="list" aria-label="Shortcuts">
           {#each view as id, i (id)}
             {@const s = byId.get(id)!}
             <div
               class="cell"
               role="listitem"
               bind:this={r.els[id]}
-              style="--i: {i}; order: {i * 2}; {r.style(id)}"
+              style="--i: {i}; {r.style(id)}"
               animate:flip={{ duration: r.drag?.id === id ? 0 : dur(300) }}
               out:scale={{ start: 0.5, duration: dur(220) }}
             >
               {@render tile(s, true)}
             </div>
           {/each}
-          {#if !editing}
-            <div class="cell" style="--i: {view.length}; order: {view.length * 2}">
-              <Pressable class="add" label="New Shortcut" onclick={() => openNew()}>
-                <Icon name="plus" size={22} stroke={2.2} />
-                <span>New Shortcut</span>
-              </Pressable>
-            </div>
-          {/if}
-          {#if tipFor && tipIndex >= 0}
-            <!-- in flow, in the row right under the protected tile (grid order + dense packing), so it never covers a control -->
-            <div class="tip" role="note" style="order: {tipIndex * 2 + 1}" use:tipArrow={tipFor} in:fade={{ duration: dur(200), delay: dur(300) }} out:fade={{ duration: dur(140) }}>
-              <span class="arrow" aria-hidden="true"></span>
-              <span class="tip-ic"><Icon name="shield" size={16} stroke={2.3} /></span>
-              <p>The shield means it includes protected actions, like Shut Down. You’ll hold to run it.</p>
-              <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
-            </div>
-          {/if}
         </div>
       {/if}
 
@@ -854,7 +879,10 @@
               <button type="button" class="sw" style="--sw: {p.hex}" aria-label="Make selected {p.name}" disabled={!selected.length} onclick={() => recolorSelected(p.hex)}></button>
             {/each}
           </div>
-          <Button variant="destructive" size="sm" icon="trash" disabled={!selected.length} onclick={deleteSelected}>{selected.length ? `Delete ${selected.length}` : 'Delete'}</Button>
+          <div class="sel-foot">
+            <span class="sel-n" aria-live="polite">{selected.length ? `${selected.length} Selected` : 'Select Shortcuts'}</span>
+            <Button variant="destructive" size="sm" icon="trash" disabled={!selected.length} onclick={deleteSelected}>{selected.length ? `Delete ${selected.length}` : 'Delete'}</Button>
+          </div>
         </div>
       {/if}
 
@@ -866,7 +894,7 @@
         <ListGroup header="Recently Run">
           {#each recent as s (s.id)}
             {@const sw = swatchFor(s.color)}
-            <ListRow title={s.name} subtitle={resultLine(s)} value={ago(s.last_run_ms)} onclick={() => showRun(s)} chevron>
+            <ListRow title={s.name} subtitle={resultLine(s)} onclick={() => showRun(s)} chevron>
               {#snippet leading()}
                 <span class="mini" class:ink={sw.ink} style="--sw: {sw.hex}"><Icon name={tileIcon(s.icon)} size={16} stroke={2.2} /></span>
               {/snippet}
@@ -939,21 +967,16 @@
     margin: -6px 0 14px;
   }
 
-  /* one-time explainer for the first protected tile: a full-width bubble in the row under it (in flow, so it
-     pushes the tiles below down instead of covering them); dense packing backfills the rest of the tile's row */
+  /* one-time explainer for protected (shield) tiles, shown above the grid */
   .cell {
     position: relative;
   }
-  .grid.has-tip {
-    grid-auto-flow: row dense;
-  }
   .tip {
     position: relative;
-    grid-column: 1 / -1;
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: 2px;
+    margin: 0 0 12px;
     padding: 10px 4px 10px 12px;
     border-radius: 16px;
     background: var(--surface-2, var(--surface));
@@ -961,17 +984,6 @@
   }
   :global([data-theme='light']) .tip {
     background: var(--surface);
-  }
-  .arrow {
-    position: absolute;
-    top: -6px;
-    left: var(--ax, 20px);
-    width: 12px;
-    height: 12px;
-    border-radius: 2px;
-    background: inherit;
-    box-shadow: -0.5px -0.5px 0 0 var(--separator);
-    transform: rotate(45deg);
   }
   .tip p {
     flex: 1;
@@ -1180,23 +1192,6 @@
     animation: none;
   }
 
-  /* add tile */
-  .grid :global(.add) {
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    height: 112px;
-    border-radius: 20px;
-    /* filled, never dashed: reads as a tile you can tap, like the rest of the grid */
-    background: var(--fill-3);
-    color: var(--accent);
-    font-size: 14px;
-    font-weight: 500;
-  }
-
   .note {
     margin: 0 16px 20px;
     font-size: 13px;
@@ -1209,26 +1204,53 @@
     bottom: calc(var(--tabbar-h, 0px) + 12px);
     z-index: 3;
     display: flex;
-    align-items: center;
-    gap: 10px;
+    flex-direction: column;
+    gap: 2px;
     margin: 0 0 20px;
-    padding: 6px 10px;
+    padding: 4px 6px 6px;
   }
+  /* 44×44 targets around 28pt dots; scrolls sideways when 8 × 44 doesn't fit */
   .sw-row {
-    flex: 1;
     display: flex;
     justify-content: space-between;
     min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sw-row::-webkit-scrollbar {
+    display: none;
   }
   .sw {
-    width: 30px;
+    flex: none;
+    width: 44px;
     height: 44px;
     border: 0;
     padding: 0;
-    background: radial-gradient(circle, var(--sw) 0 11px, transparent 11.5px);
+    border-radius: 50%;
+    background: radial-gradient(circle, var(--sw) 0 14px, transparent 14.5px);
+    transition: transform 0.15s;
+  }
+  .sw:active:not(:disabled) {
+    transform: scale(0.9);
+  }
+  .sw:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .sw:disabled {
     opacity: 0.35;
+  }
+  .sel-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 4px 0 10px;
+  }
+  .sel-n {
+    font-size: 15px;
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
   }
 
   .mini {
