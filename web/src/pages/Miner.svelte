@@ -242,11 +242,14 @@
   let coinId = $state<string | undefined>(undefined);
   let chooseOpen = $state(false);
   // deep links: #/miner?sheet=coin&coin=prl, #/miner?sheet=coins
+  // (the router drops params on tab roots, so fall back to the initial URL query once)
+  const initialQuery = new URLSearchParams(location.hash.split('?')[1] ?? '');
   $effect(() => {
-    if (params.sheet === 'coin') {
-      coinId = params.coin;
+    const sheet = params.sheet ?? initialQuery.get('sheet');
+    if (sheet === 'coin') {
+      coinId = params.coin ?? initialQuery.get('coin') ?? undefined;
       coinOpen = true;
-    } else if (params.sheet === 'coins') chooseOpen = true;
+    } else if (sheet === 'coins') chooseOpen = true;
   });
   const sheetCoin = $derived(m?.coins.find((c) => c.id === (coinId ?? coin?.id)));
   function openCoin(id: string) {
@@ -301,6 +304,7 @@
     if (!m || !coin) return '';
     if (m.state === 'mining') return [coin.pool, coin.latency_ms != null ? `${coin.latency_ms} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null].filter(Boolean).join(' · ');
     if (m.state === 'stopped') return held ? m.rules.hold_reason! : coin.wallet_configured ? `Ready to mine ${coin.name} on ${coin.device === 'gpu' ? (m.gpu.name ?? 'the GPU') : 'the CPU'}` : `Add a wallet to start mining`;
+    if (m.state === 'paused') return m.rules.hold_reason ? 'Held by your mining rules' : 'Process kept alive — resumes instantly';
     return m.message ?? STATE_LABEL[m.state];
   });
 

@@ -50,7 +50,7 @@
   }
 
   const e = $derived(coin?.earnings);
-  const rejPct = $derived(coin?.accepted ? ((coin.rejected ?? 0) / coin.accepted) * 100 : null);
+  const rejPct = $derived(coin?.accepted ? ((coin.rejected ?? 0) / Math.max(1, coin.accepted + (coin.rejected ?? 0))) * 100 : null);
   const live = $derived(!!coin && (coin.state === 'mining' || coin.state === 'paused' || coin.state === 'cooling'));
 </script>
 
@@ -76,7 +76,7 @@
 
       {#if live}
         <div class="grid">
-          <div class="stat"><span class="k">Shares</span><span class="v num">{num(coin.accepted)}<small> / {coin.rejected ?? 0} rej</small></span><span class="s">{rejPct != null ? `${rejPct.toFixed(2)}% rejected` : '–'}</span></div>
+          <div class="stat"><span class="k">Shares</span><span class="v num">{num(coin.accepted)}<small>&nbsp;/ {coin.rejected ?? 0} rej</small></span><span class="s">{rejPct != null ? `${rejPct.toFixed(2)}% rejected` : '–'}</span></div>
           <div class="stat"><span class="k">Power</span><span class="v num">{coin.power_w != null ? `${Math.round(coin.power_w)} W` : '–'}</span><span class="s">{coin.efficiency_text ?? '–'}</span></div>
           <div class="stat"><span class="k">Temperature</span><span class="v num">{temp(coin.temp_c)}</span><span class="s">{coin.device === 'gpu' ? 'GPU core' : 'CPU package'}</span></div>
           <div class="stat"><span class="k">Uptime</span><span class="v num">{duration(coin.uptime_s)}</span><span class="s">{coin.restarts} restart{coin.restarts === 1 ? '' : 's'}</span></div>
