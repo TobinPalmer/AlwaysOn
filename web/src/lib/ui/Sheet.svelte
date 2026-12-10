@@ -3,6 +3,12 @@
   <Sheet bind:open title="Shut down" detents={['auto']}> ... </Sheet>
   detents: 'auto' (fit content), 'medium' (~half), 'large' (near full). Drag the grabber/header,
   or the content when it's scrolled to the top. Dismisses downward with velocity. Esc closes.
+
+  surface: 'grouped' (default; iOS form sheet: grey in light / elevated in dark, so `.surface` cards
+           and ListGroups inside read as inset cards) | 'plain' (one flat surface colour).
+  leading / trailing: snippets placed before the title / before the close button in the default
+           header. `header` still replaces the whole header (title + close).
+  Buttons, links and inputs in the header get their clicks; dragging starts once the pointer moves.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
@@ -23,6 +29,12 @@
     closeButton?: boolean;
     onclose?: () => void;
     header?: Snippet;
+    /** before the title in the default header (e.g. a back button or icon) */
+    leading?: Snippet;
+    /** after the title, before the close button (e.g. an Edit / Share button) */
+    trailing?: Snippet;
+    /** background treatment; default 'grouped' */
+    surface?: 'grouped' | 'plain';
     footer?: Snippet;
     children: Snippet;
     class?: string;
@@ -37,6 +49,9 @@
     closeButton = true,
     onclose,
     header,
+    leading,
+    trailing,
+    surface = 'grouped',
     footer,
     children,
     class: cls = '',
@@ -165,15 +180,31 @@
     animateTo(best, v);
   }
 
+  // Pressing an interactive element in the header must still click it, so the drag (and pointer
+  // capture, which retargets the click) only starts once the pointer has really moved.
+  const INTERACTIVE = 'button, a[href], input, textarea, select, label, [role="button"], [contenteditable], .pressable';
+  let pending: { id: number; y: number } | null = null;
   function onHandleDown(e: PointerEvent) {
     if (e.button > 0) return;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const el = e.currentTarget as HTMLElement;
+    if ((e.target as Element | null)?.closest?.(INTERACTIVE)) {
+      pending = { id: e.pointerId, y: e.clientY };
+      return;
+    }
+    el.setPointerCapture(e.pointerId);
     dragStart(e.clientY);
   }
   function onHandleMove(e: PointerEvent) {
+    if (pending && pending.id === e.pointerId) {
+      if (Math.abs(e.clientY - pending.y) < 8) return;
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      dragStart(pending.y);
+      pending = null;
+    }
     dragMove(e.clientY);
   }
   function onHandleUp() {
+    pending = null;
     dragEnd();
   }
 
@@ -244,6 +275,7 @@
       bind:this={panel}
       class="panel {cls}"
       class:large={isLarge}
+      class:grouped={surface === 'grouped'}
       style="transform: translate3d(0, {y}px, 0); max-height: {vh - 54}px; {isLarge ? `height:${vh - 54}px` : ''}"
       role="dialog"
       aria-modal="true"
@@ -261,14 +293,16 @@
         <div class="grabber" aria-hidden="true"></div>
         {#if header}
           {@render header()}
-        {:else if title || closeButton}
-          <div class="head">
+        {:else if title || closeButton || leading || trailing}
+          <div class="head" class:has-leading={!!leading}>
+            {#if leading}<div class="lead">{@render leading()}</div>{/if}
             <div class="titles">
               {#if title}<h2 id={titleId} class="t-headline">{title}</h2>{/if}
               {#if subtitle}<p class="t-footnote t-secondary">{subtitle}</p>{/if}
             </div>
+            {#if trailing}<div class="trail">{@render trailing()}</div>{/if}
             {#if closeButton && dismissible}
-              <Pressable class="close" label="Close" onclick={() => close()}>
+              <Pressable class="ao-sheet-close" label="Close" onclick={() => close()}>
                 <span class="close-glyph"><Icon name="close" size={14} stroke={2.6} /></span>
               </Pressable>
             {/if}
@@ -323,8 +357,15 @@
     height: 200px;
     background: inherit;
   }
-  :global([data-theme='dark']) .panel {
-    background: var(--surface);
+  /* iOS form sheet: light = grey sheet / white cards; dark = elevated sheet / lighter cards.
+     Everything that used the card colour (--surface) inside keeps matching the cards. */
+  .panel.grouped {
+    background: var(--bg-sheet);
+  }
+  :global(:root:not([data-theme='light'])) .panel.grouped {
+    --surface: oklch(0.265 calc(var(--tint) * 1.4) var(--hue));
+    --surface-2: oklch(0.31 calc(var(--tint) * 1.5) var(--hue));
+    --surface-3: oklch(0.355 calc(var(--tint) * 1.6) var(--hue));
   }
   .grab-zone {
     flex-shrink: 0;
@@ -346,11 +387,21 @@
     padding: var(--sp-2) var(--sp-3) var(--sp-3) var(--sp-5);
     min-height: 52px;
   }
+  .head.has-leading {
+    padding-left: var(--sp-3);
+  }
   .titles {
     flex: 1;
     min-width: 0;
   }
-  :global(.close) {
+  .lead,
+  .trail {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex-shrink: 0;
+  }
+  :global(.ao-sheet-close) {
     width: 44px;
     height: 44px;
     display: grid !important;

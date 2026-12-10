@@ -117,6 +117,8 @@
   --a-l: 0.72;
   --bg: oklch(0.16 var(--tint) var(--hue));
   --bg-grouped: var(--bg);
+  /* sheets/modals: grouped (form-sheet) background that inset cards stand out from */
+  --bg-sheet: oklch(0.215 calc(var(--tint) * 1.2) var(--hue));
   --surface: oklch(0.215 calc(var(--tint) * 1.2) var(--hue));
   --surface-2: oklch(0.265 calc(var(--tint) * 1.4) var(--hue));
   --surface-3: oklch(0.31 calc(var(--tint) * 1.5) var(--hue));
@@ -153,6 +155,7 @@
 
 [data-theme='dark'][data-black] {
   --bg: oklch(0 0 0);
+  --bg-sheet: oklch(0.17 calc(var(--tint) * 1.2) var(--hue));
   --surface: oklch(0.17 calc(var(--tint) * 1.2) var(--hue));
   --surface-2: oklch(0.22 calc(var(--tint) * 1.4) var(--hue));
 }
@@ -163,6 +166,7 @@
   --a-l: 0.58;
   --bg: oklch(0.965 0.004 var(--hue));
   --bg-grouped: var(--bg);
+  --bg-sheet: oklch(0.965 0.004 var(--hue));
   --surface: oklch(0.998 0.001 var(--hue));
   --surface-2: oklch(0.955 0.004 var(--hue));
   --surface-3: oklch(0.92 0.005 var(--hue));

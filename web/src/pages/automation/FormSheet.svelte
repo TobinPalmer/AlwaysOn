@@ -75,18 +75,7 @@
 </Sheet>
 
 <style>
-  /* grouped background: light = grey sheet / white cards; dark = elevated sheet / lighter cards */
-  :global(.sheet-root .panel.ao-form-sheet.ao-form-sheet) {
-    background: var(--bg);
-  }
-  :global([data-theme='dark'] .sheet-root .panel.ao-form-sheet.ao-form-sheet),
-  :global(:root:not([data-theme='light']) .sheet-root .panel.ao-form-sheet.ao-form-sheet) {
-    background: var(--surface);
-  }
-  :global([data-theme='dark'] .ao-form-sheet .surface),
-  :global(:root:not([data-theme='light']) .ao-form-sheet .surface) {
-    background: var(--surface-2);
-  }
+  /* grouped background (grey sheet / white cards in light, lighter cards in dark) comes from Sheet */
   .fs-head {
     display: grid;
     grid-template-columns: minmax(84px, 1fr) auto minmax(84px, 1fr);
