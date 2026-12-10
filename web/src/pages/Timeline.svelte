@@ -1,209 +1,225 @@
 <!--
-  Timeline: everything the agent noticed, newest first, grouped by day — camera / mic / screen
-  access, sign-ins and pairing, miner runs, updates, power, network, processes and the assistant.
-  Filter by kind (or "Needs attention"), tap an event for details, a jump to the page it came from
-  and an AI explanation. New events animate in live. The digest card streams an AI summary of the
-  last 24 hours.
-  Data: GET /timeline?limit=, topic `timeline` (emit), POST /ai/summarize-timeline {hours}.
+  Timeline: everything the agent noticed, newest first, grouped by day — camera / mic / screen,
+  sign-ins, crashes, miner runs, updates, power, network, apps and the assistant.
+  Every count on the page (subtitle, chip badge, digest stats, AI prompt) comes from one `stats()`
+  over the last 24 h. Rows: tap → detail sheet, swipe right → Mark reviewed, swipe left → Explain,
+  long-press → menu (Copy, Open page, Explain, Mute). Search (`q`), date jump (`before`), infinite
+  scroll (`before` = oldest loaded). Deep links: ?id= (open event), &explain=1, ?filter=, ?q=,
+  ?date=YYYY-MM-DD, ?sheet=calendar|alerts.
+  Data: GET /timeline?limit&since&before&source&level&q, topic `timeline`; gaps (degrade quietly):
+  /timeline/ack, /timeline/{id}, /timeline/days, /timeline/mutes, /ai/explain-event.
 -->
-<script module lang="ts">
-  import { AiStream } from './monitor/stream.svelte';
-
-  // the digest outlives the page so coming back doesn't re-run (or re-pay for) it
-  const digest = new AiStream();
-  let autoDigested = false;
-</script>
-
 <script lang="ts">
-  import { fade, slide } from 'svelte/transition';
-  import { cubicOut } from 'svelte/easing';
+  import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
-  import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import type { IconName } from '$lib/ui/icons';
-  import AiAnswer from './monitor/AiAnswer.svelte';
-  import { copyText, normLevel } from './monitor/util';
+  import SearchField from '$lib/ui/SearchField.svelte';
+  import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { on } from '$lib/core/live.svelte';
   import { api, ApiError } from '$lib/core/api';
+  import { getTimeline, type TimelineQuery } from '$lib/core/timeline';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
   import { settings } from '$lib/core/settings.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
   import { nav } from '$lib/router/router.svelte';
-  import { ago, dayDate, timeOfDay } from '$lib/core/format';
-  import type { Level } from '$lib/types/core';
+  import { dayDate } from '$lib/core/format';
+  import type { TimelineEntry } from '$lib/types/core';
   import type { PageProps } from '$lib/router/routes';
+  import { copyText } from './monitor/util';
+  import EventRow from './monitor/timeline/EventRow.svelte';
+  import EventSheet from './monitor/timeline/EventSheet.svelte';
+  import CalendarSheet from './monitor/timeline/CalendarSheet.svelte';
+  import AlertsSheet from './monitor/timeline/AlertsSheet.svelte';
+  import Digest from './monitor/timeline/Digest.svelte';
+  import PrivacySummary from './monitor/timeline/PrivacySummary.svelte';
+  import { alerts } from './monitor/timeline/alerts.svelte';
+  import { reviews, mutes } from './monitor/timeline/store.svelte';
+  import { CATS, PRIVACY, catOf, isAttention, kindKey, norm, pl, src, startOfDay, stats, type Ev } from './monitor/timeline/model';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const has = (c: string) => !caps.known || caps.has(c);
   const aiOn = $derived(has('ai'));
+  const autoOn = $derived(has('automations'));
 
-  // ------------------------------------------------------------------ sources
-  type Tint = 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
-  interface Src {
-    label: string;
-    icon: IconName;
-    tint: Tint;
-    /** page the event came from */
-    to?: string;
-    open?: string;
-  }
-  const SRC: Record<string, Src> = {
-    camera: { label: 'Camera', icon: 'camera', tint: 'neutral', to: 'camera', open: 'Open Camera' },
-    mic: { label: 'Microphone', icon: 'mic', tint: 'warn', to: 'talkback', open: 'Open Talk & Listen' },
-    screen: { label: 'Screen', icon: 'screen', tint: 'accent', to: 'screen', open: 'Open Screen' },
-    auth: { label: 'Devices', icon: 'key', tint: 'neutral', to: 'settings/devices', open: 'Manage devices' },
-    vpn: { label: 'VPN', icon: 'vpn', tint: 'good', to: 'vpn', open: 'Open VPN' },
-    miner: { label: 'Miner', icon: 'coin', tint: 'warn', to: 'miner', open: 'Open Miner' },
-    packages: { label: 'Updates', icon: 'package', tint: 'good', to: 'packages', open: 'Open Updates' },
-    agent: { label: 'Agent', icon: 'server', tint: 'neutral', to: 'settings/agent', open: 'About your PC' },
-    network: { label: 'Network', icon: 'network', tint: 'cool', to: 'network', open: 'Open Network' },
-    processes: { label: 'Processes', icon: 'apps', tint: 'accent', to: 'processes', open: 'Open Processes' },
-    perf: { label: 'Performance', icon: 'gauge', tint: 'warn', to: 'performance', open: 'Open Performance' },
-    power: { label: 'Power', icon: 'power', tint: 'bad', to: 'power', open: 'Open Power' },
-    battery: { label: 'Battery', icon: 'battery', tint: 'good', to: 'battery', open: 'Open Battery' },
-    files: { label: 'Files', icon: 'folder', tint: 'cool', to: 'files', open: 'Open Files' },
-    ai: { label: 'Assistant', icon: 'sparkle', tint: 'accent', to: 'assistant', open: 'Open Assistant' },
-    usage: { label: 'AI usage', icon: 'chart', tint: 'neutral', to: 'usage', open: 'Open AI Usage' },
-    automations: { label: 'Automations', icon: 'sliders', tint: 'accent', to: 'automations', open: 'Open Automations' },
-    shortcuts: { label: 'Shortcuts', icon: 'bolt', tint: 'warn', to: 'shortcuts', open: 'Open Shortcuts' },
-    bluetooth: { label: 'Bluetooth', icon: 'devices', tint: 'cool', to: 'airpods', open: 'Open AirPods' },
-  };
-  const src = (s: string): Src => SRC[s] ?? { label: s ? s[0].toUpperCase() + s.slice(1) : 'Event', icon: 'info', tint: 'neutral' };
+  const DAY = 86_400_000;
+  const PAGE = 50;
 
-  // filter chips: a handful of plain-language buckets instead of one per module
-  const CATS: { id: string; label: string; sources: string[] }[] = [
-    { id: 'privacy', label: 'Privacy', sources: ['camera', 'mic', 'screen'] },
-    { id: 'access', label: 'Sign-ins', sources: ['auth', 'vpn'] },
-    { id: 'miner', label: 'Miner', sources: ['miner'] },
-    { id: 'updates', label: 'Updates', sources: ['packages', 'agent'] },
-    { id: 'power', label: 'Power', sources: ['power', 'perf', 'battery'] },
-    { id: 'network', label: 'Network', sources: ['network', 'bluetooth'] },
-    { id: 'apps', label: 'Apps & files', sources: ['processes', 'files', 'automations', 'shortcuts'] },
-    { id: 'ai', label: 'Assistant', sources: ['ai', 'usage'] },
-  ];
-
-  // ------------------------------------------------------------------ data
-  interface RawEntry {
-    id: string;
-    ts: number;
-    source: string;
-    level: string;
-    title: string;
-    detail?: string;
-    body?: string;
-  }
-  interface Ev {
-    id: string;
-    ts: number;
-    source: string;
-    level: Level;
-    title: string;
-    detail?: string;
-    fresh?: boolean;
-  }
-  const norm = (r: RawEntry, fresh = false): Ev => ({
-    id: String(r.id ?? `${r.ts}-${r.title}`),
-    ts: Number(r.ts) || Date.now(),
-    source: r.source ?? '',
-    level: normLevel(r.level),
-    title: r.title ?? '',
-    detail: r.detail ?? r.body ?? undefined,
-    fresh,
-  });
-
-  let entries = $state.raw<Ev[]>([]);
-  let loaded = $state(false);
-  let error = $state<string | null>(null);
-
-  async function load() {
-    try {
-      const r = await api.get<{ entries: RawEntry[] } | RawEntry[]>('/timeline', { query: { limit: 500 } });
-      const arr = Array.isArray(r) ? r : (r?.entries ?? []);
-      const freshIds = new Set(entries.filter((e) => e.fresh).map((e) => e.id));
-      entries = arr.map((x) => norm(x, freshIds.has(String(x.id)))).sort((a, b) => b.ts - a.ts);
-      error = null;
-    } catch (e) {
-      const msg = e instanceof ApiError && e.offline ? "Couldn't reach your PC." : ((e as Error)?.message ?? 'Something went wrong.');
-      if (loaded && entries.length) toast.error("Couldn't refresh the timeline", { detail: msg });
-      error = msg;
-    } finally {
-      loaded = true;
-    }
-  }
-
-  $effect(() => {
-    load();
-  });
-
-  // live: the agent emits each new entry on `timeline` (not cached) — slide it in at the top
-  $effect(() =>
-    on<RawEntry>('timeline', (d) => {
-      if (!d || entries.some((e) => e.id === String(d.id))) return;
-      entries = [norm(d, true), ...entries];
-    }),
-  );
-
-  // relative times ("4 min ago") stay current
+  // relative times stay current; the 24 h window slides with it
   let now = $state(Date.now());
   $effect(() => {
     const t = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(t);
   });
 
-  // ------------------------------------------------------------------ filtering
-  let filter = $state<string>('all');
-  const attention = (e: Ev) => e.level === 'warn' || e.level === 'error';
-  const catOf = (s: string) => CATS.find((c) => c.sources.includes(s))?.id ?? null;
+  const errMsg = (e: unknown) => (e instanceof ApiError && e.offline ? "Couldn't reach your PC." : ((e as Error)?.message ?? 'Something went wrong.'));
+  const reviewed = (e: Ev) => reviews.has(e);
+  const needsReview = (e: Ev) => isAttention(e) && !reviews.has(e);
 
-  const chips = $derived.by(() => {
-    const present = new Set(entries.map((e) => catOf(e.source)));
-    const att = entries.filter(attention).length;
-    return [
-      { id: 'all', label: 'All', count: 0 },
-      ...(att ? [{ id: 'attention', label: 'Needs attention', count: att }] : []),
-      ...CATS.filter((c) => present.has(c.id)).map((c) => ({ id: c.id, label: c.label, count: 0 })),
-    ];
-  });
-  // a filter whose bucket disappeared (e.g. after a refresh) falls back to All
+  // ------------------------------------------------------------------ last 24 h: the one source for every count
+  let day = $state.raw<Ev[]>([]);
+  let dayLoaded = $state(false);
+  let dayError = $state<string | null>(null);
+
+  async function loadDay() {
+    try {
+      const list = await getTimeline({ since: Date.now() - DAY, limit: 500 });
+      const fresh = new Set(day.filter((e) => e.fresh).map((e) => e.id));
+      day = list.map((x) => norm(x, fresh.has(String(x.id))));
+      dayError = null;
+    } catch (e) {
+      dayError = errMsg(e);
+    } finally {
+      dayLoaded = true;
+    }
+  }
+
+  const inWindow = $derived(day.filter((e) => e.ts >= now - DAY));
+  const dayVis = $derived(inWindow.filter((e) => !mutes.muted(e)));
+  const st = $derived(stats(dayVis, reviewed));
+  const mutedCount = $derived(inWindow.length - dayVis.length);
+  const needWord = (n: number) => (n === 1 ? 'needs' : 'need');
+
+  // ------------------------------------------------------------------ view state (deep-linkable)
+  const parseDate = (s: string | undefined) => {
+    const m = s?.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    const t = new Date(+m[1], +m[2] - 1, +m[3]).getTime();
+    return t < startOfDay(Date.now()) ? t : null;
+  };
+  let filter = $state(untrack(() => params.filter) ?? 'all');
+  let query = $state(untrack(() => params.q) ?? '');
+  let q = $state(untrack(() => params.q)?.trim() ?? '');
+  let searching = $state(!!untrack(() => params.q));
+  let anchor = $state<number | null>(parseDate(untrack(() => params.date)));
+
   $effect(() => {
-    if (loaded && !chips.some((c) => c.id === filter)) filter = 'all';
+    const v = query;
+    const t = setTimeout(() => (q = v.trim()), 280);
+    return () => clearTimeout(t);
   });
+
+  const textMatch = (e: Ev, needle: string) =>
+    !needle || [e.rawTitle, e.rawDetail, e.source, src(e.source).label, e.device?.name].some((s) => s?.toLowerCase().includes(needle.toLowerCase()));
+
+  // ------------------------------------------------------------------ list (server-filtered, paged by `before`)
+  let entries = $state.raw<Ev[]>([]);
+  let loaded = $state(false);
+  let error = $state<string | null>(null);
+  let more = $state(true);
+  let loadingMore = $state(false);
+  let gen = 0;
+
+  function baseQuery(): TimelineQuery {
+    const cat = CATS.find((c) => c.id === filter);
+    return { limit: PAGE, source: cat?.sources, q: q || undefined, before: anchor != null ? anchor + DAY : undefined };
+  }
+
+  async function loadList() {
+    const g = ++gen;
+    if (filter === 'attention') {
+      loaded = true;
+      return;
+    }
+    try {
+      const list = await getTimeline(baseQuery());
+      if (g !== gen) return;
+      entries = list.map((x) => norm(x));
+      more = list.length >= PAGE;
+      error = null;
+    } catch (e) {
+      if (g !== gen) return;
+      if (entries.length) toast.error("Couldn't refresh the timeline", { detail: errMsg(e) });
+      error = errMsg(e);
+    } finally {
+      if (g === gen) loaded = true;
+    }
+  }
+
+  async function loadMore() {
+    if (loadingMore || !more || filter === 'attention' || !entries.length) return;
+    loadingMore = true;
+    const g = gen;
+    try {
+      const list = await getTimeline({ ...baseQuery(), before: entries[entries.length - 1].ts });
+      if (g !== gen) return;
+      const ids = new Set(entries.map((e) => e.id));
+      entries = [...entries, ...list.map((x) => norm(x)).filter((e) => !ids.has(e.id))];
+      more = list.length >= PAGE;
+    } catch (e) {
+      if (g === gen) toast.error("Couldn't load older events", { detail: errMsg(e) });
+    } finally {
+      loadingMore = false;
+    }
+  }
+
+  $effect(() => {
+    void loadDay();
+    void mutes.load();
+    if (untrack(() => autoOn)) void alerts.load();
+  });
+  // (re)query when the view changes
+  $effect(() => {
+    void filter;
+    void q;
+    void anchor;
+    untrack(() => {
+      loaded = filter === 'attention' ? loaded : false;
+      more = true;
+      void loadList();
+    });
+  });
+
+  function refresh() {
+    return Promise.all([loadDay(), loadList()]);
+  }
+
+  // live: the agent emits each new entry on `timeline`
+  $effect(() =>
+    on<TimelineEntry>('timeline', (d) => {
+      if (!d) return;
+      const e = norm(d, true);
+      if (!day.some((x) => x.id === e.id)) day = [e, ...day];
+      const cat = CATS.find((c) => c.id === filter);
+      if (anchor == null && filter !== 'attention' && (!cat || cat.sources.includes(e.source)) && textMatch(e, q) && !entries.some((x) => x.id === e.id)) {
+        entries = [e, ...entries];
+      }
+    }),
+  );
+
+  // ------------------------------------------------------------------ chips
+  const present = $derived(new Set([...day, ...entries].map((e) => catOf(e.source))));
+  const chips = $derived([
+    { id: 'all', label: 'All', count: 0 },
+    ...(st.attention || filter === 'attention' ? [{ id: 'attention', label: 'Needs attention', count: st.attention }] : []),
+    ...CATS.filter((c) => present.has(c.id) || filter === c.id).map((c) => ({ id: c.id, label: c.label, count: 0 })),
+  ]);
 
   function setFilter(id: string) {
     if (id === filter) return;
     haptic('select');
     filter = id;
-    limit = PAGE;
-    expanded = null;
+    document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest<HTMLElement>('[data-page-scroller]')?.scrollTo?.({ top: 0 });
   }
 
-  const filtered = $derived(
-    filter === 'all' ? entries : filter === 'attention' ? entries.filter(attention) : entries.filter((e) => catOf(e.source) === filter),
-  );
+  // ------------------------------------------------------------------ visible list
+  const attList = $derived(dayVis.filter((e) => needsReview(e) && textMatch(e, q)));
+  const visible = $derived(filter === 'attention' ? attList : entries.filter((e) => !mutes.muted(e)));
+  const listLoaded = $derived(filter === 'attention' ? dayLoaded : loaded);
+  const listError = $derived(filter === 'attention' ? dayError : error);
 
-  const PAGE = 60;
-  let limit = $state(PAGE);
-  const visible = $derived(filtered.slice(0, limit));
-
-  const startOfDay = (ms: number) => {
-    const d = new Date(ms);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
-  };
-  const days = $derived.by(() => {
+  const groups = $derived.by(() => {
     const today = startOfDay(now);
     const out: { key: number; label: string; items: Ev[] }[] = [];
     for (const e of visible) {
       const k = startOfDay(e.ts);
       let g = out[out.length - 1];
       if (!g || g.key !== k) {
-        const diff = Math.round((today - k) / 86_400_000);
+        const diff = Math.round((today - k) / DAY);
         g = { key: k, label: diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : dayDate(k), items: [] };
         out.push(g);
       }
@@ -212,59 +228,154 @@
     return out;
   });
 
-  const when = (ts: number) => (now - ts < 60_000 ? 'Now' : now - ts < 3_600_000 ? ago(ts, now) : timeOfDay(ts));
-
-  // ------------------------------------------------------------------ digest (last 24 h)
-  const day = $derived(entries.filter((e) => e.ts >= now - 86_400_000));
-  const dayAttention = $derived(day.filter(attention).length);
-  const dayPrivacy = $derived(day.filter((e) => catOf(e.source) === 'privacy').length);
-  const todayCount = $derived(entries.filter((e) => e.ts >= startOfDay(now)).length);
-
-  function runDigest() {
-    haptic('light');
-    digest.start('/ai/summarize-timeline', { hours: 24 });
-  }
+  // infinite scroll
+  let sentinel = $state<HTMLElement>();
   $effect(() => {
-    if (!autoDigested && loaded && aiOn && day.length >= 3 && !digest.started) {
-      autoDigested = true;
-      digest.start('/ai/summarize-timeline', { hours: 24 });
-    }
+    const el = sentinel;
+    if (!el) return;
+    const io = new IntersectionObserver((xs) => xs.some((x) => x.isIntersecting) && loadMore(), { rootMargin: '600px 0px' });
+    io.observe(el);
+    return () => io.disconnect();
   });
-  const digestMeta = $derived(digest.running ? 'Writing…' : digest.finishedAt ? `Updated ${ago(digest.finishedAt, now)}` : undefined);
 
-  // ------------------------------------------------------------------ row actions
-  let expanded = $state<string | null>(null);
-  function toggle(e: Ev) {
-    haptic('tick');
-    expanded = expanded === e.id ? null : e.id;
+  // ------------------------------------------------------------------ event sheet + deep link
+  let sheetOpen = $state(false);
+  let sheetEv = $state<Ev | null>(null);
+  let explainNow = $state(false);
+  let hl = $state<string | null>(null);
+  let hlTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const pool = $derived.by(() => {
+    const seen = new Set<string>();
+    return [...day, ...entries].filter((e) => !seen.has(e.id) && (seen.add(e.id), true));
+  });
+
+  function highlight(id: string) {
+    clearTimeout(hlTimer);
+    hl = id;
+    requestAnimationFrame(() => document.getElementById(`ev-${id}`)?.scrollIntoView({ block: 'center', behavior: settings.reducedMotion ? 'auto' : 'smooth' }));
+    hlTimer = setTimeout(() => (hl = null), 2600);
   }
-  function explain(e: Ev) {
-    overlays.openExplain(
-      { topic: 'timeline.event', title: e.title, data: { source: e.source, level: e.level, title: e.title, detail: e.detail ?? null, when: new Date(e.ts).toISOString() } },
-      `What does “${e.title}” mean, and do I need to do anything?`,
-    );
+
+  async function openEvent(id: string, explain = false) {
+    let e = pool.find((x) => x.id === id) ?? null;
+    if (!e) {
+      try {
+        e = norm(await api.get<TimelineEntry>(`/timeline/${encodeURIComponent(id)}`, { retries: 0 }));
+      } catch {
+        toast.warning('That event is no longer in the timeline');
+        return;
+      }
+    }
+    sheetEv = e;
+    explainNow = explain && aiOn;
+    sheetOpen = true;
+    highlight(e.id);
+  }
+
+  let handledId = '';
+  $effect(() => {
+    const id = params.id;
+    if (!id || !dayLoaded || handledId === id) return;
+    handledId = id;
+    untrack(() => openEvent(id, params.explain === '1'));
+  });
+
+  let calOpen = $state(untrack(() => params.sheet) === 'calendar');
+  let alertsOpen = $state(untrack(() => params.sheet) === 'alerts');
+
+  // ------------------------------------------------------------------ actions
+  function review(e: Ev) {
+    reviews.mark([e.id]);
+    haptic('success');
+    toast.undo('Marked reviewed', () => reviews.unmark([e.id]), { icon: 'check-circle', kind: 'success' });
+  }
+  function markAll() {
+    const ids = [...st.attentionIds];
+    if (!ids.length) return;
+    const prev = reviews.markAll(Date.now(), ids);
+    haptic('success');
+    toast.undo(`${pl(ids.length, 'event')} marked reviewed`, () => reviews.unmark(ids, prev), { icon: 'check-circle', kind: 'success' });
+  }
+  async function mute(e: Ev) {
+    try {
+      const rule = await mutes.add(e);
+      haptic('success');
+      if (sheetEv?.id === e.id) sheetOpen = false;
+      toast.undo(`Muted “${kindKey(e).replace(/#/g, '…')}”`, () => mutes.remove(rule), { icon: 'bell-off' });
+    } catch (err) {
+      haptic('error');
+      toast.error(err);
+    }
+  }
+  function unmute(e: Ev) {
+    const r = mutes.rules.find((x) => x.source === e.source && x.match === kindKey(e));
+    if (r) void mutes.remove(r);
+    haptic('tick');
   }
   async function copy(e: Ev) {
-    const text = `${new Date(e.ts).toLocaleString()} · ${src(e.source).label} · ${e.title}${e.detail ? ` — ${e.detail}` : ''}`;
+    const text = `${new Date(e.ts).toLocaleString()} · ${src(e.source).label} · ${e.rawTitle}${e.rawDetail ? ` — ${e.rawDetail}` : ''}${e.device ? ` (${e.device.name})` : ''}`;
     if (await copyText(text)) {
       haptic('success');
       toast.success('Copied');
     } else toast.error("Couldn't copy");
   }
-  const levelWord: Record<Level, string> = { info: '', success: 'Done', warning: 'Needs attention', warn: 'Needs attention', error: 'Problem' };
+  function openPage(e: Ev) {
+    const s = src(e.source);
+    if (!s.to) return;
+    sheetOpen = false;
+    nav.push(s.to);
+  }
 
-  const dur = $derived(settings.reducedMotion ? 0 : 1);
+  function menuFor(e: Ev): MenuItem[] {
+    const s = src(e.source);
+    return [
+      ...(needsReview(e) ? [{ label: 'Mark reviewed', icon: 'check-circle' as const, run: () => review(e) }] : []),
+      ...(aiOn ? [{ label: 'Explain', icon: 'sparkle' as const, run: () => openEvent(e.id, true) }] : []),
+      { label: 'Copy', icon: 'copy', run: () => copy(e) },
+      ...(s.to && s.open ? [{ label: s.open, icon: 'external' as const, run: () => openPage(e) }] : []),
+      { label: 'Mute this kind of event', icon: 'bell-off', destructive: true, run: () => mute(e) },
+    ];
+  }
+
+  function toggleSearch() {
+    haptic('tick');
+    searching = !searching;
+    if (!searching) query = q = '';
+  }
+  function pickDay(d: number | null) {
+    anchor = d;
+  }
+
+  const subtitle = $derived(
+    !dayLoaded || dayError ? undefined : `${st.window} · ${pl(st.events, 'event')}${st.attention ? ` · ${st.attention} ${needWord(st.attention)} attention` : ''}`,
+  );
+  const searchLabel = $derived(q ? `${visible.length}${more && filter !== 'attention' ? '+' : ''} result${visible.length === 1 ? '' : 's'} for “${q}”` : '');
 </script>
 
-<Page title="Timeline" subtitle={loaded && !error ? (todayCount ? `${todayCount} event${todayCount === 1 ? '' : 's'} today` : 'Nothing yet today') : undefined} onrefresh={load}>
+<Page title="Timeline" {subtitle} onrefresh={refresh}>
+  {#snippet actions()}
+    <Button variant="plain" round icon="search" label={searching ? 'Close search' : 'Search events'} onclick={toggleSearch} />
+    <Button variant="plain" round icon="calendar" label="Jump to a date" onclick={() => (haptic('tick'), (calOpen = true))} />
+    {#if autoOn}
+      <Button variant="plain" round icon={alerts.privacy.on || alerts.morning ? 'bell-ring' : 'bell'} label="Notifications" onclick={() => (haptic('tick'), (alertsOpen = true))} />
+    {/if}
+  {/snippet}
   {#snippet header()}
+    {#if searching}
+      <div class="search">
+        <SearchField bind:value={query} placeholder="Search events, apps or devices" autofocus={!untrack(() => params.q)} cancel oncancel={toggleSearch} />
+      </div>
+    {/if}
     {#if chips.length > 1}
       <div class="chips" role="tablist" aria-label="Filter events">
         {#each chips as c (c.id)}
           <button class="chip" class:on={filter === c.id} class:att={c.id === 'attention'} role="tab" aria-selected={filter === c.id} onclick={() => setFilter(c.id)}>
-            {#if c.id === 'attention'}<Icon name="warning" size={14} stroke={2.2} />{/if}
-            {c.label}
-            {#if c.count}<span class="cnum num">{c.count}</span>{/if}
+            <span class="pill">
+              {#if c.id === 'attention'}<Icon name="warning" size={14} stroke={2.2} />{/if}
+              {c.label}
+              {#if c.count}<span class="cnum num" aria-label="{c.count} unreviewed">{c.count}</span>{/if}
+            </span>
           </button>
         {/each}
       </div>
@@ -272,41 +383,37 @@
   {/snippet}
 
   <div class="stack">
-    {#if filter === 'all' && loaded && entries.length}
-      <Card title={aiOn ? 'Daily digest' : 'Last 24 hours'} icon={aiOn ? 'sparkle' : 'timeline'} meta={digestMeta}>
-        {#snippet accessory()}
-          {#if aiOn && digest.started}
-            <Button variant="plain" size="sm" round icon="refresh" label="Write a new digest" disabled={digest.running} onclick={runDigest} />
-          {/if}
-        {/snippet}
-        <div class="stats">
-          <button class="stat interactive-child" onclick={() => setFilter('all')}>
-            <span class="sv metric">{day.length}</span>
-            <span class="sl">Events</span>
-          </button>
-          <button class="stat interactive-child" class:warn={dayAttention > 0} disabled={!dayAttention} onclick={() => setFilter('attention')}>
-            <span class="sv metric">{dayAttention}</span>
-            <span class="sl">Need attention</span>
-          </button>
-          <button class="stat interactive-child" disabled={!dayPrivacy} onclick={() => setFilter('privacy')}>
-            <span class="sv metric">{dayPrivacy}</span>
-            <span class="sl">Camera &amp; mic</span>
-          </button>
-        </div>
-        {#if aiOn}
-          <div class="digest">
-            {#if digest.started}
-              <AiAnswer stream={digest} onretry={runDigest} lines={4} />
-            {:else}
-              <p class="t-secondary cta">A short, plain-English summary of what happened on your PC today — and anything that needs you.</p>
-              <Button variant="tinted" icon="sparkle" full disabled={!day.length} onclick={runDigest}>Summarize my day</Button>
-            {/if}
-          </div>
-        {/if}
-      </Card>
+    {#if anchor != null}
+      <div class="banner surface">
+        <Icon name="calendar" size={16} stroke={2.2} />
+        <span class="bt">Up to the end of <strong>{dayDate(anchor)}</strong></span>
+        <Button variant="tinted" size="sm" onclick={() => (haptic('tick'), (anchor = null))}>Back to now</Button>
+      </div>
+    {/if}
+    {#if searchLabel && listLoaded}
+      <p class="sres t-secondary" aria-live="polite">{searchLabel}</p>
     {/if}
 
-    {#if !loaded}
+    {#if filter === 'all' && !q && anchor == null && dayLoaded && !dayError && st.events}
+      <Digest stats={st} events={dayVis} {reviewed} {aiOn} {now} morning={autoOn ? alerts.morning : null} onopen={(id) => openEvent(id)} onfilter={setFilter} onalerts={() => (alertsOpen = true)} />
+    {/if}
+
+    {#if filter === 'privacy' && dayLoaded && anchor == null}
+      <PrivacySummary events={dayVis.filter((e) => PRIVACY.includes(e.source))} window={st.window} {now} canAlert={autoOn} onopen={(id) => openEvent(id)} onalerts={() => (alertsOpen = true)} />
+    {/if}
+
+    {#if filter === 'attention' && dayLoaded && attList.length}
+      <div class="attn surface">
+        <span class="ai" aria-hidden="true"><Icon name="warning" size={18} stroke={2.2} /></span>
+        <span class="at">
+          <strong class="num">{st.attention} {needWord(st.attention)} attention</strong>
+          <span class="t-secondary">{st.window} · swipe right on one to review it</span>
+        </span>
+        <span class="ab"><Button variant="filled" size="sm" icon="check" onclick={markAll}>Mark all reviewed</Button></span>
+      </div>
+    {/if}
+
+    {#if !listLoaded}
       <section class="day">
         <div class="dh"><Skeleton w="64px" h="13px" /></div>
         <div class="rows surface">
@@ -319,78 +426,98 @@
           {/each}
         </div>
       </section>
-    {:else if error && !entries.length}
-      <EmptyState icon="warning" tone="warn" title="Couldn't load the timeline" body={error}>
-        {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try again</Button>{/snippet}
+    {:else if listError && !visible.length}
+      <EmptyState icon="warning" tone="warn" title="Couldn't load the timeline" body={listError}>
+        {#snippet action()}<Button variant="tinted" icon="refresh" onclick={refresh}>Try again</Button>{/snippet}
       </EmptyState>
-    {:else if !entries.length}
-      <EmptyState icon="timeline" title="Nothing has happened yet" body="Sign-ins, camera access, miner runs, updates and more will appear here as they happen." />
-    {:else if !filtered.length}
-      <EmptyState icon="filter" title="No events here" body="Nothing in this category yet." compact>
-        {#snippet action()}<Button variant="tinted" onclick={() => setFilter('all')}>Show everything</Button>{/snippet}
-      </EmptyState>
+    {:else if !visible.length}
+      {#if filter === 'attention'}
+        <EmptyState icon="check-circle" tone="good" title="All caught up" body="Nothing in the {st.window.toLowerCase()} needs you. New warnings and problems will show up here.">
+          {#snippet action()}<Button variant="tinted" onclick={() => setFilter('all')}>Show everything</Button>{/snippet}
+        </EmptyState>
+      {:else if q}
+        <EmptyState icon="search" title="No matches" body="Nothing matches “{q}”{anchor != null ? ' before that date' : ''}. Try an app, a device like “iPhone”, or a word from the event." compact />
+      {:else if filter !== 'all'}
+        <EmptyState icon="filter" title="No events here" body="Nothing in this category {anchor != null ? 'before that date' : 'yet'}." compact>
+          {#snippet action()}<Button variant="tinted" onclick={() => setFilter('all')}>Show everything</Button>{/snippet}
+        </EmptyState>
+      {:else}
+        <EmptyState icon="timeline" title="Nothing has happened yet" body="Sign-ins, camera access, crashes, miner runs, updates and more will appear here as they happen." />
+      {/if}
     {:else}
-      {#each days as g (g.key)}
-        <section class="day" in:fade={{ duration: 200 * dur }}>
+      {#each groups as g (g.key)}
+        <section class="day">
           <div class="dh">
             <h3 class="t-eyebrow">{g.label}</h3>
-            <span class="t-eyebrow dn num">{g.items.length}</span>
           </div>
           <ol class="rows surface">
-            {#each g.items as e (e.id)}
-              {@const s = src(e.source)}
-              {@const open = expanded === e.id}
-              <li
-                class="ev lv-{e.level}"
-                class:fresh={e.fresh}
-                class:open
-                in:slide={{ duration: (e.fresh ? 380 : 0) * dur, easing: cubicOut }}
-              >
-                <button class="evb" aria-expanded={open} onclick={() => toggle(e)}>
-                  <span class="rail" aria-hidden="true">
-                    <span class="dot tint-{e.level === 'warn' ? 'warn' : e.level === 'error' ? 'bad' : s.tint}">
-                      <Icon name={e.level === 'error' ? 'warning' : s.icon} size={16} stroke={2} />
-                    </span>
-                  </span>
-                  <span class="main">
-                    <span class="top">
-                      <span class="meta">
-                        {s.label}{#if levelWord[e.level] && e.level !== 'success'}{' · '}<span class="lvl">{levelWord[e.level]}</span>{/if}
-                      </span>
-                      <time class="time num" datetime={new Date(e.ts).toISOString()} title={new Date(e.ts).toLocaleString()}>{when(e.ts)}</time>
-                    </span>
-                    <span class="title">{e.title}</span>
-                    {#if e.detail}<span class="detail" class:clamp={!open}>{e.detail}</span>{/if}
-                  </span>
-                </button>
-                {#if open}
-                  <div class="acts" transition:slide={{ duration: 220 * dur, easing: cubicOut }}>
-                    <div class="actsin">
-                      {#if s.to && s.open}
-                        <Button variant="gray" size="sm" onclick={() => nav.push(s.to!)}>{s.open}</Button>
-                      {/if}
-                      {#if aiOn}
-                        <Button variant="gray" size="sm" onclick={() => explain(e)}>Explain</Button>
-                      {/if}
-                      <Button variant="gray" size="sm" round icon="copy" label="Copy" onclick={() => copy(e)} />
-                    </div>
-                  </div>
-                {/if}
+            {#each g.items as e, i (e.id)}
+              <li class:fresh={e.fresh}>
+                <EventRow
+                  {e}
+                  {now}
+                  attention={needsReview(e)}
+                  reviewed={reviewed(e)}
+                  canExplain={aiOn}
+                  highlight={hl === e.id}
+                  first={i === 0}
+                  last={i === g.items.length - 1}
+                  menu={menuFor(e)}
+                  onopen={() => openEvent(e.id)}
+                  onreview={() => review(e)}
+                  onexplain={() => openEvent(e.id, true)}
+                />
               </li>
             {/each}
           </ol>
         </section>
       {/each}
-      {#if filtered.length > limit}
-        <div class="more">
-          <Button variant="tinted" full onclick={() => (limit += PAGE)}>Show older events</Button>
-        </div>
-      {:else if entries.length >= 20}
-        <p class="end t-tertiary">That's everything the agent has kept.</p>
+
+      {#if filter !== 'attention'}
+        {#if more}
+          <div class="older" bind:this={sentinel}>
+            {#if loadingMore}
+              <span class="spin" aria-hidden="true"></span><span class="t-tertiary">Loading older events…</span>
+            {:else}
+              <Button variant="plain" size="sm" onclick={loadMore}>Load older events</Button>
+            {/if}
+          </div>
+        {:else if visible.length >= 12}
+          <p class="end t-tertiary">That's everything the agent has kept.</p>
+        {/if}
       {/if}
+    {/if}
+
+    {#if mutedCount && listLoaded}
+      <button class="muted" onclick={() => (haptic('tick'), (alertsOpen = true))}>
+        <Icon name="bell-off" size={14} stroke={2.2} />
+        {pl(mutedCount, 'muted event')} hidden from the {st.window.toLowerCase()} · Manage
+      </button>
     {/if}
   </div>
 </Page>
+
+<EventSheet
+  bind:open={sheetOpen}
+  e={sheetEv}
+  {pool}
+  {now}
+  reviewed={sheetEv ? reviewed(sheetEv) : false}
+  attention={sheetEv ? needsReview(sheetEv) : false}
+  muted={sheetEv ? mutes.muted(sheetEv) : false}
+  {aiOn}
+  {explainNow}
+  onclose={() => (explainNow = false)}
+  onreview={() => sheetEv && review(sheetEv)}
+  onunreview={() => sheetEv && (reviews.unmark([sheetEv.id]), haptic('tick'))}
+  onmute={() => sheetEv && mute(sheetEv)}
+  onunmute={() => sheetEv && unmute(sheetEv)}
+  oncopy={() => sheetEv && copy(sheetEv)}
+  onpage={() => sheetEv && openPage(sheetEv)}
+  onjump={(id) => openEvent(id)}
+/>
+<CalendarSheet bind:open={calOpen} value={anchor} {now} onpick={pickDay} />
+<AlertsSheet bind:open={alertsOpen} {aiOn} {now} />
 
 <style>
   .stack {
@@ -401,32 +528,44 @@
     padding-bottom: var(--sp-6);
   }
 
-  /* ---------------------------------------------------------------- chips */
+  /* ---------------------------------------------------------------- header */
+  .search {
+    padding-bottom: var(--sp-1, 4px);
+  }
   .chips {
     display: flex;
     gap: var(--sp-2);
     overflow-x: auto;
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin-r)) 0 calc(-1 * var(--margin));
-    padding: 2px var(--margin-r) var(--sp-1, 4px) var(--margin);
+    padding: 0 var(--margin-r) 0 var(--margin);
     scroll-padding-inline: var(--margin);
     mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
   }
   .chips::-webkit-scrollbar {
     display: none;
   }
+  /* 44 px hit area around a 34 px pill */
   .chip {
     flex: none;
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--label);
+    font: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 34px;
+    height: 34px;
     padding: 0 14px;
-    border: 0;
     border-radius: var(--r-pill);
     background: var(--fill);
-    color: var(--label);
-    font: inherit;
     font-size: var(--fs-subhead);
     font-weight: 500;
     white-space: nowrap;
@@ -434,84 +573,95 @@
       transform 150ms var(--ease-out),
       background-color 200ms var(--ease-out),
       color 200ms var(--ease-out);
-    -webkit-tap-highlight-color: transparent;
   }
-  .chip:active {
+  .chip:active .pill {
     transform: scale(0.95);
   }
-  .chip.on {
+  .chip.on .pill {
     background: var(--label);
     color: var(--bg);
   }
-  .chip.att:not(.on) {
+  .chip.att:not(.on) .pill :global(svg) {
     color: var(--warn);
   }
+  .chip.att .pill:has(.cnum) {
+    padding-right: 6px;
+  }
+  .chip:focus-visible {
+    outline: none;
+  }
+  .chip:focus-visible .pill {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .cnum {
-    min-width: 20px;
-    height: 20px;
-    padding: 0 6px;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 7px;
     border-radius: var(--r-pill);
     display: inline-grid;
     place-items: center;
     font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    background: color-mix(in oklch, var(--warn) 22%, transparent);
-    color: var(--warn);
-  }
-  .chip.on .cnum {
-    background: color-mix(in oklch, var(--bg) 22%, transparent);
-    color: var(--bg);
+    font-weight: 700;
+    background: var(--warn);
+    color: #fff;
   }
 
-  /* ---------------------------------------------------------------- digest */
-  .stats {
+  /* ---------------------------------------------------------------- banners */
+  .banner,
+  .attn {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--sp-2);
+    grid-template-columns: 34px minmax(0, 1fr);
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--r-card, 14px);
   }
-  .stat {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    min-height: 44px;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    pointer-events: auto;
-    transition: opacity 150ms var(--ease-out);
+  .banner :global(svg) {
+    color: var(--accent);
+    flex: none;
   }
-  .stat:active:not(:disabled) {
-    opacity: 0.6;
-  }
-  .stat:disabled {
-    cursor: default;
-  }
-  .sv {
-    font-size: var(--fs-title2, 22px);
-    line-height: 1.1;
-    color: var(--label);
-  }
-  .stat.warn .sv {
-    color: var(--warn);
-  }
-  .sl {
-    font-size: var(--fs-footnote);
+  .bt {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-subhead);
     color: var(--label-2);
   }
-  .digest {
-    margin-top: var(--sp-4);
-    padding-top: var(--sp-4);
-    border-top: 0.5px solid var(--separator);
-    pointer-events: auto;
+  .bt strong {
+    color: var(--label);
+    font-weight: var(--w-semibold);
   }
-  .cta {
-    margin-bottom: var(--sp-3);
-    font-size: var(--fs-subhead);
-    line-height: 1.45;
+  .sres {
+    margin: 0;
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+  }
+  .attn .ab {
+    grid-column: 2;
+    justify-self: start;
+  }
+  .attn .ai {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: color-mix(in oklch, var(--warn) 18%, transparent);
+    color: var(--warn);
+  }
+  .at {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .at strong {
+    font-weight: var(--w-semibold);
+  }
+  .at span {
+    font-size: var(--fs-footnote);
   }
 
   /* ---------------------------------------------------------------- days */
@@ -526,9 +676,6 @@
     justify-content: space-between;
     padding: 0 var(--sp-4) var(--sp-2);
   }
-  .dn {
-    color: var(--label-3);
-  }
   .rows {
     list-style: none;
     margin: 0;
@@ -536,178 +683,18 @@
     border-radius: var(--r-card, 14px);
     overflow: hidden;
   }
-
-  .ev {
-    position: relative;
+  /* live arrivals: fade + drop in (compositor-only) */
+  li.fresh {
+    animation: arrive 420ms var(--spring-snappy, var(--ease-out)) both;
   }
-  /* the timeline rail: a hairline joining each event's dot to the next */
-  .ev::before {
-    content: '';
-    position: absolute;
-    left: calc(var(--sp-4) + 15.5px);
-    top: 0;
-    bottom: 0;
-    width: 1px;
-    background: var(--separator);
-  }
-  .ev:first-child::before {
-    top: 26px;
-  }
-  .ev:last-child::before {
-    bottom: calc(100% - 26px);
-  }
-  .ev:only-child::before {
-    display: none;
-  }
-  .ev.fresh {
-    animation: fresh 2.6s var(--ease-out) both;
-  }
-  @keyframes fresh {
-    0%,
-    30% {
-      background: var(--accent-softer);
-    }
-    100% {
-      background: transparent;
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -10px, 0);
     }
   }
-
-  .evb {
-    position: relative;
-    display: flex;
-    gap: var(--sp-3);
-    width: 100%;
-    min-height: 56px;
-    padding: 10px var(--sp-4);
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    -webkit-tap-highlight-color: transparent;
-    transition: background-color 150ms var(--ease-out);
-  }
-  .evb:active {
-    background: var(--fill);
-  }
-  .rail {
-    flex: none;
-    position: relative;
-    z-index: 1;
-    padding-top: 2px;
-  }
-  .dot {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    /* opaque base so the rail line doesn't show through the tint */
-    background:
-      linear-gradient(var(--dot-bg), var(--dot-bg)),
-      var(--surface);
-    color: var(--dot-fg);
-    box-shadow: 0 0 0 3px var(--surface);
-  }
-  .tint-accent {
-    --dot-fg: var(--accent);
-    --dot-bg: color-mix(in oklch, var(--accent) 16%, transparent);
-  }
-  .tint-good {
-    --dot-fg: var(--good);
-    --dot-bg: color-mix(in oklch, var(--good) 16%, transparent);
-  }
-  .tint-warn {
-    --dot-fg: var(--warn);
-    --dot-bg: color-mix(in oklch, var(--warn) 18%, transparent);
-  }
-  .tint-bad {
-    --dot-fg: var(--bad);
-    --dot-bg: color-mix(in oklch, var(--bad) 16%, transparent);
-  }
-  .tint-cool {
-    --dot-fg: var(--cool);
-    --dot-bg: color-mix(in oklch, var(--cool) 16%, transparent);
-  }
-  .tint-neutral {
-    --dot-fg: var(--label-2);
-    --dot-bg: var(--fill);
-  }
-
-  .main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding-bottom: 1px;
-  }
-  /* inset separators that start after the dot, like iOS lists */
-  .ev + .ev .main::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: calc(var(--sp-4) + 32px + var(--sp-3));
-    right: 0;
-    height: 0.5px;
-    background: var(--separator);
-  }
-  .top {
-    display: flex;
-    align-items: baseline;
-    gap: var(--sp-2);
-  }
-  .title {
-    font-size: var(--fs-body);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-    line-height: 1.3;
-    text-wrap: pretty;
-  }
-  .time {
-    flex: none;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .detail {
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label-2);
-    overflow-wrap: anywhere;
-  }
-  .detail.clamp {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .meta {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .lv-warn .lvl {
-    color: var(--warn);
-    font-weight: var(--w-semibold);
-  }
-  .lv-error .lvl {
-    color: var(--bad);
-    font-weight: var(--w-semibold);
-  }
-
-  .acts {
-    overflow: hidden;
-  }
-  .actsin {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-    padding: 0 var(--sp-4) var(--sp-3) calc(var(--sp-4) + 32px + var(--sp-3));
+  :global([data-motion='reduce']) li.fresh {
+    animation: none;
   }
 
   .skrow {
@@ -723,12 +710,47 @@
     flex-direction: column;
     gap: 6px;
   }
-  .more {
-    margin-top: var(--sp-2);
+  .older {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    min-height: 52px;
+    font-size: var(--fs-footnote);
+  }
+  .spin {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 2px solid var(--fill);
+    border-top-color: var(--label-2);
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .end {
     text-align: center;
     font-size: var(--fs-footnote);
     padding: var(--sp-3) 0 var(--sp-2);
+  }
+  .muted {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    background: none;
+    color: var(--label-3);
+    font: inherit;
+    font-size: var(--fs-footnote);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .muted:active {
+    opacity: 0.55;
   }
 </style>

@@ -1,0 +1,509 @@
+<!--
+  Daily digest: the page's counts (one source, passed in) + an AI summary constrained to them.
+  Clamped to a 2-line summary and 3 bullets (each links to the event it mentions) with Show more;
+  the caret sits inline after the last word. After the first full view of the day it collapses to a
+  single line (persisted), so the events stay above the fold.
+-->
+<script module lang="ts">
+  import { AiText } from './ai.svelte';
+
+  // outlives the page: coming back doesn't re-run (or re-pay for) the digest
+  const ai = new AiText();
+  let lastKey = '';
+</script>
+
+<script lang="ts">
+  import { tick } from 'svelte';
+  import Card from '$lib/ui/Card.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import { haptic } from '$lib/core/haptics';
+  import { ago } from '$lib/core/format';
+  import { pref } from '../util';
+  import { digestSource } from './ai.svelte';
+  import { compact, dayKey, isAttention, pl, type Ev, type Stats } from './model';
+
+  interface Props {
+    stats: Stats;
+    /** the same (unmuted) events the stats were computed from */
+    events: Ev[];
+    reviewed: (e: Ev) => boolean;
+    aiOn: boolean;
+    now: number;
+    /** morning digest automation is on */
+    morning: boolean | null;
+    onopen: (id: string) => void;
+    onfilter: (id: 'all' | 'attention' | 'privacy') => void;
+    onalerts: () => void;
+  }
+  let { stats, events, reviewed, aiOn, now, morning, onopen, onfilter, onalerts }: Props = $props();
+
+  type Cache = { day: string; key: string; text: string; at: number };
+  const cachePref = pref<Cache | null>('timeline.digest', null);
+  const seenPref = pref<string>('timeline.digestSeen', '');
+
+  const today = $derived(dayKey(now));
+  let collapsed = $state(seenPref.get() === dayKey(Date.now()));
+  let more = $state(false);
+  const key = $derived(`${stats.events}/${stats.attention}/${stats.privacy}`);
+
+  // ------------------------------------------------------------------ generate
+  function question(s: Stats) {
+    return [
+      `Write my PC's daily digest for the ${s.window.toLowerCase()}.`,
+      `Use ONLY these numbers, exactly as given: ${s.events} events, ${s.attention} still needing attention, ${s.privacy} camera/microphone/screen sessions.`,
+      'Format: one or two short sentences, a blank line, then exactly 3 bullet lines starting with "- ".',
+      'Each bullet is about one event from data.events (most important first) and ends with that event id in double brackets, e.g. [[m170]]. No headings, no other numbers.',
+    ].join(' ');
+  }
+
+  async function run(manual = false) {
+    if (manual) haptic('light');
+    const s = stats;
+    const k = key;
+    lastKey = k;
+    // attention first, then privacy, then the rest — capped so the prompt stays small
+    const ranked = [...events].sort((a, b) => score(b) - score(a) || b.ts - a.ts).slice(0, 40);
+    const data = {
+      window: s.window,
+      since: now - 86_400_000,
+      counts: { events: s.events, attention: s.attention, privacy: s.privacy },
+      events: ranked.map((e) => ({ ...compact(e), reviewed: reviewed(e) })),
+    };
+    const ok = await ai.run(digestSource(data, question(s)));
+    if (ok) cachePref.set({ day: dayKey(Date.now()), key: k, text: ai.tw.target, at: Date.now() });
+  }
+  const score = (e: Ev) => (isAttention(e) && !reviewed(e) ? 3 : 0) + (e.level === 'error' ? 1 : 0) + (['camera', 'mic', 'screen'].includes(e.source) ? 1 : 0);
+
+  // cached digest for today with the same counts → show it; otherwise (re)write when visible
+  $effect(() => {
+    if (!aiOn || collapsed || stats.events < 3 || ai.running) return;
+    const k = key;
+    if (lastKey === k && ai.started) return;
+    const c = cachePref.get();
+    if (c && c.day === today && c.key === k) {
+      lastKey = k;
+      ai.show(c.text, c.at);
+      return;
+    }
+    const t = setTimeout(() => run(), lastKey ? 900 : 200);
+    return () => clearTimeout(t);
+  });
+
+  // first full view of the day → collapsed next time
+  $effect(() => {
+    if (!collapsed && ai.finishedAt && !ai.typing) seenPref.set(today);
+  });
+
+  function expand() {
+    haptic('tick');
+    collapsed = false;
+  }
+  function collapse() {
+    haptic('tick');
+    collapsed = true;
+    more = false;
+    seenPref.set(today);
+  }
+
+  // ------------------------------------------------------------------ parse (streaming-safe)
+  type Tok = { t: string; b: boolean };
+  type Line = { toks: Tok[]; ref: string | null };
+  function inline(s: string): Tok[] {
+    const clean = s
+      .replace(/\[\[[^\]]*\]?\]?/g, '')
+      .replace(/\*\*$/, '')
+      .replace(/\s+$/, (m) => (m.length ? ' ' : ''));
+    const out: Tok[] = [];
+    const re = /\*\*(.+?)(\*\*|$)/g;
+    let i = 0;
+    for (const m of clean.matchAll(re)) {
+      if (m.index! > i) out.push({ t: clean.slice(i, m.index), b: false });
+      out.push({ t: m[1], b: true });
+      i = m.index! + m[0].length;
+    }
+    if (i < clean.length) out.push({ t: clean.slice(i), b: false });
+    return out;
+  }
+  const parsed = $derived.by(() => {
+    const text = ai.tw.shown;
+    const summary: Tok[] = [];
+    const bullets: Line[] = [];
+    const extra: Line[] = [];
+    for (const raw of text.split('\n')) {
+      const l = raw.trim();
+      if (!l) continue;
+      const bullet = /^([-*•]|\d+[.)])\s+/.exec(l);
+      const ref = /\[\[([\w.:-]+)\]\]/.exec(l)?.[1] ?? null;
+      if (bullet) bullets.push({ toks: inline(l.slice(bullet[0].length)), ref });
+      else if (!bullets.length) {
+        if (summary.length) summary.push({ t: ' ', b: false });
+        summary.push(...inline(l));
+      } else extra.push({ toks: inline(l), ref });
+    }
+    return { summary, bullets, extra };
+  });
+  const shownBullets = $derived(more ? parsed.bullets : parsed.bullets.slice(0, 3));
+  /** where the caret goes: end of the last thing rendered */
+  const caretAt = $derived(!ai.typing ? null : more && parsed.extra.length ? 'extra' : shownBullets.length ? 'bullet' : 'summary');
+
+  // overflow → Show more
+  let body = $state<HTMLElement>();
+  let overflow = $state(false);
+  $effect(() => {
+    void parsed;
+    void more;
+    if (more || ai.typing) return;
+    tick().then(() => {
+      if (!body) return;
+      const els = body.querySelectorAll<HTMLElement>('.clamp');
+      overflow = parsed.bullets.length > 3 || parsed.extra.length > 0 || [...els].some((el) => el.scrollHeight > el.clientHeight + 1);
+    });
+  });
+
+  function toggleMore() {
+    haptic('tick');
+    more = !more;
+  }
+
+  const meta = $derived(ai.running ? 'Writing…' : stats.window);
+</script>
+
+{#snippet toks(list: Tok[], caret: boolean)}{#each list as k, i (i)}{#if k.b}<strong>{k.t}</strong>{:else}{k.t}{/if}{/each}{#if caret}<span class="caret" aria-hidden="true"></span>{/if}{/snippet}
+
+{#if collapsed}
+  <button class="line surface" onclick={expand} aria-expanded="false" aria-label="Daily digest, {stats.window}: {pl(stats.events, 'event')}, {stats.attention} need attention. Show digest">
+    <span class="lic"><Icon name={aiOn ? 'sparkle' : 'timeline'} size={16} stroke={2.2} /></span>
+    <span class="lt">{aiOn ? 'Digest' : stats.window}</span>
+    <span class="ls num">
+      {pl(stats.events, 'event')}{#if stats.attention}<span class="lw">&nbsp;· {stats.attention} need attention</span>{/if}
+    </span>
+    <Icon name="chevron-down" size={16} stroke={2.2} />
+  </button>
+{:else}
+  <Card title={aiOn ? 'Daily digest' : stats.window} icon={aiOn ? 'sparkle' : 'timeline'} {meta}>
+    {#snippet accessory()}
+      {#if aiOn && ai.finishedAt && !ai.typing}
+        <Button variant="plain" size="sm" round icon="refresh" label="Write a new digest" onclick={() => run(true)} />
+      {/if}
+      <Button variant="plain" size="sm" round icon="chevron-up" label="Collapse digest" onclick={collapse} />
+    {/snippet}
+    <div class="stats">
+      <button class="stat" onclick={() => onfilter('all')}>
+        <span class="sv metric">{stats.events}</span>
+        <span class="sl">Events</span>
+      </button>
+      <button class="stat" class:warn={stats.attention > 0} disabled={!stats.attention} onclick={() => onfilter('attention')}>
+        <span class="sv metric">{stats.attention}</span>
+        <span class="sl">Need attention</span>
+      </button>
+      <button class="stat" disabled={!stats.privacy} onclick={() => onfilter('privacy')}>
+        <span class="sv metric">{stats.privacy}</span>
+        <span class="sl">Camera, mic &amp; screen</span>
+      </button>
+    </div>
+
+    {#if aiOn}
+      <div class="digest" bind:this={body} aria-live="polite" aria-busy={ai.running}>
+        {#if ai.error}
+          <div class="err" role="alert">
+            <Icon name="warning" size={16} stroke={2} />
+            <span>{ai.error}</span>
+            <Button variant="plain" size="sm" onclick={() => run(true)}>Try again</Button>
+          </div>
+        {:else if !ai.tw.shown}
+          {#if stats.events < 3 && !ai.running}
+            <p class="quiet">Not much has happened yet — the digest appears once there's something to summarise.</p>
+          {:else}
+            <div class="shimmer" aria-label="Writing the digest"><span style="width:92%"></span><span style="width:64%"></span><span style="width:84%"></span><span style="width:76%"></span></div>
+          {/if}
+        {:else}
+          {#if parsed.summary.length}
+            <p class="sum" class:clamp={!more}>{@render toks(parsed.summary, caretAt === 'summary')}</p>
+          {/if}
+          {#if shownBullets.length}
+            <ul class="bul">
+              {#each shownBullets as b, i (i)}
+                {@const last = i === shownBullets.length - 1}
+                <li>
+                  {#if b.ref}
+                    <button class="bl" onclick={() => (haptic('tick'), onopen(b.ref!))}>
+                      <span class="bd" aria-hidden="true"></span>
+                      <span class="bt" class:clamp={!more}>{@render toks(b.toks, last && caretAt === 'bullet')}</span>
+                      <span class="bc" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>
+                    </button>
+                  {:else}
+                    <div class="bl static">
+                      <span class="bd" aria-hidden="true"></span>
+                      <span class="bt" class:clamp={!more}>{@render toks(b.toks, last && caretAt === 'bullet')}</span>
+                    </div>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if more}
+            {#each parsed.extra as x, i (i)}
+              <p class="extra">{@render toks(x.toks, i === parsed.extra.length - 1 && caretAt === 'extra')}</p>
+            {/each}
+          {/if}
+          {#if !ai.typing}
+            <div class="foot">
+              {#if overflow || more}
+                <button class="more" onclick={toggleMore} aria-expanded={more}>{more ? 'Show less' : 'Show more'}</button>
+              {/if}
+              <span class="fmeta t-tertiary">{ai.finishedAt ? `Updated ${ago(ai.finishedAt, now)}` : ''}</span>
+              {#if more && morning !== null}
+                <button class="more" onclick={onalerts}>
+                  <Icon name={morning ? 'bell-ring' : 'bell'} size={14} stroke={2.2} />
+                  {morning ? 'Every morning at 7:30' : 'Send every morning'}
+                </button>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+      </div>
+    {/if}
+  </Card>
+{/if}
+
+<style>
+  /* ---------------------------------------------------------------- collapsed line */
+  .line {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 52px;
+    padding: 0 var(--sp-4);
+    border: 0;
+    border-radius: var(--r-card, 14px);
+    color: var(--label-3);
+    font: inherit;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 150ms var(--ease-out);
+  }
+  .line:active {
+    transform: scale(0.985);
+  }
+  .lic {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--accent-softer, color-mix(in oklch, var(--accent) 14%, transparent));
+    color: var(--accent);
+    flex: none;
+  }
+  .lt {
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    flex: none;
+  }
+  .ls {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .lw {
+    color: var(--warn);
+    font-weight: var(--w-semibold);
+  }
+
+  /* ---------------------------------------------------------------- stats */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--sp-2);
+  }
+  .stat {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    transition: opacity 150ms var(--ease-out);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .stat:active:not(:disabled) {
+    opacity: 0.6;
+  }
+  .stat:disabled {
+    cursor: default;
+  }
+  .sv {
+    font-size: var(--fs-title2, 22px);
+    line-height: 1.1;
+    color: var(--label);
+  }
+  .stat.warn .sv {
+    color: var(--warn);
+  }
+  .sl {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.25;
+  }
+
+  /* ---------------------------------------------------------------- digest */
+  .digest {
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+  }
+  .sum,
+  .extra {
+    font-size: var(--fs-subhead);
+    line-height: 1.45;
+    color: var(--label);
+    text-wrap: pretty;
+  }
+  .extra {
+    margin-top: var(--sp-2);
+    color: var(--label-2);
+  }
+  .clamp {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  strong {
+    font-weight: var(--w-semibold);
+  }
+  .bul {
+    list-style: none;
+    margin: var(--sp-2) 0 0;
+    padding: 0;
+  }
+  .bl {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 0;
+    border: 0;
+    background: none;
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    line-height: 1.4;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity 150ms var(--ease-out);
+  }
+  li + li .bl {
+    border-top: 0.5px solid var(--separator);
+  }
+  button.bl:active {
+    opacity: 0.55;
+  }
+  .bd {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin-top: 0.55em;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .bt {
+    flex: 1;
+    min-width: 0;
+  }
+  .bc {
+    flex: none;
+    margin-top: 0.2em;
+    color: var(--label-3);
+  }
+  /* inline caret: a thin bar right after the last word, never on its own line */
+  .caret {
+    display: inline-block;
+    width: 2px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: -0.15em;
+    border-radius: 1px;
+    background: var(--accent);
+    animation: blink 1s steps(2, jump-none) infinite;
+  }
+  @keyframes blink {
+    50% {
+      opacity: 0;
+    }
+  }
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .fmeta {
+    flex: 1;
+    font-size: var(--fs-footnote);
+    text-align: right;
+  }
+  .more {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .more:active {
+    opacity: 0.55;
+  }
+  .quiet {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.45;
+  }
+  .err {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    color: var(--warn);
+    font-size: var(--fs-subhead);
+  }
+  .err span {
+    flex: 1;
+    color: var(--label-2);
+  }
+  .shimmer {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 0;
+  }
+  .shimmer span {
+    height: 12px;
+    border-radius: 6px;
+    background: var(--skeleton, var(--fill));
+    animation: ao-pulse 1.4s ease-in-out infinite;
+  }
+  :global([data-motion='reduce']) .caret,
+  :global([data-motion='reduce']) .shimmer span {
+    animation: none;
+  }
+</style>
