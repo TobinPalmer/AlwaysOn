@@ -12,12 +12,13 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import { nav } from '$lib/router/router.svelte';
   import { WIDGETS, DEFAULT_ORDER, widgetById } from '$widgets/index';
   import { settings } from '$lib/core/settings.svelte';
   import { session, caps } from '$lib/core/session.svelte';
   import { overlays } from '$lib/core/overlays.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { longpress } from '$lib/core/motion';
   import { dayDate } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
 
@@ -76,6 +77,30 @@
       [...visible, id],
       (saved?.hidden ?? []).filter((h) => h !== id),
     );
+  }
+
+  // ------------------------------------------------------------------ long-press menu
+  // "Ask about this" hands the widget's visible text to the Assistant as context.
+  // textContent, not innerText: while the context menu is open the widget is visibility:hidden (lifted copy shown).
+  function widgetText(id: string) {
+    const t = (els[id]?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    return t.length > 220 ? t.slice(0, 217).trimEnd() + '…' : t;
+  }
+  function widgetMenu(id: string, title: string): MenuItem[] {
+    return [
+      {
+        label: 'Ask about this',
+        icon: 'sparkle',
+        run: () => {
+          const shown = widgetText(id);
+          const q = `What should I know about my ${title.toLowerCase()}?${shown ? ` My ${title} widget shows: “${shown}”` : ''}`;
+          nav.push('assistant', { ask: q });
+        },
+      },
+      { label: 'Explain', icon: 'info', run: () => overlays.openExplain({ title, topic: id, data: widgetText(id) || null }) },
+      { label: 'Edit Home Screen', icon: 'edit', run: startEditing },
+      { label: 'Remove Widget', icon: 'minus', destructive: true, run: () => hide(id) },
+    ];
   }
 
   // ------------------------------------------------------------------ drag to reorder
@@ -218,10 +243,11 @@
         bind:this={els[id]}
         style={drag?.id === id ? `transform: translate3d(${drag.x}px, ${drag.y}px, 0) scale(1.03)` : ''}
         animate:flip={{ duration: drag?.id === id ? 0 : 320, easing: (t) => 1 - Math.pow(1 - t, 3) }}
-        use:longpress={editing ? null : startEditing}
       >
         <div class="inner" style="--d: {(i % 4) * -0.11}s; --dir: {i % 2 ? -1 : 1}">
-          <w.component />
+          <ContextMenu items={widgetMenu(id, w.title)} title={w.title} disabled={editing}>
+            <w.component />
+          </ContextMenu>
         </div>
         {#if editing}
           <div
@@ -290,7 +316,11 @@
     aspect-ratio: 1;
   }
   .w.half .inner,
-  .w.half .inner > :global(.card) {
+  .w.half .inner > :global(.card),
+  .w.half .inner > :global(.cm-host > .card) {
+    height: 100%;
+  }
+  .inner > :global(.cm-host) {
     height: 100%;
   }
   /* small widgets read like iOS widgets: the whole tile is the button, no chevron eating the title */

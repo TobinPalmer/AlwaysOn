@@ -164,6 +164,10 @@
   .cm-host:active {
     transform: scale(0.985);
   }
+  /* the lifted copy fills the pressed element's box (square Home widgets, cards) */
+  .lift-inner > :global(*) {
+    height: 100%;
+  }
   .cm-host.lifted {
     visibility: hidden;
   }
@@ -186,6 +190,7 @@
     pointer-events: none;
   }
   .lift-inner {
+    height: 100%;
     border-radius: var(--r-card);
     box-shadow: var(--shadow-pop);
     background: var(--surface);
