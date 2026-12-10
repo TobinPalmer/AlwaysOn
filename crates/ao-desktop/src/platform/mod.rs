@@ -65,6 +65,21 @@ pub struct AudioState {
     pub devices: Vec<AudioDevice>,
     pub inputs: Vec<AudioDevice>,
     pub can_switch: bool,
+    /// Per-app sessions on the default output device (Windows mixer).
+    pub sessions: Vec<AudioSession>,
+}
+
+/// One app's audio session (volume mixer entry). `id` is opaque and only valid while
+/// the session lives; `volume` is the app's own 0..1 level, relative to the master.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AudioSession {
+    pub id: String,
+    pub name: String,
+    /// Executable file name (`Spotify.exe`) or `system` for the system-sounds session.
+    pub app: String,
+    pub pid: u32,
+    pub volume: f32,
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

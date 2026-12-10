@@ -36,6 +36,9 @@ pub fn set_mic_mute(_m: bool) -> ApiResult<()> {
 pub fn set_default_output(_id: &str) -> ApiResult<()> {
     nope("audio")
 }
+pub fn set_session(_id: &str, _volume: Option<f32>, _muted: Option<bool>) -> ApiResult<AudioSession> {
+    nope("audio sessions")
+}
 
 pub fn monitors() -> ApiResult<Vec<Monitor>> {
     nope("screen")

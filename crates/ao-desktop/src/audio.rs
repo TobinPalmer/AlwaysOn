@@ -111,6 +111,27 @@ struct MuteBody {
 struct DeviceBody {
     id: String,
 }
+#[derive(Deserialize)]
+struct SessionBody {
+    id: String,
+    volume: Option<f64>,
+    muted: Option<bool>,
+}
+
+pub async fn set_session(ctx: &Ctx, id: String, volume: Option<f64>, muted: Option<bool>) -> ApiResult<platform::AudioSession> {
+    if volume.is_none() && muted.is_none() {
+        return Err(ApiError::bad("volume (0..1) or muted required"));
+    }
+    let s = blocking(move || platform::set_session(&id, volume.map(|v| v as f32), muted)).await?;
+    poke();
+    let _ = ctx;
+    Ok(s)
+}
+
+async fn post_session(State(ctx): State<Ctx>, Json(b): Json<SessionBody>) -> ApiResult<Json<Value>> {
+    let s = set_session(&ctx, b.id, b.volume, b.muted).await?;
+    Ok(Json(json!({ "ok": true, "session": s })))
+}
 
 async fn get_state(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let s = blocking(platform::audio_state).await?;
@@ -164,6 +185,26 @@ pub fn start(ctx: &Ctx) {
         let m = set_mic_mute(&c, a.get("muted").and_then(|x| x.as_bool())).await?;
         Ok(json!({ "mic_muted": m }))
     });
+    a.register(
+        spec("audio.set_app_volume", "Set or mute one app's volume (volume mixer)")
+            .args(json!({ "id": "session id from the audio topic", "app": "or part of the app name (e.g. spotify)", "volume": "0..1 (optional)", "muted": "bool (optional)" })),
+        |c, a: Value| async move {
+            let id = match a.get("id").and_then(|x| x.as_str()) {
+                Some(id) => id.to_string(),
+                None => {
+                    let app = a.get("app").and_then(|x| x.as_str()).ok_or_else(|| ApiError::bad("id or app required"))?.to_lowercase();
+                    let s = blocking(platform::audio_state).await?;
+                    s.sessions
+                        .iter()
+                        .find(|x| x.name.to_lowercase().contains(&app) || x.app.to_lowercase().contains(&app))
+                        .map(|x| x.id.clone())
+                        .ok_or_else(|| ApiError::NotFound(format!("no app playing audio matches {app}")))?
+                }
+            };
+            let s = set_session(&c, id, a.get("volume").and_then(|x| x.as_f64()), a.get("muted").and_then(|x| x.as_bool())).await?;
+            Ok(json!({ "session": s }))
+        },
+    );
     a.register(spec("audio.set_device", "Switch the default audio device").args(json!({ "id": "device id from the audio topic", "name": "or part of the device name" })), |c, a: Value| async move {
         let id = match a.get("id").and_then(|x| x.as_str()) {
             Some(id) => id.to_string(),
@@ -187,4 +228,5 @@ pub fn routes() -> ModRouter {
         .route("/audio/mute", post(post_mute))
         .route("/audio/mic-mute", post(post_mic_mute))
         .route("/audio/device", post(post_device))
+        .route("/audio/session", post(post_session))
 }

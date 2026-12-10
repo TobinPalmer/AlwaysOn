@@ -40,7 +40,7 @@ miner, packages, ai, weather, calendar, usage, vpn, airpods, automations, shortc
 | `network` | `{interfaces:[{name,ipv4[],ipv6[],mac,up,kind}], ssid?, signal?, public_ip?, gateway?, latency_ms?}` | 15 s |
 | `network.speedtest` | `{phase:"ping|down|up|done", ping_ms, down_mbps, up_mbps, progress}` | during test |
 | `media` | `{title,artist,album,app,playing,position_s,duration_s,artwork_url?,can_*}` | on change |
-| `audio` | `{volume (0-1), muted, mic_muted?, devices?}` | on change |
+| `audio` | `{volume (0-1), muted, mic_muted?, devices?, sessions?}` | on change |
 | `display` | `{brightness (0-1)?}` | on change |
 | `camera` / `mic` / `screen` | `{active, viewers:[device], since_ms?}` | on change |
 | `windows` | `{workspaces?:[...], windows:[{id,title,app,icon?,focused}]}` | 3 s |
@@ -77,6 +77,7 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | POST | `/audio/mute` | `{muted?}` (omit = toggle) → `{ok, muted}` |
 | POST | `/audio/mic-mute` | `{muted?}` (omit = toggle) → `{ok, mic_muted}` (default capture device) |
 | POST | `/audio/device` | `{id}` → switch default output (IPolicyConfig, undocumented API) |
+| POST | `/audio/session` | `{id, volume?: 0..1, muted?}` → `{ok, session}`; per-app volume (IAudioSessionManager2). 404 when the session has ended. Setting a volume > 0 also unmutes unless `muted` is given |
 | GET | `/display` | → `{brightness: 0..1 \| null}` |
 | POST | `/display/brightness` | `{value: 0..1}` → `{ok, brightness}` (internal panel only, WMI) |
 | GET | `/clipboard` | → `{kind:"text",text,truncated} \| {kind:"image",image:dataURL,width,height} \| {kind:"empty"}` |
@@ -129,7 +130,7 @@ and `screen` list the current viewers.
 | Topic | Shape | Cadence |
 |---|---|---|
 | `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek}` | on change (1 s poll while clients are connected) |
-| `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch}` | on change (1 s poll) |
+| `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted}]}` (`sessions` = per-app mixer entries on the default output; `app` is the exe file name or `system`) | on change (1 s poll) |
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
 | `camera` / `mic` / `screen` | `{active, viewers:[name], since_ms, controllers?:[name] (screen), talkback?:[name] (mic)}` | on change |
 | `windows` | `{windows:[{id,title,app,exe,pid,focused,minimized,maximized,icon_url}], workspaces:[{name,display_name,focused,displayed,window_count}] \| null, glazewm}` | 3 s while clients are connected (30 s otherwise), on change only |
@@ -137,7 +138,7 @@ and `screen` list the current viewers.
 ### Actions
 
 `media.play`, `media.pause`, `media.toggle`, `media.next`, `media.previous`, `media.seek {position_s}`,
-`audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`,
+`audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
 `desktop.speak {text, rate?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,

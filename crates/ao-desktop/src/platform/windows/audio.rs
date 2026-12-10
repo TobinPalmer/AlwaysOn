@@ -2,13 +2,15 @@
 #![allow(non_snake_case)] // IPolicyConfig vtable uses the COM method names
 
 use super::{com, take_pwstr, wide, WinRes};
-use crate::platform::{AudioDevice, AudioState};
+use crate::platform::{AudioDevice, AudioSession, AudioState};
 use ao_core::{ApiError, ApiResult};
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateExpired, EDataFlow, ERole,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
     MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
@@ -72,7 +74,85 @@ pub fn audio_state() -> ApiResult<AudioState> {
         devices: list(eRender).unwrap_or_default(),
         inputs: list(eCapture).unwrap_or_default(),
         can_switch: true,
+        sessions: sessions().map(|v| v.into_iter().map(|(s, _)| s).collect()).unwrap_or_default(),
     })
+}
+
+// ---- per-app sessions (IAudioSessionManager2) ----
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+fn session_info(c2: &IAudioSessionControl2, vol: &ISimpleAudioVolume) -> Option<AudioSession> {
+    unsafe {
+        let id = c2.GetSessionInstanceIdentifier().map(|p| take_pwstr(p)).ok()?;
+        let system = c2.IsSystemSoundsSession().0 == 0; // S_OK = yes, S_FALSE = no
+        let pid = c2.GetProcessId().unwrap_or(0);
+        let (app, name) = if system {
+            ("system".to_string(), "System sounds".to_string())
+        } else {
+            let exe = crate::platform::exe_for_pid(pid).unwrap_or_default();
+            let file = std::path::Path::new(&exe).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let display = c2.GetDisplayName().map(|p| take_pwstr(p)).unwrap_or_default();
+            let name = if !display.is_empty() && !display.starts_with('@') {
+                display
+            } else {
+                let stem = std::path::Path::new(&file).file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut ch = stem.chars();
+                match ch.next() {
+                    Some(f) => f.to_uppercase().chain(ch).collect(),
+                    None => format!("PID {pid}"),
+                }
+            };
+            (if file.is_empty() { format!("pid-{pid}") } else { file }, name)
+        };
+        Some(AudioSession { id, name, app, pid, volume: round2(vol.GetMasterVolume().ok()?), muted: vol.GetMute().ok()?.as_bool() })
+    }
+}
+
+/// Live (non-expired) sessions on the default output, with their volume interface.
+fn sessions() -> ApiResult<Vec<(AudioSession, ISimpleAudioVolume)>> {
+    let d = default_device(eRender)?;
+    let mgr: IAudioSessionManager2 = unsafe { d.Activate(CLSCTX_ALL, None).ae()? };
+    let en = unsafe { mgr.GetSessionEnumerator().ae()? };
+    let n = unsafe { en.GetCount().ae()? };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let Ok(ctl) = (unsafe { en.GetSession(i) }) else { continue };
+        if unsafe { ctl.GetState() }.map(|s| s == AudioSessionStateExpired).unwrap_or(true) {
+            continue;
+        }
+        let (Ok(c2), Ok(vol)) = (ctl.cast::<IAudioSessionControl2>(), ctl.cast::<ISimpleAudioVolume>()) else { continue };
+        if let Some(s) = session_info(&c2, &vol) {
+            out.push((s, vol));
+        }
+    }
+    out.sort_by(|a, b| (a.0.app == "system").cmp(&(b.0.app == "system")).then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase())));
+    Ok(out)
+}
+
+pub fn set_session(id: &str, volume: Option<f32>, muted: Option<bool>) -> ApiResult<AudioSession> {
+    let (mut s, vol) = sessions()?
+        .into_iter()
+        .find(|(s, _)| s.id == id)
+        .ok_or_else(|| ApiError::NotFound("That app is no longer playing audio".into()))?;
+    unsafe {
+        if let Some(v) = volume {
+            let v = v.clamp(0.0, 1.0);
+            vol.SetMasterVolume(v, std::ptr::null()).ae()?;
+            s.volume = round2(v);
+            if v > 0.0 && muted.is_none() && s.muted {
+                let _ = vol.SetMute(false, std::ptr::null());
+                s.muted = false;
+            }
+        }
+        if let Some(m) = muted {
+            vol.SetMute(m, std::ptr::null()).ae()?;
+            s.muted = m;
+        }
+    }
+    Ok(s)
 }
 
 pub fn set_volume(v: f32) -> ApiResult<()> {
