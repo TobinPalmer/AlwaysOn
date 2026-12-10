@@ -176,19 +176,18 @@
     background: var(--label-2);
     color: var(--surface);
   }
+  /* one line, fixed height: long names (“Armoury Crate”) ellipsize instead of making rows uneven */
   .nm {
+    display: block;
     max-width: 100%;
+    height: 1.25em;
     font-size: var(--fs-caption1);
     color: var(--label);
     text-align: center;
-    line-height: 1.2;
+    line-height: 1.25;
     overflow: hidden;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow-wrap: anywhere;
-    hyphens: auto;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     padding: 0 2px;
   }
   .note {

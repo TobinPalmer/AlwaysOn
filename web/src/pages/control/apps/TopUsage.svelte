@@ -1,9 +1,13 @@
 <!--
-  "Using the Most": the three busiest processes from the live `system` topic (`top.cpu`), each with
-  its CPU and memory as text plus a small load bar. No destructive button on the row: swipe left
-  (or long-press) for End Task. Ending hides the row at once and shows an undo toast; the actual
-  POST /processes/kill-by-name (the whole app, like Task Manager's End task) is only sent after
-  the 5 s undo window (or when leaving the page). Tap a row for its details on the Processes page.
+  "Using the Most": the three busiest apps, ranked by CPU, GPU or Memory (segmented control). Data
+  comes from the live `processes` topic (per-process `gpu` % from the Windows GPU Engine counters),
+  grouped by app like Task Manager; older agents without it fall back to the `system` topic's
+  `top.cpu`. Until you pick a sort it follows whatever is busiest right now (a miner pinning the GPU
+  ranks by GPU), and each row leads with its dominant resource ("69% GPU") before the others. No
+  destructive button on the row: swipe left (or long-press) for End Task. Ending hides the row at
+  once and shows an undo toast; the actual POST /processes/kill-by-name (the whole app, like Task
+  Manager's End task) is only sent after the 5 s undo window (or when leaving the page). Tap a row
+  for its details on the Processes page.
 -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
@@ -12,11 +16,12 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { nav } from '$lib/router/router.svelte.js';
-  import type { SystemSample, TopProc } from '$lib/types/system';
+  import type { ProcInfo, SystemSample } from '$lib/types/system';
   import type { WindowInfo } from '$lib/types/desktop';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import SwipeRow from './SwipeRow.svelte';
@@ -31,20 +36,78 @@
   }
   let { windows, onfocus }: Props = $props();
 
+  type Metric = 'cpu' | 'gpu' | 'mem';
+  /** one app: its processes summed (gpu = busiest engine %, capped at 100) */
+  interface Use {
+    name: string;
+    cpu: number;
+    mem: number;
+    gpu: number | null;
+  }
+  /** `processes` topic row (API: ProcInfo + optional gpu %) */
+  type ProcRow = ProcInfo & { gpu?: number | null };
+
   const sys = topic<SystemSample>('system');
+  const live = topic<{ ts: number; total: number; processes: ProcRow[] }>('processes');
   /** ended rows are hidden right away (kill still pending in `pending`, or already sent) */
   let ended = $state<Record<string, true>>({});
   let open = $state<string | null>(null);
-  const pending = new Map<string, { p: TopProc; timer: ReturnType<typeof setTimeout> }>();
+  /** null = follow the busiest resource */
+  let picked = $state<Metric | null>(null);
+  const pending = new Map<string, { p: Use; timer: ReturnType<typeof setTimeout> }>();
 
-  const procs = $derived((sys.value?.top?.cpu ?? []).filter((p) => !ended[key(p.name)] && p.cpu > 0.05).slice(0, 3));
-  const winFor = (p: TopProc) => windows.find((w) => key(w.exe) === key(p.name));
+  const memTotal = $derived(sys.value?.mem?.total ?? 32 * 1024 ** 3);
+  const all = $derived.by((): Use[] => {
+    const rows = live.value?.processes;
+    if (rows?.length) {
+      const by = new Map<string, Use>();
+      for (const p of rows) {
+        const k = key(p.name);
+        const u = by.get(k) ?? { name: p.name, cpu: 0, mem: 0, gpu: null };
+        u.cpu += p.cpu || 0;
+        u.mem += p.mem || 0;
+        if (typeof p.gpu === 'number') u.gpu = Math.min(100, (u.gpu ?? 0) + p.gpu);
+        by.set(k, u);
+      }
+      return [...by.values()];
+    }
+    return (sys.value?.top?.cpu ?? []).map((p) => ({ name: p.name, cpu: p.cpu, mem: p.mem, gpu: null }));
+  });
+  const hasGpu = $derived(all.some((u) => u.gpu != null));
+  /** each resource as a share of the machine, so "69% GPU" beats "3% CPU" and "9 GB of 32" */
+  const share = (u: Use, m: Metric) => (m === 'cpu' ? u.cpu : m === 'gpu' ? (u.gpu ?? 0) : (u.mem / memTotal) * 100);
+  const dominant = (u: Use): Metric => (['gpu', 'cpu', 'mem'] as Metric[]).reduce((a, m) => (share(u, m) > share(u, a) ? m : a), 'cpu');
+  const auto = $derived.by((): Metric => {
+    const top = (m: Metric) => Math.max(0, ...all.map((u) => share(u, m)));
+    return hasGpu && top('gpu') >= 20 && top('gpu') > top('cpu') ? 'gpu' : 'cpu';
+  });
+  const sort = $derived<Metric>(picked ?? auto);
+  const procs = $derived(
+    all
+      .filter((u) => !ended[key(u.name)] && share(u, sort) > 0.05)
+      .sort((a, b) => share(b, sort) - share(a, sort))
+      .slice(0, 3),
+  );
+  const winFor = (p: Use) => windows.find((w) => key(w.exe) === key(p.name));
   // processes without a window get a known name (BzMiner, Ollama, WSL…) and their own tile
-  const label = (p: TopProc) => winFor(p)?.app ?? procLook(p.name).name;
+  const label = (p: Use) => winFor(p)?.app ?? procLook(p.name).name;
   const gb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
   // the agent reports % of the whole machine; one decimal below 10 reads better
   const pct = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
   const heat = (v: number) => (v >= 25 ? 'bad' : v >= 10 ? 'warn' : '');
+  const fmt = (u: Use, m: Metric) => (m === 'cpu' ? `${pct(u.cpu)}% CPU` : m === 'gpu' ? `${pct(u.gpu ?? 0)}% GPU` : gb(u.mem));
+  /** the dominant resource first, then the rest (GPU only when the agent reports it) */
+  const order = (u: Use): Metric[] => {
+    const d = dominant(u);
+    return [d, ...(['cpu', 'gpu', 'mem'] as Metric[]).filter((m) => m !== d && (m !== 'gpu' || (u.gpu != null && u.gpu >= 0.5)))];
+  };
+  /** bar: the sort metric, full at 50% CPU / 100% GPU / 25% of RAM */
+  const fill = (u: Use) => Math.min(1, share(u, sort) / (sort === 'cpu' ? 50 : sort === 'gpu' ? 100 : 25));
+  const OPTS: { value: Metric; label: string }[] = [
+    { value: 'cpu', label: 'CPU' },
+    { value: 'gpu', label: 'GPU' },
+    { value: 'mem', label: 'Memory' },
+  ];
 
   async function commit(k: string) {
     const it = pending.get(k);
@@ -61,7 +124,7 @@
       toast.error(e);
     }
   }
-  function end(p: TopProc) {
+  function end(p: Use) {
     const k = key(p.name);
     if (pending.has(k)) return;
     haptic('medium');
@@ -85,8 +148,8 @@
     for (const k of [...pending.keys()]) void commit(k);
   });
 
-  const details = (p: TopProc) => nav.push('processes', { name: p.name });
-  const menu = (p: TopProc): MenuItem[] => {
+  const details = (p: Use) => nav.push('processes', { name: p.name });
+  const menu = (p: Use): MenuItem[] => {
     const w = winFor(p);
     return [
       { label: 'Show in Processes', icon: 'cpu', run: () => details(p) },
@@ -98,26 +161,32 @@
 
 <ListGroup header="Using the Most" class="top-use">
   {#snippet action()}
-    <Pressable class="see-all" label="See all processes" onclick={() => nav.push('processes', { sort: 'cpu' })}>
+    <Pressable class="see-all" label="See all processes" onclick={() => nav.push('processes', { sort })}>
       See All <Icon name="chevron-right" size={14} stroke={2.4} />
     </Pressable>
   {/snippet}
-  {#if !sys.value}
+  {#if hasGpu || live.value}
+    <div class="seg">
+      <Segmented label="Rank by" size="sm" options={OPTS} value={sort} onchange={(v) => (haptic('select'), (picked = v), (open = null))} />
+    </div>
+  {/if}
+  {#if !sys.value && !live.value}
     {#each Array(3) as _, i (i)}
       <div class="row sk"><Skeleton w={30} h={30} r="8px" /><span class="grow"><Skeleton w="48%" h={13} /></span><Skeleton w={52} h={13} /></div>
     {/each}
   {:else if !procs.length}
-    <div class="row calm"><Icon name="check-circle" size={18} stroke={2} /> Nothing is working hard right now.</div>
+    <div class="row calm"><Icon name="check-circle" size={18} stroke={2} /> {sort === 'gpu' ? 'Nothing is using the GPU right now.' : 'Nothing is working hard right now.'}</div>
   {:else}
     {#each procs as p (key(p.name))}
       {@const w = winFor(p)}
       {@const k = key(p.name)}
+      {@const ms = order(p)}
       <div class="item">
         <SwipeRow
           actions={[{ label: 'End Task', icon: 'close', tone: 'bad', run: () => end(p) }]}
           menu={menu(p)}
           title={label(p)}
-          label="{label(p)}, {pct(p.cpu)}% CPU, {gb(p.mem)}. Swipe left or long-press to end."
+          label="{label(p)}, {ms.map((m) => fmt(p, m)).join(', ')}. Swipe left or long-press to end."
           open={open === k}
           onopenchange={(o) => (open = o ? k : open === k ? null : open)}
           onclick={() => details(p)}
@@ -126,9 +195,11 @@
             {#if w}<img class="ic" src={iconSrc(w.icon_url, 48)} alt="" />{:else}<ProcTile name={p.name} />{/if}
             <span class="grow">
               <span class="nm">{label(p)}</span>
-              <span class="meta num"><b class={heat(p.cpu)}>{pct(p.cpu)}%</b> CPU · {gb(p.mem)}</span>
+              <span class="meta num">
+                {#each ms as m, i (m)}{#if i}<span class="sep"> · </span>{/if}{#if i === 0}<b class={m === 'mem' ? '' : heat(share(p, m))}>{fmt(p, m)}</b>{:else}{fmt(p, m)}{/if}{/each}
+              </span>
             </span>
-            <span class="bar {heat(p.cpu)}" aria-hidden="true"><i style="transform:scaleX({Math.min(1, p.cpu / 50)})"></i></span>
+            <span class="bar {sort === 'mem' ? '' : heat(share(p, sort))}" class:gpu={sort === 'gpu'} aria-hidden="true"><i style="transform:scaleX({fill(p)})"></i></span>
             <Icon name="chevron-right" size={14} stroke={2.4} class="chev" />
           </div>
         </SwipeRow>
@@ -151,6 +222,9 @@
   .item,
   .sk {
     position: relative;
+  }
+  .seg {
+    padding: 10px var(--sp-4) 4px;
   }
   .item + .item::before,
   .sk + .sk::before {
