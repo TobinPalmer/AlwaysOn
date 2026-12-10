@@ -20,6 +20,7 @@
         <span>{p.label}</span>
       </Pressable>
     {/each}
+    <span class="tail" aria-hidden="true"></span>
   </div>
 {/if}
 
@@ -31,6 +32,13 @@
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin)) var(--sp-5);
     padding: 2px var(--margin);
+    /* soft trailing fade instead of a hard clip at the screen edge */
+    mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
+  }
+  /* lets the last chip scroll clear of the fade */
+  .tail {
+    flex: 0 0 20px;
   }
   .chips::-webkit-scrollbar {
     display: none;

@@ -1,7 +1,11 @@
 <!-- Inline streamed AI answer card (used by Weather / Calendar / Files / Updates for one-tap prompts).
-     Re-runs whenever `nonce` changes; shimmer until the first token, typewriter while streaming. -->
+     Re-runs whenever `nonce` changes; shimmer until the first token, typewriter while streaming.
+     Proposals the model returns (SSE `actions`) render as confirmable <ProposalChips> under the text;
+     pass `onactions` to take them over instead (e.g. to render a custom confirm card). -->
 <script lang="ts">
-  import { ask, type AskContext } from '$lib/core/ai';
+  import { ask, type AskContext, type ProposedAction } from '$lib/core/ai';
+  import ProposalChips from '$lib/ui/ProposalChips.svelte';
+  import type { Snippet } from 'svelte';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -17,8 +21,15 @@
     nonce: number;
     title?: string;
     onclose?: () => void;
+    /** take over proposals (default: render them as ProposalChips) */
+    onactions?: (a: ProposedAction[]) => void;
+    /** called after a proposal chip ran */
+    onran?: (a: ProposedAction, result: unknown) => void;
+    /** extra content under the answer once streaming is done (e.g. result rows) */
+    footer?: Snippet;
   }
-  let { context, question, nonce, title, onclose }: Props = $props();
+  let { context, question, nonce, title, onclose, onactions, onran, footer }: Props = $props();
+  let proposed = $state<ProposedAction[]>([]);
 
   let tw = $state(new Typewriter());
   let error = $state<string | null>(null);
@@ -31,8 +42,14 @@
     const t = new Typewriter();
     tw = t;
     error = null;
+    proposed = [];
+    const take = (a: ProposedAction[]) => {
+      if (my.signal.aborted) return;
+      if (onactions) onactions(a);
+      else proposed = a;
+    };
     try {
-      for await (const piece of ask(q, c, my.signal)) t.push(piece);
+      for await (const piece of ask(q, c, my.signal, { onActions: take })) t.push(piece);
       if (!my.signal.aborted) haptic('light');
     } catch (e) {
       if (!my.signal.aborted) error = (e as Error).message || 'The assistant is unavailable right now.';
@@ -71,6 +88,10 @@
     </div>
   {:else}
     <div class="answer selectable" class:typing={!tw.done} aria-live="polite">{@html md(tw.shown)}</div>
+    {#if tw.done}
+      {#if proposed.length}<ProposalChips actions={proposed} {onran} class="ai-props" />{/if}
+      {@render footer?.()}
+    {/if}
   {/if}
 </Card>
 
@@ -144,6 +165,9 @@
     background: var(--accent);
     vertical-align: middle;
     animation: ao-pulse 1s infinite;
+  }
+  :global(.ai-answer .ai-props) {
+    margin-top: var(--sp-3);
   }
   .err {
     display: flex;
