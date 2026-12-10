@@ -105,24 +105,12 @@
   const hits = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
   /**
-   * Where the Now ring is drawn. When it sits within NOW_GAP px of a goal point (but not on it) the
-   * two would overlap, so the ring is pushed out to NOW_GAP along the goal → Now direction.
+   * "Now" is a thin dashed vertical guide at the current temperature, labelled in its own row under
+   * the °C axis — it never sits on a goal ring (the old ring collided with "Profit" at the top right).
    */
-  const NOW_GAP = 16;
-  function nowAt(p: BenchPoint) {
-    let nx = x(p.temp);
-    let ny = y(p.hash);
-    for (const mk of markers) {
-      const gx = x(mk.p.temp);
-      const gy = y(mk.p.hash);
-      const d = Math.hypot(nx - gx, ny - gy);
-      if (d > 0.5 && d < NOW_GAP) {
-        nx = gx + ((nx - gx) / d) * NOW_GAP;
-        ny = gy + ((ny - gy) / d) * NOW_GAP;
-      }
-    }
-    return { x: nx, y: ny };
-  }
+  const nowAt = (p: BenchPoint) => ({ x: x(p.temp), y: y(p.hash) });
+  const NOW_ROW = 16;
+  const H = $derived(height + (now ? NOW_ROW : 0));
   const nowXY = $derived(now ? nowAt(now) : null);
 
   /** the frontier in screen space, for keeping labels off the line */
@@ -168,7 +156,7 @@
     const out = new Map<string, Spot>();
     const taken: Box[] = [];
     const dot = (cx: number, cy: number, r: number): Box => ({ x0: cx - r, y0: cy - r, x1: cx + r, y1: cy + r });
-    if (nowXY) taken.push(dot(nowXY.x, nowXY.y, 10));
+    if (nowXY) taken.push({ x0: nowXY.x - 2, y0: PAD.t, x1: nowXY.x + 2, y1: height - PAD.b });
     if (reduceC != null && reduceC >= dom.t0 && reduceC <= dom.t1) taken.push({ x0: x(reduceC) - 66, y0: PAD.t - 22, x1: x(reduceC) + 2, y1: PAD.t - 8 });
     for (const p of points) taken.push(dot(x(p.temp), y(p.hash), 4.5));
     for (const mk of markers) taken.push(dot(x(mk.p.temp), y(mk.p.hash), selected != null && mk.goals.includes(selected) ? 10 : 6.5));
@@ -239,8 +227,8 @@
   );
 </script>
 
-<div class="fc" bind:clientWidth={w} style="height:{height}px">
-  <svg width={w} {height} viewBox="0 0 {w} {height}" role="img" aria-label={aria}>
+<div class="fc" bind:clientWidth={w} style="height:{H}px">
+  <svg width={w} height={H} viewBox="0 0 {w} {H}" role="img" aria-label={aria}>
     <!-- grid -->
     {#each yTicks as h (h)}
       <line class="grid" x1={PAD.l} x2={w - PAD.r} y1={y(h)} y2={y(h)} />
@@ -278,8 +266,10 @@
       {/key}
     {/if}
     {#if nowXY}
-      <g class="nowg" style="transform:translate({nowXY.x}px,{nowXY.y}px)">
-        <circle class="now" r="7.5" />
+      <g class="nowg" style="transform:translateX({nowXY.x}px)">
+        <line class="now" x1="0" x2="0" y1={PAD.t - 6} y2={height - PAD.b + 3} />
+        <circle class="nowdot" cy={nowXY.y} r="3" />
+        <text class="nowt" x="0" y={height + NOW_ROW - 3} text-anchor="middle">Now {Math.round(now!.temp)}°</text>
       </g>
     {/if}
 
@@ -381,10 +371,17 @@
     fill: var(--warn);
   }
   .now {
-    fill: none;
     stroke: var(--label-2);
-    stroke-width: 1.5;
-    stroke-dasharray: 2.5 2.5;
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+  }
+  .nowdot {
+    fill: var(--label-2);
+  }
+  .nowt {
+    font-size: 10.5px;
+    font-weight: 600;
+    fill: var(--label-2);
   }
   .nowg {
     transition: transform 0.8s cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -493,5 +490,19 @@
   :global([data-motion='reduce']) .land {
     display: none;
     animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    g {
+      transition: none;
+    }
+    .pt,
+    .pulse {
+      animation: none;
+    }
+    .trail,
+    .land {
+      display: none;
+      animation: none;
+    }
   }
 </style>

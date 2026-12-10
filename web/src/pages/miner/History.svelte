@@ -235,6 +235,23 @@
   });
   let scrub = $state<number | null>(null);
 
+  // pinned range bar: "stuck" once its top reaches the nav bar (drives the material + hairline)
+  let rangeEl = $state<HTMLElement>();
+  let rangeStuck = $state(false);
+  $effect(() => {
+    const el = rangeEl;
+    const sc = el?.closest<HTMLElement>('[data-page-scroller]');
+    if (!el || !sc) return;
+    const check = () => {
+      const nav = sc.querySelector<HTMLElement>('.nav');
+      const navBottom = (nav?.getBoundingClientRect().bottom ?? 0) + 0.5;
+      rangeStuck = sc.scrollTop > 4 && el.getBoundingClientRect().top <= navBottom;
+    };
+    check();
+    sc.addEventListener('scroll', check, { passive: true });
+    return () => sc.removeEventListener('scroll', check);
+  });
+
   const hashB = $derived(bucketValues(bs, (i) => hashV[i] / scale, on));
   const gpuT = $derived(bucketValues(bs, (i) => pts[i].gpu_temp_c, on, false));
   const cpuT = $derived(bucketValues(bs, (i) => pts[i].cpu_temp_c, on, false));
@@ -387,6 +404,9 @@
   }
   const fmtT = (v: number) => `${Math.round(v)}°C`;
   const fmtW = (v: number) => `${Math.round(v)} W`;
+  // the earnings axis starts at $0 like Hashrate and Power (a 24 % dip shouldn't look like a collapse);
+  // only a net loss lets it go below zero
+  const usdMin = $derived(netV.some((v) => v != null && v < 0) ? undefined : 0);
   const fmtUsd = (v: number) => `${v < 0 ? '−' : ''}$${Math.abs(v).toFixed(2)}/day`;
   const dropCount = $derived(anomalies.length + (liveDrop && !anomalies.some((a) => a.end >= liveDrop.start - stepS * 1000) ? 1 : 0));
 </script>
@@ -397,9 +417,14 @@
       <Button round variant="plain" icon="sparkle" label="Summarize with AI" onclick={askAI} />
     {/if}
   {/snippet}
-  {#snippet header()}
-    <Segmented options={CHART_RANGES} value={range} onchange={pickRange} label="Range" />
-  {/snippet}
+  <!-- the range control pins under the compact nav bar (on the bar material) once the large title
+       has gone, so changing range from the Power/Earnings charts doesn't mean scrolling back up -->
+  {#if !unsupported}
+    <div class="rangebar" class:stuck={rangeStuck} bind:this={rangeEl}>
+      <div class="rb-bg chrome-material" aria-hidden="true"></div>
+      <div class="rb-in"><Segmented options={CHART_RANGES} value={range} onchange={pickRange} label="Range" /></div>
+    </div>
+  {/if}
 
   {#if unsupported}
     <EmptyState icon="miner" title="No Miner on This PC" body="The agent on this PC doesn't include the miner module." />
@@ -528,6 +553,7 @@
             height={128}
             times={ts}
             prefix="$"
+            min={usdMin}
             format={fmtUsd}
             paused={regions}
             pausedCaption={false}
@@ -601,9 +627,30 @@
   .stack.loading {
     opacity: 0.7;
   }
+  .rangebar {
+    position: sticky;
+    top: calc(var(--safe-top) + var(--nav-h));
+    z-index: 6;
+    margin: -4px calc(-1 * var(--margin-r)) var(--sp-3) calc(-1 * var(--margin));
+    padding: 4px var(--margin-r) 8px var(--margin);
+  }
+  .rb-bg {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    box-shadow: 0 0.5px 0 var(--separator);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .rangebar.stuck .rb-bg {
+    opacity: 1;
+  }
+  .rb-in {
+    position: relative;
+  }
   .scrubbar {
     position: sticky;
-    top: calc(var(--safe-top) + var(--nav-h) + 6px);
+    /* below the pinned range bar */
+    top: calc(var(--safe-top) + var(--nav-h) + 52px);
     z-index: 5;
     height: 0;
     margin-bottom: calc(-1 * var(--gap));

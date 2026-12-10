@@ -24,8 +24,14 @@ export type MinerCoinConfigX = MinerCoinConfig & {
   backup_pool?: string;
 };
 
-export type MinerConfigX = Omit<MinerConfig, 'restart' | 'coins'> & {
+export type MinerConfigX = Omit<MinerConfig, 'restart' | 'coins' | 'rules'> & {
   coins: Record<string, MinerCoinConfigX>;
+  rules: MinerConfig['rules'] & {
+    /** Backend gap `[miner.rules.profit_floor]`: hold (hold_reason "not profitable: …") while the
+     *  projected net $/day — gross at current prices minus power at the current TOU rate (tou.rs) —
+     *  is below `min_usd_day`; resume once it's back above. */
+    profit_floor?: { enabled: boolean; min_usd_day: number };
+  };
   restart: MinerRestartConfig & {
     /** After giving up, retry once at lower intensity before stopping. */
     safe_fallback?: boolean;

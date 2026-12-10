@@ -54,7 +54,6 @@
   let pick = $state<Record<Dev, string | null>>({ gpu: null, cpu: null });
   let auto = $state(false);
   let minGain = $state(DEFAULT_GAIN);
-  let histOpen = $state(false);
   let applying = $state(false);
   let seeded = false;
   let autoSeeded = false;
@@ -78,7 +77,6 @@
     autoSeeded = true;
     auto = savedAuto;
     minGain = savedGain;
-    histOpen = false;
   });
 
   const byDev = (d: Dev) => (m?.coins ?? []).filter((c) => c.device === d);
@@ -263,7 +261,7 @@
         <div class="rows surface">
           <div class="row">
             <span class="opt static">
-              <span class="sym auto"><Icon name="sparkle" size={16} /></span>
+              <span class="sym auto"><Icon name="automation" size={16} /></span>
               <span class="txt">
                 <span class="t">Auto — Most Profitable</span>
                 <span class="s">{auto && autoPicks.length ? `Now ${autoPicks.join(' + ')}` : 'Best payer on each device'}</span>
@@ -301,34 +299,24 @@
         {/if}
       </section>
 
-      {#if switches && (switches.length || auto)}
-        {@const collapsed = !auto && !histOpen}
-        <section class="grp" class:dim={!auto}>
-          <div class="t-eyebrow gh">
-            <h3 class="ghh" id="grp-switches">Recent Switches</h3>
-            {#if !auto}
-              <button class="gdisc" aria-expanded={!collapsed} aria-controls="switch-list" onclick={() => { haptic('select'); histOpen = !histOpen; }}>
-                {collapsed ? 'Show' : 'Hide'}<span class="chev" class:open={!collapsed}><Icon name="chevron-down" size={13} stroke={2.6} /></span>
-              </button>
-            {/if}
+      <!-- switch history is only shown while Auto is on: it's history for a mode the user isn't using otherwise -->
+      {#if auto && switches}
+        <section class="grp">
+          <h3 class="t-eyebrow gh" id="grp-switches">Recent Switches</h3>
+          <div class="rows surface hist" id="switch-list" role="list" aria-labelledby="grp-switches">
+            {#each switches as s (s.ts_ms)}
+              <div class="hrow" role="listitem">
+                <span class="hsym"><Icon name={s.device} size={15} /></span>
+                <span class="txt">
+                  <span class="ht">{switchTitle(s)}</span>
+                  <span class="hs">{joinMeta(relDay(s.ts_ms), s.reason)}</span>
+                </span>
+                {#if s.gain_usd_day > 0}<span class="gain num">+{money(s.gain_usd_day)}<small>/day</small></span>{/if}
+              </div>
+            {:else}
+              <p class="hempty">No switches yet — Auto moves when another coin pays more.</p>
+            {/each}
           </div>
-          {#if !collapsed}
-            <div class="rows surface hist" id="switch-list" role="list" aria-labelledby="grp-switches">
-              {#each switches as s (s.ts_ms)}
-                <div class="hrow" role="listitem">
-                  <span class="hsym"><Icon name={s.device} size={15} /></span>
-                  <span class="txt">
-                    <span class="ht">{switchTitle(s)}</span>
-                    <span class="hs">{joinMeta(relDay(s.ts_ms), s.reason)}</span>
-                  </span>
-                  {#if s.gain_usd_day > 0}<span class="gain num">+{money(s.gain_usd_day)}<small>/day</small></span>{/if}
-                </div>
-              {:else}
-                <p class="hempty">No switches yet — Auto moves when another coin pays more.</p>
-              {/each}
-            </div>
-          {/if}
-          {#if !auto}<p class="gf">Auto is off — these are from when it was on.</p>{/if}
         </section>
       {/if}
 
@@ -590,49 +578,6 @@
   }
   .radio.dis {
     box-shadow: inset 0 0 0 1.5px var(--fill);
-  }
-  /* recent auto switches: their own section (dimmed + collapsed behind a disclosure while Auto is off) */
-  .grp.dim .hist,
-  .grp.dim .ghh {
-    opacity: 0.6;
-  }
-  .ghh {
-    margin: 0;
-    font: inherit;
-    letter-spacing: inherit;
-    text-transform: inherit;
-  }
-  .gdisc {
-    margin: -12px -8px -12px auto;
-    min-height: 44px;
-    padding: 0 8px;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    border: 0;
-    background: none;
-    font: inherit;
-    text-transform: none;
-    letter-spacing: 0;
-    font-size: var(--fs-footnote);
-    color: var(--accent);
-    cursor: pointer;
-  }
-  .chev {
-    display: grid;
-    place-items: center;
-    transition: transform 220ms var(--ease-out);
-  }
-  .chev.open {
-    transform: rotate(180deg);
-  }
-  :global([data-motion='reduce']) .chev {
-    transition: none;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .chev {
-      transition: none;
-    }
   }
   .hist {
     padding: 0 var(--sp-3) 0 var(--sp-4);

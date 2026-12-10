@@ -8,7 +8,7 @@
   import { haptic } from '$lib/core/haptics';
   import { money, duration } from '$lib/core/format';
   import { niceMax } from '$lib/ui/chart';
-  import type { DayBar } from './data';
+  import { moneyAxis, type DayBar } from './data';
   import { joinMeta } from '../shared';
 
   interface Props {
@@ -138,6 +138,9 @@
                       {#if b.net > 0}<span class="net" style="flex:{b.net}"></span>{/if}
                       <span class="pow" class:loss={b.net < 0} style="flex:{Math.max(b.power, 1e-6)}"></span>
                     </span>
+                    {#if b.partial && sel == null}
+                      <span class="sofar num" style="--h:{h(Math.max(b.gross, b.power)) * 100}%">{money(b.gross)} so far</span>
+                    {/if}
                   {/if}
                 </div>
               {/each}
@@ -152,7 +155,7 @@
         {/if}
       </div>
       <div class="yax num" aria-hidden="true">
-        {#each ticks as t, i (i)}<span style="bottom:{(t / max) * 100}%">{t === 0 ? '$0' : money(t).replace('.00', '')}</span>{/each}
+        {#each ticks as t, i (i)}<span style="bottom:{(t / max) * 100}%">{moneyAxis(t, max)}</span>{/each}
       </div>
     </div>
     <div class="xax num" style="--n:{list.length || (range === '7d' ? 7 : 30)}" aria-hidden="true">
@@ -308,8 +311,33 @@
   .pow.loss {
     background: var(--bad);
   }
+  /* today is still accruing: hatched + dashed outline, never a faded "dead day" */
+  .col {
+    position: relative;
+  }
   .partial .stack {
-    opacity: 0.55;
+    outline: 1px dashed color-mix(in srgb, var(--good) 70%, transparent);
+    outline-offset: 1px;
+  }
+  .partial .net {
+    background: repeating-linear-gradient(-45deg, var(--good) 0 3px, color-mix(in srgb, var(--good) 45%, transparent) 3px 6px);
+  }
+  .partial .pow {
+    background: repeating-linear-gradient(-45deg, var(--label-4) 0 3px, color-mix(in srgb, var(--label-4) 45%, transparent) 3px 6px);
+  }
+  .partial .pow.loss {
+    background: repeating-linear-gradient(-45deg, var(--bad) 0 3px, color-mix(in srgb, var(--bad) 45%, transparent) 3px 6px);
+  }
+  .sofar {
+    position: absolute;
+    right: 0;
+    bottom: min(calc(var(--h) + 5px), calc(100% - 12px));
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: var(--good);
+    white-space: nowrap;
+    line-height: 1;
+    pointer-events: none;
   }
   .col.on .stack {
     box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--label-3);

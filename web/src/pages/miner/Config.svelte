@@ -39,6 +39,7 @@
   import { loadInstalled, appOf, appName, appIcon } from './apps.svelte.js';
   import { walletError, walletHint, poolError } from './wallet';
   import WalletScan from './WalletScan.svelte';
+  import CoinBadge from './CoinBadge.svelte';
 
   let { params }: PageProps = $props();
 
@@ -50,6 +51,7 @@
   });
 
   // names and devices come from the agent's coin list (status topic), so a new coin needs no UI change
+  const coinSym = (id: string) => st.value?.coins.find((c) => c.id === id)?.symbol ?? id.toUpperCase();
   const coinName = (id: string) => st.value?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
   const deviceOf = (id: string) => st.value?.coins.find((c) => c.id === id)?.device ?? 'gpu';
   const hostOf = (pool: string) => pool.replace(/^stratum\+?\w*:\/\//, '');
@@ -92,6 +94,14 @@
   // ----- live rules state + "mine anyway"
   type Rules = MinerStatus['rules'] & { override_until_ms?: number | null };
   const rules = $derived(st.value?.rules as Rules | undefined);
+  // ----- profit floor (backend gap rules.profit_floor): hold while projected net < min $/day
+  const pf = $derived(cfg?.rules.profit_floor);
+  const netNowText = $derived.by(() => {
+    const n = st.value?.earnings?.net_daily_usd;
+    if (n == null) return 'Gross at current prices minus power at the current rate';
+    const holding = /profit/i.test(rules?.hold_reason ?? '');
+    return `${holding ? 'Paused · ' : ''}Now ${n < 0 ? '−' : ''}${money(Math.abs(n))}/day net`;
+  });
   let now = $state(Date.now());
   $effect(() => {
     const t = setInterval(() => (now = Date.now()), 15_000);
@@ -183,7 +193,7 @@
       .then((h) => (hist = h))
       .catch(() => {});
   });
-  const suggestion = $derived(hist && cfg ? suggestWindow(hist, cfg.rules.enabled ? cfg.rules.windows : []) : null);
+  const suggestion = $derived(hist && cfg ? suggestWindow(hist, cfg.rules.enabled ? cfg.rules.windows : [], cfg.rules.pause_processes) : null);
   const showSuggest = $derived(!!suggestion && dismissed !== `${suggestion.from}-${suggestion.to}`);
   const spanText = (from: string, to: string) => `${hmText(from)}–${hmText(to)}`;
   // 24 h preview: today's schedule with how often mining stopped, and the schedule after the change
@@ -195,6 +205,23 @@
   });
   function applySuggestion() {
     if (!cfg || !suggestion) return;
+    if (suggestion.kind === 'app' && suggestion.exe) {
+      const exe = suggestion.exe;
+      const wasOn = cfg.rules.enabled;
+      haptic('success');
+      save((c) => {
+        c.rules.enabled = true;
+        if (!c.rules.pause_processes.some((p) => p.toLowerCase() === exe)) c.rules.pause_processes.push(exe);
+      });
+      tick().then(() => document.getElementById('sec-apps')?.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' }));
+      toast.undo(`Mining now pauses while ${appName(exe)} runs`, () =>
+        save((c) => {
+          c.rules.enabled = wasOn;
+          c.rules.pause_processes = c.rules.pause_processes.filter((p) => p.toLowerCase() !== exe);
+        }),
+      );
+      return;
+    }
     const prev = { enabled: cfg.rules.enabled, windows: $state.snapshot(cfg.rules.windows) as MinerScheduleWindow[] };
     const s = suggestion;
     haptic('success');
@@ -369,7 +396,7 @@
   });
 </script>
 
-<Page title="Miner Settings" large={false}>
+<Page title="Miner Settings">
   {#snippet actions()}
     <span class="saving" aria-live="polite">
       {#if minerCfg.saving}<Spinner size={16} />{:else if minerCfg.justSaved}<span class="ok"><Icon name="check" size={16} stroke={2.6} /> Saved</span>{/if}
@@ -451,11 +478,27 @@
 
       {#if showSuggest && suggestion}
         <div class="suggest" role="note">
-          <span class="sicon"><Icon name="sparkle" size={18} stroke={2} /></span>
+          <!-- deterministic heuristic (ruleSuggest.ts): a neutral glyph, never the Gemini sparkle -->
+          <span class="sicon"><Icon name={suggestion.kind === 'app' ? 'pause' : 'calendar'} size={18} stroke={2} /></span>
           <div class="stext">
-            <p class="stitle">Mining keeps stopping <span class="nw">{spanText(suggestion.from, suggestion.to)}</span></p>
-            <p class="sbody">It stopped then on {suggestion.days} of the last {suggestion.total} days — most likely while you game.</p>
-            {#if strip}
+            {#if suggestion.kind === 'app' && suggestion.exe}
+              {@const an = appName(suggestion.exe)}
+              <p class="stitle">Mining keeps stopping while {an} is open</p>
+              <p class="sbody">
+                You stopped it around <span class="nw">{spanText(suggestion.from, suggestion.to)}</span> on {suggestion.days} of the last {suggestion.total} days, with {an} in front. Pause for it automatically instead of carving that time out every day.
+              </p>
+              <p class="scost num">
+                {suggestion.costDays ? `≈ −${money(suggestion.costDay)}/day on the ${suggestion.costDays} days ${an} was open while mining` : `No cost — it only pauses while ${an} runs`}
+              </p>
+            {:else}
+              <p class="stitle">Mining keeps stopping <span class="nw">{spanText(suggestion.from, suggestion.to)}</span></p>
+              <p class="sbody">
+                It stopped then on {suggestion.days} of the last {suggestion.total} days, and no rule explains it.{#if suggestion.explained}
+                  {` Stops your app rules already handle (${suggestion.explained} more days) aren't counted.`}{/if}
+              </p>
+              <p class="scost num">≈ −{money(suggestion.costDay)}/day on days you mine then ({suggestion.costDays} of {suggestion.total})</p>
+            {/if}
+            {#if strip && suggestion.kind === 'window'}
               <div class="strips" role="img" aria-label={`Schedule preview: mining would skip ${spanText(suggestion.from, suggestion.to)} every day`}>
                 <span class="slab">Now</span>
                 <div class="strip">
@@ -475,7 +518,7 @@
               </div>
             {/if}
             <div class="sacts">
-              <Button size="sm" variant="filled" icon="check" onclick={applySuggestion}>Update Schedule</Button>
+              <Button size="sm" variant="filled" icon={suggestion.kind === 'app' ? 'plus' : 'check'} onclick={applySuggestion}>{suggestion.kind === 'app' ? `Pause for ${appName(suggestion.exe ?? '')}` : 'Update Schedule'}</Button>
               <Button size="sm" variant="plain" onclick={dismissSuggestion}>Not Now</Button>
             </div>
           </div>
@@ -498,6 +541,14 @@
           <ListRow title="GPU Limit" icon="gpu" iconTint="accent" chevron={false}>
             {#snippet accessory()}<NumStep label="GPU busy threshold" value={cfg!.rules.gpu_busy_pct} min={0} max={95} step={5} format={(v) => (v ? `${v}%` : 'Off')} onchange={(v) => save((c) => (c.rules.gpu_busy_pct = v), 600)} />{/snippet}
           </ListRow>
+          <ListRow title="Only When Profitable" subtitle={pf?.enabled ? `Pauses when net drops below ${money(pf.min_usd_day)}/day` : 'Pause when power costs more than it earns'} icon="coin" iconTint="good" chevron={false}>
+            {#snippet accessory()}<Switch checked={!!pf?.enabled} label="Only when profitable" onchange={(v) => save((c) => (c.rules.profit_floor = { enabled: v, min_usd_day: c.rules.profit_floor?.min_usd_day ?? 0 }))} />{/snippet}
+          </ListRow>
+          {#if pf?.enabled}
+            <ListRow title="Minimum Net" subtitle={netNowText} icon="chart" iconTint="neutral" chevron={false}>
+              {#snippet accessory()}<NumStep label="Minimum net per day" value={pf.min_usd_day} min={0} max={5} step={0.05} format={(v) => (v ? `${money(v)}/day` : 'Break-even')} onchange={(v) => save((c) => (c.rules.profit_floor = { enabled: true, min_usd_day: v }), 600)} />{/snippet}
+            </ListRow>
+          {/if}
           <ListRow title="Resume Delay" icon="history" iconTint="neutral" chevron={false}>
             {#snippet accessory()}<NumStep label="Resume delay" value={cfg!.rules.resume_delay_seconds} min={0} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.rules.resume_delay_seconds = v), 600)} />{/snippet}
           </ListRow>
@@ -589,7 +640,7 @@
             {#snippet accessory()}<NumStep label="Extra watts" value={cfg!.extra_watts} min={0} max={200} step={5} format={(v) => `${v} W`} onchange={(v) => save((c) => (c.extra_watts = v), 700)} />{/snippet}
           </ListRow>
           {#if ocOn}
-            <ListRow title="GPU Power Limit" subtitle={powerEst ? `~${powerEst.w} W · ${money(powerEst.day)}/day in power` : `Board default ${GPU_PL.max} W`} icon="gpu" iconTint="accent" chevron={false}>
+            <ListRow title="GPU Power Limit" subtitle={powerEst ? `~${powerEst.w} W · ${money(powerEst.day)}/day` : `Board default ${GPU_PL.max} W`} icon="gpu" iconTint="accent" chevron={false}>
               {#snippet accessory()}<NumStep label="GPU power limit" value={plW} min={GPU_PL.min} max={GPU_PL.max} step={GPU_PL.step} format={(v) => (v >= GPU_PL.max ? 'Default' : `${v} W`)} onchange={(v) => setPowerLimit(v, 700)} />{/snippet}
             </ListRow>
             <ListRow title="Clocks & Memory" value={clocksSet ? 'Custom' : 'Default'} icon="gauge" iconTint="neutral" to="miner/config/thermal" params={{ section: 'gpu' }} />
@@ -612,11 +663,10 @@
                 title={coinName(id)}
                 subtitle={joinMeta(hostOf(c.pool), deviceOf(id).toUpperCase())}
                 value={!c.wallet ? 'No Wallet' : c.enabled ? 'On' : 'Off'}
-                icon="coin"
-                iconColor={coinColor(id)}
                 chevron
                 onclick={() => openCoin(id)}
               >
+                {#snippet leading()}<CoinBadge {id} symbol={coinSym(id)} off={!c.wallet || !c.enabled} size={30} />{/snippet}
                 <span hidden data-coin={id}></span>
               </ListRow>
             </ContextMenu>
@@ -888,6 +938,12 @@
     font-size: var(--fs-subhead);
     color: var(--label-2);
     line-height: 1.35;
+  }
+  .scost {
+    margin: 2px 0 0;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
   }
   .sacts {
     display: flex;

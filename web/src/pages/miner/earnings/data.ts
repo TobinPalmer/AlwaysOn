@@ -132,7 +132,7 @@ const nextDay = (day: number) => {
  * When the history carries `earned` (pool balance+paid per coin), the day's gross is the pool-credited
  * delta at today's price instead of the estimate.
  */
-export function dailyBars(h: MinerHistory, days: number, prices: Record<string, number | null | undefined>, kwh: number): DayBar[] {
+export function dailyBars(h: MinerHistory, days: number, prices: Record<string, number | null | undefined>, kwh: number, todayUsd?: number | null): DayBar[] {
   const today = midnight(Date.now());
   const first = (() => {
     const d = new Date(today);
@@ -174,9 +174,29 @@ export function dailyBars(h: MinerHistory, days: number, prices: Record<string, 
       if (cur) prev = { ...(prev ?? {}), ...cur };
     }
   }
+  // today's bar is seeded from the agent's own "earned today" (the hero's Today figure), so the two
+  // never disagree: net = today_usd − the power used so far
+  const t = map.get(today);
+  if (t && todayUsd != null && todayUsd > 0) {
+    t.gross = todayUsd;
+    t.source = 'pool';
+    t.empty = false;
+  }
   const out = [...map.values()];
   for (const b of out) b.net = b.gross - b.power;
   return out;
+}
+
+/**
+ * Money axis labels shared by every earnings chart: "$0" (never "$0.0"), whole dollars once the axis
+ * reaches $100 or the step is ≥ $1, else one decimal.
+ */
+export function moneyAxis(v: number, max = v): string {
+  const a = Math.abs(v);
+  const sign = v < 0 ? '−' : '';
+  if (a < 1e-9) return '$0';
+  if (max >= 10 || a >= 10) return `${sign}$${Math.round(a)}`;
+  return `${sign}$${a.toFixed(1).replace(/\.0$/, '')}`;
 }
 
 // ------------------------------------------------------------------------------------ all time
@@ -235,6 +255,16 @@ export function cumulative(coins: MinerEarningsCoin[], n = 72): Cumulative {
     return cv.v[cv.v.length - 1];
   };
   return { values: times.map((x) => curves.reduce((s, cv) => s + at(cv, x), 0)), times, since };
+}
+
+/**
+ * The one lifetime figure the page shows (Lifetime tile and All Time › Total Earned): pool payouts +
+ * unpaid balance, valued at today's prices — the end of the cumulative curve. Falls back to the
+ * status's own lifetime figure until the pool report has loaded.
+ */
+export function lifetimeUsd(coins: MinerEarningsCoin[] | null | undefined, fallback: number | null | undefined): number | null {
+  const v = coins?.length ? cumulative(coins, 2).values : [];
+  return v.length ? v[v.length - 1] : (fallback ?? null);
 }
 
 // ------------------------------------------------------------------------------------ CSV

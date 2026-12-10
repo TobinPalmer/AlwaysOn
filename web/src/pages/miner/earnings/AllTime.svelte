@@ -11,7 +11,7 @@
   import { dayDate, duration, money } from '$lib/core/format';
   import type { MinerEarningsReport, MinerStatus } from '$lib/types/miner';
   import { coinAmt, coinColor } from '../shared';
-  import { cumulative, sumText } from './data';
+  import { cumulative, lifetimeUsd, moneyAxis, sumText } from './data';
   import LegacySheet from './LegacySheet.svelte';
 
   interface Props {
@@ -21,7 +21,9 @@
   let { st, rep }: Props = $props();
 
   const cum = $derived(rep ? cumulative(rep.coins) : null);
-  const total = $derived(cum?.values.length ? cum.values[cum.values.length - 1] : (st?.earnings.lifetime_usd ?? null));
+  // same function as the Earnings › Lifetime tile, so the page shows one lifetime figure
+  const total = $derived(lifetimeUsd(rep?.coins, st?.earnings.lifetime_usd));
+  const axMax = $derived(cum?.values.length ? Math.max(...cum.values) : 0);
   const legacy = $derived(st?.legacy);
   const mined = $derived(
     (rep?.coins ?? [])
@@ -54,9 +56,10 @@
     <div class="cbody">
       <span class="k">Total Earned</span>
       <div class="tv num">{#if total != null}{money(total)}{:else}<Skeleton w="120px" h="30px" delay={0} />{/if}</div>
+      <span class="tsub">Payouts + unpaid balance, at today’s prices</span>
       {#if cum && curve}
         <div class="chart">
-          <AreaChart series={[{ values: cum.values, color: lineColor, label: 'Earned' }]} height={150} format={(v) => (v >= 100 ? `$${Math.round(v)}` : `$${v.toFixed(v < 10 ? 1 : 0)}`)} {xLabel} label="Cumulative earnings" />
+          <AreaChart series={[{ values: cum.values, color: lineColor, label: 'Earned' }]} height={150} format={(v) => moneyAxis(v, axMax)} {xLabel} label="Cumulative earnings" />
         </div>
       {:else if !rep}
         <div class="chart"><Skeleton h="150px" r="10px" delay={0} /></div>
@@ -66,9 +69,9 @@
 
   <ListGroup header="Lifetime">
     <ListRow title="Time Mining" value={st ? duration(st.total_mining_seconds) : '–'} icon="clock" iconTint="good" chevron={false} />
-    <ListRow title="Lifetime Earnings" subtitle="At today's prices" value={money(st?.earnings.lifetime_usd)} icon="coin" iconTint="good" chevron={false} />
+    <ListRow title="Lifetime Earnings" subtitle="Payouts + unpaid, at today’s prices" value={money(total)} icon="coin" iconTint="good" chevron={false} />
     {#each mined as m (m.c.id)}
-      <ListRow title="Mined {m.c.name}" subtitle={m.usd != null ? money(m.usd) : undefined} value={coinAmt(m.amt, m.c.symbol)} icon="pickaxe" iconTint="warn" chevron={false} />
+      <ListRow title="Mined {m.c.name}" subtitle={m.usd != null ? `${money(m.usd)} at today’s price` : undefined} value={coinAmt(m.amt, m.c.symbol)} icon="pickaxe" iconTint="warn" chevron={false} />
     {/each}
     {#if payouts.length}
       <ListRow title="Payouts" subtitle={paidText} value={`${payouts.length}`} icon="arrow-down" iconTint="cool" chevron={false} />
@@ -112,6 +115,11 @@
     color: var(--label);
     line-height: 1.15;
     min-height: 34px;
+  }
+  .tsub {
+    display: block;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
   .chart {
     margin-top: var(--sp-3);

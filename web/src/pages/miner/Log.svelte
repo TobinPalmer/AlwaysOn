@@ -217,7 +217,13 @@
   const items = $derived<LogItem<Row>[]>(stable(query ? shown.map((r) => ({ t: 'line', r })) : foldJobs(shown)));
   const problemCount = $derived(rows.filter((r) => isProblem(r) && (coinFilter === 'all' || r.coin === coinFilter)).length);
   const filtering = $derived(coinFilter !== 'all' || prefs.logErrorsOnly || !!query);
-  const showCoin = $derived(coinOptions.length > 2 && coinFilter === 'all');
+  // the coin column only earns its ~4 mono columns when lines from two or more coins are interleaved
+  // in what's on screen; a single-coin stream gives that width back to the message
+  const showCoin = $derived.by(() => {
+    if (coinFilter !== 'all' || shown.length < 2) return false;
+    const c0 = shown[0].coin;
+    return shown.some((r) => r.coin !== c0);
+  });
 
   const externalOnly = $derived(!!st.value && st.value.coins.some((c) => c.external) && !rows.length);
   const unsupported = $derived(caps.known && !caps.has('miner'));
@@ -549,9 +555,11 @@
                 <button class="runbtn" aria-expanded={open} onclick={() => toggleRun(it.key)} title="{logTimeFull(first.ts)} – {logTimeFull(last.ts)}">
                   <span class="ts num">{logClock(first.ts)}</span>
                   {#if showCoin}<span class="coin" style="color:{coinColor(first.coin)}">{first.coin.toUpperCase()}</span>{/if}
+                  <!-- the run's text starts on the message column (like every line); the disclosure
+                       chevron trails it -->
                   <span class="runlbl">
-                    <span class="chev" class:open><Icon name="chevron-right" size={9} stroke={3} /></span>
                     <span class="runtxt">{joinMeta(`${it.rows.length} new jobs`, it.host && `from ${it.host}`)}</span>
+                    <span class="chev" class:open><Icon name="chevron-right" size={9} stroke={3} /></span>
                   </span>
                 </button>
                 {#if open}
@@ -911,6 +919,7 @@
     color: var(--label-2);
   }
   .runtxt {
+    flex: 0 1 auto;
     min-width: 0;
     overflow-wrap: anywhere;
   }

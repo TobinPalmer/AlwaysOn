@@ -65,10 +65,11 @@ export function unitScale(unit: string | undefined): number {
 }
 
 /** "28.4" for 28.4e6 H/s in MH/s; adaptive decimals. */
+/** One precision rule for every on-screen hashrate (hero orb, device tiles, coin rows), so a stat has one value. */
+export const hashFmt = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2));
 export function hashNum(hs: number | null | undefined, unit: string): string {
   if (hs == null) return '–';
-  const v = hs / unitScale(unit);
-  return v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return hashFmt(hs / unitScale(unit));
 }
 export const hashText = (hs: number | null | undefined, unit: string) => (hs == null ? '–' : `${hashNum(hs, unit)} ${unit}`);
 
@@ -321,6 +322,7 @@ export function deviceAlgo(c: MinerCoin): string {
 /** Glyph for why the rules hold the miner. */
 export function holdIcon(reason: string | null | undefined): import('$lib/ui/icons').IconName {
   const r = (reason ?? '').toLowerCase();
+  if (/profit/.test(r)) return 'coin';
   if (/game|\.exe|app|running/.test(r)) return 'gamepad';
   if (/battery|power|ac\b|plugged/.test(r)) return 'battery';
   if (/idle|using|active|input/.test(r)) return 'user';
@@ -331,6 +333,7 @@ export function holdIcon(reason: string | null | undefined): import('$lib/ui/ico
 /** "Paused while eldenring.exe runs" from the agent's hold reason. */
 export function holdText(reason: string | null | undefined): string {
   if (!reason) return 'Paused by your mining rules';
+  if (/profit/i.test(reason)) return 'Paused while mining loses money';
   const exe = reason.match(/([\w.-]+\.exe)/i)?.[1];
   if (exe) return `Paused while ${exe} runs`;
   const r = reason.toLowerCase();

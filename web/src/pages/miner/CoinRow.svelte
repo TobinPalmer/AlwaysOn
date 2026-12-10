@@ -13,7 +13,9 @@
   import { rubber } from '$lib/core/motion';
   import { money } from '$lib/core/format';
   import type { MinerCoin } from '$lib/types/miner';
-  import { STATE_LABEL, stateTone, coinColor, dailyOf, deviceAlgo } from './shared';
+  import { STATE_LABEL, stateTone, dailyOf, deviceAlgo, hashFmt, hashNum, unitScale } from './shared';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import CoinBadge from './CoinBadge.svelte';
 
   interface Props {
     c: MinerCoin;
@@ -112,6 +114,7 @@
   const active = $derived(c.running || c.desired || c.state === 'starting');
   const daily = $derived(dailyOf(c));
   // only a coin that's actually hashing "earns" — an idle one shows what it could make, dimmer
+  const hUnit = $derived(c.display_unit ?? (c.device === 'gpu' ? 'MH/s' : 'kH/s'));
   const earning = $derived(c.state === 'mining' || (c.running && (c.hashrate ?? 0) > 0));
   const sub = $derived(
     !c.enabled
@@ -165,7 +168,7 @@
         class="front"
         role="button"
         tabindex="0"
-        aria-label="{c.name}, {sub}{c.hashrate_text ? `, ${c.hashrate_text}` : ''}. Swipe left or press arrow left for actions."
+        aria-label="{c.name}, {sub}{c.hashrate ? `, ${hashNum(c.hashrate, hUnit)} ${hUnit}` : ''}. Swipe left or press arrow left for actions."
         onpointerdown={down}
         onpointermove={move}
         onpointerup={up}
@@ -173,15 +176,17 @@
         onclick={click}
         onkeydown={key}
       >
-        <span class="sym-chip" class:off={!ready} style="--c:{coinColor(c.id)}">{c.symbol}</span>
+        <CoinBadge id={c.id} symbol={c.symbol} off={!ready} />
         <span class="main">
           <span class="text">
             <span class="name">{c.name}</span>
             <span class="sub num" class:earn={earning && daily != null}>{sub}</span>
           </span>
           <span class="val">
-            {#if c.hashrate_text}
-              <span class="hr num">{c.hashrate_text}</span>
+            {#if c.hashrate != null && c.hashrate > 0}
+              <!-- formatted from the number (not the agent's hashrate_text) exactly like the hero orb and
+                   the GPU tile, so the same stat never shows three values -->
+              <span class="hr num"><NumberRoll value={c.hashrate / unitScale(hUnit)} format={hashFmt} label="Hashrate" /> {hUnit}</span>
               {#if c.state === 'mining'}<span class="live-dot" aria-hidden="true"></span>{/if}
             {:else if c.state !== 'stopped'}
               <Badge tone={stateTone(c.state)} live={c.state === 'starting'}>{STATE_LABEL[c.state]}</Badge>
@@ -311,23 +316,6 @@
   .more:focus-visible .more-ic {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  .sym-chip {
-    flex: none;
-    width: 34px;
-    height: 34px;
-    border-radius: 10px;
-    display: grid;
-    place-items: center;
-    font-size: 0.75rem;
-    font-weight: var(--w-bold);
-    letter-spacing: -0.01em;
-    color: var(--c);
-    background: color-mix(in srgb, var(--c) 16%, transparent);
-  }
-  .sym-chip.off {
-    color: var(--label-3);
-    background: var(--fill-2);
   }
   .main {
     position: relative;

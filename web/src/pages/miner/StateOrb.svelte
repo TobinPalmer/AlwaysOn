@@ -13,7 +13,7 @@
   import type { MinerState } from '$lib/types/miner';
   import { clock } from '$lib/core/format';
   import { settings } from '$lib/core/settings.svelte.js';
-  import { stateTone, toneVar, STATE_LABEL } from './shared';
+  import { stateTone, toneVar, STATE_LABEL, hashFmt } from './shared';
 
   interface Props {
     state: MinerState;
@@ -139,7 +139,7 @@
   class:still={!animate}
   style="--c:{color}; --size:{size}px"
   role="img"
-  aria-label="Miner {STATE_LABEL[st]}{st === 'mining' && value != null ? `, ${value.toFixed(1)} ${unit}` : ''}"
+  aria-label="Miner {STATE_LABEL[st]}{st === 'mining' && value != null ? `, ${hashFmt(value)} ${unit}` : ''}"
 >
   <div class="pulse" bind:this={pulseEl} aria-hidden="true"></div>
   {#key color}
@@ -162,7 +162,7 @@
     {#key mode + (mode === 'icon' ? st + caption : '')}
       <div class="face" in:scale={{ start: 0.86, duration: animate ? 320 : 0, opacity: 0 }} out:fade={{ duration: animate ? 140 : 0 }}>
         {#if mode === 'hash'}
-          <NumberRoll {value} format={(n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1))} class="metric big" label="Hashrate" />
+          <NumberRoll {value} format={hashFmt} class="metric big" label="Hashrate" />
           <span class="unit">{unit}</span>
         {:else if mode === 'count'}
           <span class="metric big count">{clock(left / 1000)}</span>

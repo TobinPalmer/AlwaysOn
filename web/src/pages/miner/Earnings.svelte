@@ -37,6 +37,7 @@
   import { enablePush, syncPush } from '../core/settings/push';
   import {
     dailyBars,
+    lifetimeUsd,
     dailyCsv,
     explorerOf,
     fileStamp,
@@ -172,9 +173,11 @@
   const netDay = $derived(E && powerDay != null ? E.daily_usd_estimate - powerDay : null);
   const barsFor = (r: Range) => {
     const h = hist[r];
-    return h ? dailyBars(h, r === '7d' ? 7 : 30, priceMap, kwh) : null;
+    return h ? dailyBars(h, r === '7d' ? 7 : 30, priceMap, kwh, E?.today_usd) : null;
   };
   const bars = $derived(barsFor(range));
+  // one lifetime figure for the tile and All Time › Total Earned (end of the cumulative curve)
+  const lifetime = $derived(lifetimeUsd(rep?.coins, E?.lifetime_usd));
 
   // configured coins first, then by total value
   const coins = $derived(
@@ -326,7 +329,7 @@
         toast.error(histErr ?? "Couldn't load history");
         return;
       }
-      const b = dailyBars(h, 30, priceMap, kwh);
+      const b = dailyBars(h, 30, priceMap, kwh, E?.today_usd);
       const r = await shareFile(dailyCsv(b), `alwayson-daily-earnings-${fileStamp()}.csv`);
       if (r !== 'cancelled') {
         haptic('success');
@@ -439,7 +442,11 @@
               <b class="num" class:neg={(netDay ?? 0) < 0} class:pos={(netDay ?? 0) > 0}>{money(netDay)}<small>/day</small></b>
               <span class="cap">projected, net</span>
             </div>
-            <div class="tile"><span class="k">Lifetime</span><b class="num">{money(E.lifetime_usd)}</b></div>
+            <div class="tile" title="Pool payouts plus the unpaid balance, valued at today's prices">
+              <span class="k">Lifetime</span>
+              <b class="num">{money(lifetime)}</b>
+              <span class="cap">at today’s prices</span>
+            </div>
           {:else}
             {#each ['Unpaid', 'Now', 'Lifetime'] as k (k)}
               <div class="tile"><span class="k">{k}</span><Skeleton w="64px" h="20px" delay={0} /></div>
@@ -606,7 +613,7 @@
                 {/if}
                 <div class="grid num">
                   <div><span class="k">Paid</span><b>{coinAmt(a.paid)}</b><span class="dim">{c.paid_usd != null ? money(c.paid_usd) : priceMap[c.id] != null ? `≈ ${money(a.paid * (priceMap[c.id] as number))}` : '–'}</span></div>
-                  <div><span class="k">All Time</span><b>{coinAmt(a.total)}</b><span class="dim">{c.total_usd != null ? money(c.total_usd) : priceMap[c.id] != null ? `≈ ${money(a.total * (priceMap[c.id] as number))}` : '–'}</span></div>
+                  <div><span class="k">All Time</span><b>{coinAmt(a.total)}</b><span class="dim">{c.total_usd != null ? `${money(c.total_usd)} today` : priceMap[c.id] != null ? `≈ ${money(a.total * (priceMap[c.id] as number))} today` : '–'}</span></div>
                   {#if a.hashrate != null || localHash(c.id) != null}
                     <div><span class="k">Pool Sees</span><b>{autoHash(a.hashrate)}</b><span class="dim">{localHash(c.id) != null ? `local ${autoHash(localHash(c.id))}` : 'not mining here now'}</span></div>
                   {:else}

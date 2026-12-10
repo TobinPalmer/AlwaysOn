@@ -50,7 +50,9 @@ export const installed = {
 };
 
 /** "eldenring.exe" → "Eldenring" */
-export const prettyExe = (exe: string) => exe.replace(/\.exe$/i, '').replace(/^./, (ch) => ch.toUpperCase());
+// common non-game apps the schedule suggestion can name (the installed list is games only)
+const KNOWN: Record<string, string> = { 'ms-teams.exe': 'Microsoft Teams', 'teams.exe': 'Microsoft Teams', 'zoom.exe': 'Zoom', 'discord.exe': 'Discord', 'obs64.exe': 'OBS Studio', 'resolve.exe': 'DaVinci Resolve', 'premiere pro.exe': 'Premiere Pro', 'blender.exe': 'Blender' };
+export const prettyExe = (exe: string) => KNOWN[exe.toLowerCase()] ?? exe.replace(/\.exe$/i, '').replace(/^./, (ch) => ch.toUpperCase());
 export const appOf = (exe: string): InstalledApp | undefined => byExe[exe.toLowerCase()];
 /** Friendly name: installed-app name ("ELDEN RING") or the prettified exe. */
 export const appName = (exe: string) => appOf(exe)?.name ?? prettyExe(exe);

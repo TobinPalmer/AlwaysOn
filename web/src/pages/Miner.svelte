@@ -33,6 +33,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { topic, on } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
@@ -56,7 +57,7 @@
   import ExplainMiner from './miner/ExplainMiner.svelte';
   import { runLogDoctor, doctorHeadline, doctorLine, localDiagnosis } from './miner/doctor';
   import { prefs, CHART_RANGES, type ChartRange } from './miner/prefs.svelte.js';
-  import { classify, KIND_COLOR, logTime } from './miner/log';
+  import { classify, KIND_COLOR, logTime, NEW_JOB } from './miner/log';
   import { loadInstalled, appName, appIcon } from './miner/apps.svelte.js';
   import { minerCfg, setPowerLimit, GPU_PL } from './miner/configStore.svelte.js';
   import {
@@ -70,7 +71,7 @@
     ANOMALY_TONE,
     coinColor,
     coinAmt,
-    hashNum,
+    hashFmt,
     joinMeta,
     hmText,
     holdIcon,
@@ -202,6 +203,31 @@
     const on = chart.values.filter((v) => v > 0);
     if (!on.length) return { avg: 0, peak: 0, low: 0, up: 0 };
     return { avg: on.reduce((a, b) => a + b, 0) / on.length, peak: Math.max(...on), low: Math.min(...on), up: on.length / chart.values.length };
+  });
+  // not mining: where the chart stops being "now". The agent has no state-since timestamp, so it's
+  // the start of the trailing run of empty samples (or the last sample, if history hasn't caught up
+  // yet); HashChart hatches from there to Now with the caption, e.g. "On hold since 2:14 PM".
+  const stopTail = $derived.by<{ t: number; label: string; tone?: string } | null>(() => {
+    if (!m || m.state === 'mining' || !chart || chart.values.length < 2) return null;
+    const v = chart.values;
+    let i = v.length;
+    while (i > 0 && v[i - 1] <= 0) i--;
+    const t = i < v.length ? chart.times[i] : chart.times[v.length - 1];
+    const at = timeOfDay(t);
+    const isHeld = held && (m.state === 'paused' || m.state === 'stopped');
+    const label = isHeld
+      ? `On hold since ${at}`
+      : m.state === 'failed'
+        ? `Crashing since ${at}`
+        : m.state === 'starting'
+          ? `Off since ${at} · starting now`
+          : m.state === 'paused'
+            ? `Paused ${at}`
+            : m.state === 'cooling'
+              ? `Cooling since ${at}`
+              : `Stopped ${at}`;
+    // amber like the drop bands for an app hold, red for the crash loop, grey otherwise
+    return { t, label, tone: isHeld || m.state === 'cooling' ? 'var(--warn)' : m.state === 'failed' ? 'var(--bad)' : undefined };
   });
   const SCOPE: Record<ChartRange, string> = { live: 'this session', '1h': 'this hour', '24h': 'in 24 h', '7d': 'this week', '30d': 'in 30 days' };
   const dropMeta = $derived(chart && chart.anomalies.length ? `${chart.anomalies.length} drop${chart.anomalies.length > 1 ? 's' : ''} ${SCOPE[prefs.range]}` : undefined);
@@ -565,7 +591,7 @@
     const items: MenuItem[] = [];
     if (held && !overriding && s !== 'mining') items.push(...anywayItems);
     if (overriding) items.push({ label: 'Follow Rules Again', icon: 'shield', run: () => mineAnyway(0) });
-    if ((s === 'mining' || s === 'paused' || s === 'retrying' || s === 'failed') && !coin.external && !(held && s !== 'mining')) items.push({ label: 'Restart', icon: 'restart', run: () => restart() });
+    if ((s === 'mining' || s === 'paused' || s === 'retrying' || s === 'failed') && !coin.external && !(held && s !== 'mining')) items.push({ label: s === 'failed' ? 'Restart Without Changes' : 'Restart', icon: 'restart', run: () => (s === 'failed' ? control('start').catch(() => {}) : restart()) });
     items.push({ label: 'Switch Coin…', icon: 'coin', run: () => (chooseOpen = true) });
     if (s === 'mining' && aiOn) items.push({ label: 'Optimize…', icon: 'wand', run: () => nav.push('miner/optimize') });
     if (coin.pool_url) items.push({ label: 'Copy Pool URL', icon: 'copy', run: () => copy(coin!.pool_url, 'Pool URL') });
@@ -622,6 +648,11 @@
   const failKey = $derived(m?.state === 'failed' ? (coin?.error ?? 'failed') : null);
   let doc = $state<{ key: string; text: string; actions: ProposedAction[]; busy: boolean; err: string | null; local: string | null } | null>(null);
   let docStatus = $state({});
+  // crash times from the same log read (supervisor "exited with code" lines) → red ticks on the chart
+  let crashTs = $state<number[]>([]);
+  $effect(() => {
+    if (!failKey) crashTs = [];
+  });
   let showRaw = $state(false);
   $effect(() => {
     const key = failKey;
@@ -642,6 +673,7 @@
       try {
         const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: 150, ...(cid ? { coin: cid } : {}) }, signal: ac.signal });
         lines = r.lines.map(doctorLine);
+        crashTs = r.lines.filter((l) => /exited with code/i.test(l.line)).map((l) => l.ts);
         const x = cur();
         if (x) x.local = localDiagnosis(err0, lines) ?? x.local;
       } catch {
@@ -750,7 +782,7 @@
     if (!m || !coin) return '';
     if (m.state === 'mining') return joinMeta(coin.pool, latency != null ? `${latency} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null);
     // held: the rule's end condition ("Resumes when ELDEN RING closes"); the orb already says On Hold
-    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Paused for ${holdApp} · resumes when it closes` : holdLine;
+    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Paused for ${holdApp}` : holdLine;
     if (m.state === 'stopped') return coin.wallet_configured ? `Ready to mine ${coin.name} on ${coin.device === 'gpu' ? (m.gpu.name ?? 'the GPU') : 'the CPU'}` : `Add a wallet to start mining`;
     if (m.state === 'paused') return 'Process kept alive — resumes instantly';
     if (m.state === 'starting' || m.state === 'failed') return '';
@@ -764,7 +796,7 @@
     const cs = (m?.coins ?? []).filter((c) => c.device === dev && c.running && (c.hashrate ?? 0) > 0);
     if (!cs.length || m?.state !== 'mining') return null;
     const u = cs[0].display_unit ?? (dev === 'gpu' ? 'MH/s' : 'kH/s');
-    return { v: hashNum(cs.reduce((s, c) => s + (c.hashrate ?? 0), 0), u), unit: u, names: cs.map((c) => c.symbol).join(' + ') };
+    return { v: cs.reduce((s, c) => s + (c.hashrate ?? 0), 0) / unitScale(u), unit: u, names: cs.map((c) => c.symbol).join(' + ') };
   }
   const gpuHash = $derived(deviceHash('gpu'));
   const cpuHash = $derived(deviceHash('cpu'));
@@ -913,11 +945,15 @@
               {/if}
             </div>
           {:else if subline}
-            <p class="subline" class:held-line={held && m.state !== 'mining'}>
-              {subline}{#if held && !overriding && m.state !== 'mining'}<span class="nw"
+            <p class="subline" class:held-line={held && m.state !== 'mining'}>{subline}</p>
+            {#if held && !overriding && m.state !== 'mining'}
+              <!-- the rule's end condition as a footnote under the headline, so neither wraps mid-phrase -->
+              <p class="held-foot">
+                {holdApp ? 'Resumes when it closes' : /profit/i.test(m?.rules.hold_reason ?? '') ? 'Resumes when it pays again' : 'Resumes when your rules allow'}<span class="nw"
                   >{' · '}<button class="link" onclick={() => nav.push('miner/config', { section: 'rules' })}>Rules<Icon name="chevron-right" size={12} /></button></span
-                >{/if}
-            </p>
+                >
+              </p>
+            {/if}
           {/if}
           {#if m.state === 'starting'}
             <div class="stepper-wrap"><Stepper {step} pool={coin.pool} {elapsed} onlog={() => nav.push('miner/log')} /></div>
@@ -988,7 +1024,8 @@
               <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={stopMining}>Stop Mining</Button>
             {:else if m.state === 'failed'}
               <!-- the main button never changes identity under the thumb: "Diagnosing…" (disabled) until the
-                   Doctor finishes, then its fix (or Restart). Restart stays reachable below the whole time. -->
+                   Doctor finishes, then its fix (or Restart). While it reads, "Restart Without Changes" lives in
+               the ••• menu so the hero has one obvious action; it joins the hero once the fix lands. -->
               {#if docFix}
                 <Button size="lg" icon="wand" full loading={fixBusy} onclick={() => applyFix(docFix!)}>{docFix.title}</Button>
               {:else if doc?.busy}
@@ -1006,7 +1043,7 @@
             </ContextMenu>
           </div>
 
-          {#if m.state === 'failed' && (docFix || doc?.busy)}
+          {#if m.state === 'failed' && docFix && !doc?.busy}
             <div class="secondary">
               <Button variant="plain" icon="restart" loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Without Changes</Button>
             </div>
@@ -1080,16 +1117,28 @@
             <div class:dim={notMining}><span class="k">Average</span><span class="v">{live && notMining ? '—' : fmtH(stats.avg)}</span></div>
             <div class:dim={notMining}><span class="k">Peak</span><span class="v">{live && notMining ? '—' : fmtH(stats.peak)}</span></div>
             <div class:dim={notMining}><span class="k">Low</span><span class="v">{live && notMining ? '—' : fmtH(stats.low)}</span></div>
-            {#if m && notMining && m.state !== 'failed'}
-              <div><span class="k">Now</span><span class="v off" aria-label="No live hashrate">—</span></div>
+            {#if m && m.state === 'failed' && coin}
+              <!-- the 4th stat tells the failure, not a stale "Mining 100%" next to "crashed 5 times" -->
+              <div><span class="k">Crashed</span><span class="v bad">{coin.restarts}×</span></div>
+            {:else if m && notMining}
+              <div class="dim"><span class="k">Now</span><span class="v off" aria-label="No live hashrate">—</span></div>
             {:else}
               <div><span class="k">Mining</span><span class="v">{Math.round(stats.up * 100)}%</span></div>
             {/if}
           </div>
         {/if}
         {#if chart && chart.values.length > 2}
-          <div class="chart" class:loading={histLoading} class:dim={notMining && prefs.range === 'live'}>
-            <HashChart values={chart.values} times={chart.times} {unit} bands={freshRun ? [] : bands} height={172} onband={(_, i) => openDrop(chart!.anomalies[i], chart!.points, chart!.stepS)} />
+          <div class="chart" class:loading={histLoading} class:dim={notMining && prefs.range === 'live'} class:stale={notMining && prefs.range !== 'live'}>
+            <HashChart
+              values={chart.values}
+              times={chart.times}
+              {unit}
+              bands={freshRun ? [] : bands}
+              height={172}
+              tail={prefs.range === 'live' ? null : stopTail}
+              marks={m?.state === 'failed' ? crashTs : []}
+              onband={(_, i) => openDrop(chart!.anomalies[i], chart!.points, chart!.stepS)}
+            />
           </div>
           {#if chart.anomalies.length && !freshRun}
             <div class="legend">
@@ -1151,7 +1200,7 @@
               {#if isStarting && coin.device === 'gpu'}
                 <span class="tv metric off" aria-label="Not yet">—</span>
               {:else if gpuHash}
-                <span class="tv metric">{gpuHash.v}<small>{gpuHash.unit}</small></span>
+                <span class="tv metric"><NumberRoll value={gpuHash.v} format={hashFmt} label="GPU hashrate" /><small>{gpuHash.unit}</small></span>
               {:else}
                 <span class="tv metric off">Idle</span>
               {/if}
@@ -1164,7 +1213,7 @@
               {#if isStarting && coin.device === 'cpu'}
                 <span class="tv metric off" aria-label="Not yet">—</span>
               {:else if cpuHash}
-                <span class="tv metric">{cpuHash.v}<small>{cpuHash.unit}</small></span>
+                <span class="tv metric"><NumberRoll value={cpuHash.v} format={hashFmt} label="CPU hashrate" /><small>{cpuHash.unit}</small></span>
               {:else}
                 <span class="tv metric off">Idle</span>
               {/if}
@@ -1186,12 +1235,12 @@
           <div class="earn3">
             <div>
               <span class="k">Per Week</span>
-              <span class="ev num" class:off={!est}>{est ? money(E.daily_usd_estimate * 7) : '—'}</span>
+              <span class="ev num" class:off={!est} class:neg={est && E.net_daily_usd < 0}>{est ? money(E.net_daily_usd * 7) : '—'}</span>
               <span class="cn">{est ? perCoins(7) : 'Not mining'}</span>
             </div>
             <div>
               <span class="k">Per Month</span>
-              <span class="ev num" class:off={!est}>{est ? money(E.daily_usd_estimate * 30) : '—'}</span>
+              <span class="ev num" class:off={!est} class:neg={est && E.net_daily_usd < 0}>{est ? money(E.net_daily_usd * 30) : '—'}</span>
               <span class="cn">{est ? perCoins(30) : 'Not mining'}</span>
             </div>
             <div>
@@ -1200,10 +1249,10 @@
               <span class="cn">{lifetimeCoins ?? duration(m.total_mining_seconds, 2)}</span>
             </div>
           </div>
+          <!-- Per Week / Per Month are net, like the Earnings page's "Now"; the footnote shows the gross
+               and the power cost it's net of, so there's only one monthly number on the card -->
           {#if est}<div class="netline num">
-            <span>Electricity <b class="neg">−{money(E.electricity_daily_usd)}</b>/day</span>
-            <span class="sp"></span>
-            <span>Net <b class:pos={E.net_daily_usd > 0} class:neg={E.net_daily_usd < 0}>{money(E.net_daily_usd)}</b>/day{' · '}{money(E.net_daily_usd * 30)}/mo</span>
+            <span>Net of electricity · gross <b>{money(E.daily_usd_estimate)}</b>/day − <b class="neg">{money(E.electricity_daily_usd)}</b> power</span>
           </div>{/if}
           {#if payout}
             <div class="payout">
@@ -1337,7 +1386,8 @@
             <div class="tail mono" aria-live="off">
               {#each tail as l (l.k)}
                 {@const kind = classify(l)}
-                <button class="tl" class:bad={kind === 'bad'} class:warn={kind === 'warn'} style="--k:{KIND_COLOR[kind]}" onclick={() => openLogAt(l)} aria-label="Open the log at {timeOfDay(l.ts)}: {l.line}">
+                <!-- "new job" chatter is greyed exactly like the full log, so noise never reads as signal -->
+                <button class="tl" class:bad={kind === 'bad'} class:warn={kind === 'warn'} style="--k:{kind === 'job' && NEW_JOB.test(l.line) ? 'var(--label-3)' : KIND_COLOR[kind]}" onclick={() => openLogAt(l)} aria-label="Open the log at {timeOfDay(l.ts)}: {l.line}">
                   <span class="tt">{logTime(l.ts)}</span><span class="tc">{l.coin}</span><span class="tx">{l.line}</span>
                 </button>
               {/each}
@@ -1461,6 +1511,23 @@
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
+    text-wrap: balance;
+  }
+  .held-foot {
+    margin: -6px 0 0;
+    text-align: center;
+    text-wrap: balance;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .held-foot .nw {
+    white-space: nowrap;
+  }
+  .held-foot .link {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    vertical-align: baseline;
   }
   .fail {
     display: flex;
@@ -1485,8 +1552,8 @@
     gap: 3px;
     min-height: 44px;
     margin: 0;
-    padding: 0;
-    align-self: flex-start;
+    padding: 0 8px;
+    align-self: center;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     color: var(--accent);
@@ -1568,15 +1635,6 @@
     text-wrap: balance;
   }
   .hint .nw,
-  .subline .nw {
-    white-space: nowrap;
-  }
-  .subline .link {
-    display: inline-flex;
-    align-items: center;
-    gap: 1px;
-    vertical-align: baseline;
-  }
   .hint .ovr {
     color: var(--label-2);
     font-weight: var(--w-semibold);
@@ -1756,6 +1814,11 @@
   :global([data-motion='reduce']) .doc-t.reading {
     animation: none;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .doc-t.reading {
+      animation: none;
+    }
+  }
   .hero-skel {
     display: flex;
     flex-direction: column;
@@ -1912,8 +1975,16 @@
   .hstats .v.off {
     color: var(--label-3);
   }
+  .hstats .v.bad {
+    color: var(--bad);
+  }
   .chart {
     transition: opacity 200ms;
+  }
+  /* not mining: the drawn hashrate is history, not the present — it recedes behind the
+     hatched "On hold since …" / "Stopped …" region that runs up to Now */
+  .chart.stale {
+    opacity: 0.55;
   }
   .chart.loading {
     opacity: 0.6;
@@ -2047,6 +2118,9 @@
   .ev.off {
     color: var(--label-3);
   }
+  .ev.neg {
+    color: var(--bad);
+  }
   .cn {
     font-size: var(--fs-caption1);
     color: var(--label-3);
@@ -2067,9 +2141,6 @@
   .netline b {
     font-weight: var(--w-semibold);
     color: var(--label);
-  }
-  .netline .pos {
-    color: var(--good);
   }
   .netline .neg {
     color: var(--bad);
@@ -2182,6 +2253,9 @@
     border-radius: 6px;
   }
   /* ----- log preview: sized to its lines (max 4) */
+  /* rows keep the 28 px mono rhythm; each one's tap target (opens the log at that line) is grown to
+     44 px by a transparent ::after hit-slop that reaches 8 px above and below — into the card
+     padding for the first/last rows */
   .tail {
     display: flex;
     flex-direction: column;
@@ -2192,6 +2266,8 @@
   .tl {
     all: unset;
     box-sizing: border-box;
+    position: relative;
+    isolation: isolate;
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -2200,17 +2276,31 @@
     min-height: 28px;
     padding: 2px 6px;
     margin: 0 -6px;
-    border-radius: 6px;
     animation: tl-in 380ms var(--ease-out);
+  }
+  .tl::after {
+    content: '';
+    position: absolute;
+    inset: -8px 0;
+  }
+  .tl::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 6px;
     transition: background-color 150ms;
   }
-  .tl.bad {
+  .tl.bad::before {
     background: color-mix(in oklch, var(--k) 10%, transparent);
   }
-  .tl:active {
+  .tl:active::before {
     background: var(--fill-2);
   }
   .tl:focus-visible {
+    outline: none;
+  }
+  .tl:focus-visible::before {
     outline: 2px solid var(--accent);
   }
   @keyframes tl-in {
@@ -2223,6 +2313,9 @@
     .tl {
       animation: none;
     }
+  }
+  :global([data-motion='reduce']) .tl {
+    animation: none;
   }
   .tc {
     flex: none;

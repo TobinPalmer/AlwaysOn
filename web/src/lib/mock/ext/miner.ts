@@ -49,7 +49,7 @@ export interface MinerGpuOc {
   core_lock_mhz: number | null;
   mem_offset_mhz: number | null;
 }
-const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc } = {
+const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc; rules: MinerConfig['rules'] & { profit_floor?: { enabled: boolean; min_usd_day: number } } } = {
   enabled: true,
   auto_switch: false,
   gpu_oc: { power_limit_w: null, core_lock_mhz: null, mem_offset_mhz: null },
@@ -65,7 +65,7 @@ const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc } = {
   },
   thermal: { enabled: true, gpu_reduce_c: 85, gpu_stop_c: 89, cpu_reduce_c: 88, cpu_stop_c: 95, sustain_seconds: 15, cooldown_seconds: 60, resume_margin_c: 5 },
   restart: { limit: 5, base_seconds: 10, max_seconds: 300, disconnect_seconds: 120, healthy_reset_seconds: 600 },
-  rules: { enabled: true, require_idle: false, idle_minutes: 10, require_ac_power: true, windows: [{ days: [], start: '07:30', end: '01:30' }], pause_processes: ['eldenring.exe', 'cs2.exe'], gpu_busy_pct: 40, resume_delay_seconds: 60 },
+  rules: { enabled: true, require_idle: false, idle_minutes: 10, require_ac_power: true, windows: [{ days: [], start: '07:30', end: '01:30' }], pause_processes: ['eldenring.exe', 'cs2.exe'], gpu_busy_pct: 40, resume_delay_seconds: 60, profit_floor: { enabled: false, min_usd_day: 0.25 } },
   electricity_usd_per_kwh: 0.16,
   extra_watts: 10,
   pool_refresh_seconds: 120,
@@ -162,6 +162,10 @@ const gpuTemp = () => round(S.gpuTemp - (1 - gpuPower()) * 40 + (scenario === 'c
 
 let scenario = '';
 let scenarioSeen = '';
+/** screenshot scenarios: when the miner stopped hashing before the page loaded (history goes flat from here) */
+let stopSince: number | null = null;
+/** projected net $/day used by the mock profit floor (3.42 gross − 128 W × 24 h × $0.16) */
+const MOCK_NET_DAY = 2.93;
 function readScenario() {
   const q = new URLSearchParams(location.hash.split('?')[1] ?? '').get('mock_miner') ?? '';
   if (!q || q === scenarioSeen) return;
@@ -172,21 +176,30 @@ function readScenario() {
     setMiner(true);
     desired.add('prl');
     Object.assign(p, { phase: 'starting', at: now() - 2300, frozen: true, startedAt: null });
+    stopSince = now() - 25 * 60e3; // stopped 25 min ago, started again just now
   } else if (q === 'external') {
     Object.assign(p, { external: true, phase: 'mining' });
   } else if (q === 'failed') {
     setMiner(false);
     Object.assign(p, { phase: 'failed', restarts: 5, frozen: true, error: 'BzMiner exited with code 1 — CUDA error 700: an illegal memory access was encountered (5 restarts in 10 min)' });
     crashLog();
+    stopSince = now() - 545e3; // the first CUDA 700 crash in crashLog() (≈ t0 + 20 s)
   } else if (q === 'cooling') {
     Object.assign(p, { phase: 'cooling', at: now(), frozen: true });
   } else if (q === 'retrying') {
     setMiner(false);
     Object.assign(p, { phase: 'retrying', restarts: 2, nextRetry: now() + 40e3, frozen: true, error: 'Pool connection lost: pearl.herominers.com:1190 timed out' });
+  } else if (q === 'unprofitable') {
+    // profit floor: a TOU peak rate makes power cost more than Pearl earns
+    setMiner(false);
+    config.rules.profit_floor = { enabled: true, min_usd_day: 0.25 };
+    Object.assign(p, { phase: 'paused', at: now() - 38 * 60e3, frozen: true });
+    stopSince = now() - 38 * 60e3;
   } else if (q === 'held') {
     // a rule holds: desired coins show `paused` with rules.hold_reason (docs/MINER.md)
     setMiner(false);
-    Object.assign(p, { phase: 'paused', at: now(), frozen: true });
+    Object.assign(p, { phase: 'paused', at: now() - 14 * 60e3, frozen: true });
+    stopSince = now() - 14 * 60e3; // ELDEN RING launched 14 min ago
   } else if (q === 'stopped') {
     setMiner(false);
     desired.clear();
@@ -339,11 +352,15 @@ function rulesState(): MinerStatus['rules'] {
       return a <= b ? mins >= a && mins < b : mins >= a || mins < b;
     });
   let hold: string | null = null;
+  // profit floor (backend gap `rules.profit_floor`): net at current prices − power at the current rate
+  const pf = config.rules.profit_floor;
   const overridden = (overrideUntil != null && overrideUntil > now()) || (overrideApp != null && scenario === 'held');
   if (overridden) hold = null;
   else if (scenario === 'held') hold = 'Game running: eldenring.exe';
+  else if (scenario === 'unprofitable') hold = 'Not profitable: net −$0.18/day at the peak rate (floor $0.25/day)';
   else if (r.enabled && !active) hold = `Outside mining hours (${r.windows.map((w) => `${w.start}–${w.end}`).join(', ')})`;
   else if (r.enabled && r.require_ac_power && !S.plugged) hold = 'On battery';
+  else if (r.enabled && pf?.enabled && MOCK_NET_DAY < pf.min_usd_day) hold = `Not profitable: net $${MOCK_NET_DAY.toFixed(2)}/day (floor $${pf.min_usd_day.toFixed(2)}/day)`;
   // `override_until_ms` / `override_until_app` aren't in the real API yet (backend gap: POST /miner/override {minutes?|until?:'app_exit'})
   return { enabled: r.enabled, allowed: !hold, hold_reason: hold, idle_s: 1260 + Math.round((now() - LOAD) / 1000), on_ac: S.plugged, schedule_active: active, override_until_ms: overridden && !overrideApp ? overrideUntil : null, override_until_app: overridden ? overrideApp : null } as MinerStatus['rules'];
 }
@@ -650,21 +667,38 @@ const EVENTS: Ev[] = [
   { a: LOAD - (11 * 24 + 6) * 3600e3, b: LOAD - (11 * 24 + 6) * 3600e3 + 30 * 60e3, k: 0.58, heat: 22 },
 ];
 
-function minedAt(ts: number): boolean {
-  if (ts >= SESSION0) return true;
-  if (ts >= OUTAGE0) return false;
+// Why mining was off at `ts` — for the history's proposed `hold` / `fg_app` point fields (backend gap):
+// `hold` = the rules' hold_reason during that bucket (the stop is already handled by a rule),
+// `fg_app` = the foreground app (so an unexplained stop can name the app to pause for).
+type Off = { hold?: string; fg?: string };
+function offAt(ts: number): Off | null {
+  if (ts >= SESSION0) return null;
+  if (ts >= OUTAGE0) return { hold: 'game running: eldenring.exe', fg: 'eldenring.exe' };
   const d = new Date(ts);
   const mins = d.getHours() * 60 + d.getMinutes();
-  if (!(mins >= 450 || mins < 90)) return false; // 07:30–01:30
+  if (!(mins >= 450 || mins < 90)) return { hold: 'outside mining schedule' }; // 07:30–01:30
   const dayKey = Math.floor((ts - d.getTimezoneOffset() * 60e3 - (mins < 90 ? 86400e3 : 0)) / 86400e3);
-  if (hr(dayKey * 3.1) < 0.09) return false; // laptop away all day
-  if (hr(dayKey) < 0.4 && mins >= 1200 && mins < 1350) return false; // evening gaming
-  if (hr(dayKey * 1.7) < 0.25 && mins >= 600 && mins < 690) return false; // video call
-  return true;
+  if (hr(dayKey * 3.1) < 0.09) return {}; // laptop away all day
+  // evening gaming: already handled by Pause For These Apps
+  if (hr(dayKey) < 0.4 && mins >= 1200 && mins < 1350) {
+    const exe = hr(dayKey * 5.7) < 0.6 ? 'eldenring.exe' : 'cs2.exe';
+    return { hold: `game running: ${exe}`, fg: exe };
+  }
+  // weekday video calls: the user stops mining by hand (fan noise) — no rule explains these
+  if (hr(dayKey * 1.7) < 0.42 && mins >= 600 && mins < 690) return { fg: 'ms-teams.exe' };
+  return null;
+}
+/** foreground app while mining carried on (Teams open on some days without stopping) */
+function fgWhileOn(ts: number): string | undefined {
+  const d = new Date(ts);
+  const mins = d.getHours() * 60 + d.getMinutes();
+  const dayKey = Math.floor((ts - d.getTimezoneOffset() * 60e3) / 86400e3);
+  return hr(dayKey * 2.3) < 0.12 && mins >= 600 && mins < 660 ? 'ms-teams.exe' : undefined;
 }
 
 function synth(ts: number, stepS: number): MinerHistoryPoint {
-  const on = minedAt(ts);
+  const off = offAt(ts);
+  const on = !off && !(stopSince != null && ts >= stopSince);
   const ev = EVENTS.find((e) => ts + stepS * 500 >= e.a && ts < e.b);
   // for coarse buckets, blend the event in proportionally
   let k = 1;
@@ -684,7 +718,11 @@ function synth(ts: number, stepS: number): MinerHistoryPoint {
   const power = on ? 128 * (0.92 + 0.08 * k) + (hr(ts / 33000) - 0.5) * 3 : 12;
   const est = (hash / 28.4e6) * 3.42;
   const shares = on ? Math.round(stepS * 0.175 * k * (0.7 + hr(ts / 7000) * 0.6)) : 0;
-  return { ts, hashrate: { prl: Math.round(hash) }, accepted: { prl: shares }, gpu_temp_c: round(gpu), cpu_temp_c: round(cpu), power_w: round(power), est_daily_usd: round(est, 2), net_daily_usd: round(est - (power * 24 * 0.16) / 1000, 2) };
+  const pt: MinerHistoryPoint & { hold?: string; fg_app?: string } = { ts, hashrate: { prl: Math.round(hash) }, accepted: { prl: shares }, gpu_temp_c: round(gpu), cpu_temp_c: round(cpu), power_w: round(power), est_daily_usd: round(est, 2), net_daily_usd: round(est - (power * 24 * 0.16) / 1000, 2) };
+  if (off?.hold) pt.hold = off.hold;
+  const fg = off?.fg ?? (on ? fgWhileOn(ts) : undefined);
+  if (fg) pt.fg_app = fg;
+  return pt;
 }
 
 function liveAt(ts: number, stepS: number): MinerHistoryPoint | null {
@@ -703,6 +741,7 @@ function liveAt(ts: number, stepS: number): MinerHistoryPoint | null {
 }
 
 function history(range: string): MinerHistory {
+  readScenario();
   const r = (range in STEP ? range : '1h') as MinerHistoryRange;
   const [spanH, stepS] = STEP[r];
   const to = now();
@@ -1069,10 +1108,11 @@ function crashLog() {
   crashed = true;
   const c = config.coins.prl;
   if (!c.extra_args.some((x) => x.startsWith('--oc_'))) c.extra_args = [...c.extra_args, '--oc_core_clock_offset', '150', '--oc_mem_clock_offset', '1500'];
-  const t0 = now() - 100e3;
+  // 3 crash cycles spread over the last ~9 min (the supervisor gives up after 5 in 10 min)
+  const t0 = now() - 565e3;
   pushLog('prl', 'config changed — restarting with new settings', 'stdout', t0);
   for (let k = 0; k < 3; k++) {
-    const t = t0 + 2000 + k * 31e3;
+    const t = t0 + 2000 + k * 170e3;
     pushLog('prl', `launching bzminer -a pearl -p ${c.pool} --http_port ${c.api_port} ${c.extra_args.join(' ')}`, 'stdout', t);
     pushLog('prl', 'cuda: RTX 5080 Laptop GPU, 16303 MiB, compute 12.0, driver 581.42', 'stdout', t + 900);
     pushLog('prl', `stratum: connected to pearl.herominers.com:1190 (${c.worker})`, 'stdout', t + 2100);

@@ -182,6 +182,8 @@
     pausedCaption?: boolean;
     bands?: ChartBand[];
     onband?: (b: ChartBand, i: number) => void;
+    /** event ticks rising from the baseline (crash times …), f = 0..1 of the time domain */
+    marks?: { f: number; color?: string }[];
     /** shared crosshair position, 0..1 of the time domain (null = none) */
     scrub?: number | null;
     /** accessible name */
@@ -209,6 +211,7 @@
     pausedCaption = true,
     bands = [],
     onband,
+    marks = [],
     scrub = $bindable(null),
     label = 'Chart',
     yTicks,
@@ -355,15 +358,16 @@
         const x0 = X(r.f0);
         const x1 = X(r.f1);
         if (x1 - x0 < 0.5) continue;
+        const rc = r.tone ? resolveColor(r.tone) : label3;
         ctx.save();
         ctx.beginPath();
         ctx.rect(x0, top, x1 - x0, ph);
         ctx.clip();
-        ctx.fillStyle = label3;
-        ctx.globalAlpha = 0.07;
+        ctx.fillStyle = rc;
+        ctx.globalAlpha = r.tone ? 0.1 : 0.07;
         ctx.fillRect(x0, top, x1 - x0, ph);
-        ctx.globalAlpha = 0.2;
-        ctx.strokeStyle = label3;
+        ctx.globalAlpha = r.tone ? 0.28 : 0.2;
+        ctx.strokeStyle = rc;
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let x = x0 - ph; x < x1; x += 6) {
@@ -372,17 +376,48 @@
         }
         ctx.stroke();
         ctx.restore();
+        // a state marker ("On hold since 2:14 PM"): a solid edge at the transition; its caption sits
+        // inside the region when it fits, else just left of the edge
+        if (r.edge) {
+          ctx.save();
+          ctx.strokeStyle = rc;
+          ctx.globalAlpha = 0.8;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(Math.round(x0) + 0.5, top);
+          ctx.lineTo(Math.round(x0) + 0.5, bottom);
+          ctx.stroke();
+          ctx.restore();
+        }
         if (pausedCaption && r.label) {
           ctx.font = `600 10px ${family}`;
           const tw = ctx.measureText(r.label).width;
-          if (x1 - x0 > tw + 10) {
-            ctx.fillStyle = label3;
+          const inside = x1 - x0 > tw + 10;
+          if (inside || r.edge) {
+            ctx.fillStyle = rc;
             ctx.globalAlpha = 0.95;
             ctx.textBaseline = 'top';
-            ctx.fillText(r.label, x0 + 5, top + 4);
+            ctx.fillText(r.label, inside ? x0 + 5 : Math.max(2, x0 - 5 - tw), top + 4);
             ctx.globalAlpha = 1;
           }
         }
+      }
+      ctx.restore();
+    }
+
+    // event ticks (crashes): short bars rising from the baseline
+    if (marks.length) {
+      ctx.save();
+      for (const mk of marks) {
+        const x = Math.round(X(mk.f)) + 0.5;
+        ctx.strokeStyle = resolveColor(mk.color ?? 'var(--bad)');
+        ctx.lineWidth = 2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(x, bottom - 1);
+        ctx.lineTo(x, bottom - 12);
+        ctx.stroke();
       }
       ctx.restore();
     }
@@ -587,6 +622,7 @@
     void refs;
     void paused;
     void bands;
+    void marks;
     void height;
     const a = axis;
     const reduce = settings.reducedMotion;

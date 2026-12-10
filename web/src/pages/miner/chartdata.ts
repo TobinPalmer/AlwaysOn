@@ -8,6 +8,10 @@ export interface XRegion {
   f0: number;
   f1: number;
   label?: string;
+  /** a state transition: dashed edge at f0, caption kept visible even when the region is narrow */
+  edge?: boolean;
+  /** CSS colour for the hatch/edge/caption (default label-3), e.g. 'var(--warn)' for an app hold */
+  tone?: string;
 }
 
 export interface Bucket {

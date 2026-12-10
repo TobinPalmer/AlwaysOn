@@ -10,11 +10,13 @@
   · onband   (band, i) => void — makes the bands tappable (≥ 44 px hit areas)
   · scrub    bindable 0..1 fraction of the time domain; bind the same $state on stacked charts
   · paused   explicit paused regions; default: derived from values ≤ 0 outside bands
+  · tail     {t, label}: the miner isn't mining now — hatch from t to Now with that caption
+             ("On hold since 2:14 PM"), replacing any derived region it overlaps
 -->
 <script lang="ts">
   import type { Series } from '$lib/ui/AreaChart.svelte';
   import MinerChart, { type ChartBand, type ChartSeries, type RefLine, type XRegion } from './MinerChart.svelte';
-  import { bucketize, bucketValues, regionsOf } from './chartdata';
+  import { bucketize, bucketValues, fracOf, regionsOf } from './chartdata';
   import { unitScale, type Band } from './shared';
 
   interface Props {
@@ -38,6 +40,11 @@
     gutter?: number;
     /** spoken value while scrubbed (e.g. a combined readout of stacked charts) */
     readout?: string | null;
+    /** not mining now: hatch from `t` to the right edge, captioned `label` */
+    tail?: { t: number; label: string; tone?: string } | null;
+    /** event ticks along the bottom (e.g. crash times), ms timestamps */
+    marks?: number[];
+    markColor?: string;
   }
 
   let {
@@ -57,6 +64,9 @@
     points = 180,
     gutter = $bindable(),
     readout = null,
+    tail = null,
+    marks = [],
+    markColor = 'var(--bad)',
   }: Props = $props();
 
   const scale = $derived(unitScale(unit));
@@ -87,7 +97,7 @@
       }
     return k ? s / k : 0;
   });
-  const regions = $derived(
+  const baseRegions = $derived(
     paused ??
       regionsOf(
         bs.map((b) => !b.on),
@@ -95,6 +105,13 @@
         pausedLabel,
       ),
   );
+  // the "since" region always shows as a sliver at least (history may lag the state by a sample)
+  const regions = $derived.by<XRegion[]>(() => {
+    if (!tail || ts.length < 2) return baseRegions;
+    const f0 = Math.min(fracOf(ts, tail.t), 0.97);
+    return [...baseRegions.filter((r) => r.f1 < f0), ...baseRegions.filter((r) => r.f0 < f0 && r.f1 >= f0).map((r) => ({ ...r, f1: f0 })), { f0, f1: 1, label: tail.label, edge: true, tone: tail.tone }];
+  });
+  const cmarks = $derived(ts.length > 1 ? marks.filter((t) => t >= ts[0] && t <= ts[ts.length - 1] + 60e3).map((t) => ({ f: fracOf(ts, t), color: markColor })) : []);
 
   const series = $derived<ChartSeries[]>([
     { values: hv, color, label, fill: true, width: 2 },
@@ -122,6 +139,7 @@
   {refs}
   paused={regions}
   bands={cbands}
+  marks={cmarks}
   onband={onband ? (_b, i) => onband(bands[i], i) : undefined}
   bind:scrub
   bind:gutter
