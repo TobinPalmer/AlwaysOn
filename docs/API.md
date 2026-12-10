@@ -485,18 +485,19 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 
 | Topic | Shape | Cadence |
 |---|---|---|
-| `system` | `SystemSample` = `{ts, cpu:{usage,per_core[],freq_mhz,name,cores,threads,temp_c}, mem:{used,total,available,percent,swap_used,swap_total}, gpu:[{index,name,usage,mem_used,mem_total,temp_c,power_w,power_limit_w,fan_pct,clock_mhz,mem_clock_mhz,source}], disks:[{name,mount,used,total,fs,removable}], net:{rx_bps,tx_bps}, battery:{percent,state,plugged,time_to_empty_s,time_to_full_s,power_w,health_pct,cycles,design_wh,full_wh,energy_wh,voltage_v,temp_c,vendor,model}\|null, fans:[{name,rpm}], uptime_s, process_count, load:{one,five,fifteen}\|null, top:{cpu:[{pid,name,cpu,mem}×5], mem:[…×5]}}` | 2 s with subscribers, 10 s idle. GPU is polled every 60 s when idle so the dGPU can sleep |
+| `system` | `SystemSample` = `{ts, cpu:{usage,per_core[],freq_mhz,name,cores,threads,temp_c}, mem:{used,total,available,percent,swap_used,swap_total}, gpu:[{index,name,usage,mem_used,mem_total,temp_c,power_w,power_limit_w,fan_pct,clock_mhz,mem_clock_mhz,source}], disks:[{name,mount,used,total,fs,removable,read_bytes_s,write_bytes_s}], disk_io:{read_bytes_s,write_bytes_s}, net:{rx_bps,tx_bps}, battery:{percent,state,plugged,time_to_empty_s,time_to_full_s,power_w,health_pct,cycles,design_wh,full_wh,energy_wh,voltage_v,temp_c,vendor,model}\|null, fans:[{name,rpm}], uptime_s, process_count, load:{one,five,fifteen}\|null, top:{cpu:[{pid,name,cpu,mem}×5], mem:[…×5]}, idle_s:number\|null}` | 2 s with subscribers, 10 s idle. GPU is polled every 60 s when idle so the dGPU can sleep. Disk I/O is bytes/s since the previous sample (sysinfo; 0 where the OS doesn't report it). `idle_s` = seconds since the last keyboard/mouse input (Windows `GetLastInputInfo`, macOS `HIDIdleTime`; `null` on Linux) |
+| `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}` | with the `system` sample, only while a client is connected |
 | `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
 | `power` | `{supported, actions[], scheduled:{action,at_ms,in_s}\|null, keep_awake:{active,until_ms,display,since_ms}}` | on change |
 | `network` | `{online, interfaces:[{name,description,kind:"ethernet\|wifi\|cellular\|vpn\|virtual\|loopback\|other",up,mac,ipv4[] (CIDR),ipv6[],gateway,dns[],speed_mbps,default}], default_interface, local_ip, gateway, dns[], wifi:{ssid,signal (0-100),bssid,radio,band,channel,rx_mbps,tx_mbps,auth,state,interface}\|null, ssid, signal, public_ip, public:{ip,country,colo,fetched_ms}\|null, latency_ms (TCP to 1.1.1.1:443), ts}` | 15 s with subscribers, 60 s idle. Public IP is cached 10 min |
-| `network.speedtest` | `{running, phase:"idle\|ping\|down\|up\|done\|error", ping_ms, jitter_ms, down_mbps, up_mbps, progress (0-1), server, error, started_ms, finished_ms}` | ~4×/s during a test |
+| `network.speedtest` | `{running, phase:"idle\|ping\|down\|up\|done\|error", ping_ms, jitter_ms, down_mbps, up_mbps, progress (0-1), server, error, started_ms, finished_ms}` (after a cancel: `phase:"idle", error:"cancelled"`, partial results kept) | ~4×/s during a test |
 
 ### Endpoints
 
 | Method | Path | Body / query → response |
 |---|---|---|
 | GET | `/system` | → latest `SystemSample` (409 until the first sample, ~1 s after start) |
-| GET | `/system/history?points=150&since=<ms>` | → `{window_ms: 600000, points:[{ts,cpu,mem,cpu_temp,gpu,gpu_temp,gpu_power,rx_bps,tx_bps,battery,battery_w}]}`. The 10-minute ring is downsampled (averaged) to ≤ `points` (1-1000) |
+| GET | `/system/history?points=150&since=<ms>&window_ms=600000` | → `{window_ms, interval_ms, points:[{ts,cpu,mem,cpu_temp,gpu,gpu_temp,gpu_power,rx_bps,tx_bps,battery,battery_w,disk_read,disk_write}]}`. `window_ms` ≤ 600000 reads the 2 s ring; up to 86400000 (24 h) reads per-minute averages kept in memory since agent start. Points are downsampled (averaged) to ≤ `points` (1-1500); `interval_ms` is the mean spacing of the returned points |
 | GET | `/system/static` | → `{hostname, os:{family,name,version,build,kernel,arch,wsl}, machine:{vendor,model,family,bios}, cpu:{name,vendor,cores,threads}, memory:{total,swap_total}, gpus:[{name,vram,vendor,source}], boot_time_ms, agent_pid}` |
 | GET | `/perf` | → `PerfState` |
 | POST | `/perf/mode` | `{mode:"silent\|balanced\|turbo"}` → `PerfState`. ASUS: ATKACPI DEVS 0x00120075 (also syncs the Windows power mode overlay); otherwise the OS power mode (Windows overlay / Linux `platform_profile`). Re-applies saved custom curves for that mode |
@@ -508,16 +509,19 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | GET | `/processes?sort=cpu\|mem\|name\|pid\|start\|count&order=asc\|desc&filter=&limit=&group=true` | → `{total, grouped:false, processes:[{pid,parent,name,cpu,mem,user,exe,start_time_ms,status}]}` or `{total, grouped:true, groups:[{name,count,cpu,mem,pids[],exe,user}]}`. `cpu` is % of the whole machine. `filter` matches name/exe/pid |
 | POST | `/processes/{pid}/kill` | `{force?}` → `{pid,name,killed,error}`. Windows always terminates; unix sends SIGTERM (SIGKILL with `force`). Critical/system processes and the agent itself → 400 |
 | POST | `/processes/kill-by-name` | `{name, force?}` → `{name, killed (count), results:[KillResult]}` (case-insensitive exact name match; `.exe` optional) |
+| GET | `/processes/{pid}/priority` | → `{pid, name, priority:"idle\|below_normal\|normal\|above_normal\|high"\|null}` (Windows priority class; unix `nice` mapped to the nearest class) |
+| POST | `/processes/{pid}/priority` | `{priority}` → same shape. Windows `SetPriorityClass`; unix `renice` (idle 19, below_normal 10, normal 0, above_normal -5, high -10; raising needs root). `realtime` is not offered. Protected processes → 400 |
 | GET | `/power` | → `power` topic payload |
 | POST | `/power/{lock\|sleep\|hibernate\|restart\|shutdown\|logout\|display_off}` | `{delay_s?}` (≤ 7 days) → `{ok, action, scheduled:false}`, or with a delay the `power` payload + `ok`. A new schedule replaces the old one. Sleep/restart/… run ~0.6 s after the reply. The PC gets a desktop toast when scheduling and 1 min before |
 | POST | `/power/cancel` | → `power` payload (also runs `shutdown /a` on Windows) |
 | POST | `/power/keep-awake` | `{enabled, minutes? (≤ 10080), display?}` → `power` payload |
 | GET | `/network` | → `network` payload (fresh) |
 | POST | `/network/ping` | `{host, count? (1-20, default 4)}` → `{host,sent,received,loss_pct,times_ms[],min_ms,avg_ms,max_ms,ip}` |
-| GET | `/network/devices` | → `{devices:[{ip,mac,kind,iface}]}` (ARP/neighbour table; multicast and broadcast are filtered out) |
+| GET | `/network/devices` | → `{devices:[{ip,mac,kind,iface,hostname,vendor}]}` (ARP/neighbour table; multicast and broadcast are filtered out). `hostname` = reverse lookup (Windows resolver incl. NetBIOS/LLMNR, Linux `getent hosts`, macOS `host`), cached 10 min, ≤ 2.5 s wait (slow lookups fill the cache for next time). `vendor` from a small built-in OUI table; locally administered (randomised) MACs → `"Private"`; otherwise null |
 | POST | `/network/wol` | `{mac, broadcast? (IPv4, default 255.255.255.255), port? (9)}` → `{ok,mac,broadcast,port}` |
 | POST | `/network/speedtest` | → `{ok, started:true, topic:"network.speedtest"}` (409 if one is already running). The test uses Cloudflare: 10 pings, 10 s download (6 streams), 8 s upload (4 streams) |
 | GET | `/network/speedtest` | → current/last `SpeedState` |
+| POST | `/network/speedtest/cancel` | → `{ok, cancelled}` (`cancelled:false` when nothing was running) |
 | GET | `/files/roots` | → `{quick:[FileRoot], drives:[FileRoot], other:[FileRoot] (e.g. WSL home \\wsl.localhost\<distro>\home\<user>), home, separator}`, where `FileRoot = {id, name, path\|null, kind:"folder\|recent\|drive\|removable\|wsl", total, free}`. `recent` is virtual (path null): use `/files/recent` |
 | GET | `/files/recent?limit=60` | → `{entries:[Entry]}` (newest files in Desktop/Documents/Downloads/…) |
 | GET | `/files/list?path=&hidden=false` | → `{path, parent, entries:[{name,path,kind:"dir\|file\|symlink",size,modified_ms,hidden,ext,mime}]}` (dirs first) |
@@ -543,12 +547,14 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 | `perf.set_gpu_mode` | `{mode:"eco\|standard", force?}` | ⚠️ |
 | `process.kill` | `{pid, force?}` | ⚠️ |
 | `process.kill_by_name` | `{name, force?}` | ⚠️ |
+| `process.set_priority` | `{pid, priority}` | |
 | `power.lock` · `power.sleep` · `power.hibernate` · `power.display_off` | `{delay_s?}` | |
 | `power.restart` · `power.shutdown` · `power.logout` | `{delay_s?}` | ⚠️ |
 | `power.cancel` | — | |
 | `power.keep_awake` | `{enabled, minutes?, display?}` | |
 | `network.ping` | `{host, count?}` | |
 | `network.speedtest` | — | |
+| `network.speedtest_cancel` | — | |
 | `network.wol` | `{mac, broadcast?, port?}` | |
 | `files.open` | `{path}` | |
 | `files.delete` | `{paths[], permanent?}` | ⚠️ |

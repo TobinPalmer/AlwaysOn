@@ -7,6 +7,7 @@ use ao_core::{ApiError, Ctx};
 
 use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
+use crate::processes::Priority;
 
 pub fn fans() -> Vec<FanReading> {
     Vec::new()
@@ -128,6 +129,35 @@ pub async fn wifi() -> Option<WifiInfo> {
 pub async fn arp_table() -> Vec<ArpEntry> {
     let out = ao_core::cmd::run("arp", &["-an"], Duration::from_secs(8)).await;
     crate::network::parse_arp_bsd(&out.stdout)
+}
+
+/// Reverse DNS via `host` (PTR only; Bonjour names aren't resolved here).
+pub async fn reverse_dns(ip: std::net::IpAddr) -> Option<String> {
+    let out = ao_core::cmd::run("host", &["-W", "2", &ip.to_string()], Duration::from_secs(3)).await;
+    if !out.ok() {
+        return None;
+    }
+    out.stdout
+        .lines()
+        .find_map(|l| l.split_once("domain name pointer ").map(|(_, n)| n.trim().trim_end_matches('.').to_string()))
+        .filter(|n| !n.is_empty())
+}
+
+/// Seconds since the last HID input (IOKit `HIDIdleTime`, nanoseconds).
+pub fn idle_seconds() -> Option<u64> {
+    let out = ao_core::cmd::std_command("ioreg").args(["-c", "IOHIDSystem", "-d", "4"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("\"HIDIdleTime\""))?;
+    let ns: u64 = line.rsplit('=').next()?.trim().parse().ok()?;
+    Some(ns / 1_000_000_000)
+}
+
+pub async fn process_priority(pid: u32) -> Result<Option<Priority>, ApiError> {
+    crate::processes::unix_priority(pid).await
+}
+
+pub async fn set_process_priority(pid: u32, p: Priority) -> Result<(), ApiError> {
+    crate::processes::unix_set_priority(pid, p).await
 }
 
 pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {

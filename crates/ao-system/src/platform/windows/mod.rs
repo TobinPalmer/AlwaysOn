@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST, 
 
 use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
+use crate::processes::Priority;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -359,8 +360,116 @@ pub async fn arp_table() -> Vec<ArpEntry> {
     crate::network::parse_arp_windows(&out.stdout)
 }
 
+/// Reverse DNS (PTR / NetBIOS / LLMNR via the Windows resolver).
+pub async fn reverse_dns(ip: std::net::IpAddr) -> Option<String> {
+    tokio::task::spawn_blocking(move || reverse_dns_blocking(ip)).await.ok().flatten()
+}
+
+fn reverse_dns_blocking(ip: std::net::IpAddr) -> Option<String> {
+    use windows_sys::Win32::Networking::WinSock::{
+        getnameinfo, WSAStartup, AF_INET, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, WSADATA,
+    };
+    static WSA: OnceLock<()> = OnceLock::new();
+    WSA.get_or_init(|| {
+        // SAFETY: valid out-pointer; WSAStartup is ref-counted and never torn down here.
+        let mut d: WSADATA = unsafe { std::mem::zeroed() };
+        unsafe { WSAStartup(0x0202, &mut d) };
+    });
+    let std::net::IpAddr::V4(v4) = ip else { return None };
+    // SAFETY: plain-old-data struct.
+    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sa.sin_family = AF_INET;
+    sa.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
+    let mut host = [0u8; 1025];
+    // SAFETY: sockaddr and buffer are valid for the lengths passed.
+    let rc = unsafe {
+        getnameinfo(
+            &sa as *const SOCKADDR_IN as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+            host.as_mut_ptr(),
+            host.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            NI_NAMEREQD as i32,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let end = host.iter().position(|b| *b == 0).unwrap_or(host.len());
+    let name = String::from_utf8_lossy(&host[..end]).trim().to_string();
+    (!name.is_empty() && name != v4.to_string()).then_some(name)
+}
+
 pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
     ("ping.exe".into(), vec!["-n".into(), count.to_string(), "-w".into(), "2000".into(), host.into()])
+}
+
+// ───────────────────────────── processes ─────────────────────────────
+
+/// Seconds since the last keyboard / mouse input in this session.
+pub fn idle_seconds() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: valid, correctly sized out-pointer.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: no arguments.
+    let now = unsafe { GetTickCount() };
+    Some(u64::from(now.wrapping_sub(info.dwTime)) / 1000)
+}
+
+struct ProcHandle(HANDLE);
+impl Drop for ProcHandle {
+    fn drop(&mut self) {
+        // SAFETY: handle came from OpenProcess and is closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn open_process(pid: u32, access: u32) -> Result<ProcHandle, ApiError> {
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    // SAFETY: plain FFI call; a null handle signals failure.
+    let h = unsafe { OpenProcess(access, 0, pid) };
+    if h.is_null() {
+        return Err(ApiError::bad(format!("can't open process {pid}: {}", std::io::Error::last_os_error())));
+    }
+    Ok(ProcHandle(h))
+}
+
+pub async fn process_priority(pid: u32) -> Result<Option<Priority>, ApiError> {
+    use windows_sys::Win32::System::Threading::*;
+    let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // SAFETY: valid process handle.
+    let c = unsafe { GetPriorityClass(h.0) };
+    Ok(match c {
+        IDLE_PRIORITY_CLASS => Some(Priority::Idle),
+        BELOW_NORMAL_PRIORITY_CLASS => Some(Priority::BelowNormal),
+        NORMAL_PRIORITY_CLASS => Some(Priority::Normal),
+        ABOVE_NORMAL_PRIORITY_CLASS => Some(Priority::AboveNormal),
+        // Realtime is reported as high (the closest class we let users pick).
+        HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS => Some(Priority::High),
+        _ => None,
+    })
+}
+
+pub async fn set_process_priority(pid: u32, p: Priority) -> Result<(), ApiError> {
+    use windows_sys::Win32::System::Threading::*;
+    let class = match p {
+        Priority::Idle => IDLE_PRIORITY_CLASS,
+        Priority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+        Priority::Normal => NORMAL_PRIORITY_CLASS,
+        Priority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        Priority::High => HIGH_PRIORITY_CLASS,
+    };
+    let h = open_process(pid, PROCESS_SET_INFORMATION)?;
+    // SAFETY: valid process handle opened with PROCESS_SET_INFORMATION.
+    if unsafe { SetPriorityClass(h.0, class) } == 0 {
+        return Err(ApiError::bad(format!("SetPriorityClass failed: {}", std::io::Error::last_os_error())));
+    }
+    Ok(())
 }
 
 // ───────────────────────────── files ─────────────────────────────

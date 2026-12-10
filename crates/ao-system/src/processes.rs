@@ -236,6 +236,127 @@ pub async fn kill_by_name(ctx: &Ctx, name: String, force: bool) -> Result<Value,
     Ok(json!({ "name": name, "killed": killed, "results": results }))
 }
 
+// ───────────────────────────── priority ─────────────────────────────
+
+/// Scheduling priority classes (Windows priority classes; `nice` values on Unix). `realtime` is
+/// deliberately not offered: it can starve the input stack and hang the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl Priority {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "idle" | "low" => Self::Idle,
+            "below_normal" | "below" => Self::BelowNormal,
+            "normal" => Self::Normal,
+            "above_normal" | "above" => Self::AboveNormal,
+            "high" => Self::High,
+            _ => return None,
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::BelowNormal => "below_normal",
+            Self::Normal => "normal",
+            Self::AboveNormal => "above_normal",
+            Self::High => "high",
+        }
+    }
+    /// Unix `nice` value used for this class.
+    pub fn nice(self) -> i32 {
+        match self {
+            Self::Idle => 19,
+            Self::BelowNormal => 10,
+            Self::Normal => 0,
+            Self::AboveNormal => -5,
+            Self::High => -10,
+        }
+    }
+    /// Closest class for a Unix `nice` value.
+    pub fn from_nice(n: i32) -> Self {
+        match n {
+            15.. => Self::Idle,
+            5..=14 => Self::BelowNormal,
+            -2..=4 => Self::Normal,
+            -7..=-3 => Self::AboveNormal,
+            _ => Self::High,
+        }
+    }
+}
+
+fn proc_name(pid: u32) -> Result<String, ApiError> {
+    with_sys(|s| {
+        s.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        s.sys.process(Pid::from_u32(pid)).map(|p| p.name().to_string_lossy().to_string())
+    })?
+    .ok_or_else(|| ApiError::NotFound(format!("process {pid}")))
+}
+
+pub async fn get_priority(pid: u32) -> Result<Value, ApiError> {
+    let name = blocking(move || proc_name(pid)).await?;
+    let p = crate::platform::process_priority(pid).await?;
+    Ok(json!({ "pid": pid, "name": name, "priority": p }))
+}
+
+pub async fn set_priority(ctx: &Ctx, pid: u32, priority: &str) -> Result<Value, ApiError> {
+    let p = Priority::parse(priority)
+        .ok_or_else(|| ApiError::bad("priority must be idle | below_normal | normal | above_normal | high"))?;
+    let name = blocking(move || proc_name(pid)).await?;
+    if let Some(why) = is_protected(pid, &name) {
+        return Err(ApiError::bad(format!("refusing to change {name} ({pid}): {why}")));
+    }
+    crate::platform::set_process_priority(pid, p).await?;
+    ctx.timeline().info("processes", format!("Set {name} ({pid}) priority to {}", p.as_str().replace('_', " ")));
+    Ok(json!({ "pid": pid, "name": name, "priority": p }))
+}
+
+/// `nice` of a process via `ps` (Linux / macOS).
+#[cfg(unix)]
+pub async fn unix_priority(pid: u32) -> Result<Option<Priority>, ApiError> {
+    let out = ao_core::cmd::run("ps", &["-o", "ni=", "-p", &pid.to_string()], Duration::from_secs(5)).await;
+    if !out.ok() {
+        return Err(ApiError::NotFound(format!("process {pid}")));
+    }
+    Ok(out.stdout.trim().parse::<i32>().ok().map(Priority::from_nice))
+}
+
+/// `renice` a process. Raising priority (negative nice) needs root.
+#[cfg(unix)]
+pub async fn unix_set_priority(pid: u32, p: Priority) -> Result<(), ApiError> {
+    let out = ao_core::cmd::run("renice", &["-n", &p.nice().to_string(), "-p", &pid.to_string()], Duration::from_secs(5)).await;
+    if out.ok() {
+        return Ok(());
+    }
+    let err = format!("{}{}", out.stderr.trim(), out.stdout.trim());
+    if err.to_ascii_lowercase().contains("permission") {
+        return Err(ApiError::bad("permission denied (raising priority needs root)"));
+    }
+    Err(ApiError::bad(format!("renice failed: {err}")))
+}
+
+// ───────────────────────────── live topic ─────────────────────────────
+
+/// Payload of the `processes` hub topic: the top `limit` processes by CPU.
+pub fn topic_snapshot(limit: usize) -> Option<Value> {
+    let mut all = snapshot().ok()?;
+    let total = all.len();
+    all.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem)));
+    all.truncate(limit);
+    Some(json!({ "ts": ao_core::now_ms(), "total": total, "processes": all }))
+}
+
 // ───────────────────────────── HTTP ─────────────────────────────
 
 #[derive(Deserialize)]
@@ -324,11 +445,25 @@ async fn kill_name(State(ctx): State<Ctx>, Json(b): Json<KillNameBody>) -> ApiRe
     Ok(Json(kill_by_name(&ctx, b.name, b.force).await?))
 }
 
+#[derive(Deserialize)]
+struct PriorityBody {
+    priority: String,
+}
+
+async fn priority_get(Path(pid): Path<u32>) -> ApiResult<Json<Value>> {
+    Ok(Json(get_priority(pid).await?))
+}
+
+async fn priority_set(State(ctx): State<Ctx>, Path(pid): Path<u32>, Json(b): Json<PriorityBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(set_priority(&ctx, pid, &b.priority).await?))
+}
+
 pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/processes", get(list))
         .route("/processes/kill-by-name", post(kill_name))
         .route("/processes/{pid}/kill", post(kill))
+        .route("/processes/{pid}/priority", get(priority_get).post(priority_set))
 }
 
 pub fn start(ctx: &Ctx) {
@@ -355,6 +490,19 @@ pub fn start(ctx: &Ctx) {
         |ctx, v| async move {
             let a: KillNameBody = args(v)?;
             kill_by_name(&ctx, a.name, a.force).await
+        },
+    );
+    a.register(
+        spec("process.set_priority", "Change a process's CPU priority")
+            .args(json!({"pid": "number", "priority": "idle|below_normal|normal|above_normal|high"})),
+        |ctx, v| async move {
+            #[derive(Deserialize)]
+            struct A {
+                pid: u32,
+                priority: String,
+            }
+            let a: A = args(v)?;
+            set_priority(&ctx, a.pid, &a.priority).await
         },
     );
 }
@@ -394,5 +542,17 @@ mod tests {
         assert!(is_protected(600, "LSASS.EXE").is_some());
         assert!(is_protected(std::process::id(), "alwayson").is_some());
         assert!(is_protected(1234, "notepad.exe").is_none());
+    }
+
+    #[test]
+    fn priority_parse_and_nice() {
+        assert_eq!(Priority::parse("Below Normal"), Some(Priority::BelowNormal));
+        assert_eq!(Priority::parse("above-normal"), Some(Priority::AboveNormal));
+        assert_eq!(Priority::parse("realtime"), None);
+        for p in [Priority::Idle, Priority::BelowNormal, Priority::Normal, Priority::AboveNormal, Priority::High] {
+            assert_eq!(Priority::from_nice(p.nice()), p);
+            assert_eq!(Priority::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(Priority::from_nice(-20), Priority::High);
     }
 }

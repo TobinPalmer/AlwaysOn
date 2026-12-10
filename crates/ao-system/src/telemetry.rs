@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sysinfo::{
-    Components, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users,
+    Components, DiskRefreshKind, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users,
 };
 
 use crate::battery::BatteryInfo;
@@ -21,6 +21,11 @@ use crate::platform::{self, FanReading};
 use crate::util::{round, round32};
 
 const HISTORY_MS: i64 = 10 * 60 * 1000;
+/// Per-minute averages kept for the long-range history (battery / temps over a day).
+const LONG_HISTORY_MS: i64 = 24 * 60 * 60 * 1000;
+const LONG_BUCKET_MS: i64 = 60 * 1000;
+/// Max rows in the `processes` topic.
+const PROC_TOPIC_LIMIT: usize = 150;
 const DISK_REFRESH: Duration = Duration::from_secs(30);
 const TEMP_REFRESH: Duration = Duration::from_secs(10);
 const FAN_REFRESH: Duration = Duration::from_secs(4);
@@ -38,6 +43,8 @@ pub struct Sys {
     comps: Option<Components>,
     last_net: Instant,
     last_disks: Option<Instant>,
+    /// Last disk I/O counter refresh (rates are bytes since then / elapsed).
+    last_io: Option<Instant>,
     last_temp: Option<Instant>,
     cpu_temp: Option<f32>,
     last_fans: Option<Instant>,
@@ -66,6 +73,7 @@ static SYS: Lazy<Mutex<Option<Sys>>> = Lazy::new(|| {
         comps: Components::new_with_refreshed_list().ok(),
         last_net: Instant::now(),
         last_disks: Some(Instant::now()),
+        last_io: None,
         last_temp: None,
         cpu_temp: None,
         last_fans: None,
@@ -139,6 +147,15 @@ pub struct DiskSample {
     pub total: u64,
     pub fs: String,
     pub removable: bool,
+    /// Bytes/s read and written since the previous sample (0 when the OS doesn't report it).
+    pub read_bytes_s: u64,
+    pub write_bytes_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskIo {
+    pub read_bytes_s: u64,
+    pub write_bytes_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +193,8 @@ pub struct Sample {
     pub mem: MemSample,
     pub gpu: Vec<GpuInfo>,
     pub disks: Vec<DiskSample>,
+    /// Sum over `disks`.
+    pub disk_io: DiskIo,
     pub net: NetSample,
     pub battery: Option<BatteryInfo>,
     pub fans: Vec<FanReading>,
@@ -183,6 +202,8 @@ pub struct Sample {
     pub process_count: usize,
     pub load: Option<LoadAvg>,
     pub top: Top,
+    /// Seconds since the last keyboard / mouse input (Windows, macOS; `null` elsewhere).
+    pub idle_s: Option<u64>,
 }
 
 /// Compact history point.
@@ -199,6 +220,9 @@ pub struct HistPoint {
     pub tx_bps: f64,
     pub battery: Option<f64>,
     pub battery_w: Option<f64>,
+    /// Disk bytes/s (all disks).
+    pub disk_read: f64,
+    pub disk_write: f64,
 }
 
 impl HistPoint {
@@ -216,11 +240,14 @@ impl HistPoint {
             tx_bps: s.net.tx_bps as f64,
             battery: s.battery.as_ref().map(|b| b.percent),
             battery_w: s.battery.as_ref().and_then(|b| b.power_w),
+            disk_read: s.disk_io.read_bytes_s as f64,
+            disk_write: s.disk_io.write_bytes_s as f64,
         }
     }
 }
 
 static HISTORY: Lazy<Mutex<VecDeque<HistPoint>>> = Lazy::new(|| Mutex::new(VecDeque::with_capacity(400)));
+static LONG_HISTORY: Lazy<Mutex<VecDeque<HistPoint>>> = Lazy::new(|| Mutex::new(VecDeque::with_capacity(1500)));
 static LATEST: Lazy<Mutex<Option<Sample>>> = Lazy::new(|| Mutex::new(None));
 
 /// Average buckets so the client gets at most `points` entries.
@@ -249,9 +276,19 @@ pub fn downsample(src: &[HistPoint], points: usize) -> Vec<HistPoint> {
                 tx_bps: avg(|p| p.tx_bps).round(),
                 battery: avg_opt(|p| p.battery).map(|x| round(x, 1)),
                 battery_w: avg_opt(|p| p.battery_w).map(|x| round(x, 1)),
+                disk_read: avg(|p| p.disk_read).round(),
+                disk_write: avg(|p| p.disk_write).round(),
             }
         })
         .collect()
+}
+
+/// Mean spacing between points (ms), or `fallback` when there are fewer than two.
+fn interval_of(pts: &[HistPoint], fallback: i64) -> i64 {
+    match (pts.first(), pts.last()) {
+        (Some(a), Some(b)) if pts.len() > 1 => (b.ts - a.ts) / (pts.len() as i64 - 1),
+        _ => fallback,
+    }
 }
 
 // ───────────────────────────── sampling ─────────────────────────────
@@ -352,13 +389,21 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         swap_total: s.sys.total_swap(),
     };
 
-    // Disks
+    // Disks: full refresh (space + list) every 30 s, I/O counters every sample.
+    let io_secs = s.last_io.map(|t| (now - t).as_secs_f64()).filter(|x| *x > 0.05);
     if let Some(d) = s.disks.as_mut() {
         if s.last_disks.map(|t| now - t >= DISK_REFRESH).unwrap_or(true) {
             d.refresh(true);
             s.last_disks = Some(now);
+        } else {
+            let kind = DiskRefreshKind::nothing().with_io_usage();
+            for disk in d.iter_mut() {
+                disk.refresh_specifics(kind);
+            }
         }
+        s.last_io = Some(now);
     }
+    let rate = |bytes: u64| io_secs.map(|secs| (bytes as f64 / secs) as u64).unwrap_or(0);
     let mut disks: Vec<DiskSample> = Vec::new();
     if let Some(d) = s.disks.as_ref() {
         for disk in d.iter() {
@@ -376,6 +421,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
                 }
                 continue;
             }
+            let io = disk.usage();
             disks.push(DiskSample {
                 name,
                 mount,
@@ -383,9 +429,15 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
                 total,
                 fs,
                 removable: disk.is_removable(),
+                read_bytes_s: rate(io.read_bytes),
+                write_bytes_s: rate(io.written_bytes),
             });
         }
     }
+    let disk_io = DiskIo {
+        read_bytes_s: disks.iter().map(|d| d.read_bytes_s).sum(),
+        write_bytes_s: disks.iter().map(|d| d.write_bytes_s).sum(),
+    };
 
     // Network throughput
     let mut net = NetSample { rx_bps: 0, tx_bps: 0 };
@@ -460,6 +512,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         mem,
         gpu: vec![],
         disks,
+        disk_io,
         net,
         battery: s.battery.clone(),
         fans: s.fans.clone(),
@@ -467,6 +520,7 @@ fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
         process_count,
         load,
         top: Top { cpu: top_cpu, mem: top_mem },
+        idle_s: platform::idle_seconds(),
     };
     // Release the sysinfo lock before the (possibly slow) GPU query.
     let cached_gpus = s.gpus.clone();
@@ -573,6 +627,8 @@ struct HistoryQuery {
     points: Option<usize>,
     /// Only points newer than this (ms).
     since: Option<i64>,
+    /// How far back (ms). ≤ 10 min uses the 2 s ring; longer (up to 24 h) uses per-minute averages.
+    window_ms: Option<i64>,
 }
 
 async fn get_system() -> ApiResult<Json<Value>> {
@@ -583,12 +639,22 @@ async fn get_system() -> ApiResult<Json<Value>> {
 }
 
 async fn get_history(Query(q): Query<HistoryQuery>) -> Json<Value> {
-    let pts: Vec<HistPoint> = {
+    let window = q.window_ms.unwrap_or(HISTORY_MS).clamp(10_000, LONG_HISTORY_MS);
+    let cutoff = now_ms() - window;
+    let keep = |p: &&HistPoint| p.ts > cutoff && q.since.map(|s| p.ts > s).unwrap_or(true);
+    let (pts, base_interval): (Vec<HistPoint>, i64) = if window <= HISTORY_MS {
         let h = HISTORY.lock();
-        h.iter().filter(|p| q.since.map(|s| p.ts > s).unwrap_or(true)).copied().collect()
+        let v: Vec<HistPoint> = h.iter().filter(keep).copied().collect();
+        let i = interval_of(&v, 2000);
+        (v, i)
+    } else {
+        let h = LONG_HISTORY.lock();
+        (h.iter().filter(keep).copied().collect(), LONG_BUCKET_MS)
     };
-    let points = q.points.unwrap_or(150).clamp(1, 1000);
-    Json(json!({ "window_ms": HISTORY_MS, "points": downsample(&pts, points) }))
+    let points = q.points.unwrap_or(150).clamp(1, 1500);
+    let out = downsample(&pts, points);
+    let interval = interval_of(&out, base_interval);
+    Json(json!({ "window_ms": window, "interval_ms": interval, "points": out }))
 }
 
 async fn get_static() -> ApiResult<Json<Value>> {
@@ -654,9 +720,28 @@ pub fn start(ctx: &Ctx) {
                     while h.front().map(|p| p.ts < cutoff).unwrap_or(false) {
                         h.pop_front();
                     }
+                    // Roll the last minute into the long-range ring.
+                    let mut long = LONG_HISTORY.lock();
+                    let last_long = long.back().map(|p| p.ts).unwrap_or(s.ts - LONG_BUCKET_MS);
+                    if s.ts - last_long >= LONG_BUCKET_MS {
+                        let recent: Vec<HistPoint> = h.iter().filter(|p| p.ts > last_long).copied().collect();
+                        if let Some(p) = downsample(&recent, 1).pop() {
+                            long.push_back(p);
+                        }
+                        let cutoff = s.ts - LONG_HISTORY_MS;
+                        while long.front().map(|p| p.ts < cutoff).unwrap_or(false) {
+                            long.pop_front();
+                        }
+                    }
                 }
                 ctx.hub().publish("system", &s);
                 *LATEST.lock() = Some(s);
+                // Live process list, only while someone is connected (it's ~150 rows).
+                if active {
+                    if let Ok(Some(v)) = tokio::task::spawn_blocking(|| crate::processes::topic_snapshot(PROC_TOPIC_LIMIT)).await {
+                        ctx.hub().publish("processes", &v);
+                    }
+                }
             }
             let ms = if active { cfg.telemetry.interval_ms } else { cfg.telemetry.idle_interval_ms };
             tokio::time::sleep(Duration::from_millis(ms.clamp(500, 60_000))).await;
@@ -678,6 +763,8 @@ mod tests {
         assert_eq!(d[0].ts, 1);
         assert_eq!(d[0].gpu, Some(10.0));
         assert_eq!(downsample(&src, 50).len(), 10);
+        assert_eq!(interval_of(&d, 7), 2);
+        assert_eq!(interval_of(&d[..1], 7), 7);
     }
 
     #[test]

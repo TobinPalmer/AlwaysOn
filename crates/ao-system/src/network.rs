@@ -224,6 +224,105 @@ pub fn parse_arp_bsd(text: &str) -> Vec<ArpEntry> {
     out
 }
 
+/// `getent hosts <ip>`: `192.168.1.1     router.lan router` → first name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_getent_hosts(text: &str) -> Option<String> {
+    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    let mut cols = line.split_whitespace();
+    let ip = cols.next()?;
+    let name = cols.next()?.trim_end_matches('.');
+    (!name.is_empty() && name != ip).then(|| name.to_string())
+}
+
+/// Small OUI table for vendors commonly found on home LANs (best effort, not exhaustive).
+const OUI: &[(&str, &str)] = &[
+    ("00:03:93", "Apple"), ("00:0a:95", "Apple"), ("00:1b:63", "Apple"), ("00:25:00", "Apple"), ("28:cf:e9", "Apple"),
+    ("3c:22:fb", "Apple"), ("78:ca:39", "Apple"), ("8c:85:90", "Apple"), ("a4:83:e7", "Apple"), ("ac:bc:32", "Apple"),
+    ("f0:18:98", "Apple"),
+    ("b8:27:eb", "Raspberry Pi"), ("dc:a6:32", "Raspberry Pi"), ("e4:5f:01", "Raspberry Pi"), ("d8:3a:dd", "Raspberry Pi"),
+    ("2c:cf:67", "Raspberry Pi"),
+    ("24:0a:c4", "Espressif"), ("24:6f:28", "Espressif"), ("30:ae:a4", "Espressif"), ("84:cc:a8", "Espressif"),
+    ("a4:cf:12", "Espressif"), ("bc:dd:c2", "Espressif"), ("cc:50:e3", "Espressif"), ("ec:fa:bc", "Espressif"),
+    ("7c:9e:bd", "Espressif"), ("08:3a:f2", "Espressif"), ("3c:61:05", "Espressif"), ("48:3f:da", "Espressif"),
+    ("c8:2b:96", "Espressif"),
+    ("00:15:5d", "Hyper-V"), ("00:50:56", "VMware"), ("00:0c:29", "VMware"), ("00:05:69", "VMware"),
+    ("08:00:27", "VirtualBox"), ("52:54:00", "QEMU/KVM"), ("02:42:ac", "Docker"),
+    ("00:11:32", "Synology"), ("24:5e:be", "QNAP"), ("00:08:9b", "QNAP"),
+    ("f4:f5:d8", "Google"), ("54:60:09", "Google"), ("3c:5a:b4", "Google"), ("f8:8f:ca", "Google"), ("48:d6:d5", "Google"),
+    ("1c:f2:9a", "Google"), ("18:b4:30", "Nest"), ("64:16:66", "Nest"),
+    ("74:c2:46", "Amazon"), ("f0:27:2d", "Amazon"), ("68:54:fd", "Amazon"), ("fc:65:de", "Amazon"), ("44:65:0d", "Amazon"),
+    ("0c:47:c9", "Amazon"), ("a0:02:dc", "Amazon"), ("84:d6:d0", "Amazon"),
+    ("00:0e:58", "Sonos"), ("48:a6:b8", "Sonos"), ("5c:aa:fd", "Sonos"), ("94:9f:3e", "Sonos"), ("b8:e9:37", "Sonos"),
+    ("78:28:ca", "Sonos"),
+    ("00:16:32", "Samsung"), ("5c:0a:5b", "Samsung"), ("8c:77:12", "Samsung"),
+    ("00:d9:d1", "Sony"), ("00:04:1f", "Sony"), ("fc:0f:e6", "Sony"), ("70:9e:29", "Sony"),
+    ("00:09:bf", "Nintendo"), ("00:17:ab", "Nintendo"), ("98:b6:e9", "Nintendo"),
+    ("00:50:f2", "Microsoft"), ("28:18:78", "Microsoft"), ("7c:1e:52", "Microsoft"), ("60:45:bd", "Microsoft"),
+    ("00:1b:21", "Intel"), ("3c:97:0e", "Intel"), ("8c:8d:28", "Intel"), ("00:e0:4c", "Realtek"),
+    ("50:c7:bf", "TP-Link"), ("14:cc:20", "TP-Link"), ("60:e3:27", "TP-Link"), ("98:da:c4", "TP-Link"), ("c0:06:c3", "TP-Link"),
+    ("ec:08:6b", "TP-Link"), ("f4:f2:6d", "TP-Link"), ("b0:be:76", "TP-Link"),
+    ("00:14:6c", "Netgear"), ("20:4e:7f", "Netgear"), ("a0:40:a0", "Netgear"), ("c0:3f:0e", "Netgear"), ("9c:3d:cf", "Netgear"),
+    ("00:27:22", "Ubiquiti"), ("24:a4:3c", "Ubiquiti"), ("44:d9:e7", "Ubiquiti"), ("78:8a:20", "Ubiquiti"),
+    ("80:2a:a8", "Ubiquiti"), ("f0:9f:c2", "Ubiquiti"), ("fc:ec:da", "Ubiquiti"), ("18:e8:29", "Ubiquiti"), ("74:83:c2", "Ubiquiti"),
+    ("04:d9:f5", "ASUS"), ("00:1a:92", "ASUS"), ("2c:56:dc", "ASUS"), ("ac:22:0b", "ASUS"), ("50:46:5d", "ASUS"),
+    ("1c:87:2c", "ASUS"), ("08:60:6e", "ASUS"),
+    ("b4:2e:99", "Gigabyte"), ("1c:1b:0d", "Gigabyte"), ("50:e5:49", "Gigabyte"), ("e0:d5:5e", "Gigabyte"),
+    ("9c:6b:00", "ASRock"), ("bc:5f:f4", "ASRock"), ("70:85:c2", "ASRock"),
+    ("00:17:88", "Philips Hue"), ("ec:b5:fa", "Philips Hue"),
+    ("b0:a7:37", "Roku"), ("dc:3a:5e", "Roku"), ("cc:6d:a0", "Roku"), ("08:05:81", "Roku"),
+    ("64:09:80", "Xiaomi"), ("28:6c:07", "Xiaomi"), ("50:8f:4c", "Xiaomi"), ("78:11:dc", "Xiaomi"), ("7c:49:eb", "Xiaomi"),
+    ("00:14:22", "Dell"), ("f8:bc:12", "Dell"), ("b8:ca:3a", "Dell"), ("18:db:f2", "Dell"), ("d4:be:d9", "Dell"),
+    ("00:21:70", "Dell"),
+    ("00:1b:78", "HP"), ("3c:d9:2b", "HP"), ("9c:8e:99", "HP"), ("70:5a:0f", "HP"), ("a0:d3:c1", "HP"), ("10:1f:74", "HP"),
+    ("f4:39:09", "HP"),
+    ("00:80:77", "Brother"), ("30:05:5c", "Brother"), ("00:1e:8f", "Canon"), ("18:0c:ac", "Canon"),
+    ("00:26:ab", "Epson"), ("64:eb:8c", "Epson"),
+    ("00:1c:62", "LG"), ("10:68:3f", "LG"), ("a8:23:fe", "LG"), ("cc:2d:8c", "LG"),
+    ("00:04:0e", "AVM"), ("2c:91:ab", "AVM"), ("3c:a6:2f", "AVM"), ("7c:ff:4d", "AVM"), ("c8:0e:14", "AVM"),
+    ("4c:5e:0c", "MikroTik"), ("6c:3b:6b", "MikroTik"), ("b8:69:f4", "MikroTik"), ("cc:2d:e0", "MikroTik"),
+    ("e4:8d:8c", "MikroTik"), ("d4:ca:6d", "MikroTik"), ("48:8f:5a", "MikroTik"),
+    ("00:04:4b", "NVIDIA"), ("48:b0:2d", "NVIDIA"),
+];
+
+/// Vendor for a MAC from the built-in OUI table; locally administered (randomised / virtual)
+/// addresses report `Private`.
+pub fn mac_vendor(mac: &str) -> Option<&'static str> {
+    let m = parse_mac(mac)?;
+    let prefix = format!("{:02x}:{:02x}:{:02x}", m[0], m[1], m[2]);
+    if let Some((_, v)) = OUI.iter().find(|(p, _)| *p == prefix) {
+        return Some(v);
+    }
+    (m[0] & 0x02 != 0).then_some("Private")
+}
+
+const RDNS_TTL: Duration = Duration::from_secs(600);
+type RdnsCache = std::collections::HashMap<IpAddr, (Instant, Option<String>)>;
+static RDNS: Lazy<Mutex<RdnsCache>> = Lazy::new(Default::default);
+
+/// Cached reverse lookup. The lookup keeps running in the background after `wait` so a slow
+/// resolver still fills the cache for the next request.
+async fn hostname_for(ip: IpAddr, wait: Duration) -> Option<String> {
+    if let Some((t, v)) = RDNS.lock().get(&ip) {
+        if t.elapsed() < RDNS_TTL {
+            return v.clone();
+        }
+    }
+    let h = tokio::spawn(async move {
+        let r = platform::reverse_dns(ip).await;
+        RDNS.lock().insert(ip, (Instant::now(), r.clone()));
+        r
+    });
+    tokio::time::timeout(wait, h).await.ok()?.ok()?
+}
+
+#[derive(Debug, Serialize)]
+pub struct LanDevice {
+    #[serde(flatten)]
+    pub entry: ArpEntry,
+    pub hostname: Option<String>,
+    pub vendor: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PingResult {
     pub host: String,
@@ -500,6 +599,9 @@ pub struct SpeedState {
 
 static SPEED: Lazy<Mutex<SpeedState>> = Lazy::new(|| Mutex::new(SpeedState { phase: "idle".into(), ..Default::default() }));
 static SPEED_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set by `/network/speedtest/cancel`; checked by the transfer workers.
+static SPEED_CANCEL: AtomicBool = AtomicBool::new(false);
+static SPEED_TASK: Lazy<Mutex<Option<tokio::task::AbortHandle>>> = Lazy::new(|| Mutex::new(None));
 
 fn speed_update(ctx: &Ctx, f: impl FnOnce(&mut SpeedState)) {
     let v = {
@@ -562,7 +664,7 @@ where
         let b = bytes.clone();
         let job = job.clone();
         handles.push(tokio::spawn(async move {
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !SPEED_CANCEL.load(Ordering::Relaxed) {
                 job(b.clone()).await;
             }
         }));
@@ -689,8 +791,31 @@ pub fn start_speedtest(ctx: &Ctx) -> Result<Value, ApiError> {
         let mut s = SPEED.lock();
         *s = SpeedState { running: true, phase: "ping".into(), started_ms: Some(now_ms()), ..Default::default() };
     }
-    tokio::spawn(run_speedtest(ctx.clone()));
+    SPEED_CANCEL.store(false, Ordering::SeqCst);
+    let h = tokio::spawn(run_speedtest(ctx.clone()));
+    *SPEED_TASK.lock() = Some(h.abort_handle());
     Ok(json!({ "ok": true, "started": true, "topic": "network.speedtest" }))
+}
+
+/// Stop a running speed test. Partial results are kept; phase goes back to `idle` with
+/// `error: "cancelled"`.
+pub fn cancel_speedtest(ctx: &Ctx) -> Value {
+    if !SPEED_RUNNING.load(Ordering::SeqCst) {
+        return json!({ "ok": true, "cancelled": false });
+    }
+    SPEED_CANCEL.store(true, Ordering::SeqCst);
+    if let Some(h) = SPEED_TASK.lock().take() {
+        h.abort();
+    }
+    speed_update(ctx, |s| {
+        s.running = false;
+        s.phase = "idle".into();
+        s.error = Some("cancelled".into());
+        s.finished_ms = Some(now_ms());
+    });
+    SPEED_RUNNING.store(false, Ordering::SeqCst);
+    ctx.timeline().info("network", "Speed test cancelled");
+    json!({ "ok": true, "cancelled": true })
 }
 
 // ───────────────────────────── HTTP ─────────────────────────────
@@ -722,7 +847,26 @@ async fn get_devices() -> Json<Value> {
     let mut list = platform::arp_table().await;
     list.sort_by_key(|e| e.ip.parse::<IpAddr>().ok());
     list.dedup_by(|a, b| a.ip == b.ip && a.mac == b.mac);
-    Json(json!({ "devices": list }))
+    list.truncate(256);
+    let names = futures::future::join_all(list.iter().map(|e| {
+        let ip = e.ip.parse::<IpAddr>().ok();
+        async move {
+            match ip {
+                Some(ip) => hostname_for(ip, Duration::from_millis(2500)).await,
+                None => None,
+            }
+        }
+    }))
+    .await;
+    let devices: Vec<LanDevice> = list
+        .into_iter()
+        .zip(names)
+        .map(|(entry, hostname)| {
+            let vendor = mac_vendor(&entry.mac);
+            LanDevice { entry, hostname, vendor }
+        })
+        .collect();
+    Json(json!({ "devices": devices }))
 }
 
 async fn post_wol(State(ctx): State<Ctx>, Json(b): Json<WolBody>) -> ApiResult<Json<Value>> {
@@ -739,6 +883,10 @@ async fn get_speedtest() -> Json<SpeedState> {
     Json(SPEED.lock().clone())
 }
 
+async fn post_speedtest_cancel(State(ctx): State<Ctx>) -> Json<Value> {
+    Json(cancel_speedtest(&ctx))
+}
+
 pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/network", get(get_network))
@@ -746,6 +894,7 @@ pub fn router() -> ModRouter {
         .route("/network/devices", get(get_devices))
         .route("/network/wol", post(post_wol))
         .route("/network/speedtest", get(get_speedtest).post(post_speedtest))
+        .route("/network/speedtest/cancel", post(post_speedtest_cancel))
 }
 
 pub fn start(ctx: &Ctx) {
@@ -768,6 +917,7 @@ pub fn start(ctx: &Ctx) {
         Ok(serde_json::to_value(ping(&b.host, b.count.unwrap_or(4)).await?)?)
     });
     a.register(spec("network.speedtest", "Run an internet speed test (Cloudflare)"), |ctx, _v| async move { start_speedtest(&ctx) });
+    a.register(spec("network.speedtest_cancel", "Cancel a running speed test"), |ctx, _v| async move { Ok(cancel_speedtest(&ctx)) });
 
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -920,6 +1070,24 @@ There is 1 interface on the system:
         assert_eq!(&p[..6], &[0xff; 6]);
         assert_eq!(&p[6..12], &[1, 2, 3, 4, 5, 6]);
         assert_eq!(&p[96..102], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn vendors_and_getent() {
+        assert_eq!(mac_vendor("DC-A6-32-01-02-03"), Some("Raspberry Pi"));
+        assert_eq!(mac_vendor("00:15:5d:aa:bb:cc"), Some("Hyper-V"));
+        assert_eq!(mac_vendor("52:54:00:12:34:56"), Some("QEMU/KVM"));
+        assert_eq!(mac_vendor("da:11:22:33:44:55"), Some("Private"));
+        assert_eq!(mac_vendor("00:00:01:02:03:04"), None);
+        assert_eq!(mac_vendor("nonsense"), None);
+        // Table is lower-case and well formed.
+        for (p, _) in OUI {
+            assert_eq!(p.len(), 8, "{p}");
+            assert_eq!(*p, p.to_ascii_lowercase());
+        }
+        assert_eq!(parse_getent_hosts("192.168.1.1     router.lan router\n"), Some("router.lan".into()));
+        assert_eq!(parse_getent_hosts(""), None);
+        assert_eq!(parse_getent_hosts("10.0.0.2\n"), None);
     }
 
     #[test]
