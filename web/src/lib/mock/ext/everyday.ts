@@ -218,7 +218,10 @@ function uniqueName(dirPath: string, name: string) {
 
 /** A small generated landscape "photo" for any image path (stable per path). */
 function photoSvg(path: string, size = 256): string {
-  const h = hash(path);
+  let h = hash(path);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x2c1b3c6d);
+  h = (h ^ (h >>> 12)) >>> 0;
   const hue = h % 360;
   const night = h % 7 === 0;
   const sky1 = night ? `hsl(${(hue + 200) % 360} 45% 12%)` : `hsl(${(hue + 190) % 360} 70% ${55 + (h % 15)}%)`;
