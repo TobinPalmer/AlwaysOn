@@ -351,6 +351,40 @@ nav,
   user-select: none;
   -webkit-touch-callout: none;
 }
+/* Graphs never select: scrolling or scrubbing across a chart must not start a text
+   selection, the iOS loupe or the long-press callout (axis labels, tooltips included). */
+svg,
+canvas,
+.chart,
+.ring,
+[data-chart],
+[class*='chart'],
+[class*='Chart'],
+[class*='graph'],
+[class*='Graph'],
+[class*='spark'],
+[class*='gauge'],
+[class*='scrub'],
+[class*='curve'],
+[class*='axis'],
+[class*='bars'],
+.mc,
+.fc,
+.dg,
+.fce,
+.hist,
+.rangebar,
+.tip {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+:is(svg, canvas, .chart, .ring, [data-chart], [class*='chart'], [class*='Chart'], [class*='graph'], [class*='Graph'], [class*='spark'], [class*='gauge'], [class*='scrub'], [class*='curve'], [class*='axis'], [class*='bars'], .mc, .fc, .dg, .fce, .hist, .rangebar, .tip) * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
 .selectable {
   -webkit-user-select: text;
   user-select: text;
