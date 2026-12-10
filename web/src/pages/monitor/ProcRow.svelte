@@ -14,6 +14,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
@@ -67,7 +68,8 @@
   });
 
   $effect(() => {
-    if (!peek || row.prot) return;
+    // row objects are replaced on every poll; only `peek` itself should (re)start the hint
+    if (!peek || untrack(() => row.prot)) return;
     if (settings.reducedMotion) return;
     peeking = true;
     x = -60;
@@ -534,7 +536,8 @@
   .unusual {
     color: var(--warn);
     padding: 12px 6px;
-    margin: -12px -6px;
+    /* keep the dot's halo inside the name column's left edge */
+    margin: -12px -6px -12px -3px;
     font: inherit;
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);

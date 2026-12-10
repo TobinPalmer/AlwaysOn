@@ -61,7 +61,12 @@
     it.run();
   }
   function key(e: KeyboardEvent) {
-    if (e.key === 'Escape') close();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       const bs = [...(menuEl?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])];
@@ -71,8 +76,11 @@
   }
 </script>
 
+<!-- capture phase so an Escape meant for this layer never also closes the sheet underneath -->
+<svelte:window onkeydowncapture={open ? key : undefined} />
+
 {#if open}
-  <div class="pd-layer" use:portal role="presentation" onkeydown={key}>
+  <div class="pd-layer" use:portal role="presentation">
     <button class="pd-scrim" aria-label="Close menu" onclick={close}></button>
     <div
       class="pd material"
@@ -120,13 +128,20 @@
   }
   .pd {
     position: fixed;
-    width: 254px;
+    /* wide enough that "Show system processes" stays on one line */
+    width: min(280px, calc(100vw - 32px));
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
     border-radius: 14px;
     box-shadow: var(--shadow-pop);
     transform-origin: top right;
     animation: pd-in var(--dur-spring-snappy) var(--spring-snappy) both;
+  }
+  /* a touch thicker than the shared material so the live list never reads through */
+  .pd.material {
+    background: color-mix(in oklch, var(--surface) 88%, transparent);
+    -webkit-backdrop-filter: blur(30px) saturate(1.8);
+    backdrop-filter: blur(30px) saturate(1.8);
   }
   .pd.left {
     transform-origin: top left;

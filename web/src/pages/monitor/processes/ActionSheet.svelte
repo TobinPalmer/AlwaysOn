@@ -48,12 +48,19 @@
     open = false;
   }
   function key(e: KeyboardEvent) {
-    if (e.key === 'Escape') cancel();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }
   }
 </script>
 
+<!-- capture phase so an Escape meant for this layer never also closes the sheet underneath -->
+<svelte:window onkeydowncapture={open ? key : undefined} />
+
 {#if open}
-  <div class="as-layer" use:portal role="presentation" onkeydown={key}>
+  <div class="as-layer" use:portal role="presentation">
     <button class="as-scrim" aria-label="Cancel" onclick={cancel} transition:fade={{ duration: 200 * m }}></button>
     <div class="as" role="dialog" aria-modal="true" aria-label={title ?? 'Choose an action'} bind:this={panel} transition:fly={{ y: 320, duration: 380 * m, opacity: 1 }}>
       <div class="group material">
@@ -103,6 +110,16 @@
   .cancel {
     border-radius: 14px;
     overflow: hidden;
+  }
+  /* thicker than the shared material: the busy, live-updating list underneath must not read
+     through the title or the choices */
+  .group.material {
+    background: color-mix(in oklch, var(--surface) 90%, transparent);
+    -webkit-backdrop-filter: blur(30px) saturate(1.8);
+    backdrop-filter: blur(30px) saturate(1.8);
+  }
+  .cancel.material {
+    background: var(--surface);
   }
   .head {
     padding: 14px 20px 12px;

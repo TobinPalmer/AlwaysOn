@@ -151,6 +151,7 @@
   const cpuSeries = $derived(hist.map((p) => p.cpu));
   const memSeries = $derived(hist.map((p) => p.mem));
   const cpuPeak = $derived(cpuSeries.length ? Math.max(...cpuSeries) : 0);
+  const memPeak = $derived(memSeries.length ? memParts(Math.max(...memSeries)) : null);
 
   // ------------------------------------------------------------------ helpers
   let killAll = $state(true);
@@ -221,7 +222,7 @@
   bind:open
   detents={['medium', 'large']}
   closeButton
-  title={row?.label ?? ''}
+  title={row ? (row.count > 1 ? 'App details' : 'Process details') : ''}
 >
   {#if row}
     <div class="sheet">
@@ -264,15 +265,16 @@
         {/if}
       </div>
 
-      <div class="charts">
+      <div class="charts" role="group" aria-label="Last 60 seconds">
         <div class="chart">
-          <div class="ch"><span>CPU</span><span class="num">last 60 s · peak {pctShort(cpuPeak)}</span></div>
+          <div class="ch"><span>CPU</span><span class="num">peak {pctShort(cpuPeak)}</span></div>
           <Sparkline data={cpuSeries} min={0} max={Math.max(5, cpuPeak * 1.15)} height={44} label="CPU over the last minute" />
         </div>
         <div class="chart">
-          <div class="ch"><span>Memory</span><span class="num">last 60 s</span></div>
+          <div class="ch"><span>Memory</span>{#if memPeak}<span class="num">peak {memPeak.f(memPeak.n)}</span>{/if}</div>
           <Sparkline data={memSeries} color="var(--cool)" height={44} label="Memory over the last minute" />
         </div>
+        <p class="window">Last 60 seconds</p>
       </div>
 
       {#if quick.length}
@@ -305,7 +307,9 @@
         {#if parentPid != null && parentPid > 0}
           <ListRow
             title="Parent"
-            value={details?.parent_name ? `${details.parent_name.replace(/\.exe$/i, '')} · ${parentPid}` : `PID ${parentPid}`}
+            subtitle={details?.parent_name ? `PID ${parentPid}` : undefined}
+            value={details?.parent_name ? details.parent_name.replace(/\.exe$/i, '') : `PID ${parentPid}`}
+            chevron
             onclick={() => onopenpid(parentPid)}
           />
         {/if}
@@ -513,6 +517,12 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: var(--sp-3);
+  }
+  .window {
+    grid-column: 1 / -1;
+    margin: calc(var(--sp-1) * -1) 0 0 var(--sp-1);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
   }
   .chart {
     display: flex;
