@@ -50,6 +50,13 @@ pub struct AiConfig {
     pub anomaly_interval_s: u64,
     /// Max AI anomaly explanations per hour.
     pub anomaly_max_per_hour: u32,
+    /// Skip background AI (scheduled briefings, anomaly explanations) while the background model's
+    /// remaining quota is below this percentage, so chat keeps working. 0 = never pause.
+    pub pause_background_below_pct: u8,
+    /// Background-only model override (briefing, anomaly watch) instead of `fast_model`.
+    pub background_model: Option<String>,
+    /// Epoch ms when `background_model` reverts on its own (`None` = stays until cleared).
+    pub background_model_until_ms: Option<i64>,
 }
 
 impl Default for AiConfig {
@@ -76,6 +83,9 @@ impl Default for AiConfig {
             anomalies_enabled: true,
             anomaly_interval_s: 300,
             anomaly_max_per_hour: 3,
+            pause_background_below_pct: 0,
+            background_model: None,
+            background_model_until_ms: None,
         }
     }
 }
@@ -84,6 +94,30 @@ impl AiConfig {
     pub fn vision_model(&self) -> String {
         self.vision_model.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| self.chat_model.clone())
     }
+
+    /// Model for background features at `now_ms`: the unexpired `background_model` override, else
+    /// `fast_model`.
+    pub fn background_model_at(&self, now_ms: i64) -> String {
+        match (&self.background_model, self.background_model_until_ms) {
+            (Some(m), until) if !m.is_empty() && until.is_none_or(|u| u > now_ms) => m.clone(),
+            _ => self.fast_model.clone(),
+        }
+    }
+}
+
+/// Whether background AI should pause: `remaining` is the model's quota fraction (0–1), `None` when
+/// unknown (never pauses on missing data).
+pub fn quota_below(threshold_pct: u8, remaining: Option<f64>) -> bool {
+    threshold_pct > 0 && remaining.is_some_and(|r| r * 100.0 < threshold_pct as f64)
+}
+
+/// `null` → `Some(None)` (clear), absent → `None` (unchanged), value → `Some(Some(v))`.
+fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// Body of `PUT /ai/settings` – every field optional.
@@ -101,6 +135,13 @@ pub struct SettingsPatch {
     pub anomalies_enabled: Option<bool>,
     pub anomaly_max_per_hour: Option<u32>,
     pub agy_path: Option<String>,
+    /// 0–90; 0 = never pause.
+    pub pause_background_below_pct: Option<u8>,
+    /// `null` or `""` clears the override.
+    #[serde(default, deserialize_with = "nullable")]
+    pub background_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub background_model_until_ms: Option<Option<i64>>,
 }
 
 impl SettingsPatch {
@@ -161,6 +202,22 @@ impl SettingsPatch {
         if let Some(p) = self.agy_path {
             c.agy_path = if p.is_empty() { None } else { Some(p) };
         }
+        if let Some(n) = self.pause_background_below_pct {
+            c.pause_background_below_pct = n.min(90);
+        }
+        if let Some(m) = self.background_model {
+            match m.filter(|m| !m.is_empty()) {
+                None => {
+                    c.background_model = None;
+                    c.background_model_until_ms = None;
+                }
+                Some(m) if valid_model(&m) => c.background_model = Some(m),
+                Some(_) => return Err("invalid background_model".into()),
+            }
+        }
+        if let Some(t) = self.background_model_until_ms {
+            c.background_model_until_ms = t.filter(|t| *t > 0);
+        }
         Ok(())
     }
 }
@@ -169,4 +226,35 @@ pub fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (h, m) = s.split_once(':')?;
     let (h, m) = (h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?);
     (h < 24 && m < 60).then_some((h, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_override_and_patch() {
+        let mut c = AiConfig::default();
+        assert_eq!(c.background_model_at(1000), c.fast_model);
+        let p: SettingsPatch = serde_json::from_str(r#"{"background_model":"gemini-3.8-flash-medium","background_model_until_ms":5000,"pause_background_below_pct":120}"#).unwrap();
+        p.apply(&mut c).unwrap();
+        assert_eq!(c.pause_background_below_pct, 90);
+        assert_eq!(c.background_model_at(4999), "gemini-3.8-flash-medium");
+        assert_eq!(c.background_model_at(5000), c.fast_model);
+        // absent fields leave the override alone
+        serde_json::from_str::<SettingsPatch>(r#"{"anomalies_enabled":true}"#).unwrap().apply(&mut c).unwrap();
+        assert!(c.background_model.is_some());
+        // explicit null clears it (and its expiry)
+        serde_json::from_str::<SettingsPatch>(r#"{"background_model":null,"background_model_until_ms":null}"#).unwrap().apply(&mut c).unwrap();
+        assert_eq!((c.background_model.as_deref(), c.background_model_until_ms), (None, None));
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"background_model":"bad model!"}"#).unwrap().apply(&mut c).is_err());
+    }
+
+    #[test]
+    fn pause_threshold() {
+        assert!(!quota_below(0, Some(0.01)));
+        assert!(!quota_below(20, None));
+        assert!(quota_below(20, Some(0.19)));
+        assert!(!quota_below(20, Some(0.2)));
+    }
 }

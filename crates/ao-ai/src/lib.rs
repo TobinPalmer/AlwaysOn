@@ -81,6 +81,42 @@ impl Ai {
         }
     }
 
+    /// Remaining quota fraction (0–1) of `model` from the cached `agy models`/`agy usage` data.
+    fn cached_quota_of(&self, model: &str) -> Option<f64> {
+        self.agy.cached_models()?.into_iter().find(|m| m.id == model)?.quota_remaining
+    }
+
+    /// Why background AI is paused right now (cached quota only), `None` when it may run.
+    pub fn background_paused(&self) -> Option<String> {
+        let cfg = self.cfg();
+        let model = cfg.background_model_at(ao_core::now_ms());
+        let remaining = self.cached_quota_of(&model);
+        config::quota_below(cfg.pause_background_below_pct, remaining).then(|| {
+            format!(
+                "Background AI paused: {model} has {:.0}% quota left (pauses under {}%)",
+                remaining.unwrap_or(0.0) * 100.0,
+                cfg.pause_background_below_pct
+            )
+        })
+    }
+
+    /// Model for a background job (briefing, anomaly watch), or `Err(reason)` while background AI
+    /// is paused because that model's quota is under `pause_background_below_pct`. Refreshes the
+    /// (5-minute cached) quota first so the gate doesn't act on stale numbers.
+    pub async fn background_model(&self) -> Result<String, String> {
+        let cfg = self.cfg();
+        if cfg.pause_background_below_pct > 0 {
+            let _ = tokio::time::timeout(Duration::from_secs(50), self.agy.quota(&cfg, false)).await;
+            if self.agy.cached_models().is_none() {
+                let _ = tokio::time::timeout(Duration::from_secs(50), self.agy.models(&cfg, false)).await;
+            }
+        }
+        match self.background_paused() {
+            Some(reason) => Err(reason),
+            None => Ok(cfg.background_model_at(ao_core::now_ms())),
+        }
+    }
+
     /// One-shot, non-streaming generation (used by actions/background jobs).
     pub async fn generate(&self, feature: &'static str, model: String, prompt: String, schema: Option<runner::Schema>) -> Result<runner::TurnResult, String> {
         self.runner.run(runner::TurnSpec { feature, model, schema, prompt, timeout: None }, None, CancellationToken::new()).await

@@ -2,7 +2,10 @@
 //! only when something looks odd (and under a hard hourly rate limit) the fast model is asked for
 //! a short explanation, which is emitted as an `alert` and logged to the timeline. When one
 //! AlwaysOn action would directly fix it, the model may suggest it; that becomes the finding's
-//! `proposal` (confirmed via `/ai/actions/confirm` like any other).
+//! `proposal` (confirmed via `/ai/actions/confirm` like any other); for heat with no model fix
+//! (or no AI call) a deterministic Silent-mode proposal is offered instead. Each finding carries a
+//! `severity` (`alert|suggestion|info`, see [`severity`]). While background AI is paused for low
+//! quota (`pause_background_below_pct`) scheduled checks keep the heuristics but skip the model.
 use ao_core::timeline::Level;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -31,8 +34,61 @@ pub struct Anomaly {
     pub explanation: Option<String>,
     pub model: Option<String>,
     pub error: Option<String>,
-    /// One-tap fix suggested by the model (`null` when none).
+    /// One-tap fix suggested by the model (or the Silent-mode fallback for heat; `null` when none).
     pub proposal: Option<crate::protocol::Proposal>,
+    /// `alert` (something is wrong) | `suggestion` (in spec, but worth a change) | `info`.
+    pub severity: &'static str,
+    /// Why the AI explanation was skipped (background AI paused for low quota).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+}
+
+/// Flags that mean something is actually wrong (hard limits / failures), as opposed to soft
+/// signals (temperature jumps, busy CPU, a hungry process, fast battery drain).
+fn is_hard(fl: &Flag) -> bool {
+    let k = fl.key.as_str();
+    k == "cpu_temp"
+        || k == "mem"
+        || k == "miner_state"
+        || ["gpu_temp:", "disk:", "miner_hashrate:", "miner_rejected:"].iter().any(|p| k.starts_with(p))
+        || (k == "battery" && fl.detail.get("percent").and_then(Value::as_f64).is_some_and(|p| p <= 8.0))
+}
+
+/// The model's explanation says nothing is wrong.
+fn calm(explanation: &str) -> bool {
+    let e = explanation.to_lowercase();
+    ["within spec", "within safe", "normal for", "is normal", "expected", "nothing wrong", "nothing to worry", "no action", "harmless", "not a problem", "no need to"]
+        .iter()
+        .any(|p| e.contains(p))
+}
+
+/// Deterministic severity: any hard flag → `alert`; otherwise `suggestion` when there's a one-tap
+/// fix or the model didn't call it harmless, else `info` (nothing to do).
+pub fn severity(flags: &[Flag], explanation: Option<&str>, has_proposal: bool) -> &'static str {
+    if flags.iter().any(is_hard) {
+        "alert"
+    } else if has_proposal || !explanation.is_some_and(calm) {
+        "suggestion"
+    } else {
+        "info"
+    }
+}
+
+/// Heat with no model-provided fix: offer Silent mode when that action exists and isn't active.
+fn fallback_proposal(flags: &[Flag], has_set_mode: bool, perf_mode: Option<&str>) -> Option<crate::protocol::Proposed> {
+    let hot = flags.iter().any(|f| f.key.starts_with("cpu_temp") || f.key.starts_with("gpu_temp"));
+    if !hot || !has_set_mode || perf_mode.is_some_and(|m| m.eq_ignore_ascii_case("silent")) {
+        return None;
+    }
+    let mut p = crate::protocol::Proposed::new("perf.set_mode", json!({"mode": "silent"}), "Silent mode lowers the power target, which cuts heat");
+    p.effect = Some(format!("{} → Silent · quieter fans, lower power", perf_mode.map(cap).unwrap_or_else(|| "Current mode".into())));
+    p.expect = Some("a few °C cooler within a few minutes".into());
+    Some(p)
+}
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -222,12 +278,15 @@ pub async fn check_now(ai: &Arc<Ai>, force: bool) -> Value {
         seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(3600));
         flags.iter().filter(|fl| force || !seen.contains_key(&fl.key)).cloned().collect()
     };
-    let mut out = json!({"ts": ao_core::now_ms(), "flags": flags, "new": fresh.len(), "rate_limited": false, "explanation": null, "proposal": null});
+    let sev = (!flags.is_empty()).then(|| severity(&flags, None, false));
+    let mut out = json!({"ts": ao_core::now_ms(), "flags": flags, "new": fresh.len(), "rate_limited": false, "explanation": null, "proposal": null, "severity": sev, "paused": null});
     if fresh.is_empty() || !ai.ready() {
         *ai.anomalies.last_check.lock() = Some(out.clone());
         return out;
     }
-    let limited = {
+    // Scheduled checks respect the low-quota pause; an explicit check (force) always asks the model.
+    let model = if force { Ok(cfg.background_model_at(ao_core::now_ms())) } else { ai.background_model().await };
+    let limited = model.is_ok() && {
         let mut sent = ai.anomalies.sent.lock();
         while sent.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(3600)) {
             sent.pop_front();
@@ -252,19 +311,29 @@ pub async fn check_now(ai: &Arc<Ai>, force: bool) -> Value {
     }
     let digest = context::digest(&ai.ctx, &DigestOpts { timeline: 8, max_chars: 3500, topics: Some(&["system", "miner", "perf", "processes"]) });
     let prompt = format!(
-        "Anomaly detector flagged: {}\nPC state: {}\n\nAvailable AlwaysOn actions:\n{}\n\nIn 2-3 short sentences: the most likely cause and what the user could do. No headings. Only if one of the actions above directly fixes or relieves it, add one ```actions block with exactly one item ({{\"action\", \"args\", \"reason\", \"effect\"}}; `effect` = the expected result in a few words); otherwise no actions block. For heat, a lower GPU power limit (a `*.set_power_limit` action, if listed) or Silent performance mode are the usual fixes.",
+        "Anomaly detector flagged: {}\nPC state: {}\n\nAvailable AlwaysOn actions:\n{}\n\nIn 2-3 short sentences: the most likely cause and what the user could do. No headings. Only if one of the actions above directly fixes or relieves it, add one ```actions block with exactly one item ({{\"action\", \"args\", \"reason\", \"effect\", \"expect\"}}; `effect` = what confirming changes, in a few words, e.g. \"Turbo → Silent · quieter fans\"; `expect` = the outcome the user will notice, e.g. \"about 5 °C cooler in a few minutes\"; never invent precise numbers you can't infer from the data); otherwise no actions block. For heat, a lower GPU power limit (a `*.set_power_limit` action, if listed) or Silent performance mode are the usual fixes.",
         serde_json::to_string(&fresh).unwrap_or_default(),
         serde_json::to_string(&digest).unwrap_or_default(),
         context::actions_text(&ai.ctx)
     );
     let title = if fresh.len() == 1 { fresh[0].title.clone() } else { format!("{} (+{} more)", fresh[0].title, fresh.len() - 1) };
-    let r = ai.generate("anomaly", cfg.fast_model.clone(), prompt, None).await;
-    let mut anomaly = Anomaly { ts: ao_core::now_ms(), flags: fresh, title: title.clone(), explanation: None, model: None, error: None, proposal: None };
+    let r = match model {
+        Ok(m) => ai.generate("anomaly", m, prompt, None).await.map_err(|e| (e, None)),
+        Err(reason) => Err((String::new(), Some(reason))),
+    };
+    let mut anomaly = Anomaly { ts: ao_core::now_ms(), flags: fresh, title: title.clone(), explanation: None, model: None, error: None, proposal: None, severity: "alert", paused: None };
+    let perf_mode = ai.ctx.hub().latest("perf").and_then(|p| p.get("mode").and_then(Value::as_str).map(str::to_string));
+    let fallback = || fallback_proposal(&anomaly.flags, ai.ctx.actions().spec("perf.set_mode").is_some(), perf_mode.as_deref());
     match r {
         Ok(r) => {
             let (text, items) = crate::protocol::split_actions(&r.text);
             let text = text.trim().to_string();
-            let proposal = ai.proposals.create(&ai.ctx, "anomaly", items.into_iter().take(1).collect()).into_iter().next();
+            let mut items: Vec<_> = items.into_iter().take(1).collect();
+            if items.is_empty() {
+                items.extend(fallback());
+            }
+            let proposal = ai.proposals.create(&ai.ctx, "anomaly", items).into_iter().next();
+            anomaly.severity = severity(&anomaly.flags, Some(&text), proposal.is_some());
             out["proposal"] = json!(proposal);
             anomaly.proposal = proposal;
             ai.ctx.hub().emit("alert", json!({"level": "warning", "title": title, "body": text, "source": "ai"}));
@@ -274,14 +343,24 @@ pub async fn check_now(ai: &Arc<Ai>, force: bool) -> Value {
             anomaly.explanation = Some(text);
             anomaly.model = Some(r.model);
         }
-        Err(e) => {
-            // still surface the raw heuristic
+        Err((e, paused)) => {
+            // still surface the raw heuristic (plus the deterministic fix, if any)
+            let proposal = ai.proposals.create(&ai.ctx, "anomaly", fallback().into_iter().collect()).into_iter().next();
+            anomaly.severity = severity(&anomaly.flags, None, proposal.is_some());
+            out["proposal"] = json!(proposal);
+            anomaly.proposal = proposal;
             ai.ctx.hub().emit("alert", json!({"level": "warning", "title": title, "body": "", "source": "ai"}));
             ai.ctx.timeline().push("ai", Level::Warning, title.clone(), None);
-            out["error"] = json!(e);
-            anomaly.error = Some(e);
+            if let Some(reason) = paused {
+                out["paused"] = json!(reason);
+                anomaly.paused = Some(reason);
+            } else {
+                out["error"] = json!(e);
+                anomaly.error = Some(e);
+            }
         }
     }
+    out["severity"] = json!(anomaly.severity);
     {
         let mut rec = ai.anomalies.recent.lock();
         rec.push_back(anomaly);
@@ -305,4 +384,38 @@ pub fn spawn_loop(ai: Arc<Ai>) {
             tokio::time::sleep(Duration::from_secs(cfg.anomaly_interval_s.max(60))).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fl(key: &str, detail: Value) -> Flag {
+        Flag { key: key.into(), title: key.into(), detail }
+    }
+
+    #[test]
+    fn severity_levels() {
+        let hot = [fl("gpu_temp:0", json!({"temp_c": 90}))];
+        assert_eq!(severity(&hot, Some("Normal for mining, nothing wrong."), true), "alert");
+        let jump = [fl("cpu_temp_jump", json!({}))];
+        assert_eq!(severity(&jump, Some("A game started; this is expected."), true), "suggestion");
+        assert_eq!(severity(&jump, Some("A game started; this is expected."), false), "info");
+        assert_eq!(severity(&jump, Some("Chrome is spinning; close the tab."), false), "suggestion");
+        assert_eq!(severity(&[fl("battery", json!({"percent": 5.0}))], None, false), "alert");
+        assert_eq!(severity(&[fl("battery", json!({"percent": 60.0, "power_w": 50.0}))], None, false), "suggestion");
+        assert_eq!(severity(&[fl("miner_hashrate:eth", json!({}))], None, false), "alert");
+    }
+
+    #[test]
+    fn silent_fallback() {
+        let hot = [fl("cpu_temp", json!({}))];
+        let p = fallback_proposal(&hot, true, Some("turbo")).unwrap();
+        assert_eq!((p.action.as_str(), &p.args), ("perf.set_mode", &json!({"mode": "silent"})));
+        assert!(p.effect.unwrap().starts_with("Turbo → Silent"));
+        assert!(p.expect.is_some());
+        assert!(fallback_proposal(&hot, true, Some("silent")).is_none());
+        assert!(fallback_proposal(&hot, false, None).is_none());
+        assert!(fallback_proposal(&[fl("mem", json!({}))], true, None).is_none());
+    }
 }

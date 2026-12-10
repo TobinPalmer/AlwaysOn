@@ -14,11 +14,13 @@ pub struct Proposed {
     pub reason: String,
     /// Expected effect the model predicts ("~5°C cooler · −6% hashrate").
     pub effect: Option<String>,
+    /// Measurable outcome the user should notice afterwards ("about 5 °C cooler in a few minutes").
+    pub expect: Option<String>,
 }
 
 impl Proposed {
     pub fn new(action: impl Into<String>, args: Value, reason: impl Into<String>) -> Self {
-        Self { action: action.into(), args, reason: reason.into(), effect: None }
+        Self { action: action.into(), args, reason: reason.into(), effect: None, expect: None }
     }
 }
 
@@ -31,6 +33,8 @@ pub struct Proposal {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
     pub dangerous: bool,
     /// `proposed | executed | failed | rejected`
     pub status: String,
@@ -137,8 +141,9 @@ fn to_proposed(v: &Value) -> Vec<Proposed> {
                 args = json!({});
             }
             let reason = x.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
-            let effect = x.get("effect").and_then(Value::as_str).map(|s| s.trim().chars().take(120).collect::<String>()).filter(|s| !s.is_empty());
-            Some(Proposed { action, args, reason, effect })
+            let short = |k: &str| x.get(k).and_then(Value::as_str).map(|s| s.trim().chars().take(120).collect::<String>()).filter(|s| !s.is_empty());
+            let (effect, expect) = (short("effect"), short("expect"));
+            Some(Proposed { action, args, reason, effect, expect })
         })
         .collect()
 }
@@ -291,6 +296,7 @@ impl Proposals {
                 args,
                 reason: p.reason,
                 effect: p.effect,
+                expect: p.expect,
                 dangerous: spec.dangerous,
                 status: "proposed".into(),
                 result: None,
@@ -379,12 +385,13 @@ mod tests {
     }
     #[test]
     fn split() {
-        let t = "Sure.\n\n```actions\n[{\"action\":\"perf.set_mode\",\"args\":{\"mode\":\"silent\"},\"reason\":\"quiet\",\"effect\":\"~5°C cooler\"}]\n```\n";
+        let t = "Sure.\n\n```actions\n[{\"action\":\"perf.set_mode\",\"args\":{\"mode\":\"silent\"},\"reason\":\"quiet\",\"effect\":\"~5°C cooler\",\"expect\":\"about 5 °C cooler in a few minutes\"}]\n```\n";
         let (c, a) = split_actions(t);
         assert_eq!(c, "Sure.");
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].args["mode"], "silent");
         assert_eq!(a[0].effect.as_deref(), Some("~5°C cooler"));
+        assert_eq!(a[0].expect.as_deref(), Some("about 5 °C cooler in a few minutes"));
         // unterminated + json lang + code blocks preserved
         let t = "Run `x`:\n```bash\nls\n```\n```json\n{\"actions\":[{\"action\":\"miner.stop\"}]}";
         let (c, a) = split_actions(t);

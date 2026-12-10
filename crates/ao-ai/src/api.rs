@@ -77,6 +77,7 @@ async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
         None
     };
     let st = ai.runner.status();
+    let bg_model = cfg.background_model_at(ao_core::now_ms());
     Ok(Json(json!({
         "ready": ready,
         "enabled": cfg.enabled,
@@ -90,7 +91,7 @@ async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
                 "process_insight": cfg.chat_model, "summarize_timeline": cfg.fast_model,
                 "automation": cfg.chat_model, "fan_curve": cfg.chat_model,
                 "vision": cfg.vision_model(),
-                "command": cfg.fast_model, "briefing": cfg.fast_model, "anomalies": cfg.fast_model,
+                "command": cfg.fast_model, "briefing": bg_model, "anomalies": bg_model,
                 "action_ai_ask": cfg.fast_model, "title": cfg.fast_model,
                 "explain_event": cfg.chat_model,
             }
@@ -101,6 +102,8 @@ async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
         "quota": quota,
         "briefing_generated_ms": ai.briefing.latest().and_then(|b| b.get("generated_ms").cloned()),
         "anomalies_enabled": cfg.anomalies_enabled,
+        "background_model": bg_model,
+        "background_paused": ai.background_paused(),
         "uptime_s": ai.started.elapsed().as_secs(),
     })))
 }

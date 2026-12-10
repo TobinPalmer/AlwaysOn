@@ -697,6 +697,7 @@ pub async fn command(ai: Arc<Ai>, req: CommandReq) -> Result<Value, ApiError> {
                         },
                         reason: x.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
                         effect: None,
+                        expect: None,
                     })
                 })
                 .collect()

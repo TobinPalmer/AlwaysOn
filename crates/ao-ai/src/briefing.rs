@@ -34,7 +34,18 @@ impl BriefingState {
     }
 }
 
+/// Refresh unless background AI is paused for low quota (scheduled/stale refreshes).
+async fn refresh_background(ai: &Arc<Ai>) -> Result<Value, String> {
+    let model = ai.background_model().await?;
+    refresh_with(ai, model).await
+}
+
+/// Explicit refresh (user asked): runs even when background AI is paused.
 pub async fn refresh(ai: &Arc<Ai>) -> Result<Value, String> {
+    refresh_with(ai, ai.cfg().background_model_at(ao_core::now_ms())).await
+}
+
+async fn refresh_with(ai: &Arc<Ai>, model: String) -> Result<Value, String> {
     let Ok(_g) = ai.briefing.running.try_lock() else {
         // another refresh is in flight: wait for it and return its result
         let _g = ai.briefing.running.lock().await;
@@ -46,7 +57,6 @@ pub async fn refresh(ai: &Arc<Ai>) -> Result<Value, String> {
     let prompt = format!(
         "Live PC state + recent activity (JSON):\n{digest}\n\nWrite a {kind} briefing about this computer for its owner. Return ONLY JSON: {{\"text\": \"1-2 sentence headline summary\", \"bullets\": [\"3-6 short bullets\"]}}. Cover what is present in the data: health (temps, disk, memory, battery), mining status and earnings, pending updates, weather/calendar, notable events or problems. Skip sections with no data; never invent numbers."
     );
-    let model = ai.cfg().fast_model;
     let r = ai.generate("briefing", model, prompt, None).await?;
     let v = extract_json(&r.text).unwrap_or_else(|| json!({"text": r.text, "bullets": []}));
     let b = json!({
@@ -68,8 +78,8 @@ pub fn refresh_if_stale(ai: &Arc<Ai>) {
     if ai.ready() && ai.briefing.age_ms() > interval {
         let a = ai.clone();
         tokio::spawn(async move {
-            if let Err(e) = refresh(&a).await {
-                tracing::warn!("ai: briefing failed: {e}");
+            if let Err(e) = refresh_background(&a).await {
+                tracing::info!("ai: briefing not refreshed: {e}");
             }
         });
     }
@@ -100,7 +110,7 @@ pub fn spawn_loop(ai: Arc<Ai>) {
                     due = true;
                 }
                 if due {
-                    match refresh(&ai).await {
+                    match refresh_background(&ai).await {
                         Ok(_) => tracing::info!("ai: briefing refreshed"),
                         Err(e) => tracing::warn!("ai: briefing failed: {e}"),
                     }
