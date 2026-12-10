@@ -1,0 +1,72 @@
+# Porting AlwaysOn to macOS
+
+The agent already **compiles and runs on macOS**. Every OS-specific call sits behind a `platform/`
+module. The macOS backends today return `ApiError::Unsupported` or `None`, and the PWA hides
+anything the PC doesn't report in `/info.caps`. Porting is incremental: implement one function, its
+capability lights up in the app, and nothing else changes. The web app, the HTTP/WS contract, auth,
+the miner logic, AI, automations and shortcuts are all platform-neutral.
+
+```bash
+git clone git@github.com:TobinPalmer/AlwaysOn.git && cd AlwaysOn
+(cd web && pnpm install && pnpm build)      # embeds into the binary
+cargo build --release -p alwayson
+./target/release/alwayson run               # foreground, prints pairing QR
+./target/release/alwayson install           # ~/Library/LaunchAgents/com.alwayson.agent.plist (RunAtLoad + KeepAlive)
+```
+
+Develop the UI against mocks with `cd web && pnpm dev`, then open `http://localhost:5173/?mock=1`.
+
+## How a platform module is shaped
+
+Each crate has `src/platform/mod.rs`. It picks the backend with `#[cfg(...)]`, re-exports it, and
+documents the functions every backend must provide (same names and signatures). Shared types live in
+`mod.rs`. Business logic never uses `cfg`; it calls `platform::foo()`. Capabilities are computed
+from the same functions (e.g. `asus_present()`, `power_supported()`), so returning real data is
+enough for the UI to start showing a feature.
+
+Add a backend like this:
+
+1. Create `src/platform/macos.rs` (or split it out of `other.rs`).
+2. Point the `cfg` in `mod.rs` at it.
+3. Implement the functions.
+4. Add `[target.'cfg(target_os = "macos")'.dependencies]` to that crate's `Cargo.toml` only.
+
+## Checklist by crate
+
+| Crate / file | What's there | macOS implementation hints |
+| --- | --- | --- |
+| `ao-system/src/platform/macos.rs` | Stub for fans/temps/power modes. sysinfo already provides CPU, memory, disks, network and processes on macOS. | **Fans/temps:** SMC via the `smc` / `macsmc` crates, or IOKit `AppleSMC` keys `F0Ac`, `TC0P`. **Battery health/cycles:** `ioreg -rn AppleSmartBattery` or IOKit. **Power:** `pmset sleepnow`, `osascript -e 'tell app "System Events" to shut down'`, `shutdown -h +N` (needs admin); keep-awake through `caffeinate -d -i -w <pid>` (already shaped as a `KeepAwake` guard). **Low Power Mode:** `pmset -a lowpowermode 1` maps to `os_power_mode` (Silent ↔ low power). **Wi-Fi:** `wdutil info` / `system_profiler SPAirPortDataType -json`. **ARP:** `arp -an`. Charge limit is supported on Apple Silicon via `bclm`/SMC `CHWA` (optional). ASUS functions stay `false`/`None`. |
+| `ao-desktop/src/platform/other.rs` → add `macos/` | Everything returns Unsupported on non-Windows. | **Media:** `MRMediaRemoteGetNowPlayingInfo` (private) or the `nowplaying-cli` approach; AppleScript for Spotify/Music as a fallback. **Audio:** CoreAudio (`coreaudio-rs`). **Screen:** ScreenCaptureKit (`screencapturekit` crate) gives `ScreenCapturer` frames; it needs the Screen Recording permission. **Input:** CGEvent (`core-graphics` crate) for mouse/keyboard; needs Accessibility permission. **Windows:** `CGWindowListCopyWindowInfo` + AXUIElement for focus/minimize/close. **Camera:** AVFoundation (`nokhwa` with `input-avfoundation` works). The green camera LED is hardware-tied; never try to suppress it. **Icons:** `NSWorkspace iconForFile` → PNG. **Brightness:** `brightness` crate / DisplayServices. **Clipboard:** `arboard` is already a dependency and is cross-platform, so wire it in `other.rs` the same way. **Mic/talkback:** `cpal` is already a dependency. **Notifications:** `notify-rust` (already used by `alwayson`) works on macOS. |
+| `ao-desktop/src/input.rs`, `screen.rs` | Small `#[cfg(windows)]` branches (DPI awareness, cursor overlay). | Add `#[cfg(target_os = "macos")]` siblings: retina scale factor from `CGDisplayPixelsWide` vs points. |
+| `ao-extras/src/platform/other.rs` | VPN and Bluetooth/AirPods stubs. | **VPN:** Tailscale's CLI is `/Applications/Tailscale.app/Contents/MacOS/Tailscale status --json`; `scutil --nc list` covers other VPNs. **Bluetooth:** `system_profiler SPBluetoothDataType -json` includes AirPods L/R/case battery natively, so it's easier than on Windows. Connect/disconnect: `blueutil`. |
+| `ao-extras/src/shell.rs` | Uses `cmd /C` on Windows. | `sh -lc` is already the non-Windows path. |
+| `ao-miner/src/platform/macos.rs` | `SUPPORTED = false` (BzMiner is Linux/Windows + NVIDIA). | Leave it unsupported; the Miner tab hides itself. `on_ac_power()` already uses `pmset -g batt`. `idle_seconds()` returns `None`; implement it with `ioreg -c IOHIDSystem` → `HIDIdleTime` (ns) for idle automations. |
+| `ao-packages/src/managers.rs` | Homebrew manager already written (`brew outdated --json=v2`, upgrade, search, install). | Add `softwareupdate -l` / `softwareupdate -ia` as an "macOS Updates" manager mirroring Windows Update. Add `mas` (Mac App Store) if wanted. |
+| `ao-ai` | `agy` runs natively on macOS (Windows bridges through WSL). | Nothing to do; it uses `agy` from `PATH` (`~/.local/bin/agy`). |
+| `alwayson/src/install.rs` | LaunchAgent install/uninstall already implemented. | Consider adding `ProcessType=Interactive` and logging to `~/Library/Logs/AlwaysOn`. Grant Screen Recording, Accessibility, Camera and Microphone to the binary once (System Settings → Privacy & Security). macOS prompts the first time each API is used, and those prompts need the GUI session, which a LaunchAgent has. |
+| `ao-core/src/paths.rs` | Data dir: `~/Library/Application Support/AlwaysOn` via `dirs`. | Nothing to do. |
+
+## Capabilities you'll gain as you go
+
+The UI reads `/info.caps` and hides missing features:
+
+| Implement | Caps |
+| --- | --- |
+| SMC fans | `fans` (and `perf` if you map low-power) |
+| ScreenCaptureKit | `screen`, `screen_stream` |
+| CGEvent | `input` |
+| AVFoundation | `camera` |
+| cpal mic | `mic`, `talkback` |
+| CoreAudio | `audio` |
+| MediaRemote | `media` |
+| system_profiler | `airpods` |
+
+## Testing
+
+```bash
+cargo test --workspace          # unit tests are platform-neutral (parsers, state machines)
+cargo clippy --workspace --all-targets
+```
+
+The parsers (`parse_brew_outdated`, ping, ARP, …) are pure functions with fixture tests. Follow
+that pattern: shell out, then parse in a pure function, then test the parser with captured output.
