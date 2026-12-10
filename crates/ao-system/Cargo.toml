@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ao-core.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,3 +16,31 @@ reqwest.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 futures.workspace = true
+dirs.workspace = true
+bytes.workspace = true
+once_cell.workspace = true
+regex.workspace = true
+
+sysinfo = "0.40"
+nvml-wrapper = "0.13"
+starship-battery = "0.12"
+netdev = "0.48"
+trash = "5"
+dunce = "1"
+mime_guess = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

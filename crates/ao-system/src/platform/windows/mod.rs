@@ -1,0 +1,403 @@
+//! Windows implementation (primary target: ASUS ROG Zephyrus G14, agent elevated in the user session).
+mod atk;
+
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use ao_core::{ApiError, Ctx};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Power::{
+    SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND};
+
+use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use crate::perf::{Fan, GpuMode, PerfMode};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ───────────────────────────── registry ─────────────────────────────
+
+fn reg_sz(root: HKEY, sub: &str, value: &str) -> Option<String> {
+    let (sub_w, val_w) = (wide(sub), wide(value));
+    let mut size: u32 = 0;
+    unsafe {
+        if RegGetValueW(root, sub_w.as_ptr(), val_w.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+        let mut size2 = (buf.len() * 2) as u32;
+        if RegGetValueW(root, sub_w.as_ptr(), val_w.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size2) != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn reg_dword(root: HKEY, sub: &str, value: &str) -> Option<u32> {
+    let (sub_w, val_w) = (wide(sub), wide(value));
+    let mut data: u32 = 0;
+    let mut size: u32 = 4;
+    let rc = unsafe {
+        RegGetValueW(root, sub_w.as_ptr(), val_w.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut data as *mut u32).cast(), &mut size)
+    };
+    (rc == 0).then_some(data)
+}
+
+// ───────────────────────────── telemetry ─────────────────────────────
+
+pub fn fans() -> Vec<FanReading> {
+    let mut v = Vec::new();
+    if let Some(r) = atk::fan_rpm(atk::CPU_FAN) {
+        v.push(FanReading { name: "CPU".into(), rpm: r });
+    }
+    if let Some(r) = atk::fan_rpm(atk::GPU_FAN) {
+        v.push(FanReading { name: "GPU".into(), rpm: r });
+    }
+    if !v.is_empty() {
+        if let Some(r) = atk::fan_rpm(atk::MID_FAN) {
+            v.push(FanReading { name: "Mid".into(), rpm: r });
+        }
+    }
+    v
+}
+
+pub fn cpu_temp_hw() -> Option<f32> {
+    atk::temp(atk::TEMP_CPU)
+}
+
+pub fn bios_version() -> Option<String> {
+    let k = r"HARDWARE\DESCRIPTION\System\BIOS";
+    let ver = reg_sz(HKEY_LOCAL_MACHINE, k, "BIOSVersion")?;
+    Some(match reg_sz(HKEY_LOCAL_MACHINE, k, "BIOSReleaseDate") {
+        Some(d) => format!("{ver} ({d})"),
+        None => ver,
+    })
+}
+
+pub fn os_pretty() -> Option<OsPretty> {
+    let k = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let mut name = reg_sz(HKEY_LOCAL_MACHINE, k, "ProductName")?;
+    let build = reg_sz(HKEY_LOCAL_MACHINE, k, "CurrentBuild");
+    let build_num: u32 = build.as_deref().and_then(|b| b.parse().ok()).unwrap_or(0);
+    // ProductName still says "Windows 10" on Windows 11.
+    if build_num >= 22000 {
+        name = name.replace("Windows 10", "Windows 11");
+    }
+    let ubr = reg_dword(HKEY_LOCAL_MACHINE, k, "UBR");
+    Some(OsPretty {
+        name,
+        version: reg_sz(HKEY_LOCAL_MACHINE, k, "DisplayVersion"),
+        build: build.map(|b| match ubr {
+            Some(u) => format!("{b}.{u}"),
+            None => b,
+        }),
+    })
+}
+
+// ───────────────────────────── perf (ASUS ACPI) ─────────────────────────────
+
+pub fn asus_present() -> bool {
+    atk::present()
+}
+
+fn atk_result(r: Option<bool>, what: &str) -> Result<(), ApiError> {
+    match r {
+        Some(true) => Ok(()),
+        Some(false) => Err(ApiError::internal(format!("BIOS rejected {what}"))),
+        None => Err(ApiError::unsupported(format!("{what}: ASUS ACPI driver not available"))),
+    }
+}
+
+pub fn hw_set_mode(mode: PerfMode) -> Result<(), ApiError> {
+    atk_result(atk::devs(atk::PERFORMANCE_MODE, mode.asus_id()), "performance mode")
+}
+
+/// Raw DSTS of the performance-mode device (diagnostics only; not all BIOSes report the mode).
+pub fn hw_read_mode_raw() -> Option<u32> {
+    atk::dsts_raw(atk::PERFORMANCE_MODE, 0)
+}
+
+fn curve_dev(fan: Fan) -> u32 {
+    match fan {
+        Fan::Cpu => atk::CPU_FAN_CURVE,
+        Fan::Gpu => atk::GPU_FAN_CURVE,
+    }
+}
+
+/// Factory/default curve stored in the BIOS for `mode` (16 bytes: 8 temps, 8 percents).
+pub fn hw_read_curve(fan: Fan, mode: PerfMode) -> Option<[u8; 16]> {
+    atk::dsts_buf(curve_dev(fan), mode.curve_arg())
+}
+
+pub fn hw_write_curve(fan: Fan, bytes: &[u8; 16]) -> Result<(), ApiError> {
+    atk_result(atk::devs_bytes(curve_dev(fan), bytes), "fan curve")
+}
+
+pub fn charge_limit_supported() -> bool {
+    atk::present() && atk::device_get(atk::BATTERY_LIMIT).is_some()
+}
+
+pub fn hw_charge_limit() -> Option<u8> {
+    let v = atk::device_get(atk::BATTERY_LIMIT)?;
+    (20..=100).contains(&v).then_some(v as u8)
+}
+
+pub fn hw_set_charge_limit(limit: u8) -> Result<(), ApiError> {
+    atk_result(atk::devs(atk::BATTERY_LIMIT, limit as u32), "charge limit")
+}
+
+pub fn hw_gpu_mode() -> Option<GpuMode> {
+    let eco = atk::device_get(atk::GPU_ECO).filter(|v| *v >= 0)?;
+    let mux = atk::device_get(atk::GPU_MUX).filter(|v| *v >= 0);
+    Some(if mux == Some(0) {
+        GpuMode::Ultimate
+    } else if eco == 1 {
+        GpuMode::Eco
+    } else {
+        GpuMode::Standard
+    })
+}
+
+pub fn hw_set_gpu_eco(eco: bool) -> Result<(), ApiError> {
+    atk_result(atk::devs(atk::GPU_ECO, eco as u32), "GPU eco mode")
+}
+
+// Windows "power mode" (Settings → Power → Power mode) = active overlay scheme.
+const OVERLAY_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
+const OVERLAY_BALANCED: GUID = GUID::from_u128(0);
+const OVERLAY_BETTER_PERF: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
+const OVERLAY_BEST_PERF: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
+type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
+
+fn overlay_fns() -> Option<(GetOverlayFn, SetOverlayFn)> {
+    static FNS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let (g, s) = (*FNS.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(wide("powrprof.dll").as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let g = GetProcAddress(lib, c"PowerGetEffectiveOverlayScheme".as_ptr().cast())?;
+        let s = GetProcAddress(lib, c"PowerSetActiveOverlayScheme".as_ptr().cast())?;
+        Some((g as usize, s as usize))
+    }))?;
+    unsafe { Some((std::mem::transmute::<usize, GetOverlayFn>(g), std::mem::transmute::<usize, SetOverlayFn>(s))) }
+}
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+pub fn os_power_mode_supported() -> bool {
+    overlay_fns().is_some()
+}
+
+pub fn os_power_mode() -> Option<PerfMode> {
+    let (get, _) = overlay_fns()?;
+    let mut g = GUID::from_u128(0);
+    if unsafe { get(&mut g) } != 0 {
+        return None;
+    }
+    Some(if guid_eq(&g, &OVERLAY_EFFICIENCY) {
+        PerfMode::Silent
+    } else if guid_eq(&g, &OVERLAY_BEST_PERF) {
+        PerfMode::Turbo
+    } else if guid_eq(&g, &OVERLAY_BALANCED) || guid_eq(&g, &OVERLAY_BETTER_PERF) {
+        PerfMode::Balanced
+    } else {
+        return None;
+    })
+}
+
+pub fn set_os_power_mode(mode: PerfMode) -> Result<(), ApiError> {
+    let (_, set) = overlay_fns().ok_or_else(|| ApiError::unsupported("Windows power modes"))?;
+    let g = match mode {
+        PerfMode::Silent => OVERLAY_EFFICIENCY,
+        PerfMode::Balanced => OVERLAY_BALANCED,
+        PerfMode::Turbo => OVERLAY_BEST_PERF,
+    };
+    match unsafe { set(g) } {
+        0 => Ok(()),
+        rc => Err(ApiError::internal(format!(
+            "PowerSetActiveOverlayScheme failed ({rc}); power modes only work with the Balanced power plan"
+        ))),
+    }
+}
+
+// ───────────────────────────── power ─────────────────────────────
+
+pub fn power_supported() -> bool {
+    true
+}
+
+/// Elevated tokens have SeShutdownPrivilege but it starts disabled.
+fn enable_shutdown_privilege() {
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut luid = LUID { LowPart: 0, HighPart: 0 };
+        if LookupPrivilegeValueW(std::ptr::null(), wide("SeShutdownPrivilege").as_ptr(), &mut luid) != 0 {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+            };
+            AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        CloseHandle(token);
+    }
+}
+
+async fn shutdown_exe(args: &[&str]) -> Result<(), ApiError> {
+    let out = ao_core::cmd::run("shutdown.exe", args, Duration::from_secs(15)).await;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(ApiError::internal(format!("shutdown.exe failed: {}{}", out.stderr.trim(), out.stdout.trim())))
+    }
+}
+
+pub async fn power_op(op: PowerOp) -> Result<(), ApiError> {
+    match op {
+        PowerOp::Lock => crate::util::blocking(|| {
+            if unsafe { LockWorkStation() } != 0 {
+                Ok(())
+            } else {
+                Err(ApiError::internal(format!("LockWorkStation failed: {}", std::io::Error::last_os_error())))
+            }
+        })
+        .await,
+        PowerOp::Sleep | PowerOp::Hibernate => {
+            let hibernate = op == PowerOp::Hibernate;
+            crate::util::blocking(move || {
+                enable_shutdown_privilege();
+                if unsafe { SetSuspendState(hibernate, false, false) } {
+                    Ok(())
+                } else {
+                    let e = std::io::Error::last_os_error();
+                    Err(ApiError::internal(if hibernate {
+                        format!("hibernate failed ({e}); is hibernation enabled (powercfg /hibernate on)?")
+                    } else {
+                        format!("sleep failed ({e})")
+                    }))
+                }
+            })
+            .await
+        }
+        PowerOp::Restart => shutdown_exe(&["/r", "/t", "0"]).await,
+        PowerOp::Shutdown => shutdown_exe(&["/s", "/t", "0"]).await,
+        PowerOp::Logout => shutdown_exe(&["/l"]).await,
+        PowerOp::DisplayOff => crate::util::blocking(|| {
+            // 2 = power off. Posted (not sent) so a hung top-level window can't block us.
+            unsafe { PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2) };
+            Ok(())
+        })
+        .await,
+    }
+}
+
+/// Abort a pending `shutdown.exe /t N` (in case one was started outside AlwaysOn too).
+pub async fn cancel_os_shutdown() {
+    let _ = ao_core::cmd::run("shutdown.exe", &["/a"], Duration::from_secs(10)).await;
+}
+
+/// Holds the sender; dropping it ends the keep-awake thread (which then clears the request).
+#[allow(dead_code)]
+struct KeepAwakeThread(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
+pub fn keep_awake(display: bool) -> Result<KeepAwake, ApiError> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("ao-keep-awake".into())
+        .spawn(move || {
+            // Execution state is per-thread, hence the dedicated thread.
+            let flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | if display { ES_DISPLAY_REQUIRED } else { 0 };
+            unsafe { SetThreadExecutionState(flags) };
+            loop {
+                match rx.recv_timeout(Duration::from_secs(60)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => unsafe {
+                        SetThreadExecutionState(flags);
+                    },
+                    _ => break,
+                }
+            }
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        })
+        .map_err(|e| ApiError::internal(format!("keep-awake thread: {e}")))?;
+    Ok(KeepAwake { _inner: Box::new(KeepAwakeThread(std::sync::Mutex::new(tx))) })
+}
+
+// ───────────────────────────── network ─────────────────────────────
+
+pub async fn wifi() -> Option<WifiInfo> {
+    let out = ao_core::cmd::run("netsh.exe", &["wlan", "show", "interfaces"], Duration::from_secs(8)).await;
+    if !out.ok() {
+        return None;
+    }
+    crate::network::parse_netsh_wlan(&out.stdout)
+}
+
+pub async fn arp_table() -> Vec<ArpEntry> {
+    let out = ao_core::cmd::run("arp.exe", &["-a"], Duration::from_secs(8)).await;
+    crate::network::parse_arp_windows(&out.stdout)
+}
+
+pub fn ping_command(host: &str, count: u32) -> (String, Vec<String>) {
+    ("ping.exe".into(), vec!["-n".into(), count.to_string(), "-w".into(), "2000".into(), host.into()])
+}
+
+// ───────────────────────────── files ─────────────────────────────
+
+pub async fn open_path(path: &Path) -> Result<(), ApiError> {
+    // explorer.exe hands the file to the user's shell, so the app opens un-elevated with the
+    // default association (ShellExecute from our elevated process would launch it elevated).
+    let mut c = ao_core::cmd::command("explorer.exe");
+    c.arg(path);
+    c.kill_on_drop(false);
+    c.spawn().map_err(|e| ApiError::internal(format!("explorer.exe: {e}")))?;
+    Ok(())
+}
+
+/// WSL home directories (`\\wsl.localhost\<distro>\home\<user>`). Blocking; call off the runtime.
+pub fn extra_roots(ctx: &Ctx) -> Vec<FileRoot> {
+    let cfg = ctx.config();
+    if !cfg.wsl.enabled {
+        return vec![];
+    }
+    let distro = cfg.wsl.distro.clone();
+    let home = format!(r"\\wsl.localhost\{distro}\home");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&home) {
+        for e in rd.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let user = e.file_name().to_string_lossy().to_string();
+                out.push(FileRoot {
+                    id: format!("wsl-{user}"),
+                    name: format!("WSL ~{user}"),
+                    path: Some(format!(r"{home}\{user}")),
+                    kind: "wsl".into(),
+                    total: None,
+                    free: None,
+                });
+            }
+        }
+    }
+    out
+}
