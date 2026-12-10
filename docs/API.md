@@ -139,7 +139,7 @@ and `screen` list the current viewers.
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
 | `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
 | `camera` / `mic` / `screen` | `{active, viewers:[name], since_ms, controllers?:[name] (screen), talkback?:[name] (mic)}` | on change |
-| `windows` | `{windows:[{id,title,app,exe,pid,focused,minimized,maximized,icon_url}], workspaces:[{name,display_name,focused,displayed,window_count}] \| null, glazewm}` | 3 s while clients are connected (30 s otherwise), on change only |
+| `windows` | `{windows:[{id,title,app,exe,pid,focused,minimized,maximized,icon_url,workspace}], workspaces:[{name,display_name,focused,displayed,window_count}] \| null, glazewm}` (`workspace` = GlazeWM workspace name holding that window, null if unmanaged / no GlazeWM) | 3 s while clients are connected (30 s otherwise), on change only |
 
 ### Actions
 

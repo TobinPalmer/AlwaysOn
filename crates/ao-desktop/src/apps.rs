@@ -209,7 +209,7 @@ async fn window_action(ctx: &Ctx, id: i64, action: WindowAction) -> ApiResult<()
 
 async fn get_windows() -> ApiResult<Json<Value>> {
     let (w, g) = tokio::join!(windows(), glaze_workspaces());
-    Ok(Json(json!({ "windows": w?, "workspaces": g.as_ref().ok(), "glazewm": g.is_ok() })))
+    Ok(Json(json!({ "windows": with_workspace(w?, g.as_ref().ok()), "workspaces": g.as_ref().ok(), "glazewm": g.is_ok() })))
 }
 
 async fn post_window_action(State(ctx): State<Ctx>, Path((id, action)): Path<(i64, String)>) -> ApiResult<Json<Value>> {
@@ -226,6 +226,38 @@ pub struct Workspace {
     pub focused: bool,
     pub displayed: bool,
     pub window_count: usize,
+    /// HWNDs of the windows on this workspace (used to tag `windows[].workspace`).
+    #[serde(skip)]
+    pub handles: Vec<i64>,
+}
+
+fn collect_handles(v: &Value, out: &mut Vec<i64>) {
+    for ch in v.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
+        if ch.get("type").and_then(|t| t.as_str()) == Some("window") {
+            if let Some(h) = ch.get("handle").and_then(|h| h.as_i64()) {
+                out.push(h);
+            }
+        } else {
+            collect_handles(ch, out);
+        }
+    }
+}
+
+/// Windows as JSON, each with `workspace`: the GlazeWM workspace name it lives on (null when
+/// GlazeWM isn't running or doesn't manage the window).
+fn with_workspace(wins: Vec<WindowInfo>, ws: Option<&Vec<Workspace>>) -> Value {
+    Value::Array(
+        wins.into_iter()
+            .map(|w| {
+                let name = ws.and_then(|ws| ws.iter().find(|x| x.handles.contains(&w.id)).map(|x| x.name.clone()));
+                let mut v = serde_json::to_value(&w).unwrap_or(Value::Null);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("workspace".into(), json!(name));
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 const GLAZE_URL: &str = "ws://127.0.0.1:6123";
@@ -274,6 +306,11 @@ async fn glaze_workspaces() -> ApiResult<Vec<Workspace>> {
             focused: w.get("hasFocus").and_then(|x| x.as_bool()).unwrap_or(false),
             displayed: w.get("isDisplayed").and_then(|x| x.as_bool()).unwrap_or(false),
             window_count: count_windows(w),
+            handles: {
+                let mut h = Vec::new();
+                collect_handles(w, &mut h);
+                h
+            },
         })
         .collect())
 }
@@ -317,7 +354,8 @@ async fn publish_loop(ctx: Ctx) {
             ctx.set_cap("glazewm", ok);
             glaze_cap = Some(ok);
         }
-        let v = json!({ "windows": w.unwrap_or_default(), "workspaces": g.ok(), "glazewm": ok });
+        let g = g.ok();
+        let v = json!({ "windows": with_workspace(w.unwrap_or_default(), g.as_ref()), "workspaces": g, "glazewm": ok });
         if last.as_ref() != Some(&v) {
             ctx.hub().publish("windows", &v);
             last = Some(v);
@@ -384,4 +422,21 @@ pub fn routes() -> ModRouter {
         .route("/windows/{id}/{action}", post(post_window_action))
         .route("/glazewm", get(get_glaze))
         .route("/glazewm/workspace", post(post_glaze_workspace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glaze_handles() {
+        let ws = json!({"type": "workspace", "name": "1", "children": [
+            {"type": "window", "handle": 131330},
+            {"type": "split", "children": [{"type": "window", "handle": 65800}, {"type": "window"}]}
+        ]});
+        let mut h = Vec::new();
+        collect_handles(&ws, &mut h);
+        assert_eq!(h, vec![131330, 65800]);
+        assert_eq!(count_windows(&ws), 3);
+    }
 }
