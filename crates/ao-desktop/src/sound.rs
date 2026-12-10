@@ -251,6 +251,7 @@ mod imp {
         )
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn mic_capture(ctx: Ctx, who: String, c: CaptureCtx) {
         let host = cpal::default_host();
         let r = (|| -> ApiResult<(cpal::Stream, String, u32, std::sync::mpsc::Receiver<String>)> {
@@ -306,6 +307,51 @@ mod imp {
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(stream);
+        ctx.timeline().info("mic", format!("Microphone turned off (on for {})", fmt_duration(started.elapsed())));
+    }
+
+    /// macOS: AVFoundation capture session (system mic indicator), same conversion pipeline.
+    #[cfg(target_os = "macos")]
+    pub fn mic_capture(ctx: Ctx, who: String, c: CaptureCtx) {
+        let tx = c.tx.clone();
+        let make = move |rate: u32, channels: usize| {
+            let fc = 7000.0f32.min(rate as f32 * 0.45);
+            MicConv {
+                channels,
+                lp: [0.0; 2],
+                alpha: 1.0 - (-2.0 * std::f32::consts::PI * fc / rate as f32).exp(),
+                rs: Resampler::new(rate, RATE),
+                mono: Vec::new(),
+                res: Vec::new(),
+                out: Vec::with_capacity(CHUNK * 2),
+                tx: tx.clone(),
+            }
+        };
+        let mut conv = make(crate::platform::MIC_RATE, 1);
+        let mut cur_rate = crate::platform::MIC_RATE;
+        let cb: crate::platform::MicCallback = Box::new(move |data: &[f32], ch: usize, rate: u32| {
+            if rate != cur_rate {
+                conv = make(rate, ch);
+                cur_rate = rate;
+            }
+            conv.channels = ch.max(1);
+            conv.feed(data);
+        });
+        let mic = match crate::platform::mic_open(cb) {
+            Ok(m) => m,
+            Err(err) => {
+                ctx.timeline().error("mic", format!("Microphone failed to open: {err}"));
+                let _ = c.tx.send(Msg::Error(err.to_string()));
+                return;
+            }
+        };
+        let started = Instant::now();
+        ctx.timeline().warn("mic", format!("Microphone turned on ({}) for {who}", mic.name));
+        c.set_info(json!({ "type": "info", "format": "s16le", "sample_rate": RATE, "channels": 1, "chunk_ms": 40, "device": mic.name, "device_rate": mic.rate }));
+        while !c.stopped() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(mic);
         ctx.timeline().info("mic", format!("Microphone turned off (on for {})", fmt_duration(started.elapsed())));
     }
 

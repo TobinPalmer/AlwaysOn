@@ -131,7 +131,7 @@ fn poll_loop(ctx: Ctx, rx: mpsc::Receiver<()>) {
 }
 
 pub fn start(ctx: &Ctx) {
-    ctx.set_cap("media", cfg!(windows));
+    ctx.set_cap("media", cfg!(any(windows, target_os = "macos")));
     let (tx, rx) = mpsc::channel();
     *POKE.lock() = Some(tx);
     let c = ctx.clone();

@@ -1,6 +1,6 @@
 //! OS abstraction. Every function here is **blocking** – call from `spawn_blocking` or a
-//! dedicated thread. Windows is the real implementation; other platforms return
-//! `ApiError::Unsupported` (see `other.rs`) so the UI hides those features.
+//! dedicated thread. Windows and macOS (`macos/`) are real implementations; other platforms
+//! return `ApiError::Unsupported` (see `other.rs`) so the UI hides those features.
 
 use serde::Serialize;
 
@@ -9,9 +9,14 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::*;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod other;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use other::*;
 
 pub use crate::util::Frame;
