@@ -3,8 +3,9 @@
 //                     murmur (partials that revise, then finalize) and synthesises + reports sound
 //                     events (doorbell ding-dong, dog barks…) into the PCM so the waveform shows them.
 //   • talkbackRoutes — GET /tts/voices (installed SAPI voices), POST /speak {text, rate, voice, chime},
-//                     GET/PUT /mic/alerts.
-//   • talkbackAsk   — /ai/ask topic `talkback.rewrite` (polite / shorter / Spanish rewrites).
+//                     GET/PUT /mic/alerts {sounds, push, recent}.
+//   • talkbackAsk   — /ai/ask topics `talkback.rewrite` (polite / shorter / Spanish rewrites),
+//                     `talkback.summary` ("What did I miss?") and `talkback.translate` (live captions).
 //   • a synthetic phone mic under automation (navigator.webdriver) so screenshots can show talking.
 
 import { fail, sleep, type Body, type MockRoute } from '$lib/mock/ext';
@@ -23,7 +24,21 @@ export const VOICES: TtsVoice[] = [
   { name: 'Microsoft Sabina Desktop - Spanish (Mexico)', lang: 'es-MX', gender: 'female' },
 ];
 
-const alerts: MicAlerts['alerts'] = { doorbell: true, baby: false, alarm: true, glass: true, dog: false };
+const MIN = 60_000;
+const alerts: Required<MicAlerts> = {
+  sounds: { doorbell: true, knock: true, alarm: true, baby: false, glass: true, dog: false, appliance: false },
+  push: true,
+  recent: [
+    { kind: 'doorbell', confidence: 0.94, ts: Date.now() - 14 * MIN },
+    { kind: 'dog', confidence: 0.88, ts: Date.now() - 128 * MIN },
+    { kind: 'appliance', confidence: 0.91, ts: Date.now() - 196 * MIN },
+  ],
+};
+
+function remember(kind: SoundKind, confidence: number, ts: number) {
+  alerts.recent.unshift({ kind, confidence, ts });
+  alerts.recent.length = Math.min(alerts.recent.length, 20);
+}
 
 async function speak(b: Body) {
   const text = String(b.text ?? '').trim();
@@ -37,15 +52,16 @@ async function speak(b: Body) {
 export const talkbackRoutes: MockRoute[] = [
   ['GET', /^\/tts\/voices$/, () => ({ voices: VOICES, default: VOICES[0].name })],
   ['POST', /^\/speak$/, (b) => speak(b)],
-  ['GET', /^\/mic\/alerts$/, () => ({ alerts })],
+  ['GET', /^\/mic\/alerts$/, () => structuredClone(alerts)],
   [
     'PUT',
     /^\/mic\/alerts$/,
     async (b) => {
       await sleep(160);
-      const next = (b.alerts ?? {}) as Partial<Record<SoundKind, unknown>>;
-      for (const k of Object.keys(alerts) as SoundKind[]) if (typeof next[k] === 'boolean') alerts[k] = next[k] as boolean;
-      return { alerts };
+      const next = (b.sounds ?? {}) as Partial<Record<SoundKind, unknown>>;
+      for (const k of Object.keys(alerts.sounds) as SoundKind[]) if (typeof next[k] === 'boolean') alerts.sounds[k] = next[k] as boolean;
+      if (typeof b.push === 'boolean') alerts.push = b.push;
+      return structuredClone(alerts);
     },
   ],
 ];
@@ -129,7 +145,61 @@ function toGerund(phrase: string): string {
   return [g, ...rest].join(' ');
 }
 
-export const talkbackAsk = { 'talkback.rewrite': rewrite };
+// ------------------------------------------------------------------------------------------ AI catch-up + translation
+
+const SOUND_WORDS: Record<SoundKind, string> = {
+  doorbell: 'The **doorbell** rang',
+  knock: 'Someone **knocked**',
+  alarm: 'A **smoke alarm** went off',
+  baby: 'The **baby** was crying',
+  glass: 'Something like **breaking glass**',
+  dog: 'The **dog** barked',
+  appliance: 'An **appliance** beeped',
+};
+
+function summary(b: Body): string {
+  const d = (b.data ?? {}) as { lines?: string[]; sounds?: { kind: SoundKind; ts: number }[] };
+  const lines = (d.lines ?? []).map(String);
+  const sounds = d.sounds ?? [];
+  const all = lines.join(' ').toLowerCase();
+  const out: string[] = [];
+  if (!lines.length && !sounds.length) return "Nothing yet — it's been quiet since you started listening.";
+  const tv = /forecast|council|oven|butter|glaze|degrees/.test(all);
+  out.push(tv ? "Mostly the TV — nobody spoke to the room." : 'A little conversation, nothing addressed to you.');
+  if (/forecast|degrees overnight|jacket/.test(all)) out.push('- **Weather:** around 4° overnight — bring a jacket tomorrow.');
+  if (/council|bike lanes/.test(all)) out.push('- **News:** the council votes on the Harbour Street bike lanes after the break.');
+  if (/butter|oven|glaze|fold/.test(all)) out.push('- **Cooking show:** flaky pastry — 25 min at 200°, now making a lemon glaze.');
+  for (const s of sounds.slice(0, 2)) {
+    const at = new Date(s.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    out.push(`- ${SOUND_WORDS[s.kind] ?? 'A sound'} at ${at}.`);
+  }
+  if (out.length === 1 && lines.length) out.push(`- Last heard: “${lines[lines.length - 1]}”`);
+  return out.join('\n');
+}
+
+/** finals of LINES (the `b` of `a|b`) → es / fr / de */
+const TR: Record<string, Partial<Record<string, string>>> = {
+  "—and that's the forecast for the weekend.": { es: '—y ese es el pronóstico para el fin de semana.', fr: '—et voilà la météo du week-end.', de: '—und das ist die Vorhersage fürs Wochenende.' },
+  'Temperatures drop to around four degrees overnight,': { es: 'Las temperaturas bajan a unos cuatro grados durante la noche,', fr: 'Les températures descendent à environ quatre degrés cette nuit,', de: 'Die Temperaturen sinken über Nacht auf etwa vier Grad,' },
+  "so if you're heading out early tomorrow, bring a jacket.": { es: 'así que si sales temprano mañana, lleva una chaqueta.', fr: 'alors si vous sortez tôt demain, prenez une veste.', de: 'wenn Sie also morgen früh rausgehen, nehmen Sie eine Jacke mit.' },
+  'Coming up after the break: the city council votes on the new bike lanes along Harbour Street.': { es: 'Después de la pausa: el ayuntamiento vota los nuevos carriles bici de Harbour Street.', fr: 'Après la pause : le conseil municipal vote sur les nouvelles pistes cyclables de Harbour Street.', de: 'Nach der Pause: Der Stadtrat stimmt über die neuen Radwege in der Harbour Street ab.' },
+  'Now, back to the kitchen.': { es: 'Y ahora, de vuelta a la cocina.', fr: 'Et maintenant, retour en cuisine.', de: 'Und jetzt zurück in die Küche.' },
+  "You want the butter to be really cold — that's what gives you those flakey layers.": { es: 'La mantequilla tiene que estar muy fría: eso es lo que da esas capas hojaldradas.', fr: 'Le beurre doit être bien froid — c’est ce qui donne ces couches feuilletées.', de: 'Die Butter muss richtig kalt sein — das sorgt für die blättrigen Schichten.' },
+  'Fold it over once, give it a quarter turn, and fold again.': { es: 'Dóblala una vez, dale un cuarto de vuelta y vuelve a doblar.', fr: 'Pliez une fois, faites un quart de tour, et repliez.', de: 'Einmal falten, eine Vierteldrehung, und nochmal falten.' },
+  "Don't worry if it looks a little rough at this stage.": { es: 'No te preocupes si se ve un poco tosca en este punto.', fr: 'Ne vous inquiétez pas si c’est un peu irrégulier à ce stade.', de: 'Keine Sorge, wenn es jetzt noch etwas grob aussieht.' },
+  'Into the oven at two hundred degrees for twenty-five minutes.': { es: 'Al horno a doscientos grados durante veinticinco minutos.', fr: 'Au four à deux cents degrés pendant vingt-cinq minutes.', de: 'Bei zweihundert Grad für fünfundzwanzig Minuten in den Ofen.' },
+  "And while that's baking, let's make the glaze.": { es: 'Y mientras se hornea, hagamos el glaseado.', fr: 'Et pendant la cuisson, préparons le glaçage.', de: 'Und während das backt, machen wir die Glasur.' },
+  'Just icing sugar, a squeeze of lemon, and a tiny pinch of salt.': { es: 'Solo azúcar glas, un chorrito de limón y una pizca de sal.', fr: 'Juste du sucre glace, un filet de citron et une pincée de sel.', de: 'Nur Puderzucker, ein Spritzer Zitrone und eine Prise Salz.' },
+  "Isn't that beautiful? Look at that colour.": { es: '¿No es precioso? Mira ese color.', fr: 'C’est magnifique, non ? Regardez cette couleur.', de: 'Ist das nicht schön? Schauen Sie sich die Farbe an.' },
+};
+
+function translate(b: Body): string {
+  const d = (b.data ?? {}) as { text?: string; lang?: string };
+  const text = String(d.text ?? '').trim();
+  return TR[text]?.[String(d.lang)] ?? text;
+}
+
+export const talkbackAsk = { 'talkback.rewrite': rewrite, 'talkback.summary': summary, 'talkback.translate': translate };
 
 // ------------------------------------------------------------------------------------------ captions + sounds
 
@@ -143,7 +213,7 @@ const LINES = [
   "You want the butter to be really cold — that's what gives you those flaky|flakey layers.",
   'Fold it over once, give it a quarter turn, and fold again.',
   "Don't worry if it looks a little rough at this stage.",
-  'Into the oven at two hundred degrees for twenty five|twenty-five minutes.',
+  'Into the oven at two hundred degrees for twenty-five minutes.',
   "And while that's baking, let's make the glaze.",
   'Just icing sugar, a squeeze of lemon, and a tiny pinch of salt.',
   "Isn't that beautiful? Look at that colour.",
@@ -152,7 +222,7 @@ const LINES = [
 const RATE = 16000;
 
 function synth(kind: SoundKind): Float32Array {
-  const dur = { doorbell: 1.6, dog: 0.95, baby: 2.4, alarm: 2.6, glass: 1.1 }[kind];
+  const dur = { doorbell: 1.6, dog: 0.95, baby: 2.4, alarm: 2.6, glass: 1.1, knock: 0.9, appliance: 1.3 }[kind];
   const n = Math.round(dur * RATE);
   const f = new Float32Array(n);
   let lp = 0;
@@ -195,6 +265,18 @@ function synth(kind: SoundKind): Float32Array {
     } else if (kind === 'alarm') {
       const on = t % 0.9 < 0.5;
       s = on ? Math.sin(2 * Math.PI * 3150 * t) * 0.14 : 0;
+    } else if (kind === 'knock') {
+      // three knuckle thumps on a door: low-passed noise burst + a woody ~180 Hz body
+      for (const at of [0, 0.24, 0.48]) {
+        const u = t - at;
+        if (u < 0 || u > 0.12) continue;
+        lp += 0.12 * (w - lp);
+        s += Math.exp(-u * 45) * (lp * 1.6 + 0.4 * Math.sin(2 * Math.PI * 180 * u)) * 0.5;
+      }
+    } else if (kind === 'appliance') {
+      // three short 2 kHz beeps
+      const u = t % 0.4;
+      s = t < 1.2 && u < 0.18 ? Math.sin(2 * Math.PI * 2050 * t) * 0.12 * Math.min(1, u * 300, (0.18 - u) * 300) : 0;
     } else {
       // glass: a crack of noise, then bright decaying shards
       const crack = Math.exp(-t * 28) * w * 0.6;
@@ -276,6 +358,7 @@ export class MicFeed {
         s.told = true;
         const confidence = Math.round((0.82 + Math.random() * 0.16) * 100) / 100;
         msgs.push({ type: 'sound', kind: s.kind, confidence, ts: s.at });
+        remember(s.kind, confidence, s.at);
       }
       if (s.pos >= s.pcm.length && s.told) {
         this.#sound = null;
@@ -288,7 +371,7 @@ export class MicFeed {
 
 function pick(): SoundKind {
   const r = Math.random();
-  return r < 0.42 ? 'dog' : r < 0.7 ? 'doorbell' : r < 0.86 ? 'baby' : r < 0.95 ? 'glass' : 'alarm';
+  return r < 0.34 ? 'dog' : r < 0.56 ? 'doorbell' : r < 0.68 ? 'knock' : r < 0.8 ? 'baby' : r < 0.9 ? 'appliance' : r < 0.96 ? 'glass' : 'alarm';
 }
 
 function render(words: string[], n: number, final: boolean): string {

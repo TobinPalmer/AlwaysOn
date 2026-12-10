@@ -53,14 +53,16 @@
         <span class="time">{ptt.status === 'live' ? `On ${outName}` : 'Connecting…'}</span>
       {/if}
       <span class="sp"></span>
-      {#if mic.on}
+      {#if mode === 'talking' && ptt.locked}
+        <Button size="sm" variant="destructive" icon="stop" onclick={() => ptt.stop()}>End</Button>
+      {:else if mic.on}
         <Button size="sm" variant="gray" icon="stop" onclick={ontoggle}>Stop</Button>
       {/if}
     </div>
     <div class="what">
       {#if mode === 'talking'}
         <strong>Your voice is playing on your PC</strong>
-        <span>Let go of the button to stop.</span>
+        <span>{ptt.locked ? 'Locked on — tap End when you’re done.' : 'Let go of the button to stop.'}</span>
       {:else}
         <strong>Hearing {micName}</strong>
         <span>{micDetail ?? 'Default input device'} · nothing is recorded</span>
@@ -94,8 +96,8 @@
         <strong>Couldn't connect</strong>
         <span>{mic.error ?? 'The PC microphone isn’t responding'}</span>
       {:else}
-        <strong>Not connected</strong>
-        <span>Nothing is being heard or played</span>
+        <strong>Not listening</strong>
+        <span>Mic and speakers are idle</span>
       {/if}
     </span>
     {#if mode === 'connecting'}
@@ -151,10 +153,13 @@
   .txt span,
   .what span {
     font-size: var(--fs-footnote);
+    line-height: 1.3;
     color: var(--label-2);
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
 
   .live {

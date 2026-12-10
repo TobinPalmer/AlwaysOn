@@ -50,6 +50,8 @@ export function chimePcm(): ArrayBuffer[] {
 export class PushToTalk {
   talking = $state(false);
   starting = $state(false);
+  /** latched (slid up to lock): keeps talking after the finger lifts until `stop()` */
+  locked = $state(false);
   /** smoothed 0..1 level of your own voice */
   level = $state(0);
   /** rolling level history while talking (for a sparkline / waveform) */
@@ -122,6 +124,7 @@ export class PushToTalk {
 
   stop(feedback = true) {
     this.#holding = false;
+    this.locked = false;
     if (!this.talking) return;
     this.talking = false;
     clearInterval(this.#watch);
@@ -133,10 +136,21 @@ export class PushToTalk {
     if (feedback) haptic('light');
   }
 
-  /** keyboard: Space/Enter hold to talk */
+  /** latch the current talk on (slide-up-to-lock); release no longer stops it */
+  lock() {
+    if (!this.talking || this.locked) return;
+    this.locked = true;
+    haptic('medium');
+  }
+
+  /** keyboard: Space/Enter hold to talk (press again to end a locked talk) */
   key(e: KeyboardEvent, down: boolean) {
     if (e.key !== ' ' && e.key !== 'Enter') return;
     e.preventDefault();
+    if (this.locked) {
+      if (down && !e.repeat) this.stop();
+      return;
+    }
     if (down && !e.repeat) void this.start();
     if (!down) this.stop();
   }

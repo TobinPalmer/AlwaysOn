@@ -5,7 +5,9 @@
   Privacy state is always explicit: off / connecting / listening / talking / error.
 
   Deep links (screenshots, shortcuts): ?listen=1 · ?sheet=voice|phrase · ?say=<text>&rewrite=polite|short|es
-  · ?talk=1 (mock only: holds the talk button).
+  · ?edit=1 (quick phrases in edit mode) · ?summary=1 (with listen: runs "What did I miss?")
+  · ?tr=es|fr|de… (with listen: live translation for this visit)
+  · mock only: ?talk=1 (holds the talk button) · ?talk=1&lock=1 (locked talk) · ?busy=<name> (someone else talking).
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -34,8 +36,8 @@
   import VoiceSheet from './media/talkback/VoiceSheet.svelte';
   import PhraseSheet from './media/talkback/PhraseSheet.svelte';
   import ListenPill from './media/talkback/ListenPill.svelte';
-  import { LiveCaptions, Phrases, SoundAlerts, VoicePrefs } from './media/talkback/stores.svelte';
-  import { soundMeta, type TalkMode } from './media/talkback/types';
+  import { CaptionPrefs, LiveCaptions, Phrases, SoundAlerts, VoicePrefs } from './media/talkback/stores.svelte';
+  import { soundMeta, TRANSLATE_LANGS, type TalkMode, type TranslateLang } from './media/talkback/types';
 
   let { params }: PageProps = $props();
 
@@ -54,6 +56,8 @@
   const alerts = new SoundAlerts();
   const phrases = new Phrases();
   const voice = new VoicePrefs();
+  const cprefs = new CaptionPrefs();
+  const isMock = transport().kind === 'mock';
 
   const mic = new MicListener();
   let listenVol = $state(1);
@@ -61,6 +65,7 @@
 
   mic.onevent = (m) => {
     const s = captions.handle(m);
+    if (s) alerts.heard(s);
     if (s && alerts.on(s.kind)) {
       const meta = soundMeta(s.kind);
       haptic('warning');
@@ -137,7 +142,50 @@
     if (params.listen === '1' && canListen) mic.start();
     if (params.sheet === 'voice') voiceOpen = true;
     if (params.sheet === 'phrase') openPhrase(null, params.say ?? '');
-    if (params.talk === '1' && transport().kind === 'mock' && canTalk) setTimeout(() => void ptt.start(), 250);
+    const tr = TRANSLATE_LANGS.find((l) => l.code === params.tr)?.code;
+    if (tr) cprefs.preview(tr as TranslateLang);
+    if (params.talk === '1' && isMock && canTalk)
+      setTimeout(async () => {
+        await ptt.start();
+        if (params.lock === '1') ptt.lock();
+      }, 250);
+  });
+
+  // ---------------------------------------------------------------- Media Session (lock screen / notification controls)
+  const hasMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator && typeof MediaMetadata !== 'undefined';
+  $effect(() => {
+    if (!hasMediaSession) return;
+    const ms = navigator.mediaSession;
+    if (!mic.on) return;
+    untrack(() => {
+      ms.metadata = new MediaMetadata({ title: 'Listening to your PC', artist: lastLine ?? 'Talk & Listen', album: 'AlwaysOn' });
+    });
+    ms.playbackState = 'playing';
+    const stop = () => (mic.stop(), haptic('light'));
+    for (const a of ['pause', 'stop'] as const) {
+      try {
+        ms.setActionHandler(a, stop);
+      } catch {
+        /* action unsupported */
+      }
+    }
+    return () => {
+      ms.metadata = null;
+      ms.playbackState = 'none';
+      for (const a of ['pause', 'stop'] as const) {
+        try {
+          ms.setActionHandler(a, null);
+        } catch {
+          /* action unsupported */
+        }
+      }
+    };
+  });
+  // keep the lock-screen subtitle on the latest settled caption
+  $effect(() => {
+    const line = lastLine;
+    if (!hasMediaSession || !mic.on || !navigator.mediaSession.metadata) return;
+    navigator.mediaSession.metadata.artist = line ?? 'Talk & Listen';
   });
   onDestroy(() => {
     ptt.dispose();
@@ -150,11 +198,18 @@
   );
   const output = $derived(at.value?.devices.find((d) => d.default)?.name ?? null);
   const outShort = $derived(output ? shortName(output) : null);
-  const busyWith = $derived(ptt.talking ? null : ((mt.value?.talkback ?? [])[0] ?? null));
+  const busyWith = $derived(ptt.talking ? null : ((isMock && params.busy) || (mt.value?.talkback ?? [])[0] || null));
+  const lastLine = $derived.by(() => {
+    for (let i = captions.items.length - 1; i >= 0; i--) {
+      const it = captions.items[i];
+      if (it.kind === 'line') return it.text;
+    }
+    return null;
+  });
   const listeners = $derived(mt.value?.viewers ?? []);
   const rewriteMode = $derived(params.rewrite === 'polite' || params.rewrite === 'short' || params.rewrite === 'es' ? params.rewrite : null);
   const subtitle = $derived(
-    mode === 'talking' ? 'Your voice is on the PC speakers' : mode === 'listening' ? 'The PC microphone is open' : 'Hear the room and talk through your PC',
+    mode === 'talking' ? (ptt.locked ? 'Talking hands-free on the PC speakers' : 'Your voice is on the PC speakers') : mode === 'listening' ? 'The PC microphone is open' : 'Hear the room and talk through your PC',
   );
 </script>
 
@@ -177,12 +232,12 @@
         <PttButton {ptt} blocked={ptt.supported ? null : 'Needs a secure (HTTPS) connection to use your microphone'} {busyWith} output={outShort} chime={voice.chime} />
       {/if}
 
-      {#if canCaption && (mode === 'listening' || mode === 'talking' || (mode === 'connecting' && captions.items.length))}
-        <CaptionsCard {captions} live={mic.status === 'live'} />
+      {#if canCaption && mic.on && (mic.status === 'live' || captions.items.length)}
+        <CaptionsCard {captions} prefs={cprefs} live={mic.status === 'live'} autoSummary={params.summary === '1'} />
       {/if}
 
       {#if canSpeak}
-        <SayCard {phrases} {voice} initial={params.say ?? ''} autoRewrite={rewriteMode} onvoice={() => (voiceOpen = true)} onphrase={openPhrase} />
+        <SayCard {phrases} {voice} initial={params.say ?? ''} autoRewrite={rewriteMode} editPhrases={params.edit === '1'} onvoice={() => (voiceOpen = true)} onphrase={openPhrase} />
       {/if}
 
       {#if alertsOn && canListen}
@@ -197,7 +252,7 @@
 </Page>
 
 {#if canListen}
-  <ListenPill {mic} talking={ptt.talking} visible={!statusInView} onstop={() => (mic.stop(), haptic('light'))} onopen={() => statusEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })} />
+  <ListenPill {mic} talking={ptt.talking} caption={canCaption ? lastLine : null} visible={!statusInView} onstop={() => (mic.stop(), haptic('light'))} onopen={() => statusEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })} />
 {/if}
 {#if canSpeak}
   <VoiceSheet bind:open={voiceOpen} {voice} />

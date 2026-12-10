@@ -6,7 +6,7 @@ import type { IconName } from '$lib/ui/icons';
 
 export type TalkMode = 'off' | 'connecting' | 'listening' | 'talking' | 'error';
 
-export type SoundKind = 'doorbell' | 'baby' | 'alarm' | 'glass' | 'dog';
+export type SoundKind = 'doorbell' | 'knock' | 'alarm' | 'baby' | 'glass' | 'dog' | 'appliance';
 
 /** S→C on /stream/mic: a streaming caption segment; partials repeat `id` until `final`. */
 export interface CaptionMsg {
@@ -29,9 +29,24 @@ export interface SoundMsg {
 
 export type MicEventMsg = CaptionMsg | SoundMsg;
 
-/** GET/PUT /mic/alerts */
+/** one sound the agent's always-on classifier heard (newest first in `recent`) */
+export interface SoundEvent {
+  kind: SoundKind;
+  confidence: number;
+  ts: number;
+}
+
+/**
+ * GET/PUT /mic/alerts (proposed). Detection runs on the agent, independent of anyone listening:
+ * the classifier watches the default input on-device and, for each enabled sound, sends a push
+ * notification to paired phones (`push`). PUT takes a partial `{sounds?, push?}`; returns the whole.
+ */
 export interface MicAlerts {
-  alerts: Record<SoundKind, boolean>;
+  sounds: Record<SoundKind, boolean>;
+  /** notify paired phones (Web Push) even when the app is closed */
+  push: boolean;
+  /** last detections, newest first (≤ 20, last 24 h) */
+  recent?: SoundEvent[];
 }
 
 /** GET /tts/voices → { voices, default } */
@@ -45,14 +60,30 @@ export interface TtsVoices {
   default: string | null;
 }
 
-export const SOUNDS: { kind: SoundKind; label: string; icon: IconName }[] = [
-  { kind: 'doorbell', label: 'Doorbell', icon: 'door' },
-  { kind: 'baby', label: 'Baby crying', icon: 'bed' },
-  { kind: 'alarm', label: 'Smoke alarm', icon: 'bell-ring' },
-  { kind: 'glass', label: 'Glass breaking', icon: 'window' },
-  { kind: 'dog', label: 'Dog barking', icon: 'speaker-wave' },
+export type SoundTint = 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
+export const SOUNDS: { kind: SoundKind; label: string; icon: IconName; tint: SoundTint; hint: string }[] = [
+  { kind: 'doorbell', label: 'Doorbell', icon: 'door', tint: 'accent', hint: 'Chimes and ding-dongs' },
+  { kind: 'knock', label: 'Knocking', icon: 'hand', tint: 'neutral', hint: 'Someone at the door' },
+  { kind: 'alarm', label: 'Smoke alarm', icon: 'bell-ring', tint: 'bad', hint: 'Smoke and CO alarm beeps' },
+  { kind: 'baby', label: 'Baby crying', icon: 'bed', tint: 'cool', hint: 'Crying or fussing' },
+  { kind: 'glass', label: 'Glass breaking', icon: 'window', tint: 'cool', hint: 'A window or glass shattering' },
+  { kind: 'dog', label: 'Dog barking', icon: 'speaker-wave', tint: 'warn', hint: 'Barking or howling' },
+  { kind: 'appliance', label: 'Appliance beeps', icon: 'clock', tint: 'good', hint: 'Oven, microwave or washer done' },
 ];
 export const soundMeta = (k: SoundKind) => SOUNDS.find((s) => s.kind === k) ?? SOUNDS[0];
+
+/** target languages for live caption translation (AI, via /ai/ask topic `talkback.translate`) */
+export const TRANSLATE_LANGS = [
+  { code: 'es', label: 'Spanish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'it', label: 'Italian' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'zh', label: 'Chinese' },
+] as const;
+export type TranslateLang = (typeof TRANSLATE_LANGS)[number]['code'];
+export const translateLabel = (c: string) => TRANSLATE_LANGS.find((l) => l.code === c)?.label ?? c;
 
 /** "Microsoft Aria Online (Natural) - English (United States)" → "Aria" */
 export function voiceName(full: string): string {

@@ -3,7 +3,7 @@
 import { api, ApiError } from '$lib/core/api';
 import { toast } from '$lib/core/toast.svelte';
 import { haptic } from '$lib/core/haptics';
-import { soundMeta, type CaptionMsg, type MicAlerts, type SoundKind, type SoundMsg, type TtsVoice, type TtsVoices } from './types';
+import { soundMeta, type CaptionMsg, type MicAlerts, type SoundEvent, type SoundKind, type SoundMsg, type TranslateLang, type TtsVoice, type TtsVoices } from './types';
 
 const load = <T>(key: string, fallback: T): T => {
   try {
@@ -62,44 +62,75 @@ export class LiveCaptions {
 
 // ------------------------------------------------------------------------------------------ sound alerts
 
+/**
+ * Agent-side sound detection (GET/PUT /mic/alerts): which sounds the PC watches for on-device,
+ * whether it pushes a notification to this phone, and what it heard recently. Works whether or
+ * not anyone is listening; sounds heard while listening are merged into `recent` live.
+ */
 export class SoundAlerts {
-  alerts = $state<MicAlerts['alerts'] | null>(null);
+  sounds = $state<MicAlerts['sounds'] | null>(null);
+  push = $state(true);
+  recent = $state<SoundEvent[]>([]);
   status = $state<'loading' | 'ok' | 'unsupported' | 'error'>('loading');
-  #busy = new Set<SoundKind>();
+  #busy = new Set<string>();
 
   async load() {
     try {
-      const r = await api.get<MicAlerts>('/mic/alerts');
-      this.alerts = r.alerts;
+      this.#apply(await api.get<MicAlerts>('/mic/alerts'));
       this.status = 'ok';
     } catch (e) {
       this.status = e instanceof ApiError && (e.status === 501 || e.status === 404) ? 'unsupported' : 'error';
     }
   }
 
+  #apply(r: MicAlerts) {
+    this.sounds = r.sounds;
+    this.push = r.push;
+    if (r.recent) this.recent = r.recent;
+  }
+
   get count() {
-    return this.alerts ? Object.values(this.alerts).filter(Boolean).length : 0;
+    return this.sounds ? Object.values(this.sounds).filter(Boolean).length : 0;
   }
 
   on(k: SoundKind) {
-    return !!this.alerts?.[k];
+    return !!this.sounds?.[k];
   }
 
-  async toggle(k: SoundKind) {
-    if (!this.alerts || this.#busy.has(k)) return;
-    const next = !this.alerts[k];
-    this.alerts = { ...this.alerts, [k]: next };
-    this.#busy.add(k);
+  /** most recent detection of a sound (server history + live) */
+  last(k: SoundKind): SoundEvent | null {
+    return this.recent.find((r) => r.kind === k) ?? null;
+  }
+
+  /** a sound came in on the live /stream/mic socket */
+  heard(s: SoundMsg) {
+    if (this.recent.some((r) => r.kind === s.kind && Math.abs(r.ts - s.ts) < 2000)) return;
+    this.recent = [{ kind: s.kind, confidence: s.confidence, ts: s.ts }, ...this.recent].slice(0, 20);
+  }
+
+  async #put(key: string, body: Partial<Pick<MicAlerts, 'push'>> & { sounds?: Partial<MicAlerts['sounds']> }, apply: () => void, rollback: () => void, what: string) {
+    if (this.#busy.has(key)) return;
+    apply();
+    this.#busy.add(key);
     try {
-      const r = await api.put<MicAlerts>('/mic/alerts', { alerts: { [k]: next } });
-      this.alerts = r.alerts;
+      this.#apply(await api.put<MicAlerts>('/mic/alerts', body));
     } catch (e) {
-      this.alerts = { ...this.alerts, [k]: !next };
+      rollback();
       haptic('error');
-      toast.error(e instanceof ApiError ? e.message : `Couldn't change the ${soundMeta(k).label.toLowerCase()} alert`);
+      toast.error(e instanceof ApiError ? e.message : `Couldn't change ${what}`);
     } finally {
-      this.#busy.delete(k);
+      this.#busy.delete(key);
     }
+  }
+
+  toggle(k: SoundKind, next = !this.on(k)) {
+    if (!this.sounds) return;
+    const set = (v: boolean) => this.sounds && (this.sounds = { ...this.sounds, [k]: v });
+    void this.#put(k, { sounds: { [k]: next } }, () => set(next), () => set(!next), `the ${soundMeta(k).label.toLowerCase()} alert`);
+  }
+
+  setPush(next: boolean) {
+    void this.#put('push', { push: next }, () => (this.push = next), () => (this.push = !next), 'notifications');
   }
 }
 
@@ -142,6 +173,11 @@ export class Phrases {
     const next = [...this.list];
     [next[i], next[j]] = [next[j], next[i]];
     this.#commit(next);
+  }
+  /** replace the order (drag-to-reorder); must be a permutation of the current list */
+  setOrder(next: string[]) {
+    if (next.length !== this.list.length || next.some((p) => !this.list.includes(p))) return;
+    this.#commit([...next]);
   }
   reset() {
     this.#commit([...DEFAULT_PHRASES]);
@@ -196,6 +232,27 @@ export class VoicePrefs {
   setChime(on: boolean) {
     this.chime = on;
     save('ao.talkback.chime', on);
+  }
+}
+
+// ------------------------------------------------------------------------------------------ caption translation
+
+/** Live caption translation preference (this phone only). */
+export class CaptionPrefs {
+  translate = $state<boolean>(load('ao.talkback.translate', false));
+  lang = $state<TranslateLang>(load('ao.talkback.translateLang', 'es'));
+  setTranslate(on: boolean) {
+    this.translate = on;
+    save('ao.talkback.translate', on);
+  }
+  setLang(l: TranslateLang) {
+    this.lang = l;
+    save('ao.talkback.translateLang', l);
+  }
+  /** turn translation on for this visit only (deep link `tr=`), without touching saved prefs */
+  preview(l: TranslateLang) {
+    this.lang = l;
+    this.translate = true;
   }
 }
 

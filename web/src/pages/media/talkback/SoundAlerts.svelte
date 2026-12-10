@@ -1,16 +1,18 @@
 <!--
-  Sound alerts: the PC listens for a few household sounds on-device and notifies you. Each kind is a
-  44px toggle chip (bell = notify on). A chip flashes when that sound was just heard.
+  Sound alerts: the PC watches its own microphone on-device for a few household sounds and pushes
+  a notification to this phone (GET/PUT /mic/alerts). This runs on the agent whether or not anyone
+  is listening; sounds heard while you listen also show up live (row badge + caption pill).
+  An inset list: a Push row, then one switch per sound with when it was last heard.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { ago } from '$lib/core/format';
   import type { SoundAlerts, LiveCaptions } from './stores.svelte';
-  import { SOUNDS, soundMeta } from './types';
+  import { SOUNDS } from './types';
 
   interface Props {
     alerts: SoundAlerts;
@@ -24,25 +26,30 @@
     return () => clearInterval(t);
   });
 
-  // flash the chip of the sound that was just heard
+  // badge the row of the sound that was just heard live
   let flash = $state<string | null>(null);
   $effect(() => {
     const s = captions.lastSound;
     if (!s) return;
     flash = s.kind;
     now = Date.now();
-    const t = setTimeout(() => (flash = null), 2400);
+    const t = setTimeout(() => (flash = null), 6000);
     return () => clearTimeout(t);
   });
 
   const meta = $derived(alerts.status === 'ok' ? (alerts.count ? `${alerts.count} on` : 'Off') : undefined);
-  const last = $derived(captions.lastSound);
+  const sub = (k: (typeof SOUNDS)[number]) => {
+    const l = alerts.last(k.kind);
+    return l && now - l.ts < 24 * 3600_000 ? `Heard ${ago(l.ts, now)}` : k.hint;
+  };
 </script>
 
-<Card title="Sound alerts" icon="bell-ring" tint="warn" {meta}>
+<Card title="Sound alerts" icon="bell-ring" tint="warn" {meta} padding="none">
   {#if alerts.status === 'loading'}
-    <div class="chips" aria-hidden="true">
-      {#each SOUNDS as s (s.kind)}<Skeleton w={s.label.length * 8 + 70} h={44} r="22px" delay={0} />{/each}
+    <div class="rows" aria-hidden="true">
+      {#each [0, 1, 2, 3] as i (i)}
+        <div class="sk"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="42%" h={15} delay={0} /><Skeleton w="30%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
+      {/each}
     </div>
   {:else if alerts.status === 'error'}
     <div class="err">
@@ -50,82 +57,68 @@
       <Button size="sm" variant="gray" icon="refresh" onclick={() => alerts.load()}>Retry</Button>
     </div>
   {:else}
-    <div class="chips" role="group" aria-label="Notify me when the PC hears">
+    <div class="rows">
+      <ListRow title="Notify this phone" subtitle="Even when AlwaysOn is closed" icon="bell" iconTint="bad">
+        {#snippet accessory()}
+          <Switch checked={alerts.push} label="Push notifications for sound alerts" tint="good" onchange={(c) => alerts.setPush(c)} />
+        {/snippet}
+      </ListRow>
+    </div>
+    <h4 class="t-eyebrow eb">Listen for</h4>
+    <div class="rows" role="group" aria-label="Sounds to listen for">
       {#each SOUNDS as s (s.kind)}
-        {@const on = alerts.on(s.kind)}
-        <Pressable class="chip {on ? 'on' : ''} {flash === s.kind ? 'flash' : ''}" role="switch" selected={on} label="Notify for {s.label.toLowerCase()}" haptic="select" onclick={() => alerts.toggle(s.kind)}>
-          <Icon name={s.icon} size={18} stroke={2} />
-          <span>{s.label}</span>
-          <span class="tb-bell" aria-hidden="true"><Icon name={on ? 'bell' : 'bell-off'} size={14} stroke={2.2} /></span>
-        </Pressable>
+        <ListRow title={s.label} subtitle={sub(s)} icon={s.icon} iconTint={s.tint}>
+          {#if flash === s.kind}<span class="now">Just now</span>{/if}
+          {#snippet accessory()}
+            <Switch checked={alerts.on(s.kind)} label="Alert for {s.label.toLowerCase()}" tint="good" onchange={(c) => alerts.toggle(s.kind, c)} />
+          {/snippet}
+        </ListRow>
       {/each}
     </div>
   {/if}
-  <p class="foot">
-    {#if last}
-      <strong>Last heard: {soundMeta(last.kind).label}</strong> · {ago(last.ts, now)}<br />
-    {/if}
-    Detected on your PC while you're listening. You'll get a notification for the sounds that are on.
-  </p>
+  <p class="foot">Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening.</p>
 </Card>
 
 <style>
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-    margin-top: var(--sp-3);
+  .rows {
+    margin-top: var(--sp-2);
+    pointer-events: auto;
   }
-  .chips :global(.chip) {
+  .eb {
+    margin: var(--sp-4) var(--card-pad) 0;
+  }
+  .sk {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: var(--row-h);
+    padding: 8px var(--sp-4);
+  }
+  .skt {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .now {
+    flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    min-height: 44px;
-    padding: 0 12px 0 14px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    color: var(--label-2);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-medium);
-    transition:
-      background-color 160ms var(--ease-out),
-      color 160ms var(--ease-out),
-      box-shadow 240ms var(--ease-out);
-  }
-  .chips :global(.chip.on) {
-    background: var(--warn-bg);
-    color: var(--label);
-  }
-  .chips :global(.chip.on > :first-child) {
-    color: var(--warn);
-  }
-  .chips :global(.chip.flash) {
-    box-shadow: 0 0 0 2px var(--warn);
-    animation: flash 0.8s ease-in-out 3;
-  }
-  .chips :global(.tb-bell) {
-    display: grid;
-    place-items: center;
-    width: 22px;
     height: 22px;
-    border-radius: 50%;
-    background: var(--fill-2);
-    color: var(--label-3);
-  }
-  .chips :global(.chip.on .tb-bell) {
-    background: var(--warn);
-    color: oklch(0.2 0.02 60);
-  }
-  @keyframes flash {
-    50% {
-      opacity: 0.6;
-    }
+    padding: 0 8px;
+    border-radius: var(--r-pill);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    animation: ao-pulse 1.2s ease-in-out 3;
   }
   .err {
     display: flex;
     align-items: center;
     gap: var(--sp-3);
     margin-top: var(--sp-3);
+    padding: 0 var(--card-pad);
     font-size: var(--fs-subhead);
     color: var(--label-2);
   }
@@ -133,21 +126,19 @@
     flex: 1;
   }
   .foot {
-    margin: var(--sp-3) 0 0;
+    margin: var(--sp-2) 0 0;
+    padding: var(--sp-3) var(--card-pad) var(--card-pad);
+    border-top: 0.5px solid var(--separator);
     font-size: var(--fs-caption1);
     line-height: 1.45;
     color: var(--label-3);
   }
-  .foot strong {
-    color: var(--label-2);
-    font-weight: var(--w-semibold);
-  }
   @media (prefers-reduced-motion: reduce) {
-    .chips :global(.chip.flash) {
+    .now {
       animation: none;
     }
   }
-  :global([data-motion='reduce']) .chips :global(.chip.flash) {
+  :global([data-motion='reduce']) .now {
     animation: none;
   }
 </style>

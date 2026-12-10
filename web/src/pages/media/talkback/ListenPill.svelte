@@ -16,10 +16,12 @@
     visible: boolean;
     /** talking right now (pill turns red) */
     talking?: boolean;
+    /** latest caption line, shown under the state while listening */
+    caption?: string | null;
     onstop: () => void;
     onopen?: () => void;
   }
-  let { mic, visible, talking = false, onstop, onopen }: Props = $props();
+  let { mic, visible, talking = false, caption = null, onstop, onopen }: Props = $props();
 
   let now = $state(Date.now());
   $effect(() => {
@@ -37,10 +39,10 @@
     <Pressable class="tb-pill-main" label="Back to listening controls" onclick={() => onopen?.()} feedback="none">
       <span class="dot" aria-hidden="true"></span>
       <span class="txt">
-        <strong>{talking ? 'Talking' : 'Listening'}</strong>
-        <span class="num">{mic.status === 'live' ? clock(elapsed) : 'Connecting…'}</span>
+        <strong>{talking ? 'Talking' : 'Listening'}<span class="num">{mic.status === 'live' ? clock(elapsed) : 'Connecting…'}</span></strong>
+        {#if caption}<span class="cap">{caption}</span>{/if}
       </span>
-      <span class="wave"><Waveform data={mic.history} slots={18} height={24} color={talking ? 'var(--bad)' : 'var(--warn)'} floor={0.12} label="Sound level at the PC" /></span>
+      <span class="wave" class:narrow={!!caption}><Waveform data={mic.history} slots={caption ? 10 : 18} height={24} color={talking ? 'var(--bad)' : 'var(--warn)'} floor={0.12} label="Sound level at the PC" /></span>
     </Pressable>
     <button class="stop" aria-label="Stop listening" onclick={onstop}><Icon name="stop" size={16} stroke={2.2} /></button>
   </div>
@@ -105,24 +107,40 @@
     box-shadow: 0 0 0 4px var(--bad-bg);
   }
   .txt {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    line-height: 1.15;
+    line-height: 1.2;
   }
   .txt strong {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
   }
   .txt .num {
     font-size: var(--fs-caption1);
+    font-weight: var(--w-regular);
     font-variant-numeric: tabular-nums;
     color: var(--label-2);
   }
+  .cap {
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .wave {
-    flex: 1;
-    min-width: 0;
+    flex: none;
+    width: 96px;
     padding: 0 var(--sp-2);
+  }
+  .wave.narrow {
+    width: 64px;
   }
   .stop {
     flex: none;

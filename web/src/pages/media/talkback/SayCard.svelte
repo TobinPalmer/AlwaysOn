@@ -1,8 +1,9 @@
 <!--
-  "Say it for me": type (or pick a saved phrase) and the PC reads it aloud with the chosen voice.
-  An AI step can rewrite the text first (politer / shorter / Spanish); the suggestion streams in and
-  you can use it, speak it straight away, or dismiss it. Saved phrases: tap to speak, long-press for
-  Edit / Move / Delete, "+" to add. They live in localStorage (ao.talkback.phrases).
+  "Say it for me": type (or pick a saved phrase) and the PC reads it aloud with the chosen voice
+  (POST /speak {text, rate, voice}). An AI step can rewrite the text first (politer / shorter /
+  Spanish); the suggestion streams in as an inset quote you can use, speak straight away, or
+  dismiss. Saved phrases (PhraseGrid): tap to speak, Edit for drag-to-reorder + delete. The voice
+  is picked inline from the PC's installed voices (GET /tts/voices); Options opens rate + chime.
 -->
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
@@ -10,7 +11,7 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import ContextMenu from '$lib/ui/ContextMenu.svelte';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { api } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
@@ -18,7 +19,8 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
   import { rateLabel, type Phrases, type VoicePrefs } from './stores.svelte';
-  import { voiceName, langLabel } from './types';
+  import { voiceName, voiceQuality, langLabel, type TtsVoice } from './types';
+  import PhraseGrid from './PhraseGrid.svelte';
 
   type Mode = 'polite' | 'short' | 'es';
   interface Props {
@@ -28,16 +30,19 @@
     initial?: string;
     /** run a rewrite on mount (deep link `rewrite=`) */
     autoRewrite?: Mode | null;
+    /** start with the phrases in edit mode (deep link `edit=1`) */
+    editPhrases?: boolean;
     onvoice: () => void;
     /** open the phrase editor: index to edit, or null to add (prefilled with `text`) */
     onphrase: (index: number | null, text: string) => void;
   }
-  let { phrases, voice, initial = '', autoRewrite = null, onvoice, onphrase }: Props = $props();
+  let { phrases, voice, initial = '', autoRewrite = null, editPhrases = false, onvoice, onphrase }: Props = $props();
 
   const aiOn = $derived(!caps.known || caps.has('ai'));
 
   let text = $state(untrack(() => initial));
   let speaking = $state<string | null>(null);
+  let editing = $state(untrack(() => editPhrases));
 
   // ---------------------------------------------------------------- speak
   async function speak(t: string, over?: { voice?: string | null }) {
@@ -47,6 +52,7 @@
     haptic('light');
     const v = over?.voice ?? voice.voice ?? undefined;
     try {
+      // `chime` is a proposed /speak field (backend gap); the agent ignores unknown fields
       await api.post('/speak', { text: s, rate: voice.rate || undefined, voice: v, chime: voice.chime || undefined });
       haptic('success');
       toast.success('Speaking on your PC', { icon: 'volume', action: { label: 'Repeat', run: () => void speak(s, over) } });
@@ -126,23 +132,45 @@
 
   onDestroy(() => ctrl?.abort());
 
-  // ---------------------------------------------------------------- phrases
-  function menu(i: number) {
-    const last = phrases.list.length - 1;
-    return [
-      { label: 'Speak', icon: 'volume' as IconName, run: () => void speak(phrases.list[i]) },
-      { label: 'Edit…', icon: 'edit' as IconName, run: () => onphrase(i, phrases.list[i]) },
-      { label: 'Move left', icon: 'chevron-left' as IconName, disabled: i === 0, run: () => phrases.move(i, -1) },
-      { label: 'Move right', icon: 'chevron-right' as IconName, disabled: i === last, run: () => phrases.move(i, 1) },
-      { label: 'Delete', icon: 'trash' as IconName, destructive: true, run: () => phrases.remove(i) },
-    ];
+  // ---------------------------------------------------------------- inline voice picker
+  /** the voices worth a chip: the current language first (natural before standard), then the
+   *  best voice of each other language; the rest live in the Voice sheet */
+  const chips = $derived.by(() => {
+    const all = voice.voices;
+    if (!all.length) return [] as TtsVoice[];
+    const base = (voice.current?.lang ?? all[0].lang).slice(0, 2).toLowerCase();
+    const rank = (v: TtsVoice) => (voiceQuality(v.name) === 'Natural' ? 0 : 1);
+    const mine = all.filter((v) => v.lang.toLowerCase().startsWith(base)).sort((a, b) => rank(a) - rank(b));
+    const others = new Map<string, TtsVoice>();
+    for (const v of [...all].sort((a, b) => rank(a) - rank(b))) {
+      const l = v.lang.slice(0, 2).toLowerCase();
+      if (l !== base && !others.has(l)) others.set(l, v);
+    }
+    const out = [...mine.slice(0, 4), ...others.values()];
+    // never hide the selected voice
+    const cur = voice.current;
+    if (cur && !out.includes(cur)) out.unshift(cur);
+    return out.slice(0, 6);
+  });
+  const baseLang = $derived((voice.current?.lang ?? voice.voices[0]?.lang ?? 'en').slice(0, 2).toLowerCase());
+  // quality only tells voices apart when the PC has both kinds; otherwise say who they sound like
+  const mixedQuality = $derived(new Set(voice.voices.map((v) => voiceQuality(v.name))).size > 1);
+  const chipSub = (v: TtsVoice) => {
+    if (v.lang.slice(0, 2).toLowerCase() !== baseLang) return langLabel(v.lang.slice(0, 2));
+    const region = v.lang.slice(3).toUpperCase();
+    const curRegion = (voice.current?.lang ?? '').slice(3).toUpperCase();
+    const kind = mixedQuality ? voiceQuality(v.name) : v.gender === 'female' ? 'Female' : v.gender === 'male' ? 'Male' : voiceQuality(v.name);
+    return [kind, region && region !== curRegion ? (region === 'GB' ? 'UK' : region) : null].filter(Boolean).join(' · ');
+  };
+  const curName = $derived(voice.current?.name ?? null);
+  const options = $derived([rateLabel(voice.rate) === 'Normal' ? null : `Rate ${rateLabel(voice.rate)}`, voice.chime ? 'Chime on' : null].filter(Boolean).join(' · '));
+
+  function pick(v: TtsVoice) {
+    if (v.name === curName) return;
+    voice.setVoice(v.name === voice.systemDefault ? null : v.name);
   }
 
-  const cur = $derived(voice.current);
   const sugVoice = $derived(sug?.voice ? voice.voices.find((v) => v.name === sug?.voice) : null);
-  const voiceSummary = $derived(
-    voice.status === 'ok' ? [cur ? voiceName(cur.name) : 'PC default', rateLabel(voice.rate) === 'Normal' ? null : `Rate ${rateLabel(voice.rate)}`, voice.chime ? 'Chime' : null].filter(Boolean).join(' · ') : voice.status === 'loading' ? '…' : 'PC default',
-  );
 </script>
 
 <Card title="Say it for me" icon="speaker-wave" label="Say it for me">
@@ -158,19 +186,19 @@
   </form>
 
   {#if aiOn && text.trim()}
-    <div class="ai" role="group" aria-label="Rewrite with AI">
+    <div class="row ai" role="group" aria-label="Rewrite with AI">
       {#each MODES as m (m.mode)}
         <Pressable class="tb-ai {sug?.mode === m.mode ? 'on' : ''}" label={m.label} onclick={() => rewrite(m.mode)} disabled={!!sug && !sug.done && sug.mode === m.mode}>
-          <Icon name={m.icon} size={15} stroke={2} />{m.label}
+          <Icon name={m.icon} size={16} stroke={2} /><span>{m.label}</span>
         </Pressable>
       {/each}
     </div>
   {/if}
 
   {#if sug}
-    <div class="sug" aria-live="polite">
+    <blockquote class="sug" aria-live="polite">
       <div class="sug-h">
-        <Icon name="sparkle" size={14} stroke={2.2} />
+        <Icon name="sparkle" size={13} stroke={2.2} />
         <span>{MODES.find((m) => m.mode === sug?.mode)?.label}</span>
         <span class="sp"></span>
         <button class="x" aria-label="Dismiss suggestion" onclick={dismiss}><Icon name="close" size={14} stroke={2.4} /></button>
@@ -180,41 +208,63 @@
       </p>
       {#if sug.done}
         {#if sugVoice}
-          <p class="sug-v"><Icon name="translate" size={13} stroke={2} />Will be read by {voiceName(sugVoice.name)} · {langLabel(sugVoice.lang)}</p>
+          <p class="sug-v"><Icon name="translate" size={13} stroke={2} />Read by {voiceName(sugVoice.name)} · {langLabel(sugVoice.lang)}</p>
         {:else if sug.mode === 'es' && voice.status === 'ok'}
           <p class="sug-v warn"><Icon name="warning" size={13} stroke={2} />No Spanish voice on your PC — it may sound odd</p>
         {/if}
         <div class="sug-a">
           <Button size="sm" variant="gray" icon="edit" onclick={useSuggestion}>Use text</Button>
-          <Button size="sm" variant="filled" icon="volume" loading={speaking === sug.text} disabled={!!speaking} onclick={() => sug && speak(sug.text, { voice: sug.voice })}>Speak this</Button>
+          <Button size="sm" variant="tinted" icon="volume" loading={speaking === sug.text} disabled={!!speaking} onclick={() => sug && speak(sug.text, { voice: sug.voice })}>Speak this</Button>
         </div>
       {/if}
-    </div>
+    </blockquote>
   {/if}
 
-  <div class="ph-h">
+  <div class="sec-h">
     <h4 class="t-eyebrow">Quick phrases</h4>
-    <span class="hint">Hold a phrase to edit</span>
+    {#if phrases.list.length}
+      <button class="link" class:done={editing} onclick={() => ((editing = !editing), haptic('select'))}>{editing ? 'Done' : 'Edit'}</button>
+    {/if}
   </div>
-  <div class="quick">
-    {#each phrases.list as p, i (p)}
-      <ContextMenu items={menu(i)} title={p}>
-        <Pressable class="tb-phrase {speaking === p ? 'busy' : ''}" label="Say “{p}”" onclick={() => speak(p)}>
-          {#if speaking === p}<Icon name="speaker-wave" size={15} stroke={2} />{/if}{p}
-        </Pressable>
-      </ContextMenu>
-    {/each}
-    <Pressable class="tb-phrase add" label="Add a phrase" onclick={() => onphrase(null, text.trim())}>
-      <Icon name="plus" size={18} stroke={2.2} />{phrases.list.length ? '' : 'Add a phrase'}
-    </Pressable>
-  </div>
+  <PhraseGrid {phrases} {speaking} bind:editing onspeak={(p) => speak(p)} onedit={(i, t) => onphrase(i, t)} onadd={() => onphrase(null, text.trim())} />
+  {#if editing}
+    <p class="hint">Drag to reorder · tap to edit · <Icon name="minus" size={11} stroke={3} /> to delete</p>
+  {/if}
 
-  <Pressable class="tb-voice" label="Voice settings: {voiceSummary}" onclick={onvoice} feedback="highlight">
-    <span class="vi"><Icon name="user" size={16} stroke={2} /></span>
-    <span class="vl">Voice</span>
-    <span class="vv">{voiceSummary}</span>
-    <Icon name="chevron-right" size={15} stroke={2.25} />
-  </Pressable>
+  {#if voice.status !== 'unsupported'}
+    <div class="sec-h">
+      <h4 class="t-eyebrow">Voice</h4>
+      <button class="link opts" onclick={onvoice} aria-label="Voice options{options ? `: ${options}` : ''}">
+        {options || 'Options'}<Icon name="chevron-right" size={13} stroke={2.4} />
+      </button>
+    </div>
+    {#if voice.status === 'loading'}
+      <div class="row voices" aria-hidden="true">
+        {#each [78, 70, 84, 92] as w, i (i)}<Skeleton w={w} h={52} r="14px" delay={0} />{/each}
+      </div>
+    {:else if voice.status === 'error'}
+      <div class="verr">
+        <span>Couldn't load your PC's voices — using its default.</span>
+        <Button size="sm" variant="gray" icon="refresh" onclick={() => voice.load()}>Retry</Button>
+      </div>
+    {:else}
+      <div class="row voices" role="listbox" aria-label="Voice">
+        {#each chips as v (v.name)}
+          {@const on = v.name === curName}
+          <Pressable class="tb-voice {on ? 'on' : ''}" role="option" selected={on} label="{voiceName(v.name)}, {langLabel(v.lang)}" haptic="select" onclick={() => pick(v)}>
+            <span class="vn">{voiceName(v.name)}{#if on}<Icon name="check" size={13} stroke={2.8} />{/if}</span>
+            <span class="vs">{chipSub(v)}</span>
+          </Pressable>
+        {/each}
+        {#if voice.voices.length > chips.length}
+          <Pressable class="tb-voice more" label="All voices" onclick={onvoice}>
+            <span class="vn">All</span>
+            <span class="vs">{voice.voices.length} voices</span>
+          </Pressable>
+        {/if}
+      </div>
+    {/if}
+  {/if}
 </Card>
 
 <style>
@@ -246,49 +296,60 @@
     color: var(--label-3);
   }
 
-  .ai {
+  /* horizontally scrolling chip rows, bleeding to the card edge with soft edge fades */
+  .row {
     display: flex;
     gap: var(--sp-2);
     margin: var(--sp-3) calc(-1 * var(--card-pad)) 0;
     padding: 0 var(--card-pad);
     overflow-x: auto;
     scrollbar-width: none;
+    scroll-padding: 0 var(--card-pad);
     pointer-events: auto;
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--card-pad), #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 var(--card-pad), #000 calc(100% - 28px), transparent);
   }
-  .ai::-webkit-scrollbar {
+  .row::-webkit-scrollbar {
     display: none;
   }
-  :global(.tb-ai) {
+  .row::after {
+    /* trailing room so the last chip can scroll clear of the fade */
+    content: '';
+    flex: none;
+    width: 12px;
+  }
+  .row :global(.tb-ai) {
     flex: none;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 36px;
-    padding: 0 12px;
+    min-height: 44px;
+    padding: 0 14px 0 12px;
     border-radius: var(--r-pill);
     box-shadow: inset 0 0 0 1px var(--separator);
     color: var(--accent);
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     white-space: nowrap;
   }
-  :global(.tb-ai.on) {
+  .row :global(.tb-ai.on) {
     background: var(--accent-soft);
     box-shadow: none;
   }
 
+  /* AI suggestion: an inset quote, not a card */
   .sug {
-    margin-top: var(--sp-3);
-    padding: var(--sp-3);
-    border-radius: var(--r-control);
-    background: var(--accent-soft);
+    margin: var(--sp-4) 0 0;
+    padding: 2px 0 2px var(--sp-3);
+    border-left: 3px solid var(--accent);
     animation: ao-fade-in 200ms var(--ease-out);
     pointer-events: auto;
   }
   .sug-h {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    min-height: 24px;
     color: var(--accent);
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
@@ -299,19 +360,24 @@
     flex: 1;
   }
   .x {
+    position: relative;
     display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
-    margin: -8px -6px -8px 0;
+    width: 26px;
+    height: 26px;
     border: 0;
     border-radius: 50%;
-    background: none;
+    background: var(--fill-3);
     color: var(--label-2);
     cursor: pointer;
   }
+  .x::after {
+    content: '';
+    position: absolute;
+    inset: -9px;
+  }
   .sug-t {
-    margin: 6px 0 0;
+    margin: 4px 0 0;
     min-height: 1.4em;
     font-size: var(--fs-body);
     line-height: 1.4;
@@ -343,84 +409,97 @@
   }
   .sug-a {
     display: flex;
-    justify-content: flex-end;
     gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
 
-  .ph-h {
+  .sec-h {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    margin: var(--sp-5) 0 var(--sp-2);
+    min-height: 44px;
+    margin: var(--sp-3) 0 var(--sp-1);
   }
-  .ph-h h4 {
+  .sec-h h4 {
     margin: 0;
   }
+  .link {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-height: 44px;
+    margin-right: -8px;
+    padding: 0 8px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    cursor: pointer;
+    pointer-events: auto;
+  }
+  .link.done {
+    font-weight: var(--w-semibold);
+  }
+  .link.opts {
+    color: var(--label-2);
+  }
   .hint {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: var(--sp-3) 0 0;
     font-size: var(--fs-caption1);
     color: var(--label-3);
   }
-  .quick {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
-    pointer-events: auto;
-  }
-  :global(.tb-phrase) {
-    display: inline-flex !important;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    padding: 0 16px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    color: var(--label);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-medium);
-  }
-  :global(.tb-phrase.busy) {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  :global(.tb-phrase.add) {
-    width: 44px;
-    padding: 0;
-    justify-content: center;
-    background: none;
-    box-shadow: inset 0 0 0 1.5px var(--separator);
-    color: var(--accent);
-  }
 
-  :global(.tb-voice) {
-    display: flex !important;
+  .voices {
+    margin-top: 0;
+  }
+  .row :global(.tb-voice) {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+    min-width: 72px;
+    min-height: 52px;
+    padding: 6px 14px;
+    border-radius: 14px;
+    background: var(--fill-3);
+    white-space: nowrap;
+  }
+  .row :global(.tb-voice.on) {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+  .vn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .row :global(.tb-voice.on .vn) {
+    color: var(--accent);
+  }
+  .vs {
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+  }
+  .row :global(.tb-voice.more .vn) {
+    color: var(--accent);
+  }
+  .verr {
+    display: flex;
     align-items: center;
     gap: var(--sp-3);
-    min-height: 48px;
-    margin: var(--sp-4) calc(-1 * var(--card-pad)) calc(-1 * var(--card-pad));
-    padding: 0 var(--card-pad);
-    border-top: 0.5px solid var(--separator);
-    border-radius: 0 0 var(--r-card) var(--r-card);
-    color: var(--label-3);
-    pointer-events: auto;
-  }
-  .vi {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .vl {
-    flex: 1;
-    font-size: var(--fs-body);
-    color: var(--label);
-  }
-  .vv {
-    font-size: var(--fs-subhead);
+    font-size: var(--fs-footnote);
     color: var(--label-2);
+  }
+  .verr span {
+    flex: 1;
   }
   @media (prefers-reduced-motion: reduce) {
     .sug,
