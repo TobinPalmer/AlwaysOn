@@ -6,7 +6,7 @@ import type { AutomationInput, WeatherTopic } from '$lib/types/extras';
 import type { MinerConfig, MinerScheduleWindow } from '$lib/types/miner';
 import { api } from '$lib/core/api';
 import { runAction } from '$lib/core/actions';
-import { fromC, hourLabel, localMs, toC, weekday } from '../wx';
+import { clockLabel, dayKey, fromC, hourLabel, toC, wallDay, wallHour, wallMs, weekday } from '../wx';
 
 export type StepKind = 'perf' | 'miner-thermal' | 'miner-schedule' | 'automation';
 export interface PlanStep {
@@ -50,31 +50,25 @@ const listJoin = (a: string[]) => (a.length <= 1 ? (a[0] ?? '') : `${a.slice(0, 
 
 export function windowLabel(w: MinerScheduleWindow[] | null): string {
   if (!w?.length) return 'any time';
-  const f = (t: string) => {
-    const [h, m] = t.split(':').map(Number);
-    const d = new Date();
-    d.setHours(h, m, 0, 0);
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: m ? '2-digit' : undefined }).replace(/\s?([AP])M/i, ' $1M');
-  };
-  return `${f(w[0].start)}–${f(w[0].end)}`;
+  return `${clockLabel(w[0].start)}–${clockLabel(w[0].end)}`;
 }
 
 /** Silent fans + earlier mining throttle for a hot rest-of-today. */
 export function afternoonPlan(d: WeatherTopic, pc: PcState, nowMs: number): Plan | null {
   const imperial = d.units.system !== 'metric';
-  const today = new Date(nowMs).toDateString();
+  const today = dayKey(nowMs);
   const rest = d.hourly.filter((h) => {
-    const ms = localMs(h.time);
+    const ms = wallMs(h.time);
     if (ms == null) return false;
-    const hh = new Date(ms).getHours();
+    const hh = wallHour(ms);
     // the daytime heat only: a warm evening isn't a "hot afternoon"
-    return ms + 3600e3 > nowMs && new Date(ms).toDateString() === today && hh >= 10 && hh < 19;
+    return ms + 3600e3 > nowMs && dayKey(ms) === today && hh >= 10 && hh < 19;
   });
   if (!rest.length) return null;
   // ties go to the later hour: the high is usually held into mid-afternoon, which is what forecasts quote
   const peak = rest.reduce((a, b) => (b.temp >= a.temp ? b : a));
   if (toC(peak.temp, imperial) < HOT_AFTERNOON_C) return null;
-  const peakMs = localMs(peak.time)!;
+  const peakMs = wallMs(peak.time)!;
   const steps: PlanStep[] = [];
   if (pc.perfMode && pc.perfMode !== 'silent' && pc.perfModes.includes('silent'))
     steps.push({ id: 'perf', kind: 'perf', icon: 'fan', title: 'Switch fans to Silent', detail: `Now ${cap(pc.perfMode)} · quieter, a little less boost heat` });
@@ -103,12 +97,12 @@ export function heatwavePlan(d: WeatherTopic, pc: PcState): Plan | null {
   while (end + 1 < d.daily.length && toC(d.daily[end + 1].max, imperial) >= HEATWAVE_C) end++;
   const run = d.daily.slice(start, end + 1);
   const days = run.map((x) => {
-    const ms = localMs(x.date)!;
-    return { key: WD[new Date(ms).getDay()], label: start === 1 && x === run[0] ? 'tomorrow' : weekday(ms) };
+    const ms = wallMs(x.date)!;
+    return { key: WD[wallDay(ms)], label: start === 1 && x === run[0] ? 'tomorrow' : weekday(ms) };
   });
   const top = Math.max(...run.map((x) => x.max));
   const nightLo = Math.min(...run.map((x) => x.min));
-  const label = run.length === 1 ? (start === 1 ? 'tomorrow' : weekday(localMs(run[0].date)!, 'long')) : `${weekday(localMs(run[0].date)!)}–${weekday(localMs(run[run.length - 1].date)!)}`;
+  const label = run.length === 1 ? (start === 1 ? 'tomorrow' : weekday(wallMs(run[0].date)!, 'long')) : `${weekday(wallMs(run[0].date)!)}–${weekday(wallMs(run[run.length - 1].date)!)}`;
   const thr = fromC(HEATWAVE_C, imperial);
   const automation: AutomationInput = {
     name: `Silent fans when it’s over ${thr}° outside`,
@@ -122,7 +116,7 @@ export function heatwavePlan(d: WeatherTopic, pc: PcState): Plan | null {
   };
   const steps: PlanStep[] = [];
   if (pc.miner)
-    steps.push({ id: 'schedule', kind: 'miner-schedule', icon: 'clock', title: `Mine 1–7 AM only on ${listJoin(days.map((x) => (x.label === 'tomorrow' ? weekday(localMs(run[0].date)!) : x.label)))}`, detail: `Coolest hours, around ${Math.round(nightLo)}°. Other days keep ${windowLabel(pc.minerWindows)}` });
+    steps.push({ id: 'schedule', kind: 'miner-schedule', icon: 'clock', title: `Mine 1–7 AM only on ${listJoin(days.map((x) => (x.label === 'tomorrow' ? weekday(wallMs(run[0].date)!) : x.label)))}`, detail: `Coolest hours, around ${Math.round(nightLo)}°. Other days keep ${windowLabel(pc.minerWindows)}` });
   if (pc.perfModes.includes('silent')) steps.push({ id: 'automation', kind: 'automation', icon: 'automation', title: automation.name, detail: 'New automation · runs whenever the PC’s weather crosses it' });
   if (!steps.length) return null;
   return {

@@ -6,8 +6,7 @@
 -->
 <script lang="ts">
   import { tick } from 'svelte';
-  import { pressable } from '$lib/core/motion';
-  import { haptic } from '$lib/core/haptics';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
@@ -69,7 +68,6 @@
     if (!t) return;
     if (editing !== null) phrases.edit(kind, editing, t);
     else phrases.add(kind, t);
-    haptic('success');
     open = false;
     if (editing === null) requestAnimationFrame(() => row?.scrollTo({ left: 0, behavior: 'smooth' }));
   }
@@ -91,12 +89,12 @@
   <div class="chips" role="group" aria-label="Your phrases — long-press to edit" bind:this={row} onscroll={measure}>
     {#each list as p, i (p)}
       <ContextMenu items={items(p, i)} title={p}>
-        <button type="button" class="chip" use:pressable onclick={() => (haptic('select'), onpick(p))}>{p}</button>
+        <Pressable class="chip" haptic="select" onclick={() => onpick(p)}>{p}</Pressable>
       </ContextMenu>
     {/each}
-    <button type="button" class="chip add" use:pressable onclick={startAdd} aria-label="Add a phrase">
+    <Pressable class="chip add" onclick={startAdd} label="Add a phrase">
       <Icon name="plus" size={15} stroke={2.4} /><span>{list.length ? 'Add' : 'Add a Phrase'}</span>
-    </button>
+    </Pressable>
     <span class="tail" aria-hidden="true"></span>
   </div>
 </div>
@@ -138,8 +136,8 @@
     --fl: 0px;
     --fr: 0px;
     margin: var(--sp-3) calc(-1 * var(--margin)) var(--sp-4);
-    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
-    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, black var(--fl), black calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, black var(--fl), black calc(100% - var(--fr)), transparent 100%);
   }
   .wrap.fl {
     --fl: 28px;
@@ -165,45 +163,37 @@
   .tail {
     width: 8px;
   }
-  .chip {
+  .chips :global(.chip) {
     position: relative;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     min-height: 36px;
     padding: 0 14px;
-    border: 0;
     border-radius: var(--r-pill);
     background: var(--surface);
     box-shadow: var(--shadow-card);
     color: var(--label);
-    font: inherit;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     white-space: nowrap;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition: transform var(--dur-spring-snappy, 0.3s) var(--spring-snappy, ease-out);
   }
   /* 44px hit area on a 36px chip */
-  .chip::before {
+  .chips :global(.chip)::before {
     content: '';
     position: absolute;
     inset: -4px 0;
   }
-  .chip:global([data-pressed]) {
-    transform: scale(0.95);
-  }
-  .chip:focus-visible {
-    outline: 2px solid var(--accent);
+  .chips :global(.chip:focus-visible) {
+    outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
-  .chip.add {
+  .chips :global(.chip.add) {
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--separator);
     color: var(--accent);
   }
-  :global([data-theme='light']) .chip:not(.add) {
+  :global([data-theme='light']) .chips :global(.chip:not(.add)) {
     box-shadow: var(--shadow-card), 0 0 0 0.5px var(--hairline);
   }
 
@@ -221,6 +211,9 @@
     padding: 0 var(--card-pad);
     min-height: 52px;
   }
+  .pfield:has(input:focus-visible) {
+    box-shadow: 0 0 0 2px var(--focus);
+  }
   .pfield input {
     flex: 1;
     min-width: 0;
@@ -235,7 +228,7 @@
     color: var(--label-3);
   }
   .pcount {
-    color: var(--label-3);
+    color: var(--label-2);
     font-variant-numeric: tabular-nums;
   }
   .phint {

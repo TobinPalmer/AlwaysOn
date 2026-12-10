@@ -1,9 +1,13 @@
 <!-- "Join on PC" sheet: a quick camera / mic check (snapshot from the PC webcam, mic mute state with
-     Unmute, link to the live Camera page), then wake the screen + keep the PC awake and open the
-     meeting link on the PC. Secondary: join on this phone. -->
+     Unmute, link to the live Camera page), optional pre-call steps (switch sound to a headset, pause
+     mining, pause music), then wake the screen + keep the PC awake and open the meeting link on the PC.
+     Each step shows its own progress; optional steps that fail don't stop the join.
+     Secondary: join on this phone. -->
 <script lang="ts">
   import type { CalendarEvent } from '$lib/types/extras';
-  import type { AudioState } from '$lib/types/desktop';
+  import type { AudioState, MediaState } from '$lib/types/desktop';
+  import type { MinerStatus } from '$lib/types/miner';
+  import Switch from '$lib/ui/Switch.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
@@ -19,7 +23,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { nav } from '$lib/router/router.svelte';
   import { meetingOf, range, until } from '../cal';
-  import { joinOnPc } from './model';
+  import { HEADSET, joinSteps, type JoinStep } from './model';
 
   interface Props {
     open: boolean;
@@ -31,6 +35,21 @@
   const audio = topic<AudioState>('audio');
   const mic = $derived(audio.value?.mic_muted);
   const m = $derived(event ? meetingOf(event) : null);
+  const media = topic<MediaState>('media');
+  const miner = topic<MinerStatus>('miner');
+
+  // ------------------------------------------------ optional pre-call steps (only offered when they'd do something)
+  const headset = $derived.by(() => {
+    const a = audio.value;
+    if (!a?.can_switch) return null;
+    const d = a.devices.find((x) => HEADSET.test(x.name));
+    return d && !d.default ? { id: d.id, name: d.name } : null;
+  });
+  const minerOn = $derived(has('miner') && miner.value?.state === 'mining');
+  const playing = $derived(!!media.value?.playing);
+  let useAudio = $state(true);
+  let useMiner = $state(true);
+  let useMedia = $state(true);
 
   // ------------------------------------------------ camera check
   let shot = $state<string | null>(null);
@@ -79,21 +98,50 @@
   }
 
   // ------------------------------------------------ join
-  let stage = $state(-1); // -1 idle, 0 waking, 1 opening, 2 done
+  type Mark = 'idle' | 'run' | 'ok' | 'fail';
+  let marks = $state<Record<string, Mark>>({});
+  let joining = $state(false);
+  let done = $state(false);
   $effect(() => {
-    if (open) stage = -1;
+    if (open)
+      untrack(() => {
+        marks = {};
+        joining = false;
+        done = false;
+      });
   });
+  const plan: JoinStep[] = $derived(
+    event && m && !m.call
+      ? joinSteps(event, { audio: useAudio ? headset : null, miner: useMiner && minerOn, media: useMedia && playing })
+      : [],
+  );
   async function join() {
-    if (!event) return;
+    if (!event || joining) return;
+    joining = true;
+    const steps = plan;
+    marks = Object.fromEntries(steps.map((x) => [x.id, 'idle' as Mark]));
+    let skipped = 0;
     try {
-      await joinOnPc(event, (i) => (stage = i));
-      haptic('success');
-      toast.success(`${m?.provider ?? 'Meeting'} is opening on your PC`, { icon: 'screen' });
-      setTimeout(() => (open = false), 700);
+      for (const st of steps) {
+        marks[st.id] = 'run';
+        try {
+          await st.run();
+          marks[st.id] = 'ok';
+        } catch (e) {
+          marks[st.id] = 'fail';
+          if (!st.optional) throw e;
+          skipped++;
+        }
+      }
+      done = true;
+      haptic(skipped ? 'warning' : 'success');
+      toast.success(`${m?.provider ?? 'Meeting'} is opening on your PC${skipped ? ` · ${skipped} step${skipped === 1 ? '' : 's'} skipped` : ''}`, { icon: 'screen' });
+      setTimeout(() => (open = false), 900);
     } catch (e) {
-      stage = -1;
       haptic('error');
       toast.error(e);
+    } finally {
+      joining = false;
     }
   }
   function onPhone() {
@@ -138,27 +186,50 @@
           {/snippet}
         </ListRow>
       {/if}
-      <ListRow title="Wake the screen" subtitle="Keeps your PC awake until the call ends" icon="screen" iconTint={stage > 0 ? 'good' : 'accent'}>
-        {#snippet accessory()}{@render mark(0)}{/snippet}
+    </ListGroup>
+    {#if headset || minerOn || playing}
+      <ListGroup header="When you join">
+        {#if headset}
+          <ListRow title="Switch sound to {headset.name}" icon="headphones" iconTint="accent">
+            {#snippet accessory()}{#if marks.audio && marks.audio !== 'idle'}{@render mark('audio')}{:else}<Switch checked={useAudio} disabled={joining} label="Switch sound to {headset.name}" onchange={(v) => (useAudio = v)} />{/if}{/snippet}
+          </ListRow>
+        {/if}
+        {#if minerOn}
+          <ListRow title="Pause mining" subtitle="Frees the GPU for video · resume from Miner" icon="pickaxe" iconTint="warn">
+            {#snippet accessory()}{#if marks.miner && marks.miner !== 'idle'}{@render mark('miner')}{:else}<Switch checked={useMiner} disabled={joining} label="Pause mining" onchange={(v) => (useMiner = v)} />{/if}{/snippet}
+          </ListRow>
+        {/if}
+        {#if playing}
+          <ListRow title="Pause {media.value?.app || 'music'}" subtitle={media.value?.title || undefined} icon="pause" iconTint="good">
+            {#snippet accessory()}{#if marks.media && marks.media !== 'idle'}{@render mark('media')}{:else}<Switch checked={useMedia} disabled={joining} label="Pause music and video" onchange={(v) => (useMedia = v)} />{/if}{/snippet}
+          </ListRow>
+        {/if}
+      </ListGroup>
+    {/if}
+    <ListGroup header="Then">
+      <ListRow title="Wake the screen" subtitle="Keeps your PC awake until the call ends" icon="screen" iconTint={marks.wake === 'ok' ? 'good' : 'accent'}>
+        {#snippet accessory()}{@render mark('wake')}{/snippet}
       </ListRow>
-      <ListRow title="Open {m.provider} on your PC" subtitle={m.url.replace(/^https?:\/\//, '').slice(0, 40)} icon="external" iconTint={stage > 1 ? 'good' : 'accent'}>
-        {#snippet accessory()}{@render mark(1)}{/snippet}
+      <ListRow title="Open {m.provider} on your PC" subtitle={m.url.replace(/^https?:\/\//, '').slice(0, 40)} icon="external" iconTint={marks.open === 'ok' ? 'good' : 'accent'}>
+        {#snippet accessory()}{@render mark('open')}{/snippet}
       </ListRow>
     </ListGroup>
   {/if}
   {#snippet footer()}
     <div class="btns">
-      <Button full size="lg" icon={stage === 2 ? 'check' : 'screen'} loading={stage === 0 || stage === 1} disabled={!m} onclick={join}>{stage === 2 ? 'Opened on PC' : 'Join on PC'}</Button>
+      <Button full size="lg" icon={done ? 'check' : 'screen'} loading={joining} disabled={!m || !plan.length} onclick={join}>{done ? 'Opened on PC' : 'Join on PC'}</Button>
       <Button full variant="gray" icon="phone" disabled={!m} onclick={onPhone}>Join on This iPhone</Button>
     </div>
   {/snippet}
 </Sheet>
 
-{#snippet mark(i: number)}
-  {#if stage === i}
+{#snippet mark(id: string)}
+  {#if marks[id] === 'run'}
     <Spinner size={18} />
-  {:else if stage > i}
+  {:else if marks[id] === 'ok'}
     <span class="ok"><Icon name="check-circle" size={20} stroke={2.2} /></span>
+  {:else if marks[id] === 'fail'}
+    <span class="bad" title="Skipped"><Icon name="warning" size={19} stroke={2.2} /></span>
   {/if}
 {/snippet}
 
@@ -232,6 +303,10 @@
   .ok {
     display: grid;
     color: var(--good);
+  }
+  .bad {
+    display: grid;
+    color: var(--warn);
   }
   .btns {
     display: flex;

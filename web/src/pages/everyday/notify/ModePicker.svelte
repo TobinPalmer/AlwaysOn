@@ -1,11 +1,11 @@
 <!--
-  Send to PC mode picker: an ARIA radiogroup (roving tabindex, arrow keys). The selected tile
-  springs up (transform) while its filled colour layer and white glyph crossfade in (opacity).
+  Send to PC mode picker: an ARIA tablist (roving tabindex, arrow keys, Home/End). The selected tile
+  springs up (transform) while its filled colour layer and white glyph crossfade in (opacity). The
+  label only changes colour, never weight, so nothing reflows.
 -->
 <script lang="ts">
   import type { Mode, ModeMeta } from '../send';
-  import { pressable } from '$lib/core/motion';
-  import { haptic } from '$lib/core/haptics';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Glyph from '../Glyph.svelte';
 
@@ -20,9 +20,17 @@
 
   function pick(m: ModeMeta) {
     if (m.id === value) return;
-    haptic('select');
     onchange(m);
   }
+
+  // roving tabindex: only the selected tab is in the tab order (Pressable renders tabindex=0)
+  $effect(() => {
+    const v = value;
+    for (const el of host?.querySelectorAll<HTMLElement>('[data-mode]') ?? []) {
+      const tab = el.querySelector<HTMLElement>('.mode');
+      if (tab) tab.tabIndex = el.dataset.mode === v ? 0 : -1;
+    }
+  });
 
   function onKey(e: KeyboardEvent, i: number) {
     const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
@@ -30,14 +38,14 @@
       e.preventDefault();
       const m = modes[e.key === 'Home' ? 0 : modes.length - 1];
       pick(m);
-      host?.querySelector<HTMLElement>(`[data-mode="${m.id}"]`)?.focus();
+      host?.querySelector<HTMLElement>(`[data-mode="${m.id}"] .mode`)?.focus();
       return;
     }
     if (!d) return;
     e.preventDefault();
     const m = modes[(i + d + modes.length) % modes.length];
     pick(m);
-    host?.querySelector<HTMLElement>(`[data-mode="${m.id}"]`)?.focus();
+    host?.querySelector<HTMLElement>(`[data-mode="${m.id}"] .mode`)?.focus();
   }
 </script>
 
@@ -45,33 +53,20 @@
   {#if m.glyph}<Glyph name={m.glyph} size={22} stroke={1.9} />{:else if m.icon}<Icon name={m.icon} size={22} stroke={1.9} />{/if}
 {/snippet}
 
-<div class="modes" role="radiogroup" aria-label="What to send" bind:this={host}>
+<div class="modes" role="tablist" aria-label="What to send" bind:this={host}>
   {#each modes as m, i (m.id)}
     {@const on = m.id === value}
-    <button
-      type="button"
-      class="mode"
-      class:on
-      class:off={!available(m)}
-      role="radio"
-      aria-checked={on}
-      tabindex={on ? 0 : -1}
-      data-mode={m.id}
-      style="--tone:{m.tone}"
-      onclick={() => pick(m)}
-      onkeydown={(e) => onKey(e, i)}
-      use:pressable
-    >
-      <span class="tile" aria-hidden="true">
-        <span class="fill"></span>
-        <span class="ic ic-off">{@render glyph(m)}</span>
-        <span class="ic ic-on">{@render glyph(m)}</span>
-      </span>
-      <span class="lb">
-        <span class="lb-off">{m.label}</span>
-        <span class="lb-on" aria-hidden="true">{m.label}</span>
-      </span>
-    </button>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="slot" class:on class:off={!available(m)} data-mode={m.id} style="--tone:{m.tone}" onkeydown={(e) => onKey(e, i)}>
+      <Pressable class="mode" role="tab" selected={on} haptic={on ? false : 'select'} onclick={() => pick(m)}>
+        <span class="tile" aria-hidden="true">
+          <span class="fill"></span>
+          <span class="ic ic-off">{@render glyph(m)}</span>
+          <span class="ic ic-on">{@render glyph(m)}</span>
+        </span>
+        <span class="lb">{m.label}</span>
+      </Pressable>
+    </div>
   {/each}
 </div>
 
@@ -82,24 +77,20 @@
     gap: 2px;
     margin: 0 -6px var(--sp-5);
   }
-  .mode {
+  .slot {
+    display: contents;
+  }
+  .modes :global(.mode) {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 7px;
     min-height: 44px;
     padding: 4px 0 2px;
-    border: 0;
-    background: none;
-    font: inherit;
-    color: inherit;
     border-radius: var(--r-sm);
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    touch-action: manipulation;
   }
-  .mode.off {
-    opacity: 0.4;
+  .slot.off :global(.mode) {
+    opacity: 0.5;
   }
   .tile {
     position: relative;
@@ -113,7 +104,7 @@
     transform: scale(1);
     transition: transform var(--dur-spring-bouncy) var(--spring-bouncy);
   }
-  .mode.on .tile {
+  .slot.on .tile {
     transform: scale(1.08);
   }
   .fill {
@@ -127,7 +118,7 @@
       opacity var(--dur-ui) var(--ease-out),
       transform var(--dur-spring-snappy) var(--spring-snappy);
   }
-  .mode.on .fill {
+  .slot.on .fill {
     opacity: 1;
     transform: scale(1);
   }
@@ -145,42 +136,29 @@
     color: var(--tile-on-bg);
     opacity: 0;
   }
-  .mode[data-mode='clip'] .ic-on {
+  .slot[data-mode='clip'] .ic-on {
     color: var(--tile-on-fg);
   }
-  .mode.on .ic-off {
+  .slot.on .ic-off {
     opacity: 0;
   }
-  .mode.on .ic-on {
+  .slot.on .ic-on {
     opacity: 1;
   }
   .lb {
-    display: grid;
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
     letter-spacing: -0.01em;
     white-space: nowrap;
-  }
-  .lb > span {
-    grid-area: 1 / 1;
     text-align: center;
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .lb-off {
     color: var(--label-2);
+    transition: color var(--dur-ui) var(--ease-out);
   }
-  .lb-on {
+  .slot.on .lb {
     color: var(--label);
-    opacity: 0;
   }
-  .mode.on .lb-off {
-    opacity: 0;
-  }
-  .mode.on .lb-on {
-    opacity: 1;
-  }
-  .mode:focus-visible {
-    outline: 2px solid var(--accent);
+  .modes :global(.mode:focus-visible) {
+    outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
   :global([data-theme='light']) .tile {

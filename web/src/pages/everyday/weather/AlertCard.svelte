@@ -6,17 +6,20 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { shortTime, weekday, type WeatherAlert } from '../wx';
+  import { dayKeyIn, shortTime, toWall, wallHour, weekday, type WeatherAlert } from '../wx';
 
   interface Props {
     alerts: WeatherAlert[];
+    /** real epoch ms (alerts carry real epochs) */
     nowMs: number;
+    /** the place's IANA zone, so times read in local time there */
+    tz?: string | null;
     stale?: boolean;
     open?: boolean;
     /** offered on heat warnings (opens the heat-wave PC plan) */
     onprepare?: () => void;
   }
-  let { alerts, nowMs, stale = false, open = $bindable(false), onprepare }: Props = $props();
+  let { alerts, nowMs, tz = null, stale = false, open = $bindable(false), onprepare }: Props = $props();
 
   const RANK = { extreme: 3, severe: 2, moderate: 1, minor: 0 } as const;
   const sorted = $derived(
@@ -30,11 +33,13 @@
   const isHeat = (a: WeatherAlert) => /heat/i.test(a.event);
 
   function when(a: WeatherAlert): string {
-    const sameDay = (x: number) => new Date(x).toDateString() === new Date(nowMs).toDateString();
-    const at = (x: number) => (sameDay(x) ? shortTime(x) : `${weekday(x)} ${shortTime(x)}`);
+    const z = tz || Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const sameDay = (x: number) => dayKeyIn(x, tz) === dayKeyIn(nowMs, tz);
+    const at = (x: number) => (sameDay(x) ? shortTime(x, z) : `${weekday(x, 'short', z)} ${shortTime(x, z)}`);
     if (a.onset_ms <= nowMs) return `Until ${at(a.ends_ms)}`;
-    const startsMidnight = new Date(a.onset_ms).getHours() === 0 && new Date(a.onset_ms).getMinutes() === 0;
-    return `${startsMidnight ? weekday(a.onset_ms, 'long') : `From ${at(a.onset_ms)}`} – ${at(a.ends_ms)}`;
+    const w = toWall(a.onset_ms, tz);
+    const startsMidnight = wallHour(w) === 0 && new Date(w).getUTCMinutes() === 0;
+    return `${startsMidnight ? weekday(a.onset_ms, 'long', z) : `From ${at(a.onset_ms)}`} – ${at(a.ends_ms)}`;
   }
 
   function show() {

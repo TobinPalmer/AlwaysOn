@@ -1,19 +1,59 @@
 // VPN page helpers: shapes for the endpoints the page uses beyond docs/API.md (marked "gap"), labels, flags.
 import type { IconName } from '$lib/ui/icons';
-import type { IpVanishStatus, TailscalePeer, TailscaleStatus, VpnTopic, AutomationInput } from '$lib/types/extras';
+import type { IpVanishStatus, TailscalePeer, TailscaleStatus as BaseTailscaleStatus, VpnTopic, AutomationInput } from '$lib/types/extras';
 
-export type { TailscaleStatus };
+/**
+ * `TailscalePeer` + gap fields from `tailscale status --json`: `addrs` (last known `ip:port` endpoints, used to find a
+ * LAN MAC for Wake-on-LAN), `key_expiry_ms` (node key expiry; null = expiry disabled), `created_ms`, `tags`.
+ */
+export type TsPeer = TailscalePeer & { addrs?: string[]; key_expiry_ms?: number | null; created_ms?: number | null; tags?: string[] };
 
-/** `TailscalePeer` + `addrs` (gap: last known `ip:port` endpoints from `tailscale status --json`, used to find a LAN MAC for Wake-on-LAN). */
-export type TsPeer = TailscalePeer & { addrs?: string[] };
+/** gap: `tailscale serve status --json`, trimmed — what this PC shares on the tailnet (Serve) or the internet (Funnel). */
+export interface TsServe {
+  /** "https://zephyrus.tail4c2e.ts.net" or ":8443" */
+  url: string;
+  /** "http://127.0.0.1:8787" / a folder path */
+  target: string;
+  funnel: boolean;
+}
+
+/** `TailscaleStatus` + gap fields: self key expiry and Serve/Funnel status. */
+export type TailscaleStatus = Omit<BaseTailscaleStatus, 'peers' | 'self'> & {
+  self: BaseTailscaleStatus['self'] & { key_expiry_ms?: number | null };
+  peers: TsPeer[];
+  serve?: TsServe[] | null;
+};
+
+/** gap: `POST /vpn/tailscale/login` → the URL `tailscale login` prints (open it on any device to sign the PC in). */
+export interface TsLogin {
+  auth_url: string | null;
+  /** already signed in (backend_state Running/Stopped) */
+  done?: boolean;
+}
+
+/** gap: `POST /vpn/tailscale/taildrop?peer=<id>` multipart → files land in the peer's Taildrop inbox. */
+export interface TaildropResult {
+  ok: boolean;
+  peer: string;
+  files: { name: string; size: number }[];
+}
 
 /** IPVanish protocols; the agent reports plain `openvpn` today (gap: UDP/TCP split). */
 export type VpnProto = 'wireguard' | 'ikev2' | 'openvpn' | 'openvpn_udp' | 'openvpn_tcp';
 
-/** `VpnTopic` + fields the page uses when the agent sends them (gap: city, kill_switch, traffic, openvpn_udp/tcp). */
+/**
+ * `VpnTopic` + fields the page uses when the agent sends them (gap: city, kill_switch, dns_protection, traffic,
+ * openvpn_udp/tcp). `country`/`city` are the location picked in the IPVanish app, also while disconnected.
+ */
 export type Vpn = Omit<VpnTopic, 'ipvanish'> & {
   since_ms?: number | null;
-  ipvanish: Omit<IpVanishStatus, 'protocol'> & { protocol?: VpnProto | null; city?: string | null; kill_switch?: boolean | null };
+  ipvanish: Omit<IpVanishStatus, 'protocol'> & {
+    protocol?: VpnProto | null;
+    city?: string | null;
+    kill_switch?: boolean | null;
+    /** IPVanish › Settings › DNS leak protection (gap; `POST /vpn/dns-protection {enabled}` → `Vpn`) */
+    dns_protection?: boolean | null;
+  };
   /** bytes through the tunnel since `since_ms` (gap) */
   traffic?: { rx_bytes: number; tx_bytes: number } | null;
 };
@@ -75,6 +115,61 @@ export interface LeakTest {
   checks: LeakCheck[];
 }
 
+/** gap: `POST /vpn/ping {servers:[{country_code, city}]}` — the PC pings each IPVanish location (3 probes each) */
+export interface VpnPingResult {
+  country_code: string;
+  city: string;
+  ping_ms: number | null;
+  loss_pct: number;
+  load: number;
+}
+export interface VpnPingReply {
+  results: VpnPingResult[];
+  measured_ms: number;
+}
+
+/** gap: `GET /vpn/history?days=7` — connection events (incl. unexpected drops) and per-day tunnel data */
+export interface VpnEvent {
+  ts: number;
+  kind: 'connect' | 'disconnect' | 'drop' | 'reconnect';
+  name: string;
+  /** "Zürich, Switzerland" */
+  location: string | null;
+  /** session length for disconnect/drop */
+  duration_s: number | null;
+  bytes: number | null;
+  /** who did it: "phone", "rule", "pc", "agent" */
+  by: string | null;
+}
+export interface VpnDay {
+  /** local midnight, epoch ms */
+  day: number;
+  bytes: number;
+  connected_s: number;
+  drops: number;
+}
+export interface VpnHistory {
+  events: VpnEvent[];
+  days: VpnDay[];
+}
+
+/** one checkbox in the leak test's "Fix it" — built by the page from the failed checks and what's installed */
+export interface FixOption {
+  id: 'connect' | 'settings' | 'dns' | 'kill' | (string & {});
+  label: string;
+  sub: string;
+}
+
+/** a speed test result remembered on the phone, keyed by whether the tunnel was up (network.speedtest topic) */
+export interface SpeedRun {
+  via: string | null;
+  ping_ms: number | null;
+  down_mbps: number | null;
+  up_mbps: number | null;
+  server: string | null;
+  ts: number;
+}
+
 /** gap: `POST /vpn/tailscale/ping {id}` (`tailscale ping`, which also reports the path) */
 export interface TsPing {
   id: string;
@@ -125,6 +220,29 @@ export const fmtMbps = (v: number) => (v >= 100 ? Math.round(v).toString() : v >
 
 export const loadTone = (load: number) => (load >= 80 ? 'bad' : load >= 60 ? 'warn' : 'good');
 
+/**
+ * How this phone reaches the PC, from the page's own host (the PWA is served by the agent): MagicDNS / 100.64.0.0/10
+ * means the tailnet, a private range means the LAN. Changes that cut that route need a guard.
+ */
+export type Route = 'tailscale' | 'lan' | 'local' | 'internet';
+export function routeOf(host: string, self?: { ip: string; dns: string } | null): Route {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1') return 'local';
+  if (h.endsWith('.ts.net') || (self && (h === self.ip || h === self.dns.toLowerCase()))) return 'tailscale';
+  const m = /^100\.(\d+)\./.exec(h);
+  if (m && +m[1] >= 64 && +m[1] <= 127) return 'tailscale';
+  if (/^fd7a:115c:a1e0:/.test(h)) return 'tailscale';
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h) || h.endsWith('.local') || h.endsWith('.lan')) return 'lan';
+  return 'internet';
+}
+
+/** "in 3 days" style key-expiry tone: warn inside 14 days, bad when expired */
+export function keyState(ms: number | null | undefined, now: number): 'ok' | 'soon' | 'expired' | null {
+  if (!ms) return null;
+  if (ms <= now) return 'expired';
+  return ms - now < 14 * 86400e3 ? 'soon' : 'ok';
+}
+
 /** a private LAN address from a Tailscale endpoint list ("192.168.1.20:41641" → "192.168.1.20") */
 export function lanAddr(addrs: string[] | undefined): string | null {
   for (const a of addrs ?? []) {
@@ -139,21 +257,26 @@ export function lanAddr(addrs: string[] | undefined): string | null {
 /** Auto-connect rules are real automations, recognised by their `template` tag. */
 export interface VpnRule {
   template: string;
+  /** short, sentence case — fits next to a switch on a 375 pt phone */
   title: string;
   sub: string;
   icon: IconName;
+  tint: 'accent' | 'good' | 'warn' | 'bad' | 'cool';
   cap?: string;
   build: () => AutomationInput;
 }
 
 const connect = { action: 'vpn.connect', args: { name: 'IPVanish' } };
+/** the automation engine's game signal (same as Automations' gaming template) */
+const GAME = 'steam';
 
 export const RULES: VpnRule[] = [
   {
     template: 'vpn.miner',
-    title: 'Connect When the Miner Starts',
+    title: 'When mining starts',
     sub: 'Pool traffic always leaves through IPVanish',
     icon: 'pickaxe',
+    tint: 'warn',
     cap: 'miner',
     build: () => ({
       name: 'Connect VPN when mining starts',
@@ -168,9 +291,10 @@ export const RULES: VpnRule[] = [
   },
   {
     template: 'vpn.torrent',
-    title: 'Connect When qBittorrent Opens',
+    title: 'When qBittorrent opens',
     sub: 'Before the first peer connects',
     icon: 'download',
+    tint: 'cool',
     build: () => ({
       name: 'Connect VPN for qBittorrent',
       description: 'Turns IPVanish on when qbittorrent.exe starts.',
@@ -184,9 +308,10 @@ export const RULES: VpnRule[] = [
   },
   {
     template: 'vpn.wifi',
-    title: 'Always On Untrusted Wi-Fi',
-    sub: 'Open networks with no password',
+    title: 'On open Wi-Fi',
+    sub: 'Networks with no password',
     icon: 'wifi',
+    tint: 'accent',
     build: () => ({
       name: 'Connect VPN on open Wi-Fi',
       description: 'Turns IPVanish on when the PC joins a Wi-Fi network without a password.',
@@ -201,9 +326,10 @@ export const RULES: VpnRule[] = [
   },
   {
     template: 'vpn.reconnect',
-    title: 'Reconnect If It Drops',
+    title: 'Reconnect if it drops',
     sub: 'After 30 s, then notifies your phone',
     icon: 'refresh',
+    tint: 'good',
     build: () => ({
       name: 'Reconnect VPN when it drops',
       description: 'Reconnects IPVanish if it has been down for 30 seconds and sends a notification.',
@@ -213,6 +339,24 @@ export const RULES: VpnRule[] = [
       conditions: [],
       actions: [connect, { action: 'alert.send', args: { title: 'VPN dropped — reconnected', body: 'IPVanish went down and AlwaysOn reconnected it.', level: 'warning' } }],
       cooldown_s: 120,
+    }),
+  },
+  {
+    template: 'vpn.gaming',
+    title: 'Pause while gaming',
+    sub: 'Lower ping while a Steam game is open',
+    icon: 'gamepad',
+    tint: 'bad',
+    build: () => ({
+      name: 'Pause VPN while gaming',
+      description: 'Disconnects IPVanish while a Steam game is open for lower ping. Connect again from your phone when you’re done.',
+      template: 'vpn.gaming',
+      enabled: true,
+      trigger: { type: 'metric', path: 'windows', op: 'contains', value: GAME, for_s: 10 },
+      conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: true }],
+      actions: [{ action: 'vpn.disconnect', args: { name: 'IPVanish' } }],
+      cooldown_s: 300,
+      notify: true,
     }),
   },
 ];

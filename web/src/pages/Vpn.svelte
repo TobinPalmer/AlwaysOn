@@ -37,7 +37,7 @@
   import LocationSheet from './everyday/vpn/LocationSheet.svelte';
   import ProtectCheck from './everyday/vpn/ProtectCheck.svelte';
   import Rules from './everyday/vpn/Rules.svelte';
-  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, type TsPeer, type Vpn } from './everyday/vpn';
+  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, type FixOption, type LeakTest, type TsPeer, type Vpn } from './everyday/vpn';
 
   let { params }: PageProps = $props();
 
@@ -277,6 +277,23 @@
     }
   }
 
+  // gap: POST /vpn/dns-protection {enabled} → Vpn
+  let dnsBusy = $state(false);
+  async function setDns(on: boolean) {
+    dnsBusy = true;
+    try {
+      accept(await api.post<Vpn>('/vpn/dns-protection', { enabled: on }));
+      haptic(on ? 'success' : 'light');
+      return true;
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+      return false;
+    } finally {
+      dnsBusy = false;
+    }
+  }
+
   // ---------------------------------------------------------------- live counter + throughput
   let now = $state(Date.now());
   $effect(() => {
@@ -471,10 +488,26 @@
     aiNonce = Date.now();
   }
 
-  async function fix(o: { connect: boolean; kill: boolean }) {
+  // Am I Protected? — fixes offered for what actually failed, applied in a safe order (protect first, then connect)
+  function fixPlan(r: LeakTest): FixOption[] {
+    const bad = (id: string) => r.checks.some((c) => c.id === id && c.level !== 'pass');
+    const out: FixOption[] = [];
+    if (ip?.installed && ip.kill_switch === false && bad('killswitch')) out.push({ id: 'kill', label: 'Turn On Kill Switch', sub: 'Blocks the internet if the tunnel drops, so nothing leaks' });
+    if (ip?.installed && ip.dns_protection === false && bad('dns')) out.push({ id: 'dns', label: 'Turn On DNS Protection', sub: 'Site lookups go through the tunnel, not your ISP' });
+    if (heroName && !heroOn && (bad('ip') || bad('webrtc') || bad('ipv6'))) out.push({ id: 'connect', label: `Connect ${heroName}`, sub: ip?.installed ? `${locShort}${ip.protocol ? ` · ${PROTOCOL[ip.protocol]}` : ''} · hides your home IP` : 'Hides your home IP' });
+    return out;
+  }
+  const fixFacts = () => ({
+    target: ip?.installed ? `IPVanish · ${locShort}${ip?.protocol ? ` · ${PROTOCOL[ip.protocol]}` : ''}` : (heroName ?? 'VPN'),
+    connected,
+    kill_switch: ip?.kill_switch ?? null,
+    dns_protection: ip?.dns_protection ?? null,
+  });
+  async function fix(ids: string[]) {
     let ok = true;
-    if (o.kill && !ip?.kill_switch) ok = (await setKill(true)) && ok;
-    if (o.connect && !viaIpv) ok = (await setConn('IPVanish', true)) !== false && ok;
+    if (ids.includes('kill') && !ip?.kill_switch) ok = (await setKill(true)) && ok;
+    if (ids.includes('dns') && !ip?.dns_protection) ok = (await setDns(true)) && ok;
+    if (ids.includes('connect') && heroName && !heroOn) ok = (await setConn(heroName, true)) !== false && ok;
     return ok;
   }
 
@@ -642,14 +675,7 @@
     <AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pick} />
     {#if aiQ?.label === PROTECT}
       <div class="ai">
-        <ProtectCheck
-          nonce={aiNonce}
-          target={ip?.installed ? `IPVanish · ${locShort}${ip?.protocol ? ` · ${PROTOCOL[ip.protocol]}` : ''}` : (heroName ?? 'VPN')}
-          connected={connected}
-          killSwitch={!!ip?.kill_switch}
-          onfix={fix}
-          onclose={() => (aiQ = null)}
-        />
+        <ProtectCheck nonce={aiNonce} plan={fixPlan} facts={fixFacts} onfix={fix} onclose={() => (aiQ = null)} />
       </div>
     {:else if aiQ}
       <div class="ai">
@@ -679,6 +705,13 @@
             {#if killBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={!!ip?.kill_switch} label="Kill switch" onchange={setKill} />{/if}
           {/snippet}
         </ListRow>
+        {#if ip.dns_protection != null}
+          <ListRow title="DNS Protection" subtitle={ip.dns_protection ? undefined : 'Your ISP can see the sites you look up'} icon="globe" iconTint={ip.dns_protection ? 'good' : 'neutral'}>
+            {#snippet accessory()}
+              {#if dnsBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={!!ip?.dns_protection} label="DNS protection" onchange={setDns} />{/if}
+            {/snippet}
+          </ListRow>
+        {/if}
         <ListRow title="Open IPVanish on PC" icon="external" iconTint="neutral" chevron={false} onclick={() => openApp()} />
       </ListGroup>
     {/if}

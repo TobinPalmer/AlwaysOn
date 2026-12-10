@@ -3,7 +3,7 @@
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import { localMs, shortTime, type WeatherMinute } from '../wx';
+  import { wallMs, shortTime, type WeatherMinute } from '../wx';
 
   interface Props {
     minutes: WeatherMinute[];
@@ -30,7 +30,7 @@
   );
   const sub = $derived.by(() => {
     const r = minutes[peak]?.precip_rate ?? 0;
-    const at = localMs(minutes[peak]?.time);
+    const at = wallMs(minutes[peak]?.time);
     const k = kind(r);
     return `${k} ${k === 'Light' ? 'rain' : 'bursts'}${at && peak > 0 ? ` around ${shortTime(Math.round(at / 300e3) * 300e3)}` : ''} · up to ${r.toFixed(imperial ? 2 : 1)} ${imperial ? 'in' : 'mm'}/h`;
   });

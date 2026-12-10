@@ -11,7 +11,7 @@
   import { caps } from '$lib/core/session.svelte';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import { ago, clamp, timeOfDay } from '$lib/core/format';
+  import { ago, clamp } from '$lib/core/format';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
@@ -34,7 +34,7 @@
   import AutomationSheet from './everyday/weather/AutomationSheet.svelte';
   import { afternoonPlan, heatwavePlan, type PcState, type Plan } from './everyday/weather/pcplan';
   import { saveWxPrefs, wxPrefs } from './everyday/weather/places.svelte';
-  import { aqiTone, compass, deviceName, hourLabel, localMs, uvLabel, type WeatherX } from './everyday/wx';
+  import { aqiTone, compass, dayKey, deviceName, fromWall, hourLabel, monthDay, shortTime, toWall, tzDiffers, uvLabel, wallHour, wallMs, weekday, type WeatherX } from './everyday/wx';
 
   let { params }: PageProps = $props();
 
@@ -84,19 +84,23 @@
   const d: WeatherX | null | undefined = $derived(place ? (alt?.key === placeKey ? alt.data : null) : pcD);
   const stale = $derived(viewingPc && w.stale);
   const imperial = $derived(d?.units.system !== 'metric');
-  /** "now" of the forecast (Open-Meteo local wall clock), so every derived piece agrees with the data */
-  const nowMs = $derived(localMs(d?.current.time) ?? Date.now());
+  /** "now" of the forecast in wall ms (the place's own clock, see wx.ts), so every derived piece agrees with the data */
+  const nowMs = $derived(wallMs(d?.current.time) ?? toWall(Date.now(), d?.timezone));
+  /** the same instant as a real epoch (alerts carry real epochs) */
+  const nowReal = $derived(d ? fromWall(nowMs, d.timezone) : Date.now());
+  /** the place keeps a different clock than this phone: say whose time the page shows */
+  const otherZone = $derived(!!d && !viewingPc && tzDiffers(d.timezone));
   const placeName = $derived(d?.location.name || (place?.kind === 'device' ? 'Current location' : place?.name) || 'Current location');
   let locOpen = $state(false);
   const t = (v: number | null | undefined) => (v == null ? '–' : `${Math.round(v)}°`);
 
   // ---------------------------------------------------------------- derived forecast pieces
-  const sunTimes = $derived((d?.daily ?? []).map((x) => ({ date: x.date, rise: localMs(x.sunrise), set: localMs(x.sunset) })));
+  const sunTimes = $derived((d?.daily ?? []).map((x) => ({ date: x.date, rise: wallMs(x.sunrise), set: wallMs(x.sunset) })));
   function isDayAt(ms: number): boolean {
-    const key = new Date(ms - new Date(ms).getTimezoneOffset() * 60e3).toISOString().slice(0, 10);
+    const key = dayKey(ms);
     const s = sunTimes.find((x) => x.date === key);
     if (!s?.rise || !s.set) {
-      const h = new Date(ms).getHours();
+      const h = wallHour(ms);
       return h >= 7 && h < 17;
     }
     return ms >= s.rise && ms < s.set;
@@ -107,7 +111,7 @@
     if (!d) return [];
     const hs = d.hourly.slice(0, 24);
     const items: HourItem[] = hs.map((h, i) => {
-      const ms = localMs(h.time) ?? Date.now() + i * 3600e3;
+      const ms = wallMs(h.time) ?? nowMs + i * 3600e3;
       return { kind: 'hour', ms, temp: i === 0 ? d.current.temp : h.temp, code: i === 0 ? d.current.code : h.code, pop: h.precip_prob, day: i === 0 ? d.current.is_day : isDayAt(ms + 1800e3), now: i === 0 };
     });
     if (!items.length) return items;
@@ -125,7 +129,7 @@
   const rainAt = $derived.by(() => {
     if (!d) return null;
     const i = d.hourly.findIndex((h, k) => k > 0 && h.precip_prob >= 50);
-    return i > 0 ? localMs(d.hourly[i].time) : null;
+    return i > 0 ? wallMs(d.hourly[i].time) : null;
   });
   const summary = $derived.by(() => {
     if (!d) return '';
@@ -152,8 +156,8 @@
     if (f < 84) return 'var(--warn)';
     return 'var(--bad)';
   }
-  const dayName = (x: WeatherDay, i: number) => (i === 0 ? 'Today' : new Date(localMs(x.date)!).toLocaleDateString([], { weekday: 'short' }));
-  const longDay = (x: WeatherDay, i: number) => (i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : new Date(localMs(x.date)!).toLocaleDateString([], { weekday: 'long' }));
+  const dayName = (x: WeatherDay, i: number) => (i === 0 ? 'Today' : weekday(wallMs(x.date)!));
+  const longDay = (x: WeatherDay, i: number) => (i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : weekday(wallMs(x.date)!, 'long'));
 
   // ---------------------------------------------------------------- details
   const uvNow = $derived(d?.current.uv ?? 0);
@@ -251,7 +255,7 @@
   }
 
   // ---------------------------------------------------------------- warnings + next-hour rain
-  const alerts = $derived((d?.alerts ?? []).filter((a) => a.ends_ms > nowMs));
+  const alerts = $derived((d?.alerts ?? []).filter((a) => a.ends_ms > nowReal));
   let alertsOpen = $state(false);
   const rainSoon = $derived(d?.minutely?.length ? d.minutely.some((m) => m.precip_rate > 0) : false);
 
@@ -280,7 +284,7 @@
   // plans are about the PC, so they follow the PC's forecast whichever place is on screen
   const plans = $derived.by(() => {
     if (!pcD || !pcD.hourly.length) return [] as Plan[];
-    const now = localMs(pcD.current.time) ?? Date.now();
+    const now = wallMs(pcD.current.time) ?? toWall(Date.now(), pcD.timezone);
     return [afternoonPlan(pcD, pc, now), heatwavePlan(pcD, pc)].filter((p): p is Plan => !!p);
   });
   const heatPlan = $derived(plans.find((p) => p.id === 'heatwave') ?? null);
@@ -335,7 +339,7 @@
 
 <Page
   title="Weather"
-  subtitle={d ? (stale ? `Offline · updated ${ago(d.updated_ms)}` : `${viewingPc ? 'Your PC' : place?.kind === 'device' ? deviceName() : 'Saved place'} · updated ${ago(d.updated_ms)}`) : undefined}
+  subtitle={d ? (stale ? `Offline · updated ${ago(d.updated_ms)}` : `${viewingPc ? 'Your PC' : place?.kind === 'device' ? deviceName() : 'Saved place'}${otherZone ? ` · ${shortTime(nowMs)} there` : ''} · updated ${ago(d.updated_ms)}`) : undefined}
   onrefresh={enabled ? refresh : undefined}
 >
   {#snippet actions()}
@@ -395,7 +399,7 @@
 
     <div class="cards">
     {#if alerts.length}
-      <AlertCard {alerts} {nowMs} {stale} bind:open={alertsOpen} onprepare={viewingPc && heatPlan ? () => openPlan(heatPlan) : undefined} />
+      <AlertCard {alerts} nowMs={nowReal} tz={d.timezone} {stale} bind:open={alertsOpen} onprepare={viewingPc && heatPlan ? () => openPlan(heatPlan) : undefined} />
     {/if}
 
     {#if rainSoon && d.minutely}
@@ -444,8 +448,8 @@
               <span class="ht num">{t(h.temp)}</span>
             </div>
           {:else}
-            <div class="hr sunev" role="listitem" aria-label="{h.rise ? 'Sunrise' : 'Sunset'} {timeOfDay(h.ms)}">
-              <span class="hl-t">{timeOfDay(h.ms).replace(/\s?([AP]M)/i, '$1')}</span>
+            <div class="hr sunev" role="listitem" aria-label="{h.rise ? 'Sunrise' : 'Sunset'} {shortTime(h.ms)}">
+              <span class="hl-t">{shortTime(h.ms).replace(/\s?([AP]M)/i, '$1')}</span>
               <span class="hg sunglyph"><Glyph name={h.rise ? 'sunrise' : 'sunset'} size={26} stroke={1.9} /></span>
               <span class="pop"></span>
               <span class="ht sm">{h.rise ? 'Sunrise' : 'Sunset'}</span>
@@ -512,7 +516,7 @@
       {#if sun}
         <Card padding="normal" {stale} class="wxt">
           <p class="th"><Glyph name={sun.next.rise ? 'sunrise' : 'sunset'} size={14} stroke={2.1} />{sun.next.rise ? 'Sunrise' : 'Sunset'}</p>
-          <p class="tv sm num">{timeOfDay(sun.next.ms)}</p>
+          <p class="tv sm num">{shortTime(sun.next.ms)}</p>
           <svg viewBox="0 0 120 50" class="arc" aria-hidden="true">
             <path d="M6 44 Q60 -14 114 44" class="arc-bg" />
             <line x1="0" y1="44" x2="120" y2="44" class="horizon" />
@@ -520,7 +524,7 @@
               <circle cx={6 + sun.frac * 108} cy={44 - 4 * 29 * sun.frac * (1 - sun.frac)} r="5" class="sunpt" />
             {/if}
           </svg>
-          <p class="tf">{sun.next.rise ? 'Sunset' : 'Sunrise'}: {timeOfDay(sun.other)}</p>
+          <p class="tf">{sun.next.rise ? 'Sunset' : 'Sunrise'}: {shortTime(sun.other)}</p>
         </Card>
       {/if}
 
@@ -594,7 +598,7 @@
   <AutomationSheet bind:open={autoOpen} imperial={pcD.units.system !== 'metric'} unit={pcD.units.temp} {canSilent} canMiner={pc.miner} />
 {/if}
 
-<Sheet bind:open={sheetOpen} title={sheetDay ? longDay(sheetDay, sheetIdx) : ''} subtitle={sheetDay ? new Date(localMs(sheetDay.date)!).toLocaleDateString([], { month: 'long', day: 'numeric' }) : ''}>
+<Sheet bind:open={sheetOpen} title={sheetDay ? longDay(sheetDay, sheetIdx) : ''} subtitle={sheetDay ? monthDay(wallMs(sheetDay.date)!) : ''}>
   {#if sheetDay}
     <div class="sd">
       <WeatherGlyph code={sheetDay.code} size={56} />
@@ -608,8 +612,8 @@
       <ListRow title="Rain" icon="cloud-rain" iconTint="cool" value={sheetDay.precip_sum > 0 ? `${sheetDay.precip_sum.toFixed(imperial ? 2 : 1)} ${d?.units.precip ?? ''}` : 'None'} />
       <ListRow title="Max wind" icon="fan" iconTint="neutral" value="{Math.round(sheetDay.wind_max)} {d?.units.wind ?? ''}" />
       <ListRow title="UV index" icon="sun" iconTint="warn" value="{Math.round(sheetDay.uv_max)} · {uvLabel(sheetDay.uv_max)}" />
-      <ListRow title="Sunrise" icon="sun" iconTint="warn" value={localMs(sheetDay.sunrise) ? timeOfDay(localMs(sheetDay.sunrise)!) : '–'} />
-      <ListRow title="Sunset" icon="moon" iconTint="accent" value={localMs(sheetDay.sunset) ? timeOfDay(localMs(sheetDay.sunset)!) : '–'} />
+      <ListRow title="Sunrise" icon="sun" iconTint="warn" value={wallMs(sheetDay.sunrise) ? shortTime(wallMs(sheetDay.sunrise)!) : '–'} />
+      <ListRow title="Sunset" icon="moon" iconTint="accent" value={wallMs(sheetDay.sunset) ? shortTime(wallMs(sheetDay.sunset)!) : '–'} />
     </ListGroup>
     {#if !caps.known || caps.has('ai')}
       <Button

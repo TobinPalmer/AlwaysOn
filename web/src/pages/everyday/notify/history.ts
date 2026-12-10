@@ -4,6 +4,7 @@
 import { api, ApiError } from '$lib/core/api';
 import { caps } from '$lib/core/session.svelte';
 import { MAX_SENDS, isMode, type Mode, type Reply, type Sent, type SendMode } from '../send';
+import type { Repeat } from './when';
 
 const LKEY = 'ao.everyday.sends';
 
@@ -28,6 +29,10 @@ const unsupported = (e: unknown) => e instanceof ApiError && (e.status === 404 |
 export const hasServerHistory = () => !caps.known || caps.has('notify_history');
 export const hasSchedule = () => !caps.known || caps.has('notify_schedule');
 export const hasReplies = () => !caps.known || caps.has('notify_actions');
+export const hasReplyInput = () => !caps.known || caps.has('notify_reply_input');
+export const hasReceipts = () => !caps.known || caps.has('notify_receipts');
+export const hasRepeat = () => !caps.known || caps.has('notify_repeat');
+export const hasTtsStop = () => !caps.known || caps.has('tts_stop');
 
 // ------------------------------------------------------------------------------------------ local cache
 
@@ -56,11 +61,52 @@ export interface History {
   server: boolean;
 }
 
+// Sends that couldn't be recorded on the agent (it was offline or erroring) wait here and are
+// pushed up the next time the history loads, so the list on every phone catches up.
+const PKEY = 'ao.everyday.sends.pending';
+
+function pendingIds(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(PKEY) ?? '[]');
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+function setPending(ids: string[]) {
+  try {
+    if (ids.length) localStorage.setItem(PKEY, JSON.stringify([...new Set(ids)].slice(0, MAX_SENDS)));
+    else localStorage.removeItem(PKEY);
+  } catch {
+    /* private mode */
+  }
+}
+export const pendingCount = () => pendingIds().length;
+
+/**
+ * The agent's history (after pushing anything that's waiting to sync). Throws when the agent has
+ * history but couldn't be reached — the caller shows its local copy with a retry.
+ */
 export async function loadHistory(): Promise<History> {
   if (hasServerHistory()) {
     try {
       const r = await api.get<{ entries: WireSent[] }>('/notify/history', { timeoutMs: 8000 });
-      const list = (r.entries ?? []).filter((e) => isMode(e.mode)).map(fromWire);
+      let list = (r.entries ?? []).filter((e) => isMode(e.mode)).map(fromWire);
+      const waiting = pendingIds();
+      if (waiting.length) {
+        const have = new Set(list.map((x) => x.id));
+        const up = loadLocal().filter((x) => waiting.includes(x.id) && !have.has(x.id));
+        const failed: string[] = [];
+        for (const s of [...up].reverse()) {
+          try {
+            await api.post('/notify/history', toWire(s), { timeoutMs: 8000 });
+          } catch {
+            failed.push(s.id);
+          }
+        }
+        setPending(failed);
+        list = [...up, ...list].sort((a, b) => b.at - a.at).slice(0, MAX_SENDS);
+      }
       saveLocal(list);
       return { list, server: true };
     } catch (e) {
@@ -76,16 +122,20 @@ export async function addHistory(s: Sent, server: boolean): Promise<Sent> {
   try {
     const r = await api.post<{ entry: WireSent }>('/notify/history', toWire(s));
     return r?.entry ? fromWire(r.entry) : s;
-  } catch {
-    return s; // the send itself worked; history is best effort
+  } catch (e) {
+    // the send itself worked; remember to record it once the agent answers again
+    if (!unsupported(e)) setPending([...pendingIds(), s.id]);
+    return s;
   }
 }
 
 export async function removeHistory(id: string, server: boolean) {
+  setPending(pendingIds().filter((x) => x !== id));
   if (server) await api.del(`/notify/history/${encodeURIComponent(id)}`);
 }
 
 export async function clearHistory(server: boolean) {
+  setPending([]);
   if (server) await api.del('/notify/history');
 }
 
@@ -104,6 +154,10 @@ export interface Scheduled {
   rate?: number;
   voice?: string;
   actions?: string[];
+  reply_input?: boolean;
+  /** attention: the volume to ring at */
+  vol?: number;
+  repeat?: Repeat;
   device?: string;
 }
 interface WireScheduled extends Omit<Scheduled, 'at'> {
@@ -125,6 +179,20 @@ export async function schedule(s: Omit<Scheduled, 'id'>): Promise<Scheduled> {
   const { at, ...rest } = s;
   const r = await api.post<{ scheduled: WireScheduled }>('/notify/schedule', { ...rest, at_ms: at });
   return { ...r.scheduled, at: r.scheduled.at_ms };
+}
+
+/** Change a scheduled send (`PATCH`); agents without it get the old one replaced. */
+export async function updateScheduled(id: string, s: Omit<Scheduled, 'id'>): Promise<Scheduled> {
+  const { at, ...rest } = s;
+  try {
+    const r = await api.patch<{ scheduled: WireScheduled }>(`/notify/scheduled/${encodeURIComponent(id)}`, { ...rest, at_ms: at });
+    return { ...r.scheduled, at: r.scheduled.at_ms };
+  } catch (e) {
+    if (!unsupported(e)) throw e;
+    const next = await schedule(s);
+    await unschedule(id).catch(() => {});
+    return next;
+  }
 }
 
 export async function unschedule(id: string) {

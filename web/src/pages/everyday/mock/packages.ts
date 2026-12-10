@@ -6,7 +6,7 @@ import { publish, sleep, fail, EXT, type MockRoute, type MockRaw, type MockExt }
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, DAY } from './util';
 import type { PackageJob, PackagesTopic } from '$lib/types/packages';
-import type { Ignored, Maintenance, MaintenanceStep, MgrKind, MgrX, PkgX, RestartRequired, TopicX } from '../packages/model';
+import type { Ignored, InstalledApp, Maintenance, MaintenanceStep, MgrKind, MgrX, PkgX, RestartRequired, TopicX, VersionEntry } from '../packages/model';
 import { buildPlan, hourLabel, secondsUntil } from '../packages/model';
 import { iconSvg } from '../packages/mock-icons';
 
@@ -24,8 +24,8 @@ const MGRS: Mgr[] = [
       u('Discord.Discord', 'Discord', '1.0.9213', '1.0.9218', { source: 'winget', size_bytes: 96 * MB }),
       u('Microsoft.PowerToys', 'PowerToys', '0.95.1', '0.96.0', { source: 'winget', notes_url: 'https://github.com/microsoft/PowerToys/releases/tag/v0.96.0', size_bytes: 254 * MB }),
       u('Git.Git', 'Git', '2.51.2', '2.52.0', { source: 'winget', notes_url: 'https://github.com/git/git/blob/master/Documentation/RelNotes/2.52.0.adoc', size_bytes: 64 * MB }),
-      u('OpenJS.NodeJS.LTS', 'Node.js LTS', '22.21.1', '24.12.0', { source: 'winget', notes_url: 'https://nodejs.org/en/blog/release/v24.12.0', size_bytes: 31 * MB }),
-      u('OBSProject.OBSStudio', 'OBS Studio', '32.0.2', '32.0.3', { source: 'winget', explicit: true, notes_url: 'https://github.com/obsproject/obs-studio/releases/tag/32.0.3', size_bytes: 152 * MB }),
+      u('OpenJS.NodeJS.LTS', 'Node.js LTS', '22.21.1', '24.12.0', { source: 'winget', notes_url: 'https://nodejs.org/en/blog/release/v24.12.0', size_bytes: 31 * MB, risk: 'Node 22 → 24 is a major release: global npm packages and native addons may need reinstalling.' }),
+      u('OBSProject.OBSStudio', 'OBS Studio', '32.0.2', '32.0.3', { source: 'winget', explicit: true, notes_url: 'https://github.com/obsproject/obs-studio/releases/tag/32.0.3', size_bytes: 152 * MB, risk: 'Pinned on purpose: update it yourself when you’re not streaming.' }),
       u('9NKSQGP7F2NH', 'WhatsApp', '2.2547.4.0', '2.2549.2.0', { source: 'msstore', size_bytes: 212 * MB }),
       u('Microsoft.WindowsAppRuntime.1…', 'Windows App Runtime', '1.7.4', '1.8.2', { source: 'winget', truncated: true, notes_url: 'https://learn.microsoft.com/windows/apps/windows-app-sdk/stable-channel' }),
       u('Zoom.Zoom', 'Zoom Workplace', '6.6.7', '6.6.11', { source: 'winget' }),
@@ -42,13 +42,13 @@ const MGRS: Mgr[] = [
   },
   {
     id: 'nvidia', name: 'NVIDIA App', side: 'host', version: '11.0.5.420', check: true, selected: true, kind: 'driver', blurb: 'Game Ready driver for the RTX 5080 Laptop GPU',
-    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
+    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, rollback: true, notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
   },
   {
     id: 'asus', name: 'Armoury Crate', side: 'host', version: '6.1.18', check: true, selected: true, kind: 'firmware', blurb: 'ASUS apps and BIOS for this Zephyrus',
     updates: [
       u('ASUS.ArmouryCrate', 'Armoury Crate', '6.1.18', '6.2.7', { notes_url: 'https://rog.asus.com/armoury-crate/', size_bytes: 412 * MB }),
-      u('ASUS.BIOS.GU605MY', 'BIOS for ROG Zephyrus G16', '314', '317', { firmware: true, explicit: true, reboot: true, detail: 'GU605MY · improves fan control, fixes wake from sleep · plug in power', notes_url: 'https://rog.asus.com/laptops/rog-zephyrus/rog-zephyrus-g16-2024-gu605/helpdesk_bios/', size_bytes: 12 * MB }),
+      u('ASUS.BIOS.GU605MY', 'BIOS for ROG Zephyrus G16', '314', '317', { firmware: true, explicit: true, reboot: true, detail: 'GU605MY · improves fan control, fixes wake from sleep · plug in power', notes_url: 'https://rog.asus.com/laptops/rog-zephyrus/rog-zephyrus-g16-2024-gu605/helpdesk_bios/', size_bytes: 12 * MB, risk: 'BIOS flash: needs AC power and a restart, and must not be interrupted.' }),
     ],
   },
   {
@@ -60,7 +60,7 @@ const MGRS: Mgr[] = [
     updates: [
       u('npm', 'npm', '11.6.2', '11.7.0', { source: 'npmjs', notes_url: 'https://github.com/npm/cli/releases/tag/v11.7.0' }),
       u('typescript', 'typescript', '5.9.2', '5.9.3', { source: 'npmjs', notes_url: 'https://github.com/microsoft/TypeScript/releases/tag/v5.9.3' }),
-      u('vercel', 'vercel', '48.10.2', '50.1.0', { source: 'npmjs', notes_url: 'https://github.com/vercel/vercel/releases?q=vercel%4050' }),
+      u('vercel', 'vercel', '48.10.2', '50.1.0', { source: 'npmjs', notes_url: 'https://github.com/vercel/vercel/releases?q=vercel%4050', risk: 'Two majors at once: v49 dropped now.json and v50 changes the build output. Check deploy scripts first.' }),
     ],
   },
   { id: 'pnpm', name: 'pnpm', side: 'host', version: '10.24.0', check: true, selected: true, kind: 'dev', updates: [u('pnpm', 'pnpm', '10.24.0', '10.25.1', { source: 'npmjs', notes_url: 'https://github.com/pnpm/pnpm/releases/tag/v10.25.1' })] },
@@ -96,7 +96,15 @@ const P = {
     { manager: 'winget', id: 'Microsoft.Teams.Classic', name: 'Microsoft Teams (classic)', version: null, latest: '1.8.00.2020', since_ms: now() - 31 * DAY },
   ] as Ignored[],
   restart: null as RestartRequired | null,
-  maint: { enabled: false, at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', last_run: { ts: now() - 6 * DAY - 21 * HOUR, ok: true, summary: '14 updates · restarted once · mining resumed at 3:41 AM' } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count'>,
+  maint: { enabled: false, at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', policy: 'no_major', skip_gaming: true, skip_mining: false, notify_done: true, last_run: { ts: now() - 6 * DAY - 21 * HOUR, ok: true, summary: '14 updates · restarted once · mining resumed at 3:41 AM' } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count'>,
+  restorePoint: now() - 9 * DAY,
+  discordQuit: false,
+  wuPausedUntil: null as number | null,
+  driverHistory: [
+    { version: '581.80', installed_ms: now() - 24 * DAY, current: true },
+    { version: '581.57', installed_ms: now() - 51 * DAY },
+    { version: '576.88', installed_ms: now() - 88 * DAY },
+  ] as VersionEntry[],
 };
 const logs = new Map<string, string[]>();
 
@@ -143,12 +151,19 @@ function nextAt(at: string) {
 function maintenance(): Maintenance {
   const mx = managersX();
   const plan = buildPlan(mx);
-  const count = P.maint.scope === 'safe' ? plan.run.length + plan.later.length : mx.reduce((n, m) => n + m.updates.filter((x) => !x.firmware).length, 0);
+  const pol = P.maint.policy ?? 'no_major';
+  const safe = plan.run.length + plan.later.length;
+  const count =
+    pol === 'security'
+      ? [...plan.run, ...plan.later].filter((i) => i.u.security || /security/i.test(i.u.source ?? '')).length
+      : P.maint.scope === 'safe'
+        ? safe
+        : mx.reduce((n, m) => n + m.updates.filter((x) => !x.firmware).length, 0);
   const restarts = plan.later.filter((i) => i.reason === 'Needs a restart').length;
   const steps: MaintenanceStep[] = [
-    { id: 'wait', label: `After ${hourLabel(P.maint.at)}, once the PC is idle`, detail: `No keyboard or mouse for ${P.maint.idle_min} min, plugged in` },
+    { id: 'wait', label: `After ${hourLabel(P.maint.at)}, once the PC is idle`, detail: `No keyboard or mouse for ${P.maint.idle_min} min, plugged in${P.maint.skip_gaming ? ', no game running' : ''}${P.maint.skip_mining ? ', miner stopped' : ''}` },
     ...(P.maint.pause_miner ? [{ id: 'pause' as const, label: 'Pause mining', detail: 'BzMiner stops cleanly and the GPU cools down' }] : []),
-    { id: 'install', label: `Install ${count} ${count === 1 ? 'update' : 'updates'}`, detail: P.maint.scope === 'safe' ? 'Low-risk only. Major versions, pinned apps and BIOS stay put' : 'Everything except BIOS and ignored versions' },
+    { id: 'install', label: `Install ${count} ${count === 1 ? 'update' : 'updates'}`, detail: pol === 'security' ? 'Security fixes only. Everything else waits for you' : P.maint.scope === 'safe' ? 'Low-risk only. Major versions, pinned apps and BIOS stay put' : 'Everything except BIOS and ignored versions' },
     ...(P.maint.restart === 'if_needed' ? [{ id: 'restart' as const, label: 'Restart if needed', detail: restarts ? `${restarts} update${restarts === 1 ? '' : 's'} will need it` : 'Only when an update asks for it' }] : []),
     ...(P.maint.pause_miner ? [{ id: 'resume' as const, label: 'Resume mining', detail: 'Then a summary is waiting for you in the morning' }] : []),
   ];
@@ -163,6 +178,9 @@ function packagesTopic(): TopicX {
     managers, total_updates: managers.reduce((n, m) => n + m.updates.length, 0), last_check_ms: P.lastCheck, checking: P.checking.size > 0 || S.checking,
     job: last ? brief(last) : null, jobs: P.jobs.map((j) => ({ ...j, log_tail: [] })), upgrade_all_running: P.all,
     restart_required: P.restart, ignored: P.ignored, maintenance: maintenance(),
+    restore_point: { supported: true, last_ms: P.restorePoint },
+    disk: { drive: 'C:', free_bytes: 7.4 * 1024 * MB },
+    winupdate_paused_until_ms: P.wuPausedUntil,
   };
 }
 const pub = () => publish('packages', packagesTopic() as PackagesTopic);
@@ -233,7 +251,7 @@ async function runJob(job: PackageJob) {
     job.current = up?.name ?? id;
     pub();
     line(job.id, `▶ ${cmdFor(m, id)}`, 'meta');
-    const fails = id === 'Discord.Discord' && !DEMO;
+    const fails = id === 'Discord.Discord' && !DEMO && !P.discordQuit;
     const out = fails ? outputFor(m, up, id).slice(0, 4).concat([['Starting package install...', 'stdout'], ['Installer failed with exit code: 1603', 'stderr'], ['Another version of this product is already running (Discord.exe, pid 18244).', 'stderr']]) : outputFor(m, up, id);
     for (const [l, s] of out) {
       if (P.cancel.has(job.id)) break;
@@ -388,15 +406,197 @@ const packagesRoutes: MockRoute[] = [
     /^\/packages\/maintenance$/,
     async (b) => {
       await sleep(350);
-      const { enabled, at, idle_min, scope, pause_miner, restart } = b as Partial<Maintenance>;
+      const { enabled, at, idle_min, scope, pause_miner, restart, policy, skip_gaming, skip_mining, notify_done } = b as Partial<Maintenance>;
       if (at != null && !/^\d{2}:\d{2}$/.test(at)) fail(400, 'at must be HH:MM');
-      P.maint = { ...P.maint, ...(enabled != null && { enabled }), ...(at && { at }), ...(idle_min != null && { idle_min }), ...(scope && { scope }), ...(pause_miner != null && { pause_miner }), ...(restart && { restart }) };
+      P.maint = { ...P.maint, ...(enabled != null && { enabled }), ...(at && { at }), ...(idle_min != null && { idle_min }), ...(scope && { scope }), ...(pause_miner != null && { pause_miner }), ...(restart && { restart }), ...(policy && { policy }), ...(skip_gaming != null && { skip_gaming }), ...(skip_mining != null && { skip_mining }), ...(notify_done != null && { notify_done }) };
       pub();
       return maintenance();
     },
   ],
   ['DELETE', /^\/packages\/maintenance$/, () => ((P.maint = { ...P.maint, enabled: false }), pub(), maintenance())],
+  // ---- search / install / uninstall (real endpoints, docs/API.md §Packages)
+  ['GET', /^\/packages\/search$/, (_b, _m, q) => search(q.get('manager') ?? '', q.get('q') ?? '')],
+  ['POST', /^\/packages\/install$/, (b) => ({ job: startInstall('install', String(b.manager), String(b.id)).id })],
+  [
+    'POST',
+    /^\/packages\/uninstall$/,
+    (b) => {
+      if (b.confirm !== true) fail(400, 'Uninstall needs confirm: true');
+      return { job: startInstall('uninstall', String(b.manager), String(b.id)).id };
+    },
+  ],
+  // ---- installed apps (backend gap: GET /packages/installed?manager=)
+  ['GET', /^\/packages\/installed$/, async (_b, _m, q) => (await sleep(300), installedFor(q.get('manager') ?? 'winget'))],
+  // ---- restore point (backend gap: POST /packages/restore_point → {ok, ts})
+  [
+    'POST',
+    /^\/packages\/restore_point$/,
+    async () => {
+      await sleep(1800);
+      P.restorePoint = now();
+      pub();
+      return { ok: true, ts: P.restorePoint };
+    },
+  ],
+  // ---- driver version history + rollback (backend gap)
+  ['GET', /^\/packages\/versions$/, async (_b, _m, q) => (await sleep(250), q.get('manager') === 'nvidia' ? P.driverHistory : fail(404, 'No version history for this package'))],
+  [
+    'POST',
+    /^\/packages\/rollback$/,
+    (b) => {
+      if (b.manager !== 'nvidia') fail(400, 'Only drivers can be rolled back');
+      const v = P.driverHistory.find((x) => x.version === b.version && !x.current) ?? fail(404, 'That version isn’t available');
+      return { job: startInstall('rollback', 'nvidia', 'NVIDIA.GameReadyDriver', v.version).id };
+    },
+  ],
+  // ---- pause Windows Update (backend gap: POST /packages/winupdate/pause {days}; days 0 = resume)
+  [
+    'POST',
+    /^\/packages\/winupdate\/pause$/,
+    async (b) => {
+      await sleep(300);
+      const days = Number(b.days ?? 0);
+      if (!(days >= 0 && days <= 35)) fail(400, 'days must be 0–35');
+      P.wuPausedUntil = days ? now() + days * DAY : null;
+      pub();
+      return { ok: true, paused_until_ms: P.wuPausedUntil };
+    },
+  ],
+  // ---- real endpoint (docs/API.md §Processes) used by “Quit the blocking app and retry”; no other mock serves it
+  ['POST', /^\/processes\/kill-by-name$/, async (b) => {
+    await sleep(400);
+    const name = String(b.name ?? '');
+    if (/discord/i.test(name)) P.discordQuit = true;
+    return { ok: true, killed: 1, name };
+  }],
 ];
+
+// ======================================================================================== search / install
+
+const CATALOG: Record<string, { id: string; name: string; version: string; source?: string; description?: string }[]> = {
+  winget: [
+    { id: 'VideoLAN.VLC', name: 'VLC media player', version: '3.0.21', source: 'winget', description: 'Plays almost any video or audio file' },
+    { id: 'Mozilla.Firefox', name: 'Mozilla Firefox', version: '146.0', source: 'winget', description: 'Web browser' },
+    { id: 'Valve.Steam', name: 'Steam', version: '2.10.91.91', source: 'winget', description: 'Game store and launcher' },
+    { id: 'Spotify.Spotify', name: 'Spotify', version: '1.2.77.358', source: 'winget', description: 'Music streaming' },
+    { id: '7zip.7zip', name: '7-Zip', version: '25.01', source: 'winget', description: 'File archiver' },
+    { id: 'Obsidian.Obsidian', name: 'Obsidian', version: '1.10.6', source: 'winget', description: 'Markdown notes' },
+    { id: 'Microsoft.WindowsTerminal', name: 'Windows Terminal', version: '1.23.12811.0', source: 'winget', description: 'Tabs, panes and profiles for every shell' },
+    { id: 'Python.Python.3.13', name: 'Python 3.13', version: '3.13.9', source: 'winget', description: 'Python interpreter' },
+    { id: 'Microsoft.VisualStudioCode', name: 'Microsoft Visual Studio Code', version: '1.107.0', source: 'winget', description: 'Code editor' },
+    { id: 'Discord.Discord', name: 'Discord', version: '1.0.9218', source: 'winget', description: 'Voice and text chat' },
+  ],
+  npm: [
+    { id: 'prettier', name: 'prettier', version: '3.7.4', source: 'npmjs', description: 'Opinionated code formatter' },
+    { id: 'serve', name: 'serve', version: '14.2.5', source: 'npmjs', description: 'Static file serving' },
+    { id: 'tsx', name: 'tsx', version: '4.21.0', source: 'npmjs', description: 'Run TypeScript directly' },
+  ],
+  apt: [
+    { id: 'htop', name: 'htop', version: '3.3.0-4build1', source: 'noble', description: 'Interactive process viewer' },
+    { id: 'ffmpeg', name: 'ffmpeg', version: '7:6.1.1-3ubuntu5', source: 'noble', description: 'Audio and video converter' },
+    { id: 'jq', name: 'jq', version: '1.7.1-3build1', source: 'noble', description: 'Command-line JSON processor' },
+  ],
+  cargo: [
+    { id: 'fd-find', name: 'fd-find', version: '10.3.0', source: 'crates.io', description: 'A simple, fast alternative to find' },
+    { id: 'eza', name: 'eza', version: '0.23.4', source: 'crates.io', description: 'A modern ls' },
+  ],
+};
+const INSTALLED: Record<string, InstalledApp[]> = {
+  winget: [
+    { id: 'Spotify.Spotify', name: 'Spotify', version: '1.2.77.358', source: 'winget' },
+    { id: 'Mozilla.Firefox', name: 'Mozilla Firefox', version: '146.0', source: 'winget' },
+    { id: 'Valve.Steam', name: 'Steam', version: '2.10.91.91', source: 'winget' },
+    { id: 'Microsoft.Edge', name: 'Microsoft Edge', version: '143.0.3650.66', source: 'winget' },
+    { id: '7zip.7zip', name: '7-Zip', version: '25.01', source: 'winget' },
+    { id: 'NVIDIA.GeForceExperience', name: 'NVIDIA GeForce Experience', version: '3.28.0.417', source: 'winget' },
+  ],
+  npm: [{ id: 'pnpm', name: 'pnpm', version: '10.24.0', source: 'npmjs' }],
+  apt: [
+    { id: 'git', name: 'git', version: '1:2.43.0-1ubuntu7.3', source: 'noble-updates' },
+    { id: 'curl', name: 'curl', version: '8.5.0-2ubuntu10.6', source: 'noble-updates' },
+  ],
+  cargo: [],
+};
+function installedFor(mid: string): InstalledApp[] {
+  const m = MGRS.find((x) => x.id === mid) ?? fail(404, `Unknown package manager: ${mid}`);
+  const fromUpdates = m.updates.map((x) => ({ id: x.id, name: x.name, version: x.current, source: x.source ?? null }));
+  const extra = (INSTALLED[mid] ?? []).filter((a) => !fromUpdates.some((f) => f.id === a.id));
+  return [...fromUpdates, ...extra].sort((a, b) => a.name.localeCompare(b.name));
+}
+async function search(mid: string, q: string) {
+  const s = q.trim();
+  if (!s || s.length > 100 || s.startsWith('-') || /["&|<>^%`$;]/.test(s)) fail(400, 'Invalid search query');
+  const m = MGRS.find((x) => x.id === mid) ?? fail(404, `Unknown package manager: ${mid}`);
+  if (!m.selected) fail(400, `${m.name} can’t search`);
+  await sleep(700 + Math.random() * 500);
+  const lc = s.toLowerCase();
+  return (CATALOG[mid] ?? []).filter((x) => x.name.toLowerCase().includes(lc) || x.id.toLowerCase().includes(lc) || (x.description ?? '').toLowerCase().includes(lc));
+}
+
+function startInstall(kind: 'install' | 'uninstall' | 'rollback', manager: string, id: string, version?: string): PackageJob {
+  const m = MGRS.find((x) => x.id === manager) ?? fail(404, `Unknown package manager: ${manager}`);
+  if (P.jobs.some((j) => j.manager === manager && j.status === 'running')) fail(409, `${m.name} is busy`);
+  const job: PackageJob = { id: 'j' + Math.random().toString(36).slice(2, 8), manager, kind: kind === 'rollback' ? 'install' : kind, ids: [id], status: 'running', started_ms: now(), finished_ms: null, steps_total: 1, steps_done: 0, current: null, results: [], log_tail: [] };
+  logs.set(job.id, []);
+  P.jobs.unshift(job);
+  P.jobs = P.jobs.slice(0, 12);
+  pub();
+  void (async () => {
+    const hit = (CATALOG[manager] ?? []).find((x) => x.id === id) ?? INSTALLED[manager]?.find((x) => x.id === id);
+    const name = hit?.name ?? id;
+    job.current = name;
+    pub();
+    const cmd = kind === 'uninstall' ? `winget uninstall --id ${id} --exact --silent` : kind === 'rollback' ? `NVIDIA App: install driver ${version} (clean, silent)` : `winget install --id ${id} --exact --silent --accept-package-agreements`;
+    line(job.id, `▶ ${manager === 'winget' || kind === 'rollback' ? cmd : `${manager} ${kind} ${id}`}`, 'meta');
+    for (const l of kind === 'uninstall' ? ['Starting package uninstall...', 'Successfully uninstalled'] : ['Downloading… 100%', 'Successfully verified installer hash', 'Starting package install...', 'Successfully installed']) {
+      if (P.cancel.has(job.id)) break;
+      await sleep(450 + Math.random() * 400);
+      line(job.id, l);
+    }
+    const cancelled = P.cancel.has(job.id);
+    job.results.push({ label: name, pkgs: [id], ok: !cancelled, code: cancelled ? -1 : 0 });
+    job.steps_done = 1;
+    job.status = cancelled ? 'cancelled' : 'success';
+    job.finished_ms = now();
+    job.current = null;
+    if (!cancelled) {
+      const list = (INSTALLED[manager] ??= []);
+      if (kind === 'install' && hit && !list.some((x) => x.id === id)) list.push({ id, name: hit.name, version: hit.version, source: hit.source });
+      if (kind === 'uninstall') {
+        INSTALLED[manager] = list.filter((x) => x.id !== id);
+        m.updates = m.updates.filter((x) => x.id !== id);
+      }
+      if (kind === 'rollback' && version) {
+        P.driverHistory = P.driverHistory.map((x) => ({ ...x, current: x.version === version }));
+        const drv = m.updates.find((x) => x.id === id);
+        if (drv) drv.current = version;
+      }
+    }
+    line(job.id, `■ ${job.status}`, 'meta');
+    P.history.unshift({ ...job, log_tail: logs.get(job.id) ?? [] });
+    pub();
+  })();
+  return job;
+}
+
+// The control power mock doesn't simulate a reboot. When an immediate restart is requested while one is
+// pending, pretend the PC went down and came back: the agent republishes with `restart_required: null`.
+setTimeout(() => {
+  const path = '/power/restart';
+  const r = EXT.routes.find(([mth, re]) => mth === 'POST' && re.test(path));
+  if (!r) return;
+  const orig = r[2];
+  r[2] = (b, m, q) => {
+    const res = orig(b, m, q);
+    if (m[0] === path && P.restart && !Number(b.delay_s ?? 0)) {
+      setTimeout(() => {
+        P.restart = null;
+        pub();
+      }, 9000);
+    }
+    return res;
+  };
+}, 0);
 
 const packagesRaw: MockRaw[] = [
   [
@@ -422,6 +622,19 @@ const WHY: Record<string, string> = {
   'Microsoft.WindowsAppRuntime.1…': 'winget shortened its ID, so it only installs as part of Update All.',
 };
 
+type SumCtx = { now?: { name: string; security?: boolean }[]; tonight?: { name: string; reason: string }[]; hold?: { name: string; id: string; reason: string; risk?: string | null }[] };
+function summaryAnswer(g: SumCtx) {
+  const now_ = g.now ?? [];
+  const sec = now_.filter((x) => x.security).map((x) => x.name);
+  const out = [`**Safe now (${now_.length}):** routine patch and minor releases${sec.length ? `. ${sec.length} carry security fixes (${sec.slice(0, 3).join(', ')}${sec.length > 3 ? '…' : ''}), so install those first` : ''}.`];
+  if (g.tonight?.length) out.push('', `**Tonight (${g.tonight.length}):** ${g.tonight.map((x) => `${x.name} (${x.reason.toLowerCase()})`).join(', ')}. Let the overnight window handle them.`);
+  if (g.hold?.length) {
+    out.push('', `**Check first (${g.hold.length}):**`);
+    for (const h of g.hold) out.push(`- **${h.name}**: ${h.risk ?? WHY[h.id] ?? h.reason.toLowerCase() + '.'}`);
+  }
+  return out.join('\n');
+}
+
 function safetyAnswer(p: PlanCtx) {
   const run = p.run ?? [];
   const sec = run.filter((r) => r.security).map((r) => r.name);
@@ -440,13 +653,20 @@ export const ext: MockExt = {
   topics: { packages: () => packagesTopic() as PackagesTopic },
   ask: {
     packages: (b) => {
-      const d = b.data as { manager?: string; update?: { name?: string; current?: string; latest?: string } } | null;
+      const d = b.data as { manager?: string; update?: { name?: string; current?: string; latest?: string }; groups?: SumCtx } | null;
       if (d?.update?.name)
         return `**${d.update.name} ${d.update.current} → ${d.update.latest}** is a routine maintenance release.\n\n- **What changed:** bug fixes and stability improvements, plus security patches bundled from upstream dependencies.\n- **Is it safe?** Yes. It’s from the official source, and there are no widely reported regressions.\n- **Heads-up:** close the app first, or the installer may ask to restart it.\n\nRecommendation: **update now**.`;
-      return 'Most of these are routine and safe to install now.\n\n- **Windows cumulative update (KB5072033)** fixes actively exploited issues. It needs a restart, so let tonight’s window handle it.\n- **OpenSSL / libssl3 (apt)** and **Chrome** are security fixes; install them right away.\n- **Node.js 22 → 24** and **vercel 48 → 50** are major versions. Check your tooling before upgrading.\n- **OBS Studio** is pinned, so Update All skips it.';
+      if (d?.groups) return summaryAnswer(d.groups);
+      return 'Most of these are routine and safe to install now.';
     },
     'packages.safety': (b) => safetyAnswer(((b.data as { plan?: PlanCtx } | null)?.plan) ?? {}),
-    'packages.job': () =>
-      '**Discord failed with exit code 1603** because Discord was running while the installer tried to replace it (`Discord.exe, pid 18244`).\n\n**Fix:** quit Discord from the system tray on your PC, then tap **Retry**. Everything else in the job installed successfully.',
+    'packages.job': (b) => {
+      const d = b.data as { failed?: { label: string }[]; blocker?: string | null } | null;
+      const what = d?.failed?.[0]?.label ?? 'The update';
+      if (!d?.blocker)
+        return `**${what} failed with exit code 1603**, Windows Installer\u2019s generic \u201cfatal error\u201d. It usually means the app or its background helper was open, or another install was still finishing.\n\n**Fix:** close it on the PC and use **Retry failed** below. Everything else in the job installed successfully.`;
+      const app = d.blocker;
+      return `**${what} failed with exit code 1603** because ${app} was running while the installer tried to replace it.\n\n**Fix:** quit ${app} and retry. Use **Quit ${app} and retry** below, or quit it from the system tray yourself and use **Retry failed**. Everything else in the job installed successfully.`;
+    },
   },
 };

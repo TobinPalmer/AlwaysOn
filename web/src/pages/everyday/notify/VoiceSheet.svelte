@@ -29,9 +29,8 @@
 <script lang="ts">
   import type { TtsVoice, TtsVoices } from '$lib/types/desktop';
   import { api } from '$lib/core/api';
-  import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import { pressable } from '$lib/core/motion';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
@@ -86,7 +85,6 @@
   let previewing = $state<string | null>(null);
   async function preview(v: TtsVoice) {
     previewing = v.name;
-    haptic('light');
     try {
       await api.post('/speak', { text: `Hi, I’m ${voiceLabel(v.name)}. This is how I sound.`, voice: v.name });
     } catch (e) {
@@ -96,12 +94,21 @@
     }
   }
   function choose(v: TtsVoice) {
-    haptic('select');
     onchange(v.name === voices?.default ? null : v.name);
+  }
+  /** ↑/↓ move between voices */
+  function onKey(e: KeyboardEvent) {
+    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (!d) return;
+    const all = [...document.querySelectorAll<HTMLElement>('.vsheet .vmain')];
+    const i = all.indexOf(document.activeElement as HTMLElement);
+    if (i < 0) return;
+    e.preventDefault();
+    all[Math.min(all.length - 1, Math.max(0, i + d))]?.focus();
   }
 </script>
 
-<Sheet bind:open title="Voice" subtitle="Used when your PC speaks" detents={['medium', 'large']}>
+<Sheet bind:open title="Voice" subtitle="Used when your PC speaks" detents={['medium', 'large']} class="vsheet">
   {#if !voices && (loading || !err)}
     <div class="vl surface">
       {#each [0, 1, 2, 3] as i (i)}
@@ -115,23 +122,26 @@
   {:else}
     {#each groups as [lang, list] (lang)}
       <p class="vh t-footnote">{langName(lang)}</p>
-      <div class="vl surface">
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <ul class="vl surface" aria-label={langName(lang)} onkeydown={onKey}>
         {#each list as v (v.name)}
           {@const on = current === v.name}
-          <div class="vrow">
-            <button type="button" class="vmain" role="radio" aria-checked={on} use:pressable onclick={() => choose(v)}>
-              <span class="vck" aria-hidden="true">{#if on}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
-              <span class="vtx">
-                <span class="vn">{voiceLabel(v.name)}{#if v.name === voices.default}<span class="vdef">{" · Default"}</span>{/if}</span>
-                <span class="vs t-footnote">{v.gender === 'female' ? 'Female' : v.gender === 'male' ? 'Male' : 'Voice'}{natural(v.name) ? ' · Natural' : ''}</span>
+          <li class="vrow">
+            <Pressable class="vmain" pressed={on} haptic={on ? false : 'select'} feedback="highlight" onclick={() => choose(v)}>
+              <span class="vin">
+                <span class="vck" aria-hidden="true">{#if on}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
+                <span class="vtx">
+                  <span class="vn">{voiceLabel(v.name)}{#if v.name === voices.default}<span class="vdef">{" · Default"}</span>{/if}</span>
+                  <span class="vs t-footnote">{v.gender === 'female' ? 'Female' : v.gender === 'male' ? 'Male' : 'Voice'}{natural(v.name) ? ' · Natural' : ''}</span>
+                </span>
               </span>
-            </button>
-            <button type="button" class="vplay" use:pressable aria-label={`Preview ${voiceLabel(v.name)} on PC`} onclick={() => preview(v)}>
+            </Pressable>
+            <Pressable class="vplay" haptic="light" label={`Preview ${voiceLabel(v.name)} on PC`} onclick={() => preview(v)}>
               {#if previewing === v.name}<Spinner size={16} />{:else}<Icon name="play" size={15} stroke={2.2} />{/if}
-            </button>
-          </div>
+            </Pressable>
+          </li>
         {/each}
-      </div>
+      </ul>
     {/each}
     <p class="vf t-footnote">Tap ▶ to hear a voice on your PC.</p>
   {/if}
@@ -148,6 +158,9 @@
     margin-top: 0;
   }
   .vl {
+    margin: 0;
+    padding: 0;
+    list-style: none;
     border-radius: var(--r-card);
     overflow: hidden;
   }
@@ -170,25 +183,24 @@
     right: 0;
     border-top: 0.5px solid var(--separator);
   }
-  .vmain {
+  .vrow :global(.vmain) {
     flex: 1;
     min-width: 0;
+  }
+  .vrow :global(.vmain:focus-visible),
+  .vrow :global(.vplay:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+    border-radius: var(--r-sm);
+  }
+  .vin {
     display: flex;
     align-items: center;
     gap: 12px;
     min-height: 56px;
     padding: 6px 0 6px var(--card-pad);
-    border: 0;
-    background: transparent;
     color: var(--label);
-    font: inherit;
     text-align: left;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .vmain:global([data-pressed]) {
-    opacity: 0.6;
   }
   .vck {
     width: 18px;
@@ -211,26 +223,19 @@
   .vs {
     color: var(--label-2);
   }
-  .vplay {
+  .vrow :global(.vplay) {
     display: grid;
     place-items: center;
     flex-shrink: 0;
     width: 44px;
     height: 44px;
     margin-right: 6px;
-    border: 0;
     border-radius: 50%;
-    background: transparent;
     color: var(--accent);
-    cursor: pointer;
-    transition: transform var(--dur-spring-snappy, 0.3s) var(--spring-snappy, ease-out);
-  }
-  .vplay:global([data-pressed]) {
-    transform: scale(0.88);
   }
   .vf {
     margin: var(--sp-3) var(--sp-4) var(--sp-2);
-    color: var(--label-3);
+    color: var(--label-2);
     text-align: center;
   }
 </style>

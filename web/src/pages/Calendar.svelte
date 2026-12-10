@@ -37,9 +37,14 @@
     freeSlots,
     inputOf,
     isVideo,
-    meetingAutomation,
+    anyStep,
+    can,
+    CAP,
+    skipsOf,
     stepsOf,
+    writeMeetingMode,
     MEETING_END,
+    MEETING_OFF,
     MEETING_START,
     type MeetingSteps,
     type Seed,
@@ -331,28 +336,18 @@
   const hasMiner = $derived(!caps.known || caps.has('miner'));
   const mStart = $derived(autos.value?.automations.find((a) => a.template === MEETING_START));
   const mEnd = $derived(autos.value?.automations.find((a) => a.template === MEETING_END));
-  const OFF: MeetingSteps = { wake: false, miner: false, focus: false };
   let localSteps = $state<MeetingSteps | null>(null);
-  const steps = $derived(localSteps ?? (mStart?.enabled ? (stepsOf(mStart) ?? OFF) : OFF));
-  const anyStep = (s: MeetingSteps) => s.wake || s.miner || s.focus;
+  const steps = $derived(localSteps ?? (mStart?.enabled ? (stepsOf(mStart, mEnd) ?? MEETING_OFF) : MEETING_OFF));
   let modeBusy = $state(false);
-  async function setStep(k: keyof MeetingSteps, on: boolean) {
+  type BoolStep = { [K in keyof MeetingSteps]: MeetingSteps[K] extends boolean ? K : never }[keyof MeetingSteps];
+  async function setStep(k: BoolStep, on: boolean) {
     const was = anyStep(steps);
-    const s = { ...steps, [k]: on };
+    const s: MeetingSteps = { ...steps, [k]: on };
     localSteps = s;
     modeBusy = true;
     try {
-      if (!anyStep(s)) {
-        await Promise.all([mStart, mEnd].filter((a) => !!a).map((a) => api.put(`/automations/${a!.id}`, { enabled: false })));
-      } else {
-        await Promise.all(
-          (['start', 'end'] as const).map((edge) => {
-            const body = meetingAutomation(edge, s, LEAD);
-            const cur = edge === 'start' ? mStart : mEnd;
-            return cur ? api.put(`/automations/${cur.id}`, body) : api.post('/automations', body);
-          }),
-        );
-      }
+      // both automations change together; a failed second write rolls the first one back
+      await writeMeetingMode(s, skipsOf(mStart), { start: mStart, end: mEnd }, LEAD);
       haptic('success');
       if (!was && anyStep(s)) toast.success('Your PC will get ready before video calls', { icon: 'automation' });
     } catch (e) {
@@ -660,7 +655,7 @@
     {/if}
 
     <!-- meeting mode -->
-    {#if hasAutos}
+    {#if hasAutos && can(CAP.trigger)}
       <ListGroup
         header="Before video calls"
         footer={anyStep(steps) ? `Runs ${LEAD} min before each video call on your calendar and switches back when it ends.` : `Get your PC ready ${LEAD} min before each video call, then switch back when it ends.`}
@@ -675,6 +670,12 @@
         {/if}
         <ListRow title="Turn on Focus" subtitle="Silences notifications on the PC" icon="moon" iconTint="cool">
           {#snippet accessory()}<Switch checked={steps.focus} disabled={modeBusy} label="Turn on Focus during video calls" onchange={(v) => setStep('focus', v)} />{/snippet}
+        </ListRow>
+        <ListRow title="Pause music and video" subtitle="Whatever is playing stops when the call starts" icon="pause" iconTint="good">
+          {#snippet accessory()}<Switch checked={steps.media} disabled={modeBusy} label="Pause media before video calls" onchange={(v) => setStep('media', v)} />{/snippet}
+        </ListRow>
+        <ListRow title="Quiet fans" subtitle="Silent profile so the mic doesn’t pick them up" icon="fan" iconTint="neutral">
+          {#snippet accessory()}<Switch checked={steps.quiet} disabled={modeBusy} label="Quiet fans during video calls" onchange={(v) => setStep('quiet', v)} />{/snippet}
         </ListRow>
       </ListGroup>
     {/if}

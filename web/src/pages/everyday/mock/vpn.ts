@@ -1,12 +1,15 @@
 // Mock data for the VPN page (merged by lib/mock/ext/everyday.ts).
 // Real endpoints: /vpn, /vpn/connect|disconnect|open|refresh, /vpn/tailscale(/up|/down|/exit-node).
 // Gap endpoints (see the page's report): /vpn/servers, /vpn/location, /vpn/protocol, /vpn/kill-switch,
-// /vpn/public-ip, /vpn/leak-test, /vpn/tailscale/ping, plus `city`/`kill_switch`/`traffic` on the topic.
-import { publish, sleep, fail, type MockRoute, type MockExt } from '$lib/mock/ext';
+// /vpn/dns-protection, /vpn/public-ip, /vpn/leak-test, /vpn/ping, /vpn/history, /vpn/tailscale/ping,
+// /vpn/tailscale/login, /vpn/tailscale/taildrop, plus `city`/`kill_switch`/`dns_protection`/`traffic` on the
+// topic and `key_expiry_ms`/`addrs`/`serve` on the Tailscale status.
+import { publish, sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, hash } from './util';
-import type { TailscaleStatus } from '$lib/types/extras';
-import type { LeakCheck, LeakTest, PublicIpInfo, TsPing, Vpn, VpnCountry, VpnLoc, VpnProto, VpnServers } from '../vpn';
+import type { LeakCheck, LeakTest, PublicIpInfo, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
+
+const DAY = 24 * HOUR;
 
 // ============================================================================================= catalog
 
@@ -70,6 +73,7 @@ const V = {
   server: 'zrh-c03',
   protocol: 'wireguard' as VpnProto,
   kill: true,
+  dns: false,
   since: now() - 2 * HOUR - 14 * MIN,
   ras: { Work: false } as Record<string, boolean>,
 };
@@ -86,15 +90,16 @@ function vpnTopic(): Vpn {
       installed: true,
       connected: on,
       protocol: V.protocol,
-      country: on ? countryName(V.cc) : undefined,
-      country_code: on ? V.cc : undefined,
-      city: on ? V.city : null,
+      country: countryName(V.cc),
+      country_code: V.cc,
+      city: V.city,
       server: on ? `${V.server}.ipvanish.com` : undefined,
       flag_png_base64: on && V.cc === 'CH' ? FLAG_CH : null,
       requires_windows_dialog: false,
       can_reconnect: true,
       can_disconnect: true,
       kill_switch: V.kill,
+      dns_protection: V.dns,
     },
     profiles: [
       { name: 'IPVanish', server: `${V.server}.ipvanish.com`, tunnel: V.protocol === 'ikev2' ? 'IKEv2' : 'Automatic', status: on ? 'Connected' : 'Disconnected', remember_credential: true },
@@ -129,9 +134,11 @@ function leakTest(): LeakTest {
     hidden
       ? { id: 'ip', label: 'IP Address', level: 'pass', value: pub.ip, detail: `Sites see ${pub.city}, ${pub.isp} — not your home connection.` }
       : { id: 'ip', label: 'IP Address', level: 'fail', value: pub.ip, detail: `Your home address (${pub.isp}, ${pub.city}) is visible to every site.` },
-    on
+    on && V.dns
       ? { id: 'dns', label: 'DNS', level: 'pass', value: 'IPVanish', detail: 'Lookups go to 198.18.0.1 inside the tunnel.' }
-      : { id: 'dns', label: 'DNS', level: 'fail', value: 'Comcast', detail: '75.75.75.75 can log every site this PC looks up.' },
+      : on
+        ? { id: 'dns', label: 'DNS', level: 'fail', value: 'Comcast', detail: 'Windows still asks 75.75.75.75 outside the tunnel, so Comcast sees every site you visit.' }
+        : { id: 'dns', label: 'DNS', level: 'fail', value: 'Comcast', detail: '75.75.75.75 can log every site this PC looks up.' },
     hidden
       ? { id: 'webrtc', label: 'WebRTC', level: 'pass', value: 'Hidden', detail: 'Browsers only reveal the tunnel address.' }
       : { id: 'webrtc', label: 'WebRTC', level: 'fail', value: 'Exposed', detail: `STUN requests reveal ${HOME.ip} and 192.168.1.42.` },
@@ -149,28 +156,37 @@ function leakTest(): LeakTest {
 
 const T = {
   running: true,
+  /** first load in a session shows the signed-out state when `?ts=login` is in the URL */
+  loggedIn: !(typeof location !== 'undefined' && /[?&]ts=login\b/.test(location.search)),
   exit: null as string | null,
+  selfKey: (now() + 5 * DAY + 3 * HOUR) as number | null,
   peers: [
-    { id: 'n1', name: 'tobins-iphone', os: 'iOS', ip: '100.88.12.4', online: true, last_seen_ms: 0, relay: null, exit_node_option: false, rx: 182e6, tx: 41e6, lat: 38, addrs: ['172.58.21.9:41641'] },
-    { id: 'n2', name: 'macbook-air', os: 'macOS', ip: '100.101.7.33', online: true, last_seen_ms: 0, relay: 'sfo', exit_node_option: false, rx: 2.1e9, tx: 640e6, lat: 86, addrs: [] },
-    { id: 'n3', name: 'homelab', os: 'linux', ip: '100.64.20.2', online: true, last_seen_ms: 0, relay: null, exit_node_option: true, rx: 9.4e9, tx: 3.3e9, lat: 3, addrs: ['192.168.1.10:41641'] },
-    { id: 'n7', name: 'studio-pc', os: 'windows', ip: '100.94.61.15', online: false, last_seen_ms: now() - 9 * HOUR - 12 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 2, addrs: ['192.168.1.20:41641'] },
-    { id: 'n4', name: 'pixel-8', os: 'android', ip: '100.92.44.18', online: false, last_seen_ms: now() - 3 * HOUR - 20 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 40, addrs: [] },
-    { id: 'n5', name: 'nyc-vps', os: 'linux', ip: '100.70.3.91', online: true, last_seen_ms: 0, relay: 'nyc', exit_node_option: true, rx: 520e6, tx: 98e6, lat: 74, addrs: ['45.77.112.9:41641'] },
-    { id: 'n6', name: 'moms-ipad', os: 'iOS', ip: '100.79.150.6', online: false, last_seen_ms: now() - 4 * 24 * HOUR, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 60, addrs: [] },
+    { id: 'n1', name: 'tobins-iphone', os: 'iOS', ip: '100.88.12.4', online: true, last_seen_ms: 0, relay: null, exit_node_option: false, rx: 182e6, tx: 41e6, lat: 38, addrs: ['172.58.21.9:41641'], key: now() + 142 * DAY },
+    { id: 'n2', name: 'macbook-air', os: 'macOS', ip: '100.101.7.33', online: true, last_seen_ms: 0, relay: 'sfo', exit_node_option: false, rx: 2.1e9, tx: 640e6, lat: 86, addrs: [], key: now() + 9 * DAY },
+    { id: 'n3', name: 'homelab', os: 'linux', ip: '100.64.20.2', online: true, last_seen_ms: 0, relay: null, exit_node_option: true, rx: 9.4e9, tx: 3.3e9, lat: 3, addrs: ['192.168.1.10:41641'], key: null as number | null },
+    { id: 'n7', name: 'studio-pc', os: 'windows', ip: '100.94.61.15', online: false, last_seen_ms: now() - 9 * HOUR - 12 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 2, addrs: ['192.168.1.20:41641'], key: now() + 61 * DAY },
+    { id: 'n4', name: 'pixel-8', os: 'android', ip: '100.92.44.18', online: false, last_seen_ms: now() - 3 * HOUR - 20 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 40, addrs: [], key: now() + 98 * DAY },
+    { id: 'n5', name: 'nyc-vps', os: 'linux', ip: '100.70.3.91', online: true, last_seen_ms: 0, relay: 'nyc', exit_node_option: true, rx: 520e6, tx: 98e6, lat: 74, addrs: ['45.77.112.9:41641'], key: null as number | null },
+    { id: 'n6', name: 'moms-ipad', os: 'iOS', ip: '100.79.150.6', online: false, last_seen_ms: now() - 4 * DAY, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 60, addrs: [], key: now() - 2 * DAY },
   ],
 };
-function tailscale(): TailscaleStatus & { peers: { addrs: string[] }[] } {
+function tailscale(): TailscaleStatus {
+  if (!T.loggedIn)
+    return { installed: true, backend_state: 'NeedsLogin', tailnet: '', user: '', magic_dns: false, self: { name: 'zephyrus', os: 'windows', ip: '', dns: '' }, exit_node_id: null, peers: [], serve: null };
   return {
     installed: true,
     backend_state: T.running ? 'Running' : 'Stopped',
     tailnet: 'tobin.github',
     user: 'tobin@github',
     magic_dns: true,
-    self: { name: 'zephyrus', os: 'windows', ip: '100.101.4.12', dns: 'zephyrus.tail4c2e.ts.net' },
+    self: { name: 'zephyrus', os: 'windows', ip: '100.101.4.12', dns: 'zephyrus.tail4c2e.ts.net', key_expiry_ms: T.selfKey },
     exit_node_id: T.exit,
-    peers: T.peers.map(({ rx, tx, lat: _lat, ...p }) => ({
+    serve: T.running ? [{ url: 'https://zephyrus.tail4c2e.ts.net', target: 'http://127.0.0.1:8787', funnel: false }] : [],
+    peers: T.peers.map(({ rx, tx, lat: _lat, key, ...p }) => ({
       ...p,
+      key_expiry_ms: key,
+      created_ms: now() - 200 * DAY,
+      tags: p.id === 'n3' || p.id === 'n5' ? ['tag:server'] : [],
       online: T.running && p.online,
       relay: T.running && p.online ? p.relay : null,
       last_seen_ms: p.online && T.running ? now() : p.last_seen_ms || now() - 6 * MIN,
@@ -272,14 +288,54 @@ const vpnRoutes: MockRoute[] = [
       return { favorites: [...FAVS] };
     },
   ],
+  [
+    'POST',
+    /^\/vpn\/dns-protection$/,
+    async (b) => {
+      await sleep(450);
+      V.dns = !!b.enabled;
+      publish('vpn', vpnTopic());
+      return vpnTopic();
+    },
+  ],
+  [
+    'POST',
+    /^\/vpn\/ping$/,
+    async (b): Promise<VpnPingReply> => {
+      const want = (Array.isArray(b.servers) ? b.servers : []) as VpnLoc[];
+      const all = servers();
+      await sleep(900 + want.length * 120);
+      const results = want.map(({ country_code, city }) => {
+        const ci = all.countries.find((c) => c.code === country_code)?.cities.find((c) => c.name === city);
+        if (!ci) return { country_code, city, ping_ms: null, loss_pct: 100, load: 0 };
+        // pinging through a far tunnel adds the detour; measured from the PC either way
+        const real = Math.max(4, Math.round(ci.ping_ms * 0.9 + ci.load * 0.08 + (Math.random() - 0.5) * 4));
+        return { country_code, city, ping_ms: real, loss_pct: ci.load > 80 ? 4 : 0, load: ci.load };
+      });
+      return { results, measured_ms: now() };
+    },
+  ],
+  ['GET', /^\/vpn\/history$/, async () => (await sleep(500), history())],
   ['GET', /^\/vpn\/public-ip$/, async () => (await sleep(reconnecting ? 1200 : 450), publicIp())],
   ['POST', /^\/vpn\/leak-test$/, async () => (await sleep(1800), leakTest())],
   ['GET', /^\/vpn\/tailscale$/, () => tailscale()],
   [
     'POST',
+    /^\/vpn\/tailscale\/login$/,
+    async (): Promise<TsLogin> => {
+      await sleep(700);
+      if (T.loggedIn) return { auth_url: null, done: true };
+      // pretend the user approves on the opened page a few seconds later
+      setTimeout(() => (T.loggedIn = true), 6000);
+      return { auth_url: `https://login.tailscale.com/a/${(hash(String(now())) % 0xffffff).toString(16)}c4e1` };
+    },
+  ],
+  [
+    'POST',
     /^\/vpn\/tailscale\/(up|down)$/,
     async (_b, m) => {
       await sleep(m[1] === 'up' ? 1400 : 600);
+      if (!T.loggedIn && m[1] === 'up') fail(409, 'Sign in to Tailscale on the PC first');
       T.running = m[1] === 'up';
       if (!T.running) T.exit = null;
       return tailscale();
@@ -311,16 +367,76 @@ const vpnRoutes: MockRoute[] = [
   ],
 ];
 
-// ============================================================================================= AI
+const taildropRaw: MockRaw[] = [
+  [
+    'POST',
+    /^\/vpn\/tailscale\/taildrop$/,
+    async (_b, init, _m, q) => {
+      const id = q.get('peer') ?? '';
+      const p = T.peers.find((x) => x.id === id || x.name === id);
+      const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      if (!p) return json(404, { error: 'Unknown device', code: 'not_found' });
+      if (!T.running || !p.online) return json(409, { error: `${p.name} is offline — Taildrop needs both devices online`, code: 'conflict' });
+      const files: TaildropResult['files'] = [];
+      if (init.body instanceof FormData) for (const v of init.body.values()) if (v instanceof File) files.push({ name: v.name, size: v.size });
+      await sleep(800 + Math.min(4000, files.reduce((a, f) => a + f.size, 0) / 4e5));
+      return json(200, { ok: true, peer: p.name, files } satisfies TaildropResult);
+    },
+  ],
+];
+
+// ============================================================================================= history
+
+function history(): VpnHistory {
+  const t = now();
+  const mid = new Date(t);
+  mid.setHours(0, 0, 0, 0);
+  const days: VpnDay[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const h = hash(`vpnday:${i}`);
+    const connected_s = i === 0 ? Math.round((t - mid.getTime()) / 1000 * 0.7) : 3600 * (2 + (h % 14));
+    days.push({ day: mid.getTime() - i * DAY, bytes: Math.round(connected_s * (60e3 + (h % 9) * 30e3)), connected_s, drops: [0, 2, 0, 1, 0, 0, 1][6 - i] });
+  }
+  const loc = `${V.city}, ${countryName(V.cc)}`;
+  const events: VpnEvent[] = [
+    ...(S.vpn ? [{ ts: V.since, kind: 'reconnect' as const, name: 'IPVanish', location: loc, duration_s: null, bytes: null, by: 'rule' }] : []),
+    { ts: t - 2 * HOUR - 21 * MIN, kind: 'drop', name: 'IPVanish', location: loc, duration_s: 5 * 3600 + 12 * 60, bytes: 3.1e9, by: null },
+    { ts: t - 9 * HOUR, kind: 'connect', name: 'IPVanish', location: loc, duration_s: null, bytes: null, by: 'phone' },
+    { ts: t - 11 * HOUR - 40 * MIN, kind: 'disconnect', name: 'IPVanish', location: 'Los Angeles, United States', duration_s: 2 * 3600 + 5 * 60, bytes: 1.4e9, by: 'rule' },
+    { ts: t - 13 * HOUR - 45 * MIN, kind: 'connect', name: 'IPVanish', location: 'Los Angeles, United States', duration_s: null, bytes: null, by: 'rule' },
+    { ts: t - DAY - 3 * HOUR, kind: 'drop', name: 'IPVanish', location: 'Amsterdam, Netherlands', duration_s: 47 * 60, bytes: 380e6, by: null },
+    { ts: t - DAY - 4 * HOUR, kind: 'connect', name: 'Work', location: null, duration_s: null, bytes: null, by: 'pc' },
+  ];
+  return { events: events.slice(0, S.vpn ? 7 : 6), days };
+}
 
 export const ext: MockExt = {
   routes: vpnRoutes,
+  raw: taildropRaw,
   topics: { vpn: vpnTopic },
   ask: {
     'vpn.protect': (b) => {
-      const d = b.data as { ok?: boolean; failed?: string[]; connected?: boolean } | null;
-      if (d?.ok) return 'You’re **protected** — every check passed and sites only see the IPVanish address.';
-      return `**Not protected:** ${d?.failed?.length ? d.failed.join(', ') : 'your real address'} ${d?.failed && d.failed.length > 1 ? 'are' : 'is'} visible. Connecting IPVanish fixes all of it.`;
+      const d = b.data as { ok?: boolean; failed?: { id: string; label: string; detail?: string }[] | string[]; connected?: boolean; torrent?: boolean; fix?: string | null } | null;
+      const failed = (d?.failed ?? []).map((f) => (typeof f === 'string' ? { id: f.toLowerCase(), label: f } : f));
+      const ids = new Set(failed.map((f) => f.id));
+      if (d?.ok || !failed.length)
+        return 'You’re **protected** — sites only see the IPVanish address.\n\nOne thing tests can’t see: **qBittorrent** can still slip out if the tunnel drops mid-download. In qBittorrent › Advanced › *Network interface*, pick **IPVanish** so it stops instead of leaking.';
+      const lines: string[] = [];
+      if (ids.has('ip')) lines.push(`- **IP address** — every site and torrent peer sees your Comcast address in San Jose. ${d?.fix ? `**${d.fix}** hides it.` : ''}`);
+      if (ids.has('dns')) lines.push(d?.connected ? '- **DNS leak** — the tunnel is up, but Windows still asks Comcast to look up names, so your ISP sees every site. Turn on **DNS leak protection** in IPVanish.' : '- **DNS** — lookups go to Comcast; connecting fixes this too.');
+      if (ids.has('webrtc')) lines.push('- **WebRTC** — browser calls and torrent clients use STUN, which reveals your home IP even behind some VPNs. With qBittorrent, bind it to the IPVanish adapter.');
+      if (ids.has('ipv6')) lines.push('- **IPv6** — your IPv6 prefix is unique to your home; IPVanish blocks it once connected.');
+      if (ids.has('killswitch')) lines.push('- **Kill switch** — if the tunnel drops, traffic falls back to Comcast without warning.');
+      return `**Not protected** — ${failed.length} ${failed.length === 1 ? 'problem' : 'problems'}:\n\n${lines.join('\n')}`;
+    },
+    'vpn.fastest': (b) => {
+      const d = b.data as { current?: string | null; results?: { place: string; ping_ms: number | null; load: number }[] } | null;
+      const r = (d?.results ?? []).filter((x) => x.ping_ms != null).sort((a, z) => a.ping_ms! + a.load * 0.3 - (z.ping_ms! + z.load * 0.3));
+      if (!r.length) return 'None of the servers answered — the PC may be offline.';
+      const [best, next] = r;
+      const cur = d?.current ? r.find((x) => x.place === d.current) : null;
+      const gain = cur && cur !== best ? ` That’s **${cur.ping_ms! - best.ping_ms!} ms** faster than ${cur.place} right now.` : cur === best ? ' You’re already on it.' : '';
+      return `**${best.place}** is your fastest server: **${best.ping_ms} ms** at ${best.load}% load.${gain}${next ? `\n\n${next.place} (${next.ping_ms} ms) is a close second if ${best.place} gets busy.` : ''}`;
     },
     vpn: (b) => {
       const q = String(b.question ?? '').toLowerCase();

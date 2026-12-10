@@ -2,14 +2,19 @@
   A small, recognisable Windows 11 desktop used as the live preview on Send to PC: Bloom-style
   wallpaper, centred taskbar (Start, Search, Task View, Edge, Explorer, AlwaysOn) with the tray and
   clock, plus what the send will do there: a toast (with quick-reply buttons), dropped files landing
-  on the desktop / the clipboard flyout, or the screen flashing for "Get attention".
-  `arrival` / `landed` / `flashes` counters replay the matching entrance animation.
+  on the desktop / the clipboard flyout, or the screen flashing for "Get attention". The taskbar
+  shows the PC's own weather (topic `weather`) and its time (in the weather location's timezone —
+  the agent doesn't report its timezone yet). A reply flies up out of the toast when it lands.
+  `arrival` / `landed` / `flashes` counters replay the matching entrance animation. Screen readers
+  get a text description instead of the picture.
 -->
 <script lang="ts" module>
   export interface DeskToast {
     title: string;
     body: string;
     actions: string[];
+    /** the toast has a "Type a reply" box */
+    input?: boolean;
   }
   export interface DeskFile {
     name: string;
@@ -20,6 +25,9 @@
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Glyph from '../Glyph.svelte';
+  import WeatherGlyph from '../WeatherGlyph.svelte';
+  import { topic } from '$lib/core/live.svelte';
+  import type { WeatherTopic } from '$lib/types/extras';
 
   interface Props {
     kind: 'toast' | 'drop' | 'attention';
@@ -27,8 +35,12 @@
     toast?: DeskToast;
     /** the toast that was just delivered (shown instead of the live preview while set) */
     delivered?: DeskToast | null;
-    /** reply that came back for `delivered` (highlights its button) */
+    /** reply that came back for `delivered` (highlights its button, or a typed answer) */
     replied?: string | null;
+    /** who replied (Windows user name) */
+    repliedBy?: string | null;
+    /** attention is ringing on the PC right now */
+    ringing?: boolean;
     arrival?: number;
     files?: DeskFile[];
     dest?: 'desktop' | 'clipboard';
@@ -44,6 +56,8 @@
     toast = { title: '', body: '', actions: [] },
     delivered = null,
     replied = null,
+    repliedBy = null,
+    ringing = false,
     arrival = 0,
     files = [],
     dest = 'desktop',
@@ -59,14 +73,50 @@
     const t = setInterval(() => (now = new Date()), 20000);
     return () => clearInterval(t);
   });
-  const clock = $derived(now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
-  const date = $derived(now.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: 'numeric' }));
+  const wxT = topic<WeatherTopic>('weather');
+  const wx = $derived(wxT.value && !wxT.value.error && wxT.value.current ? wxT.value : null);
+  /** the PC's timezone, as far as we know it (weather is configured for where the PC is) */
+  const tz = $derived.by(() => {
+    const z = wx?.timezone;
+    if (!z) return undefined;
+    try {
+      new Intl.DateTimeFormat([], { timeZone: z });
+      return z;
+    } catch {
+      return undefined;
+    }
+  });
+  const clock = $derived(now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: tz }));
+  const date = $derived(now.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: 'numeric', timeZone: tz }));
+  const temp = $derived(wx ? `${Math.round(wx.current.temp)}°` : '');
 
   const shown = $derived(delivered ?? toast);
   const empty = $derived(!delivered && !toast.title.trim() && !toast.body.trim());
+  const typed = $derived(!!replied && !shown.actions.includes(replied));
+
+  /** what the picture shows, for screen readers */
+  const described = $derived.by(() => {
+    const parts = [`Preview of ${pcName}’s screen.`];
+    if (kind === 'toast') {
+      if (empty) parts.push('A notification will appear in the corner.');
+      else {
+        parts.push(`${delivered ? 'Delivered notification' : 'Notification'}: ${[shown.title.trim(), shown.body.trim()].filter(Boolean).join(' — ')}.`);
+        if (shown.actions.length) parts.push(`Reply buttons: ${shown.actions.join(', ')}.`);
+        if (shown.input) parts.push('With a box to type a reply.');
+      }
+      if (replied) parts.push(`${repliedBy ?? pcName} replied: ${replied}.`);
+    } else if (kind === 'drop') {
+      parts.push(files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'} ${dest === 'clipboard' ? 'on the clipboard' : 'on the desktop'}.` : `Files land ${dest === 'clipboard' ? 'on the clipboard' : 'on the desktop'}.`);
+    } else {
+      parts.push(`The screen flashes and says “${message.trim() || 'Over here!'}”${ringing ? ' — ringing now' : ''}.`);
+    }
+    parts.push(`Clock ${clock}${temp ? `, ${temp} ${wx?.current.condition ?? ''}` : ''}.`);
+    return parts.join(' ');
+  });
 </script>
 
-<div class="desk" class:flash={kind === 'attention' && flashes > 0} aria-label={`Preview of ${pcName}’s screen`} role="img">
+<p class="sr">{described}</p>
+<div class="desk" class:flash={kind === 'attention' && flashes > 0} class:ring={ringing} aria-hidden="true">
   <div class="wall" aria-hidden="true">
     <span class="petal p1"></span><span class="petal p2"></span><span class="petal p3"></span><span class="petal p4"></span>
   </div>
@@ -105,6 +155,9 @@
         </div>
         <strong class="tt">{shown.title.trim() || 'AlwaysOn'}</strong>
         <span class="tb">{shown.body.trim() || (shown.title.trim() ? '' : 'Your message appears here.')}</span>
+        {#if shown.input}
+          <span class="tin" class:hit={typed}>{typed ? replied : 'Type a reply'}</span>
+        {/if}
         {#if shown.actions.length}
           <span class="tacts">
             {#each shown.actions as a (a)}
@@ -116,6 +169,11 @@
         {/if}
       </div>
     {/key}
+    {#if replied && delivered}
+      {#key replied}
+        <span class="reply"><Icon name="arrow-up-circle" size={10} stroke={2.4} /><span>{repliedBy ?? pcName}: {replied}</span></span>
+      {/key}
+    {/if}
   {:else if kind === 'drop' && dest === 'clipboard'}
     {#key landed}
       <div class="flyout" class:arrive={landed > 0}>
@@ -138,7 +196,9 @@
 
   <!-- Windows 11 taskbar -->
   <div class="bar" aria-hidden="true">
-    <span class="wx"><Icon name="sun" size={11} stroke={2} /><span>68°</span></span>
+    {#if wx}
+      <span class="wx"><WeatherGlyph code={wx.current.code} day={wx.current.is_day} size={12} /><span>{temp}</span></span>
+    {/if}
     <span class="apps">
       <span class="app start"><i></i><i></i><i></i><i></i></span>
       <span class="app"><Icon name="search" size={11} stroke={2.2} /></span>
@@ -168,7 +228,7 @@
     isolation: isolate;
     background: oklch(0.2 0.06 258);
     box-shadow: var(--shadow-card), 0 0 0 0.5px var(--hairline);
-    color: #fff;
+    color: var(--tile-on-bg);
     font-family: 'Segoe UI Variable', 'Segoe UI', var(--font-ui);
   }
   :global([data-theme='light']) .desk {
@@ -243,7 +303,7 @@
     width: 26px;
     height: 26px;
     border-radius: 5px;
-    color: #fff;
+    color: var(--tile-on-bg);
   }
   .bin {
     background: oklch(1 0 0 / 0.16);
@@ -256,14 +316,14 @@
     height: 26px;
     object-fit: cover;
     border-radius: 3px;
-    box-shadow: 0 1px 3px oklch(0 0 0 / 0.4), 0 0 0 1.5px #fff;
+    box-shadow: 0 1px 3px oklch(0 0 0 / 0.4), 0 0 0 1.5px var(--tile-on-bg);
   }
   .dlb {
     max-width: 48px;
     font-size: 7.5px;
     line-height: 1.15;
     text-align: center;
-    color: #fff;
+    color: var(--tile-on-bg);
     text-shadow: 0 1px 2px oklch(0 0 0 / 0.7);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -404,6 +464,78 @@
     border-color: transparent;
   }
 
+  .tin {
+    margin-top: 6px;
+    height: 20px;
+    padding: 0 6px;
+    display: flex;
+    align-items: center;
+    border-radius: 4px;
+    border: 0.5px solid oklch(1 0 0 / 0.16);
+    font-size: 9px;
+    opacity: 0.7;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  :global([data-theme='light']) .tin {
+    border-color: oklch(0 0 0 / 0.14);
+  }
+  .tin.hit {
+    opacity: 1;
+    border-color: var(--accent);
+  }
+  .tact.hit,
+  .tin.hit {
+    animation: hit var(--dur-spring-bouncy) var(--spring-bouncy) both;
+  }
+  @keyframes hit {
+    from {
+      transform: scale(0.85);
+    }
+    to {
+      transform: none;
+    }
+  }
+  /* the reply leaving the PC for the phone */
+  .reply {
+    position: absolute;
+    right: 12px;
+    top: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 60%;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 9px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 4px 12px oklch(0 0 0 / 0.3);
+    animation: fly 700ms var(--spring-smooth) both;
+  }
+  .reply span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  @keyframes fly {
+    from {
+      opacity: 0;
+      transform: translateY(90px) scale(0.6);
+    }
+    60% {
+      opacity: 1;
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
   /* ---------------------------------------------------------------- clipboard flyout */
   .flyout {
     position: absolute;
@@ -491,12 +623,32 @@
   .flashlayer {
     position: absolute;
     inset: 0;
-    background: #fff;
+    background: var(--tile-on-bg);
     opacity: 0;
     pointer-events: none;
   }
   .flashlayer.go {
     animation: flash 1.8s var(--ease-out) both;
+  }
+  /* ringing: a slow warm glow at the edges while the PC keeps calling */
+  .desk::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 3px color-mix(in oklch, var(--warn), var(--bad) 55%);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .desk.ring::after {
+    opacity: 1;
+    animation: glow 1.6s var(--ease-in-out) infinite alternate;
+  }
+  @keyframes glow {
+    to {
+      opacity: 0.35;
+    }
   }
   @keyframes flash {
     0%,
@@ -507,7 +659,7 @@
     8%,
     42%,
     76% {
-      opacity: 0.85;
+      opacity: 0.6;
     }
     100% {
       opacity: 0;
@@ -554,7 +706,7 @@
     flex-shrink: 0;
     border-radius: 50%;
     background: color-mix(in oklch, var(--warn), var(--bad) 55%);
-    color: #fff;
+    color: var(--tile-on-bg);
   }
   .btx {
     font-size: 12px;
@@ -589,9 +741,6 @@
     gap: 3px;
     font-size: 8.5px;
     color: inherit;
-  }
-  .wx :global(svg) {
-    color: oklch(0.82 0.15 80);
   }
   .apps {
     position: absolute;
@@ -698,8 +847,24 @@
   :global([data-motion='reduce']) .desk * {
     animation-duration: 1ms !important;
   }
+  /* reduced motion: no flashing at all — the bubble and a steady edge glow say it instead */
   :global([data-motion='reduce']) .flashlayer.go {
     animation: none !important;
-    opacity: 0.25;
+    opacity: 0;
+  }
+  :global([data-motion='reduce']) .desk.flash::after {
+    opacity: 1;
+  }
+  :global([data-motion='reduce']) .desk.ring::after {
+    animation: none !important;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 </style>

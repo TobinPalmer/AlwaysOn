@@ -233,11 +233,31 @@
   }
 
   // restart to finish (real: POST /power/restart {delay_s?}, POST /power/cancel)
-  let restarting = $state(false);
+  // idle → restarting (agent goes away) → back (agent reconnects) → dismissed
+  let restartPhase = $state<'idle' | 'restarting' | 'back'>('idle');
+  let wentDown = false;
+  $effect(() => {
+    if (restartPhase !== 'restarting') return;
+    const stale = pk.stale;
+    if (stale) wentDown = true;
+    else if (wentDown || (d && !d.restart_required)) {
+      untrack(() => {
+        restartPhase = 'back';
+        haptic('success');
+      });
+    }
+  });
+  // "Tonight at …" uses the overnight window's time (default 03:00)
+  const nightAt = $derived(d?.maintenance?.at || '03:00');
+  function nightDelay() {
+    const [hh, mm] = nightAt.split(':').map(Number);
+    return secondsUntil(Number.isFinite(hh) ? hh : 3, Number.isFinite(mm) ? mm : 0);
+  }
   async function restartNow() {
     try {
       await api.post('/power/restart', {});
-      restarting = true;
+      wentDown = false;
+      restartPhase = 'restarting';
       haptic('warning');
     } catch (e) {
       toast.error(e);
@@ -245,9 +265,10 @@
   }
   async function restartTonight() {
     try {
-      const r = await api.post<PowerState & { ok: boolean }>('/power/restart', { delay_s: secondsUntil(3) });
+      const delay = nightDelay();
+      const r = await api.post<PowerState & { ok: boolean }>('/power/restart', { delay_s: delay });
       haptic('success');
-      toast.success(`Your PC restarts at ${clock(r.scheduled?.at_ms ?? Date.now() + secondsUntil(3) * 1000)}`, { icon: 'moon' });
+      toast.success(`Your PC restarts at ${clock(r.scheduled?.at_ms ?? Date.now() + delay * 1000)}`, { icon: 'moon' });
     } catch (e) {
       toast.error(e);
     }
@@ -378,8 +399,21 @@
   {:else if !managers.length}
     <EmptyState icon="package" title="No package managers found" body="AlwaysOn couldn’t find winget, apt, npm, cargo or any other supported package manager on your PC." />
   {:else}
-    {#if d.restart_required}
-      <RestartBanner rr={d.restart_required} scheduled={pw.value?.scheduled ?? null} {canPower} {mining} {now} {restarting} onrestart={restartNow} ontonight={restartTonight} oncancel={cancelRestart} />
+    {#if d.restart_required || restartPhase !== 'idle'}
+      <RestartBanner
+        rr={d.restart_required ?? null}
+        scheduled={pw.value?.scheduled ?? null}
+        {canPower}
+        {mining}
+        {now}
+        phase={restartPhase}
+        at={nightAt}
+        stale={pk.stale && restartPhase === 'idle'}
+        onrestart={restartNow}
+        ontonight={restartTonight}
+        oncancel={cancelRestart}
+        ondismiss={() => (restartPhase = 'idle')}
+      />
     {/if}
 
     <!-- hero -->

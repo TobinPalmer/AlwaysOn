@@ -72,6 +72,7 @@ const HOLIDAYS: [m: number, d: number, title: string][] = [
 const added: CalendarEvent[] = [];
 const removed = new Set<string>();
 const patches = new Map<string, Partial<CalendarEvent>>();
+const rsvps = new Map<string, string>();
 let seq = 1;
 
 const midnight = (ms = now()) => {
@@ -142,9 +143,11 @@ function eventsIn(from: number, to: number): CalendarEvent[] {
     .filter((e) => !removed.has(e.id))
     .map((e) => {
       const p = patches.get(e.id);
-      if (!p) return e;
+      const r = rsvps.get(e.id);
+      if (!p && !r) return e;
       const m = { ...e, ...p };
-      return make(m.id, m.start_ms, m.end_ms, m.title, m.calendar, m.all_day, m.location, m.url);
+      const made = p ? make(m.id, m.start_ms, m.end_ms, m.title, m.calendar, m.all_day, m.location, m.url) : e;
+      return r ? ({ ...made, rsvp: r } as CalendarEvent) : made;
     })
     .filter((e) => e.start_ms < to && e.end_ms > from)
     .sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms);
@@ -448,6 +451,30 @@ const calendarRoutes: MockRoute[] = [
     },
   ],
   [
+    'POST',
+    /^\/calendar\/events\/([^/]+)\/restore$/,
+    async (_b, m) => {
+      const id = decodeURIComponent(m[1]);
+      if (!removed.delete(id)) fail(404, 'Nothing to restore');
+      await sleep(250);
+      changed();
+      return findAny(id) ?? { ok: true };
+    },
+  ],
+  [
+    'POST',
+    /^\/calendar\/events\/([^/]+)\/rsvp$/,
+    async (b, m) => {
+      const cur = findAny(decodeURIComponent(m[1])) ?? fail(404, 'Event not found');
+      const s = String(b.status);
+      if (!['accepted', 'tentative', 'declined', 'needs_action'].includes(s)) fail(400, 'status must be accepted, tentative, declined or needs_action');
+      await sleep(300);
+      rsvps.set(cur.id, s);
+      changed();
+      return findAny(cur.id);
+    },
+  ],
+  [
     'GET',
     /^\/files\/search$/,
     async (_b, _m, q) => {
@@ -501,4 +528,6 @@ export const ext: MockExt = {
   cadence: { calendar: 30000 },
   actions,
   ask,
+  // the mock serves event writes (incl. restore/rsvp), the draft parse and calendar-triggered automations
+  caps: { calendar_write: true, calendar_draft: true, calendar_trigger: true, automation_once: true },
 };

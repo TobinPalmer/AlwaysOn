@@ -134,13 +134,13 @@
     height: calc(var(--s) * 0.48);
     border-radius: 50%;
     background: var(--good);
-    color: #fff;
+    color: var(--on-accent);
     box-shadow: 0 0 0 2.5px var(--surface);
-    animation: pop 420ms var(--ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1)) both;
+    animation: pop var(--dur-spring) var(--spring-smooth) both;
   }
   @keyframes pop {
     from {
-      transform: scale(0.2);
+      transform: scale(0.9);
       opacity: 0;
     }
   }

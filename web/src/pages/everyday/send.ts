@@ -116,7 +116,12 @@ export interface Sent {
   voice?: string;
   /** quick-reply buttons offered on the Windows toast */
   actions?: string[];
+  /** the toast also offers a text box so they can type an answer */
+  reply_input?: boolean;
   reply?: Reply | null;
+  /** notify receipts from the PC (`notify.status`): shown on screen, then opened/dismissed */
+  status?: Receipt;
+  status_at?: number;
   /** which phone sent it ("iPhone", "Pixel 9") — shown when it isn't this one */
   device?: string;
   /** drop: where the files went */
@@ -124,6 +129,9 @@ export interface Sent {
   size?: number;
   at: number;
 }
+
+export type Receipt = 'delivered' | 'seen' | 'dismissed';
+export const isReceipt = (v: unknown): v is Receipt => v === 'delivered' || v === 'seen' || v === 'dismissed';
 
 export const MAX_SENDS = 30;
 
@@ -142,6 +150,21 @@ export function recentLine(s: Sent): string {
   if (s.mode === 'notify') return [s.title, s.text].filter(Boolean).join(' — ');
   if (s.mode === 'link') return parseLink(s.text)?.title ?? s.text;
   return s.text;
+}
+
+/** What happened to it: "Seen", "Delivered", "Waiting for a reply", "Spoken", "Opened", "Copied". */
+export function statusLine(s: Sent): string {
+  if (s.reply) return '';
+  if (s.mode === 'notify') {
+    if (s.status === 'seen') return 'Seen';
+    if (s.status === 'dismissed') return 'Dismissed';
+    if (s.actions?.length || s.reply_input) return s.status === 'delivered' ? 'Delivered · waiting for a reply' : 'Waiting for a reply';
+    return s.status === 'delivered' ? 'Delivered' : 'Sent';
+  }
+  if (s.mode === 'speak') return 'Spoken';
+  if (s.mode === 'link') return 'Opened';
+  if (s.mode === 'clip') return 'Copied';
+  return s.dest === 'clipboard' ? 'On the clipboard' : 'On the desktop';
 }
 
 // ---------------------------------------------------------------------------------------- replies

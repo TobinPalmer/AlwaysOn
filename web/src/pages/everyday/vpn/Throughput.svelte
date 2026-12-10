@@ -1,7 +1,9 @@
-<!-- Live up/down throughput while connected: two compact readouts with sparklines (system topic net rates). -->
+<!-- Live up/down throughput while connected: two compact readouts with sparklines. The system topic only reports
+     whole-PC rates (no per-adapter split), so it's labelled as the PC's traffic, not the tunnel's. -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Sparkline from '$lib/ui/Sparkline.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { fmtMbps } from '../vpn';
 
   interface Props {
@@ -12,7 +14,7 @@
   const last = (a: number[]) => a[a.length - 1] ?? 0;
 </script>
 
-<div class="tp" role="group" aria-label="Live throughput">
+<div class="tp" role="group" aria-label="This PC’s live network traffic">
   {#each [{ k: 'down', label: 'Download', icon: 'arrow-down', data: down, color: 'var(--good)' }, { k: 'up', label: 'Upload', icon: 'arrow-up', data: up, color: 'var(--accent)' }] as s (s.k)}
     <div class="col">
       <div class="lbl">
@@ -20,11 +22,7 @@
         <span>{s.label}</span>
       </div>
       <div class="val" aria-live="off">
-        {#if s.data.length}
-          <b>{fmtMbps(last(s.data))}</b><small>Mbps</small>
-        {:else}
-          <b class="dim">–</b><small>Mbps</small>
-        {/if}
+        <b class:dim={!s.data.length}><NumberRoll value={s.data.length ? last(s.data) : null} format={fmtMbps} label={s.label} /></b><small>Mbps</small>
       </div>
       <div class="spark">
         {#if s.data.length > 1}
@@ -35,6 +33,7 @@
       </div>
     </div>
   {/each}
+  <p class="cap">All of this PC’s traffic, tunnel or not</p>
 </div>
 
 <style>
@@ -91,11 +90,16 @@
   .val small {
     font-size: var(--fs-footnote);
     color: var(--label-2);
-    font-weight: var(--w-medium);
   }
   .spark {
     height: 30px;
     margin-top: 4px;
+  }
+  .cap {
+    grid-column: 1 / -1;
+    margin: calc(var(--sp-2) * -1) 0 0;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
   }
   .flat {
     display: block;

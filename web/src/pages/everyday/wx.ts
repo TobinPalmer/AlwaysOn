@@ -1,11 +1,16 @@
-// Weather helpers: WMO code → visual kind, sky palettes, time parsing for Open-Meteo local ISO strings,
+// Weather helpers: WMO code → visual kind, sky palettes, time handling for Open-Meteo local ISO strings,
 // plus the extra (not-yet-in-lib/types) payload fields the Weather page understands.
+//
+// Time zones: Open-Meteo returns wall-clock strings in the *place's* zone ("2026-12-09T07:14", no offset).
+// The page works in "wall ms" — those strings parsed as if they were UTC — and formats them with
+// timeZone 'UTC', so a Sydney forecast reads in Sydney time on a phone in London. Real epochs (alert
+// onset/ends, Date.now()) convert with toWall()/fromWall() using the topic's IANA `timezone`.
 import type { WeatherTopic } from '$lib/types/extras';
 
 export type Sky = 'clear' | 'mostly-clear' | 'partly' | 'cloudy' | 'fog' | 'drizzle' | 'rain' | 'storm' | 'snow';
 
 // ------------------------------------------------------------------ payload extensions (backend gap)
-/** Official warning for the location (`WeatherTopic.alerts`, newest/most severe first). */
+/** Official warning for the location (`WeatherTopic.alerts`, newest/most severe first). Times are epoch ms. */
 export interface WeatherAlert {
   id: string;
   event: string; // "Severe Thunderstorm Warning"
@@ -23,7 +28,12 @@ export interface WeatherMinute {
   time: string;
   precip_rate: number;
 }
-export type WeatherX = WeatherTopic & { alerts?: WeatherAlert[]; minutely?: WeatherMinute[] | null };
+/** Past hours of observed temperature (`WeatherTopic.past_hourly`, Open-Meteo `past_hours=24`). */
+export interface WeatherPastHour {
+  time: string;
+  temp: number;
+}
+export type WeatherX = WeatherTopic & { alerts?: WeatherAlert[]; minutely?: WeatherMinute[] | null; past_hourly?: WeatherPastHour[] | null };
 
 /** A place the user saved (or the phone's own fix). Lives on the phone (localStorage). */
 export interface Place {
@@ -51,53 +61,126 @@ export function skyOf(code: number | null | undefined): Sky {
   if (c >= 95) return 'storm';
   return 'cloudy';
 }
+export const isSnow = (code: number | null | undefined) => skyOf(code) === 'snow';
 
-/** Two-stop sky gradient for the hero (top, bottom). Scene art, so raw colours are intentional. */
-export function skyGradient(sky: Sky, day: boolean): [string, string] {
+/**
+ * Scene palette for the hero. This is scene art (the sky is the same in light and dark theme), so the raw
+ * colours live here as data and reach the page as CSS variables (--sky-top/--sky-bot/--sky-ink/...).
+ * Light daytime skies are tuned so white text clears 4.5:1 with the scene's scrim; the palest skies
+ * (fog, snow) switch to dark ink instead.
+ */
+export interface SkyPalette {
+  top: string;
+  bot: string;
+  /** hero text colour */
+  ink: string;
+  /** radial scrim behind the centred text */
+  scrim: string;
+  /** pill behind the footnote line (feels-like · wind), always ≥ 4.5:1 with `ink` */
+  veil: string;
+  /** bottom shade strength (0..1) */
+  shade: number;
+}
+const WHITE = '#ffffff';
+const INK_DARK = '#18212c';
+const VEIL_DARK = 'rgba(6, 16, 32, 0.34)';
+const VEIL_LIGHT = 'rgba(255, 255, 255, 0.5)';
+const SCRIM_DARK = 'rgba(8, 18, 38, 0.24)';
+const SCRIM_LIGHT = 'rgba(255, 255, 255, 0.3)';
+export function skyPalette(sky: Sky, day: boolean): SkyPalette {
+  const lightInk = (top: string, bot: string): SkyPalette => ({ top, bot, ink: INK_DARK, scrim: SCRIM_LIGHT, veil: VEIL_LIGHT, shade: 0 });
+  const p = (top: string, bot: string, shade = 0.22): SkyPalette => ({ top, bot, ink: WHITE, scrim: SCRIM_DARK, veil: VEIL_DARK, shade });
   if (!day) {
-    if (sky === 'clear' || sky === 'mostly-clear') return ['#0b1630', '#26375e'];
-    if (sky === 'partly') return ['#111a2e', '#2f3b55'];
-    if (sky === 'storm') return ['#0d0f17', '#262a38'];
-    return ['#161b26', '#323a4a'];
+    if (sky === 'clear' || sky === 'mostly-clear') return p('#0b1630', '#26375e', 0.12);
+    if (sky === 'partly') return p('#111a2e', '#2f3b55', 0.12);
+    if (sky === 'storm') return p('#0d0f17', '#262a38', 0.12);
+    return p('#161b26', '#323a4a', 0.12);
   }
   switch (sky) {
     case 'clear':
-      return ['#2f7fd8', '#7bb9ec'];
+      return p('#2464b8', '#4f8fd0', 0.3);
     case 'mostly-clear':
-      return ['#3a86d6', '#8cc0ea'];
+      return p('#2a69b8', '#5b93cc', 0.3);
     case 'partly':
-      return ['#4a83c4', '#9cbfe0'];
+      return p('#3a6fae', '#6f9bc8', 0.3);
     case 'cloudy':
-      return ['#5d7088', '#9aa8b8'];
+      return p('#526479', '#7f8ea0', 0.26);
     case 'fog':
-      return ['#7b8794', '#b9c1c9'];
+      return lightInk('#a4adb7', '#c9d0d7');
     case 'drizzle':
     case 'rain':
-      return ['#435669', '#7d8d9e'];
+      return p('#3d4f62', '#6d7d8e', 0.26);
     case 'storm':
-      return ['#2b3340', '#5a6474'];
+      return p('#2b3340', '#525c6c', 0.2);
     case 'snow':
-      return ['#7f93ad', '#c7d3e1'];
+      return lightInk('#a9b8cb', '#d3dde8');
   }
+}
+/** Two-stop sky gradient (top, bottom). */
+export function skyGradient(sky: Sky, day: boolean): [string, string] {
+  const p = skyPalette(sky, day);
+  return [p.top, p.bot];
 }
 
 // ------------------------------------------------------------------ time & formatting
-/** Open-Meteo returns local wall-clock ISO without offset ("2026-12-09T07:14"); parse as local. */
-export function localMs(s: string | null | undefined): number | null {
+/** Open-Meteo wall-clock ISO ("2026-12-09T07:14" / "2026-12-09") → wall ms (parsed as UTC). */
+export function wallMs(s: string | null | undefined): number | null {
   if (!s) return null;
-  if (/^\d{2}:\d{2}$/.test(s)) {
-    const d = new Date();
-    const [h, m] = s.split(':').map(Number);
-    d.setHours(h, m, 0, 0);
-    return d.getTime();
-  }
-  const t = new Date(s.length === 10 ? s + 'T00:00' : s).getTime();
+  const t = Date.parse((s.length === 10 ? s + 'T00:00' : s.slice(0, 16)) + ':00Z');
   return Number.isFinite(t) ? t : null;
 }
 
-export const hourLabel = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric' }).replace(/\s?([AP])M/i, (_m, a: string) => a.toUpperCase() + 'M');
-export const shortTime = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?([AP])M/i, (_m, a: string) => ' ' + a.toUpperCase() + 'M');
-export const weekday = (ms: number, style: 'short' | 'long' = 'short') => new Date(ms).toLocaleDateString([], { weekday: style });
+const dtf = new Map<string, Intl.DateTimeFormat>();
+/** Offset of `tz` from UTC at `epoch` (ms). Falls back to the phone's own offset for unknown zones. */
+export function tzOffsetMs(tz: string | null | undefined, epoch: number): number {
+  if (!tz) return -new Date(epoch).getTimezoneOffset() * 60e3;
+  try {
+    let f = dtf.get(tz);
+    if (!f) {
+      f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+      dtf.set(tz, f);
+    }
+    const v: Record<string, number> = {};
+    for (const x of f.formatToParts(epoch)) if (x.type !== 'literal') v[x.type] = Number(x.value);
+    const asUtc = Date.UTC(v.year, v.month - 1, v.day, v.hour % 24, v.minute, v.second);
+    return asUtc - Math.floor(epoch / 1000) * 1000;
+  } catch {
+    return -new Date(epoch).getTimezoneOffset() * 60e3;
+  }
+}
+/** Real epoch → wall ms in `tz`. */
+export const toWall = (epoch: number, tz: string | null | undefined) => epoch + tzOffsetMs(tz, epoch);
+/** Wall ms in `tz` → real epoch. */
+export function fromWall(wall: number, tz: string | null | undefined): number {
+  const guess = wall - tzOffsetMs(tz, wall);
+  return wall - tzOffsetMs(tz, guess);
+}
+/** True when `tz` currently differs from the phone's own zone. */
+export function tzDiffers(tz: string | null | undefined): boolean {
+  if (!tz) return false;
+  const now = Date.now();
+  return tzOffsetMs(tz, now) !== -new Date(now).getTimezoneOffset() * 60e3;
+}
+
+const ampm = (s: string, sep: string) => s.replace(/\s?([AP])\.?M\.?/i, (_m, a: string) => sep + a.toUpperCase() + 'M');
+/** All formatters take wall ms (tz 'UTC', the default) or a real epoch plus the place's zone. */
+export const hourLabel = (ms: number, tz = 'UTC') => ampm(new Date(ms).toLocaleTimeString([], { hour: 'numeric', timeZone: tz }), '');
+export const shortTime = (ms: number, tz = 'UTC') => ampm(new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: tz }), '\u00a0');
+export const weekday = (ms: number, style: 'short' | 'long' = 'short', tz = 'UTC') => new Date(ms).toLocaleDateString([], { weekday: style, timeZone: tz });
+export const monthDay = (ms: number, tz = 'UTC') => new Date(ms).toLocaleDateString([], { month: 'long', day: 'numeric', timeZone: tz });
+/** "YYYY-MM-DD" of a wall-ms instant. */
+export const dayKey = (wall: number) => new Date(wall).toISOString().slice(0, 10);
+/** "YYYY-MM-DD" of a real epoch in `tz`. */
+export const dayKeyIn = (epoch: number, tz: string | null | undefined) => dayKey(toWall(epoch, tz));
+/** Hour of day (0–23) of a wall-ms instant. */
+export const wallHour = (wall: number) => new Date(wall).getUTCHours();
+/** Weekday index (0 = Sunday) of a wall-ms instant. */
+export const wallDay = (wall: number) => new Date(wall).getUTCDay();
+/** "01:00" → "1 AM" (no zone: a clock time on the PC) */
+export function clockLabel(hm: string): string {
+  const [h, m] = hm.split(':').map(Number);
+  return shortTime(Date.UTC(2000, 0, 1, h, m || 0)).replace(/:00(?=\u00a0)/, '');
+}
 
 export function compass(deg: number): string {
   return ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'][Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];

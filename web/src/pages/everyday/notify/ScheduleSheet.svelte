@@ -1,41 +1,74 @@
 <!--
-  "Send later" sheet: quick times (In 15 Minutes, In 1 Hour, Tonight 9 PM, Tomorrow 8 AM) or a
-  custom day + time, with a summary of what will arrive. The agent holds the job (`/notify/schedule`)
-  so it fires even when this phone is off.
+  "Send later" sheet: quick times (In 15 Minutes, In 1 Hour, Tonight, Tomorrow Morning) or your own
+  time — typed the way you'd say it ("at 9", "friday 7pm", "every weekday at 8") or picked — with an
+  optional repeat. The agent holds the job (`/notify/schedule`) so it fires even when this phone is
+  off. Opened empty (deep link, "Remind at…" chip) it asks for the message too; opened on a scheduled
+  item it edits it (Save · Send Now · Delete).
 -->
 <script lang="ts">
-  import { haptic } from '$lib/core/haptics';
-  import { pressable } from '$lib/core/motion';
+  import { untrack } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import type { IconName } from '$lib/ui/icons';
+  import { REPEATS, alignRepeat, fmtTime, fmtWhen, parseWhen, repeatLabel, type Repeat } from './when';
 
   interface Props {
     open: boolean;
-    /** what will be sent, e.g. "Notification · Dinner’s ready" */
+    /** what will be sent, e.g. "Notification · Dinner’s ready" (shown when the message isn't editable here) */
     summary: string;
     tone: string;
     pcName: string;
-    onconfirm: (at: number) => Promise<void> | void;
+    /** the message; editable in the sheet when it opens empty or when editing */
+    text?: string;
+    /** placeholder for the message field */
+    placeholder?: string;
+    /** attention alerts are loud: confirm with a hold */
+    hold?: boolean;
+    /** offer Once / Daily / Weekdays / Weekly */
+    repeatable?: boolean;
+    /** open on this time (natural-language chip, editing) */
+    initial?: { at: number; repeat?: Repeat } | null;
+    /** editing an existing scheduled send */
+    editing?: boolean;
+    onconfirm: (at: number, repeat: Repeat) => Promise<void> | void;
+    onsendnow?: () => Promise<void> | void;
+    ondelete?: () => Promise<void> | void;
   }
-  let { open = $bindable(false), summary, tone, pcName, onconfirm }: Props = $props();
+  let {
+    open = $bindable(false),
+    summary,
+    tone,
+    pcName,
+    text = $bindable(''),
+    placeholder = 'Message',
+    hold = false,
+    repeatable = false,
+    initial = null,
+    editing = false,
+    onconfirm,
+    onsendnow,
+    ondelete,
+  }: Props = $props();
 
+  const MIN = 60_000;
   const at = (base: Date, h: number, m = 0, addDays = 0) => {
     const d = new Date(base);
     d.setDate(d.getDate() + addDays);
     d.setHours(h, m, 0, 0);
     return d.getTime();
   };
-  const fmtTime = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  const fmtWhen = (t: number) => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dateVal = (t: number) => {
     const d = new Date(t);
-    const today = new Date();
-    const tm = new Date(today);
-    tm.setDate(tm.getDate() + 1);
-    const day = d.toDateString() === today.toDateString() ? 'Today' : d.toDateString() === tm.toDateString() ? 'Tomorrow' : d.toLocaleDateString([], { weekday: 'long' });
-    return `${day} at ${fmtTime(t)}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  };
+  const timeVal = (t: number) => {
+    const d = new Date(t);
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
   interface Preset {
@@ -45,99 +78,193 @@
     at: number;
   }
   let now = $state(Date.now());
-  $effect(() => {
-    if (open) now = Date.now();
-  });
   const presets = $derived.by<Preset[]>(() => {
     const n = new Date(now);
     const tonight = at(n, 21);
     const out: Preset[] = [
-      { id: '15m', label: 'In 15 Minutes', icon: 'clock', at: Math.ceil((now + 15 * 60_000) / 60_000) * 60_000 },
-      { id: '1h', label: 'In 1 Hour', icon: 'clock', at: Math.ceil((now + 60 * 60_000) / 60_000) * 60_000 },
+      { id: '15m', label: 'In 15 Minutes', icon: 'clock', at: Math.ceil((now + 15 * MIN) / MIN) * MIN },
+      { id: '1h', label: 'In 1 Hour', icon: 'clock', at: Math.ceil((now + 60 * MIN) / MIN) * MIN },
     ];
-    if (tonight - now > 30 * 60_000) out.push({ id: 'tonight', label: 'Tonight', icon: 'moon' as IconName, at: tonight });
+    if (tonight - now > 30 * MIN) out.push({ id: 'tonight', label: 'Tonight', icon: 'moon' as IconName, at: tonight });
     out.push({ id: 'morning', label: 'Tomorrow Morning', icon: 'sun', at: at(n, 8, 0, 1) });
     return out;
   });
 
   let pick = $state<string>('tonight');
-  let day = $state<'today' | 'tomorrow'>('today');
+  let date = $state('');
   let time = $state('21:00');
+  let said = $state('');
+  let repeat = $state<Repeat>('none');
   let busy = $state(false);
+  /** the message is asked for here (opened empty, or editing) */
+  let asks = $state(false);
+
+  // fresh state each time it opens
+  $effect(() => {
+    if (!open) return;
+    untrack(() => {
+      now = Date.now();
+      asks = editing || !text.trim();
+      said = '';
+      const init = initial;
+      repeat = init?.repeat ?? 'none';
+      const t = init?.at ?? at(new Date(now), 21);
+      date = dateVal(t);
+      time = timeVal(t);
+      if (init) pick = 'custom';
+      else if (!presets.some((p) => p.id === pick) || pick === 'custom') pick = presets.some((p) => p.id === 'tonight') ? 'tonight' : presets[presets.length - 1].id;
+    });
+  });
+
+  const parsed = $derived(said.trim() ? parseWhen(said, now) : null);
+  function applySaid() {
+    if (!parsed) return;
+    date = dateVal(parsed.at);
+    time = timeVal(parsed.at);
+    if (parsed.repeat !== 'none') repeat = parsed.repeat;
+  }
 
   const custom = $derived.by(() => {
+    const [y, mo, d] = date.split('-').map(Number);
     const [h, m] = time.split(':').map(Number);
-    if (!Number.isFinite(h)) return null;
-    return at(new Date(now), h, m || 0, day === 'tomorrow' ? 1 : 0);
+    if (![y, mo, d, h].every(Number.isFinite)) return null;
+    return new Date(y, mo - 1, d, h, m || 0, 0, 0).getTime();
   });
-  const chosen = $derived(pick === 'custom' ? custom : (presets.find((p) => p.id === pick) ?? presets[0])?.at ?? null);
+  const chosen = $derived.by(() => {
+    const t = pick === 'custom' ? custom : (presets.find((p) => p.id === pick) ?? presets[0])?.at ?? null;
+    return t === null ? null : alignRepeat(t, repeat);
+  });
   const past = $derived(chosen !== null && chosen <= now + 30_000);
-
-  $effect(() => {
-    if (open && pick !== 'custom' && !presets.some((p) => p.id === pick)) pick = presets[presets.length - 1].id;
-  });
+  const empty = $derived(!text.trim());
+  const ready = $derived(chosen !== null && !past && !empty);
+  const when = $derived(chosen !== null ? fmtWhen(chosen, now).replace(/^Today at/, 'at') : '');
+  const label = $derived(
+    editing ? 'Save Changes' : chosen === null ? 'Schedule' : repeat !== 'none' ? `Send ${repeatLabel(repeat, chosen).replace(/^Every/, 'every')} at ${fmtTime(chosen)}` : `Send ${when}`,
+  );
 
   async function confirm() {
-    if (chosen === null || past || busy) return;
+    if (!ready || chosen === null || busy) return;
     busy = true;
     try {
-      await onconfirm(chosen);
+      await onconfirm(chosen, repeat);
       open = false;
     } finally {
       busy = false;
     }
   }
+
+  async function sendNow() {
+    if (busy || empty) return;
+    busy = true;
+    try {
+      await onsendnow?.();
+      open = false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function del() {
+    if (busy) return;
+    busy = true;
+    try {
+      await ondelete?.();
+      open = false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  const ids = $derived([...presets.map((p) => p.id), 'custom']);
+  function onKey(e: KeyboardEvent) {
+    const d = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+    if (!d || (e.target as HTMLElement).closest('.cust')) return;
+    e.preventDefault();
+    const i = Math.max(0, ids.indexOf(pick));
+    pick = ids[(i + d + ids.length) % ids.length];
+    const box = e.currentTarget as HTMLElement;
+    queueMicrotask(() => box.querySelector<HTMLElement>(`[data-id="${pick}"]`)?.focus());
+  }
 </script>
 
-<Sheet bind:open title="Send Later" subtitle={`Your PC sends it — this phone can be off`} detents={['auto']}>
+<Sheet bind:open title={editing ? 'Edit Scheduled' : 'Send Later'} subtitle="Your PC sends it — this phone can be off" detents={['auto']}>
   <div class="sch">
-    <div class="what surface" style="--tone:{tone}">
-      <span class="wic" aria-hidden="true"><Icon name="clock" size={16} stroke={2.2} /></span>
-      <span class="wtx">{summary}</span>
-    </div>
+    {#if asks}
+      <label class="msg surface" style="--tone:{tone}">
+        <span class="wic" aria-hidden="true"><Icon name="text" size={16} stroke={2.2} /></span>
+        <span class="sr">Message</span>
+        <input class="min" bind:value={text} {placeholder} enterkeyhint="done" autocomplete="off" />
+      </label>
+    {:else}
+      <div class="what surface" style="--tone:{tone}">
+        <span class="wic" aria-hidden="true"><Icon name="clock" size={16} stroke={2.2} /></span>
+        <span class="wtx">{summary}</span>
+      </div>
+    {/if}
 
-    <div class="opts surface" role="radiogroup" aria-label="When">
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div class="opts surface" role="listbox" aria-label="When" tabindex="-1" onkeydown={onKey}>
       {#each presets as p (p.id)}
-        <button type="button" class="opt" role="radio" aria-checked={pick === p.id} use:pressable onclick={() => ((pick = p.id), haptic('select'))}>
-          <span class="oic" aria-hidden="true"><Icon name={p.icon} size={18} stroke={2} /></span>
-          <span class="olb">{p.label}</span>
-          <span class="otm">{fmtTime(p.at)}</span>
-          <span class="ock" aria-hidden="true">{#if pick === p.id}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
-        </button>
+        <Pressable class="opt" role="option" selected={pick === p.id} haptic={pick === p.id ? false : 'select'} feedback="highlight" onclick={() => (pick = p.id)}>
+          <span class="row" data-id={p.id}>
+            <span class="oic" aria-hidden="true"><Icon name={p.icon} size={18} stroke={2} /></span>
+            <span class="olb">{p.label}</span>
+            <span class="otm">{fmtTime(p.at)}</span>
+            <span class="ock" aria-hidden="true">{#if pick === p.id}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
+          </span>
+        </Pressable>
       {/each}
-      <button type="button" class="opt" role="radio" aria-checked={pick === 'custom'} use:pressable onclick={() => ((pick = 'custom'), haptic('select'))}>
-        <span class="oic" aria-hidden="true"><Icon name="calendar" size={18} stroke={2} /></span>
-        <span class="olb">Pick a Time</span>
-        <span class="otm"></span>
-        <span class="ock" aria-hidden="true">{#if pick === 'custom'}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
-      </button>
+      <Pressable class="opt" role="option" selected={pick === 'custom'} haptic={pick === 'custom' ? false : 'select'} feedback="highlight" onclick={() => (pick = 'custom')}>
+        <span class="row" data-id="custom">
+          <span class="oic" aria-hidden="true"><Icon name="calendar" size={18} stroke={2} /></span>
+          <span class="olb">Pick a Time</span>
+          <span class="otm">{pick === 'custom' && custom !== null ? fmtWhen(custom, now) : ''}</span>
+          <span class="ock" aria-hidden="true">{#if pick === 'custom'}<Icon name="check" size={17} stroke={2.6} />{/if}</span>
+        </span>
+      </Pressable>
       {#if pick === 'custom'}
         <div class="cust">
-          <div class="cseg">
-            <Segmented
-              size="sm"
-              label="Day"
-              value={day}
-              options={[
-                { value: 'today', label: 'Today' },
-                { value: 'tomorrow', label: 'Tomorrow' },
-              ]}
-              onchange={(v) => (day = v as 'today' | 'tomorrow')}
-            />
+          <form class="say" onsubmit={(e) => (e.preventDefault(), applySaid())}>
+            <input class="cin" bind:value={said} oninput={applySaid} placeholder="Type it: “at 9”, “Friday 7pm”" aria-label="When, in your words" enterkeyhint="done" autocomplete="off" />
+          </form>
+          {#if said.trim()}
+            <p class="parsed t-footnote" class:miss={!parsed}>
+              {parsed ? `${fmtWhen(parsed.at, now)}${parsed.repeat !== 'none' ? ` · ${repeatLabel(parsed.repeat, parsed.at)}` : ''}` : 'Try “in 20 min”, “at 9”, “tomorrow 7:30am”'}
+            </p>
+          {/if}
+          <div class="pick">
+            <input class="cin" type="date" bind:value={date} min={dateVal(now)} aria-label="Day" />
+            <input class="cin" type="time" bind:value={time} aria-label="Time" />
           </div>
-          <input class="ctime" type="time" bind:value={time} aria-label="Time" />
         </div>
       {/if}
     </div>
 
-    {#if past}
-      <p class="warn t-footnote">That time has already passed — pick a later one.</p>
+    {#if repeatable}
+      <div class="rep">
+        <span class="rlb t-footnote">Repeat</span>
+        <Segmented size="sm" label="Repeat" value={repeat} options={REPEATS} onchange={(v) => (repeat = v as Repeat)} />
+      </div>
     {/if}
 
-    <Button full size="lg" icon="clock" loading={busy} disabled={chosen === null || past} onclick={confirm}>
-      {chosen !== null ? `Send ${fmtWhen(chosen).replace(/^Today at/, 'at')}` : 'Schedule'}
-    </Button>
-    <p class="foot t-footnote">Arrives on {pcName} even if this phone is off. Cancel any time from Scheduled.</p>
+    {#if past}
+      <p class="warn t-footnote" role="alert">That time has already passed — pick a later one.</p>
+    {:else if empty}
+      <p class="hint t-footnote">Type a message to schedule it.</p>
+    {/if}
+
+    {#if hold && !editing}
+      <HoldButton full tone="warn" icon="clock" label={label} holdingLabel="Keep holding…" disabled={!ready} busy={busy} onconfirm={confirm} />
+    {:else}
+      <Button full size="lg" icon={editing ? 'check' : 'clock'} loading={busy} disabled={!ready} class="go" onclick={confirm}>{label}</Button>
+    {/if}
+    {#if editing}
+      <div class="edits">
+        <Button variant="gray" icon="send" disabled={busy || empty} onclick={sendNow}>Send Now</Button>
+        <Button variant="destructive" icon="trash" disabled={busy} onclick={del}>Delete</Button>
+      </div>
+    {/if}
+    <p class="foot t-footnote">Arrives on {pcName} even if this phone is off. {editing ? '' : 'Change or cancel it any time from Scheduled.'}</p>
   </div>
 </Sheet>
 
@@ -148,12 +275,39 @@
     gap: var(--sp-3);
     padding-bottom: var(--sp-2);
   }
-  .what {
+  .what,
+  .msg {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 12px var(--card-pad);
     border-radius: var(--r-card);
+  }
+  .msg {
+    padding-block: 6px;
+  }
+  .msg:has(.min:focus-visible) {
+    box-shadow: 0 0 0 2px var(--focus);
+  }
+  .min {
+    flex: 1;
+    min-width: 0;
+    min-height: 44px;
+    border: 0;
+    outline: 0;
+    background: none;
+    color: var(--label);
+    font: inherit;
+  }
+  .min::placeholder {
+    color: var(--label-3);
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .wic {
     display: grid;
@@ -176,27 +330,23 @@
     border-radius: var(--r-card);
     overflow: hidden;
   }
-  .opt {
+  .opts :global(.opt) {
     position: relative;
+  }
+  .opts :global(.opt:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+    border-radius: var(--r-card);
+  }
+  .row {
     display: flex;
     align-items: center;
     gap: 12px;
-    width: 100%;
     min-height: 50px;
     padding: 0 var(--card-pad);
-    border: 0;
-    background: transparent;
     color: var(--label);
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition: background-color var(--dur-ui) var(--ease-out);
   }
-  .opt:global([data-pressed]) {
-    background: var(--fill-3);
-  }
-  .opt + .opt::before {
+  .opts :global(.opt + .opt)::before {
     content: '';
     position: absolute;
     top: 0;
@@ -217,6 +367,7 @@
   .otm {
     color: var(--label-2);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .ock {
     width: 18px;
@@ -226,17 +377,24 @@
   }
   .cust {
     display: flex;
-    align-items: center;
-    gap: var(--sp-3);
+    flex-direction: column;
+    gap: var(--sp-2);
     padding: 4px var(--card-pad) 12px calc(var(--card-pad) + 30px);
   }
-  .cseg {
+  .say {
+    display: contents;
+  }
+  .pick {
+    display: flex;
+    gap: var(--sp-2);
+  }
+  .pick .cin {
     flex: 1;
     min-width: 0;
   }
-  .ctime {
-    min-height: 36px;
-    padding: 0 10px;
+  .cin {
+    min-height: 44px;
+    padding: 0 12px;
     border: 0;
     border-radius: var(--r-sm);
     background: var(--fill);
@@ -245,13 +403,55 @@
     font-variant-numeric: tabular-nums;
     color-scheme: light dark;
   }
+  .cin::placeholder {
+    color: var(--label-3);
+  }
+  .cin:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .parsed {
+    margin: 0;
+    color: var(--accent);
+  }
+  .parsed.miss {
+    color: var(--label-2);
+  }
+  .rep {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 0 var(--sp-2);
+  }
+  .rlb {
+    color: var(--label-2);
+  }
+  .rep :global(> :last-child) {
+    flex: 1;
+    min-width: 0;
+  }
+  .edits {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-2);
+  }
+  .sch :global(.go.off.disabled) {
+    opacity: 1;
+    background: var(--fill-2);
+    color: var(--label-2);
+  }
   .warn {
     margin: 0 var(--sp-2);
     color: var(--bad);
   }
+  .hint {
+    margin: 0 var(--sp-2);
+    color: var(--label-2);
+    text-align: center;
+  }
   .foot {
     margin: 0 var(--sp-2);
-    color: var(--label-3);
+    color: var(--label-2);
     text-align: center;
   }
 </style>

@@ -14,6 +14,10 @@ export interface PkgX extends PackageUpdate {
   /** vendor-flagged security fix */
   security?: boolean;
   size_bytes?: number;
+  /** why this one is risky, in plain words ("Global npm packages may need reinstalling") */
+  risk?: string;
+  /** a driver the agent can roll back to the previous version */
+  rollback?: boolean;
 }
 
 export type MgrKind = 'apps' | 'system' | 'driver' | 'firmware' | 'miner' | 'dev';
@@ -53,6 +57,35 @@ export interface Maintenance {
   /** how many updates the window would install with this scope */
   count?: number;
   last_run?: { ts: number; ok: boolean; summary: string } | null;
+  /** auto-update policy for the window (on top of `scope`) */
+  policy?: Policy;
+  /** don't start while a game is in the foreground */
+  skip_gaming?: boolean;
+  /** don't start while the miner is running (instead of pausing it) */
+  skip_mining?: boolean;
+  /** push a notification to the phone when the window finishes */
+  notify_done?: boolean;
+}
+export interface RestorePoint {
+  supported: boolean;
+  last_ms: number | null;
+}
+export interface DiskInfo {
+  /** free bytes on the system drive */
+  free_bytes: number;
+  /** drive label, e.g. "C:" */
+  drive: string;
+}
+export interface InstalledApp {
+  id: string;
+  name: string;
+  version: string;
+  source?: string | null;
+}
+export interface VersionEntry {
+  version: string;
+  installed_ms: number;
+  current?: boolean;
 }
 export interface RestartRequired {
   since_ms: number;
@@ -65,6 +98,44 @@ export interface TopicX extends PackagesTopic {
   policy?: Policy;
   ignored?: Ignored[];
   maintenance?: Maintenance | null;
+  restore_point?: RestorePoint | null;
+  disk?: DiskInfo | null;
+  /** Windows Update paused until (epoch ms) */
+  winupdate_paused_until_ms?: number | null;
+}
+
+// ------------------------------------------------------------------------------------ versions
+const SEG = /([.\-+~:])/;
+/**
+ * The part of an update a person needs to see. Short versions read in full ("1.2 → 1.3"); long ones keep
+ * only the segment that changed plus one before it ("…7499.41 → …7499.69") so the difference is never the
+ * part an ellipsis eats.
+ */
+export function verChange(cur: string, lat: string, max = 20): { from: string; to: string; cut: boolean } {
+  if (cur.length + lat.length <= max) return { from: cur, to: lat, cut: false };
+  const a = cur.split(SEG);
+  const b = lat.split(SEG);
+  let k = 0;
+  while (k < a.length && k < b.length && a[k] === b[k]) k++;
+  // keep one stable segment before the change for context (segments sit at even indexes)
+  let start = k - (k % 2);
+  if (start >= 2) start -= 2;
+  if (start === 0) return { from: cur, to: lat, cut: false };
+  return { from: '…' + a.slice(start).join(''), to: '…' + b.slice(start).join(''), cut: true };
+}
+/** KB number for a Windows Update entry (from the id or the title). */
+export function kbOf(u: PackageUpdate): string | null {
+  const m = /KB\d{6,8}/i.exec(u.id) ?? /KB\d{6,8}/i.exec(u.name) ?? /KB\d{6,8}/i.exec(u.detail ?? '');
+  return m ? m[0].toUpperCase() : null;
+}
+/** Plain-words risk for a held/later item: the agent's note when it has one, else a generic reason. */
+export function riskNote(m: MgrX, u: PkgX): string | null {
+  if (u.risk) return u.risk;
+  if (u.firmware) return 'A failed flash can stop the PC from starting. Install it by hand with the vendor tool.';
+  if (isMajor(u, m)) return `Major release: settings, plugins or scripts that depend on ${u.name} may change.`;
+  if (u.stops_miner) return 'Mining pauses for a few minutes while it installs.';
+  if (needsRestart(m, u)) return 'Finishes after a restart.';
+  return null;
 }
 
 // ------------------------------------------------------------------------------------ classification
@@ -191,3 +262,10 @@ export const hourLabel = (at: string) => {
   d.setHours(h, m || 0, 0, 0);
   return d.toLocaleTimeString([], { hour: 'numeric', minute: m ? '2-digit' : undefined });
 };
+
+export interface SwipeAction {
+  label: string;
+  icon: import('$lib/ui/icons').IconName;
+  tone: 'accent' | 'gray' | 'warn';
+  run: () => void;
+}

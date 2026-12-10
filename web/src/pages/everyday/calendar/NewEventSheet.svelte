@@ -14,7 +14,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { addDays, dayStart, meetingOf, t12 } from '../cal';
   import EventForm from './EventForm.svelte';
-  import { createEvent, deleteEvent, draftEvent, dur, inputOf, updateEvent, type DraftResult, type EventInput, type Seed, type Slot } from './model';
+  import { createEvent, deleteEvent, dur, inputOf, streamDraft, updateEvent, type DraftField, type DraftResult, type EventInput, type Seed, type Slot } from './model';
 
   interface Props {
     open: boolean;
@@ -35,6 +35,12 @@
   let saving = $state(false);
   let slot = $state<Slot | null>(null);
   let ctrl: AbortController | null = null;
+  /** fields of the draft as they stream in (shown while drafting) */
+  let live = $state<Partial<Record<DraftField, unknown>>>({});
+  const liveTitle = $derived(typeof live.title === 'string' && live.title ? live.title : null);
+  const liveStart = $derived(typeof live.start_ms === 'number' ? live.start_ms : null);
+  const liveEnd = $derived(typeof live.end_ms === 'number' ? live.end_ms : null);
+  const liveWhere = $derived(typeof live.location === 'string' && live.location ? live.location : null);
 
   const EXAMPLES = ['Dentist Tue 3pm', 'Lunch with Sam tomorrow 12:30 at Tartine', 'Call Mom Sunday 6pm for 30 min', 'Focus time Friday morning'];
   const color = (name: string) => calendars.find((c) => c.name === name)?.color ?? 'var(--accent)';
@@ -62,6 +68,9 @@
       const end = Math.min(seed.slot.end, seed.slot.start + 3600e3);
       input = { title: 'Hold', start_ms: seed.slot.start, end_ms: end, all_day: false, calendar: calendars[0]?.name ?? 'Calendar' };
       step = 'confirm';
+    } else if (seed.kind === 'at') {
+      input = { ...blank(), start_ms: seed.start, end_ms: seed.end };
+      step = 'form';
     } else {
       text = seed.text ?? '';
       step = 'ask';
@@ -85,10 +94,13 @@
     step = 'drafting';
     error = null;
     try {
-      const r = await draftEvent(q, my.signal);
+      // fields stream in as the parse fills them; the confirm card shows the finished draft
+      live = {};
+      const r = await streamDraft({ text: q }, (k, v) => (live = { ...live, [k]: v }), my.signal);
       if (my.signal.aborted) return;
       result = r;
-      input = { title: r.draft.title, start_ms: r.draft.start_ms, end_ms: r.draft.end_ms, all_day: r.draft.all_day, location: r.draft.location, url: r.draft.url, calendar: r.draft.calendar };
+      const x = r.draft;
+      input = { title: x.title, start_ms: x.start_ms, end_ms: x.end_ms, all_day: x.all_day, location: x.location, url: x.url, calendar: x.calendar, notes: x.notes, attendees: x.attendees, recurrence: x.recurrence, alert: x.alert };
       step = 'confirm';
       haptic('light');
     } catch (e) {
@@ -242,8 +254,16 @@
   {:else if step === 'drafting'}
     <section class="cc surface" aria-busy="true" aria-label="Drafting event">
       <p class="cc-eb drafting"><Icon name="sparkle" size={14} />Drafting “{text}”…</p>
-      <Skeleton w="70%" h={26} r="8px" delay={0} />
-      <div class="sk-rows"><Skeleton lines={3} h={15} delay={0} /></div>
+      {#if liveTitle}<h3 class="cc-t">{liveTitle}</h3>{:else}<Skeleton w="70%" h={26} r="8px" delay={0} />{/if}
+      {#if liveStart}
+        <ul class="cc-rows">
+          <li><span class="ic"><Icon name="calendar" size={17} /></span>{dateLong(liveStart)}</li>
+          <li class="num"><span class="ic"><Icon name="clock" size={17} /></span>{t12(liveStart)}{liveEnd ? ` – ${t12(liveEnd)}` : ''}</li>
+          {#if liveWhere}<li><span class="ic"><Icon name="location" size={17} /></span><span class="ell">{liveWhere}</span></li>{/if}
+        </ul>
+      {:else}
+        <div class="sk-rows"><Skeleton lines={3} h={15} delay={0} /></div>
+      {/if}
     </section>
     <Button full variant="gray" onclick={() => (ctrl?.abort(), (step = 'ask'))}>Cancel</Button>
   {:else if step === 'confirm'}

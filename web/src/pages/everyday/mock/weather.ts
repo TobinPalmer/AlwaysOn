@@ -3,12 +3,18 @@
 // The PC sits in Sydney in December: a hot, humid afternoon with a thunderstorm cell arriving
 // ~4 PM, then a two-day heatwave (39°/41°) before a cool change. Besides the real `GET /weather`
 // payload it also serves the fields/endpoints the page wants from the agent (backend gaps):
-//   WeatherTopic.alerts[] + .minutely[] ·  GET /weather?lat=&lon=&name=&source=  ·  GET /weather/geocode?q=
-// Debug: add `at=HH[:MM]` to the hash (e.g. `#/weather?at=22`) to simulate another time of day.
+//   WeatherTopic.alerts[] + .minutely[] + .past_hourly[]  ·  GET /weather?lat=&lon=&name=&source=  ·  GET /weather/geocode?q=
+//   GET /weather/history?hours=  ·  GET|PUT /weather/notify  ·  POST /apps/save-all  ·  POST /downloads/pause|resume
+// Every place reports wall-clock times in its own IANA zone (`timezone`), like Open-Meteo with `timezone=auto`.
+// Debug: add `at=HH[:MM]` to the hash (e.g. `#/weather?at=22`) to simulate another time of day (in the place's zone).
 import { publish, sleep, fail, type MockRoute, type MockExt } from '$lib/mock/ext';
-import { now, MIN, HOUR, DAY, hash, iso } from './util';
+import { S } from '$lib/mock/sim';
+import { now, MIN, HOUR, DAY, hash } from './util';
 import type { WeatherDay, WeatherHour } from '$lib/types/extras';
-import type { GeoResult, WeatherAlert, WeatherMinute, WeatherX } from '../wx';
+import { fromWall, toWall, type GeoResult, type WeatherAlert, type WeatherMinute, type WeatherPastHour, type WeatherX } from '../wx';
+
+/** wall ms → Open-Meteo style wall ISO ("2026-12-09T15:00") */
+const iso = (wall: number) => new Date(wall).toISOString().slice(0, 16);
 
 // WMO code → [condition, icon base]
 const W: Record<number, [string, string]> = {
@@ -62,20 +68,30 @@ const PLACES: (GeoResult & { climate: Climate })[] = [
   { name: 'Parramatta', admin: 'New South Wales', country: 'Australia', latitude: -33.82, longitude: 151.0, climate: { ...SYDNEY, offset: 2 } },
 ];
 
-/** Simulated "now": real clock, or `at=HH[:MM]` from the hash (debug screenshots of day/night). */
-function clock(): number {
+const TZ: Record<string, string> = {
+  Sydney: 'Australia/Sydney', 'Bondi Beach': 'Australia/Sydney', Parramatta: 'Australia/Sydney', Melbourne: 'Australia/Melbourne', Brisbane: 'Australia/Brisbane',
+  Perth: 'Australia/Perth', Adelaide: 'Australia/Adelaide', Hobart: 'Australia/Hobart', Darwin: 'Australia/Darwin', Auckland: 'Pacific/Auckland', Singapore: 'Asia/Singapore',
+  Tokyo: 'Asia/Tokyo', 'San Francisco': 'America/Los_Angeles', London: 'Europe/London', 'New York': 'America/New_York',
+};
+/** Rough zone for anywhere else (POSIX Etc/GMT signs are inverted). */
+const etc = (lon: number) => {
+  const h = Math.round(lon / 15);
+  return h === 0 ? 'Etc/GMT' : `Etc/GMT${h > 0 ? '-' : '+'}${Math.abs(h)}`;
+};
+
+/** Simulated "now" as wall ms in `tz`: real clock, or `at=HH[:MM]` from the hash (debug screenshots of day/night). */
+function clock(tz: string): number {
+  const wall = toWall(now(), tz);
   const m = typeof location !== 'undefined' ? location.hash.match(/[?&]at=(\d{1,2})(?:[:.](\d{2}))?/) : null;
-  if (!m) return now();
-  const d = new Date();
-  d.setHours(Number(m[1]) % 24, Number(m[2] ?? 0), 0, 0);
-  return d.getTime();
+  if (!m) return wall;
+  return Math.floor(wall / DAY) * DAY + (Number(m[1]) % 24) * HOUR + Number(m[2] ?? 0) * MIN;
 }
 
 let refreshes = 0;
 
-function build(cl: Climate, loc: { name: string; latitude: number; longitude: number; source: string }): WeatherX {
-  const T = clock();
-  const d0 = new Date(T).setHours(0, 0, 0, 0);
+function build(cl: Climate, loc: { name: string; latitude: number; longitude: number; source: string }, tz: string): WeatherX {
+  const T = clock(tz);
+  const d0 = Math.floor(T / DAY) * DAY;
   const off = cl.offset ?? 0;
   const D = (k: number) => cl.days[Math.max(0, Math.min(cl.days.length - 1, k))];
   const hNow = (T - d0) / HOUR;
@@ -169,27 +185,32 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
 
   const alerts: WeatherAlert[] = [];
   if (cl.storm && cl.offset == null) {
-    const wd = (k: number) => new Date(d0 + k * DAY + 12 * HOUR).toLocaleDateString([], { weekday: 'long' });
+    const wd = (k: number) => new Date(d0 + k * DAY + 12 * HOUR).toLocaleDateString([], { weekday: 'long', timeZone: 'UTC' });
     if (hNow >= 13 && hNow < 19.5)
       alerts.push({
         id: 'bom-nsw-ts-0412', event: 'Severe Thunderstorm Warning', severity: 'severe', headline: 'Damaging winds and heavy rain for Sydney this afternoon',
         description: 'Severe thunderstorms are likely to produce damaging winds and heavy rainfall that may lead to flash flooding over the next several hours. Locations which may be affected include Parramatta, Penrith, Liverpool and the Sydney CBD.',
         instruction: 'Unplug computers and appliances. Stay indoors and away from windows, and don’t walk or drive through flood water.',
-        onset_ms: d0 + 14.5 * HOUR, ends_ms: d0 + 19.5 * HOUR, sender: 'Bureau of Meteorology', url: 'https://www.bom.gov.au/nsw/warnings/',
+        onset_ms: fromWall(d0 + 14.5 * HOUR, tz), ends_ms: fromWall(d0 + 19.5 * HOUR, tz), sender: 'Bureau of Meteorology', url: 'https://www.bom.gov.au/nsw/warnings/',
       });
     alerts.push({
       id: 'bom-nsw-hw-0091', event: 'Severe Heatwave Warning', severity: 'severe', headline: `Severe heatwave ${wd(1)} to ${wd(3)} morning`,
       description: `Severe heatwave conditions are forecast for Sydney Metropolitan from ${wd(1)} into ${wd(3)} morning, with maximums of 39–41° and very warm nights around 26–27°. A gusty southerly change is expected ${wd(3)} afternoon.`,
       instruction: 'Keep cool and hydrated, avoid strenuous activity in the heat of the day, and check on people who may be vulnerable.',
-      onset_ms: d0 + DAY, ends_ms: d0 + 3 * DAY + 9 * HOUR, sender: 'Bureau of Meteorology', url: 'https://www.bom.gov.au/nsw/warnings/',
+      onset_ms: fromWall(d0 + DAY, tz), ends_ms: fromWall(d0 + 3 * DAY + 9 * HOUR, tz), sender: 'Bureau of Meteorology', url: 'https://www.bom.gov.au/nsw/warnings/',
     });
   }
+
+  const past_hourly: WeatherPastHour[] = Array.from({ length: 24 }, (_, i) => {
+    const h = h0 - 24 + i;
+    return { time: iso(d0 + h * HOUR), temp: Math.round(tempAt(h + 0.5)) };
+  });
 
   const aqi = cl.aqi + (hash(loc.name) % 7);
   return {
     location: { latitude: loc.latitude, longitude: loc.longitude, name: loc.name, source: loc.source, fetched_ms: now() - HOUR },
     units: { temp: '°C', wind: 'km/h', precip: 'mm', system: 'metric' },
-    timezone: 'Australia/Sydney',
+    timezone: tz,
     current: {
       time: iso(T), temp: curTemp, feels_like: curTemp + (curTemp >= 28 ? 3 : curTemp <= 8 ? -3 : -1), humidity: Math.round(cl.humidity + (rNow > 0 ? 26 : 0) + (isDay(hNow) ? 0 : 12)), precip: Math.round(rNow * 10) / 10,
       code: curCode, condition: curCond, icon: icon(curBase, isDay(hNow)), cloud_cover: curCode <= 1 ? 12 : curCode === 2 ? 46 : 92,
@@ -202,11 +223,12 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
     aqi: { us_aqi: aqi, category: aqi <= 50 ? 'Good' : 'Moderate', pm2_5: Math.round(aqi * 0.21 * 10) / 10, pm10: Math.round(aqi * 0.42), ozone: 38 + (hash(loc.name) % 20), no2: 11 },
     alerts,
     minutely,
+    past_hourly,
     updated_ms: now() - (refreshes ? 0 : 6 * MIN),
   };
 }
 
-const pcTopic = () => build(SYDNEY, { name: 'Sydney', latitude: -33.87, longitude: 151.21, source: 'ipwho.is' });
+const pcTopic = () => build(SYDNEY, { name: 'Sydney', latitude: -33.87, longitude: 151.21, source: 'ipwho.is' }, TZ.Sydney);
 
 const near = (a: { latitude: number; longitude: number }, lat: number, lon: number) => Math.hypot(a.latitude - lat, a.longitude - lon);
 function placeTopic(q: URLSearchParams): WeatherX {
@@ -216,8 +238,8 @@ function placeTopic(q: URLSearchParams): WeatherX {
   const name = q.get('name') ?? '';
   const source = q.get('source') ?? 'query';
   const best = [...PLACES].sort((a, b) => near(a, lat, lon) - near(b, lat, lon))[0];
-  if (best && near(best, lat, lon) < 0.6) return build(best.climate, { name: source === 'device' ? best.name : name || best.name, latitude: lat, longitude: lon, source });
-  if (near({ latitude: -33.87, longitude: 151.21 }, lat, lon) < 1) return build({ ...SYDNEY, offset: -1 }, { name: name || 'Sydney', latitude: lat, longitude: lon, source });
+  if (best && near(best, lat, lon) < 0.6) return build(best.climate, { name: source === 'device' ? best.name : name || best.name, latitude: lat, longitude: lon, source }, TZ[best.name] ?? etc(lon));
+  if (near({ latitude: -33.87, longitude: 151.21 }, lat, lon) < 1) return build({ ...SYDNEY, offset: -1 }, { name: name || 'Sydney', latitude: lat, longitude: lon, source }, TZ.Sydney);
   // somewhere else: a plausible temperate/tropical climate seeded by the coordinates
   const tropic = Math.abs(lat) < 23;
   const south = lat < 0;
@@ -228,7 +250,7 @@ function placeTopic(q: URLSearchParams): WeatherX {
     const max = base + ((s >> (i % 8)) % 5) - 2;
     return [code, max, max - (tropic ? 6 : 8), wet(code) ? 70 : 10, wet(code) ? 3.2 : 0, tropic ? 10 : south ? 9 : 2, 12 + ((s >> i) % 10)];
   });
-  return build(C(rows, { sunrise: south || tropic ? 5.9 : 7.3, sunset: south || tropic ? 19.6 : 16.6 }), { name: name || 'Current location', latitude: lat, longitude: lon, source });
+  return build(C(rows, { sunrise: south || tropic ? 5.9 : 7.3, sunset: south || tropic ? 19.6 : 16.6 }), { name: name || 'Current location', latitude: lat, longitude: lon, source }, TZ[name] ?? etc(lon));
 }
 
 const weatherRoutes: MockRoute[] = [

@@ -6,8 +6,10 @@
   interface Props {
     phase: 'on' | 'off' | 'connecting' | 'disconnecting';
     stale?: boolean;
+    /** off with nothing else protecting the PC: a warm "exposed" disc instead of a grey one */
+    exposed?: boolean;
   }
-  let { phase, stale = false }: Props = $props();
+  let { phase, stale = false, exposed = false }: Props = $props();
 
   let el = $state<HTMLDivElement>();
   let onscreen = $state(true);
@@ -27,11 +29,14 @@
   const busy = $derived(phase === 'connecting' || phase === 'disconnecting');
 </script>
 
-<div class="emb" class:paused={!onscreen || hidden} class:stale data-phase={phase} bind:this={el} aria-hidden="true">
+<div class="emb" class:paused={!onscreen || hidden} class:stale class:exposed data-phase={phase} bind:this={el} aria-hidden="true">
   <span class="halo"></span>
   <span class="spin"></span>
   <span class="discs" class:busy>
-    <span class="disc d-off"><Icon name="shield" size={46} stroke={1.6} /></span>
+    <span class="disc d-off">
+      <Icon name="shield" size={46} stroke={1.6} />
+      <span class="tick bang"><Icon name={exposed ? 'unlock' : 'minus'} size={16} stroke={2.6} /></span>
+    </span>
     <span class="disc d-busy"><Icon name="shield" size={46} stroke={1.6} /></span>
     <span class="disc d-on">
       <Icon name="shield" size={46} stroke={1.6} />
@@ -117,6 +122,13 @@
   .d-off {
     background: var(--fill-2);
     color: var(--label-3);
+  }
+  .exposed .d-off {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .bang {
+    padding-top: 3px;
   }
   .d-busy {
     background: var(--accent-softer);
