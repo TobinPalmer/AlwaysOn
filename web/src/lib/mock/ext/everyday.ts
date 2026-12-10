@@ -815,9 +815,26 @@ export const ask: Record<string, (b: Body) => string> = {
     return `**${name}** looks like a short text file. ${d?.text ? `It starts with “${d.text.slice(0, 80).trim()}…”.` : ''} Nothing in it needs your attention.`;
   },
   notify: (b) => {
-    const d = b.data as { text?: string; mode?: string } | null;
+    const d = b.data as { text?: string; mode?: string; style?: string } | null;
     const t = (d?.text ?? '').trim() || 'Dinner is ready';
-    if (d?.mode === 'speak') return `Hey! Quick heads-up: ${t.replace(/[.!]*$/, '')}. Come take a look when you get a sec.`;
+    const bare = t.replace(/[.!?\s]*$/, '');
+    if (d?.style === 'fix')
+      return t
+        .replace(/\bi\b/g, 'I')
+        .replace(/\b(teh|hte)\b/gi, 'the')
+        .replace(/\bdont\b/gi, 'don’t')
+        .replace(/\bim\b/gi, 'I’m')
+        .replace(/\bredy\b/gi, 'ready')
+        .replace(/\bpls\b/gi, 'please')
+        .replace(/\bur\b/gi, 'your')
+        .replace(/\s+/g, ' ')
+        .replace(/^./, (c) => c.toUpperCase())
+        .replace(/([^.!?])$/, '$1.');
+    if (d?.style === 'shorter') {
+      const words = bare.split(/\s+/);
+      return words.length > 6 ? words.slice(0, 6).join(' ').replace(/[,;:]$/, '') + '.' : `${bare}!`;
+    }
+    if (d?.mode === 'speak') return `Hey! Quick heads-up: ${bare}. Come take a look when you get a sec.`;
     return t.length < 40 ? `${t.replace(/[.!]*$/, '')} — come down when you can!` : t.replace(/\s+/g, ' ').replace(/^./, (c) => c.toUpperCase());
   },
   vpn: () =>
