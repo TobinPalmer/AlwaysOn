@@ -14,7 +14,6 @@
   import Page from '$lib/ui/Page.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
@@ -36,15 +35,19 @@
   import type { CalendarTopic, WeatherTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
-  import { chat, uid, type Attachment, type Msg } from './assistant/store.svelte';
+  import { chat, uid, type Attachment } from './assistant/store.svelte';
   import { loadModels, shortName } from './assistant/models';
-  import { suggestions, type Suggestion } from './assistant/suggest';
+  import { insight as findInsight, suggestions, type Anomaly, type Suggestion } from './assistant/suggest';
   import { prepareFile, thumbOf } from './assistant/images';
   import Message from './assistant/Message.svelte';
   import Composer from './assistant/Composer.svelte';
   import ThreadsSheet from './assistant/ThreadsSheet.svelte';
   import ModelSheet from './assistant/ModelSheet.svelte';
   import AttachSheet from './assistant/AttachSheet.svelte';
+  import VoiceMode from './assistant/VoiceMode.svelte';
+  import MemorySheet from './assistant/MemorySheet.svelte';
+  import ImageViewer from './assistant/ImageViewer.svelte';
+  import { transport } from '$lib/core/transport';
 
   let { params: _params }: PageProps = $props();
 
@@ -67,7 +70,14 @@
   let attachOpen = $state(false);
   let viewerOpen = $state(false);
   let viewerSrc = $state('');
+  let viewerName = $state<string | undefined>(undefined);
+  let memoryOpen = $state(false);
   let demoVoice = $state(false);
+  let voiceOpen = $state(false);
+  let voiceDemo = $state(false);
+  let composerFocused = $state(false);
+  /** the minimized tab bar was tapped: show the full bar until the composer is used again */
+  let tabsPeek = $state(false);
 
   let models = $state<AiModelsResponse | null>(null);
   let modelsError = $state<string | null>(null);
@@ -98,18 +108,53 @@
   const modelLabel = $derived(models || chat.model ? shortName(modelObj, chat.model || models?.defaults.chat || '') : 'Assistant');
   const modelName = (id: string | undefined) => (id ? shortName(models?.models.find((m) => m.id === id), id) : modelLabel);
 
-  // ------------------------------------------------------------ suggestions (picked once per empty chat so they don't reshuffle)
-  let picks = $state<Suggestion[]>([]);
+  // ------------------------------------------------------------ insight (the one thing worth knowing right now)
+  let anomaly = $state<Anomaly | null>(null);
+  let gpuHotMin = $state(0);
+  async function getInsights() {
+    const [a, h] = await Promise.allSettled([
+      api.get<{ recent?: Anomaly[] }>('/ai/anomalies'),
+      api.get<{ points?: { ts: number; gpu_temp?: number | null }[] }>('/system/history', { query: { points: 90, window_ms: 3 * 3600e3 } }),
+    ]);
+    if (a.status === 'fulfilled') anomaly = [...(a.value.recent ?? [])].filter((x) => !(x as { error?: string }).error).sort((x, y) => y.ts - x.ts)[0] ?? null;
+    if (h.status === 'fulfilled') {
+      // how long the GPU has been at 80°C+ without a break, counting back from now
+      const pts = h.value.points ?? [];
+      let since: number | null = null;
+      for (let i = pts.length - 1; i >= 0 && (pts[i].gpu_temp ?? 0) >= 80; i--) since = pts[i].ts;
+      gpuHotMin = since && pts.length ? (pts[pts.length - 1].ts - since) / 60e3 : 0;
+    }
+  }
+  const live = $derived({ system: sysT.value, miner: minerT.value, packages: pkgT.value, calendar: calT.value, weather: wxT.value, media: mediaT.value, screen: canScreen, anomaly, gpuHotMin });
+  const insightTile = $derived(findInsight(live));
+
+  // ------------------------------------------------------------ suggestions (picked once per empty chat so they don't reshuffle; "More ideas" pages through)
+  let pool = $state<Suggestion[]>([]);
+  let page = $state(0);
   let picked = $state(false);
+  let wide = $state(false);
   $effect(() => {
     if (picked) return;
-    const st = { system: sysT.value, miner: minerT.value, packages: pkgT.value, calendar: calT.value, weather: wxT.value, media: mediaT.value, screen: canScreen };
+    const st = { ...live, anomaly: null, gpuHotMin: 0 };
     untrack(() => {
-      const wide = typeof matchMedia !== 'undefined' && matchMedia('(min-width: 640px)').matches;
-      picks = suggestions(st).slice(0, wide ? 6 : 4);
+      wide = typeof matchMedia !== 'undefined' && matchMedia('(min-width: 640px)').matches;
+      pool = suggestions(st);
+      page = 0;
       if (st.system) picked = true;
     });
   });
+  const perPage = $derived(insightTile ? (wide ? 3 : 2) : wide ? 6 : 4);
+  const picks = $derived.by(() => {
+    const list = pool.filter((s) => s.icon !== insightTile?.icon);
+    if (list.length <= perPage) return list;
+    const start = (page * perPage) % list.length;
+    return [...list, ...list].slice(start, start + perPage);
+  });
+  const moreIdeas = $derived(pool.filter((s) => s.icon !== insightTile?.icon).length > perPage);
+  function shuffle() {
+    haptic('tick');
+    page++;
+  }
 
   interface Chip {
     icon: IconName;
@@ -117,19 +162,31 @@
     tone: 'good' | 'warn' | 'bad' | 'neutral';
     prompt: string;
   }
+  // Tones carry meaning: neutral unless something is actually wrong (or, for the miner, actually running).
   const chips = $derived.by(() => {
     const out: Chip[] = [];
     const s = sysT.value;
     if (s) {
       const c = Math.round(s.cpu.usage);
-      out.push({ icon: 'cpu', label: `CPU ${c}%`, tone: c > 85 ? 'bad' : c > 60 ? 'warn' : 'good', prompt: `My CPU is at ${c}%. What's using it?` });
+      out.push({ icon: 'cpu', label: `CPU ${c}%`, tone: c >= 95 ? 'bad' : c >= 85 ? 'warn' : 'neutral', prompt: `My CPU is at ${c}%. What's using it?` });
       const g = s.gpu?.[0];
-      if (g?.temp_c != null) out.push({ icon: 'thermometer', label: `GPU ${Math.round(g.temp_c)}°`, tone: g.temp_c >= 82 ? 'bad' : g.temp_c >= 72 ? 'warn' : 'good', prompt: `My GPU is at ${Math.round(g.temp_c)}°C. Is that OK?` });
+      if (g?.temp_c != null) out.push({ icon: 'thermometer', label: `GPU ${Math.round(g.temp_c)}°`, tone: g.temp_c >= 85 ? 'bad' : g.temp_c >= 80 ? 'warn' : 'neutral', prompt: `My GPU is at ${Math.round(g.temp_c)}°C. Is that OK?` });
     }
     const m = minerT.value;
-    if (m) out.push({ icon: 'miner', label: m.state === 'mining' ? (m.earnings?.today_usd != null ? `Mining · $${m.earnings.today_usd.toFixed(2)}` : 'Mining') : 'Miner idle', tone: m.state === 'mining' ? 'good' : 'neutral', prompt: 'How is the miner doing?' });
+    if (m) {
+      const down = m.state === 'failed' || m.state === 'offline';
+      out.push({
+        icon: 'miner',
+        label: m.state === 'mining' ? (m.earnings?.today_usd != null ? `Mining · $${m.earnings.today_usd.toFixed(2)}` : 'Mining') : down ? 'Miner down' : 'Miner idle',
+        tone: m.state === 'mining' ? 'good' : down ? 'bad' : 'neutral',
+        prompt: down ? 'The miner stopped. Why, and how do I get it running again?' : 'How is the miner doing?',
+      });
+    }
     const p = pkgT.value;
-    if (p && p.total_updates > 0) out.push({ icon: 'package', label: `${p.total_updates} update${p.total_updates === 1 ? '' : 's'}`, tone: 'warn', prompt: `Summarize my ${p.total_updates} pending updates.` });
+    if (p && p.total_updates > 0) {
+      const failed = p.job && (p.job.status === 'failed' || p.job.status === 'partial') && p.job.finished_ms && Date.now() - p.job.finished_ms < 24 * 3600e3;
+      out.push({ icon: 'package', label: failed ? 'Update failed' : `${p.total_updates} update${p.total_updates === 1 ? '' : 's'}`, tone: failed ? 'bad' : 'neutral', prompt: failed ? 'My last update failed. What went wrong?' : `Summarize my ${p.total_updates} pending updates.` });
+    }
     const w = wxT.value;
     if (w?.current) out.push({ icon: 'cloud-sun', label: `${Math.round(w.current.temp)}° ${w.current.condition}`, tone: 'neutral', prompt: 'What will the weather be like for the rest of the day?' });
     return out;
@@ -247,6 +304,13 @@
     await sendChat(s.prompt);
   }
 
+  /** long-press a tile: put its prompt in the composer to tweak before sending */
+  function editSuggestion(s: Suggestion) {
+    haptic('medium');
+    text = s.prompt;
+    void tick().then(() => composer?.focus());
+  }
+
   async function runPending(p: { text: string; command?: boolean; screen?: boolean }) {
     if (chat.busy) chat.stop();
     chat.newChat();
@@ -320,10 +384,19 @@
     void tick().then(() => composer?.focus());
   }
 
-  function showImage(src: string) {
+  function showImage(src: string, name?: string) {
     viewerSrc = src;
+    viewerName = name;
     viewerOpen = true;
     haptic('light');
+  }
+
+  /** "Ask about “query”" from the chats search: a fresh chat with that question */
+  function askNew(q: string) {
+    threadsOpen = false;
+    chat.newChat();
+    picked = false;
+    void tick().then(() => sendChat(q));
   }
 
   // ------------------------------------------------------------ chats + menu
@@ -341,11 +414,6 @@
     text = '';
     atts = [];
     picked = false;
-  }
-
-  function edit(m: Msg) {
-    text = m.text;
-    void tick().then(() => composer?.focus());
   }
 
   async function shareChat() {
@@ -375,7 +443,7 @@
   function setCommand(on: boolean) {
     chat.commandMode = on;
     chat.savePrefs();
-    if (on) toast.show('Command mode: tell your PC what to do. Risky actions still ask first.', { icon: 'command', duration: 3200 });
+    if (on) toast.show('Run without asking: safe actions run as soon as you send. Risky ones still ask first.', { icon: 'bolt', duration: 3200 });
   }
 
   function toggleSpeak() {
@@ -399,7 +467,8 @@
     { label: 'New chat', icon: 'edit', run: newChat, disabled: !chat.current },
     { label: 'Chats', icon: 'history', run: () => (threadsOpen = true) },
     { label: chat.speakReplies ? 'Stop reading replies' : 'Read replies aloud', icon: chat.speakReplies ? 'volume-mute' : 'volume', run: toggleSpeak },
-    { label: chat.commandMode ? 'Turn off Command mode' : 'Command mode', icon: 'command', run: () => setCommand(!chat.commandMode) },
+    { label: chat.commandMode ? 'Turn off Run without asking' : 'Run without asking', icon: 'bolt', run: () => setCommand(!chat.commandMode) },
+    { label: 'Memory', icon: 'sparkle', run: () => (memoryOpen = true) },
     { label: 'AI usage', icon: 'chart', run: () => nav.push('usage') },
     { label: 'Share chat', icon: 'share', run: shareChat, disabled: !chat.current?.messages.length },
     { label: 'Delete chat', icon: 'trash', destructive: true, run: deleteChat, disabled: !chat.current },
@@ -428,8 +497,13 @@
     const sh = q.get('sheet');
     if (sh === 'model') modelOpen = true;
     else if (sh === 'attach') attachOpen = true;
+    else if (sh === 'memory') memoryOpen = true;
     if (q.get('demo') === 'voice') demoVoice = true;
-    if (ask) history.replaceState(history.state, '', '#/assistant');
+    if (q.get('voice') === '1') {
+      voiceDemo = transport().kind === 'mock';
+      voiceOpen = true;
+    }
+    if (ask || q.get('voice') === '1') history.replaceState(history.state, '', '#/assistant');
   }
 
   // ------------------------------------------------------------ keyboard (keep the composer above it)
@@ -463,6 +537,7 @@
     });
     void getModels();
     void getStatus();
+    void getInsights();
     void listActions()
       .then((l) => (canCameraAction = l.some((a) => a.id === 'camera.snapshot')))
       .catch(() => {});
@@ -474,8 +549,33 @@
     };
   });
 
-  const dockBottom = $derived(kb ? `${kb + 8}px` : 'calc(var(--tabbar-h) + var(--tabbar-bottom) + 8px)');
-  const spacer = $derived(kb ? `calc(${dockH + kb + 8}px - var(--tabbar-space) + 16px)` : `${dockH}px`);
+  // ------------------------------------------------------------ bottom chrome
+  // While you're typing or reading a chat, the floating tab bar gets out of the way (iOS 26 style): the
+  // composer drops to the bottom edge and a small round button brings the tabs back.
+  // (TabBar has no hide API yet, so this is a page-scoped rule keyed on an <html> attribute.)
+  const onPage = $derived(nav.activeTab === 'assistant' && nav.depth === 0);
+  const tabsHidden = $derived(onPage && hasCap && !aiOff && (composerFocused || (!!chat.current && !empty && !tabsPeek)));
+  $effect(() => {
+    const el = document.documentElement;
+    if (!onPage) return void el.removeAttribute('data-ao-tabs');
+    el.setAttribute('data-ao-tabs', tabsHidden ? 'hidden' : 'shown');
+  });
+  $effect(() => () => document.documentElement.removeAttribute('data-ao-tabs'));
+  // a new chat or a focused composer ends the peek
+  $effect(() => {
+    if (composerFocused) untrack(() => (tabsPeek = false));
+  });
+  $effect(() => {
+    void chat.currentId;
+    untrack(() => (tabsPeek = false));
+  });
+  function showTabs() {
+    haptic('tick');
+    tabsPeek = true;
+  }
+
+  const dockBottom = $derived(kb ? `${kb + 8}px` : tabsHidden ? 'calc(var(--tabbar-bottom) + 2px)' : 'calc(var(--tabbar-h) + var(--tabbar-bottom) + 8px)');
+  const spacer = $derived(kb ? `calc(${dockH + kb + 8}px - var(--tabbar-space) + 16px)` : tabsHidden ? `calc(${dockH + 4}px - var(--tabbar-h))` : `${dockH}px`);
   const composerDisabled = $derived(!hasCap || aiOff || offline);
 </script>
 
@@ -516,13 +616,13 @@
           </div>
         {:else if empty}
           <section class="hero" style="--dock:{dockH}px" aria-label="Start a chat">
-            <div class="mark" aria-hidden="true"><Icon name="sparkle" size={28} stroke={2} /></div>
+            <div class="mark" class:thinking={chat.busy || !!capturing} aria-hidden="true"><span class="mark-glow"></span><Icon name="sparkle" size={22} stroke={2.2} /></div>
             <h2 class="hello">{greeting}</h2>
             <p class="sub">{chat.commandMode ? `Tell ${pcName} what to do.` : `Ask anything about ${pcName}.`}</p>
 
             {#if chips.length}
               <div class="chips" role="group" aria-label="Right now on {pcName}">
-                {#each chips as c (c.label)}
+                {#each chips as c (c.icon)}
                   <button class="chip {c.tone}" onclick={() => { haptic('light'); void sendChat(c.prompt); }} disabled={composerDisabled || chat.busy}>
                     <Icon name={c.icon} size={14} stroke={2.2} />{c.label}
                   </button>
@@ -531,29 +631,43 @@
             {/if}
 
             <div class="tiles">
+              {#if insightTile}
+                {@const s = insightTile}
+                <Pressable class="tile insight {s.tint ?? 'warn'}" onclick={() => pickSuggestion(s)} onlongpress={() => editSuggestion(s)} disabled={composerDisabled || chat.busy} label="Insight: {s.title}. {s.insight}">
+                  <span class="in-head">
+                    <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
+                    <span class="in-eyebrow"><Icon name="sparkle" size={11} stroke={2.4} />{s.hint}</span>
+                  </span>
+                  <span class="t-title">{s.title}</span>
+                  <span class="in-body">{s.insight}</span>
+                  <span class="in-cta">Ask what to do<Icon name="chevron-right" size={13} stroke={2.6} /></span>
+                </Pressable>
+              {/if}
               {#each picks as s, i (s.title)}
-                <Pressable class="tile" onclick={() => pickSuggestion(s)} disabled={composerDisabled || chat.busy} label={s.title} style="animation-delay:{i * 40}ms">
+                <Pressable class="tile" onclick={() => pickSuggestion(s)} onlongpress={() => editSuggestion(s)} disabled={composerDisabled || chat.busy} label="{s.title}. {s.consequence ?? s.hint}" style="animation-delay:{i * 40}ms">
                   <span class="t-ic {s.tint ?? 'accent'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
                   <span class="t-title">{s.title}</span>
-                  <span class="t-hint">
-                    {#if s.command}<Icon name="command" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{/if}
+                  <span class="t-hint" class:act={s.command}>
+                    {#if s.command}<Icon name="bolt" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{/if}
                     {s.hint}
                   </span>
                 </Pressable>
               {/each}
             </div>
 
-            <p class="foot">
-              <Icon name="shield" size={13} />
-              Runs on {pcName} with {modelLabel}. Actions always ask before they run.
-            </p>
+            <div class="foot">
+              <p><Icon name="shield" size={13} />Runs on {pcName} with {modelLabel}. Hold a suggestion to edit it.</p>
+              {#if moreIdeas}
+                <button class="more" onclick={shuffle} disabled={chat.busy}><Icon name="refresh" size={13} stroke={2.4} />More ideas</button>
+              {/if}
+            </div>
           </section>
         {:else}
           <div class="list" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation">
             {#each msgs as m, i (m.id)}
               {@const stamp = stampBefore(i)}
               {#if stamp}<div class="stamp">{stamp}</div>{/if}
-              <Message {m} last={m.id === lastBotId} {modelName} onedit={edit} onimage={showImage} />
+              <Message {m} last={m.id === lastBotId} {modelName} onimage={showImage} onfollowup={(t) => { pinned = true; chat.followup(t); }} />
             {/each}
           </div>
         {/if}
@@ -572,7 +686,7 @@
     </div>
     <button class="pill" onclick={() => { haptic('tick'); modelOpen = true; }} aria-label="Model: {modelLabel}. Change model" disabled={!hasCap || aiOff}>
       <span class="pill-name">{modelLabel}</span>
-      {#if chat.commandMode}<span class="pill-cmd" title="Command mode"><Icon name="command" size={12} stroke={2.4} /></span>{/if}
+      {#if chat.commandMode}<span class="pill-cmd" title="Run without asking"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
       <Icon name="chevron-down" size={14} stroke={2.6} />
     </button>
     <div class="tb-side end">
@@ -584,39 +698,49 @@
   </div>
 
   {#if fab && !empty}
-    <button class="fab material" style="bottom:calc({dockBottom} + {dockH}px + 10px)" onclick={jump} aria-label="Scroll to latest">
+    <button class="fab" style="bottom:calc({dockBottom} + {dockH}px + 12px)" onclick={jump} aria-label="Scroll to latest">
       <Icon name="arrow-down" size={18} stroke={2.4} />
     </button>
   {/if}
 
   {#if hasCap && !aiOff}
-    <div class="dock" style="bottom:{dockBottom}" bind:clientHeight={dockH}>
-      <Composer
-        bind:this={composer}
-        bind:text
-        bind:atts
-        busy={chat.busy}
-        disabled={composerDisabled}
-        commandMode={chat.commandMode}
-        placeholder={offline ? 'Waiting for your PC…' : undefined}
-        {capturing}
-        {demoVoice}
-        onsend={sendFromComposer}
-        onstop={() => chat.stop()}
-        onattach={() => (attachOpen = true)}
-        oncommand={setCommand}
-        onimage={showImage}
-      />
+    <div class="dock" class:tabs-hidden={tabsHidden && !kb && !composerFocused} style="bottom:{dockBottom}" bind:clientHeight={dockH}>
+      {#if tabsHidden && !kb && !composerFocused}
+        <button class="tabs-btn" onclick={showTabs} aria-label="Show tabs"><Icon name="assistant" size={22} stroke={2} /></button>
+      {/if}
+      <div class="dock-main">
+        <Composer
+          bind:this={composer}
+          bind:text
+          bind:atts
+          busy={chat.busy}
+          disabled={composerDisabled}
+          commandMode={chat.commandMode}
+          placeholder={offline ? 'Waiting for your PC…' : undefined}
+          {capturing}
+          {demoVoice}
+          onsend={sendFromComposer}
+          onstop={() => chat.stop()}
+          onattach={() => (attachOpen = true)}
+          oncommand={setCommand}
+          onimage={showImage}
+          onvoicemode={() => {
+            voiceDemo = false;
+            voiceOpen = true;
+          }}
+          onfocuschange={(f) => (composerFocused = f)}
+        />
+      </div>
     </div>
   {/if}
 </div>
 
-<ThreadsSheet bind:open={threadsOpen} onpick={openThread} />
-<ModelSheet bind:open={modelOpen} data={models} error={modelsError} selected={chat.model} onselect={selectModel} onretry={() => getModels(true)} />
+<ThreadsSheet bind:open={threadsOpen} onpick={openThread} onask={askNew} />
+<MemorySheet bind:open={memoryOpen} />
+<ImageViewer bind:open={viewerOpen} src={viewerSrc} name={viewerName} />
+<VoiceMode bind:open={voiceOpen} demo={voiceDemo} onclose={() => (voiceDemo = false)} />
+<ModelSheet bind:open={modelOpen} data={models} error={modelsError} selected={chat.model} {status} onselect={selectModel} onretry={() => getModels(true)} />
 <AttachSheet bind:open={attachOpen} {canScreen} {canCamera} left={4 - atts.length} onscreen={attachScreen} oncamera={attachCamera} onfiles={attachFiles} />
-<Sheet bind:open={viewerOpen} title="Image" detents={['large']} closeButton>
-  {#if viewerSrc}<img class="viewer" src={viewerSrc} alt="Attachment preview" />{/if}
-</Sheet>
 
 <style>
   .root {
@@ -652,6 +776,15 @@
     align-items: center;
     height: calc(var(--safe-top) + var(--nav-h));
     padding: var(--safe-top) calc(var(--margin-r) - 10px) 0 calc(var(--margin) - 10px);
+    pointer-events: none;
+  }
+  /* its own backing: page colour fading out over 24px, so scrolled replies never sit crisply behind the controls */
+  .topbar::before {
+    content: '';
+    position: absolute;
+    inset: 0 0 -24px;
+    z-index: -1;
+    background: linear-gradient(to bottom, var(--bg) 0, var(--bg) calc(100% - 24px), color-mix(in oklab, var(--bg) 0%, transparent));
     pointer-events: none;
   }
   .topbar > * {
@@ -760,16 +893,48 @@
     min-height: calc(100dvh - var(--safe-top) - var(--nav-h) - var(--tabbar-space) - var(--dock) - 8px);
     padding: 8px 0 12px;
   }
+  /* the mark: a slowly turning accent gradient that breathes while idle and spins while working */
   .mark {
+    position: relative;
     display: grid;
     place-items: center;
-    width: 60px;
-    height: 60px;
-    border-radius: 20px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    margin-bottom: 14px;
-    animation: ao-rise-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
+    overflow: hidden;
+    color: #fff;
+    margin-bottom: 12px;
+    box-shadow: 0 6px 18px -8px var(--accent);
+    animation:
+      ao-rise-in var(--dur-spring-bouncy) var(--spring-bouncy) both,
+      mark-breathe 4.8s ease-in-out 600ms infinite;
+  }
+  .mark :global(svg) {
+    position: relative;
+    filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.18));
+  }
+  .mark-glow {
+    position: absolute;
+    inset: -40%;
+    background: conic-gradient(from 0deg, var(--accent), var(--cool), oklch(0.78 0.13 calc(var(--hue) - 70)), var(--accent));
+    animation: mark-spin 14s linear infinite;
+  }
+  .mark.thinking .mark-glow {
+    animation-duration: 1.4s;
+  }
+  @keyframes mark-spin {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+  @keyframes mark-breathe {
+    0%,
+    100% {
+      transform: scale(1);
+    }
+    50% {
+      transform: scale(1.06);
+    }
   }
   .hello {
     font-size: var(--fs-title1);
@@ -789,11 +954,12 @@
     flex-wrap: wrap;
     justify-content: center;
     gap: 6px;
-    margin: 18px 0 4px;
+    margin: 14px 0 2px;
     max-width: 520px;
     animation: ao-fade-in var(--dur-ui) var(--ease-out) 120ms both;
   }
   .chip {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -807,8 +973,17 @@
     font-variant-numeric: tabular-nums;
     transition: transform var(--dur-fast) var(--ease-out);
   }
+  /* 44pt hit area around the 30pt chip */
+  .chip::before {
+    content: '';
+    position: absolute;
+    inset: -7px 0;
+  }
   .chip:active {
     transform: scale(0.95);
+  }
+  .chip :global(svg) {
+    color: var(--label-3);
   }
   .chip.good :global(svg) {
     color: var(--good);
@@ -821,13 +996,14 @@
   }
   .chip.bad {
     color: var(--bad);
+    background: var(--bad-bg);
   }
   .tiles {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 10px;
     width: 100%;
-    margin-top: 18px;
+    margin-top: 16px;
   }
   @media (min-width: 640px) {
     .tiles {
@@ -839,12 +1015,58 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;
-    min-height: 112px;
+    min-height: 100px;
     padding: 14px;
     border-radius: var(--r-card);
     background: var(--surface);
     text-align: left;
     animation: ao-rise-in var(--dur-ui) var(--ease-out) both;
+  }
+  /* proactive insight: spans the row, tinted by severity, with the watcher's one-line explanation */
+  .tiles :global(.tile.insight) {
+    grid-column: 1 / -1;
+    min-height: 0;
+    gap: 3px;
+    background: color-mix(in oklab, var(--warn) 9%, var(--surface));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--warn) 28%, transparent);
+  }
+  .tiles :global(.tile.insight.bad) {
+    background: color-mix(in oklab, var(--bad) 9%, var(--surface));
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--bad) 28%, transparent);
+  }
+  .in-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+  }
+  .in-head .t-ic {
+    margin-bottom: 4px;
+  }
+  .in-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  .in-eyebrow :global(svg) {
+    color: var(--accent);
+  }
+  .in-body {
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+  }
+  .in-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-top: 4px;
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
   }
   .t-ic {
     display: grid;
@@ -886,18 +1108,49 @@
     color: var(--label-2);
     line-height: 1.3;
   }
+  .t-hint.act :global(svg) {
+    color: var(--accent);
+  }
   .foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 12px;
+    margin-top: 14px;
+  }
+  .foot p {
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-top: 18px;
     color: var(--label-3);
     font-size: var(--fs-caption1);
-    max-width: 320px;
     text-align: left;
   }
   .foot :global(svg) {
     flex: none;
+  }
+  .more {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .more::before {
+    content: '';
+    position: absolute;
+    inset: -7px 0;
+  }
+  .more:active {
+    transform: scale(0.95);
   }
 
   /* ----- conversation ----- */
@@ -929,6 +1182,47 @@
     margin: 0 auto;
     padding: 0 var(--margin-r) 0 var(--margin);
     transition: bottom var(--dur-ui) var(--ease-out);
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .dock-main {
+    flex: 1;
+    min-width: 0;
+  }
+  /* scrim: replies fade out behind the composer (and the tab bar) instead of showing through */
+  .dock::before {
+    content: '';
+    position: absolute;
+    left: calc(50% - 50vw);
+    right: calc(50% - 50vw);
+    top: -32px;
+    bottom: -240px;
+    z-index: -1;
+    background: linear-gradient(to bottom, color-mix(in oklab, var(--bg) 0%, transparent), color-mix(in oklab, var(--bg) 90%, transparent) 32px);
+    pointer-events: none;
+  }
+  /* minimized tab bar (iOS 26): a round button beside the composer brings the tabs back */
+  .tabs-btn {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    margin-bottom: 2px;
+    border-radius: 50%;
+    background: var(--material-thick);
+    -webkit-backdrop-filter: blur(20px) saturate(1.8);
+    backdrop-filter: blur(20px) saturate(1.8);
+    box-shadow:
+      var(--shadow-float),
+      inset 0 0 0 0.5px var(--hairline);
+    color: var(--accent);
+    animation: ao-rise-in var(--dur-ui) var(--spring-bouncy) both;
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .tabs-btn:active {
+    transform: scale(0.92);
   }
   .fab {
     position: absolute;
@@ -936,11 +1230,14 @@
     z-index: calc(var(--z-tabbar) - 1);
     display: grid;
     place-items: center;
-    width: 40px;
-    height: 40px;
-    margin-left: -20px;
+    width: 44px;
+    height: 44px;
+    margin-left: -22px;
     border-radius: 50%;
     color: var(--label);
+    background: var(--material-thick);
+    -webkit-backdrop-filter: blur(20px) saturate(1.8);
+    backdrop-filter: blur(20px) saturate(1.8);
     box-shadow: var(--shadow-float);
     border: 0.5px solid var(--separator);
     animation: ao-rise-in var(--dur-ui) var(--spring-bouncy) both;
@@ -948,20 +1245,33 @@
   .fab:active {
     transform: scale(0.92);
   }
-  .viewer {
-    display: block;
-    width: 100%;
-    height: auto;
-    border-radius: var(--r-control);
-    background: var(--fill-3);
+
+  /* Tab bar out of the way while typing / reading a chat (page-scoped until TabBar grows a hide API) */
+  :global(html[data-ao-tabs] .tabbar) {
+    transition:
+      transform var(--dur-spring-snappy) var(--spring-snappy),
+      opacity var(--dur-ui) var(--ease-out);
+  }
+  :global(html[data-ao-tabs='hidden'] .tabbar) {
+    transform: translateX(-50%) translateY(calc(100% + var(--tabbar-bottom) + 16px));
+    opacity: 0;
+    pointer-events: none;
   }
 
   :global([data-motion='reduce']) .hero *,
   :global([data-motion='reduce']) .fab,
+  :global([data-motion='reduce']) .tabs-btn,
   :global([data-motion='reduce']) .banner {
     animation: none !important;
   }
-  :global([data-motion='reduce']) .dock {
+  :global([data-motion='reduce']) .dock,
+  :global(html[data-motion='reduce'][data-ao-tabs] .tabbar) {
     transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mark,
+    .mark-glow {
+      animation: none !important;
+    }
   }
 </style>

@@ -1,59 +1,143 @@
 <!--
-  Live voice waveform: bars scroll right→left, each one the mic level at that moment.
+  Live voice waveform. New bars enter from the right edge and the row glides left; older bars fade out
+  under a left-edge mask (no placeholder run, so it never reads as a progress bar). The amplitude
+  follows `level()` through a spring, so bars swell and settle instead of jumping.
     <Waveform level={() => dictation.level} />
+  Reduce motion: a still, centred bar pattern that only changes height (no scrolling, no easing).
 -->
 <script lang="ts">
-  let { level, bars = 36, active = true }: { level: () => number; bars?: number; active?: boolean } = $props();
+  import { onFrame } from '$lib/core/motion';
+  import { settings } from '$lib/core/settings.svelte';
 
-  let hist = $state<number[]>([]);
-  $effect.pre(() => {
-    if (hist.length !== bars) hist = Array.from({ length: bars }, () => 0.08);
-  });
+  interface Props {
+    level: () => number;
+    active?: boolean;
+    /** CSS px */
+    height?: number;
+    /** bar width + gap (CSS px) */
+    pitch?: number;
+    barWidth?: number;
+    /** bars per second entering from the right */
+    rate?: number;
+    /** CSS color (defaults to the accent) */
+    color?: string;
+  }
+  let { level, active = true, height = 32, pitch = 5, barWidth = 3, rate = 15, color }: Props = $props();
+
+  let cv = $state<HTMLCanvasElement>();
+  const reduced = $derived(settings.reducedMotion);
 
   $effect(() => {
-    if (!active) return;
-    let raf = 0;
-    let last = 0;
-    const tick = (t: number) => {
-      if (t - last > 55) {
-        last = t;
-        const v = Math.max(0.08, Math.min(1, level()));
-        hist = [...hist.slice(1), v];
-      }
-      raf = requestAnimationFrame(tick);
+    const canvas = cv;
+    if (!canvas || !active) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const still = reduced;
+
+    let w = 0;
+    let h = 0;
+    let dpr = 1;
+    let fill = '#0a84ff';
+    let fillAt = -1e9;
+    const hist: number[] = [];
+    let off = 0; // px scrolled since the newest bar entered
+    let x = 0.06; // spring position (amplitude)
+    let v = 0;
+    let lastPush = 0;
+    let tex = 1;
+    const speed = pitch * rate; // px per second
+
+    const resize = () => {
+      dpr = Math.min(3, devicePixelRatio || 1);
+      w = canvas.clientWidth;
+      h = canvas.clientHeight;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(canvas);
+
+    const bar = (cx: number, amp: number) => {
+      const bh = Math.max(barWidth, amp * h);
+      const r = barWidth / 2;
+      const y = (h - bh) / 2;
+      ctx.beginPath();
+      ctx.roundRect(cx - r, y, barWidth, bh, r);
+      ctx.fill();
+    };
+
+    const draw = (now: number, dt: number) => {
+      if (now - fillAt > 800) {
+        fill = color || getComputedStyle(canvas).color || fill;
+        fillAt = now;
+      }
+      const target = Math.max(0.06, Math.min(1, level()));
+      const n = Math.max(1, Math.floor(w / pitch));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = fill;
+
+      if (still) {
+        // a quiet, static silhouette scaled by the level (updated ~4×/s)
+        if (now - lastPush < 250 && hist.length) {
+          /* keep */
+        } else {
+          lastPush = now;
+          hist.length = 0;
+          for (let i = 0; i < n; i++) {
+            const c = 1 - Math.abs(i - (n - 1) / 2) / (n / 2);
+            hist.push(0.12 + target * (0.25 + 0.75 * c) * (0.6 + 0.4 * Math.abs(Math.sin(i * 1.7))));
+          }
+        }
+        hist.forEach((a, i) => bar(i * pitch + pitch / 2 + (w - n * pitch) / 2, a));
+        return;
+      }
+
+      // spring toward the live level: snappy rise, softer fall
+      const s = Math.min(0.05, dt / 1000);
+      const k = target > x ? 520 : 220;
+      const c = target > x ? 34 : 26;
+      for (let t = s; t > 0; t -= 1 / 240) {
+        const step = Math.min(t, 1 / 240);
+        v += (-k * (x - target) - c * v) * step;
+        x += v * step;
+      }
+      x = Math.max(0.04, Math.min(1.05, x));
+
+      off += speed * s;
+      while (off >= pitch) {
+        off -= pitch;
+        hist.push(Math.max(0.06, x * tex));
+        // a touch of texture so a steady voice still reads as speech
+        tex = 0.74 + Math.random() * 0.34;
+        if (hist.length > n + 2) hist.shift();
+      }
+      // the entering bar slides in past the right edge and tracks the spring live until it lands
+      const right = w - pitch / 2;
+      bar(right + pitch - off, Math.max(0.06, x * tex) * (0.4 + 0.6 * (off / pitch)));
+      for (let i = hist.length - 1, j = 0; i >= 0; i--, j++) bar(right - off - j * pitch, hist[i]);
+    };
+
+    const stop = onFrame((now, dt) => {
+      draw(now, dt);
+    });
+    return () => {
+      stop();
+      ro.disconnect();
+    };
   });
 </script>
 
-<div class="wave" aria-hidden="true">
-  {#each hist as h, i (i)}
-    <span style="transform:scaleY({h.toFixed(3)});opacity:{(0.35 + (i / hist.length) * 0.65).toFixed(2)}"></span>
-  {/each}
-</div>
+<canvas bind:this={cv} class="wave" style="height:{height}px" aria-hidden="true"></canvas>
 
 <style>
   .wave {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 3px;
-    height: 36px;
+    display: block;
     width: 100%;
     min-width: 0;
-  }
-  span {
-    flex: 1 1 0;
-    max-width: 4px;
-    min-width: 2px;
-    height: 100%;
-    border-radius: var(--r-pill);
-    background: var(--accent);
-    transform-origin: center;
-    transition: transform 90ms linear;
-  }
-  :global([data-motion='reduce']) span {
-    transition: none;
+    color: var(--accent);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 38%);
+    mask-image: linear-gradient(to right, transparent 0, #000 38%);
   }
 </style>

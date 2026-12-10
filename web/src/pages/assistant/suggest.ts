@@ -13,8 +13,12 @@ export interface Suggestion {
   /** small grey second line (why we suggest it) */
   hint: string;
   prompt: string;
-  /** send through Command mode (does something rather than explains) */
+  /** run without asking (does something rather than explains) */
   command?: boolean;
+  /** what a command tile will do the moment it's tapped ("Locks immediately") */
+  consequence?: string;
+  /** a proactive insight: something the agent noticed, with a one-line explanation */
+  insight?: string;
   /** attach the screen first */
   screen?: boolean;
   /** semantic tint of the icon */
@@ -22,7 +26,19 @@ export interface Suggestion {
   score: number;
 }
 
+/** A recent finding from the agent's anomaly watcher (`GET /ai/anomalies` → `recent[]`). */
+export interface Anomaly {
+  ts: number;
+  title: string;
+  explanation?: string | null;
+  flags?: { key: string; title: string; detail?: string }[];
+}
+
 export interface LiveState {
+  /** newest anomaly from the watcher (only used when it's under 3 h old) */
+  anomaly?: Anomaly | null;
+  /** minutes the GPU has been at or above 80°C without a break (from `/system/history`) */
+  gpuHotMin?: number;
   system?: SystemSample | null;
   miner?: MinerStatus | null;
   packages?: PackagesTopic | null;
@@ -32,8 +48,41 @@ export interface LiveState {
   screen?: boolean;
 }
 
+const ago = (ms: number) => {
+  const m = Math.max(1, Math.round((Date.now() - ms) / 60e3));
+  return m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
+};
+const hours = (min: number) => (min >= 90 ? `${Math.round(min / 60)} hours` : `${Math.round(min)} min`);
+
+/**
+ * The single most important thing going on, phrased as an insight (or null when all is well).
+ * Order: the anomaly watcher's own finding, then local heuristics: miner down, failed update, GPU hot for long.
+ */
+export function insight(s: LiveState): Suggestion | null {
+  const a = s.anomaly;
+  if (a && Date.now() - a.ts < 3 * 3600e3 && (a.explanation || a.title)) {
+    const key = a.flags?.[0]?.key ?? '';
+    const icon: IconName = /gpu|temp|therm|fan/.test(key) ? 'thermometer' : /mem/.test(key) ? 'memory' : /disk/.test(key) ? 'disk' : /miner|hash/.test(key) ? 'miner' : /net/.test(key) ? 'wifi' : 'sparkle';
+    return { icon, tint: 'warn', title: a.title, insight: a.explanation ?? a.flags?.[0]?.detail ?? 'Noticed by the anomaly watcher', hint: `Noticed ${ago(a.ts)}`, prompt: `You noticed "${a.title}" ${ago(a.ts)}. What's going on, and what should I do about it?`, score: 1000 };
+  }
+  const m = s.miner;
+  if (m && (m.state === 'failed' || m.state === 'offline')) {
+    const err = (m as MinerStatus & { last_error?: string | null }).last_error;
+    return { icon: 'miner', tint: 'bad', title: m.state === 'failed' ? 'The miner stopped with an error' : 'The miner is offline', insight: err ? `It reported: ${err.slice(0, 90)}` : 'It isn’t earning right now. I can find out why and restart it.', hint: 'Needs attention', prompt: 'The miner stopped. Find out why and tell me how to get it running again.', score: 900 };
+  }
+  const job = s.packages?.job;
+  if (job && (job.status === 'failed' || job.status === 'partial') && job.finished_ms && Date.now() - job.finished_ms < 24 * 3600e3)
+    return { icon: 'package', tint: 'bad', title: job.status === 'failed' ? 'An update failed' : 'Some updates didn’t install', insight: `The ${job.manager} job ${job.status === 'failed' ? 'failed' : 'only partly finished'} ${ago(job.finished_ms)}. I can read the log and suggest a fix.`, hint: 'Needs attention', prompt: `My ${job.manager} update ${job.status === 'failed' ? 'failed' : 'only partly finished'}. Read the log, tell me what went wrong and how to fix it.`, score: 800 };
+  const gpu = s.system?.gpu?.[0];
+  if (gpu?.temp_c != null && gpu.temp_c >= 80 && (s.gpuHotMin ?? 0) >= 45)
+    return { icon: 'thermometer', tint: gpu.temp_c >= 85 ? 'bad' : 'warn', title: `GPU hot for ${hours(s.gpuHotMin!)}`, insight: `It’s been at ${Math.round(gpu.temp_c)}°C or close to it the whole time. A lower power limit on the miner would cool it down.`, hint: 'Ongoing', prompt: `My GPU has been above 80°C for ${hours(s.gpuHotMin!)}. Is that a problem, and what should I change?`, score: 700 };
+  return null;
+}
+
 export function suggestions(s: LiveState): Suggestion[] {
   const out: Suggestion[] = [];
+  const top = insight(s);
+  if (top) out.push(top);
   const sys = s.system;
   if (sys) {
     const cpu = Math.round(sys.cpu.usage);
@@ -79,7 +128,15 @@ export function suggestions(s: LiveState): Suggestion[] {
   if (s.media?.active && s.media.title)
     out.push({ icon: 'music', tint: 'accent', title: 'Play something similar', hint: `${s.media.title} · ${s.media.artist}`, prompt: `What should I listen to next if I like "${s.media.title}" by ${s.media.artist}?`, score: 12 });
   if (s.screen) out.push({ icon: 'screen', tint: 'accent', title: 'What’s on my screen?', hint: 'Attaches a screenshot', prompt: 'What’s on my screen right now? Summarize it.', screen: true, score: 28 });
-  out.push({ icon: 'moon', tint: 'accent', title: 'Make it quiet for the night', hint: 'Command · silent fans, lower volume', prompt: 'Switch to silent mode and turn the volume down', command: true, score: new Date().getHours() >= 21 || new Date().getHours() < 6 ? 60 : 18 });
-  out.push({ icon: 'lock', tint: 'accent', title: 'Lock my PC', hint: 'Command', prompt: 'Lock my PC', command: true, score: 10 });
-  return out.sort((a, b) => b.score - a.score);
+  out.push({ icon: 'moon', tint: 'accent', title: 'Make it quiet for the night', hint: 'Silent fans, volume down', consequence: 'Runs right away', prompt: 'Switch to silent mode and turn the volume down', command: true, score: new Date().getHours() >= 21 || new Date().getHours() < 6 ? 60 : 18 });
+  out.push({ icon: 'lock', tint: 'accent', title: 'Lock my PC', hint: 'Locks immediately', consequence: 'Locks immediately', prompt: 'Lock my PC', command: true, score: 10 });
+  // one tile per topic: the insight replaces the plain prompt about the same thing
+  const seen = new Set<string>();
+  return out
+    .sort((a, b) => b.score - a.score)
+    .filter((x) => {
+      if (seen.has(x.icon)) return false;
+      seen.add(x.icon);
+      return true;
+    });
 }

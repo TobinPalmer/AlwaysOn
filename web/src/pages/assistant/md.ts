@@ -7,11 +7,98 @@
 // Supports: # headings, paragraphs (soft line breaks), **bold**, *italic*/_italic_, ~~strike~~,
 // `code`, fenced code (with language label + copy button), - / * / 1. lists (nested by indent,
 // [ ] / [x] task items), > quotes, | tables |, --- rules, [links](https://…) and bare URLs.
+//
+// Extras for chat replies (opt-in via MdOptions):
+//  - `entities`: the first mention of each PC entity (GPU, miner, Silent mode, chrome.exe…) becomes an
+//    in-app deep link `<a class="md-ent" data-route=… data-tab=… data-params=…>` with a chevron. Never
+//    inside code, links or table header cells. The caller intercepts clicks (haptic + nav).
+//  - comparison tables always get delta pills: a row "GPU temp | 74°C | about 78°C" renders "↑4°C" in
+//    the third cell, coloured good/bad by what the row measures (higher temp = bad, higher hashrate = good).
 
 const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+
+// ------------------------------------------------------------------ entity deep links
+
+interface Entity {
+  key: string;
+  re: RegExp;
+  route: string;
+  /** switch tab instead of pushing */
+  tab?: boolean;
+  params?: (match: string) => Record<string, string>;
+  label: string;
+}
+
+// Order matters: longer phrases first ("Silent mode" before "fans"). One link per key per message.
+const ENTITIES: Entity[] = [
+  { key: 'proc', re: /\b[\w-]{2,40}\.exe\b/i, route: 'processes', params: (m) => ({ name: m }), label: 'Open in Processes' },
+  { key: 'silent', re: /\bSilent(?: mode)?\b/, route: 'performance', label: 'Open Performance' },
+  { key: 'turbo', re: /\bTurbo(?: mode)?\b/, route: 'performance', label: 'Open Performance' },
+  { key: 'perfmode', re: /\b(?:Performance|Balanced) mode\b/i, route: 'performance', label: 'Open Performance' },
+  { key: 'fans', re: /\b(?:fan curves?|fans|fan speed|fan noise)\b/i, route: 'performance', label: 'Open Performance' },
+  { key: 'gpu', re: /\b(?:RTX \d{4}(?: Laptop)?(?: GPU)?|GPU)\b/, route: 'system', label: 'Open System' },
+  { key: 'cpu', re: /\bCPU\b/, route: 'system', label: 'Open System' },
+  { key: 'mem', re: /\b(?:RAM|[Mm]emory)\b/, route: 'system', label: 'Open System' },
+  { key: 'miner', re: /\b(?:[Mm]iner|[Mm]ining|[Hh]ashrate)\b/, route: 'miner', tab: true, label: 'Open Miner' },
+  { key: 'updates', re: /\b(?:[Uu]pdates|Windows Update)\b/, route: 'packages', label: 'Open Updates' },
+  { key: 'battery', re: /\b(?:[Bb]attery|charge limit)\b/, route: 'battery', label: 'Open Battery' },
+  { key: 'weather', re: /\b(?:[Ww]eather|forecast)\b/, route: 'weather', label: 'Open Weather' },
+  { key: 'calendar', re: /\b(?:[Cc]alendar)\b/, route: 'calendar', label: 'Open Calendar' },
+  { key: 'network', re: /\b(?:Wi-Fi|[Nn]etwork)\b/, route: 'network', label: 'Open Network' },
+  { key: 'media', re: /\bNow Playing\b/i, route: 'media', label: 'Open Now Playing' },
+];
+
+const CHEVRON =
+  '<svg class="md-ent-chev" viewBox="0 0 24 24" width="10" height="10" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>';
+
+/** per-render state: which entities are already linked (null = linking off) */
+let entSeen: Set<string> | null = null;
+/** extra process names to link (e.g. live top processes) */
+let entProcs: RegExp | null = null;
+/** suppress linking (table header cells) */
+let entMute = false;
+
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function entLink(text: string, e: Pick<Entity, 'route' | 'tab' | 'params' | 'label'>): string {
+  const params = e.params?.(text);
+  return (
+    `<a class="md-ent" href="#/${e.route}" data-route="${e.route}"${e.tab ? ' data-tab' : ''}` +
+    `${params ? ` data-params="${esc(JSON.stringify(params))}"` : ''} title="${esc(e.label)}">${text}${CHEVRON}</a>`
+  );
+}
+
+/** Link first mentions in already-escaped HTML (text outside tags only). */
+function linkEntities(html: string): string {
+  if (!entSeen || entMute) return html;
+  const seen = entSeen;
+  return html
+    .split(/(<[^>]+>)/)
+    .map((part, i) => {
+      if (i % 2 || !part) return part;
+      let s = part;
+      const cands: (Entity & { re: RegExp })[] = entProcs
+        ? [{ key: 'proc2', re: entProcs, route: 'processes', params: (m) => ({ name: m }), label: 'Open in Processes' }, ...ENTITIES]
+        : ENTITIES;
+      for (const e of cands) {
+        const key = e.key === 'proc2' ? 'proc' : e.key;
+        if (seen.has(key)) continue;
+        const m = e.re.exec(s);
+        if (!m) continue;
+        // never split an existing placeholder / earlier link we just inserted
+        const before = s.slice(0, m.index);
+        if (before.lastIndexOf('<a ') > before.lastIndexOf('</a>')) continue;
+        if (/\u0000\d*$/.test(before)) continue;
+        seen.add(key);
+        s = before + entLink(m[0], e) + s.slice(m.index + m[0].length);
+      }
+      return s;
+    })
+    .join('');
+}
 
 /** Inline markup on one line of raw (unescaped) text. */
 export function inline(src: string): string {
@@ -40,7 +127,73 @@ function inlineNoLinks(src: string): string {
   s = s.replace(/(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?!\w)/g, '$1<em>$2</em>');
   s = s.replace(/(^|[^_\w])_(?=\S)([^_\n]*?\S)_(?!\w)/g, '$1<em>$2</em>');
   s = s.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>');
-  return s;
+  return linkEntities(s);
+}
+
+// ------------------------------------------------------------------ comparison table deltas
+
+interface Qty {
+  n: number;
+  unit: string;
+}
+const NUM = /(?:^|[\s~≈(])\$?(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)\s*(°C|°F|°|%|[KMGT]?H\/s|[kKMG]?W\b|[KMGT]B\b|ms\b|fps\b|dB\b|RPM\b|rpm\b|GHz\b|MHz\b|s\b|min\b|h\b)?/;
+
+function qty(cell: string): Qty | null {
+  const c = ' ' + cell.replace(/\*\*|__|`/g, '').replace(/(\d),(\d{3})/g, '$1$2').trim();
+  if (c.length > 34 || (c.match(/\d+(?:\.\d+)?/g)?.length ?? 0) !== 1) return null;
+  const m = NUM.exec(c);
+  if (!m) return null;
+  return { n: parseFloat(m[1]), unit: (m[2] ?? (/\$/.test(c) ? '$' : '')).replace(/^°$/, '°C') };
+}
+
+// qualitative scales (low → high)
+const ORDINAL = ['silent', 'very quiet', 'quiet', 'low', 'moderate', 'medium', 'normal', 'audible', 'high', 'loud', 'very loud', 'max'];
+const ord = (cell: string) => ORDINAL.indexOf(cell.replace(/\*\*|__/g, '').trim().toLowerCase());
+
+/** +1 = higher is better, -1 = lower is better, 0 = unknown */
+function polarity(label: string, unit: string): number {
+  const l = label.toLowerCase();
+  if (/hash|earn|profit|revenue|fps|score|speed|throughput|download|upload|bandwidth|free|health|battery life|runtime|uptime|clock|boost/.test(l)) return 1;
+  if (/temp|heat|noise|fan|loud|power|watt|draw|latency|ping|cost|price|load|usage|used|wear|time to|throttl|error|drop/.test(l)) return -1;
+  if (/°/.test(unit)) return -1;
+  if (/H\/s/.test(unit)) return 1;
+  return 0;
+}
+
+const fmtN = (n: number) => (Math.abs(n) >= 10 || Number.isInteger(n) ? String(Math.round(n)) : n.toFixed(1));
+
+/** Delta pill HTML for `cell` compared with the row's baseline cell, or ''. */
+function delta(label: string, base: string, cell: string): string {
+  let up: boolean;
+  let text: string;
+  let unit = '';
+  const a = qty(base);
+  const b = qty(cell);
+  if (a && b && a.unit === b.unit) {
+    const d = b.n - a.n;
+    unit = a.unit;
+    if (Math.abs(d) < 1e-9) return '';
+    up = d > 0;
+    if (/°|%/.test(unit) || a.n === 0) {
+      const s = fmtN(Math.abs(d));
+      if (s === '0') return '';
+      text = `${s}${unit === '%' ? ' pts' : unit}`;
+    } else {
+      const p = Math.round((Math.abs(d) / Math.abs(a.n)) * 100);
+      if (!p) return '';
+      text = `${p}%`;
+    }
+  } else {
+    const oa = ord(base);
+    const ob = ord(cell);
+    if (oa < 0 || ob < 0 || oa === ob) return '';
+    up = ob > oa;
+    text = '';
+  }
+  const pol = polarity(label, unit);
+  const tone = pol === 0 ? 'neutral' : (pol > 0) === up ? 'good' : 'bad';
+  const said = `${text ? text + ' ' : ''}${up ? 'higher' : 'lower'}${tone === 'neutral' ? '' : tone === 'good' ? ', better' : ', worse'}`;
+  return `<span class="md-delta ${tone}" role="img" aria-label="${esc(said)}">${up ? '↑' : '↓'}${esc(text)}</span>`;
 }
 
 const FENCE = /^\s{0,3}(```+|~~~+)\s*([\w+#.-]*)\s*$/;
@@ -60,10 +213,27 @@ const cells = (row: string) =>
 export interface MdOptions {
   /** label for the copy button in code blocks */
   copyLabel?: string;
+  /** turn first mentions of PC entities into in-app deep links */
+  entities?: boolean;
+  /** extra process names to link (e.g. ['Discord', 'Code']) */
+  processes?: string[];
 }
 
 /** Render Markdown to safe HTML. */
 export function renderMarkdown(text: string, opts: MdOptions = {}): string {
+  if (!opts.entities || entSeen) return render(text, opts);
+  entSeen = new Set();
+  const names = (opts.processes ?? []).filter((n) => n.length > 2).map(escRe);
+  entProcs = names.length ? new RegExp(`\\b(?:${names.join('|')})\\b`) : null;
+  try {
+    return render(text, opts);
+  } finally {
+    entSeen = null;
+    entProcs = null;
+  }
+}
+
+function render(text: string, opts: MdOptions): string {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const out: string[] = [];
   let para: string[] = [];
@@ -142,10 +312,17 @@ export function renderMarkdown(text: string, opts: MdOptions = {}): string {
       let j = i + 2;
       for (; j < lines.length && lines[j].includes('|') && lines[j].trim(); j++) rows.push(cells(lines[j]));
       i = j - 1;
-      const td = (tag: string, c: string, k: number) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${inline(c)}</${tag}>`;
+      const td = (tag: string, c: string, k: number, extra = '') => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${inline(c)}${extra}</${tag}>`;
+      entMute = true;
+      const thead = head.map((c, k) => td('th', c, k)).join('');
+      entMute = false;
+      // comparison table: label column + ≥2 value columns → deltas against the first value column
+      const compare = head.length >= 3;
       out.push(
-        `<div class="md-table"><table><thead><tr>${head.map((c, k) => td('th', c, k)).join('')}</tr></thead><tbody>` +
-          rows.map((r) => `<tr>${head.map((_, k) => td('td', r[k] ?? '', k)).join('')}</tr>`).join('') +
+        `<div class="md-table"><table><thead><tr>${thead}</tr></thead><tbody>` +
+          rows
+            .map((r) => `<tr>${head.map((_, k) => td('td', r[k] ?? '', k, compare && k >= 2 && r[1] && r[k] ? delta(r[0] ?? '', r[1], r[k]) : '')).join('')}</tr>`)
+            .join('') +
           '</tbody></table></div>',
       );
       continue;
@@ -157,7 +334,7 @@ export function renderMarkdown(text: string, opts: MdOptions = {}): string {
       closeLists();
       const body = [q[1]];
       while (i + 1 < lines.length && QUOTE.test(lines[i + 1])) body.push(QUOTE.exec(lines[++i])![1]);
-      out.push(`<blockquote>${renderMarkdown(body.join('\n'), opts)}</blockquote>`);
+      out.push(`<blockquote>${render(body.join('\n'), opts)}</blockquote>`);
       continue;
     }
 

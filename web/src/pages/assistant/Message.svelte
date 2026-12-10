@@ -1,33 +1,52 @@
 <!--
-  One chat turn. You: a bubble on the right (long-press for Copy / Edit / Share). Assistant: full-width
-  Markdown with an action row (copy, speak, regenerate, share) and any proposed action cards.
+  One chat turn.
+  You: a bubble on the right (long-press for Copy / Edit / Share). Edit turns the bubble into an inline
+  editor (Cancel / Send) and re-asks from there; edited bubbles say "Edited".
+  Assistant: streamed tool steps ("Reading sensors ✓ · Checking miner…", folding into one line once the
+  text starts), Markdown with in-app entity links and comparison deltas, proposed actions (one card,
+  or a PlanCard for multi-step replies), Command-mode results with Undo, a "Sources" footer, an action
+  row (‹ 2/3 › versions, copy, speak, regenerate, share, model · time) and follow-up chips.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
+  import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
+  import { nav } from '$lib/router/router.svelte';
+  import type { TabId } from '$lib/router/routes';
   import { renderMarkdown, plainText } from './md';
-  import { chat, type Msg } from './store.svelte';
-  import ProposalCard from './ProposalCard.svelte';
+  import { chat, type Msg, type Attachment } from './store.svelte';
+  import ProposalCard, { undoClock, undoLeft } from './ProposalCard.svelte';
+  import UndoPill from './UndoPill.svelte';
+  import PlanCard from './PlanCard.svelte';
+  import Steps from './Steps.svelte';
   import { secs, tok } from './models';
+  import { tick } from 'svelte';
 
   interface Props {
     m: Msg;
-    /** last assistant message in the thread (gets Regenerate) */
+    /** last assistant message in the thread (gets Regenerate + follow-ups) */
     last?: boolean;
     modelName?: (id: string | undefined) => string;
+    /** @deprecated Edit now happens in place (chat.editMessage); kept so older callers still type-check */
     onedit?: (m: Msg) => void;
-    onimage?: (src: string) => void;
+    /** open an attachment in the viewer */
+    onimage?: (src: string, name?: string) => void;
+    /** a follow-up chip was tapped ("Schedule Silent at night", "Undo") */
+    onfollowup?: (text: string) => void;
   }
-  let { m, last = false, modelName = (id) => id ?? 'Assistant', onedit, onimage }: Props = $props();
+  let { m, last = false, modelName = (id) => id ?? 'Assistant', onimage, onfollowup }: Props = $props();
 
   const typing = $derived(chat.isTyping(m));
   const shown = $derived(chat.display(m));
-  const html = $derived(m.role === 'assistant' ? renderMarkdown(shown) : '');
+  const html = $derived(m.role === 'assistant' ? renderMarkdown(shown, { entities: true }) : '');
   const thinking = $derived(m.role === 'assistant' && (m.status === 'pending' || (typing && !shown)));
   const settled = $derived(m.role === 'assistant' && !typing && !thinking && m.status !== 'pending');
+  const plan = $derived((m.props?.length ?? 0) >= 2);
+  const versions = $derived(chat.variantCount(m));
+  const version = $derived(chat.variantIndex(m));
   let details = $state(false);
 
   async function copyText(text: string, label = 'Copied') {
@@ -53,9 +72,27 @@
     void copyText(text, 'Copied — paste it anywhere');
   }
 
-  // copy buttons inside rendered code blocks
+  // copy buttons in code blocks + entity deep links
   function mdClick(e: MouseEvent) {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-md-copy]');
+    const t = e.target as HTMLElement;
+    const ent = t.closest<HTMLAnchorElement>('a.md-ent');
+    if (ent) {
+      e.preventDefault();
+      haptic('tick');
+      const route = ent.dataset.route ?? '';
+      if (ent.dataset.tab !== undefined) nav.tab(route as TabId);
+      else {
+        let params: Record<string, string> = {};
+        try {
+          params = ent.dataset.params ? JSON.parse(ent.dataset.params) : {};
+        } catch {
+          /* ignore */
+        }
+        nav.push(route, params);
+      }
+      return;
+    }
+    const btn = t.closest<HTMLButtonElement>('[data-md-copy]');
     if (!btn) return;
     const code = btn.closest('.md-code')?.querySelector('code')?.textContent ?? '';
     void navigator.clipboard?.writeText(code).then(
@@ -72,14 +109,109 @@
     );
   }
 
+  // ---------------------------------------------------------------- edit in place (your messages)
+  let editing = $state(false);
+  let draft = $state('');
+  let ta = $state<HTMLTextAreaElement | null>(null);
+
+  function grow() {
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+  }
+  async function startEdit() {
+    draft = m.text;
+    editing = true;
+    await tick();
+    grow();
+    ta?.focus();
+    ta?.setSelectionRange(draft.length, draft.length);
+  }
+  function cancelEdit() {
+    haptic('tick');
+    editing = false;
+  }
+  const canSend = $derived(!!draft.trim() && draft.trim() !== m.text.trim() && !chat.busy);
+  function submitEdit() {
+    if (!canSend) return;
+    editing = false;
+    void chat.editMessage(m, draft);
+  }
+  function editKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelEdit();
+    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || (!e.shiftKey && !('ontouchstart' in window)))) {
+      e.preventDefault();
+      submitEdit();
+    }
+  }
+
   const userMenu = $derived([
     { label: 'Copy', icon: 'copy' as const, run: () => copyText(m.text) },
-    ...(onedit ? [{ label: 'Edit', icon: 'edit' as const, run: () => onedit?.(m) }] : []),
+    ...(m.text && !chat.busy ? [{ label: 'Edit', icon: 'edit' as const, run: startEdit }] : []),
     { label: 'Share', icon: 'share' as const, run: share },
   ]);
 
-  const attLabel = (k: string) => (k === 'screen' ? 'Screen' : k === 'camera' ? 'PC camera' : 'Photo');
-  const attIcon = (k: string) => (k === 'screen' ? 'screen' : k === 'camera' ? 'camera' : 'image') as 'screen' | 'camera' | 'image';
+  // ---------------------------------------------------------------- attachments
+  const CTX_ICON: Record<string, IconName> = { processes: 'activity', events: 'warning', file: 'file', clipboard: 'clipboard' };
+  const attLabel = (a: Attachment) =>
+    a.kind === 'screen' ? 'Screen' : a.kind === 'camera' ? 'PC camera' : a.kind === 'context' ? (a.ctx?.summary ?? a.name ?? 'Context') : 'Photo';
+  const attIcon = (a: Attachment): IconName =>
+    a.kind === 'screen' ? 'screen' : a.kind === 'camera' ? 'camera' : a.kind === 'context' ? (CTX_ICON[a.ctx?.type ?? ''] ?? 'file') : 'image';
+
+  // ---------------------------------------------------------------- Command-mode results + Undo
+  const ranClock = undoClock(() => (m.ran ?? []).map((r) => (r.ok && r.undo && !r.undone ? r.done_ms : undefined)));
+  const ranLeft = (i: number) => {
+    const r = m.ran?.[i];
+    return r && r.ok && r.undo && !r.undone ? undoLeft(r.done_ms, ranClock.now) : 0;
+  };
+  let ranUndoing = $state<number | null>(null);
+  async function undoRan(i: number) {
+    haptic('medium');
+    ranUndoing = i;
+    try {
+      await chat.undoRan(m, i);
+    } catch {
+      toast.error('Couldn’t undo that');
+    } finally {
+      ranUndoing = null;
+    }
+  }
+  async function undoProp(p: NonNullable<Msg['props']>[number]) {
+    try {
+      await chat.undoProp(m, p);
+    } catch {
+      toast.error('Couldn’t undo that');
+    }
+  }
+
+  // ---------------------------------------------------------------- sources footer
+  const SRC: Record<string, [string, IconName]> = {
+    sensors: ['Sensors', 'thermometer'],
+    system: ['System', 'cpu'],
+    miner: ['Miner', 'miner'],
+    updates: ['Updates', 'package'],
+    packages: ['Updates', 'package'],
+    processes: ['Processes', 'activity'],
+    weather: ['Weather', 'cloud-sun'],
+    calendar: ['Calendar', 'calendar'],
+    screen: ['Screen', 'screen'],
+    camera: ['Camera', 'camera'],
+    media: ['Now Playing', 'music'],
+    network: ['Network', 'network'],
+    battery: ['Battery', 'battery'],
+    fans: ['Fans', 'fan'],
+    perf: ['Performance', 'gauge'],
+    events: ['Event log', 'warning'],
+    files: ['Files', 'folder'],
+    clipboard: ['Clipboard', 'clipboard'],
+    memory: ['Memory', 'memory'],
+    web: ['Web', 'globe'],
+  };
+  const sources = $derived(
+    [...new Set(m.sources ?? [])].map((s) => SRC[s.toLowerCase()] ?? ([s.charAt(0).toUpperCase() + s.slice(1), 'info'] as [string, IconName])),
+  );
 </script>
 
 {#if m.role === 'user'}
@@ -87,33 +219,54 @@
     {#if m.atts?.length}
       <div class="atts">
         {#each m.atts as a (a.id)}
-          {#if a.thumb}
-            <button class="thumb" onclick={() => onimage?.(a.data ?? a.thumb!)} aria-label="View {attLabel(a.kind)}">
-              <img src={a.thumb} alt={attLabel(a.kind)} />
-              {#if a.kind !== 'image'}<span class="tag"><Icon name={attIcon(a.kind)} size={11} stroke={2.4} />{attLabel(a.kind)}</span>{/if}
+          {#if a.kind === 'context'}
+            <span class="ctx"><Icon name={attIcon(a)} size={15} stroke={2.1} /><span>{attLabel(a)}</span></span>
+          {:else if a.thumb}
+            <button class="thumb" onclick={() => onimage?.(a.data ?? a.thumb!, a.name ?? attLabel(a))} aria-label="View {attLabel(a)}">
+              <img src={a.thumb} alt={attLabel(a)} />
+              {#if a.kind !== 'image'}<span class="tag"><Icon name={attIcon(a)} size={11} stroke={2.4} />{attLabel(a)}</span>{/if}
             </button>
           {:else}
-            <span class="thumb empty"><Icon name={attIcon(a.kind)} size={20} /><span>{attLabel(a.kind)}</span></span>
+            <span class="thumb empty"><Icon name={attIcon(a)} size={20} /><span>{attLabel(a)}</span></span>
           {/if}
         {/each}
       </div>
     {/if}
-    {#if m.text}
+    {#if editing}
+      <div class="editor">
+        <textarea
+          bind:this={ta}
+          bind:value={draft}
+          oninput={grow}
+          onkeydown={editKey}
+          rows="1"
+          enterkeyhint="send"
+          aria-label="Edit your message"
+        ></textarea>
+        <div class="ebar">
+          <span class="ehint">Asks again from here</span>
+          <Button variant="gray" size="sm" onclick={cancelEdit}>Cancel</Button>
+          <Button variant="filled" size="sm" icon="arrow-up" haptic="medium" disabled={!canSend} onclick={submitEdit}>Send</Button>
+        </div>
+      </div>
+    {:else if m.text}
       <ContextMenu items={userMenu}>
         <div class="bubble selectable" class:cmd={m.mode === 'command'}>
           {#if m.mode === 'command'}<Icon name="command" size={14} stroke={2.2} />{/if}{m.text}
         </div>
       </ContextMenu>
+      {#if m.edited}<span class="edited">Edited</span>{/if}
     {/if}
   </div>
 {:else}
   <article class="row bot" aria-busy={typing || thinking} aria-label="Assistant reply">
-    {#if thinking}
-      <div class="thinking" role="status">
-        <span class="orb" aria-hidden="true"><Icon name={m.mode === 'command' ? 'command' : 'sparkle'} size={15} stroke={2.2} /></span>
-        <span class="shimmer">{m.mode === 'command' ? 'Working on it…' : 'Thinking…'}</span>
+    {#if thinking || m.steps?.length}
+      <div class="steps-wrap" class:gap={!!shown}>
+        <Steps steps={m.steps ?? []} collapsed={!!shown || settled} command={m.mode === 'command'} />
       </div>
-    {:else if shown}
+    {/if}
+
+    {#if shown}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="md selectable" class:typing onclick={mdClick}>{@html html}</div>
     {/if}
@@ -121,15 +274,27 @@
     {#if m.ran?.length}
       <ul class="ran">
         {#each m.ran as r, i (i)}
-          <li class:bad={!r.ok}><Icon name={r.ok ? 'check-circle' : 'error'} size={16} stroke={2.2} />{r.title}{r.ok ? '' : ' failed'}</li>
+          {@const left = ranLeft(i)}
+          <li>
+            <span class="pill" class:bad={!r.ok} class:undone={r.undone}>
+              <Icon name={r.undone ? 'history' : r.ok ? 'check-circle' : 'error'} size={16} stroke={2.2} />{r.title}{r.undone ? ' · Undone' : r.ok ? '' : ' failed'}
+            </span>
+            {#if left > 0 || ranUndoing === i}
+              <UndoPill left={left} busy={ranUndoing === i} onclick={() => undoRan(i)} />
+            {/if}
+          </li>
         {/each}
       </ul>
     {/if}
 
     {#if m.props?.length && !typing}
-      {#each m.props as p (p.id)}
-        <ProposalCard {p} onrun={() => chat.runProp(m, p)} ondismiss={() => chat.dismissProp(p)} />
-      {/each}
+      {#if plan}
+        <PlanCard {m} />
+      {:else}
+        {#each m.props as p (p.id)}
+          <ProposalCard {p} onrun={() => chat.runProp(m, p)} ondismiss={() => chat.dismissProp(p)} onundo={() => undoProp(p)} />
+        {/each}
+      {/if}
     {/if}
 
     {#if m.status === 'error'}
@@ -140,8 +305,29 @@
       </div>
     {/if}
 
-    {#if settled && m.status !== 'error'}
-      <div class="tools" class:show={last}>
+    {#if settled && sources.length && m.status !== 'error'}
+      <p class="sources" aria-label="Sources: {sources.map((s) => s[0]).join(', ')}">
+        <span class="slbl">Sources</span>
+        {#each sources as [label, icon], i (label)}
+          {#if i}<span class="dot" aria-hidden="true">·</span>{/if}
+          <span class="src"><Icon name={icon} size={12} stroke={2.2} />{label}</span>
+        {/each}
+      </p>
+    {/if}
+
+    {#if settled && (m.status !== 'error' || versions > 1)}
+      <div class="tools">
+        {#if versions > 1}
+          <div class="branch" role="group" aria-label="Reply versions">
+            <button class="tool narrow" onclick={() => chat.showVariant(m, version - 1)} disabled={version <= 0 || chat.busy} aria-label="Previous version">
+              <Icon name="chevron-left" size={17} stroke={2.4} />
+            </button>
+            <span class="bnum num" aria-live="polite" aria-label="Version {version + 1} of {versions}">{version + 1}/{versions}</span>
+            <button class="tool narrow" onclick={() => chat.showVariant(m, version + 1)} disabled={version >= versions - 1 || chat.busy} aria-label="Next version">
+              <Icon name="chevron-right" size={17} stroke={2.4} />
+            </button>
+          </div>
+        {/if}
         {#if m.status === 'stopped'}<span class="stopped">Stopped</span>{/if}
         {#if m.text}
           <button class="tool" onclick={() => copyText(m.text)} aria-label="Copy reply"><Icon name="copy" size={18} /></button>
@@ -169,6 +355,16 @@
           <div><dt>Session</dt><dd>{m.stats.warm ? 'Warm' : 'Cold start'}</dd></div>
         </dl>
       {/if}
+    {/if}
+
+    {#if last && settled && m.followups?.length && !chat.busy}
+      <div class="follow" role="group" aria-label="Suggested follow-ups">
+        {#each m.followups as f, i (f)}
+          <button class="fu" style="animation-delay:{i * 50}ms" onclick={() => { haptic('tick'); onfollowup?.(f); }}>
+            {#if /^undo\b/i.test(f)}<Icon name="history" size={14} stroke={2.2} />{/if}{f}
+          </button>
+        {/each}
+      </div>
     {/if}
   </article>
 {/if}
@@ -206,12 +402,76 @@
     margin-right: 6px;
     color: var(--accent);
   }
+  .edited {
+    margin: -2px 6px 0 0;
+    color: var(--label-3);
+    font-size: var(--fs-caption2);
+  }
+  .editor {
+    width: min(100%, 560px);
+    padding: 10px 10px 8px 14px;
+    border-radius: 21px;
+    border-bottom-right-radius: 7px;
+    background: var(--fill-2);
+    box-shadow: 0 0 0 2px var(--accent);
+    animation: ao-fade-in var(--dur-ui) var(--ease-out) both;
+  }
+  .editor textarea {
+    display: block;
+    width: 100%;
+    min-height: 24px;
+    max-height: 220px;
+    padding: 0;
+    border: 0;
+    outline: none;
+    resize: none;
+    background: none;
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-body);
+    line-height: 1.38;
+  }
+  .ebar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .ehint {
+    flex: 1;
+    min-width: 0;
+    color: var(--label-3);
+    font-size: var(--fs-caption1);
+  }
   .atts {
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 6px;
     max-width: 82vw;
+  }
+  .ctx {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 260px;
+    height: 36px;
+    padding: 0 13px 0 11px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    border: 0.5px solid var(--hairline);
+    color: var(--label);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .ctx :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+  .ctx span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .thumb {
     position: relative;
@@ -259,39 +519,8 @@
   .bot {
     margin: 14px 0 2px;
   }
-  .thinking {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 28px;
-    color: var(--label-2);
-    font-size: var(--fs-subhead);
-  }
-  .orb {
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: var(--accent-soft);
-    color: var(--accent);
-    animation: ao-pulse 1.6s var(--ease-in-out) infinite;
-  }
-  .shimmer {
-    animation: breathe 1.6s var(--ease-in-out) infinite;
-  }
-  @keyframes breathe {
-    0%,
-    100% {
-      opacity: 0.45;
-    }
-    50% {
-      opacity: 1;
-    }
-  }
-  :global([data-motion='reduce']) .shimmer,
-  :global([data-motion='reduce']) .orb {
-    animation: none;
+  .steps-wrap.gap {
+    margin-bottom: 4px;
   }
 
   /* ---------------- markdown ---------------- */
@@ -338,6 +567,29 @@
     text-decoration: underline;
     text-decoration-thickness: 1px;
     text-underline-offset: 2px;
+  }
+  /* in-app entity links: accent text + a small chevron, no underline */
+  .md :global(a.md-ent) {
+    text-decoration: none;
+    white-space: nowrap;
+    border-radius: 5px;
+    padding: 1px 1px;
+    margin: -1px -1px;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--dur-fast) var(--ease-out);
+  }
+  .md :global(a.md-ent:active) {
+    background: var(--accent-soft);
+  }
+  .md :global(a.md-ent:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .md :global(.md-ent-chev) {
+    display: inline-block;
+    margin-left: 1px;
+    vertical-align: 0;
+    opacity: 0.7;
   }
   .md :global(ul),
   .md :global(ol) {
@@ -402,12 +654,18 @@
     font-weight: var(--w-semibold);
   }
   .md :global(.md-copy) {
+    position: relative;
     height: 30px;
     padding: 0 10px;
     border-radius: 8px;
     color: var(--label-2);
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
+  }
+  .md :global(.md-copy::before) {
+    content: '';
+    position: absolute;
+    inset: -7px 0;
   }
   .md :global(.md-copy:active) {
     background: var(--fill-2);
@@ -455,10 +713,13 @@
   }
   .md :global(th),
   .md :global(td) {
-    padding: 8px 12px;
+    padding: 9px 12px;
     text-align: left;
     white-space: nowrap;
     border-bottom: 0.5px solid var(--separator);
+  }
+  .md :global(td:first-child) {
+    color: var(--label-2);
   }
   .md :global(th) {
     color: var(--label-2);
@@ -468,6 +729,27 @@
   }
   .md :global(tr:last-child td) {
     border-bottom: 0;
+  }
+  /* comparison deltas (md.ts): ↑4°C / ↓12% */
+  .md :global(.md-delta) {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: var(--r-pill);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-bold);
+    line-height: 1.45;
+    vertical-align: 1px;
+    background: var(--fill-3);
+    color: var(--label-2);
+  }
+  .md :global(.md-delta.good) {
+    background: var(--good-bg);
+    color: var(--good);
+  }
+  .md :global(.md-delta.bad) {
+    background: var(--bad-bg);
+    color: var(--bad);
   }
   /* streaming caret */
   .md.typing :global(> :last-child::after) {
@@ -498,7 +780,13 @@
     background: var(--label);
     animation: ao-pulse 1s var(--ease-in-out) infinite;
   }
+  :global([data-motion='reduce']) .md.typing :global(> :last-child::after),
+  :global([data-motion='reduce']) .md.typing :global(> ul:last-child > li:last-child::after),
+  :global([data-motion='reduce']) .md.typing :global(> ol:last-child > li:last-child::after) {
+    animation: none;
+  }
 
+  /* ---------------- Command-mode results ---------------- */
   .ran {
     list-style: none;
     margin: 10px 0 0;
@@ -508,10 +796,15 @@
     gap: 6px;
   }
   .ran li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+  }
+  .pill {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    align-self: flex-start;
     height: 30px;
     padding: 0 12px 0 9px;
     border-radius: var(--r-pill);
@@ -521,9 +814,13 @@
     font-weight: var(--w-semibold);
     animation: ao-rise-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
   }
-  .ran li.bad {
+  .pill.bad {
     background: var(--bad-bg);
     color: var(--bad);
+  }
+  .pill.undone {
+    background: var(--fill-3);
+    color: var(--label-2);
   }
 
   .error {
@@ -544,50 +841,101 @@
     min-width: 140px;
   }
 
+  /* ---------------- sources ---------------- */
+  .sources {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 6px;
+    margin: 12px 0 0;
+    color: var(--label-3);
+    font-size: var(--fs-caption1);
+  }
+  .slbl {
+    font-weight: var(--w-semibold);
+    margin-right: 2px;
+  }
+  .src {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--label-2);
+  }
+  .src :global(svg) {
+    color: var(--label-3);
+  }
+  .dot {
+    color: var(--label-3);
+  }
+
+  /* ---------------- action row ---------------- */
   .tools {
     display: flex;
     align-items: center;
-    gap: 2px;
-    margin: 6px 0 0 -10px;
-    opacity: 0.55;
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .tools.show,
-  .row:hover .tools,
-  .tools:focus-within {
-    opacity: 1;
+    gap: 0;
+    margin: 4px 0 0 -12px;
   }
   .tool {
     display: grid;
     place-items: center;
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
     border-radius: 12px;
-    color: var(--label-2);
+    color: var(--label-3);
     transition:
+      color var(--dur-fast) var(--ease-out),
       background-color var(--dur-fast) var(--ease-out),
       transform var(--dur-press) var(--ease-out);
+  }
+  .tool:hover,
+  .tool:focus-visible {
+    color: var(--label);
+  }
+  .tool:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
   .tool:active {
     background: var(--fill-3);
     transform: scale(0.9);
   }
   .tool:disabled {
-    opacity: 0.35;
+    color: var(--label-4, var(--label-3));
+    opacity: 0.4;
   }
   .tool.on {
     color: var(--accent);
   }
+  .branch {
+    display: flex;
+    align-items: center;
+    margin-right: 2px;
+  }
+  .tool.narrow {
+    width: 36px;
+  }
+  .tool.narrow::before {
+    content: '';
+    position: absolute;
+  }
+  .bnum {
+    min-width: 26px;
+    text-align: center;
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+  }
   .stopped {
-    margin: 0 6px 0 10px;
+    margin: 0 6px 0 12px;
     color: var(--label-3);
     font-size: var(--fs-footnote);
     font-style: italic;
   }
   .meta {
     margin-left: auto;
-    height: 40px;
-    padding: 0 6px 0 10px;
+    height: 44px;
+    padding: 0 4px 0 10px;
     color: var(--label-3);
     font-size: var(--fs-caption1);
     font-variant-numeric: tabular-nums;
@@ -595,6 +943,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 52%;
+    transition: color var(--dur-fast) var(--ease-out);
+  }
+  .meta:hover,
+  .meta:focus-visible {
+    color: var(--label);
   }
   .details {
     display: grid;
@@ -614,5 +967,61 @@
     margin: 1px 0 0;
     color: var(--label);
     font-weight: var(--w-semibold);
+  }
+
+  /* ---------------- follow-ups ---------------- */
+  .follow {
+    display: flex;
+    gap: 8px;
+    margin: 6px -16px 0;
+    padding: 0 16px 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-padding-inline: 16px;
+    scroll-snap-type: x proximity;
+    -webkit-overflow-scrolling: touch;
+    mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  }
+  .follow::-webkit-scrollbar {
+    display: none;
+  }
+  .fu {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 44px;
+    padding: 0 16px;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    border: 0.5px solid var(--separator);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium);
+    white-space: nowrap;
+    scroll-snap-align: start;
+    animation: ao-rise-in var(--dur-spring-smooth) var(--spring-smooth) both;
+    transition:
+      transform var(--dur-press) var(--ease-out),
+      background-color var(--dur-fast) var(--ease-out);
+  }
+  .fu :global(svg) {
+    color: var(--accent);
+  }
+  .fu:active {
+    transform: scale(0.96);
+    background: var(--fill-3);
+  }
+  .fu:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  :global([data-motion='reduce']) .user,
+  :global([data-motion='reduce']) .pill,
+  :global([data-motion='reduce']) .details,
+  :global([data-motion='reduce']) .fu,
+  :global([data-motion='reduce']) .editor {
+    animation: none;
   }
 </style>

@@ -6,21 +6,50 @@
 
 import { api, ApiError } from '$lib/core/api';
 import { sse } from '$lib/core/sse';
-import { command, runProposed } from '$lib/core/ai';
+import { runProposed } from '$lib/core/ai';
+import { runAction } from '$lib/core/actions';
 import { haptic } from '$lib/core/haptics';
 import { Typewriter } from '$lib/core/typewriter.svelte';
-import type { AiAttachment, AiDoneEvent, AiMessage, AiMetaEvent, AiThread, AiThreadSummary, Proposal, ProposalStatus } from '$lib/types/ai';
+import type { AiAttachment, AiCommandResponse, AiDoneEvent, AiMessage, AiMetaEvent, AiThread, AiThreadSummary, Proposal, ProposalStatus } from '$lib/types/ai';
 import { plainText } from './md';
-import { speak, stopSpeaking } from './speech';
+import { speak, stopSpeaking, SpeechStream } from './speech';
+import { reversal, snapshot, type Undo } from './undo';
+
+export type ContextType = 'processes' | 'events' | 'file' | 'clipboard';
 
 export interface Attachment {
   id: string;
-  kind: 'image' | 'screen' | 'camera';
+  kind: 'image' | 'screen' | 'camera' | 'context';
   /** small data: URL kept in the cache */
   thumb?: string;
   /** full data: URL (images only; memory only) */
   data?: string;
   name?: string;
+  /** screen: which display ('all' or a display id) */
+  display?: string;
+  /** context attachments: text sent along with the message */
+  ctx?: { type: ContextType; summary: string; text: string };
+}
+
+/** One streamed tool step ("Reading sensors", "Checking miner"). */
+export interface Step {
+  id: string;
+  label: string;
+  state: 'running' | 'done' | 'error';
+}
+
+/** One version of an assistant reply (regenerate keeps the earlier ones: ‹ 2/3 ›). */
+export interface Variant {
+  text: string;
+  props?: Prop[];
+  model?: string;
+  stats?: MsgStats;
+  ts: number;
+  steps?: Step[];
+  followups?: string[];
+  sources?: string[];
+  status?: Msg['status'];
+  error?: string;
 }
 
 export interface Prop {
@@ -33,6 +62,27 @@ export interface Prop {
   status: ProposalStatus;
   error?: string;
   proposal_id?: string;
+  /** expected effect shown before confirming ("~78°C · −12% hashrate") */
+  effect?: string;
+  /** when it finished running (executed or failed) */
+  done_ms?: number;
+  /** how to reverse it (from live state captured before it ran); absent = not reversible */
+  undo?: Undo;
+  undone?: boolean;
+  /** plan step toggle (multi-step plans); default on */
+  on?: boolean;
+}
+
+/** An action Command mode ("Run without asking") already ran. */
+export interface Ran {
+  title: string;
+  ok: boolean;
+  action?: string;
+  args?: Record<string, unknown>;
+  error?: string;
+  done_ms?: number;
+  undo?: Undo;
+  undone?: boolean;
 }
 
 export interface MsgStats {
@@ -50,12 +100,23 @@ export interface Msg {
   ts: number;
   atts?: Attachment[];
   props?: Prop[];
-  ran?: { title: string; ok: boolean }[];
+  ran?: Ran[];
   model?: string;
   mode?: 'command';
   status?: 'pending' | 'streaming' | 'done' | 'stopped' | 'error';
   error?: string;
   stats?: MsgStats;
+  /** streamed tool progress */
+  steps?: Step[];
+  /** suggested next prompts (last reply only) */
+  followups?: string[];
+  /** live data the answer used ('sensors', 'miner', 'updates', …) */
+  sources?: string[];
+  /** every version of this reply once regenerated (the shown one mirrors variants[variant]) */
+  variants?: Variant[];
+  variant?: number;
+  /** user message edited in place */
+  edited?: boolean;
 }
 
 export interface Thread {
@@ -97,7 +158,28 @@ export const toProp = (p: Proposal): Prop => ({
   status: p.status ?? 'proposed',
   error: p.error,
   proposal_id: p.proposal_id,
+  effect: (p as Proposal & { effect?: string }).effect || undefined,
 });
+
+// Context attachments (processes, event log, a file, the clipboard) travel inside the message text
+// after this marker until the agent accepts `{kind:"text"}` attachments. The UI never shows it.
+const CTX = '\n\n<!--ao:context-->\n';
+const CTX_LABEL: Record<ContextType, string> = { processes: 'Running processes', events: 'Recent errors (Event Log)', file: 'File', clipboard: 'PC clipboard' };
+
+export function withContext(text: string, atts: Attachment[]): string {
+  const ctx = atts.filter((a) => a.kind === 'context' && a.ctx);
+  if (!ctx.length) return text;
+  const blocks = ctx.map((a) => `### ${a.name || CTX_LABEL[a.ctx!.type]}\n\`\`\`text\n${a.ctx!.text.slice(0, 6000)}\n\`\`\``);
+  return `${text}${CTX}Attached from the PC (use it to answer):\n\n${blocks.join('\n\n')}`;
+}
+
+/** The user's own words, without attached context. */
+export const stripContext = (text: string) => {
+  const i = text.indexOf(CTX);
+  return i < 0 ? text : text.slice(0, i);
+};
+
+const toVariant = (m: Msg): Variant => ({ text: m.text, props: m.props, model: m.model, stats: m.stats, ts: m.ts, steps: m.steps, followups: m.followups, sources: m.sources, status: m.status, error: m.error });
 
 const errText = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : typeof e === 'string' ? e : 'Something went wrong');
 
@@ -127,21 +209,29 @@ function mergeMessages(local: Msg[], server: AiMessage[]): Msg[] {
     const props = sm.actions?.map((a) => {
       const lp = match?.props?.find((x) => x.id === a.proposal_id);
       const sp = toProp(a);
-      return lp && lp.status !== 'proposed' ? { ...sp, status: lp.status, error: lp.error } : sp;
+      return lp && lp.status !== 'proposed' ? { ...sp, status: lp.status, error: lp.error, done_ms: lp.done_ms, undo: lp.undo, undone: lp.undone } : sp;
     });
+    const text = sm.role === 'user' ? stripContext(sm.text) : sm.text;
+    // forward-compatible: the agent may persist reply metadata (backend gap)
+    const meta = sm as AiMessage & { steps?: Step[]; sources?: string[]; followups?: string[] };
     out.push({
       ...(match ?? {}),
       id: match?.id ?? uid(),
       role: sm.role,
-      text: sm.text || match?.text || '',
+      text: text || match?.text || '',
       ts: sm.ts,
       model: sm.model ?? match?.model,
       atts: match?.atts ?? sm.attachments?.map((kind) => ({ id: uid(), kind })),
       props: props ?? match?.props,
+      steps: match?.steps ?? (Array.isArray(meta.steps) ? meta.steps.map((s) => ({ ...s })) : undefined),
+      sources: match?.sources ?? (Array.isArray(meta.sources) ? meta.sources : undefined),
+      followups: match ? match.followups : Array.isArray(meta.followups) ? meta.followups : undefined,
       error: sm.error,
       status: sm.error ? 'error' : match?.status === 'stopped' ? 'stopped' : 'done',
     });
   }
+  // only the latest reply keeps its follow-up chips
+  for (let i = 0; i < out.length - 1; i++) if (out[i].followups) out[i].followups = undefined;
   const last = server.length ? server[server.length - 1].ts : 0;
   const extras = local.filter((m) => m.mode === 'command' || (m.ts > last + 1 && !out.some((o) => o.id === m.id) && !pool.slice(0, k).includes(m)));
   return [...out, ...extras].sort((a, b) => a.ts - b.ts);
@@ -169,6 +259,7 @@ class ChatStore {
   #requestId: string | null = null;
   #saveTimer: ReturnType<typeof setTimeout> | 0 = 0;
   #inited = false;
+  #voice: SpeechStream | null = null;
 
   current = $derived(this.threads.find((t) => t.id === this.currentId) ?? null);
 
@@ -232,8 +323,10 @@ class ChatStore {
       const seen = new Set<string>();
       for (const s of r.threads ?? []) {
         seen.add(s.id);
+        const pinned = (s as AiThreadSummary & { pinned?: boolean }).pinned;
         const t = this.threads.find((x) => x.id === s.id);
         if (t) {
+          if (pinned != null) t.pinned = pinned;
           if (!t.renamed) t.title = s.title || t.title;
           if (s.updated_ms > t.updated_ms) t.full = false;
           t.updated_ms = Math.max(t.updated_ms, s.updated_ms);
@@ -241,7 +334,7 @@ class ChatStore {
           t.preview = s.preview || t.preview;
           t.synced = true;
         } else {
-          this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: s.preview, synced: true });
+          this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: s.preview, synced: true, pinned: pinned || undefined });
         }
       }
       // deleted on another device (keep the one we're looking at / streaming into)
@@ -306,7 +399,7 @@ class ChatStore {
 
   // ------------------------------------------------------------ chat
 
-  async send(text: string, atts: Attachment[] = [], opts: { regenerate?: boolean } = {}) {
+  async send(text: string, atts: Attachment[] = [], opts: { regenerate?: boolean; variants?: Variant[] } = {}) {
     text = text.trim();
     if (this.busy || (!text && !atts.length)) return;
     if (this.commandMode && !atts.length && !opts.regenerate) return this.runCommand(text);
@@ -318,6 +411,12 @@ class ChatStore {
     }
     t.messages.push({ id: uid(), role: 'assistant', text: '', ts: Date.now() + 1, status: 'pending', model: this.model || undefined });
     const bot = t.messages[t.messages.length - 1];
+    if (opts.variants?.length) {
+      bot.variants = [...opts.variants, toVariant(bot)];
+      bot.variant = bot.variants.length - 1;
+    }
+    // follow-ups belong to the latest reply only
+    for (const m of t.messages) if (m !== bot && m.followups) m.followups = undefined;
     this.#touch(t, text);
     this.tw.reset();
     this.streamingId = bot.id;
@@ -325,18 +424,25 @@ class ChatStore {
     this.#requestId = null;
     const ac = (this.#ac = new AbortController());
 
-    const attachments: AiAttachment[] = atts.map((a) =>
-      a.data ? { kind: 'image', data_base64: a.data, name: a.name ?? a.kind } : a.kind === 'image' ? { kind: 'image', data_base64: a.thumb ?? '', name: a.name } : { kind: a.kind },
-    );
+    const attachments: AiAttachment[] = atts
+      .filter((a) => a.kind !== 'context')
+      .map((a) => (a.data ? { kind: 'image', data_base64: a.data, name: a.name ?? a.kind } : a.kind === 'image' ? { kind: 'image', data_base64: a.thumb ?? '', name: a.name } : { kind: a.kind as 'screen' | 'camera' }));
+    const onlyCtx = !attachments.length && atts.length > 0;
     const body = {
       thread_id: t.synced ? t.id : undefined,
-      message: text || 'What’s in this picture?',
+      message: withContext(text || (onlyCtx ? 'Take a look at this and tell me what stands out.' : 'What’s in this picture?'), atts),
       model: this.model || undefined,
       attachments: attachments.length ? attachments : undefined,
       regenerate: opts.regenerate || undefined,
     };
 
     let gotDone = false;
+    // "Read replies aloud": speak sentences as they stream in rather than after the whole reply
+    let voice: SpeechStream | null = null;
+    if (this.speakReplies) {
+      voice = new SpeechStream({ onend: () => this.speakingId === bot.id && (this.speakingId = null) });
+      this.#voice = voice;
+    }
     try {
       for await (const ev of sse('/ai/chat', body, { signal: ac.signal })) {
         const j = ev.json as Record<string, unknown> | undefined;
@@ -353,12 +459,30 @@ class ChatStore {
           }
           if (m.thread_id) t.synced = true;
           if (m.title && !t.renamed) t.title = m.title;
+          const src = (j as { sources?: unknown }).sources;
+          if (Array.isArray(src)) bot.sources = src.map(String);
+        } else if (ev.event === 'step') {
+          // tool progress: {id, label, state: running|done|error}
+          const s = j as unknown as Partial<Step> | undefined;
+          if (!s?.label && !s?.id) continue;
+          const id = String(s.id ?? s.label);
+          const steps = (bot.steps ??= []);
+          const cur = steps.find((x) => x.id === id);
+          const state = s.state === 'done' || s.state === 'error' ? s.state : 'running';
+          if (cur) {
+            cur.state = state;
+            if (s.label) cur.label = s.label;
+          } else steps.push({ id, label: String(s.label ?? id), state });
         } else if (ev.event === 'delta' || ev.event === 'message') {
           const piece = typeof j === 'object' && j ? String((j.text ?? j.delta ?? '') as string) : ev.data;
           if (!piece) continue;
           bot.status = 'streaming';
           bot.text += piece;
           this.tw.push(piece);
+          if (voice) {
+            if (this.speakingId !== bot.id && !voice.finished) this.speakingId = bot.id;
+            voice.push(bot.text);
+          }
         } else if (ev.event === 'actions') {
           const list = (Array.isArray(j) ? j : []) as Proposal[];
           bot.props = list.map(toProp);
@@ -384,6 +508,9 @@ class ChatStore {
               output: d.usage?.output_tokens ?? 0,
               warm: !!d.warm,
             };
+            const extra = d as AiDoneEvent & { followups?: unknown; sources?: unknown };
+            if (Array.isArray(extra.followups)) bot.followups = extra.followups.map(String).slice(0, 3);
+            if (Array.isArray(extra.sources)) bot.sources = extra.sources.map(String);
             if (d.thread_id && t.id !== d.thread_id && t.id.startsWith('local-')) {
               const wasCurrent = this.currentId === t.id;
               t.id = d.thread_id;
@@ -392,6 +519,7 @@ class ChatStore {
             }
           }
           bot.status = 'done';
+          for (const s of bot.steps ?? []) if (s.state === 'running') s.state = 'done';
         } else if (ev.event === 'error') {
           const e = (j as { error?: string } | undefined)?.error ?? ev.data;
           if (e === 'cancelled') bot.status = 'stopped';
@@ -418,12 +546,21 @@ class ChatStore {
       this.tw.end();
       if (this.#ac === ac) this.#ac = null;
       this.busy = false;
+      for (const s of bot.steps ?? []) if (s.state === 'running') s.state = bot.status === 'error' ? 'error' : 'done';
+      if (bot.variants && bot.variant != null) bot.variants[bot.variant] = toVariant(bot);
       this.#touch(t, bot.text || text);
       t.full = true;
       this.save();
       if (bot.status === 'done') haptic('success');
       else if (bot.status === 'error') haptic('error');
-      if (bot.status === 'done' && this.speakReplies && bot.text) void this.speak(bot);
+      if (voice) {
+        if (bot.status === 'done' && bot.text) {
+          voice.push(bot.text);
+          voice.end();
+        } else voice.stop();
+        if (this.#voice === voice) this.#voice = null;
+      }
+      if (bot.status === 'done' && t.messages.length <= 2) void this.autoTitle(t.id);
     }
   }
 
@@ -461,7 +598,10 @@ class ChatStore {
     while (u >= 0 && t.messages[u].role !== 'user') u--;
     if (u < 0) return;
     const user = t.messages[u];
-    const failedBeforeServer = t.messages[i].status === 'error' && !t.synced;
+    const old = t.messages[i];
+    const failedBeforeServer = old.status === 'error' && !t.synced;
+    // keep the earlier answer(s) so you can flip back: ‹ 1/2 ›
+    const keep = old.status === 'error' || !old.text ? (old.variants ?? []).filter((v) => v.text) : old.variants ? old.variants.map((v, k) => (k === old.variant ? toVariant(old) : v)) : [toVariant(old)];
     t.messages.splice(i, 1);
     haptic('light');
     if (user.mode === 'command') {
@@ -471,16 +611,106 @@ class ChatStore {
     if (failedBeforeServer) {
       // the agent never saw this turn: send it fresh
       t.messages.splice(u, 1);
-      const was = this.commandMode;
-      this.commandMode = false;
-      await this.send(user.text, user.atts ?? []);
-      this.commandMode = was;
-      return;
+      return this.#asChat(() => this.send(user.text, user.atts ?? []));
     }
-    await this.send(user.text, user.atts ?? [], { regenerate: true });
+    await this.send(user.text, user.atts ?? [], { regenerate: true, variants: keep });
   }
 
-  // ------------------------------------------------------------ command mode
+  /** Number of versions of this reply (1 unless regenerated). */
+  variantCount(m: Msg): number {
+    return m.variants?.length ?? 1;
+  }
+
+  /** Index of the version being shown (0-based). */
+  variantIndex(m: Msg): number {
+    return m.variant ?? (m.variants ? m.variants.length - 1 : 0);
+  }
+
+  /** Show another version of a regenerated reply. */
+  showVariant(m: Msg, i: number) {
+    const vs = m.variants;
+    if (!vs || i < 0 || i >= vs.length || this.isTyping(m)) return;
+    const cur = this.variantIndex(m);
+    if (i === cur) return;
+    vs[cur] = toVariant(m);
+    const v = vs[i];
+    m.text = v.text;
+    m.props = v.props;
+    m.model = v.model;
+    m.stats = v.stats;
+    m.steps = v.steps;
+    m.sources = v.sources;
+    m.status = v.status ?? 'done';
+    m.error = v.error;
+    m.variant = i;
+    haptic('select');
+    this.save();
+  }
+
+  /** Run `fn` as a plain chat turn even when "Run without asking" is on (send reads the mode synchronously). */
+  #asChat<T>(fn: () => Promise<T>): Promise<T> {
+    const was = this.commandMode;
+    this.commandMode = false;
+    try {
+      return fn();
+    } finally {
+      this.commandMode = was;
+    }
+  }
+
+  /** Send a suggested follow-up as a chat message. */
+  followup(text: string) {
+    haptic('light');
+    return this.#asChat(() => this.send(text));
+  }
+
+  /**
+   * Edit a message of yours in place: everything after it is dropped and the edited question is asked
+   * again. The last turn is re-asked on the same thread (`regenerate` + new text); an earlier turn
+   * forks the thread on the agent so the original conversation stays in your chats.
+   */
+  async editMessage(u: Msg, text: string) {
+    const t = this.current;
+    text = text.trim();
+    if (!t || this.busy || !text) return;
+    const i = t.messages.findIndex((m) => m.id === u.id);
+    if (i < 0 || t.messages[i].role !== 'user') return;
+    if (text === t.messages[i].text) return;
+    const atts = t.messages[i].atts ?? [];
+    const lastTurn = !t.messages.slice(i + 1).some((m) => m.role === 'user');
+    haptic('light');
+    if (lastTurn && t.synced && u.mode !== 'command' && !atts.some((a) => a.kind === 'context')) {
+      t.messages.splice(i + 1);
+      t.messages[i].text = text;
+      t.messages[i].edited = true;
+      return this.#asChat(() => this.send(text, atts, { regenerate: true }));
+    }
+    // fork: the messages before this one become a new chat, then ask the edited question there
+    const before = t.messages.slice(0, i).map((m) => ({ ...m, followups: undefined }));
+    const keep = before.filter((m) => m.mode !== 'command').length;
+    let id = 'local-' + uid();
+    let synced = false;
+    if (t.synced && keep > 0) {
+      try {
+        const r = await api.post<AiThreadSummary>(`/ai/threads/${encodeURIComponent(t.id)}/fork`, { keep });
+        if (r?.id) {
+          id = r.id;
+          synced = true;
+        }
+      } catch {
+        /* older agents: continue as a local chat (the agent starts a fresh thread on send) */
+      }
+    }
+    const now = Date.now();
+    this.threads.unshift({ id, title: t.title, created_ms: now, updated_ms: now, messages: before, count: before.length, preview: '', synced, full: true, renamed: t.renamed });
+    this.currentId = id;
+    await this.#asChat(() => this.send(text, atts));
+    const mine = this.current?.messages.findLast((m) => m.role === 'user');
+    if (mine) mine.edited = true;
+    this.save();
+  }
+
+  // ------------------------------------------------------------ command mode ("Run without asking")
 
   async runCommand(text: string) {
     if (this.busy || !text.trim()) return;
@@ -493,20 +723,16 @@ class ChatStore {
     this.busy = true;
     this.streamingId = null;
     const ac = (this.#ac = new AbortController());
+    const snap = snapshot();
     try {
-      const r = await command(text, ac.signal);
+      const r = await api.post<AiCommandResponse>('/ai/command', { text, execute: true, model: undefined }, { signal: ac.signal, timeoutMs: 60000 });
+      const doneAt = Date.now();
       bot.text = r.reply ?? '';
-      bot.ran = r.ran.map((x) => ({ title: x.title ?? 'Action', ok: x.ok }));
-      bot.props = r.actions.map((a) => ({
-        id: a.id,
-        action: a.action,
-        title: a.title,
-        args: a.args ?? {},
-        reason: a.reason ?? '',
-        dangerous: !!a.dangerous,
-        status: 'proposed' as const,
-        proposal_id: a.proposal_id,
-      }));
+      bot.ran = (r.executed ?? []).map((p) => {
+        const ok = p.status === 'executed';
+        return { title: p.title ?? 'Action', ok, action: p.action, args: p.args ?? {}, error: p.error, done_ms: doneAt, undo: ok ? reversal(p.action, p.args ?? {}, snap) : undefined };
+      });
+      bot.props = (r.actions ?? []).filter((p) => (p.status ?? 'proposed') === 'proposed').map(toProp);
       bot.status = 'done';
       haptic(bot.ran.some((x) => !x.ok) ? 'warning' : 'success');
       if (this.speakReplies && bot.text) void this.speak(bot);
@@ -527,48 +753,171 @@ class ChatStore {
     }
   }
 
+  /** Undo an action Command mode already ran. */
+  async undoRan(m: Msg, i: number) {
+    const r = m.ran?.[i];
+    if (!r?.undo || r.undone) return;
+    try {
+      await runAction(r.undo.action, r.undo.args, { silent: true });
+      r.undone = true;
+      haptic('success');
+    } catch (e) {
+      haptic('error');
+      throw e;
+    } finally {
+      this.save();
+    }
+  }
+
   // ------------------------------------------------------------ proposals
 
-  async runProp(m: Msg, p: Prop) {
+  /** Run (or retry) a proposed action. Captures how to undo it first. */
+  async runProp(m: Msg, p: Prop, opts: { quiet?: boolean } = {}) {
     if (p.status === 'running' || p.status === 'executed') return;
+    const retry = p.status === 'failed';
+    const undo = reversal(p.action, p.args, snapshot());
     p.status = 'running';
     p.error = undefined;
+    p.undone = false;
     try {
-      await runProposed({ id: p.id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: p.proposal_id });
+      // a failed proposal is spent on the agent (confirm answers 409), so a retry runs the action directly
+      await runProposed({ id: p.id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: retry ? undefined : p.proposal_id });
       p.status = 'executed';
-      haptic('success');
+      p.undo = undo;
+      if (!opts.quiet) haptic('success');
     } catch (e) {
       p.status = 'failed';
       p.error = errText(e);
+      if (!opts.quiet) haptic('error');
+    } finally {
+      p.done_ms = Date.now();
+      void m;
+      this.save();
+    }
+  }
+
+  /** Run every enabled step of a multi-step plan, in order. */
+  async runPlan(m: Msg, props: Prop[]) {
+    const steps = props.filter((p) => p.on !== false && (p.status === 'proposed' || p.status === 'failed'));
+    for (const p of props) if (p.on === false && p.status === 'proposed') this.dismissProp(p, true);
+    for (const p of steps) await this.runProp(m, p, { quiet: true });
+    haptic(steps.some((p) => p.status === 'failed') ? 'warning' : 'success');
+  }
+
+  /** Reverse an executed proposal. */
+  async undoProp(m: Msg, p: Prop) {
+    if (!p.undo || p.undone || p.status !== 'executed') return;
+    try {
+      await runAction(p.undo.action, p.undo.args, { silent: true });
+      p.undone = true;
+      haptic('success');
+    } catch (e) {
       haptic('error');
+      throw e;
     } finally {
       void m;
       this.save();
     }
   }
 
-  dismissProp(p: Prop) {
+  dismissProp(p: Prop, quiet = false) {
     p.status = 'rejected';
-    haptic('tick');
+    if (!quiet) haptic('tick');
     if (p.proposal_id) void api.post('/ai/actions/reject', { proposal_id: p.proposal_id }).catch(() => {});
     this.save();
   }
 
   // ------------------------------------------------------------ threads
 
-  rename(id: string, title: string) {
-    const t = this.threads.find((x) => x.id === id);
-    if (!t || !title.trim()) return;
-    t.title = title.trim().slice(0, 80);
-    t.renamed = true;
-    this.save();
+  /** PATCH /ai/threads/{id} (title / pinned). Local-only threads just stay local. */
+  #patchThread(t: Thread, body: { title?: string; pinned?: boolean }) {
+    if (!t.synced) return Promise.resolve();
+    return api.patch(`/ai/threads/${encodeURIComponent(t.id)}`, body);
   }
 
+  /** Rename locally now and on the agent; rolls back and rethrows when the agent refuses. */
+  async rename(id: string, title: string): Promise<void> {
+    const t = this.threads.find((x) => x.id === id);
+    const next = title.trim().slice(0, 80);
+    if (!t || !next || next === t.title) return;
+    const prev = { title: t.title, renamed: t.renamed };
+    t.title = next;
+    t.renamed = true;
+    this.save();
+    try {
+      await this.#patchThread(t, { title: next });
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'not_found') return; // gone on the agent: keep the local name
+      t.title = prev.title;
+      t.renamed = prev.renamed;
+      this.save();
+      throw e;
+    }
+  }
+
+  /** Pin is kept locally (works offline) and mirrored to the agent when it supports `pinned`. */
   togglePin(id: string) {
     const t = this.threads.find((x) => x.id === id);
     if (!t) return;
     t.pinned = !t.pinned;
     this.save();
+    void this.#patchThread(t, { pinned: t.pinned }).catch(() => {});
+  }
+
+  /** Ask the agent for a short title (POST /ai/threads/{id}/title) and keep it. */
+  async generateTitle(id: string): Promise<string | null> {
+    const t = this.threads.find((x) => x.id === id);
+    if (!t || !t.synced) return null;
+    const r = await api.post<{ title: string }>(`/ai/threads/${encodeURIComponent(id)}/title`, {});
+    const title = r.title?.trim().slice(0, 80);
+    const live = this.threads.find((x) => x.id === id);
+    if (!title || !live) return null;
+    live.title = title;
+    live.renamed = true; // keep it over the agent's first-message title
+    this.save();
+    void this.#patchThread(live, { title }).catch(() => {});
+    return title;
+  }
+
+  #titled = new Set<string>();
+  /** After the first exchange: replace the first-message title with an AI one (once, never over a manual rename). */
+  async autoTitle(id: string): Promise<void> {
+    const t = this.threads.find((x) => x.id === id);
+    if (!t || !t.synced || t.renamed || this.#titled.has(id)) return;
+    if (!t.messages.some((m) => m.role === 'assistant' && m.text)) return;
+    this.#titled.add(id);
+    try {
+      await this.generateTitle(id);
+    } catch {
+      this.#titled.delete(id); // try again after the next reply
+    }
+  }
+
+  /** Chats whose title or (loaded) messages mention `q`, with the matching snippet. */
+  searchLocal(q: string): ThreadMatch[] {
+    const needle = q.trim().toLowerCase();
+    if (!needle) return [];
+    const out: ThreadMatch[] = [];
+    for (const t of this.threads) {
+      const m = [...t.messages].reverse().find((x) => x.text && stripContext(x.text).toLowerCase().includes(needle));
+      if (m) out.push({ id: t.id, text: snippet(stripContext(m.text), needle), ts: m.ts });
+      else if (t.title.toLowerCase().includes(needle)) out.push({ id: t.id, text: t.preview, ts: t.updated_ms });
+      else if (t.preview.toLowerCase().includes(needle)) out.push({ id: t.id, text: snippet(t.preview, needle), ts: t.updated_ms });
+    }
+    return out;
+  }
+
+  /** Full-text search on the agent (GET /ai/threads?q=), covering chats this device never opened. */
+  async searchServer(q: string, signal?: AbortSignal): Promise<ThreadMatch[]> {
+    const r = await api.get<{ threads: (AiThreadSummary & { match?: { text: string; ts: number } | null })[] }>('/ai/threads', { query: { q }, signal });
+    const out: ThreadMatch[] = [];
+    for (const s of r.threads ?? []) {
+      if (!this.threads.some((t) => t.id === s.id)) {
+        this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: s.preview, synced: true });
+      }
+      out.push({ id: s.id, text: s.match?.text ? snippet(s.match.text, q.trim().toLowerCase()) : s.preview, ts: s.match?.ts ?? s.updated_ms });
+    }
+    return out;
   }
 
   /** Remove locally now; returns an undo + a commit (deletes on the agent). */
@@ -625,6 +974,23 @@ class ChatStore {
 }
 
 export const chat = new ChatStore();
+
+export interface ThreadMatch {
+  id: string;
+  /** snippet around the first hit */
+  text: string;
+  ts: number;
+}
+
+/** ~90 chars around the first hit of `needle` (lowercase), with ellipses. */
+function snippet(text: string, needle: string): string {
+  const flat = plainText(text).replace(/\s+/g, ' ').trim();
+  const i = flat.toLowerCase().indexOf(needle);
+  if (i < 0 || flat.length <= 90) return flat;
+  const start = Math.max(0, i - 28);
+  const end = Math.min(flat.length, start + 90);
+  return `${start > 0 ? '…' : ''}${flat.slice(start, end).trim()}${end < flat.length ? '…' : ''}`;
+}
 
 /**
  * Hand a question to the Assistant tab from anywhere in the app and switch to it:
