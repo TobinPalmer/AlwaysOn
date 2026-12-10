@@ -368,7 +368,7 @@
     pointer-events: auto;
   }
   :global(.tb-phrase) {
-    display: inline-flex;
+    display: inline-flex !important;
     align-items: center;
     gap: 6px;
     min-height: 44px;
