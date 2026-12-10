@@ -72,7 +72,8 @@ pub fn read() -> Option<BatteryInfo> {
     };
     let pct = round(b.state_of_charge().get::<percent>() as f64, 1);
     let power = b.energy_rate().get::<watt>().abs() as f64;
-    Some(BatteryInfo {
+    #[allow(unused_mut)]
+    let mut info = BatteryInfo {
         percent: pct,
         state,
         plugged: state != "discharging" && state != "empty",
@@ -88,7 +89,29 @@ pub fn read() -> Option<BatteryInfo> {
         temp_c: b.temperature().map(|t| round(t.get::<degree_celsius>() as f64, 1)),
         vendor: b.vendor().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         model: b.model().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-    })
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(raw) = crate::platform::smart_battery_raw() {
+        // Apple Silicon reports capacities as percentages through the generic IOKit keys.
+        let v = raw.voltage_mv.or(info.voltage_v.map(|v| v * 1000.0));
+        let wh = |mah: Option<f64>| Some(round(mah? * v? / 1_000_000.0, 1));
+        if let Some(f) = wh(raw.max_mah) {
+            info.full_wh = Some(f);
+        }
+        if let Some(d) = wh(raw.design_mah) {
+            info.design_wh = Some(d);
+        }
+        if let Some(e) = wh(raw.current_mah) {
+            info.energy_wh = Some(e);
+        }
+        if let (Some(m), Some(d)) = (raw.max_mah, raw.design_mah) {
+            info.health_pct = Some(round((m / d * 100.0).min(150.0), 1));
+        }
+        if let (None, Some(a), Some(v)) = (info.power_w, raw.amperage_ma, v) {
+            info.power_w = pos((a * v / 1_000_000.0).abs()).map(|p| round(p, 1));
+        }
+    }
+    Some(info)
 }
 
 /// Refresh the WMI fallback cache (Windows). No-op elsewhere.

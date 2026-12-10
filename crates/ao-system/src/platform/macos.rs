@@ -415,6 +415,60 @@ pub fn idle_seconds() -> Option<u64> {
     Some(ns / 1_000_000_000)
 }
 
+/// Raw `AppleSmartBattery` values. On Apple Silicon IOKit's `MaxCapacity`/`CurrentCapacity`
+/// are percentages (100), so generic battery crates report ~1 Wh; the real mAh figures live
+/// in `AppleRaw*` / `BatteryData` (nested on newer macOS).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MacBatteryRaw {
+    pub max_mah: Option<f64>,
+    pub current_mah: Option<f64>,
+    pub design_mah: Option<f64>,
+    pub voltage_mv: Option<f64>,
+    /// Signed mA, negative while discharging.
+    pub amperage_ma: Option<f64>,
+}
+
+/// Parse `ioreg -rn AppleSmartBattery` text. Keys may appear top-level (`"K" = v`) or
+/// inside the `BatteryData` dict (`"K"=v`); the first occurrence wins.
+pub fn parse_smart_battery(text: &str) -> MacBatteryRaw {
+    let find = |key: &str| -> Option<i64> {
+        let pat = format!("\"{key}\"");
+        let mut rest = text;
+        while let Some(i) = rest.find(&pat) {
+            let after = rest[i + pat.len()..].trim_start();
+            rest = &rest[i + pat.len()..];
+            let Some(v) = after.strip_prefix('=') else { continue };
+            let v = v.trim_start();
+            let end = v.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(v.len());
+            // ioreg prints negative values as wrapped u64.
+            if let Ok(n) = v[..end].parse::<i64>() {
+                return Some(n);
+            }
+            if let Ok(n) = v[..end].parse::<u64>() {
+                return Some(n as i64);
+            }
+        }
+        None
+    };
+    let pos = |k: &str| find(k).filter(|n| *n > 0).map(|n| n as f64);
+    MacBatteryRaw {
+        max_mah: pos("AppleRawMaxCapacity").or_else(|| pos("FullChargeCapacity")),
+        current_mah: pos("AppleRawCurrentCapacity").or_else(|| pos("RemainingCapacity")),
+        design_mah: pos("DesignCapacity"),
+        voltage_mv: pos("Voltage").or_else(|| pos("AppleRawBatteryVoltage")),
+        amperage_ma: find("InstantAmperage").or_else(|| find("Amperage")).map(|n| n as f64),
+    }
+}
+
+/// Blocking.
+pub fn smart_battery_raw() -> Option<MacBatteryRaw> {
+    let out = ao_core::cmd::std_command("ioreg").args(["-rn", "AppleSmartBattery"]).output().ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    Some(parse_smart_battery(&String::from_utf8_lossy(&out.stdout)))
+}
+
 pub async fn process_priority(pid: u32) -> Result<Option<Priority>, ApiError> {
     crate::processes::unix_priority(pid).await
 }
@@ -455,6 +509,18 @@ pub fn extra_roots(_ctx: &Ctx) -> Vec<FileRoot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_battery() {
+        let t = "  |   \"InstantAmperage\" = 18446744073709550616\n  |   \"Voltage\" = 12612\n  |   \"MaxCapacity\" = 100\n  |   \"BatteryData\" = {\"CurrentCapacity\"=100,\"AppleRawMaxCapacity\"=4588,\"AppleRawCurrentCapacity\"=4528,\"DesignCapacity\"=6075}\n  |   \"FedDetails\" = ({\"FedDesignCapacity\"=0})\n";
+        let b = parse_smart_battery(t);
+        assert_eq!(b.max_mah, Some(4588.0));
+        assert_eq!(b.current_mah, Some(4528.0));
+        assert_eq!(b.design_mah, Some(6075.0));
+        assert_eq!(b.voltage_mv, Some(12612.0));
+        assert_eq!(b.amperage_ma, Some(-1000.0));
+        assert_eq!(parse_smart_battery(""), MacBatteryRaw::default());
+    }
 
     #[test]
     fn hardware_firmware() {
