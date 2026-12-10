@@ -109,10 +109,15 @@ Users add/remove/reorder widgets in Home's edit mode (long-press or Edit); order
 
 | Group | Components |
 | --- | --- |
-| Structure | `Page` (nav bar, large title, pull-to-refresh/pull-to-ask, `header`/`actions` snippets), `StackView`, `Layer`, `TabBar`, `ListGroup`, `ListRow`, `Card`, `Placeholder` |
-| Controls | `Pressable` (base of everything tappable: press scale, haptic, long-press, keyboard), `Button`, `Tile` (wide/square/circle Control-Center tiles), `Switch`, `Segmented`, `Slider` (block/line, vertical/horizontal), `HoldButton`, `SearchField`, `AIButton` |
-| Overlays | `Sheet` (detents `auto`/`medium`/`large`, drag to dismiss), `ContextMenu`, `CommandBar` (⌘ ask/command), `ExplainSheet` (AI explain of a card), `Toaster` |
-| Data | `NumberRoll` (odometer digits), `Ring`, `Sparkline`, `AreaChart` (canvas, scrubbing), `Badge`, `ConnectionPill`, `Skeleton`, `Spinner`, `EmptyState`, `Icon` (+ `icons.ts`: ~120 line icons, 24px grid) |
+| Structure | `Page` (sticky nav bar, large title, pull-to-refresh/pull-to-ask; tab roots without `onrefresh` open the command bar on pull; `header`/`actions`/`leading` snippets), `StackView`, `Layer`, `TabBar` (long-press = command bar), `ListGroup`, `ListRow`, `Card` (`ai` = object or `true`), `Placeholder` |
+| Controls | `Pressable` (base of everything tappable: press scale, haptic, long-press, keyboard, `onpointerdown/up` for hold-to-talk), `Button` (`label` shows as text without children, `to`+`params`), `Tile` (wide/square/circle Control-Center tiles), `Switch`, `Segmented`, `Slider` (block/line, vertical/horizontal, `showLabel`, `iconEnd`), `Stepper` (− value +), `HoldButton`, `SearchField`, `AIButton` |
+| Overlays | `Sheet` (detents `auto`/`medium`/`large`, drag to dismiss, grouped background by default (`surface="plain"` for white), `leading`/`trailing` header snippets), `ContextMenu` (items may be `checked`), `CommandBar` (⌘ ask/command + fuzzy jump to any page/action), `ExplainSheet` (AI explain of a card, with proposal chips), `ProposalChips` (confirm AI-proposed actions; dangerous = hold), `Toaster` |
+| Data | `NumberRoll` (odometer digits), `Ring`, `Sparkline`, `AreaChart` (canvas, scrubbing, `bands`), `Badge` (`dot` + text), `ConnectionPill`, `Skeleton`, `Spinner`, `EmptyState` (`action` snippet or `{label, onclick}`), `Icon` (+ `icons.ts`: ~155 line icons, 24px grid) |
+
+Core helpers worth knowing: `$lib/core/ai` (`ask(q, ctx, signal, {onActions})`, `runProposed`),
+`$lib/core/fuzzy` (`rank`, `highlight`), `$lib/core/timeline` (`getTimeline`, `normLevel`: `warn` → `warning`).
+Tab-root pages receive one-shot params from `#/tab?x=y` links and `nav.push('tab', {x})`
+(e.g. `nav.push('assistant', { ask: '…' })`).
 
 Each file starts with a usage comment; props are typed (`interface Props`).
 
@@ -143,6 +148,9 @@ starts at the Pair screen (code `000000` fails, any other 6 digits pairs).
   (how often). Add your topic there.
 - `index.ts` — `ROUTES` (`'GET /miner/history': (req) => …`), `ACTIONS` (`'power.lock': …`, mutate sim
   state so the UI reacts), and SSE responders for the assistant.
+- `ext/*.ts` — per-area extensions (see `ext.ts`). Every proposal in a mock reply (JSON `actions`/
+  `proposal`/`proposals`, or SSE `actions`/`done.actions` via `sse()`) is registered automatically in
+  the shared store, so `/ai/actions/confirm` works for all of them.
 
 Mock data must look real — plausible names, numbers that move, sensible units — because the
 screenshots are graded.
