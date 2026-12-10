@@ -718,8 +718,41 @@ const shortcutRaw: MockRaw[] = [
     },
   ],
 ];
-const shortcutAsk: Record<string, (b: Body) => string> = {};
+// ---- demo data for the Shortcuts page: a long-running tile (Live Activity banner, ?run=stream) and an ask-at-run
+// step (Deep focus asks how long to stay awake each time). Added here so the base seed list stays untouched.
+shortcuts = [
+  ...shortcuts.map((s) => (s.id === 'focus' ? { ...s, actions: s.actions.map((a) => (a.action === 'power.keep_awake' ? ({ ...a, ask: ['minutes'] } as ActionStep) : a)) } : s)),
+  sc('stream', 'Go live', 'video', '#c9343f', [{ action: 'miner.stop' }, { action: 'perf.set_mode', args: { mode: 'turbo' } }, { action: 'desktop.open_url', args: { url: 'https://studio.youtube.com' }, delay_s: 3 }, { action: 'audio.mic_mute', args: { muted: false } }, { action: 'audio.set_volume', args: { value: 0.5 }, delay_s: 2 }], 9, 4 * DAY),
+];
+// demo pins (device-local in the real app) so the Pinned row has something to show on first run
+try {
+  if (typeof localStorage !== 'undefined' && localStorage.getItem('ao.shortcuts.pinned') == null) localStorage.setItem('ao.shortcuts.pinned', JSON.stringify(['movie', 'gaming', 'leaving']));
+} catch {
+  /* storage blocked */
+}
+
+/** POST /ai/ask topic `shortcuts.patterns`: Gemini's routines, one compact JSON object per line (streamed word by word). */
+const SC_PATTERNS = [
+  { title: 'Wind down', summary: 'Most weeknights around 11 PM you switch to Silent, turn the volume down to 20% and stop the miner.', count: 9, span_days: 14, when: 'weeknights at 11 PM', steps: ['Switch to Silent mode', 'Set the volume to 20%', 'Stop the miner'], icon: 'moon-star', color: '#c2366f' },
+  { title: 'Meeting ready', summary: 'Before your 10 AM calls you pause the music, unmute the mic and switch to Balanced.', count: 7, span_days: 14, when: 'weekdays at 10 AM', steps: ['Pause the music', 'Unmute the mic', 'Switch to Balanced mode'], icon: 'webcam', color: '#1c66d9' },
+  { title: 'Back to mining', summary: 'When Steam closes you start the miner again and switch back to Silent.', count: 6, span_days: 12, when: 'when Steam closes', steps: ['Start the miner', 'Switch to Silent mode'], icon: 'pickaxe', color: '#5e6573' },
+  { title: 'Morning catch-up', summary: 'Weekday mornings around 8 AM you open calendar.notion.so, set the volume to 30% and check for updates.', count: 8, span_days: 14, when: 'weekdays at 8 AM', steps: ['Open calendar.notion.so', 'Set the volume to 30%', 'Check for updates'], icon: 'coffee', color: '#bf4c10' },
+];
+const shortcutAsk: Record<string, (b: Body) => string> = {
+  'shortcuts.patterns': () => SC_PATTERNS.map((p) => JSON.stringify(p)).join('\n'),
+};
 const shortcutActions: MockAction[] = [];
+
+// ---- scedit block (shortcut editor worker): /ai/ask topic 'shortcut.suggest' for "Suggest Actions"
+// data: { name, actions: string[], candidates: {action, args, title, why}[] } → one sentence built from the candidates.
+shortcutAsk['shortcut.suggest'] = (b) => {
+  const d = (b.data ?? {}) as { name?: string; candidates?: { why?: string }[] };
+  const name = String(d.name ?? 'This shortcut').trim() || 'This shortcut';
+  const why = (d.candidates ?? []).map((c) => c.why).filter((w): w is string => !!w);
+  if (!why.length) return `“${name}” already covers the usual steps. Nothing obvious is missing.`;
+  return `${name} usually also ${scList(why)}. Tap one to add it.`;
+};
+// ---- end scedit block
 
 // ================================================================ SECTION: editor (automation editor worker)
 // editor-only mock code lives here: pickers (apps, devices, events), test runs, trigger estimates.
@@ -842,9 +875,44 @@ const shellAsk: Record<string, (b: Body) => string> = {
   },
 };
 
-const editorRoutes: MockRoute[] = [...shellRoutes];
+// backend gap: phone-side triggers. The agent would mint a per-device token and accept
+// POST /hooks/phone/{token} {source:'location'|'battery'|'focus', event} → hub event topic `phone`.
+const editorRoutes: MockRoute[] = [
+  ...shellRoutes,
+  ['GET', /^\/automations\/hooks\/phone$/, async () => (await sleep(220), { url: 'https://gaming-pc.local:8443/api/hooks/phone/tok_7Qm2xV9pLa' })],
+];
 const editorRaw: MockRaw[] = [];
-const editorAsk: Record<string, (b: Body) => string> = { ...shellAsk };
+const edMode = (m?: string) => (m ? m[0].toUpperCase() + m.slice(1) : '');
+const editorAsk: Record<string, (b: Body) => string> = {
+  ...shellAsk,
+  'automation.explain': (b) => {
+    const d = shellData(b) as ReturnType<typeof shellData> & { cooldown_s?: number; trigger?: { op?: string; for_s?: number } };
+    const t = d.trigger ?? {};
+    const mode = shellModeOf(d.actions);
+    const when = /temp_c/.test(t.path ?? '')
+      ? `whenever the ${/gpu/.test(t.path ?? '') ? 'GPU' : 'CPU'} goes above **${t.value} °C**${t.for_s ? ` for ${Math.round(t.for_s / 60) || 1} min` : ''}`
+      : t.type === 'schedule'
+        ? `every day at **${t.time ?? 'the set time'}**`
+        : /battery/.test(t.path ?? '')
+          ? `when the battery drops to **${t.value}%**`
+          : 'when its trigger matches';
+    const steps = (d.actions ?? []).map((s) => (s.action === 'perf.set_mode' ? `switches to **${edMode(String(s.args?.mode))}** mode` : s.action === 'alert.send' ? 'sends you an **alert**' : s.action === 'miner.pause' ? '**pauses mining**' : `runs **${s.action}**`));
+    const cd = Number(d.cooldown_s ?? 0);
+    return `“${d.name || 'This automation'}” runs ${when}. It ${steps.join(', then ') || 'does nothing yet'}.\n\n${cd ? `After it runs, it waits **${cd >= 3600 ? `${cd / 3600} hr` : `${Math.round(cd / 60)} min`}** before it can run again.` : 'It can run again as soon as the trigger matches again.'}${mode === 'silent' && /temp_c/.test(t.path ?? '') ? ' Note that Silent lowers fan speed, which can keep a hot GPU hot for longer.' : ''}`;
+  },
+  'automation.optimize': (b) => {
+    const d = shellData(b) as ReturnType<typeof shellData> & { cooldown_s?: number; trigger?: { for_s?: number }; local_suggestions?: string[] };
+    const t = d.trigger ?? {};
+    const tips: string[] = [];
+    if (/temp_c/.test(t.path ?? '')) {
+      if (!t.for_s || t.for_s < 60) tips.push('GPU temperature jumps for a few seconds whenever a game loads a scene. **Waiting 2 minutes** above the limit ignores those spikes, so it only fires when the card is really hot.');
+      if (Number(d.cooldown_s ?? 0) < 900) tips.push('A **15-minute cooldown** gives the fans time to bring it down before it can switch modes again.');
+    }
+    if (/battery/.test(t.path ?? '') && Number(d.cooldown_s ?? 0) < 1800) tips.push('The battery level hovers around the limit, so a **30-minute cooldown** stops repeat runs.');
+    if ((d.actions ?? []).at(-1)?.action === 'alert.send') tips.push('Letting the earlier steps **keep going if they fail** makes sure the alert still arrives.');
+    return tips.length ? tips.join('\n\n') : `“${d.name || 'This automation'}” already looks solid. The trigger isn’t noisy and the steps don’t depend on each other.`;
+  },
+};
 const editorActions: MockAction[] = [];
 
 // ================================================================ SECTION: page (automations page / composer / run detail)
@@ -936,6 +1004,61 @@ function groundingNotes(d: DraftEx, ctx: Ctx | undefined): { warnings: string[];
   return { warnings, note };
 }
 
+// Mock-only run fields (backend gap): per-step `ms` and `trigger_context` parsed from `reason`.
+function enrichRun(r: RunResult) {
+  const m = /^(\S+) = (\S+) (?:>=|<=|>|<|==|!=|contains) (\S+)(?: for (\d+)s)?/.exec(r.reason ?? '');
+  const n = (v: string) => (Number.isFinite(Number(v)) ? Number(v) : v);
+  const trigger_context = m && Number.isFinite(Number(m[2])) ? { path: m[1], value: n(m[2]), threshold: n(m[3]), held_s: m[4] ? Number(m[4]) + (Math.floor(r.ts / 1000) % 17) : undefined } : null;
+  const w = r.steps.map((s, i) => (s.ok ? 1 + (((r.ts / 1000 + i * 7) | 0) % 5) / 4 : 6));
+  const total = w.reduce((a, b) => a + b, 0) || 1;
+  let left = r.duration_ms;
+  const steps = r.steps.map((s, i) => {
+    const ms = i === r.steps.length - 1 ? Math.max(1, left) : Math.max(1, Math.round((r.duration_ms * w[i]) / total));
+    left -= ms;
+    return { ...s, ms };
+  });
+  return { ...structuredClone(r), steps, trigger_context };
+}
+
+// ---- global pause (backend gap: GET/PUT/DELETE /automations/pause)
+const pauseState: { until_ms: number | null; while: 'gaming' | null; since_ms: number | null } = { until_ms: null, while: null, since_ms: null };
+const pauseView = () => {
+  if (pauseState.until_ms && pauseState.until_ms <= Date.now()) Object.assign(pauseState, { until_ms: null, while: null, since_ms: null });
+  return { paused: !!(pauseState.until_ms || pauseState.while), ...pauseState };
+};
+
+// ---- suggestions from usage patterns (backend gap: GET /automations/suggestions, POST …/{id}/dismiss)
+const sugDismissed = new Set<string>();
+const SUGGESTIONS = [
+  {
+    id: 'sg-movie',
+    title: 'Movie night on Fridays',
+    why: 'You run “Movie night” around 8 PM on Fridays and Saturdays.',
+    evidence: { count: 9, days: 14, label: 'seen 9× in 2 weeks' },
+    icon: 'film',
+    color: 'orange',
+    input: { name: 'Movie night on Fridays', trigger: { type: 'schedule', time: '20:00', weekdays: ['fri', 'sat'] }, actions: [{ action: 'shortcut.run', args: { id: 'movie' } }] },
+  },
+  {
+    id: 'sg-zoom',
+    title: 'Pause mining during calls',
+    why: 'You stop the miner by hand when Zoom opens.',
+    evidence: { count: 6, days: 14, label: 'seen 6× in 2 weeks' },
+    icon: 'pause',
+    color: 'blue',
+    input: { name: 'Pause mining during calls', trigger: { type: 'metric', path: 'windows', op: 'contains', value: 'zoom', for_s: 0 }, actions: [{ action: 'miner.pause' }] },
+  },
+  {
+    id: 'sg-morning',
+    title: 'Good morning on weekdays',
+    why: 'You run “Good morning” at about 8:15 on weekdays.',
+    evidence: { count: 8, days: 14, label: 'seen 8× in 2 weeks' },
+    icon: 'sun',
+    color: 'amber',
+    input: { name: 'Good morning on weekdays', trigger: { type: 'schedule', time: '08:15', weekdays: ['mon', 'tue', 'wed', 'thu', 'fri'] }, actions: [{ action: 'shortcut.run', args: { id: 'morning' } }] },
+  },
+];
+
 const pageRoutes: MockRoute[] = [
   [
     'GET',
@@ -943,7 +1066,40 @@ const pageRoutes: MockRoute[] = [
     (_b, m, q) => {
       const a = findA(decodeURIComponent(m[1]));
       const n = Math.min(50, Math.max(1, Number(q.get('limit') ?? 50) || 50));
-      return { runs: structuredClone((runs.get(a.id) ?? []).slice(0, n)) };
+      return { runs: (runs.get(a.id) ?? []).slice(0, n).map(enrichRun) };
+    },
+  ],
+  ['GET', /^\/automations\/pause$/, () => pauseView()],
+  [
+    'PUT',
+    /^\/automations\/pause$/,
+    (b) => {
+      const until = Number(b.until_ms) || null;
+      const wh = b.while === 'gaming' ? 'gaming' : null;
+      if (!until && !wh) fail(400, 'until_ms or while is required');
+      Object.assign(pauseState, { until_ms: until, while: wh, since_ms: Date.now() });
+      return pauseView();
+    },
+  ],
+  [
+    'DELETE',
+    /^\/automations\/pause$/,
+    () => {
+      Object.assign(pauseState, { until_ms: null, while: null, since_ms: null });
+      return pauseView();
+    },
+  ],
+  [
+    'GET',
+    /^\/automations\/suggestions$/,
+    () => ({ suggestions: structuredClone(SUGGESTIONS.filter((s) => !sugDismissed.has(s.id) && !automations.some((a) => a.name.toLowerCase() === s.title.toLowerCase()))) }),
+  ],
+  [
+    'POST',
+    /^\/automations\/suggestions\/([^/]+)\/dismiss$/,
+    (_b, m) => {
+      sugDismissed.add(decodeURIComponent(m[1]));
+      return { ok: true };
     },
   ],
 ];
@@ -1037,20 +1193,367 @@ const pageRaw: MockRaw[] = [
 
 const pageAsk: Record<string, (b: Body) => string> = {
   'automation.diagnose': (b) => {
-    const d = (b.data ?? {}) as { error?: string; step?: string; automation?: string; name?: string };
+    const d = (b.data ?? {}) as { error?: string; step?: string; failed_step?: string; automation?: string; name?: string };
     const err = String(d.error ?? '');
     if (/armoury|armory/i.test(err))
       return 'The **Armoury Crate** service on your PC wasn’t running when this fired, so the performance-mode change had nothing to talk to. It usually stops after a Windows update or when the laptop wakes from sleep.\n\nThe simplest fix is to **start Armoury Crate first** and give it a few seconds, or fall back to a Windows power plan if it still isn’t there.';
     if (/timed? ?out/i.test(err))
       return 'The step **took longer than 30 seconds** and was stopped. The miner process didn’t exit in time, which happens when the GPU driver is busy.\n\nTry again after a short wait, or let the automation **keep going if this step fails** so the alert still reaches you.';
     if (/protected|dangerous|confirm/i.test(err)) return 'This step is **protected**, so the PC won’t run it from an automation unless you allow protected actions for this automation.';
-    return `The step **${d.step ?? 'that failed'}** returned an error: “${err || 'unknown error'}”. Running it once by hand usually shows whether it’s a one-off. If it keeps happening, let the automation keep going when this step fails.`;
+    return `The step **${d.failed_step ?? d.step ?? 'that failed'}** returned an error: “${err || 'unknown error'}”. Running it once by hand usually shows whether it’s a one-off. If it keeps happening, let the automation keep going when this step fails.`;
   },
 };
 
+// ================================================================ SECTION: composer (AI composer worker)
+// POST /ai/automation and /ai/shortcut as the "Describe it" composer uses them: SSE when `?stream=1` (draft stages,
+// explanation deltas, done), plus fields the real agent doesn't return yet (backend gap): `uncertain` slots the AI
+// had to guess (with answer patches) and `conflicts` with the user's existing items from the grounding `context`.
+// Pace: localStorage['ao.mock.draftPace'] multiplies the stream delays (e.g. 6 for a mid-stream screenshot).
+
+type CxTrigger = Record<string, unknown> & { type: string };
+type CxInput = { name: string; trigger: CxTrigger; conditions: Record<string, unknown>[]; actions: ActionStep[]; cooldown_s: number; enabled: boolean };
+type CxOption = { label: string; token?: string; patch?: Record<string, unknown>; explanation?: string; conflicts?: CxConflict[] };
+type CxSlot = { path: string; question: string; token?: string; options: CxOption[] };
+type CxConflict = { id: string; name: string; kind: 'duplicate' | 'conflict'; message: string; changes?: string[]; update?: Record<string, unknown> };
+type CxItem = { id?: string; name: string; trigger?: Record<string, unknown>; actions?: ActionStep[] };
+
+const cxPace = () => {
+  try {
+    return Math.max(0.2, Number(localStorage.getItem('ao.mock.draftPace')) || 1);
+  } catch {
+    return 1;
+  }
+};
+const cxHm = (s: string) => {
+  const [h, m] = s.split(':').map(Number);
+  const d = new Date();
+  d.setHours(h, m || 0, 0, 0);
+  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+};
+const cxCap = (s: string) => s[0].toUpperCase() + s.slice(1);
+const cxPhrase = (a: ActionStep): string => {
+  if (a.action === 'miner.pause') return 'pauses mining';
+  if (a.action === 'miner.resume') return 'resumes mining';
+  if (a.action === 'alert.send') return 'alerts you';
+  if (a.action === 'packages.check') return 'checks for updates';
+  return scPhrase(a);
+};
+const at24 = (time: string) => ({ type: 'schedule', time, weekdays: [] as Weekday[] });
+const appTrig = (value: string) => ({ type: 'metric', path: 'windows', op: 'contains', value, for_s: 0 });
+const perf = (mode: string): ActionStep => ({ action: 'perf.set_mode', args: { mode } });
+
+/** Keyword drafts in the agent's typed shape, with the slots it had to guess. */
+function cxDraft(text: string): { d: CxInput; slots: CxSlot[]; explanation: string; warnings: string[] } | null {
+  const t = text.toLowerCase();
+  const base = { enabled: false, conditions: [] as Record<string, unknown>[], cooldown_s: 60 };
+  if (/\bsteam\b/.test(t)) {
+    const acts = [{ action: 'miner.pause' }, perf('turbo')];
+    return {
+      d: { ...base, name: 'Pause mining when Steam opens', trigger: appTrig('steam'), actions: acts, cooldown_s: 300 },
+      slots: [
+        {
+          path: 'actions.1.args.mode',
+          question: 'Which performance mode while you play?',
+          token: 'Turbo',
+          options: ['turbo', 'balanced', 'silent'].map((m) => ({ label: cxCap(m), patch: { actions: [{ action: 'miner.pause' }, perf(m)] } })),
+        },
+      ],
+      explanation: 'Watches for **Steam** to open. Mining pauses so the GPU is free, and the PC switches to **Turbo** while you play.',
+      warnings: [],
+    };
+  }
+  if (/\b(game|gaming|games|play)\b/.test(t)) {
+    const acts = [{ action: 'miner.pause' }, perf('turbo')];
+    return {
+      d: { ...base, name: 'Pause mining while gaming', trigger: appTrig('steam'), actions: acts, cooldown_s: 300 },
+      slots: [
+        {
+          path: 'trigger.app',
+          question: 'Which app counts as gaming?',
+          token: 'Steam',
+          options: [
+            { label: 'Steam', token: 'Steam', patch: { trigger: appTrig('steam') }, explanation: 'I took **Steam** opening to mean you’re gaming. Mining pauses so the GPU is free and the PC switches to **Turbo**.' },
+            { label: 'Any game', token: 'a game', patch: { trigger: { type: 'metric', path: 'miner.rules.hold_reason', op: 'contains', value: 'is running', for_s: 0 }, name: 'Pause mining during games' }, explanation: 'Whenever **any game** from your game list starts, mining pauses so the GPU is free and the PC switches to **Turbo**.' },
+            { label: 'Epic Games', token: 'Epic Games', patch: { trigger: appTrig('epicgameslauncher') }, explanation: 'When the **Epic Games** launcher opens, mining pauses so the GPU is free and the PC switches to **Turbo**.' },
+          ],
+        },
+      ],
+      explanation: 'I took **Steam** opening to mean you’re gaming. Mining pauses so the GPU is free and the PC switches to **Turbo**.',
+      warnings: [],
+    };
+  }
+  if (/\b(night|sleep|bed|quiet|fans?|silent)\b/.test(t)) {
+    const opts = ['22:00', '22:30', '23:00', '00:00'].map((h) => ({ label: h === '00:00' ? 'Midnight' : cxHm(h).replace(':00', ''), token: cxHm(h), patch: { trigger: at24(h) } }));
+    return {
+      d: { ...base, name: 'Quiet fans at bedtime', trigger: at24('22:30'), actions: [perf('silent'), { action: 'audio.set_volume', args: { value: 0.2 } }] },
+      slots: [{ path: 'trigger', question: 'What time do you usually go to bed?', token: cxHm('22:30'), options: opts }],
+      explanation: `Every night at **${cxHm('22:30')}** the PC switches to **Silent** (lower fan speeds) and turns the volume down to 20%.`,
+      warnings: [],
+    };
+  }
+  if (/\b(battery|unplug|charge|charging)\b/.test(t)) {
+    const trig = (v: number) => ({ type: 'metric', path: 'system.battery.percent', op: '<=', value: v, for_s: 0 });
+    return {
+      d: { ...base, name: 'Save battery when low', trigger: trig(20), actions: [perf('silent'), { action: 'miner.stop' }], cooldown_s: 1800 },
+      slots: [{ path: 'trigger', question: 'How low is low?', token: '20%', options: [10, 15, 20, 30].map((v) => ({ label: `${v}%`, token: `${v}%`, patch: { trigger: trig(v) } })) }],
+      explanation: 'When the battery drops to **20%** the PC switches to Silent and stops the miner.',
+      warnings: [],
+    };
+  }
+  if (/\b(hot|temp|temperature|overheat|cool)\b/.test(t)) {
+    const trig = (v: number) => ({ type: 'metric', path: 'system.gpu.0.temp_c', op: '>', value: v, for_s: 120 });
+    return {
+      d: { ...base, name: 'Cool down when the GPU is hot', trigger: trig(83), actions: [perf('silent'), { action: 'alert.send', args: { title: 'GPU is hot', body: 'Switched to Silent mode.', level: 'warning' } }], cooldown_s: 900 },
+      slots: [{ path: 'trigger', question: 'How hot is too hot?', token: '83°C', options: [78, 83, 88].map((v) => ({ label: `${v} °C`, token: `${v}°C`, patch: { trigger: trig(v) } })) }],
+      explanation: 'If the GPU stays above **83 °C** for two minutes, the PC drops to Silent and alerts you.',
+      warnings: [],
+    };
+  }
+  if (/\b(leav|away|step out|desk)\w*/.test(t)) {
+    const idle = (min: number) => ({ type: 'metric', path: 'system.idle_s', op: '>=', value: min * 60, for_s: 0 });
+    return {
+      d: { ...base, name: 'Lock when I step away', trigger: idle(10), actions: [{ action: 'media.pause' }, { action: 'power.lock' }] },
+      slots: [{ path: 'trigger', question: 'How long before it counts as away?', token: '10 min', options: [5, 10, 30].map((v) => ({ label: `${v} min idle`, token: `${v} min`, patch: { trigger: idle(v) } })) }],
+      explanation: 'After **10 minutes** without keyboard or mouse input, playback pauses and the PC locks.',
+      warnings: ['Anything unsaved stays open behind the lock screen.'],
+    };
+  }
+  return null;
+}
+
+/** "already switches to Silent at 11:00 PM" */
+function cxDoes(o: CxItem): string {
+  const tr = (o.trigger ?? {}) as Record<string, unknown>;
+  const acts = (o.actions ?? []).map(cxPhrase);
+  const what = scList(acts.slice(0, 2));
+  if (tr.type === 'schedule' && typeof tr.time === 'string') return `${what} at ${cxHm(tr.time)}`;
+  if (tr.type === 'metric' && tr.path === 'windows') return `${what} when ${cxCap(String(tr.value))} opens`;
+  if (tr.type === 'metric' && tr.path === 'system.battery.percent') return `${what} at ${tr.value}% battery`;
+  if (tr.type === 'metric' && /temp_c$/.test(String(tr.path))) return `${what} above ${tr.value} °C`;
+  return what;
+}
+
+/** Duplicates and clashes with the user's automations, with a "change that one instead" version when it differs. */
+function cxConflicts(d: CxInput, ctx: CxItem[]): CxConflict[] {
+  const out: CxConflict[] = [];
+  const mins = (time: unknown) => (typeof time === 'string' ? Number(time.split(':')[0]) * 60 + Number(time.split(':')[1] ?? 0) : NaN);
+  const near = (a: number, b: number) => Math.min(Math.abs(a - b), 1440 - Math.abs(a - b)) <= 120;
+  const modeOf = (xs: ActionStep[] | undefined) => xs?.find((s) => s.action === 'perf.set_mode')?.args?.mode;
+  for (const o of ctx) {
+    if (!o.id) continue;
+    const tr = (o.trigger ?? {}) as Record<string, unknown>;
+    const a = d.trigger;
+    const same =
+      a.type === tr.type &&
+      (a.type === 'schedule'
+        ? near(mins(a.time), mins(tr.time))
+        : a.type === 'metric'
+          ? a.path === tr.path && (a.path !== 'windows' || String(a.value).toLowerCase() === String(tr.value).toLowerCase())
+          : JSON.stringify(a) === JSON.stringify(tr));
+    const theirs = o.actions ?? [];
+    if (same) {
+      const changes: string[] = [];
+      const upd = structuredClone(automations.find((x) => x.id === o.id));
+      const timeDiff = a.type === 'schedule' && a.time !== tr.time;
+      if (timeDiff) changes.push(`Start at **${cxHm(String(a.time))}** instead of ${cxHm(String(tr.time))}`);
+      const extra = d.actions.filter((s) => !theirs.some((x) => x.action === s.action));
+      for (const s of extra) changes.push(`Also ${cxPhrase(s)}`);
+      const mode = modeOf(d.actions);
+      if (mode && modeOf(theirs) && mode !== modeOf(theirs)) changes.push(`Switch to **${cxCap(String(mode))}** instead of ${cxCap(String(modeOf(theirs)))}`);
+      let update: Record<string, unknown> | undefined;
+      if (upd && changes.length) {
+        const { id: _i, created_ms: _c, updated_ms: _u, last_run_ms: _l, last_result: _r, run_count: _n, ...rest } = upd;
+        const acts = theirs.map((x) => (x.action === 'perf.set_mode' && mode ? perf(String(mode)) : x));
+        update = { ...rest, trigger: timeDiff ? a : rest.trigger, actions: [...acts, ...extra] };
+      }
+      out.push({
+        id: o.id,
+        name: o.name,
+        kind: 'duplicate',
+        message: `**${o.name}** already ${cxDoes(o)}.${changes.length ? ' You could change that one instead of adding another:' : ' This one wouldn’t add anything new.'}`,
+        changes: changes.length ? changes : undefined,
+        update,
+      });
+      continue;
+    }
+    const mine = modeOf(d.actions);
+    const other = modeOf(theirs);
+    if (mine && other && mine !== other && a.type === 'schedule' && tr.type === 'schedule' && Math.abs(mins(a.time) - mins(tr.time)) <= 240)
+      out.push({ id: o.id, name: o.name, kind: 'conflict', message: `**${o.name}** ${cxDoes(o)}, which would undo **${cxCap(String(mine))}** from this one.` });
+  }
+  return out.slice(0, 2);
+}
+
+/** Same keyword drafter as SECTION: shortcuts, without its built-in delay (the stream paces itself). */
+function cxShortcut(text: string) {
+  const steps = scStepsFrom(text);
+  const lower = text.toLowerCase();
+  const theme = SC_THEMES.find((x) => x.re.test(lower)) ?? scThemeFromSteps(steps);
+  const icon = scPickIcon(theme.icons);
+  const taken = new Set(shortcuts.map((s) => s.name.toLowerCase()));
+  const name = taken.has(theme.name.toLowerCase()) ? `${theme.name} 2` : theme.name;
+  const warnings: string[] = [];
+  if (!steps.length) warnings.push('I couldn’t match that to anything the PC can do. Try “dim the screen, set volume 30% and pause music”.');
+  if (steps.some((s) => DANGEROUS.has(s.action))) warnings.push('Includes a protected action, so you’ll hold to confirm each time.');
+  const slots: CxSlot[] = [];
+  const withArg = (i: number, args: Record<string, unknown>) => ({ actions: steps.map((s, j) => (j === i ? { ...s, args: { ...s.args, ...args } } : s)) });
+  const bi = steps.findIndex((s) => s.action === 'display.set_brightness');
+  if (bi >= 0 && !/bright(ness)?[^.,]*\d|(dim|screen)[^.,]*\d/.test(lower)) {
+    const cur = Math.round(Number(steps[bi].args?.value) * 100);
+    slots.push({ path: `actions.${bi}.args.value`, question: 'How bright should the screen be?', token: `${cur}%`, options: [10, 30, 50, 80].map((v) => ({ label: `${v}%`, token: `${v}%`, patch: withArg(bi, { value: v / 100 }) })) });
+  }
+  const pi = steps.findIndex((s) => s.action === 'perf.set_mode');
+  if (pi >= 0 && !/\b(turbo|silent|balanced|quiet|performance)\b/.test(lower)) {
+    const cur = String(steps[pi].args?.mode);
+    slots.push({ path: `actions.${pi}.args.mode`, question: 'Which performance mode?', token: cxCap(cur), options: ['turbo', 'balanced', 'silent'].map((m) => ({ label: cxCap(m), token: cxCap(m), patch: withArg(pi, { mode: m }) })) });
+  }
+  return { shortcut: { name, icon, color: theme.color, actions: steps, dangerous: isDanger(steps) }, slots, warnings, explanation: steps.length ? `“${name}” ${scList(steps.filter((s) => s.action !== 'shortcut.run').map(scPhrase))}.` : 'Nothing to add yet.' };
+}
+
+/** Shortcuts that already do most of the same steps. */
+function cxShortcutConflicts(steps: ActionStep[], ctx: CxItem[]): CxConflict[] {
+  if (steps.length < 2) return [];
+  const out: CxConflict[] = [];
+  for (const o of ctx) {
+    if (!o.id) continue;
+    const theirs = o.actions ?? [];
+    const shared = steps.filter((s) => theirs.some((x) => x.action === s.action));
+    if (shared.length < 2 || shared.length < Math.ceil((steps.length * 2) / 3)) continue;
+    const extra = steps.filter((s) => !theirs.some((x) => x.action === s.action));
+    const changed = steps.filter((s) => theirs.some((x) => x.action === s.action && JSON.stringify(x.args ?? {}) !== JSON.stringify(s.args ?? {})));
+    const changes = [...changed.map((s) => cxCap(scPhrase(s)).replace(/^Sets/, 'Set').replace(/^Switches/, 'Switch')), ...extra.map((s) => `Also ${scPhrase(s)}`)];
+    const actions = [...theirs.map((x) => changed.find((s) => s.action === x.action) ?? x), ...extra];
+    out.push({
+      id: o.id,
+      name: o.name,
+      kind: 'duplicate',
+      message: `**${o.name}** already ${scList(shared.map(scPhrase))}.${changes.length ? ' You could change that one instead:' : ''}`,
+      changes: changes.length ? changes : undefined,
+      update: changes.length ? { name: o.name, enabled: true, trigger: { type: 'manual' }, conditions: [], actions, cooldown_s: 0, allow_dangerous: false, notify: false } : undefined,
+    });
+  }
+  return out.slice(0, 1);
+}
+
+const composerRaw: MockRaw[] = [
+  [
+    'POST',
+    /^\/ai\/automation$/,
+    async (b, init, _m, q) => {
+      const text = String(b.text ?? '').trim();
+      if (!text) return pgJson(400, { error: 'text is required', code: 'bad_request' });
+      const started = Date.now();
+      const ctx = b.context as (Ctx & { automations?: CxItem[] }) | undefined;
+      const answers = Array.isArray(b.answers) ? (b.answers as { answer?: string }[]) : [];
+      let automation: Record<string, unknown>;
+      let explanation: string;
+      let warnings: string[];
+      let uncertain: CxSlot[] = [];
+      let conflicts: CxConflict[] = [];
+      const refine = b.base && typeof b.base === 'object';
+      if (refine) {
+        const r = refineDraft(b.base as InputLike, answers.length ? answers.map((a) => String(a.answer ?? '')).join(', ') : text);
+        automation = r.a as unknown as Record<string, unknown>;
+        explanation = r.explanation;
+        warnings = r.warnings;
+      } else {
+        const x = cxDraft(text);
+        if (x) {
+          automation = x.d as unknown as Record<string, unknown>;
+          explanation = x.explanation;
+          warnings = x.warnings;
+          uncertain = x.slots;
+          conflicts = cxConflicts(x.d, ctx?.automations ?? []);
+          // each patchable answer carries the conflicts it would have, so a local patch keeps the callout honest
+          uncertain = uncertain.map((s) => ({ ...s, options: s.options.map((o) => (o.patch ? { ...o, conflicts: cxConflicts({ ...x.d, ...o.patch } as CxInput, ctx?.automations ?? []) } : o)) }));
+        } else {
+          const r = draftFor(text);
+          const g = groundingNotes(r.d, ctx);
+          automation = r.d as unknown as Record<string, unknown>;
+          explanation = r.explanation + g.note;
+          warnings = [...r.warnings, ...g.warnings];
+          if (r.d.trigger.kind === 'schedule' && /reminder|wasn’t sure/i.test(r.explanation + r.warnings.join(' ')))
+            uncertain = [{ path: 'trigger', question: 'When should it run?', token: cxHm('09:00'), options: ['08:00', '09:00', '18:00', '21:00'].map((h) => ({ label: cxHm(h), token: cxHm(h), patch: { trigger: at24(h) } })) }];
+        }
+      }
+      const done = { automation, explanation, warnings, uncertain, conflicts, proposal: null, model: 'gemini-3-pro', latency_ms: 0 };
+      if (!wantsStream(init, q)) {
+        await sleep(refine ? 700 : 1500 + Math.random() * 700, init.signal).catch(() => {});
+        return pgJson(200, { ...done, latency_ms: Date.now() - started });
+      }
+      const k = cxPace();
+      return sse(async function* (sig) {
+        yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3-pro', feature: 'automation' }];
+        await sleep((refine ? 260 : 480) * k, sig);
+        if (!refine) {
+          yield ['draft', { stage: 'name', automation: { name: automation.name } }];
+          await sleep(300 * k, sig);
+          yield ['draft', { stage: 'trigger', automation: { name: automation.name, trigger: automation.trigger } }];
+          await sleep(420 * k, sig);
+          yield ['draft', { stage: 'conditions', automation: { name: automation.name, trigger: automation.trigger, conditions: automation.conditions ?? [] } }];
+          await sleep(300 * k, sig);
+          const acts = (automation.actions as ActionStep[]) ?? [];
+          for (let i = 1; i <= acts.length; i++) {
+            yield ['draft', { stage: 'steps', automation: { ...automation, actions: acts.slice(0, i) } }];
+            await sleep(280 * k, sig);
+          }
+        }
+        const words = explanation.match(/\S+\s*/g) ?? [explanation];
+        for (let i = 0; i < words.length; i += 2) {
+          yield ['delta', { text: words.slice(i, i + 2).join('') }];
+          await sleep((22 + Math.random() * 30) * k, sig);
+        }
+        yield ['done', { ...done, latency_ms: Date.now() - started }];
+      }, init.signal);
+    },
+  ],
+  [
+    'POST',
+    /^\/ai\/shortcut$/,
+    async (b, init, m, q) => {
+      const text = String(b.text ?? '').trim();
+      // "name these steps" (editor, with `actions`) and plain JSON callers keep SECTION: shortcuts' drafter
+      if (Array.isArray(b.actions) && b.actions.length && !wantsStream(init, q)) {
+        try {
+          return pgJson(200, await shortcutRoutes.find((x) => x[1].source === /^\/ai\/shortcut$/.source)![2](b, m, q));
+        } catch (e) {
+          return e instanceof ScHttpError ? pgJson(e.status, { error: e.error, code: e.code }) : pgJson(500, { error: String(e), code: 'internal' });
+        }
+      }
+      if (!text) return pgJson(400, { error: 'text is required', code: 'bad_request' });
+      const started = Date.now();
+      const r = cxShortcut(text);
+      const ctx = ((b.context as { shortcuts?: CxItem[] } | undefined)?.shortcuts ?? []).filter((s) => s.id !== b.id);
+      const done = { shortcut: r.shortcut, explanation: r.explanation, warnings: r.warnings, uncertain: r.slots, conflicts: cxShortcutConflicts(r.shortcut.actions, ctx), proposal: null, model: 'gemini-3-flash', latency_ms: 0 };
+      if (!wantsStream(init, q)) {
+        await sleep(900 + Math.random() * 600, init.signal).catch(() => {});
+        return pgJson(200, { ...done, latency_ms: Date.now() - started });
+      }
+      const k = cxPace();
+      return sse(async function* (sig) {
+        yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3-flash', feature: 'shortcut' }];
+        await sleep(420 * k, sig);
+        const { actions, ...head } = r.shortcut;
+        yield ['draft', { stage: 'name', shortcut: { ...head, actions: [] } }];
+        await sleep(320 * k, sig);
+        for (let i = 1; i <= actions.length; i++) {
+          yield ['draft', { stage: 'steps', shortcut: { ...head, actions: actions.slice(0, i) } }];
+          await sleep(260 * k, sig);
+        }
+        const words = r.explanation.match(/\S+\s*/g) ?? [r.explanation];
+        for (let i = 0; i < words.length; i += 2) {
+          yield ['delta', { text: words.slice(i, i + 2).join('') }];
+          await sleep((22 + Math.random() * 30) * k, sig);
+        }
+        yield ['done', { ...done, latency_ms: Date.now() - started }];
+      }, init.signal);
+    },
+  ],
+];
+
 // ================================================================ exports (keep this block stable; add to your section's arrays)
 
-export const raw: MockRaw[] = [...shortcutRaw, ...editorRaw, ...pageRaw];
+export const raw: MockRaw[] = [...composerRaw, ...shortcutRaw, ...editorRaw, ...pageRaw];
 export const ask: Record<string, (b: Body) => string> = { ...shortcutAsk, ...editorAsk, ...pageAsk };
 
 const coreRoutes: MockRoute[] = [

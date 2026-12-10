@@ -34,11 +34,15 @@ export type TriggerKind =
   | 'app'
   | 'app-close'
   | 'game'
+  | 'game-launch'
   | 'fullscreen'
   | 'miner'
   | 'miner-perf'
   | 'network'
   | 'geofence'
+  | 'phone-location'
+  | 'phone-battery'
+  | 'phone-focus'
   | 'webhook'
   | 'updates'
   | 'event'
@@ -56,9 +60,11 @@ export interface TriggerKindMeta {
   section: string;
   /** Can't be expressed by the agent yet: shown greyed out with this note. */
   unavailable?: string;
+  /** Selectable, but relies on something outside the PC (the phone) or a newer agent: shown under the row. */
+  note?: string;
 }
 
-export const TRIGGER_SECTIONS = ['Time', 'This PC', 'Apps & Games', 'Miner', 'Network & Location', 'Events', 'Manual'] as const;
+export const TRIGGER_SECTIONS = ['Time', 'This PC', 'Apps & Games', 'My Phone', 'Miner', 'Network & Location', 'Events', 'Manual'] as const;
 
 export const TRIGGER_KINDS: TriggerKindMeta[] = [
   { kind: 'time', title: 'Time of Day', hint: 'At a set time, on chosen days', icon: 'clock', tint: 'warn', section: 'Time' },
@@ -72,12 +78,15 @@ export const TRIGGER_KINDS: TriggerKindMeta[] = [
   { kind: 'temp', title: 'Temperature', hint: 'GPU or CPU gets hot', icon: 'thermometer', tint: 'bad', section: 'This PC' },
   { kind: 'app', title: 'App Opens', hint: 'When a program starts', icon: 'apps', tint: 'cool', section: 'Apps & Games' },
   { kind: 'app-close', title: 'App Closes', hint: 'When a program exits', icon: 'window', tint: 'cool', section: 'Apps & Games' },
-  { kind: 'game', title: 'A Game Starts', hint: 'Any game on the miner’s pause list', icon: 'gamepad', tint: 'cool', section: 'Apps & Games' },
+  { kind: 'game-launch', title: 'Any Game Launches', hint: 'Any Steam, Epic or Xbox game', icon: 'gamepad', tint: 'cool', section: 'Apps & Games', note: 'Needs agent update to fire' },
+  { kind: 'game', title: 'A Paused-List Game Starts', hint: 'Games on the miner’s pause list', icon: 'gamepad', tint: 'cool', section: 'Apps & Games' },
   { kind: 'fullscreen', title: 'Any Fullscreen Game', hint: 'Detects fullscreen apps', icon: 'screen', tint: 'cool', section: 'Apps & Games', unavailable: 'Needs agent update' },
   { kind: 'miner', title: 'Miner', hint: 'Starts, stops or errors', icon: 'miner', tint: 'good', section: 'Miner' },
   { kind: 'miner-perf', title: 'Hashrate or Profit Drops', hint: 'Mining stops paying off', icon: 'trending-down', tint: 'good', section: 'Miner' },
   { kind: 'network', title: 'Network', hint: 'Wi-Fi, VPN or internet changes', icon: 'wifi', tint: 'cool', section: 'Network & Location' },
-  { kind: 'geofence', title: 'I Arrive or Leave', hint: 'Your phone’s location', icon: 'location', tint: 'cool', section: 'Network & Location', unavailable: 'Needs agent update' },
+  { kind: 'phone-location', title: 'I Leave or Arrive Home', hint: 'Your phone’s location', icon: 'location', tint: 'cool', section: 'My Phone', note: 'Set up once in the Shortcuts app' },
+  { kind: 'phone-battery', title: 'Phone Battery Is Low', hint: 'When your phone drops below a level', icon: 'battery', tint: 'good', section: 'My Phone', note: 'Set up once in the Shortcuts app' },
+  { kind: 'phone-focus', title: 'Phone Focus Changes', hint: 'Work, Sleep, Do Not Disturb…', icon: 'focus', tint: 'accent', section: 'My Phone', note: 'Set up once in the Shortcuts app' },
   { kind: 'webhook', title: 'Web Request', hint: 'A URL you can call from anywhere', icon: 'link', tint: 'cool', section: 'Network & Location', unavailable: 'Needs agent update' },
   { kind: 'updates', title: 'Updates Available', hint: 'When packages need updating', icon: 'package', tint: 'accent', section: 'Events' },
   { kind: 'event', title: 'Something Happens', hint: 'Alerts, devices, VPN, apps…', icon: 'bell', tint: 'bad', section: 'Events' },
@@ -112,7 +121,13 @@ export const PATH = {
   profit: 'miner.earnings.net_daily_usd',
   hold: 'miner.rules.hold_reason',
   perf: 'perf.mode',
+  /** any Steam / Epic / Xbox game in the foreground (needs agent support: games.running) */
+  game: 'games.running',
 };
+
+/** Phone-side triggers arrive as hub events on this topic, posted by an iOS Shortcuts automation through the phone webhook. */
+export const PHONE_TOPIC = 'phone';
+export const FOCUS_MODES = ['Do Not Disturb', 'Work', 'Sleep', 'Personal', 'Gaming'] as const;
 
 /** "PC starts up" = uptime under this many seconds (the agent also fires when it starts with the condition true). */
 export const BOOT_WINDOW_S = 600;
@@ -224,6 +239,7 @@ export function kindOf(t: AutomationTrigger): TriggerKind {
     case 'manual':
       return 'manual';
     case 'event':
+      if (t.topic === PHONE_TOPIC) return t.source === 'battery' ? 'phone-battery' : t.source === 'focus' ? 'phone-focus' : 'phone-location';
       if (t.topic === 'process' && !t.source && /\S\s*exited$/i.test(t.contains ?? '') && exitExe(t.contains)) return 'app-close';
       return 'event';
     case 'metric':
@@ -237,6 +253,7 @@ export function kindOf(t: AutomationTrigger): TriggerKind {
       if (t.path === PATH.uptime && t.op.startsWith('<')) return 'boot';
       if (t.path === PATH.updates && t.op.startsWith('>')) return 'updates';
       if (t.path === PATH.hold && t.op === 'contains') return 'game';
+      if (t.path === PATH.game) return 'game-launch';
       if (t.path === PATH.hashDrop || t.path === PATH.profit) return 'miner-perf';
       return 'custom';
   }
@@ -268,6 +285,14 @@ export function defaultTrigger(kind: TriggerKind): AutomationTrigger {
       return { type: 'event', topic: 'process', contains: exitPattern('steam.exe') };
     case 'game':
       return { type: 'metric', path: PATH.hold, op: 'contains', value: 'is running', for_s: 0 };
+    case 'game-launch':
+      return { type: 'metric', path: PATH.game, op: '==', value: true, for_s: 0 };
+    case 'phone-location':
+      return { type: 'event', topic: PHONE_TOPIC, source: 'location', contains: 'left home' };
+    case 'phone-battery':
+      return { type: 'event', topic: PHONE_TOPIC, source: 'battery', contains: 'below 20%' };
+    case 'phone-focus':
+      return { type: 'event', topic: PHONE_TOPIC, source: 'focus', contains: 'Work on' };
     case 'idle':
       return { type: 'metric', path: PATH.idle, op: '>=', value: 900, for_s: 0 };
     case 'network':
@@ -394,6 +419,7 @@ export function triggerText(t: AutomationTrigger): string {
     case 'manual':
       return 'Only when run manually';
     case 'event': {
+      if (t.topic === PHONE_TOPIC) return phoneText(t.source, t.contains);
       if (kindOf(t) === 'app-close') return `When ${appName(exitExe(t.contains))} closes`;
       const p = matchEvent(t);
       if (p) return `When ${p.title[0].toLowerCase()}${p.title.slice(1)}`;
@@ -414,6 +440,7 @@ export function triggerText(t: AutomationTrigger): string {
       if (t.path === PATH.uptime) return 'When the PC starts up';
       if (t.path === PATH.updates) return `When ${v} or more updates are waiting`;
       if (t.path === PATH.hold) return 'When a game starts';
+      if (t.path === PATH.game) return 'When any Steam, Epic or Xbox game launches';
       if (t.path === PATH.hashDrop) return `When the hashrate drops${forText(t.for_s)}`;
       if (t.path === PATH.profit) return `When mining profit falls below $${Number(v).toFixed(2)}/day${forText(t.for_s)}`;
       return `When ${t.path} ${opWord[t.op]} ${JSON.stringify(v)}${forText(t.for_s)}`;
@@ -421,9 +448,84 @@ export function triggerText(t: AutomationTrigger): string {
   }
 }
 
+/** Process / window names → how the app spells itself (instead of title-casing "obs64" into "Obs64"). */
+const APP_NAMES: [RegExp, string][] = [
+  [/^obs(64|32)?$|^obs[ -]?studio$/, 'OBS'],
+  [/^code$|^vs ?code$|^visual studio code$/, 'VS Code'],
+  [/^devenv$|^visual studio$/, 'Visual Studio'],
+  [/^steam(webhelper)?$/, 'Steam'],
+  [/^nicehash( ?(miner|quickminer))?$|^excavator$/, 'NiceHash'],
+  [/^discord(ptb|canary)?$/, 'Discord'],
+  [/^chrome$|^google chrome$/, 'Chrome'],
+  [/^msedge$|^edge$/, 'Edge'],
+  [/^firefox$/, 'Firefox'],
+  [/^brave$/, 'Brave'],
+  [/^spotify$/, 'Spotify'],
+  [/^epicgameslauncher$|^epic( games)?$/, 'Epic Games'],
+  [/^battle\.?net$/, 'Battle.net'],
+  [/^xbox(app|pcapp)?$|^gamingservices$/, 'Xbox'],
+  [/^eadesktop$|^origin$|^ea( app)?$/, 'EA app'],
+  [/^ubisoftconnect$|^upc$/, 'Ubisoft Connect'],
+  [/^riotclientservices$|^riot( client)?$/, 'Riot Client'],
+  [/^valorant(-win64-shipping)?$/, 'Valorant'],
+  [/^cs2$|^csgo$/, 'Counter-Strike 2'],
+  [/^dota2$|^dota ?2$/, 'Dota 2'],
+  [/^minecraft(launcher)?$|^javaw$/, 'Minecraft'],
+  [/^fortnite(client-win64-shipping)?$/, 'Fortnite'],
+  [/^leagueclient$|^league of legends$/, 'League of Legends'],
+  [/^vlc$/, 'VLC'],
+  [/^zoom$/, 'Zoom'],
+  [/^ms-?teams$|^teams$/, 'Teams'],
+  [/^slack$/, 'Slack'],
+  [/^photoshop$/, 'Photoshop'],
+  [/^adobe premiere pro$|^premiere ?pro$/, 'Premiere Pro'],
+  [/^afterfx$|^after effects$/, 'After Effects'],
+  [/^davinci ?resolve$|^resolve$/, 'DaVinci Resolve'],
+  [/^blender$/, 'Blender'],
+  [/^unity( hub)?$/, 'Unity'],
+  [/^unrealeditor$|^ue[45]editor$/, 'Unreal Editor'],
+  [/^handbrake$/, 'HandBrake'],
+  [/^armourycrate(\.service)?$|^armoury crate$/, 'Armoury Crate'],
+  [/^msiafterburner$|^afterburner$/, 'MSI Afterburner'],
+  [/^hwinfo(64)?$/, 'HWiNFO'],
+  [/^cpuz$|^cpu-z$/, 'CPU-Z'],
+  [/^gpuz$|^gpu-z$/, 'GPU-Z'],
+  [/^plex( media server)?$/, 'Plex'],
+  [/^qbittorrent$/, 'qBittorrent'],
+  [/^iTunes$/i, 'iTunes'],
+  [/^powershell$|^pwsh$/, 'PowerShell'],
+  [/^windowsterminal$|^wt$/, 'Windows Terminal'],
+  [/^explorer$/, 'File Explorer'],
+  [/^notepad\+\+$/, 'Notepad++'],
+  [/^winword$/, 'Word'],
+  [/^excel$/, 'Excel'],
+  [/^powerpnt$/, 'PowerPoint'],
+  [/^outlook$|^olk$/, 'Outlook'],
+];
+
 export function appName(v: string) {
-  const s = v.replace(/\.exe$/i, '');
-  return s ? s[0].toUpperCase() + s.slice(1) : 'an app';
+  const s = v.replace(/\.exe$/i, '').trim();
+  if (!s) return 'an app';
+  const low = s.toLowerCase();
+  for (const [re, name] of APP_NAMES) if (re.test(low)) return name;
+  // already has its own casing ("NiceHash", "qBittorrent") → keep it
+  if (s !== low) return s;
+  return s[0].toUpperCase() + s.slice(1);
+}
+
+/** "When you leave home" / "When your phone battery drops below 20%" / "When Work Focus turns on" */
+export function phoneText(source?: string, contains?: string): string {
+  const c = (contains ?? '').trim();
+  if (source === 'battery') {
+    const pct = /(\d+)\s*%/.exec(c)?.[1];
+    return `When your phone battery drops below ${pct ?? 20}%`;
+  }
+  if (source === 'focus') {
+    const m = /^(.*?)\s+(on|off)$/i.exec(c);
+    const focus = m?.[1] || 'a Focus';
+    return `When ${focus} Focus turns ${m?.[2]?.toLowerCase() === 'off' ? 'off' : 'on'}`;
+  }
+  return /arriv/i.test(c) ? 'When you arrive home' : 'When you leave home';
 }
 
 const PERF_WORD: Record<string, string> = { silent: 'Silent', balanced: 'Balanced', turbo: 'Turbo' };
@@ -460,6 +562,7 @@ export interface ConditionPreset {
 
 export const CONDITION_PRESETS: ConditionPreset[] = [
   { id: 'time', title: 'Time Is Between', icon: 'clock', tint: 'warn', section: 'Time', make: () => ({ type: 'time', from: '22:00', to: '07:00' }) },
+  { id: 'work-hours', title: 'Only Between 9 AM–5 PM, Weekdays', icon: 'briefcase', tint: 'warn', section: 'Time', make: () => ({ type: 'time', from: '09:00', to: '17:00', weekdays: ['mon', 'tue', 'wed', 'thu', 'fri'] }) },
   { id: 'offpeak', title: 'During Off-Peak Hours', icon: 'bolt', tint: 'warn', section: 'Time', make: () => ({ type: 'time', from: '23:00', to: '07:00' }) },
   { id: 'away', title: 'I’m Away (PC Idle)', icon: 'moon', tint: 'accent', section: 'Me', make: () => ({ type: 'metric', path: PATH.idle, op: '>=', value: 600 }) },
   { id: 'here', title: 'I’m Using the PC', icon: 'user', tint: 'accent', section: 'Me', make: () => ({ type: 'metric', path: PATH.idle, op: '<', value: 300 }) },

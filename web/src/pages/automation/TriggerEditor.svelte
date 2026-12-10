@@ -13,10 +13,31 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Slider from '$lib/ui/Slider.svelte';
+  import Stepper from '$lib/ui/Stepper.svelte';
   import { topic } from '$lib/core/live.svelte';
   import { haptic } from '$lib/core/haptics';
   import FormSheet from './FormSheet.svelte';
-  import { EVENT_PRESETS, PATH, TRIGGER_KINDS, WEEKDAYS, cronToSimple, daysText, defaultTrigger, kindOf, triggerText, type TriggerKind } from './triggers';
+  import EditorDays from './EditorDays.svelte';
+  import EditorPhone from './EditorPhone.svelte';
+  import { dur } from './editor-motion';
+  import {
+    EVENT_PRESETS,
+    FOCUS_MODES,
+    PATH,
+    TRIGGER_KINDS,
+    TRIGGER_SECTIONS,
+    appName,
+    cronInterval,
+    cronToSimple,
+    daysText,
+    defaultTrigger,
+    exitExe,
+    exitPattern,
+    intervalCron,
+    kindOf,
+    triggerText,
+    type TriggerKind,
+  } from './triggers';
 
   interface Props {
     trigger: AutomationTrigger;
@@ -25,13 +46,17 @@
 
   let picking = $state(false);
   const kind = $derived(kindOf(trigger));
-  const meta = $derived(TRIGGER_KINDS.find((k) => k.kind === kind) ?? { title: 'Custom Trigger', icon: 'sliders' as const, tint: 'neutral' as const, hint: '' });
+  const meta = $derived(TRIGGER_KINDS.find((k) => k.kind === kind) ?? { title: 'Custom Trigger', icon: 'sliders' as const, tint: 'neutral' as const, hint: '', note: undefined });
 
   const windows = topic<WindowsState>('windows');
   const system = topic<Record<string, unknown>>('system');
   const network = topic<NetworkStatus>('network');
 
-  function choose(k: TriggerKind) {
+  function choose(k: TriggerKind, unavailable?: string) {
+    if (unavailable) {
+      haptic('warning');
+      return;
+    }
     haptic('select');
     if (k !== kind) trigger = defaultTrigger(k);
     picking = false;
@@ -42,15 +67,28 @@
   function setTime(time: string, weekdays: Weekday[]) {
     trigger = { type: 'schedule', time, weekdays };
   }
-  function toggleDay(d: Weekday) {
-    if (!simple) return;
-    haptic('tick');
-    const all = simple.weekdays.length ? simple.weekdays : WEEKDAYS.map((w) => w.v);
-    let next = all.includes(d) ? all.filter((x) => x !== d) : [...all, d];
-    if (!next.length) next = [d]; // at least one day; "every day" is stored as []
-    setTime(simple.time, next.length === 7 ? [] : WEEKDAYS.map((w) => w.v).filter((v) => next.includes(v)));
+
+  // ---- interval
+  const EVERY = [
+    { value: '5', label: '5 min' },
+    { value: '15', label: '15 min' },
+    { value: '30', label: '30 min' },
+    { value: '60', label: '1 hr' },
+    { value: '180', label: '3 hr' },
+  ];
+  const every = $derived(trigger.type === 'schedule' ? (cronInterval(trigger.cron) ?? 15) : 15);
+
+  // ---- event-shaped kinds (app closes, phone)
+  const ev = $derived(trigger.type === 'event' ? trigger : null);
+  function setEvent(patch: { source?: string; contains?: string }) {
+    if (!ev) return;
+    trigger = { ...ev, ...patch };
   }
-  const dayOn = (d: Weekday) => !!simple && (!simple.weekdays.length || simple.weekdays.includes(d));
+  const phoneFocus = $derived.by(() => {
+    const m = /^(.*?)\s+(on|off)$/i.exec(ev?.contains ?? '');
+    return { focus: m?.[1] || 'Work', state: m?.[2]?.toLowerCase() === 'off' ? 'off' : 'on' };
+  });
+  const phonePct = $derived(Number(/(\d+)\s*%/.exec(ev?.contains ?? '')?.[1] ?? 20));
 
   // ---- metric helpers
   const metric = $derived(trigger.type === 'metric' ? trigger : null);
@@ -59,6 +97,7 @@
     trigger = { ...base, ...patch, type: 'metric' };
   }
   const n = (v: unknown, d: number) => (typeof v === 'number' ? v : Number(v) || d);
+  const sections = TRIGGER_SECTIONS.map((s) => ({ s, kinds: TRIGGER_KINDS.filter((k) => k.section === s) })).filter((x) => x.kinds.length);
 
   // ---- battery
   const battMode = $derived(trigger.type === 'power' ? (trigger.on === 'plugged' ? 'plugged' : 'unplugged') : metric && metric.op.startsWith('>') ? 'rises' : 'drops');
@@ -146,18 +185,14 @@
     </Pressable>
 
     {#key kind}
-      <div class="tw-body" in:fade={{ duration: 160 }}>
+      <div class="tw-body" in:fade={{ duration: dur(160) }}>
         {#if kind === 'time'}
           {#if simple}
             <label class="line">
               <span class="lbl">Time</span>
               <input class="field time num" type="time" value={simple.time} onchange={(e) => e.currentTarget.value && setTime(e.currentTarget.value, simple.weekdays)} />
             </label>
-            <div class="days" role="group" aria-label="Repeat on">
-              {#each WEEKDAYS as d (d.v)}
-                <button class="day" class:on={dayOn(d.v)} aria-pressed={dayOn(d.v)} aria-label={d.l} onclick={() => toggleDay(d.v)}>{d.s}</button>
-              {/each}
-            </div>
+            <EditorDays days={simple.weekdays} onchange={(d: Weekday[]) => setTime(simple.time, d)} />
             <p class="foot">Repeats {daysText(simple.weekdays)}.</p>
           {:else if trigger.type === 'schedule'}
             <p class="foot">Custom schedule <code>{trigger.cron}</code>. Editing it here switches to a simple daily time.</p>
@@ -180,6 +215,7 @@
             <Slider
               label="Battery level"
               icon="battery"
+              tone="accent"
               showValue
               step={0.05}
               value={n(metric.value, 20) / 100}
@@ -193,6 +229,7 @@
           <Slider
             label="Temperature threshold"
             icon="thermometer"
+            tone="accent"
             showValue
             step={0.02}
             value={(n(metric.value, 80) - 50) / 50}
@@ -220,6 +257,7 @@
           <Slider
             label="Idle for"
             icon="moon"
+            tone="accent"
             showValue
             step={1 / 23}
             value={(Math.max(5, n(metric.value, 900) / 60) - 5) / 115}
@@ -227,7 +265,7 @@
             onchange={(v) => setMetric({ op: '>=', value: Math.round((5 + v * 115) / 5) * 5 * 60 })}
           />
           {#if !idleKnown}
-            <p class="foot warn" transition:fade={{ duration: 150 }}><Icon name="info" size={13} stroke={2.2} /> This PC doesn’t report idle time yet, so this trigger won’t fire until it does.</p>
+            <p class="foot warn" transition:fade={{ duration: dur(150) }}><Icon name="info" size={13} stroke={2.2} /> This PC doesn’t report idle time yet, so this trigger won’t fire until it does.</p>
           {/if}
         {:else if kind === 'network'}
           <Segmented
@@ -265,16 +303,119 @@
           </div>
         {:else if kind === 'manual'}
           <p class="foot">It won’t run on its own. Start it from this list, a shortcut, or by asking the assistant.</p>
+        {:else if kind === 'interval'}
+          <Segmented size="sm" label="Repeat every" value={String(EVERY.some((e) => e.value === String(every)) ? every : 15)} onchange={(v) => (trigger = { type: 'schedule', cron: intervalCron(Number(v)) })} options={EVERY} />
+          <p class="foot">Runs around the clock. Add a time condition under Only If to limit it to certain hours.</p>
+        {:else if kind === 'sun' && metric}
+          <Segmented
+            size="sm"
+            label="Sun"
+            value={(metric.op === '!=') !== (metric.value === false || metric.value === 'false') ? 'sunset' : 'sunrise'}
+            onchange={(v) => setMetric({ op: '==', value: v === 'sunrise' })}
+            options={[
+              { value: 'sunset', label: 'Sunset', icon: 'sunset' },
+              { value: 'sunrise', label: 'Sunrise', icon: 'sunrise' },
+            ]}
+          />
+          <p class="foot">Uses the PC’s local weather, so it follows the seasons.</p>
+        {:else if kind === 'boot'}
+          <p class="foot">Runs once each time the PC starts, as soon as AlwaysOn is up (within 10 minutes of boot).</p>
+        {:else if kind === 'app-close' && ev}
+          <label class="line col">
+            <span class="lbl">Program name</span>
+            <input class="field" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="e.g. steam.exe" value={exitExe(ev.contains)} onchange={(e) => setEvent({ contains: exitPattern(e.currentTarget.value || 'steam.exe') })} />
+          </label>
+          {#if openApps.length}
+            <div class="chips" aria-label="Open on the PC now">
+              <span class="lbl sub">Open now</span>
+              {#each openApps as a (a)}
+                <button class="pill" class:on={exitExe(ev.contains).toLowerCase().replace(/\.exe$/, '') === a.toLowerCase()} onclick={() => { haptic('tick'); setEvent({ contains: exitPattern(`${a.toLowerCase()}.exe`) }); }}>{appName(a)}</button>
+              {/each}
+            </div>
+          {/if}
+        {:else if kind === 'game'}
+          <p class="foot">Fires when a game on the miner’s pause list starts (Miner › Pause for Games). For any game, choose Any Game Launches.</p>
+        {:else if kind === 'game-launch'}
+          <div class="chips" aria-label="Launchers">
+            {#each ['Steam', 'Epic Games', 'Xbox'] as l (l)}<span class="pill static"><Icon name="gamepad" size={14} stroke={2.2} /> {l}</span>{/each}
+          </div>
+          <p class="foot warn"><Icon name="info" size={13} stroke={2.2} /> Fires for any game from these launchers. The PC needs an AlwaysOn agent update before this trigger can fire.</p>
+        {:else if kind === 'updates' && metric}
+          <div class="line">
+            <span class="lbl">Updates waiting</span>
+            <Stepper size="sm" label="Updates" min={1} max={50} value={n(metric.value, 5)} format={(v) => `${v} or more`} onchange={(v) => setMetric({ op: '>=', value: v })} />
+          </div>
+        {:else if kind === 'miner-perf' && metric}
+          <Segmented
+            size="sm"
+            label="Mining drop"
+            value={metric.path === PATH.profit ? 'profit' : 'hash'}
+            onchange={(v) => setMetric(v === 'profit' ? { path: PATH.profit, op: '<', value: 1 } : { path: PATH.hashDrop, op: '==', value: true })}
+            options={[
+              { value: 'hash', label: 'Hashrate drops' },
+              { value: 'profit', label: 'Profit falls' },
+            ]}
+          />
+          {#if metric.path === PATH.profit}
+            <div class="line">
+              <span class="lbl">Below, per day</span>
+              <Stepper size="sm" label="Daily profit" min={0} max={50} step={0.25} value={n(metric.value, 1)} format={(v) => `$${v.toFixed(2)}`} onchange={(v) => setMetric({ value: v })} />
+            </div>
+          {/if}
+          <span class="lbl sub">For at least</span>
+          <Segmented size="sm" label="For at least" value={String(metric.for_s ?? 0)} onchange={(v) => setMetric({ for_s: Number(v) })} options={FOR} />
+        {:else if (kind === 'phone-location' || kind === 'phone-battery' || kind === 'phone-focus') && ev}
+          {#if kind === 'phone-location'}
+            <Segmented
+              size="sm"
+              label="Phone location"
+              value={/arriv/i.test(ev.contains ?? '') ? 'arrive' : 'leave'}
+              onchange={(v) => setEvent({ contains: v === 'arrive' ? 'arrived home' : 'left home' })}
+              options={[
+                { value: 'leave', label: 'I leave home' },
+                { value: 'arrive', label: 'I arrive home' },
+              ]}
+            />
+          {:else if kind === 'phone-battery'}
+            <span class="lbl sub">Phone battery drops below</span>
+            <Segmented
+              size="sm"
+              label="Phone battery below"
+              value={String(phonePct)}
+              onchange={(v) => setEvent({ contains: `below ${v}%` })}
+              options={['10', '20', '30', '50'].map((v) => ({ value: v, label: `${v}%` }))}
+            />
+          {:else}
+            <div class="chips" aria-label="Focus">
+              <span class="lbl sub">Focus</span>
+              {#each FOCUS_MODES as f (f)}
+                <button class="pill" class:on={phoneFocus.focus === f} onclick={() => { haptic('tick'); setEvent({ contains: `${f} ${phoneFocus.state}` }); }}>{f}</button>
+              {/each}
+            </div>
+            <Segmented
+              size="sm"
+              label="Focus turns"
+              value={phoneFocus.state}
+              onchange={(v) => setEvent({ contains: `${phoneFocus.focus} ${v}` })}
+              options={[
+                { value: 'on', label: 'Turns on' },
+                { value: 'off', label: 'Turns off' },
+              ]}
+            />
+          {/if}
+          <EditorPhone source={ev.source ?? 'location'} event={ev.contains ?? ''} />
         {:else if metric}
           <label class="line col">
             <span class="lbl">Value path</span>
             <input class="field mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value={metric.path} onchange={(e) => setMetric({ path: e.currentTarget.value.trim() })} />
           </label>
           <div class="pair">
-            <select class="field" value={metric.op} onchange={(e) => setMetric({ op: e.currentTarget.value as CompareOp })} aria-label="Comparison">
-              {#each OPS as o (o)}<option value={o}>{o}</option>{/each}
-            </select>
             <input class="field mono" type="text" aria-label="Value" value={String(metric.value)} onchange={(e) => setMetric({ value: parseValue(e.currentTarget.value) })} />
+          </div>
+          <div class="chips" role="radiogroup" aria-label="Comparison">
+            {#each OPS as o (o)}
+              <button class="pill mono" role="radio" aria-checked={metric.op === o} class:on={metric.op === o} onclick={() => { haptic('tick'); setMetric({ op: o }); }}>{o}</button>
+            {/each}
           </div>
           <p class="foot">Advanced trigger made by the assistant or the API. Fires when the live value matches.</p>
         {/if}
@@ -284,11 +425,24 @@
 </ListGroup>
 
 <FormSheet bind:open={picking} title="Choose Trigger" noDone>
-  <ListGroup footer="Automations run on the PC, even when your phone is asleep.">
-    {#each TRIGGER_KINDS as k (k.kind)}
-      <ListRow icon={k.icon} iconTint={k.tint} title={k.title} subtitle={k.hint} checked={k.kind === kind} haptic={false} onclick={() => choose(k.kind)} chevron={false} />
-    {/each}
-  </ListGroup>
+  {#each sections as sec, si (sec.s)}
+    <ListGroup header={sec.s} footer={si === sections.length - 1 ? 'Automations run on the PC, even when your phone is asleep.' : sec.s === 'My Phone' ? 'Your iPhone tells the PC through a one-time Shortcuts automation.' : undefined}>
+      {#each sec.kinds as k (k.kind)}
+        <div class="pk" class:off={!!k.unavailable}>
+          <ListRow
+            icon={k.icon}
+            iconTint={k.unavailable ? 'neutral' : k.tint}
+            title={k.title}
+            subtitle={k.unavailable ? `${k.hint} · ${k.unavailable}` : k.note ? `${k.hint} · ${k.note}` : k.hint}
+            checked={k.kind === kind}
+            haptic={false}
+            onclick={() => choose(k.kind, k.unavailable)}
+            chevron={false}
+          />
+        </div>
+      {/each}
+    </ListGroup>
+  {/each}
 </FormSheet>
 
 <style>
@@ -415,46 +569,12 @@
     font-family: var(--font-mono);
     font-size: 16px;
   }
-  select.field {
-    appearance: none;
-    width: 92px;
-    flex-shrink: 0;
-    text-align: center;
-  }
   .pair {
     display: flex;
     gap: var(--sp-2);
   }
-  .days {
-    display: flex;
-    justify-content: space-between;
-    gap: 6px;
-  }
-  .day {
-    flex: 1;
-    max-width: 44px;
-    aspect-ratio: 1;
-    min-height: 40px;
-    border-radius: 50%;
-    border: 0;
-    font: inherit;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--label-2);
-    background: var(--fill-3);
-    cursor: pointer;
-    transition:
-      background-color var(--dur-fast) var(--ease-out),
-      color var(--dur-fast) var(--ease-out),
-      transform var(--dur-press) var(--ease-out);
-    -webkit-tap-highlight-color: transparent;
-  }
-  .day:active {
-    transform: scale(0.92);
-  }
-  .day.on {
-    background: var(--accent);
-    color: var(--on-accent, #fff);
+  .pk.off {
+    opacity: 0.5;
   }
   .foot {
     margin: 0;
@@ -516,7 +636,17 @@
   .pill.on {
     background: var(--accent-soft);
     color: var(--accent);
-    font-weight: var(--w-semibold);
+  }
+  .pill.static {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: default;
+    color: var(--label-2);
+  }
+  .pill.mono {
+    font-family: var(--font-mono);
+    min-width: 44px;
   }
   .opts {
     display: flex;
@@ -549,7 +679,6 @@
     color: var(--accent);
     flex-shrink: 0;
   }
-  :global([data-motion='reduce']) .day,
   :global([data-motion='reduce']) .pill {
     transition: none;
   }

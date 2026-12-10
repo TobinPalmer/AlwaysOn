@@ -1,13 +1,18 @@
 <!--
-  "Describe it" composer: plain-English → POST /ai/automation → a draft shown inline as an
-  editable card (name, trigger, steps, explanation, warnings). Nothing is created until the user
-  taps Add (or Edit to refine it in the full builder). Also used by Shortcuts ("make a shortcut for…").
+  "Describe it" composer: plain English → a streamed AI draft (POST /ai/automation or /ai/shortcut with
+  ?stream=1). The When / Only If / Do clauses appear as they're parsed; words the AI guessed are tappable
+  tokens with quick answers; existing automations/shortcuts go along as context so it can flag duplicates
+  and offer "Change X instead". Nothing is created until Review & Add (hold-to-confirm when the draft has
+  protected actions).
+
+  variant="card"    the list page composer (Automations, Shortcuts).
+  variant="inline"  a compact "Describe it" row at the top of an editor sheet: it streams a draft and calls
+                    onedit(input, look) to prefill the host form. It never creates anything itself.
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { fade, slide } from 'svelte/transition';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { fade, fly } from 'svelte/transition';
   import type { ActionSpec } from '$lib/types/core';
-  import type { AiAutomationResponse, AutomationDraft } from '$lib/types/ai';
   import type { AutomationInput } from '$lib/types/extras';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
@@ -17,66 +22,101 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { md } from '$lib/core/md';
-  import { GROUPS, isDangerous, metaFor, stepTitle, swatchFor, tileIcon } from './catalog';
-  import { TRIGGER_KINDS, fromDraft, kindOf, triggerText } from './triggers';
-  import { guessLook } from './templates';
-  import { draftShortcut } from './shortcutRun';
+  import { settings } from '$lib/core/settings.svelte';
+  import { swatchFor, tileIcon } from './catalog';
+  import ComposerClauses from './ComposerClauses.svelte';
+  import ComposerReview from './ComposerReview.svelte';
+  import ComposerConflict from './ComposerConflict.svelte';
+  import { applyAnswer, isPicked, pickChips, protectedSteps } from './composer-slots';
+  import { loadContext, streamDraft } from './composer-stream';
+  import type { ComposerContextItem, ComposerResult, DraftConflict, DraftRequest, DraftStage, Look, SlotOption, UncertainSlot } from './composer-stream';
 
-  type Look = { icon: string; color: string };
   interface Props {
     mode?: 'automation' | 'shortcut';
-    /** prefill (and immediately draft) — deep links like ?ai=… */
+    /** prefill (and immediately draft): deep links like ?ai=… */
     seedText?: string;
-    /** names the user already has: examples that duplicate one are hidden */
+    /** names the user already has: example chips that duplicate one are skipped */
     existing?: string[];
-    /** contextual suggestions ("You often … Make a shortcut?"), shown above the examples */
+    /** pattern suggestions ("You often …"), preferred for the example chips */
     suggestions?: { text: string; prompt: string }[];
     onedit: (input: AutomationInput, look: Look) => void;
     oncreated?: () => void;
+    /** 'card' (list page) or 'inline' (compact "Describe it" row at the top of an editor sheet; never creates) */
+    variant?: 'card' | 'inline';
+    /** existing items sent to the AI for conflict / duplicate warnings and "change X instead" proposals.
+     *  When empty the composer loads them itself. */
+    context?: ComposerContextItem[];
+    /** the user accepted "Change X instead" (without it the composer saves the change itself) */
+    onupdate?: (id: string, input: AutomationInput) => void;
+    /** inline: the host form's current values, so a description refines them instead of starting over */
+    base?: AutomationInput | null;
   }
-  let { mode = 'automation', seedText, existing = [], suggestions = [], onedit, oncreated }: Props = $props();
+  let { mode = 'automation', seedText, existing = [], suggestions = [], onedit, oncreated, variant = 'card', context = [], onupdate, base = null }: Props = $props();
 
-  const STOP = new Set(['the', 'and', 'when', 'mode', 'after', 'below', 'runs', 'tell', 'start', 'with', 'for', 'night', 'day']);
-  const words = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 2 && !STOP.has(w)));
-  /** an example duplicates an existing item when most of its meaningful words appear in that item's name */
-  const dupe = (ex: string) =>
-    existing.some((n) => {
-      const a = words(ex);
-      const b = words(n);
-      if (!a.size || !b.size) return false;
-      let hit = 0;
-      for (const w of a) if ([...b].some((x) => x.startsWith(w.slice(0, 4)))) hit++;
-      return hit / a.size >= 0.5 || n.trim().toLowerCase() === ex.toLowerCase();
-    });
-  const EXAMPLES = $derived(
-    (mode === 'automation'
-      ? ['Pause mining when I open Steam', 'Quiet the fans after 11 PM', 'Tell me when updates finish', 'Save battery below 20%', 'Cool down if the GPU runs hot', 'Lock the PC when I leave']
-      : ['Movie night', 'Start my work day', 'Gaming mode', 'Leaving the desk', 'Focus time']
-    ).filter((ex) => !dupe(ex)),
-  );
+  type Phase = 'idle' | 'streaming' | 'draft' | 'review' | 'error';
+  const NONE: Record<DraftStage, boolean> = { name: false, trigger: false, conditions: false, steps: false };
+  const ALL: Record<DraftStage, boolean> = { name: true, trigger: true, conditions: true, steps: true };
+  const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
+  const inline = $derived(variant === 'inline');
 
   let text = $state('');
-  let busy = $state(false);
+  let phase = $state<Phase>('idle');
+  let open = $state(false); // inline: the row is expanded into a field
   let error = $state<string | null>(null);
   let draft = $state<AutomationInput | null>(null);
-  let look = $state<Look>({ icon: 'zap', color: '#2f7cf6' });
+  let look = $state<Look>({ icon: 'zap', color: '#1c66d9' });
+  let shown = $state<Record<DraftStage, boolean>>({ ...NONE });
   let explanation = $state('');
   let warnings = $state<string[]>([]);
+  let slots = $state<UncertainSlot[]>([]);
+  let conflicts = $state<DraftConflict[]>([]);
+  let dismissed = $state<string[]>([]);
+  let openSlot = $state<string | null>(null);
   let adding = $state(false);
+  let changing = $state<string | null>(null);
+  let filled = $state(false); // inline: the host form has been prefilled
   let specs = $state<ActionSpec[]>([]);
+  let fetched = $state<ComposerContextItem[]>([]);
   let ta = $state<HTMLTextAreaElement>();
+  let lastPrompt = $state('');
   let ctrl: AbortController | null = null;
+
+  const ctxItems = $derived(context.length ? context : fetched);
+  const chips = $derived(pickChips(mode, suggestions, [...existing, ...ctxItems.map((c) => c.name)]));
+  const streaming = $derived(phase === 'streaming');
+  const busy = $derived(streaming);
+  const danger = $derived(protectedSteps(draft, specs).length > 0);
+  const liveConflicts = $derived(conflicts.filter((c) => !dismissed.includes(c.id)));
+  const unanswered = $derived(slots.filter((s) => !s.answer));
+  const sw = $derived(swatchFor(look.color));
+  const noun = $derived(mode === 'automation' ? 'automation' : 'shortcut');
 
   onMount(() => {
     listActions()
       .then((s) => (specs = s))
       .catch(() => {});
+    if (!context.length)
+      loadContext(mode)
+        .then((c) => (fetched = c))
+        .catch(() => {});
     if (seedText) {
       text = seedText;
+      tick().then(grow);
+      open = true;
       void submit();
     }
   });
   onDestroy(() => ctrl?.abort());
+
+  /** the draft name wraps instead of clipping: size the textarea to its content */
+  function fit(el: HTMLTextAreaElement, _v?: string) {
+    const f = () => {
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    f();
+    return { update: f };
+  }
 
   function grow() {
     if (!ta) return;
@@ -84,91 +124,201 @@
     ta.style.height = `${Math.min(ta.scrollHeight, 140)}px`;
   }
 
-  async function submit(e?: Event) {
-    e?.preventDefault();
-    const q = text.trim();
-    if (!q || busy) return;
+  /** a pause in the client-side staged reveal (only used when the agent answers without streaming) */
+  const wait = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((res, rej) => {
+      if (signal.aborted) return rej(new ApiError(0, 'aborted', 'aborted'));
+      if (!dur(ms)) return res();
+      const t = setTimeout(res, ms);
+      signal.addEventListener('abort', () => (clearTimeout(t), rej(new ApiError(0, 'aborted', 'aborted'))), { once: true });
+    });
+
+  function reset(keepText = false) {
     ctrl?.abort();
-    ctrl = new AbortController();
-    busy = true;
+    phase = 'idle';
     error = null;
     draft = null;
+    shown = { ...NONE };
+    explanation = '';
+    warnings = [];
+    slots = [];
+    conflicts = [];
+    dismissed = [];
+    openSlot = null;
+    filled = false;
+    if (!keepText) {
+      text = '';
+      tick().then(grow);
+    }
+  }
+
+  async function submit(e?: Event, extra: Pick<DraftRequest, 'base' | 'answers'> = {}) {
+    e?.preventDefault();
+    const q = (extra.answers ? lastPrompt : text).trim();
+    if (!q || (busy && !extra.answers)) return;
+    ctrl?.abort();
+    const c = (ctrl = new AbortController());
+    const refining = !!extra.base;
+    lastPrompt = q;
+    phase = 'streaming';
+    error = null;
+    openSlot = null;
+    if (!refining) {
+      draft = null;
+      shown = { ...NONE };
+      slots = [];
+      conflicts = [];
+      dismissed = [];
+      filled = false;
+    }
+    explanation = '';
+    warnings = [];
     haptic('light');
     ta?.blur();
+    let streamed = false;
     try {
-      if (mode === 'shortcut') {
-        // POST /ai/shortcut: the agent picks the name, icon and colour too
-        const res = await draftShortcut({ text: q }, ctrl.signal);
-        const s = res.shortcut;
-        if (!s?.actions?.length) throw new Error('The assistant couldn’t find actions for that. Try describing what the PC should do.');
-        draft = { name: s.name, enabled: true, trigger: { type: 'manual' }, conditions: [], actions: s.actions, cooldown_s: 0, allow_dangerous: false, notify: false };
-        const g = guessLook(s.name, s.actions);
-        look = { icon: s.icon || g.icon, color: s.color || g.color };
-        explanation = res.explanation ?? '';
-        warnings = res.warnings ?? [];
-      } else {
-        const res = await api.post<AiAutomationResponse>('/ai/automation', { text: q }, { signal: ctrl.signal });
-        const input = fromDraft(res.automation as AutomationDraft & Record<string, unknown>);
-        if (!input.actions.length) throw new Error('The assistant couldn’t find actions for that. Try describing what the PC should do.');
-        draft = input;
-        look = guessLook(input.name, input.actions);
-        explanation = res.explanation ?? '';
-        warnings = res.warnings ?? [];
-      }
-      haptic('success');
+      const ctx = ctxItems.length ? ctxItems : await loadContext(mode, c.signal);
+      const hostBase = inline && base?.actions?.length ? base : undefined;
+      const res = await streamDraft(
+        mode,
+        { text: q, context: ctx, base: extra.base ?? hostBase, answers: extra.answers },
+        (ev) => {
+          if (c.signal.aborted) return;
+          if (ev.type === 'stage') {
+            streamed = true;
+            draft = ev.draft;
+            if (ev.look) look = ev.look;
+            shown = { ...shown, name: shown.name || !!ev.draft.name, trigger: shown.trigger || ev.stage !== 'name', conditions: shown.conditions || ev.stage === 'conditions' || ev.stage === 'steps', steps: shown.steps || ev.stage === 'steps' };
+          } else if (ev.type === 'delta') {
+            streamed = true;
+            explanation += ev.text;
+          }
+        },
+        c.signal,
+      );
+      if (!res.draft.actions.length) throw new Error(`The assistant couldn’t find actions for that. Try describing what the PC should do.`);
+      if (!streamed && !refining) await stagger(res, c.signal);
+      finish(res);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'aborted') return;
+      if (c.signal.aborted || (err instanceof ApiError && err.code === 'aborted')) return;
       haptic('error');
-      error = err instanceof ApiError && err.status === 503 ? 'AI isn’t set up on the PC yet. Add a model in the agent’s settings.' : err instanceof Error ? err.message : 'Couldn’t draft that. Try again.';
-    } finally {
-      busy = false;
+      phase = 'error';
+      error =
+        err instanceof ApiError && (err.status === 503 || err.status === 501 || err.status === 409)
+          ? 'AI isn’t set up on the PC yet. Turn it on in Settings › AI.'
+          : err instanceof Error
+            ? err.message
+            : 'Couldn’t draft that. Try again.';
     }
+  }
+
+  /** The agent answered in one go: reveal the clauses one after another anyway, so it reads the same. */
+  async function stagger(res: ComposerResult, signal: AbortSignal) {
+    const steps = res.draft.actions;
+    look = res.look;
+    draft = { ...res.draft, actions: [] };
+    shown = { ...NONE, name: true };
+    await wait(140, signal);
+    shown = { ...shown, trigger: true };
+    await wait(200, signal);
+    shown = { ...shown, conditions: true };
+    await wait(160, signal);
+    shown = { ...shown, steps: true };
+    for (let i = 1; i <= steps.length; i++) {
+      draft = { ...res.draft, actions: steps.slice(0, i) };
+      await wait(150, signal);
+    }
+  }
+
+  function finish(res: ComposerResult) {
+    draft = res.draft;
+    look = res.look;
+    shown = { ...ALL };
+    explanation = res.explanation || explanation;
+    warnings = res.warnings;
+    // keep answers the user already gave when this was a re-draft
+    const prev = new Map(slots.filter((s) => s.answer).map((s) => [s.path, s]));
+    slots = res.uncertain.map((s) => prev.get(s.path) ?? s);
+    conflicts = res.conflicts;
+    phase = 'draft';
+    haptic('success');
+    if (inline) prefill();
+  }
+
+  function prefill() {
+    if (!draft) return;
+    filled = true;
+    onedit($state.snapshot(draft) as AutomationInput, { ...look });
+  }
+
+  function example(prompt: string) {
+    haptic('tick');
+    text = prompt;
+    tick().then(grow);
+    void submit();
+  }
+
+  function toggleSlot(path: string) {
+    haptic('tick');
+    openSlot = openSlot === path ? null : path;
+  }
+
+  function answer(slot: UncertainSlot, opt: SlotOption) {
+    if (!draft) return;
+    // snapshot everything: slots live in $state, and structuredClone can't copy proxies
+    const r = applyAnswer($state.snapshot(draft) as AutomationInput, { ...look }, $state.snapshot(slot) as UncertainSlot, $state.snapshot(opt) as SlotOption);
+    slots = slots.map((s) => (s.path === slot.path ? { ...s, answer: opt.label, token: opt.token ?? opt.label } : s));
+    openSlot = null;
+    if (r) {
+      draft = r.draft;
+      look = r.look;
+      if (opt.explanation) explanation = opt.explanation;
+      if (opt.conflicts) conflicts = $state.snapshot(opt.conflicts) as DraftConflict[];
+      if (inline) prefill();
+      return;
+    }
+    // only the AI can apply this one: re-draft with the answer
+    void submit(undefined, { base: $state.snapshot(draft) as AutomationInput, answers: [{ path: slot.path, question: slot.question, answer: opt.label }] });
   }
 
   function discard() {
     haptic('light');
-    ctrl?.abort();
-    draft = null;
-    error = null;
-    explanation = '';
-    warnings = [];
+    reset(true);
+    if (inline) open = !!text;
   }
 
-  function example(s: string) {
+  function edit() {
+    if (!draft) return;
     haptic('tick');
-    text = s;
-    void submit();
+    onedit($state.snapshot(draft) as AutomationInput, { ...look });
   }
 
-  const danger = $derived(!!draft?.actions.some((s) => isDangerous(s.action, specs)));
-  const tKind = $derived(draft ? TRIGGER_KINDS.find((k) => k.kind === kindOf(draft!.trigger)) : undefined);
-  const sw = $derived(swatchFor(look.color));
-  const tintOf = (id: string) => GROUPS.find((g) => g.id === metaFor(id, specs).group)?.tint ?? 'neutral';
-
-  async function add() {
+  function review() {
     if (!draft) return;
     if (!draft.name.trim()) {
+      haptic('warning');
       toast.warning('Give it a name first');
       return;
     }
-    if (mode === 'automation' && danger) {
-      // protected steps need an explicit hold in the builder
-      onedit($state.snapshot(draft) as AutomationInput, look);
-      return;
-    }
+    haptic('medium');
+    openSlot = null;
+    phase = 'review';
+  }
+
+  async function add(allowProtected: boolean) {
+    if (!draft) return;
+    const name = draft.name.trim();
     adding = true;
     try {
       if (mode === 'automation') {
-        await api.post('/automations', { ...$state.snapshot(draft), name: draft.name.trim() });
-        toast.success(`“${draft.name.trim()}” is on`, { icon: 'automation' });
+        await api.post('/automations', { ...$state.snapshot(draft), name, allow_dangerous: allowProtected || draft.allow_dangerous });
+        toast.success(`“${name}” is on`, { icon: 'automation' });
       } else {
-        await api.post('/shortcuts', { name: draft.name.trim(), actions: $state.snapshot(draft.actions), icon: look.icon, color: look.color });
-        toast.success(`Added “${draft.name.trim()}”`, { icon: 'shortcut' });
+        await api.post('/shortcuts', { name, actions: $state.snapshot(draft.actions), icon: look.icon, color: look.color });
+        toast.success(`Added “${name}”`, { icon: 'shortcut' });
       }
       haptic('success');
-      draft = null;
-      text = '';
-      grow();
+      reset();
       oncreated?.();
     } catch (e) {
       haptic('error');
@@ -178,21 +328,54 @@
     }
   }
 
-  function edit() {
-    if (!draft) return;
-    haptic('tick');
-    onedit($state.snapshot(draft) as AutomationInput, look);
+  async function changeInstead(c: DraftConflict) {
+    if (!c.update) return;
+    haptic('medium');
+    const upd = structuredClone($state.snapshot(c.update)) as AutomationInput;
+    if (onupdate) {
+      onupdate(c.id, upd);
+      return;
+    }
+    changing = c.id;
+    try {
+      if (mode === 'automation') await api.put(`/automations/${encodeURIComponent(c.id)}`, upd);
+      else await api.put(`/shortcuts/${encodeURIComponent(c.id)}`, { name: upd.name, actions: upd.actions });
+      haptic('success');
+      toast.success(`Updated “${c.name}”`, { icon: mode === 'automation' ? 'automation' : 'shortcut' });
+      reset();
+      oncreated?.();
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      changing = null;
+    }
   }
 
-  /** after the full editor saves, the composer can be cleared by the parent */
-  export function clear() {
-    draft = null;
-    text = '';
-    error = null;
+  function dismiss(c: DraftConflict) {
+    haptic('light');
+    dismissed = [...dismissed, c.id];
   }
+
+  async function expand() {
+    haptic('light');
+    open = true;
+    await tick();
+    ta?.focus();
+  }
+
+  /** after the full editor saves, the parent clears the composer */
+  export function clear() {
+    reset();
+    if (inline) open = false;
+  }
+
+  const placeholder = $derived(
+    inline ? 'Say what it should do…' : mode === 'automation' ? 'Describe an automation…' : 'Make a shortcut for…',
+  );
 </script>
 
-<section class="ai surface" aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}>
+{#snippet field()}
   <form class="row" onsubmit={submit}>
     <span class="spark" class:busy aria-hidden="true"><Icon name="sparkle" size={18} stroke={2} /></span>
     <textarea
@@ -201,102 +384,163 @@
       oninput={grow}
       onkeydown={(e) => {
         if (e.key === 'Enter' && !e.shiftKey) submit(e);
+        if (e.key === 'Escape' && inline && !text) open = false;
       }}
       rows="1"
       enterkeyhint="send"
-      placeholder={mode === 'automation' ? 'Describe an automation…' : 'Make a shortcut for…'}
-      aria-label={mode === 'automation' ? 'Describe an automation' : 'Make a shortcut for'}
+      {placeholder}
+      aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}
       disabled={busy}
     ></textarea>
     <button class="send" type="submit" disabled={!text.trim() || busy} aria-label="Draft it">
       <Icon name="arrow-up" size={18} stroke={2.6} />
     </button>
   </form>
+{/snippet}
 
-  {#if !draft && !busy && !error && suggestions.length}
-    <div class="suggest" out:fade={{ duration: 120 }}>
-      {#each suggestions.slice(0, 2) as sg (sg.prompt)}
-        <Pressable class="sg" haptic={false} onclick={() => example(sg.prompt)} label={sg.text}>
-          <Icon name="sparkle" size={14} stroke={2.2} />
-          <span>{sg.text}</span>
-        </Pressable>
-      {/each}
-    </div>
-  {/if}
+{#snippet chipRow()}
+  <div class="chips" out:fade={{ duration: dur(120) }}>
+    {#each chips as c (c.prompt)}
+      <Pressable class="ex {c.suggested ? 'sug' : ''}" haptic={false} label={c.detail} onclick={() => example(c.prompt)}>
+        {#if c.suggested}<Icon name="sparkle" size={13} stroke={2.2} />{/if}
+        <span>{c.label}</span>
+      </Pressable>
+    {/each}
+  </div>
+{/snippet}
 
-  {#if !draft && !busy && !error && EXAMPLES.length}
-    <div class="examples" out:fade={{ duration: 120 }}>
-      {#each EXAMPLES as ex (ex)}
-        <Pressable class="ex" haptic={false} onclick={() => example(ex)}>{ex}</Pressable>
-      {/each}
-    </div>
-  {/if}
-
-  {#if busy}
-    <div class="loading" transition:slide={{ duration: 220 }} aria-live="polite">
-      <span class="sr">Drafting…</span>
-      <div class="sh" style="width:58%"></div>
-      <div class="sh" style="width:82%"></div>
-      <div class="sh" style="width:70%"></div>
-    </div>
-  {/if}
-
+{#snippet problems()}
   {#if error}
-    <div class="err" transition:slide={{ duration: 200 }} role="alert">
+    <div class="err" in:fly={{ y: -4, duration: dur(200) }} role="alert">
       <Icon name="warning" size={16} stroke={2.2} />
       <span>{error}</span>
       <button class="link" onclick={() => submit()}>Try Again</button>
     </div>
   {/if}
+{/snippet}
 
-  {#if draft}
-    <div class="draft" transition:slide={{ duration: 260 }}>
-      <div class="dh">
-        {#if mode === 'shortcut'}
-          <span class="mini" style="--h:{sw.h};--c:{sw.c};--l:{sw.l}"><Icon name={tileIcon(look.icon)} size={18} stroke={2.1} /></span>
+{#snippet notes()}
+  {#each warnings as w (w)}
+    <p class="warn" in:fade={{ duration: dur(160) }}><Icon name="warning" size={13} stroke={2.2} /> {w}</p>
+  {/each}
+  {#each liveConflicts as c (c.id)}
+    <ComposerConflict conflict={c} busy={changing === c.id} onchange={() => changeInstead(c)} ondismiss={() => dismiss(c)} />
+  {/each}
+{/snippet}
+
+{#if inline}
+  <!-- ======================================================= inline: top of an editor sheet -->
+  <section class="ai inline surface" aria-label={mode === 'automation' ? 'Describe this automation' : 'Describe this shortcut'}>
+    {#if !open && phase === 'idle'}
+      <Pressable class="describe" haptic={false} feedback="highlight" onclick={expand}>
+        <span class="dtile" aria-hidden="true"><Icon name="sparkle" size={17} stroke={2.2} /></span>
+        <span class="dtext">
+          <span class="dt">Describe It</span>
+          <span class="ds">{mode === 'automation' ? 'Fill in When, Only If and Do from a sentence' : 'Fill in the name, icon and actions from a sentence'}</span>
+        </span>
+        <Icon name="chevron-right" size={15} stroke={2.4} />
+      </Pressable>
+    {:else}
+      <div in:fade={{ duration: dur(160) }}>
+        {#if !filled || streaming}
+          {@render field()}
+          {#if phase === 'idle' && !text.trim()}{@render chipRow()}{/if}
         {/if}
-        <input class="dname" bind:value={draft.name} aria-label="Name" maxlength="60" />
-        <button class="x" aria-label="Discard draft" onclick={discard}><Icon name="close" size={14} stroke={2.6} /></button>
+        {@render problems()}
+        {#if streaming && draft !== undefined}
+          <div class="inl-draft" in:fade={{ duration: dur(160) }}>
+            <ComposerClauses {mode} {draft} {shown} {streaming} {specs} compact />
+          </div>
+        {/if}
+        {#if filled && !streaming && draft}
+          <div class="filled" in:fly={{ y: -6, duration: dur(240) }}>
+            <div class="fh">
+              <span class="ok"><Icon name="check-circle" size={17} stroke={2.2} /></span>
+              <span class="ft">Filled in from “{lastPrompt}”</span>
+              <button class="link" onclick={() => (reset(true), (open = true), tick().then(() => ta?.focus()))}>Change</button>
+            </div>
+            {#each unanswered as s (s.path)}
+              <div class="ask" role="group" aria-label={s.question}>
+                <p class="q">{s.question}</p>
+                <div class="opts">
+                  {#each s.options as o (o.label)}
+                    <Pressable class="opt" haptic="select" pressed={isPicked(s, o)} onclick={() => answer(s, o)}>{o.label}</Pressable>
+                  {/each}
+                </div>
+              </div>
+            {/each}
+            {@render notes()}
+          </div>
+        {/if}
       </div>
-      {#if mode === 'automation' && tKind}
-        <div class="when">
-          <span class="wchip" data-tint={tKind.tint}><Icon name={tKind.icon} size={13} stroke={2.2} /></span>
-          <span>{triggerText(draft.trigger)}</span>
-        </div>
-      {/if}
-      <ol class="steps">
-        {#each draft.actions as s, i (i)}
-          {@const m = metaFor(s.action, specs)}
-          <li>
-            <span class="sc" data-tint={tintOf(s.action)}><Icon name={m.icon} size={12} stroke={2.3} /></span>
-            <span class="st">{stepTitle(s, specs)}</span>
-            {#if isDangerous(s.action, specs)}<span class="prot"><Icon name="shield" size={12} stroke={2.2} /></span>{/if}
-          </li>
-        {/each}
-      </ol>
-      {#if explanation}<div class="expl">{@html md(explanation)}</div>{/if}
-      {#each warnings as w (w)}
-        <p class="warn"><Icon name="warning" size={13} stroke={2.2} /> {w}</p>
-      {/each}
-      {#if mode === 'automation' && danger}
-        <p class="warn"><Icon name="shield" size={13} stroke={2.2} /> Has protected steps — you’ll confirm them in the editor.</p>
-      {/if}
-      <div class="acts">
-        <Button variant="gray" size="sm" icon="edit" onclick={edit}>Edit</Button>
-        <Button variant="filled" size="sm" full icon={mode === 'automation' && danger ? 'shield' : 'plus'} loading={adding} onclick={add}>
-          {mode === 'automation' ? (danger ? 'Review & Add' : 'Add Automation') : 'Add Shortcut'}
-        </Button>
+    {/if}
+  </section>
+{:else}
+  <!-- ======================================================= card: list page -->
+  <section class="ai surface" aria-label={mode === 'automation' ? 'Describe an automation' : 'Describe a shortcut'}>
+    {@render field()}
+    {#if phase === 'idle' && !draft}{@render chipRow()}{/if}
+    {@render problems()}
+
+    {#if draft || streaming}
+      <div class="draft" in:fade={{ duration: dur(180) }}>
+        {#if phase === 'review' && draft}
+          <ComposerReview {mode} {draft} {look} {specs} open={unanswered} {adding} onback={() => (haptic('light'), (phase = 'draft'))} onadd={add} />
+        {:else}
+          <div class="dh">
+            {#if draft && shown.name}
+              <span class="mini" class:ink={sw.ink} style="--h:{sw.h};--c:{sw.c};--l:{sw.l}" in:fade={{ duration: dur(200) }}><Icon name={tileIcon(look.icon)} size={18} stroke={2.1} /></span>
+              <textarea
+                class="dname"
+                rows="1"
+                bind:value={draft.name}
+                use:fit={draft.name}
+                aria-label="Name"
+                maxlength="60"
+                onkeydown={(e) => e.key === 'Enter' && (e.preventDefault(), e.currentTarget.blur())}
+                oninput={(e) => draft && (draft.name = e.currentTarget.value.replace(/\n/g, ' '))}
+                in:fade={{ duration: dur(200) }}
+              ></textarea>
+            {:else}
+              <span class="mini ghost"></span>
+              <span class="bar" style="width:46%"></span>
+              <span class="sr" aria-live="polite">Drafting…</span>
+            {/if}
+            <button class="x" aria-label="Discard draft" onclick={discard}><Icon name="close" size={14} stroke={2.6} /></button>
+          </div>
+
+          {#if unanswered.length && !streaming}
+            <p class="hint" in:fade={{ duration: dur(200) }}><Icon name="sparkle" size={12} stroke={2.2} />Tap a highlighted word to change my guess.</p>
+          {/if}
+
+          <ComposerClauses {mode} {draft} {shown} {streaming} {specs} {slots} open={openSlot} ontoken={toggleSlot} onanswer={answer} />
+
+          {#if explanation}<div class="expl">{@html md(explanation)}</div>{/if}
+          {@render notes()}
+
+          <div class="acts">
+            <Button variant="gray" size="sm" icon="edit" disabled={streaming} onclick={edit}>Edit</Button>
+            <Button variant="filled" size="sm" full icon={danger ? 'shield' : 'check'} disabled={streaming} onclick={review}>Review &amp; Add</Button>
+          </div>
+          <p class="fine">Drafted by AI. Check it does what you expect.</p>
+        {/if}
       </div>
-      <p class="fine">Drafted by AI. Check it does what you expect.</p>
-    </div>
-  {/if}
-</section>
+    {/if}
+  </section>
+{/if}
 
 <style>
   .ai {
     padding: var(--sp-2);
     margin: 0 0 var(--sp-6);
     overflow: hidden;
+  }
+  .ai.inline {
+    margin: 0 0 var(--sp-5);
+    padding: 0;
+  }
+  .ai.inline > div {
+    padding: var(--sp-2);
   }
   .row {
     display: flex;
@@ -311,6 +555,7 @@
     place-items: center;
     color: var(--accent);
     flex-shrink: 0;
+    align-self: flex-start;
   }
   .spark.busy {
     animation: ao-pulse 1.2s ease-in-out infinite;
@@ -344,9 +589,15 @@
     color: var(--on-accent);
     cursor: pointer;
     flex-shrink: 0;
+    position: relative;
     transition:
       opacity var(--dur-fast) var(--ease-out),
       transform var(--dur-press) var(--ease-out);
+  }
+  .send::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
   }
   .send:active:not(:disabled) {
     transform: scale(0.9);
@@ -355,82 +606,47 @@
     opacity: 0.3;
     cursor: default;
   }
-  .examples {
+
+  /* ---- example chips: always three, wrapping */
+  .chips {
     display: flex;
-    gap: 6px;
-    overflow-x: auto;
-    scrollbar-width: none;
-    padding: var(--sp-1) var(--sp-1) var(--sp-1);
-    margin: 0 calc(var(--sp-2) * -1);
-    padding-inline: var(--sp-3);
-    mask-image: linear-gradient(90deg, transparent, #000 12px, #000 calc(100% - 24px), transparent);
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: var(--sp-1) var(--sp-2) var(--sp-2);
   }
-  .examples::-webkit-scrollbar {
-    display: none;
-  }
-  .suggest {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--sp-1) var(--sp-1) var(--sp-2);
-  }
-  :global(.sg) {
-    display: flex !important;
-    align-items: flex-start;
-    gap: var(--sp-2);
-    min-height: 44px;
-    padding: 10px var(--sp-3);
-    border-radius: 12px;
-    background: color-mix(in oklch, var(--accent) 9%, transparent);
-    color: var(--label);
-    font-size: var(--fs-subhead);
-    line-height: 1.3;
-    text-align: left;
-  }
-  :global(.sg) :global(svg) {
-    color: var(--accent);
-    flex-shrink: 0;
-    margin-top: 2px;
-  }
-  :global(.ex) {
-    flex-shrink: 0;
-    min-height: 34px;
+  .chips :global(.ex) {
+    position: relative;
+    max-width: 100%;
+    min-height: 36px;
     display: inline-flex !important;
     align-items: center;
+    gap: 5px;
     padding: 0 var(--sp-3);
     border-radius: var(--r-pill);
     background: var(--fill-3);
     color: var(--label-2);
     font-size: var(--fs-subhead);
-    white-space: nowrap;
   }
-  .loading {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: var(--sp-3) var(--sp-3) var(--sp-4);
-  }
-  .sh {
-    height: 12px;
-    border-radius: 6px;
-    background: var(--skeleton);
-    position: relative;
-    overflow: hidden;
-  }
-  .sh::after {
+  .chips :global(.ex)::before {
     content: '';
     position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, var(--skeleton-hi), transparent);
-    animation: ao-shimmer 1.3s ease-in-out infinite;
+    inset: -4px 0;
   }
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
+  .chips :global(.ex span) {
+    white-space: nowrap;
     overflow: hidden;
-    clip: rect(0 0 0 0);
+    text-overflow: ellipsis;
   }
+  .chips :global(.ex.sug) {
+    background: color-mix(in oklch, var(--accent) 12%, transparent);
+    color: var(--label);
+  }
+  .chips :global(.ex.sug svg) {
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  /* ---- states */
   .err {
     display: flex;
     align-items: flex-start;
@@ -449,16 +665,24 @@
     text-wrap: pretty;
   }
   .link {
+    position: relative;
     border: 0;
     background: none;
     padding: 0;
     font: inherit;
+    font-size: var(--fs-subhead);
     color: var(--accent);
-    font-weight: var(--w-semibold);
     cursor: pointer;
     white-space: nowrap;
     min-height: 24px;
   }
+  .link::after {
+    content: '';
+    position: absolute;
+    inset: -10px -8px;
+  }
+
+  /* ---- draft card */
   .draft {
     border-top: 0.5px solid var(--separator);
     margin: var(--sp-1) calc(var(--sp-2) * -1) calc(var(--sp-2) * -1);
@@ -471,6 +695,7 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
+    min-height: 40px;
   }
   .mini {
     width: 34px;
@@ -481,6 +706,30 @@
     flex-shrink: 0;
     background: oklch(var(--l) var(--c) var(--h));
     color: #fff;
+  }
+  .mini.ink {
+    color: oklch(0.22 0.03 70);
+  }
+  .mini.ghost {
+    background: var(--skeleton);
+  }
+  .bar {
+    height: 14px;
+    border-radius: 7px;
+    background: var(--skeleton);
+    position: relative;
+    overflow: hidden;
+  }
+  .bar::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, var(--skeleton-hi), transparent);
+    animation: ao-shimmer 1.3s ease-in-out infinite;
+  }
+  .dh .bar {
+    flex: 0 0 auto;
+    margin-right: auto;
   }
   .dname {
     flex: 1;
@@ -495,6 +744,10 @@
     color: var(--label);
     padding: 6px 0;
     border-bottom: 1px dashed transparent;
+    resize: none;
+    overflow: hidden;
+    line-height: 1.2;
+    display: block;
   }
   .dname:focus {
     border-bottom-color: var(--fill);
@@ -517,68 +770,19 @@
     position: absolute;
     inset: -7px;
   }
-  .when {
+  .hint {
+    margin: -4px 0 0;
     display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .wchip,
-  .sc {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    color: #fff;
-    background: var(--accent);
-  }
-  [data-tint='good'] {
-    background: var(--good);
-  }
-  [data-tint='warn'] {
-    background: var(--warn);
-  }
-  [data-tint='bad'] {
-    background: var(--bad);
-  }
-  [data-tint='cool'] {
-    background: var(--cool);
-  }
-  [data-tint='neutral'] {
-    background: oklch(0.55 0.01 260);
-  }
-  :global([data-theme='dark']) .wchip:not([data-tint='neutral']):not([data-tint='accent']),
-  :global([data-theme='dark']) .sc:not([data-tint='neutral']):not([data-tint='accent']) {
-    color: oklch(0.16 0.01 260);
-  }
-  .steps {
-    list-style: none;
-    margin: 0;
-    padding: 0 0 0 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    border-left: 2px solid var(--fill-2);
-    margin-left: 10px;
-  }
-  .steps li {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    font-size: var(--fs-subhead);
+    gap: 6px;
+    align-items: flex-start;
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
     color: var(--label-2);
   }
-  .st {
-    flex: 1;
-    min-width: 0;
-  }
-  .prot {
-    color: var(--warn);
-    display: inline-grid;
+  .hint :global(svg) {
+    color: var(--accent);
+    flex-shrink: 0;
+    margin-top: 0.2em;
   }
   .expl {
     font-size: var(--fs-subhead);
@@ -618,8 +822,120 @@
     color: var(--label-3);
     text-align: center;
   }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  /* ---- inline */
+  .ai.inline :global(.describe) {
+    display: flex !important;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 60px;
+    padding: var(--sp-2) var(--sp-4) var(--sp-2) var(--sp-3);
+    color: var(--label-3);
+    text-align: left;
+  }
+  .dtile {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--accent);
+    background: color-mix(in oklch, var(--accent) 14%, transparent);
+  }
+  .dtext {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .dt {
+    font-size: var(--fs-body);
+    color: var(--accent);
+  }
+  .ds {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .inl-draft {
+    padding: var(--sp-2) var(--sp-2) var(--sp-2);
+  }
+  .filled {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-1) var(--sp-2) var(--sp-2);
+  }
+  .fh {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 32px;
+  }
+  .ok {
+    color: var(--good);
+    display: inline-grid;
+  }
+  .ft {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ask {
+    padding: var(--sp-3);
+    border-radius: 14px;
+    background: color-mix(in oklch, var(--accent) 8%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .q {
+    margin: 0;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+  }
+  .opts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .opts :global(.opt) {
+    position: relative;
+    min-height: 36px;
+    display: inline-flex !important;
+    align-items: center;
+    padding: 0 var(--sp-3);
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 0.5px var(--separator);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+  }
+  .opts :global(.opt)::before {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .opts :global(.opt[aria-pressed='true']) {
+    background: color-mix(in oklch, var(--accent) 16%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent) 60%, transparent);
+    color: var(--accent);
+  }
+
   :global([data-motion='reduce']) .spark.busy,
-  :global([data-motion='reduce']) .sh::after {
+  :global([data-motion='reduce']) .bar::after {
     animation: none;
   }
 </style>

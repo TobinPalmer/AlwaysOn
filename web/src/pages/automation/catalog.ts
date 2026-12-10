@@ -81,7 +81,7 @@ const LIST: ActionMeta[] = [
   { id: 'perf.set_gpu_mode', title: 'Set GPU mode', icon: 'gpu', group: 'perf', fields: [{ key: 'mode', label: 'Mode', kind: 'choice', def: 'eco', options: [{ value: 'eco', label: 'Eco' }, { value: 'standard', label: 'Standard' }] }], say: (a) => `GPU ${a.mode === 'standard' ? 'Standard' : 'Eco'}` },
   { id: 'perf.reset_fan_curve', title: 'Reset fan curves', icon: 'fan', group: 'perf' },
   { id: 'perf.set_fan_curve', title: 'Set fan curve', icon: 'fan', group: 'perf', hidden: true },
-  { id: 'power.keep_awake', title: 'Keep awake', icon: 'sun', group: 'perf', fields: [{ key: 'enabled', label: 'Keep awake', kind: 'bool', def: true }, { key: 'minutes', label: 'For', kind: 'number', def: 60, unit: 'min', min: 1, max: 1440, optional: true }], say: (a) => (a.enabled === false ? 'Stop keeping awake' : a.minutes ? `Keep awake ${a.minutes} min` : 'Keep awake') },
+  { id: 'power.keep_awake', title: 'Keep awake', icon: 'coffee', group: 'perf', fields: [{ key: 'enabled', label: 'Keep awake', kind: 'bool', def: true }, { key: 'minutes', label: 'For', kind: 'number', def: 60, unit: 'min', min: 1, max: 1440, optional: true }], say: (a) => (a.enabled === false ? 'Stop keeping awake' : a.minutes ? `Keep awake ${a.minutes} min` : 'Keep awake') },
 
   // sound & display
   { id: 'audio.set_volume', title: 'Set volume', icon: 'volume', group: 'sound', fields: [{ key: 'value', label: 'Volume', kind: 'percent', def: 0.4, icon: 'volume' }], say: (a) => (typeof a.delta === 'number' ? `Volume ${a.delta > 0 ? '+' : ''}${pc(a.delta)}` : `Volume ${pc(a.value)}`) },
@@ -284,7 +284,7 @@ export function swatchFor(color: string | null | undefined): Swatch {
   return PALETTE.find((p) => p.key === best[1])!;
 }
 
-/** Human labels for the tile glyphs (VoiceOver + the icon search). Order = the editor's grid order. */
+/** Human labels for the tile glyphs (VoiceOver + the icon search). Grid order lives in TILE_ICON_GROUPS. */
 export const ICON_LABELS = {
   film: 'Film', gamepad: 'Game controller', briefcase: 'Briefcase', coffee: 'Coffee', bed: 'Bed', sunset: 'Sunset',
   sunrise: 'Sunrise', door: 'Door', focus: 'Focus', headphones: 'Headphones', music: 'Music', moon: 'Moon',
@@ -297,9 +297,78 @@ export const ICON_LABELS = {
   vpn: 'VPN', shield: 'Shield', key: 'Key', download: 'Download', coin: 'Coin', miner: 'Mining',
   star: 'Star', sparkle: 'Sparkle', leaf: 'Leaf', 'cloud-sun': 'Weather', umbrella: 'Umbrella', location: 'Location',
   phone: 'Phone', waveform: 'Waveform', chart: 'Chart', automation: 'Loop',
+  desktop: 'Desktop PC', dollar: 'Dollar', 'trending-up': 'Trending up', activity: 'Activity', bluetooth: 'Bluetooth',
+  droplet: 'Water drop', wind: 'Wind', user: 'Person', wand: 'Magic wand', eye: 'Eye', image: 'Picture',
 } as const satisfies Partial<Record<IconName, string>>;
 
-export const TILE_ICONS = Object.keys(ICON_LABELS) as IconName[];
+export interface IconGroup {
+  id: string;
+  title: string;
+  icons: IconName[];
+}
+
+/** The tile icon catalogue, grouped for the picker sheet. Every glyph appears once: identical or near-identical
+ *  drawings are left out (miner = pickaxe, sleep ≈ moon, bell-ring ≈ bell), and `dedupeGlyphs` drops any
+ *  icon whose SVG matches an earlier one, so a future alias in icons.ts can't sneak a duplicate in. */
+const RAW_ICON_GROUPS: IconGroup[] = [
+  { id: 'media', title: 'Media', icons: ['film', 'gamepad', 'music', 'headphones', 'play', 'pause', 'volume', 'volume-mute', 'mic', 'mic-off', 'video', 'waveform'] },
+  { id: 'places', title: 'Home & Time', icons: ['home', 'door', 'briefcase', 'coffee', 'bed', 'sunrise', 'sunset', 'sun', 'moon', 'clock', 'calendar', 'location'] },
+  { id: 'system', title: 'System', icons: ['screen', 'display-off', 'laptop', 'desktop', 'keyboard', 'cpu', 'gpu', 'fan', 'thermometer', 'gauge', 'terminal', 'window'] },
+  { id: 'power', title: 'Power', icons: ['bolt', 'power', 'battery-charging', 'lock', 'key', 'shield'] },
+  { id: 'mining', title: 'Mining', icons: ['pickaxe', 'coin', 'dollar', 'chart', 'trending-up', 'activity'] },
+  { id: 'network', title: 'Network', icons: ['wifi', 'vpn', 'globe', 'link', 'download', 'bluetooth'] },
+  { id: 'weather', title: 'Weather & Nature', icons: ['cloud-sun', 'umbrella', 'snowflake', 'leaf', 'droplet', 'wind'] },
+  { id: 'more', title: 'More', icons: ['star', 'sparkle', 'focus', 'bell', 'apps', 'camera', 'phone', 'automation', 'user', 'wand', 'eye', 'image'] },
+];
+
+function dedupeGlyphs(groups: IconGroup[]): IconGroup[] {
+  const seen = new Set<string>();
+  return groups.map((g) => ({
+    ...g,
+    icons: g.icons.filter((n) => {
+      const svg = (icons as Record<string, string>)[n];
+      if (!svg || seen.has(svg)) return false;
+      seen.add(svg);
+      return true;
+    }),
+  }));
+}
+
+export const TILE_ICON_GROUPS: IconGroup[] = dedupeGlyphs(RAW_ICON_GROUPS);
+
+/** Flat, de-duplicated tile icon list (group order). */
+export const TILE_ICONS: IconName[] = TILE_ICON_GROUPS.flatMap((g) => g.icons);
+
+/** Extra search words per glyph ("movie" finds Film, "crypto" finds Pickaxe). */
+const ICON_WORDS: Partial<Record<IconName, string>> = {
+  film: 'movie cinema tv netflix watch video', gamepad: 'game gaming play steam xbox controller', music: 'song spotify playlist audio party',
+  headphones: 'audio listen headset', play: 'start resume', pause: 'stop hold', volume: 'sound loud speaker audio', 'volume-mute': 'quiet silent sound off',
+  mic: 'microphone voice record', 'mic-off': 'microphone mute', video: 'camera meeting call zoom webcam stream', waveform: 'audio sound voice',
+  home: 'house arrive back', door: 'leave exit away out', briefcase: 'work office job', coffee: 'morning break cafe', bed: 'sleep night bedtime',
+  sunrise: 'morning wake dawn', sunset: 'evening dusk night', sun: 'day bright brightness light', moon: 'night sleep dark bedtime', clock: 'time timer alarm',
+  calendar: 'date schedule event', location: 'place pin map gps', screen: 'monitor display', 'display-off': 'screen off dark', laptop: 'computer pc notebook',
+  desktop: 'computer pc tower', keyboard: 'type input', cpu: 'processor chip', gpu: 'graphics card video', fan: 'cool quiet airflow', thermometer: 'temperature heat hot',
+  gauge: 'performance speed turbo boost', terminal: 'command shell code', window: 'app', bolt: 'lightning power quick fast energy', power: 'shutdown off turn',
+  'battery-charging': 'battery charge plug', lock: 'secure lock pc private', key: 'password secure', shield: 'protect secure safe', pickaxe: 'mining miner crypto',
+  coin: 'crypto money mining', dollar: 'money earnings price', chart: 'stats graph', 'trending-up': 'growth earnings', activity: 'pulse health monitor',
+  wifi: 'network internet wireless', vpn: 'private secure tunnel network', globe: 'web internet world browser', link: 'url web', download: 'update install',
+  bluetooth: 'wireless airpods', 'cloud-sun': 'weather forecast', umbrella: 'rain weather', snowflake: 'cold cool winter', leaf: 'eco nature green calm',
+  droplet: 'water rain', wind: 'air breeze fan', star: 'favourite favorite', sparkle: 'magic ai new', focus: 'target concentrate study',
+  bell: 'alert notification', apps: 'grid launcher', camera: 'photo picture snapshot', phone: 'mobile iphone call', automation: 'loop repeat cycle',
+  user: 'person me profile', wand: 'magic', eye: 'watch look see', image: 'photo picture wallpaper',
+};
+
+/** Groups filtered by a search query over the human names and search words. */
+export function searchIcons(query: string): IconGroup[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return TILE_ICON_GROUPS;
+  const words = q.split(/\s+/);
+  const hit = (n: IconName) => {
+    const hay = `${iconLabel(n)} ${n.replace(/-/g, ' ')} ${ICON_WORDS[n] ?? ''}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  };
+  return TILE_ICON_GROUPS.map((g) => ({ ...g, icons: g.icons.filter(hit) })).filter((g) => g.icons.length);
+}
 
 /** Human label for a tile icon ("Microphone off"), never the raw glyph id. */
 export function iconLabel(name: IconName): string {
@@ -322,4 +391,175 @@ export function tileIcon(name: string | null | undefined): IconName {
   if (!name) return 'shortcut';
   if (name in icons) return name as IconName;
   return LUCIDE[name] ?? 'shortcut';
+}
+
+/** Palette name for a stored colour ("Red"), for VoiceOver and labels. */
+export function colorName(color: string | null | undefined): string {
+  return swatchFor(color).name;
+}
+
+// ---------------------------------------------------------------- shortcut editor: look from the name
+
+const hex = (k: Swatch['key']) => PALETTE.find((p) => p.key === k)!.hex;
+
+/** Keyword → icon + colour, first match wins (so "Movie night" is a film, not a moon). */
+export const NAME_LOOKS: { re: RegExp; icon: IconName; color: string }[] = [
+  { re: /\b(movie|film|netflix|cinema|watch|tv|youtube)/, icon: 'film', color: hex('red') },
+  { re: /\b(game|gaming|steam|xbox|playstation)/, icon: 'gamepad', color: hex('green') },
+  { re: /\b(meeting|call|zoom|teams|webcam|stream)/, icon: 'video', color: hex('blue') },
+  { re: /\b(work|office|job)/, icon: 'briefcase', color: hex('blue') },
+  { re: /\b(focus|study|concentrat|deep work|read)/, icon: 'focus', color: hex('teal') },
+  { re: /\b(music|party|dj|spotify|playlist)/, icon: 'music', color: hex('pink') },
+  { re: /\b(mine|mining|miner|crypto|hash)/, icon: 'pickaxe', color: hex('graphite') },
+  { re: /\b(bed|bedtime|sleep|wind down)/, icon: 'bed', color: hex('pink') },
+  { re: /\b(night|evening|dark)/, icon: 'moon', color: hex('graphite') },
+  { re: /\b(morning|wake|sunrise|breakfast)/, icon: 'sunrise', color: hex('orange') },
+  { re: /\b(coffee|break|lunch)/, icon: 'coffee', color: hex('orange') },
+  { re: /\b(leav|away|heading out|going out|out of)/, icon: 'door', color: hex('amber') },
+  { re: /\b(home|arrive|back)/, icon: 'home', color: hex('green') },
+  { re: /\b(cool|fan|quiet|silent|calm)/, icon: 'snowflake', color: hex('teal') },
+  { re: /\b(turbo|boost|performance|fast|power mode)/, icon: 'gauge', color: hex('orange') },
+  { re: /\b(lock|secure|private)/, icon: 'lock', color: hex('graphite') },
+  { re: /\b(vpn|tunnel)/, icon: 'vpn', color: hex('teal') },
+  { re: /\b(shut|power off|turn off|done for)/, icon: 'power', color: hex('red') },
+  { re: /\b(volume|sound|loud|audio|speaker)/, icon: 'volume', color: hex('blue') },
+  { re: /\b(mute|silence)/, icon: 'volume-mute', color: hex('graphite') },
+  { re: /\b(dim|bright|screen|display)/, icon: 'sun', color: hex('amber') },
+  { re: /\b(update|install|upgrade)/, icon: 'download', color: hex('blue') },
+  { re: /\b(weather|rain|forecast)/, icon: 'umbrella', color: hex('blue') },
+  { re: /\b(battery|charge|charging)/, icon: 'battery-charging', color: hex('green') },
+];
+
+/** Suggested icon + colour for a shortcut name as the user types (null when nothing matches). */
+export function lookFromName(name: string): { icon: IconName; color: string } | null {
+  const t = name.trim().toLowerCase();
+  if (t.length < 3) return null;
+  const hit = NAME_LOOKS.find((l) => l.re.test(t));
+  return hit ? { icon: hit.icon, color: hit.color } : null;
+}
+
+// ---------------------------------------------------------------- shortcut editor: starter + suggested steps
+
+export interface StepIdea {
+  label: string;
+  icon: IconName;
+  step: ActionStep;
+  /** why it fits ("so the fans stay quiet"), sent to the AI and used by the mock answer */
+  why?: string;
+}
+
+const idea = (action: string, label: string, args?: Record<string, unknown>, why?: string): StepIdea => ({
+  label,
+  icon: CATALOG[action]?.icon ?? 'command',
+  step: args ? { action, args } : { action },
+  why,
+});
+
+/** The most common steps, one tap away under "Add an Action". */
+export const STARTER_STEPS: StepIdea[] = [
+  // ordered so the chips pair up into two even rows on a phone
+  idea('perf.set_mode', 'Set Performance Mode', { mode: 'silent' }),
+  idea('power.lock', 'Lock PC'),
+  idea('miner.pause', 'Pause Mining'),
+  idea('audio.set_volume', 'Set Volume', { value: 0.4 }),
+];
+
+const available = (id: string, specs: ActionSpec[]) => !specs.length || specs.some((s) => s.id === id);
+
+/** Starter chips the PC supports, minus steps already in the shortcut. */
+export function starterSteps(specs: ActionSpec[], have: ActionStep[]): StepIdea[] {
+  return STARTER_STEPS.filter((s) => available(s.step.action, specs) && !have.some((h) => h.action === s.step.action));
+}
+
+const MINER_QUIET = idea('miner.pause', 'Pause Mining', undefined, 'pauses the miner so the fans stay quiet');
+const SUGGEST_THEMES: { re: RegExp; ideas: StepIdea[] }[] = [
+  {
+    re: /\b(movie|film|netflix|cinema|watch|tv|youtube)/,
+    ideas: [
+      MINER_QUIET,
+      idea('power.keep_awake', 'Keep Awake 3 h', { enabled: true, minutes: 180 }, 'keeps the PC awake so it doesn’t sleep mid-film'),
+      idea('display.set_brightness', 'Dim Screen', { value: 0.3 }, 'dims the screen'),
+      idea('audio.set_volume', 'Volume 40%', { value: 0.4 }, 'sets a comfortable volume'),
+      idea('perf.set_mode', 'Silent Mode', { mode: 'silent' }, 'switches to Silent mode'),
+      idea('media.play', 'Play', undefined, 'starts playback'),
+    ],
+  },
+  {
+    re: /\b(game|gaming|steam|xbox|play)/,
+    ideas: [
+      idea('miner.stop', 'Stop Mining', undefined, 'stops the miner so the GPU is all yours'),
+      idea('perf.set_mode', 'Turbo Mode', { mode: 'turbo' }, 'switches to Turbo'),
+      idea('perf.set_gpu_mode', 'GPU Standard', { mode: 'standard' }, 'puts the GPU in Standard mode'),
+      idea('audio.set_volume', 'Volume 60%', { value: 0.6 }, 'turns the volume up'),
+    ],
+  },
+  {
+    re: /\b(bed|bedtime|sleep|night|wind down)/,
+    ideas: [
+      idea('display.set_brightness', 'Dim Screen', { value: 0.1 }, 'dims the screen right down'),
+      idea('perf.set_mode', 'Silent Mode', { mode: 'silent' }, 'switches to Silent so the fans calm down'),
+      idea('media.pause', 'Pause Media', undefined, 'pauses anything still playing'),
+      idea('power.sleep', 'Sleep', undefined, 'puts the PC to sleep'),
+    ],
+  },
+  {
+    re: /\b(work|office|focus|study|meeting|call|zoom|teams)/,
+    ideas: [
+      idea('media.pause', 'Pause Media', undefined, 'pauses music'),
+      idea('perf.set_mode', 'Balanced Mode', { mode: 'balanced' }, 'switches to Balanced'),
+      MINER_QUIET,
+      idea('audio.set_volume', 'Volume 30%', { value: 0.3 }, 'turns the volume down'),
+    ],
+  },
+  {
+    re: /\b(morning|wake|breakfast|coffee)/,
+    ideas: [
+      idea('display.set_brightness', 'Brighten Screen', { value: 0.8 }, 'brightens the screen'),
+      idea('miner.stop', 'Stop Mining', undefined, 'stops the overnight mining'),
+      idea('weather.refresh', 'Refresh Weather', undefined, 'refreshes the weather'),
+      idea('perf.set_mode', 'Balanced Mode', { mode: 'balanced' }, 'switches to Balanced'),
+    ],
+  },
+  {
+    re: /\b(leav|away|heading out|going out|out of)/,
+    ideas: [
+      idea('power.lock', 'Lock PC', undefined, 'locks the PC'),
+      idea('media.pause', 'Pause Media', undefined, 'pauses playback'),
+      idea('miner.start', 'Start Mining', undefined, 'starts mining while you’re out'),
+      idea('audio.mute', 'Mute', { muted: true }, 'mutes the sound'),
+    ],
+  },
+  {
+    re: /\b(mine|mining|miner|crypto)/,
+    ideas: [
+      idea('miner.start', 'Start Mining', undefined, 'starts the miner'),
+      idea('power.keep_awake', 'Keep Awake', { enabled: true }, 'keeps the PC awake'),
+      idea('display.set_brightness', 'Dim Screen', { value: 0.1 }, 'dims the screen'),
+      idea('power.lock', 'Lock PC', undefined, 'locks the PC'),
+    ],
+  },
+];
+const SUGGEST_FALLBACK: StepIdea[] = [
+  idea('audio.set_volume', 'Set Volume', { value: 0.4 }, 'sets the volume'),
+  idea('display.set_brightness', 'Set Brightness', { value: 0.5 }, 'sets the brightness'),
+  idea('perf.set_mode', 'Silent Mode', { mode: 'silent' }, 'switches to Silent mode'),
+  idea('power.lock', 'Lock PC', undefined, 'locks the PC'),
+];
+
+/** Steps that usually go with a shortcut of this name, minus ones it already has ("Suggest actions"). */
+export function suggestSteps(name: string, have: ActionStep[], specs: ActionSpec[], max = 3): StepIdea[] {
+  const t = name.toLowerCase();
+  const pool = SUGGEST_THEMES.find((th) => th.re.test(t))?.ideas ?? SUGGEST_FALLBACK;
+  return pool.filter((i) => available(i.step.action, specs) && !have.some((h) => h.action === i.step.action)).slice(0, max);
+}
+
+// ---------------------------------------------------------------- shortcut editor: ask each time
+
+/** A step whose listed args are asked for when the shortcut runs ("Set volume to…").
+ *  `ask` is a client-side extension of ActionStep until lib/types adds it. */
+export type AskStep = ActionStep & { ask?: string[] };
+
+/** Argument fields of a step that can be asked for at run time (values, not on/off toggles). */
+export function askableFields(step: ActionStep, specs?: ActionSpec[]): ArgField[] {
+  return (metaFor(step.action, specs).fields ?? []).filter((f) => f.kind !== 'bool');
 }

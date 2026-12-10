@@ -1,46 +1,82 @@
 <!--
-  Automation builder sheet (new / edit / from template / from an AI draft):
-  Name · When · Only If · Do · Options, Cancel/Save chrome, protected actions gated by a hold.
+  Automation builder sheet (new / edit / from template / from an AI draft / imported):
+  Describe it (AI) · look + name · failed-run callout · When (+ insight) · Only If (Any/All) · Do (+ Test Run,
+  Run Now, live progress) · checks · Explain / Optimise · Options · Protected Actions · History · ⋯ menu.
 -->
 <script lang="ts">
   import type { ActionSpec } from '$lib/types/core';
-  import type { Automation, AutomationInput } from '$lib/types/extras';
+  import type { ActionStep, Automation, AutomationInput, AutomationsTopic, RunResult } from '$lib/types/extras';
+  import { fade } from 'svelte/transition';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
-  import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
-  import { ago } from '$lib/core/format';
   import FormSheet from './FormSheet.svelte';
   import TriggerEditor from './TriggerEditor.svelte';
   import ConditionList from './ConditionList.svelte';
   import StepList from './StepList.svelte';
+  import AiComposer from './AiComposer.svelte';
+  import EditorLook from './EditorLook.svelte';
+  import EditorInsight from './EditorInsight.svelte';
+  import EditorRun from './EditorRun.svelte';
+  import EditorCooldown from './EditorCooldown.svelte';
+  import EditorActionSheet from './EditorActionSheet.svelte';
+  import EditorFailure from './EditorFailure.svelte';
+  import EditorHistory from './EditorHistory.svelte';
+  import EditorChecks from './EditorChecks.svelte';
+  import EditorAI from './EditorAI.svelte';
+  import EditorShare from './EditorShare.svelte';
+  import EditorProtected from './EditorProtected.svelte';
+  import EditorConfirm from './EditorConfirm.svelte';
   import { isDangerous } from './catalog';
   import { blankAutomation } from './triggers';
+  import { automationLook, type Look } from './templates';
+  import { suggestName, type Draft, type DraftFix } from './editor-checks';
+  import { copyAutomationJson, importLink, shareAutomation, type ImportedAutomation } from './editor-share';
+  import { EditorRunState } from './editor-run.svelte';
+  import { streamRun, testSteps } from './run';
+  import { dur } from './editor-motion';
+
+  /** Fields the agent doesn't persist yet (backend gap) ride along on the body. */
+  type Extra = { icon?: string; color?: string; match?: 'all' | 'any'; unattended_home?: boolean };
 
   interface Props {
     open?: boolean;
     /** editing an existing automation */
     automation?: Automation | null;
-    /** starting point for a new one (template / AI draft) */
+    /** starting point for a new one (template / AI draft / import) */
     seed?: AutomationInput | null;
     onsaved?: (a: Automation) => void;
     ondeleted?: (a: Automation) => void;
+    /** Undo after delete re-created it (new id): the host should put it back in its list */
+    onrestored?: (a: Automation) => void;
     onhistory?: (a: Automation) => void;
   }
-  let { open = $bindable(false), automation = null, seed = null, onsaved, ondeleted, onhistory }: Props = $props();
+  let { open = $bindable(false), automation = null, seed = null, onsaved, ondeleted, onrestored, onhistory: _onhistory }: Props = $props();
 
-  let draft = $state<AutomationInput>(blankAutomation());
-  let initial = '';
+  // every bound field needs a value up front (bind:x={undefined} on a prop with a fallback throws)
+  const fresh = (): Draft => ({ ...blankAutomation(), conditions: [], cooldown_s: 60, match: 'all', allow_dangerous: false, unattended_home: false, notify: false });
+  let draft = $state<Draft>(fresh());
+  let initial = $state('');
   let saving = $state(false);
   let specs = $state<ActionSpec[]>([]);
   let specsError = $state(false);
+  let others = $state<Automation[]>([]);
   let nameEl = $state<HTMLInputElement>();
+  let doEl = $state<HTMLElement>();
+  let shake = $state(false);
+  let menuOpen = $state(false);
+  let shareOpen = $state(false);
+  let importOnly = $state(false);
+  let confirmOpen = $state(false);
+  let confirmVerb = $state('Run');
+  let pending: (() => void) | null = null;
+  let runVersion = $state(0);
+  const run = new EditorRunState();
 
   function loadSpecs(force = false) {
     specsError = false;
@@ -49,51 +85,73 @@
       .catch(() => (specsError = true));
   }
 
+  function setDraft(src: AutomationInput & Extra) {
+    const d = structuredClone($state.snapshot(src) as Draft);
+    d.conditions ??= [];
+    d.cooldown_s ??= 60;
+    d.match ??= 'all';
+    d.allow_dangerous ??= false;
+    d.unattended_home ??= false;
+    d.notify ??= false;
+    draft = d;
+  }
+
   // (re)initialise whenever the sheet opens
   let wasOpen = false;
   $effect(() => {
     if (open && !wasOpen) {
-      const src: AutomationInput = automation
-        ? { name: automation.name, description: automation.description, enabled: automation.enabled, trigger: automation.trigger, conditions: automation.conditions, actions: automation.actions, cooldown_s: automation.cooldown_s, allow_dangerous: automation.allow_dangerous, notify: automation.notify ?? false, template: automation.template }
-        : (seed ?? blankAutomation());
-      draft = structuredClone($state.snapshot(src) as AutomationInput);
-      draft.conditions ??= [];
-      draft.cooldown_s ??= 60;
+      const a = automation as (Automation & Extra) | null;
+      const src: AutomationInput & Extra = a
+        ? { name: a.name, description: a.description, enabled: a.enabled, trigger: a.trigger, conditions: a.conditions, actions: a.actions, cooldown_s: a.cooldown_s, allow_dangerous: a.allow_dangerous, notify: a.notify ?? false, template: a.template, icon: a.icon, color: a.color, match: a.match, unattended_home: a.unattended_home }
+        : ((seed as AutomationInput & Extra) ?? blankAutomation());
+      setDraft(src);
       initial = JSON.stringify(draft);
+      run.clear();
       loadSpecs();
+      api
+        .get<AutomationsTopic>('/automations')
+        .then((r) => (others = r.automations ?? []))
+        .catch(() => (others = []));
       if (!automation && !seed) setTimeout(() => nameEl?.focus(), 450);
     }
+    if (!open && wasOpen) run.abort();
     wasOpen = open;
   });
 
   const dirty = $derived(open && JSON.stringify(draft) !== initial);
   const hasDanger = $derived(draft.actions.some((s) => isDangerous(s.action, specs)));
-  const valid = $derived(!!draft.name.trim() && draft.actions.length > 0);
+  const suggestion = $derived(suggestName(draft, specs));
+  const valid = $derived(draft.actions.length > 0 && !!(draft.name.trim() || suggestion));
   const title = $derived(automation ? 'Edit Automation' : 'New Automation');
+  const look = $derived<Look>(automationLook({ ...draft, icon: undefined, color: undefined }));
+  const context = $derived(others.map((o) => ({ id: o.id, name: o.name, trigger: o.trigger, actions: o.actions })));
+  const lastResult = $derived<RunResult | null>(run.kind === 'run' && run.result ? run.result : (automation?.last_result ?? null));
+  const reason = $derived(!draft.actions.length ? 'Add a step under Do to turn on Add.' : !draft.name.trim() && !suggestion ? 'Give it a name to turn on Add.' : '');
 
-  const COOLDOWNS = [
-    { value: '0', label: 'Off' },
-    { value: '60', label: '1m' },
-    { value: '300', label: '5m' },
-    { value: '1800', label: '30m' },
-    { value: '3600', label: '1h' },
-  ];
-  const coolValue = $derived(COOLDOWNS.some((c) => c.value === String(draft.cooldown_s)) ? String(draft.cooldown_s) : '60');
+  function bodyOf(): AutomationInput & Extra {
+    const s = $state.snapshot(draft) as Draft;
+    return { ...s, name: s.name.trim() || suggestion, allow_dangerous: hasDanger && !!s.allow_dangerous, unattended_home: hasDanger && !!s.allow_dangerous && !!s.unattended_home };
+  }
+
+  function explain() {
+    haptic('warning');
+    toast.warning(reason || 'Add at least one step', { icon: 'warning' });
+    doEl?.scrollIntoView({ behavior: dur(1) ? 'smooth' : 'auto', block: 'center' });
+    if (!dur(1)) return;
+    shake = false;
+    requestAnimationFrame(() => (shake = true));
+    setTimeout(() => (shake = false), 450);
+  }
 
   async function save() {
-    if (!valid) {
-      haptic('warning');
-      toast.warning(!draft.name.trim() ? 'Give it a name first' : 'Add at least one action');
-      if (!draft.name.trim()) nameEl?.focus();
-      return;
-    }
+    if (!valid) return explain();
     if (hasDanger && !draft.allow_dangerous) {
       haptic('warning');
-      toast.warning('Hold “Allow Protected Actions” to save', { detail: 'This automation shuts down, restarts or removes things.' });
+      toast.warning('Hold “Allow” under Protected Actions to save', { detail: 'This automation shuts down, restarts or removes things.' });
       return;
     }
     saving = true;
-    const body: AutomationInput = { ...$state.snapshot(draft), name: draft.name.trim(), allow_dangerous: hasDanger && !!draft.allow_dangerous };
+    const body = bodyOf();
     try {
       const saved = automation ? await api.put<Automation>(`/automations/${encodeURIComponent(automation.id)}`, body) : await api.post<Automation>('/automations', body);
       haptic('success');
@@ -109,12 +167,94 @@
     }
   }
 
+  // ---- runs
+  function guard(verb: string, fn: () => void) {
+    if (hasDanger) {
+      haptic('warning');
+      confirmVerb = verb;
+      pending = fn;
+      confirmOpen = true;
+    } else fn();
+  }
+
+  async function testRun() {
+    const steps = $state.snapshot(draft.actions) as ActionStep[];
+    if (!steps.length) return explain();
+    haptic('medium');
+    run.start('test', steps);
+    try {
+      const r = await testSteps(steps, run.on, run.signal);
+      haptic(r.ok ? 'success' : 'error');
+    } catch (e) {
+      run.fail((e as Error).message);
+      haptic('error');
+    }
+  }
+
   async function runNow() {
     if (!automation) return;
+    const a = automation;
     haptic('medium');
+    run.start('run', a.actions);
     try {
-      await api.post(`/automations/${encodeURIComponent(automation.id)}/run`);
-      toast.show(`Running “${automation.name}”…`, { icon: 'play' });
+      const r = await streamRun(`/automations/${encodeURIComponent(a.id)}/run`, {}, run.on, run.signal);
+      if (r) haptic(r.ok ? 'success' : 'error');
+      else {
+        // fire-and-forget agent: watch the run history for the outcome
+        run.waiting = true;
+        const since = run.started;
+        for (let i = 0; i < 40 && run.waiting; i++) {
+          await new Promise((res) => setTimeout(res, 1500));
+          const got = await api.get<{ runs: RunResult[] }>(`/automations/${encodeURIComponent(a.id)}/runs?limit=1`).catch(() => null);
+          const last = got?.runs?.[0];
+          if (last && last.ts >= since - 1000) {
+            run.finish(last);
+            haptic(last.ok ? 'success' : 'error');
+            break;
+          }
+        }
+        if (run.waiting) run.fail('It started, but didn’t report back yet. Check History in a moment.');
+      }
+    } catch (e) {
+      if (!run.signal?.aborted) {
+        run.fail((e as Error).message);
+        haptic('error');
+      }
+    } finally {
+      runVersion++;
+    }
+  }
+
+  // ---- edits from helpers
+  function applyFix(f: DraftFix) {
+    f.apply(draft);
+    toast.show(`${f.label}. Save to keep it.`, { icon: 'wand' });
+  }
+  function applyInput(input: Partial<AutomationInput>) {
+    Object.assign(draft, structuredClone(input));
+    haptic('success');
+    toast.show('Fix added to the draft. Save to keep it.', { icon: 'wand' });
+  }
+  function prefill(input: AutomationInput, l: { icon: string; color: string }) {
+    const keepName = draft.name.trim();
+    setDraft({ ...blankAutomation(), ...input, icon: l.icon, color: l.color, name: input.name || keepName });
+  }
+  function imported(a: ImportedAutomation) {
+    setDraft({ ...blankAutomation(), ...a });
+  }
+  function otherChanged(a: Automation) {
+    others = others.map((o) => (o.id === a.id ? a : o));
+  }
+
+  // ---- ⋯ menu
+  async function duplicate() {
+    const body = { ...bodyOf(), name: `${(draft.name.trim() || suggestion).slice(0, 54)} copy`, enabled: false, allow_dangerous: false };
+    try {
+      const copy = await api.post<Automation>('/automations', body);
+      haptic('success');
+      toast.success(`Made “${copy.name}”`, { icon: 'copy', detail: 'It’s off until you turn it on.' });
+      open = false;
+      onsaved?.(copy);
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -123,104 +263,174 @@
 
   async function remove() {
     if (!automation) return;
-    const a = automation;
+    const a = automation as Automation & Extra;
     try {
       await api.del(`/automations/${encodeURIComponent(a.id)}`);
       haptic('success');
       open = false;
       ondeleted?.(a);
-      toast.undo(`Deleted “${a.name}”`, () => {
+      toast.undo(`Deleted “${a.name}”`, async () => {
         const { id: _i, created_ms: _c, updated_ms: _u, last_run_ms: _l, last_result: _r, run_count: _n, ...input } = a;
-        api.post('/automations', input).catch((e) => toast.error(e));
+        try {
+          const back = await api.post<Automation>('/automations', input);
+          onrestored?.(back);
+        } catch (e) {
+          toast.error(e);
+        }
       });
     } catch (e) {
       haptic('error');
       toast.error(e);
     }
   }
+
+  const shareable = $derived({ ...(draft as Draft), name: draft.name.trim() || suggestion || 'Automation' });
+  const menu = $derived(
+    automation
+      ? [
+          { label: 'Share…', onclick: () => shareAutomation(shareable).then((r) => r === 'copied' && toast.success('Link copied', { icon: 'link' })) },
+          { label: 'Show QR Code', onclick: () => ((importOnly = false), (shareOpen = true)) },
+          { label: 'Copy Link', onclick: () => navigator.clipboard.writeText(importLink(shareable)).then(() => toast.success('Link copied', { icon: 'link' }), (e) => toast.error(e)) },
+          { label: 'Export JSON', onclick: () => copyAutomationJson(shareable).then(() => toast.success('JSON copied', { icon: 'copy' }), (e) => toast.error(e)) },
+          { label: 'Duplicate', onclick: duplicate },
+          { label: 'Delete Automation', destructive: true, onclick: remove },
+        ]
+      : [
+          { label: 'Import from Link or JSON…', onclick: () => ((importOnly = true), (shareOpen = true)) },
+          ...(draft.actions.length ? [{ label: 'Show QR Code', onclick: () => ((importOnly = false), (shareOpen = true)) }, { label: 'Export JSON', onclick: () => copyAutomationJson(shareable).then(() => toast.success('JSON copied', { icon: 'copy' }), (e) => toast.error(e)) }] : []),
+        ],
+  );
 </script>
 
-<FormSheet bind:open {title} doneLabel={automation ? 'Save' : 'Add'} busy={saving} {dirty} ondone={save} doneDisabled={!valid}>
-  <ListGroup>
+{#snippet trailing()}
+  <button class="more" aria-label="More" onclick={() => (haptic('light'), (menuOpen = true))}><Icon name="ellipsis" size={20} stroke={2.2} /></button>
+{/snippet}
+{#snippet why()}
+  <p class="why" in:fade={{ duration: dur(150) }}><Icon name="info" size={14} stroke={2.2} /> {reason}</p>
+{/snippet}
+
+<FormSheet bind:open {title} doneLabel={automation ? 'Save' : 'Add'} busy={saving} {dirty} ondone={save} doneDisabled={!valid} ondisabled={explain} {trailing} footer={valid ? undefined : why}>
+  {#if !automation}
+    <div class="describe">
+      <AiComposer variant="inline" mode="automation" {context} base={draft.actions.length ? (draft as AutomationInput) : null} onedit={prefill} />
+    </div>
+  {/if}
+
+  <div class="head">
+    <EditorLook bind:icon={draft.icon} bind:color={draft.color} fallback={look} />
     <label class="name">
       <span class="sr-only">Name</span>
-      <input bind:this={nameEl} bind:value={draft.name} type="text" placeholder="Name" maxlength="60" enterkeyhint="done" autocomplete="off" />
-      {#if draft.template}<span class="from" title="Started from a template"><Icon name="star" size={14} stroke={2} /></span>{/if}
+      <input bind:this={nameEl} bind:value={draft.name} type="text" placeholder={suggestion || 'Name'} maxlength="60" enterkeyhint="done" autocomplete="off" />
     </label>
-  </ListGroup>
+    {#if !draft.name.trim() && suggestion}
+      <button class="use" onclick={() => (haptic('tick'), (draft.name = suggestion))} transition:fade={{ duration: dur(120) }}>Use</button>
+    {:else if draft.template}
+      <span class="from" title="Started from a template"><Icon name="star" size={14} stroke={2} /></span>
+    {/if}
+  </div>
+
+  {#if automation && lastResult && !lastResult.ok}
+    <EditorFailure {automation} result={lastResult} steps={draft.actions} {specs} running={run.running} onrunagain={() => guard('Run', runNow)} onfix={(next) => (draft.actions = next)} />
+  {/if}
 
   <TriggerEditor bind:trigger={draft.trigger} />
+  <div class="insight">
+    <EditorInsight trigger={draft.trigger} cooldown={draft.cooldown_s ?? 0} />
+  </div>
 
-  <ConditionList bind:conditions={draft.conditions!} />
+  <ConditionList bind:conditions={draft.conditions!} bind:match={draft.match!} />
 
-  <section class="do">
+  <section class="do" class:shake bind:this={doEl}>
     <div class="gh"><h3 class="t-eyebrow">Do</h3></div>
     <StepList bind:steps={draft.actions} {specs} {specsError} exclude={automation ? ['automation.run', 'automation.set_enabled'] : []} onretry={() => loadSpecs(true)} />
+    {#if draft.actions.length}
+      <div class="runs">
+        <button class="rb" onclick={() => guard(automation && dirty ? 'Test Changes' : 'Test Run', testRun)} disabled={run.running}>
+          {#if run.running && run.kind === 'test'}<Spinner size={14} />{:else}<Icon name="play" size={15} stroke={2.2} />{/if}
+          {automation && dirty ? 'Test Changes' : 'Test Run'}
+        </button>
+        {#if automation}
+          <button class="rb good" onclick={() => guard('Run', runNow)} disabled={run.running}>
+            {#if run.running && run.kind === 'run'}<Spinner size={14} />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
+            Run Now
+          </button>
+        {/if}
+      </div>
+      {#if run.kind}
+        <div class="live" transition:fade={{ duration: dur(160) }}>
+          <EditorRun {run} {specs} />
+          {#if run.kind === 'run' && dirty}<p class="note">Run Now uses the saved version. Test Changes tries your edits.</p>{/if}
+        </div>
+      {/if}
+    {/if}
   </section>
 
-  <ListGroup header="Options" footer={draft.cooldown_s ? 'Cooldown stops it from running again too soon after it fires.' : 'Runs every time the trigger matches.'}>
+  <EditorChecks {draft} {others} selfId={automation?.id} onapply={applyFix} onother={otherChanged} />
+  {#if draft.actions.length}
+    <EditorAI {draft} {specs} onapply={applyFix} />
+  {/if}
+
+  <ListGroup header="Options">
     <div class="opt">
       <span class="ot"><Icon name="bell" size={18} stroke={2} /> Notify me when it runs</span>
       <Switch checked={!!draft.notify} label="Notify me when it runs" onchange={(v) => (draft.notify = v)} />
     </div>
-    <div class="opt col">
-      <span class="ot"><Icon name="history" size={18} stroke={2} /> Cooldown</span>
-      <Segmented size="sm" label="Cooldown" options={COOLDOWNS} value={coolValue} onchange={(v) => (draft.cooldown_s = Number(v))} />
-    </div>
+    <EditorCooldown value={draft.cooldown_s ?? 0} onchange={(s) => (draft.cooldown_s = s)} />
   </ListGroup>
 
-  {#if hasDanger}
-    <ListGroup header="Protected Actions" footer={draft.allow_dangerous ? 'It can shut down, restart or remove things without asking.' : 'Some steps shut down, restart or remove things. Automations run unattended, so allow this on purpose.'}>
-      {#if draft.allow_dangerous}
-        <div class="opt">
-          <span class="ot"><Icon name="shield" size={18} stroke={2} /> Allowed without asking</span>
-          <Switch checked label="Allow protected actions" tint="accent" onchange={(v) => (draft.allow_dangerous = v)} />
-        </div>
-      {:else}
-        <div class="hold">
-          <HoldButton label="Hold to Allow Protected Actions" holdingLabel="Keep holding…" icon="shield" tone="warn" full onconfirm={() => {
-              draft.allow_dangerous = true;
-            }} />
-        </div>
-      {/if}
-    </ListGroup>
-  {/if}
+  <EditorProtected steps={draft.actions} {specs} bind:allow={draft.allow_dangerous!} bind:home={draft.unattended_home!} />
 
   {#if automation}
-    <ListGroup footer={automation.run_count ? `Ran ${automation.run_count} ${automation.run_count === 1 ? 'time' : 'times'}${automation.last_run_ms ? `, last ${ago(automation.last_run_ms)}` : ''}.` : 'Hasn’t run yet.'}>
-      <ListRow icon="play" iconTint="good" title="Run Now" onclick={runNow} chevron={false} haptic={false} />
-      {#if automation.last_result && onhistory}
-        <ListRow icon={automation.last_result.ok ? 'check-circle' : 'warning'} iconTint={automation.last_result.ok ? 'neutral' : 'bad'} title="Last Run" value={automation.last_result.ok ? 'Succeeded' : 'Failed'} onclick={() => onhistory(automation)} chevron />
-      {/if}
-    </ListGroup>
-    <ListGroup>
-      <ListRow title="Delete Automation" destructive onclick={remove} chevron={false} haptic="warning" />
-    </ListGroup>
+    <EditorHistory {automation} {specs} version={runVersion} onrunagain={() => guard('Run', runNow)} onfix={applyInput} />
   {/if}
 </FormSheet>
 
+<EditorActionSheet bind:open={menuOpen} title={draft.name.trim() || suggestion || title} actions={menu} />
+<EditorShare bind:open={shareOpen} automation={shareable} {importOnly} onimport={automation ? undefined : imported} />
+<EditorConfirm bind:open={confirmOpen} name={draft.name.trim() || suggestion} steps={draft.actions} {specs} verb={confirmVerb} onconfirm={() => pending?.()} />
+
 <style>
-  .name {
+  .describe {
+    margin: 0 0 var(--sp-4);
+  }
+  .head {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
-    padding: 0 var(--sp-4);
+    gap: var(--sp-3);
+    margin: 0 0 var(--sp-6);
+    padding: 0 var(--sp-1);
   }
-  .name input {
+  .name {
     flex: 1;
     min-width: 0;
-    min-height: 52px;
+  }
+  .name input {
+    width: 100%;
+    min-height: 48px;
     border: 0;
     outline: none;
     background: none;
     font: inherit;
-    font-size: var(--fs-title3);
-    font-weight: var(--w-semibold);
-    letter-spacing: -0.015em;
+    font-size: var(--fs-title2);
+    font-weight: var(--w-bold, 700);
+    letter-spacing: -0.02em;
     color: var(--label);
+    text-overflow: ellipsis;
   }
   .name input::placeholder {
     color: var(--label-4);
+  }
+  .use {
+    flex: none;
+    min-height: 44px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    border-radius: 999px;
+    background: none;
+    font: inherit;
+    font-size: var(--fs-subhead);
+    color: var(--accent);
+    cursor: pointer;
   }
   .from {
     color: var(--label-3);
@@ -233,8 +443,36 @@
     overflow: hidden;
     clip: rect(0 0 0 0);
   }
+  .insight {
+    margin: calc(var(--sp-6) * -1 + var(--sp-2)) 0 var(--sp-6);
+  }
+  .insight:empty {
+    display: none;
+  }
   .do {
     margin: 0 0 var(--sp-6);
+  }
+  .do.shake {
+    animation: shake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+  }
+  @keyframes shake {
+    15%,
+    85% {
+      transform: translateX(-2px);
+    }
+    30%,
+    70% {
+      transform: translateX(5px);
+    }
+    45%,
+    55% {
+      transform: translateX(-6px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .do.shake {
+      animation: none;
+    }
   }
   .gh {
     padding: 0 var(--sp-4) 7px;
@@ -243,6 +481,44 @@
     font-weight: var(--w-regular);
     letter-spacing: 0.02em;
   }
+  .runs {
+    display: flex;
+    gap: var(--sp-2);
+    margin-top: var(--sp-3);
+  }
+  .rb {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 44px;
+    border: 0;
+    border-radius: var(--r-control);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    color: var(--accent);
+    background: var(--surface);
+    cursor: pointer;
+  }
+  .rb.good {
+    color: var(--good);
+  }
+  .rb:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+  .rb:disabled {
+    opacity: 0.55;
+  }
+  .live {
+    margin-top: var(--sp-3);
+  }
+  .note {
+    margin: var(--sp-2) 0 0;
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
   .opt {
     display: flex;
     align-items: center;
@@ -250,15 +526,6 @@
     gap: var(--sp-3);
     min-height: 52px;
     padding: 0 var(--sp-4);
-  }
-  .opt + .opt {
-    box-shadow: inset 0 0.5px 0 var(--separator);
-  }
-  .opt.col {
-    flex-direction: column;
-    align-items: stretch;
-    padding: var(--sp-3) var(--sp-4) var(--sp-4);
-    gap: var(--sp-3);
   }
   .ot {
     display: inline-flex;
@@ -269,7 +536,28 @@
   .ot :global(svg) {
     color: var(--label-3);
   }
-  .hold {
-    padding: var(--sp-3) var(--sp-4);
+  .more {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .more:active {
+    background: var(--fill-3);
+  }
+  .why {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin: 0;
+    padding: var(--sp-2) var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
   }
 </style>

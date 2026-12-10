@@ -20,6 +20,7 @@
   <Slider
     label={field.label}
     icon={field.icon}
+    tone="accent"
     value={typeof cur === 'number' ? cur : field.def}
     showValue
     step={0.05}

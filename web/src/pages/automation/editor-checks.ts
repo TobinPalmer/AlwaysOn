@@ -12,7 +12,7 @@ import type { IconName } from '$lib/ui/icons';
 import { stepTitle } from './catalog';
 import { PATH, appName, cronText, cronToSimple, daysText, triggerText } from './triggers';
 
-export type Draft = AutomationInput & { icon?: string; color?: string; match?: 'all' | 'any' };
+export type Draft = AutomationInput & { icon?: string; color?: string; match?: 'all' | 'any'; unattended_home?: boolean };
 
 export interface DraftFix {
   id: string;
@@ -20,6 +20,8 @@ export interface DraftFix {
   icon: IconName;
   /** the edit needs "Allow Protected Actions" (e.g. a shell step) */
   protected?: boolean;
+  /** why this helps (shown as the chip's tooltip / under Optimise) */
+  reason?: string;
   /** mutate the draft; returns the index of the step to highlight (if any) */
   apply: (d: Draft) => number | void;
 }
@@ -227,6 +229,101 @@ export function findConflicts(d: Draft, others: Automation[], selfId?: string | 
     const why = overlap(d, o);
     if (why) out.push({ id: `${o.id}:${theirs}`, other: o, theirs, why });
   }
+  return out;
+}
+
+// ---------------------------------------------------------------- duplicates
+
+const sigTrigger = (t: AutomationTrigger) => JSON.stringify(t, Object.keys(t).sort());
+const sigSteps = (s: ActionStep[]) => s.map((x) => x.action).join('>');
+
+/** Other automations with the same trigger and the same steps (in order): saving this one would run things twice. */
+export function findDuplicates(d: Draft, others: Automation[], selfId?: string | null): Automation[] {
+  if (!d.actions.length) return [];
+  const t = sigTrigger(d.trigger);
+  const s = sigSteps(d.actions);
+  return others.filter((o) => o.id !== selfId && sigTrigger(o.trigger) === t && sigSteps(o.actions) === s);
+}
+
+/** One-tap draft fixes for a conflict (turning the *other* one off is handled by the caller). */
+export function conflictFixes(d: Draft, c: Conflict): DraftFix[] {
+  const out: DraftFix[] = [];
+  const mine = simpleTime(d.trigger);
+  const theirs = simpleTime(c.other.trigger);
+  if (mine && theirs && d.trigger.type === 'schedule') {
+    const later = (theirs.min + 60) % 1440;
+    const hh = String(Math.floor(later / 60)).padStart(2, '0');
+    const mm = String(later % 60).padStart(2, '0');
+    out.push({
+      id: `${c.id}:shift`,
+      label: `Run at ${hmShort(Math.floor(later / 60), later % 60)}`,
+      icon: 'clock',
+      reason: `An hour after “${c.other.name}”, so this one wins.`,
+      apply: (x) => {
+        if (x.trigger.type !== 'schedule') return;
+        const days = mine.days;
+        x.trigger = { type: 'schedule', time: `${hh}:${mm}`, weekdays: days };
+      },
+    });
+  }
+  if (isTemp(d.trigger) || isGameApp(d.trigger)) {
+    out.push({
+      id: `${c.id}:wait`,
+      label: 'Only after 2 min',
+      icon: 'history',
+      reason: 'Short spikes no longer flip the mode back and forth.',
+      apply: (x) => {
+        if (x.trigger.type === 'metric') x.trigger = { ...x.trigger, for_s: Math.max(x.trigger.for_s ?? 0, 120) };
+        x.cooldown_s = Math.max(x.cooldown_s ?? 0, 900);
+      },
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- optimise
+
+/** Local "Optimise" suggestions: hysteresis / cooldowns for noisy triggers, alerts that always arrive. */
+export function optimizeFixes(d: Draft): DraftFix[] {
+  const out: DraftFix[] = [];
+  const t = d.trigger;
+  const cd = d.cooldown_s ?? 0;
+  if (t.type === 'metric' && typeof t.value === 'number' && (t.path === PATH.gpuTemp || t.path === PATH.cpuTemp)) {
+    if ((t.for_s ?? 0) < 60)
+      out.push({
+        id: 'opt-hold',
+        label: 'Wait 2 min above the limit',
+        icon: 'history',
+        reason: 'Temperatures spike for a few seconds all the time. Waiting 2 minutes ignores the spikes.',
+        apply: (x) => {
+          if (x.trigger.type === 'metric') x.trigger = { ...x.trigger, for_s: 120 };
+        },
+      });
+    if (cd < 900)
+      out.push({
+        id: 'opt-cool',
+        label: 'Cooldown 15 min',
+        icon: 'clock',
+        reason: 'Gives the PC time to cool down before it can fire again.',
+        apply: (x) => void (x.cooldown_s = 900),
+      });
+  }
+  if (isLowBattery(t) && cd < 1800) out.push({ id: 'opt-bat', label: 'Cooldown 30 min', icon: 'clock', reason: 'The battery hovers around the limit, so it would fire again and again.', apply: (x) => void (x.cooldown_s = 1800) });
+  if (isApp(t) && cd < 300) out.push({ id: 'opt-app', label: 'Cooldown 5 min', icon: 'clock', reason: 'Apps restart and reopen windows, which could fire it twice.', apply: (x) => void (x.cooldown_s = 300) });
+  const last = d.actions.length - 1;
+  if (last > 0 && d.actions[last].action === 'alert.send' && d.actions.slice(0, last).some((s) => !s.continue_on_error))
+    out.push({
+      id: 'opt-alert',
+      label: 'Always send the alert',
+      icon: 'bell',
+      reason: 'Earlier steps keep going if they fail, so the alert still arrives.',
+      apply: (x) => {
+        x.actions = x.actions.map((s, i) => (i < x.actions.length - 1 ? { ...s, continue_on_error: true } : s));
+        return last;
+      },
+    });
+  if (!d.notify && d.actions.length && !d.actions.some((s) => s.action === 'alert.send') && t.type !== 'manual')
+    out.push({ id: 'opt-notify', label: 'Notify me when it runs', icon: 'bell', reason: 'It runs unattended, so you’ll know when it did something.', apply: (x) => void (x.notify = true) });
   return out;
 }
 

@@ -1,6 +1,8 @@
 <!--
   Action blocks for the builders (Shortcuts-app style): each step is a card with its own inline
-  editors; drag the grip to reorder, × to remove, "Add Action" opens the searchable picker.
+  editors; drag the grip to reorder, × to remove (with Undo), ⋯ for per-step options (wait first,
+  keep going if it fails, duplicate). The options line only shows when a step has non-default options.
+  "Add Action" opens the searchable picker.
 -->
 <script lang="ts">
   import { flip } from 'svelte/animate';
@@ -12,6 +14,9 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { toast } from '$lib/core/toast.svelte';
+  import EditorActionSheet from './EditorActionSheet.svelte';
+  import { dur } from './editor-motion';
   import { GROUPS, defaultArgs, isDangerous, metaFor, stepTitle } from './catalog';
   import ActionPicker from './ActionPicker.svelte';
   import ArgInput from './ArgInput.svelte';
@@ -59,9 +64,59 @@
 
   function remove(i: number) {
     haptic('light');
+    const step = steps[i];
+    const key = keys[i];
     steps = steps.filter((_, j) => j !== i);
     keys = keys.filter((_, j) => j !== i);
+    if (!step) return;
+    toast.undo(`Removed “${metaFor(step.action, specs).title}”`, () => {
+      const at = Math.min(i, steps.length);
+      const ns = [...steps];
+      const nk = [...keys];
+      ns.splice(at, 0, step);
+      nk.splice(at, 0, key ?? `k${seq++}`);
+      keys = nk;
+      steps = ns;
+      haptic('light');
+    }, { icon: 'trash' });
   }
+
+  function duplicate(i: number) {
+    const step = steps[i];
+    if (!step) return;
+    haptic('select');
+    const ns = [...steps];
+    const nk = [...keys];
+    ns.splice(i + 1, 0, structuredClone($state.snapshot(step)) as ActionStep);
+    nk.splice(i + 1, 0, `k${seq++}`);
+    keys = nk;
+    steps = ns;
+  }
+
+  // ---- per-step ⋯ menu
+  let menuKey = $state<string | null>(null);
+  let menuOpen = $state(false);
+  const menuIndex = $derived(menuKey ? keys.indexOf(menuKey) : -1);
+  const menuStep = $derived(menuIndex >= 0 ? steps[menuIndex] : undefined);
+  function openMenu(key: string) {
+    haptic('light');
+    menuKey = key;
+    menuOpen = true;
+  }
+  const menuActions = $derived.by(() => {
+    const i = menuIndex;
+    const st = menuStep;
+    if (i < 0 || !st) return [];
+    const k = menuKey!;
+    return [
+      { label: st.delay_s ? 'Change Wait…' : 'Wait Before Running…', onclick: () => (expanded[k] = true) },
+      st.continue_on_error
+        ? { label: 'Stop If It Fails', onclick: () => setOpt(i, { continue_on_error: false }) }
+        : { label: 'Keep Going If It Fails', onclick: () => setOpt(i, { continue_on_error: true }) },
+      { label: 'Duplicate Step', onclick: () => duplicate(i) },
+      { label: 'Remove Step', destructive: true, onclick: () => remove(i) },
+    ];
+  });
 
   function setArg(i: number, key: string, value: unknown) {
     const s = steps[i];
@@ -89,9 +144,12 @@
     { value: '60', label: '1m' },
   ];
 
+  /** only the non-default options: "Waits 5s · Keeps going if it fails" ('' when both are default) */
   function optText(s: ActionStep) {
-    const w = s.delay_s ? `Wait ${s.delay_s >= 60 ? `${Math.round(s.delay_s / 60)} min` : `${s.delay_s}s`}` : 'No wait';
-    return `${w} · ${s.continue_on_error ? 'Continues if it fails' : 'Stops if it fails'}`;
+    const out: string[] = [];
+    if (s.delay_s) out.push(`Waits ${s.delay_s >= 60 ? `${Math.round(s.delay_s / 60)} min` : `${s.delay_s}s`} first`);
+    if (s.continue_on_error) out.push('Keeps going if it fails');
+    return out.join(' · ');
   }
 
   const view = $derived(r.view(keys));
@@ -104,9 +162,9 @@
       {@const meta = metaFor(s.action, specs)}
       {@const danger = isDangerous(s.action, specs)}
       {@const unknown = specs.length > 0 && !specs.some((x) => x.id === s.action)}
-      <div class="block-wrap" role="listitem" bind:this={r.els[key]} style={r.style(key)} animate:flip={{ duration: r.drag?.id === key ? 0 : 280 }}>
+      <div class="block-wrap" role="listitem" bind:this={r.els[key]} style={r.style(key)} animate:flip={{ duration: r.drag?.id === key ? 0 : dur(280) }}>
         {#if vi > 0}<span class="connector" aria-hidden="true"></span>{/if}
-        <div class="block surface" class:lifted={r.drag?.id === key} class:invalid={unknown} in:scale={{ start: 0.94, duration: 220 }}>
+        <div class="block surface" class:lifted={r.drag?.id === key} class:invalid={unknown} in:scale={{ start: 0.94, duration: dur(220) }}>
           <div class="bh">
             <span class="chip" data-tint={tintOf(s.action)}><Icon name={meta.icon} size={16} stroke={2.1} /></span>
             <span class="bt">
@@ -137,7 +195,8 @@
             >
               <Icon name="grip" size={18} />
             </span>
-            <button class="rm" aria-label="Remove {meta.title}" onclick={() => remove(i)}><span><Icon name="close" size={11} stroke={3} /></span></button>
+            <button type="button" class="more" aria-label="Options for {meta.title}" onclick={() => openMenu(key)}><Icon name="ellipsis" size={18} stroke={2.2} /></button>
+            <button type="button" class="rm" aria-label="Remove {meta.title}" onclick={() => remove(i)}><span><Icon name="close" size={11} stroke={3} /></span></button>
           </div>
           {#if meta.fields?.length}
             <div class="bf">
@@ -146,13 +205,17 @@
               {/each}
             </div>
           {/if}
-          <Pressable class="opts" feedback="highlight" haptic="tick" onclick={() => (expanded[key] = !expanded[key])} label="Options for {meta.title}">
-            <Icon name="clock" size={13} stroke={2} />
-            <span>{optText(s)}</span>
-            <span class="chev" class:open={expanded[key]}><Icon name="chevron-down" size={13} stroke={2.4} /></span>
-          </Pressable>
+          {#if optText(s)}
+            <Pressable class="opts" feedback="highlight" haptic="tick" onclick={() => (expanded[key] = !expanded[key])} label="Step options for {meta.title}: {optText(s)}">
+              <Icon name={s.delay_s ? 'clock' : 'refresh'} size={13} stroke={2} />
+              <span>{optText(s)}</span>
+              <span class="chev" class:open={expanded[key]}><Icon name="chevron-down" size={13} stroke={2.4} /></span>
+            </Pressable>
+          {:else if !meta.fields?.length}
+            <span class="pad" aria-hidden="true"></span>
+          {/if}
           {#if expanded[key]}
-            <div class="bo" transition:fade={{ duration: 140 }}>
+            <div class="bo" transition:fade={{ duration: dur(140) }}>
               <span class="bo-label">Wait before running</span>
               <Segmented size="sm" label="Wait before running" options={DELAYS} value={String(s.delay_s ?? 0)} onchange={(v) => setOpt(i, { delay_s: Number(v) })} />
               <div class="bo-row">
@@ -173,11 +236,12 @@
     </Pressable>
   </div>
   {#if dangerNote && steps.some((s) => isDangerous(s.action, specs))}
-    <p class="note" transition:fade={{ duration: 150 }}><Icon name="shield" size={13} stroke={2.2} /> {dangerNote}</p>
+    <p class="note" transition:fade={{ duration: dur(150) }}><Icon name="shield" size={13} stroke={2.2} /> {dangerNote}</p>
   {/if}
 </div>
 
 <ActionPicker bind:open={picker} {specs} error={specsError} {exclude} onpick={add} {onretry} />
+<EditorActionSheet bind:open={menuOpen} title={menuStep ? metaFor(menuStep.action, specs).title : undefined} actions={menuActions} />
 
 <style>
   .steps {
@@ -268,9 +332,13 @@
     font-size: var(--fs-body);
     font-weight: var(--w-semibold);
     letter-spacing: -0.01em;
-    white-space: nowrap;
+    line-height: 1.25;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
   .sub {
     font-size: var(--fs-footnote);
@@ -289,6 +357,7 @@
     color: var(--bad);
   }
   .grip,
+  .more,
   .rm {
     width: 40px;
     height: 44px;
@@ -304,14 +373,34 @@
     -webkit-tap-highlight-color: transparent;
   }
   .grip:focus-visible,
+  .more:focus-visible,
   .rm:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -4px;
     border-radius: 10px;
   }
-  .rm {
+  .rm,
+  .more {
     cursor: pointer;
+    touch-action: manipulation;
+  }
+  .rm {
     margin-left: -6px;
+  }
+  .grip {
+    width: 32px;
+  }
+  .more {
+    width: 34px;
+    margin-right: -4px;
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .more:active {
+    opacity: 0.5;
+  }
+  .pad {
+    display: block;
+    height: var(--sp-2);
   }
   .rm span {
     width: 22px;
@@ -382,7 +471,6 @@
     padding: 0 var(--sp-4);
     color: var(--accent);
     font-size: var(--fs-body);
-    font-weight: var(--w-medium, 500);
   }
   .plus {
     width: 30px;
@@ -407,6 +495,8 @@
     color: var(--warn);
   }
   :global([data-motion='reduce']) .chev,
+  :global([data-motion='reduce']) .more,
+  :global([data-motion='reduce']) .rm span,
   :global([data-motion='reduce']) .block {
     transition: none;
   }

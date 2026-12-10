@@ -26,9 +26,13 @@
     /** text above the Discard Changes / Keep Editing choices */
     discardMessage?: string;
     footer?: Snippet;
+    /** extra header button(s) before Done (e.g. a ⋯ overflow menu) */
+    trailing?: Snippet;
+    /** called when Done is tapped while `doneDisabled` (the button stays tappable so the form can explain why) */
+    ondisabled?: () => void;
     children: Snippet;
   }
-  let { open = $bindable(false), title, doneLabel = 'Done', doneDisabled = false, busy = false, dirty = false, detents = ['large'], noDone = false, ondone, onclose, discardMessage, footer, children }: Props = $props();
+  let { open = $bindable(false), title, doneLabel = 'Done', doneDisabled = false, busy = false, dirty = false, detents = ['large'], noDone = false, ondone, onclose, discardMessage, footer, trailing, ondisabled, children }: Props = $props();
 
   let confirmDiscard = $state(false);
   const stop = (e: PointerEvent) => e.stopPropagation();
@@ -64,7 +68,11 @@
   }
 
   function done() {
-    if (doneDisabled || busy) return;
+    if (busy) return;
+    if (doneDisabled) {
+      ondisabled?.();
+      return;
+    }
     ondone?.();
   }
 </script>
@@ -74,13 +82,24 @@
     <div class="fs-head">
       <button class="fs-btn left" onpointerdown={stop} onclick={cancel}>Cancel</button>
       <h2 class="t-headline fs-title">{title}</h2>
-      {#if !noDone}
-        <button class="fs-btn right" onpointerdown={stop} onclick={done} disabled={doneDisabled || busy} aria-busy={busy}>
-          {#if busy}<Spinner size={18} />{:else}{doneLabel}{/if}
-        </button>
-      {:else}
-        <span class="fs-btn" aria-hidden="true"></span>
-      {/if}
+      <div class="fs-right">
+        {#if trailing}{@render trailing()}{/if}
+        {#if !noDone}
+          <button
+            class="fs-btn right"
+            class:off={doneDisabled}
+            onpointerdown={stop}
+            onclick={done}
+            disabled={busy || (doneDisabled && !ondisabled)}
+            aria-disabled={doneDisabled || busy}
+            aria-busy={busy}
+          >
+            {#if busy}<Spinner size={18} />{:else}{doneLabel}{/if}
+          </button>
+        {:else if !trailing}
+          <span class="fs-btn" aria-hidden="true"></span>
+        {/if}
+      </div>
     </div>
   {/snippet}
   <div class="fs-body" use:scroller>
@@ -132,11 +151,16 @@
   .left {
     justify-self: start;
   }
-  .right {
+  .fs-right {
     justify-self: end;
+    display: flex;
+    align-items: center;
+  }
+  .right {
     font-weight: var(--w-semibold);
   }
-  .right:disabled {
+  .right:disabled,
+  .right.off {
     color: var(--label-4);
     cursor: default;
   }

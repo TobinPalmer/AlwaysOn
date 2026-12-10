@@ -65,7 +65,7 @@
   const countText = $derived(`${count} ${count === 1 ? 'action' : 'actions'}`);
   const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
   const a11y = $derived(
-    [pressLabel ?? name, countText, dangerous ? 'Includes protected actions, hold to confirm' : '', failed ? 'Last run failed' : '', pinned ? 'Pinned' : ''].filter(Boolean).join('. '),
+    [pressLabel ?? name, countText, dangerous && !/protected/i.test(pressLabel ?? '') ? 'Includes protected actions, hold to confirm' : '', failed ? 'Last run failed' : '', pinned ? 'Pinned' : ''].filter(Boolean).join('. '),
   );
 </script>
 
@@ -99,6 +99,10 @@
 {/snippet}
 
 <div class="tile {size} {cls}" class:ink={sw.ink && !muted} class:muted class:running={phase === 'run'} class:selected style="--sw: {sw.hex}">
+  <!-- colour changes cross-fade (opacity only): the new swatch fades in over the old one -->
+  {#key muted ? 'muted' : sw.hex}
+    <span class="bg" style="--sw: {sw.hex}" in:fade={{ duration: dur(320) }} out:fade={{ duration: dur(120), delay: dur(320) }} aria-hidden="true"></span>
+  {/key}
   {#if onpress}
     <Pressable class="tap" label={a11y} haptic={false} onclick={onpress}>{@render face()}</Pressable>
   {:else}
@@ -119,13 +123,21 @@
     position: relative;
     height: 112px;
     border-radius: 20px;
-    background-color: var(--sw);
     color: #fff;
     overflow: hidden;
-    transition:
-      background-color 0.35s var(--ease-out),
-      color 0.35s var(--ease-out),
-      transform 0.2s var(--ease-out);
+    isolation: isolate;
+    /* AppTile.svelte leaks a global `.tile { padding; display: flex !important }`; keep ours intact */
+    padding: 0;
+    transition: transform 0.2s var(--ease-out);
+  }
+  .bg {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: var(--sw);
+  }
+  .tile.muted .bg {
+    background: var(--fill-2);
   }
   .tile.preview {
     width: 168px;
@@ -144,7 +156,6 @@
     color: #1d1503;
   }
   .tile.muted {
-    background-color: var(--fill-2);
     color: var(--label-2);
   }
   .tile.running {

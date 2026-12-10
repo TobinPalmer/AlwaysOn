@@ -1,5 +1,5 @@
 // Shortcut run helpers: "Dimming the screen…" progress labels, the Undo snapshot for reversible
-// shortcuts, the ?run= deep link, and "you often do X" pattern suggestions for the AI composer.
+// shortcuts, the ?run= deep link, and the timeline routines that Gemini turns into suggestions (shortcut-patterns.ts).
 
 import type { ActionSpec, TimelineEntry } from '$lib/types/core';
 import type { ActionStep, Shortcut } from '$lib/types/extras';
@@ -11,7 +11,6 @@ import { hrefFor } from '$lib/router/router.svelte';
 import { api } from '$lib/core/api';
 import { runAction } from '$lib/core/actions';
 import { getTimeline } from '$lib/core/timeline';
-import { transport } from '$lib/core/transport';
 import { cap, stepTitle } from './catalog';
 
 // ---------------------------------------------------------------- progress labels
@@ -19,7 +18,7 @@ import { cap, stepTitle } from './catalog';
 const pct = (v: unknown) => `${Math.round(Number(v ?? 0) * 100)}%`;
 
 /** Present-progressive label for the step that's running right now ("Dimming the screen…"). */
-export function runningLabel(step: ActionStep | undefined, specs?: ActionSpec[]): string {
+export function runningLabel(step: ActionStep | undefined, specs?: ActionSpec[], names?: Record<string, string>): string {
   if (!step) return 'Running…';
   const a = step.args ?? {};
   switch (step.action) {
@@ -57,8 +56,10 @@ export function runningLabel(step: ActionStep | undefined, specs?: ActionSpec[])
       return `Opening ${a.name || 'the app'}…`;
     case 'alert.send':
       return 'Sending the alert…';
-    case 'shortcut.run':
-      return 'Running a shortcut…';
+    case 'shortcut.run': {
+      const n = names?.[String(a.id ?? '')];
+      return n ? `Running ${n}…` : 'Running a shortcut…';
+    }
     default:
       return `${stepTitle(step, specs)}…`;
   }
@@ -186,17 +187,17 @@ export function nextActions(live: LiveState, have: ActionStep[], specs: ActionSp
   return out.slice(0, 4);
 }
 
-// ---------------------------------------------------------------- pattern suggestions
+// ---------------------------------------------------------------- routines in the timeline (raw material for Gemini)
 
 export interface PatternSuggestion {
   text: string;
   prompt: string;
 }
 
-type Manual = { key: string; say: string; prompt: string; ts: number };
+export type Manual = { key: string; say: string; prompt: string; ts: number };
 
 /** Turn a timeline entry about a manual change into a comparable action. */
-function manualAction(e: TimelineEntry): Manual | null {
+export function manualAction(e: TimelineEntry): Manual | null {
   const t = `${e.title} ${e.detail ?? ''}`.toLowerCase();
   if (e.source === 'automations' || e.source === 'shortcuts' || e.source === 'ai') return null;
   let m: RegExpMatchArray | null;
@@ -209,63 +210,71 @@ function manualAction(e: TimelineEntry): Manual | null {
   return null;
 }
 
-const hourWord = (h: number) => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`;
+export const hourWord = (h: number) => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`;
 const dayOf = (ts: number) => new Date(ts).toDateString();
 
-/** Pairs of manual changes you make together, at about the same time, on several days. */
-function findPairs(acts: Manual[]): PatternSuggestion[] {
-  const pairs = new Map<string, { a: Manual; b: Manual; days: Set<string>; hours: number[] }>();
+/** A candidate routine: changes made together (within 20 min), on several days. */
+export interface Routine {
+  key: string;
+  steps: string[];
+  count: number;
+  days: number;
+  span_days: number;
+  hour: number;
+  weekdays: boolean;
+}
+
+/** Pairs of manual changes you make together, at about the same time, on at least 3 days. */
+export function findRoutines(acts: Manual[]): Routine[] {
+  const pairs = new Map<string, { a: Manual; b: Manual; days: Set<string>; hours: number[]; ts: number[] }>();
   const sorted = [...acts].sort((x, y) => x.ts - y.ts);
   for (let i = 0; i < sorted.length; i++) {
     for (let j = i + 1; j < sorted.length && sorted[j].ts - sorted[i].ts < 20 * 60e3; j++) {
       const [a, b] = [sorted[i], sorted[j]];
       if (a.key === b.key) continue;
       const k = [a.key, b.key].sort().join('+');
-      const p = pairs.get(k) ?? { a, b, days: new Set<string>(), hours: [] };
+      const p = pairs.get(k) ?? { a, b, days: new Set<string>(), hours: [], ts: [] };
       p.days.add(dayOf(a.ts));
       p.hours.push(new Date(a.ts).getHours());
+      p.ts.push(a.ts);
       pairs.set(k, p);
     }
   }
-  return [...pairs.values()]
-    .filter((p) => p.days.size >= 3)
-    .sort((x, y) => y.days.size - x.days.size)
-    .slice(0, 2)
-    .map((p) => {
-      const h = Math.round(p.hours.reduce((s, x) => s + x, 0) / p.hours.length);
-      return { text: `You often ${p.a.say} and ${p.b.say} around ${hourWord(h)}. Make a shortcut?`, prompt: `${cap(p.a.prompt)} and ${p.b.prompt}` };
-    });
+  return [...pairs.entries()]
+    .filter(([, p]) => p.days.size >= 3)
+    .sort((x, y) => y[1].days.size - x[1].days.size)
+    .slice(0, 4)
+    .map(([key, p]) => ({
+      key,
+      steps: [cap(p.a.prompt), cap(p.b.prompt)],
+      count: p.ts.length,
+      days: p.days.size,
+      span_days: Math.max(1, Math.round((Math.max(...p.ts) - Math.min(...p.ts)) / 864e5)),
+      hour: Math.round(p.hours.reduce((s, x) => s + x, 0) / p.hours.length),
+      weekdays: p.ts.every((t) => new Date(t).getDay() % 6 !== 0),
+    }));
 }
 
-/** What the demo PC "notices" (mock mode only — a real agent's timeline drives this). */
-const DEMO: PatternSuggestion[] = [
-  { text: 'You often set volume 40% and stop the miner around 9 PM. Make a shortcut?', prompt: 'Set the volume to 40% and stop the miner' },
-  { text: 'You switch to Silent and dim the screen most nights around 11 PM. Make a shortcut?', prompt: 'Switch to silent mode and set brightness to 20%' },
-];
+/** Recent manual changes from the timeline (for Gemini and the local fallback). */
+export async function manualHistory(days = 14, signal?: AbortSignal): Promise<Manual[]> {
+  const entries = await getTimeline({ limit: 400, since: Date.now() - days * 864e5 }, signal);
+  return entries.map(manualAction).filter((x): x is Manual => !!x);
+}
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9%]+/g, ' ').trim();
 
-/** Suggestions built from repeated manual actions, minus anything an existing shortcut already does. */
-export async function patternSuggestions(existing: Shortcut[], signal?: AbortSignal): Promise<PatternSuggestion[]> {
-  let out: PatternSuggestion[] = [];
-  try {
-    const entries = await getTimeline({ limit: 400, since: Date.now() - 21 * 864e5 }, signal);
-    out = findPairs(entries.map(manualAction).filter((x): x is Manual => !!x));
-  } catch {
-    /* no timeline: fall through */
-  }
-  if (!out.length && transport().kind === 'mock') out = DEMO;
-  // hide ones an existing shortcut already covers (same actions, roughly)
-  const covered = (p: PatternSuggestion) =>
-    existing.some((s) => {
-      const has = (re: RegExp) => s.actions.some((a) => re.test(`${a.action} ${JSON.stringify(a.args ?? {})}`));
-      const t = norm(p.prompt);
-      const needs: RegExp[] = [];
-      if (/volume/.test(t)) needs.push(/audio\.set_volume/);
-      if (/miner/.test(t)) needs.push(/miner\.(stop|pause)/);
-      if (/silent/.test(t)) needs.push(/perf\.set_mode.*silent/);
-      if (/brightness/.test(t)) needs.push(/display\.set_brightness/);
-      return needs.length > 0 && needs.every(has) && s.actions.length <= needs.length + 1;
-    });
-  return out.filter((p) => !covered(p));
+/** Whether an existing shortcut already does (roughly) what these plain-English steps describe. */
+export function coveredBy(existing: Shortcut[], text: string): boolean {
+  const t = norm(text);
+  const needs: RegExp[] = [];
+  if (/volume/.test(t)) needs.push(/audio\.set_volume/);
+  if (/stop the miner|pause mining|stop mining/.test(t)) needs.push(/miner\.(stop|pause)/);
+  if (/start the miner|resume mining/.test(t)) needs.push(/miner\.(start|resume)/);
+  if (/silent/.test(t)) needs.push(/perf\.set_mode.*silent/);
+  if (/turbo/.test(t)) needs.push(/perf\.set_mode.*turbo/);
+  if (/brightness|dim/.test(t)) needs.push(/display\.set_brightness/);
+  return existing.some((s) => {
+    const has = (re: RegExp) => s.actions.some((a) => re.test(`${a.action} ${JSON.stringify(a.args ?? {})}`));
+    return needs.length > 0 && needs.every(has) && s.actions.length <= needs.length + 1;
+  });
 }

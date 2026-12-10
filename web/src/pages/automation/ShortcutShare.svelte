@@ -14,6 +14,7 @@
   import ShortcutTile from './ShortcutTile.svelte';
   import { tileIcon } from './catalog';
   import { copyText, runLink } from './shortcutRun';
+  import { qrSvg } from './editor-qr';
 
   interface Props {
     open?: boolean;
@@ -23,6 +24,14 @@
   let { open = $bindable(false), shortcut, mode }: Props = $props();
 
   const link = $derived(shortcut ? runLink(shortcut.id) : '');
+  const qr = $derived.by(() => {
+    if (!link) return '';
+    try {
+      return qrSvg(link, { margin: 2, label: `QR code for ${shortcut?.name ?? 'this shortcut'}` });
+    } catch {
+      return '';
+    }
+  });
 
   async function copy() {
     if (await copyText(link)) {
@@ -77,6 +86,16 @@
         <Icon name="copy" size={15} stroke={2.2} />
       </button>
 
+      {#if qr}
+        <div class="qr-row surface">
+          <!-- eslint-disable-next-line svelte/no-at-html-tags -- generated locally by qrSvg, text escaped -->
+          <span class="qr">{@html qr}</span>
+          <span class="qr-tx">
+            <b>Scan to open on another device</b>
+            <span>Point a phone’s camera here to open “{shortcut.name}” there{mode === 'home' ? ', then add it to that Home Screen' : ''}.</span>
+          </span>
+        </div>
+      {/if}
       <div class="btns">
         {#if mode === 'home'}
           <Button full icon="external" onclick={openInSafari}>Open in Safari</Button>
@@ -173,5 +192,38 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .qr-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px 12px 12px;
+  }
+  .qr {
+    flex: none;
+    width: 104px;
+    height: 104px;
+    padding: 4px;
+    border-radius: 12px;
+    background: #fff;
+    box-shadow: 0 0 0 0.5px var(--separator);
+  }
+  .qr :global(svg) {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .qr-tx {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .qr-tx b {
+    font-size: 15px;
+    color: var(--label);
   }
 </style>

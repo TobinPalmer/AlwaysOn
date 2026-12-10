@@ -1,13 +1,27 @@
 <!--
   Shortcuts: one-tap action lists you run yourself (iOS Shortcuts-style grid).
   Tap a tile to run it: real per-step progress streamed from the agent, with the current step as the
-  meta line ("Dimming the screen…") and Undo afterwards for reversible shortcuts. ⋯ / long-press for
-  Pin, Copy Link, Add to Home Screen / iOS Shortcuts and more · Edit to jiggle, drag to reorder,
-  Select several to recolour or delete · search once the list grows, sections past 12.
+  meta line ("Dimming the screen…"), a Live Activity banner for long runs (<ShortcutActivity>) and Undo
+  afterwards for reversible shortcuts. Shortcuts with ask-at-run steps ask for those values first.
+  ⋯ / long-press for Pin, Copy Link, Run on a Schedule…, Add to Home Screen / iOS Shortcuts and more ·
+  Edit to jiggle, drag (or ←/→) to reorder, Select several to recolour or delete · Pinned row on top ·
+  "Suggested for You" routines Gemini noticed in the timeline · search once the list grows, sections past 12.
   Deep links: ?new=1 · ?edit=<id> · ?run=<id> · ?ai=<text>
 -->
+<script lang="ts" module>
+  const ENTER_KEY = 'ao.shortcuts.entered';
+  /** the grid's entrance plays once per session */
+  function firstVisit() {
+    try {
+      return !sessionStorage.getItem(ENTER_KEY);
+    } catch {
+      return false;
+    }
+  }
+</script>
+
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { flip } from 'svelte/animate';
   import { scale, fade } from 'svelte/transition';
   import type { PageProps } from '$lib/router/routes';
@@ -35,15 +49,22 @@
   import { toast } from '$lib/core/toast.svelte';
   import { settings } from '$lib/core/settings.svelte';
   import { ago } from '$lib/core/format';
+  import { nav } from '$lib/router/router.svelte';
   import AiComposer from './automation/AiComposer.svelte';
   import ShortcutEditor from './automation/ShortcutEditor.svelte';
   import ShortcutTile from './automation/ShortcutTile.svelte';
   import ShortcutShare from './automation/ShortcutShare.svelte';
+  import ShortcutActivity from './automation/ShortcutActivity.svelte';
+  import ShortcutPinned from './automation/ShortcutPinned.svelte';
+  import ShortcutAsk from './automation/ShortcutAsk.svelte';
+  import ShortcutPatterns from './automation/ShortcutPatterns.svelte';
   import RunDetail from './automation/RunDetail.svelte';
   import { GROUPS, PALETTE, isDangerous, metaFor, stepTitle, swatchFor, tileIcon } from './automation/catalog';
   import { Reorder } from './automation/reorder.svelte';
-  import { streamRun } from './automation/run';
-  import { copyText, isReversible, patternSuggestions, restoreSnapshot, runLink, runningLabel, takeSnapshot, type PatternSuggestion } from './automation/shortcutRun';
+  import { copyText, draftShortcut, isReversible, restoreSnapshot, runLink, takeSnapshot } from './automation/shortcutRun';
+  import { activity, applyInputs, asksAtRun, failedStep, runShortcut, type RunInputs } from './automation/shortcut-activity.svelte';
+  import { pins, syncManifestShortcuts } from './automation/shortcut-pins.svelte';
+  import { asSuggestion, findPatterns, patterns as patternStore, shortcutPrompt, type Pattern } from './automation/shortcut-patterns.svelte';
 
   let { params }: PageProps = $props();
 
@@ -69,6 +90,7 @@
   });
   const byId = $derived(new Map((list ?? []).map((s) => [s.id, s])));
   const ids = $derived((list ?? []).map((s) => s.id));
+  const names = $derived(Object.fromEntries((list ?? []).map((s) => [s.id, s.name])));
   const stale = $derived(!!list && live.stale);
 
   const gated = $derived(caps.known && !caps.has('shortcuts'));
@@ -113,97 +135,91 @@
     live.patch((t) => ({ ...t, shortcuts: t.shortcuts.filter((x) => x.id !== id) }));
   }
 
-  // ---------------------------------------------------------------- pins (local to this device)
-  const PIN_KEY = 'ao.shortcuts.pinned';
-  const readJson = <T,>(k: string, d: T): T => {
+  // ---------------------------------------------------------------- entrance (first visit this session only)
+  let entering = $state(firstVisit());
+  const hasList = $derived(!!list?.length);
+  $effect(() => {
+    if (!hasList || !entering) return;
     try {
-      return JSON.parse(localStorage.getItem(k) ?? '') as T;
+      sessionStorage.setItem(ENTER_KEY, '1');
     } catch {
-      return d;
+      /* private mode */
     }
-  };
-  let pinned = $state<string[]>(readJson<string[]>(PIN_KEY, []));
-  function togglePin(s: Shortcut) {
-    const on = !pinned.includes(s.id);
-    pinned = on ? [...pinned, s.id] : pinned.filter((x) => x !== s.id);
-    localStorage.setItem(PIN_KEY, JSON.stringify(pinned));
-    haptic('select');
-    toast.show(on ? `Pinned “${s.name}”` : `Unpinned “${s.name}”`, { icon: on ? 'pin' : 'pin-off', duration: 2200 });
-  }
+    const n = untrack(() => list?.length ?? 0);
+    const t = setTimeout(() => (entering = false), 360 + (n + 1) * 20);
+    return () => clearTimeout(t);
+  });
 
-  // first-run explainer for the shield badge
+  // ---------------------------------------------------------------- pins (local to this device)
+  function togglePin(s: Shortcut) {
+    const on = pins.toggle(s.id);
+    haptic('select');
+    toast.show(on ? `Pinned “${s.name}”` : `Unpinned “${s.name}”`, { icon: on ? 'pin' : 'pin-off', detail: on ? 'It’s in Pinned at the top, and one tap away on Home.' : undefined, duration: 2600 });
+  }
+  // pinned shortcuts also become app-icon shortcuts (long-press the installed app)
+  let manifestFor = '';
+  $effect(() => {
+    if (!list) return;
+    const key = pins.ids.join() + '|' + list.map((s) => s.id + s.name).join();
+    if (key === manifestFor) return;
+    manifestFor = key;
+    void syncManifestShortcuts(list);
+  });
+
+  // first-run explainer for the shield badge: a popover on the first protected tile
   const TIP_KEY = 'ao.shortcuts.shieldTip';
-  let tipSeen = $state(!!readJson<number>(TIP_KEY, 0));
-  const showTip = $derived(!tipSeen && !!list?.some((s) => s.dangerous));
+  let tipSeen = $state(!!localStorage.getItem(TIP_KEY));
   function dismissTip() {
     tipSeen = true;
     localStorage.setItem(TIP_KEY, String(Date.now()));
     haptic('light');
   }
+  /** keeps the bubble inside the page: anchored to the tile's left edge, or its right edge for right-hand tiles */
+  function tipSide(node: HTMLElement) {
+    const r = node.parentElement?.getBoundingClientRect();
+    if (r) {
+      node.dataset.side = r.left + r.width / 2 > innerWidth / 2 ? 'right' : 'left';
+      node.style.setProperty('--tile-w', `${r.width}px`);
+    }
+  }
 
-  // ---------------------------------------------------------------- running (real per-step progress)
-  type RunState = { phase: 'run' | 'ok' | 'fail'; done: number; total: number; label: string; token: number };
-  let runs = $state<Record<string, RunState>>({});
-  let runToken = 0;
-
-  const progressOf = (st: RunState) => (st.phase === 'ok' ? 1 : Math.max(st.phase === 'run' ? 0.06 : 0, st.total ? st.done / st.total : 0));
-  const metaOf = (st: RunState | undefined) => (!st ? undefined : st.phase === 'run' ? st.label : st.phase === 'ok' ? 'Done' : 'Didn’t finish');
-
+  // ---------------------------------------------------------------- running (real per-step progress, kept in `activity`)
   function tap(s: Shortcut) {
     if (editing) return;
+    if (asksAtRun(s)) return askInputs(s);
     if (s.dangerous) return askConfirm(s);
     void run(s);
   }
 
-  async function run(s: Shortcut, confirm = false) {
-    if (runs[s.id]?.phase === 'run') return;
+  async function run(s: Shortcut, confirm = false, inputs?: RunInputs) {
+    if (activity.runs[s.id]?.phase === 'run') return;
     haptic('medium');
-    const token = ++runToken;
-    const snap = isReversible(s.actions) ? takeSnapshot(s.actions, liveState()) : null;
-    runs[s.id] = { phase: 'run', done: 0, total: s.actions.length, label: runningLabel(s.actions[0], specs), token };
-    const mine = () => (runs[s.id]?.token === token ? runs[s.id] : null);
+    const steps = inputs ? applyInputs(s.actions, inputs) : s.actions;
+    const snap = isReversible(steps) ? takeSnapshot(steps, liveState()) : null;
     try {
-      const res = await streamRun(`/shortcuts/${encodeURIComponent(s.id)}/run`, confirm ? { confirm: true } : {}, (e) => {
-        const st = mine();
-        if (!st) return;
-        if (e.type === 'start') {
-          st.total = e.total || st.total;
-          st.label = runningLabel(s.actions[e.index], specs);
-        } else if (e.type === 'step') {
-          st.done = e.index + 1;
-          if (e.step.ok && st.done < st.total) haptic('tick');
-        }
-      });
+      const res = await runShortcut(s, { confirm, inputs, specs, names });
       const result: RunResult = res ?? { ok: true, ts: Date.now(), duration_ms: 0, reason: 'manual', steps: [] };
-      const st = mine();
-      if (st) runs[s.id] = { ...st, phase: result.ok ? 'ok' : 'fail', done: result.ok ? st.total : st.done };
       if (res) upsertLocal({ ...s, last_run_ms: res.ts, last_result: res });
       if (result.ok) {
         haptic('success');
         if (snap) toast.undo(`${s.name} ran`, () => void undo(s, snap), { icon: 'check-circle', duration: 6000 });
       } else {
         haptic('error');
-        const bad = result.steps.find((x) => !x.ok);
         toast.show(`“${s.name}” didn’t finish`, {
           kind: 'error',
           icon: 'warning',
-          detail: bad ? `${metaFor(bad.action, specs).title}: ${bad.error ?? 'failed'}` : undefined,
+          detail: failedStep(result, specs),
           duration: 5200,
           action: { label: 'Details', run: () => showRun(s, result) },
         });
       }
     } catch (e) {
-      const st = mine();
-      if (st) runs[s.id] = { ...st, phase: 'fail' };
       haptic('error');
       if (e instanceof ApiError && String(e.code) === 'confirm_required') {
-        delete runs[s.id];
+        delete activity.runs[s.id];
         askConfirm(s);
       } else toast.error(e, { detail: `“${s.name}” couldn’t start.` });
     }
-    setTimeout(() => {
-      if (runs[s.id]?.token === token) delete runs[s.id];
-    }, 1800);
   }
 
   async function undo(s: Shortcut, snap: NonNullable<ReturnType<typeof takeSnapshot>>) {
@@ -225,6 +241,15 @@
     haptic('warning');
     confirmOf = s;
     confirmOpen = true;
+  }
+
+  // ask-at-run: values the shortcut's steps leave open
+  let askOpen = $state(false);
+  let askOf = $state<Shortcut | null>(null);
+  function askInputs(s: Shortcut) {
+    haptic('light');
+    askOf = s;
+    askOpen = true;
   }
 
   // run detail
@@ -274,23 +299,37 @@
     }
     return [...by];
   });
+  /** the shield popover sits on the first protected tile of the plain grid */
+  const tipFor = $derived(!tipSeen && !editing && !shown && !sections ? (list?.find((s) => s.dangerous)?.id ?? null) : null);
 
   // ---------------------------------------------------------------- edit mode, reorder, multi-select
   let selecting = $state(false);
   let selected = $state<string[]>([]);
+  /** VoiceOver: "Moved Movie night to position 3" */
+  let announce = $state('');
   function setEditing(on: boolean) {
     editing = on;
     selecting = false;
     selected = [];
     if (on) query = '';
-    haptic(on ? 'medium' : 'light');
+    haptic(on ? 'medium' : 'success');
+    announce = on ? 'Editing. Drag a shortcut, or use the left and right arrow keys, to move it.' : 'Done editing';
   }
   function toggleSelect(id: string) {
     selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id];
     haptic('select');
   }
+  /** the one item that moved between two orders (for a swap, the one we nudged) */
+  function movedOf(prev: string[], next: string[], hint?: string) {
+    if (hint) return hint;
+    return next.find((id, i) => prev.indexOf(id) !== i && prev.filter((x) => x !== id).join() === next.filter((x) => x !== id).join());
+  }
+  let nudged: string | undefined;
   const r = new Reorder({
     commit: async (next) => {
+      const moved = movedOf(ids, next, nudged);
+      nudged = undefined;
+      if (moved) announce = `Moved ${byId.get(moved)?.name ?? 'shortcut'} to position ${next.indexOf(moved) + 1} of ${next.length}`;
       localOrder = next;
       try {
         const t = await api.put<ShortcutsTopic>('/shortcuts/order', { ids: next });
@@ -299,6 +338,7 @@
         live.patch(() => t);
       } catch (e) {
         haptic('error');
+        announce = 'The order wasn’t saved';
         toast.error(e, { detail: 'The order wasn’t saved.' });
       } finally {
         localOrder = null;
@@ -311,6 +351,13 @@
     const dragged = !!r.drag;
     r.up(e);
     if (!dragged && e.type === 'pointerup') openEdit(s);
+  }
+  function editKey(e: KeyboardEvent, id: string) {
+    const dir = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : 0;
+    if (!dir) return;
+    e.preventDefault();
+    nudged = id;
+    r.nudge(ids, id, dir);
   }
 
   /** stable per-tile jiggle phase + period so tiles never move in sync */
@@ -425,37 +472,74 @@
     } else toast.warning('Couldn’t copy the link');
   }
 
+  /** "Run on a Schedule…": Automations opens a new automation that runs this shortcut */
+  function schedule(s: Shortcut) {
+    haptic('light');
+    nav.push('automations', { new: '1', shortcut: s.id });
+  }
+
   function menuFor(s: Shortcut) {
-    const isPinned = pinned.includes(s.id);
+    const isPinned = pins.has(s.id);
     return [
       { label: 'Run', icon: 'play' as const, run: () => tap(s) },
       { label: 'Edit', icon: 'edit' as const, run: () => openEdit(s) },
       { label: isPinned ? 'Unpin' : 'Pin', icon: (isPinned ? 'pin-off' : 'pin') as 'pin', run: () => togglePin(s) },
+      { label: 'Run on a Schedule…', icon: 'clock' as const, run: () => schedule(s) },
       { label: 'Duplicate', icon: 'copy' as const, run: () => duplicate(s) },
       { label: 'Copy Link', icon: 'link' as const, run: () => copyLink(s) },
       { label: 'Add to Home Screen', icon: 'plus' as const, run: () => share(s, 'home') },
       { label: 'Add to iOS Shortcuts', icon: 'shortcut' as const, run: () => share(s, 'ios') },
       { label: 'Last Run', icon: 'history' as const, disabled: !s.last_result, run: () => showRun(s) },
       { label: 'Rearrange', icon: 'drag-handle' as const, run: () => setEditing(true) },
-      { label: 'Delete', icon: 'close' as const, destructive: true, run: () => remove(s) },
+      { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => remove(s) },
     ];
   }
 
-  // ---------------------------------------------------------------- AI: "you often…" suggestions
-  let patterns = $state<PatternSuggestion[]>([]);
-  let patternsFor = '';
+  // ---------------------------------------------------------------- AI: routines Gemini noticed in the timeline
+  let pats = $state<Pattern[]>([]);
+  let patsLoading = $state(false);
+  let patsFor = '';
+  let patsCtl: AbortController | null = null;
   $effect(() => {
-    if (!list || !aiOn) return;
-    const key = list.map((s) => s.id + s.updated_ms).join();
-    if (key === patternsFor) return;
-    patternsFor = key;
-    const ctl = new AbortController();
-    patternSuggestions(list, ctl.signal)
-      .then((p) => (patterns = p))
-      .catch(() => {});
-    return () => ctl.abort();
+    if (!list) return;
+    const key = list.map((s) => s.id + s.updated_ms).join() + (aiOn ? '|ai' : '');
+    if (key === patsFor) return;
+    patsFor = key;
+    patsCtl?.abort();
+    const ctl = (patsCtl = new AbortController());
+    const acc: Pattern[] = [];
+    patsLoading = true;
+    findPatterns(untrack(() => list) ?? [], {
+      ai: aiOn,
+      signal: ctl.signal,
+      onItem: (p) => {
+        acc.push(p);
+        pats = [...acc];
+      },
+    })
+      .then((p) => (pats = p))
+      .catch(() => {})
+      .finally(() => {
+        if (patsCtl === ctl) patsLoading = false;
+      });
   });
+  onDestroy(() => patsCtl?.abort());
+  const livePats = $derived(pats.filter((p) => !patternStore.dismissed.includes(p.key)));
+  /** cards show the first two; the composer gets the rest as "You often…" chips (it fills up to three) */
+  const CARDS = 2;
+  const chipPool = $derived(livePats.slice(CARDS).map(asSuggestion));
   const existingNames = $derived((list ?? []).map((s) => s.name));
+
+  async function fromPattern(p: Pattern) {
+    haptic('light');
+    try {
+      const d = await draftShortcut({ text: shortcutPrompt(p) });
+      openNew({ name: p.title, icon: p.icon ?? d.shortcut.icon, color: p.color ?? d.shortcut.color, actions: d.shortcut.actions });
+    } catch {
+      openNew({ name: p.title, icon: p.icon, color: p.color, actions: [] });
+      toast.warning('Couldn’t draft it', { detail: 'Add the actions yourself.' });
+    }
+  }
 
   // deep links
   let linked = false;
@@ -479,18 +563,20 @@
 
 {#snippet tile(s: Shortcut, inGrid: boolean)}
   {@const id = s.id}
-  {@const st = runs[id]}
+  {@const st = activity.runs[id]}
   {@const isSel = selected.includes(id)}
+  {@const reorderable = inGrid && editing && !selecting}
   <ContextMenu bind:this={menus[id]} disabled={editing} title={s.name} items={menuFor(s)}>
     <div
       class="jig"
       class:jiggle={editing && !selecting && r.drag?.id !== id}
       class:lifted={r.drag?.id === id}
       style={jiggleVars(id)}
-      onpointerdown={inGrid && editing && !selecting ? (e) => r.down(e, id, ids) : undefined}
-      onpointermove={inGrid && editing && !selecting ? r.move : undefined}
-      onpointerup={inGrid && editing && !selecting ? (e) => editUp(e, s) : undefined}
-      onpointercancel={inGrid && editing && !selecting ? r.up : undefined}
+      onpointerdown={reorderable ? (e) => r.down(e, id, ids) : undefined}
+      onpointermove={reorderable ? r.move : undefined}
+      onpointerup={reorderable ? (e) => editUp(e, s) : undefined}
+      onpointercancel={reorderable ? r.up : undefined}
+      onkeydown={reorderable ? (e) => editKey(e, id) : undefined}
       role="presentation"
     >
       <ShortcutTile
@@ -500,12 +586,20 @@
         count={s.actions.length}
         dangerous={s.dangerous}
         failed={!!s.last_result && !s.last_result.ok}
-        pinned={pinned.includes(id)}
+        pinned={pins.has(id)}
         phase={st?.phase ?? null}
-        progress={st ? progressOf(st) : 0}
-        meta={metaOf(st)}
+        progress={activity.progress(st)}
+        meta={activity.meta(st)}
         selected={selecting && isSel}
-        pressLabel={editing ? (selecting ? `Select ${s.name}` : `Edit ${s.name}`) : `Run ${s.name}`}
+        pressLabel={editing
+          ? selecting
+            ? `Select ${s.name}`
+            : `Edit ${s.name}, position ${view.indexOf(id) + 1} of ${view.length}`
+          : s.dangerous
+            ? `${s.name}, protected, hold to run`
+            : asksAtRun(s)
+              ? `Run ${s.name}, asks before running`
+              : `Run ${s.name}`}
         onpress={() => (editing ? (selecting ? toggleSelect(id) : openEdit(s)) : tap(s))}
       >
         {#snippet overlay()}
@@ -516,7 +610,7 @@
               <Pressable class="del" label="Delete {s.name}" haptic="warning" onclick={() => remove(s)}><Icon name="minus" size={14} stroke={3} /></Pressable>
             </span>
           {:else}
-            <Pressable class="more" feedback="none" label="More for {s.name}" haptic="light" onclick={() => menus[id]?.show()}><Icon name="more" size={18} stroke={2.4} /></Pressable>
+            <Pressable class="more" feedback="none" label="More for {s.name}" haptic="light" onclick={() => menus[id]?.show()}><Icon name="ellipsis" size={18} stroke={2.4} /></Pressable>
           {/if}
         {/snippet}
       </ShortcutTile>
@@ -526,7 +620,7 @@
 
 <Page title="Shortcuts" subtitle={list && list.length ? (editing ? (selecting ? `${selected.length} selected` : 'Drag to rearrange') : 'Tap to run') : undefined} onrefresh={load}>
   {#snippet actions()}
-    {#if !gated && list && list.length}
+    {#if !gated && (!list || list.length)}
       {#if editing}
         <Button
           variant="plain"
@@ -537,14 +631,20 @@
           }}>{selecting ? 'Cancel' : 'Select'}</Button
         >
       {/if}
-      <Button variant="plain" onclick={() => setEditing(!editing)}>{editing ? 'Done' : 'Edit'}</Button>
+      <Button variant="plain" disabled={!list} onclick={() => setEditing(!editing)}>{editing ? 'Done' : 'Edit'}</Button>
     {/if}
     {#if !gated && !editing}<Button variant="plain" round icon="plus" label="New Shortcut" onclick={() => openNew()} />{/if}
   {/snippet}
 
+  <div class="sr-only" aria-live="polite">{announce}</div>
+
   {#if gated}
     <EmptyState icon="shortcut" title="Shortcuts aren’t available" body="This PC’s AlwaysOn agent was built without shortcuts. Update the agent to turn them on." />
   {:else}
+    {#if list && !editing && !q}
+      <ShortcutPinned shortcuts={list} onpress={tap} />
+    {/if}
+
     {#if aiOn && !editing}
       <section class="ai">
         <AiComposer
@@ -552,7 +652,7 @@
           mode="shortcut"
           seedText={params.ai}
           existing={existingNames}
-          suggestions={patterns}
+          suggestions={chipPool}
           onedit={(input, look) => {
             fromAi = true;
             openNew({ name: input.name, actions: input.actions, icon: look.icon, color: look.color });
@@ -570,8 +670,8 @@
           </EmptyState>
         </ListGroup>
       {:else}
-        <div class="grid" aria-busy="true">
-          {#each [0, 1, 2, 3] as i (i)}<Skeleton h="112px" r="20px" delay={i * 70} />{/each}
+        <div class="grid" aria-busy="true" aria-label="Loading shortcuts">
+          {#each [0, 1, 2, 3, 4, 5] as i (i)}<Skeleton h="112px" r="20px" delay={120 + i * 40} />{/each}
         </div>
       {/if}
     {:else if list.length === 0}
@@ -580,6 +680,7 @@
           {#snippet action()}<Button variant="filled" size="sm" icon="plus" onclick={() => openNew()}>New Shortcut</Button>{/snippet}
         </EmptyState>
       </ListGroup>
+      <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} />
       <ListGroup footer="Shortcuts run when you tap them. Automations run actions for you when something happens: at a time, when a game starts, when the GPU gets hot.">
         <ListRow icon="automation" iconTint="accent" title="Automations" to="automations" />
       </ListGroup>
@@ -593,14 +694,6 @@
             <button type="button" class="clear" aria-label="Clear search" onclick={() => (query = '')}><Icon name="close" size={13} stroke={2.8} /></button>
           {/if}
         </label>
-      {/if}
-
-      {#if showTip && !editing}
-        <div class="tip surface" role="note" transition:fade={{ duration: dur(160) }}>
-          <span class="tip-ic"><Icon name="shield" size={18} stroke={2.2} /></span>
-          <p>A shield means the shortcut includes protected actions, like Shut Down. You’ll hold to confirm before it runs.</p>
-          <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
-        </div>
       {/if}
 
       {#if shown}
@@ -623,18 +716,28 @@
           </div>
         {/each}
       {:else}
-        <div class="grid" class:stale class:editing class:selecting class:dragging={!!r.drag} role="list" aria-label="Shortcuts">
-          {#each view as id (id)}
+        <div class="grid" class:enter={entering} class:stale class:editing class:selecting class:dragging={!!r.drag} role="list" aria-label="Shortcuts">
+          {#each view as id, i (id)}
             {@const s = byId.get(id)!}
-            <div class="cell" role="listitem" bind:this={r.els[id]} style={r.style(id)} animate:flip={{ duration: r.drag?.id === id ? 0 : dur(300) }} in:scale={{ start: 0.9, duration: dur(220) }}>
+            <div class="cell" class:tipped={tipFor === id} role="listitem" bind:this={r.els[id]} style="--i: {i}; {r.style(id)}" animate:flip={{ duration: r.drag?.id === id ? 0 : dur(300) }}>
               {@render tile(s, true)}
+              {#if tipFor === id}
+                <div class="tip" role="note" use:tipSide in:fade={{ duration: dur(200), delay: dur(500) }} out:fade={{ duration: dur(140) }}>
+                  <span class="arrow" aria-hidden="true"></span>
+                  <span class="tip-ic"><Icon name="shield" size={16} stroke={2.3} /></span>
+                  <p>The shield means it includes protected actions, like Shut Down. You’ll hold to run it.</p>
+                  <Button variant="plain" size="sm" onclick={dismissTip}>OK</Button>
+                </div>
+              {/if}
             </div>
           {/each}
           {#if !editing}
-            <Pressable class="add" label="New Shortcut" onclick={() => openNew()}>
-              <Icon name="plus" size={22} stroke={2.2} />
-              <span>New Shortcut</span>
-            </Pressable>
+            <div class="cell" style="--i: {view.length}">
+              <Pressable class="add" label="New Shortcut" onclick={() => openNew()}>
+                <Icon name="plus" size={22} stroke={2.2} />
+                <span>New Shortcut</span>
+              </Pressable>
+            </div>
           {/if}
         </div>
       {/if}
@@ -649,8 +752,12 @@
               <button type="button" class="sw" style="--sw: {p.hex}" aria-label="Make selected {p.name}" disabled={!selected.length} onclick={() => recolorSelected(p.hex)}></button>
             {/each}
           </div>
-          <Button variant="destructive" size="sm" icon="close" disabled={!selected.length} onclick={deleteSelected}>{selected.length ? `Delete ${selected.length}` : 'Delete'}</Button>
+          <Button variant="destructive" size="sm" icon="trash" disabled={!selected.length} onclick={deleteSelected}>{selected.length ? `Delete ${selected.length}` : 'Delete'}</Button>
         </div>
+      {/if}
+
+      {#if !editing && !q}
+        <ShortcutPatterns items={livePats} loading={patsLoading} onshortcut={fromPattern} max={CARDS} />
       {/if}
 
       {#if !editing && !q && recent.length}
@@ -672,9 +779,13 @@
   {/if}
 </Page>
 
+<ShortcutActivity />
+
 <ShortcutEditor bind:open={editorOpen} shortcut={editingShortcut} {seed} onsaved={saved} ondeleted={(s) => removeLocal(s.id)} />
 
 <ShortcutShare bind:open={shareOpen} shortcut={shareOf} mode={shareMode} />
+
+<ShortcutAsk bind:open={askOpen} shortcut={askOf} {specs} onrun={(inputs) => askOf && void run(askOf, !!askOf.dangerous, inputs)} />
 
 <RunDetail bind:open={runOpen} name={runOf?.s.name ?? ''} result={runOf?.res ?? null} steps={runOf?.s.actions} {specs} onrunagain={() => runOf && tap(runOf.s)} />
 
@@ -755,26 +866,64 @@
     background: var(--fill-2);
   }
 
+  /* one-time popover on the first protected tile, pointing at its shield */
+  .cell {
+    position: relative;
+  }
+  .cell.tipped {
+    z-index: 6;
+  }
   .tip {
+    position: absolute;
+    top: calc(100% + 10px);
+    left: 0;
     display: flex;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 14px;
-    padding: 10px 6px 10px 14px;
+    gap: 10px;
+    width: min(300px, calc(100vw - 32px));
+    padding: 10px 4px 10px 12px;
+    border-radius: 16px;
+    background: var(--surface-2, var(--surface));
+    box-shadow:
+      0 0 0 0.5px var(--separator),
+      0 14px 34px -10px rgb(0 0 0 / 0.42);
+  }
+  :global([data-theme='light']) .tip {
+    background: var(--surface);
+  }
+  .tip:global([data-side='right']) {
+    left: auto;
+    right: 0;
+  }
+  .arrow {
+    position: absolute;
+    top: -6px;
+    left: 20px;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+    background: inherit;
+    box-shadow: -0.5px -0.5px 0 0 var(--separator);
+    transform: rotate(45deg);
+  }
+  /* right-hand tiles: the bubble hangs left, the arrow still points at the shield (bottom-left of the tile) */
+  .tip:global([data-side='right']) .arrow {
+    left: auto;
+    right: calc(var(--tile-w, 100%) - 32px);
   }
   .tip p {
     flex: 1;
     margin: 0;
     font-size: 14px;
     line-height: 1.35;
-    color: var(--label-2);
+    color: var(--label);
   }
   .tip-ic {
     flex: none;
     display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 9px;
     background: color-mix(in oklab, var(--warn) 18%, transparent);
     color: var(--warn);
@@ -806,7 +955,7 @@
   .cell {
     min-width: 0;
   }
-  .cell > :global(*) {
+  .cell > :global(:not(.tip)) {
     height: 100%;
   }
   .sh {
@@ -848,26 +997,27 @@
     height: 44px;
     color: inherit;
   }
+  /* the circle's colour never changes; pressing only scales it and raises its opacity */
   .jig :global(.more)::before {
     content: '';
     position: absolute;
     inset: 8px;
     border-radius: 50%;
-    background: rgb(255 255 255 / 0.2);
+    background: rgb(255 255 255 / 0.34);
+    opacity: 0.6;
     transition:
       transform 0.16s var(--ease-out),
       opacity 0.16s;
   }
   .jig :global(.tile.ink .more)::before {
-    background: rgb(0 0 0 / 0.1);
+    background: rgb(0 0 0 / 0.18);
   }
   .jig :global(.more[data-pressed])::before {
     transform: scale(1.18);
-    opacity: 1.6;
-    background: rgb(255 255 255 / 0.34);
+    opacity: 1;
   }
-  .jig :global(.tile.ink .more[data-pressed])::before {
-    background: rgb(0 0 0 / 0.2);
+  :global([data-motion='reduce']) .jig :global(.more)::before {
+    transition: none;
   }
   .jig :global(.more svg) {
     position: relative;
@@ -896,6 +1046,7 @@
     color: #fff;
   }
 
+  /* selection check: a white disc + accent tick fade/scale in (opacity and transform only) */
   .check {
     position: absolute;
     top: 10px;
@@ -906,18 +1057,52 @@
     height: 24px;
     border-radius: 50%;
     border: 2px solid rgb(255 255 255 / 0.85);
-    color: transparent;
-    transition:
-      background-color 0.15s,
-      color 0.15s;
-  }
-  .check.on {
-    border-color: #fff;
-    background: #fff;
     color: var(--accent);
+  }
+  .check::before {
+    content: '';
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    background: #fff;
+  }
+  .check::before,
+  .check :global(svg) {
+    opacity: 0;
+    transform: scale(0.6);
+    transition:
+      opacity 0.15s,
+      transform 0.22s var(--ease-out);
+  }
+  .check :global(svg) {
+    position: relative;
+  }
+  .check.on::before,
+  .check.on :global(svg) {
+    opacity: 1;
+    transform: none;
   }
   :global(.tile.ink) .check {
     border-color: rgb(0 0 0 / 0.5);
+  }
+  :global([data-motion='reduce']) .check::before,
+  :global([data-motion='reduce']) .check :global(svg) {
+    transition: none;
+  }
+
+  /* first visit this session: tiles settle in (0.97 → 1 + fade), 20 ms apart; never on revisits */
+  .grid.enter .cell {
+    animation: cell-in 0.34s var(--ease-out) backwards;
+    animation-delay: calc(var(--i, 0) * 20ms);
+  }
+  @keyframes cell-in {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+  }
+  :global([data-motion='reduce']) .grid.enter .cell {
+    animation: none;
   }
 
   /* jiggle: ±1.5°, linear, each tile on its own phase and period */
@@ -941,6 +1126,7 @@
 
   /* add tile */
   .grid :global(.add) {
+    width: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;

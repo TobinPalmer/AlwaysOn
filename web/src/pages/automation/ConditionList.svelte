@@ -1,24 +1,43 @@
 <!--
-  "Only If" section: optional conditions that must all be true when the trigger fires.
+  "Only If" section: optional conditions checked when the trigger fires, matched All or Any.
+  Rows are keyed by a stable per-object id (not the index) so removing one never re-binds another's editor.
+  Inline editors use Segmented / Slider / Stepper / EditorDays instead of raw selects and number inputs.
 -->
 <script lang="ts">
   import { slide } from 'svelte/transition';
-  import type { AutomationCondition } from '$lib/types/extras';
+  import type { AutomationCondition, CompareOp, Weekday } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
+  import Slider from '$lib/ui/Slider.svelte';
+  import Stepper from '$lib/ui/Stepper.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { toast } from '$lib/core/toast.svelte';
   import FormSheet from './FormSheet.svelte';
-  import { CONDITION_PRESETS, PATH, conditionText } from './triggers';
+  import EditorDays from './EditorDays.svelte';
+  import { dur } from './editor-motion';
+  import { CONDITION_PRESETS, PATH, conditionText, hm } from './triggers';
 
   interface Props {
     conditions: AutomationCondition[];
+    /** how the conditions combine (agent today: all) */
+    match?: 'all' | 'any';
   }
-  let { conditions = $bindable() }: Props = $props();
+  let { conditions = $bindable(), match = $bindable('all') }: Props = $props();
 
   let adding = $state(false);
+
+  // ---- stable ids per condition object
+  const ids = new WeakMap<object, number>();
+  let nextId = 1;
+  const keyOf = (c: AutomationCondition) => {
+    let k = ids.get(c);
+    if (k === undefined) ids.set(c, (k = nextId++));
+    return k;
+  };
 
   function iconFor(c: AutomationCondition): IconName {
     if (c.type === 'time') return 'clock';
@@ -27,6 +46,10 @@
     if (c.path === PATH.battery) return 'gauge';
     if (c.path === PATH.vpn) return 'vpn';
     if (c.path === PATH.windows) return 'apps';
+    if (c.path === PATH.idle) return c.op.startsWith('<') ? 'user' : 'moon';
+    if (c.path === PATH.perf) return 'gauge';
+    if (c.path === PATH.hold) return 'gamepad';
+    if (c.path === PATH.online || c.path === PATH.ssid) return 'wifi';
     return 'sliders';
   }
 
@@ -35,48 +58,176 @@
     conditions = [...conditions, make()];
     adding = false;
   }
-  function remove(i: number) {
+  function remove(c: AutomationCondition) {
     haptic('light');
-    conditions = conditions.filter((_, j) => j !== i);
+    const at = conditions.indexOf(c);
+    conditions = conditions.filter((x) => x !== c);
+    toast.undo(`Removed “${conditionText(c)}”`, () => {
+      const next = [...conditions];
+      next.splice(Math.min(at, next.length), 0, c);
+      conditions = next;
+    }, { icon: 'minus' });
   }
-  function patch(i: number, p: Partial<AutomationCondition>) {
-    conditions = conditions.map((c, j) => (j === i ? ({ ...c, ...p } as AutomationCondition) : c));
+  function patch(c: AutomationCondition, p: Record<string, unknown>) {
+    const n = { ...c, ...p } as AutomationCondition;
+    ids.set(n, keyOf(c));
+    conditions = conditions.map((x) => (x === c ? n : x));
   }
-  const MINER_STATES = ['mining', 'stopped', 'paused', 'error'];
+
+  const MINER_STATES = [
+    { value: 'mining', label: 'Mining' },
+    { value: 'stopped', label: 'Stopped' },
+    { value: 'paused', label: 'Paused' },
+    { value: 'error', label: 'Error' },
+  ];
+  const PERF = [
+    { value: 'silent', label: 'Silent' },
+    { value: 'balanced', label: 'Balanced' },
+    { value: 'turbo', label: 'Turbo' },
+  ];
+  const IS = [
+    { value: '==', label: 'Is' },
+    { value: '!=', label: 'Is not' },
+  ];
+
+  /** quick one-tap starters shown while the list is empty */
+  const QUICK = ['work-hours', 'plugged', 'here'].map((id) => CONDITION_PRESETS.find((p) => p.id === id)!).filter(Boolean);
+  const SECTIONS = [...new Set(CONDITION_PRESETS.map((p) => p.section))];
+
+  const footer = $derived(
+    !conditions.length
+      ? 'Optional. Add a condition to narrow when it runs.'
+      : conditions.length === 1
+        ? 'This must be true when it triggers.'
+        : match === 'any'
+          ? 'Runs if at least one of these is true when it triggers.'
+          : 'Runs only if all of these are true when it triggers.',
+  );
 </script>
 
-<ListGroup header="Only If" footer={conditions.length ? 'All of these must be true when it triggers.' : 'Optional. Add a condition to narrow when it runs.'}>
-  {#each conditions as c, i (i)}
-    <div class="cond" transition:slide={{ duration: 200 }}>
+<ListGroup header="Only If" {footer}>
+  {#if conditions.length > 1}
+    <div class="match" transition:slide={{ duration: dur(180) }}>
+      <span class="ml">Match</span>
+      <Segmented
+        size="sm"
+        label="Match"
+        value={match}
+        onchange={(v) => {
+          haptic('select');
+          match = v;
+        }}
+        options={[
+          { value: 'all', label: 'All' },
+          { value: 'any', label: 'Any' },
+        ]}
+      />
+    </div>
+  {/if}
+  {#each conditions as c (keyOf(c))}
+    <div class="cond" transition:slide={{ duration: dur(200) }}>
       <div class="ch">
         <span class="chip"><Icon name={iconFor(c)} size={16} stroke={2.1} /></span>
         <span class="ct">{conditionText(c)}</span>
-        <button class="rm" aria-label="Remove condition: {conditionText(c)}" onclick={() => remove(i)}><span><Icon name="minus" size={12} stroke={3} /></span></button>
+        <button type="button" class="rm" aria-label="Remove condition: {conditionText(c)}" onclick={() => remove(c)}><span><Icon name="minus" size={12} stroke={3} /></span></button>
       </div>
       {#if c.type === 'time'}
         <div class="edit">
-          <label><span>From</span><input class="field num" type="time" value={c.from} onchange={(e) => e.currentTarget.value && patch(i, { from: e.currentTarget.value })} /></label>
-          <label><span>To</span><input class="field num" type="time" value={c.to} onchange={(e) => e.currentTarget.value && patch(i, { to: e.currentTarget.value })} /></label>
+          <div class="times">
+            <label><span>From</span><input class="field num" type="time" value={c.from} onchange={(e) => e.currentTarget.value && patch(c, { from: e.currentTarget.value })} /></label>
+            <label><span>To</span><input class="field num" type="time" value={c.to} onchange={(e) => e.currentTarget.value && patch(c, { to: e.currentTarget.value })} /></label>
+          </div>
+          <EditorDays size="sm" label="On these days" days={c.weekdays} onchange={(d: Weekday[]) => patch(c, { weekdays: d.length ? d : undefined })} />
+        </div>
+      {:else if c.type === 'power'}
+        <div class="edit">
+          <Segmented
+            size="sm"
+            label="Power source"
+            value={c.on}
+            onchange={(v) => patch(c, { on: v })}
+            options={[
+              { value: 'plugged', label: 'On AC power' },
+              { value: 'battery', label: 'On battery' },
+            ]}
+          />
         </div>
       {:else if c.type === 'metric' && c.path === PATH.battery}
         <div class="edit">
-          <label>
-            <span>{c.op.startsWith('<') ? 'Below' : 'Above'}</span>
-            <span class="unit"><input class="field num" type="number" inputmode="numeric" min="1" max="100" value={Number(c.value)} onchange={(e) => patch(i, { value: Math.max(1, Math.min(100, Number(e.currentTarget.value) || 50)) })} />%</span>
-          </label>
+          <Segmented
+            size="sm"
+            label="Battery comparison"
+            value={c.op.startsWith('<') ? 'below' : 'above'}
+            onchange={(v) => patch(c, { op: (v === 'below' ? '<' : '>') as CompareOp })}
+            options={[
+              { value: 'above', label: 'Above' },
+              { value: 'below', label: 'Below' },
+            ]}
+          />
+          <Slider
+            label="Battery level"
+            icon="battery"
+            tone="accent"
+            showValue
+            step={0.05}
+            value={Number(c.value) / 100}
+            format={(v) => `${Math.round(v * 100)}%`}
+            onchange={(v) => patch(c, { value: Math.max(5, Math.min(100, Math.round(v * 100))) })}
+          />
         </div>
       {:else if c.type === 'metric' && c.path === PATH.miner}
         <div class="edit">
-          <label>
-            <span>Miner state</span>
-            <select class="field" value={String(c.value)} onchange={(e) => patch(i, { value: e.currentTarget.value })}>
-              {#each MINER_STATES as s (s)}<option value={s}>{s[0].toUpperCase() + s.slice(1)}</option>{/each}
-            </select>
+          <Segmented size="sm" label="Miner" value={c.op === '!=' ? '!=' : '=='} onchange={(v) => patch(c, { op: v as CompareOp })} options={IS} />
+          <Segmented size="sm" label="Miner state" value={String(c.value)} onchange={(v) => patch(c, { value: v })} options={MINER_STATES} />
+        </div>
+      {:else if c.type === 'metric' && c.path === PATH.perf}
+        <div class="edit">
+          <Segmented size="sm" label="Performance mode" value={c.op === '!=' ? '!=' : '=='} onchange={(v) => patch(c, { op: v as CompareOp })} options={IS} />
+          <Segmented size="sm" label="Mode" value={String(c.value)} onchange={(v) => patch(c, { value: v })} options={PERF} />
+        </div>
+      {:else if c.type === 'metric' && c.path === PATH.idle}
+        <div class="edit row">
+          <span class="el">{c.op.startsWith('<') ? 'Used within' : 'Idle for at least'}</span>
+          <Stepper size="sm" label="Minutes" min={1} max={240} step={c.op.startsWith('<') ? 1 : 5} value={Math.max(1, Math.round(Number(c.value) / 60))} format={(v) => `${v} min`} onchange={(v) => patch(c, { value: v * 60 })} />
+        </div>
+      {:else if c.type === 'metric' && (c.path === PATH.vpn || c.path === PATH.online)}
+        <div class="edit">
+          <Segmented
+            size="sm"
+            label={c.path === PATH.vpn ? 'VPN' : 'Internet'}
+            value={c.value === false || c.value === 'false' ? 'off' : 'on'}
+            onchange={(v) => patch(c, { op: '==', value: v === 'on' })}
+            options={c.path === PATH.vpn
+              ? [
+                  { value: 'on', label: 'Connected' },
+                  { value: 'off', label: 'Off' },
+                ]
+              : [
+                  { value: 'on', label: 'Up' },
+                  { value: 'off', label: 'Down' },
+                ]}
+          />
+        </div>
+      {:else if c.type === 'metric' && (c.path === PATH.windows || c.path === PATH.ssid)}
+        <div class="edit">
+          <label class="wide">
+            <span>{c.path === PATH.windows ? 'App or window title contains' : 'Wi-Fi network'}</span>
+            <input class="field" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value={String(c.value ?? '')} onchange={(e) => patch(c, { value: e.currentTarget.value.trim() })} />
           </label>
         </div>
       {/if}
     </div>
   {/each}
+  {#if !conditions.length}
+    <div class="quick" aria-label="Common conditions">
+      {#each QUICK as q (q.id)}
+        <button type="button" class="qc" onclick={() => add(q.make)}>
+          <Icon name={q.icon} size={14} stroke={2.2} />
+          {q.id === 'work-hours' ? `Only ${hm('09:00').replace(':00', '')}–${hm('17:00').replace(':00', '')}, weekdays` : q.title}
+        </button>
+      {/each}
+    </div>
+  {/if}
   <Pressable class="cond-add" feedback="highlight" haptic="light" onclick={() => (adding = true)}>
     <span class="plus"><Icon name="plus" size={14} stroke={2.6} /></span>
     <span>Add Condition</span>
@@ -84,14 +235,31 @@
 </ListGroup>
 
 <FormSheet bind:open={adding} title="Add Condition" noDone detents={['medium', 'large']}>
-  <ListGroup>
-    {#each CONDITION_PRESETS as p (p.id)}
-      <ListRow icon={p.icon} iconTint="neutral" title={p.title} haptic={false} onclick={() => add(p.make)} chevron={false} />
-    {/each}
-  </ListGroup>
+  {#each SECTIONS as s (s)}
+    <ListGroup header={s}>
+      {#each CONDITION_PRESETS.filter((p) => p.section === s) as p (p.id)}
+        <ListRow icon={p.icon} iconTint={p.tint} title={p.title} haptic={false} onclick={() => add(p.make)} chevron={false} />
+      {/each}
+    </ListGroup>
+  {/each}
 </FormSheet>
 
 <style>
+  .match {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .match :global(> :last-child) {
+    flex: 0 1 180px;
+  }
+  .ml {
+    font-size: var(--fs-body);
+  }
   .cond {
     border-bottom: 0.5px solid var(--separator);
     padding: 0 var(--sp-2) 0 var(--sp-4);
@@ -144,23 +312,31 @@
   }
   .edit {
     display: flex;
+    flex-direction: column;
     gap: var(--sp-3);
     padding: 0 var(--sp-2) var(--sp-3) 40px;
   }
-  .edit label {
+  .edit.row {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .el {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .times {
+    display: flex;
+    gap: var(--sp-3);
+  }
+  .times label,
+  .wide {
     flex: 1;
     display: flex;
     flex-direction: column;
     gap: 4px;
     font-size: var(--fs-footnote);
     color: var(--label-3);
-  }
-  .unit {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--label-2);
-    font-size: var(--fs-subhead);
   }
   .field {
     font: inherit;
@@ -169,18 +345,50 @@
     background: var(--fill-3);
     border: 0;
     border-radius: var(--r-sm);
-    min-height: 40px;
+    min-height: 44px;
     padding: 0 var(--sp-3);
     outline: none;
     width: 100%;
     box-sizing: border-box;
     font-variant-numeric: tabular-nums;
   }
-  .unit .field {
-    width: 88px;
-  }
   .field:focus-visible {
     box-shadow: 0 0 0 2px var(--accent);
+  }
+  .quick {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    padding: var(--sp-3) var(--sp-4);
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .qc {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 var(--sp-3);
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    cursor: pointer;
+    position: relative;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .qc::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .qc:active {
+    transform: scale(0.96);
+  }
+  .qc :global(svg) {
+    color: var(--label-3);
   }
   :global(.cond-add) {
     display: flex !important;
@@ -202,5 +410,9 @@
   }
   :global([data-theme='dark']) .plus {
     color: oklch(0.16 0.01 260);
+  }
+  :global([data-motion='reduce']) .qc,
+  :global([data-motion='reduce']) .rm span {
+    transition: none;
   }
 </style>

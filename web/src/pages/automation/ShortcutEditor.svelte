@@ -1,21 +1,40 @@
 <!--
-  Shortcut editor sheet: live tile preview, name, colour (restricted palette), icon grid and the
-  action blocks. New / Edit / seeded from an AI draft.
+  Shortcut editor sheet. Order: (new: AI "Describe it" composer) · live tile preview · name, icon row (opens the
+  searchable ShortcutIconSheet) and colour swatches · ACTIONS (+ starter chips on new shortcuts, + AI Suggest
+  Actions) · Ask Each Time · Test Run with per-step progress · Add to Home Screen / Copy Link / Run on a
+  Schedule · Delete (confirmed by an action sheet, undo toast after).
+  Until the user picks an icon or colour, both follow the name as it's typed (catalog.ts lookFromName).
 -->
 <script lang="ts">
+  import { fade } from 'svelte/transition';
   import type { ActionSpec } from '$lib/types/core';
-  import type { ActionStep, Shortcut, ShortcutInput } from '$lib/types/extras';
+  import type { ActionStep, RunResult, Shortcut, ShortcutInput } from '$lib/types/extras';
+  import type { IconName } from '$lib/ui/icons';
   import Icon from '$lib/ui/Icon.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
-  import { api } from '$lib/core/api';
+  import { api, ApiError } from '$lib/core/api';
   import { listActions } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
+  import { caps } from '$lib/core/session.svelte';
+  import { settings } from '$lib/core/settings.svelte';
+  import { nav } from '$lib/router/router.svelte';
   import FormSheet from './FormSheet.svelte';
   import StepList from './StepList.svelte';
-  import { PALETTE, TILE_ICONS, isDangerous, swatchFor, tileIcon } from './catalog';
+  import AiComposer from './AiComposer.svelte';
+  import EditorActionSheet from './EditorActionSheet.svelte';
+  import EditorRun from './EditorRun.svelte';
+  import { EditorRunState } from './editor-run.svelte';
+  import { friendlyError } from './editor-checks';
+  import { streamRun, testSteps } from './run';
+  import { copyText, runLink, runningLabel } from './shortcutRun';
+  import ShortcutTile from './ShortcutTile.svelte';
+  import ShortcutShare from './ShortcutShare.svelte';
+  import ShortcutIconSheet from './ShortcutIconSheet.svelte';
+  import ShortcutEditorSuggest from './ShortcutEditorSuggest.svelte';
+  import ShortcutEditorAsk from './ShortcutEditorAsk.svelte';
+  import { PALETTE, iconLabel, isDangerous, lookFromName, starterSteps, swatchFor, tileIcon, type AskStep, type StepIdea } from './catalog';
 
   interface Props {
     open?: boolean;
@@ -26,13 +45,25 @@
   }
   let { open = $bindable(false), shortcut = null, seed = null, onsaved, ondeleted }: Props = $props();
 
-  type Draft = { name: string; icon: string; color: string; actions: ActionStep[] };
-  let draft = $state<Draft>({ name: '', icon: 'bolt', color: PALETTE[0].hex, actions: [] });
-  let initial = '';
+  const DEFAULT_ICON: IconName = 'bolt';
+  type Draft = { name: string; icon: IconName; color: string; actions: AskStep[] };
+  let draft = $state<Draft>({ name: '', icon: DEFAULT_ICON, color: PALETTE[0].hex, actions: [] });
+  let initial = $state('');
   let saving = $state(false);
   let specs = $state<ActionSpec[]>([]);
   let specsError = $state(false);
   let nameEl = $state<HTMLInputElement>();
+  /** the user (or a saved shortcut / AI draft) chose the look: stop following the name */
+  let lookChosen = $state(false);
+  let iconSheet = $state(false);
+  let confirmDelete = $state(false);
+  let confirmRun = $state(false);
+  let shareOpen = $state(false);
+  let swatchEls: HTMLButtonElement[] = $state([]);
+
+  const aiOn = $derived(!caps.known || caps.has('ai'));
+  const dur = (ms: number) => (settings.reducedMotion ? 0 : ms);
+  const run = new EditorRunState();
 
   function loadSpecs(force = false) {
     specsError = false;
@@ -47,28 +78,83 @@
       const src = shortcut ?? seed;
       draft = {
         name: src?.name ?? '',
-        icon: tileIcon(src?.icon ?? 'bolt'),
+        icon: src?.icon ? tileIcon(src.icon) : DEFAULT_ICON,
         color: swatchFor(src?.color ?? PALETTE[0].hex).hex,
-        actions: structuredClone($state.snapshot(src?.actions ?? []) as ActionStep[]),
+        actions: structuredClone($state.snapshot(src?.actions ?? []) as AskStep[]),
       };
+      lookChosen = !!(shortcut || seed?.icon || seed?.color);
       initial = JSON.stringify(draft);
+      run.clear();
+      tilePhase = null;
       loadSpecs();
-      if (!src) setTimeout(() => nameEl?.focus(), 450);
+      if (!src && !aiOn) setTimeout(() => nameEl?.focus(), 450);
     }
+    if (!open && wasOpen) run.abort();
     wasOpen = open;
+  });
+
+  // icon + colour follow the name until one is picked
+  const guess = $derived(lookChosen ? null : lookFromName(draft.name));
+  const autoLook = $derived(!lookChosen && !!guess);
+  $effect(() => {
+    if (lookChosen || !open) return;
+    const g = guess;
+    draft.icon = g?.icon ?? DEFAULT_ICON;
+    draft.color = g?.color ?? PALETTE[0].hex;
   });
 
   const sw = $derived(swatchFor(draft.color));
   const dirty = $derived(open && JSON.stringify(draft) !== initial);
-  const valid = $derived(!!draft.name.trim() && draft.actions.length > 0);
+  const named = $derived(!!draft.name.trim());
+  const valid = $derived(named && draft.actions.length > 0);
   const hasDanger = $derived(draft.actions.some((s) => isDangerous(s.action, specs)));
+  const invalidHint = $derived(!named && !draft.actions.length ? 'Name it and add an action to save' : !named ? 'Name it to save' : !draft.actions.length ? 'Add an action to save' : '');
+  const starters = $derived(!shortcut ? starterSteps(specs, draft.actions) : []);
 
-  async function save() {
+  function pickIcon(ic: IconName) {
+    draft.icon = ic;
+    lookChosen = true;
+  }
+  function pickColor(hex: string) {
+    haptic('select');
+    draft.color = hex;
+    lookChosen = true;
+  }
+  function swatchKey(e: KeyboardEvent, i: number) {
+    const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (!d) return;
+    e.preventDefault();
+    const n = (i + d + PALETTE.length) % PALETTE.length;
+    pickColor(PALETTE[n].hex);
+    swatchEls[n]?.focus();
+  }
+
+  function addStep(step: ActionStep) {
+    draft.actions = [...draft.actions, step];
+  }
+  function addStarter(i: StepIdea) {
+    haptic('select');
+    addStep(structuredClone($state.snapshot(i.step)) as ActionStep);
+  }
+
+  /** AI composer → prefill the form (never saves by itself). */
+  function prefill(input: { name: string; actions: ActionStep[] }, look: { icon: string; color: string }) {
+    draft = {
+      name: input.name ?? draft.name,
+      icon: look.icon ? tileIcon(look.icon) : draft.icon,
+      color: look.color ? swatchFor(look.color).hex : draft.color,
+      actions: structuredClone($state.snapshot(input.actions ?? []) as AskStep[]),
+    };
+    lookChosen = !!(look.icon || look.color);
+    haptic('success');
+  }
+
+  async function save(): Promise<Shortcut | null> {
     if (!valid) {
       haptic('warning');
-      toast.warning(!draft.name.trim() ? 'Give it a name first' : 'Add at least one action');
-      if (!draft.name.trim()) nameEl?.focus();
-      return;
+      toast.warning(!named ? 'Give it a name first' : 'Add at least one action');
+      if (!named) nameEl?.focus();
+      return null;
     }
     saving = true;
     const body: ShortcutInput = { ...$state.snapshot(draft), name: draft.name.trim() };
@@ -79,12 +165,92 @@
       initial = JSON.stringify(draft);
       open = false;
       onsaved?.(saved);
+      return saved;
     } catch (e) {
       haptic('error');
       toast.error(e);
+      return null;
     } finally {
       saving = false;
     }
+  }
+
+  // ---------------------------------------------------------------- test run (per-step progress on the tile + list)
+  let tilePhase = $state<'run' | 'ok' | 'fail' | null>(null);
+  let tileTimer: ReturnType<typeof setTimeout> | undefined;
+  const tileProgress = $derived(tilePhase === 'ok' ? 1 : run.steps.length ? Math.max(0.06, run.results.filter(Boolean).length / run.steps.length) : 0);
+  const tileMeta = $derived(tilePhase === 'run' ? runningLabel(run.steps[Math.max(0, run.current)], specs) : tilePhase === 'ok' ? 'Done' : tilePhase === 'fail' ? 'Didn’t finish' : undefined);
+  const askedCount = $derived(draft.actions.reduce((n, s) => n + (s.ask?.length ?? 0), 0));
+
+  function testRun() {
+    if (!draft.actions.length || run.running) return;
+    if (hasDanger) {
+      haptic('warning');
+      confirmRun = true;
+      return;
+    }
+    void startRun(false);
+  }
+
+  async function startRun(confirm: boolean) {
+    haptic('medium');
+    clearTimeout(tileTimer);
+    const steps = $state.snapshot(draft.actions) as ActionStep[];
+    run.start('test', steps);
+    tilePhase = 'run';
+    try {
+      if (shortcut && !dirty) {
+        // the saved shortcut, exactly as the tile runs it (streams per-step progress)
+        const res = await streamRun(`/shortcuts/${encodeURIComponent(shortcut.id)}/run`, confirm ? { confirm: true } : {}, (e) => {
+          run.on(e);
+          if (e.type === 'step' && e.step.ok && e.index + 1 < steps.length) haptic('tick');
+        }, run.signal);
+        if (!res && run.running) run.finish({ ok: true, ts: Date.now(), duration_ms: Date.now() - run.started, reason: 'manual', steps: steps.map((s) => ({ action: s.action, ok: true })) } satisfies RunResult);
+      } else {
+        // an unsaved draft: each step through POST /actions/{id}
+        await testSteps(steps, (e) => {
+          run.on(e);
+          if (e.type === 'step' && e.step.ok && e.index + 1 < steps.length) haptic('tick');
+        }, run.signal);
+      }
+      const ok = !!run.result?.ok;
+      tilePhase = ok ? 'ok' : 'fail';
+      haptic(ok ? 'success' : 'error');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'aborted') return;
+      run.fail(friendlyError(e instanceof Error ? e.message : String(e)));
+      tilePhase = 'fail';
+      haptic('error');
+    }
+    tileTimer = setTimeout(() => (tilePhase = null), 1800);
+  }
+
+  // ---------------------------------------------------------------- share / schedule / delete
+  async function copyLink() {
+    if (!shortcut) return;
+    if (await copyText(runLink(shortcut.id))) {
+      haptic('success');
+      toast.success('Link copied', { icon: 'link', detail: 'Opening it runs this shortcut.' });
+    } else {
+      haptic('error');
+      toast.warning('Couldn’t copy the link');
+    }
+  }
+
+  async function schedule() {
+    if (!shortcut) return;
+    let id = shortcut.id;
+    if (dirty) {
+      const s = await save();
+      if (!s) return;
+      id = s.id;
+    } else open = false;
+    nav.push('automations', { new: '1', shortcut: id });
+  }
+
+  function askDelete() {
+    haptic('warning');
+    confirmDelete = true;
   }
 
   async function remove() {
@@ -103,95 +269,161 @@
       toast.error(e);
     }
   }
+
+  const previewName = $derived(draft.name.trim() || 'New Shortcut');
 </script>
 
 <FormSheet bind:open title={shortcut ? 'Edit Shortcut' : 'New Shortcut'} doneLabel={shortcut ? 'Save' : 'Add'} busy={saving} {dirty} ondone={save} doneDisabled={!valid}>
+  {#if !shortcut && !seed && aiOn}
+    <div class="compose">
+      <AiComposer variant="inline" mode="shortcut" onedit={(input, look) => prefill(input, look)} />
+    </div>
+  {/if}
+
   <div class="hero">
-    <div class="tile" class:ink={sw.key === 'amber'} style="--sw: {sw.hex}" aria-hidden="true">
-      <Icon name={tileIcon(draft.icon)} size={26} stroke={2} />
-      <span class="tn">{draft.name.trim() || 'Shortcut'}</span>
+    <div class="stack">
+      {#key sw.key}
+        <div class="layer" in:fade={{ duration: dur(260) }} out:fade={{ duration: dur(260) }}>
+          <ShortcutTile
+            size="preview"
+            name={previewName}
+            placeholder={!named}
+            icon={draft.icon}
+            color={sw.hex}
+            count={draft.actions.length}
+            dangerous={hasDanger}
+            phase={tilePhase}
+            progress={tileProgress}
+            meta={tileMeta}
+          />
+        </div>
+      {/key}
     </div>
   </div>
 
-  <ListGroup>
+  <ListGroup footer={autoLook ? 'Icon and colour follow the name until you pick one.' : undefined}>
     <label class="name">
       <span class="sr-only">Name</span>
       <input bind:this={nameEl} bind:value={draft.name} type="text" placeholder="Name" maxlength="40" enterkeyhint="done" autocomplete="off" />
     </label>
-  </ListGroup>
-
-  <ListGroup header="Color">
-    <div class="swatches" role="radiogroup" aria-label="Color">
-      {#each PALETTE as p (p.key)}
-        <Pressable
-          class="swb"
-          role="option"
-          selected={sw.key === p.key}
-          label={p.name}
-          haptic="select"
-          onclick={() => (draft.color = p.hex)}
-        >
-          <span class="dot" class:on={sw.key === p.key} style="--sw: {p.hex}"></span>
-        </Pressable>
-      {/each}
-    </div>
-  </ListGroup>
-
-  <ListGroup header="Icon">
-    <div class="icons" role="listbox" aria-label="Icon">
-      {#each TILE_ICONS as ic (ic)}
-        {@const on = tileIcon(draft.icon) === ic}
-        <Pressable class="icb {on ? 'on' : ''} {on && sw.key === 'amber' ? 'ink' : ''}" style="--sw: {sw.hex}" role="option" selected={on} label={ic} haptic="select" onclick={() => (draft.icon = ic)}>
-          <Icon name={ic} size={20} stroke={2} />
-        </Pressable>
-      {/each}
+    <ListRow title="Icon" value={iconLabel(draft.icon)} chevron onclick={() => (iconSheet = true)} haptic="light">
+      {#snippet leading()}
+        <span class="glyph" class:ink={sw.ink} style="--sw: {sw.hex}"><Icon name={draft.icon} size={17} stroke={2.1} /></span>
+      {/snippet}
+    </ListRow>
+    <div class="color">
+      <span class="cl">Colour</span>
+      <div class="swatches" role="radiogroup" aria-label="Colour">
+        {#each PALETTE as p, i (p.key)}
+          {@const on = sw.key === p.key}
+          <button
+            bind:this={swatchEls[i]}
+            type="button"
+            class="swb"
+            role="radio"
+            aria-checked={on}
+            aria-label={p.name}
+            tabindex={on ? 0 : -1}
+            onclick={() => pickColor(p.hex)}
+            onkeydown={(e) => swatchKey(e, i)}
+          >
+            <span class="dot" class:on style="--sw: {p.hex}"></span>
+          </button>
+        {/each}
+      </div>
     </div>
   </ListGroup>
 
   <section class="do">
-    <div class="gh"><h3 class="t-eyebrow">Actions</h3><span class="n">{draft.actions.length ? `Runs top to bottom` : ''}</span></div>
+    <div class="gh"><h3 class="t-eyebrow">Actions</h3><span class="n">{draft.actions.length > 1 ? 'Runs top to bottom' : ''}</span></div>
     <StepList bind:steps={draft.actions} {specs} {specsError} exclude={['shortcut.run']} dangerNote="Asks you to confirm before running" onretry={() => loadSpecs(true)} />
-    {#if hasDanger}
+    {#if starters.length}
+      <div class="starters" role="group" aria-label="Common actions">
+        {#each starters as s (s.step.action)}
+          <button type="button" class="starter" onclick={() => addStarter(s)} aria-label="Add {s.label}" out:fade={{ duration: dur(140) }}>
+            <Icon name={s.icon} size={15} stroke={2.1} />
+            <span>{s.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if invalidHint}
+      <p class="hint" transition:fade={{ duration: dur(150) }}>{invalidHint}</p>
+    {:else if hasDanger}
       <p class="fine"><Icon name="shield" size={14} stroke={2.2} /> This shortcut has protected steps, so you’ll hold to confirm each time you run it.</p>
     {/if}
   </section>
 
+  {#if aiOn}
+    <div class="suggest">
+      <ShortcutEditorSuggest name={draft.name} steps={draft.actions} {specs} onadd={addStep} />
+    </div>
+  {/if}
+
+  <ShortcutEditorAsk bind:steps={draft.actions} {specs} />
+
+  {#if draft.actions.length}
+    <ListGroup footer={run.kind ? undefined : shortcut && !dirty ? 'Runs the saved shortcut on your PC now.' : `Runs each step on your PC now${askedCount ? ', using the values set above' : ''}. Nothing is saved.`}>
+      <ListRow
+        title={run.running ? 'Running…' : run.kind ? 'Test Again' : 'Test Run'}
+        icon="play"
+        iconTint="good"
+        disabled={run.running}
+        onclick={testRun}
+        haptic={false}
+      />
+      {#if run.kind}
+        <div transition:fade={{ duration: dur(160) }}><EditorRun {run} {specs} /></div>
+      {/if}
+    </ListGroup>
+  {/if}
+
   {#if shortcut}
     <ListGroup>
-      <ListRow title="Delete Shortcut" destructive onclick={remove} chevron={false} haptic="warning" />
+      <ListRow title="Add to Home Screen" icon="plus" iconTint="accent" chevron onclick={() => (shareOpen = true)} />
+      <ListRow title="Copy Link" subtitle="Opening the link runs it" icon="link" iconTint="cool" chevron={false} onclick={copyLink} />
+      <ListRow title="Run on a Schedule…" subtitle="Make an automation that runs it" icon="clock" iconTint="warn" chevron onclick={schedule} />
+    </ListGroup>
+
+    <ListGroup>
+      <ListRow title="Delete Shortcut" destructive onclick={askDelete} chevron={false} haptic={false} />
     </ListGroup>
   {/if}
 </FormSheet>
 
+<ShortcutIconSheet bind:open={iconSheet} icon={draft.icon} color={draft.color} onpick={pickIcon} />
+
+{#if shortcut}
+  <ShortcutShare bind:open={shareOpen} {shortcut} mode="home" />
+{/if}
+
+<EditorActionSheet
+  bind:open={confirmDelete}
+  message={`“${shortcut?.name ?? 'This shortcut'}” will be removed from every paired device. You can undo right after.`}
+  actions={[{ label: 'Delete Shortcut', destructive: true, onclick: remove }]}
+/>
+
+<EditorActionSheet
+  bind:open={confirmRun}
+  title="Run protected steps?"
+  message="This test really runs every step on your PC, including the protected ones."
+  actions={[{ label: 'Run Test', destructive: true, onclick: () => void startRun(true) }]}
+/>
+
 <style>
+  .compose {
+    margin: 0 0 var(--sp-4);
+  }
   .hero {
     display: grid;
     place-items: center;
-    padding: 6px 0 22px;
+    padding: 4px 0 22px;
   }
-  .tile {
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    width: 150px;
-    height: 96px;
-    padding: 13px 14px 12px;
-    border-radius: 20px;
-    background: var(--sw);
-    color: #fff;
-    box-shadow: 0 8px 22px -10px color-mix(in oklab, var(--sw) 80%, transparent);
-    transition: background-color 0.25s ease;
+  .stack {
+    display: grid;
   }
-  .tile.ink {
-    color: #1d1503;
-  }
-  .tn {
-    font-size: 15px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .layer {
+    grid-area: 1 / 1;
   }
 
   .name {
@@ -211,57 +443,98 @@
   .name input::placeholder {
     color: var(--label-3);
   }
-
-  .swatches {
-    display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    padding: 8px 10px;
+  /* hairlines between the custom rows and the ListRow, inset to the text like iOS */
+  .name,
+  .color {
+    position: relative;
   }
-  .swatches :global(.swb) {
+  .color::before,
+  .name + :global(.lrow)::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 16px;
+    height: 0.5px;
+    background: var(--separator);
+    z-index: 1;
+  }
+  .name + :global(.lrow) {
+    position: relative;
+  }
+  .glyph {
+    width: 30px;
+    height: 30px;
     display: grid;
     place-items: center;
-    height: 44px;
+    border-radius: 8px;
+    background: var(--sw);
+    color: #fff;
+  }
+  .glyph.ink {
+    color: #1d1503;
+  }
+
+  .color {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 0 6px;
+  }
+  .cl {
+    padding: 0 16px;
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .swatches {
+    display: grid;
+    /* 8 cells, 48px tall × ~43px wide on a 393pt phone; the inset keeps the ring off the card edge */
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    padding: 0 6px;
+  }
+  .swb {
+    display: grid;
+    place-items: center;
+    height: 48px;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    background: none;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .swb:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: 12px;
   }
   .dot {
+    position: relative;
     width: 30px;
     height: 30px;
     border-radius: 50%;
     background: var(--sw);
-    box-shadow:
-      0 0 0 0 var(--surface),
-      0 0 0 0 var(--sw);
-    transition: box-shadow 0.18s ease;
+    transition: transform 0.18s var(--ease-out);
   }
-  .dot.on {
-    box-shadow:
-      0 0 0 3px var(--surface),
-      0 0 0 5px var(--sw);
+  .swb:active .dot {
+    transform: scale(0.88);
   }
-
-  .icons {
-    display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    gap: 4px;
-    padding: 10px;
-  }
-  .icons :global(.icb) {
-    display: grid;
-    place-items: center;
-    aspect-ratio: 1;
-    min-height: 36px;
-    border-radius: 10px;
-    color: var(--label-2);
-    background: var(--fill-3);
+  /* selection ring: opacity/scale only */
+  .dot::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+    border-radius: 50%;
+    border: 2px solid var(--sw);
+    opacity: 0;
+    transform: scale(0.85);
     transition:
-      background-color 0.15s,
-      color 0.15s;
+      opacity 0.18s var(--ease-out),
+      transform 0.18s var(--ease-out);
   }
-  .icons :global(.icb.on) {
-    background: var(--sw);
-    color: #fff;
-  }
-  .icons :global(.icb.on.ink) {
-    color: #1d1503;
+  .dot.on::after {
+    opacity: 1;
+    transform: none;
   }
 
   .do {
@@ -273,7 +546,48 @@
     justify-content: space-between;
     padding: 0 16px 7px;
   }
+  .gh h3 {
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
+  }
   .n {
+    font-size: 13px;
+    color: var(--label-3);
+  }
+  .starters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0 0;
+  }
+  .starter {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 13px 0 11px;
+    border: 0;
+    border-radius: 22px;
+    font: inherit;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    background: var(--surface);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 0.15s var(--ease-out);
+  }
+  .starter :global(svg) {
+    color: var(--accent);
+  }
+  .starter:active {
+    transform: scale(0.95);
+  }
+  .starter:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .hint {
+    margin: 10px 16px 0;
     font-size: 13px;
     color: var(--label-3);
   }
@@ -290,5 +604,8 @@
     flex: none;
     margin-top: 2px;
     color: var(--warn);
+  }
+  .suggest {
+    margin: 0 0 var(--sp-6);
   }
 </style>

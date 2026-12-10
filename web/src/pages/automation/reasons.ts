@@ -113,3 +113,27 @@ export function errorTitle(e: string | null | undefined): string {
 
 /** First failed step's error text of a run (or null). */
 export const firstError = (r: { steps: { ok: boolean; error?: string }[] } | null | undefined) => r?.steps.find((s) => !s.ok)?.error ?? null;
+
+/**
+ * What the metric looked like when a run fired. The agent's RunResult only has `reason`; newer agents
+ * may add `trigger_context {path, value, threshold, held_s}` (backend gap), which reads better:
+ *   'GPU was 88°C for 72 s' · detail 'Your limit is 85°C'
+ */
+export interface TriggerContext {
+  path?: string;
+  value?: number | string | boolean;
+  threshold?: number | string | boolean;
+  held_s?: number;
+}
+export function triggerContext(reason: string | null | undefined, ctx?: TriggerContext | null): { text: string; detail?: string } {
+  const exact = (s: number) => (s < 120 ? `${Math.round(s)} s` : dur(Math.round(s)));
+  if (ctx?.path && typeof ctx.value === 'number') {
+    const [subj, unit] = subject(ctx.path);
+    const v = `${Math.round(ctx.value * 10) / 10}${unit}`;
+    const text = `${subj} was ${v}${ctx.held_s ? ` for ${exact(ctx.held_s)}` : ''}`;
+    const detail = typeof ctx.threshold === 'number' ? `Your limit is ${ctx.threshold}${unit}` : undefined;
+    return { text, detail };
+  }
+  return { text: humanReason(reason) };
+}
+

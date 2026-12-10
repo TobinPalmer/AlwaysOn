@@ -436,6 +436,81 @@ export function usedTemplates(list: { template?: string }[] | null | undefined):
   return new Set((list ?? []).map((a) => (a.template ? (COVERS[a.template] ?? a.template) : '')).filter(Boolean));
 }
 
+/** Templates the user already has: by template id (aliases resolved) or by an automation with the same name. */
+export function adoptedTemplates(list: { template?: string; name: string }[] | null | undefined, cards: TemplateCard[]): Set<string> {
+  const used = usedTemplates(list);
+  const names = new Set((list ?? []).map((a) => a.name.trim().toLowerCase()));
+  return new Set(cards.filter((t) => used.has(t.id) || names.has(t.title.toLowerCase())).map((t) => t.id));
+}
+
+// ---------------------------------------------------------------- recommendations (hardware-aware)
+
+/** What we know about the PC, from GET /system/static + caps. */
+export interface Hardware {
+  /** short GPU name, e.g. "RTX 5080" */
+  gpu?: string;
+  /** "ROG Zephyrus G16" */
+  model?: string;
+  laptop: boolean;
+  miner: boolean;
+  vpn: boolean;
+  packages: boolean;
+}
+
+/** "NVIDIA GeForce RTX 5080 Laptop GPU" → "RTX 5080"; "AMD Radeon RX 7900 XTX" → "RX 7900 XTX". */
+export function shortGpu(name: string | null | undefined): string | undefined {
+  if (!name) return undefined;
+  const m = /\b(RTX|GTX|RX|Arc)\s*([A-Z]?\d{3,4}[A-Z]?)(\s*(?:Ti|XTX|XT|Super))?/i.exec(name);
+  if (m) return `${m[1].toUpperCase() === 'ARC' ? 'Arc' : m[1].toUpperCase()} ${m[2].toUpperCase()}${m[3] ? ` ${m[3].trim()}` : ''}`;
+  return name.replace(/\b(NVIDIA|GeForce|AMD|Radeon|Intel\(R\)|Laptop GPU|Graphics)\b/gi, '').replace(/\s+/g, ' ').trim() || undefined;
+}
+
+/** Why this template fits this PC (shown on the card), or null. Stronger reasons first via `rank`. */
+export function recommendation(t: TemplateCard, hw: Hardware | null | undefined): { why: string; rank: number } | null {
+  if (!hw) return null;
+  const gpu = hw.gpu;
+  switch (t.id) {
+    case 'gpu-hot':
+      return gpu ? { why: `Recommended for your ${gpu}`, rank: 0 } : null;
+    case 'pause-mining-gaming':
+      return hw.miner && gpu ? { why: `Frees your ${gpu} for games`, rank: 1 } : null;
+    case 'stream-turbo':
+      return hw.miner && gpu ? { why: `Gives OBS your whole ${gpu}`, rank: 3 } : null;
+    case 'mine-when-idle':
+    case 'miner-restart-drop':
+      return hw.miner ? { why: 'Because you mine on this PC', rank: 2 } : null;
+    case 'mine-overnight':
+      return hw.miner ? { why: 'Because you mine on this PC', rank: 4 } : null;
+    case 'pause-mining-on-battery':
+    case 'low-battery':
+    case 'dim-on-battery':
+      return hw.laptop ? { why: `Recommended for your ${hw.model ?? 'laptop'}`, rank: t.id === 'pause-mining-on-battery' && hw.miner ? 1 : 3 } : null;
+    case 'vpn-away':
+      return hw.vpn && hw.laptop ? { why: 'For when you take it on the go', rank: 5 } : null;
+    default:
+      return null;
+  }
+}
+
+/** Not-yet-adopted templates, recommended ones first (by rank), then the curated order. */
+export function rankTemplates(cards: TemplateCard[], adopted: Set<string>, hw: Hardware | null | undefined) {
+  return cards
+    .filter((t) => !adopted.has(t.id))
+    .map((t, i) => ({ t, i, rec: recommendation(t, hw) }))
+    .sort((a, b) => (a.rec ? a.rec.rank : 99) - (b.rec ? b.rec.rank : 99) || a.i - b.i)
+    .map(({ t, rec }) => ({ ...t, why: rec?.why }));
+}
+export type RankedTemplate = ReturnType<typeof rankTemplates>[number];
+
+/** Gallery search across title, blurb, the mini sentence and the category name. */
+export function matchesTemplate(t: TemplateCard, q: string): boolean {
+  const s = q.trim().toLowerCase();
+  if (!s) return true;
+  const cat = CATEGORIES.find((c) => c.id === t.category)?.title ?? '';
+  const hay = `${t.title} ${t.blurb} ${t.when(t.defaults)} ${t.then} ${cat}`.toLowerCase();
+  return s.split(/\s+/).every((w) => hay.includes(w));
+}
+
 // ---------------------------------------------------------------- looks
 
 /** Look by the first action's id — the most reliable signal of what an automation does. */
