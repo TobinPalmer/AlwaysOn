@@ -1,37 +1,67 @@
 <!--
-  Spotlight-style command bar (mounted once in App; open with overlays.openCommand()).
-  Type to jump to pages / run quick actions locally; press return to ask the assistant, which can
-  propose actions shown as chips. Dangerous actions need a hold to confirm.
+  Spotlight-style command bar (mounted once in App; open with overlays.openCommand(), pull down on a
+  tab root's large title, or long-press the tab bar).
+  Type to jump anywhere (fuzzy match over every page, deep links and quick actions; ↑/↓ + return);
+  return on the "Ask" row sends natural language to /ai/command, which runs safe actions and
+  proposes the rest as chips (dangerous ones need a hold). "Open in Assistant" continues in chat.
 -->
 <script lang="ts">
   import { tick } from 'svelte';
   import { overlays } from '$lib/core/overlays.svelte';
-  import { command, runProposed, type ProposedAction } from '$lib/core/ai';
+  import { command, type ProposedAction } from '$lib/core/ai';
   import { listActions, runAction } from '$lib/core/actions';
   import { caps } from '$lib/core/session.svelte';
   import { haptic } from '$lib/core/haptics';
   import { portal } from '$lib/core/motion';
   import { md } from '$lib/core/md';
-  import { ROUTES } from '$lib/router/routes';
+  import { rank, highlight } from '$lib/core/fuzzy';
+  import { ROUTES, GROUPS, type RouteDef } from '$lib/router/routes';
   import { nav } from '$lib/router/router.svelte';
   import type { ActionSpec } from '$lib/types/core';
+  import type { IconName } from './icons';
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
   import HoldButton from './HoldButton.svelte';
+  import ProposalChips from './ProposalChips.svelte';
 
   const RECENTS_KEY = 'ao.cmd-recents';
   const SUGGESTIONS = ["What's using my CPU?", 'Lock my PC', 'Pause the miner', 'Turn the volume down', 'Any updates pending?'];
 
+  /** deep links into pages (tab roots take params too) */
+  interface Jump {
+    title: string;
+    icon: IconName;
+    path: string;
+    params?: Record<string, string>;
+    keywords?: string;
+    cap?: string;
+  }
+  const JUMPS: Jump[] = [
+    { title: 'Choose Mining Coins', icon: 'coin', path: 'miner', params: { sheet: 'coins' }, keywords: 'coin pearl monero ergo switch', cap: 'miner' },
+    { title: 'Chat History', icon: 'history', path: 'assistant', params: { threads: '1' }, keywords: 'threads conversations' },
+    { title: 'Choose AI Model', icon: 'sparkle', path: 'assistant', params: { sheet: 'model' }, keywords: 'gemini claude model' },
+  ];
+
+  type Item =
+    | { kind: 'ask' }
+    | { kind: 'chat' }
+    | { kind: 'page'; r: RouteDef; hits: number[] }
+    | { kind: 'jump'; j: Jump; hits: number[] }
+    | { kind: 'action'; a: ActionSpec; hits: number[] };
+
   let q = $state('');
   let input = $state<HTMLInputElement>();
+  let list = $state<HTMLElement>();
   let specs = $state<ActionSpec[]>([]);
   let busy = $state(false);
   let reply = $state<string | null>(null);
   let proposed = $state<ProposedAction[]>([]);
-  let confirming = $state<ProposedAction | null>(null);
-  let doneIds = $state<Record<string, 'ok' | 'err' | 'run'>>({});
+  let chipState = $state<Record<string, 'ok' | 'err' | 'run'>>({});
+  let actState = $state<Record<string, 'ok' | 'err' | 'run'>>({});
+  let confirmAct = $state<ActionSpec | null>(null);
   let error = $state<string | null>(null);
   let recents = $state<string[]>(load());
+  let sel = $state(0);
   let ctrl: AbortController | null = null;
   let closing = $state(false);
 
@@ -51,11 +81,13 @@
       reply = null;
       proposed = [];
       error = null;
-      doneIds = {};
-      confirming = null;
+      chipState = {};
+      actState = {};
+      confirmAct = null;
+      sel = 0;
       tick().then(() => input?.focus());
       listActions()
-        .then((a) => (specs = a))
+        .then((a) => (specs = [...new Map(a.map((s) => [s.id, s])).values()]))
         .catch(() => {});
     }
   });
@@ -70,18 +102,40 @@
     }, 180);
   }
 
-  const norm = (s: string) => s.toLowerCase().normalize('NFKD');
-  const pages = $derived.by(() => {
-    const n = norm(q.trim());
+  const allowed = (cap?: string) => !cap || !caps.known || caps.has(cap);
+  const groupTitle = (g?: string) => GROUPS.find((x) => x.id === g)?.title;
+
+  const items = $derived.by((): Item[] => {
+    const n = q.trim();
     if (!n) return [];
-    return ROUTES.filter((r) => !r.public && (!r.cap || !caps.known || caps.has(r.cap)))
-      .filter((r) => norm(r.title).includes(n) || norm(r.summary ?? '').includes(n))
-      .slice(0, 4);
+    const pages = rank(
+      ROUTES.filter((r) => !r.public && r.path !== '404' && allowed(r.cap)),
+      n,
+      (r) => [r.title, r.summary, r.path.replace(/\//g, ' '), groupTitle(r.group)],
+      6,
+    );
+    const jumps = rank(JUMPS.filter((j) => allowed(j.cap)), n, (j) => [j.title, j.keywords], 2);
+    const acts = rank(
+      specs.filter((a) => !a.args || Object.keys(a.args).length === 0),
+      n,
+      (a) => [a.title, a.id.replace(/[._]/g, ' ')],
+      4,
+    );
+    // pages and deep links interleave by score; actions after
+    const navItems = [...pages.map((p) => ({ s: p.score, it: { kind: 'page', r: p.item, hits: p.hits } as Item })), ...jumps.map((j) => ({ s: j.score, it: { kind: 'jump', j: j.item, hits: j.hits } as Item }))]
+      .sort((a, b) => b.s - a.s)
+      .map((x) => x.it);
+    const strong = navItems.length > 0 && (pages[0]?.score ?? 0) >= 85;
+    const ask: Item[] = [{ kind: 'ask' }, { kind: 'chat' }];
+    const actItems = acts.map((a) => ({ kind: 'action', a: a.item, hits: a.hits }) as Item);
+    // a strong page match ("proc", "sett") goes first so return jumps straight there
+    return strong ? [...navItems, ...actItems, ...ask] : [...ask, ...navItems, ...actItems];
   });
-  const actions = $derived.by(() => {
-    const n = norm(q.trim());
-    if (!n) return [];
-    return specs.filter((a) => (!a.args || Object.keys(a.args).length === 0) && norm(a.title).includes(n)).slice(0, 4);
+
+  // keep the selection on the first row as the query changes
+  $effect(() => {
+    void q;
+    sel = 0;
   });
 
   async function submit(text = q) {
@@ -98,6 +152,7 @@
     busy = true;
     reply = null;
     proposed = [];
+    chipState = {};
     error = null;
     ctrl?.abort();
     ctrl = new AbortController();
@@ -106,8 +161,8 @@
       reply = r.reply ?? null;
       // already-executed safe actions show as completed chips ahead of the ones needing a tap
       proposed = [...r.ran.map((x) => ({ id: x.id, action: '', title: x.title ?? 'Done', proposal_id: x.id })), ...r.actions];
-      for (const ran of r.ran) doneIds[ran.id] = ran.ok ? 'ok' : 'err';
-      haptic(proposed.length ? 'light' : 'success');
+      for (const ran of r.ran) chipState[ran.id] = ran.ok ? 'ok' : 'err';
+      haptic(r.actions.length ? 'light' : 'success');
     } catch (e) {
       if (!ctrl.signal.aborted) error = (e as Error).message || 'The assistant is unavailable.';
     } finally {
@@ -115,69 +170,105 @@
     }
   }
 
-  async function run(a: ProposedAction | ActionSpec) {
-    if ((a as ProposedAction).dangerous && confirming?.id !== a.id) {
-      confirming = a as ProposedAction;
-      haptic('warning');
+  async function runSpec(a: ActionSpec, confirmed = false) {
+    if (a.dangerous && !confirmed) {
+      confirmAct = confirmAct?.id === a.id ? null : a;
+      haptic(confirmAct ? 'warning' : 'tick');
       return;
     }
-    doneIds[a.id] = 'run';
+    actState[a.id] = 'run';
     try {
-      if ('action' in a) await runProposed(a);
-      else await runAction(a.id, {}, { silent: true });
-      doneIds[a.id] = 'ok';
+      await runAction(a.id, {}, { silent: true });
+      actState[a.id] = 'ok';
+      confirmAct = null;
       haptic('success');
-      confirming = null;
     } catch (e) {
-      doneIds[a.id] = 'err';
+      actState[a.id] = 'err';
       haptic('error');
       error = (e as Error).message;
     }
   }
 
-  function go(path: string) {
+  function go(path: string, params?: Record<string, string>) {
+    haptic('tick');
     close();
-    setTimeout(() => nav.push(path), 120);
+    setTimeout(() => nav.push(path, params), 120);
+  }
+
+  function openChat(text = q) {
+    const t = text.trim();
+    if (!t) return;
+    go('assistant', { ask: t });
+  }
+
+  function activate(it: Item) {
+    if (it.kind === 'ask') void submit();
+    else if (it.kind === 'chat') openChat();
+    else if (it.kind === 'page') go(it.r.path);
+    else if (it.kind === 'jump') go(it.j.path, it.j.params);
+    else void runSpec(it.a);
   }
 
   function key(e: KeyboardEvent) {
-    if (e.key === 'Escape') close();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+      return;
+    }
+    if (!items.length || reply || busy) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      haptic('select');
+      tick().then(() => list?.querySelector<HTMLElement>('.row.sel')?.scrollIntoView({ block: 'nearest' }));
+    }
   }
+
+  function onSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    const it = items[sel];
+    if (it && !reply && !busy) activate(it);
+    else void submit();
+  }
+
+  const kindLabel = (it: Item) => (it.kind === 'page' ? (it.r.tab ? 'Tab' : (groupTitle(it.r.group) ?? 'Page')) : it.kind === 'jump' ? 'Go' : 'Action');
 </script>
+
+{#snippet hl(text: string, hits: number[])}
+  {#each highlight(text, hits) as run, i (i)}{#if run.on}<b>{run.t}</b>{:else}{run.t}{/if}{/each}
+{/snippet}
 
 {#if isOpen}
   <div class="cmd" class:closing use:portal role="dialog" aria-modal="true" aria-label="Command" tabindex="-1" onkeydown={key}>
     <button class="scrim" aria-label="Close" onclick={close}></button>
     <div class="panel">
-      <form
-        class="bar material"
-        onsubmit={(e) => {
-          e.preventDefault();
-          void submit();
-        }}
-      >
+      <form class="bar material" onsubmit={onSubmit}>
         <span class="lead">
           {#if busy}<Spinner size={18} />{:else}<Icon name="sparkle" size={20} stroke={2} />{/if}
         </span>
         <input
           bind:this={input}
           bind:value={q}
-          placeholder="Ask or search your PC"
+          placeholder="Ask, search or jump anywhere"
           enterkeyhint="go"
           autocomplete="off"
           autocapitalize="sentences"
           spellcheck="false"
           aria-label="Command"
+          role="combobox"
+          aria-expanded={items.length > 0}
+          aria-controls="cmd-results"
+          aria-activedescendant={items.length && !reply ? `cmd-opt-${sel}` : undefined}
         />
         {#if q}
-          <button type="button" class="clr" aria-label="Clear" onclick={() => { q = ''; reply = null; proposed = []; input?.focus(); }}>
+          <button type="button" class="clr" aria-label="Clear" onclick={() => { q = ''; reply = null; proposed = []; error = null; input?.focus(); }}>
             <Icon name="close" size={11} stroke={3} />
           </button>
         {/if}
       </form>
       <button class="cancel" onclick={close}>Cancel</button>
 
-      <div class="results">
+      <div class="results" id="cmd-results">
         {#if reply || proposed.length || error || busy}
           <section class="card material ai">
             {#if busy && !reply}
@@ -185,51 +276,66 @@
             {/if}
             {#if reply}<div class="reply">{@html md(reply)}</div>{/if}
             {#if error}<p class="err"><Icon name="warning" size={15} stroke={2.2} />{error}</p>{/if}
-            {#if proposed.length}
-              <div class="chips">
-                {#each proposed as a (a.id + JSON.stringify(a.args ?? {}))}
-                  {@const st = doneIds[a.id]}
-                  <button class="chip" class:danger={a.dangerous} class:ok={st === 'ok'} disabled={st === 'run' || st === 'ok'} onclick={() => run(a)}>
-                    {#if st === 'run'}<Spinner size={14} />{:else if st === 'ok'}<Icon name="check" size={15} stroke={2.6} />{:else if a.dangerous}<Icon
-                        name="warning"
-                        size={15}
-                        stroke={2.2}
-                      />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
-                    <span>{a.title}</span>
-                  </button>
-                {/each}
-              </div>
-              {#if confirming}
-                <div class="confirm">
-                  <HoldButton label="Hold to {confirming.title}" icon="warning" onconfirm={() => run(confirming!)} />
-                </div>
-              {/if}
+            <ProposalChips actions={proposed} bind:status={chipState} />
+            {#if reply && !busy}
+              <button class="more-chat" onclick={() => openChat()}>
+                <Icon name="assistant" size={15} stroke={2} /> Continue in Assistant
+              </button>
             {/if}
           </section>
         {/if}
 
-        {#if q.trim() && !reply && !busy}
-          <section class="card material list">
-            <button class="row" onclick={() => submit()}>
-              <span class="ric accent"><Icon name="sparkle" size={17} stroke={2} /></span>
-              <span class="rt">Ask “{q.trim()}”</span>
-              <Icon name="arrow-up-circle" size={20} stroke={1.8} />
-            </button>
-            {#each actions as a (a.id)}
-              <button class="row" onclick={() => run(a)}>
-                <span class="ric"><Icon name="bolt" size={17} stroke={2} /></span>
-                <span class="rt">{a.title}</span>
-                <span class="rk">{doneIds[a.id] === 'ok' ? 'Done' : 'Action'}</span>
+        {#if items.length && !reply && !busy}
+          <div class="card material list" role="listbox" tabindex="-1" bind:this={list} aria-label="Results">
+            {#each items as it, i (it.kind === 'page' ? 'p:' + it.r.path : it.kind === 'jump' ? 'j:' + it.j.title : it.kind === 'action' ? 'a:' + it.a.id : it.kind)}
+              <button
+                class="row"
+                class:sel={i === sel}
+                id="cmd-opt-{i}"
+                role="option"
+                aria-selected={i === sel}
+                style="animation-delay:{Math.min(i, 8) * 22}ms"
+                onclick={() => activate(it)}
+                onpointerenter={(e) => e.pointerType === 'mouse' && (sel = i)}
+              >
+                {#if it.kind === 'ask'}
+                  <span class="ric accent"><Icon name="sparkle" size={17} stroke={2} /></span>
+                  <span class="rt">Ask “{q.trim()}”</span>
+                  <Icon name="arrow-up-circle" size={20} stroke={1.8} />
+                {:else if it.kind === 'chat'}
+                  <span class="ric"><Icon name="assistant" size={17} stroke={2} /></span>
+                  <span class="rt">Open in Assistant</span>
+                  <span class="rk">Chat</span>
+                {:else if it.kind === 'page'}
+                  <span class="ric"><Icon name={it.r.icon} size={17} stroke={2} /></span>
+                  <span class="rt">{@render hl(it.r.title, it.hits)}{#if it.r.summary}<small>{it.r.summary}</small>{/if}</span>
+                  <span class="rk">{kindLabel(it)}</span>
+                {:else if it.kind === 'jump'}
+                  <span class="ric"><Icon name={it.j.icon} size={17} stroke={2} /></span>
+                  <span class="rt">{@render hl(it.j.title, it.hits)}</span>
+                  <span class="rk">Go</span>
+                {:else}
+                  {@const st = actState[it.a.id]}
+                  <span class="ric" class:bad={it.a.dangerous}>
+                    {#if st === 'run'}<Spinner size={15} />{:else if st === 'ok'}<Icon name="check" size={17} stroke={2.4} />{:else}<Icon
+                        name={it.a.dangerous ? 'warning' : 'bolt'}
+                        size={17}
+                        stroke={2}
+                      />{/if}
+                  </span>
+                  <span class="rt">{@render hl(it.a.title, it.hits)}</span>
+                  <span class="rk">{st === 'ok' ? 'Done' : st === 'err' ? 'Failed' : 'Action'}</span>
+                {/if}
               </button>
+              {#if it.kind === 'action' && confirmAct?.id === it.a.id}
+                {@const c = confirmAct}
+                <div class="row-confirm">
+                  <HoldButton label="Hold to {c.title}" icon="warning" busy={actState[c.id] === 'run'} onconfirm={() => runSpec(c, true)} />
+                </div>
+              {/if}
             {/each}
-            {#each pages as p (p.path)}
-              <button class="row" onclick={() => go(p.path)}>
-                <span class="ric"><Icon name={p.icon} size={17} stroke={2} /></span>
-                <span class="rt">{p.title}</span>
-                <span class="rk">Page</span>
-              </button>
-            {/each}
-          </section>
+          </div>
+          <p class="hint" aria-hidden="true">Return {items[sel]?.kind === 'ask' ? 'asks' : items[sel]?.kind === 'action' ? 'runs' : 'opens'} the highlighted row</p>
         {:else if !q.trim()}
           <section class="sugg">
             <h3 class="t-eyebrow">{recents.length ? 'Recent' : 'Try'}</h3>
@@ -415,23 +521,11 @@
   .chip:active {
     transform: scale(0.95);
   }
-  .chip.danger {
-    background: var(--bad-bg);
-    color: var(--bad);
-  }
-  .chip.ok {
-    background: var(--good-bg);
-    color: var(--good);
-  }
   .chip.ghost {
     background: var(--material-solid);
     color: var(--label);
     font-weight: var(--w-regular);
     box-shadow: inset 0 0 0 0.5px var(--hairline);
-  }
-  .confirm {
-    margin-top: 12px;
-    animation: ao-rise-in 300ms var(--ease-out) both;
   }
   .row {
     width: 100%;
@@ -474,5 +568,52 @@
   }
   .rk {
     font-size: var(--fs-footnote);
+  }
+  .more-chat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    min-height: 32px;
+  }
+  .row {
+    animation: ao-rise-in 260ms var(--ease-out) both;
+  }
+  .row.sel {
+    background: var(--fill-2);
+  }
+  .rt small {
+    display: block;
+    color: var(--label-3);
+    font-size: var(--fs-footnote);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rt :global(b) {
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+  }
+  .ric.bad {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .row-confirm {
+    padding: 4px 16px 14px;
+    animation: ao-rise-in 260ms var(--ease-out) both;
+  }
+  .hint {
+    padding: 0 6px;
+    color: var(--label-3);
+    font-size: var(--fs-caption);
+    text-align: center;
+  }
+  @media (hover: none) {
+    .hint {
+      display: none;
+    }
   }
 </style>

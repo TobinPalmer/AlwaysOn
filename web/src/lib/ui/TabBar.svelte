@@ -1,12 +1,16 @@
 <!--
   Floating capsule tab bar with a sliding selection pill. Re-tapping the active tab pops to its
-  root, or scrolls to the top when already there.
+  root, or scrolls to the top when already there. Long-press anywhere on the bar → a sparkle pops
+  out of the finger and the command bar opens (ask / search / jump anywhere).
 -->
 <script lang="ts">
   import { nav, TABS } from '$lib/router/router.svelte';
   import type { TabId } from '$lib/router/routes';
   import Pressable from './Pressable.svelte';
   import Icon from './Icon.svelte';
+  import { longpress } from '$lib/core/motion';
+  import { haptic } from '$lib/core/haptics';
+  import { overlays } from '$lib/core/overlays.svelte';
 
   const index = $derived(Math.max(0, TABS.findIndex((t) => t.id === nav.activeTab)));
 
@@ -19,10 +23,25 @@
     }
     nav.tab(id);
   }
+
+  let bar = $state<HTMLElement>();
+  let spark = $state<{ x: number; k: number } | null>(null);
+  function summon(e: PointerEvent) {
+    const r = bar?.getBoundingClientRect();
+    spark = { x: r ? e.clientX - r.left : 0, k: (spark?.k ?? 0) + 1 };
+    haptic('medium');
+    setTimeout(() => overlays.openCommand(''), 140);
+    setTimeout(() => (spark = null), 700);
+  }
 </script>
 
-<nav class="tabbar material" aria-label="Tabs" style="--i:{index};--n:{TABS.length}">
+<nav class="tabbar material" aria-label="Tabs" style="--i:{index};--n:{TABS.length}" bind:this={bar} use:longpress={summon}>
   <span class="pill" aria-hidden="true"></span>
+  {#if spark}
+    {#key spark.k}
+      <span class="spark" style="left:{spark.x}px" aria-hidden="true"><Icon name="sparkle" size={26} stroke={2} /></span>
+    {/key}
+  {/if}
   <div class="items" role="tablist">
     {#each TABS as t (t.id)}
       {@const sel = nav.activeTab === t.id}
@@ -87,6 +106,36 @@
   }
   :global(.tabitem[data-pressed]) .ic {
     transform: scale(0.88);
+  }
+  .spark {
+    position: absolute;
+    top: 0;
+    width: 48px;
+    height: 48px;
+    margin: -24px 0 0 -24px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+    box-shadow: 0 6px 20px color-mix(in oklch, var(--accent) 45%, transparent);
+    pointer-events: none;
+    z-index: 2;
+    animation: spark-up 640ms var(--ease-out) both;
+  }
+  @keyframes spark-up {
+    0% {
+      opacity: 0;
+      transform: translateY(20px) scale(0.3) rotate(-40deg);
+    }
+    45% {
+      opacity: 1;
+      transform: translateY(calc(-34px * var(--dur-move))) scale(1.08) rotate(0deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translateY(calc(-60px * var(--dur-move))) scale(0.9);
+    }
   }
   .lbl {
     font-size: 10.5px;
