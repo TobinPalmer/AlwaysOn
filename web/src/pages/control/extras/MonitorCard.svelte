@@ -12,7 +12,7 @@
   import { coalesce } from '$lib/core/actions';
   import { untrack } from 'svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { AskContext } from '$lib/core/ai';
   import { has, hzLabel, pctLabel, type DisplayCtl } from './display.svelte.js';
   import type { DisplayMonitor } from './types';

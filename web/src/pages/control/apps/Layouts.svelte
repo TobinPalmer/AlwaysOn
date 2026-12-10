@@ -38,7 +38,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { icons, type IconName } from '$lib/ui/icons';
   import { edgeFade } from './scroller';

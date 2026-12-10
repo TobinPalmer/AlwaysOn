@@ -17,9 +17,9 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import AppIcon from './AppIcon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { MODE_META, PRESETS } from '../curve';
-  import { appIcon as gameIcon, installed, loadInstalled } from '../../miner/apps.svelte';
+  import { appIcon as gameIcon, installed, loadInstalled } from '../../miner/apps.svelte.js';
   import { DAY_NAME, DAY_SHORT, PROFILE_ICONS, blockId, daysLabel, hhmm, profiles, type PerfProfile, type ProfileInput, type ScheduleBlock } from './profiles.svelte.js';
   import type { GpuMode, PerfMode } from '$lib/types/system';
   import type { LimitPresetId } from './types';

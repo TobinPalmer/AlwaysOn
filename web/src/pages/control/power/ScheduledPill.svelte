@@ -9,15 +9,15 @@
   page is visible.
 -->
 <script lang="ts">
-  import { topic } from '$lib/core/live.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { timeOfDay } from '$lib/core/format';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Ring from '$lib/ui/Ring.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { OPS, bigClock, type PowerX } from '../power';
-  import { ticker } from './clock.svelte';
+  import { ticker } from './clock.svelte.js';
 
   interface Props {
     /** set when rendered by the Power page itself (otherwise the pill hides on Power) */

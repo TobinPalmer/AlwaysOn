@@ -34,14 +34,14 @@
   import PlanSheet from './control/PlanSheet.svelte';
   import AutoSwitch from './control/perf/AutoSwitch.svelte';
   import ProfileSheet from './control/perf/ProfileSheet.svelte';
-  import { PerfWatch, systemNotify } from './control/perf/watch.svelte';
+  import { PerfWatch, systemNotify } from './control/perf/watch.svelte.js';
   import type { ProfileInput } from './control/perf/profiles.svelte.js';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { runProposed } from '$lib/core/ai';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { DEFAULT_LIMITS, FALLBACK_RPM, FAN_LABEL, MODE_META, PRESETS, fromPairs, same, toPairs, validate, type Preset, type RpmTable } from './control/curve';
   import type { CurveLimits, CurvePoint, FanId, GpuMode, PerfCurves, PerfMode, PowerPlans, SystemSample } from '$lib/types/system';
   import type { Automation, AutomationsTopic } from '$lib/types/extras';

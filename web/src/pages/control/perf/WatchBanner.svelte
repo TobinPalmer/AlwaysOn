@@ -11,8 +11,8 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import { portal } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import type { PerfWatch } from './watch.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import type { PerfWatch } from './watch.svelte.js';
 
   let { watch }: { watch: PerfWatch } = $props();
 

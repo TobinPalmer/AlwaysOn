@@ -11,9 +11,9 @@
   import WakeSheet, { type WakePreset } from './WakeSheet.svelte';
   import WolSheet from './WolSheet.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import { timeOfDay } from '$lib/core/format';
   import { WAKE_LABEL, minOfDay, hm, dayWord, triggerMin, nextFire, whenAt, automationDays, wakeSummary, type WakeInfo, type ScheduleTriggerX } from '../power';
   import type { Automation } from '$lib/types/extras';

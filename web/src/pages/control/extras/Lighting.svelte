@@ -22,7 +22,7 @@
   import { has } from './display.svelte.js';
   import { coalesce } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { AURA_META, LEVEL_LABEL, SPEED_LABEL, colorName, type AuraLevel, type AuraMode, type AuraSpeed, type LightingState } from './types';
   import type { PageProps } from '$lib/router/routes';
 

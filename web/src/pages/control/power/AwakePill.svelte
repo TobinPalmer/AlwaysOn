@@ -10,9 +10,9 @@
   import Ring from '$lib/ui/Ring.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { timeOfDay } from '$lib/core/format';
-  import { ticker } from './clock.svelte';
+  import { ticker } from './clock.svelte.js';
   import { bigClock, jobPhrase, type KeepAwakeX } from '../power';
 
   interface Props {

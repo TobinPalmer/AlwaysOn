@@ -15,10 +15,10 @@
   import { api } from '$lib/core/api';
   import { coalesce } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { topic } from '$lib/core/live.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { AudioState, MediaState } from '$lib/types/desktop';
-  import type { Shortcut } from '../inputLink.svelte';
+  import type { Shortcut } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;

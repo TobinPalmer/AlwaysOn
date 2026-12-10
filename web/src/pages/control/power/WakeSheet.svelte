@@ -27,12 +27,12 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import TimeWheel from './TimeWheel.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { timeOfDay } from '$lib/core/format';
   import { nextAt, nextFire, minOfDay, hm, dayWord, daysLabel, whenAt, hhmm, wakeAutomation, wakeTaskText, type WakeInfo, type WakeTask, type WakeMethod } from '../power';
   import type { Automation, ShortcutsTopic, Shortcut, Weekday } from '$lib/types/extras';

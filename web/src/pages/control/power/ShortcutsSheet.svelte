@@ -9,7 +9,7 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { IconName } from '$lib/ui/icons';
 

@@ -1,6 +1,6 @@
 // Keyboard lighting state for the Lighting page and the Performance entry rows: the `lighting`
 // topic merged with GET /lighting, optimistic partial updates with rollback.
-import { topic } from '$lib/core/live.svelte';
+import { topic } from '$lib/core/live.svelte.js';
 import { api } from '$lib/core/api';
 import type { LidLighting, LightingState } from './types';
 

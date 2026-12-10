@@ -7,7 +7,7 @@
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { AURA_META, LEVEL_LABEL, colorName, hueToHex, type AuraLevel, type AuraMode, type AuraSpeed } from './types';
 
   interface Props {

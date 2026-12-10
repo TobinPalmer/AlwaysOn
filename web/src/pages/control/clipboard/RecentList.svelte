@@ -12,7 +12,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { IconName } from '$lib/ui/icons';
   import SwipeRow from './SwipeRow.svelte';
   import HistThumb from './HistThumb.svelte';

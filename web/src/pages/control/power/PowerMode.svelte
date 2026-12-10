@@ -9,7 +9,7 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import PlanSheet from '../PlanSheet.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { MODE_META } from '../curve';
   import type { PerfState, PowerPlans } from '$lib/types/system';
 

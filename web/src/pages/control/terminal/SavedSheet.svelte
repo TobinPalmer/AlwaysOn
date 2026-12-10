@@ -7,9 +7,9 @@
   import Switch from '$lib/ui/Switch.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { hrefFor, nav } from '$lib/router/router.svelte';
+  import { hrefFor, nav } from '$lib/router/router.svelte.js';
   import { fillParams, isDangerous, loadParamValues, paramsOf, savedLabel, SHELLS, shellMeta, type Saved } from '../term';
   import DangerNote from './DangerNote.svelte';
   import type { ShellKind } from '$lib/types/extras';

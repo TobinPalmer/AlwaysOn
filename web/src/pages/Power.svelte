@@ -40,12 +40,12 @@
   import PowerMode from './control/power/PowerMode.svelte';
   import ShortcutsSheet from './control/power/ShortcutsSheet.svelte';
   import type { WakePreset, Repeat } from './control/power/WakeSheet.svelte';
-  import { ticker } from './control/power/clock.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { ticker } from './control/power/clock.svelte.js';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { timeOfDay } from '$lib/core/format';
   import {
     OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, TEMPLATE_EVERY,

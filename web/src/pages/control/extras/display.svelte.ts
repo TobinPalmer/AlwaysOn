@@ -1,9 +1,9 @@
 // Display state shared by the Display page and the Performance entry rows: the `display` topic
 // (live) merged with GET /display (first paint / agents whose topic only carries `brightness`),
 // optimistic mutations with rollback, and the MUX state from the `perf` topic.
-import { topic } from '$lib/core/live.svelte';
+import { topic } from '$lib/core/live.svelte.js';
 import { api } from '$lib/core/api';
-import { caps } from '$lib/core/session.svelte';
+import { caps } from '$lib/core/session.svelte.js';
 import type { GpuMode } from '$lib/types/system';
 import type { DisplayConfig, DisplayMonitor, PerfLite } from './types';
 

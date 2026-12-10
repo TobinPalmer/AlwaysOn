@@ -10,7 +10,7 @@
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
   import SignalBars from './SignalBars.svelte';
-  import type { InputLink } from '../inputLink.svelte';
+  import type { InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     link: InputLink | null;

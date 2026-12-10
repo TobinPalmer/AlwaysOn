@@ -19,7 +19,7 @@
   import type { Monitor } from '$lib/types/desktop';
   import Chord from './Chord.svelte';
   import { describe, planScreen, runStep, screenshot, type Plan, type Shot, type Step } from './plan';
-  import type { InputLink } from '../inputLink.svelte';
+  import type { InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;

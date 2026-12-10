@@ -9,12 +9,12 @@
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
   import { sse } from '$lib/core/sse';
-  import { topic, hub } from '$lib/core/live.svelte';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { topic, hub } from '$lib/core/live.svelte.js';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { ago } from '$lib/core/format';
   import { bytes, dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, rememberItem, saveHidden, saveHistory, saveLang, thumbnail, type ClipEntry, type Row, type Source } from './control/clip';
   import { GENERIC, IMAGE_ACTIONS, PROMPTS, SENSITIVE_TTL, actionsFor, cleanLink, detect, mapsUrl, minifyJson, prettyJson, sensitive, type ActId, type SmartAction } from './control/clipboard/detect';

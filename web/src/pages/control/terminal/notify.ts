@@ -2,7 +2,7 @@
 // tell the user — a system notification when the page is in the background (through the service worker
 // when there is one, so it works from the home-screen app), and a toast with "Show" when they come back
 // or are looking at something else.
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { haptic } from '$lib/core/haptics';
 import type { ShellJob } from '$lib/types/extras';
 import { STATUS, duration, statusText } from '../term';

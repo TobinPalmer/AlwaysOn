@@ -8,7 +8,7 @@
   import type { WindowInfo } from '$lib/types/desktop';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import type { Display } from './displays.svelte';
+  import type { Display } from './displays.svelte.js';
   import { iconSrc, plural, shortApp } from './util';
 
   interface Props {

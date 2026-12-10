@@ -12,7 +12,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { md } from '$lib/core/md';
-  import type { Typewriter } from '$lib/core/typewriter.svelte';
+  import type { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { LANGS } from '../clip';
   import type { SmartAction } from './detect';
 

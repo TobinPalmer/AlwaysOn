@@ -12,8 +12,8 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { MODE_META } from '../curve';
   import { profiles, whenLabel } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';

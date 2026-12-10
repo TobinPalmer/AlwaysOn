@@ -13,7 +13,7 @@
   import { md } from '$lib/core/md';
   import { isDangerous, shellMeta, statusText } from '../term';
   import DangerNote from './DangerNote.svelte';
-  import type { FixPlan, Step } from './plan.svelte';
+  import type { FixPlan, Step } from './plan.svelte.js';
   import type { Job } from './model';
 
   interface Props {

@@ -24,7 +24,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { PerfMode } from '$lib/types/system';
   import type { IconName } from '$lib/ui/icons';
   import type { CpuBoost, LimitPreset, LimitPresetId, PerfLimits, PowerLimit, TuneKnob } from './types';

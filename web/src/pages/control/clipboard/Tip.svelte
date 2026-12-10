@@ -8,7 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { coachAllowed, coachSeen, markCoach } from '$lib/ui/CoachMark.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { IconName } from '$lib/ui/icons';
 
   interface Props {

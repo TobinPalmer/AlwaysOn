@@ -14,7 +14,7 @@
   import type { IconName } from '$lib/ui/icons';
   import Thumb from './Thumb.svelte';
   import AppVolume from './AppVolume.svelte';
-  import type { Display } from './displays.svelte';
+  import type { Display } from './displays.svelte.js';
   import { cleanTitle, unsaved } from './WindowRow.svelte';
   import { iconSrc, plural } from './util';
 

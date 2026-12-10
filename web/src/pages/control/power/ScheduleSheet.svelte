@@ -18,14 +18,14 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import TimeWheel from './TimeWheel.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { duration, timeOfDay } from '$lib/core/format';
-  import { ticker } from './clock.svelte';
+  import { ticker } from './clock.svelte.js';
   import {
     OPS, DELAYS, WEEKDAYS, nextAt, hm, dayWord, daysLabel, whenText, whenAt, whenAutomation, everyAutomation, selfDisarm,
     type PowerX, type WhenSpec, type WhenKind, type PowerJob, type Mode, type Extra,

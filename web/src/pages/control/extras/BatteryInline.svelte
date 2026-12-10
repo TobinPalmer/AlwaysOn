@@ -14,10 +14,10 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { has } from './display.svelte.js';
   import type { BatteryInfo, PerfState, SystemSample } from '$lib/types/system';
   import type { ChargeOnce } from '../../monitor/battery/analysis';

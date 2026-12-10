@@ -15,11 +15,11 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import Chord from './Chord.svelte';
   import { describe, localPlan, planKeys, runSteps, type Plan, type Step } from './plan';
-  import { savedShortcuts } from './saved.svelte';
-  import type { InputLink } from '../inputLink.svelte';
+  import { savedShortcuts } from './saved.svelte.js';
+  import type { InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;

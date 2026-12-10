@@ -18,13 +18,13 @@
   import { ApiError } from '$lib/core/api';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { CurveLimits, CurvePoint, FanId } from '$lib/types/system';
   import type { Proposal } from '$lib/types/ai';
   import { AI_IDEAS, FAN_LABEL, fromPairs, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
   import { predict, sessionNoise, sessions, type FanPrediction, type PerfSession, type Prediction } from './predict';
   import AppIcon from './AppIcon.svelte';
-  import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte';
+  import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte.js';
   import type { IconName } from '$lib/ui/icons';
   import type { DesignResult } from './types';
 

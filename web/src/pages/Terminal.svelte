@@ -17,12 +17,12 @@
   import { ask } from '$lib/core/ai';
   import { sse } from '$lib/core/sse';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
-  import { topic, on } from '$lib/core/live.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
+  import { topic, on } from '$lib/core/live.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { hrefFor, nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { hrefFor, nav } from '$lib/router/router.svelte.js';
   import { ago } from '$lib/core/format';
   import {
     STATUS,
@@ -47,8 +47,8 @@
   } from './control/term';
   import { freshState, stripAnsi } from './control/terminal/ansi';
   import { toRow, toRows, type Job, type Row } from './control/terminal/model';
-  import { FixPlan } from './control/terminal/plan.svelte';
-  import { Sessions, type Session } from './control/terminal/sessions.svelte';
+  import { FixPlan } from './control/terminal/plan.svelte.js';
+  import { Sessions, type Session } from './control/terminal/sessions.svelte.js';
   import { JobWatcher } from './control/terminal/notify';
   import Output from './control/terminal/Output.svelte';
   import HistoryRow from './control/terminal/HistoryRow.svelte';

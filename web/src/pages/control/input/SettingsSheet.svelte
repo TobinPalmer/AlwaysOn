@@ -13,7 +13,7 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import { haptic } from '$lib/core/haptics';
   import GestureGlyph, { type GestureKind } from './GestureGlyph.svelte';
-  import type { InputPrefs } from '../inputLink.svelte';
+  import type { InputPrefs } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;

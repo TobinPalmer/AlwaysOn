@@ -7,11 +7,11 @@
 -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { SystemSample, TopProc } from '$lib/types/system';
   import type { WindowInfo } from '$lib/types/desktop';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';

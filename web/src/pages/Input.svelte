@@ -32,14 +32,14 @@
   import Surface from './control/input/Surface.svelte';
   import KeyPager from './control/input/KeyPager.svelte';
   import ConnPill from './control/input/ConnPill.svelte';
-  import { Dictation } from './control/input/dictation.svelte';
-  import { savedShortcuts, type SavedShortcut } from './control/input/saved.svelte';
+  import { Dictation } from './control/input/dictation.svelte.js';
+  import { savedShortcuts, type SavedShortcut } from './control/input/saved.svelte.js';
   import type { Step } from './control/input/plan';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { caps } from '$lib/core/session.svelte';
-  import { InputLink, MODS, diffText, loadPrefs, savePrefs, type GroupId, type Mod, type Shortcut } from './control/inputLink.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { InputLink, MODS, diffText, loadPrefs, savePrefs, type GroupId, type Mod, type Shortcut } from './control/inputLink.svelte.js';
   import type { Monitor } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
 

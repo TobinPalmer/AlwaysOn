@@ -5,7 +5,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { duration } from '../term';
   import { LONG_MS, askNotify, notifyPerm } from './notify';
   import type { Job } from './model';

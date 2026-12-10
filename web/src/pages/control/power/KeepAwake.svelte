@@ -12,12 +12,12 @@
   import Ring from '$lib/ui/Ring.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { duration, timeOfDay } from '$lib/core/format';
-  import { ticker } from './clock.svelte';
+  import { ticker } from './clock.svelte.js';
   import { jobPhrase, upFor, whenAt, type PowerX, type PowerJob, type KeepUntil } from '../power';
 
   interface Props {

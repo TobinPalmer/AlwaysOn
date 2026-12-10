@@ -13,8 +13,8 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { ask } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import type { InputLink } from '../inputLink.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import type { InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     open: boolean;

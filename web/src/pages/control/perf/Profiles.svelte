@@ -16,8 +16,8 @@
   import Timeline from './Timeline.svelte';
   import ProfileSheet from './ProfileSheet.svelte';
   import AppIcon from './AppIcon.svelte';
-  import { topic } from '$lib/core/live.svelte';
-  import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte.js';
   import { MODE_META, PRESETS } from '../curve';
   import { blockId, profiles, whenLabel, type PerfProfile, type ProfileInput } from './profiles.svelte.js';
   import type { PerfMode } from '$lib/types/system';

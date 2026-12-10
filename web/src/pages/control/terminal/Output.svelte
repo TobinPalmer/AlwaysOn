@@ -8,9 +8,9 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import { STATUS, dirLabel, duration, isProcessRelated, shellMeta, statusText } from '../term';
   import { highlight, type Tok } from './ansi';
   import { detectPrompt } from './prompts';

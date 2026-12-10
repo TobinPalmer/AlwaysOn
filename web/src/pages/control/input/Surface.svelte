@@ -21,9 +21,9 @@
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import type { Monitor, MouseButton, ScreenServerMsg } from '$lib/types/desktop';
-  import { StreamClient } from '../../media/stream.svelte';
-  import { usePageVisible } from '../../media/visible.svelte';
-  import { GESTURES, type InputLink, type InputPrefs } from '../inputLink.svelte';
+  import { StreamClient } from '../../media/stream.svelte.js';
+  import { usePageVisible } from '../../media/visible.svelte.js';
+  import { GESTURES, type InputLink, type InputPrefs } from '../inputLink.svelte.js';
 
   interface Props {
     link: InputLink | null;

@@ -9,10 +9,10 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { SHELLS, dirLabel } from '../term';
-  import type { Session, Sessions } from './sessions.svelte';
+  import type { Session, Sessions } from './sessions.svelte.js';
   import type { ShellKind } from '$lib/types/extras';
 
   interface Props {

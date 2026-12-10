@@ -5,7 +5,7 @@
 import { ask, type ProposedAction } from '$lib/core/ai';
 import { api, ApiError } from '$lib/core/api';
 import { haptic } from '$lib/core/haptics';
-import { Typewriter } from '$lib/core/typewriter.svelte';
+import { Typewriter } from '$lib/core/typewriter.svelte.js';
 import type { ShellJob, ShellJobStatus, ShellKind } from '$lib/types/extras';
 import { parseAiCommand, shellMeta } from '../term';
 import { stripAnsi } from './ansi';

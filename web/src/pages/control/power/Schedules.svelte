@@ -10,9 +10,9 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import { ago, duration } from '$lib/core/format';
   import { OPS, TEMPLATE_WHEN, automationOp, automationTitle, automationDays, triggerMin, nextFire, whenAt, upFor, type PowerJob } from '../power';
   import type { Automation } from '$lib/types/extras';

@@ -26,12 +26,12 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { App, AppsResponse, AudioState, WindowAction, WindowInfo, WindowsState } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
   import WindowRow, { cleanTitle, unsaved } from './control/apps/WindowRow.svelte';
@@ -49,9 +49,9 @@
   import Tip from './control/apps/Tip.svelte';
   import { sessionFor } from './control/apps/AppVolume.svelte';
   import { markCoach } from '$lib/ui/CoachMark.svelte';
-  import { WinDrag } from './control/apps/drag.svelte';
-  import { history } from './control/apps/history.svelte';
-  import { displaysFor, loadDisplays } from './control/apps/displays.svelte';
+  import { WinDrag } from './control/apps/drag.svelte.js';
+  import { history } from './control/apps/history.svelte.js';
+  import { displaysFor, loadDisplays } from './control/apps/displays.svelte.js';
   import { edgeFade } from './control/apps/scroller';
   import { iconSrc, plural, sameApp, shortApp } from './control/apps/util';
 

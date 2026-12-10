@@ -12,7 +12,7 @@
 import { ask } from '$lib/core/ai';
 import { api } from '$lib/core/api';
 import { sse } from '$lib/core/sse';
-import type { InputLink, Mod } from '../inputLink.svelte';
+import type { InputLink, Mod } from '../inputLink.svelte.js';
 import { AGENT_MARK } from './mark';
 
 export type Step =

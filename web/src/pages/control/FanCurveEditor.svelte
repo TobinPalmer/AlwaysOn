@@ -17,7 +17,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { CurveLimits, CurvePoint } from '$lib/types/system';
   import { curveAt, lerpCurve, rpmAt, shiftCurve, same, type RpmTable } from './curve';
 

@@ -9,14 +9,14 @@
   import type { WindowInfo } from '$lib/types/desktop';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
-  import { StreamClient } from '../../media/stream.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { StreamClient } from '../../media/stream.svelte.js';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import type { Display } from './displays.svelte';
+  import type { Display } from './displays.svelte.js';
   import { shortApp } from './util';
 
   interface Props {

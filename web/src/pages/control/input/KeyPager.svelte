@@ -15,9 +15,9 @@
   import { api } from '$lib/core/api';
   import { coalesce } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import type { AudioState, MediaState } from '$lib/types/desktop';
-  import { FKEYS, SHORTCUT_GROUPS, type GroupId, type Shortcut } from '../inputLink.svelte';
+  import { FKEYS, SHORTCUT_GROUPS, type GroupId, type Shortcut } from '../inputLink.svelte.js';
 
   interface Props {
     group: GroupId;

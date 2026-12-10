@@ -7,7 +7,7 @@
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     rpm: number | null | undefined;

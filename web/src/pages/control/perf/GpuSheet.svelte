@@ -16,7 +16,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { GpuMode } from '$lib/types/system';
   import type { IconName } from '$lib/ui/icons';
   import type { DgpuApp, PerfStateX } from './types';

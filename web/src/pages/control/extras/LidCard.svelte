@@ -14,8 +14,8 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { LightingCtl } from './lighting.svelte.js';
   import type { LidLighting } from './types';
 

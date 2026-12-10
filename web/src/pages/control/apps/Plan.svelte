@@ -13,9 +13,9 @@
   import { ask, runProposed, type ProposedAction } from '$lib/core/ai';
   import { api } from '$lib/core/api';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { App, GlazeWorkspace, WindowInfo } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
   import HoldButton from '$lib/ui/HoldButton.svelte';

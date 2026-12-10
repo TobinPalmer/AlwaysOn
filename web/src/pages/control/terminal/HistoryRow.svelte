@@ -12,14 +12,14 @@
   import { api, ApiError } from '$lib/core/api';
   import { sse } from '$lib/core/sse';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
   import { ago } from '$lib/core/format';
   import type { ShellJob } from '$lib/types/extras';
   import { STATUS, dirLabel, isDangerous, joinMeta, shellMeta, statusText } from '../term';
   import { stripAnsi } from './ansi';
-  import { FixPlan, type Runner } from './plan.svelte';
+  import { FixPlan, type Runner } from './plan.svelte.js';
   import type { Job } from './model';
   import DangerNote from './DangerNote.svelte';
 

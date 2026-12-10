@@ -11,7 +11,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { ClipboardContent } from '$lib/types/desktop';
   import { spaced, type Detected } from './detect';
   import { stats } from '../clip';
