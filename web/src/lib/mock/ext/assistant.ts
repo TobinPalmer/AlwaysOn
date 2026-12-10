@@ -249,8 +249,13 @@ function spend(model: string) {
   for (const m of MODELS) if (poolOf(m.id) === k) m.quota_remaining = Math.round(POOL[k] * 10) / 1000;
 }
 
-// Safety valve the backend doesn't have yet (`[ai] pause_background_below_pct`, 0 = off).
-Object.assign(SETTINGS, { pause_background_below_pct: 0 });
+// Safety valve the backend doesn't have yet (`[ai] pause_background_below_pct`, 0 = off), and a
+// background-only model override that reverts on its own (`background_model` + `background_model_until_ms`).
+Object.assign(SETTINGS, { pause_background_below_pct: 0, background_model: null, background_model_until_ms: null });
+const bgModel = () => {
+  const x = SETTINGS as AiSettings & { background_model?: string | null; background_model_until_ms?: number | null };
+  return x.background_model && (!x.background_model_until_ms || x.background_model_until_ms > now()) ? x.background_model : SETTINGS.fast_model;
+};
 
 const CALLS: Call[] = [];
 function seedCalls() {
@@ -348,7 +353,7 @@ function status(): AiStatus {
       chat: SETTINGS.chat_model,
       fast: SETTINGS.fast_model,
       vision: SETTINGS.vision_model ?? SETTINGS.chat_model,
-      features: { briefing: SETTINGS.fast_model, anomalies: SETTINGS.fast_model, command: SETTINGS.fast_model, chat: SETTINGS.chat_model, ask: SETTINGS.chat_model, vision: SETTINGS.vision_model ?? SETTINGS.chat_model },
+      features: { briefing: bgModel(), anomalies: bgModel(), command: SETTINGS.fast_model, chat: SETTINGS.chat_model, ask: SETTINGS.chat_model, vision: SETTINGS.vision_model ?? SETTINGS.chat_model },
     },
     effort: SETTINGS.effort,
     warm_sessions: warm.size,
@@ -442,6 +447,12 @@ interface Answer {
   sources?: string[];
   /** suggested next prompts (`done.followups`) */
   followups?: string[];
+  /** saved to memory while answering (`memory` event, backend gap) */
+  remember?: string;
+  /** memory ids the answer drew on (`done.memories_used`, backend gap) */
+  memories?: string[];
+  /** inline live widgets (`done.widgets`, backend gap) */
+  widgets?: Record<string, unknown>[];
 }
 
 const fmt = (n: number, d = 0) => n.toFixed(d);
@@ -484,6 +495,9 @@ function answer(msg: string, kinds: string[], alt: number): Answer {
       steps: ['Reading sensors', 'Checking miner', 'Comparing fan modes'],
       sources: ['sensors', 'fans', 'miner'],
       followups: ['Schedule Silent at night', 'Show the fan curve', 'What does Turbo cost?'],
+      memories: /night/.test(q) ? ['m-fans', 'm-night'] : ['m-fans'],
+      remember: /night/.test(q) ? 'Wants the PC quiet at night: Silent mode and low volume after 11 pm.' : undefined,
+      widgets: [{ kind: 'sparkline', metric: 'gpu_temp', window_ms: 2 * 3600e3, label: 'GPU temp' }],
     };
 
   if (/cpu|slow|using|busy|lag/.test(q))
@@ -492,6 +506,7 @@ function answer(msg: string, kinds: string[], alt: number): Answer {
       steps: ['Reading sensors', 'Listing busy apps'],
       sources: ['sensors', 'processes'],
       followups: ['Which app uses the most memory?', 'Is anything stuck?', 'Show all processes'],
+      widgets: [{ kind: 'processes', sort: 'cpu', limit: 5, label: 'Busiest apps' }],
     };
 
   if (/gpu|hot|temp|thermal/.test(q))
@@ -501,6 +516,7 @@ function answer(msg: string, kinds: string[], alt: number): Answer {
       steps: ['Reading sensors', 'Checking miner'],
       sources: ['sensors', 'miner'],
       followups: ['Show the fan curve', 'Is the miner throttling?', 'Keep it under 75°C'],
+      widgets: [{ kind: 'sparkline', metric: 'gpu_temp', window_ms: 2 * 3600e3, label: 'GPU temp' }],
     };
 
   if (/miner|mining|hash|earn|profit/.test(q)) {
@@ -658,7 +674,7 @@ function seedThreads() {
   // Rich reply metadata on the seeded fan chat (backend gap: steps/sources/followups aren't persisted yet)
   const fans = THREADS.get('th-fans')!.messages;
   Object.assign(fans[1], { steps: [{ id: 's1', label: 'Reading sensors', state: 'done' }, { id: 's2', label: 'Checking miner', state: 'done' }, { id: 's3', label: 'Comparing fan modes', state: 'done' }], sources: ['sensors', 'miner'] });
-  Object.assign(fans[3], { sources: ['sensors'], followups: ['Schedule Silent at night', 'Show the fan curve', 'Undo Silent mode'] });
+  Object.assign(fans[3], { sources: ['sensors'], followups: ['Schedule Silent at night', 'Show the fan curve', 'Undo Silent mode'], widgets: [{ kind: 'sparkline', metric: 'gpu_temp', window_ms: 2 * 3600e3, label: 'GPU temp' }], memories_used: [{ id: 'm-pc', text: 'My PC is an ASUS ROG Zephyrus with an RTX 5080 Laptop GPU.' }, { id: 'm-fans', text: 'Prefers Silent fan mode in the evening, even if the hashrate drops a little.' }] });
 }
 seedThreads();
 
@@ -670,9 +686,12 @@ const summary = (t: AiThread) => ({
   created_ms: t.created_ms,
   updated_ms: t.updated_ms,
   messages: t.messages.length,
-  preview: (t.messages[t.messages.length - 1]?.text ?? '').replace(/[#*`|>-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120),
+  // raw Markdown like the agent sends (the app turns it into a plain one-line preview)
+  preview: (t.messages[t.messages.length - 1]?.text ?? '').slice(0, 400),
   // backend gap: `pinned` isn't stored by the agent yet
   pinned: PINNED.has(t.id),
+  // backend gap: AiThreadSummary has no `model` yet
+  model: t.model ?? null,
 });
 
 /** Full-text thread search (backend gap: `GET /ai/threads?q=`): every term must appear in the title or a message. */
@@ -754,6 +773,9 @@ function chatStream(b: Body, init: RequestInit): Response {
   const a = answer(message, kinds, alt);
   const started = now();
   busy++;
+  // Auto routing explanation (backend gap: `meta.route_reason`)
+  const routeReason = b.model ? undefined : kinds.length ? 'Sent to the vision model because the message had a picture' : a.text.length > 600 ? 'Answered by Flash: a quick lookup of live data, no deep reasoning needed' : 'Answered by Flash because it was a short question';
+  const used = (a.memories ?? []).map((id) => MEMORY.find((m) => m.id === id)).filter(Boolean).map((m) => ({ id: m!.id, text: m!.text }));
 
   return sse(async function* () {
     let streamed = '';
@@ -767,7 +789,7 @@ function chatStream(b: Body, init: RequestInit): Response {
       if (!sessionsBorn.has(model)) sessionsBorn.set(model, now());
     };
     try {
-      yield ['meta', { request_id: requestId, model, feature: 'chat', thread_id: thread.id, title: thread.title, warm: isWarm, sources: a.sources ?? [] }];
+      yield ['meta', { request_id: requestId, model, feature: 'chat', thread_id: thread.id, title: thread.title, warm: isWarm, sources: a.sources ?? [], ...(routeReason ? { route_reason: routeReason } : {}) }];
       if (/\b(fail|error) test\b/.test(message.toLowerCase())) {
         await sleep(900, ac.signal);
         finish(false, 'agy exited with status 1');
@@ -796,8 +818,15 @@ function chatStream(b: Body, init: RequestInit): Response {
       }
       const props = (a.props ?? []).map(([act, title, args, reason, effect]) => propose(act, title, args, reason, 'chat', effect));
       if (props.length) yield ['actions', props];
+      // the assistant saves a memory mid-chat (backend gap: `memory` event)
+      if (a.remember && !MEMORY.some((m) => m.text === a.remember)) {
+        const remembered: MemoryItem = { id: 'm-' + Math.random().toString(36).slice(2, 8), text: a.remember, created_ms: now(), source: 'ai' };
+        MEMORY = [remembered, ...MEMORY];
+        yield ['memory', remembered];
+      }
       finish(true);
-      thread.messages.push({ role: 'assistant', text: a.text, ts: now(), model, actions: props.length ? props : undefined, ...{ steps, sources: a.sources, followups: a.followups } } as AiMessage);
+      const extra = { steps, sources: a.sources, followups: a.followups, widgets: a.widgets, memories_used: used.length ? used : undefined, route_reason: routeReason };
+      thread.messages.push({ role: 'assistant', text: a.text, ts: now(), model, actions: props.length ? props : undefined, ...extra } as AiMessage);
       thread.updated_ms = now();
       yield [
         'done',
@@ -814,6 +843,9 @@ function chatStream(b: Body, init: RequestInit): Response {
           new_thread: fresh,
           followups: a.followups ?? [],
           sources: a.sources ?? [],
+          ...(a.widgets ? { widgets: a.widgets } : {}),
+          ...(used.length ? { memories_used: used } : {}),
+          ...(routeReason ? { route_reason: routeReason } : {}),
         },
       ];
     } catch {
@@ -870,14 +902,32 @@ function anomalies() {
       ts: now() - 38 * 60e3,
       flags: [{ key: 'gpu_temp', title: 'GPU running hot', detail: `${t}°C for 2 h` }],
       title: 'GPU running hot for 2 hours',
-      explanation: `The miner has kept the GPU at ${t - 1}–${t + 2}°C since about 6 PM. It’s within spec, but a 10% lower power limit would cool it about 5°C for 6% less hashrate.`,
+      explanation: `The miner has kept the GPU at ${t - 1}–${t + 2}°C since about 6 PM. It’s within spec, but Silent mode would cool it about 5°C for 6% less hashrate.`,
       model: SETTINGS.fast_model,
       error: null,
+      // a one-tap fix (backend gap: `/ai/anomalies` findings carry no proposal yet)
+      proposal: registerProposal({ proposal_id: 'pa-anom-silent', action: 'perf.set_mode', title: 'Switch to Silent', args: { mode: 'silent' }, reason: 'Cools the GPU the miner keeps hot', dangerous: false, status: 'proposed', source: 'anomaly', created_ms: now(), effect: 'About 5°C cooler · −6% hashrate · quieter fans' } as Proposal),
     },
   ];
 }
 
 // ------------------------------------------------------------------------------------------ exports
+
+/** Realistic Event Log entries from the last day, newest first (System + Application logs). */
+function eventLog() {
+  const h = 3600e3;
+  const t = now();
+  return [
+    { ts: t - 0.4 * h, level: 'error', log: 'Application', source: 'Application Error', event_id: 1000, message: 'Faulting application name: Discord.exe, version: 1.0.9175.0, faulting module name: ntdll.dll, exception code: 0xc0000374.' },
+    { ts: t - 1.2 * h, level: 'warning', log: 'System', source: 'nvlddmkm', event_id: 153, message: 'Display driver nvlddmkm stopped responding and has successfully recovered (TDR) while the miner was running at 100% GPU load.' },
+    { ts: t - 2.6 * h, level: 'error', log: 'System', source: 'Service Control Manager', event_id: 7031, message: 'The Windows Search service terminated unexpectedly. It has done this 2 time(s). Restart the service in 60000 milliseconds.' },
+    { ts: t - 5.1 * h, level: 'warning', log: 'System', source: 'Kernel-Power', event_id: 172, message: 'Connectivity state in standby: Disconnected, Reason: NIC compliance.' },
+    { ts: t - 7.8 * h, level: 'error', log: 'Application', source: '.NET Runtime', event_id: 1026, message: 'Application: ArmouryCrate.UserSessionHelper.exe. Description: The process was terminated due to an unhandled exception. System.IO.IOException: The pipe has been ended.' },
+    { ts: t - 11.3 * h, level: 'warning', log: 'System', source: 'disk', event_id: 153, message: 'The IO operation at logical block address 0x2f1a40 for Disk 1 (PDO name: \\Device\\0000004a) was retried.' },
+    { ts: t - 16.9 * h, level: 'critical', log: 'System', source: 'Kernel-Power', event_id: 41, message: 'The system has rebooted without cleanly shutting down first. This error could be caused if the system stopped responding, crashed, or lost power unexpectedly.' },
+    { ts: t - 21.5 * h, level: 'warning', log: 'Application', source: 'Windows Update', event_id: 20, message: 'Installation Failure: Windows failed to install the following update with error 0x800f0922: 2026-12 Cumulative Update for Windows 11 (KB5048685).' },
+  ];
+}
 
 export const topics = { 'usage.ai': usageAi };
 
@@ -1004,9 +1054,20 @@ export const routes: MockRoute[] = [
       if (p.status !== 'proposed' && p.status !== 'failed') return fail(409, 'Already handled');
       p.status = 'running';
       try {
+        const before = sim.system().fans.find((f) => f.name === 'GPU')?.rpm ?? 0;
         p.result = await runAction(p.action, p.args);
         p.status = 'executed';
         p.error = undefined;
+        // backend gaps: a before/after `delta` and long-running `job` in the action result
+        const res = (p.result && typeof p.result === 'object' ? p.result : {}) as Record<string, unknown>;
+        if (p.action === 'perf.set_mode' && before) {
+          const k = ({ silent: 0.66, balanced: 0.85, performance: 1.1, turbo: 1.3 } as Record<string, number>)[String(p.args.mode)] ?? 0.9;
+          p.result = { ...res, delta: { label: 'Fans', from: Math.round(before / 100) * 100, to: Math.round((before * k) / 100) * 100, unit: 'rpm' } };
+        } else if (/^packages\.(install|upgrade_all)$/.test(p.action)) {
+          p.result = { ...res, job: { id: 'job-' + p.proposal_id, label: p.action === 'packages.install' ? `Installing ${String(p.args.name ?? 'the package')}` : 'Installing updates', eta_ms: 45e3 } };
+        } else if (p.action === 'power.restart') {
+          p.result = { ...res, job: { id: 'job-' + p.proposal_id, label: 'Restarting', eta_ms: 60e3 } };
+        }
       } catch (e) {
         p.status = 'failed';
         p.error = (e as Error).message;
@@ -1025,6 +1086,8 @@ export const routes: MockRoute[] = [
     },
   ],
   ['GET', /^\/usage\/ai$/, () => usageAi()],
+  // Windows Event Log errors/warnings for the assistant's "Recent errors" attachment (backend gap: `GET /system/eventlog`)
+  ['GET', /^\/system\/eventlog$/, async (_b, _m, q) => (await sleep(450), { entries: eventLog().slice(0, Number(q.get('limit') ?? 40)) })],
   [
     'POST',
     /^\/usage\/ai\/refresh$/,

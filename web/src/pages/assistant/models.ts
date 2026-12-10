@@ -60,17 +60,94 @@ export function groupByModel(models: AiModel[]): ModelGroup[] {
 /** Short effort label for the inline picker. */
 export const effortShort = (e: string | null | undefined) => (e === 'medium' ? 'Med' : e === 'xhigh' ? 'X-High' : effortLabel(e));
 
-/** One line on what a model is good at (by name; unknown models get a neutral line). */
+/** "Gemini 3.8 Flash" → "Flash", "Claude Sonnet 5.5" → "Sonnet", "GPT-OSS 120B" → "GPT-OSS" (for compact copy). */
+export function nickname(name: string): string {
+  const words = name.split(/\s+/).filter((w) => !/^(gemini|claude)$/i.test(w) && !/^v?\d[\d.]*[a-z]?$/i.test(w));
+  return words.join(' ') || name;
+}
+
+/** What a model is for, from the agent's fields: the default vision / fast / chat model and its effort range. */
+export interface ModelCaps {
+  /** the agent's vision model (Auto sends photos here) */
+  vision: boolean;
+  /** the agent's fast model, or a light model by name */
+  fast: boolean;
+  /** the agent's default chat model */
+  chat: boolean;
+  /** thinks hard: offers Extra High / Max effort, or is a flagship reasoning model by name */
+  deep: boolean;
+  /** several effort levels to choose from */
+  efforts: number;
+}
+
+const RANK = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+export function capsOf(g: ModelGroup, defaults: AiModelsResponse['defaults'] | null | undefined): ModelCaps {
+  const has = (id: string | undefined) => !!id && g.variants.some((m) => m.id === id);
+  const n = g.name.toLowerCase();
+  const top = Math.max(...g.variants.map((m) => RANK.indexOf(m.effort ?? '')));
+  return {
+    vision: has(defaults?.vision) && defaults?.vision !== defaults?.chat,
+    fast: has(defaults?.fast) || /flash|haiku|mini|lite/.test(n),
+    chat: has(defaults?.chat),
+    deep: top >= 3 || /neon|ultra|opus|deep/.test(n),
+    efforts: g.variants.length,
+  };
+}
+
+/** Candidate one-liners for a model, most specific first. */
+function lines(g: ModelGroup, c: ModelCaps): string[] {
+  const n = g.name.toLowerCase();
+  const out: string[] = [];
+  if (c.vision) out.push('Best with photos and screenshots');
+  if (c.fast) out.push('Quickest answers for everyday questions');
+  if (/opus/.test(n)) out.push('Most careful on long, tricky fixes');
+  else if (/neon|ultra/.test(n)) out.push('Deep reasoning · takes its time');
+  else if (c.deep) out.push('Thinks longest on hard problems');
+  if (/sonnet/.test(n)) out.push('Clear writing and tidy scripts');
+  if (/gpt|oss|llama|mistral|qwen/.test(n)) out.push('Open model · a second opinion');
+  if (/pro/.test(n)) out.push('Strong all-rounder');
+  out.push(g.family === 'claude' ? 'Clear writing and tidy scripts' : 'General purpose', `${familyLabel(g.family)} · general purpose`, g.name);
+  return out;
+}
+
+/** One distinct line per model on what it's good at (no two rows read the same). */
+export function strengths(groups: ModelGroup[], defaults: AiModelsResponse['defaults'] | null | undefined): Map<string, string> {
+  const used = new Set<string>();
+  const out = new Map<string, string>();
+  // specific models (vision, fast, deep) claim their lines first
+  const order = [...groups].sort((a, b) => score(capsOf(b, defaults)) - score(capsOf(a, defaults)));
+  for (const g of order) {
+    const l = lines(g, capsOf(g, defaults)).find((x) => !used.has(x)) ?? g.name;
+    used.add(l);
+    out.set(g.key, l);
+  }
+  return out;
+}
+const score = (c: ModelCaps) => (c.vision ? 4 : 0) + (c.fast ? 2 : 0) + (c.deep ? 1 : 0);
+
+/** One line on what a model is good at, by name alone (prefer `strengths()` when the list is known). */
 export function strength(name: string, family: string): string {
-  const n = name.toLowerCase();
-  if (/flash|haiku|mini|lite/.test(n)) return 'Fastest · everyday questions';
-  if (/carbon|vision/.test(n)) return 'Best for photos and screenshots';
-  if (/neon|ultra/.test(n)) return 'Deepest reasoning · slower';
-  if (/opus/.test(n)) return 'Most careful on hard problems';
-  if (/sonnet/.test(n)) return 'Clear writing and code';
-  if (/gpt|oss/.test(n)) return 'A second opinion';
-  if (/pro/.test(n)) return 'Strong all-rounder';
-  return family === 'claude' ? 'Clear writing and code' : 'General purpose';
+  const g: ModelGroup = { key: name, name, family: family as AiModel['family'], variants: [] };
+  return lines(g, { vision: /carbon|vision/i.test(name), fast: /flash|haiku|mini|lite/i.test(name), chat: false, deep: /neon|ultra|opus/i.test(name), efforts: 1 })[0];
+}
+
+// The top-bar pill shows the model name; remember the last one so a cold start never flashes "Assistant".
+const LABEL_KEY = 'ao.assistant.modelLabel';
+export function lastModelLabel(): string | null {
+  try {
+    return localStorage.getItem(LABEL_KEY);
+  } catch {
+    return null;
+  }
+}
+export function rememberModelLabel(label: string | null | undefined) {
+  if (!label || label === 'Assistant') return;
+  try {
+    localStorage.setItem(LABEL_KEY, label);
+  } catch {
+    /* private mode */
+  }
 }
 
 /** A session for this model is already running (replies start in about a second). */

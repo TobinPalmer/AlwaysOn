@@ -1,14 +1,12 @@
 <!--
-  AI Usage: how much the assistant costs you, and the controls that change it.
-  Quota left in each agy pool with a run-out forecast ("At today's pace…"), Codex windows, persisted
-  history (24 h per hour / 7 days per day, stacked by feature, scrubbable), what uses the quota per
-  day as a share of the daily pool (with the background switches on those rows), reply speed (latency
-  strip + recent requests with a detail sheet), per-model usage, Instant replies (warm sessions),
-  a low-quota alert (a real automation) and Reset statistics.
-  Data: topic `usage.ai` (GET /usage/ai, POST /usage/ai/refresh), GET /ai/status (polled 15 s),
-  GET/PUT /ai/settings, GET /ai/usage/history?days=14 and ?hours=48 (backend gap, falls back to the
-  recent calls), POST /ai/usage/reset (backend gap), topic `automations` + actions `automations.create`
-  / `automation.set_enabled`, POST /ai/warm.
+  AI Usage: how much quota is left, what's using it, and the one control that changes it.
+  Top level: Quota (rings with a one-line run-out/reset caption, the "at today's pace" forecast and its
+  actions: switch background AI to another pool until reset, notify before it runs out, low-quota alert),
+  Codex windows (% left), History (24 h / 7 d stacked by feature, trend + estimated $), What uses it
+  (read-only rows that open the Background AI budget sheet or the feature's settings), a cold-start
+  nudge (keep the model warm) and a push to Advanced (reply speed, requests, models, sessions, reset).
+  Data: topic `usage.ai` (GET /usage/ai, POST /usage/ai/refresh), the shared usage store
+  (GET /ai/status, /ai/settings, /ai/usage/history), topic `automations` + `automations.create`.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -20,37 +18,42 @@
   import Ring from '$lib/ui/Ring.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Switch from '$lib/ui/Switch.svelte';
-  import Stepper from '$lib/ui/Stepper.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
   import { topic, hub } from '$lib/core/live.svelte';
-  import { api, ApiError } from '$lib/core/api';
+  import { api } from '$lib/core/api';
   import { runAction } from '$lib/core/actions';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { ago, duration } from '$lib/core/format';
+  import { ago } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { PageProps } from '$lib/router/routes';
   import type { AgyPool, Automation, AutomationsTopic, UsageAiTopic } from '$lib/types/extras';
-  import type { AiModel, AiRecentCall, AiSettings, AiStatus } from '$lib/types/ai';
-  import { loadModels, shortName, effortLabel, tok, secs } from './assistant/models';
+  import { tok } from './assistant/models';
   import {
+    BUDGETS,
     POOLS,
     SERIES,
     SERIES_COLOR,
+    THIN,
     approx,
+    budgetOf,
+    durUntil,
+    estCostOf,
     feature,
     featurePerDay,
+    fmtPerDay,
     fmtPoolPct,
+    fmtUsd,
     forecast,
-    hoursFromCalls,
+    hoursText,
     isBackground,
     leftTint,
     leftTone,
@@ -63,20 +66,18 @@
     seriesOfBucket,
     sumTally,
     until,
-    usedTone,
     type Forecast,
     type HistBucket,
     type PoolKey,
     type Series,
   } from './assistant/usage';
+  import { usageData as U } from './assistant/usage/data.svelte';
   import HistoryChart, { describe, type Bar } from './assistant/usage/HistoryChart.svelte';
-  import CallSheet from './assistant/usage/CallSheet.svelte';
+  import BudgetSheet from './assistant/usage/BudgetSheet.svelte';
+  import AlertSheet, { isLowAlert, isRunoutAlert, ALERT_PREFIX } from './assistant/usage/AlertSheet.svelte';
 
   let { params }: PageProps = $props();
 
-  // fields the agent may not send yet (backend gaps; see the mock)
-  type Settings = AiSettings & { pause_background_below_pct?: number };
-  type Call = AiRecentCall & { summary?: string };
   type Pool = AgyPool & { reset_ms?: number | null };
 
   const has = (c: string) => !caps.known || caps.has(c);
@@ -90,17 +91,6 @@
   const usage = $derived<UsageAiTopic | null>(usageT.value ?? fetched);
   let usageErr = $state<string | null>(null);
 
-  let st = $state<AiStatus | null>(null);
-  let stErr = $state<string | null>(null);
-  let cfg = $state<Settings | null>(null);
-  let models = $state<AiModel[]>([]);
-  let now = $state(Date.now());
-
-  let days = $state<HistBucket[] | null>(null);
-  let daysErr = $state<string | null>(null);
-  /** per-hour history (backend gap); null = not loaded, false = the agent doesn't have it */
-  let hours = $state<HistBucket[] | null | false>(null);
-
   const autoT = topic<AutomationsTopic>('automations');
   let autoFetched = $state<Automation[] | null>(null);
   const automations = $derived<Automation[] | null>(autoT.value?.automations ?? autoFetched);
@@ -113,96 +103,45 @@
       if (!usageT.value) usageErr = (e as Error).message || 'Couldn’t load usage';
     }
   }
-  async function loadStatus(quota = false) {
-    if (!hasAi) return;
-    try {
-      st = await api.get<AiStatus>('/ai/status', { query: { warm: 0, ...(quota ? { quota: 1 } : {}) } });
-      stErr = null;
-    } catch (e) {
-      if (!st) stErr = (e as Error).message || 'Couldn’t reach the assistant';
-    }
-  }
-  async function loadSettings() {
-    if (!hasAi) return;
-    try {
-      cfg = await api.get<Settings>('/ai/settings');
-    } catch {
-      /* the controls just stay hidden */
-    }
-  }
-  async function loadHistory() {
-    if (!hasAi) return;
-    const [d, h] = await Promise.allSettled([api.get<{ days: HistBucket[] }>('/ai/usage/history', { query: { days: 14 } }), api.get<{ hours?: HistBucket[] }>('/ai/usage/history', { query: { hours: 48 } })]);
-    if (d.status === 'fulfilled' && Array.isArray(d.value?.days)) {
-      days = d.value.days;
-      daysErr = null;
-    } else if (!days) daysErr = d.status === 'rejected' ? (d.reason as Error).message || 'Couldn’t load history' : 'No history from the agent';
-    // older agents ignore ?hours and answer with days (or 404): fall back to the recent calls
-    hours = h.status === 'fulfilled' && Array.isArray(h.value?.hours) ? h.value.hours : false;
-  }
   async function loadAutomations() {
     if (!hasAutomations) return;
     try {
       autoFetched = (await api.get<AutomationsTopic>('/automations')).automations;
     } catch {
-      /* the alert row stays hidden */
+      /* the alert rows stay hidden */
     }
   }
 
   onMount(() => {
+    const stop = U.start();
     if (!usageT.value) loadUsage();
-    loadStatus();
-    loadSettings();
-    loadHistory();
     if (!autoT.value) loadAutomations();
-    loadModels()
-      .then((r) => (models = r.models))
-      .catch(() => {});
-    const poll = setInterval(() => {
-      now = Date.now();
-      if (document.visibilityState === 'visible') loadStatus();
-    }, 15000);
-    const hist = setInterval(() => document.visibilityState === 'visible' && loadHistory(), 5 * 60e3);
-    return () => {
-      clearInterval(poll);
-      clearInterval(hist);
-    };
+    return stop;
   });
 
   async function refresh() {
-    const [u] = await Promise.allSettled([api.post<UsageAiTopic>('/usage/ai/refresh'), loadStatus(true), loadSettings(), loadHistory()]);
-    now = Date.now();
+    const [u] = await Promise.allSettled([api.post<UsageAiTopic>('/usage/ai/refresh'), U.refreshAll(true), loadAutomations()]);
     if (u.status === 'fulfilled' && u.value && 'codex' in u.value) {
       fetched = u.value;
       usageErr = null;
     } else if (u.status === 'rejected') toast.error(u.reason);
   }
   const retry = () => {
-    usageErr = stErr = daysErr = null;
+    usageErr = U.stErr = U.daysErr = null;
     loadUsage();
-    loadStatus();
-    loadHistory();
+    U.refreshAll();
   };
 
-  const modelOf = (id: string) => models.find((m) => m.id === id);
-  const nameOf = (id: string) => shortName(modelOf(id), id);
-  /** "Gemini 3.8 Flash (Medium)": tells apart variants of one model */
-  const fullName = (id: string) => {
-    const e = modelOf(id)?.effort ?? id.match(/-(low|medium|high|xhigh|max)$/)?.[1];
-    return e ? `${nameOf(id)} (${effortLabel(e)})` : nameOf(id);
-  };
-
-  // ------------------------------------------------------------------ recent calls
-  const recent = $derived<Call[]>(st ? [...(st.runner.recent as Call[])].sort((a, b) => a.ts - b.ts) : []);
-  /** hourly rows: the agent's (backend gap) or bucketed from the recent calls */
-  const hourRows = $derived<HistBucket[]>(hours ? hours : hoursFromCalls(recent, 48, now));
-  const hoursFallback = $derived(hours === false);
+  const now = $derived(U.now);
+  const st = $derived(U.st);
+  const cfg = $derived(U.cfg);
+  const recent = $derived(U.recent);
 
   // ------------------------------------------------------------------ quota + forecast
   const agy = $derived(usage?.antigravity);
   const pools = $derived(POOLS.map((p) => ({ ...p, pool: (agy?.pools?.[p.key] ?? null) as Pool | null })).filter((p) => p.pool));
   const forecasts = $derived<Record<string, Forecast>>(
-    Object.fromEntries(pools.map((p) => [p.key, forecast(p.key, p.pool!.remaining_pct, resetAt(p.pool, now), hours ? hours : [], recent, now)])),
+    Object.fromEntries(pools.map((p) => [p.key, forecast(p.key, p.pool!.remaining_pct, resetAt(p.pool, now), U.hours ? U.hours : [], recent, now)])),
   );
   const tightest = $derived(pools.length ? pools.reduce((a, b) => (b.pool!.remaining_pct < a.pool!.remaining_pct ? b : a)) : null);
   const runout = $derived(
@@ -223,7 +162,7 @@
       const others = pools.length > 1 && Object.values(forecasts).filter((f) => f.runsOut).length === 1 ? ' The others last until they reset.' : '';
       return {
         title: `At today’s pace, ${runout.label} runs out in ${approx(runout.hoursLeft)}`,
-        sub: gap != null && gap > 0.05 ? `That’s about ${approx(gap).slice(1)} before it resets ${resetIn(runout)}.${others}` : `It resets ${resetIn(runout)}.${others}`,
+        sub: gap != null && gap > 0.05 ? `That’s about ${hoursText(gap)} before it resets ${resetIn(runout)}.${others}` : `It resets ${resetIn(runout)}.${others}`,
       };
     }
     const f = busiest ?? (tightest ? forecasts[tightest.key] : null);
@@ -234,6 +173,15 @@
       sub: `${busiest.recent} ${busiest.recent === 1 ? 'request' : 'requests'} in the last 3 hours.${pools.length > 1 ? ' The other pools are fine too.' : ''}`,
     };
   });
+  /** One caption per ring: "3h 11m to reset" (calm) or "Runs out in 1h 10m" (amber/red). */
+  function ringCaption(p: (typeof pools)[number]) {
+    const f = forecasts[p.key];
+    const left = p.pool!.remaining_pct;
+    if (f?.runsOut && Number.isFinite(f.hoursLeft)) return { text: `Runs out in ${hoursText(f.hoursLeft)}`, color: leftTone(Math.min(left, 34)), warn: true };
+    const ms = resetAt(p.pool, now);
+    const d = durUntil(ms, now);
+    return { text: d ? `${d} to reset` : ms ? resetText(ms, now) : 'Lasts to reset', color: 'var(--good)', warn: false };
+  }
 
   let poolOpen = $state(false);
   let poolSel = $state<(typeof POOLS)[number] | null>(null);
@@ -243,7 +191,87 @@
     poolOpen = true;
   }
 
-  // ------------------------------------------------------------------ codex
+  // ------------------------------------------------------------------ forecast action: switch background AI
+  const EFFORT_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+  const bgModel = $derived(U.modelForFeature('briefing'));
+  const bgPool = $derived<PoolKey | null>(bgModel ? poolOfModel(bgModel) : null);
+  const overrideSupported = $derived(!!cfg && 'background_model' in cfg);
+  /** the pool + cheapest model to move background AI to while its own pool runs dry */
+  const switchTo = $derived.by(() => {
+    if (!runout || !overrideSupported || U.bgOverride || runout.key !== bgPool) return null;
+    const alt = pools
+      .filter((p) => p.key !== runout.key && !forecasts[p.key]?.runsOut && p.pool!.remaining_pct >= 35)
+      .sort((a, b) => (a.key === 'claude_gpt' ? 1 : 0) - (b.key === 'claude_gpt' ? 1 : 0) || b.pool!.remaining_pct - a.pool!.remaining_pct)[0];
+    if (!alt) return null;
+    const model = U.models.filter((m) => poolOfModel(m.id) === alt.key).sort((a, b) => (EFFORT_RANK[a.effort ?? 'medium'] ?? 1) - (EFFORT_RANK[b.effort ?? 'medium'] ?? 1))[0];
+    return model ? { pool: alt, model: model.id } : null;
+  });
+  let switching = $state(false);
+  async function switchBackground() {
+    const s = switchTo;
+    if (!s || !runout) return;
+    switching = true;
+    haptic('medium');
+    const from = runout.label;
+    const ok = await U.saveCfg({ background_model: s.model, background_model_until_ms: runout.resetMs ?? null });
+    switching = false;
+    if (!ok) return;
+    haptic('success');
+    toast.undo(`Background AI uses ${s.pool.label} until ${from} resets`, () => void U.saveCfg({ background_model: null, background_model_until_ms: null }, `Background AI back on ${from}`), { icon: 'check-circle' });
+  }
+  async function switchBack() {
+    haptic('medium');
+    if (await U.saveCfg({ background_model: null, background_model_until_ms: null }, 'Background AI is back on its usual model')) haptic('success');
+  }
+
+  // ------------------------------------------------------------------ forecast action: notify before it runs out
+  const lowAlerts = $derived((automations ?? []).filter(isLowAlert));
+  const lowOn = $derived(lowAlerts.filter((a) => a.enabled));
+  const lowPct = $derived.by(() => {
+    const a = lowOn[0] ?? lowAlerts[0];
+    return a && a.trigger.type === 'metric' ? Number(a.trigger.value) : 15;
+  });
+  const lowPoolsText = $derived.by(() => {
+    if (!lowOn.length) return '';
+    if (lowOn.length >= pools.length) return 'All pools';
+    return lowOn.map((a) => (a.trigger.type === 'metric' ? poolLabel(a.trigger.path.slice(ALERT_PREFIX.length).split('.')[0] as PoolKey) : '')).join(', ');
+  });
+  const runoutAlert = $derived(runout ? (automations ?? []).find((a) => a.enabled && isRunoutAlert(a) && a.trigger.type === 'metric' && a.trigger.path === `${ALERT_PREFIX}${runout.key}.remaining_pct`) : undefined);
+  /** quota % that is left ~30 min before it runs out at the current pace */
+  const runoutPct = $derived(runout && runout.hoursLeft > 0.6 ? Math.max(1, Math.ceil((runout.remaining / runout.hoursLeft) * 0.5)) : null);
+  let notifyBusy = $state(false);
+  async function notifyBeforeRunout() {
+    if (!runout || runoutPct == null) return;
+    notifyBusy = true;
+    haptic('medium');
+    try {
+      const label = runout.label;
+      const r = await runAction<{ automation?: Automation }>(
+        'automations.create',
+        {
+          name: `${label} about to run out`,
+          description: 'Created from AI Usage: about 30 minutes before the quota runs out at the current pace',
+          trigger: { type: 'metric', path: `${ALERT_PREFIX}${runout.key}.remaining_pct`, op: '<', value: runoutPct, for_s: 0 },
+          actions: [{ action: 'alert.send', args: { title: `${label} runs out in about 30 minutes`, body: `Under ${runoutPct}% left. Background AI may pause until it resets.`, level: 'warning' } }],
+          cooldown_s: 3 * 3600,
+        },
+        { silent: true },
+      );
+      const id = r?.automation?.id;
+      if (id) await runAction('automation.set_enabled', { id, enabled: true }, { silent: true });
+      haptic('success');
+      toast.success(`We’ll alert you about 30 min before ${label} runs out`, id ? { action: { label: 'View', run: () => nav.push('automations', { edit: id }) }, duration: 5000 } : {});
+      await loadAutomations();
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      notifyBusy = false;
+    }
+  }
+  let alertOpen = $state(false);
+
+  // ------------------------------------------------------------------ codex (shown as % left, like the rings)
   const codex = $derived(usage?.codex);
   const codexWindows = $derived(
     codex?.available
@@ -261,13 +289,35 @@
     void range;
     chartSel = null;
   });
+  const hourRows = $derived(U.hourRows);
+  const days = $derived(U.days);
   const rangeRows = $derived<HistBucket[]>(range === '24h' ? hourRows.slice(-24) : (days ?? []).slice(-7));
-  const prevRows = $derived<HistBucket[] | null>(range === '24h' ? (hours && hourRows.length >= 48 ? hourRows.slice(-48, -24) : null) : days && days.length >= 14 ? days.slice(-14, -7) : null);
+  const prevRows = $derived<HistBucket[] | null>(range === '24h' ? (U.hours && hourRows.length >= 48 ? hourRows.slice(-48, -24) : null) : days && days.length >= 14 ? days.slice(-14, -7) : null);
   const bars = $derived<Bar[]>(rangeRows.map((b) => ({ start_ms: b.start_ms, series: seriesOfBucket(b), calls: b.calls, errors: b.errors })));
   const rangeTot = $derived(sumTally(rangeRows));
   const prevTot = $derived(prevRows ? sumTally(prevRows) : null);
   const delta = $derived(prevTot && prevTot.calls > 0 ? (rangeTot.calls - prevTot.calls) / prevTot.calls : null);
-  const chartLoading = $derived(range === '7d' ? days == null && !daysErr : hours == null && !st);
+  const trend = $derived.by(() => {
+    if (delta == null) return null;
+    const pct = Math.abs(Math.round(delta * 100));
+    const than = range === '24h' ? 'yesterday' : 'last week';
+    if (pct < 5) return { text: `About the same as ${than}`, tone: 'flat' as const };
+    return delta < 0 ? { text: `Using ${pct}% less than ${than}`, tone: 'less' as const } : { text: `Using ${pct}% more than ${than}`, tone: 'more' as const };
+  });
+  const startOfToday = $derived.by(() => {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  });
+  const cost = $derived.by(() => {
+    if (chartSel != null && rangeRows[chartSel]) {
+      const c = estCostOf([rangeRows[chartSel]]);
+      return c == null ? null : `Est. ${fmtUsd(c)}`;
+    }
+    const c = range === '24h' ? estCostOf(hourRows.filter((b) => b.start_ms >= startOfToday)) : estCostOf(rangeRows);
+    return c == null ? null : `Est. ${fmtUsd(c)} ${range === '24h' ? 'today' : 'this week'}`;
+  });
+  const chartLoading = $derived(range === '7d' ? days == null && !U.daysErr : U.hours == null && !st);
   const legend = $derived.by(() => {
     const src = chartSel != null && bars[chartSel] ? bars[chartSel].series : bars.reduce((acc, b) => (SERIES.forEach((s) => (acc[s] += b.series[s])), acc), { chat: 0, briefing: 0, anomalies: 0, command: 0, ask: 0, other: 0 } as Record<Series, number>);
     return SERIES.map((s) => ({ s, n: src[s] })).filter((x) => x.n > 0);
@@ -284,282 +334,97 @@
     for (const c of recent) out[c.feature] = (out[c.feature] ?? 0) + 24 / span;
     return out;
   });
-  const modelForFeature = (f: string) => st?.defaults.features[f] ?? (f === 'briefing' || f === 'anomalies' || f === 'command' ? (st?.defaults.fast ?? cfg?.fast_model) : (st?.defaults.chat ?? cfg?.chat_model)) ?? '';
   const capacityOf = (model: string) => (model ? (forecasts[poolOfModel(model)]?.dailyCapacity ?? null) : null);
   const featRows = $derived(
     Object.entries(perDayMap)
       .map(([id, perDay]) => {
-        const model = modelForFeature(id);
+        const model = U.modelForFeature(id);
         const pool = model ? poolOfModel(model) : null;
         return { id, perDay, model, pool, pct: poolPct(perDay, capacityOf(model)) };
       })
       .filter((f) => f.perDay >= 0.05)
       .sort((a, b) => b.perDay - a.perDay),
   );
-  // the background features always get a row so their switch is reachable, even when off
+  // the background features always get a row, so their state is visible even when off
   const featList = $derived.by(() => {
     const rows = [...featRows];
     for (const id of ['briefing', 'anomalies']) {
       if (!rows.some((r) => r.id === id) && cfg) {
-        const model = modelForFeature(id);
+        const model = U.modelForFeature(id);
         rows.push({ id, perDay: 0, model, pool: model ? poolOfModel(model) : null, pct: 0 });
       }
     }
     return rows;
   });
   const maxPerDay = $derived(Math.max(1, ...featList.map((f) => f.perDay)));
-  const perDayText = (n: number) => (n >= 10 ? `${Math.round(n)}` : n >= 1 ? n.toFixed(n < 3 ? 1 : 0).replace(/\.0$/, '') : n > 0 ? '<1' : '0');
-
-  // ------------------------------------------------------------------ background AI settings
-  const INTERVALS = [15, 30, 60, 120];
-  const label = (m: number) => (m >= 60 ? `${m / 60} h` : `${m} min`);
-  let lastInterval = $state(30);
-  let interval = $state('30');
-  let anomalyMax = $state(4);
-  let pauseBelow = $state(20);
-  let savingCfg = $state(false);
-  $effect(() => {
-    if (!cfg || savingCfg) return;
-    if (cfg.briefing_interval_min > 0) {
-      lastInterval = cfg.briefing_interval_min;
-      interval = String(cfg.briefing_interval_min);
-    }
-    anomalyMax = cfg.anomaly_max_per_hour;
-    if (cfg.pause_background_below_pct) pauseBelow = cfg.pause_background_below_pct;
-  });
-  const intervalOpts = $derived.by(() => {
-    const vals = [...INTERVALS];
-    if (cfg && cfg.briefing_interval_min > 0 && !vals.includes(cfg.briefing_interval_min)) vals.push(cfg.briefing_interval_min);
-    return vals.sort((a, b) => a - b).map((v) => ({ value: String(v), label: label(v) }));
+  // the top five (and the background rows, which own the budget) stay visible; the long tail folds
+  let featAll = $state(false);
+  const featTop = $derived(featList.filter((f, i) => i < 5 || isBackground(f.id)));
+  const featShown = $derived(featAll ? featList : featTop);
+  const featMore = $derived(featList.length - featTop.length);
+  const featMoreText = $derived.by(() => {
+    const rest = featList.filter((f) => !featTop.includes(f));
+    return rest.length && rest.every((f) => f.pct != null && f.pct < 1) ? '<1% each' : rest.length ? `${fmtPerDay(rest.reduce((a, f) => a + f.perDay, 0))} a day` : '';
   });
   const briefingOn = $derived(!!cfg && cfg.briefing_interval_min > 0);
-  const briefModel = $derived(modelForFeature('briefing'));
-  const briefCap = $derived(capacityOf(briefModel));
-  const briefPerDay = $derived(Math.round(1440 / Math.max(5, Number(interval))));
-  const hourlySaves = $derived(Number(interval) < 60 ? briefPerDay - 24 : 0);
-  const anomModel = $derived(modelForFeature('anomalies'));
-  const anomCap = $derived(capacityOf(anomModel));
-  const anomTypical = $derived(perDayMap.anomalies ?? 0);
-  const pauseSupported = $derived(!!cfg && 'pause_background_below_pct' in cfg);
-  const pauseOn = $derived(!!cfg?.pause_background_below_pct);
-
-  async function saveCfg(patch: Partial<Settings>, msg: string) {
-    if (!cfg) return;
-    const prev = cfg;
-    savingCfg = true;
-    cfg = { ...cfg, ...patch };
-    haptic('medium');
-    try {
-      cfg = await api.put<Settings>('/ai/settings', patch);
-      toast.show(msg, { icon: 'check' });
-    } catch (e) {
-      cfg = prev;
-      interval = String(prev.briefing_interval_min || lastInterval);
-      anomalyMax = prev.anomaly_max_per_hour;
-      haptic('error');
-      toast.error(e);
-    } finally {
-      savingCfg = false;
+  const isOn = (id: string) => (id === 'briefing' ? briefingOn : id === 'anomalies' ? !!cfg?.anomalies_enabled : true);
+  const budget = $derived(budgetOf(cfg));
+  const bgAllOff = $derived(!!cfg && !briefingOn && !cfg.anomalies_enabled);
+  let budgetOpen = $state(false);
+  function openFeature(id: string) {
+    if (isBackground(id) && cfg) {
+      budgetOpen = true;
+      return;
     }
+    nav.push(id === 'chat' || id === 'ask' || id === 'command' ? 'settings/ai' : 'settings/ai');
   }
-  const toggleBriefing = (on: boolean) => saveCfg({ briefing_interval_min: on ? lastInterval || 30 : 0 }, on ? `Home briefing every ${label(lastInterval || 30)}` : 'Home briefing paused');
-  const toggleAnomalies = (on: boolean) => saveCfg({ anomalies_enabled: on }, on ? 'Anomaly watch on' : 'Anomaly watch off');
 
-  // ------------------------------------------------------------------ reply speed (latency strip)
-  const latMax = $derived.by(() => {
-    const ok = recent.filter((c) => c.ok).map((c) => c.latency_ms);
-    return Math.max(1000, ...(ok.length ? ok : [1000])) * 1.08;
+  // ------------------------------------------------------------------ cold-start nudge (keep the model warm)
+  const keepWarm = $derived(!!cfg && cfg.warm_per_model > 0 && cfg.warm_keepalive_min >= 120);
+  const cold = $derived.by(() => {
+    const ok = recent.filter((c) => c.ok && c.feature !== 'briefing' && c.feature !== 'anomalies');
+    const c = ok.filter((x) => !x.warm);
+    const w = ok.filter((x) => x.warm);
+    if (c.length < 2 || w.length < 2) return null;
+    const avg = (xs: typeof ok) => xs.reduce((a, x) => a + x.latency_ms, 0) / xs.length;
+    const add = avg(c) - avg(w);
+    if (add < 1500) return null;
+    const by = new Map<string, number>();
+    for (const x of c) by.set(x.model, (by.get(x.model) ?? 0) + 1);
+    const model = [...by.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    const pk = poolOfModel(model);
+    return { add, model, short: pk === 'claude_gpt' ? U.nameOf(model) : poolLabel(pk).replace(/^Gemini /, '') };
   });
-  let sel = $state<number | null>(null);
-  const selCall = $derived(recent.length ? recent[sel == null ? recent.length - 1 : Math.min(sel, recent.length - 1)] : null);
-  let strip = $state<HTMLDivElement>();
-  function scrub(e: PointerEvent) {
-    if (!strip || !recent.length) return;
-    if (e.type === 'pointermove' && e.pointerType === 'mouse' && e.buttons === 0) return;
-    const r = strip.getBoundingClientRect();
-    const i = Math.max(0, Math.min(recent.length - 1, Math.floor(((e.clientX - r.left) / r.width) * recent.length)));
-    if (i !== sel) {
-      sel = i;
-      haptic('select', true);
-    }
-  }
-  function stripKey(e: KeyboardEvent) {
-    if (!recent.length) return;
-    const cur = sel ?? recent.length - 1;
-    if (e.key === 'ArrowLeft') sel = Math.max(0, cur - 1);
-    else if (e.key === 'ArrowRight') sel = Math.min(recent.length - 1, cur + 1);
-    else if (e.key === 'Enter' && selCall) openCall(selCall);
-    else return;
-    e.preventDefault();
-  }
-  const speed = $derived.by(() => {
-    const ok = recent.filter((c) => c.ok);
-    const firsts = ok.filter((c) => c.first_delta_ms != null);
-    return {
-      avg: ok.length ? ok.reduce((a, c) => a + c.latency_ms, 0) / ok.length : null,
-      first: firsts.length ? firsts.reduce((a, c) => a + (c.first_delta_ms ?? 0), 0) / firsts.length : null,
-      cold: recent.length ? recent.filter((c) => !c.warm).length / recent.length : null,
-    };
+  let nudgeLatched = $state(false);
+  $effect(() => {
+    if (cold && cfg && !keepWarm) nudgeLatched = true;
   });
-
-  // ------------------------------------------------------------------ recent list + call sheet
-  let showAll = $state(false);
-  const recentList = $derived([...recent].reverse().slice(0, showAll ? 40 : 6));
-  let callOpen = $state(false);
-  let callSel = $state<Call | null>(null);
-  function openCall(c: Call) {
-    callSel = c;
-    callOpen = true;
-  }
-  function askWhy(c: Call) {
-    callOpen = false;
-    nav.push('assistant', { ask: `Why did my ${feature(c.feature).label.toLowerCase()} request on ${fullName(c.model)} fail with “${c.error ?? 'an error'}”, and how do I avoid it?` });
-  }
-
-  // ------------------------------------------------------------------ per model (last 7 days)
-  const perModel = $derived.by(() => {
-    const m = new Map<string, { id: string; calls: number; errors: number; tokens: number; input: number; output: number }>();
-    const src = days?.slice(-7) ?? [];
-    for (const d of src)
-      for (const [id, t] of Object.entries(d.models ?? {})) {
-        const e = m.get(id) ?? { id, calls: 0, errors: 0, tokens: 0, input: 0, output: 0 };
-        e.calls += t.calls;
-        e.errors += t.errors;
-        e.input += t.input_tokens;
-        e.output += t.output_tokens;
-        e.tokens += t.input_tokens + t.output_tokens;
-        m.set(id, e);
-      }
-    if (!m.size && st)
-      for (const [id, s] of Object.entries(st.runner.stats)) m.set(id, { id, calls: s.calls, errors: s.errors, input: s.input_tokens, output: s.output_tokens, tokens: s.input_tokens + s.output_tokens });
-    return [...m.values()].sort((a, b) => b.calls - a.calls || b.tokens - a.tokens);
-  });
-  const perModelRange = $derived(days?.some((d) => d.models && Object.keys(d.models).length) ? 'Last 7 days' : 'Since the agent started');
-  const maxModelCalls = $derived(Math.max(1, ...perModel.map((m) => m.calls)));
-  let modelOpen = $state(false);
-  let modelSel = $state<string | null>(null);
-  const modelStats = $derived(modelSel ? perModel.find((m) => m.id === modelSel) : undefined);
-  const modelRunner = $derived(modelSel ? st?.runner.stats[modelSel] : undefined);
-  const modelWarm = $derived(!!(modelSel && st?.runner.warm_keys.some((k) => k === modelSel || k.startsWith(modelSel + ':'))));
-  const modelRoles = $derived.by(() => {
-    if (!modelSel || !st) return [] as string[];
-    return Object.entries(st.defaults.features)
-      .filter(([, m]) => m === modelSel)
-      .map(([f]) => feature(f).label);
-  });
-  let warming = $state(false);
-  async function warmUp(id: string) {
-    warming = true;
-    haptic('medium');
-    try {
-      await api.post('/ai/warm', { model: id });
-      toast.show(`Warming up ${nameOf(id)}`, { icon: 'bolt' });
-      setTimeout(() => loadStatus(), 3000);
-    } catch (e) {
-      toast.error(e);
-    } finally {
-      warming = false;
-    }
-  }
-
-  // ------------------------------------------------------------------ instant replies (warm sessions)
-  const instantOn = $derived(!!cfg && cfg.warm_per_model > 0);
-  let advanced = $state(false);
-
-  // ------------------------------------------------------------------ low quota alert (automation)
-  const ALERT_PCT = 15;
-  const ALERT_PREFIX = 'usage.ai.antigravity.pools.';
-  const isQuotaAlert = (a: Automation) => a.trigger.type === 'metric' && a.trigger.path.startsWith(ALERT_PREFIX) && a.trigger.path.endsWith('.remaining_pct') && (a.trigger.op === '<' || a.trigger.op === '<=');
-  const quotaAlerts = $derived((automations ?? []).filter(isQuotaAlert));
-  const alertOn = $derived(quotaAlerts.some((a) => a.enabled));
-  const alertPct = $derived.by(() => {
-    const a = quotaAlerts.find((x) => x.enabled) ?? quotaAlerts[0];
-    return a && a.trigger.type === 'metric' ? Number(a.trigger.value) : ALERT_PCT;
-  });
-  let alertBusy = $state(false);
-  async function setAlert(on: boolean) {
-    if (alertBusy || !pools.length) return;
-    alertBusy = true;
-    haptic('medium');
-    try {
-      if (on) {
-        for (const p of pools) {
-          const path = `${ALERT_PREFIX}${p.key}.remaining_pct`;
-          const existing = quotaAlerts.find((a) => a.trigger.type === 'metric' && a.trigger.path === path);
-          let id = existing?.id;
-          if (!id) {
-            const r = await runAction<{ automation?: Automation }>(
-              'automations.create',
-              {
-                name: `Low AI quota: ${p.label}`,
-                description: 'Created from AI Usage',
-                trigger: { type: 'metric', path, op: '<', value: ALERT_PCT, for_s: 0 },
-                actions: [{ action: 'alert.send', args: { title: `${p.label} quota is low`, body: `Under ${ALERT_PCT}% left. Background AI may pause until it resets.`, level: 'warning' } }],
-                cooldown_s: 3600,
-              },
-              { silent: true },
-            );
-            id = r?.automation?.id;
-          }
-          // automations.create saves new automations switched off; this one was asked for, so turn it on
-          if (id && !existing?.enabled) await runAction('automation.set_enabled', { id, enabled: true }, { silent: true });
-        }
-        haptic('success');
-        toast.show(`We’ll alert you under ${ALERT_PCT}%`, { icon: 'bell' });
-      } else {
-        for (const a of quotaAlerts.filter((x) => x.enabled)) await runAction('automation.set_enabled', { id: a.id, enabled: false }, { silent: true });
-        toast.show('Low quota alerts off', { icon: 'bell-off' });
-      }
-      await loadAutomations();
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    } finally {
-      alertBusy = false;
-    }
-  }
-
-  // ------------------------------------------------------------------ reset statistics
-  let resetOpen = $state(false);
-  let resetting = $state(false);
-  async function resetStats() {
-    resetting = true;
-    try {
-      await api.post('/ai/usage/reset');
+  const showNudge = $derived(nudgeLatched && !!cold && !!cfg && hasAi);
+  async function setKeepWarm(on: boolean) {
+    if (!cfg || !cold) return;
+    const model = cold.model;
+    const ok = await U.saveCfg(on ? { warm_per_model: Math.max(1, cfg.warm_per_model), warm_keepalive_min: 120 } : { warm_keepalive_min: 20 }, on ? `${cold.short} stays warm for 2 hours after each use` : 'Sessions close 20 min after use');
+    if (ok && on) {
       haptic('success');
-      toast.show('Statistics reset', { icon: 'check' });
-      resetOpen = false;
-      sel = null;
-      chartSel = null;
-      await Promise.allSettled([loadStatus(), loadHistory()]);
-    } catch (e) {
-      haptic('error');
-      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) toast.error('Update AlwaysOn on the PC to reset statistics');
-      else toast.error(e);
-    } finally {
-      resetting = false;
+      api.post('/ai/warm', { model }).catch(() => {});
+      setTimeout(() => U.loadStatus(), 3000);
     }
   }
 
-  // ------------------------------------------------------------------ deep links (?sheet=call|fail|reset|pool|model)
+  // ------------------------------------------------------------------ deep links (?sheet=pool|budget|alert)
   let linked = false;
   $effect(() => {
     if (linked || !params?.sheet) return;
     const s = params.sheet;
-    if (s === 'reset') {
-      linked = true;
-      resetOpen = true;
-    } else if ((s === 'call' || s === 'fail') && recent.length) {
-      linked = true;
-      const list = [...recent].reverse();
-      openCall((s === 'fail' ? list.find((c) => !c.ok) : list.find((c) => !c.warm && c.ok)) ?? list[0]);
-    } else if (s === 'pool' && pools.length) {
+    if (s === 'pool' && pools.length) {
       linked = true;
       openPool(POOLS.find((p) => p.key === (params.pool ?? 'gemini_flash')) ?? POOLS[1]);
-    } else if (s === 'model' && perModel.length) {
+    } else if (s === 'budget' && cfg) {
       linked = true;
-      modelSel = perModel[0].id;
-      modelOpen = true;
+      budgetOpen = true;
+    } else if (s === 'alert' && automations && pools.length) {
+      linked = true;
+      alertOpen = true;
     }
   });
 
@@ -567,8 +432,8 @@
   const updatedMs = $derived(usage?.updated_ms ?? null);
   const offline = $derived(hub.status === 'offline' || hub.status === 'reconnecting');
   const subtitle = $derived(updatedMs ? `${offline ? 'Offline · ' : ''}Quota checked ${ago(updatedMs, now)}` : offline ? 'Offline' : undefined);
-  const loading = $derived(!usage && !st && !usageErr && !stErr);
-  const failed = $derived(!usage && !st && (!!usageErr || !!stErr) && !loading);
+  const loading = $derived(!usage && !st && !usageErr && !U.stErr);
+  const failed = $derived(!usage && !st && (!!usageErr || !!U.stErr) && !loading);
 
   const aiData = $derived({
     pools: Object.fromEntries(
@@ -579,19 +444,16 @@
     ),
     per_day_by_feature: featRows.slice(0, 8).map((f) => ({ feature: feature(f.id).label, requests_per_day: Math.round(f.perDay * 10) / 10, pool: f.pool ? poolLabel(f.pool) : null, pct_of_daily_pool: f.pct == null ? null : Math.round(f.pct) })),
     last_7_days: (days ?? []).slice(-7).map((d) => ({ date: d.date, requests: d.calls, failed: d.errors })),
+    background_budget: BUDGETS[budget].label,
     briefing_interval_min: cfg?.briefing_interval_min,
-    briefing_hourly_would_save_per_day: hourlySaves,
     anomalies_enabled: cfg?.anomalies_enabled,
     anomaly_max_per_hour: cfg?.anomaly_max_per_hour,
-    pause_background_below_pct: cfg?.pause_background_below_pct ?? null,
-    instant_replies: instantOn,
-    codex: codex?.available ? { plan: codex.plan, five_hour_used: codex.hourly?.used_percent, weekly_used: codex.weekly?.used_percent } : 'not available',
+    auto_throttle_below_pct: cfg?.pause_background_below_pct ?? null,
+    codex: codex?.available ? { plan: codex.plan, five_hour_left: 100 - (codex.hourly?.used_percent ?? 0), weekly_left: 100 - (codex.weekly?.used_percent ?? 0) } : 'not available',
   });
 
   const fmtInt = (n: number) => Math.round(n).toLocaleString();
-  const fmtSecs = (n: number) => (n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`);
-  const fmtPct = (n: number) => `${Math.round(n)}%`;
-  const poolOfPct = (pct: number | null, pool: PoolKey | null) => (pct == null || !pool ? '' : `${fmtPoolPct(pct)} of daily ${poolLabel(pool).replace(/^Gemini /, '')} quota`);
+  const seriesColor = (id: string) => SERIES_COLOR[(SERIES as readonly string[]).includes(id) ? (id as Series) : 'other'];
 </script>
 
 <Page title="AI Usage" {subtitle} class="usage-page" onrefresh={allowed ? refresh : undefined}>
@@ -601,7 +463,7 @@
     </div>
   {:else if failed}
     <div class="empty">
-      <EmptyState icon="warning" tone="bad" title="Couldn’t load usage" body={usageErr ?? stErr ?? undefined}>
+      <EmptyState icon="warning" tone="bad" title="Couldn’t load usage" body={usageErr ?? U.stErr ?? undefined}>
         {#snippet action()}<Button variant="tinted" onclick={retry}>Try Again</Button>{/snippet}
       </EmptyState>
     </div>
@@ -635,31 +497,72 @@
         {:else if !agy?.available || !pools.length}
           <EmptyState compact icon="gauge" title="Quota unavailable" body={agy?.error ?? 'The agent couldn’t read quota from agy. Sign in to Antigravity on the PC, then pull to refresh.'} />
         {:else}
-          <div class="forecast" class:warn={!!runout}>
+          <div class="forecast">
             <p class="headline t-headline">{headline.title}</p>
             {#if headline.sub}<p class="hsub">{headline.sub}</p>{/if}
           </div>
           <div class="rings">
             {#each pools as p, i (p.key)}
               {@const left = p.pool!.remaining_pct}
-              {@const f = forecasts[p.key]}
-              <Pressable class="ringcell" onclick={() => openPool(p)} label="{p.label}: {Math.round(left)}% left. {f?.runsOut ? `Runs out in ${approx(f.hoursLeft)}` : 'Lasts until it resets'}. Show models">
+              {@const cap = ringCaption(p)}
+              <Pressable class="ringcell" onclick={() => openPool(p)} label="{p.label}: {Math.round(left)}% left. {cap.text}. Show models">
                 <Ring value={left / 100} size={84} stroke={9} color={leftTone(left)} label="{p.label} {Math.round(left)}% left">
                   <span class="ringval metric" style="--d:{i * 60}ms"><NumberRoll value={Math.round(left)} /><small>%</small></span>
                 </Ring>
                 <span class="ringlbl">{p.label}</span>
-                {#if f?.runsOut && Number.isFinite(f.hoursLeft)}
-                  <span class="ringfc num" style="color:{leftTone(Math.min(left, 34))}">Out in {approx(f.hoursLeft)}</span>
-                {:else}
-                  <span class="ringfc">Lasts to reset</span>
-                {/if}
-                <span class="ringsub num">{resetText(p.pool!.reset_ms ?? p.pool!.reset, now) || 'Reset unknown'}</span>
+                <span class="ringcap num" class:warn={cap.warn} style="color:{cap.color}">{cap.text}</span>
               </Pressable>
             {/each}
           </div>
-          {#if hasAutomations && automations && !alertOn}
-            <div class="alertcta">
-              <Button variant="gray" size="sm" icon="bell" loading={alertBusy} onclick={() => setAlert(true)}>Notify me under {ALERT_PCT}%</Button>
+
+          <!-- forecast actions -->
+          {#if U.bgOverride || switchTo || (hasAutomations && automations)}
+            <div class="actions">
+              {#if U.bgOverride}
+                {@const until_ = cfg?.background_model_until_ms}
+                <div class="act">
+                  <span class="ai tint-good"><Icon name="check" size={15} /></span>
+                  <span class="at">
+                    <span class="att">Background AI is on {poolLabel(poolOfModel(U.bgOverride))}</span>
+                    <span class="ats num">{until_ ? `Until ${durUntil(until_, now) ? `reset in ${durUntil(until_, now)}` : 'reset'}` : 'Until you switch back'} · {U.nameOf(U.bgOverride)}</span>
+                  </span>
+                  <Button variant="gray" size="sm" disabled={U.savingCfg} onclick={switchBack}>Switch Back</Button>
+                </div>
+              {:else if switchTo}
+                <Pressable class="act" feedback="highlight" onclick={switchBackground} disabled={switching} label="Switch background AI to {switchTo.pool.label} until {runout?.label} resets">
+                  <span class="ai tint-accent"><Icon name="refresh" size={15} /></span>
+                  <span class="at">
+                    <span class="att">Switch background AI to {switchTo.pool.label}</span>
+                    <span class="ats">Until {runout?.label} resets. Chat stays on {runout?.label}.</span>
+                  </span>
+                  {#if switching}<Spinner size={16} />{:else}<Icon name="chevron-right" size={14} />{/if}
+                </Pressable>
+              {/if}
+              {#if hasAutomations && automations && runout && runoutPct != null && !runoutAlert}
+                <Pressable class="act" feedback="highlight" onclick={notifyBeforeRunout} disabled={notifyBusy} label="Notify me 30 minutes before {runout.label} runs out">
+                  <span class="ai tint-warn"><Icon name="clock" size={15} /></span>
+                  <span class="at">
+                    <span class="att">Notify me 30 min before it runs out</span>
+                    <span class="ats num">Alerts your devices when {runout.label} drops under {runoutPct}%.</span>
+                  </span>
+                  {#if notifyBusy}<Spinner size={16} />{:else}<Icon name="plus" size={15} />{/if}
+                </Pressable>
+              {/if}
+              {#if hasAutomations && automations}
+                <Pressable class="act" feedback="highlight" onclick={() => (alertOpen = true)} label={lowOn.length ? `Low quota alert under ${lowPct}%. Edit` : `Notify me under ${lowPct}%`}>
+                  <span class="ai tint-{lowOn.length ? 'good' : 'neutral'}"><Icon name={lowOn.length ? 'bell-ring' : 'bell'} size={15} /></span>
+                  <span class="at">
+                    {#if lowOn.length}
+                      <span class="att">Alert under {lowPct}%</span>
+                      <span class="ats">{lowPoolsText}</span>
+                    {:else}
+                      <span class="att">Notify me when quota is low</span>
+                      <span class="ats">Pick a pool and a threshold.</span>
+                    {/if}
+                  </span>
+                  <Icon name="chevron-right" size={14} />
+                </Pressable>
+              {/if}
             </div>
           {/if}
         {/if}
@@ -673,16 +576,16 @@
           {/snippet}
           <div class="windows">
             {#each codexWindows as x (x.key)}
-              {@const used = x.w!.used_percent ?? 0}
+              {@const left = Math.max(0, 100 - (x.w!.used_percent ?? 0))}
               <div class="win">
                 <div class="winhead">
                   <span class="winlbl">{x.label}</span>
-                  <span class="winval num"><b style="color:{usedTone(used)}">{Math.round(used)}%</b> used</span>
+                  <span class="winval num"><b style="color:{leftTone(left)}">{Math.round(left)}%</b> left</span>
                 </div>
-                <div class="bar" role="meter" aria-label="{x.label} used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(used)}>
-                  <span class="fill" style="transform:scaleX({Math.min(1, used / 100)});background:{usedTone(used)}"></span>
+                <div class="bar" role="meter" aria-label="{x.label} left" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(left)}>
+                  <span class="fill" style="transform:scaleX({Math.min(1, left / 100)});background:{leftTone(left)}"></span>
                 </div>
-                {#if x.w!.resets_at_ms}<span class="winsub num">Resets {until(x.w!.resets_at_ms, now)}</span>{/if}
+                {#if x.w!.resets_at_ms}<span class="winsub num">{durUntil(x.w!.resets_at_ms, now) ? `${durUntil(x.w!.resets_at_ms, now)} to reset` : resetText(x.w!.resets_at_ms, now)}</span>{/if}
               </div>
             {/each}
           </div>
@@ -704,14 +607,13 @@
               { value: '7d', label: '7 Days' },
             ]}
             bind:value={range}
-            onchange={() => haptic('select')}
             label="History range"
             size="sm"
           />
           {#if chartLoading}
             <div class="tots"><Skeleton w="72px" h="30px" /><Skeleton w="64px" h="30px" delay={60} /><Skeleton w="48px" h="30px" delay={120} /></div>
             <Skeleton h="170px" r="12px" />
-          {:else if range === '7d' && daysErr}
+          {:else if range === '7d' && U.daysErr}
             <EmptyState compact icon="chart" title="No history yet" body="Update AlwaysOn on the PC to keep daily usage history." />
           {:else if !rangeTot.calls}
             <EmptyState compact icon="sparkle" title="No requests {range === '24h' ? 'today' : 'this week'}" body="Ask the assistant something and it shows up here." />
@@ -729,292 +631,83 @@
                 <span class="tv metric" class:bad={(selBar ? selBar.errors : rangeTot.errors) > 0}><NumberRoll value={selBar ? selBar.errors : rangeTot.errors} format={fmtInt} /></span>
                 <span class="tl">Failed</span>
               </div>
-              {#if delta != null && !selBar}
-                <span class="delta num" class:up={delta > 0.05} class:down={delta < -0.05}>
-                  <Icon name={delta > 0.05 ? 'trending-up' : delta < -0.05 ? 'trending-down' : 'minus'} size={13} />
-                  {Math.abs(Math.round(delta * 100))}% vs {range === '24h' ? 'previous 24 h' : 'previous week'}
-                </span>
-              {/if}
             </div>
+            {#if (trend && !selBar) || cost}
+              <div class="subline num">
+                {#if trend && !selBar}
+                  <span class="trend {trend.tone}"><Icon name={trend.tone === 'less' ? 'trending-down' : trend.tone === 'more' ? 'trending-up' : 'minus'} size={13} />{trend.text}</span>
+                {/if}
+                {#if cost}<span class="cost">{cost}</span>{/if}
+              </div>
+            {/if}
             <HistoryChart {bars} mode={range === '24h' ? 'hour' : 'day'} bind:selected={chartSel} />
             <div class="slegend">
               {#each legend as l (l.s)}
                 <span><i style="background:{SERIES_COLOR[l.s]}"></i>{seriesLabel(l.s)} <b class="num">{l.n}</b></span>
               {/each}
             </div>
-            {#if range === '24h' && hoursFallback}
+            {#if range === '24h' && U.hours === false}
               <p class="note"><Icon name="info" size={14} /> Based on the last {recent.length} requests. Update AlwaysOn on the PC for a full 24-hour history.</p>
             {/if}
           {/if}
         </Card>
 
-        <!-- what uses it -->
+        <!-- what uses it (read-only; background rows open the one budget control) -->
         {#if featList.length}
-          <ListGroup header="What uses it" footer={featRows.some((f) => f.pct != null) ? 'Average per day over the last week, as a share of what each quota allows in a day at your current cost per request.' : 'Average requests per day over the last week.'}>
-            {#each featList as f (f.id)}
+          <ListGroup header="What uses it" footer={featRows.some((f) => f.pct != null) ? 'Average per day over the last week. Percent is the share of what that model’s quota allows in a day.' : 'Average requests per day over the last week.'}>
+            {#each featShown as f (f.id)}
               {@const fm = feature(f.id)}
               {@const bg = isBackground(f.id)}
-              {@const on = f.id === 'briefing' ? briefingOn : f.id === 'anomalies' ? !!cfg?.anomalies_enabled : true}
-              <div class="frow" class:off={bg && !on}>
+              {@const on = isOn(f.id)}
+              <Pressable class="frow {bg && !on ? 'off' : ''}" feedback="highlight" onclick={() => openFeature(f.id)} label="{fm.label}: {bg && !on ? 'off' : `${fmtPerDay(f.perDay)} requests a day${f.pct != null ? `, ${fmtPoolPct(f.pct)} of the daily ${f.pool ? poolLabel(f.pool) : ''} quota` : ''}`}. {bg ? 'Background AI budget' : 'Settings'}">
                 <span class="fi tint-{fm.tint}"><Icon name={fm.icon} size={16} /></span>
-                <div class="fmain">
-                  <div class="ftop">
+                <span class="fmain">
+                  <span class="ftop">
                     <span class="fl">{fm.label}</span>
                     {#if bg}<Badge tone="neutral">Auto</Badge>{/if}
-                  </div>
+                  </span>
                   <span class="fsub num">
                     {#if bg && !on}
-                      Off{f.perDay > 0 ? ` · was ${perDayText(f.perDay)}/day` : ''}
+                      Off{f.perDay > 0 ? ` · was ${fmtPerDay(f.perDay)} a day` : ''}
                     {:else}
-                      {perDayText(f.perDay)}/day{f.pct != null ? ` · ${poolOfPct(f.pct, f.pool)}` : ''}
+                      {fmtPerDay(f.perDay)} a day{f.model ? ` · ${U.nameOf(f.model)}` : ''}
                     {/if}
                   </span>
-                  <span class="fbar" aria-hidden="true"><span class="fill" style="transform:scaleX({Math.max(0.01, f.perDay / maxPerDay)});background:{SERIES_COLOR[(SERIES as readonly string[]).includes(f.id) ? (f.id as Series) : 'other']}"></span></span>
-                </div>
-                {#if bg && cfg}
-                  <Switch checked={on} disabled={savingCfg} label={fm.label} onchange={(v) => (f.id === 'briefing' ? toggleBriefing(v) : toggleAnomalies(v))} />
-                {:else}
-                  <span class="fv num">{f.pct != null ? fmtPoolPct(f.pct) : perDayText(f.perDay)}</span>
+                  <span class="fbar" aria-hidden="true"><span class="fill" style="transform:scaleX({Math.max(0.01, f.perDay / maxPerDay)});background:{seriesColor(f.id)}"></span></span>
+                </span>
+                {#if !(bg && !on)}
+                  <span class="fv num">{f.pct != null ? fmtPoolPct(f.pct) : `${fmtPerDay(f.perDay)}/day`}</span>
                 {/if}
-              </div>
+                <Icon name="chevron-right" size={14} />
+              </Pressable>
             {/each}
+            {#if featMore > 0}
+              <ListRow title={featAll ? 'Show Less' : `${featMore} More`} value={featAll ? undefined : featMoreText} icon={featAll ? 'minus' : 'plus'} iconTint="neutral" onclick={() => (featAll = !featAll)} />
+            {/if}
+            {#if cfg}
+              <ListRow title="Background AI budget" icon="sliders" iconTint="cool" value={bgAllOff ? 'Off' : BUDGETS[budget].label} chevron onclick={() => (budgetOpen = true)} />
+            {/if}
           </ListGroup>
         {:else if !st && !days}
           <div class="skgroup"><Skeleton lines={4} /></div>
         {/if}
 
-        <!-- background AI -->
-        {#if cfg}
-          <Card title="Background AI" icon="sparkle" tint="accent">
-            <div class="setrow">
-              <div class="setlbl">
-                <span>Home briefing</span>
-                {#if briefingOn}
-                  <span class="setsub num">≈{briefPerDay} requests/day{briefCap ? ` · ${fmtPoolPct(poolPct(briefPerDay, briefCap))} of daily ${poolLabel(poolOfModel(briefModel))} quota` : ''}</span>
-                {:else}
-                  <span class="setsub">Paused. The Home summary only updates when you open it.</span>
-                {/if}
-              </div>
-              <Switch checked={briefingOn} disabled={savingCfg} label="Home briefing" onchange={toggleBriefing} />
-            </div>
-            {#if briefingOn}
-              <Segmented options={intervalOpts} bind:value={interval} onchange={(v) => saveCfg({ briefing_interval_min: Number(v) }, `Home briefing every ${label(Number(v))}`)} label="Briefing frequency" size="sm" />
-              {#if hourlySaves > 0}
-                <p class="hint num"><Icon name="leaf" size={13} />Hourly would save ~{hourlySaves} requests/day{briefCap ? ` (${fmtPoolPct(poolPct(hourlySaves, briefCap))})` : ''}.</p>
-              {/if}
-            {/if}
-            <div class="sep"></div>
-            <div class="setrow">
-              <div class="setlbl">
-                <span>Anomaly watch</span>
-                <span class="setsub num">
-                  {#if cfg.anomalies_enabled}
-                    Typically ~{perDayText(anomTypical)}/day{anomCap ? ` (${fmtPoolPct(poolPct(anomTypical, anomCap))})` : ''} · at most {anomalyMax * 24}/day{anomCap ? ` (${fmtPoolPct(poolPct(anomalyMax * 24, anomCap))})` : ''}
-                  {:else}
-                    Off. Unusual temps, fans and processes aren’t checked.
-                  {/if}
-                </span>
-              </div>
-              <Switch checked={cfg.anomalies_enabled} disabled={savingCfg} label="Anomaly watch" onchange={toggleAnomalies} />
-            </div>
-            {#if cfg.anomalies_enabled}
-              <div class="setrow">
-                <div class="setlbl"><span class="minor">Checks per hour, at most</span></div>
-                <Stepper bind:value={anomalyMax} min={1} max={12} label="checks per hour" disabled={savingCfg} onchange={(v) => saveCfg({ anomaly_max_per_hour: v }, `Up to ${v} anomaly checks an hour`)} />
-              </div>
-            {/if}
-            <div class="sep"></div>
-            <div class="setrow">
-              <div class="setlbl">
-                <span>Pause when quota is low</span>
-                <span class="setsub">
-                  {#if !pauseSupported}
-                    Update AlwaysOn on the PC to use this.
-                  {:else if pauseOn}
-                    Briefings and anomaly checks stop below {cfg.pause_background_below_pct}% so chat keeps working.
-                  {:else}
-                    Stops briefings and anomaly checks before chat runs out.
-                  {/if}
-                </span>
-              </div>
-              <Switch checked={pauseOn} disabled={savingCfg || !pauseSupported} label="Pause background AI when quota is low" onchange={(v) => saveCfg({ pause_background_below_pct: v ? pauseBelow : 0 }, v ? `Background AI pauses under ${pauseBelow}%` : 'Background AI never pauses')} />
-            </div>
-            {#if pauseOn}
-              <div class="setrow">
-                <div class="setlbl"><span class="minor">When quota is under</span></div>
-                <Stepper bind:value={pauseBelow} min={5} max={50} step={5} label="pause threshold" format={(v) => `${v}%`} disabled={savingCfg} onchange={(v) => saveCfg({ pause_background_below_pct: v }, `Background AI pauses under ${v}%`)} />
-              </div>
-            {/if}
-          </Card>
-        {/if}
-
-        <!-- reply speed -->
-        <Card title="Reply speed" icon="clock" tint="cool" meta={recent.length ? `Last ${recent.length} requests` : undefined}>
-          {#if !st}
-            <div class="tots"><Skeleton w="56px" h="30px" /><Skeleton w="56px" h="30px" delay={60} /><Skeleton w="56px" h="30px" delay={120} /></div>
-            <Skeleton h="124px" r="12px" />
-          {:else if !recent.length}
-            <EmptyState compact icon="clock" title="Nothing recent" body="Reply times for the last 40 requests appear here." />
-          {:else}
-            <div class="tots">
-              <div class="tot"><span class="tv metric"><NumberRoll value={speed.avg} format={fmtSecs} /></span><span class="tl">Avg reply</span></div>
-              <div class="tot"><span class="tv metric"><NumberRoll value={speed.first} format={fmtSecs} /></span><span class="tl">First word</span></div>
-              <div class="tot"><span class="tv metric" class:warnc={(speed.cold ?? 0) > 0.3}><NumberRoll value={speed.cold == null ? null : speed.cold * 100} format={fmtPct} /></span><span class="tl">Cold starts</span></div>
-            </div>
-            <div
-              class="strip"
-              bind:this={strip}
-              role="slider"
-              tabindex="0"
-              aria-label="Reply time of recent requests. Enter opens details."
-              aria-valuemin={1}
-              aria-valuemax={recent.length}
-              aria-valuenow={(sel ?? recent.length - 1) + 1}
-              aria-valuetext={selCall ? `${feature(selCall.feature).label}, ${selCall.ok ? secs(selCall.latency_ms) : 'failed'}` : undefined}
-              onpointerdown={scrub}
-              onpointermove={scrub}
-              onkeydown={stripKey}
-            >
-              <div class="grid" aria-hidden="true">
-                <span style="bottom:{(5000 / latMax) * 100}%" class:hide={5000 > latMax}>5s</span>
-                <span style="bottom:{(10000 / latMax) * 100}%" class:hide={10000 > latMax}>10s</span>
-              </div>
-              {#each recent as c, i (c.ts + ':' + i)}
-                <span class="col" class:on={i === (sel ?? recent.length - 1)}>
-                  <span class="b" class:cold={!c.warm} class:err={!c.ok} style="--s:{c.ok ? Math.max(0.04, Math.min(1, c.latency_ms / latMax)) : 1}; --i:{i}"></span>
-                </span>
-              {/each}
-            </div>
-            <div class="legend">
-              <span><i class="k warm"></i>Warm</span>
-              <span><i class="k cold"></i>Cold start</span>
-              <span><i class="k err"></i>Failed</span>
-            </div>
-            {#if selCall}
-              {@const f = feature(selCall.feature)}
-              <Pressable class="callinfo" feedback="highlight" onclick={() => openCall(selCall)} label="{f.label}: open details">
-                <span class="ci-icon tint-{selCall.ok ? f.tint : 'bad'}"><Icon name={selCall.ok ? f.icon : 'warning'} size={16} /></span>
-                <span class="ci-text">
-                  <span class="ci-title">{selCall.summary ?? f.label}</span>
-                  <span class="ci-sub num">
-                    {#if selCall.ok}
-                      {secs(selCall.latency_ms)}{selCall.first_delta_ms != null ? ` · first word ${secs(selCall.first_delta_ms)}` : ''} · {ago(selCall.ts, now)}
-                    {:else}
-                      <span class="bad">{selCall.error ?? 'Failed'}</span>
-                    {/if}
-                  </span>
-                </span>
-                {#if !selCall.warm}<Badge tone="warn">Cold</Badge>{/if}
-                <Icon name="chevron-right" size={14} />
-              </Pressable>
-            {/if}
-          {/if}
-        </Card>
-
-        <!-- recent list -->
-        {#if recentList.length}
-          <ListGroup header="Recent requests">
-            {#snippet action()}
-              {#if recent.length > 6}
-                <Button variant="plain" size="sm" onclick={() => (showAll = !showAll)}>{showAll ? 'Show Less' : 'Show All'}</Button>
-              {/if}
-            {/snippet}
-            {#each recentList as c, i (c.ts + ':' + i)}
-              {@const f = feature(c.feature)}
-              <Pressable class="rrow" feedback="highlight" onclick={() => openCall(c)} label="{f.label}{c.summary ? `: ${c.summary}` : ''}, {c.ok ? secs(c.latency_ms) : 'failed'}{c.warm ? '' : ', cold start'}. Open details">
-                <span class="ri tint-{c.ok ? f.tint : 'bad'}"><Icon name={c.ok ? f.icon : 'warning'} size={16} /></span>
-                <span class="rmain">
-                  <span class="rtop">
-                    <span class="rt">{f.label}</span>
-                    {#if !c.warm}<Badge tone="warn">Cold</Badge>{/if}
-                  </span>
-                  {#if c.summary}<span class="rsum">{c.summary}</span>{/if}
-                  <span class="rsub num">{nameOf(c.model)} · {ago(c.ts, now)}</span>
-                </span>
-                <span class="rv num" class:bad={!c.ok}>{c.ok ? secs(c.latency_ms) : 'Failed'}</span>
-                <Icon name="chevron-right" size={14} />
-              </Pressable>
-            {/each}
-          </ListGroup>
-        {/if}
-
-        <!-- per model -->
-        {#if perModel.length}
-          <ListGroup header="By model" footer="{perModelRange}. Tap a model for reply times and quota.">
-            {#each perModel as m (m.id)}
-              {@const mm = modelOf(m.id)}
-              <Pressable
-                class="mrow"
-                feedback="highlight"
-                onclick={() => {
-                  modelSel = m.id;
-                  modelOpen = true;
-                }}
-                label="{nameOf(m.id)}: {m.calls} requests, {tok(m.tokens)} tokens"
-              >
-                <div class="mtop">
-                  <span class="mname">{nameOf(m.id)}{#if mm?.effort}<span class="meff">{effortLabel(mm.effort)}</span>{/if}</span>
-                  <span class="mval num">{fmtInt(m.calls)} <span class="t-tertiary">req</span></span>
-                  <Icon name="chevron-right" size={14} />
-                </div>
-                <div class="mbar"><span class="fill" style="transform:scaleX({m.calls / maxModelCalls})"></span></div>
-                <span class="msub num">{tok(m.tokens)} tokens · {poolLabel(poolOfModel(m.id))}{m.errors ? ` · ${m.errors} failed` : ''}</span>
-              </Pressable>
-            {/each}
-          </ListGroup>
-        {/if}
-
-        <!-- instant replies -->
-        {#if st && cfg}
-          <ListGroup footer="Keeps {instantOn ? 'a session' : 'one session per model'} loaded on the PC. Uses a little memory, no quota.">
-            <div class="irow">
-              <span class="ri tint-warn"><Icon name="bolt" size={16} /></span>
-              <span class="rmain">
-                <span class="rt">Instant replies</span>
-                <span class="rsub">Replies start in about a second instead of eight.</span>
+        <!-- reply speed: only the actionable outcome; the diagnostics live in Advanced -->
+        {#if showNudge && cold && cfg}
+          <ListGroup footer={keepWarm ? 'Replies start in about a second. Uses a little memory on the PC, no quota.' : 'Keeps a session loaded for 2 hours after each use. Uses a little memory on the PC, no quota.'}>
+            <div class="nudge">
+              <span class="fi tint-warn"><Icon name="bolt" size={16} /></span>
+              <span class="fmain">
+                <span class="fl">{keepWarm ? `${cold.short} stays warm` : `Cold starts add ~${Math.max(1, Math.round(cold.add / 1000))}${THIN}s`}</span>
+                <span class="fsub">{keepWarm ? 'Instant replies are on.' : `Keep ${cold.short} warm for instant replies?`}</span>
               </span>
-              <Switch checked={instantOn} disabled={savingCfg} label="Instant replies" onchange={(v) => saveCfg({ warm_per_model: v ? 1 : 0 }, v ? 'Instant replies on' : 'Instant replies off')} />
+              <Switch checked={keepWarm} disabled={U.savingCfg} label="Keep {cold.short} warm" onchange={setKeepWarm} />
             </div>
-            <Pressable class="disclose" feedback="highlight" onclick={() => (advanced = !advanced)} label="Advanced" pressed={advanced}>
-              <span class="dl">Advanced</span>
-              <span class="dv num">{st.runner.sessions.length} of {st.runner.max_processes} sessions</span>
-              <span class="chev" class:open={advanced}><Icon name="chevron-right" size={14} /></span>
-            </Pressable>
-            {#if advanced}
-              <ListRow title="Status" value={st.ready ? 'Ready' : st.enabled ? 'Starting' : 'Off'} icon="power" iconTint={st.ready ? 'good' : 'neutral'} haptic={false} />
-              {#if st.runner.busy || st.runner.queued || st.runner.spawning}
-                <ListRow title="Working now" value="{st.runner.busy} busy{st.runner.queued ? `, ${st.runner.queued} waiting` : ''}{st.runner.spawning ? `, ${st.runner.spawning} starting` : ''}" icon="activity" iconTint="accent" haptic={false} />
-              {/if}
-              {#each st.runner.sessions as s (s.id)}
-                <ListRow title={fullName(s.model)} subtitle="{s.turns} {s.turns === 1 ? 'turn' : 'turns'} · up {duration(s.age_s, 1)} · idle {duration(s.idle_s, 1)}" icon="sparkle" iconTint="none" haptic={false}>
-                  {#snippet accessory()}
-                    <Badge tone={s.state === 'busy' ? 'accent' : 'good'} dot live={s.state === 'busy'} />
-                    <span class="state">{s.state === 'busy' ? 'Busy' : 'Idle'}</span>
-                  {/snippet}
-                </ListRow>
-              {:else}
-                <ListRow title="No sessions loaded" subtitle="The next request starts one." icon="sparkle" iconTint="none" haptic={false} />
-              {/each}
-            {/if}
           </ListGroup>
         {/if}
 
-        <!-- alerts & data -->
-        <ListGroup header="Alerts & data" footer={alertOn ? `Sends an alert to your devices when Gemini Pro, Gemini Flash or Claude & GPT drops under ${alertPct}%. It’s an automation you can edit.` : 'Reset clears request counts, reply times and history. Your quota isn’t affected.'}>
-          {#if hasAutomations && automations && pools.length}
-            <div class="irow">
-              <span class="ri tint-{alertOn ? 'good' : 'neutral'}"><Icon name={alertOn ? 'bell-ring' : 'bell'} size={16} /></span>
-              <span class="rmain">
-                <span class="rt">Notify me when quota is under {alertPct}%</span>
-                <span class="rsub">{alertOn ? `On for ${quotaAlerts.filter((a) => a.enabled).length} quota pools` : 'Off'}</span>
-              </span>
-              <Switch checked={alertOn} disabled={alertBusy} label="Notify me when quota is under {alertPct}%" onchange={setAlert} />
-            </div>
-            {#if alertOn}
-              <ListRow title="Edit in Automations" icon="automation" iconTint="accent" chevron onclick={() => nav.push('automations')} />
-            {/if}
-          {/if}
-          <ListRow title="Reset Statistics" icon="trash" iconTint="bad" destructive onclick={() => (resetOpen = true)} />
+        <ListGroup>
+          <ListRow title="Advanced" subtitle="Reply speed, requests, models and sessions" icon="activity" iconTint="neutral" chevron to="usage/advanced" />
         </ListGroup>
       {/if}
     </div>
@@ -1030,7 +723,7 @@
       {#if p}
         <div class="poolhero">
           <Ring value={p.remaining_pct / 100} size={112} stroke={11} color={leftTone(p.remaining_pct)} label="{Math.round(p.remaining_pct)}% left">
-            <span class="ringval big metric">{Math.round(p.remaining_pct)}<small>%</small></span>
+            <span class="ringval big metric"><NumberRoll value={Math.round(p.remaining_pct)} /><small>%</small></span>
           </Ring>
           <div>
             <p class="t-headline">{f?.runsOut && Number.isFinite(f.hoursLeft) ? `Runs out in ${approx(f.hoursLeft)}` : 'Lasts until it resets'}</p>
@@ -1059,42 +752,8 @@
   {/if}
 </Sheet>
 
-<!-- model detail -->
-<Sheet bind:open={modelOpen} title={modelSel ? nameOf(modelSel) : 'Model'} subtitle={modelSel ? [effortLabel(modelOf(modelSel)?.effort), modelSel].filter(Boolean).join(' · ') : undefined}>
-  {#if modelSel && modelStats}
-    {@const q = modelOf(modelSel)?.quota_remaining}
-    <div class="sheetbody">
-      <div class="stats sheet-tiles">
-        <div class="stat"><span class="tv metric">{fmtInt(modelStats.calls)}</span><span class="tl">Requests</span></div>
-        <div class="stat"><span class="tv metric">{tok(modelStats.input)}</span><span class="tl">Tokens in</span></div>
-        <div class="stat"><span class="tv metric">{tok(modelStats.output)}</span><span class="tl">Tokens out</span></div>
-        <div class="stat"><span class="tv metric">{secs(modelRunner?.avg_latency_ms)}</span><span class="tl">Avg reply</span></div>
-        <div class="stat"><span class="tv metric">{secs(modelRunner?.avg_first_delta_ms)}</span><span class="tl">First word</span></div>
-        <div class="stat"><span class="tv metric" class:bad={modelStats.errors > 0}>{modelStats.errors}</span><span class="tl">Failed</span></div>
-      </div>
-      <ListGroup footer="{perModelRange}. Reply times are from requests since the agent started.">
-        {#if modelRunner}<ListRow title="Cold starts" value="{modelRunner.cold_starts} of {modelRunner.calls}" icon="clock" iconTint="warn" haptic={false} />{/if}
-        {#if q != null}<ListRow title="Quota left" value="{Math.round(q * 100)}%" icon="gauge" iconTint={leftTint(q * 100) === 'neutral' ? 'neutral' : leftTint(q * 100)} haptic={false} />{/if}
-        <ListRow title="Used for" value={modelRoles.length ? modelRoles.join(', ') : 'Picked in chat'} icon="sparkle" iconTint="accent" haptic={false} />
-        <ListRow title="Session" value={modelWarm ? 'Ready' : 'Not loaded'} icon="bolt" iconTint={modelWarm ? 'good' : 'neutral'} haptic={false} />
-      </ListGroup>
-      {#if !modelWarm}
-        <Button variant="tinted" icon="bolt" loading={warming} onclick={() => warmUp(modelSel!)}>Load Now for Instant Replies</Button>
-      {/if}
-    </div>
-  {/if}
-</Sheet>
-
-<CallSheet bind:open={callOpen} call={callSel} modelName={fullName} {now} onask={askWhy} />
-
-<!-- reset confirm -->
-<Sheet bind:open={resetOpen} title="Reset statistics?">
-  <div class="sheetbody">
-    <p class="confirm">This clears request counts, reply times and the usage history on the PC. Your quota and settings aren’t affected.</p>
-    <HoldButton label="Hold to Reset" holdingLabel="Keep holding…" icon="trash" tone="bad" busy={resetting} onconfirm={resetStats} />
-    <Button variant="plain" full onclick={() => (resetOpen = false)}>Cancel</Button>
-  </div>
-</Sheet>
+<BudgetSheet bind:open={budgetOpen} anomTypical={perDayMap.anomalies ?? 0} capacity={capacityOf(bgModel)} poolName={bgPool ? poolLabel(bgPool) : null} />
+<AlertSheet bind:open={alertOpen} pools={pools.map((p) => ({ key: p.key, label: p.label, left: p.pool!.remaining_pct }))} alerts={lowAlerts} onchanged={loadAutomations} />
 
 <style>
   /* The shared nav material is see-through enough that scrolled cards read through "AI Usage";
@@ -1156,7 +815,7 @@
   .rings {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: var(--sp-2);
+    gap: var(--sp-1, 4px);
     margin-top: var(--sp-2);
   }
   .rings :global(.ringcell) {
@@ -1167,6 +826,7 @@
     padding: var(--sp-2) 0;
     border-radius: var(--r-inner);
     min-height: 44px;
+    min-width: 0;
     text-align: center;
   }
   .ringval {
@@ -1189,21 +849,55 @@
     color: var(--label);
     margin-top: 2px;
   }
-  .ringfc {
+  .ringcap {
     font-size: var(--fs-caption1);
+    font-weight: var(--w-medium, 500);
+    margin-top: -3px;
+    white-space: nowrap;
+    letter-spacing: -0.01em;
+  }
+  .ringcap.warn {
     font-weight: var(--w-semibold);
-    color: var(--label-2);
-    margin-top: -4px;
   }
-  .ringsub {
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-    margin-top: -5px;
-  }
-  .alertcta {
+
+  /* forecast actions: a short inset list under the rings */
+  .actions {
     display: flex;
-    justify-content: center;
-    margin-top: var(--sp-3);
+    flex-direction: column;
+    margin: var(--sp-3) calc(-1 * var(--sp-2)) calc(-1 * var(--sp-2));
+    border-top: 0.5px solid var(--separator);
+  }
+  .actions :global(.act) {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 52px;
+    padding: var(--sp-2);
+    border-radius: var(--r-inner);
+    text-align: left;
+    color: var(--label-3);
+  }
+  .actions :global(.act + .act) {
+    border-top: 0.5px solid var(--separator);
+    border-radius: 0 0 var(--r-inner) var(--r-inner);
+  }
+  .at {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .att {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .ats {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.35;
   }
 
   .note {
@@ -1222,9 +916,6 @@
   .note.bad,
   .bad {
     color: var(--bad);
-  }
-  .warnc {
-    color: var(--warn);
   }
 
   /* codex + buckets */
@@ -1267,7 +958,6 @@
     color: var(--label-3);
   }
   .bar,
-  .mbar,
   .fbar {
     position: relative;
     display: block;
@@ -1285,13 +975,13 @@
     transition: transform var(--dur-ui) var(--ease-out, ease);
   }
 
-  /* totals (history + speed) */
+  /* history totals */
   .tots {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
     gap: var(--sp-2) var(--sp-5);
-    margin: var(--sp-4) 0 var(--sp-3);
+    margin: var(--sp-4) 0 var(--sp-2);
   }
   .tot {
     display: flex;
@@ -1310,14 +1000,29 @@
     font-weight: var(--w-semibold);
     white-space: nowrap;
   }
-  .delta {
+  .subline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px var(--sp-3);
+    margin: 0 0 var(--sp-3);
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .trend {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    margin-left: auto;
-    padding-bottom: 2px;
-    font-size: var(--fs-caption1);
-    color: var(--label-2);
+    gap: 5px;
+  }
+  .trend.less {
+    color: var(--good);
+  }
+  .trend.more {
+    color: var(--warn);
+  }
+  .cost {
+    color: var(--label-3);
   }
   .slegend {
     display: flex;
@@ -1343,14 +1048,20 @@
   }
 
   /* what uses it */
-  .frow {
+  .stack :global(.frow),
+  .nudge {
     display: flex;
     align-items: center;
     gap: var(--sp-3);
+    width: 100%;
     min-height: 60px;
     padding: var(--sp-3) var(--sp-4);
+    text-align: left;
+    color: var(--label-3);
   }
-  .frow + .frow {
+  .stack :global(.frow + .frow),
+  .stack :global(.frow + .row),
+  .stack :global(.frow + *) {
     border-top: 0.5px solid var(--separator);
   }
   .fmain {
@@ -1367,6 +1078,7 @@
   }
   .fl {
     font-size: var(--fs-body);
+    color: var(--label);
   }
   .fsub {
     font-size: var(--fs-footnote);
@@ -1376,22 +1088,22 @@
     height: 4px;
     margin-top: 3px;
   }
-  .frow.off .fbar,
-  .frow.off .fi {
+  .stack :global(.frow.off .fbar),
+  .stack :global(.frow.off .fi) {
     opacity: 0.45;
   }
   .fv {
-    min-width: 2.6rem;
+    min-width: 2.4rem;
     text-align: right;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label-2);
+    white-space: nowrap;
   }
 
   /* chips */
-  .ci-icon,
   .fi,
-  .ri {
+  .ai {
     display: grid;
     place-items: center;
     width: 30px;
@@ -1421,332 +1133,6 @@
     background: var(--bad-bg, color-mix(in srgb, var(--bad) 16%, transparent));
     color: var(--bad);
   }
-
-  /* settings */
-  .setrow {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    min-height: 44px;
-    margin-bottom: var(--sp-2);
-  }
-  .setlbl {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    font-size: var(--fs-body);
-  }
-  .setlbl .minor {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-  }
-  .setsub {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    line-height: 1.35;
-  }
-  .hint {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: var(--sp-2) 0 0;
-    font-size: var(--fs-footnote);
-    color: var(--good);
-  }
-  .sep {
-    height: 0.5px;
-    background: var(--separator);
-    margin: var(--sp-4) 0 var(--sp-2);
-  }
-  .state {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-    margin-left: 6px;
-  }
-
-  /* latency strip */
-  .strip {
-    position: relative;
-    display: flex;
-    align-items: flex-end;
-    gap: 2px;
-    height: 124px;
-    padding-top: 6px;
-    touch-action: pan-y;
-    cursor: crosshair;
-    outline: none;
-    border-radius: var(--r-xs);
-  }
-  .strip:focus-visible {
-    box-shadow: 0 0 0 2px var(--accent);
-  }
-  .grid {
-    position: absolute;
-    inset: 6px 0 0;
-    pointer-events: none;
-  }
-  .grid span {
-    position: absolute;
-    left: 0;
-    right: 0;
-    border-top: 0.5px dashed var(--separator);
-    font-size: 10px;
-    color: var(--label-3);
-    line-height: 1;
-    padding-top: 2px;
-    text-align: right;
-  }
-  .grid span.hide {
-    display: none;
-  }
-  .col {
-    position: relative;
-    flex: 1;
-    height: 100%;
-    display: flex;
-    align-items: flex-end;
-  }
-  .b {
-    display: block;
-    width: 100%;
-    height: 100%;
-    border-radius: 3px 3px 1px 1px;
-    background: var(--accent);
-    opacity: 0.55;
-    transform: scaleY(var(--s));
-    transform-origin: bottom;
-    transition:
-      transform 480ms var(--ease-spring, cubic-bezier(0.34, 1.3, 0.64, 1)),
-      opacity var(--dur-fast, 160ms) ease;
-    animation: rise 520ms var(--ease-spring, cubic-bezier(0.34, 1.3, 0.64, 1)) both;
-    animation-delay: calc(var(--i) * 10ms);
-  }
-  .b.cold {
-    background: var(--warn);
-  }
-  /* failed: full-strength red with a hatch so it reads as "no reply", not a long reply */
-  .b.err {
-    opacity: 0.9;
-    background: repeating-linear-gradient(-45deg, var(--bad) 0 3px, color-mix(in oklab, var(--bad) 45%, var(--surface)) 3px 6px);
-    box-shadow: inset 0 0 0 1px var(--bad);
-  }
-  .col.on .b {
-    opacity: 1;
-  }
-  .col.on::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    bottom: -6px;
-    width: 4px;
-    height: 4px;
-    margin-left: -2px;
-    border-radius: 50%;
-    background: var(--label);
-  }
-  @keyframes rise {
-    from {
-      opacity: 0;
-      transform: scaleY(calc(var(--s) * 0.6));
-    }
-  }
-  :global([data-motion='reduce']) .b {
-    animation: none;
-    transition: opacity var(--dur-fast, 160ms) ease;
-  }
-  .legend {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    margin-top: var(--sp-3);
-    font-size: var(--fs-caption1);
-    color: var(--label-2);
-  }
-  .legend span {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .k {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    background: var(--accent);
-  }
-  .k.cold {
-    background: var(--warn);
-  }
-  .k.err {
-    background: repeating-linear-gradient(-45deg, var(--bad) 0 2px, color-mix(in oklab, var(--bad) 45%, var(--surface)) 2px 4px);
-    box-shadow: inset 0 0 0 1px var(--bad);
-  }
-  .stack :global(.callinfo) {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    width: calc(100% + 2 * var(--sp-2));
-    margin: var(--sp-3) calc(-1 * var(--sp-2)) calc(-1 * var(--sp-2));
-    padding: var(--sp-2);
-    border-top: 0.5px solid var(--separator);
-    border-radius: 0 0 var(--r-inner) var(--r-inner);
-    min-height: 52px;
-    text-align: left;
-    color: var(--label-3);
-  }
-  .ci-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-  .ci-title {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .ci-sub {
-    font-size: var(--fs-footnote);
-    color: var(--label-2);
-  }
-
-  /* recent rows */
-  .stack :global(.rrow),
-  .irow {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    width: 100%;
-    min-height: 56px;
-    padding: var(--sp-3) var(--sp-4);
-    text-align: left;
-    color: var(--label-3);
-  }
-  .stack :global(.rrow + .rrow),
-  .irow + :global(*),
-  .stack :global(.disclose) {
-    border-top: 0.5px solid var(--separator);
-  }
-  .rmain {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .rtop {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .rt {
-    font-size: var(--fs-body);
-    color: var(--label);
-  }
-  .rsum {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  .rsub {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .rv {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-    white-space: nowrap;
-  }
-  .rv.bad {
-    color: var(--bad);
-    font-weight: var(--w-semibold);
-  }
-  .stack :global(.disclose) {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    width: 100%;
-    min-height: 44px;
-    padding: var(--sp-2) var(--sp-4);
-    text-align: left;
-  }
-  .dl {
-    flex: 1;
-    font-size: var(--fs-body);
-    color: var(--label);
-  }
-  .dv {
-    font-size: var(--fs-subhead);
-    color: var(--label-3);
-  }
-  .chev {
-    display: inline-grid;
-    color: var(--label-3);
-    transition: transform var(--dur-ui, 240ms) var(--ease-out, ease);
-  }
-  .chev.open {
-    transform: rotate(90deg);
-  }
-
-  /* per model */
-  .stack :global(.mrow) {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    width: 100%;
-    padding: var(--sp-3) var(--sp-4);
-    text-align: left;
-    min-height: 44px;
-  }
-  .stack :global(.mrow + .mrow) {
-    border-top: 0.5px solid var(--separator);
-  }
-  .mtop {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    color: var(--label-3);
-  }
-  .mname {
-    flex: 1;
-    min-width: 0;
-    font-size: var(--fs-body);
-    color: var(--label);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .meff {
-    margin-left: 6px;
-    padding: 1px 6px;
-    border-radius: var(--r-pill);
-    background: var(--fill);
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-semibold);
-    color: var(--label-2);
-    vertical-align: 2px;
-  }
-  .mval {
-    font-size: var(--fs-subhead);
-    color: var(--label);
-    font-weight: var(--w-semibold);
-  }
-  .mval .t-tertiary {
-    font-weight: var(--w-regular);
-  }
-  .mbar {
-    height: 6px;
-  }
-  .msub {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
   .skgroup {
     padding: var(--sp-4);
   }
@@ -1768,35 +1154,5 @@
   }
   .poolhero p {
     margin: 0 0 4px;
-  }
-  .stats {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    row-gap: var(--sp-4);
-  }
-  .stat {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 0 var(--sp-2);
-    min-width: 0;
-  }
-  .stat:not(:nth-child(3n + 1)) {
-    border-left: 0.5px solid var(--separator);
-    padding-left: var(--sp-3);
-  }
-  .stat:nth-child(3n + 1) {
-    padding-left: 0;
-  }
-  .sheet-tiles {
-    padding: var(--sp-4);
-    border-radius: var(--r-card);
-    background: var(--surface);
-  }
-  .confirm {
-    margin: 0;
-    font-size: var(--fs-body);
-    color: var(--label-2);
-    line-height: 1.45;
   }
 </style>

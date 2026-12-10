@@ -23,7 +23,7 @@
 
 <script lang="ts">
   import { haptic } from '$lib/core/haptics';
-  import { SERIES, SERIES_COLOR, seriesLabel } from '../usage';
+  import { SERIES, SERIES_COLOR, niceCeil, seriesLabel } from '../usage';
 
   interface Props {
     bars: Bar[];
@@ -32,13 +32,9 @@
   }
   let { bars, mode, selected = $bindable(null) }: Props = $props();
 
-  const nice = (v: number) => {
-    if (v <= 4) return 4;
-    const p = 10 ** Math.floor(Math.log10(v));
-    const n = v / p;
-    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
-  };
-  const max = $derived(nice(Math.max(1, ...bars.map((b) => b.calls))));
+  // fine nice-number steps (…, 6, 8, 10): a 7-request peak gets an 8 axis, not 10
+  const max = $derived(niceCeil(Math.max(1, ...bars.map((b) => b.calls)), 2));
+  const mid = $derived(Number.isInteger(max / 2) ? max / 2 : null);
 
   const hourFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric' });
   const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
@@ -101,7 +97,7 @@
 <div class="chart" class:hasSel={selected != null}>
   <div class="yaxis" aria-hidden="true">
     <span style="bottom:100%">{max}</span>
-    <span style="bottom:50%">{max / 2}</span>
+    {#if mid != null}<span style="bottom:50%">{mid}</span>{/if}
     <span style="bottom:0">0</span>
   </div>
   <div
@@ -121,7 +117,7 @@
     onpointerleave={(e) => e.pointerType === 'mouse' && up(e)}
     onkeydown={key}
   >
-    <div class="grid" aria-hidden="true"><i style="bottom:100%"></i><i style="bottom:50%"></i><i style="bottom:0"></i></div>
+    <div class="grid" aria-hidden="true"><i style="bottom:100%"></i>{#if mid != null}<i style="bottom:50%"></i>{/if}<i style="bottom:0"></i></div>
     {#each bars as b, i (b.start_ms)}
       <div class="col" class:on={i === selected} class:now={i === bars.length - 1}>
         <div class="stack" style="--s:{b.calls / max}; --i:{i}">

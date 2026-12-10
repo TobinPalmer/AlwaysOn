@@ -10,7 +10,12 @@
   the voice while it answers; captions show the current turn (interim words lighter, spoken part of
   the reply brighter). Mute keeps the conversation but stops listening. Where SpeechRecognition
   isn't available (most non-Safari/Chrome browsers) it explains instead of failing silently.
-  `demo` shows a realistic mid-reply state for screenshots.
+  Confirm by voice: when a reply proposes a low-risk action, it asks "Want me to …?" and listens for
+  yes / no (or the Yes, do it / Cancel buttons), runs it, then says "Done. Say undo to reverse it"
+  and keeps an ~8 s spoken undo window. Dangerous actions still go to the chat for the hold-to-confirm.
+  The sliders button opens Voice settings (voice + speaking rate, see VoiceSettings / speech.ts).
+  `demo` plays a scripted conversation (reply → "Want me to…?" → "Yes, do it" → Done + undo) for
+  screenshots and the mock.
 -->
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
@@ -19,17 +24,20 @@
   import { haptic } from '$lib/core/haptics';
   import { onFrame, portal } from '$lib/core/motion';
   import { settings } from '$lib/core/settings.svelte';
-  import { chat } from './store.svelte';
+  import { chat, type Msg, type Prop } from './store.svelte';
   import { plainText } from './md';
   import { Dictation, MicMeter, SpeechStream, canDictate, canSpeak, clock, isIOSDevice } from './speech';
+  import VoiceSettings from './VoiceSettings.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
 
   interface Props {
     open?: boolean;
     onclose?: () => void;
-    /** screenshot/demo: a mid-conversation state with a synthetic voice level */
-    demo?: boolean;
+    /** screenshot/demo: a scripted conversation with a synthetic voice level ('live' = the same) */
+    demo?: boolean | string;
   }
-  let { open = $bindable(false), onclose, demo = false }: Props = $props();
+  let { open = $bindable(false), onclose, demo: demoProp = false }: Props = $props();
+  const demo = $derived(!!demoProp);
 
   type Phase = 'starting' | 'listening' | 'thinking' | 'speaking' | 'muted' | 'paused' | 'error' | 'unsupported';
 
@@ -45,6 +53,26 @@
   let now = $state(0);
   let orb = $state<HTMLDivElement>();
   let caps = $state<HTMLDivElement>();
+  let settingsOpen = $state(false);
+
+  // ------------------------------------------------------------ confirm by voice
+  interface Confirm {
+    stage: 'ask' | 'running' | 'done' | 'failed' | 'undoing';
+    title: string;
+    effect?: string;
+    error?: string;
+    /** spoken undo window closes at (ms) */
+    undoUntil?: number;
+  }
+  let confirm = $state<Confirm | null>(null);
+  /** a line the voice says itself ("Done. Say undo to reverse it"), shown instead of the reply */
+  let sysLine = $state('');
+  let cMsg: Msg | null = null;
+  let cProp: Prop | null = null;
+  let undoTimer: ReturnType<typeof setTimeout> | 0 = 0;
+  const YES = /\b(yes|yeah|yep|yup|sure|do it|go ahead|go for it|ok(ay)?|please do|confirm|absolutely|sounds good)\b/i;
+  const NO = /\b(no|nope|cancel|stop|don'?t|never ?mind|not now|leave it|skip)\b/i;
+  const UNDO = /\b(undo|reverse|put it back|change it back|revert)\b/i;
 
   let dict: Dictation | null = null;
   let ss: SpeechStream | null = null;
@@ -61,14 +89,15 @@
   // ------------------------------------------------------------ the reply being answered
   const bot = $derived(botId ? (chat.current?.messages.find((m) => m.id === botId) ?? null) : null);
   const reply = $derived(bot ? chat.display(bot) : '');
-  const pendingActions = $derived(bot?.props?.filter((p) => p.status === 'proposed').length ?? 0);
+  const pendingActions = $derived(bot?.props?.filter((p) => p.status === 'proposed' && (p.dangerous || !confirm)).length ?? 0);
 
   const DEMO_USER = 'Is the GPU running hot right now?';
   const DEMO_REPLY =
     'Your RTX 5080 is at 66°C with the miner running, which is comfortable for a laptop GPU. It would only need attention above about 85°C. Want me to switch the fans to Turbo while you game tonight?';
 
   const replyText = $derived(demo ? DEMO_REPLY : reply);
-  const cut = $derived(demo ? 136 : !voiceOut || phase !== 'speaking' ? (phase === 'thinking' ? 0 : replyText.length) : Math.min(spoken, replyText.length));
+  let demoCut = $state(136);
+  const cut = $derived(demo ? demoCut : confirm || sysLine ? replyText.length : !voiceOut || phase !== 'speaking' ? (phase === 'thinking' ? 0 : replyText.length) : Math.min(spoken, replyText.length));
   const said = $derived(plainText(replyText.slice(0, cut)));
   const todo = $derived(plainText(replyText.slice(cut)));
 
@@ -123,13 +152,15 @@
     error = '';
     restarts = 0;
     everHeard = false;
+    confirm = null;
+    sysLine = '';
     // the overlay reads replies itself; keep the chat from reading them a second time
     savedSpeak = chat.speakReplies;
     chat.speakReplies = false;
     if (demo) {
       sessionStart -= 84_000;
-      phase = 'speaking';
       userLine = DEMO_USER;
+      runDemo();
       return;
     }
     if (!canDictate()) {
@@ -142,6 +173,11 @@
 
   function finish() {
     alive = false;
+    for (const t of demoTimers) clearTimeout(t);
+    demoTimers = [];
+    if (undoTimer) clearTimeout(undoTimer);
+    undoTimer = 0;
+    settingsOpen = false;
     dict?.cancel();
     dict = null;
     ss?.stop();
@@ -186,7 +222,7 @@
           if (dict !== d) return;
           dict = null;
           if (!alive) return;
-          if (t.trim()) void submit(t.trim());
+          if (t.trim()) void heardText(t.trim());
           else if (phase === 'listening') {
             // engines end continuous sessions after a quiet spell: keep listening for a while
             if (++restarts > 5) phase = 'paused';
@@ -217,6 +253,8 @@
   }
 
   async function submit(text: string) {
+    confirm = null;
+    sysLine = '';
     userLine = text;
     heard = '';
     heardInterim = '';
@@ -240,8 +278,7 @@
         if (ss !== s) return;
         ss = null;
         if (stopped || !alive) return;
-        if (muted) phase = 'muted';
-        else listen();
+        afterReply();
       },
     });
     ss = s;
@@ -254,6 +291,224 @@
       ss = null;
       listen();
     }
+  }
+
+  /** What was heard goes to the open question (yes / no / undo) first, else it's a new request. */
+  function heardText(t: string) {
+    const c = confirm;
+    if (c?.stage === 'ask') {
+      // "no" wins over "yes" ("no, don't do it" / "yes… actually cancel")
+      if (NO.test(t)) return cancelConfirm(t);
+      if (YES.test(t)) return doConfirm(t);
+    } else if (c?.stage === 'done' && c.undoUntil && Date.now() < c.undoUntil && UNDO.test(t)) return doUndo(t);
+    // anything else: a new request (an unanswered action stays in the chat)
+    return submit(t);
+  }
+
+  /** Say a short line of our own; resolves true when it finished (false if interrupted). */
+  function say(text: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      ss?.stop();
+      sysLine = text;
+      const s: SpeechStream = new SpeechStream({
+        onstart: () => {
+          if (ss !== s) return;
+          phase = 'speaking';
+          echo = 0;
+          speakT0 = performance.now();
+        },
+        onend: (stopped) => {
+          if (ss === s) ss = null;
+          resolve(!stopped && alive);
+        },
+      });
+      ss = s;
+      s.push(text);
+      s.end();
+    });
+  }
+
+  const phrase = (title: string) => title.charAt(0).toLowerCase() + title.slice(1);
+
+  /** The reply is finished: ask about a low-risk proposal by voice, point dangerous ones at the chat. */
+  async function afterReply() {
+    const m = bot;
+    const open_ = m?.props?.filter((p) => p.status === 'proposed') ?? [];
+    const safe = open_.find((p) => !p.dangerous);
+    if (m && safe) {
+      cMsg = m;
+      cProp = safe;
+      confirm = { stage: 'ask', title: safe.title, effect: safe.effect };
+      haptic('tick');
+      // the reply often ends with the question already; don't ask twice
+      const asked = /\?\s*$/.test(plainText(reply).trim());
+      if (!asked && !(await say(`Want me to ${phrase(safe.title)}?`))) return;
+      return listen();
+    }
+    if (open_.some((p) => p.dangerous)) {
+      if (!(await say('That one needs you to confirm it in the chat.'))) return;
+    }
+    if (muted) phase = 'muted';
+    else listen();
+  }
+
+  async function doConfirm(t: string) {
+    const m = cMsg;
+    const p = cProp;
+    if (!m || !p || confirm?.stage !== 'ask') return;
+    haptic('medium');
+    dict?.cancel();
+    dict = null;
+    if (t) userLine = t;
+    heard = '';
+    heardInterim = '';
+    sysLine = '';
+    confirm = { ...confirm, stage: 'running' };
+    phase = 'thinking';
+    await chat.runProp(m, p, { quiet: true });
+    if (!alive) return;
+    if (p.status === 'executed') {
+      haptic('success');
+      confirm = { ...confirm, stage: 'done' };
+      const undoable = !!p.undo;
+      if (!(await say(undoable ? 'Done. Say undo to reverse it.' : 'Done.'))) return;
+      if (undoable) openUndoWindow();
+    } else {
+      haptic('error');
+      confirm = { ...confirm, stage: 'failed', error: p.error };
+      if (!(await say(`That didn’t work. ${p.error ?? ''}`.trim()))) return;
+    }
+    listen();
+  }
+
+  function openUndoWindow() {
+    if (!confirm) return;
+    confirm = { ...confirm, undoUntil: Date.now() + 8000 };
+    if (undoTimer) clearTimeout(undoTimer);
+    undoTimer = setTimeout(() => {
+      undoTimer = 0;
+      if (confirm?.stage === 'done') confirm = { ...confirm, undoUntil: undefined };
+    }, 8000);
+  }
+
+  async function cancelConfirm(t: string) {
+    if (confirm?.stage !== 'ask') return;
+    haptic('tick');
+    dict?.cancel();
+    dict = null;
+    if (t) userLine = t;
+    if (cProp) chat.dismissProp(cProp, true);
+    confirm = null;
+    if (!(await say('Okay, I’ll leave it.'))) return;
+    listen();
+  }
+
+  async function doUndo(t: string) {
+    const m = cMsg;
+    const p = cProp;
+    if (!m || !p || confirm?.stage !== 'done') return;
+    haptic('medium');
+    dict?.cancel();
+    dict = null;
+    if (undoTimer) clearTimeout(undoTimer);
+    undoTimer = 0;
+    if (t) userLine = t;
+    sysLine = '';
+    confirm = { ...confirm, stage: 'undoing', undoUntil: undefined };
+    phase = 'thinking';
+    let ok = true;
+    try {
+      await chat.undoProp(m, p);
+    } catch {
+      ok = false;
+    }
+    if (!alive) return;
+    confirm = null;
+    if (!(await say(ok ? 'Undone. It’s back how it was.' : 'Sorry, I couldn’t undo that. It’s in the chat if you want to try again.'))) return;
+    listen();
+  }
+
+  function confirmTap(yes: boolean) {
+    if (demo) return demoAnswer(yes);
+    if (yes) void doConfirm('');
+    else void cancelConfirm('');
+  }
+  function undoTap() {
+    if (demo) return demoUndo();
+    void doUndo('');
+  }
+
+  // ------------------------------------------------------------ demo script
+  let demoTimers: ReturnType<typeof setTimeout>[] = [];
+  const at = (ms: number, f: () => void) => demoTimers.push(setTimeout(() => alive && f(), ms));
+  const DEMO_TITLE = 'Switch fans to Turbo';
+  function runDemo() {
+    phase = 'speaking';
+    demoCut = 120;
+    at(350, () => (demoCut = DEMO_REPLY.length));
+    at(800, () => {
+      phase = 'listening';
+      confirm = { stage: 'ask', title: DEMO_TITLE, effect: '~8°C cooler · louder fans' };
+    });
+    // hold the question long enough to read it (and for a static screenshot to land on it)
+    at(5200, () => (heardInterim = 'Yes'));
+    at(5700, () => ((heard = 'Yes, do it'), (heardInterim = '')));
+    at(6400, () => demoAnswer(true));
+  }
+  function demoAnswer(yes: boolean) {
+    for (const t of demoTimers) clearTimeout(t);
+    demoTimers = [];
+    haptic(yes ? 'medium' : 'tick');
+    userLine = heard || (yes ? 'Yes, do it' : 'Cancel');
+    heard = '';
+    heardInterim = '';
+    if (!yes) {
+      confirm = null;
+      sysLine = 'Okay, I’ll leave it.';
+      phase = 'speaking';
+      at(1400, () => (phase = 'listening'));
+      return;
+    }
+    confirm = { stage: 'running', title: DEMO_TITLE };
+    phase = 'thinking';
+    at(900, () => {
+      haptic('success');
+      confirm = { stage: 'done', title: DEMO_TITLE, undoUntil: Date.now() + 8000 + 1600 };
+      sysLine = 'Done. Say undo to reverse it.';
+      phase = 'speaking';
+    });
+    at(2500, () => (phase = 'listening'));
+    at(10_500, () => confirm && (confirm = { ...confirm, undoUntil: undefined }));
+  }
+  function demoUndo() {
+    for (const t of demoTimers) clearTimeout(t);
+    demoTimers = [];
+    haptic('medium');
+    userLine = 'Undo';
+    confirm = null;
+    sysLine = 'Undone. It’s back how it was.';
+    phase = 'speaking';
+    at(1500, () => (phase = 'listening'));
+  }
+
+  // settings: stop listening while the panel is open (voice previews would be heard as words)
+  let settingsWas = false;
+  $effect(() => {
+    const o = settingsOpen;
+    untrack(() => {
+      if (o && !settingsWas && !demo) {
+        dict?.cancel();
+        dict = null;
+        ss?.stop();
+        ss = null;
+        if (phase === 'listening' || phase === 'speaking') phase = 'paused';
+      } else if (!o && settingsWas && !demo && alive && phase === 'paused' && !muted) listen(false);
+      settingsWas = o;
+    });
+  });
+  function openSettings() {
+    haptic('select');
+    settingsOpen = true;
   }
 
   /** Take the turn: stop the voice and the reply, start listening. */
@@ -270,6 +525,7 @@
 
   function orbTap() {
     if (demo) return haptic('tick');
+    if (settingsOpen) return;
     if (phase === 'speaking' || phase === 'thinking') interrupt();
     else if (phase === 'paused' || phase === 'muted' || phase === 'error') {
       haptic('medium');
@@ -300,7 +556,7 @@
   }
 
   function keydown(e: KeyboardEvent) {
-    if (!open) return;
+    if (!open || settingsOpen) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       close();
@@ -329,7 +585,7 @@
       if (ss && ss.cursor !== spoken) spoken = ss.cursor;
       if (!el || still) return;
       let target = 0;
-      if (demo) target = 0.3 + 0.32 * Math.abs(Math.sin(t / 210) * Math.sin(t / 83)) + 0.12 * Math.abs(Math.sin(t / 37));
+      if (demo) target = phase === 'speaking' ? 0.3 + 0.32 * Math.abs(Math.sin(t / 210) * Math.sin(t / 83)) + 0.12 * Math.abs(Math.sin(t / 37)) : phase === 'listening' ? 0.1 + (heard || heardInterim ? 0.35 * Math.abs(Math.sin(t / 120) * Math.sin(t / 51)) : 0.05 * Math.sin(t / 300)) : 0.16 + 0.1 * Math.sin(t / 260);
       else if (phase === 'listening') target = dict ? dict.level : meter.live ? meter.read() : 0.08;
       else if (phase === 'speaking') {
         target = ss ? ss.level(t) : 0.3;
@@ -365,9 +621,11 @@
       case 'starting':
         return 'Starting…';
       case 'listening':
+        if (confirm?.stage === 'ask') return heard || heardInterim ? 'Listening…' : 'Say “yes” or “cancel”';
+        if (confirm?.undoUntil) return 'Say “undo” to reverse it';
         return heard || heardInterim ? 'Listening…' : 'Go ahead, I’m listening';
       case 'thinking':
-        return 'Thinking…';
+        return confirm?.stage === 'running' ? 'Working on it…' : confirm?.stage === 'undoing' ? 'Undoing…' : 'Thinking…';
       case 'speaking':
         return ios || !meter.live ? 'Tap to interrupt' : 'Talk or tap to interrupt';
       case 'muted':
@@ -379,6 +637,11 @@
       case 'unsupported':
         return 'Voice isn’t available here';
     }
+  });
+
+  const undoLeft = $derived.by(() => {
+    void now;
+    return confirm?.undoUntil ? Math.max(0, Math.ceil((confirm.undoUntil - Date.now()) / 1000)) : 0;
   });
 
   const unsupportedBody = $derived(
@@ -408,6 +671,9 @@
         <span class="sep" aria-hidden="true">·</span>
         <span class="tnum" aria-label="Elapsed {clock(now - sessionStart)}">{clock(now - sessionStart)}</span>
       </span>
+      <button class="gear" onclick={openSettings} aria-label="Voice and speaking rate">
+        <Icon name="sliders" size={20} stroke={2.1} />
+      </button>
     </header>
 
     <div class="stage">
@@ -442,7 +708,9 @@
           <button class="type" onclick={orbTap}><Icon name="refresh" size={18} />Try again</button>
         </div>
       {:else if phase === 'listening'}
-        {#if userLine && !heard && !heardInterim && replyText}
+        {#if userLine && !heard && !heardInterim && (sysLine || replyText)}
+          <p class="prev">{sysLine || plainText(replyText)}</p>
+        {:else if confirm?.stage === 'ask' && replyText}
           <p class="prev">{plainText(replyText)}</p>
         {/if}
         <p class="you live-words">
@@ -450,7 +718,11 @@
         </p>
       {:else}
         {#if userLine}<p class="you said-you">{userLine}</p>{/if}
-        {#if replyText}
+        {#if sysLine && (phase === 'speaking' || !confirm || confirm.stage === 'done')}
+          <p class="reply"><span class="said">{sysLine}</span></p>
+        {:else if confirm && phase === 'thinking'}
+          <!-- the confirm card shows progress -->
+        {:else if replyText}
           <p class="reply"><span class="said">{said}</span><span class="todo">{todo}</span></p>
         {:else if phase === 'thinking'}
           <p class="reply dots" aria-label="Thinking"><span></span><span></span><span></span></p>
@@ -458,7 +730,32 @@
       {/if}
     </div>
 
-    {#if pendingActions && !demo}
+    {#if confirm}
+      {@const c = confirm}
+      <div class="confirm" role="group" aria-label="Confirm {c.title}" transition:fade={{ duration: reduced ? 0 : 160 }}>
+        <div class="ch">
+          <span class="cg {c.stage}" aria-hidden="true">
+            {#if c.stage === 'running' || c.stage === 'undoing'}<Spinner size={16} />{:else if c.stage === 'done'}<Icon name="check" size={16} stroke={2.6} />{:else if c.stage === 'failed'}<Icon name="warning" size={16} stroke={2.2} />{:else}<Icon name="bolt" size={16} stroke={2.2} />{/if}
+          </span>
+          <span class="ct">
+            <span class="cn">{c.stage === 'ask' ? c.title : c.stage === 'running' ? `${c.title}…` : c.stage === 'undoing' ? 'Undoing…' : c.stage === 'done' ? `Done · ${c.title}` : 'Didn’t work'}</span>
+            <span class="cs">{c.stage === 'ask' ? (c.effect ?? 'Low risk · you can undo it') : c.stage === 'failed' ? (c.error ?? 'Try it from the chat') : c.stage === 'done' ? (c.undoUntil ? `Say “undo” within ${undoLeft} s` : 'In the chat if you need to undo it later') : 'On your PC'}</span>
+          </span>
+          {#if c.stage === 'done' && c.undoUntil}
+            <button class="cbtn ghost" onclick={undoTap}>Undo</button>
+          {/if}
+        </div>
+        {#if c.stage === 'ask'}
+          <div class="cbtns">
+            <button class="cbtn" onclick={() => confirmTap(false)}>Cancel</button>
+            <button class="cbtn yes" onclick={() => confirmTap(true)}><Icon name="check" size={16} stroke={2.6} />Yes, do it</button>
+          </div>
+        {/if}
+        {#if c.stage === 'done' && c.undoUntil}
+          <span class="cbar" style="--t:{Math.max(0, (c.undoUntil - Date.now()) / 1000)}s" aria-hidden="true"></span>
+        {/if}
+      </div>
+    {:else if pendingActions && !demo}
       <button class="review" onclick={reviewActions} transition:fade={{ duration: reduced ? 0 : 160 }}>
         <Icon name="check-circle" size={16} stroke={2.2} />
         {pendingActions === 1 ? '1 action' : `${pendingActions} actions`} to review in chat
@@ -482,6 +779,7 @@
         <span>End</span>
       </div>
     </footer>
+    <VoiceSettings bind:open={settingsOpen} />
   </div>
 {/if}
 
@@ -835,6 +1133,127 @@
     transform: scale(0.96);
   }
 
+  .gear {
+    position: absolute;
+    right: 0;
+    top: 7px;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--label-2);
+  }
+  .gear:active {
+    background: var(--fill-2);
+  }
+  .confirm {
+    position: relative;
+    overflow: hidden;
+    width: 100%;
+    max-width: 420px;
+    margin-top: 6px;
+    padding: 12px 14px;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    text-align: left;
+  }
+  .ch {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .cg {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .cg.done {
+    color: var(--good);
+    background: var(--good-bg);
+  }
+  .cg.failed {
+    color: var(--warn);
+    background: var(--warn-bg);
+  }
+  .ct {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .cn {
+    font-size: var(--fs-callout);
+    font-weight: var(--w-semibold);
+  }
+  .cs {
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-variant-numeric: tabular-nums;
+  }
+  .cbtns {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .cbtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: var(--r-pill);
+    background: var(--fill-2);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .cbtn:active {
+    transform: scale(0.97);
+  }
+  .cbtn.yes {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .cbtn.ghost {
+    flex: none;
+    min-height: 36px;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  /* the undo window running out */
+  .cbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: var(--accent);
+    transform-origin: left;
+    animation: drain var(--t) linear forwards;
+  }
+  @keyframes drain {
+    from {
+      transform: scaleX(1);
+    }
+    to {
+      transform: scaleX(0);
+    }
+  }
+  .reduced .cbar {
+    animation: none;
+    opacity: 0.5;
+  }
   .review {
     display: inline-flex;
     align-items: center;

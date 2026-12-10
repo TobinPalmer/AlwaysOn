@@ -385,6 +385,48 @@ function render(text: string, opts: MdOptions): string {
   return out.join('');
 }
 
+/**
+ * One-line plain text for list previews (Chats sheet, search snippets): code blocks are dropped
+ * (fence language and all), inline code / emphasis / headings / list markers / table pipes go, and
+ * the remaining lines are joined with " · " so "VS Code with routes.ts open" and "Spotify playing"
+ * don't run together. Safe on half-streamed or already-flattened text (agent previews).
+ */
+export function previewText(text: string, max = 160): string {
+  if (!text) return '';
+  const src = text
+    .replace(/\r\n?/g, '\n')
+    // whole fenced blocks (closed or not) → nothing
+    .replace(/(^|\n)\s{0,3}(```|~~~)[^\n]*\n[\s\S]*?(\n\s{0,3}\2[^\n]*|$)/g, '$1')
+    // a fence the agent already flattened onto one line ("…days: ```powershell $cutoff = …")
+    .replace(/(```|~~~)[\w+#.-]*[\s\S]*?(\1|$)/g, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ');
+  const lines = src
+    .split('\n')
+    .map((l) =>
+      l
+        .replace(/^\s{0,3}#{1,6}\s+/, '')
+        .replace(/^\s{0,3}>\s?/, '')
+        .replace(/^\s*([-*+•]|\d{1,3}[.)])\s+(\[[ xX]\]\s+)?/, '')
+        .replace(/^\s*\|?\s*:?-{2,}[-:|\s]*$/, '')
+        .replace(/^\s*([-*_])(\s*\1){2,}\s*$/, '')
+        .replace(/\s*\|\s*/g, ' ')
+        .replace(/`+([^`]*)`+/g, '$1')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/(\*\*|__|~~)(.*?)\1/g, '$2')
+        .replace(/(^|[^\w*])[*_](\S[^*_]*?)[*_](?=[^\w*]|$)/g, '$1$2')
+        .replace(/[*_]{2,}/g, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter((l) => l && !/^[·•\-–—:|]+$/.test(l));
+  // "Here’s a snippet:" followed by a dropped code block reads better without the dangling colon
+  let out = lines.join(' · ');
+  out = out.replace(/:\s·\s/g, ': ').replace(/\s{2,}/g, ' ').replace(/:$/, '').trim();
+  if (out.length > max) out = out.slice(0, max - 1).replace(/\s+\S*$/, '') + '…';
+  return out;
+}
+
 /** Strip Markdown to plain text (for speech, previews and share sheets). */
 export function plainText(text: string): string {
   return text

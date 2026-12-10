@@ -39,9 +39,11 @@
     onclick?: () => void;
     /** tinted background (current chat) */
     selected?: boolean;
+    /** peek the trailing (else leading) action once, to teach the gesture (caller tracks "seen") */
+    hint?: boolean;
     children: Snippet;
   }
-  let { leading, trailing, menu, menuTitle, label, onclick, selected = false, children }: Props = $props();
+  let { leading, trailing, menu, menuTitle, label, onclick, selected = false, hint = false, children }: Props = $props();
 
   const ACT = 80;
 
@@ -174,6 +176,22 @@
   }
 
   const reveal = $derived(Math.abs(x));
+
+  // one-time swipe hint: the row slides open a little and springs back (transform only)
+  $effect(() => {
+    if (!hint || settings.reducedMotion || (!trailing && !leading)) return;
+    const peek = trailing ? -64 : 64;
+    const a = setTimeout(() => {
+      if (!dragging && x === 0) x = peek;
+    }, 650);
+    const b = setTimeout(() => {
+      if (!dragging && x === peek) x = 0;
+    }, 1500);
+    return () => {
+      clearTimeout(a);
+      clearTimeout(b);
+    };
+  });
 </script>
 
 {#snippet action(a: SwipeAction, side: 'l' | 'r')}

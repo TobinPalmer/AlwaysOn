@@ -1,12 +1,27 @@
 <!--
-  Attach: a screenshot of the PC, a snapshot from the PC's camera, or photos from this phone.
-  Images go to a vision model automatically.
+  Attach (the iOS Messages "+" menu): a vertical list of tinted-glyph rows in two groups.
+  Pictures: a screenshot of the PC (with the last capture as a thumbnail), a PC-camera snapshot,
+  photos from this phone, or a new photo. They go to a vision model automatically; when the message
+  already has 4 the rows dim with the reason inline.
+  From <PC>: running apps (GET /processes), recent errors (Event Log, falling back to the timeline),
+  a file browsed on the PC (PcFilePicker, /files/*) and the PC clipboard. Each becomes a
+  `kind:'context'` attachment (see context.ts) handed to `oncontext`; the row spins while it loads,
+  failures are toasts.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
   import type { IconName } from '$lib/ui/icons';
+  import { ApiError } from '$lib/core/api';
+  import { haptic } from '$lib/core/haptics';
+  import { toast } from '$lib/core/toast.svelte';
+  import { ago } from '$lib/core/format';
+  import { session } from '$lib/core/session.svelte';
+  import type { Attachment } from './store.svelte';
+  import { pcClipboard, recentErrors, runningApps } from './context';
+  import PcFilePicker from './PcFilePicker.svelte';
 
   interface Props {
     open?: boolean;
@@ -17,11 +32,41 @@
     onscreen: () => void;
     oncamera: () => void;
     onfiles: (files: File[]) => void;
+    /** PC context (running apps, errors, a file, the clipboard), ready to add to the message */
+    oncontext?: (a: Attachment) => void;
+    /** the most recent screen capture, for the Screen row's thumbnail */
+    lastScreen?: { thumb?: string; ts: number } | null;
+    /** what the page is capturing right now ('screen' | 'camera' | 'image'), for a spinner */
+    capturing?: string | null;
   }
-  let { open = $bindable(false), canScreen, canCamera, left, onscreen, oncamera, onfiles }: Props = $props();
+  let { open = $bindable(false), canScreen, canCamera, left, onscreen, oncamera, onfiles, oncontext, lastScreen = null, capturing = null }: Props = $props();
+
+  const pc = $derived(session.info?.name || 'your PC');
+  const full = $derived(left <= 0);
 
   let library = $state<HTMLInputElement>();
   let camera = $state<HTMLInputElement>();
+  /** which context row is loading */
+  let loading = $state<string | null>(null);
+  /** 'file' shows the PC file browser inside the sheet */
+  let page = $state<'main' | 'file'>('main');
+  let folder = $state<string | null>(null);
+  let picker = $state<ReturnType<typeof PcFilePicker>>();
+
+  // tick "2 min ago" along while the sheet is open
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!open) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 15_000);
+    return () => clearInterval(t);
+  });
+  // back to the menu each time it opens
+  $effect(() => {
+    if (open) return;
+    page = 'main';
+    folder = null;
+  });
 
   function picked(e: Event) {
     const el = e.currentTarget as HTMLInputElement;
@@ -31,73 +76,235 @@
     if (files.length) onfiles(files);
   }
 
-  const tiles = $derived<{ id: string; icon: IconName; title: string; sub: string; disabled: boolean; run: () => void }[]>([
-    { id: 'screen', icon: 'screen', title: 'Screen', sub: canScreen ? 'Screenshot of the PC' : 'Not available', disabled: !canScreen, run: () => ((open = false), onscreen()) },
-    { id: 'pccam', icon: 'camera', title: 'PC camera', sub: canCamera ? 'Snapshot from the webcam' : 'No camera', disabled: !canCamera, run: () => ((open = false), oncamera()) },
-    { id: 'photos', icon: 'image', title: 'Photos', sub: 'From this phone', disabled: false, run: () => library?.click() },
-    { id: 'take', icon: 'phone', title: 'Take photo', sub: 'Use this phone’s camera', disabled: false, run: () => camera?.click() },
+  const msg = (e: unknown) => (e instanceof ApiError && e.offline ? `Can’t reach ${pc} right now.` : e instanceof Error ? e.message : 'Something went wrong.');
+
+  function give(a: Attachment) {
+    if (a.kind !== 'context' && full) {
+      haptic('warning');
+      toast.show('This message already has 4 pictures. Send it first, then add more.', { icon: 'info' });
+      return;
+    }
+    if (!oncontext) {
+      toast.error('Attaching PC context isn’t available here.');
+      return;
+    }
+    oncontext(a);
+  }
+
+  async function fetchCtx(id: string, run: () => Promise<Attachment>) {
+    if (loading) return;
+    haptic('select');
+    loading = id;
+    try {
+      const a = await run();
+      if (!open) return; // dismissed while loading
+      haptic('success');
+      give(a);
+    } catch (e) {
+      haptic('error');
+      toast.error(msg(e));
+    } finally {
+      loading = null;
+    }
+  }
+
+  function openFiles() {
+    haptic('select');
+    page = 'file';
+  }
+  function back() {
+    if (picker?.up()) return;
+    haptic('tick');
+    page = 'main';
+    folder = null;
+  }
+
+  interface Row {
+    id: string;
+    icon: IconName;
+    tint: string;
+    title: string;
+    sub: string;
+    disabled: boolean;
+    run: () => void;
+  }
+
+  const FULL = '4 pictures is the most for one message';
+  const shot = $derived(lastScreen && now - lastScreen.ts < 6 * 3600e3 ? lastScreen : null);
+  const pictures = $derived<Row[]>([
+    {
+      id: 'screen',
+      icon: 'screen',
+      tint: 'var(--cool)',
+      title: 'Screen',
+      sub: !canScreen ? 'Not available on this PC' : capturing === 'screen' ? 'Capturing…' : full ? FULL : shot ? `Last captured ${ago(shot.ts, now)}` : `Screenshot of ${pc}`,
+      disabled: !canScreen || full,
+      run: () => ((open = false), onscreen()),
+    },
+    {
+      id: 'pccam',
+      icon: 'video',
+      tint: 'var(--good)',
+      title: 'PC camera',
+      sub: !canCamera ? 'No webcam found' : capturing === 'camera' ? 'Taking a snapshot…' : full ? FULL : 'Snapshot from the webcam',
+      disabled: !canCamera || full,
+      run: () => ((open = false), oncamera()),
+    },
+    { id: 'photos', icon: 'image', tint: 'var(--warn)', title: 'Photos', sub: full ? FULL : 'From this phone', disabled: full, run: () => library?.click() },
+    { id: 'take', icon: 'camera', tint: 'var(--label-2)', title: 'Take photo', sub: full ? FULL : 'Use this phone’s camera', disabled: full, run: () => camera?.click() },
   ]);
+  const fromPc = $derived<Row[]>([
+    { id: 'apps', icon: 'apps', tint: 'var(--accent)', title: 'Running apps', sub: 'What’s open and how busy it is', disabled: false, run: () => fetchCtx('apps', () => runningApps(pc)) },
+    { id: 'errors', icon: 'warning', tint: 'var(--bad)', title: 'Recent errors', sub: 'Event Log, last 24 hours', disabled: false, run: () => fetchCtx('errors', recentErrors) },
+    { id: 'file', icon: 'folder', tint: 'var(--cool)', title: 'A file…', sub: 'Browse the PC for a log, config or script', disabled: false, run: openFiles },
+    { id: 'clip', icon: 'clipboard', tint: 'var(--good)', title: 'PC clipboard', sub: 'Whatever you last copied on the PC', disabled: false, run: () => fetchCtx('clip', pcClipboard) },
+  ]);
+
+  const subtitle = $derived(page === 'file' ? `On ${pc}` : full ? undefined : left < 4 ? `${left} more picture${left === 1 ? '' : 's'} allowed` : undefined);
 </script>
 
-<Sheet bind:open title="Add to message" subtitle={left < 4 ? `${left} more image${left === 1 ? '' : 's'} allowed` : 'Up to 4 images'}>
-  <div class="grid">
-    {#each tiles as t (t.id)}
-      <Pressable class="tile" disabled={t.disabled || left <= 0} onclick={t.run} haptic="select" label="{t.title}: {t.sub}">
-        <span class="ico" aria-hidden="true"><Icon name={t.icon} size={24} stroke={1.9} /></span>
-        <span class="t">{t.title}</span>
-        <span class="s">{t.sub}</span>
-      </Pressable>
-    {/each}
-  </div>
-  <p class="note"><Icon name="shield" size={14} stroke={2.2} />Images are sent to your PC and on to the model for this reply only. Chats keep a small preview on this phone.</p>
-  <input bind:this={library} type="file" accept="image/*" multiple hidden onchange={picked} />
-  <input bind:this={camera} type="file" accept="image/*" capture="environment" hidden onchange={picked} />
+{#snippet back_()}
+  {#if page === 'file'}
+    <Pressable class="att-back" onclick={back} haptic={false} label={folder ? 'Up one folder' : 'Back to Add to message'}>
+      <Icon name="chevron-left" size={22} stroke={2.4} />
+    </Pressable>
+  {/if}
+{/snippet}
+
+{#snippet row(r: Row, spin: boolean, thumb?: string)}
+  <Pressable class="arow" disabled={r.disabled || (!!loading && loading !== r.id)} onclick={r.run} haptic={r.id === 'screen' || r.id === 'pccam' || r.id === 'photos' || r.id === 'take' ? 'select' : false} feedback="highlight" label="{r.title}: {r.sub}">
+    <span class="glyph" class:off={r.disabled} style="--c:{r.tint}" aria-hidden="true"><Icon name={r.icon} size={20} stroke={2} /></span>
+    <span class="txt">
+      <span class="t" class:off={r.disabled}>{r.title}</span>
+      <span class="s" class:why={r.disabled && full && r.sub === FULL}>{r.sub}</span>
+    </span>
+    {#if spin}
+      <Spinner size={18} />
+    {:else if thumb}
+      <img class="thumb" src={thumb} alt="" />
+    {:else if r.id === 'file'}
+      <Icon name="chevron-right" size={14} stroke={2.6} />
+    {/if}
+  </Pressable>
+{/snippet}
+
+<Sheet bind:open title={page === 'file' ? (folder ?? 'Choose a file') : 'Add to message'} {subtitle} leading={page === 'file' ? back_ : undefined} detents={page === 'file' ? ['large'] : ['auto']}>
+  {#if page === 'file'}
+    <PcFilePicker bind:this={picker} bind:folder onpick={(a) => give(a)} />
+  {:else}
+    <section class="grp">
+      <h3 class="gh t-eyebrow">Pictures</h3>
+      <div class="list surface">
+        {#each pictures as r (r.id)}
+          {@render row(r, (r.id === 'screen' && capturing === 'screen') || (r.id === 'pccam' && capturing === 'camera'), r.id === 'screen' && !full && canScreen ? shot?.thumb : undefined)}
+        {/each}
+      </div>
+    </section>
+    <section class="grp">
+      <h3 class="gh t-eyebrow">From {pc}</h3>
+      <div class="list surface">
+        {#each fromPc as r (r.id)}
+          {@render row(r, loading === r.id)}
+        {/each}
+      </div>
+    </section>
+    <p class="note"><Icon name="shield" size={14} stroke={2.2} />Nothing is sent until you tap Send. Pictures go to a vision model for that reply; text from the PC is cut to 6,000 characters.</p>
+    <input bind:this={library} type="file" accept="image/*" multiple hidden onchange={picked} />
+    <input bind:this={camera} type="file" accept="image/*" capture="environment" hidden onchange={picked} />
+  {/if}
 </Sheet>
 
 <style>
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .grid :global(.tile) {
+  .grp {
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    padding: 14px;
-    min-height: 112px;
-    border-radius: 18px;
-    background: var(--surface-2);
-    text-align: left;
+    margin-bottom: var(--sp-5);
   }
-  .grid :global(.tile[aria-disabled='true']),
-  .grid :global(.tile:disabled) {
+  .gh {
+    padding: 0 var(--sp-4) 7px;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
+  }
+  .list {
+    overflow: hidden;
+    border-radius: var(--r-card);
+  }
+  .list :global(.arow) {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 58px;
+    padding: 8px var(--sp-4);
+    text-align: left;
+    color: var(--label-3);
+  }
+  .list :global(.arow + .arow)::before {
+    content: '';
+    position: absolute;
+    left: calc(var(--sp-4) + 32px + var(--sp-3));
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .list :global(.arow[aria-disabled='true']),
+  .list :global(.arow:disabled) {
+    cursor: default;
+  }
+  .off {
     opacity: 0.4;
   }
-  .ico {
+  .glyph {
+    flex: none;
     display: grid;
     place-items: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    color: var(--c);
+    background: color-mix(in srgb, var(--c) 15%, transparent);
+  }
+  .txt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
   .t {
-    margin-top: 12px;
-    font-size: var(--fs-callout);
-    font-weight: var(--w-semibold);
+    color: var(--label);
+    font-size: var(--fs-body);
   }
   .s {
-    color: var(--label-2);
+    color: var(--label-3);
     font-size: var(--fs-footnote);
+  }
+  .s.why {
+    color: var(--warn);
+  }
+  .thumb {
+    flex: none;
+    width: 44px;
+    height: 30px;
+    object-fit: cover;
+    border-radius: 5px;
+    box-shadow: 0 0 0 0.5px var(--separator);
+  }
+  :global(.att-back) {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin-left: -10px;
+    color: var(--accent);
   }
   .note {
     display: flex;
     gap: 8px;
     align-items: flex-start;
-    margin: 16px 2px 4px;
+    margin: 0 var(--sp-2) 4px;
     color: var(--label-3);
     font-size: var(--fs-footnote);
     line-height: 1.4;

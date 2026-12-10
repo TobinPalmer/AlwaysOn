@@ -3,7 +3,7 @@
   auto-growing field, and a bottom row with [+] attach, "Run without asking" toggle, mic and
   send / stop / voice mode.
 
-  Mic: tap = dictation you finish with ✓ (or cancel with ×). Press and hold = talk while held,
+  Mic: tap = dictation you finish with Done (back to the field) or the send arrow (or cancel with ×). Press and hold = talk while held,
   release to send, slide left to cancel. Interim words show in a lighter label and settle into the
   primary label as recognition finalises them.
 
@@ -41,6 +41,8 @@
     onfocuschange?: (focused: boolean) => void;
     /** demo/screenshot: show the listening state with a synthetic level */
     demoVoice?: boolean;
+    /** dictation started / ended (the page hides the tab bar while you talk) */
+    onlisteningchange?: (listening: boolean) => void;
   }
   let {
     text = $bindable(''),
@@ -58,6 +60,7 @@
     onvoicemode,
     onfocuschange,
     demoVoice = false,
+    onlisteningchange,
   }: Props = $props();
 
   type Ctx = { type: 'processes' | 'events' | 'file' | 'clipboard'; summary: string; text: string };
@@ -85,11 +88,34 @@
   let holdTimer: ReturnType<typeof setTimeout> | 0 = 0;
   let sendOnEnd = false;
   const CANCEL_PX = 96;
+  // "Slide to cancel" is spelled out for the first few press-and-hold uses, then it's learned
+  const HINT_KEY = 'ao.assistant.slidehint';
+  const HINT_USES = 4;
+  let holdUses = $state(0);
+  try {
+    holdUses = Number(localStorage.getItem(HINT_KEY)) || 0;
+  } catch {
+    /* private mode */
+  }
+  const showSlideHint = $derived(holdUses < HINT_USES);
+  function countHold() {
+    holdUses++;
+    try {
+      localStorage.setItem(HINT_KEY, String(holdUses));
+    } catch {
+      /* private mode */
+    }
+  }
 
   const canSend = $derived(!disabled && !busy && (!!text.trim() || atts.length > 0) && !listening);
   const showVoiceMode = $derived(!!onvoicemode && !busy && !text.trim() && !atts.length);
   const hint = $derived(placeholder ?? (commandMode ? 'Tell your PC what to do' : 'Ask anything'));
   const elapsed = $derived(listening ? clock(now - startedAt) : '0:00');
+
+  $effect(() => {
+    const l = listening;
+    onlisteningchange?.(l);
+  });
 
   export function focus() {
     field?.focus();
@@ -225,8 +251,9 @@
     if (!holdMode && dx < -12) holdMode = true;
     const a = dx < -CANCEL_PX;
     if (a !== armed) {
+      // a tick each time the cancel threshold is crossed, in either direction
       armed = a;
-      haptic('select');
+      haptic('tick');
     }
   }
 
@@ -242,7 +269,8 @@
     holdMode = false;
     armed = false;
     dx = 0;
-    if (!held) return; // a tap: keep listening until ✓ / ×
+    if (!held) return; // a tap: keep listening until Done / send / ×
+    countHold();
     if (cancel) {
       haptic('warning');
       stopVoice(true);
@@ -250,6 +278,19 @@
       sendOnEnd = true;
       stopVoice(false);
     }
+  }
+
+  /** stop dictating and send what was heard */
+  function finishAndSend() {
+    haptic('light');
+    if (demoVoice || !dictation) {
+      demoVoice = false;
+      listening = false;
+      void tick().then(() => (canSend ? send() : field?.focus()));
+      return;
+    }
+    sendOnEnd = true;
+    dictation.stop();
   }
 
   function micClick(e: MouseEvent) {
@@ -319,15 +360,10 @@
       <span class="dot" aria-hidden="true"></span>
       <span class="state">{armed ? 'Release to cancel' : holdMode ? 'Release to send' : 'Listening…'}</span>
       <span class="sp"></span>
-      {#if holdMode && !armed}
+      {#if holdMode && !armed && showSlideHint}
         <span class="slide" style="transform:translateX({Math.max(-40, dx * 0.4)}px)"><Icon name="chevron-left" size={12} stroke={2.6} />Slide to cancel</span>
       {/if}
       <span class="time" aria-label="Elapsed {elapsed}">{elapsed}</span>
-    </div>
-  {:else if commandMode}
-    <div class="cmdline">
-      <Icon name="bolt" size={13} stroke={2.4} />
-      <span><b>Runs without asking</b> · risky actions still ask</span>
     </div>
   {/if}
 
@@ -397,19 +433,24 @@
       {#if holdMode}
         <span class="go held" aria-hidden="true"><Icon name="mic" size={20} stroke={2.4} /></span>
       {:else}
-        <button class="go" onclick={() => stopVoice(false)} aria-label="Finish dictation"><Icon name="check" size={20} stroke={2.8} /></button>
+        <button class="done" onclick={() => { haptic('tick'); stopVoice(false); }} aria-label="Done dictating, keep editing">Done</button>
+        <button class="go" onclick={finishAndSend} aria-label={commandMode ? 'Stop dictating and run' : 'Stop dictating and send'}><Icon name="arrow-up" size={20} stroke={2.8} /></button>
       {/if}
     {:else}
-      <button class="ic plus" onclick={() => { haptic('tick'); onattach(); }} disabled={disabled || atts.length >= 4} aria-label="Add attachment"><Icon name="plus" size={22} stroke={2.2} /></button>
-      <button
-        class="chip"
-        class:on={commandMode}
-        onclick={() => { haptic('select'); oncommand?.(!commandMode); }}
-        aria-pressed={commandMode}
-        {disabled}
-      >
-        <Icon name="bolt" size={14} stroke={2.3} />Run without asking
-      </button>
+      <button class="ic plus" onclick={() => { haptic('tick'); onattach(); }} disabled={disabled || atts.filter((a) => a.kind !== 'context').length >= 4} aria-label="Add attachment"><Icon name="plus" size={22} stroke={2.2} /></button>
+      {#if oncommand}
+        <button
+          class="auto"
+          class:on={commandMode}
+          onclick={() => { haptic('select'); oncommand?.(!commandMode); }}
+          aria-pressed={commandMode}
+          aria-label="Auto-run safe actions without asking"
+          title={commandMode ? 'Auto-run is on · dangerous actions still need hold to confirm' : 'Auto-run safe actions'}
+          {disabled}
+        >
+          <span class="auto-pill"><Icon name="bolt" size={commandMode ? 15 : 20} stroke={2.3} />{#if commandMode}<span class="auto-label">Auto-run</span>{/if}</span>
+        </button>
+      {/if}
       <span class="sp"></span>
       <button
         class="ic mic"
@@ -468,23 +509,6 @@
     opacity: 0.7;
   }
 
-  /* "Run without asking" banner */
-  .cmdline {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 10px 16px 0;
-    color: var(--accent);
-    font-size: var(--fs-caption1);
-    line-height: 1.25;
-  }
-  .cmdline span {
-    color: var(--label-2);
-  }
-  .cmdline b {
-    color: var(--accent);
-    font-weight: var(--w-semibold);
-  }
 
   /* listening header: ● Listening…   0:07 */
   .vhead {
@@ -503,7 +527,19 @@
     height: 8px;
     border-radius: 50%;
     background: var(--bad);
-    animation: ao-pulse 1.4s var(--ease-in-out) infinite;
+    animation: rec-pulse 1.6s var(--ease-in-out) infinite;
+  }
+  /* a gentle breath, not a blink */
+  @keyframes rec-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.55;
+      transform: scale(0.82);
+    }
   }
   .armed .vhead,
   .armed .state {
@@ -589,7 +625,7 @@
     background: var(--fill-3);
   }
   .ic:disabled,
-  .chip:disabled {
+  .auto:disabled {
     opacity: 0.35;
   }
   .plus {
@@ -606,38 +642,68 @@
     color: var(--bad);
     transform: scale(1.08);
   }
-  .chip {
+  /* Auto-run toggle: a 44pt ⚡ icon button; when on, a small tinted "Auto-run" capsule */
+  .auto {
+    display: grid;
+    place-items: center;
+    flex: none;
+    min-width: 44px;
+    height: 44px;
+    color: var(--label-2);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .auto-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 34px;
-    min-width: 0;
-    padding: 0 12px 0 10px;
+    justify-content: center;
+    gap: 4px;
+    height: 32px;
+    min-width: 32px;
     border-radius: var(--r-pill);
-    border: 0.5px solid var(--separator);
-    color: var(--label-2);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     white-space: nowrap;
-    position: relative;
     transition:
       background-color var(--dur-fast) var(--ease-out),
       color var(--dur-fast) var(--ease-out),
-      transform var(--dur-press) var(--ease-out);
+      transform var(--dur-spring-press) var(--spring-press);
   }
-  /* 44px hit target around the 34px pill */
-  .chip::after {
-    content: '';
-    position: absolute;
-    inset: -5px 0;
+  .auto:active:not(:disabled) .auto-pill {
+    transform: scale(0.9);
   }
-  .chip:active {
-    transform: scale(0.94);
+  .auto.on {
+    color: var(--accent);
   }
-  .chip.on {
-    background: var(--accent);
-    border-color: transparent;
-    color: var(--on-accent);
+  .auto.on .auto-pill {
+    padding: 0 11px 0 9px;
+    background: var(--accent-soft);
+  }
+  .auto-label {
+    animation: ao-fade-in var(--dur-fast) var(--ease-out) both;
+  }
+  /* narrow dock (tab bar minimized beside it): the capsule goes icon-only */
+  @container dock (max-width: 340px) {
+    .auto-label {
+      display: none;
+    }
+    .auto.on .auto-pill {
+      padding: 0;
+      width: 32px;
+    }
+  }
+  /* dictation: "Done" keeps the words in the field; the arrow sends them */
+  .done {
+    flex: none;
+    height: 44px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .done:active {
+    opacity: 0.5;
   }
   .go {
     display: grid;
@@ -806,7 +872,13 @@
   }
 
   :global([data-motion='reduce']) .dot,
-  :global([data-motion='reduce']) .att-img.loading {
+  :global([data-motion='reduce']) .att-img.loading,
+  :global([data-motion='reduce']) .auto-label {
     animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dot {
+      animation: none;
+    }
   }
 </style>

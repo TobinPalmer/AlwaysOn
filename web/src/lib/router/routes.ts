@@ -71,6 +71,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'network', title: 'Network', icon: 'network', group: 'monitor', cap: 'network', tint: 'cool', summary: 'Interfaces, IPs and speed test', load: () => import('$pages/Network.svelte') },
   { path: 'timeline', title: 'Timeline', icon: 'timeline', group: 'monitor', tint: 'neutral', summary: 'Everything that happened on your PC', load: () => import('$pages/Timeline.svelte') },
   { path: 'usage', title: 'AI Usage', icon: 'chart', group: 'monitor', cap: 'usage', tint: 'neutral', summary: 'Assistant quota and spend', load: () => import('$pages/Usage.svelte') },
+  { path: 'usage/advanced', title: 'Advanced', icon: 'chart', homeTab: 'more', cap: 'usage', summary: 'Reply speed, models and sessions', load: () => import('$pages/assistant/usage/Advanced.svelte') },
 
   // ----- control -----
   { path: 'performance', title: 'Performance', icon: 'gauge', group: 'control', cap: 'perf', tint: 'warn', summary: 'Modes, fan curves and GPU mode', load: () => import('$pages/Performance.svelte') },

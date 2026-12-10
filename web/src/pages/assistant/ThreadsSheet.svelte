@@ -1,10 +1,16 @@
 <!--
-  Chats list (Messages / Mail style). Pinned chats sit on top with a pin glyph; the rest are grouped
-  Today / Yesterday / Previous 7 Days / Older, newest first, with the open chat tinted.
-  Swipe right to pin, swipe left to delete (a full swipe deletes straight away, with undo); long-press
-  for Rename, Generate title, Pin, Share and Delete. Search matches titles and message text: chats this
-  device has opened are searched locally at once, the agent's full-text search (`GET /ai/threads?q=`)
-  fills in the rest; the matched words are highlighted. No match offers to ask the question instead.
+  Chats list (Messages / Notes style). A compact header (compose on the leading side like Mail, Done on
+  the trailing side), a large "Chats" title that hands off to the small centred one as you scroll, and
+  inset-grouped sections — Pinned, Today, Yesterday, Previous 7 Days, Older — of two-line rows with
+  hairlines inset to the text. Chats auto-archived (Off / 30 / 90 days, set from the footer) collect in
+  a collapsed "Archived" section at the bottom. The footer says how many chats there are and whether
+  they're synced with the PC (Retry when it isn't).
+  Swipe right to pin, swipe left to delete (a full swipe deletes straight away, with undo; the first
+  time the sheet opens one row peeks its actions to teach the gesture); long-press for Rename, Generate
+  title, Pin, Share as Markdown, Export PDF and Delete. Search matches titles and message text: chats
+  this device has opened are searched locally at once, the agent's full-text search
+  (`GET /ai/threads?q=`) fills in the rest; the matched words are highlighted. No match offers to ask
+  the question instead.
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -16,10 +22,16 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { ApiError } from '$lib/core/api';
+  import { session } from '$lib/core/session.svelte';
+  import { settings } from '$lib/core/settings.svelte';
   import { chat, type Thread, type ThreadMatch } from './store.svelte';
+  import { previewText } from './md';
+  import { loadModels, shortName } from './models';
+  import { exportMarkdown, exportPdf } from './export';
   import SwipeRow from './SwipeRow.svelte';
 
   interface Props {
@@ -38,6 +50,7 @@
 
   const DAY = 86400e3;
   const needle = $derived(q.trim());
+  const pc = $derived(session.info?.name || session.info?.hostname || 'your PC');
 
   // ------------------------------------------------------------------ list
   const groups = $derived.by(() => {
@@ -53,11 +66,68 @@
       { label: 'Older', items: [] },
     ];
     for (const t of list) {
+      if (chat.isArchived(t)) continue;
       const i = t.pinned ? 0 : t.updated_ms >= today ? 1 : t.updated_ms >= today - DAY ? 2 : t.updated_ms >= today - 7 * DAY ? 3 : 4;
       g[i].items.push(t);
     }
     return g.filter((x) => x.items.length);
   });
+  const archived = $derived([...chat.threads].filter((t) => chat.isArchived(t)).sort((a, b) => b.updated_ms - a.updated_ms));
+  let archivedOpen = $state(false);
+
+  // ------------------------------------------------------------------ per-chat model override badge
+  let defaultModel = $state<string | null>(null);
+  let names = $state<Record<string, string>>({});
+  $effect(() => {
+    if (!open || defaultModel) return;
+    loadModels()
+      .then((r) => {
+        defaultModel = r.defaults?.chat ?? null;
+        names = Object.fromEntries((r.models ?? []).map((m) => [m.id, shortName(m)]));
+      })
+      .catch(() => {});
+  });
+  function modelBadge(t: Thread): string | null {
+    if (!t.model) return null;
+    const def = chat.model || defaultModel;
+    if (!def || t.model === def) return null;
+    const a = names[t.model] ?? shortName(null, t.model);
+    const b = names[def] ?? shortName(null, def);
+    return a === b ? null : a.replace(/^(Gemini|Claude)\s+/, '');
+  }
+
+  // ------------------------------------------------------------------ one-time swipe hint
+  const HINT_KEY = 'ao.assistant.swipeHint';
+  let hintId = $state<string | null>(null);
+  let coach = $state(false);
+  $effect(() => {
+    if (!open || needle || hintId || coach) return;
+    const first = groups.find((g) => g.label !== 'Pinned')?.items[0] ?? groups[0]?.items[0];
+    if (!first) return;
+    let seen = true;
+    try {
+      seen = localStorage.getItem(HINT_KEY) === '1';
+    } catch {
+      /* private mode */
+    }
+    if (seen) return;
+    // reduced motion: a static coach mark instead of a moving row
+    if (settings.reducedMotion) coach = true;
+    else hintId = first.id;
+    try {
+      localStorage.setItem(HINT_KEY, '1');
+    } catch {
+      /* private mode */
+    }
+  });
+
+  // ------------------------------------------------------------------ large title → small title
+  let compact = $state(false);
+  function largeTitle(el: HTMLElement) {
+    const io = new IntersectionObserver(([e]) => (compact = !e.isIntersecting), { threshold: 0, rootMargin: '-8px 0px 0px 0px' });
+    io.observe(el);
+    return { destroy: () => io.disconnect() };
+  }
 
   // ------------------------------------------------------------------ search
   let remote = $state<ThreadMatch[]>([]);
@@ -181,28 +251,28 @@
     });
   }
 
-  async function share(t: Thread) {
-    if (!t.messages.length && t.synced) await chat.open(t.id).catch(() => {});
-    const live = chat.threads.find((x) => x.id === t.id) ?? t;
-    const text = chat.transcript(live);
-    try {
-      if (navigator.share) await navigator.share({ title: live.title, text });
-      else {
-        await navigator.clipboard.writeText(text);
-        toast.success('Chat copied');
-      }
-    } catch {
-      /* cancelled */
-    }
-  }
-
   const menu = (t: Thread) => [
     { label: 'Rename', icon: 'edit' as const, run: () => startRename(t) },
     { label: 'Generate title', icon: 'wand' as const, disabled: !t.synced, run: () => genTitle(t) },
     { label: t.pinned ? 'Unpin' : 'Pin', icon: t.pinned ? ('pin-off' as const) : ('pin' as const), run: () => pin(t) },
-    { label: 'Share', icon: 'share' as const, run: () => share(t) },
+    { label: 'Share as Markdown', icon: 'share' as const, run: () => void exportMarkdown(t) },
+    { label: 'Export PDF', icon: 'file' as const, run: () => void exportPdf(t) },
     { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => del(t) },
   ];
+
+  // ------------------------------------------------------------------ footer: auto-archive
+  let archiveMenu = $state<ReturnType<typeof ContextMenu>>();
+  const archiveItems = $derived(
+    ([0, 30, 90] as const).map((d) => ({
+      label: d ? `After ${d} days` : 'Never',
+      checked: chat.archiveDays === d,
+      run: () => {
+        chat.setArchiveDays(d);
+        haptic('success');
+        if (d) toast.success(`Chats untouched for ${d} days move to Archived`, { duration: 2200 });
+      },
+    })),
+  );
 
   function pick(id: string | null) {
     open = false;
@@ -216,46 +286,55 @@
     onask?.(s);
   }
 
+  function done() {
+    haptic('tick');
+    open = false;
+  }
+
   function reset() {
     q = '';
     renaming = null;
+    compact = false;
   }
 </script>
 
-{#snippet row(t: Thread, snippet: string | null)}
+{#snippet row(t: Thread, snippet: string | null, archivedRow = false)}
   {#if renaming === t.id}
     <form class="rename" onsubmit={(e) => (e.preventDefault(), commitRename())}>
       <input bind:this={input} bind:value={draft} onblur={commitRename} onkeydown={renameKey} aria-label="Chat name" maxlength="80" enterkeyhint="done" />
     </form>
   {:else}
+    {@const badge = modelBadge(t)}
     <SwipeRow
-      label="{t.pinned ? 'Pinned. ' : ''}{t.title}, {stamp(t.updated_ms)}"
+      label="{t.pinned ? 'Pinned. ' : ''}{t.title}, {stamp(t.updated_ms)}{badge ? `, uses ${badge}` : ''}"
       selected={t.id === chat.currentId}
       onclick={() => pick(t.id)}
       menu={menu(t)}
       menuTitle={t.title}
-      leading={{ label: t.pinned ? 'Unpin' : 'Pin', icon: t.pinned ? 'pin-off' : 'pin', tone: 'warn', full: true, run: () => pin(t) }}
+      hint={hintId === t.id}
+      leading={archivedRow ? undefined : { label: t.pinned ? 'Unpin' : 'Pin', icon: t.pinned ? 'pin-off' : 'pin', tone: 'warn', full: true, run: () => pin(t) }}
       trailing={{ label: 'Delete', icon: 'trash', tone: 'bad', full: true, removes: true, run: () => del(t) }}
     >
-      <div class="row">
+      <div class="row" class:two={snippet !== null}>
         <div class="top">
           <span class="title">
-            {#if t.pinned}<span class="pinned"><Icon name="pin" size={13} stroke={2.2} /></span>{/if}
+            {#if t.pinned && snippet !== null}<span class="pinned"><Icon name="pin" size={12} stroke={2.2} /></span>{/if}
             {#if titling === t.id}
               <span class="naming"><Spinner size={13} />Naming…</span>
             {:else if needle}
-              {#each parts(t.title, needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}
+              <span class="tt">{#each parts(t.title, needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}</span>
             {:else}
-              {t.title}
+              <span class="tt">{t.title}</span>
             {/if}
           </span>
+          {#if badge}<span class="badge" title="This chat uses {badge}"><Icon name="sparkle" size={10} stroke={2.4} />{badge}</span>{/if}
           <span class="time num">{stamp(t.updated_ms)}</span>
         </div>
         <p class="prev">
           {#if snippet !== null}
-            {#each parts(snippet, needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}
+            {#each parts(previewText(snippet, 220), needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}
           {:else}
-            {t.preview || (t.count ? `${t.count} messages` : 'No messages yet')}
+            {previewText(t.preview) || (t.count ? `${t.count} messages` : 'No messages yet')}
           {/if}
         </p>
       </div>
@@ -263,20 +342,28 @@
   {/if}
 {/snippet}
 
-<Sheet bind:open title="Chats" detents={['large']} onclose={reset}>
-  {#snippet trailing()}
-    <Pressable class="compose" label="New chat" onclick={() => pick(null)} haptic="light">
-      <Icon name="edit" size={21} stroke={2} />
-    </Pressable>
+<Sheet bind:open detents={['large']} onclose={reset} closeButton={false}>
+  {#snippet header()}
+    <div class="hdr">
+      <Pressable class="ts-compose" label="New chat" onclick={() => pick(null)} haptic="light">
+        <Icon name="edit" size={22} stroke={2} />
+      </Pressable>
+      <!-- decorative: the large title below is the heading; this one fades in once it scrolls away -->
+      <div class="htitle" class:show={compact || !chat.threads.length} aria-hidden="true">Chats</div>
+      <button class="done" onclick={done}>Done</button>
+    </div>
   {/snippet}
 
   {#if chat.threads.length}
+    <h2 class="large t-large" use:largeTitle>Chats</h2>
     <div class="search"><SearchField bind:value={q} placeholder="Search chats" cancel={false} /></div>
   {/if}
 
   {#if !chat.threads.length && chat.syncing}
-    <div class="sk" aria-busy="true">
-      {#each [0, 1, 2, 3, 4] as i (i)}<Skeleton h={66} r="12px" delay={0} />{/each}
+    <div class="sk list surface" aria-busy="true" aria-label="Loading chats">
+      {#each [0, 1, 2, 3, 4, 5] as i (i)}
+        <div class="skrow"><Skeleton w="46%" h={15} delay={0} /><Skeleton w="82%" h={13} delay={0} /></div>
+      {/each}
     </div>
   {:else if !chat.threads.length}
     <EmptyState icon="assistant" title="No chats yet" body="Your conversations are saved on your PC and show up here on every device you pair." compact>
@@ -284,7 +371,7 @@
     </EmptyState>
   {:else if needle}
     {#if results.length}
-      <h3 class="gh t-eyebrow">{results.length} {results.length === 1 ? 'chat' : 'chats'}</h3>
+      <h3 class="gh">{results.length} {results.length === 1 ? 'Chat' : 'Chats'}</h3>
       <div class="list surface">
         {#each results as r (r.t.id)}{@render row(r.t, r.m.text)}{/each}
       </div>
@@ -303,66 +390,183 @@
       </EmptyState>
     {/if}
   {:else}
+    {#if coach}
+      <div class="coach" role="note">
+        <Icon name="hand" size={16} stroke={2} />
+        <span>Swipe a chat right to pin it, left to delete. Touch and hold for more.</span>
+        <button class="coach-x" onclick={() => { haptic('tick'); coach = false; }} aria-label="Dismiss tip"><Icon name="close" size={13} stroke={2.6} /></button>
+      </div>
+    {/if}
     {#each groups as g (g.label)}
-      <section class="group">
-        <h3 class="gh t-eyebrow">{#if g.label === 'Pinned'}<span class="pinned"><Icon name="pin" size={11} stroke={2.4} /></span>{/if}{g.label}</h3>
+      <section class="group" aria-label={g.label}>
+        <h3 class="gh">{#if g.label === 'Pinned'}<span class="pinned"><Icon name="pin" size={12} stroke={2.4} /></span>{/if}{g.label}</h3>
         <div class="list surface">
           {#each g.items as t (t.id)}{@render row(t, null)}{/each}
         </div>
       </section>
     {/each}
-    {#if chat.syncError}
-      <div class="sync">
-        <Icon name="cloud" size={15} />
-        <span>Couldn’t sync with your PC. Showing chats saved on this device.</span>
-        <Button variant="plain" size="sm" onclick={() => chat.refresh()} loading={chat.syncing}>Retry</Button>
-      </div>
+    {#if archived.length}
+      <section class="group" aria-label="Archived">
+        <button class="gh ah" onclick={() => { haptic('tick'); archivedOpen = !archivedOpen; }} aria-expanded={archivedOpen}>
+          <span>Archived</span><span class="acount num">{archived.length}</span>
+          <span class="chev" class:open={archivedOpen}><Icon name="chevron-right" size={14} stroke={2.6} /></span>
+        </button>
+        {#if archivedOpen}
+          <div class="list surface">
+            {#each archived as t (t.id)}{@render row(t, null, true)}{/each}
+          </div>
+        {/if}
+      </section>
     {/if}
   {/if}
+
+  {#snippet footer()}
+    {#if chat.threads.length || chat.syncError}
+      <div class="tb">
+        <ContextMenu bind:this={archiveMenu} items={archiveItems} title="Archive chats untouched for…">
+          <button
+            class="tb-btn"
+            class:on={!!chat.archiveDays}
+            onclick={() => { haptic('tick'); void archiveMenu?.show(); }}
+            aria-label="Auto-archive: {chat.archiveDays ? `after ${chat.archiveDays} days` : 'never'}"
+            aria-haspopup="menu"
+          >
+            <Icon name="history" size={21} stroke={2} />
+          </button>
+        </ContextMenu>
+        <div class="status" role="status">
+          {#if chat.syncError}
+            <span class="s1 bad"><Icon name="cloud" size={12} stroke={2.4} />Couldn’t sync with {pc}</span>
+            <span class="s2">Showing chats saved on this device</span>
+          {:else}
+            <span class="s1">{chat.threads.length} {chat.threads.length === 1 ? 'chat' : 'chats'}{chat.archiveDays && archived.length ? ` · ${archived.length} archived` : ''}</span>
+            <span class="s2">{#if chat.syncing}<Spinner size={10} />Syncing with {pc}…{:else}Synced with {pc}{/if}</span>
+          {/if}
+        </div>
+        {#if chat.syncError}
+          <button class="tb-btn retry" onclick={() => { haptic('light'); void chat.refresh(); }} disabled={chat.syncing}>
+            {#if chat.syncing}<Spinner size={14} />{:else}Retry{/if}
+          </button>
+        {:else}
+          <span class="tb-btn" aria-hidden="true"></span>
+        {/if}
+      </div>
+    {/if}
+  {/snippet}
 </Sheet>
 
 <style>
-  :global(.compose) {
+  /* ---------------- header: compose · title · Done on one line ---------------- */
+  .hdr {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    min-height: 48px;
+    padding: 0 var(--sp-2) 4px;
+  }
+  :global(.ts-compose) {
+    justify-self: start;
     width: 44px;
     height: 44px;
-    margin: -6px -6px -6px 0;
-    display: grid;
+    display: grid !important;
     place-items: center;
     border-radius: 50%;
     color: var(--accent);
   }
+  .htitle {
+    margin: 0;
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    letter-spacing: -0.014em;
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .htitle.show {
+    opacity: 1;
+  }
+  .done {
+    justify-self: end;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 var(--sp-2);
+    color: var(--accent);
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    border-radius: 10px;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .done:active {
+    opacity: 0.5;
+  }
+  .done:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .large {
+    margin: 0 0 var(--sp-2) 2px;
+  }
   .search {
-    margin: 2px 0 var(--sp-5, 20px);
+    margin: 0 0 var(--sp-5, 20px);
   }
-  .sk {
-    display: grid;
-    gap: 8px;
-  }
+
+  /* ---------------- inset-grouped sections ---------------- */
   .group {
-    margin: 0 0 var(--sp-6);
+    margin: 0 0 var(--sp-5, 20px);
   }
   .gh {
     display: flex;
     align-items: center;
     gap: 5px;
-    padding: 0 var(--sp-4) 7px;
+    margin: 0;
+    padding: 0 var(--sp-4) 6px;
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .ah {
+    width: 100%;
+    min-height: 44px;
+    padding-bottom: 0;
+    margin-bottom: 2px;
+    text-align: left;
+  }
+  .acount {
+    color: var(--label-3);
     font-weight: var(--w-regular);
-    letter-spacing: 0.02em;
+  }
+  .chev {
+    display: inline-grid;
+    margin-left: auto;
+    color: var(--label-3);
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .chev.open {
+    transform: rotate(90deg);
+  }
+  .ah:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+    border-radius: 8px;
   }
   .list {
     border-radius: var(--r-card);
     overflow: hidden;
   }
+
+  /* ---------------- rows: two lines, ~64pt ---------------- */
   .row {
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    min-height: 66px;
+    justify-content: center;
+    gap: 1px;
+    min-height: 64px;
     margin-left: var(--sp-4);
-    padding: 11px var(--sp-4) 11px 0;
+    padding: 9px var(--sp-4) 9px 0;
   }
-  /* inset hairline between rows (each row sits in its own context-menu host) */
+  /* hairline between rows, inset to the text (each row sits in its own context-menu host) */
   :global(.cm-host + .cm-host) .row::before,
   .rename + :global(.cm-host .row::before) {
     content: '';
@@ -375,8 +579,9 @@
   }
   .top {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: var(--sp-2);
+    min-width: 0;
   }
   .title {
     flex: 1;
@@ -386,14 +591,38 @@
     gap: 5px;
     font-size: var(--fs-body);
     font-weight: var(--w-semibold);
+    letter-spacing: -0.014em;
     color: var(--label);
+  }
+  .tt {
+    min-width: 0;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+  .badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 5px;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    max-width: 38%;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .badge :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
   .time {
     flex-shrink: 0;
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
     color: var(--label-3);
   }
   .prev {
@@ -401,11 +630,16 @@
     font-size: var(--fs-subhead);
     line-height: 1.33;
     color: var(--label-2);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .two .prev {
+    white-space: normal;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
     -webkit-box-orient: vertical;
-    overflow: hidden;
     overflow-wrap: anywhere;
   }
   mark {
@@ -441,6 +675,23 @@
     font: inherit;
     font-size: var(--fs-body);
   }
+
+  /* ---------------- loading / search / coach ---------------- */
+  .sk {
+    margin-top: 52px;
+  }
+  .skrow {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 8px;
+    height: 64px;
+    margin-left: var(--sp-4);
+    padding-right: var(--sp-4);
+  }
+  .skrow + .skrow {
+    border-top: 0.5px solid var(--separator);
+  }
   .foot {
     display: flex;
     align-items: center;
@@ -460,15 +711,105 @@
     color: var(--label-3);
     font-size: var(--fs-subhead);
   }
-  .sync {
+  .coach {
     display: flex;
     align-items: center;
-    gap: 8px;
-    margin: -8px var(--sp-4) 24px;
-    color: var(--label-3);
+    gap: 10px;
+    margin: 0 0 var(--sp-4);
+    padding: 6px 4px 6px 14px;
+    border-radius: var(--r-card);
+    background: var(--accent-soft);
+    color: var(--label);
     font-size: var(--fs-footnote);
+    line-height: 1.35;
   }
-  .sync span {
+  .coach :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+  .coach span {
     flex: 1;
+  }
+  .coach-x {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--label-2);
+  }
+
+  /* ---------------- footer toolbar (Mail) ---------------- */
+  .tb {
+    display: grid;
+    grid-template-columns: 44px 1fr 44px;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: calc(-1 * var(--sp-3)) calc(-1 * var(--sp-5)) calc(-1 * var(--sp-2));
+    padding: 0 var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+    min-height: 52px;
+  }
+  .tb-btn {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    color: var(--accent);
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  button.tb-btn:active {
+    transform: scale(0.9);
+  }
+  .tb-btn.on {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .tb-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .retry {
+    width: auto;
+    min-width: 44px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+  }
+  .status {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 0;
+    text-align: center;
+    line-height: 1.25;
+  }
+  .s1,
+  .s2 {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .s1 {
+    color: var(--label);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  .s1.bad {
+    color: var(--bad);
+  }
+  .s2 {
+    color: var(--label-3);
+    font-size: var(--fs-caption2);
+  }
+
+  :global([data-motion='reduce']) .htitle,
+  :global([data-motion='reduce']) .chev {
+    transition: none;
   }
 </style>

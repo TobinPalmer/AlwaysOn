@@ -2,7 +2,7 @@
 // agent's /ai/threads), streaming replies over SSE, stop/regenerate, Command mode and action proposals.
 //
 // Local cache: `ao.assistant.threads` (≤40 threads, ≤80 messages each, small JPEG thumbnails).
-// Prefs:       `ao.assistant` → { model, speak, cmd }.
+// Prefs:       `ao.assistant` → { model, speak, cmd, trusted, trustedTitles, archiveDays }.
 
 import { api, ApiError } from '$lib/core/api';
 import { sse } from '$lib/core/sse';
@@ -11,9 +11,22 @@ import { runAction } from '$lib/core/actions';
 import { haptic } from '$lib/core/haptics';
 import { Typewriter } from '$lib/core/typewriter.svelte';
 import type { AiAttachment, AiCommandResponse, AiDoneEvent, AiMessage, AiMetaEvent, AiThread, AiThreadSummary, Proposal, ProposalStatus } from '$lib/types/ai';
-import { plainText } from './md';
+import { plainText, previewText } from './md';
 import { speak, stopSpeaking, SpeechStream } from './speech';
 import { reversal, snapshot, type Undo } from './undo';
+import { deltaFor, jobFor, notifyLocal, type Delta, type Job } from './delta';
+
+/** Inline live widget a reply asks for (`done.widgets`, backend gap). */
+export type Widget =
+  | { kind: 'sparkline'; metric: string; window_ms?: number; label?: string }
+  | { kind: 'processes'; sort?: 'cpu' | 'mem'; limit?: number; label?: string };
+
+/** A memory the assistant saved mid-chat (`memory` SSE event, backend gap). */
+export interface MemoryNote {
+  id: string;
+  text: string;
+  undone?: boolean;
+}
 
 export type ContextType = 'processes' | 'events' | 'file' | 'clipboard';
 
@@ -50,6 +63,9 @@ export interface Variant {
   sources?: string[];
   status?: Msg['status'];
   error?: string;
+  widgets?: Widget[];
+  memoriesUsed?: { id: string; text: string }[];
+  routeReason?: string;
 }
 
 export interface Prop {
@@ -71,6 +87,12 @@ export interface Prop {
   undone?: boolean;
   /** plan step toggle (multi-step plans); default on */
   on?: boolean;
+  /** ran on its own because the action is always allowed */
+  auto?: boolean;
+  /** what changed ("Volume 60 → 30%") */
+  delta?: Delta;
+  /** still running on the PC after the call returned (installs, restarts) */
+  job?: Job;
 }
 
 /** An action Command mode ("Run without asking") already ran. */
@@ -117,6 +139,14 @@ export interface Msg {
   variant?: number;
   /** user message edited in place */
   edited?: boolean;
+  /** memories the assistant saved while answering */
+  memory?: MemoryNote[];
+  /** memories the answer drew on (`done.memories_used`) */
+  memoriesUsed?: { id: string; text: string }[];
+  /** inline live widgets (sparkline, processes) */
+  widgets?: Widget[];
+  /** why Auto picked this model (`meta.route_reason`) */
+  routeReason?: string;
 }
 
 export interface Thread {
@@ -133,16 +163,48 @@ export interface Thread {
   full?: boolean;
   pinned?: boolean;
   renamed?: boolean;
+  /** the chat's own model when it differs from the default (summary/thread `model`) */
+  model?: string;
 }
 
 interface Prefs {
   model: string;
   speak: boolean;
   cmd: boolean;
+  /** action ids that run without asking (never dangerous ones) */
+  trusted?: string[];
+  trustedTitles?: Record<string, string>;
+  /** auto-archive chats untouched for this many days (0 = off) */
+  archiveDays?: number;
 }
 
 const KEY = 'ao.assistant.threads';
 const PREFS = 'ao.assistant';
+const PINS = 'ao.assistant.pins';
+const OUTBOX = 'ao.assistant.outbox';
+
+/** a prompt the user pinned to the top of the home grid */
+export interface PinnedPrompt {
+  id: string;
+  title: string;
+  prompt: string;
+  icon?: string;
+  tint?: string;
+  command?: boolean;
+  screen?: boolean;
+  /** a daily automation that asks this prompt */
+  schedule?: { automation_id?: string; time: string; days: 'daily' | 'weekdays' };
+  ts: number;
+}
+
+/** a message typed while the hub was offline */
+export interface QueuedMsg {
+  id: string;
+  text: string;
+  thread: string | null;
+  ts: number;
+}
+
 const MAX_THREADS = 40;
 const MAX_MSGS = 80;
 
@@ -179,7 +241,12 @@ export const stripContext = (text: string) => {
   return i < 0 ? text : text.slice(0, i);
 };
 
-const toVariant = (m: Msg): Variant => ({ text: m.text, props: m.props, model: m.model, stats: m.stats, ts: m.ts, steps: m.steps, followups: m.followups, sources: m.sources, status: m.status, error: m.error });
+const toVariant = (m: Msg): Variant => ({ text: m.text, props: m.props, model: m.model, stats: m.stats, ts: m.ts, steps: m.steps, followups: m.followups, sources: m.sources, status: m.status, error: m.error, widgets: m.widgets, memoriesUsed: m.memoriesUsed, routeReason: m.routeReason });
+
+const asWidgets = (v: unknown): Widget[] | undefined =>
+  Array.isArray(v) ? (v.filter((w) => w && typeof w === 'object' && (w.kind === 'sparkline' || w.kind === 'processes')) as Widget[]) : undefined;
+const asMemories = (v: unknown): { id: string; text: string }[] | undefined =>
+  Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? { id: x, text: x } : { id: String(x?.id ?? ''), text: String(x?.text ?? '') })).filter((x) => x.text) : undefined;
 
 const errText = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : typeof e === 'string' ? e : 'Something went wrong');
 
@@ -209,11 +276,11 @@ function mergeMessages(local: Msg[], server: AiMessage[]): Msg[] {
     const props = sm.actions?.map((a) => {
       const lp = match?.props?.find((x) => x.id === a.proposal_id);
       const sp = toProp(a);
-      return lp && lp.status !== 'proposed' ? { ...sp, status: lp.status, error: lp.error, done_ms: lp.done_ms, undo: lp.undo, undone: lp.undone } : sp;
+      return lp && lp.status !== 'proposed' ? { ...sp, status: lp.status, error: lp.error, done_ms: lp.done_ms, undo: lp.undo, undone: lp.undone, auto: lp.auto, delta: lp.delta, job: lp.job } : sp;
     });
     const text = sm.role === 'user' ? stripContext(sm.text) : sm.text;
     // forward-compatible: the agent may persist reply metadata (backend gap)
-    const meta = sm as AiMessage & { steps?: Step[]; sources?: string[]; followups?: string[] };
+    const meta = sm as AiMessage & { steps?: Step[]; sources?: string[]; followups?: string[]; widgets?: unknown; memories_used?: unknown; route_reason?: string };
     out.push({
       ...(match ?? {}),
       id: match?.id ?? uid(),
@@ -226,6 +293,9 @@ function mergeMessages(local: Msg[], server: AiMessage[]): Msg[] {
       steps: match?.steps ?? (Array.isArray(meta.steps) ? meta.steps.map((s) => ({ ...s })) : undefined),
       sources: match?.sources ?? (Array.isArray(meta.sources) ? meta.sources : undefined),
       followups: match ? match.followups : Array.isArray(meta.followups) ? meta.followups : undefined,
+      widgets: match?.widgets ?? asWidgets(meta.widgets),
+      memoriesUsed: match?.memoriesUsed ?? asMemories(meta.memories_used),
+      routeReason: match?.routeReason ?? meta.route_reason,
       error: sm.error,
       status: sm.error ? 'error' : match?.status === 'stopped' ? 'stopped' : 'done',
     });
@@ -244,6 +314,12 @@ class ChatStore {
   model = $state('');
   speakReplies = $state(false);
   commandMode = $state(false);
+  /** action ids that run without asking (see `setTrusted`) */
+  trusted = $state<string[]>([]);
+  /** display titles for `trusted` ("Switch to Silent") */
+  trustedTitles = $state<Record<string, string>>({});
+  /** auto-archive chats older than this many days (0 = off) */
+  archiveDays = $state(0);
 
   busy = $state(false);
   streamingId = $state<string | null>(null);
@@ -270,15 +346,62 @@ class ChatStore {
     this.model = p.model ?? '';
     this.speakReplies = !!p.speak;
     this.commandMode = !!p.cmd;
+    this.trusted = Array.isArray(p.trusted) ? p.trusted.filter((x) => typeof x === 'string') : [];
+    this.trustedTitles = p.trustedTitles && typeof p.trustedTitles === 'object' ? p.trustedTitles : {};
+    this.archiveDays = p.archiveDays === 30 || p.archiveDays === 90 ? p.archiveDays : 0;
     this.threads = readJson<Thread[]>(KEY, []).map((t) => ({
       ...t,
       messages: (t.messages ?? []).map((m) => (m.status === 'streaming' || m.status === 'pending' ? { ...m, status: 'stopped' as const } : m)),
     }));
+    // jobs still running on the PC when the app was closed
+    for (const t of this.threads) for (const m of t.messages) for (const p of m.props ?? []) if (p.job && !p.job.done) this.#watchJob(p);
+  }
+
+  // ------------------------------------------------------------ trust ("Always allow")
+
+  isTrusted(action: string): boolean {
+    return this.trusted.includes(action);
+  }
+
+  /** Always allow (or stop allowing) an action. Dangerous actions can be listed but still always ask. */
+  setTrusted(action: string, on: boolean, title?: string) {
+    const has = this.trusted.includes(action);
+    if (on && !has) this.trusted = [...this.trusted, action];
+    else if (!on && has) this.trusted = this.trusted.filter((x) => x !== action);
+    if (on && title) this.trustedTitles = { ...this.trustedTitles, [action]: title };
+    else if (!on && action in this.trustedTitles) {
+      const { [action]: _gone, ...rest } = this.trustedTitles;
+      this.trustedTitles = rest;
+    }
+    this.savePrefs();
+  }
+
+  /** Run the proposals of a reply that are always allowed (never dangerous ones: those need the hold). */
+  #autoRun(m: Msg) {
+    for (const p of m.props ?? []) {
+      if (p.status !== 'proposed' || p.dangerous || !this.isTrusted(p.action)) continue;
+      p.auto = true;
+      void this.runProp(m, p);
+    }
+  }
+
+  // ------------------------------------------------------------ archive
+
+  isArchived(t: Thread): boolean {
+    return !!this.archiveDays && !t.pinned && t.id !== this.currentId && Date.now() - t.updated_ms > this.archiveDays * 86400e3;
+  }
+
+  setArchiveDays(days: number) {
+    this.archiveDays = days === 30 || days === 90 ? days : 0;
+    this.savePrefs();
   }
 
   savePrefs() {
     try {
-      localStorage.setItem(PREFS, JSON.stringify({ model: this.model, speak: this.speakReplies, cmd: this.commandMode } satisfies Prefs));
+      // keep keys other parts of the app store here (e.g. pinned prompts)
+      const prev = readJson<Record<string, unknown>>(PREFS, {});
+      const next: Prefs = { model: this.model, speak: this.speakReplies, cmd: this.commandMode, trusted: this.trusted, trustedTitles: this.trustedTitles, archiveDays: this.archiveDays };
+      localStorage.setItem(PREFS, JSON.stringify({ ...prev, ...next }));
     } catch {
       /* private mode */
     }
@@ -314,6 +437,79 @@ class ChatStore {
     }, 350);
   }
 
+  // ------------------------------------------------------------ pinned prompts + offline outbox
+
+  /** the user's own favourite prompts, shown first on the home grid */
+  pinnedPrompts = $state<PinnedPrompt[]>(readJson<PinnedPrompt[]>(PINS, []));
+  /** messages typed while the hub was offline; sent on reconnect */
+  outbox = $state<QueuedMsg[]>(readJson<QueuedMsg[]>(OUTBOX, []));
+  #flushing = false;
+
+  #persist(k: string, v: unknown) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+    } catch {
+      /* private mode */
+    }
+  }
+
+  isPinned(prompt: string) {
+    return this.pinnedPrompts.some((p) => p.prompt === prompt);
+  }
+
+  pinPrompt(p: Omit<PinnedPrompt, 'id' | 'ts'>) {
+    if (this.isPinned(p.prompt)) return;
+    this.pinnedPrompts = [{ ...p, id: uid(), ts: Date.now() }, ...this.pinnedPrompts].slice(0, 12);
+    this.#persist(PINS, this.pinnedPrompts);
+  }
+
+  unpinPrompt(prompt: string) {
+    this.pinnedPrompts = this.pinnedPrompts.filter((p) => p.prompt !== prompt);
+    this.#persist(PINS, this.pinnedPrompts);
+  }
+
+  setPinSchedule(prompt: string, schedule: PinnedPrompt['schedule']) {
+    this.pinnedPrompts = this.pinnedPrompts.map((p) => (p.prompt === prompt ? { ...p, schedule } : p));
+    this.#persist(PINS, this.pinnedPrompts);
+  }
+
+  /** queue a message while offline; it lands in the open chat (or a new local one) */
+  enqueue(text: string) {
+    text = text.trim();
+    if (!text) return;
+    const t = this.#ensureThread(text);
+    this.outbox = [...this.outbox, { id: uid(), text, thread: t.id, ts: Date.now() }];
+    this.#touch(t, text);
+    this.save();
+    this.#persist(OUTBOX, this.outbox);
+  }
+
+  dequeue(id: string) {
+    this.outbox = this.outbox.filter((q) => q.id !== id);
+    this.#persist(OUTBOX, this.outbox);
+  }
+
+  /** send everything queued, oldest first; returns how many went out */
+  async flushOutbox(): Promise<number> {
+    if (this.#flushing || this.busy || !this.outbox.length) return 0;
+    this.#flushing = true;
+    let n = 0;
+    try {
+      while (this.outbox.length) {
+        const q = this.outbox[0];
+        this.dequeue(q.id);
+        const t = q.thread ? this.threads.find((x) => x.id === q.thread) : null;
+        if (t) this.currentId = t.id;
+        else if (this.currentId && q.thread) this.currentId = null;
+        await this.send(q.text);
+        n++;
+      }
+    } finally {
+      this.#flushing = false;
+    }
+    return n;
+  }
+
   // ------------------------------------------------------------ server sync
 
   async refresh() {
@@ -324,6 +520,8 @@ class ChatStore {
       for (const s of r.threads ?? []) {
         seen.add(s.id);
         const pinned = (s as AiThreadSummary & { pinned?: boolean }).pinned;
+        // backend gap: AiThreadSummary.model (the chat's own model)
+        const model = (s as AiThreadSummary & { model?: string | null }).model;
         const t = this.threads.find((x) => x.id === s.id);
         if (t) {
           if (pinned != null) t.pinned = pinned;
@@ -331,10 +529,11 @@ class ChatStore {
           if (s.updated_ms > t.updated_ms) t.full = false;
           t.updated_ms = Math.max(t.updated_ms, s.updated_ms);
           t.count = s.messages;
-          t.preview = s.preview || t.preview;
+          t.preview = s.preview ? previewText(s.preview) : t.preview;
           t.synced = true;
+          if (model !== undefined) t.model = model || undefined;
         } else {
-          this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: s.preview, synced: true, pinned: pinned || undefined });
+          this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: previewText(s.preview ?? ''), synced: true, pinned: pinned || undefined, model: model || undefined });
         }
       }
       // deleted on another device (keep the one we're looking at / streaming into)
@@ -362,6 +561,7 @@ class ChatStore {
       if (!live || (this.busy && live.messages.some((m) => m.id === this.streamingId))) return;
       live.messages = mergeMessages(live.messages, r.messages ?? []);
       if (!live.renamed && r.title) live.title = r.title;
+      if (r.model !== undefined) live.model = r.model || undefined;
       live.count = r.messages?.length ?? live.count;
       live.full = true;
       this.save();
@@ -394,7 +594,7 @@ class ChatStore {
   #touch(t: Thread, preview?: string) {
     t.updated_ms = Date.now();
     t.count = t.messages.length;
-    if (preview) t.preview = plainText(preview).slice(0, 140);
+    if (preview) t.preview = previewText(preview, 140);
   }
 
   // ------------------------------------------------------------ chat
@@ -461,6 +661,14 @@ class ChatStore {
           if (m.title && !t.renamed) t.title = m.title;
           const src = (j as { sources?: unknown }).sources;
           if (Array.isArray(src)) bot.sources = src.map(String);
+          const why = (j as { route_reason?: unknown }).route_reason;
+          if (typeof why === 'string' && why) bot.routeReason = why;
+        } else if (ev.event === 'memory') {
+          // the assistant saved something to memory while answering: {id, text, source: 'ai'}
+          const mem = j as { id?: unknown; text?: unknown } | undefined;
+          if (!mem?.text) continue;
+          (bot.memory ??= []).push({ id: String(mem.id ?? uid()), text: String(mem.text) });
+          haptic('light');
         } else if (ev.event === 'step') {
           // tool progress: {id, label, state: running|done|error}
           const s = j as unknown as Partial<Step> | undefined;
@@ -487,6 +695,7 @@ class ChatStore {
           const list = (Array.isArray(j) ? j : []) as Proposal[];
           bot.props = list.map(toProp);
           haptic('light');
+          this.#autoRun(bot);
         } else if (ev.event === 'done') {
           const d = j as unknown as AiDoneEvent | undefined;
           gotDone = true;
@@ -508,9 +717,15 @@ class ChatStore {
               output: d.usage?.output_tokens ?? 0,
               warm: !!d.warm,
             };
-            const extra = d as AiDoneEvent & { followups?: unknown; sources?: unknown };
+            const extra = d as AiDoneEvent & { followups?: unknown; sources?: unknown; widgets?: unknown; memories_used?: unknown; route_reason?: unknown };
             if (Array.isArray(extra.followups)) bot.followups = extra.followups.map(String).slice(0, 3);
             if (Array.isArray(extra.sources)) bot.sources = extra.sources.map(String);
+            const widgets = asWidgets(extra.widgets);
+            if (widgets?.length) bot.widgets = widgets;
+            const used = asMemories(extra.memories_used);
+            if (used?.length) bot.memoriesUsed = used;
+            if (typeof extra.route_reason === 'string' && extra.route_reason) bot.routeReason = extra.route_reason;
+            this.#autoRun(bot);
             if (d.thread_id && t.id !== d.thread_id && t.id.startsWith('local-')) {
               const wasCurrent = this.currentId === t.id;
               t.id = d.thread_id;
@@ -603,7 +818,7 @@ class ChatStore {
     // keep the earlier answer(s) so you can flip back: ‹ 1/2 ›
     const keep = old.status === 'error' || !old.text ? (old.variants ?? []).filter((v) => v.text) : old.variants ? old.variants.map((v, k) => (k === old.variant ? toVariant(old) : v)) : [toVariant(old)];
     t.messages.splice(i, 1);
-    haptic('light');
+    // (the tap haptic lives in the button that called this)
     if (user.mode === 'command') {
       t.messages.splice(u, 1);
       return this.runCommand(user.text);
@@ -640,6 +855,9 @@ class ChatStore {
     m.stats = v.stats;
     m.steps = v.steps;
     m.sources = v.sources;
+    m.widgets = v.widgets;
+    m.memoriesUsed = v.memoriesUsed;
+    m.routeReason = v.routeReason;
     m.status = v.status ?? 'done';
     m.error = v.error;
     m.variant = i;
@@ -775,15 +993,19 @@ class ChatStore {
   async runProp(m: Msg, p: Prop, opts: { quiet?: boolean } = {}) {
     if (p.status === 'running' || p.status === 'executed') return;
     const retry = p.status === 'failed';
-    const undo = reversal(p.action, p.args, snapshot());
+    const before = snapshot();
+    const undo = reversal(p.action, p.args, before);
     p.status = 'running';
     p.error = undefined;
     p.undone = false;
     try {
       // a failed proposal is spent on the agent (confirm answers 409), so a retry runs the action directly
-      await runProposed({ id: p.id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: retry ? undefined : p.proposal_id });
+      const result = await runProposed({ id: p.id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: retry ? undefined : p.proposal_id });
       p.status = 'executed';
       p.undo = undo;
+      p.delta = deltaFor(p.action, p.args, before, result, p.effect);
+      p.job = jobFor(p.action, p.title, result);
+      if (p.job) this.#watchJob(p);
       if (!opts.quiet) haptic('success');
     } catch (e) {
       p.status = 'failed';
@@ -792,6 +1014,44 @@ class ChatStore {
     } finally {
       p.done_ms = Date.now();
       void m;
+      this.save();
+    }
+  }
+
+  #jobTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Mark a long-running job finished when its expected time is up, with a local notification. */
+  #watchJob(p: Prop) {
+    const j = p.job;
+    if (!j || j.done || this.#jobTimers.has(p.id)) return;
+    const left = Math.max(0, j.started_ms + j.eta_ms - Date.now());
+    this.#jobTimers.set(
+      p.id,
+      setTimeout(() => {
+        this.#jobTimers.delete(p.id);
+        if (!p.job) return;
+        p.job.done = true;
+        haptic('success');
+        void notifyLocal(`${p.title}: done`, 'Finished on your PC.', `ao-job-${p.id}`);
+        this.save();
+      }, left),
+    );
+  }
+
+  /** Forget a memory the assistant saved in this reply (GET + PUT /ai/memory without it). */
+  async forgetMemory(m: Msg, id: string) {
+    const note = m.memory?.find((x) => x.id === id);
+    if (!note || note.undone) return;
+    note.undone = true;
+    try {
+      const r = await api.get<{ items: { id: string }[] }>('/ai/memory');
+      const items = (r.items ?? []).filter((x) => x.id !== id);
+      await api.put('/ai/memory', { items });
+      haptic('success');
+    } catch (e) {
+      note.undone = false;
+      haptic('error');
+      throw e;
+    } finally {
       this.save();
     }
   }
@@ -913,9 +1173,9 @@ class ChatStore {
     const out: ThreadMatch[] = [];
     for (const s of r.threads ?? []) {
       if (!this.threads.some((t) => t.id === s.id)) {
-        this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: s.preview, synced: true });
+        this.threads.push({ id: s.id, title: s.title || 'Chat', created_ms: s.created_ms, updated_ms: s.updated_ms, messages: [], count: s.messages, preview: previewText(s.preview ?? ''), synced: true });
       }
-      out.push({ id: s.id, text: s.match?.text ? snippet(s.match.text, q.trim().toLowerCase()) : s.preview, ts: s.match?.ts ?? s.updated_ms });
+      out.push({ id: s.id, text: s.match?.text ? snippet(s.match.text, q.trim().toLowerCase()) : previewText(s.preview ?? ''), ts: s.match?.ts ?? s.updated_ms });
     }
     return out;
   }

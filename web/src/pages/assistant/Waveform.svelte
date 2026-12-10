@@ -1,7 +1,8 @@
 <!--
   Live voice waveform. New bars enter from the right edge and the row glides left; older bars fade out
   under a left-edge mask (no placeholder run, so it never reads as a progress bar). The amplitude
-  follows `level()` through a spring, so bars swell and settle instead of jumping.
+  follows `level()` through a spring, so bars swell and settle instead of jumping; per-bar texture is a
+  smooth deterministic wave (no random jitter).
     <Waveform level={() => dictation.level} />
   Reduce motion: a still, centred bar pattern that only changes height (no scrolling, no easing).
 -->
@@ -45,6 +46,7 @@
     let v = 0;
     let lastPush = 0;
     let tex = 1;
+    let seq = 0;
     const speed = pitch * rate; // px per second
 
     const resize = () => {
@@ -109,8 +111,10 @@
       while (off >= pitch) {
         off -= pitch;
         hist.push(Math.max(0.06, x * tex));
-        // a touch of texture so a steady voice still reads as speech
-        tex = 0.74 + Math.random() * 0.34;
+        // a touch of smooth, deterministic texture so a steady voice still reads as speech
+        // (slow interfering sines rather than random jitter: neighbouring bars flow into each other)
+        seq++;
+        tex = 0.8 + 0.2 * Math.sin(seq * 0.9) * Math.cos(seq * 0.37);
         if (hist.length > n + 2) hist.shift();
       }
       // the entering bar slides in past the right edge and tracks the spring live until it lands

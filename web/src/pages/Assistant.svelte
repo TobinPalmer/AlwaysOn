@@ -1,12 +1,14 @@
 <!--
   Assistant tab: a chat with your PC. Streaming replies (SSE /ai/chat), chats kept on the phone and
   synced with the agent, model picker, voice in / spoken replies, screenshot / PC-camera / photo
-  attachments, proposed actions that always ask first, and Command mode (say it → it happens).
+  attachments, proposed actions that always ask first, and Auto-run (say it → it happens).
 
   Deep links (tab roots don't get route params, so we read the hash ourselves):
-    #/assistant?ask=Why%20is%20it%20loud      ask straight away        (&cmd=1 → Command mode, &screen=1 → attach screen)
+    #/assistant?ask=Why%20is%20it%20loud      ask straight away        (&cmd=1 → Auto-run, &screen=1 → attach screen)
     #/assistant?thread=<id>                   open a chat
-    #/assistant?threads=1 | sheet=model | sheet=attach | demo=voice
+    #/assistant?threads=1 | sheet=model | sheet=attach | sheet=memory | sheet=allowed
+    #/assistant?demo=voice                    dictation panel with a synthetic level (screenshots)
+    #/assistant?demo=live | voice=1           full voice conversation (mock transport → demo script)
   From code: `askAssistant(text, { command, screen })` in ./assistant/store.svelte.
 -->
 <script lang="ts">
@@ -17,9 +19,13 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
+  import CoachMark from '$lib/ui/CoachMark.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
   import { runAction, listActions } from '$lib/core/actions';
+  import { runProposed } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { hub, topic } from '$lib/core/live.svelte';
@@ -35,15 +41,17 @@
   import type { CalendarTopic, WeatherTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
-  import { chat, uid, type Attachment } from './assistant/store.svelte';
-  import { loadModels, shortName } from './assistant/models';
+  import { chat, uid, type Attachment, type PinnedPrompt } from './assistant/store.svelte';
+  import { loadModels, shortName, lastModelLabel, rememberModelLabel } from './assistant/models';
   import { insight as findInsight, suggestions, type Anomaly, type Suggestion } from './assistant/suggest';
+  import { reversal, snapshot } from './assistant/undo';
   import { prepareFile, thumbOf } from './assistant/images';
   import Message from './assistant/Message.svelte';
   import Composer from './assistant/Composer.svelte';
   import ThreadsSheet from './assistant/ThreadsSheet.svelte';
   import ModelSheet from './assistant/ModelSheet.svelte';
   import AttachSheet from './assistant/AttachSheet.svelte';
+  import AllowedSheet from './assistant/AllowedSheet.svelte';
   import VoiceMode from './assistant/VoiceMode.svelte';
   import MemorySheet from './assistant/MemorySheet.svelte';
   import ImageViewer from './assistant/ImageViewer.svelte';
@@ -64,10 +72,15 @@
   // ------------------------------------------------------------ page state
   let text = $state('');
   let atts = $state<Attachment[]>([]);
+  /** photos / screenshots / camera frames (the 4-per-message cap); attached context doesn't count */
+  const imgCount = $derived(atts.filter((a) => a.kind !== 'context').length);
   let capturing = $state<string | null>(null);
+  /** the newest screen capture (offered again in the attach sheet) */
+  let lastScreen = $state<{ thumb?: string; ts: number } | null>(null);
   let threadsOpen = $state(false);
   let modelOpen = $state(false);
   let attachOpen = $state(false);
+  let allowedOpen = $state(false);
   let viewerOpen = $state(false);
   let viewerSrc = $state('');
   let viewerName = $state<string | undefined>(undefined);
@@ -76,6 +89,7 @@
   let voiceOpen = $state(false);
   let voiceDemo = $state(false);
   let composerFocused = $state(false);
+  let dictating = $state(false);
   /** the minimized tab bar was tapped: show the full bar until the composer is used again */
   let tabsPeek = $state(false);
 
@@ -87,6 +101,7 @@
   let composer = $state<ReturnType<typeof Composer>>();
   let menu = $state<ReturnType<typeof ContextMenu>>();
   let wrap = $state<HTMLDivElement>();
+  let tilesEl = $state<HTMLDivElement>();
   let scroller: HTMLElement | null = null;
   let dockH = $state(76);
   let kb = $state(0);
@@ -99,14 +114,24 @@
   const notReady = $derived(!!status && status.enabled && !status.ready);
   const pcName = $derived(session.info?.name || 'your PC');
   const msgs = $derived(chat.current?.messages ?? []);
-  const empty = $derived(!msgs.length && !chat.loadingThread);
+  /** messages typed offline for the open chat ("Will send when … is back") */
+  const queued = $derived(chat.outbox.filter((q) => q.thread === chat.currentId));
+  const empty = $derived(!msgs.length && !queued.length && !chat.loadingThread);
   const lastBotId = $derived([...msgs].reverse().find((m) => m.role === 'assistant')?.id);
   const canScreen = $derived(!caps.known || caps.has('screen'));
   const canCamera = $derived(canCameraAction || caps.has('camera'));
 
-  const modelObj = $derived(models?.models.find((m) => m.id === (chat.model || models?.defaults.chat)) ?? null);
-  const modelLabel = $derived(models || chat.model ? shortName(modelObj, chat.model || models?.defaults.chat || '') : 'Assistant');
-  const modelName = (id: string | undefined) => (id ? shortName(models?.models.find((m) => m.id === id), id) : modelLabel);
+  // model pill: "Auto" when Auto is picked; otherwise the live name once models load, the last-known
+  // name before that, or a shimmer (never a generic label)
+  const lastModel = lastModelLabel() ?? '';
+  const modelLabel = $derived(
+    !chat.model ? 'Auto' : models ? shortName(models.models.find((m) => m.id === chat.model), chat.model) : lastModel || '',
+  );
+  $effect(() => {
+    if (models && chat.model) rememberModelLabel(modelLabel);
+  });
+  const defaultName = $derived(models?.defaults.chat ? shortName(models.models.find((m) => m.id === models?.defaults.chat), models.defaults.chat) : '');
+  const modelName = (id: string | undefined) => (id ? shortName(models?.models.find((m) => m.id === id), id) : (chat.model ? modelLabel : defaultName) || 'Assistant');
 
   // ------------------------------------------------------------ insight (the one thing worth knowing right now)
   let anomaly = $state<Anomaly | null>(null);
@@ -128,7 +153,60 @@
   const live = $derived({ system: sysT.value, miner: minerT.value, packages: pkgT.value, calendar: calT.value, weather: wxT.value, media: mediaT.value, screen: canScreen, anomaly, gpuHotMin });
   const insightTile = $derived(findInsight(live));
 
-  // ------------------------------------------------------------ suggestions (picked once per empty chat so they don't reshuffle; "More ideas" pages through)
+  // the insight's one-tap fix ("Switch to Silent"): tap → inline confirm → runs through the proposal flow
+  let fix = $state<'idle' | 'confirm' | 'running' | 'done'>('idle');
+  let fixUsed = false;
+  let insightOpen = $state(false);
+  let insightClamped = $state(false);
+  const fixAct = $derived(insightTile?.proposal ?? null);
+
+  function askFix() {
+    if (!fixAct) return;
+    if (fixAct.dangerous) return void pickSuggestion(insightTile!);
+    haptic('light');
+    fix = 'confirm';
+  }
+  async function runFix() {
+    const p = fixAct;
+    if (!p || fix === 'running') return;
+    haptic('medium');
+    fix = 'running';
+    const undo = reversal(p.action, p.args, snapshot());
+    try {
+      await runProposed({ id: p.proposal_id ?? p.action, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, proposal_id: fixUsed ? undefined : p.proposal_id });
+      fixUsed = true;
+      fix = 'done';
+      haptic('success');
+      if (undo)
+        toast.undo(`${p.title}: done`, async () => {
+          try {
+            await runAction(undo.action, undo.args, { silent: true });
+            fix = 'idle';
+            haptic('success');
+          } catch {
+            haptic('error');
+            toast.error('Couldn’t undo that');
+          }
+        });
+      else toast.success(`${p.title}: done`);
+    } catch (e) {
+      fix = 'idle';
+      haptic('error');
+      toast.error(e instanceof Error ? e.message : `${p.title} didn’t work`);
+    }
+  }
+
+  /** shows "More" only when the insight text really runs past three lines */
+  function clampWatch(node: HTMLElement) {
+    const check = () => (insightClamped = node.scrollHeight > node.clientHeight + 1);
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(node);
+    return { destroy: () => ro.disconnect() };
+  }
+
+  // ------------------------------------------------------------ suggestions (picked once per empty chat so they don't reshuffle; "Shuffle" pages through)
+  type Tile = Suggestion & { pin?: PinnedPrompt };
   let pool = $state<Suggestion[]>([]);
   let page = $state(0);
   let picked = $state(false);
@@ -143,24 +221,142 @@
       if (st.system) picked = true;
     });
   });
-  const perPage = $derived(insightTile ? (wide ? 3 : 2) : wide ? 6 : 4);
+  const pinTiles = $derived<Tile[]>(
+    chat.pinnedPrompts.map((p) => ({
+      icon: (p.icon as IconName) ?? 'pin',
+      tint: (p.tint as Suggestion['tint']) ?? 'accent',
+      title: p.title,
+      hint: p.schedule ? `${p.schedule.days === 'weekdays' ? 'Weekdays' : 'Every day'} at ${p.schedule.time}` : p.command ? 'Runs now' : 'Pinned',
+      prompt: p.prompt,
+      command: p.command,
+      screen: p.screen,
+      score: 0,
+      pin: p,
+    })),
+  );
+  // a phone shows the insight plus four tiles; pinned ones come first and take slots from the ideas
+  const slots = $derived(wide ? (insightTile ? 3 : 6) : 4);
+  const rest = $derived(pool.filter((s) => s.icon !== insightTile?.icon && !chat.isPinned(s.prompt)));
+  const perPage = $derived(Math.max(2, slots - pinTiles.length));
   const picks = $derived.by(() => {
-    const list = pool.filter((s) => s.icon !== insightTile?.icon);
-    if (list.length <= perPage) return list;
-    const start = (page * perPage) % list.length;
-    return [...list, ...list].slice(start, start + perPage);
+    if (rest.length <= perPage) return rest;
+    const start = (page * perPage) % rest.length;
+    return [...rest, ...rest].slice(start, start + perPage);
   });
-  const moreIdeas = $derived(pool.filter((s) => s.icon !== insightTile?.icon).length > perPage);
+  const tiles = $derived<Tile[]>([...pinTiles, ...picks]);
+  const moreIdeas = $derived(rest.length > perPage);
+
+  // entrance stagger on first mount only; Shuffle crossfades the grid instead of re-staggering
+  let intro = $state(true);
+  let introTimer: ReturnType<typeof setTimeout> | 0 = 0;
+  $effect(() => {
+    if (introTimer || !tiles.length) return;
+    introTimer = setTimeout(() => (intro = false), 700 + tiles.length * 40);
+  });
+  let fading = $state(false);
   function shuffle() {
     haptic('tick');
-    page++;
+    if (settings.reducedMotion) return void page++;
+    fading = true;
+    setTimeout(() => {
+      page++;
+      fading = false;
+    }, 150);
   }
 
+  function tileMenu(s: Tile): MenuItem[] {
+    const isPin = !!s.pin;
+    return [
+      isPin
+        ? { label: 'Unpin', icon: 'pin-off', run: () => unpin(s) }
+        : { label: 'Pin to top', icon: 'pin', run: () => pin(s) },
+      { label: 'Edit before sending', icon: 'edit', run: () => editSuggestion(s) },
+      ...(isPin ? [{ label: s.pin?.schedule ? 'Change schedule…' : 'Schedule…', icon: 'clock' as IconName, run: () => openSchedule(s.pin!) }] : []),
+    ];
+  }
+  function pin(s: Suggestion) {
+    chat.pinPrompt({ title: s.title, prompt: s.prompt, icon: s.icon, tint: s.tint, command: s.command, screen: s.screen });
+    haptic('success');
+    toast.show('Pinned. It stays at the top of your ideas.', { icon: 'pin', duration: 2400 });
+  }
+  function unpin(s: Tile) {
+    const p = s.pin;
+    if (!p) return;
+    chat.unpinPrompt(p.prompt);
+    haptic('light');
+    toast.undo('Unpinned', () => chat.pinPrompt({ title: p.title, prompt: p.prompt, icon: p.icon, tint: p.tint, command: p.command, screen: p.screen, schedule: p.schedule }));
+  }
+
+  // ------------------------------------------------------------ scheduled prompts (a real automation: time trigger → ai.ask)
+  let scheduleOpen = $state(false);
+  let scheduleFor = $state<PinnedPrompt | null>(null);
+  let schedTime = $state('08:00');
+  let schedDays = $state<'daily' | 'weekdays'>('daily');
+  let scheduling = $state(false);
+  function openSchedule(p: PinnedPrompt) {
+    haptic('light');
+    scheduleFor = p;
+    schedTime = p.schedule?.time ?? '08:00';
+    schedDays = p.schedule?.days ?? 'daily';
+    scheduleOpen = true;
+  }
+  const clock12 = (hhmm: string) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  };
+  async function saveSchedule() {
+    const p = scheduleFor;
+    if (!p || scheduling) return;
+    scheduling = true;
+    try {
+      // replacing a schedule: switch the old automation off first
+      if (p.schedule?.automation_id) await runAction('automation.set_enabled', { id: p.schedule.automation_id, enabled: false }, { silent: true }).catch(() => {});
+      const r = await runAction<{ automation?: { id?: string; enabled?: boolean } }>(
+        'automations.create',
+        {
+          name: `Ask: ${p.title}`.slice(0, 60),
+          description: 'Scheduled from the Assistant',
+          enabled: true,
+          trigger: { type: 'schedule', time: schedTime, ...(schedDays === 'weekdays' ? { weekdays: ['mon', 'tue', 'wed', 'thu', 'fri'] } : {}) },
+          actions: [{ action: 'ai.ask', args: { question: p.prompt, topic: 'general' } }],
+          notify: true,
+        },
+        { silent: true },
+      );
+      chat.setPinSchedule(p.prompt, { automation_id: r?.automation?.id, time: schedTime, days: schedDays });
+      scheduleOpen = false;
+      haptic('success');
+      const off = r?.automation?.enabled === false;
+      toast.show(off ? `Saved. Turn it on in Automations to run ${schedDays === 'weekdays' ? 'weekdays' : 'daily'} at ${clock12(schedTime)}.` : `Scheduled: ${schedDays === 'weekdays' ? 'weekdays' : 'every day'} at ${clock12(schedTime)}`, {
+        icon: 'clock',
+        duration: 4200,
+        action: { label: 'View', run: () => nav.push('automations') },
+      });
+    } catch (e) {
+      haptic('error');
+      toast.error(e instanceof Error ? e.message : 'Couldn’t create the automation');
+    } finally {
+      scheduling = false;
+    }
+  }
+  async function removeSchedule() {
+    const p = scheduleFor;
+    if (!p?.schedule) return;
+    if (p.schedule.automation_id) await runAction('automation.set_enabled', { id: p.schedule.automation_id, enabled: false }, { silent: true }).catch(() => {});
+    chat.setPinSchedule(p.prompt, undefined);
+    scheduleOpen = false;
+    haptic('light');
+    toast.show('Schedule turned off', { icon: 'clock' });
+  }
+
+  // ------------------------------------------------------------ status chips (tap → the page, hold → ask about it)
   interface Chip {
     icon: IconName;
     label: string;
     tone: 'good' | 'warn' | 'bad' | 'neutral';
     prompt: string;
+    to: string;
+    page: string;
   }
   // Tones carry meaning: neutral unless something is actually wrong (or, for the miner, actually running).
   const chips = $derived.by(() => {
@@ -168,9 +364,9 @@
     const s = sysT.value;
     if (s) {
       const c = Math.round(s.cpu.usage);
-      out.push({ icon: 'cpu', label: `CPU ${c}%`, tone: c >= 95 ? 'bad' : c >= 85 ? 'warn' : 'neutral', prompt: `My CPU is at ${c}%. What's using it?` });
+      out.push({ icon: 'cpu', label: `CPU ${c}%`, tone: c >= 95 ? 'bad' : c >= 85 ? 'warn' : 'neutral', prompt: `My CPU is at ${c}%. What's using it?`, to: 'processes', page: 'Processes' });
       const g = s.gpu?.[0];
-      if (g?.temp_c != null) out.push({ icon: 'thermometer', label: `GPU ${Math.round(g.temp_c)}°`, tone: g.temp_c >= 85 ? 'bad' : g.temp_c >= 80 ? 'warn' : 'neutral', prompt: `My GPU is at ${Math.round(g.temp_c)}°C. Is that OK?` });
+      if (g?.temp_c != null) out.push({ icon: 'thermometer', label: `GPU ${Math.round(g.temp_c)}°`, tone: g.temp_c >= 85 ? 'bad' : g.temp_c >= 80 ? 'warn' : 'neutral', prompt: `My GPU is at ${Math.round(g.temp_c)}°C. Is that OK?`, to: 'system', page: 'System' });
     }
     const m = minerT.value;
     if (m) {
@@ -180,17 +376,28 @@
         label: m.state === 'mining' ? (m.earnings?.today_usd != null ? `Mining · $${m.earnings.today_usd.toFixed(2)}` : 'Mining') : down ? 'Miner down' : 'Miner idle',
         tone: m.state === 'mining' ? 'good' : down ? 'bad' : 'neutral',
         prompt: down ? 'The miner stopped. Why, and how do I get it running again?' : 'How is the miner doing?',
+        to: 'miner',
+        page: 'Miner',
       });
     }
     const p = pkgT.value;
     if (p && p.total_updates > 0) {
       const failed = p.job && (p.job.status === 'failed' || p.job.status === 'partial') && p.job.finished_ms && Date.now() - p.job.finished_ms < 24 * 3600e3;
-      out.push({ icon: 'package', label: failed ? 'Update failed' : `${p.total_updates} update${p.total_updates === 1 ? '' : 's'}`, tone: failed ? 'bad' : 'neutral', prompt: failed ? 'My last update failed. What went wrong?' : `Summarize my ${p.total_updates} pending updates.` });
+      out.push({ icon: 'package', label: failed ? 'Update failed' : `${p.total_updates} update${p.total_updates === 1 ? '' : 's'}`, tone: failed ? 'bad' : 'neutral', prompt: failed ? 'My last update failed. What went wrong?' : `Summarize my ${p.total_updates} pending updates.`, to: 'packages', page: 'Updates' });
     }
     const w = wxT.value;
-    if (w?.current) out.push({ icon: 'cloud-sun', label: `${Math.round(w.current.temp)}° ${w.current.condition}`, tone: 'neutral', prompt: 'What will the weather be like for the rest of the day?' });
+    if (w?.current) out.push({ icon: 'cloud-sun', label: `${Math.round(w.current.temp)}° ${w.current.condition}`, tone: 'neutral', prompt: 'What will the weather be like for the rest of the day?', to: 'weather', page: 'Weather' });
     return out;
   });
+  function openChip(c: Chip) {
+    haptic('light');
+    nav.push(c.to);
+  }
+  function askChip(c: Chip) {
+    if (composerDisabled || offline || chat.busy) return;
+    haptic('medium');
+    void sendChat(c.prompt);
+  }
 
   const greeting = $derived.by(() => {
     const h = new Date().getHours();
@@ -239,6 +446,7 @@
   $effect(() => {
     void chat.tw.shown.length;
     void msgs.length;
+    void queued.length;
     void msgs[msgs.length - 1]?.status;
     void msgs[msgs.length - 1]?.props?.length;
     void dockH;
@@ -259,6 +467,18 @@
   function sendFromComposer() {
     const t = text;
     const a = atts;
+    if (offline) {
+      // the hub is away: keep the words, send them the moment it's back
+      if (!t.trim()) return void toast.warning(`Photos and screenshots need ${pcName} online.`);
+      if (a.length) toast.warning('Attachments can’t wait offline. Only the text will be sent.');
+      chat.enqueue(t);
+      text = '';
+      atts = [];
+      pinned = true;
+      haptic('success');
+      void tick().then(() => toBottom(true));
+      return;
+    }
     text = '';
     atts = [];
     pinned = true;
@@ -266,7 +486,13 @@
     void tick().then(() => toBottom(true));
   }
 
-  /** Always a chat reply (even when Command mode is on). */
+  async function flushOutbox() {
+    if (!chat.outbox.length || offline) return;
+    const n = await chat.flushOutbox();
+    if (n) toast.success(`${pcName} is back. Sent ${n === 1 ? 'your message' : `${n} messages`}.`);
+  }
+
+  /** Always a chat reply (even when Auto-run is on). */
   function sendChat(t: string, a: Attachment[] = []) {
     const was = chat.commandMode;
     chat.commandMode = false;
@@ -281,7 +507,9 @@
     try {
       const r = await runAction<{ image?: string }>('screen.screenshot', { format: 'jpeg', max_width: 1600, quality: 80 }, { silent: true });
       if (!r?.image) throw new Error('No image');
-      return { id: uid(), kind: 'screen', data: r.image, thumb: await thumbOf(r.image), name: 'Screen' };
+      const thumb = await thumbOf(r.image);
+      lastScreen = { thumb, ts: Date.now() };
+      return { id: uid(), kind: 'screen', data: r.image, thumb, name: 'Screen' };
     } catch {
       toast.error('Couldn’t capture the screen. Is the PC awake?');
       haptic('error');
@@ -291,10 +519,30 @@
     }
   }
 
+  /** a tile that does something: run it, then offer Undo for whatever changed */
+  async function runCommandTile(prompt: string) {
+    await chat.runCommand(prompt);
+    const m = [...(chat.current?.messages ?? [])].reverse().find((x) => x.role === 'assistant' && x.mode === 'command');
+    const ran = m?.ran ?? [];
+    const ok = ran.filter((r) => r.ok);
+    if (!m || !ok.length) return;
+    const what = ok.map((r) => r.title).join(', ');
+    const undoable = ran.map((r, i) => (r.ok && r.undo && !r.undone ? i : -1)).filter((i) => i >= 0);
+    if (!undoable.length) return void toast.success(`Done: ${what}`);
+    toast.undo(`Done: ${what}`, async () => {
+      try {
+        for (const i of undoable) await chat.undoRan(m, i);
+        toast.show('Put back the way it was', { icon: 'check-circle' });
+      } catch {
+        toast.error('Couldn’t undo all of it');
+      }
+    });
+  }
+
   async function pickSuggestion(s: Suggestion) {
     haptic('light');
     if (chat.busy) return;
-    if (s.command) return chat.runCommand(s.prompt);
+    if (s.command) return runCommandTile(s.prompt);
     if (s.screen) {
       chat.newChat();
       const a = await captureScreen();
@@ -304,7 +552,7 @@
     await sendChat(s.prompt);
   }
 
-  /** long-press a tile: put its prompt in the composer to tweak before sending */
+  /** put a tile's prompt in the composer to tweak before sending */
   function editSuggestion(s: Suggestion) {
     haptic('medium');
     text = s.prompt;
@@ -342,6 +590,10 @@
     }
   }
 
+  // "what's this error" / "on my screen" while typing → offer the screen in one tap
+  const DEICTIC = /\b(what('?s| is) (this|that)\b|this (error|window|screen|dialog|popup|pop-up|message|warning|page)|on (my|the) screen|what am i looking at|see my screen)/i;
+  const deictic = $derived(canScreen && !offline && !capturing && DEICTIC.test(text) && !atts.some((a) => a.kind === 'screen') && imgCount < 4);
+
   async function attachCamera() {
     attachOpen = false;
     if (canCameraAction) {
@@ -366,7 +618,7 @@
 
   async function attachFiles(files: File[]) {
     attachOpen = false;
-    const room = Math.max(0, 4 - atts.length);
+    const room = Math.max(0, 4 - imgCount);
     if (files.length > room) toast.warning(`Up to 4 images per message — added ${room}.`);
     capturing = 'image';
     try {
@@ -440,10 +692,31 @@
     setTimeout(r.commit, 5200);
   }
 
+  let renameOpen = $state(false);
+  let renameText = $state('');
+  function openRename() {
+    if (!chat.current) return;
+    renameText = chat.current.title;
+    renameOpen = true;
+  }
+  async function saveRename(e?: Event) {
+    e?.preventDefault();
+    const t = chat.current;
+    const v = renameText.trim();
+    renameOpen = false;
+    if (!t || !v || v === t.title) return;
+    haptic('success');
+    try {
+      await chat.rename(t.id, v);
+    } catch {
+      toast.error('Couldn’t rename the chat');
+    }
+  }
+
   function setCommand(on: boolean) {
     chat.commandMode = on;
     chat.savePrefs();
-    if (on) toast.show('Run without asking: safe actions run as soon as you send. Risky ones still ask first.', { icon: 'bolt', duration: 3200 });
+    toast.show(on ? 'Auto-run on: safe actions run as soon as you send. Dangerous ones still need hold-to-confirm.' : 'Auto-run off: every action asks first.', { icon: 'bolt', duration: on ? 3800 : 2200 });
   }
 
   function toggleSpeak() {
@@ -463,16 +736,23 @@
     if (target) void api.post('/ai/warm', { model: target }).catch(() => {});
   }
 
+  // Grouped: this chat first, then the assistant itself (ContextMenu has no separators yet — see report).
+  // New chat / Chats live in the top bar and Auto-run in the composer, so they're not repeated here.
   const menuItems = $derived<MenuItem[]>([
-    { label: 'New chat', icon: 'edit', run: newChat, disabled: !chat.current },
-    { label: 'Chats', icon: 'history', run: () => (threadsOpen = true) },
-    { label: chat.speakReplies ? 'Stop reading replies' : 'Read replies aloud', icon: chat.speakReplies ? 'volume-mute' : 'volume', run: toggleSpeak },
-    { label: chat.commandMode ? 'Turn off Run without asking' : 'Run without asking', icon: 'bolt', run: () => setCommand(!chat.commandMode) },
+    ...(chat.current
+      ? [
+          { label: 'Rename', icon: 'edit', run: openRename } satisfies MenuItem,
+          { label: 'Share chat', icon: 'share', run: shareChat, disabled: !chat.current.messages.length } satisfies MenuItem,
+          { label: 'Delete chat', icon: 'trash', destructive: true, run: deleteChat } satisfies MenuItem,
+        ]
+      : []),
     { label: 'Memory', icon: 'sparkle', run: () => (memoryOpen = true) },
+    { label: 'Model', icon: 'sliders', run: () => (modelOpen = true) },
+    { label: 'Allowed actions', icon: 'shield', run: () => (allowedOpen = true) },
     { label: 'AI usage', icon: 'chart', run: () => nav.push('usage') },
-    { label: 'Share chat', icon: 'share', run: shareChat, disabled: !chat.current?.messages.length },
-    { label: 'Delete chat', icon: 'trash', destructive: true, run: deleteChat, disabled: !chat.current },
+    { label: chat.speakReplies ? 'Stop reading replies' : 'Read replies aloud', icon: chat.speakReplies ? 'volume-mute' : 'volume', run: toggleSpeak },
   ]);
+  const menuTitle = $derived(modelLabel ? `Runs on ${pcName} · ${modelLabel}` : `Runs on ${pcName}`);
 
   // ------------------------------------------------------------ time stamps between turns
   function stampBefore(i: number): string | null {
@@ -498,9 +778,12 @@
     if (sh === 'model') modelOpen = true;
     else if (sh === 'attach') attachOpen = true;
     else if (sh === 'memory') memoryOpen = true;
+    else if (sh === 'allowed') allowedOpen = true;
     if (q.get('demo') === 'voice') demoVoice = true;
-    if (q.get('voice') === '1') {
-      voiceDemo = transport().kind === 'mock';
+    // full voice conversation; `demo=live` always runs the scripted demo (screenshots)
+    const liveDemo = q.get('demo') === 'live';
+    if (q.get('voice') === '1' || liveDemo) {
+      voiceDemo = liveDemo || transport().kind === 'mock';
       voiceOpen = true;
     }
     if (ask || q.get('voice') === '1') history.replaceState(history.state, '', '#/assistant');
@@ -514,13 +797,14 @@
     kb = k > 60 ? k : 0;
   }
 
-  // reconnects → resync chats
+  // reconnects → resync chats and send anything typed while away
   let wasOffline = false;
   $effect(() => {
     const off = offline;
     if (wasOffline && !off) {
       void chat.refresh();
       void getStatus();
+      void flushOutbox();
     }
     wasOffline = off;
   });
@@ -534,6 +818,7 @@
     window.visualViewport?.addEventListener('scroll', onViewport);
     void chat.refresh().then(() => {
       if (chat.currentId) void chat.open(chat.currentId);
+      void flushOutbox();
     });
     void getModels();
     void getStatus();
@@ -546,24 +831,29 @@
       removeEventListener('hashchange', readHash);
       window.visualViewport?.removeEventListener('resize', onViewport);
       window.visualViewport?.removeEventListener('scroll', onViewport);
+      if (introTimer) clearTimeout(introTimer);
     };
   });
 
   // ------------------------------------------------------------ bottom chrome
-  // While you're typing or reading a chat, the floating tab bar gets out of the way (iOS 26 style): the
-  // composer drops to the bottom edge and a small round button brings the tabs back.
-  // (TabBar has no hide API yet, so this is a page-scoped rule keyed on an <html> attribute.)
+  // ONE source of truth for the tab bar and the dock (iOS 26 style):
+  //   'shown'  full tab bar, composer floats above it
+  //   'min'    reading a chat: the tab bar shrinks to a glass capsule beside a narrower composer
+  //   'hidden' typing / dictating / keyboard up: no tab bar, the composer takes the full width
+  // (TabBar has no hide API yet, so the bar itself is hidden by a page-scoped rule on an <html> attribute.)
   const onPage = $derived(nav.activeTab === 'assistant' && nav.depth === 0);
-  const tabsHidden = $derived(onPage && hasCap && !aiOff && (composerFocused || (!!chat.current && !empty && !tabsPeek)));
+  const tabsMode = $derived<'shown' | 'min' | 'hidden'>(
+    !onPage || !hasCap || aiOff ? 'shown' : composerFocused || dictating || kb > 0 ? 'hidden' : !!chat.current && !empty && !tabsPeek ? 'min' : 'shown',
+  );
   $effect(() => {
     const el = document.documentElement;
     if (!onPage) return void el.removeAttribute('data-ao-tabs');
-    el.setAttribute('data-ao-tabs', tabsHidden ? 'hidden' : 'shown');
+    el.setAttribute('data-ao-tabs', tabsMode === 'shown' ? 'shown' : 'hidden');
   });
   $effect(() => () => document.documentElement.removeAttribute('data-ao-tabs'));
   // a new chat or a focused composer ends the peek
   $effect(() => {
-    if (composerFocused) untrack(() => (tabsPeek = false));
+    if (composerFocused || dictating) untrack(() => (tabsPeek = false));
   });
   $effect(() => {
     void chat.currentId;
@@ -574,9 +864,13 @@
     tabsPeek = true;
   }
 
-  const dockBottom = $derived(kb ? `${kb + 8}px` : tabsHidden ? 'calc(var(--tabbar-bottom) + 2px)' : 'calc(var(--tabbar-h) + var(--tabbar-bottom) + 8px)');
-  const spacer = $derived(kb ? `calc(${dockH + kb + 8}px - var(--tabbar-space) + 16px)` : tabsHidden ? `calc(${dockH + 4}px - var(--tabbar-h))` : `${dockH}px`);
-  const composerDisabled = $derived(!hasCap || aiOff || offline);
+  // The dock sits at the lowest spot and is lifted with a transform (GPU-only motion): above the tab bar,
+  // or above the keyboard (visualViewport offset).
+  const dockLift = $derived(kb ? `calc(${kb + 8}px - var(--tabbar-bottom) - 2px)` : tabsMode === 'shown' ? 'calc(var(--tabbar-h) + 6px)' : '0px');
+  const spacer = $derived(kb ? `calc(${dockH + kb + 8}px - var(--tabbar-space) + 16px)` : tabsMode !== 'shown' ? `calc(${dockH + 4}px - var(--tabbar-h))` : `${dockH}px`);
+  // offline still takes messages (they're queued); only a missing / disabled AI blocks the composer
+  const composerDisabled = $derived(!hasCap || aiOff);
+  const tilesOff = $derived(composerDisabled || offline || chat.busy);
 </script>
 
 <div class="root" bind:this={wrap}>
@@ -596,7 +890,7 @@
         </div>
       {:else}
         {#if offline}
-          <div class="banner" role="status"><Icon name="cloud" size={16} />Can’t reach {pcName}. Your chats are still here; replies need the PC.</div>
+          <div class="banner" role="status"><Icon name="cloud" size={16} />Can’t reach {pcName}. You can still type; messages send when it’s back.</div>
         {:else if notReady}
           <div class="banner" role="status"><Icon name="warning" size={16} />The AI runtime on {pcName} isn’t ready yet. Replies may fail.</div>
         {/if}
@@ -616,51 +910,79 @@
           </div>
         {:else if empty}
           <section class="hero" style="--dock:{dockH}px" aria-label="Start a chat">
-            <div class="mark" class:thinking={chat.busy || !!capturing} aria-hidden="true"><span class="mark-glow"></span><Icon name="sparkle" size={22} stroke={2.2} /></div>
+            <div class="mark" aria-hidden="true"><Icon name="sparkle" size={22} stroke={2.2} /></div>
             <h2 class="hello">{greeting}</h2>
             <p class="sub">{chat.commandMode ? `Tell ${pcName} what to do.` : `Ask anything about ${pcName}.`}</p>
 
             {#if chips.length}
               <div class="chips" role="group" aria-label="Right now on {pcName}">
                 {#each chips as c (c.icon)}
-                  <button class="chip {c.tone}" onclick={() => { haptic('light'); void sendChat(c.prompt); }} disabled={composerDisabled || chat.busy}>
+                  <Pressable class="as-chip {c.tone}" onclick={() => openChip(c)} onlongpress={() => askChip(c)} haptic={false} label="{c.label}. Opens {c.page}. Hold to ask the assistant about it.">
                     <Icon name={c.icon} size={14} stroke={2.2} />{c.label}
-                  </button>
+                  </Pressable>
                 {/each}
               </div>
             {/if}
 
-            <div class="tiles">
-              {#if insightTile}
-                {@const s = insightTile}
-                <Pressable class="tile insight {s.tint ?? 'warn'}" onclick={() => pickSuggestion(s)} onlongpress={() => editSuggestion(s)} disabled={composerDisabled || chat.busy} label="Insight: {s.title}. {s.insight}">
-                  <span class="in-head">
-                    <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
+            {#if insightTile}
+              {@const s = insightTile}
+              <div class="as-tile insight {s.tint ?? 'warn'}" role="group" aria-label="Insight: {s.title}">
+                <span class="in-head">
+                  <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
+                  <span class="in-ttl">
                     <span class="in-eyebrow"><Icon name="sparkle" size={11} stroke={2.4} />{s.hint}</span>
+                    <span class="t-title">{s.title}</span>
                   </span>
-                  <span class="t-title">{s.title}</span>
-                  <span class="in-body">{s.insight}</span>
-                  <span class="in-cta">Ask what to do<Icon name="chevron-right" size={13} stroke={2.6} /></span>
-                </Pressable>
-              {/if}
-              {#each picks as s, i (s.title)}
-                <Pressable class="tile" onclick={() => pickSuggestion(s)} onlongpress={() => editSuggestion(s)} disabled={composerDisabled || chat.busy} label="{s.title}. {s.consequence ?? s.hint}" style="animation-delay:{i * 40}ms">
-                  <span class="t-ic {s.tint ?? 'accent'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
-                  <span class="t-title">{s.title}</span>
-                  <span class="t-hint" class:act={s.command}>
-                    {#if s.command}<Icon name="bolt" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{/if}
-                    {s.hint}
-                  </span>
-                </Pressable>
-              {/each}
-            </div>
+                </span>
+                <p class="in-body" class:open={insightOpen} use:clampWatch>{s.insight}</p>
+                {#if insightClamped || insightOpen}
+                  <button class="in-more" onclick={() => { haptic('tick'); insightOpen = !insightOpen; }} aria-expanded={insightOpen}>{insightOpen ? 'Less' : 'More'}</button>
+                {/if}
+                <div class="in-acts">
+                  {#if fixAct && fix === 'confirm'}
+                    <span class="in-confirm" role="status">{fixAct.effect ?? `${fixAct.title} now?`}</span>
+                    <span class="in-row">
+                      <Button size="sm" variant="gray" onclick={() => (fix = 'idle')}>Cancel</Button>
+                      <Button size="sm" variant="filled" icon="check" haptic={false} onclick={runFix}>{fixAct.title}</Button>
+                    </span>
+                  {:else}
+                    {#if fixAct}
+                      {#if fix === 'done'}
+                        <span class="in-done" role="status"><Icon name="check-circle" size={15} stroke={2.2} />Done</span>
+                      {:else}
+                        <Button size="sm" variant="tinted" icon="bolt" loading={fix === 'running'} disabled={tilesOff} haptic={false} onclick={askFix}>{fixAct.title}</Button>
+                      {/if}
+                    {/if}
+                    <button class="in-cta" onclick={() => pickSuggestion(s)} disabled={tilesOff}>Ask what to do<Icon name="chevron-right" size={13} stroke={2.6} /></button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
 
-            <div class="foot">
-              <p><Icon name="shield" size={13} />Runs on {pcName} with {modelLabel}. Hold a suggestion to edit it.</p>
-              {#if moreIdeas}
-                <button class="more" onclick={shuffle} disabled={chat.busy}><Icon name="refresh" size={13} stroke={2.4} />More ideas</button>
-              {/if}
-            </div>
+            {#if tiles.length}
+              <div class="tiles-head">
+                <h3>Suggestions</h3>
+                {#if moreIdeas}
+                  <button class="shuffle" onclick={shuffle} disabled={chat.busy}><Icon name="refresh" size={14} stroke={2.4} />Shuffle</button>
+                {/if}
+              </div>
+              <div class="tiles" class:intro class:fading bind:this={tilesEl}>
+                {#each tiles as s (s.pin ? `pin:${s.prompt}` : s.title)}
+                  <ContextMenu items={tileMenu(s)} disabled={tilesOff}>
+                    <Pressable class="as-tile" onclick={() => pickSuggestion(s)} disabled={tilesOff} haptic={false} label="{s.pin ? 'Pinned: ' : ''}{s.title}. {s.consequence ?? s.hint}">
+                      <span class="t-ic {s.tint ?? 'accent'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
+                      {#if s.pin}<span class="t-pin" aria-hidden="true"><Icon name="pin" size={13} stroke={2.2} /></span>{/if}
+                      <span class="t-title">{s.title}</span>
+                      <span class="t-hint" class:act={s.command}>
+                        {#if s.command}<Icon name="bolt" size={11} stroke={2.4} />{:else if s.screen}<Icon name="screen" size={11} stroke={2.4} />{:else if s.pin?.schedule}<Icon name="clock" size={11} stroke={2.4} />{/if}
+                        {s.hint}
+                      </span>
+                    </Pressable>
+                  </ContextMenu>
+                {/each}
+              </div>
+              <CoachMark id="assistant-hold-tile" title="Hold a suggestion" body="Edit it before sending, pin it to the top, or schedule it." icon="pin" anchor={tilesEl} />
+            {/if}
           </section>
         {:else}
           <div class="list" role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation">
@@ -669,6 +991,15 @@
               {#if stamp}<div class="stamp">{stamp}</div>{/if}
               <Message {m} last={m.id === lastBotId} {modelName} onimage={showImage} onfollowup={(t) => { pinned = true; chat.followup(t); }} />
             {/each}
+            {#each queued as q (q.id)}
+              <div class="queued">
+                <div class="q-bubble">{q.text}</div>
+                <div class="q-meta">
+                  <Icon name="clock" size={12} stroke={2.4} />Will send when {pcName} is back
+                  <button class="q-cancel" onclick={() => { haptic('light'); chat.dequeue(q.id); }} aria-label="Cancel queued message">Cancel</button>
+                </div>
+              </div>
+            {/each}
           </div>
         {/if}
       {/if}
@@ -676,7 +1007,7 @@
     </div>
   </Page>
 
-  <!-- top bar: chats · model · menu / new chat -->
+  <!-- top bar: chats · model · menu / new chat (Page's compact nav supplies the material behind it) -->
   <div class="topbar">
     <div class="tb-side">
       <button class="tb-btn" onclick={() => { haptic('tick'); threadsOpen = true; }} aria-label="Chats">
@@ -684,31 +1015,41 @@
         {#if chat.syncing && !chat.threads.length}<span class="tb-dot" aria-hidden="true"></span>{/if}
       </button>
     </div>
-    <button class="pill" onclick={() => { haptic('tick'); modelOpen = true; }} aria-label="Model: {modelLabel}. Change model" disabled={!hasCap || aiOff}>
-      <span class="pill-name">{modelLabel}</span>
-      {#if chat.commandMode}<span class="pill-cmd" title="Run without asking"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
+    <button class="pill" onclick={() => { haptic('tick'); modelOpen = true; }} aria-label={modelLabel ? `Model: ${modelLabel}. Change model` : 'Change model'} disabled={!hasCap || aiOff}>
+      {#if modelLabel}<span class="pill-name">{modelLabel}</span>{:else}<span class="pill-shimmer" aria-hidden="true"></span>{/if}
+      {#if chat.commandMode}<span class="pill-cmd" title="Auto-run is on"><Icon name="bolt" size={12} stroke={2.4} /></span>{/if}
       <Icon name="chevron-down" size={14} stroke={2.6} />
     </button>
     <div class="tb-side end">
-      <ContextMenu items={menuItems} bind:this={menu}>
+      <ContextMenu items={menuItems} title={menuTitle} bind:this={menu}>
         <button class="tb-btn" onclick={() => menu?.show()} aria-label="More" aria-haspopup="menu"><Icon name="ellipsis" size={22} stroke={2} /></button>
       </ContextMenu>
-      <button class="tb-btn" onclick={newChat} aria-label="New chat" disabled={!chat.current && !text}><Icon name="edit" size={21} stroke={2} /></button>
+      {#if !empty}
+        <button class="tb-btn" onclick={newChat} aria-label="New chat"><Icon name="edit" size={21} stroke={2} /></button>
+      {/if}
     </div>
   </div>
 
   {#if fab && !empty}
-    <button class="fab" style="bottom:calc({dockBottom} + {dockH}px + 12px)" onclick={jump} aria-label="Scroll to latest">
+    <button class="fab" style="bottom:calc(var(--tabbar-bottom) + 2px + {dockH}px + 12px); transform: translateY(calc(-1 * {dockLift}))" onclick={jump} aria-label="Scroll to latest">
       <Icon name="arrow-down" size={18} stroke={2.4} />
     </button>
   {/if}
 
   {#if hasCap && !aiOff}
-    <div class="dock" class:tabs-hidden={tabsHidden && !kb && !composerFocused} style="bottom:{dockBottom}" bind:clientHeight={dockH}>
-      {#if tabsHidden && !kb && !composerFocused}
-        <button class="tabs-btn" onclick={showTabs} aria-label="Show tabs"><Icon name="assistant" size={22} stroke={2} /></button>
+    <div class="dock" class:narrow={tabsMode === 'min'} class:dictating style="transform: translateY(calc(-1 * {dockLift}))" bind:clientHeight={dockH}>
+      {#if tabsMode === 'min'}
+        <button class="tabs-btn" onclick={showTabs} aria-label="Show tabs">
+          <Icon name="assistant-fill" size={20} />
+          <Icon name="chevron-up" size={12} stroke={2.8} />
+        </button>
       {/if}
       <div class="dock-main">
+        {#if deictic}
+          <button class="deictic" onclick={() => { haptic('light'); void attachScreen(); }}>
+            <Icon name="screen" size={15} stroke={2.2} />Attach screen
+          </button>
+        {/if}
         <Composer
           bind:this={composer}
           bind:text
@@ -716,7 +1057,7 @@
           busy={chat.busy}
           disabled={composerDisabled}
           commandMode={chat.commandMode}
-          placeholder={offline ? 'Waiting for your PC…' : undefined}
+          placeholder={offline ? `Message (sends when ${pcName} is back)` : undefined}
           {capturing}
           {demoVoice}
           onsend={sendFromComposer}
@@ -729,6 +1070,7 @@
             voiceOpen = true;
           }}
           onfocuschange={(f) => (composerFocused = f)}
+          onlisteningchange={(l) => (dictating = l)}
         />
       </div>
     </div>
@@ -737,10 +1079,54 @@
 
 <ThreadsSheet bind:open={threadsOpen} onpick={openThread} onask={askNew} />
 <MemorySheet bind:open={memoryOpen} />
+<AllowedSheet bind:open={allowedOpen} />
 <ImageViewer bind:open={viewerOpen} src={viewerSrc} name={viewerName} />
 <VoiceMode bind:open={voiceOpen} demo={voiceDemo} onclose={() => (voiceDemo = false)} />
 <ModelSheet bind:open={modelOpen} data={models} error={modelsError} selected={chat.model} {status} onselect={selectModel} onretry={() => getModels(true)} />
-<AttachSheet bind:open={attachOpen} {canScreen} {canCamera} left={4 - atts.length} onscreen={attachScreen} oncamera={attachCamera} onfiles={attachFiles} />
+<AttachSheet
+  bind:open={attachOpen}
+  {canScreen}
+  {canCamera}
+  left={4 - imgCount}
+  onscreen={attachScreen}
+  oncamera={attachCamera}
+  onfiles={attachFiles}
+  oncontext={(a) => {
+    attachOpen = false;
+    atts = [...atts, a];
+  }}
+  {lastScreen}
+  {capturing}
+/>
+
+<Sheet bind:open={renameOpen} title="Rename chat" detents={['auto']}>
+  <form class="sheet-form" onsubmit={saveRename}>
+    <input class="field" bind:value={renameText} maxlength="80" aria-label="Chat name" enterkeyhint="done" />
+    <Button variant="filled" full disabled={!renameText.trim()} onclick={() => saveRename()}>Save</Button>
+  </form>
+</Sheet>
+
+<Sheet bind:open={scheduleOpen} title="Schedule prompt" subtitle={scheduleFor?.title} detents={['auto']}>
+  <div class="sheet-form">
+    <label class="row-field">
+      <span>Time</span>
+      <input class="field time" type="time" bind:value={schedTime} required />
+    </label>
+    <Segmented
+      label="Repeat"
+      options={[
+        { value: 'daily', label: 'Every day' },
+        { value: 'weekdays', label: 'Weekdays' },
+      ]}
+      bind:value={schedDays}
+    />
+    <p class="foot-note"><Icon name="automation" size={14} />Runs as an automation on {pcName}. You’ll get a notification each time it runs.</p>
+    <Button variant="filled" full icon="clock" loading={scheduling} disabled={!schedTime} haptic={false} onclick={saveSchedule}>{scheduleFor?.schedule ? 'Update schedule' : 'Schedule'}</Button>
+    {#if scheduleFor?.schedule}
+      <Button variant="plain" full onclick={removeSchedule}>Turn off schedule</Button>
+    {/if}
+  </div>
+</Sheet>
 
 <style>
   .root {
@@ -764,7 +1150,7 @@
     padding-top: 12vh;
   }
 
-  /* ----- top bar (overlays Page's nav, which supplies the blurred material when scrolled) ----- */
+  /* ----- top bar (overlays Page's compact nav, which supplies the shared blurred material + hairline when scrolled) ----- */
   .topbar {
     position: absolute;
     top: 0;
@@ -776,15 +1162,6 @@
     align-items: center;
     height: calc(var(--safe-top) + var(--nav-h));
     padding: var(--safe-top) calc(var(--margin-r) - 10px) 0 calc(var(--margin) - 10px);
-    pointer-events: none;
-  }
-  /* its own backing: page colour fading out over 24px, so scrolled replies never sit crisply behind the controls */
-  .topbar::before {
-    content: '';
-    position: absolute;
-    inset: 0 0 -24px;
-    z-index: -1;
-    background: linear-gradient(to bottom, var(--bg) 0, var(--bg) calc(100% - 24px), color-mix(in oklab, var(--bg) 0%, transparent));
     pointer-events: none;
   }
   .topbar > * {
@@ -807,12 +1184,10 @@
     border-radius: var(--r-pill);
     color: var(--label);
     transition: opacity var(--dur-fast) var(--ease-out);
+    animation: ao-fade-in var(--dur-ui) var(--ease-out);
   }
   .tb-btn:active {
     opacity: 0.45;
-  }
-  .tb-btn:disabled {
-    color: var(--label-3);
   }
   .tb-dot {
     position: absolute;
@@ -852,6 +1227,16 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+    animation: ao-fade-in var(--dur-ui) var(--ease-out);
+  }
+  /* models still loading and nothing remembered yet: a quiet placeholder, never a generic label */
+  .pill-shimmer {
+    width: 92px;
+    height: 14px;
+    border-radius: 7px;
+    background: linear-gradient(90deg, var(--fill-3) 25%, var(--fill-2) 50%, var(--fill-3) 75%);
+    background-size: 200% 100%;
+    animation: ao-shimmer 1.4s ease-in-out infinite;
   }
   .pill-cmd {
     display: grid;
@@ -888,52 +1273,27 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: safe center;
     text-align: center;
     min-height: calc(100dvh - var(--safe-top) - var(--nav-h) - var(--tabbar-space) - var(--dock) - 8px);
-    padding: 8px 0 12px;
+    padding: 0 0 12px;
   }
-  /* the mark: a slowly turning accent gradient that breathes while idle and spins while working */
+  /* the mark: a flat tinted sparkle that scales in once (no gradients, nothing looping) */
   .mark {
-    position: relative;
     display: grid;
     place-items: center;
-    width: 44px;
-    height: 44px;
-    border-radius: 14px;
-    overflow: hidden;
-    color: #fff;
-    margin-bottom: 12px;
-    box-shadow: 0 6px 18px -8px var(--accent);
-    animation:
-      ao-rise-in var(--dur-spring-bouncy) var(--spring-bouncy) both,
-      mark-breathe 4.8s ease-in-out 600ms infinite;
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    margin-bottom: 8px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    animation: mark-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
   }
-  .mark :global(svg) {
-    position: relative;
-    filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.18));
-  }
-  .mark-glow {
-    position: absolute;
-    inset: -40%;
-    background: conic-gradient(from 0deg, var(--accent), var(--cool), oklch(0.78 0.13 calc(var(--hue) - 70)), var(--accent));
-    animation: mark-spin 14s linear infinite;
-  }
-  .mark.thinking .mark-glow {
-    animation-duration: 1.4s;
-  }
-  @keyframes mark-spin {
-    to {
-      transform: rotate(1turn);
-    }
-  }
-  @keyframes mark-breathe {
-    0%,
-    100% {
-      transform: scale(1);
-    }
-    50% {
-      transform: scale(1.06);
+  @keyframes mark-in {
+    from {
+      transform: scale(0.6);
+      opacity: 0;
     }
   }
   .hello {
@@ -944,22 +1304,33 @@
     animation: ao-rise-in var(--dur-ui) var(--ease-out) 40ms both;
   }
   .sub {
-    margin-top: 4px;
+    margin-top: 3px;
     color: var(--label-2);
     font-size: var(--fs-body);
     animation: ao-rise-in var(--dur-ui) var(--ease-out) 80ms both;
   }
+  /* status chips: one row that scrolls sideways, fading at the edges */
   .chips {
     display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
+    flex-wrap: nowrap;
+    justify-content: safe center;
     gap: 6px;
-    margin: 14px 0 2px;
-    max-width: 520px;
+    align-self: stretch;
+    margin: 8px calc(-1 * var(--margin-r)) 0 calc(-1 * var(--margin));
+    padding: 7px var(--margin-r) 7px var(--margin);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--margin), #000 calc(100% - var(--margin-r)), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 var(--margin), #000 calc(100% - var(--margin-r)), transparent);
     animation: ao-fade-in var(--dur-ui) var(--ease-out) 120ms both;
   }
-  .chip {
+  .chips::-webkit-scrollbar {
+    display: none;
+  }
+  .chips :global(.as-chip) {
     position: relative;
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -971,66 +1342,109 @@
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     font-variant-numeric: tabular-nums;
-    transition: transform var(--dur-fast) var(--ease-out);
+    white-space: nowrap;
   }
   /* 44pt hit area around the 30pt chip */
-  .chip::before {
+  .chips :global(.as-chip::before) {
     content: '';
     position: absolute;
-    inset: -7px 0;
+    inset: -7px -3px;
   }
-  .chip:active {
-    transform: scale(0.95);
-  }
-  .chip :global(svg) {
+  .chips :global(.as-chip svg) {
     color: var(--label-3);
   }
-  .chip.good :global(svg) {
+  .chips :global(.as-chip.good svg) {
     color: var(--good);
   }
-  .chip.warn :global(svg) {
+  .chips :global(.as-chip.warn svg) {
     color: var(--warn);
   }
-  .chip.bad :global(svg) {
+  .chips :global(.as-chip.bad svg) {
     color: var(--bad);
   }
-  .chip.bad {
+  .chips :global(.as-chip.bad) {
     color: var(--bad);
     background: var(--bad-bg);
   }
-  .tiles {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-    width: 100%;
-    margin-top: 16px;
-  }
-  @media (min-width: 640px) {
-    .tiles {
-      grid-template-columns: 1fr 1fr 1fr;
-    }
-  }
-  .tiles :global(.tile) {
+
+  /* ----- tiles (global: ContextMenu lifts a copy of the tile into a portal) ----- */
+  :global(.as-tile) {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 4px;
-    min-height: 100px;
-    padding: 14px;
+    gap: 2px;
+    width: 100%;
+    height: 100%;
+    min-height: 88px;
+    padding: 12px 14px;
     border-radius: var(--r-card);
     background: var(--surface);
     text-align: left;
-    animation: ao-rise-in var(--dur-ui) var(--ease-out) both;
   }
-  /* proactive insight: spans the row, tinted by severity, with the watcher's one-line explanation */
-  .tiles :global(.tile.insight) {
-    grid-column: 1 / -1;
+  :global(.as-tile .t-ic) {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    margin-bottom: 3px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex: none;
+  }
+  :global(.as-tile .t-ic.good) {
+    background: var(--good-bg);
+    color: var(--good);
+  }
+  :global(.as-tile .t-ic.warn) {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  :global(.as-tile .t-ic.bad) {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  :global(.as-tile .t-ic.cool) {
+    background: var(--fill-3);
+    color: var(--cool);
+  }
+  :global(.as-tile .t-pin) {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    color: var(--label-3);
+  }
+  :global(.as-tile .t-title) {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    line-height: 1.25;
+    color: var(--label);
+  }
+  :global(.as-tile .t-hint) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    line-height: 1.3;
+  }
+  :global(.as-tile .t-hint.act svg) {
+    color: var(--accent);
+  }
+
+  /* proactive insight: full width, tinted by severity, three lines max with a one-tap fix */
+  .insight {
+    align-self: stretch;
+    width: auto;
+    height: auto;
     min-height: 0;
-    gap: 3px;
+    margin-top: 6px;
     background: color-mix(in oklab, var(--warn) 9%, var(--surface));
     box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--warn) 28%, transparent);
+    animation: ao-rise-in var(--dur-spring) var(--spring-smooth) 140ms both;
   }
-  .tiles :global(.tile.insight.bad) {
+  .insight.bad {
     background: color-mix(in oklab, var(--bad) 9%, var(--surface));
     box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--bad) 28%, transparent);
   }
@@ -1039,9 +1453,16 @@
     align-items: center;
     gap: 10px;
     width: 100%;
+    margin-bottom: 4px;
   }
   .in-head .t-ic {
-    margin-bottom: 4px;
+    margin-bottom: 0;
+  }
+  .in-ttl {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
   }
   .in-eyebrow {
     display: inline-flex;
@@ -1055,102 +1476,143 @@
     color: var(--accent);
   }
   .in-body {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
     font-size: var(--fs-footnote);
     line-height: 1.35;
     color: var(--label-2);
   }
-  .in-cta {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    margin-top: 4px;
+  .in-body.open {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: none;
+  }
+  .in-more {
+    position: relative;
     color: var(--accent);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
   }
-  .t-ic {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 10px;
-    margin-bottom: 6px;
-    background: var(--accent-soft);
-    color: var(--accent);
+  .in-more::before {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
   }
-  .t-ic.good {
-    background: var(--good-bg);
-    color: var(--good);
-  }
-  .t-ic.warn {
-    background: var(--warn-bg);
-    color: var(--warn);
-  }
-  .t-ic.bad {
-    background: var(--bad-bg);
-    color: var(--bad);
-  }
-  .t-ic.cool {
-    background: var(--fill-3);
-    color: var(--cool);
-  }
-  .t-title {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    line-height: 1.25;
-    color: var(--label);
-  }
-  .t-hint {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-caption1);
-    color: var(--label-2);
-    line-height: 1.3;
-  }
-  .t-hint.act :global(svg) {
-    color: var(--accent);
-  }
-  .foot {
+  .in-acts {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: center;
-    gap: 6px 12px;
-    margin-top: 14px;
+    gap: 6px 14px;
+    width: 100%;
+    margin-top: 6px;
   }
-  .foot p {
+  .in-confirm {
+    flex: 1 1 100%;
+    color: var(--label);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-medium, 500);
+    animation: ao-fade-in var(--dur-ui) var(--ease-out);
+  }
+  .in-row {
     display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--label-3);
-    font-size: var(--fs-caption1);
-    text-align: left;
+    gap: 8px;
   }
-  .foot :global(svg) {
-    flex: none;
-  }
-  .more {
-    position: relative;
+  .in-done {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 30px;
-    padding: 0 12px;
-    border-radius: var(--r-pill);
-    background: var(--accent-soft);
+    color: var(--good);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    animation: ao-fade-in var(--dur-ui) var(--ease-out);
+  }
+  .in-cta {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
     color: var(--accent);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
-    transition: transform var(--dur-fast) var(--ease-out);
   }
-  .more::before {
+  .in-cta::before {
     content: '';
     position: absolute;
-    inset: -7px 0;
+    inset: -12px -8px;
   }
-  .more:active {
-    transform: scale(0.95);
+  .in-cta:disabled {
+    opacity: 0.4;
+  }
+
+  .tiles-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    align-self: stretch;
+    margin: 12px 2px 6px;
+  }
+  .tiles-head h3 {
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .shuffle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .shuffle::before {
+    content: '';
+    position: absolute;
+    inset: -13px -10px;
+  }
+  .shuffle:active {
+    opacity: 0.45;
+  }
+  .shuffle:disabled {
+    opacity: 0.4;
+  }
+  .tiles {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    width: 100%;
+    transition: opacity 150ms var(--ease-out);
+  }
+  @media (min-width: 640px) {
+    .tiles {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+  }
+  /* entrance stagger: first mount only (Shuffle crossfades the grid instead) */
+  .tiles.intro > :global(.cm-host) {
+    animation: ao-rise-in var(--dur-spring) var(--spring-smooth) both;
+  }
+  .tiles.intro > :global(.cm-host:nth-child(2)) {
+    animation-delay: 40ms;
+  }
+  .tiles.intro > :global(.cm-host:nth-child(3)) {
+    animation-delay: 80ms;
+  }
+  .tiles.intro > :global(.cm-host:nth-child(4)) {
+    animation-delay: 120ms;
+  }
+  .tiles.intro > :global(.cm-host:nth-child(5)) {
+    animation-delay: 160ms;
+  }
+  .tiles.intro > :global(.cm-host:nth-child(n + 6)) {
+    animation-delay: 200ms;
+  }
+  .tiles.fading {
+    opacity: 0;
   }
 
   /* ----- conversation ----- */
@@ -1171,46 +1633,101 @@
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
   }
+  /* typed while the PC was away: waits here, sent on reconnect */
+  .queued {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    animation: ao-rise-in var(--dur-spring) var(--spring-smooth) both;
+  }
+  .q-bubble {
+    max-width: min(82vw, 560px);
+    padding: 10px 15px;
+    border-radius: 21px 21px 7px 21px;
+    background: var(--fill-2);
+    color: var(--label);
+    font-size: var(--fs-body);
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    opacity: 0.6;
+  }
+  .q-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--label-3);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  .q-cancel {
+    position: relative;
+    margin-left: 6px;
+    color: var(--accent);
+    font-weight: var(--w-semibold);
+  }
+  .q-cancel::before {
+    content: '';
+    position: absolute;
+    inset: -14px -8px;
+  }
 
   /* ----- composer dock ----- */
+  /* parked at the bottom and lifted with a transform (above the tab bar or the keyboard): GPU-only motion */
   .dock {
     position: absolute;
     left: 0;
     right: 0;
+    bottom: calc(var(--tabbar-bottom) + 2px);
     z-index: calc(var(--z-tabbar) - 1);
     max-width: calc(760px + var(--margin) + var(--margin-r));
     margin: 0 auto;
     padding: 0 var(--margin-r) 0 var(--margin);
-    transition: bottom var(--dur-ui) var(--ease-out);
     display: flex;
     align-items: flex-end;
     gap: 8px;
+    transition: transform var(--dur-spring) var(--spring-smooth);
+    will-change: transform;
   }
   .dock-main {
     flex: 1;
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    container: dock / inline-size;
   }
-  /* scrim: replies fade out behind the composer (and the tab bar) instead of showing through */
+  .dock-main > :global(*:last-child) {
+    align-self: stretch;
+  }
+  /* scrim: replies fade out behind the composer (and the dictation panel) instead of showing through */
   .dock::before {
     content: '';
     position: absolute;
     left: calc(50% - 50vw);
     right: calc(50% - 50vw);
-    top: -32px;
+    top: -36px;
     bottom: -240px;
     z-index: -1;
-    background: linear-gradient(to bottom, color-mix(in oklab, var(--bg) 0%, transparent), color-mix(in oklab, var(--bg) 90%, transparent) 32px);
+    background: linear-gradient(to bottom, color-mix(in oklab, var(--bg) 0%, transparent), color-mix(in oklab, var(--bg) 92%, transparent) 30px, var(--bg) 52px);
     pointer-events: none;
   }
-  /* minimized tab bar (iOS 26): a round button beside the composer brings the tabs back */
+  .dock.dictating::before {
+    top: -56px;
+  }
+  /* minimized tab bar (iOS 26): a glass capsule with the current tab's icon brings the tabs back */
   .tabs-btn {
     flex: none;
-    display: grid;
-    place-items: center;
-    width: 48px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    width: 60px;
     height: 48px;
     margin-bottom: 2px;
-    border-radius: 50%;
+    border-radius: var(--r-pill);
     background: var(--material-thick);
     -webkit-backdrop-filter: blur(20px) saturate(1.8);
     backdrop-filter: blur(20px) saturate(1.8);
@@ -1218,11 +1735,38 @@
       var(--shadow-float),
       inset 0 0 0 0.5px var(--hairline);
     color: var(--accent);
-    animation: ao-rise-in var(--dur-ui) var(--spring-bouncy) both;
+    animation: ao-rise-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
     transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .tabs-btn :global(svg:last-child) {
+    color: var(--label-3);
   }
   .tabs-btn:active {
     transform: scale(0.92);
+  }
+  /* "what's this error?" → the screen, one tap away */
+  .deictic {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    margin-left: 4px;
+    padding: 0 13px;
+    border-radius: var(--r-pill);
+    background: var(--material-thick);
+    -webkit-backdrop-filter: blur(20px) saturate(1.8);
+    backdrop-filter: blur(20px) saturate(1.8);
+    box-shadow:
+      var(--shadow-float),
+      inset 0 0 0 0.5px var(--hairline);
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    animation: ao-rise-in var(--dur-spring) var(--spring-smooth) both;
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .deictic:active {
+    transform: scale(0.95);
   }
   .fab {
     position: absolute;
@@ -1240,13 +1784,53 @@
     backdrop-filter: blur(20px) saturate(1.8);
     box-shadow: var(--shadow-float);
     border: 0.5px solid var(--separator);
-    animation: ao-rise-in var(--dur-ui) var(--spring-bouncy) both;
-  }
-  .fab:active {
-    transform: scale(0.92);
+    animation: ao-fade-in var(--dur-ui) var(--ease-out) both;
+    transition: transform var(--dur-spring) var(--spring-smooth);
   }
 
-  /* Tab bar out of the way while typing / reading a chat (page-scoped until TabBar grows a hide API) */
+  /* ----- sheets ----- */
+  .sheet-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 4px 0 8px;
+  }
+  .field {
+    width: 100%;
+    height: 48px;
+    padding: 0 14px;
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    color: var(--label);
+    font-size: var(--fs-body);
+  }
+  .row-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .field.time {
+    width: auto;
+    min-width: 132px;
+    font-variant-numeric: tabular-nums;
+  }
+  .foot-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+  }
+  .foot-note :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+
+  /* Tab bar out of the way while typing / dictating / reading a chat (page-scoped until TabBar grows a hide API) */
   :global(html[data-ao-tabs] .tabbar) {
     transition:
       transform var(--dur-spring-snappy) var(--spring-snappy),
@@ -1259,19 +1843,30 @@
   }
 
   :global([data-motion='reduce']) .hero *,
+  :global([data-motion='reduce']) .hero :global(.cm-host),
   :global([data-motion='reduce']) .fab,
   :global([data-motion='reduce']) .tabs-btn,
+  :global([data-motion='reduce']) .deictic,
+  :global([data-motion='reduce']) .queued,
   :global([data-motion='reduce']) .banner {
     animation: none !important;
   }
   :global([data-motion='reduce']) .dock,
+  :global([data-motion='reduce']) .fab,
+  :global([data-motion='reduce']) .tiles,
   :global(html[data-motion='reduce'][data-ao-tabs] .tabbar) {
     transition: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .mark,
-    .mark-glow {
+    .insight,
+    .tiles.intro > :global(.cm-host),
+    .tabs-btn,
+    .deictic {
       animation: none !important;
+    }
+    .dock {
+      transition: none;
     }
   }
 </style>

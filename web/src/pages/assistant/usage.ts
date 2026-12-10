@@ -312,3 +312,120 @@ export function approx(h: number): string {
 /** A share of a daily pool: "<1%", "4%", "45%". */
 export const poolPct = (perDay: number, capacity: number | null | undefined) => (capacity ? (perDay / capacity) * 100 : null);
 export const fmtPoolPct = (pct: number | null) => (pct == null ? '' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`);
+
+// ------------------------------------------------------------------------------------------ formatting
+
+/** Thin space between a number and its unit ("3.1 s", "727 ms"). */
+export const THIN = '\u2009';
+
+/** THE duration formatter for AI Usage, Advanced, the request sheet and charts: "727 ms" / "3.1 s" / "14 s". */
+export function fmtMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return '–';
+  if (ms < 1000) return `${Math.round(ms)}${THIN}ms`;
+  const s = ms / 1000;
+  return `${s.toFixed(s < 9.95 ? 1 : 0)}${THIN}s`;
+}
+
+/** Requests per day: "12", "3", "1.1", "<1". */
+export const fmtPerDay = (n: number) => (n >= 10 ? `${Math.round(n)}` : n >= 1 ? n.toFixed(n < 3 ? 1 : 0).replace(/\.0$/, '') : n > 0 ? '<1' : '0');
+
+/** "Gemini Pro, Gemini Flash or Claude & GPT" */
+export function listOr(items: string[]): string {
+  if (items.length < 2) return items[0] ?? '';
+  try {
+    return new Intl.ListFormat('en', { type: 'disjunction' }).format(items);
+  } catch {
+    return `${items.slice(0, -1).join(', ')} or ${items[items.length - 1]}`;
+  }
+}
+
+/** Time until a future ms without the "in": "3h 11m", "2d 5h", "12m"; null when it's over 6 days away. */
+export function durUntil(ms: number | null | undefined, now = Date.now()): string | null {
+  if (!ms) return null;
+  const t = until(ms, now);
+  return t.startsWith('in ') ? t.slice(3) : null;
+}
+
+/** hours → "1h 10m" / "45m" / "2d 4h" (rounded to 5 min, no tilde) */
+export const hoursText = (h: number) => approx(h).replace(/^~/, '');
+
+/**
+ * "Nice" axis maximum with fine steps (1, 2, 2.5, 3, 4, 5, 6, 8, 10 × 10ⁿ), so a 7-request peak gets an
+ * 8 axis, not 10. Never below `min`.
+ */
+export function niceCeil(v: number, min = 2): number {
+  if (!(v > min)) return min;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const n = v / p;
+  const step = [1, 2, 2.5, 3, 4, 5, 6, 8, 10].find((s) => n <= s + 1e-9) ?? 10;
+  return Math.round(step * p * 1000) / 1000;
+}
+
+// ------------------------------------------------------------------------------------------ spend estimate
+
+/**
+ * ESTIMATES ONLY. agy quota is part of a subscription, so nothing here is billed. To make usage
+ * tangible we price the same tokens at the public pay-as-you-go list prices of comparable models
+ * (USD per 1M tokens, input / output). Update when providers change prices.
+ */
+export const PRICES: { match: RegExp; label: string; input: number; output: number }[] = [
+  { match: /flash/i, label: 'Gemini Flash', input: 0.3, output: 2.5 },
+  { match: /^gemini/i, label: 'Gemini Pro', input: 1.25, output: 10 },
+  { match: /opus/i, label: 'Claude Opus', input: 5, output: 25 },
+  { match: /claude|sonnet/i, label: 'Claude Sonnet', input: 3, output: 15 },
+  { match: /gpt-oss/i, label: 'GPT-OSS', input: 0.15, output: 0.6 },
+  { match: /gpt|codex/i, label: 'GPT', input: 1.25, output: 10 },
+];
+export const PRICE_NOTE = 'Estimated at public API list prices. Your agy quota isn’t billed per request.';
+
+/** Estimated API-equivalent cost of some tokens on a model (USD). */
+export function estCost(model: string, input: number, output: number): number {
+  const p = PRICES.find((x) => x.match.test(model));
+  return p ? (input * p.input + output * p.output) / 1e6 : 0;
+}
+/** Estimated cost of buckets that carry per-model token counts; null when none do. */
+export function estCostOf(buckets: HistBucket[]): number | null {
+  let any = false;
+  let usd = 0;
+  for (const b of buckets)
+    for (const [m, t] of Object.entries(b.models ?? {})) {
+      any = true;
+      usd += estCost(m, t.input_tokens, t.output_tokens);
+    }
+  return any ? usd : null;
+}
+/** "$0.42", "$12.10", "<$0.01" */
+export const fmtUsd = (n: number) => (n <= 0 ? '$0.00' : n < 0.01 ? '<$0.01' : n < 1000 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString()}`);
+
+// ------------------------------------------------------------------------------------------ background AI budget
+
+export type Budget = 'low' | 'balanced' | 'max';
+/**
+ * One budget control for all background AI, mapped onto the real /ai/settings fields:
+ * `briefing_interval_min`, `anomaly_max_per_hour`, and (backend gap) `pause_background_below_pct`
+ * for the auto-throttle (each level pauses at its own threshold).
+ */
+export const BUDGETS: Record<Budget, { label: string; briefing_interval_min: number; anomaly_max_per_hour: number; pause_below_pct: number; blurb: string }> = {
+  low: { label: 'Low', briefing_interval_min: 120, anomaly_max_per_hour: 1, pause_below_pct: 30, blurb: 'Briefing every 2 hours, at most 1 anomaly check an hour.' },
+  balanced: { label: 'Balanced', briefing_interval_min: 60, anomaly_max_per_hour: 3, pause_below_pct: 20, blurb: 'Hourly briefing, up to 3 anomaly checks an hour.' },
+  max: { label: 'Max', briefing_interval_min: 30, anomaly_max_per_hour: 6, pause_below_pct: 10, blurb: 'Briefing every 30 minutes, up to 6 anomaly checks an hour.' },
+};
+export const BUDGET_KEYS: Budget[] = ['low', 'balanced', 'max'];
+
+/** Which level the current settings are closest to. */
+export function budgetOf(c: { briefing_interval_min: number; anomaly_max_per_hour: number; anomalies_enabled: boolean } | null | undefined): Budget {
+  if (!c) return 'balanced';
+  if (c.briefing_interval_min > 0) return c.briefing_interval_min >= 120 ? 'low' : c.briefing_interval_min >= 60 ? 'balanced' : 'max';
+  return c.anomaly_max_per_hour <= 1 ? 'low' : c.anomaly_max_per_hour <= 3 ? 'balanced' : 'max';
+}
+
+/**
+ * Estimated background requests a day at a level: briefings (only while a client is connected, so
+ * this is the ceiling) + the morning one, and anomaly explanations at the typical rate, capped.
+ */
+export function budgetPerDay(level: Budget, o: { briefing: boolean; morning: boolean; anomalies: boolean; anomTypical: number }) {
+  const b = BUDGETS[level];
+  const briefing = o.briefing ? Math.round(1440 / b.briefing_interval_min) + (o.morning ? 1 : 0) : 0;
+  const anomalies = o.anomalies ? Math.min(b.anomaly_max_per_hour * 24, Math.max(1, o.anomTypical)) : 0;
+  return { briefing, anomalies, total: briefing + anomalies };
+}

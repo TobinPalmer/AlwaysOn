@@ -10,8 +10,13 @@
 //   SpeechStream  — read a reply *while it streams*: push the full text so far, complete sentences are
 //                   spoken as soon as they exist, end() flushes the tail. Used by Voice mode and by the
 //                   store's "Read replies aloud".
+//   voicePrefs    — the chosen voice (a phone voice, a PC voice via POST /speak, or Automatic) and the
+//                   speaking rate, persisted in localStorage. Automatic uses the best phone voice unless
+//                   the only ones installed sound robotic, then the PC's voice when it has TTS.
 
 import { plainText } from './md';
+import { api } from '$lib/core/api';
+import { caps } from '$lib/core/session.svelte';
 
 type Rec = {
   lang: string;
@@ -292,20 +297,126 @@ export class Dictation {
 
 // ---------------------------------------------------------------- speech synthesis
 
+// ---------------------------------------------------------------- voice prefs
+
+/** 'auto' = best phone voice, or the PC's voice when the phone only has robotic ones */
+export type VoiceEngine = 'auto' | 'phone' | 'pc';
+export interface VoicePrefs {
+  engine: VoiceEngine;
+  /** voiceURI of the chosen phone voice (engine 'phone') */
+  voice: string | null;
+  /** name of the chosen PC voice from GET /tts/voices (engine 'pc'; null = the PC's default) */
+  pcVoice: string | null;
+  /** speaking rate, 1 = normal (0.8 … 1.5) */
+  rate: number;
+}
+const PREFS_KEY = 'ao.assistant.voice';
+const DEFAULTS: VoicePrefs = { engine: 'auto', voice: null, pcVoice: null, rate: 1 };
+
+function loadPrefs(): VoicePrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        engine: raw.engine === 'phone' || raw.engine === 'pc' ? raw.engine : 'auto',
+        voice: typeof raw.voice === 'string' ? raw.voice : null,
+        pcVoice: typeof raw.pcVoice === 'string' ? raw.pcVoice : null,
+        rate: typeof raw.rate === 'number' ? Math.min(1.5, Math.max(0.8, raw.rate)) : 1,
+      };
+    }
+  } catch {
+    /* private mode / bad JSON */
+  }
+  return { ...DEFAULTS };
+}
+
+/** Current voice settings (read anywhere; change with `setVoicePrefs`). */
+export const voicePrefs: VoicePrefs = typeof localStorage === 'undefined' ? { ...DEFAULTS } : loadPrefs();
+
+export function setVoicePrefs(p: Partial<VoicePrefs>) {
+  Object.assign(voicePrefs, p);
+  voice = undefined;
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(voicePrefs));
+  } catch {
+    /* private mode */
+  }
+}
+
+/** How a phone voice will sound: neural/premium voices are 'natural'; eSpeak and novelty voices 'robotic'. */
+export type VoiceQuality = 'natural' | 'standard' | 'robotic';
+const NOVELTY = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|jester|organ|pipe organ|superstar|trinoids|whisper|wobble|zarvox|ralph|fred|junior|kathy|princess|bruce|agnes|vicki|victoria)\b/i;
+export function voiceQuality(v: SpeechSynthesisVoice): VoiceQuality {
+  if (/espeak|festival|mbrola|pico|flite|robot/i.test(v.name) || NOVELTY.test(v.name)) return 'robotic';
+  if (/premium|enhanced|natural|neural|siri|online|google|wavenet/i.test(v.name)) return 'natural';
+  return 'standard';
+}
+
+const langScore = (v: SpeechSynthesisVoice) => {
+  const lang = (typeof navigator !== 'undefined' ? navigator.language : 'en-US').toLowerCase();
+  const l = v.lang.toLowerCase().replace('_', '-');
+  return l === lang ? 8 : l.startsWith(lang.split('-')[0]) ? 4 : 0;
+};
+const voiceScore = (v: SpeechSynthesisVoice) =>
+  langScore(v) + { natural: 3, standard: 0, robotic: -6 }[voiceQuality(v)] + (/samantha|ava|zoe|aria|jenny|google us english/i.test(v.name) ? 2 : 0) + (v.localService ? 1 : 0);
+
+/** Phone voices in the user's language (falling back to all), best first; novelty voices left out. */
+export function phoneVoices(): SpeechSynthesisVoice[] {
+  if (!canSpeak()) return [];
+  const all = speechSynthesis.getVoices().filter((v) => !NOVELTY.test(v.name));
+  const mine = all.filter((v) => langScore(v) > 0);
+  return [...(mine.length ? mine : all)].sort((a, b) => voiceScore(b) - voiceScore(a));
+}
+
+/** Voices load asynchronously on most browsers: call back when the list changes. */
+export function onVoicesChanged(cb: () => void): () => void {
+  if (!canSpeak()) return () => {};
+  speechSynthesis.addEventListener('voiceschanged', cb);
+  return () => speechSynthesis.removeEventListener('voiceschanged', cb);
+}
+
+/** Where speech actually comes out right now. */
+export function speechEngine(): 'phone' | 'pc' {
+  if (voicePrefs.engine === 'pc') return caps.has('tts') ? 'pc' : 'phone';
+  if (voicePrefs.engine === 'phone') return 'phone';
+  // automatic: a decent phone voice wins; robotic-only (or none) → the PC's voice when it can speak
+  const best = phoneVoices()[0];
+  const robotic = !canSpeak() || !best || voiceQuality(best) === 'robotic';
+  return robotic && caps.has('tts') ? 'pc' : 'phone';
+}
+
 let voice: SpeechSynthesisVoice | null | undefined;
 function pickVoice(): SpeechSynthesisVoice | null {
   if (voice) return voice;
-  const voices = speechSynthesis.getVoices();
+  const voices = phoneVoices();
   if (!voices.length) return null;
-  const lang = (navigator.language || 'en-US').toLowerCase();
-  const base = lang.split('-')[0];
-  const score = (v: SpeechSynthesisVoice) =>
-    (v.lang.toLowerCase() === lang ? 8 : v.lang.toLowerCase().startsWith(base) ? 4 : 0) +
-    (/premium|enhanced|natural|neural/i.test(v.name) ? 3 : 0) +
-    (/samantha|ava|zoe|google us english|aria|jenny/i.test(v.name) ? 2 : 0) +
-    (v.localService ? 1 : 0);
-  voice = [...voices].sort((a, b) => score(b) - score(a))[0] ?? null;
+  voice = (voicePrefs.engine === 'phone' && voicePrefs.voice ? voices.find((v) => v.voiceURI === voicePrefs.voice) : null) ?? voices[0] ?? null;
   return voice;
+}
+
+/** The phone voice speech would use now (for the settings sheet). */
+export const currentPhoneVoice = () => (canSpeak() ? pickVoice() : null);
+
+/** SAPI rate (-10..10) for a rate multiplier: about 10% per step. */
+const sapiRate = (r: number) => Math.max(-10, Math.min(10, Math.round(Math.log(r) / Math.log(1.1))));
+/** Rough time the PC takes to say something (POST /speak returns straight away). */
+const pcDuration = (text: string) => 350 + (text.split(/\s+/).length / (2.7 * voicePrefs.rate)) * 1000;
+
+/** Say a short line through the PC's speakers (POST /speak). Resolves when it has probably finished. */
+async function speakOnPc(text: string, signal?: { stopped: boolean }): Promise<void> {
+  await api.post('/speak', { text, rate: sapiRate(voicePrefs.rate), ...(voicePrefs.pcVoice ? { voice: voicePrefs.pcVoice } : {}) }, { retries: 0 }).catch(() => {});
+  await new Promise<void>((resolve) => {
+    const t0 = performance.now();
+    const ms = pcDuration(text);
+    const tick = () => (signal?.stopped || performance.now() - t0 >= ms ? resolve() : setTimeout(tick, 100));
+    tick();
+  });
+}
+
+/** Play a sample of a voice right away (settings sheet). */
+export function previewVoice(text = 'Hi! This is how I’ll sound when I answer you.') {
+  stopSpeaking();
+  void speak(text);
 }
 
 /** Markdown → something worth saying out loud (code blocks are skipped, not read). */
@@ -323,7 +434,7 @@ function utter(text: string): SpeechSynthesisUtterance {
   const u = new SpeechSynthesisUtterance(text);
   const v = pickVoice();
   if (v) u.voice = v;
-  u.rate = 1.04;
+  u.rate = 1.04 * voicePrefs.rate;
   u.pitch = 1;
   return u;
 }
@@ -349,7 +460,7 @@ export function primeSpeech() {
 
 /** Speak text; resolves when finished or interrupted. */
 export function speak(text: string, onstart?: () => void): Promise<void> {
-  if (!canSpeak() || !text.trim()) return Promise.resolve();
+  if ((!canSpeak() && speechEngine() !== 'pc') || !text.trim()) return Promise.resolve();
   stopSpeaking();
   return new Promise((resolve) => {
     const s = new SpeechStream({ onstart, onend: () => resolve() });
@@ -394,9 +505,17 @@ export class SpeechStream {
   #o: SpeechStreamOptions;
   #pulse = 0;
   #pulseAt = 0;
+  /** decided once per stream so a reply never switches voices halfway */
+  #engine: 'phone' | 'pc' = speechEngine();
+  #pcStop = { stopped: false };
 
   constructor(o: SpeechStreamOptions = {}) {
     this.#o = o;
+  }
+
+  /** speech comes out of the PC's speakers (POST /speak) rather than this phone */
+  get onPc() {
+    return this.#engine === 'pc';
   }
 
   get speaking() {
@@ -415,7 +534,7 @@ export class SpeechStream {
   }
 
   push(full: string) {
-    if (this.#done || !canSpeak()) return;
+    if (this.#done || (!canSpeak() && this.#engine !== 'pc')) return;
     // the text was rewritten (e.g. the final reply differs): carry on from the same offset
     this.#raw = full;
     if (this.#pos > full.length) this.#pos = full.length;
@@ -432,6 +551,7 @@ export class SpeechStream {
   stop() {
     if (this.#done) return;
     this.#queue = [];
+    this.#pcStop.stopped = true;
     this.#finish(true);
     if (canSpeak()) speechSynthesis.cancel();
   }
@@ -471,6 +591,24 @@ export class SpeechStream {
     active = this;
     this.#playing = true;
     this.cursor = item.end;
+    if (this.#engine === 'pc') {
+      // the PC speaks it; fake word pulses for the orb while it (probably) talks
+      if (!this.#started) {
+        this.#started = true;
+        this.#o.onstart?.();
+      }
+      const pulse = setInterval(() => {
+        this.#pulse = 0.6 + Math.random() * 0.4;
+        this.#pulseAt = performance.now();
+      }, 280);
+      void speakOnPc(item.text, this.#pcStop).then(() => {
+        clearInterval(pulse);
+        if (this.#done) return;
+        this.#playing = false;
+        this.#next();
+      });
+      return;
+    }
     const u = utter(item.text);
     holding.add(u);
     u.onstart = () => {

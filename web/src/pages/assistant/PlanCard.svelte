@@ -114,7 +114,7 @@
             {:else if p.status === 'rejected' || (started && p.status === 'proposed')}
               Skipped
             {:else if p.status === 'executed'}
-              <span class="good">Done</span>{#if p.done_ms}<span class="when"> · {doneAt(p.done_ms)}</span>{/if}
+              <span class="good">Done</span>{#if p.delta}<span class="pdelta"> · {p.delta.label} {p.delta.from} → <b>{p.delta.to}{p.delta.unit && p.delta.unit !== '%' && p.delta.unit !== '°C' ? ' ' : ''}{p.delta.unit ?? ''}</b></span>{:else if p.job}<span class="when"> · {p.job.done ? 'Finished on your PC' : 'Continues on your PC'}</span>{:else if p.done_ms}<span class="when"> · {doneAt(p.done_ms)}</span>{/if}
             {:else}
               {#if p.dangerous}<span class="warn"><Icon name="shield" size={11} stroke={2.4} />Needs a hold · </span>{/if}{p.effect ?? p.reason}
             {/if}
@@ -208,6 +208,14 @@
   }
   .when {
     color: var(--label-3);
+  }
+  .pdelta {
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .pdelta b {
+    color: var(--good);
+    font-weight: var(--w-semibold);
   }
   .steps {
     list-style: none;

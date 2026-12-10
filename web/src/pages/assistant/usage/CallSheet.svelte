@@ -12,8 +12,9 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import { ago } from '$lib/core/format';
   import type { AiRecentCall } from '$lib/types/ai';
-  import { secs, tok } from '../models';
-  import { feature, isBackground, poolLabel, poolOfModel } from '../usage';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import { tok } from '../models';
+  import { estCost, feature, fmtMs, fmtUsd, isBackground, poolLabel, poolOfModel } from '../usage';
 
   type Call = AiRecentCall & { summary?: string };
   interface Props {
@@ -52,9 +53,9 @@
       <div class="card">
         <div class="timehead">
           <span class="tl">{call.ok ? 'Reply time' : 'Gave up after'}</span>
-          <span class="tv metric">{secs(call.latency_ms)}</span>
+          <span class="tv metric"><NumberRoll value={call.latency_ms} format={fmtMs} /></span>
         </div>
-        <div class="tbar" class:err={!call.ok} role="img" aria-label={firstShare != null ? `First word after ${secs(call.first_delta_ms)}, finished after ${secs(call.latency_ms)}` : `${secs(call.latency_ms)} total`}>
+        <div class="tbar" class:err={!call.ok} role="img" aria-label={firstShare != null ? `First word after ${fmtMs(call.first_delta_ms)}, finished after ${fmtMs(call.latency_ms)}` : `${fmtMs(call.latency_ms)} total`}>
           {#if firstShare != null}
             <span class="first" style="transform:scaleX({firstShare})"></span>
             <span class="tick" style="left:{firstShare * 100}%"></span>
@@ -62,8 +63,8 @@
         </div>
         <div class="tlegend num">
           {#if firstShare != null}
-            <span><i class="k first"></i>First word {secs(call.first_delta_ms)}</span>
-            <span><i class="k rest"></i>Writing {secs(call.latency_ms - (call.first_delta_ms ?? 0))}</span>
+            <span><i class="k first"></i>First word {fmtMs(call.first_delta_ms)}</span>
+            <span><i class="k rest"></i>Writing {fmtMs(call.latency_ms - (call.first_delta_ms ?? 0))}</span>
           {:else if call.ok}
             <span>No streamed reply (commands answer all at once)</span>
           {:else}
@@ -71,7 +72,7 @@
           {/if}
         </div>
         {#if !call.warm && call.ok}
-          <p class="note">About {secs(Math.min(call.latency_ms, COLD_MS))} of this went to starting a new session. Turn on Instant replies to keep one ready.</p>
+          <p class="note">About {fmtMs(Math.min(call.latency_ms, COLD_MS))} of this went to starting a new session. Turn on Instant replies to keep one ready.</p>
         {/if}
       </div>
 
@@ -89,6 +90,9 @@
         <ListRow title="Quota pool" value={poolLabel(poolOfModel(call.model))} icon="gauge" iconTint="neutral" haptic={false} />
         <ListRow title="Tokens in" value={tok(call.input_tokens)} icon="arrow-down" iconTint="cool" haptic={false} />
         <ListRow title="Tokens out" value={call.ok ? tok(call.output_tokens) : '–'} icon="arrow-up" iconTint="good" haptic={false} />
+        {#if call.input_tokens || call.output_tokens}
+          <ListRow title="Est. API cost" subtitle="At public list prices, not billed" value={fmtUsd(estCost(call.model, call.input_tokens, call.output_tokens))} icon="dollar" iconTint="neutral" haptic={false} />
+        {/if}
       </ListGroup>
     </div>
   {/if}

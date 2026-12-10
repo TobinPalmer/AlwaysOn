@@ -10,7 +10,8 @@
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import ContextMenu from '$lib/ui/ContextMenu.svelte';
+  import BubbleMenu from './BubbleMenu.svelte';
+  import ReplyWidget from './ReplyWidget.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
@@ -49,6 +50,46 @@
   const version = $derived(chat.variantIndex(m));
   let details = $state(false);
 
+  // The top bar already names the current model, so the action row only does when this reply came
+  // from a different one (an older reply, a per-chat override, Auto picking Pro…). Command is always
+  // labelled. The model always stays in the details sheet.
+  const showModel = $derived(m.mode === 'command' || (!!m.model && modelName(m.model) !== modelName(undefined)));
+  const hasDetails = $derived(!!(m.stats || m.routeReason || m.model));
+  let usedOpen = $state(false);
+
+  function regen() {
+    haptic('light');
+    void chat.regenerate(m.id);
+  }
+  async function forget(id: string) {
+    haptic('light');
+    try {
+      await chat.forgetMemory(m, id);
+      toast.success('Forgotten', { duration: 1600 });
+    } catch {
+      toast.error('Couldn’t forget that — try again');
+    }
+  }
+
+  // follow-up chips: fade the leading edge only once scrolled, the trailing edge until the end
+  let fuStart = $state(false);
+  let fuEnd = $state(true);
+  function fuScroll(e: Event) {
+    const el = e.currentTarget as HTMLElement;
+    fuStart = el.scrollLeft > 4;
+    fuEnd = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+  }
+  function fuMeasure(el: HTMLElement) {
+    const update = () => {
+      fuStart = el.scrollLeft > 4;
+      fuEnd = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return { destroy: () => ro.disconnect() };
+  }
+
   async function copyText(text: string, label = 'Copied') {
     try {
       await navigator.clipboard.writeText(text);
@@ -60,6 +101,7 @@
   }
 
   async function share() {
+    haptic('light');
     const text = plainText(m.text);
     if (navigator.share) {
       try {
@@ -250,11 +292,11 @@
         </div>
       </div>
     {:else if m.text}
-      <ContextMenu items={userMenu}>
+      <BubbleMenu items={userMenu} label="Your message" radius="21px 21px 7px 21px">
         <div class="bubble selectable" class:cmd={m.mode === 'command'}>
           {#if m.mode === 'command'}<Icon name="command" size={14} stroke={2.2} />{/if}{m.text}
         </div>
-      </ContextMenu>
+      </BubbleMenu>
       {#if m.edited}<span class="edited">Edited</span>{/if}
     {/if}
   </div>
@@ -301,18 +343,51 @@
       <div class="error" role="alert">
         <Icon name="warning" size={16} stroke={2.2} />
         <span>{m.error ?? 'Something went wrong.'}</span>
-        {#if last}<Button variant="tinted" size="sm" icon="refresh" onclick={() => chat.regenerate(m.id)}>Retry</Button>{/if}
+        {#if last}<Button variant="tinted" size="sm" icon="refresh" onclick={regen}>Retry</Button>{/if}
       </div>
     {/if}
 
-    {#if settled && sources.length && m.status !== 'error'}
-      <p class="sources" aria-label="Sources: {sources.map((s) => s[0]).join(', ')}">
-        <span class="slbl">Sources</span>
+    {#if settled && m.widgets?.length && m.status !== 'error'}
+      <div class="widgets">
+        {#each m.widgets as w, i (i)}
+          <ReplyWidget {w} />
+        {/each}
+      </div>
+    {/if}
+
+    {#if settled && m.memory?.length}
+      <ul class="mems" aria-label="Saved to memory">
+        {#each m.memory as n (n.id)}
+          <li class="mem" class:gone={n.undone}>
+            <Icon name="memory" size={15} stroke={2.2} />
+            <span class="mtxt">{#if n.undone}Forgotten{:else}<b>Remembered:</b> {n.text}{/if}</span>
+            {#if !n.undone}
+              <button class="mundo" onclick={() => forget(n.id)} aria-label="Undo: forget “{n.text}”">Undo</button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    {#if settled && (sources.length || m.memoriesUsed?.length) && m.status !== 'error'}
+      <div class="sources" aria-label="Sources: {sources.map((s) => s[0]).join(', ')}{m.memoriesUsed?.length ? `, ${m.memoriesUsed.length} memories` : ''}">
+        {#if sources.length}<span class="slbl">Sources</span>{/if}
         {#each sources as [label, icon], i (label)}
           {#if i}<span class="dot" aria-hidden="true">·</span>{/if}
           <span class="src"><Icon name={icon} size={12} stroke={2.2} />{label}</span>
         {/each}
-      </p>
+        {#if m.memoriesUsed?.length}
+          {#if sources.length}<span class="dot" aria-hidden="true">·</span>{/if}
+          <button class="used" onclick={() => { haptic('tick'); usedOpen = !usedOpen; }} aria-expanded={usedOpen}>
+            <Icon name="memory" size={12} stroke={2.2} />Used {m.memoriesUsed.length} {m.memoriesUsed.length === 1 ? 'memory' : 'memories'}
+          </button>
+        {/if}
+      </div>
+      {#if usedOpen && m.memoriesUsed?.length}
+        <ul class="usedlist">
+          {#each m.memoriesUsed as u (u.id)}<li>{u.text}</li>{/each}
+        </ul>
+      {/if}
     {/if}
 
     {#if settled && (m.status !== 'error' || versions > 1)}
@@ -330,35 +405,39 @@
         {/if}
         {#if m.status === 'stopped'}<span class="stopped">Stopped</span>{/if}
         {#if m.text}
-          <button class="tool" onclick={() => copyText(m.text)} aria-label="Copy reply"><Icon name="copy" size={18} /></button>
+          <button class="tool" onclick={() => { haptic('light'); void copyText(m.text); }} aria-label="Copy reply"><Icon name="copy" size={18} /></button>
           <button class="tool" class:on={chat.speakingId === m.id} onclick={() => { haptic('tick'); void chat.speak(m); }} aria-label={chat.speakingId === m.id ? 'Stop reading aloud' : 'Read aloud'} aria-pressed={chat.speakingId === m.id}>
             <Icon name={chat.speakingId === m.id ? 'volume-mute' : 'volume'} size={18} />
           </button>
         {/if}
         {#if last}
-          <button class="tool" onclick={() => chat.regenerate(m.id)} disabled={chat.busy} aria-label="Regenerate reply"><Icon name="refresh" size={18} /></button>
+          <button class="tool" onclick={regen} disabled={chat.busy} aria-label="Regenerate reply"><Icon name="refresh" size={18} /></button>
         {/if}
         {#if m.text}
           <button class="tool" onclick={share} aria-label="Share reply"><Icon name="share" size={18} /></button>
         {/if}
-        {#if m.model || m.stats}
-          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details}>
-            {#if m.mode === 'command'}Command{:else}{modelName(m.model)}{/if}{#if m.stats} · {secs(m.stats.latency_ms)}{/if}
+        {#if hasDetails}
+          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details} aria-label="Reply details">
+            {#if m.mode === 'command'}Command{:else if showModel}{modelName(m.model)}{/if}{#if showModel && m.stats} · {/if}{#if m.stats}{secs(m.stats.latency_ms)}{:else if !showModel}<Icon name="info" size={16} />{/if}
           </button>
         {/if}
       </div>
-      {#if details && m.stats}
+      {#if details && hasDetails}
         <dl class="details">
-          <div><dt>First word</dt><dd class="num">{secs(m.stats.first_delta_ms)}</dd></div>
-          <div><dt>Total</dt><dd class="num">{secs(m.stats.latency_ms)}</dd></div>
-          <div><dt>Tokens</dt><dd class="num">{tok(m.stats.input)} in · {tok(m.stats.output)} out</dd></div>
-          <div><dt>Session</dt><dd>{m.stats.warm ? 'Warm' : 'Cold start'}</dd></div>
+          {#if m.mode !== 'command' && m.model}<div class="wide"><dt>Model</dt><dd>{modelName(m.model)}</dd></div>{/if}
+          {#if m.routeReason}<div class="wide"><dt>Why this model</dt><dd class="why">{m.routeReason}</dd></div>{/if}
+          {#if m.stats}
+            <div><dt>First word</dt><dd class="num">{secs(m.stats.first_delta_ms)}</dd></div>
+            <div><dt>Total</dt><dd class="num">{secs(m.stats.latency_ms)}</dd></div>
+            <div><dt>Tokens</dt><dd class="num">{tok(m.stats.input)} in · {tok(m.stats.output)} out</dd></div>
+            <div><dt>Session</dt><dd>{m.stats.warm ? 'Warm' : 'Cold start'}</dd></div>
+          {/if}
         </dl>
       {/if}
     {/if}
 
     {#if last && settled && m.followups?.length && !chat.busy}
-      <div class="follow" role="group" aria-label="Suggested follow-ups">
+      <div class="follow" class:fs={fuStart} class:fe={fuEnd} role="group" aria-label="Suggested follow-ups" onscroll={fuScroll} use:fuMeasure>
         {#each m.followups as f, i (f)}
           <button class="fu" style="animation-delay:{i * 50}ms" onclick={() => { haptic('tick'); onfollowup?.(f); }}>
             {#if /^undo\b/i.test(f)}<Icon name="history" size={14} stroke={2.2} />{/if}{f}
@@ -785,6 +864,13 @@
   :global([data-motion='reduce']) .md.typing :global(> ol:last-child > li:last-child::after) {
     animation: none;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .md.typing :global(> :last-child::after),
+    .md.typing :global(> ul:last-child > li:last-child::after),
+    .md.typing :global(> ol:last-child > li:last-child::after) {
+      animation: none;
+    }
+  }
 
   /* ---------------- Command-mode results ---------------- */
   .ran {
@@ -851,6 +937,110 @@
     color: var(--label-3);
     font-size: var(--fs-caption1);
   }
+  .used {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--accent);
+    font-size: inherit;
+    font-weight: var(--w-medium);
+  }
+  .used::before {
+    content: '';
+    position: absolute;
+    inset: -14px -6px;
+  }
+  .used:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  .usedlist {
+    margin: 8px 0 0;
+    padding: 10px 14px 10px 30px;
+    border-radius: 14px;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    animation: ao-rise-in var(--dur-spring-smooth) var(--spring-smooth) both;
+  }
+  .usedlist li + li {
+    margin-top: 4px;
+  }
+
+  /* ---------------- inline widgets + memory chips ---------------- */
+  .widgets {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .mems {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mem {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 4px 4px 4px 12px;
+    border-radius: 12px;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    animation: ao-rise-in var(--dur-spring-smooth) var(--spring-smooth) both;
+  }
+  .mem :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+  .mem b {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .mem.gone {
+    color: var(--label-3);
+  }
+  .mem.gone :global(svg) {
+    color: var(--label-3);
+  }
+  .mtxt {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 0;
+  }
+  .mundo {
+    flex: none;
+    min-width: 60px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 10px;
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    position: relative;
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .mundo::before {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .mundo:active {
+    transform: scale(0.94);
+  }
+  .mundo:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
   .slbl {
     font-weight: var(--w-semibold);
     margin-right: 2px;
@@ -876,6 +1066,7 @@
     margin: 4px 0 0 -12px;
   }
   .tool {
+    position: relative;
     display: grid;
     place-items: center;
     width: 44px;
@@ -914,9 +1105,11 @@
   .tool.narrow {
     width: 36px;
   }
+  /* 36pt visual, 44pt hit: the extension reaches 4pt past each side */
   .tool.narrow::before {
     content: '';
     position: absolute;
+    inset: 0 -4px;
   }
   .bnum {
     min-width: 26px;
@@ -935,6 +1128,9 @@
   .meta {
     margin-left: auto;
     height: 44px;
+    min-width: 44px;
+    text-align: right;
+    line-height: 44px;
     padding: 0 4px 0 10px;
     color: var(--label-3);
     font-size: var(--fs-caption1);
@@ -948,6 +1144,9 @@
   .meta:hover,
   .meta:focus-visible {
     color: var(--label);
+  }
+  .meta :global(svg) {
+    vertical-align: middle;
   }
   .details {
     display: grid;
@@ -968,9 +1167,18 @@
     color: var(--label);
     font-weight: var(--w-semibold);
   }
+  .details .wide {
+    grid-column: 1 / -1;
+  }
+  .details .why {
+    font-weight: var(--w-regular, 400);
+    line-height: 1.4;
+  }
 
   /* ---------------- follow-ups ---------------- */
   .follow {
+    --fade-s: 0px;
+    --fade-e: 0px;
     display: flex;
     gap: 8px;
     margin: 6px -16px 0;
@@ -978,9 +1186,16 @@
     overflow-x: auto;
     scrollbar-width: none;
     scroll-padding-inline: 16px;
-    scroll-snap-type: x proximity;
+    scroll-snap-type: x mandatory;
+    overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
-    mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 var(--fade-s), #000 calc(100% - var(--fade-e)), transparent);
+  }
+  .follow.fs {
+    --fade-s: 28px;
+  }
+  .follow.fe {
+    --fade-e: 44px;
   }
   .follow::-webkit-scrollbar {
     display: none;
@@ -1016,11 +1231,16 @@
     outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
+  .fu:last-child {
+    scroll-snap-align: end;
+  }
 
   :global([data-motion='reduce']) .user,
   :global([data-motion='reduce']) .pill,
   :global([data-motion='reduce']) .details,
   :global([data-motion='reduce']) .fu,
+  :global([data-motion='reduce']) .mem,
+  :global([data-motion='reduce']) .usedlist,
   :global([data-motion='reduce']) .editor {
     animation: none;
   }
