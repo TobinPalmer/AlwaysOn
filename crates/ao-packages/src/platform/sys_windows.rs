@@ -68,6 +68,34 @@ pub async fn winupdate_paused_until() -> Option<i64> {
     super::parse_wu_pause(&out.stdout, ao_core::now_ms())
 }
 
+/// Settings → Windows Update → "Pause updates" can be set from here (elevated agent only).
+pub const WU_PAUSE: bool = true;
+
+/// Pause Windows Update for `days` (0 = resume) by writing the values the Settings app writes under
+/// `HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings`. HKLM needs admin: a non-elevated agent gets
+/// a clear error and is never elevated. Returns the new expiry (epoch ms) or `None` when resumed.
+pub async fn winupdate_pause(days: u32) -> Result<Option<i64>, String> {
+    let body = if days == 0 {
+        "Remove-ItemProperty -Path $k -Name PauseUpdatesStartTime,PauseUpdatesExpiryTime,PauseFeatureUpdatesStartTime,PauseFeatureUpdatesEndTime,PauseQualityUpdatesStartTime,PauseQualityUpdatesEndTime -ErrorAction SilentlyContinue; 'OK'".to_string()
+    } else {
+        format!(
+            r#"$f = 'yyyy-MM-ddTHH:mm:ssZ'; $s = (Get-Date).ToUniversalTime(); $e = $s.AddDays({days})
+foreach ($n in 'PauseUpdatesStartTime','PauseFeatureUpdatesStartTime','PauseQualityUpdatesStartTime') {{ New-ItemProperty -Path $k -Name $n -Value $s.ToString($f) -PropertyType String -Force -ErrorAction Stop | Out-Null }}
+foreach ($n in 'PauseUpdatesExpiryTime','PauseFeatureUpdatesEndTime','PauseQualityUpdatesEndTime') {{ New-ItemProperty -Path $k -Name $n -Value $e.ToString($f) -PropertyType String -Force -ErrorAction Stop | Out-Null }}
+'OK:' + $e.ToString($f)"#
+        )
+    };
+    let script = format!(
+        r#"$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{ 'ERR:NOT_ELEVATED'; exit }}
+$k = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+try {{ if (-not (Test-Path $k)) {{ New-Item -Path $k -Force | Out-Null }}
+{body} }} catch {{ 'ERR:' + $_.Exception.Message }}"#
+    );
+    let out = cmd::powershell(&script, T).await;
+    super::parse_wu_pause_result(&out.stdout, ao_core::now_ms())
+}
+
 async fn pnputil(args: &[&str]) -> Vec<DriverDevice> {
     let out = cmd::run("pnputil", args, T).await;
     super::parse_pnputil_devices(&out.stdout)

@@ -34,3 +34,9 @@ pub async fn driver_devices(_module: Option<&str>, _vendor: Option<&str>) -> Vec
 pub fn driver_delete_cmd(_inf: &str) -> Option<tokio::process::Command> {
     None
 }
+
+pub const WU_PAUSE: bool = false;
+
+pub async fn winupdate_pause(_days: u32) -> Result<Option<i64>, String> {
+    Err("Windows Update only exists on Windows".into())
+}

@@ -158,7 +158,10 @@ fn is_major(u: &Update) -> bool {
 /// Which updates tonight's window installs, per manager: `(manager, ids or None = all of them, updates)`.
 /// Never firmware, pinned or truncated ids. A manager that can't target single packages only runs
 /// when every one of its updates qualifies.
-pub fn select(m: &Maint, managers: &[MgrStatus], disabled: &[String]) -> Vec<(String, Option<Vec<String>>, Vec<Update>)> {
+/// `(manager, package ids or None = everything, updates)` chosen for a maintenance run.
+pub type Selection = (String, Option<Vec<String>>, Vec<Update>);
+
+pub fn select(m: &Maint, managers: &[MgrStatus], disabled: &[String]) -> Vec<Selection> {
     let mut out = Vec::new();
     for s in managers.iter().filter(|s| s.available && !s.updates.is_empty() && !disabled.contains(&s.id)) {
         let ok = |u: &Update| {
@@ -197,7 +200,7 @@ fn needs_restart(mgr: &str, u: &Update) -> bool {
 }
 
 /// (count, restarts, pause minutes) for a selection.
-pub fn estimate(m: &Maint, sel: &[(String, Option<Vec<String>>, Vec<Update>)]) -> (usize, usize, u64) {
+pub fn estimate(m: &Maint, sel: &[Selection]) -> (usize, usize, u64) {
     let count: usize = sel.iter().map(|s| s.2.len()).sum();
     let restarts = sel.iter().flat_map(|s| s.2.iter().map(move |u| (s.0.as_str(), u))).filter(|(mg, u)| needs_restart(mg, u)).count();
     let drivers = sel.iter().flat_map(|s| s.2.iter().map(move |u| (s.0.as_str(), u))).filter(|(mg, u)| is_driver(mg, u)).count() as u64;
@@ -269,7 +272,7 @@ pub fn next_ms(m: &Maint, now: i64) -> Option<i64> {
 /// The full GET shape.
 pub fn view(ctx: &Ctx) -> Value {
     let m = get(ctx);
-    let managers: Vec<MgrStatus> = st().status.read().values().cloned().collect();
+    let managers: Vec<MgrStatus> = super::visible_managers();
     let sel = select(&m, &managers, &cfg(ctx).disabled);
     let (count, restarts, pause_min) = estimate(&m, &sel);
     let mut v = serde_json::to_value(&m).unwrap_or_default();
@@ -348,7 +351,7 @@ fn finish(ctx: &Ctx, ok: bool, summary: String, job: Option<String>, count: Opti
 /// Run tonight's window now (conditions already checked).
 async fn run(ctx: &Ctx) {
     let m = get(ctx);
-    let managers: Vec<MgrStatus> = st().status.read().values().cloned().collect();
+    let managers: Vec<MgrStatus> = super::visible_managers();
     let sel = select(&m, &managers, &cfg(ctx).disabled);
     let (count, restarts, _) = estimate(&m, &sel);
     if count == 0 {

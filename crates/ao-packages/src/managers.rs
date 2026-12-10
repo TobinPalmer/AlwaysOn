@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::time::Duration;
 use tokio::process::Command;
 
-use crate::parse::{self, SearchHit, Update};
+use crate::parse::{self, InstalledApp, SearchHit, Update};
 
 /// Where a manager's commands run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,6 +60,20 @@ pub trait Manager: Send + Sync {
     fn version<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
+    /// Everything this manager has installed (`GET /packages/installed`).
+    fn installed<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move { Err(ApiError::unsupported(format!("{} can't list installed packages", self.name()))) })
+    }
+}
+
+/// Run a listing command and parse it; a failed command with nothing parsed is an error.
+async fn list_with(c: Command, secs: u64, ok_codes: &[i32], parse: impl Fn(&str) -> Vec<InstalledApp>) -> Result<Vec<InstalledApp>, ApiError> {
+    let o = run(c, secs).await;
+    let v = parse(&o.stdout);
+    if v.is_empty() && !o.ok() && !ok_codes.contains(&o.code) {
+        return Err(ApiError::internal(err_text(&o)));
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -272,6 +286,13 @@ impl Manager for Winget {
         args.extend_from_slice(WINGET_COMMON);
         Ok(vec![step(format!("uninstall {id}"), host("winget", &args), vec![id.into()])])
     }
+    fn installed<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move {
+            let mut args = vec!["list"];
+            args.extend_from_slice(WINGET_COMMON);
+            list_with(host("winget", &args), 180, &[WINGET_NONE], parse::parse_winget_list).await
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,6 +321,9 @@ impl Manager for Apt {
     }
     fn detect<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, bool> {
         Box::pin(async move { !cfg!(target_os = "macos") && detect_on(ctx, Side::Linux, "apt-get").await })
+    }
+    fn installed<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move { list_with(mk_script(ctx, "dpkg-query -W -f '${Package}\\t${Version}\\n'", false), 60, &[], parse::parse_dpkg_list).await })
     }
     fn check<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<Update>, String>> {
         Box::pin(async move {
@@ -367,6 +391,14 @@ impl Manager for Cargo {
     }
     fn detect<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, bool> {
         Box::pin(detect_on(ctx, self.side, "cargo"))
+    }
+    fn installed<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move {
+            list_with(mk(ctx, self.side, "cargo", &["install", "--list"], false), 60, &[], |out| {
+                parse::parse_cargo_install_list(out).into_iter().map(|(n, v)| InstalledApp { id: n.clone(), name: n, version: v, source: Some("crates.io".into()) }).collect()
+            })
+            .await
+        })
     }
     fn check<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<Update>, String>> {
         Box::pin(async move {
@@ -463,6 +495,13 @@ impl Manager for Node {
     }
     fn detect<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, bool> {
         Box::pin(detect_on(ctx, self.side, self.tool))
+    }
+    fn installed<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move {
+            let args: &[&str] = if self.tool == "npm" { &["ls", "-g", "--depth=0", "--json"] } else { &["ls", "-g", "--json"] };
+            let tool = self.tool;
+            list_with(mk(ctx, self.side, tool, args, false), 120, &[1], |out| parse::parse_node_ls(out, tool)).await
+        })
     }
     fn version<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
@@ -617,6 +656,9 @@ impl Manager for Brew {
     }
     fn detect<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, bool> {
         Box::pin(async { cfg!(target_os = "macos") && cmd::which("brew") })
+    }
+    fn installed<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<InstalledApp>, ApiError>> {
+        Box::pin(async move { list_with(host("brew", &["list", "--versions"]), 120, &[], parse::parse_brew_versions).await })
     }
     fn check<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Result<Vec<Update>, String>> {
         Box::pin(async {

@@ -207,6 +207,23 @@ pub fn parse_wu_pause(s: &str, now_ms: i64) -> Option<i64> {
     (ms > now_ms).then_some(ms)
 }
 
+/// Our pause script's `OK[:expiry]` / `ERR:…` line → the new expiry (`None` = resumed).
+pub fn parse_wu_pause_result(out: &str, now_ms: i64) -> Result<Option<i64>, String> {
+    let line = out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
+    if line == "OK" {
+        return Ok(None);
+    }
+    if let Some(t) = line.strip_prefix("OK:") {
+        return parse_wu_pause(t, now_ms).map(Some).ok_or_else(|| format!("unexpected expiry {t}"));
+    }
+    Err(match line.strip_prefix("ERR:") {
+        Some("NOT_ELEVATED") => "Pausing Windows Update needs administrator rights and the agent isn't elevated. AlwaysOn won't elevate itself: use Settings → Windows Update → Pause updates on the PC.".into(),
+        Some(e) => format!("Couldn't change the Windows Update pause: {e}"),
+        None if line.is_empty() => "Couldn't change the Windows Update pause (no output from PowerShell)".into(),
+        None => format!("Couldn't change the Windows Update pause: {line}"),
+    })
+}
+
 /// Why a restore point couldn't be created, from our PowerShell probe's `OK` / `WARN:` / `ERR:` line.
 pub fn parse_restore_result(out: &str) -> Result<(), String> {
     let line = out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
@@ -230,6 +247,16 @@ pub fn parse_restore_result(out: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wu_pause_result() {
+        let now = 1_765_000_000_000;
+        assert_eq!(parse_wu_pause_result("OK\r\n", now), Ok(None));
+        assert_eq!(parse_wu_pause_result("OK:2026-01-05T10:00:00Z", now), Ok(Some(1_767_607_200_000)));
+        assert!(parse_wu_pause_result("ERR:NOT_ELEVATED", now).unwrap_err().contains("administrator"));
+        assert!(parse_wu_pause_result("ERR:Access denied", now).unwrap_err().contains("Access denied"));
+        assert!(parse_wu_pause_result("", now).is_err());
+    }
 
     const PNP: &str = "Microsoft PnP Utility\r\n\r\nInstance ID:                PCI\\VEN_10DE&DEV_2C59&SUBSYS_39C81043&REV_A1\\A31CC9D8222DB04800\r\nDevice Description:         NVIDIA GeForce RTX 5080 Laptop GPU\r\nClass Name:                 Display\r\nClass GUID:                 {4d36e968-e325-11ce-bfc1-08002be10318}\r\nManufacturer Name:          NVIDIA\r\nStatus:                     Started\r\nDriver Name:                oem100.inf\r\nMatching Drivers:\r\n    Driver Name:            oem100.inf\r\n    Original Name:          nvam.inf\r\n    Provider Name:          NVIDIA\r\n    Class Name:             Display\r\n    Class GUID:             {4d36e968-e325-11ce-bfc1-08002be10318}\r\n    Driver Version:         01/18/2026 32.0.15.9184\r\n    Signer Name:            Microsoft Windows Hardware Compatibility Publisher\r\n    Matching Device ID:     PCI\\VEN_10DE&DEV_2C59&SUBSYS_39C81043\r\n    Driver Rank:            00CF0001\r\n    Driver Status:          Best Ranked / Installed\r\n                            \r\n    Driver Name:            display.inf\r\n    Provider Name:          Microsoft\r\n    Class Name:             Display\r\n    Class GUID:             {4d36e968-e325-11ce-bfc1-08002be10318}\r\n    Driver Version:         06/21/2006 10.0.26100.1\r\n    Signer Name:            Microsoft Windows\r\n    Matching Device ID:     PCI\\CC_0300\r\n    Driver Rank:            00FB2008\r\n    Driver Status:          Outranked\r\n\r\nInstance ID:                PCI\\VEN_1002&DEV_150E&SUBSYS_39C81043&REV_C1\\4&35fe04f8&0&0041\r\nDevice Description:         AMD Radeon(TM) 890M Graphics\r\nClass Name:                 Display\r\nClass GUID:                 {4d36e968-e325-11ce-bfc1-08002be10318}\r\nManufacturer Name:          Advanced Micro Devices, Inc.\r\nStatus:                     Started\r\nDriver Name:                oem74.inf\r\nExtension Driver Names:     oem72.inf\r\nMatching Drivers:\r\n    Driver Name:            oem74.inf\r\n    Original Name:          u0417106.inf\r\n    Provider Name:          Advanced Micro Devices, Inc.\r\n    Class Name:             Display\r\n    Class GUID:             {4d36e968-e325-11ce-bfc1-08002be10318}\r\n    Driver Version:         06/26/2025 32.0.13062.3005\r\n    Signer Name:            Microsoft Windows Hardware Compatibility Publisher\r\n    Matching Device ID:     PCI\\VEN_1002&DEV_150E&SUBSYS_39C81043&REV_C1\r\n    Driver Rank:            00CF0000\r\n    Driver Status:          Best Ranked / Installed\r\n                            \r\n    Driver Name:            oem72.inf\r\n    Original Name:          amduw23e.inf\r\n    Provider Name:          Advanced Micro Devices, Inc.\r\n    Class Name:             Extension\r\n    Class GUID:             {e2f84ce7-8efa-411c-aa69-97454ca4cb57}\r\n    Driver Version:         06/26/2025 32.0.13062.3005\r\n    Extension ID:           {07a2a561-d001-4503-b239-ef2fe0379efb}\r\n    Signer Name:            Microsoft Windows Hardware Compatibility Publisher\r\n    Matching Device ID:     PCI\\VEN_1002&DEV_150E&SUBSYS_39C81043&REV_C1\r\n    Driver Rank:            00FF0000\r\n    Driver Status:          Best Ranked / Installed / Extension\r\n";
 

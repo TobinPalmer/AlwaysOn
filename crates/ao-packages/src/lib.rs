@@ -132,6 +132,10 @@ struct PkgState {
     history: Mutex<Vec<JobInfo>>,
     last_check_ms: Mutex<Option<i64>>,
     upgrade_all_running: Mutex<bool>,
+    /// `POST /packages/upgrade_all/cancel`: stop after the current manager's job (which is cancelled too).
+    upgrade_all_cancel: Mutex<bool>,
+    /// Job id of the manager `upgrade_all` is working on.
+    upgrade_all_job: Mutex<Option<String>>,
 }
 
 static STATE: OnceLock<Arc<PkgState>> = OnceLock::new();
@@ -151,6 +155,8 @@ fn new_state(include_unknown: bool) -> Arc<PkgState> {
         history: Mutex::new(vec![]),
         last_check_ms: Mutex::new(None),
         upgrade_all_running: Mutex::new(false),
+        upgrade_all_cancel: Mutex::new(false),
+        upgrade_all_job: Mutex::new(None),
     })
 }
 
@@ -169,6 +175,51 @@ fn save_history(ctx: &Ctx) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// ignored updates ("skip this version" / "never update")
+
+/// An update the user chose to skip. `version: None` = every version of the package.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Ignored {
+    pub manager: String,
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    pub since_ms: i64,
+}
+
+static IGNORED: Mutex<Vec<Ignored>> = Mutex::new(Vec::new());
+static IGNORED_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn is_ignored(list: &[Ignored], mgr: &str, u: &Update) -> bool {
+    list.iter().any(|g| g.manager == mgr && g.id == u.id && g.version.as_deref().is_none_or(|v| v == u.latest))
+}
+
+/// Manager statuses with ignored updates removed: what the phone sees and what upgrades act on.
+pub(crate) fn visible_managers() -> Vec<MgrStatus> {
+    let ig = IGNORED.lock().clone();
+    st().status
+        .read()
+        .values()
+        .cloned()
+        .map(|mut m| {
+            let id = m.id.clone();
+            m.updates.retain(|u| !is_ignored(&ig, &id, u));
+            m
+        })
+        .collect()
+}
+
+fn save_ignored() {
+    if let Some(p) = IGNORED_FILE.get() {
+        if let Ok(s) = serde_json::to_string_pretty(&*IGNORED.lock()) {
+            let _ = std::fs::write(p, s);
+        }
+    }
+}
+
 fn manager(ctx: &Ctx, id: &str) -> ApiResult<Arc<dyn Manager>> {
     if cfg(ctx).disabled.iter().any(|d| d == id) {
         return Err(ApiError::unsupported(format!("package manager {id} is disabled in config")));
@@ -179,7 +230,7 @@ fn manager(ctx: &Ctx, id: &str) -> ApiResult<Arc<dyn Manager>> {
 fn snapshot(ctx: &Ctx) -> Value {
     let disabled = cfg(ctx).disabled;
     let order: Vec<&str> = st().managers.iter().map(|m| m.id()).collect();
-    let mut managers: Vec<MgrStatus> = st().status.read().values().filter(|m| !disabled.contains(&m.id)).cloned().collect();
+    let mut managers: Vec<MgrStatus> = visible_managers().into_iter().filter(|m| !disabled.contains(&m.id)).collect();
     managers.sort_by_key(|m| order.iter().position(|o| *o == m.id).unwrap_or(99));
     let mut jobs: Vec<JobInfo> = st().jobs.read().values().map(|j| j.info.lock().clone()).collect();
     jobs.sort_by_key(|j| std::cmp::Reverse(j.started_ms));
@@ -196,6 +247,7 @@ fn snapshot(ctx: &Ctx) -> Value {
             "finished_ms": j.finished_ms, "steps_total": j.steps_total, "steps_done": j.steps_done, "current": j.current})),
         "jobs": jobs.into_iter().map(|mut j| { j.log_tail.clear(); j }).collect::<Vec<_>>(),
         "upgrade_all_running": *st().upgrade_all_running.lock(),
+        "ignored": *IGNORED.lock(),
         "policy": maint::get(ctx).policy,
         "maintenance": maint::view(ctx),
         "restore_point": {"supported": platform::RESTORE_POINTS, "last_ms": sys.restore_last},
@@ -287,7 +339,7 @@ async fn check_one(ctx: &Ctx, m: Arc<dyn Manager>) {
 async fn check(ctx: &Ctx, only: Option<String>) {
     let disabled = cfg(ctx).disabled;
     let key = |m: &MgrStatus, u: &Update| format!("{}|{}|{}", m.id, u.id, u.latest);
-    let before: std::collections::HashSet<String> = st().status.read().values().flat_map(|m| m.updates.iter().map(|u| key(m, u)).collect::<Vec<_>>()).collect();
+    let before: std::collections::HashSet<String> = visible_managers().iter().flat_map(|m| m.updates.iter().map(|u| key(m, u)).collect::<Vec<_>>()).collect();
     let ms: Vec<_> = st()
         .managers
         .iter()
@@ -298,9 +350,9 @@ async fn check(ctx: &Ctx, only: Option<String>) {
     *st().last_check_ms.lock() = Some(now_ms());
     publish(ctx);
     let (new, total, names) = {
-        let s = st().status.read();
+        let s = visible_managers();
         let (mut new, mut total, mut names) = (0, 0, Vec::new());
-        for m in s.values().filter(|m| m.available && !disabled.contains(&m.id)) {
+        for m in s.iter().filter(|m| m.available && !disabled.contains(&m.id)) {
             total += m.updates.len();
             for u in &m.updates {
                 if !before.contains(&key(m, u)) {
@@ -501,8 +553,16 @@ fn start_job_named(ctx: &Ctx, mid: &str, name: &str, kind: &str, ids: Vec<String
     Ok((id, rx))
 }
 
+/// Known updates of a manager, minus ignored ones.
 fn updates_of(id: &str) -> Vec<Update> {
-    st().status.read().get(id).map(|e| e.updates.clone()).unwrap_or_default()
+    let ig = IGNORED.lock().clone();
+    st().status.read().get(id).map(|e| e.updates.iter().filter(|u| !is_ignored(&ig, id, u)).cloned().collect()).unwrap_or_default()
+}
+
+/// Some of this manager's updates are being skipped.
+fn has_ignored(id: &str) -> bool {
+    let ig = IGNORED.lock();
+    st().status.read().get(id).is_some_and(|e| e.updates.iter().any(|u| is_ignored(&ig, id, u)))
 }
 
 /// Start an upgrade job. `ids = None` → all known updates of that manager.
@@ -514,6 +574,11 @@ fn upgrade(ctx: &Ctx, mid: &str, ids: Option<Vec<String>>) -> ApiResult<JobHandl
     if ids.is_none() && updates.is_empty() && f.check {
         return Err(ApiError::bad(format!("{}: no known updates (run a check first)", m.name())));
     }
+    if ids.is_none() && updates.is_empty() && has_ignored(mid) {
+        return Err(ApiError::bad(format!("{}: every update is on the skip list", m.name())));
+    }
+    // "everything" must not include skipped updates: name the rest explicitly
+    let ids = if ids.is_none() && f.upgrade_selected && has_ignored(mid) { Some(updates.iter().map(|u| u.id.clone()).collect()) } else { ids };
     let ids = if f.upgrade_selected { ids } else { None };
     let steps = m.upgrade(ctx, ids.as_deref(), &updates)?;
     let list = ids.unwrap_or_else(|| updates.iter().map(|u| u.id.clone()).collect());
@@ -523,11 +588,11 @@ fn upgrade(ctx: &Ctx, mid: &str, ids: Option<Vec<String>>) -> ApiResult<JobHandl
 /// Upgrade every manager with updates, one manager at a time.
 fn upgrade_all(ctx: &Ctx) -> ApiResult<Vec<String>> {
     let c = cfg(ctx);
-    let targets: Vec<String> = st()
-        .status
-        .read()
-        .values()
+    let targets: Vec<String> = visible_managers()
+        .iter()
         .filter(|m| m.available && !m.updates.is_empty() && !c.disabled.contains(&m.id))
+        // a manager that can't target single packages would also install the skipped ones
+        .filter(|m| m.features.upgrade_selected || !has_ignored(&m.id))
         .filter(|m| m.id != "winupdate" || c.upgrade_all_includes_windows_update)
         .map(|m| m.id.clone())
         .collect();
@@ -541,13 +606,18 @@ fn upgrade_all(ctx: &Ctx) -> ApiResult<Vec<String>> {
         }
         *r = true;
     }
+    *st().upgrade_all_cancel.lock() = false;
     let ctx = ctx.clone();
     let t2 = targets.clone();
     tokio::spawn(async move {
         publish(&ctx);
         for mid in t2 {
+            if *st().upgrade_all_cancel.lock() {
+                break;
+            }
             match upgrade(&ctx, &mid, None) {
-                Ok((_id, mut rx)) => {
+                Ok((id, mut rx)) => {
+                    *st().upgrade_all_job.lock() = Some(id);
                     while !*rx.borrow() {
                         if rx.changed().await.is_err() {
                             break;
@@ -556,6 +626,10 @@ fn upgrade_all(ctx: &Ctx) -> ApiResult<Vec<String>> {
                 }
                 Err(e) => tracing::warn!("upgrade_all: {mid}: {e}"),
             }
+        }
+        *st().upgrade_all_job.lock() = None;
+        if std::mem::take(&mut *st().upgrade_all_cancel.lock()) {
+            ctx.timeline().push("packages", Level::Warning, "Update all cancelled".to_string(), None);
         }
         *st().upgrade_all_running.lock() = false;
         publish(&ctx);
@@ -573,6 +647,11 @@ pub fn router() -> ModRouter {
         .route("/packages/check", post(h_check))
         .route("/packages/upgrade", post(h_upgrade))
         .route("/packages/upgrade_all", post(h_upgrade_all))
+        .route("/packages/upgrade_all/cancel", post(h_upgrade_all_cancel))
+        .route("/packages/ignore", post(h_ignore).delete(h_unignore_body))
+        .route("/packages/ignore/{manager}/{*id}", axum::routing::delete(h_unignore))
+        .route("/packages/installed", get(h_installed))
+        .route("/packages/winupdate/pause", post(h_wu_pause))
         .route("/packages/jobs", get(h_jobs))
         .route("/packages/jobs/{id}", get(h_job))
         .route("/packages/jobs/{id}/cancel", post(h_cancel))
@@ -624,6 +703,135 @@ async fn h_upgrade(State(ctx): State<Ctx>, Json(req): Json<UpgradeReq>) -> ApiRe
 async fn h_upgrade_all(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let managers = upgrade_all(&ctx)?;
     Ok(Json(json!({"ok": true, "managers": managers})))
+}
+
+/// Stop `upgrade_all`: cancels the running manager job and skips the managers still queued.
+async fn h_upgrade_all_cancel(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    if !*st().upgrade_all_running.lock() {
+        return Err(ApiError::Conflict("update all isn't running".into()));
+    }
+    *st().upgrade_all_cancel.lock() = true;
+    let job = st().upgrade_all_job.lock().clone();
+    let mut cancelled = None;
+    if let Some(j) = job.and_then(|id| st().jobs.read().get(&id).cloned()) {
+        if j.info.lock().status == JobStatus::Running {
+            j.cancel.notify_one();
+            cancelled = Some(j.info.lock().id.clone());
+        }
+    }
+    publish(&ctx);
+    Ok(Json(json!({"ok": true, "cancelled_job": cancelled})))
+}
+
+#[derive(Deserialize)]
+struct IgnoreReq {
+    manager: String,
+    id: String,
+    /// `null` / missing = never update this package; a version = skip just that one.
+    #[serde(default)]
+    version: Option<String>,
+}
+
+fn ignore(ctx: &Ctx, r: IgnoreReq) -> ApiResult<Ignored> {
+    if st().managers.iter().all(|m| m.id() != r.manager) {
+        return Err(ApiError::NotFound(format!("package manager {}", r.manager)));
+    }
+    if r.id.trim().is_empty() || r.id.len() > 300 {
+        return Err(ApiError::bad("id required"));
+    }
+    let up = st().status.read().get(&r.manager).and_then(|m| m.updates.iter().find(|u| u.id == r.id).cloned());
+    let g = Ignored {
+        manager: r.manager.clone(),
+        id: r.id.clone(),
+        name: up.as_ref().map(|u| u.name.clone()).unwrap_or_else(|| r.id.clone()),
+        version: r.version.filter(|v| !v.trim().is_empty()),
+        latest: up.map(|u| u.latest),
+        since_ms: now_ms(),
+    };
+    {
+        let mut l = IGNORED.lock();
+        l.retain(|x| !(x.manager == g.manager && x.id == g.id));
+        l.insert(0, g.clone());
+    }
+    save_ignored();
+    publish(ctx);
+    Ok(g)
+}
+
+fn unignore(ctx: &Ctx, manager: &str, id: &str) -> Json<Value> {
+    let removed = {
+        let mut l = IGNORED.lock();
+        let n = l.len();
+        l.retain(|x| !(x.manager == manager && x.id == id));
+        n != l.len()
+    };
+    if removed {
+        save_ignored();
+        publish(ctx);
+    }
+    Json(json!({"ok": true, "removed": removed}))
+}
+
+/// `POST /packages/ignore {manager, id, version?}` → `{ok, ignored}`.
+async fn h_ignore(State(ctx): State<Ctx>, Json(r): Json<IgnoreReq>) -> ApiResult<Json<Value>> {
+    let g = ignore(&ctx, r)?;
+    Ok(Json(json!({"ok": true, "ignored": g})))
+}
+
+async fn h_unignore(State(ctx): State<Ctx>, Path((manager, id)): Path<(String, String)>) -> Json<Value> {
+    unignore(&ctx, &manager, &id)
+}
+
+/// `DELETE /packages/ignore {manager, id}` (same as the path form).
+async fn h_unignore_body(State(ctx): State<Ctx>, Json(r): Json<IgnoreReq>) -> Json<Value> {
+    unignore(&ctx, &r.manager, &r.id)
+}
+
+#[derive(Deserialize)]
+struct InstalledQ {
+    manager: Option<String>,
+}
+
+/// `GET /packages/installed?manager=` (default winget/brew/apt — the first available) → `InstalledApp[]`.
+async fn h_installed(State(ctx): State<Ctx>, Query(q): Query<InstalledQ>) -> ApiResult<Json<Vec<parse::InstalledApp>>> {
+    let mid = match q.manager.filter(|m| !m.is_empty()) {
+        Some(m) => m,
+        None => ["winget", "brew", "apt"]
+            .into_iter()
+            .find(|id| st().status.read().get(*id).is_some_and(|m| m.available))
+            .ok_or_else(|| ApiError::bad("manager required"))?
+            .to_string(),
+    };
+    let m = manager(&ctx, &mid)?;
+    if !st().status.read().get(&mid).is_some_and(|s| s.available) {
+        return Err(ApiError::Conflict(format!("{} isn't available on this PC", m.name())));
+    }
+    let mut v = m.installed(&ctx).await?;
+    parse::sort_installed(&mut v);
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct WuPauseReq {
+    #[serde(default)]
+    days: f64,
+}
+
+/// `POST /packages/winupdate/pause {days}` (0 = resume, max 35) → `{ok, paused_until_ms}`. Writes the
+/// same values as Settings → Windows Update → Pause; needs an elevated agent (never elevates).
+async fn h_wu_pause(State(ctx): State<Ctx>, Json(r): Json<WuPauseReq>) -> ApiResult<Json<Value>> {
+    if !(0.0..=35.0).contains(&r.days) || r.days.fract() != 0.0 {
+        return Err(ApiError::bad("days must be a whole number 0–35"));
+    }
+    if !platform::WU_PAUSE {
+        return Err(ApiError::unsupported("pausing Windows Update is a Windows feature"));
+    }
+    let until = platform::winupdate_pause(r.days as u32).await.map_err(ApiError::Conflict)?;
+    SYS.lock().wu_paused = until;
+    let what = if r.days == 0.0 { "Windows Update resumed".to_string() } else { format!("Windows Update paused for {} days", r.days) };
+    ctx.timeline().info("packages", what);
+    publish(&ctx);
+    Ok(Json(json!({"ok": true, "paused_until_ms": until})))
 }
 
 async fn h_jobs() -> Json<Value> {
@@ -838,7 +1046,15 @@ pub async fn start(ctx: Ctx) {
             *st().history.lock() = h;
         }
     }
+    let ig_path = ctx.paths().sub("packages").join("ignored.json");
+    if let Some(v) = std::fs::read_to_string(&ig_path).ok().and_then(|t| serde_json::from_str::<Vec<Ignored>>(&t).ok()) {
+        *IGNORED.lock() = v;
+    }
+    let _ = IGNORED_FILE.set(ig_path);
     ctx.set_cap("packages", true);
+    ctx.set_cap("packages_ignore", true);
+    ctx.set_cap("packages_installed", true);
+    ctx.set_cap("winupdate_pause", platform::WU_PAUSE);
     ctx.set_cap("packages_maintenance", true);
     ctx.set_cap("restore_point", platform::RESTORE_POINTS);
     ctx.set_cap("driver_rollback", platform::DRIVER_ROLLBACK);

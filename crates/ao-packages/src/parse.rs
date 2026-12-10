@@ -107,7 +107,7 @@ pub fn clean_lines(out: &str) -> Vec<String> {
     let out = ansi.replace_all(out, "");
     out.split('\n')
         .map(|l| {
-            let seg = l.split('\r').filter(|s| !s.trim().is_empty()).last().unwrap_or("");
+            let seg = l.split('\r').rfind(|s| !s.trim().is_empty()).unwrap_or("");
             seg.trim_end().to_string()
         })
         .collect()
@@ -471,9 +471,108 @@ pub fn parse_winupdate_json(out: &str) -> Vec<Update> {
         .collect()
 }
 
+/// One installed package (`GET /packages/installed`).
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct InstalledApp {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub source: Option<String>,
+}
+
+/// `winget list` (columns: Name Id Version [Available] [Source]). Source is empty for apps winget
+/// only knows from Add/Remove Programs (`ARP\…` ids).
+pub fn parse_winget_list(out: &str) -> Vec<InstalledApp> {
+    let mut v: Vec<InstalledApp> = Vec::new();
+    for c in winget_tables(out).into_iter().next().unwrap_or_default() {
+        if c.len() < 3 {
+            continue;
+        }
+        // 5 columns: the last is Source; 4 columns: Available *or* Source, so only trust known sources
+        let last = c[c.len() - 1].clone();
+        let source = (c.len() >= 4 && !last.is_empty() && (c.len() >= 5 || matches!(last.as_str(), "winget" | "msstore"))).then_some(last);
+        if v.iter().any(|a| a.id == c[1]) {
+            continue;
+        }
+        v.push(InstalledApp { id: c[1].clone(), name: c[0].trim_end_matches('…').trim().to_string(), version: c[2].clone(), source });
+    }
+    v
+}
+
+/// `dpkg-query -W -f '${Package}\t${Version}\n'`.
+pub fn parse_dpkg_list(out: &str) -> Vec<InstalledApp> {
+    out.lines()
+        .filter_map(|l| {
+            let (n, v) = l.trim().split_once('\t')?;
+            (!n.is_empty() && !v.trim().is_empty()).then(|| InstalledApp { id: n.into(), name: n.into(), version: v.trim().into(), source: Some("apt".into()) })
+        })
+        .collect()
+}
+
+/// `npm ls -g --depth=0 --json` (`{dependencies: {name: {version}}}`) or `pnpm ls -g --json`
+/// (`[{dependencies: …}]`).
+pub fn parse_node_ls(out: &str, source: &str) -> Vec<InstalledApp> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) else { return vec![] };
+    let roots: Vec<&serde_json::Value> = match &v {
+        serde_json::Value::Array(a) => a.iter().collect(),
+        o => vec![o],
+    };
+    let mut out = Vec::new();
+    for r in roots {
+        for key in ["dependencies", "devDependencies"] {
+            if let Some(m) = r[key].as_object() {
+                for (name, d) in m {
+                    let Some(ver) = d["version"].as_str() else { continue };
+                    out.push(InstalledApp { id: name.clone(), name: name.clone(), version: ver.into(), source: Some(source.into()) });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `brew list --versions` → `name 1.0 1.1` (the newest installed version is last).
+pub fn parse_brew_versions(out: &str) -> Vec<InstalledApp> {
+    out.lines()
+        .filter_map(|l| {
+            let mut t = l.split_whitespace();
+            let n = t.next()?;
+            let v = t.last()?;
+            Some(InstalledApp { id: n.into(), name: n.into(), version: v.into(), source: Some("homebrew".into()) })
+        })
+        .collect()
+}
+
+/// Sort by name (case-insensitive) for the phone list.
+pub fn sort_installed(v: &mut [InstalledApp]) {
+    v.sort_by_key(|a| a.name.to_lowercase());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_lists() {
+        let wl = "Name                 Id                     Version     Available Source\r\n------------------------------------------------------------------------\r\nVLC media player     VideoLAN.VLC           3.0.20      3.0.21    winget\r\nSteam                Valve.Steam            2.10.91.91            winget\r\nAMD Software         ARP\\Machine\\X64\\AMD    24.10.1\r\n";
+        let v = parse_winget_list(wl);
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert_eq!(v[0], InstalledApp { id: "VideoLAN.VLC".into(), name: "VLC media player".into(), version: "3.0.20".into(), source: Some("winget".into()) });
+        assert_eq!(v[1].version, "2.10.91.91");
+        assert_eq!(v[1].source.as_deref(), Some("winget"));
+        assert_eq!(v[2].id, "ARP\\Machine\\X64\\AMD");
+        assert_eq!(v[2].source, None);
+        let d = parse_dpkg_list("bash\t5.2.21-2ubuntu4\ncurl\t8.5.0-2ubuntu10.6\nbroken\t\n");
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[1].version, "8.5.0-2ubuntu10.6");
+        let n = parse_node_ls(r#"{"name":"lib","dependencies":{"npm":{"version":"10.9.2"},"typescript":{"version":"5.7.3","overridden":false}}}"#, "npm");
+        assert_eq!(n.iter().map(|a| (a.id.as_str(), a.version.as_str())).collect::<Vec<_>>(), vec![("npm", "10.9.2"), ("typescript", "5.7.3")]);
+        let p = parse_node_ls(r#"[{"path":"/x","dependencies":{"pnpm":{"from":"pnpm","version":"9.15.0"}}}]"#, "pnpm");
+        assert_eq!(p[0].version, "9.15.0");
+        let b = parse_brew_versions("git 2.47.0 2.47.1\nwget 1.25.0\n");
+        assert_eq!(b[0].version, "2.47.1");
+        assert_eq!(b.len(), 2);
+    }
 
     const WINGET: &str = "   - \r   \\ \r                                                                                                                                                 \rName                                            Id                                     Version                   Available                 Source\r\n-------------------------------------------------------------------------------------------------------------------------------------------------\r\nAntigravity 2.38.0                              Google.Antigravity                     2.38.0                    2.39.0                    winget\r\nMicrosoft .NET SDK 10.0.404 (x64)               Microsoft.DotNet.SDK.10                10.0.404                  10.0.405                  winget\r\nSpotify                                         Spotify.Spotify                        1.3.12.2781.g1dd5c2566d12 1.3.13.2972.g6a2b09afd11e winget\r\nT3 Code (Beta) 0.1.13                           T3Tools.T3Code                         0.1.13                    0.1.15                    winget\r\n17 upgrades available.\r\n\r\nThe following packages have an upgrade available, but require explicit targeting for upgrade:\r\nName    Id                      Version  Available Source\r\n---------------------------------------------------------\r\nDiscord Discord.Discord         1.0.9271 1.0.9272  winget\r\nSlack   SlackTechnologies.Slack 4.53.292 4.53.304  winget\r\n1 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.\r\n";
 
