@@ -29,7 +29,8 @@ pub struct Finished {
     pub proposals: Vec<Proposal>,
     /// Parsed ```meta block (follow-ups, memory ids, facts to remember).
     pub meta: MetaBlock,
-    /// Memories saved this turn (`Job::memory` only).
+    /// Memories saved this turn (`Job::memory` only; already sent as `memory` events).
+    #[allow(dead_code)]
     pub memories_saved: Vec<MemoryItem>,
     /// `(id, text)` of the memories the model said it used (`Job::memory` only).
     pub memories_used: Vec<(String, String)>,

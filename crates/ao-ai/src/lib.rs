@@ -102,7 +102,7 @@ pub async fn start(ctx: Ctx) {
     let cfg = Arc::new(RwLock::new(cfg));
     let agy = agy::Agy::new(ctx.clone());
     let runner = runner::Runner::new(agy.clone(), cfg.clone());
-    usage_log::init(ctx.paths().sub("ai").join("usage_daily.json"));
+    usage_log::init(ctx.paths().sub("ai"));
     let ai = Arc::new(Ai {
         ctx: ctx.clone(),
         cfg: cfg.clone(),

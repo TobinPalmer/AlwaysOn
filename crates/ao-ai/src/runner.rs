@@ -587,6 +587,12 @@ impl Runner {
         });
     }
 
+    /// Clear the in-memory call counters and recent-call list (`POST /ai/usage/reset`).
+    pub fn reset_stats(&self) {
+        self.stats.lock().clear();
+        self.recent.lock().clear();
+    }
+
     pub fn status(&self) -> RunnerStatus {
         let mut sessions: Vec<SessionInfo> = self.busy_info.lock().values().cloned().collect();
         for list in self.idle.lock().values() {

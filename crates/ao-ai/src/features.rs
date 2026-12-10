@@ -514,6 +514,150 @@ pub async fn log_job(ai: Arc<Ai>, req: LogReq) -> Result<Job, String> {
     Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, prompt, timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
 }
 
+// ---------------------------------------------------------------- chat titles
+
+/// Transcript excerpt used to title a chat: first 6 non-empty messages, each clipped.
+pub fn title_excerpt(msgs: &[Message]) -> String {
+    msgs.iter()
+        .filter(|m| !m.text.trim().is_empty())
+        .take(6)
+        .map(|m| format!("{}: {}", if m.role == "user" { "User" } else { "Assistant" }, clip_str(m.text.trim(), 400)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `POST /ai/threads/{id}/title` → `{title, model}`; the title is saved on the thread.
+pub async fn thread_title(ai: Arc<Ai>, t: crate::threads::Thread) -> Result<Value, ApiError> {
+    let prompt = format!(
+        "Chat between a user and their PC assistant:\n{}\n\nGive this chat a short title (3-6 words, Title Case not required) that says what it is about. Reply with only the title — no quotes, no punctuation at the end, no tools.",
+        title_excerpt(&t.messages)
+    );
+    let model = ai.cfg().fast_model;
+    let r = ai.generate("title", model.clone(), prompt, None).await.map_err(ApiError::internal)?;
+    let title = hints::clean_title(&r.text).ok_or_else(|| ApiError::internal("the model returned no title"))?;
+    ai.threads.set_title_quiet(&t.id, &title);
+    Ok(json!({"title": title, "model": model}))
+}
+
+// ---------------------------------------------------------------- explain a timeline event
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ExplainEventReq {
+    /// Timeline entry id (looked up server-side).
+    #[serde(default)]
+    pub id: Option<Value>,
+    /// The entry as the app shows it (`{id, ts, source, level, title, detail}`); used when the
+    /// id is no longer in the server's timeline.
+    #[serde(default)]
+    pub event: Option<Value>,
+    /// Neighbouring entries the app has (used only if the server has none).
+    #[serde(default)]
+    pub around: Option<Vec<Value>>,
+    /// Live state snapshot from the app (optional; the server adds its own digest).
+    #[serde(default)]
+    pub system: Option<Value>,
+    /// ± window for neighbouring entries (default 10 min, max 2 h).
+    #[serde(default)]
+    pub window_ms: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn id_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Find the entry by id, else by exact `ts` (+ same title when given).
+pub fn find_event<'a>(entries: &'a [Value], id: Option<&str>, ts: Option<i64>, title: Option<&str>) -> Option<&'a Value> {
+    if let Some(id) = id {
+        if let Some(e) = entries.iter().find(|e| e.get("id").and_then(id_str).as_deref() == Some(id)) {
+            return Some(e);
+        }
+    }
+    let ts = ts?;
+    entries.iter().find(|e| e.get("ts").and_then(Value::as_i64) == Some(ts) && title.is_none_or(|t| e.get("title").and_then(Value::as_str) == Some(t)))
+}
+
+/// Entries within ±`window_ms` of `ts` (excluding the event itself), closest first, at most `max`,
+/// returned oldest first.
+pub fn around_event(entries: &[Value], ts: i64, window_ms: i64, skip_id: Option<&str>, max: usize) -> Vec<Value> {
+    let mut near: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.get("ts").and_then(Value::as_i64).is_some_and(|t| (t - ts).abs() <= window_ms))
+        .filter(|e| skip_id.is_none() || e.get("id").and_then(id_str).as_deref() != skip_id)
+        .collect();
+    near.sort_by_key(|e| (e.get("ts").and_then(Value::as_i64).unwrap_or(0) - ts).abs());
+    near.truncate(max);
+    near.sort_by_key(|e| e.get("ts").and_then(Value::as_i64).unwrap_or(0));
+    near.into_iter().cloned().collect()
+}
+
+/// One line per entry with its offset from the event: `[-3 min] miner warn: Thermal throttle — detail`.
+pub fn around_lines(around: &[Value], ts: i64) -> String {
+    around
+        .iter()
+        .map(|e| {
+            let t = e.get("ts").and_then(Value::as_i64).unwrap_or(ts);
+            let mins = (t - ts) as f64 / 60_000.0;
+            let off = if mins.abs() < 1.0 { "same minute".to_string() } else { format!("{:+.0} min", mins) };
+            let detail = e.get("detail").and_then(Value::as_str).map(|d| format!(" — {}", clip_str(d, 160))).unwrap_or_default();
+            format!(
+                "[{off}] {} {}: {}{detail}",
+                e.get("source").and_then(Value::as_str).unwrap_or("?"),
+                e.get("level").and_then(Value::as_str).unwrap_or("info"),
+                clip_str(e.get("title").and_then(Value::as_str).unwrap_or(""), 160)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub async fn explain_event_job(ai: Arc<Ai>, req: ExplainEventReq) -> Result<Job, String> {
+    let entries: Vec<Value> = ai.ctx.timeline().recent(2000).into_iter().filter_map(|e| serde_json::to_value(e).ok()).collect();
+    let body_ev = req.event.clone().filter(Value::is_object);
+    let id = req.id.as_ref().and_then(id_str).or_else(|| body_ev.as_ref().and_then(|e| e.get("id")).and_then(id_str));
+    let ts = body_ev.as_ref().and_then(|e| e.get("ts")).and_then(Value::as_i64);
+    let title = body_ev.as_ref().and_then(|e| e.get("title")).and_then(Value::as_str);
+    let found = find_event(&entries, id.as_deref(), ts, title).cloned();
+    let from_server = found.is_some();
+    let event = found.or(body_ev).ok_or_else(|| "that event is no longer in the timeline".to_string())?;
+    let ev_ts = event.get("ts").and_then(Value::as_i64).unwrap_or_else(ao_core::now_ms);
+    let ev_id = event.get("id").and_then(id_str);
+    let window = req.window_ms.unwrap_or(600_000).clamp(60_000, 7_200_000);
+    let mut around = around_event(&entries, ev_ts, window, ev_id.as_deref(), 20);
+    if around.is_empty() {
+        around = around_event(&req.around.clone().unwrap_or_default(), ev_ts, window, ev_id.as_deref(), 20);
+    }
+    let age_min = (ao_core::now_ms() - ev_ts).max(0) / 60_000;
+    let mini = digest_text(&ai, &DigestOpts { timeline: 0, max_chars: 2500, topics: Some(&["system", "sensors", "miner", "perf", "packages"]) });
+    let app_state = req.system.as_ref().filter(|v| !v.is_null()).map(|v| format!("\nState the app showed: {}", clip(v, 1200))).unwrap_or_default();
+    let mut ev_view = event.clone();
+    if let Some(o) = ev_view.as_object_mut() {
+        o.remove("acked");
+    }
+    let prompt = format!(
+        "The user tapped this entry in their PC's activity timeline (it happened {age_min} min ago):\n{}\n\nOther entries within ±{} min (offset from the event):\n{}\n\nCurrent state: {mini}{app_state}\n\nAvailable AlwaysOn actions:\n{}\n\nExplain in plain words, under 150 words: what happened, the most likely cause (connect it to the nearby entries when they plausibly relate — say when they don't), whether it matters, and what to do (\"nothing\" is a fine answer). Propose an action only if one directly helps.",
+        clip(&ev_view, 1500),
+        window / 60_000,
+        if around.is_empty() { "(none)".to_string() } else { around_lines(&around, ev_ts) },
+        context::actions_text(&ai.ctx)
+    );
+    let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+    Ok(Job {
+        spec: TurnSpec { feature: "explain-event", model, schema: None, prompt, timeout: None },
+        propose: true,
+        source: "explain-event",
+        meta: json!({"event_id": ev_id, "found": from_server, "around": around.len()}),
+        on_done: None,
+        gather: None,
+        memory: false,
+    })
+}
+
 // ---------------------------------------------------------------- command bar
 
 #[derive(Debug, Deserialize)]
@@ -629,29 +773,122 @@ pub fn validate_curve(v: &Value) -> Result<Vec<[u32; 2]>, String> {
 pub struct FanReq {
     pub goal: String,
     pub model: Option<String>,
+    /// Answer as SSE (`status` → `delta`* → `curves` → `notes` → `done`) instead of JSON.
+    #[serde(default)]
+    pub stream: bool,
+}
+
+fn fan_prompt(ai: &Ai, goal: &str) -> String {
+    let digest = digest_text(ai, &DigestOpts { timeline: 0, max_chars: 3000, topics: Some(&["system", "sensors", "perf", "miner"]) });
+    let spec = ai.ctx.actions().spec(FAN_ACTION);
+    format!(
+        "Design fan curves for this laptop. Goal: \"{goal}\"\nCurrent state: {digest}\n{}\n\nFirst explain your design to the user in two short paragraphs of plain Markdown (what you saw in the current temperatures and load, how the curve behaves, what to expect — bold the key numbers). Then end with exactly one fenced block with language `curves` (the app hides it):\n```curves\n{{\"cpu\": [[temp_c, fan_pct] x 8], \"gpu\": [[temp_c, fan_pct] x 8], \"notes\": [{{\"fan\": \"cpu\"|\"gpu\", \"temp\": temp_c, \"pct\": fan_pct, \"text\": \"why this point matters, under 70 chars\"}}]}}\n```\nExactly 8 points per curve, temperatures strictly increasing (30-100 °C), fan % non-decreasing 0-100, and at least 80% at >= 90 °C for safety. 1-2 notes pointing at points on the curves. No actions block.",
+        spec.as_ref().map(|s| format!("The apply action is {} with args {}.", s.id, s.args)).unwrap_or_default()
+    )
+}
+
+/// Keep up to 2 well-formed notes `{fan: cpu|gpu, temp, pct, text}`.
+pub fn validate_notes(v: &Value) -> Vec<Value> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| {
+                    let fan = n.get("fan").and_then(Value::as_str).filter(|f| matches!(*f, "cpu" | "gpu"))?;
+                    let temp = n.get("temp").and_then(Value::as_f64)?.round().clamp(20.0, 110.0) as u32;
+                    let pct = n.get("pct").and_then(Value::as_f64)?.round().clamp(0.0, 100.0) as u32;
+                    let text = n.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())?;
+                    Some(json!({"fan": fan, "temp": temp, "pct": pct, "text": clip_str(text, 90)}))
+                })
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Model output → `(explanation, curves {cpu, gpu}, notes)`. Accepts the ```curves block (or any
+/// JSON block / bare JSON with an `explanation` field, the older format).
+pub fn parse_fan_output(text: &str) -> Result<(String, Value, Vec<Value>), String> {
+    let fence = crate::protocol::fences(text).into_iter().find(|(lang, body, _, _)| matches!(lang.as_str(), "curves" | "json" | "") && body.contains("cpu"));
+    let (v, prose) = match fence {
+        Some((_, body, start, end)) => (extract_json(body), format!("{}{}", &text[..start], &text[end..])),
+        None => (extract_json(text), String::new()),
+    };
+    let v = v.ok_or("model returned no curves")?;
+    let cpu = validate_curve(v.get("cpu").unwrap_or(&Value::Null)).map_err(|e| format!("cpu curve: {e}"))?;
+    let gpu = validate_curve(v.get("gpu").unwrap_or(&Value::Null)).map_err(|e| format!("gpu curve: {e}"))?;
+    let mut explanation = prose.trim().to_string();
+    if explanation.is_empty() {
+        explanation = v.get("explanation").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    }
+    Ok((explanation, json!({"cpu": cpu, "gpu": gpu}), validate_notes(v.get("notes").unwrap_or(&Value::Null))))
+}
+
+fn fan_proposal(ai: &Ai, curves: &Value, goal: &str) -> Option<Proposal> {
+    ai.ctx.actions().spec(FAN_ACTION)?;
+    ai.proposals.create(&ai.ctx, "fan-curve", vec![Proposed::new(FAN_ACTION, curves.clone(), format!("AI fan curve for: {goal}"))]).into_iter().next()
 }
 
 pub async fn fan_curve(ai: Arc<Ai>, req: FanReq) -> Result<Value, ApiError> {
-    let digest = digest_text(&ai, &DigestOpts { timeline: 0, max_chars: 3000, topics: Some(&["system", "perf", "miner"]) });
-    let spec = ai.ctx.actions().spec(FAN_ACTION);
-    let prompt = format!(
-        "Design fan curves for this laptop. Goal: \"{}\"\nCurrent state: {digest}\n{}\nReturn ONLY JSON: {{\"cpu\": [[temp_c, fan_pct] x 8], \"gpu\": [[temp_c, fan_pct] x 8], \"explanation\": \"2-3 sentences\"}}. Exactly 8 points per curve, temperatures strictly increasing (30-100 °C), fan % non-decreasing 0-100, and at least 80% at >= 90 °C for safety.",
-        req.goal,
-        spec.as_ref().map(|s| format!("The apply action is {} with args {}.", s.id, s.args)).unwrap_or_default()
-    );
+    let prompt = fan_prompt(&ai, &req.goal);
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
     let r = ai.generate("fan-curve", model, prompt, None).await.map_err(ApiError::internal)?;
-    let v = extract_json(&r.text).ok_or_else(|| ApiError::internal("model returned no JSON"))?;
-    let cpu = validate_curve(v.get("cpu").unwrap_or(&Value::Null)).map_err(|e| ApiError::internal(format!("cpu curve: {e}")))?;
-    let gpu = validate_curve(v.get("gpu").unwrap_or(&Value::Null)).map_err(|e| ApiError::internal(format!("gpu curve: {e}")))?;
-    let explanation = v.get("explanation").and_then(Value::as_str).unwrap_or("").to_string();
-    let curves = json!({"cpu": cpu, "gpu": gpu});
-    let proposal = if spec.is_some() {
-        ai.proposals.create(&ai.ctx, "fan-curve", vec![Proposed::new(FAN_ACTION, curves.clone(), format!("AI fan curve for: {}", req.goal))]).into_iter().next()
-    } else {
-        None
-    };
-    Ok(json!({"curves": curves, "explanation": explanation, "proposal": proposal, "model": r.model, "latency_ms": r.latency_ms}))
+    let (explanation, curves, notes) = parse_fan_output(&r.text).map_err(ApiError::internal)?;
+    let proposal = fan_proposal(&ai, &curves, &req.goal);
+    Ok(json!({"curves": curves, "explanation": explanation, "notes": notes, "proposal": proposal, "model": r.model, "latency_ms": r.latency_ms}))
+}
+
+/// Streaming variant: `status` events while gathering, the explanation as `delta`s (the
+/// ```curves block is hidden), then `curves` + `notes` events and `done` with the JSON body.
+pub async fn fan_curve_job(ai: Arc<Ai>, req: FanReq) -> Result<Job, String> {
+    let model = req.model.clone().unwrap_or_else(|| ai.cfg().chat_model);
+    let goal = req.goal.clone();
+    let a = ai.clone();
+    let gather: crate::sse::Gather = Box::new(move |tx: Tx| {
+        Box::pin(async move {
+            let _ = tx.send(("status", json!({"text": "Reading current temperatures and load…"}))).await;
+            let prompt = fan_prompt(&a, &goal);
+            let _ = tx.send(("status", json!({"text": "Shaping the CPU and GPU curves…"}))).await;
+            Ok(prompt)
+        })
+    });
+    let a = ai.clone();
+    let goal = req.goal.clone();
+    let tx_slot: Arc<Mutex<Option<Tx>>> = Arc::new(Mutex::new(None));
+    let slot = tx_slot.clone();
+    let on_done: crate::sse::OnDone = Box::new(move |res| {
+        let fin = res.ok()?;
+        let tx = slot.lock().take();
+        match parse_fan_output(&fin.result.text) {
+            Ok((explanation, curves, notes)) => {
+                if let Some(tx) = &tx {
+                    let _ = tx.try_send(("curves", curves.clone()));
+                    let _ = tx.try_send(("notes", json!(notes)));
+                }
+                let proposal = fan_proposal(&a, &curves, &goal);
+                Some(json!({"text": explanation, "curves": curves, "explanation": explanation, "notes": notes, "proposal": proposal}))
+            }
+            Err(e) => {
+                if let Some(tx) = &tx {
+                    let _ = tx.try_send(("error", json!({"error": e})));
+                }
+                Some(json!({"curves": null, "error": e}))
+            }
+        }
+    });
+    // the gather closure is the only place we receive the stream's sender; keep a copy for on_done
+    let gather: crate::sse::Gather = Box::new(move |tx: Tx| {
+        *tx_slot.lock() = Some(tx.clone());
+        gather(tx)
+    });
+    Ok(Job {
+        spec: TurnSpec { feature: "fan-curve", model, schema: None, prompt: String::new(), timeout: None },
+        propose: false,
+        source: "fan-curve",
+        meta: json!({"goal": req.goal}),
+        on_done: Some(on_done),
+        gather: Some(gather),
+        memory: false,
+    })
 }
 
 // ---------------------------------------------------------------- automations
@@ -797,6 +1034,46 @@ mod tests {
         let c = validate_curve(&json!([{"temp": 50, "pct": 30}, {"temp": 40, "pct": 40}, [60, 20], [70, 50], [80, 60], [85, 70], [90, 90], [95, 100]])).unwrap();
         assert!(c.windows(2).all(|w| w[0][0] < w[1][0] && w[0][1] <= w[1][1]));
         assert!(validate_curve(&json!([[30, 0]])).is_err());
+    }
+
+    #[test]
+    fn explain_lookup_and_window() {
+        let e = |id: &str, ts: i64, title: &str| json!({"id": id, "ts": ts, "source": "miner", "level": "warn", "title": title});
+        let list = vec![e("a", 1_000_000, "Started"), e("b", 1_300_000, "Thermal throttle"), e("c", 1_320_000, "Fan up"), e("d", 9_000_000, "Later")];
+        assert_eq!(find_event(&list, Some("b"), None, None).unwrap()["title"], "Thermal throttle");
+        assert_eq!(find_event(&list, Some("zz"), Some(1_320_000), Some("Fan up")).unwrap()["id"], "c");
+        assert!(find_event(&list, Some("zz"), Some(1_320_000), Some("Other")).is_none());
+        let near = around_event(&list, 1_300_000, 600_000, Some("b"), 20);
+        assert_eq!(near.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["a", "c"]);
+        let one = around_event(&list, 1_300_000, 600_000, Some("b"), 1);
+        assert_eq!(one[0]["id"], "c");
+        let lines = around_lines(&near, 1_300_000);
+        assert!(lines.starts_with("[-5 min] miner warn: Started"), "{lines}");
+        assert!(lines.contains("[same minute] miner warn: Fan up"));
+    }
+
+    #[test]
+    fn title_excerpt_clips() {
+        let msgs = vec![Message::new("user", "why is it hot"), Message::new("assistant", "x".repeat(900)), Message::new("user", " ")];
+        let t = title_excerpt(&msgs);
+        assert!(t.starts_with("User: why is it hot\nAssistant: x"));
+        assert!(t.len() < 500);
+    }
+
+    #[test]
+    fn fan_output_parses() {
+        let text = "I saw **72°**.\n\nQuiet below 60°.\n```curves\n{\"cpu\": [[30,0],[45,5],[55,15],[62,25],[70,40],[78,55],[85,70],[92,85]], \"gpu\": [[30,0],[45,5],[55,15],[62,25],[70,40],[78,55],[85,70],[92,85]], \"notes\": [{\"fan\":\"cpu\",\"temp\":55,\"pct\":15,\"text\":\"quiet\"},{\"fan\":\"x\",\"temp\":1,\"pct\":1,\"text\":\"bad\"}]}\n```";
+        let (ex, curves, notes) = parse_fan_output(text).unwrap();
+        assert_eq!(ex, "I saw **72°**.\n\nQuiet below 60°.");
+        assert_eq!(curves["cpu"].as_array().unwrap().len(), 8);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["fan"], "cpu");
+        // legacy JSON-only format
+        let legacy = r#"{"cpu": [[30,0],[45,5],[55,15],[62,25],[70,40],[78,55],[85,70],[92,85]], "gpu": [[30,0],[45,5],[55,15],[62,25],[70,40],[78,55],[85,70],[92,85]], "explanation": "ok"}"#;
+        let (ex, _, notes) = parse_fan_output(legacy).unwrap();
+        assert_eq!(ex, "ok");
+        assert!(notes.is_empty());
+        assert!(parse_fan_output("no curve here").is_err());
     }
 
     #[test]

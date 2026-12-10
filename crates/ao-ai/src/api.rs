@@ -1,7 +1,8 @@
 //! HTTP routes of the AI module. See docs/API.md "AI (`ao-ai`)".
 use ao_core::{ApiError, ApiResult, ModRouter};
 use axum::extract::{Path, Query};
-use axum::response::Response;
+use axum::http::{header, HeaderMap};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use serde::Deserialize;
@@ -22,8 +23,10 @@ pub fn router() -> ModRouter {
         .route("/ai/threads", get(h_threads))
         .route("/ai/threads/{id}", get(h_thread).patch(h_patch_thread).delete(h_delete_thread))
         .route("/ai/threads/{id}/fork", post(h_fork_thread))
+        .route("/ai/threads/{id}/title", post(h_title_thread))
         .route("/ai/memory", get(h_memory).put(h_put_memory))
         .route("/ai/usage/history", get(h_usage_history))
+        .route("/ai/usage/reset", post(h_usage_reset))
         .route("/ai/shortcut", post(h_shortcut))
         .route("/ai/command", post(h_command))
         .route("/ai/ask", post(h_ask))
@@ -36,6 +39,7 @@ pub fn router() -> ModRouter {
         .route("/ai/summarize-timeline", post(h_summarize))
         .route("/ai/process-insight", post(h_process))
         .route("/ai/log-doctor", post(h_log))
+        .route("/ai/explain-event", post(h_explain_event))
         .route("/ai/proposals", get(h_proposals))
         .route("/ai/actions/confirm", post(h_confirm))
         .route("/ai/actions/reject", post(h_reject))
@@ -87,7 +91,8 @@ async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
                 "automation": cfg.chat_model, "fan_curve": cfg.chat_model,
                 "vision": cfg.vision_model(),
                 "command": cfg.fast_model, "briefing": cfg.fast_model, "anomalies": cfg.fast_model,
-                "action_ai_ask": cfg.fast_model,
+                "action_ai_ask": cfg.fast_model, "title": cfg.fast_model,
+                "explain_event": cfg.chat_model,
             }
         },
         "effort": cfg.effort,
@@ -205,6 +210,15 @@ async fn h_log(Json(req): Json<LogReq>) -> ApiResult<Response> {
     Ok(sse::stream(ai, move |a| features::log_job(a, req)))
 }
 
+async fn h_explain_event(Json(req): Json<features::ExplainEventReq>) -> ApiResult<Response> {
+    let ai = get_ai()?;
+    ai.require()?;
+    if req.event.as_ref().is_none_or(|e| !e.is_object()) && req.id.is_none() {
+        return Err(ApiError::bad("event or id required"));
+    }
+    Ok(sse::stream(ai, move |a| features::explain_event_job(a, req)))
+}
+
 // ------------------------------------------------------------------ JSON features
 
 async fn h_command(Json(req): Json<CommandReq>) -> ApiResult<Json<Value>> {
@@ -214,10 +228,17 @@ async fn h_command(Json(req): Json<CommandReq>) -> ApiResult<Json<Value>> {
     Ok(Json(features::command(ai, req).await?))
 }
 
-async fn h_fan_curve(Json(req): Json<FanReq>) -> ApiResult<Json<Value>> {
+async fn h_fan_curve(headers: HeaderMap, Json(mut req): Json<FanReq>) -> ApiResult<Response> {
     let ai = get_ai()?;
     ai.require()?;
-    Ok(Json(features::fan_curve(ai, req).await?))
+    if req.goal.trim().is_empty() {
+        return Err(ApiError::bad("goal required"));
+    }
+    req.stream |= headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/event-stream"));
+    if req.stream {
+        return Ok(sse::stream(ai, move |a| features::fan_curve_job(a, req)));
+    }
+    Ok(Json(features::fan_curve(ai, req).await?).into_response())
 }
 
 async fn h_automation(Json(req): Json<AutomationReq>) -> ApiResult<Json<Value>> {
@@ -301,14 +322,36 @@ async fn h_patch_thread(Path(id): Path<String>, Json(p): Json<ThreadPatch>) -> A
     Ok(Json(serde_json::to_value(s)?))
 }
 
+async fn h_title_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.require()?;
+    let t = ai.threads.get(&id).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
+    if t.messages.iter().all(|m| m.text.trim().is_empty()) {
+        return Err(ApiError::bad("nothing to title yet"));
+    }
+    Ok(Json(features::thread_title(ai, t).await?))
+}
+
 #[derive(Deserialize)]
 struct HistoryQ {
     days: Option<usize>,
+    hours: Option<usize>,
 }
 
 async fn h_usage_history(Query(q): Query<HistoryQ>) -> ApiResult<Json<Value>> {
     get_ai()?;
+    if let Some(h) = q.hours {
+        return Ok(Json(crate::usage_log::history_hours(h)));
+    }
     Ok(Json(crate::usage_log::history(q.days.unwrap_or(14))))
+}
+
+async fn h_usage_reset() -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    ai.runner.reset_stats();
+    crate::usage_log::reset();
+    ai.ctx.timeline().info("ai", "AI usage history cleared");
+    Ok(Json(json!({"ok": true, "reset_ms": ao_core::now_ms()})))
 }
 
 async fn h_delete_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -356,7 +399,13 @@ async fn h_anomalies() -> ApiResult<Json<Value>> {
         "enabled": cfg.anomalies_enabled,
         "interval_s": cfg.anomaly_interval_s,
         "max_per_hour": cfg.anomaly_max_per_hour,
-        "recent": ai.anomalies.recent(),
+        // proposals reflect their current status (confirmed/executed/rejected) from the registry
+        "recent": ai.anomalies.recent().into_iter().map(|mut a| {
+            if let Some(p) = a.proposal.as_ref().and_then(|p| ai.proposals.get(&p.proposal_id)) {
+                a.proposal = Some(p);
+            }
+            a
+        }).collect::<Vec<_>>(),
         "last_check": ai.anomalies.last_check(),
     })))
 }

@@ -215,6 +215,14 @@ impl Threads {
         Some(summary(&t))
     }
 
+    /// Set the title without bumping `updated_ms` (AI-generated titles shouldn't reorder the list).
+    pub fn set_title_quiet(&self, id: &str, title: &str) -> bool {
+        let Some(mut t) = self.get(id) else { return false };
+        t.title = title.trim().chars().take(120).collect();
+        self.save(&t);
+        true
+    }
+
     /// Copy the first `keep` messages of a thread into a new one → its summary.
     pub fn fork(&self, id: &str, keep: Option<usize>) -> Option<ThreadSummary> {
         let src = self.get(id)?;

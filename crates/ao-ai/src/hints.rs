@@ -205,6 +205,8 @@ pub struct Before {
     pub mining: Option<bool>,
     /// `packages` topic `jobs` (for job ETAs).
     pub package_jobs: Vec<Value>,
+    /// Enforced power limit per GPU (`system.gpu[i].power_limit_w`).
+    pub gpu_power_limits: Vec<Option<f64>>,
 }
 
 impl Before {
@@ -215,7 +217,14 @@ impl Before {
         let display = latest("display");
         let miner = latest("miner");
         let pk = latest("packages");
+        let sys = latest("system");
         Before {
+            gpu_power_limits: sys
+                .as_ref()
+                .and_then(|s| s.get("gpu"))
+                .and_then(Value::as_array)
+                .map(|g| g.iter().map(|x| x.get("power_limit_w").and_then(Value::as_f64)).collect())
+                .unwrap_or_default(),
             perf_mode: perf.as_ref().and_then(|p| p.get("mode")).and_then(Value::as_str).map(str::to_string),
             volume: audio.as_ref().and_then(|a| a.get("volume")).and_then(Value::as_f64),
             brightness: display.as_ref().and_then(|d| d.get("brightness")).and_then(Value::as_f64),
@@ -249,6 +258,13 @@ pub fn derive_delta(action: &str, args: &Value, b: &Before) -> Option<Value> {
             let from = pct(before?)?;
             let to = pct(args.get("value")?.as_f64()?)?;
             (from != to).then(|| json!({"label": label, "from": from, "to": to, "unit": "%"}))
+        }
+        // GPU power cap (e.g. `gpu.set_power_limit {watts, gpu?}`): any `*.set_power_limit` action
+        a if a.ends_with("set_power_limit") => {
+            let to = args.get("watts").or(args.get("value")).or(args.get("w"))?.as_f64()?.round() as i64;
+            let idx = args.get("gpu").or(args.get("index")).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let from = (*b.gpu_power_limits.get(idx)?)?.round() as i64;
+            (from != to).then(|| json!({"label": "GPU power limit", "from": from, "to": to, "unit": "W"}))
         }
         "miner.stop" | "miner.pause" if b.mining == Some(true) => Some(json!({"label": "Miner", "from": "Mining", "to": if action == "miner.stop" { "Stopped" } else { "Paused" }})),
         "miner.start" | "miner.resume" if b.mining == Some(false) => Some(json!({"label": "Miner", "from": if action == "miner.start" { "Stopped" } else { "Paused" }, "to": "Mining"})),
@@ -375,7 +391,9 @@ mod tests {
 
     #[test]
     fn deltas_and_jobs() {
-        let b = Before { perf_mode: Some("balanced".into()), volume: Some(0.6), brightness: Some(80.0), mining: Some(true), package_jobs: vec![] };
+        let b = Before { perf_mode: Some("balanced".into()), volume: Some(0.6), brightness: Some(80.0), mining: Some(true), package_jobs: vec![], gpu_power_limits: vec![Some(115.0)] };
+        assert_eq!(derive_delta("gpu.set_power_limit", &json!({"watts": 90}), &b).unwrap(), json!({"label": "GPU power limit", "from": 115, "to": 90, "unit": "W"}));
+        assert_eq!(derive_delta("gpu.set_power_limit", &json!({"watts": 90, "gpu": 1}), &b), None);
         assert_eq!(derive_delta("perf.set_mode", &json!({"mode": "silent"}), &b).unwrap(), json!({"label": "Mode", "from": "Balanced", "to": "Silent"}));
         assert_eq!(derive_delta("perf.set_mode", &json!({"mode": "balanced"}), &b), None);
         assert_eq!(derive_delta("audio.set_volume", &json!({"value": 0.3}), &b).unwrap(), json!({"label": "Volume", "from": 60, "to": 30, "unit": "%"}));

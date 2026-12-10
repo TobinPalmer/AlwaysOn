@@ -1,6 +1,8 @@
 //! Background anomaly watcher: cheap local heuristics on the hub snapshot every few minutes;
 //! only when something looks odd (and under a hard hourly rate limit) the fast model is asked for
-//! a short explanation, which is emitted as an `alert` and logged to the timeline.
+//! a short explanation, which is emitted as an `alert` and logged to the timeline. When one
+//! AlwaysOn action would directly fix it, the model may suggest it; that becomes the finding's
+//! `proposal` (confirmed via `/ai/actions/confirm` like any other).
 use ao_core::timeline::Level;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -29,6 +31,8 @@ pub struct Anomaly {
     pub explanation: Option<String>,
     pub model: Option<String>,
     pub error: Option<String>,
+    /// One-tap fix suggested by the model (`null` when none).
+    pub proposal: Option<crate::protocol::Proposal>,
 }
 
 #[derive(Default)]
@@ -218,7 +222,7 @@ pub async fn check_now(ai: &Arc<Ai>, force: bool) -> Value {
         seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(3600));
         flags.iter().filter(|fl| force || !seen.contains_key(&fl.key)).cloned().collect()
     };
-    let mut out = json!({"ts": ao_core::now_ms(), "flags": flags, "new": fresh.len(), "rate_limited": false, "explanation": null});
+    let mut out = json!({"ts": ao_core::now_ms(), "flags": flags, "new": fresh.len(), "rate_limited": false, "explanation": null, "proposal": null});
     if fresh.is_empty() || !ai.ready() {
         *ai.anomalies.last_check.lock() = Some(out.clone());
         return out;
@@ -248,17 +252,21 @@ pub async fn check_now(ai: &Arc<Ai>, force: bool) -> Value {
     }
     let digest = context::digest(&ai.ctx, &DigestOpts { timeline: 8, max_chars: 3500, topics: Some(&["system", "miner", "perf", "processes"]) });
     let prompt = format!(
-        "Anomaly detector flagged: {}\nPC state: {}\n\nIn 2-3 short sentences: the most likely cause and what the user could do. No headings, no actions block.",
+        "Anomaly detector flagged: {}\nPC state: {}\n\nAvailable AlwaysOn actions:\n{}\n\nIn 2-3 short sentences: the most likely cause and what the user could do. No headings. Only if one of the actions above directly fixes or relieves it, add one ```actions block with exactly one item ({{\"action\", \"args\", \"reason\", \"effect\"}}; `effect` = the expected result in a few words); otherwise no actions block. For heat, a lower GPU power limit (a `*.set_power_limit` action, if listed) or Silent performance mode are the usual fixes.",
         serde_json::to_string(&fresh).unwrap_or_default(),
-        serde_json::to_string(&digest).unwrap_or_default()
+        serde_json::to_string(&digest).unwrap_or_default(),
+        context::actions_text(&ai.ctx)
     );
     let title = if fresh.len() == 1 { fresh[0].title.clone() } else { format!("{} (+{} more)", fresh[0].title, fresh.len() - 1) };
     let r = ai.generate("anomaly", cfg.fast_model.clone(), prompt, None).await;
-    let mut anomaly = Anomaly { ts: ao_core::now_ms(), flags: fresh, title: title.clone(), explanation: None, model: None, error: None };
+    let mut anomaly = Anomaly { ts: ao_core::now_ms(), flags: fresh, title: title.clone(), explanation: None, model: None, error: None, proposal: None };
     match r {
         Ok(r) => {
-            let (text, _) = crate::protocol::split_actions(&r.text);
+            let (text, items) = crate::protocol::split_actions(&r.text);
             let text = text.trim().to_string();
+            let proposal = ai.proposals.create(&ai.ctx, "anomaly", items.into_iter().take(1).collect()).into_iter().next();
+            out["proposal"] = json!(proposal);
+            anomaly.proposal = proposal;
             ai.ctx.hub().emit("alert", json!({"level": "warning", "title": title, "body": text, "source": "ai"}));
             ai.ctx.timeline().push("ai", Level::Warning, title.clone(), Some(text.clone()));
             out["explanation"] = json!(text);

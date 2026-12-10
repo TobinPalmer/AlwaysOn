@@ -180,7 +180,7 @@ pub struct DeltaFilter {
     suppressed: bool,
 }
 
-const MARKERS: [&str; 2] = ["```actions", "```meta"];
+const MARKERS: [&str; 3] = ["```actions", "```meta", "```curves"];
 
 impl DeltaFilter {
     pub fn push(&mut self, d: &str) -> String {
