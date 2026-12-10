@@ -111,6 +111,8 @@ export interface CalendarTopic {
 	events: CalendarEvent[];
 	/** Next upcoming (or in-progress) timed event. */
 	next: CalendarEvent | null;
+	/** Up to 5 upcoming events (absent on older agents). */
+	upcoming?: CalendarEvent[];
 	sources: CalendarSource[];
 	range: { from_ms: number; to_ms: number };
 	updated_ms: number;
@@ -207,6 +209,39 @@ export interface VpnTopic {
 export interface VpnActionResponse {
 	ok: boolean;
 	message?: string;
+}
+
+// ------------------------------------------------------------------ Tailscale (cap `tailscale`, /vpn/tailscale)
+
+export interface TailscalePeer {
+	id: string;
+	/** First label of the MagicDNS name. */
+	name: string;
+	dns: string;
+	/** Lowercased except `iOS`. */
+	os: string;
+	/** Prefers IPv4. */
+	ip: string;
+	online: boolean;
+	last_seen_ms: number;
+	/** DERP region when relayed; null when direct or offline. */
+	relay: string | null;
+	exit_node_option: boolean;
+	is_exit_node: boolean;
+	rx_bytes: number;
+	tx_bytes: number;
+}
+
+/** `GET /vpn/tailscale` (and the up/down/exit-node replies). `installed:false, backend_state:"NoState"` without the CLI. */
+export interface TailscaleStatus {
+	installed: boolean;
+	backend_state: 'Running' | 'Stopped' | 'NeedsLogin' | 'Starting' | 'NoState' | (string & {});
+	tailnet: string;
+	user: string;
+	magic_dns: boolean;
+	self: { name: string; os: string; ip: string; dns: string };
+	exit_node_id: string | null;
+	peers: TailscalePeer[];
 }
 
 // ------------------------------------------------------------------ Bluetooth / AirPods

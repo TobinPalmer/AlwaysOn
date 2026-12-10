@@ -47,6 +47,20 @@ export interface AudioState {
   inputs: AudioDevice[];
   /** Whether POST /audio/device can switch the default output. */
   can_switch: boolean;
+  /** Per-app mixer entries on the default output (absent on older agents). */
+  sessions?: AudioSession[];
+}
+
+/** One per-app mixer entry of `AudioState.sessions`. */
+export interface AudioSession {
+  id: string;
+  name: string;
+  /** Exe file name, or `system` for system sounds. */
+  app: string;
+  pid: number;
+  /** 0..1 */
+  volume: number;
+  muted: boolean;
 }
 
 /** Topic `display` (GET /display). */
@@ -80,6 +94,8 @@ export interface WindowInfo {
   maximized: boolean;
   /** `/api/v1/windows/icon?pid=N` (PNG). */
   icon_url: string;
+  /** GlazeWM workspace name holding this window; null if unmanaged / no GlazeWM (absent on older agents). */
+  workspace?: string | null;
 }
 
 export interface GlazeWorkspace {
@@ -117,6 +133,52 @@ export type ClipboardContent =
   | { kind: 'text'; text: string; truncated: boolean }
   | { kind: 'image'; image: string; width: number; height: number }
   | { kind: 'empty' };
+
+/** Topic `clipboard`: change notifications (content itself via GET /clipboard). */
+export interface ClipboardTopic {
+  changed_ms: number;
+  /** Last change was skipped as password-manager content. */
+  private: boolean;
+  latest: ClipboardLatest | null;
+  /** Entries in the history. */
+  count: number;
+}
+export interface ClipboardLatest {
+  id: string;
+  kind: 'text' | 'image';
+  /** ≤ 200 chars (text only). */
+  preview?: string | null;
+  chars?: number | null;
+  width?: number | null;
+  height?: number | null;
+}
+
+/** One `GET /clipboard/history` entry (newest first). */
+export interface ClipboardHistoryEntry {
+  id: string;
+  ts: number;
+  kind: 'text' | 'image';
+  /** Cut to 4000 chars; `chars` = full length. */
+  text?: string;
+  chars?: number;
+  width?: number;
+  height?: number;
+}
+export interface ClipboardHistory {
+  entries: ClipboardHistoryEntry[];
+  max: number;
+}
+
+/** `GET /tts/voices`. Pass a `name` as `voice` to POST /speak. */
+export interface TtsVoice {
+  name: string;
+  lang: string;
+  gender: 'female' | 'male' | null;
+}
+export interface TtsVoices {
+  voices: TtsVoice[];
+  default: string | null;
+}
 
 export interface Monitor {
   index: number;

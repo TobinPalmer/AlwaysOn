@@ -360,7 +360,7 @@ const routes: [string, RegExp, Handler][] = [
     },
   ],
   ['GET', /^\/snapshot$/, () => Object.fromEntries(Object.entries(sim.TOPICS).map(([k, f]) => [k, f()]))],
-  ['GET', /^\/timeline$/, () => sim.timeline()],
+  ['GET', /^\/timeline$/, (_b, _m, q) => ({ entries: sim.timeline().slice(0, Number(q.get('limit') ?? 100)) })],
   ['GET', /^\/actions$/, () => ({ actions: ACTIONS.map(({ run: _r, ...a }) => a) })],
   ['POST', /^\/actions\/([^/]+)$/, (b, m) => runActionById(decodeURIComponent(m[1]), b)],
 

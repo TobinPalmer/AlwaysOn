@@ -146,8 +146,8 @@ export function system(): SystemSample {
       },
     ],
     disks: [
-      { name: 'Windows', mount: 'C:\\', used: 612 * GiB, total: 953 * GiB, fs: 'NTFS', removable: false },
-      { name: 'Data', mount: 'D:\\', used: 1210 * GiB, total: 1863 * GiB, fs: 'NTFS', removable: false },
+      { name: 'Windows', mount: 'C:\\', used: 612 * GiB, total: 953 * GiB, fs: 'NTFS', removable: false, read_bytes_s: Math.round(rnd(0, 2.4e6)), write_bytes_s: Math.round(rnd(0, 1.1e6)) },
+      { name: 'Data', mount: 'D:\\', used: 1210 * GiB, total: 1863 * GiB, fs: 'NTFS', removable: false, read_bytes_s: 0, write_bytes_s: Math.round(rnd(0, 1.2e5)) },
     ],
     net: { rx_bps: Math.round(S.rx), tx_bps: Math.round(S.tx) },
     battery: {
@@ -173,6 +173,8 @@ export function system(): SystemSample {
     ],
     uptime_s: Math.round((now() - BOOT) / 1000),
     process_count: 312 + Math.round(rnd(-4, 4)),
+    disk_io: { read_bytes_s: Math.round(rnd(0, 2.4e6)), write_bytes_s: Math.round(rnd(0, 1.3e6)) },
+    idle_s: Math.round((now() - BOOT) / 1000) % 1800,
     load: null,
     top: {
       cpu: TOP_CPU.map(([name, base], i) => ({ pid: 4120 + i * 311, name, cpu: round(name === 'bzminer' && !S.minerOn ? 0 : base * (S.cpu / 14) + rnd(-0.4, 0.4)), mem: (900 - i * 140) * 1024 ** 2 })),
@@ -305,6 +307,12 @@ export function audio(): AudioState {
     ],
     inputs: [{ id: 'in-array', name: 'Microphone Array (Intel® Smart Sound)', default: true }],
     can_switch: true,
+    sessions: [
+      { id: 'sess-spotify', name: 'Spotify', app: 'Spotify.exe', pid: 6012, volume: 0.72, muted: false },
+      { id: 'sess-chrome', name: 'Google Chrome', app: 'chrome.exe', pid: 7724, volume: 1, muted: false },
+      { id: 'sess-discord', name: 'Discord', app: 'Discord.exe', pid: 1144, volume: 0.6, muted: false },
+      { id: 'sess-system', name: 'System Sounds', app: 'system', pid: 0, volume: 0.5, muted: false },
+    ],
   };
 }
 
@@ -312,7 +320,7 @@ export const display = (): DisplayState => ({ brightness: round(S.brightness, 2)
 export const viewer = (): ViewerState => ({ active: false, viewers: [], since_ms: null });
 
 export function windows(): WindowsState {
-  const w = (id: number, title: string, app: string, exe: string, focused = false) => ({ id, title, app, exe, pid: id % 9000, focused, minimized: false, maximized: focused, icon_url: '' });
+  const w = (id: number, title: string, app: string, exe: string, focused = false) => ({ id, title, app, exe, pid: id % 9000, focused, minimized: false, maximized: focused, icon_url: '', workspace: null });
   return {
     windows: [
       w(132450, 'alwayson — Visual Studio Code', 'Visual Studio Code', 'Code.exe', true),
@@ -373,6 +381,7 @@ export function miner(): MinerStatus {
     next_retry_ms: null,
     error: null,
     hashrate_drop: false,
+    hashrate_drop_info: null,
     price_usd: PRL_USD,
     est_daily_usd: round(daily, 2),
     earnings: { session: S.sessionPrl, today: 9.71, unpaid: S.unpaidPrl, lifetime: 1288.4, session_usd: round(S.sessionPrl * PRL_USD, 2), today_usd: round(9.71 * PRL_USD, 2), unpaid_usd: round(S.unpaidPrl * PRL_USD, 2) },
@@ -412,7 +421,7 @@ export function miner(): MinerStatus {
     state: on ? 'mining' : 'stopped',
     message: on ? 'Mining Pearl on the RTX 5080' : 'Stopped',
     coins: [prl, erg],
-    gpu: { name: 'RTX 5080 Laptop', temp_c: Math.round(S.gpuTemp), hotspot_c: Math.round(S.gpuTemp + 11), power_w: on ? round(68 + rnd(-2, 2)) : 9, power_limit_w: 150, fan_pct: Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100)), usage: Math.round(S.gpu), core_mhz: on ? 1785 : 420, mem_mhz: on ? 8001 : 405, vram_used_mib: on ? 5734 : 1100, vram_total_mib: 16303, temp_limit_c: 87 },
+    gpu: { name: 'RTX 5080 Laptop', temp_c: Math.round(S.gpuTemp), hotspot_c: Math.round(S.gpuTemp + 11), mem_temp_c: null, power_w: on ? round(68 + rnd(-2, 2)) : 9, power_limit_w: 150, fan_pct: Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100)), usage: Math.round(S.gpu), core_mhz: on ? 1785 : 420, mem_mhz: on ? 8001 : 405, vram_used_mib: on ? 5734 : 1100, vram_total_mib: 16303, temp_limit_c: 87 },
     cpu: { temp_c: Math.round(S.cpuTemp), temp_limit_c: 95 },
     power_w: on ? 78 : null,
     earnings: {
@@ -443,6 +452,7 @@ export function miner(): MinerStatus {
     thermal_cpu: thermal('cpu', S.cpuTemp),
     rules: { enabled: true, allowed: true, hold_reason: null, idle_s: 1260, on_ac: S.plugged, schedule_active: true },
     binary_ok: true,
+    legacy: { imported: true, imported_ms: BOOT - 3 * 86400e3, mining_seconds: 1204380, history_points: 6120, fields: 7, coins: ['prl'] },
     updated_ms: now(),
   };
 }
@@ -572,6 +582,7 @@ export function calendar(): CalendarTopic {
   return {
     events,
     next: events.find((e) => e.end_ms > now()) ?? null,
+    upcoming: events.filter((e) => e.end_ms > now()).slice(0, 5),
     sources: [{ name: 'Google', kind: 'ics', ok: true, count: events.length }],
     range: { from_ms: now() - 86400e3, to_ms: now() + 7 * 86400e3 },
     updated_ms: now() - 5 * 60e3,
@@ -655,7 +666,7 @@ export function timeline(): TimelineEntry[] {
     e(52, 'auth', 'success', 'iPhone connected'),
     e(118, 'miner', 'success', 'Miner started', 'Pearl · RTX 5080 Laptop'),
     e(240, 'perf', 'info', 'Performance mode → Balanced'),
-    e(380, 'power', 'warn', 'Woke from sleep', 'Lid opened'),
+    e(380, 'power', 'warning', 'Woke from sleep', 'Lid opened'),
     e(1440, 'packages', 'success', 'Upgraded 4 packages', 'winget'),
   ];
 }

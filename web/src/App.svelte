@@ -40,7 +40,7 @@
       if (!a?.title) return;
       const opts = { detail: a.body };
       if (a.level === 'error') toast.error(a.title, opts);
-      else if (a.level === 'warn') toast.warning(a.title, opts);
+      else if (a.level === 'warning' || a.level === 'warn') toast.warning(a.title, opts);
       else if (a.level === 'success') toast.success(a.title, opts);
       else toast.show(a.title, { ...opts, icon: 'bell' });
     });

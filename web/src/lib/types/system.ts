@@ -69,6 +69,9 @@ export interface DiskSample {
 	total: number;
 	fs: string;
 	removable: boolean;
+	/** Bytes/s since the previous sample (0 where the OS doesn't report it; absent on older agents). */
+	read_bytes_s?: number;
+	write_bytes_s?: number;
 }
 
 export interface TopProc {
@@ -91,6 +94,10 @@ export interface SystemSample {
 	process_count: number;
 	load: { one: number; five: number; fifteen: number } | null; // unix only
 	top: { cpu: TopProc[]; mem: TopProc[] };
+	/** Machine-wide disk throughput, bytes/s (absent on older agents). */
+	disk_io?: { read_bytes_s: number; write_bytes_s: number };
+	/** Seconds since the last keyboard/mouse input; null on Linux (absent on older agents). */
+	idle_s?: number | null;
 }
 
 /** GET /system/history?points=&since= */
@@ -235,8 +242,29 @@ export type PowerOp = 'lock' | 'sleep' | 'hibernate' | 'restart' | 'shutdown' | 
 export interface PowerState {
 	supported: boolean;
 	actions: PowerOp[];
-	scheduled: { action: PowerOp; at_ms: number; in_s: number } | null;
+	scheduled: PowerScheduled | null;
 	keep_awake: { active: boolean; until_ms: number | null; display: boolean; since_ms: number | null };
+}
+
+export interface PowerScheduled {
+	action: PowerOp;
+	at_ms: number;
+	in_s: number;
+	/** Original delay (for a progress ring); absent on older agents. */
+	delay_s?: number;
+	/** When the schedule was made. */
+	scheduled_ms?: number;
+}
+
+/** `GET /power/plans` (cap `power_plans`). Windows: scheme GUIDs; Linux: power-profiles-daemon names. */
+export interface PowerPlan {
+	id: string;
+	name: string;
+	active: boolean;
+}
+export interface PowerPlans {
+	plans: PowerPlan[];
+	active: string | null;
 }
 
 // ───────────── network: topics `network`, `network.speedtest` ─────────────
@@ -370,6 +398,17 @@ export interface FileList {
 	path: string;
 	parent: string | null;
 	entries: FileEntry[];
+}
+
+/** `GET /files/search?path=&q=&hidden=&limit=&depth=`; best matches first. */
+export interface FileSearchResult {
+	path: string;
+	query: string;
+	results: FileEntry[];
+	scanned: number;
+	/** Hit the 8 s / 200k-entry / `limit` cap. */
+	truncated: boolean;
+	elapsed_ms: number;
 }
 
 export interface UploadResult {

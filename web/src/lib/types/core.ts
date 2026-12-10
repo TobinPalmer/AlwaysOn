@@ -41,7 +41,12 @@ export interface Device {
   current: boolean;
 }
 
-export type Level = 'info' | 'success' | 'warn' | 'error';
+/**
+ * Severity used by timeline, alerts and automations. The agent sends `warning`; `warn` is the
+ * legacy spelling (still accepted on input, and sent by older agents). Use `normLevel()` from
+ * `$lib/core/timeline` to fold `warn` into `warning` before comparing.
+ */
+export type Level = 'info' | 'success' | 'warning' | 'warn' | 'error';
 
 export interface TimelineEntry {
   id: string;
@@ -50,6 +55,13 @@ export interface TimelineEntry {
   level: Level;
   title: string;
   detail?: string;
+  /** Optional deep link / extra data some sources attach. */
+  data?: unknown;
+}
+
+/** `GET /timeline?limit=&before=&source=` (older agents returned a bare array). */
+export interface TimelineResponse {
+  entries: TimelineEntry[];
 }
 
 export interface ActionSpec {

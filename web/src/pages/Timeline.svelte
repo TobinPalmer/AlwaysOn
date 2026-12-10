@@ -251,7 +251,7 @@
       toast.success('Copied');
     } else toast.error("Couldn't copy");
   }
-  const levelWord: Record<Level, string> = { info: '', success: 'Done', warn: 'Needs attention', error: 'Problem' };
+  const levelWord: Record<Level, string> = { info: '', success: 'Done', warning: 'Needs attention', warn: 'Needs attention', error: 'Problem' };
 
   const dur = $derived(settings.reducedMotion ? 0 : 1);
 </script>

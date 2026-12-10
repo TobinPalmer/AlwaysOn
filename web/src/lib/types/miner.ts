@@ -62,6 +62,8 @@ export interface MinerCoin {
 	next_retry_ms: number | null;
 	error: string | null;
 	hashrate_drop: boolean;
+	/** While `hashrate_drop`: detection time, baseline H/s, % below baseline (absent on older agents). */
+	hashrate_drop_info?: { since_ms: number; baseline: number; pct: number } | null;
 	price_usd: number | null;
 	est_daily_usd: number | null;
 	earnings: MinerCoinEarnings | null;
@@ -71,6 +73,8 @@ export interface MinerGpu {
 	name: string | null;
 	temp_c: number | null;
 	hotspot_c: number | null;
+	/** Memory-junction temperature; null on most GeForce cards (absent on older agents). */
+	mem_temp_c?: number | null;
 	power_w: number | null;
 	power_limit_w: number | null;
 	fan_pct: number | null;
@@ -157,7 +161,19 @@ export interface MinerStatus {
 	thermal_cpu: MinerThermal;
 	rules: MinerRules;
 	binary_ok: boolean | null;
+	/** Python-project import state (absent on older agents). */
+	legacy?: MinerLegacyStatus;
 	updated_ms: number;
+}
+
+/** `MinerStatus.legacy`: all but `imported` are null until an import found something. */
+export interface MinerLegacyStatus {
+	imported: boolean;
+	imported_ms: number | null;
+	mining_seconds: number | null;
+	history_points: number | null;
+	fields: number | null;
+	coins: string[] | null;
 }
 
 /** `GET /miner/history?range=1h|6h|24h|7d|30d` */
