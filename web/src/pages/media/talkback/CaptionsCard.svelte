@@ -13,13 +13,14 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { ask } from '$lib/core/ai';
-  import { md } from '$lib/core/md';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { timeOfDay } from '$lib/core/format';
-  import type { CaptionPrefs, LiveCaptions } from './stores.svelte';
+  import type { CaptionPrefs, LiveCaptions } from './stores.svelte.js';
   import { soundMeta, TRANSLATE_LANGS, translateLabel } from './types';
+  import SoundGlyph from './SoundGlyph.svelte';
+  import CatchUp from './CatchUp.svelte';
 
   interface Props {
     captions: LiveCaptions;
@@ -173,17 +174,7 @@
   {/snippet}
 
   {#if sum}
-    <blockquote class="sum" aria-live="polite">
-      <div class="sum-h">
-        <Icon name="sparkle" size={13} stroke={2.2} />
-        <span>Catch-up · {sumMins <= 1 ? "last minute" : `last ${sumMins} min`}</span>
-        <span class="sp"></span>
-        <button class="x" aria-label="Close summary" onclick={closeSummary}><Icon name="close" size={14} stroke={2.4} /></button>
-      </div>
-      <div class="sum-t" class:pending={!sum.done}>
-        {#if sum.text}{@html md(sum.text)}{:else}<p><span class="caret" aria-hidden="true"></span></p>{/if}
-      </div>
-    </blockquote>
+    <CatchUp label="Catch-up · {sumMins <= 1 ? 'last minute' : `last ${sumMins} min`}" text={sum.text} done={sum.done} onclose={closeSummary} />
   {/if}
 
   <div class="box" bind:this={box} {onscroll} role="log" aria-live="polite" aria-label="Live captions">
@@ -211,7 +202,7 @@
           {@const m = soundMeta(it.sound)}
           <p class="sound">
             <time>{timeOfDay(it.ts)}</time>
-            <span class="pill"><Icon name={m.icon} size={14} stroke={2.2} />{m.label}<span class="conf">{Math.round(it.confidence * 100)}%</span></span>
+            <span class="pill"><SoundGlyph kind={it.sound} size={14} stroke={2.2} />{m.label}<span class="conf">{Math.round(it.confidence * 100)}%</span></span>
           </p>
         {/if}
       {/each}
@@ -254,67 +245,6 @@
     content: '';
     position: absolute;
     inset: -6px 0;
-  }
-
-  .sum {
-    margin: var(--sp-3) 0 0;
-    padding: 2px 0 2px var(--sp-3);
-    border-left: 3px solid var(--accent);
-    animation: ao-fade-in 200ms var(--ease-out);
-    pointer-events: auto;
-  }
-  .sum-h {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-height: 24px;
-    color: var(--accent);
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-  .sp {
-    flex: 1;
-  }
-  .x {
-    position: relative;
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    border: 0;
-    border-radius: 50%;
-    background: var(--fill-3);
-    color: var(--label-2);
-    cursor: pointer;
-  }
-  .x::after {
-    content: '';
-    position: absolute;
-    inset: -9px;
-  }
-  .sum-t {
-    margin-top: 4px;
-    font-size: var(--fs-subhead);
-    line-height: 1.42;
-    color: var(--label);
-  }
-  .sum-t.pending {
-    color: var(--label-2);
-  }
-  .sum-t :global(p),
-  .sum-t :global(ul) {
-    margin: 0 0 6px;
-  }
-  .sum-t :global(ul) {
-    padding-left: 1.1em;
-  }
-  .sum-t :global(li + li) {
-    margin-top: 3px;
-  }
-  .sum-t :global(:last-child) {
-    margin-bottom: 0;
   }
 
   .box {
@@ -404,9 +334,6 @@
     background: var(--warn);
     animation: ao-pulse 1s ease-in-out infinite;
   }
-  .sum .caret {
-    background: var(--accent);
-  }
   .sound {
     align-items: center;
   }
@@ -475,7 +402,6 @@
   @media (prefers-reduced-motion: reduce) {
     .dots i,
     .caret,
-    .sum,
     .tl {
       animation: none;
     }
@@ -485,7 +411,6 @@
   }
   :global([data-motion='reduce']) .dots i,
   :global([data-motion='reduce']) .caret,
-  :global([data-motion='reduce']) .sum,
   :global([data-motion='reduce']) .tl {
     animation: none;
   }

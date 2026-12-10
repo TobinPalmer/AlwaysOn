@@ -10,6 +10,7 @@ import { S, media as simMedia, audio as simAudio, mediaPos, mediaCmd } from '../
 import { artFor } from '../../../pages/media/mock/art';
 import { MONITORS, SIZE, desk, deskInput, renderDesktop } from '../../../pages/media/mock/desktop';
 import { otherViewers, screenActions, screenRoutes, screenVision } from '../../../pages/media/mock/screen';
+import { screenSockets } from '../../../pages/media/mock/loopback';
 import { CAMERAS, renderCamera, toJpeg } from '../../../pages/media/mock/camera';
 import { cameraRoutes, cameraRaw, cameraVision, cameraEventsOnOpen, cameraEventsOnClose } from '../../../pages/media/mock/cameraEvents';
 import { MicFeed, talkbackAsk, talkbackRoutes } from '../../../pages/media/mock/talkback';
@@ -301,6 +302,7 @@ export const sockets: MockSocketFactory[] = [
   [/\/stream\/camera/, (u) => new CameraSocket(u)],
   [/\/stream\/mic/, (u) => new MicSocket(u)],
   [/\/stream\/talk/, (u) => new TalkSocket(u, M.talk.size > 0)],
+  ...screenSockets, // PC sound (loopback) for Screen — pages/media/mock/loopback.ts
 ];
 
 // ------------------------------------------------------------------------------------------ topics
@@ -315,7 +317,7 @@ export const topics = {
   bluetooth,
 };
 
-export const caps = { media: true, audio: true, screen: true, screen_stream: true, input: true, camera: true, mic: true, talkback: true, tts: true, mic_captions: true, mic_alerts: true, airpods: true, bluetooth: true, bluetooth_connect: true };
+export const caps = { media: true, audio: true, screen: true, screen_stream: true, screen_audio: true, input: true, camera: true, mic: true, talkback: true, tts: true, mic_captions: true, mic_alerts: true, airpods: true, bluetooth: true, bluetooth_connect: true };
 
 // ------------------------------------------------------------------------------------------ REST
 

@@ -734,6 +734,14 @@ export function dialogTarget(k: 'update' | 'later' | 'close') {
   return { x: +((r.x + r.w / 2) / W).toFixed(4), y: +((r.y + r.h / 2) / H).toFixed(4) };
 }
 
+/** normalized bounds of a dialog control (outlined on the AI's frame preview before it clicks) */
+export function dialogBounds(k: 'update' | 'later' | 'close') {
+  const [W, H] = SIZE[0];
+  const r = dialogRect()[k];
+  const n = (v: number) => +v.toFixed(4);
+  return { x: n(r.x / W), y: n(r.y / H), w: n(r.w / W), h: n(r.h / H) };
+}
+
 export const dialogOpen = () => desk.dialog.state === 'open';
 
 function whale(g: CanvasRenderingContext2D, x: number, y: number, s: number) {

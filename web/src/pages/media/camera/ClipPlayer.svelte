@@ -11,7 +11,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { haptic } from '$lib/core/haptics';
   import { clock } from '$lib/core/format';
-  import type { Footage } from './footage.svelte';
+  import type { Footage } from './footage.svelte.js';
   import type { CameraEvent } from './types';
 
   interface Props {

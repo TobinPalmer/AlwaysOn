@@ -17,7 +17,7 @@
   import { api } from '$lib/core/api';
   import { artUrl } from '$lib/core/media';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import Glyph from './Glyph.svelte';
   import SwipeRow from './SwipeRow.svelte';
@@ -192,7 +192,7 @@
   {#if value}<span class="v num">{value}</span>{/if}
 {/snippet}
 
-<Sheet bind:open title="Up Next" subtitle={q?.context ? `Playing from ${q.context}` : undefined} detents={['medium', 'large']}>
+<Sheet bind:open title="Queue" subtitle={q?.context ? `Playing from ${q.context}` : undefined} detents={['medium', 'large']}>
   {#snippet trailing()}
     {#if q?.items.length}
       <Pressable class="np-q-edit {editing ? 'on' : ''}" label={editing ? 'Done editing' : 'Edit Up Next'} haptic={false} onclick={toggleEdit}>{editing ? 'Done' : 'Edit'}</Pressable>

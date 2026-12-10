@@ -1,5 +1,5 @@
 // Mock "library" features for the Now Playing page (wired into lib/mock/ext/media.ts):
-// shuffle / repeat / like, the Up Next queue (stable ids, remove / reorder / play next · later),
+// Spotify library browse / search / play, shuffle / repeat / like, the Up Next queue (stable ids, remove / reorder / play next · later),
 // recently played, sleep timer, synced lyrics (+ AI translation / meaning), per-app output routing,
 // per-device volume memory, output auto-switch rules, and the Now Playing assistant's answers +
 // proposals. None of these exist on the agent yet — see the backend-gap list in the page report.
@@ -13,7 +13,7 @@ import { fail, publish, sleep } from '$lib/mock/ext';
 import { S, mediaCmd } from '$lib/mock/sim';
 import { transport } from '$lib/core/transport';
 import type { Proposal } from '$lib/types/ai';
-import type { AutoSwitch, Lyrics, Queue, QueueItem, Recent, RepeatMode, Session } from '../nowplaying/types';
+import type { AutoSwitch, LibList, LibListDetail, LibSearch, LibTrack, Library, Lyrics, Queue, QueueItem, Recent, RepeatMode, Session } from '../nowplaying/types';
 import { artFor } from './art';
 
 /** Mirror of sim.ts TRACKS (same order). */
@@ -165,7 +165,12 @@ const LYRICS: Record<number, Lyrics> = {
 export function extras() {
   const t = TRACKS[S.track];
   if (NP.sleepEnds && NP.sleepEnds <= Date.now()) NP.sleepEnds = null;
-  return { shuffle: NP.shuffle, repeat: NP.repeat, liked: !!t && NP.liked.has(t.title), has_lyrics: !!LYRICS[S.track], sleep_ends_ms: NP.sleepEnds };
+  const base = { shuffle: NP.shuffle, repeat: NP.repeat, liked: !!t && NP.liked.has(t.title), has_lyrics: !!LYRICS[S.track], sleep_ends_ms: NP.sleepEnds };
+  const o = override();
+  if (!o) return base;
+  // a song picked from the library that isn't one of the sim's tracks
+  const d = o.duration_s ?? 0;
+  return { ...base, title: o.title, artist: o.artist, album: o.album ?? '', duration_s: d, position_s: Math.round(Math.min(ovPos(), d)), artwork_url: o.artwork_url ?? null, liked: NP.liked.has(o.title), has_lyrics: false };
 }
 
 /** Sessions with their output routing (extension field `output`). */
@@ -213,6 +218,7 @@ function queue(): Queue {
 }
 
 function jump(i: number) {
+  OV = null;
   S.track = i;
   S.posBase = 0;
   S.posTs = Date.now();
@@ -295,7 +301,144 @@ function recent(): Recent {
   return { items: NP.history.slice(0, 8) };
 }
 
+// ------------------------------------------------------------------------------------------ library
+// Spotify library browse / search / play (extension — no agent endpoint yet):
+//   GET  /media/library?source=spotify        → Library (liked + playlists + saved albums)
+//   GET  /media/library/list?uri=…            → LibListDetail (playlist / album / liked / artist + tracks)
+//   GET  /media/library/search?q=…&source=…   → LibSearch
+//   POST /media/play {uri?, context_uri?, shuffle?}  (no uri = plain resume, as today)
+
+type Row = [title: string, artist: string, album: string, duration_s: number, explicit?: boolean];
+const ROWS: Row[] = [
+  ...TRACKS.map((t): Row => [t.title, t.artist, t.album, t.duration_s]),
+  ['Intro', 'M83', "Hurry Up, We're Dreaming", 322], ['Wait', 'M83', "Hurry Up, We're Dreaming", 343], ['Reunion', 'M83', "Hurry Up, We're Dreaming", 395], ['Steve McQueen', 'M83', "Hurry Up, We're Dreaming", 229], ['Outro', 'M83', "Hurry Up, We're Dreaming", 247],
+  ['Nikes', 'Frank Ocean', 'Blonde', 314, true], ['Ivy', 'Frank Ocean', 'Blonde', 249, true], ['Pink + White', 'Frank Ocean', 'Blonde', 184], ['Self Control', 'Frank Ocean', 'Blonde', 249], ['White Ferrari', 'Frank Ocean', 'Blonde', 248, true], ['Godspeed', 'Frank Ocean', 'Blonde', 177],
+  ['Angel', 'Massive Attack', 'Mezzanine', 379], ['Risingson', 'Massive Attack', 'Mezzanine', 298], ['Inertia Creeps', 'Massive Attack', 'Mezzanine', 356], ['Dissolved Girl', 'Massive Attack', 'Mezzanine', 366],
+  ['Near Dark', 'Burial', 'Untrue', 236], ['Ghost Hardware', 'Burial', 'Untrue', 293], ['Untrue', 'Burial', 'Untrue', 365], ['Shell of Light', 'Burial', 'Untrue', 280],
+  ['You Were Right', 'RÜFÜS DU SOL', 'Bloom', 238], ['Like an Animal', 'RÜFÜS DU SOL', 'Bloom', 291], ['Brighter', 'RÜFÜS DU SOL', 'Bloom', 262],
+  ['Kids', 'MGMT', 'Oracular Spectacular', 302], ['Time to Pretend', 'MGMT', 'Oracular Spectacular', 261], ['Electric Feel', 'MGMT', 'Oracular Spectacular', 229],
+  ['Intro', 'The xx', 'xx', 128], ['Crystalised', 'The xx', 'xx', 202], ['Islands', 'The xx', 'xx', 161],
+  ['Strobe', 'deadmau5', 'For Lack of a Better Name', 637], ['Sunset Lover', 'Petit Biscuit', 'Presence', 237],
+  ['Redbone', 'Childish Gambino', 'Awaken, My Love!', 327], ['Thinkin Bout You', 'Frank Ocean', 'channel ORANGE', 201], ['Pyramids', 'Frank Ocean', 'channel ORANGE', 593, true],
+  ['Glory Box', 'Portishead', 'Dummy', 305], ['Roads', 'Portishead', 'Dummy', 305], ['Sour Times', 'Portishead', 'Dummy', 251],
+  ['Cirrus', 'Bonobo', 'The North Borders', 352], ['Kong', 'Bonobo', 'Black Sands', 236], ['Kiara', 'Bonobo', 'Black Sands', 229],
+  ['Sun Models', 'ODESZA', 'In Return', 218], ['Say My Name', 'ODESZA', 'In Return', 263],
+  ['Night', 'Zomby', 'Where Were U in 92?', 245], ['An Ending (Ascent)', 'Brian Eno', 'Apollo', 266], ['Avril 14th', 'Aphex Twin', 'Drukqs', 125],
+  ['Snowman', 'WYS', 'Snowman', 154], ['Coffee', 'beabadoobee', 'Patched Up', 210], ['Affection', 'Jinsang', 'Life', 132], ['Sunday Morning', 'Philanthrope', 'Sunday', 141], ['Daydream', 'Tomppabeats', 'Harbor', 128],
+];
+const albumArt = (album: string, artist: string) => {
+  const i = TRACKS.findIndex((t) => t.album === album);
+  return i >= 0 ? artFor(i) : cover(album + artist);
+};
+const CAT: LibTrack[] = ROWS.map(([title, artist, album, duration_s, explicit]) => ({ uri: `spotify:track:${slug(`${artist}-${title}`)}`, title, artist, album, duration_s, explicit: !!explicit, artwork_url: albumArt(album, artist) }));
+const tr = (title: string, artist?: string) => CAT.find((t) => t.title === title && (!artist || t.artist === artist))!;
+const trs = (rows: [string, string?][]) => rows.map(([t, a]) => tr(t, a)).filter(Boolean);
+
+type ListDef = LibList & { items: () => LibTrack[] };
+const pl = (id: string, name: string, owner: string, description: string, items: () => LibTrack[], made_for_you = false): ListDef => ({ uri: `spotify:playlist:${id}`, kind: 'playlist', name, owner, description, count: 0, artwork_url: cover(name + id), made_for_you, items });
+const PLAYLISTS: ListDef[] = [
+  pl('late-night-drive', 'Late Night Drive', 'Tobin', 'Neon, rain and empty motorways.', () => [...TRACKS.map((t) => tr(t.title, t.artist)), ...trs([['Wait'], ['Ghost Hardware'], ['Angel'], ['Intro', 'The xx'], ['Night']])]),
+  pl('discover-weekly', 'Discover Weekly', 'Spotify', 'Your weekly mixtape of fresh music. Enjoy new discoveries and deep cuts chosen just for you.', () => trs([['Cirrus'], ['Kiara'], ['Sour Times'], ['Say My Name'], ['Crystalised'], ['Risingson'], ['Brighter'], ['Pyramids']]), true),
+  pl('daily-mix-1', 'Daily Mix 1', 'Spotify', 'Frank Ocean, Burial, Massive Attack and more', () => trs([['Nights'], ['Near Dark'], ['Angel'], ['Self Control'], ['Untrue'], ['Dissolved Girl'], ['Godspeed']]), true),
+  pl('release-radar', 'Release Radar', 'Spotify', 'Catch all the latest music from artists you follow.', () => trs([['Say My Name'], ['Like an Animal'], ['Islands'], ['Electric Feel'], ['Kong']]), true),
+  pl('deep-focus', 'Deep Focus', 'Spotify', 'Keep calm and focus with ambient and post-rock music.', () => MOODS[0].items.map((x) => tr(x.title, x.artist))),
+  pl('run-it-up', 'Run It Up', 'Tobin', 'Tempo up, phone down.', () => MOODS[1].items.map((x) => tr(x.title, x.artist))),
+  pl('slow-morning', 'Slow Morning', 'Tobin', 'Coffee first.', () => MOODS[2].items.map((x) => tr(x.title, x.artist))),
+  pl('lofi-beats', 'Lo-fi Beats', 'Spotify', 'Beats to relax, study and work to.', () => LOFI.items.map((x) => tr(x.title, x.artist))),
+];
+const al = (name: string, artist: string, year: number): ListDef => ({ uri: `spotify:album:${slug(name)}`, kind: 'album', name, owner: artist, count: 0, year, artwork_url: albumArt(name, artist), items: () => CAT.filter((t) => t.album === name && t.artist === artist) });
+const ALBUMS: ListDef[] = [al("Hurry Up, We're Dreaming", 'M83', 2011), al('Blonde', 'Frank Ocean', 2016), al('Mezzanine', 'Massive Attack', 1998), al('Untrue', 'Burial', 2007), al('Bloom', 'RÜFÜS DU SOL', 2016), al('Dummy', 'Portishead', 1994)];
+const LIKED_EXTRA: [string, string?][] = [['Pink + White'], ['Glory Box'], ['Cirrus'], ['Kids'], ['White Ferrari'], ['Angel'], ['Sunset Lover'], ['Redbone'], ['Crystalised'], ['Strobe']];
+/** The rest of the 1,2xx liked songs live in pages the mock doesn't serve. */
+const LIKED_OFFSCREEN = 1272;
+const liked = (): ListDef => {
+  const items = [...[...NP.liked].reverse().map((t) => CAT.find((c) => c.title === t)), ...trs(LIKED_EXTRA)].filter((t, i, a): t is LibTrack => !!t && a.findIndex((y) => y?.uri === t.uri) === i);
+  return { uri: 'spotify:collection:tracks', kind: 'liked', name: 'Liked Songs', owner: 'Tobin', count: LIKED_OFFSCREEN + items.length, artwork_url: null, items: () => items };
+};
+const ARTISTS = [...new Set(CAT.map((t) => t.artist))].map((name) => ({ uri: `spotify:artist:${slug(name)}`, name, artwork_url: cover(name + '*'), followers: 40_000 + ([...name].reduce((h, c) => (h * 33 + c.charCodeAt(0)) % 9_000_000, 7)) }));
+const artistList = (a: (typeof ARTISTS)[number]): ListDef => ({ uri: a.uri, kind: 'artist', name: a.name, owner: `${a.followers.toLocaleString('en-US')} followers`, description: null, count: 0, artwork_url: a.artwork_url, items: () => CAT.filter((t) => t.artist === a.name) });
+
+const head = ({ items, ...l }: ListDef): LibList => ({ ...l, count: l.kind === 'liked' ? l.count : items().length });
+function lookup(uri: string): ListDef | null {
+  if (uri === 'spotify:collection:tracks') return liked();
+  const a = ARTISTS.find((x) => x.uri === uri);
+  return PLAYLISTS.find((x) => x.uri === uri) ?? ALBUMS.find((x) => x.uri === uri) ?? (a ? artistList(a) : null);
+}
+
+function library(): Library {
+  return { source: 'spotify', account: { name: 'Tobin', product: 'premium' }, liked: head(liked()), playlists: PLAYLISTS.map(head), albums: ALBUMS.map(head) };
+}
+function detail(uri: string): LibListDetail {
+  const l = lookup(uri);
+  if (!l) fail(404, 'That playlist is no longer in your library');
+  const items = l!.items();
+  return { ...head(l!), items, duration_s: items.reduce((s, t) => s + (t.duration_s ?? 0), 0) };
+}
+function search(raw: string): LibSearch {
+  const q = raw.trim().toLowerCase();
+  if (!q) fail(400, 'q is required');
+  const has = (...s: (string | null | undefined)[]) => s.some((x) => x?.toLowerCase().includes(q));
+  const tracks = CAT.filter((t) => has(t.title, t.artist, t.album)).slice(0, 8);
+  const playlists = PLAYLISTS.filter((p) => has(p.name, p.description)).map(head);
+  const albums = ALBUMS.filter((a) => has(a.name, a.owner)).map(head);
+  const artists = ARTISTS.filter((a) => has(a.name));
+  const top = artists.find((a) => a.name.toLowerCase() === q) ? null : (tracks.find((t) => t.title.toLowerCase().startsWith(q)) ?? playlists[0] ?? null);
+  return { q: raw, top, tracks, playlists, albums, artists };
+}
+
+/** A library song that isn't one of the sim's five tracks plays as an override on top of the sim. */
+let OV: (LibTrack & { track: number; context: string | null }) | null = null;
+const ovPos = () => (S.playing ? S.posBase + (Date.now() - S.posTs) / 1000 : S.posBase);
+function override() {
+  if (OV && OV.track !== S.track) OV = null;
+  if (OV && ovPos() >= (OV.duration_s ?? 0)) {
+    // finished — carry on with the playlist (no publish here: we're inside a topic read)
+    OV = null;
+    S.track = upcoming()[0];
+    S.posBase = 0;
+    S.posTs = Date.now();
+  }
+  return OV;
+}
+
+function playUri(b: Body) {
+  const uri = b.uri ? String(b.uri) : '';
+  const ctxUri = b.context_uri ? String(b.context_uri) : '';
+  if (!uri && !ctxUri) {
+    mediaCmd('play');
+    publish('media');
+    return { ok: true };
+  }
+  const ctx = ctxUri ? lookup(ctxUri) : uri.startsWith('spotify:track:') ? null : lookup(uri);
+  if ((ctxUri || !uri.startsWith('spotify:track:')) && !ctx) fail(404, 'That playlist is no longer in your library');
+  const pool = ctx?.items() ?? [];
+  let t = uri.startsWith('spotify:track:') ? (CAT.find((x) => x.uri === uri) ?? null) : null;
+  if (!t) t = b.shuffle ? pool[Math.floor(Math.random() * pool.length)] : pool[0];
+  if (!t) fail(404, uri.startsWith('spotify:track:') ? 'Spotify couldn’t find that song' : 'Nothing to play in that playlist');
+  if (b.shuffle !== undefined) NP.shuffle = !!b.shuffle;
+  const i = TRACKS.findIndex((x) => x.title === t!.title && x.artist === t!.artist);
+  if (i >= 0) {
+    OV = null;
+    jump(i);
+  } else {
+    OV = { ...t!, track: S.track, context: ctx?.name ?? null };
+    S.posBase = 0;
+    S.posTs = Date.now();
+    S.playing = true;
+    publish('media');
+  }
+  return { ok: true, playing: { title: t!.title, artist: t!.artist, uri: t!.uri }, context: ctx?.name ?? null };
+}
+
+const libRoutes: MockRoute[] = [
+  ['GET', /^\/media\/library$/, async () => (await sleep(320), library())],
+  ['GET', /^\/media\/library\/list$/, async (_b, _m, u) => (await sleep(240), detail(String(u.get('uri') ?? '')))],
+  ['GET', /^\/media\/library\/search$/, async (_b, _m, u) => (await sleep(280), search(String(u.get('q') ?? '')))],
+  ['POST', /^\/media\/play$/, (b) => playUri(b)],
+];
+
 export const npRoutes: MockRoute[] = [
+  ...libRoutes,
   ['GET', /^\/media\/queue$/, async () => (await sleep(220), queue())],
   [
     'POST',
@@ -351,7 +494,7 @@ export const npRoutes: MockRoute[] = [
     /^\/media\/lyrics$/,
     async () => {
       await sleep(260);
-      return LYRICS[S.track] ?? fail(404, 'No lyrics for this song');
+      return (!override() && LYRICS[S.track]) || fail(404, 'No lyrics for this song');
     },
   ],
   [
@@ -381,7 +524,7 @@ export const npRoutes: MockRoute[] = [
     'POST',
     /^\/media\/like$/,
     (b) => {
-      const t = TRACKS[S.track];
+      const t = override() ?? TRACKS[S.track];
       if (b.liked) NP.liked.add(t.title);
       else NP.liked.delete(t.title);
       publish('media');
@@ -440,6 +583,7 @@ export const npActions: MockAction[] = [
   },
   { id: 'media.sleep_timer', title: 'Sleep timer', args: { minutes: 'int?' }, dangerous: false, run: (a) => setSleep(a.minutes) },
   { id: 'media.play_search', title: 'Play music', args: { query: 'string', app: 'string?' }, dangerous: false, run: (a) => playSearch(a) },
+  { id: 'media.play_uri', title: 'Play from library', args: { uri: 'string?', context_uri: 'string?', shuffle: 'bool?' }, dangerous: false, run: (a) => playUri(a) },
   {
     id: 'audio.auto_switch',
     title: 'Auto-switch output',

@@ -10,12 +10,12 @@
 <script lang="ts">
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { artUrl } from '$lib/core/media';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { MediaCommand } from '$lib/types/desktop';
   import type { NowPlaying } from './types';
 

@@ -23,17 +23,17 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { icons, type IconName } from '$lib/ui/icons';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { rate } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps, deviceName } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps, deviceName } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { InputMsg, Monitor, ScreenServerMsg, ViewerState } from '$lib/types/desktop';
-  import { StreamClient, shareImage } from './media/stream.svelte';
-  import { usePageVisible } from './media/visible.svelte';
+  import { StreamClient, shareImage, saveImage, isIos } from './media/stream.svelte.js';
+  import { usePageVisible } from './media/visible.svelte.js';
   import VisionSheet from './media/VisionSheet.svelte';
   import Viewer from './media/screen/Viewer.svelte';
   import KeyStrip from './media/screen/KeyStrip.svelte';
@@ -43,10 +43,11 @@
   import TrackpadSheet from './media/screen/TrackpadSheet.svelte';
   import MonitorSheet from './media/screen/MonitorSheet.svelte';
   import ThumbToast from './media/screen/ThumbToast.svelte';
-  import { captures, type Capture } from './media/screen/captures.svelte';
-  import { ClipRecorder, canRecord } from './media/screen/recorder.svelte';
+  import { captures, type Capture } from './media/screen/captures.svelte.js';
+  import { ClipRecorder, canRecord } from './media/screen/recorder.svelte.js';
   import { copyFromPc, pasteFromPhone } from './media/screen/clip';
-  import { Dictation } from './control/input/dictation.svelte';
+  import { PcAudio } from './media/screen/loopback.svelte.js';
+  import { Dictation } from './control/input/dictation.svelte.js';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { transport } from '$lib/core/transport';
   import type { SuggestResponse, VisionSuggestion, WinRect } from './media/screen/types';
@@ -122,6 +123,52 @@
   $effect(() => {
     if (want) untrack(() => !stream.wanted && stream.open(cfg));
     else stream.close();
+  });
+
+  // ---------------------------------------------------------------- PC sound (loopback) alongside the picture
+  const canSound = $derived(canStream && has('screen_audio'));
+  const pc = new PcAudio();
+  /** sound was on when the stream paused → bring it back with the picture */
+  let soundResume = false;
+  function toggleSound() {
+    if (pc.on) {
+      haptic('select');
+      pc.stop();
+      soundResume = false;
+      return;
+    }
+    if (!pc.start()) {
+      haptic('error');
+      toast.error("This browser can't play your PC's sound");
+      return;
+    }
+    haptic('select');
+  }
+  $effect(() => {
+    if (want) {
+      if (soundResume) untrack(() => pc.start());
+      soundResume = false;
+    } else if (untrack(() => pc.on)) {
+      soundResume = true;
+      pc.stop();
+    }
+  });
+  $effect(() => {
+    if (pc.on && pc.status === 'error') {
+      untrack(() => {
+        haptic('error');
+        toast.error(pc.unsupported ? "Your PC's agent can't share its sound yet" : (pc.error ?? "Couldn't get your PC's sound"));
+        pc.stop();
+      });
+    }
+  });
+  /** 0..4 lit meter bars */
+  const soundBars = $derived(pc.live && !pc.silent ? Math.round(pc.level * 4) : 0);
+  // deep link (screenshots / demo): ?sound=1 starts PC sound once the picture is up
+  $effect(() => {
+    if (untrack(() => params.sound) !== '1' || !canSound) return;
+    const t = setTimeout(() => !pc.on && pc.start(), 600);
+    return () => clearTimeout(t);
   });
   // live config changes (quality, monitor) go over the open socket
   $effect(() => {
@@ -399,9 +446,17 @@
     if (thumb?.id === c.id) thumb = null;
     toast.undo(c.kind === 'clip' ? 'Clip deleted' : 'Screenshot deleted', () => captures.restore(gone));
   }
+  async function saveCapture(c: Capture) {
+    const r = await saveImage(c.blob, c.name);
+    if (r === 'downloaded') {
+      haptic('success');
+      toast.success(c.kind === 'clip' ? 'Clip saved to Downloads' : 'Screenshot saved to Downloads', { icon: 'download' });
+    }
+  }
   const captureMenu = (c: Capture): MenuItem[] => [
-    { label: 'Save or share', icon: 'share', run: () => void shareCapture(c) },
-    ...(canAi && c.kind === 'shot' ? [{ label: 'Ask AI about it', icon: 'sparkle' as IconName, run: () => ask('Summarize this', c.blob) }] : []),
+    { label: 'Share…', icon: 'share', run: () => void shareCapture(c) },
+    { label: isIos() ? 'Save to Photos' : 'Save to Downloads', icon: 'download', run: () => void saveCapture(c) },
+    ...(canAi && c.kind === 'shot' ? [{ label: 'Ask AI', icon: 'sparkle' as IconName, run: () => ask('Summarize this', c.blob) }] : []),
     { label: 'Delete', icon: 'trash', destructive: true, run: () => deleteCapture(c) },
   ];
   const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -496,7 +551,12 @@
   const dialog = $derived(sugg?.context?.dialog ?? null);
   /** with a dialog up, its "Fix this" lives on the alert row instead of the chip row */
   const fixPrompt = $derived(dialog ? (chips.find((c) => c.tone === 'warn')?.prompt ?? `${dialog.app} says “${dialog.title}”. Fix this.`) : null);
-  const rowChips = $derived(dialog ? chips.filter((c) => c.tone !== 'warn') : chips);
+  /** always a 3-chip rail like Media's: the frame's contextual chips first, padded with generic ones */
+  const rowChips = $derived.by(() => {
+    const own = dialog ? chips.filter((c) => c.tone !== 'warn') : chips;
+    if (own.length >= 3) return own;
+    return [...own, ...FALLBACK.filter((f) => !own.some((c) => c.prompt === f.prompt || c.label === f.label))].slice(0, 3);
+  });
 
   // chip row edge fades (only on the side that has more)
   let chipRow = $state<HTMLDivElement>();
@@ -530,7 +590,8 @@
     aiField = '';
     aiOpen = true;
   }
-  const followups = $derived(chips.map((c) => c.prompt).filter((p) => p !== aiPrompt).slice(0, 3));
+  /** follow-ups in the AI sheet: the same contextual chips (not the one just asked) */
+  const followups = $derived(rowChips.filter((c) => c.prompt !== aiPrompt).slice(0, 3).map((c) => ({ label: c.label, prompt: c.prompt, icon: iconOf(c.icon) })));
 
   // ---------------------------------------------------------------- settings sheet + deep links (screenshots)
   let setOpen = $state(untrack(() => params.sheet) === 'settings');
@@ -543,6 +604,7 @@
 
   onDestroy(() => {
     stream.dispose();
+    pc.dispose();
     input.dispose();
     dict.stop();
     rec.dispose();
@@ -622,6 +684,11 @@
               <span class="pill recp"><span class="rdot"></span><span class="num">{mmss(rec.elapsed)}</span></span>
             {/if}
             <span class="grow"></span>
+            {#if pc.live}
+              <span class="pill snd" title={pc.silent ? 'Nothing playing on your PC' : `Sound from ${pc.device ?? 'your PC'}`}>
+                <Icon name={pc.silent ? 'volume' : 'speaker-wave'} size={12} stroke={2.4} />{pc.silent ? 'Quiet' : 'Sound'}
+              </span>
+            {/if}
             {#if otherWatchers.length}
               <span class="pill" title="Also watching: {otherWatchers.join(', ')}"><Icon name="eye" size={13} stroke={2.2} />{otherWatchers.length + 1}</span>
             {/if}
@@ -665,7 +732,7 @@
     </div>
 
     <div class="col">
-      {#if monitors.length > 1 || rectsOk || fpsTxt}
+      {#if monitors.length > 1 || rectsOk || fpsTxt || canSound}
         <div class="vbar">
           {#if monitors.length > 1}
             <Pressable class="vb-btn vb-mon" label={`Display: ${curMon ? monLabel(curMon) : 'choose'}. Change display`} onclick={() => (monOpen = true)}>
@@ -673,6 +740,25 @@
             </Pressable>
           {/if}
           <span class="vb-stats num">{#if fpsTxt}{fpsTxt}{#if bpsTxt}{' · '}{bpsTxt}{/if}{/if}</span>
+          {#if canSound}
+            <Pressable
+              class="vb-btn vb-snd {pc.on ? 'on' : ''}"
+              label={pc.on ? `PC sound on${pc.device ? ` from ${pc.device}` : ''} — turn off` : 'Play PC sound'}
+              pressed={pc.on}
+              haptic={false}
+              onclick={toggleSound}
+            >
+              <Icon name={pc.on ? 'speaker-wave' : 'volume-mute'} size={15} stroke={2.2} />
+              <span>Sound</span>
+              {#if pc.on}
+                {#if pc.status === 'connecting'}
+                  <Spinner size={11} />
+                {:else}
+                  <span class="meter" class:idle={pc.silent} aria-hidden="true">{#each [0, 1, 2, 3] as i (i)}<i class:lit={i < soundBars}></i>{/each}</span>
+                {/if}
+              {/if}
+            </Pressable>
+          {/if}
           {#if zoomed || canFit}
             <Pressable
               class="vb-btn vb-zoom {zoomed ? 'on' : ''}"
@@ -716,10 +802,12 @@
         <section class="ai" aria-label="Ask AI about your screen">
           {#if dialog}
             <div class="arow" role="status">
-              <span class="arow-ic"><Icon name="warning" size={17} stroke={2.2} /></span>
-              <span class="arow-t"><span class="arow-title">{dialog.title}</span><span class="arow-sub">{dialog.app}</span></span>
-              <Pressable class="fix" label="Fix this with AI" haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>
-                <Icon name="wand" size={14} stroke={2.2} /><span>Fix this</span>
+              <div class="arow-h">
+                <span class="arow-ic"><Icon name="warning" size={17} stroke={2.2} /></span>
+                <span class="arow-t"><span class="arow-title" title={dialog.title}>{dialog.title}</span><span class="arow-sub">{dialog.app} · on your screen now</span></span>
+              </div>
+              <Pressable class="fix" label={`Fix “${dialog.title}” with AI`} haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>
+                <Icon name="wand" size={15} stroke={2.2} /><span>Fix with AI</span>
               </Pressable>
             </div>
           {/if}
@@ -791,6 +879,8 @@
   onkey={key}
   onkeyboard={() => (kbOpen = true)}
   onresume={() => (userPaused = false)}
+  sound={pc.on}
+  onsound={canSound ? toggleSound : undefined}
 />
 
 <Sheet bind:open={setOpen} title="Stream settings">
@@ -1187,6 +1277,44 @@
     background: var(--accent);
     color: var(--on-accent);
   }
+  .vbar :global(.vb-snd) {
+    color: var(--label-2);
+  }
+  .vbar :global(.vb-snd.on) {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .meter {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+  .meter i {
+    width: 3px;
+    border-radius: 1.5px;
+    background: currentColor;
+    opacity: 0.3;
+    transition: opacity 90ms linear;
+  }
+  .meter i:nth-child(1) {
+    height: 4px;
+  }
+  .meter i:nth-child(2) {
+    height: 7px;
+  }
+  .meter i:nth-child(3) {
+    height: 10px;
+  }
+  .meter i:nth-child(4) {
+    height: 12px;
+  }
+  .meter i.lit {
+    opacity: 1;
+  }
+  .meter.idle i {
+    opacity: 0.2;
+  }
   .vb-sub {
     opacity: 0.85;
   }
@@ -1235,13 +1363,18 @@
   /* the on-screen dialog: an inset row of the AI section (not a card in a card) */
   .arow {
     display: flex;
-    align-items: center;
-    gap: 12px;
-    min-height: 52px;
+    flex-direction: column;
+    gap: 10px;
     margin: -2px 0 0;
-    padding: 0 0 10px;
+    padding: 0 0 12px;
     border-bottom: 0.5px solid var(--hairline);
     animation: ao-fade-in 240ms var(--ease-out) both;
+  }
+  .arow-h {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 40px;
   }
   .arow-ic {
     flex: none;
@@ -1264,11 +1397,9 @@
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
+    white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
   }
   .arow-sub {
     font-size: var(--fs-footnote);
@@ -1278,16 +1409,17 @@
     text-overflow: ellipsis;
   }
   .arow :global(.fix) {
-    flex: none;
-    display: inline-flex;
+    display: flex !important;
     align-items: center;
-    gap: 5px;
-    min-height: 36px;
-    padding: 0 12px;
-    border-radius: var(--r-pill);
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 16px;
+    border-radius: 12px;
     background: color-mix(in srgb, var(--warn) 15%, transparent);
     color: var(--warn);
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     white-space: nowrap;
   }

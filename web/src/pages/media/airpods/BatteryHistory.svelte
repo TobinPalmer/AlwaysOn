@@ -1,9 +1,10 @@
 <!--
   24-hour battery history + drain forecast for one Bluetooth device.
-  Pods mode charts Left (accent, filled) / Right (contrasting hue) / Case (dashed) with a legend and
-  streams the AI forecast inline as a single footnote line under the chart; device mode charts the
-  single `percent` series. A chart-shaped skeleton holds the space while loading.
-  Fetches GET /bluetooth/battery/history?address= itself.
+  Pods mode charts Left (accent, filled) / Right (contrasting hue, dashed) / Case (thin, grey) with a
+  legend; the forecast headline says when the lowest bud runs out ("Right bud runs out around 2:09 AM
+  · 3h 35m left") and the streamed AI footnote only adds advice. Drag across the chart to inspect any
+  point (AreaChart's scrub callout). Device mode charts the single `percent` series. A chart-shaped
+  skeleton holds the space while loading. Fetches GET /bluetooth/battery/history?address= itself.
     <BatteryHistory address={a} mode="pods" live={{ left: 64, right: 61, case: 52 }} threshold={20} ai />
 -->
 <script lang="ts" module>
@@ -18,7 +19,7 @@
   import Button from '$lib/ui/Button.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { drainRate, remaining, type Side } from './device';
   import type { BatteryHistory, HistoryPoint } from './types';
 
@@ -80,8 +81,8 @@
         ts: points.map((p) => p.ts),
         lines: [
           { values: pick('left'), color: 'var(--accent)', label: 'Left' },
-          { values: pick('right'), color: rightColor, label: 'Right', fill: false },
-          { values: pick('case'), color: 'var(--label-3)', label: 'Case', fill: false, dashed: true },
+          { values: pick('right'), color: rightColor, label: 'Right', fill: false, dashed: true },
+          { values: pick('case'), color: 'var(--label-3)', label: 'Case', fill: false },
         ],
       };
     }
@@ -128,8 +129,8 @@
       aiText = '';
       let out = '';
       try {
-        const q = 'In one short sentence, when will my AirPods run out and what should I do? No preamble.';
-        const data = { bud: f.side, hours: Math.round(f.hours * 100) / 100, left: live.left, right: live.right, case: live.case, threshold };
+        const q = 'The forecast of when my AirPods run out is already on screen. In one short sentence, give one practical tip to keep listening — do not repeat the time. No preamble.';
+        const data = { advice: true, bud: f.side, hours: Math.round(f.hours * 100) / 100, left: live.left, right: live.right, case: live.case, threshold };
         for await (const piece of ask(q, { topic: 'bluetooth.battery', title: 'AirPods battery', data }, ctl.signal)) {
           out += piece;
           aiText = out;
@@ -151,7 +152,15 @@
   const hourFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric' });
   const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
   const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+  const longDayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'long' });
   const midnight = (t: number) => new Date(t).setHours(0, 0, 0, 0);
+  /** when the forecast hits empty: "2:09 AM" (within ~18 h), "Friday 3 PM" (this week), else "Friday" */
+  function untilLabel(hours: number): string {
+    const at = Date.now() + hours * 3_600_000;
+    if (hours < 18) return timeFmt.format(at);
+    if (hours < 6 * 24) return `${longDayFmt.format(at)} ${hourFmt.format(Math.round(at / 3_600_000) * 3_600_000)}`;
+    return longDayFmt.format(at);
+  }
   /** "Now" · "Yesterday 9 PM" · "2:15 PM" — the axis start rounds to the hour, scrubbing keeps minutes */
   function whenLabel(i: number, n: number, ts: number[]): string {
     if (i >= n - 1) return 'Now';
@@ -194,7 +203,7 @@
       <p class="forecast">
         {#if 'hours' in forecast}
           <Icon name="clock" size={18} />
-          <span><strong>{forecast.who}</strong> will last about <strong>{remaining(forecast.hours)}</strong> at this rate</span>
+          <span><strong>{forecast.who}</strong> runs out around <strong>{untilLabel(forecast.hours)}</strong> <span class="nw">· {remaining(forecast.hours)} left</span></span>
         {:else}
           <Icon name="check-circle" size={18} />
           <span>{forecast.idle}</span>
@@ -219,11 +228,14 @@
         {/if}
       </div>
       {#if mode === 'pods'}
-        <div class="legend" aria-hidden="true">
-          <span><i style="background:var(--accent)"></i>Left</span>
-          <span><i style="background:{rightColor}"></i>Right</span>
-          <span><i class="dash"></i>Case</span>
+        <div class="legend">
+          <span aria-hidden="true"><i style="background:var(--accent)"></i>Left</span>
+          <span aria-hidden="true"><i class="dash" style="--c:{rightColor}"></i>Right</span>
+          <span aria-hidden="true"><i style="background:var(--label-3)"></i>Case</span>
+          <span class="scrub-hint"><Icon name="hand" size={12} stroke={2} />Drag to inspect</span>
         </div>
+      {:else}
+        <div class="legend"><span class="scrub-hint"><Icon name="hand" size={12} stroke={2} />Drag across the chart to inspect</span></div>
       {/if}
     {:else}
       <p class="none">No battery readings in the last 24 hours.</p>
@@ -266,6 +278,9 @@
     color: var(--label);
     font-weight: var(--w-semibold);
   }
+  .nw {
+    white-space: nowrap;
+  }
   .legend {
     display: flex;
     gap: var(--sp-4);
@@ -283,7 +298,13 @@
     border-radius: 2px;
   }
   .legend i.dash {
-    background: repeating-linear-gradient(90deg, var(--label-3) 0 3px, transparent 3px 5px);
+    width: 12px;
+    background: repeating-linear-gradient(90deg, var(--c) 0 4px, transparent 4px 7px);
+  }
+  .legend .scrub-hint {
+    margin-left: auto;
+    gap: 4px;
+    color: var(--label-3);
   }
   .chart {
     position: relative;

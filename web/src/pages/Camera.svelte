@@ -19,18 +19,18 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import { hub, topic } from '$lib/core/live.svelte';
+  import { hub, topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { timeOfDay, dayDate, clock } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { CameraDevice, CameraServerMsg, ViewerState } from '$lib/types/desktop';
-  import { StreamClient, shareImage } from './media/stream.svelte';
-  import { usePageVisible } from './media/visible.svelte';
-  import { MicListener } from './media/listen.svelte';
-  import { PushToTalk } from './media/talk.svelte';
+  import { StreamClient, shareImage } from './media/stream.svelte.js';
+  import { usePageVisible } from './media/visible.svelte.js';
+  import { MicListener } from './media/listen.svelte.js';
+  import { PushToTalk } from './media/talk.svelte.js';
   import VisionSheet from './media/VisionSheet.svelte';
   import ZoomView from './media/camera/ZoomView.svelte';
   import TalkTile from './media/camera/TalkTile.svelte';
@@ -40,9 +40,9 @@
   import PrivacySheet from './media/camera/PrivacySheet.svelte';
   import AlertsWatch from './media/camera/AlertsWatch.svelte';
   import ScrubTimeline from './media/camera/ScrubTimeline.svelte';
-  import { CameraEvents } from './media/camera/events.svelte';
-  import { Footage } from './media/camera/footage.svelte';
-  import { ClipRecorder, MAX_CLIP_S, type Clip } from './media/camera/recorder.svelte';
+  import { CameraEvents } from './media/camera/events.svelte.js';
+  import { Footage } from './media/camera/footage.svelte.js';
+  import { ClipRecorder, MAX_CLIP_S, type Clip } from './media/camera/recorder.svelte.js';
   import { describe } from './media/camera/describe';
   import { cameraSuggestions } from './media/camera/suggest';
   import { snaps as store, bakeFilter, luma as frameLuma, type Snap } from './media/camera/snapshots';
@@ -713,7 +713,14 @@
             {/each}
           </div>
         {:else}
-          <p class="empty-snaps">No snapshots yet. Tap Snapshot to save one.</p>
+          <!-- empty: a dashed, thumbnail-sized tile that takes the first snapshot -->
+          <div class="strip">
+            <Pressable class="thumb blank" label="Take a snapshot" disabled={taking || phase === 'off'} haptic={false} onclick={() => snapshot()}>
+              {#if taking}<Spinner size={18} />{:else}<Icon name="camera" size={22} stroke={1.9} />{/if}
+              <span class="blank-l">Snapshot</span>
+            </Pressable>
+            <p class="blank-s">Snapshots and clips you take stay on this phone.</p>
+          </div>
         {/if}
       </section>
 
@@ -1307,18 +1314,35 @@
     background: rgb(0 0 0 / 0.5);
     color: #fff;
   }
-  /* plain inset grouped row */
-  .empty-snaps {
-    display: flex;
+  /* empty state: dashed placeholder the size of a thumbnail, plus a hint beside it */
+  .strip :global(.thumb.blank) {
+    display: flex !important;
+    flex-direction: column;
     align-items: center;
+    justify-content: center;
+    gap: 3px;
+    background: none;
+    box-shadow: none;
+    border: 1.5px dashed var(--separator, var(--hairline));
+    color: var(--accent);
+    animation: none;
+  }
+  .strip :global(.thumb.blank.disabled) {
+    color: var(--label-3);
+  }
+  .blank-l {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  .blank-s {
+    flex: 1;
+    min-width: 0;
+    align-self: center;
     margin: 0;
-    min-height: 44px;
-    padding: 11px var(--sp-4);
-    border-radius: var(--r-control);
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
-    color: var(--label-2);
-    font-size: var(--fs-subhead);
+    padding-right: var(--sp-2);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-3);
   }
   .t-clip {
     position: absolute;

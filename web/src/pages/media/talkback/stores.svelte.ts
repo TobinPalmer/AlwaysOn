@@ -1,7 +1,7 @@
 // Talk & Listen page state: live captions, sound alerts, saved phrases and the TTS voice.
 
 import { api, ApiError } from '$lib/core/api';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { haptic } from '$lib/core/haptics';
 import { soundMeta, type CaptionMsg, type MicAlerts, type SoundEvent, type SoundKind, type SoundMsg, type TranslateLang, type TtsVoice, type TtsVoices } from './types';
 

@@ -11,7 +11,7 @@
   import { portal } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
   import { clock } from '$lib/core/format';
-  import type { PushToTalk } from '../talk.svelte';
+  import type { PushToTalk } from '../talk.svelte.js';
   import ZoomView from './ZoomView.svelte';
   import TalkTile from './TalkTile.svelte';
 

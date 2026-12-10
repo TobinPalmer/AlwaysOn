@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
-  import type { Capture } from './captures.svelte';
+  import type { Capture } from './captures.svelte.js';
 
   interface Props {
     cap: Capture | null;

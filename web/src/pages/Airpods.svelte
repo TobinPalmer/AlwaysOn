@@ -22,13 +22,13 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import { topic, hub } from '$lib/core/live.svelte';
+  import { topic, hub } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
   import { ago } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps, session } from '$lib/core/session.svelte';
-  import type { AudioState } from '$lib/types/desktop';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import type { AudioState, MediaState } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
   import { shortName } from './media/audio';
   import NoiseControl from './media/airpods/NoiseControl.svelte';
@@ -36,7 +36,7 @@
   import DeviceSheet from './media/airpods/DeviceSheet.svelte';
   import PairSheet from './media/airpods/PairSheet.svelte';
   import BatteryLevel from './media/airpods/BatteryLevel.svelte';
-  import { iconFor, isPods, kindLabel } from './media/airpods/device';
+  import { iconFor, isPods, kindLabel, lastConnected } from './media/airpods/device';
   import type { Alerts, Anc, BtTopic, Device, Pods } from './media/airpods/types';
 
   let { params }: PageProps = $props();
@@ -52,9 +52,18 @@
   const pt = topic<Pods>('airpods');
   const bt = topic<BtTopic>('bluetooth');
   const at = topic<AudioState>('audio');
+  const mt = topic<MediaState>('media');
   const pods = $derived<Pods | null>(pt.value ?? bt.value?.airpods ?? null);
   const devices = $derived<Device[]>(bt.value?.devices ?? []);
   const audio = $derived(at.value);
+  const media = $derived(mt.value);
+  /** "Midnight City · M83" — or which app is paused */
+  const nowPlaying = $derived.by(() => {
+    const m = media;
+    if (!m?.active || !m.title) return 'Nothing playing on your PC';
+    const what = m.artist ? `${m.title} · ${m.artist}` : m.title;
+    return m.playing ? what : `Paused · ${what}`;
+  });
   const pcName = $derived(session.info?.name || session.info?.hostname || 'your PC');
   const offline = $derived(hub.status === 'offline' || hub.status === 'reconnecting');
   const stale = $derived(offline || (pt.value != null && pt.stale && bt.stale));
@@ -321,7 +330,8 @@
     if (b === 'connect') return 'Connecting…';
     if (b === 'disconnect') return 'Disconnecting…';
     if (b === 'forget') return 'Forgetting…';
-    if (!d.connected) return d.auto_connect ? 'Not connected · Connects automatically' : 'Not connected';
+    if (!d.connected) return lastConnected(d.last_connected_ms, now) ?? (d.auto_connect ? 'Not connected · Connects automatically' : 'Not connected');
+    if (d.charging) return 'Connected · Charging';
     if (d.battery == null) return 'Connected';
     return d.battery < threshold ? 'Connected · Charge soon' : 'Connected';
   }
@@ -349,7 +359,7 @@
       title={d.name}
       subtitle={subtitleFor(d)}
       icon={iconFor(d)}
-      iconTint={d.connected ? (d.battery != null && d.battery < threshold ? 'warn' : 'accent') : 'neutral'}
+      iconTint={d.connected ? (d.battery != null && d.battery < threshold && !d.charging ? 'warn' : 'accent') : 'neutral'}
       onclick={() => (!d.connected && canConnect && !b ? setConnected(d, true) : openDetail(d))}
       chevron={d.connected && !b}
       haptic="light"
@@ -358,7 +368,7 @@
         {#if b}
           <Spinner size={18} />
         {:else if d.connected && d.battery != null}
-          <BatteryLevel percent={d.battery} {threshold} label="{d.name} battery {d.battery}%" />
+          <BatteryLevel percent={d.battery} charging={!!d.charging} {threshold} label="{d.name} battery {d.battery}%{d.charging ? ', charging' : ''}" />
         {:else if !d.connected && canConnect}
           <span class="connect">Connect</span>
         {/if}
@@ -447,17 +457,32 @@
 
     <!-- ------------------------------------------------------------ PC audio -->
     {#if pods?.connected && podsOut}
-      <ListGroup footer={podsOut.default ? 'Everything your PC plays — music, calls, alerts — goes to your AirPods.' : 'Switch your PC’s sound output to your AirPods.'}>
-        <ListRow title="Use for PC Audio" icon="volume" iconTint="accent" subtitle={podsOut.default ? undefined : currentOut ? `Now playing on ${shortName(currentOut.name)}` : undefined}>
+      <ListGroup
+        footer={podsOut.default
+          ? fallbackOut
+            ? `Turn off to switch your PC back to ${shortName(fallbackOut.name)}.`
+            : 'Everything your PC plays now goes to your AirPods.'
+          : 'Calls, games and music will all play on your AirPods.'}
+      >
+        <ListRow title="Use for PC Audio" icon="volume" iconTint="accent" subtitle={podsOut.default ? undefined : currentOut ? `Now on ${shortName(currentOut.name)}` : undefined}>
           {#snippet accessory()}
             <Switch checked={podsOut.default} disabled={outBusy || (audio != null && audio.can_switch === false)} label="Use AirPods for PC audio" onchange={(v: boolean) => usePods(v)} />
           {/snippet}
         </ListRow>
-        <ListRow title="Now Playing" icon="music" iconTint="neutral" to="media" chevron />
       </ListGroup>
       {#if audio && audio.can_switch === false}
         <p class="note">This PC can’t switch outputs remotely.</p>
       {/if}
+      <ListGroup>
+        <ListRow
+          title="Now Playing"
+          subtitle={nowPlaying}
+          icon="music"
+          iconTint={media?.playing ? 'accent' : 'neutral'}
+          to="media"
+          chevron
+        />
+      </ListGroup>
     {/if}
 
     <!-- ------------------------------------------------------------ battery history -->

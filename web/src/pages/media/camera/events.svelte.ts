@@ -3,8 +3,8 @@
 //   const ev = new CameraEvents();  ev.load(device);  ev.list  ev.thumb(id)  ev.dispose()
 
 import { api } from '$lib/core/api';
-import { on } from '$lib/core/live.svelte';
-import { toast } from '$lib/core/toast.svelte';
+import { on } from '$lib/core/live.svelte.js';
+import { toast } from '$lib/core/toast.svelte.js';
 import { timeOfDay } from '$lib/core/format';
 import type { CameraEvent } from './types';
 

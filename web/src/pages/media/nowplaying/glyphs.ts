@@ -1,5 +1,6 @@
 // Page-local glyphs the shared icon set doesn't have yet (wanted in lib/ui/icons.ts):
-// shuffle, repeat, repeat-1, heart, heart-fill, queue, lyrics. Same 24-grid, round caps/joins,
+// shuffle, repeat, repeat-1, heart, heart-fill, queue, lyrics, speaker-low (quiet volume: one wave),
+// library (stacked records). Same 24-grid, round caps/joins,
 // stroke = currentColor; `fill: true` parts are solid.
 
 export interface GlyphPart {
@@ -17,7 +18,11 @@ const REPEAT = [
   { d: 'M20 12.8v.6a4.8 4.8 0 0 1-4.8 4.8H4' },
 ];
 
+const SPEAKER = 'M3.5 9.5v5a1 1 0 0 0 1 1H7l4.3 3.6a.75.75 0 0 0 1.2-.6V5.5a.75.75 0 0 0-1.2-.6L7 8.5H4.5a1 1 0 0 0-1 1Z';
+
 export const GLYPHS = {
+  'speaker-low': [{ d: SPEAKER }, { d: 'M16 9.5a3.6 3.6 0 0 1 0 5' }],
+  library: [{ d: 'M4 3.5v17M8.5 3.5v17' }, { d: 'M13 4.6l3.9-1 4.4 16.4-3.9 1z' }],
   shuffle: [
     { d: 'M3 17.5h2.6c1.7 0 2.9-.7 3.9-2.1l4.9-6.8c1-1.4 2.2-2.1 3.9-2.1H21' },
     { d: 'M18 3.5l3 3-3 3' },

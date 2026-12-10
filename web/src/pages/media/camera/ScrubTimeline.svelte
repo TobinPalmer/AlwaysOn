@@ -43,13 +43,21 @@
   const reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   const x = (ts: number) => ((ts - start) / H) * PX;
   const shown = $derived(events.filter((e) => e.ts >= start && e.ts <= now));
+  /** half the viewport, in hours: how much of the future (right of Live) / pre-24 h is on screen */
+  const halfH = $derived(cw / 2 / PX);
+  const hourLabel = (t: number) => {
+    const h = new Date(t).getHours();
+    return h === 0 ? 'Midnight' : h === 12 ? 'Noon' : timeOfDay(t).replace(':00', '');
+  };
+  // every hour gets a label (64 px apart fits "10 PM"); hours past Live are drawn dimmed over the hatch
   const hours = $derived.by(() => {
-    const out: { x: number; label: string | null }[] = [];
-    const first = new Date(start);
+    const out: { x: number; label: string; future: boolean }[] = [];
+    const first = new Date(start - halfH * H);
     first.setMinutes(0, 0, 0);
-    for (let t = first.getTime() + H; t <= now; t += H) {
-      const h = new Date(t).getHours();
-      out.push({ x: x(t), label: h % 3 === 0 ? (h === 0 ? 'Midnight' : h === 12 ? 'Noon' : timeOfDay(t).replace(':00', '')) : null });
+    const end = now + halfH * H - (28 / PX) * H; // keep the last label inside the strip
+    for (let t = first.getTime() + H; t <= end; t += H) {
+      if (x(t) < -cw / 2 + 28) continue;
+      out.push({ x: x(t), label: hourLabel(t), future: t > now });
     }
     return out;
   });
@@ -198,10 +206,16 @@
     >
       <div class="track" style="width: {W}px">
         <div class="lane">
+          <!-- past the 24 h window and the future: hatched, nothing to scrub -->
+          {#if cw}
+            <span class="void" style="left: {-cw / 2}px; width: {cw / 2}px"></span>
+            <span class="void future" style="left: {W}px; width: {cw / 2}px"></span>
+          {/if}
           {#each hours as h (h.x)}
-            <span class="hr" class:maj={h.label} style="left: {h.x}px"></span>
-            {#if h.label}<span class="hl" style="left: {h.x}px">{h.label}</span>{/if}
+            <span class="hr" class:fut={h.future} style="left: {h.x}px"></span>
+            <span class="hl" class:fut={h.future} style="left: {h.x}px">{h.label}</span>
           {/each}
+          <!-- recorded coverage: a tinted band (gaps = PC off / not recording) -->
           {#each recorded as s, i (i)}
             <span class="rec" style="left: {s.l}px; width: {s.r - s.l}px"></span>
           {/each}
@@ -316,39 +330,52 @@
     position: relative;
     height: 100%;
   }
+  .void {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: repeating-linear-gradient(-45deg, color-mix(in oklab, var(--label) 9%, transparent) 0 1.5px, transparent 1.5px 7px);
+  }
+  .void.future {
+    background-color: color-mix(in oklab, var(--label) 3%, transparent);
+  }
   .hr {
     position: absolute;
-    bottom: 10px;
+    top: 22px;
+    bottom: 8px;
     width: 1px;
-    height: 6px;
     background: var(--separator);
   }
-  .hr.maj {
-    height: 10px;
-    background: var(--label-4);
+  .hr.fut {
+    opacity: 0.5;
   }
   .hl {
     position: absolute;
-    top: 6px;
+    top: 5px;
     translate: -50% 0;
     font-size: var(--fs-caption2);
+    font-weight: var(--w-medium, 500);
     color: var(--label-3);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
+  .hl.fut {
+    color: var(--label-4);
+  }
   .rec {
     position: absolute;
-    bottom: 4px;
-    height: 4px;
-    border-radius: 2px;
-    background: color-mix(in oklab, var(--accent) 45%, var(--fill));
+    top: 22px;
+    bottom: 8px;
+    border-radius: 6px;
+    background: color-mix(in oklab, var(--accent) 13%, transparent);
+    box-shadow: inset 0 -3px 0 color-mix(in oklab, var(--accent) 60%, transparent);
   }
   .off .rec {
     display: none;
   }
   .tick {
     position: absolute;
-    top: 22px;
+    top: 24px;
     width: 22px;
     height: 30px;
     margin-left: -11px;
@@ -378,8 +405,12 @@
   }
   .now {
     position: absolute;
-    top: 28px;
+    top: 30px;
     margin-left: 8px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface);
+    box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--bad) 35%, transparent);
     font-size: 10px;
     font-weight: var(--w-bold);
     letter-spacing: 0.06em;

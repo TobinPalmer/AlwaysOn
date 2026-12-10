@@ -11,7 +11,7 @@
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import type { IconName } from '$lib/ui/icons';
   import type { AskContext, ProposedAction } from '$lib/core/ai';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { AudioDevice } from '$lib/types/desktop';
   import AiAnswer from '../../everyday/AiAnswer.svelte';
@@ -34,7 +34,7 @@
   const music = $derived(sessions.find((s) => /spotify|music/i.test(`${s.name} ${s.app ?? ''}`)) ?? null);
   const silent = $derived(!!master?.muted || (master != null && master.volume < 0.05) || (!!music && (music.muted || music.volume < 0.05)));
   const voice = $derived(sessions.find((s) => /discord|teams|zoom|slack/i.test(`${s.name} ${s.app ?? ''}`) && !s.muted) ?? null);
-  const short = (s: string) => (s.length > 22 ? s.slice(0, 20).trimEnd() + '…' : s);
+  const short = (s: string, n = 14) => (s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s);
 
   type Chip = { icon: IconName; label: string; q: string };
   /** two about the song + one sound helper that fits right now */
@@ -42,7 +42,7 @@
     const sound: Chip = silent
       ? { icon: 'volume-mute', label: 'Fix no sound', q: "I can't hear anything — fix my sound" }
       : voice
-        ? { icon: 'sliders', label: `Keep ${voice.name} up`, q: `Turn down everything except ${voice.name}` }
+        ? { icon: 'sliders', label: `Keep ${short(voice.name, 12)} up`, q: `Turn down everything except ${voice.name}` }
         : late
           ? { icon: 'moon', label: 'Sleep timer · 30 min', q: 'Set a sleep timer for 30 minutes' }
           : { icon: 'phone', label: 'Pause during calls', q: 'Pause media when I start a call' };
@@ -118,10 +118,7 @@
 </script>
 
 <section class="assist" bind:this={section} aria-labelledby="np-ask-hd">
-  <h3 class="hd" id="np-ask-hd">
-    <span class="hi"><Icon name="sparkle" size={16} stroke={2.2} /></span>
-    {active ? 'Ask About This Song' : 'Ask About Your Sound'}
-  </h3>
+  <h3 class="hd t-eyebrow" id="np-ask-hd">{active ? 'Ask About This Song' : 'Ask About Your Sound'}</h3>
   <div class="chips" role="list">
     {#each chips as c (c.q)}
       <div role="listitem" class="snap">
@@ -166,56 +163,31 @@
 
 <style>
   .assist {
-    margin: var(--sp-2) 0 var(--sp-6);
+    margin: 0 0 var(--sp-6);
   }
+  /* same header type as the mixer's ListGroup sections above (Sound Profiles, Apps) */
   .hd {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0 0 var(--sp-3);
-    padding: 0 var(--sp-1);
-    font-size: var(--fs-title3);
-    font-weight: var(--w-bold);
-    letter-spacing: -0.015em;
-    color: var(--label);
+    margin: 0;
+    padding: 0 var(--sp-4) 7px;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
   }
-  .hi {
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  /* overflow is intentional: chips snap, and the row fades out at the trailing edge */
+  /* chips wrap instead of running off the edge, so no label is ever cut mid-word (labels ≤ 22 chars) */
   .chips {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-2);
-    overflow-x: auto;
-    scrollbar-width: none;
-    margin: 0 calc(-1 * var(--margin));
-    padding: 2px var(--margin) var(--sp-3);
-    scroll-padding-inline: var(--margin);
-    scroll-snap-type: x mandatory;
-    overscroll-behavior-x: contain;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
-  }
-  .chips::-webkit-scrollbar {
-    display: none;
+    padding: 0 0 var(--sp-3);
   }
   .snap {
     flex: none;
-    scroll-snap-align: start;
-  }
-  .snap:last-child {
-    margin-right: 28px;
+    max-width: 100%;
   }
   .chips :global(.chip) {
     display: inline-flex !important;
     align-items: center;
     gap: 7px;
+    max-width: 100%;
     min-height: 44px;
     padding: 0 16px 0 14px;
     border-radius: var(--r-pill);

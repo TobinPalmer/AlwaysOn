@@ -4,6 +4,12 @@
   same frame; proposed actions appear as chips that run only when tapped (dangerous: hold).
     <VisionSheet bind:open source="screen" prompt="What's on my screen?" capture={() => s.lastBlob} />
 -->
+<script lang="ts" module>
+  import type { IconName } from '$lib/ui/icons';
+  /** a follow-up chip: plain prompt, or a short label + full prompt (+ glyph) from the page's context */
+  export type Followup = string | { label: string; prompt: string; icon?: IconName };
+</script>
+
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';
@@ -11,12 +17,12 @@
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import { sse } from '$lib/core/sse';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { runProposed, type ProposedAction } from '$lib/core/ai';
   import type { Proposal } from '$lib/types/ai';
-  import { blobToBase64 } from './stream.svelte';
+  import { blobToBase64 } from './stream.svelte.js';
 
   interface Props {
     open?: boolean;
@@ -25,7 +31,8 @@
     prompt: string;
     /** the frame to send (null → the server captures `source` itself) */
     capture: () => Blob | null | Promise<Blob | null>;
-    suggestions?: string[];
+    /** 2–3 follow-up chips (contextual to the frame where the page knows it) */
+    suggestions?: Followup[];
     /** called after a proposed action ran successfully (e.g. refresh the page's state) */
     onran?: (a: ProposedAction) => void;
   }
@@ -47,9 +54,10 @@
   /** width / height of the sent frame (positions click previews) */
   let thumbAR = $state(16 / 9);
   let model = $state<string | null>(null);
-  let b64: string | null = null;
+  let b64 = $state<string | null>(null);
   let ctrl: AbortController | null = null;
   let last = false;
+  let field = $state<HTMLInputElement>();
 
   $effect(() => {
     const o = open;
@@ -126,6 +134,40 @@
     void run(q.trim());
   }
 
+  /** failed turn → drop it and send the same question with the same frame; keep typing possible */
+  function retry(i: number) {
+    const t = turns[i];
+    if (!t) return;
+    haptic('select');
+    turns = turns.filter((_, j) => j !== i);
+    void run(t.q);
+    field?.focus({ preventScroll: true });
+  }
+
+  const chips = $derived(
+    suggestions
+      .map((s) => (typeof s === 'string' ? { label: s, prompt: s, icon: undefined } : s))
+      .filter((s) => !turns.some((t) => t.q === s.prompt))
+      .slice(0, 3),
+  );
+  // follow-up rail edge fades (only on the side with more)
+  let rail = $state<HTMLDivElement>();
+  let railL = $state(false);
+  let railR = $state(false);
+  function railEdges() {
+    if (!rail) return;
+    railL = rail.scrollLeft > 4;
+    railR = rail.scrollLeft + rail.clientWidth < rail.scrollWidth - 4;
+  }
+  $effect(() => {
+    void chips.length;
+    if (!rail) return;
+    requestAnimationFrame(railEdges);
+    const ro = new ResizeObserver(railEdges);
+    ro.observe(rail);
+    return () => ro.disconnect();
+  });
+
   async function act(a: Turn['actions'][number]) {
     a.state = 'running';
     try {
@@ -159,24 +201,36 @@
 
   // ---------------------------------------------------------------- action previews
   type Act = Turn['actions'][number];
-  /** normalized click target of an action (input.click {x, y}), if any */
-  function target(a: Act): { x: number; y: number } | null {
-    const g = a.args as { x?: unknown; y?: unknown } | null | undefined;
-    return typeof g?.x === 'number' && typeof g?.y === 'number' && g.x >= 0 && g.x <= 1 && g.y >= 0 && g.y <= 1 ? { x: g.x, y: g.y } : null;
+  interface Box {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
   }
-  /** CSS for a 3× crop of the frame centred (as far as possible) on the target, plus crosshair position */
-  const CROP_W = 76;
-  const CROP_H = 52;
-  const K = 3;
-  function crop(p: { x: number; y: number }) {
-    const bw = CROP_W * K;
-    const bh = bw / thumbAR;
-    const ox = Math.max(0, Math.min(bw - CROP_W, p.x * bw - CROP_W / 2));
-    const oy = Math.max(0, Math.min(bh - CROP_H, p.y * bh - CROP_H / 2));
+  const unit = (v: unknown): v is number => typeof v === 'number' && v >= 0 && v <= 1;
+  /** normalized click target of an action (input.click {x, y} + optional control `bounds`), if any */
+  function target(a: Act): { x: number; y: number; b: Box } | null {
+    const g = a.args as { x?: unknown; y?: unknown; bounds?: Partial<Box> } | null | undefined;
+    if (!unit(g?.x) || !unit(g?.y)) return null;
+    const bb = g.bounds;
+    const b: Box =
+      bb && unit(bb.x) && unit(bb.y) && unit(bb.w) && unit(bb.h) && bb.w > 0 && bb.h > 0
+        ? { x: bb.x, y: bb.y, w: bb.w, h: bb.h }
+        : { x: Math.max(0, g.x - 0.035), y: Math.max(0, g.y - 0.03), w: 0.07, h: 0.06 }; // no bounds: a box around the point
+    return { x: g.x, y: g.y, b };
+  }
+  /**
+   * The confirm card's preview: the frame at 2× in a 2:1 window centred (as far as possible) on the
+   * target, with the control outlined. Positions are % of the window (top/height: of its height).
+   */
+  const ZK = 2;
+  function zoomed(p: { x: number; y: number; b: Box }) {
+    const ih = ZK / thumbAR; // image height in window widths
+    const ox = Math.max(0, Math.min(ZK - 1, p.x * ZK - 0.5));
+    const oy = Math.max(0, Math.min(Math.max(0, ih - 0.5), p.y * ih - 0.25));
     return {
-      bg: `background-image:url(${thumb});background-size:${bw}px ${bh}px;background-position:${-ox}px ${-oy}px`,
-      cx: p.x * bw - ox,
-      cy: p.y * bh - oy,
+      img: `width:${ZK * 100}%;left:${-ox * 100}%;top:${-oy * 200}%`,
+      box: `left:${(p.b.x * ZK - ox) * 100}%;top:${(p.b.y * ih - oy) * 200}%;width:${p.b.w * ZK * 100}%;height:${p.b.h * ih * 200}%`,
     };
   }
   function kindIcon(a: Act): 'cursor' | 'keyboard' | 'text' | 'wand' {
@@ -192,9 +246,14 @@
     if (a.action === 'input.text' && g.text) return `Types “${g.text.length > 40 ? g.text.slice(0, 39) + '…' : g.text}”`;
     return '';
   }
-  const pendingTargets = $derived(
-    (turns[turns.length - 1]?.actions ?? []).filter((a) => a.state !== 'done').map(target).filter((p): p is { x: number; y: number } => !!p),
-  );
+  const pendingTargets = $derived.by(() => {
+    const t = turns[turns.length - 1];
+    if (!t || t.dismissed || !t.tw.done) return [];
+    return t.actions
+      .filter((a) => a.state !== 'done')
+      .map(target)
+      .filter((p): p is NonNullable<typeof p> => !!p);
+  });
 </script>
 
 <Sheet bind:open detents={['medium', 'large']} title="" class="vision">
@@ -221,16 +280,24 @@
             }}
           />
           {#each pendingTargets as p, i (i)}
-            <span class="mark" style="left:{p.x * 100}%;top:{p.y * 100}%" aria-hidden="true"></span>
+            <span class="tbox sm" style="left:{p.b.x * 100}%;top:{p.b.y * 100}%;width:{p.b.w * 100}%;height:{p.b.h * 100}%" aria-hidden="true"></span>
           {/each}
         </span>
-        <figcaption><Icon name="image" size={13} stroke={2} /> Sent this frame</figcaption>
+        <figcaption><Icon name="image" size={13} stroke={2} /> {pendingTargets.length ? 'Sent this frame · click target outlined' : 'Sent this frame'}</figcaption>
       </figure>
     {/if}
     {#each turns as t, i (i)}
       <p class="q" class:first={i === 0}>{t.q}</p>
       {#if t.error}
-        <p class="err"><Icon name="warning" size={16} stroke={2} /> {t.error}</p>
+        <div class="err" role="alert">
+          <span class="err-ic"><Icon name="warning" size={18} stroke={2.2} /></span>
+          <span class="err-t"><strong>{t.error}</strong><span>{b64 ? 'Retry sends the same frame and question.' : 'Retry asks the same question again.'}</span></span>
+          {#if !busy}
+            <Pressable class="chip retry" onclick={() => retry(i)} label="Retry — send the same frame and question again">
+              <Icon name="refresh" size={15} stroke={2.4} />Retry
+            </Pressable>
+          {/if}
+        </div>
       {:else if !t.tw.shown}
         <div class="shimmer" aria-label="Looking">
           <span style="width:90%"></span><span style="width:74%"></span><span style="width:84%"></span><span style="width:40%"></span>
@@ -257,15 +324,15 @@
             {@const p = thumb ? target(a) : null}
             {@const d = detail(a)}
             <div class="prop" class:done={a.state === 'done'}>
+              {#if p && a.state !== 'done'}
+                {@const z = zoomed(p)}
+                <span class="pv" role="img" aria-label={`Preview: ${a.title}, outlined on your screen`}>
+                  <img src={thumb} alt="" style={z.img} draggable="false" />
+                  <span class="tbox" style={z.box}></span>
+                </span>
+              {/if}
               <div class="prop-row">
-                {#if p}
-                  {@const c = crop(p)}
-                  <span class="crop" style={c.bg} role="img" aria-label="Where it will click">
-                    <span class="cross" style="left:{c.cx}px;top:{c.cy}px"></span>
-                  </span>
-                {:else}
-                  <span class="prop-ic"><Icon name={kindIcon(a)} size={18} stroke={2} /></span>
-                {/if}
+                <span class="prop-ic" class:warn={a.dangerous}><Icon name={kindIcon(a)} size={18} stroke={2} /></span>
                 <span class="prop-t">
                   <strong>{a.title}</strong>
                   {#if a.state === 'done'}<span class="ok"><Icon name="check-circle" size={13} stroke={2.2} /> Done</span>{:else if d}<span>{d}</span>{/if}
@@ -288,10 +355,12 @@
         {/if}
       {/if}
     {/each}
-    {#if suggestions.length && !busy && turns.length}
-      <div class="sugg" aria-label="Suggestions">
-        {#each suggestions.filter((s) => !turns.some((t) => t.q === s)) as s (s)}
-          <Pressable class="chip ghost" onclick={() => ask(s)} label={s}>{s}</Pressable>
+    {#if chips.length && !busy && turns.length}
+      <div class="sugg" role="list" aria-label="Follow-up questions" bind:this={rail} onscroll={railEdges} style:--fl={railL ? '24px' : '0px'} style:--fr={railR ? '28px' : '0px'}>
+        {#each chips as s (s.prompt)}
+          <Pressable class="chip ghost" onclick={() => ask(s.prompt)} label={s.prompt}>
+            {#if s.icon}<Icon name={s.icon} size={14} stroke={2.2} />{/if}{s.label}
+          </Pressable>
         {/each}
       </div>
     {/if}
@@ -305,7 +374,7 @@
         ask(input);
       }}
     >
-      <input bind:value={input} placeholder="Ask about this frame" enterkeyhint="send" autocomplete="off" />
+      <input bind:this={field} bind:value={input} placeholder="Ask about this frame" enterkeyhint="send" autocomplete="off" aria-label="Ask about this frame" />
       <button type="submit" class="send" disabled={!input.trim()} aria-label="Send"><Icon name="arrow-up" size={18} stroke={2.5} /></button>
     </form>
   {/snippet}
@@ -364,16 +433,55 @@
     background: var(--fill);
     box-shadow: 0 0 0 0.5px var(--hairline);
   }
-  .mark {
+  /* the click target, outlined on the frame (thumbnail + the confirm card's zoomed preview) */
+  .tbox {
     position: absolute;
-    width: 12px;
-    height: 12px;
-    margin: -6px 0 0 -6px;
-    border-radius: 50%;
-    border: 2px solid #fff;
-    background: var(--warn);
-    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35);
-    animation: ao-pulse 1.4s ease-in-out infinite;
+    box-sizing: border-box;
+    min-width: 14px;
+    min-height: 12px;
+    border-radius: 6px;
+    border: 2px solid var(--warn);
+    box-shadow:
+      0 0 0 1.5px rgb(255 255 255 / 0.9),
+      0 0 0 999px rgb(0 0 0 / 0.28);
+    animation: tpulse 1.6s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .tbox.sm {
+    min-width: 8px;
+    min-height: 6px;
+    border-width: 1.5px;
+    border-radius: 3px;
+    box-shadow:
+      0 0 0 1px rgb(255 255 255 / 0.9),
+      0 0 0 999px rgb(0 0 0 / 0.22);
+  }
+  @keyframes tpulse {
+    50% {
+      border-color: color-mix(in srgb, var(--warn) 55%, #fff);
+    }
+  }
+  .shot-img {
+    overflow: hidden;
+    border-radius: var(--r-inner);
+  }
+  .pv {
+    position: relative;
+    display: block;
+    width: 100%;
+    aspect-ratio: 2 / 1;
+    overflow: hidden;
+    border-radius: 10px;
+    background: #0b0c0e;
+    box-shadow: 0 0 0 0.5px var(--hairline);
+  }
+  .pv img {
+    position: absolute;
+    max-width: none;
+    height: auto;
+    display: block;
+    pointer-events: none;
+    user-select: none;
   }
   .shot figcaption {
     display: flex;
@@ -457,16 +565,48 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .shimmer span,
-    .mark {
+    .tbox {
       animation: none;
     }
   }
   .err {
     display: flex;
-    gap: 8px;
+    gap: 10px;
     align-items: center;
+    margin-top: 2px;
+    padding: 8px 8px 8px 12px;
+    border-radius: var(--r-control);
+    background: color-mix(in srgb, var(--warn) 11%, transparent);
+    animation: ao-fade-in 200ms var(--ease-out) both;
+  }
+  .err-ic {
+    flex: none;
+    display: grid;
+    place-items: center;
     color: var(--warn);
+  }
+  .err-t {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .err-t strong {
     font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .err-t span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .convo :global(.chip.retry) {
+    flex: none;
+    min-height: 44px;
+    padding: 0 16px;
+    background: var(--accent);
+    color: var(--on-accent);
   }
   .acts {
     display: flex;
@@ -476,9 +616,23 @@
   }
   .sugg {
     display: flex;
-    flex-wrap: wrap;
     gap: 8px;
-    margin-top: 14px;
+    margin: 14px -20px 0;
+    padding: 0 20px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    --fl: 0px;
+    --fr: 0px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+  }
+  .sugg::-webkit-scrollbar {
+    display: none;
+  }
+  .sugg :global(.chip) {
+    flex: none;
+    min-height: 44px;
+    white-space: nowrap;
   }
   .prop {
     display: flex;
@@ -495,45 +649,6 @@
     gap: 12px;
     min-height: 44px;
   }
-  .crop {
-    position: relative;
-    flex: none;
-    width: 76px;
-    height: 52px;
-    border-radius: 10px;
-    background-color: #0b0c0e;
-    background-repeat: no-repeat;
-    overflow: hidden;
-    box-shadow: 0 0 0 0.5px var(--hairline);
-  }
-  .cross {
-    position: absolute;
-    width: 22px;
-    height: 22px;
-    margin: -11px 0 0 -11px;
-    border-radius: 50%;
-    border: 2px solid #fff;
-    box-shadow: 0 0 0 1.5px var(--warn), 0 1px 4px rgb(0 0 0 / 0.5);
-  }
-  .cross::before,
-  .cross::after {
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    background: #fff;
-    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.4);
-  }
-  .cross::before {
-    width: 2px;
-    height: 8px;
-    margin: -4px 0 0 -1px;
-  }
-  .cross::after {
-    width: 8px;
-    height: 2px;
-    margin: -1px 0 0 -4px;
-  }
   .prop-ic {
     flex: none;
     display: grid;
@@ -543,6 +658,10 @@
     border-radius: 12px;
     background: var(--accent-soft);
     color: var(--accent);
+  }
+  .prop-ic.warn {
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+    color: var(--warn);
   }
   .prop-t {
     flex: 1;

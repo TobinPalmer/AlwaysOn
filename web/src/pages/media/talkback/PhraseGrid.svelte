@@ -13,8 +13,8 @@
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
-  import type { Phrases } from './stores.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import type { Phrases } from './stores.svelte.js';
 
   interface Props {
     phrases: Phrases;

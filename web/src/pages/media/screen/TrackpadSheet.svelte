@@ -11,7 +11,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { InputMsg } from '$lib/types/desktop';
 
   interface Props {

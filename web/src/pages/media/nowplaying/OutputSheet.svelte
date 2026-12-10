@@ -11,8 +11,8 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
   import { optimistic } from '$lib/core/actions';
-  import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { AudioDevice } from '$lib/types/desktop';
   import { shortName, deviceDetail } from '../audio';
   import { devIcon } from './look';

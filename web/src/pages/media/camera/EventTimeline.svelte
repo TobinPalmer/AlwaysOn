@@ -11,7 +11,7 @@
   import { timeOfDay, dayDate, clock } from '$lib/core/format';
   import KindIcon from './KindIcon.svelte';
   import SwipeDelete from './SwipeDelete.svelte';
-  import type { CameraEvents } from './events.svelte';
+  import type { CameraEvents } from './events.svelte.js';
   import type { CameraEvent, EventKind } from './types';
 
   interface Props {
@@ -45,6 +45,24 @@
     }
     return out;
   });
+
+  // long days collapse to their most recent few; the footer row says what's hidden
+  const COLLAPSED = 5;
+  let expanded = $state<Record<string, boolean>>({});
+  function toggleDay(k: string) {
+    haptic('select');
+    expanded = { ...expanded, [k]: !expanded[k] };
+  }
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  /** "3 people · 2 pets · 2 other" for the hidden rows */
+  function mix(items: CameraEvent[]) {
+    const n = (k: EventKind) => items.filter((e) => e.kind === k).length;
+    const parts: string[] = [];
+    if (n('person')) parts.push(plural(n('person'), 'person', 'people'));
+    if (n('pet')) parts.push(plural(n('pet'), 'pet', 'pets'));
+    if (n('motion')) parts.push(`${n('motion')} motion`);
+    return parts.join(' · ');
+  }
 
   let swiped = $state<string | null>(null);
 
@@ -116,9 +134,13 @@
     </div>
   {:else}
     {#each groups as g (g.key)}
-      <h3 class="t-eyebrow day">{g.label}</h3>
+      {@const long = g.items.length > COLLAPSED + 1}
+      {@const open = !long || !!expanded[g.key]}
+      {@const items = open ? g.items : g.items.slice(0, COLLAPSED)}
+      {@const hidden = g.items.slice(COLLAPSED)}
+      <h3 class="t-eyebrow day">{g.label}{#if long}<span class="day-n num">{g.items.length}</span>{/if}</h3>
       <div class="rows surface">
-        {#each g.items as e, i (e.id)}
+        {#each items as e, i (e.id)}
           {@const src = ev.thumb(e)}
           <SwipeDelete
             open={swiped === e.id}
@@ -127,7 +149,7 @@
             onselect={() => onopen(e)}
             label="{e.label ?? e.kind} at {timeOfDay(e.ts)}: {e.summary}"
           >
-            <span class="row" class:sep={i > 0} class:fresh={ev.fresh === e.id}>
+            <span class="row" class:sep={i > 0} class:fresh={ev.fresh === e.id} class:reveal={long && i >= COLLAPSED}>
               <span class="th">
                 {#if src}<img {src} alt="" draggable="false" />{:else}<Skeleton class="fill" w="100%" h="100%" r="0" delay={0} />{/if}
                 <span class="dur num">{dur(e.duration_s)}</span>
@@ -145,6 +167,25 @@
             </span>
           </SwipeDelete>
         {/each}
+        {#if long}
+          <button class="more" class:less={open} onclick={() => toggleDay(g.key)} aria-expanded={open}>
+            {#if open}
+              <span class="more-l">Show Less</span>
+              <span class="more-ic up"><Icon name="chevron-down" size={14} stroke={2.6} /></span>
+            {:else}
+              <span class="stack" aria-hidden="true">
+                {#each hidden.slice(0, 3) as h (h.id)}
+                  <span class="k k-{h.kind}"><KindIcon kind={h.kind} size={11} stroke={2.4} /></span>
+                {/each}
+              </span>
+              <span class="more-t">
+                <span class="more-l">Show All {g.items.length}</span>
+                <span class="more-s num">{hidden.length} earlier · {mix(hidden)} · {timeOfDay(hidden[hidden.length - 1].ts)}–{timeOfDay(hidden[0].ts)}</span>
+              </span>
+              <span class="more-ic"><Icon name="chevron-down" size={14} stroke={2.6} /></span>
+            {/if}
+          </button>
+        {/if}
       </div>
     {/each}
   {/if}
@@ -188,7 +229,7 @@
     --fl: 28px;
   }
   .chips.fr {
-    --fr: 36px;
+    --fr: 56px;
   }
   .chips::-webkit-scrollbar {
     display: none;
@@ -229,8 +270,103 @@
     opacity: 0.6;
   }
   .day {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
     margin: var(--sp-2) var(--sp-4) 7px;
     font-weight: var(--w-regular);
+  }
+  .day-n {
+    color: var(--label-4);
+  }
+  .row.reveal {
+    animation: ao-fade-in 240ms var(--ease-out) both;
+  }
+  .more {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 52px;
+    padding: 8px var(--sp-4) 8px 12px;
+    border: 0;
+    background: none;
+    font: inherit;
+    text-align: left;
+    color: var(--accent);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 120ms var(--ease-out);
+  }
+  .more::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .more.less {
+    justify-content: center;
+    gap: 4px;
+    min-height: 44px;
+  }
+  .more.less .more-l {
+    flex: none;
+  }
+  .more.less .more-ic {
+    color: var(--accent);
+  }
+  .more:active {
+    background: var(--fill-4, var(--fill-3));
+  }
+  .more:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  /* overlapping kind badges of what's tucked away, aligned under the thumbnails */
+  .stack {
+    flex: none;
+    display: flex;
+    width: 104px;
+    justify-content: center;
+  }
+  .stack .k {
+    width: 24px;
+    height: 24px;
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .stack .k + .k {
+    margin-left: -6px;
+  }
+  .more-t {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .more-l {
+    flex: 1;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+  }
+  .more-s {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .more-ic {
+    flex: none;
+    display: grid;
+    color: var(--label-3);
+  }
+  .more-ic.up {
+    rotate: 180deg;
   }
   .rows {
     overflow: hidden;
@@ -386,6 +522,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .row.fresh,
+    .row.reveal,
     .th img {
       animation: none;
     }

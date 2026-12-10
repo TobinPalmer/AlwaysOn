@@ -2,23 +2,31 @@
   Sound alerts: the PC watches its own microphone on-device for a few household sounds and pushes
   a notification to this phone (GET/PUT /mic/alerts). This runs on the agent whether or not anyone
   is listening; sounds heard while you listen also show up live (row badge + caption pill).
-  An inset list: a Push row, then one switch per sound with when it was last heard.
--->
-<script lang="ts">
-  import Card from '$lib/ui/Card.svelte';
+  Two inset groups: "Sound Alerts" (push to this phone) and "Listen For" (one switch per sound).
+  A sound heard in the last day shows "Heard 27 min ago" as a link that opens that moment on the
+  camera — the motion clip if one was recorded, otherwise the footage scrubber at that time.
+--><script lang="ts">
+  import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
   import { ago } from '$lib/core/format';
-  import type { SoundAlerts, LiveCaptions } from './stores.svelte';
-  import { SOUNDS } from './types';
+  import { caps } from '$lib/core/session.svelte.js';
+  import type { SoundAlerts, LiveCaptions } from './stores.svelte.js';
+  import { SOUNDS, type SoundKind } from './types';
+  import SoundGlyph from './SoundGlyph.svelte';
+  import { findClip, openMoment } from './moment';
 
   interface Props {
     alerts: SoundAlerts;
     captions: LiveCaptions;
   }
   let { alerts, captions }: Props = $props();
+
+  const canCam = $derived(!caps.known || caps.has('camera'));
 
   let now = $state(Date.now());
   $effect(() => {
@@ -37,55 +45,94 @@
     return () => clearTimeout(t);
   });
 
-  const meta = $derived(alerts.status === 'ok' ? (alerts.count ? `${alerts.count} on` : 'Off') : undefined);
-  const sub = (k: (typeof SOUNDS)[number]) => {
-    const l = alerts.last(k.kind);
-    return l && now - l.ts < 24 * 3600_000 ? `Heard ${ago(l.ts, now)}` : k.hint;
+  const recentHit = (k: SoundKind) => {
+    const l = alerts.last(k);
+    return l && now - l.ts < 24 * 3600_000 ? l : null;
   };
+
+  // which recent hits the camera recorded a clip of (so the link can say so)
+  let clips = $state<Record<number, boolean>>({});
+  $effect(() => {
+    if (!canCam || alerts.status !== 'ok') return;
+    const want = SOUNDS.map((s) => recentHit(s.kind)?.ts).filter((t): t is number => !!t && clips[t] === undefined);
+    if (!want.length) return;
+    const ctl = new AbortController();
+    void Promise.all(want.map(async (ts) => [ts, !!(await findClip(ts, ctl.signal))] as const)).then((r) => {
+      if (!ctl.signal.aborted) clips = { ...clips, ...Object.fromEntries(r) };
+    });
+    return () => ctl.abort();
+  });
+
+  let opening = $state<number | null>(null);
+  async function open(ts: number) {
+    if (opening) return;
+    opening = ts;
+    try {
+      await openMoment(ts);
+    } finally {
+      opening = null;
+    }
+  }
 </script>
 
-<Card title="Sound alerts" icon="bell-ring" tint="warn" {meta} padding="none">
+<ListGroup header="Sound Alerts" class="tb-group">
   {#if alerts.status === 'loading'}
-    <div class="rows" aria-hidden="true">
-      {#each [0, 1, 2, 3] as i (i)}
-        <div class="sk"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="42%" h={15} delay={0} /><Skeleton w="30%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
-      {/each}
-    </div>
+    <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="46%" h={15} delay={0} /><Skeleton w="34%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
   {:else if alerts.status === 'error'}
     <div class="err">
       <span>Couldn't load your alert settings.</span>
       <Button size="sm" variant="gray" icon="refresh" onclick={() => alerts.load()}>Retry</Button>
     </div>
   {:else}
-    <div class="rows">
-      <ListRow title="Notify this phone" subtitle="Even when AlwaysOn is closed" icon="bell" iconTint="bad">
-        {#snippet accessory()}
-          <Switch checked={alerts.push} label="Push notifications for sound alerts" tint="good" onchange={(c) => alerts.setPush(c)} />
-        {/snippet}
-      </ListRow>
-    </div>
-    <h4 class="t-eyebrow eb">Listen for</h4>
-    <div class="rows" role="group" aria-label="Sounds to listen for">
-      {#each SOUNDS as s (s.kind)}
-        <ListRow title={s.label} subtitle={sub(s)} icon={s.icon} iconTint={s.tint}>
-          {#if flash === s.kind}<span class="now">Just now</span>{/if}
-          {#snippet accessory()}
-            <Switch checked={alerts.on(s.kind)} label="Alert for {s.label.toLowerCase()}" tint="good" onchange={(c) => alerts.toggle(s.kind, c)} />
-          {/snippet}
-        </ListRow>
-      {/each}
-    </div>
+    <ListRow title="Notify This Phone" subtitle="Even when AlwaysOn is closed" icon="bell-ring" iconTint="bad">
+      {#snippet accessory()}
+        <Switch checked={alerts.push} label="Push notifications for sound alerts" tint="good" onchange={(c) => alerts.setPush(c)} />
+      {/snippet}
+    </ListRow>
   {/if}
-  <p class="foot">Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening.</p>
-</Card>
+</ListGroup>
+
+{#if alerts.status !== 'error'}
+  <ListGroup header="Listen For" footer="Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening." class="tb-group">
+    {#if alerts.status === 'loading'}
+      {#each [0, 1, 2, 3] as i (i)}
+        <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="42%" h={15} delay={0} /><Skeleton w="30%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
+      {/each}
+    {:else}
+      {#each SOUNDS as s (s.kind)}
+        {@const hit = recentHit(s.kind)}
+        {@const clip = hit ? clips[hit.ts] : false}
+        <div class="srow">
+          <span class="chip tint-{s.tint}"><SoundGlyph kind={s.kind} /></span>
+          <span class="main">
+            <span class="text">
+              <span class="title">{s.label}</span>
+              {#if hit && canCam}
+                <Pressable
+                  class="tb-heard"
+                  label="Heard {ago(hit.ts, now)} — {clip ? 'watch the camera clip' : 'see that moment on the camera'}"
+                  disabled={opening === hit.ts}
+                  onclick={() => open(hit.ts)}
+                >
+                  <span>Heard {ago(hit.ts, now)}</span><Icon name={clip ? 'film' : 'video'} size={13} stroke={2.2} /><Icon name="chevron-right" size={11} stroke={2.6} />
+                </Pressable>
+              {:else}
+                <span class="sub">{hit ? `Heard ${ago(hit.ts, now)}` : s.hint}</span>
+              {/if}
+            </span>
+            {#if flash === s.kind}<span class="now">Just now</span>{/if}
+            <Switch checked={alerts.on(s.kind)} label="Alert for {s.label.toLowerCase()}" tint="good" onchange={(c) => alerts.toggle(s.kind, c)} />
+          </span>
+        </div>
+      {/each}
+    {/if}
+  </ListGroup>
+{/if}
 
 <style>
-  .rows {
-    margin-top: var(--sp-2);
-    pointer-events: auto;
-  }
-  .eb {
-    margin: var(--sp-4) var(--card-pad) 0;
+  /* the page column spaces its sections; drop the group's own bottom margin */
+  :global(.group.tb-group) {
+    margin: 0;
   }
   .sk {
     display: flex;
@@ -100,6 +147,107 @@
     flex-direction: column;
     gap: 6px;
   }
+  .err {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: var(--row-h);
+    padding: 8px var(--sp-4);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .err span {
+    flex: 1;
+  }
+
+  /* a ListRow look-alike whose subtitle can be a link next to the switch */
+  .srow {
+    display: flex;
+    align-items: center;
+    min-height: var(--row-h);
+    padding-left: var(--sp-4);
+  }
+  .chip {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: #fff;
+  }
+  .tint-accent { background: var(--accent); color: var(--on-accent); }
+  .tint-good { background: oklch(0.68 0.16 150); }
+  .tint-warn { background: oklch(0.74 0.15 70); }
+  .tint-bad { background: oklch(0.63 0.2 25); }
+  .tint-cool { background: oklch(0.64 0.13 235); }
+  .tint-neutral { background: oklch(0.56 0.012 var(--hue)); }
+  .main {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: var(--row-h);
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-left: var(--sp-3);
+    padding: 10px var(--sp-4) 10px 0;
+  }
+  .srow + .srow .main::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+  }
+  .title {
+    max-width: 100%;
+    font-size: var(--fs-body);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sub {
+    max-width: 100%;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .text :global(.tb-heard) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    border-radius: 6px;
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-medium);
+    white-space: nowrap;
+    transition: opacity 120ms;
+  }
+  .text :global(.tb-heard span) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* 44 pt tall hit area without growing the row */
+  .text :global(.tb-heard)::after {
+    content: '';
+    position: absolute;
+    inset: -14px -10px;
+  }
   .now {
     flex: none;
     display: inline-flex;
@@ -112,26 +260,6 @@
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
     animation: ao-pulse 1.2s ease-in-out 3;
-  }
-  .err {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    margin-top: var(--sp-3);
-    padding: 0 var(--card-pad);
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-  }
-  .err span {
-    flex: 1;
-  }
-  .foot {
-    margin: var(--sp-2) 0 0;
-    padding: var(--sp-3) var(--card-pad) var(--card-pad);
-    border-top: 0.5px solid var(--separator);
-    font-size: var(--fs-caption1);
-    line-height: 1.45;
-    color: var(--label-3);
   }
   @media (prefers-reduced-motion: reduce) {
     .now {

@@ -10,8 +10,8 @@
   import Slider from '$lib/ui/Slider.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { clock } from '$lib/core/format';
-  import type { MicListener } from '../listen.svelte';
-  import type { PushToTalk } from '../talk.svelte';
+  import type { MicListener } from '../listen.svelte.js';
+  import type { PushToTalk } from '../talk.svelte.js';
   import { shortName, deviceDetail } from '../audio';
   import Waveform from './Waveform.svelte';
   import type { TalkMode } from './types';

@@ -26,7 +26,7 @@
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { Lyrics, NowPlaying } from './types';
 

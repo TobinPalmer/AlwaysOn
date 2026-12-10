@@ -12,7 +12,7 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ago, timeOfDay } from '$lib/core/format';
   import type { CameraAlerts, CameraArming, WatchRule, WatchSchedule } from './types';

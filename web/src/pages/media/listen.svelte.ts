@@ -6,7 +6,7 @@
 //   mic.onevent = (m) => …   // other JSON frames on the stream (e.g. captions / sound events)
 //   mic.since                 // ms epoch the stream went live (null when off)
 
-import { StreamClient } from './stream.svelte';
+import { StreamClient } from './stream.svelte.js';
 import { PcmPlayer } from './pcm';
 import type { AudioServerMsg } from '$lib/types/desktop';
 

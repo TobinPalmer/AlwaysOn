@@ -7,11 +7,11 @@
 //   onDestroy(() => ptt.dispose());
 
 import { haptic } from '$lib/core/haptics';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import type { AudioServerMsg } from '$lib/types/desktop';
-import { StreamClient } from './stream.svelte';
+import { StreamClient } from './stream.svelte.js';
 import { MicCapture } from './pcm';
-import type { MicListener } from './listen.svelte';
+import type { MicListener } from './listen.svelte.js';
 
 export interface PushToTalkOptions {
   /** listener to mute while talking (no echo); its volume is restored afterwards */

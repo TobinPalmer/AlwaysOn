@@ -36,6 +36,9 @@
     onkey: (key: string, mods: string[]) => void;
     onkeyboard?: () => void;
     onresume?: () => void;
+    /** PC sound toggle (shown when set) */
+    sound?: boolean;
+    onsound?: () => void;
   }
 
   let {
@@ -55,6 +58,8 @@
     onkey,
     onkeyboard,
     onresume,
+    sound = false,
+    onsound,
   }: Props = $props();
 
   let vw = $state(typeof window === 'undefined' ? 393 : window.innerWidth);
@@ -199,6 +204,13 @@
           control = !control;
           haptic(control ? 'medium' : 'light');
         },
+      },
+      !!onsound && {
+        id: 'snd',
+        label: 'Sound',
+        icon: (sound ? 'speaker-wave' : 'volume-mute') as IconName,
+        on: sound,
+        run: () => onsound?.(),
       },
       {
         id: 'zoom',

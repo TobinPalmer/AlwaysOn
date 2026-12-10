@@ -1,6 +1,10 @@
 <!--
-  Per-app volume mixer with one-tap presets (Gaming / Call / Movie). Presets set several sessions at
-  once, optimistically, with an Undo toast. A muted app keeps its slider at the remembered level,
+  Per-app volume mixer under Sound Profiles (Gaming / Call / Movie + your own). A profile sets
+  several sessions at once, optimistically, with a 5 s Undo toast; the active one is a filled pill and
+  the footnote spells out what it does. Hold a profile to save the current mix as it, "+" to make a
+  new one (stored on this phone — profiles.svelte.ts). The game in Gaming is the foreground fullscreen
+  window's process (windows topic, matched by pid/exe), not a name guess.
+  A muted app keeps its slider at the remembered level,
   greyed out, so unmuting restores exactly where it was; dragging a muted slider unmutes it.
   Each row shows the process's real icon (AppIcon). Tap or hold the icon to send that app to a
   different output (POST /audio/session/output — agent extension; mocked).
@@ -11,15 +15,17 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import type { IconName } from '$lib/ui/icons';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import type { WindowsState } from '$lib/types/desktop';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { optimistic, coalesce } from '$lib/core/actions';
   import { shortName } from '../audio';
   import Scrubber from './Scrubber.svelte';
   import AppIcon from './AppIcon.svelte';
+  import ProfileSheet from './ProfileSheet.svelte';
+  import { profiles, foregroundGame, target, isActive, describe, levelsOf, type Profile, type Level } from './profiles.svelte.js';
   import type { Audio, Session } from './types';
 
   const at = topic<Audio>('audio');
@@ -74,51 +80,28 @@
     });
   }
 
-  // ---------------------------------------------------------------- presets
-  type Rule = { re: RegExp; volume: number; muted?: boolean };
-  interface Preset {
-    id: string;
-    label: string;
-    icon: IconName;
-    rules: Rule[];
-  }
-  const VOICE = /discord|teams|zoom|slack|meet/;
-  const MUSIC = /spotify|music/;
-  const BROWSER = /chrome|edge|firefox|brave|browser/;
-  const SYSTEM = /system/;
-  const GAME = /game|steam|\.exe.*game/;
-  const PRESETS: Preset[] = [
-    { id: 'gaming', label: 'Gaming', icon: 'gamepad', rules: [{ re: VOICE, volume: 0.9, muted: false }, { re: GAME, volume: 1, muted: false }, { re: MUSIC, volume: 0.35 }, { re: BROWSER, volume: 0.2 }, { re: SYSTEM, volume: 0.3 }] },
-    { id: 'call', label: 'Call', icon: 'phone', rules: [{ re: VOICE, volume: 1, muted: false }, { re: MUSIC, volume: 0.15 }, { re: BROWSER, volume: 0.3 }, { re: SYSTEM, volume: 0.2 }] },
-    { id: 'movie', label: 'Movie', icon: 'film', rules: [{ re: BROWSER, volume: 1, muted: false }, { re: MUSIC, volume: 0, muted: true }, { re: VOICE, volume: 0.4, muted: true }, { re: SYSTEM, volume: 0.1 }] },
-  ];
-  const ruleFor = (p: Preset, s: Session) => p.rules.find((r) => r.re.test(`${s.name} ${s.app ?? ''} ${s.id}`.toLowerCase()));
-  /** target state for a session under a preset (Movie mutes music but keeps its level) */
-  function target(p: Preset, s: Session): Session | null {
-    const r = ruleFor(p, s);
-    if (!r) return null;
-    const muted = r.muted ?? s.muted;
-    return { ...s, volume: muted && r.volume === 0 ? s.volume : r.volume, muted };
-  }
-  const isActive = (p: Preset) => {
-    let n = 0;
-    for (const s of sessions) {
-      const t = target(p, s);
-      if (!t) continue;
-      n++;
-      if (t.muted !== s.muted || (!t.muted && Math.abs(t.volume - s.volume) > 0.02)) return false;
-    }
-    return n > 0;
-  };
-  const activeId = $derived(PRESETS.find(isActive)?.id ?? null);
+  // ---------------------------------------------------------------- sound profiles
+  // Gaming / Call / Movie + your own (profiles.svelte.ts). The game is the foreground fullscreen
+  // window's process, matched by pid/exe — never guessed from its name.
+  const game = $derived(foregroundGame(windows, sessions));
+  const gameId = $derived(game?.session.id ?? null);
+  const list = $derived(profiles.all);
+  const activeP = $derived(list.find((p) => isActive(p, sessions, gameId)) ?? null);
 
-  async function apply(p: Preset) {
+  const sessionsPatch = (fn: (y: Session) => Session) => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => fn(y as Session)) }));
+
+  async function apply(p: Profile) {
     const before = sessions.map((s) => ({ ...s }));
-    const changes = sessions.map((s) => ({ s, t: target(p, s) })).filter((c): c is { s: Session; t: Session } => !!c.t && (c.t.volume !== c.s.volume || c.t.muted !== c.s.muted));
-    if (!changes.length) return;
+    const changes = sessions.map((s) => ({ s, t: target(p, s, gameId) })).filter((c): c is { s: Session; t: Session } => !!c.t && (Math.abs(c.t.volume - c.s.volume) > 0.005 || c.t.muted !== c.s.muted));
+    if (!changes.length) {
+      haptic('light');
+      toast.show(`${p.label} is already set`, { icon: p.icon });
+      return;
+    }
     haptic('select');
-    const restore = async () => {
-      at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => before.find((b) => b.id === y.id) ?? y) }));
+    const restoreLocal = () => sessionsPatch((y) => before.find((b) => b.id === y.id) ?? y);
+    const undo = async () => {
+      restoreLocal();
       haptic('light');
       try {
         await Promise.all(changes.map(({ s }) => {
@@ -130,25 +113,96 @@
       }
     };
     const ok = await optimistic({
-      apply: () => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => changes.find((c) => c.s.id === y.id)?.t ?? y) })),
-      rollback: () => at.patch((x) => ({ ...x, sessions: x.sessions?.map((y) => before.find((b) => b.id === y.id) ?? y) })),
+      apply: () => sessionsPatch((y) => changes.find((c) => c.s.id === y.id)?.t ?? y),
+      rollback: restoreLocal,
       run: () => Promise.all(changes.map(({ t }) => api.post('/audio/session', { id: t.id, volume: Math.round(t.volume * 100) / 100, muted: t.muted }))),
       errorMessage: `Couldn't apply ${p.label}`,
     });
-    if (ok) toast.undo(`${p.label} mix · ${changes.length} app${changes.length === 1 ? '' : 's'} adjusted`, () => void restore(), { icon: p.icon });
+    if (ok !== undefined) toast.undo(`${p.label} on · ${changes.length} app${changes.length === 1 ? '' : 's'} adjusted`, () => void undo(), { icon: p.icon });
+  }
+
+  function saveCurrent(p: Profile) {
+    const prev = profiles.snapshot();
+    profiles.saveLevels(p.id, levelsOf(sessions));
+    haptic('success');
+    toast.undo(`Saved this mix as ${p.label}`, () => profiles.restore(prev), { icon: 'check' });
+  }
+  function profileMenu(p: Profile): MenuItem[] {
+    const items: MenuItem[] = [
+      { label: `Save Current Mix as “${p.label}”`, icon: 'download', run: () => saveCurrent(p) },
+      { label: `Apply ${p.label}`, icon: p.icon, run: () => void apply(p) },
+    ];
+    if (!p.builtin) items.push({ label: 'Rename…', icon: 'edit', run: () => openSheet(p) });
+    if (p.builtin && p.levels)
+      items.push({
+        label: 'Reset to Default',
+        icon: 'refresh',
+        run: () => {
+          const prev = profiles.snapshot();
+          profiles.reset(p.id);
+          toast.undo(`${p.label} reset to its default mix`, () => profiles.restore(prev), { icon: 'refresh' });
+        },
+      });
+    if (!p.builtin)
+      items.push({
+        label: 'Delete Profile',
+        icon: 'trash',
+        destructive: true,
+        run: () => {
+          const prev = profiles.snapshot();
+          haptic('warning');
+          profiles.remove(p.id);
+          toast.undo(`Deleted ${p.label}`, () => profiles.restore(prev), { icon: 'trash' });
+        },
+      });
+    return items;
+  }
+
+  // new / rename sheet
+  let sheetOpen = $state(false);
+  let editingId = $state<string | null>(null);
+  const editing = $derived(editingId ? (list.find((p) => p.id === editingId) ?? null) : null);
+  let pending = $state<Record<string, Level>>({});
+  function openSheet(p: Profile | null) {
+    editingId = p?.id ?? null;
+    pending = levelsOf(sessions);
+    sheetOpen = true;
+  }
+  function onsave(label: string, icon: IconName) {
+    if (editingId) profiles.rename(editingId, label, icon);
+    else {
+      const p = profiles.create(label, icon, pending);
+      toast.success(`${p.label} saved · hold it to update`, { icon });
+    }
   }
 </script>
 
 {#if sessions.length}
-  <div class="presets" role="group" aria-label="Mixer presets">
-    {#each PRESETS as p (p.id)}
-      {@const on = activeId === p.id}
-      <Pressable class="preset {on ? 'on' : ''}" label="{p.label} preset" pressed={on} haptic={false} onclick={() => apply(p)}>
-        <Icon name={on ? 'check' : p.icon} size={15} stroke={2.2} />
-        <span>{p.label}</span>
+  <section class="profiles" aria-labelledby="np-prof-hd">
+    <h3 class="np-sec-hd t-eyebrow" id="np-prof-hd">Sound Profiles</h3>
+    <div class="presets" role="group" aria-label="Sound profiles">
+      {#each list as p (p.id)}
+        {@const on = activeP?.id === p.id}
+        <ContextMenu items={profileMenu(p)} title={p.label}>
+          <Pressable class="preset {on ? 'on' : ''}" label="{p.label} profile{on ? ', active' : ''}" pressed={on} haptic={false} onclick={() => apply(p)}>
+            <Icon name={on ? 'check' : p.icon} size={15} stroke={2.3} />
+            <span>{p.label}</span>
+          </Pressable>
+        </ContextMenu>
+      {/each}
+      <Pressable class="preset add" label="New sound profile from the current mix" haptic="tick" onclick={() => openSheet(null)}>
+        <Icon name="plus" size={17} stroke={2.4} />
       </Pressable>
-    {/each}
-  </div>
+    </div>
+    <p class="np-sec-ft t-footnote" aria-live="polite">
+      {#if activeP}
+        {describe(activeP, sessions, game)}
+      {:else}
+        Tap a profile to set several apps at once. Touch and hold one to save the current mix as it.
+      {/if}
+    </p>
+  </section>
+  <ProfileSheet bind:open={sheetOpen} editing={editing ? { label: editing.label, icon: editing.icon } : null} {sessions} levels={pending} {onsave} />
 
   <ListGroup header="Apps" footer="Per-app volume is relative to the master volume. Tap an app's icon to play it through a different output.">
     {#each sessions as s (s.id)}
@@ -176,31 +230,68 @@
 {/if}
 
 <style>
+  /* section header / footnote: same type as ListGroup's header + footer (shared with AudioAssist) */
+  .profiles {
+    margin: 0 0 var(--sp-6);
+  }
+  .np-sec-hd {
+    margin: 0;
+    padding: 0 var(--sp-4) 7px;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
+  }
+  .np-sec-ft {
+    margin: 0;
+    padding: 7px var(--sp-4) 0;
+    color: var(--label-3);
+    text-wrap: pretty;
+  }
   .presets {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-2);
-    margin: 0 0 var(--sp-5);
-    padding: 0 var(--sp-1);
+  }
+  .presets :global(.cm-host) {
+    flex: 1 1 auto;
+    min-width: 0;
+    border-radius: var(--r-pill);
   }
   .presets :global(.preset) {
-    flex: 1;
+    width: 100%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
     min-height: 44px;
-    padding: 0 12px;
+    padding: 0 14px;
     border-radius: var(--r-pill);
-    background: var(--fill-3);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 0.5px var(--separator);
     color: var(--label);
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
+    white-space: nowrap;
     transition:
       background-color var(--dur-ui) var(--ease-out),
-      color var(--dur-ui) var(--ease-out);
+      color var(--dur-ui) var(--ease-out),
+      box-shadow var(--dur-ui) var(--ease-out);
   }
+  .presets :global(.preset) :global(svg) {
+    color: var(--accent);
+  }
+  /* the active profile: filled accent pill with a check */
   .presets :global(.preset.on) {
-    background: var(--accent-soft);
+    background: var(--accent);
+    box-shadow: none;
+    color: var(--on-accent);
+  }
+  .presets :global(.preset.on) :global(svg) {
+    color: inherit;
+  }
+  .presets :global(.preset.add) {
+    flex: none;
+    width: 44px;
+    padding: 0;
     color: var(--accent);
   }
 
@@ -291,5 +382,11 @@
   }
   .mix.muted :global(.mix-mute) {
     color: var(--bad);
+  }
+  /* sit the mute glyph on the slider track's line, not the row's middle: the scrubber's track is
+     14px above the bottom of its 28px hit area, the button's centre 22px above its bottom */
+  .mix :global(.mix-mute) {
+    align-self: flex-end;
+    margin-bottom: -8px;
   }
 </style>

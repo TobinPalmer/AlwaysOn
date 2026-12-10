@@ -10,13 +10,13 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { timeOfDay, dayDate } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { shareImage } from '../stream.svelte';
+  import { shareImage } from '../stream.svelte.js';
   import KindIcon from './KindIcon.svelte';
   import ClipPlayer from './ClipPlayer.svelte';
-  import type { CameraEvents } from './events.svelte';
-  import type { Footage } from './footage.svelte';
+  import type { CameraEvents } from './events.svelte.js';
+  import type { Footage } from './footage.svelte.js';
   import type { CameraEvent } from './types';
 
   interface Props {
@@ -83,7 +83,7 @@
     open = false;
     onjump(event.ts);
   }
-  const lasted = (s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
+  const lasted = (s: number) => (s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
 </script>
 
 <Sheet bind:open title={event?.label ?? (event ? KIND[event.kind] : 'Event')} subtitle={event ? `${dayDate(event.ts)} at ${timeOfDay(event.ts)}` : undefined}>
@@ -109,11 +109,13 @@
 
       <div class="meta">
         <span class="kind k-{event.kind}"><KindIcon kind={event.kind} size={14} />{KIND[event.kind]}</span>
-        <span class="sep" aria-hidden="true">·</span>
-        <span class="num">{timeOfDay(event.ts)}</span>
-        <span class="sep" aria-hidden="true">·</span>
-        <span class="num">{lasted(event.duration_s)}</span>
-        {#if event.where}<span class="where">{event.where.charAt(0).toUpperCase() + event.where.slice(1)}</span>{/if}
+        <span class="line">
+          <span class="sep" aria-hidden="true">·</span>
+          {#if event.where}<span class="where">{event.where.charAt(0).toUpperCase() + event.where.slice(1)}</span><span class="sep" aria-hidden="true">·</span>{/if}
+          <span class="num">{timeOfDay(event.ts)}</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="num">{lasted(event.duration_s)}</span>
+        </span>
       </div>
 
       <section class="sum" aria-label="AI summary">
@@ -170,21 +172,35 @@
     grid-template-columns: 1fr 1.4fr;
     gap: var(--sp-2);
   }
+  /* one line: [Pet] On the sofa · 10:29 PM · 38s — a long zone truncates instead of wrapping */
   .meta {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
+    min-width: 0;
     font-size: var(--fs-subhead);
     color: var(--label-2);
   }
+  .line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .line .num {
+    flex: none;
+  }
   .sep {
+    flex: none;
     color: var(--label-4);
   }
-  /* location gets its own line so a long one never leaves a dangling separator */
   .where {
-    flex-basis: 100%;
-    margin-top: 2px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--label);
+    font-weight: var(--w-medium, 500);
   }
   .kind {
     display: inline-flex;
@@ -197,6 +213,7 @@
     font-weight: var(--w-semibold);
     background: var(--fill-3);
     color: var(--label);
+    flex: none;
   }
   .k-person {
     background: var(--accent-soft);

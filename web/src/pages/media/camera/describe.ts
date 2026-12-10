@@ -3,7 +3,7 @@
 //   const text = await describe(blob, (t) => (draft = t), signal);
 
 import { sse } from '$lib/core/sse';
-import { blobToBase64 } from '../stream.svelte';
+import { blobToBase64 } from '../stream.svelte.js';
 
 export const DESCRIBE_PROMPT = 'Describe this camera snapshot in one or two short sentences: who or what is there and what is happening.';
 

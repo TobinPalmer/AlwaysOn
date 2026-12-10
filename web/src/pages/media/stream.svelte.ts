@@ -7,13 +7,14 @@
 // binary frames, object-URL lifetime, a small reconnect budget and a measured fps.
 
 import { transport, type SocketLike } from '$lib/core/transport';
-import { authedUrl } from '$lib/core/api';
+import { wsUrl as apiWsUrl } from '$lib/core/api';
 
 export type StreamStatus = 'idle' | 'connecting' | 'live' | 'error';
 type Query = Record<string, string | number | boolean | undefined | null>;
 
+/** ws(s):// URL on the active computer (absolute for a remote computer), token in the query. */
 export function wsUrl(path: string, query?: Query): string {
-  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + authedUrl(path, query);
+  return apiWsUrl(path, query);
 }
 
 export interface StreamOptions<M> {
@@ -234,6 +235,11 @@ export async function shareImage(b: Blob, name: string): Promise<'shared' | 'dow
       if ((e as Error).name === 'AbortError') return 'cancelled';
     }
   }
+  download(b, name);
+  return 'downloaded';
+}
+
+function download(b: Blob, name: string) {
   const u = URL.createObjectURL(b);
   const a = document.createElement('a');
   a.href = u;
@@ -242,6 +248,18 @@ export async function shareImage(b: Blob, name: string): Promise<'shared' | 'dow
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(u), 4000);
+}
+
+/** iPhone / iPad (incl. iPadOS reporting as a Mac) */
+export const isIos = () => typeof navigator !== 'undefined' && (/iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+
+/**
+ * "Save to Photos": iOS only lets a web app reach Photos through the share sheet (its first row is
+ * Save Image / Save Video), so open that there; everywhere else save straight to Downloads.
+ */
+export async function saveImage(b: Blob, name: string): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  if (isIos()) return shareImage(b, name);
+  download(b, name);
   return 'downloaded';
 }
 

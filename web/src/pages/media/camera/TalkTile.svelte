@@ -8,7 +8,7 @@
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
-  import type { PushToTalk } from '../talk.svelte';
+  import type { PushToTalk } from '../talk.svelte.js';
 
   interface Props {
     ptt: PushToTalk;

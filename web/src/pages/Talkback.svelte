@@ -5,7 +5,8 @@
   Privacy state is always explicit: off / connecting / listening / talking / error.
 
   Deep links (screenshots, shortcuts): ?listen=1 · ?sheet=voice|phrase · ?say=<text>&rewrite=polite|short|es
-  · ?edit=1 (quick phrases in edit mode) · ?summary=1 (with listen: runs "What did I miss?")
+  · ?edit=1 (quick phrases in edit mode) · ?summary=1 (runs "What did I miss?": with listen over the
+    captions, without it over the background sound-alert log)
   · ?tr=es|fr|de… (with listen: live translation for this visit)
   · mock only: ?talk=1 (holds the talk button) · ?talk=1&lock=1 (locked talk) · ?busy=<name> (someone else talking).
 -->
@@ -15,28 +16,29 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { optimistic } from '$lib/core/actions';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { transport } from '$lib/core/transport';
   import type { PageProps } from '$lib/router/routes';
   import type { AudioState, ViewerState } from '$lib/types/desktop';
-  import { usePageVisible } from './media/visible.svelte';
-  import { MicListener } from './media/listen.svelte';
-  import { PushToTalk } from './media/talk.svelte';
+  import { usePageVisible } from './media/visible.svelte.js';
+  import { MicListener } from './media/listen.svelte.js';
+  import { PushToTalk } from './media/talk.svelte.js';
   import { shortName } from './media/audio';
   import StatusCard from './media/talkback/StatusCard.svelte';
   import PttButton from './media/talkback/PttButton.svelte';
   import CaptionsCard from './media/talkback/CaptionsCard.svelte';
+  import CaptionsIdle from './media/talkback/CaptionsIdle.svelte';
   import SayCard from './media/talkback/SayCard.svelte';
   import SoundAlertsCard from './media/talkback/SoundAlerts.svelte';
   import VoiceSheet from './media/talkback/VoiceSheet.svelte';
   import PhraseSheet from './media/talkback/PhraseSheet.svelte';
   import ListenPill from './media/talkback/ListenPill.svelte';
-  import { CaptionPrefs, LiveCaptions, Phrases, SoundAlerts, VoicePrefs } from './media/talkback/stores.svelte';
+  import { CaptionPrefs, LiveCaptions, Phrases, SoundAlerts, VoicePrefs } from './media/talkback/stores.svelte.js';
   import { soundMeta, TRANSLATE_LANGS, type TalkMode, type TranslateLang } from './media/talkback/types';
 
   let { params }: PageProps = $props();
@@ -232,8 +234,12 @@
         <PttButton {ptt} blocked={ptt.supported ? null : 'Needs a secure (HTTPS) connection to use your microphone'} {busyWith} output={outShort} chime={voice.chime} />
       {/if}
 
-      {#if canCaption && mic.on && (mic.status === 'live' || captions.items.length)}
-        <CaptionsCard {captions} prefs={cprefs} live={mic.status === 'live'} autoSummary={params.summary === '1'} />
+      {#if canCaption && canListen}
+        {#if mic.on && mic.status !== 'error'}
+          <CaptionsCard {captions} prefs={cprefs} live={mic.status === 'live'} autoSummary={params.summary === '1'} />
+        {:else}
+          <CaptionsIdle {alerts} {alertsOn} onlisten={toggleListen} autoSummary={params.summary === '1' && params.listen !== '1'} />
+        {/if}
       {/if}
 
       {#if canSpeak}

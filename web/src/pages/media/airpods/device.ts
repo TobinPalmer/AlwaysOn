@@ -84,6 +84,19 @@ export function drainRate(points: HistoryPoint[], side: Side, minRate = 0.5): nu
   return slope < -minRate ? -slope : null;
 }
 
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'long' });
+/** "Last connected 4 hours ago" / "… yesterday" / "… 2 days ago" / "… on Nov 3" (null when unknown) */
+export function lastConnected(ms: number | null | undefined, now = Date.now()): string | null {
+  if (!ms) return null;
+  const s = (now - ms) / 1000;
+  if (s < 90) return 'Last connected just now';
+  if (s < 3600) return `Last connected ${rtf.format(-Math.round(s / 60), 'minute')}`;
+  if (s < 20 * 3600) return `Last connected ${rtf.format(-Math.round(s / 3600), 'hour')}`;
+  const days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (days < 30) return `Last connected ${rtf.format(-Math.max(1, days), 'day')}`;
+  return `Last connected on ${new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+}
+
 /** "2h 40m" / "45 min" rounded to the nearest 5 min */
 export function remaining(hours: number): string {
   if (hours >= 48) return `${Math.round(hours / 24)} days`;

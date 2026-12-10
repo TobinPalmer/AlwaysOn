@@ -8,7 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import { clock } from '$lib/core/format';
-  import type { MicListener } from '../listen.svelte';
+  import type { MicListener } from '../listen.svelte.js';
   import Waveform from './Waveform.svelte';
 
   interface Props {

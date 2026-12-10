@@ -13,11 +13,12 @@ const T0 = Date.now();
 const PODS = '7C:C1:80:3A:91:0E';
 
 export const btDevices: Device[] = [
-  { address: PODS, name: 'AirPods Pro', connected: true, battery: 65, kind: 'le', category: 'airpods', auto_connect: true },
-  { address: 'D4:3B:04:8E:12:A7', name: 'MX Master 3S', connected: true, battery: 64, kind: 'le', category: 'mouse', auto_connect: true },
-  { address: 'DC:2C:26:11:4F:B0', name: 'Keychron K3 Pro', connected: true, battery: 41, kind: 'classic', category: 'keyboard', auto_connect: true },
-  { address: '98:7A:14:C2:55:03', name: 'Xbox Wireless Controller', connected: false, battery: null, kind: 'le', category: 'gamepad', auto_connect: false },
-  { address: '38:18:4C:6A:E2:91', name: 'WH-1000XM4', connected: false, battery: null, kind: 'classic', category: 'headphones', auto_connect: false },
+  { address: PODS, name: 'AirPods Pro', connected: true, battery: 65, kind: 'le', category: 'airpods', auto_connect: true, last_connected_ms: T0 },
+  { address: 'D4:3B:04:8E:12:A7', name: 'MX Master 3S', connected: true, battery: 64, charging: false, kind: 'le', category: 'mouse', auto_connect: true, last_connected_ms: T0 },
+  { address: 'DC:2C:26:11:4F:B0', name: 'Keychron K3 Pro', connected: true, battery: 41, charging: true, kind: 'classic', category: 'keyboard', auto_connect: true, last_connected_ms: T0 },
+  // a Forza session this afternoon, ~4 h ago
+  { address: '98:7A:14:C2:55:03', name: 'Xbox Wireless Controller', connected: false, battery: null, kind: 'le', category: 'gamepad', auto_connect: false, last_connected_ms: T0 - 3.9 * HOUR },
+  { address: '38:18:4C:6A:E2:91', name: 'WH-1000XM4', connected: false, battery: null, kind: 'classic', category: 'headphones', auto_connect: false, last_connected_ms: T0 - 2 * 24 * HOUR - 5 * HOUR },
 ];
 
 export const BT = {
@@ -34,7 +35,7 @@ const podsDev = () => btDevices.find((d) => d.address === PODS);
 export const podsOn = () => !!podsDev()?.connected;
 
 // ------------------------------------------------------------------ live AirPods battery
-const RATE = { left: 17.5, right: 19.2 }; // %/h while in ear
+const RATE = { left: 16, right: 22 }; // %/h while in ear (the right bud does the mic work on calls)
 const budNow = (side: 'left' | 'right', t = Date.now()) => Math.max(3, Math.round(100 - (RATE[side] * (t - BT.inEarSince)) / HOUR));
 const caseNow = (t = Date.now()) => Math.min(100, Math.round(46 + (11 * Math.max(0, t - BT.caseCharging)) / HOUR));
 
@@ -60,6 +61,8 @@ export function pods(): Pods {
 
 export const bluetooth = (): BtTopic => {
   pods(); // keeps the AirPods row's battery in step with the buds
+  const now = Date.now();
+  for (const d of btDevices) if (d.connected) d.last_connected_ms = now; // connected = "seen now"
   return { devices: btDevices, airpods: podsDev() ? pods() : null, updated_ms: BT.updated };
 };
 
@@ -79,8 +82,10 @@ export async function btConnect(b: Body, on: boolean) {
   await sleep(on ? 1600 : 700);
   if (on && d.name.startsWith('WH-1000')) fail(504, "WH-1000XM4 didn't respond. Make sure it's on and nearby.", 'timeout');
   d.connected = on;
+  d.last_connected_ms = Date.now();
   if (on && d.address === PODS) BT.inEarSince = Date.now() - 4 * MIN;
   d.battery = on ? (d.address === PODS ? budNow('right') : d.category === 'gamepad' ? 88 : 70) : null;
+  if (d.address !== PODS) d.charging = on ? false : null;
   touch(d.address === PODS);
   return { ok: true, device: d };
 }
@@ -110,9 +115,10 @@ function podsHistory(): HistoryPoint[] {
   const L = budNow('left', now);
   const R = budNow('right', now);
   const C = caseNow(now);
-  const left: [number, number | null][] = [[24, 100], [15.5, 100], [13, 61], [12, 96], [9.5, 57], [8.4, 100], [inEar, 100], [0, L]];
-  const right: [number, number | null][] = [[24, 100], [15.5, 100], [13, 57], [12, 94], [9.5, 51], [8.3, 100], [inEar, 100], [0, R]];
-  const kase: [number, number | null][] = [[24, 91], [15.5, 89], [13, 88], [12, 72], [9.5, 71], [8.3, 52], [charge, 46], [0, C]];
+  // morning: both buds (right drains faster); midday: a left-bud-only call while the right sat in the case
+  const left: [number, number | null][] = [[24, 100], [15.5, 100], [13, 66], [12, 97], [11.6, 97], [9.5, 58], [8.4, 100], [inEar, 100], [0, L]];
+  const right: [number, number | null][] = [[24, 100], [15.5, 100], [13, 50], [11.9, 100], [inEar, 100], [0, R]];
+  const kase: [number, number | null][] = [[24, 91], [15.5, 89], [13, 88], [11.9, 68], [9.5, 67], [8.3, 58], [charge, 46], [0, C]];
   const pts: HistoryPoint[] = [];
   for (let i = 0; i <= 96; i++) {
     const h = 24 - i / 4;
@@ -130,7 +136,7 @@ function deviceHistory(d: Device): HistoryPoint[] {
   const cur = d.battery;
   const keys: Record<string, [number, number | null][]> = {
     mouse: [[24, 71], [0, cur ?? 64]],
-    keyboard: [[24, 52], [0, cur ?? 41]],
+    keyboard: [[24, 52], [1.3, 35], [0, cur ?? 41]], // on its USB-C cable for the last hour
     gamepad: [[24, null], [6.2, null], [6.2, 100], [3.9, 81], [3.9, null], [0, null]],
     headphones: [[24, null], [0, null]],
   };
@@ -159,7 +165,7 @@ async function pair(b: Body) {
   if (btDevices.some((d) => d.address === f.address)) return fail(409, `${f.name} is already paired`);
   await sleep(2200);
   if (f.category === 'phone') fail(409, `${f.name} declined the pairing request`);
-  const d: Device = { address: f.address, name: f.name, connected: true, battery: f.category === 'speaker' ? 90 : f.category === 'mouse' ? 82 : 76, kind: f.kind, category: f.category, auto_connect: true };
+  const d: Device = { address: f.address, name: f.name, connected: true, battery: f.category === 'speaker' ? 90 : f.category === 'mouse' ? 82 : 76, charging: false, kind: f.kind, category: f.category, auto_connect: true, last_connected_ms: Date.now() };
   const at = btDevices.findIndex((x) => !x.connected);
   btDevices.splice(at < 0 ? btDevices.length : at, 0, d);
   touch();
@@ -275,11 +281,23 @@ export const btRaw: MockRaw[] = [
 // ------------------------------------------------------------------ /ai/ask
 const clockAt = (h: number) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(Date.now() + h * HOUR);
 
+type BattData = { bud?: string; hours?: number; left?: number | null; right?: number | null; case?: number | null; case_charging?: boolean; advice?: boolean };
+
 export const btAsk = {
   'bluetooth.battery': (b: Body) => {
-    const d = (b.data ?? {}) as { bud?: string; hours?: number; case?: number | null; in_ear_min?: number };
-    if (!d.hours || !d.bud) return 'Battery looks steady — not enough recent drain to forecast yet.';
-    const top = d.case != null && d.case >= 40 ? ' — the case has plenty left for a 15-minute top-up' : ' — a 15-minute rest in the case buys about 1½ hours';
-    return `Your **${d.bud} bud** runs out around **${clockAt(d.hours)}**${top}.`;
+    const d = (b.data ?? {}) as BattData;
+    // BatteryHistory's footnote: the forecast is already the headline, so only add advice
+    if (d.advice) {
+      if (d.case != null && d.case >= 40) return `At ${d.case}%, the case has plenty for a **15-minute top-up** — that's about 1½ more hours of listening.`;
+      if (d.case != null) return `The case is down to ${d.case}% — put it on a charger tonight so it can refill the buds tomorrow.`;
+      return 'A **15-minute rest in the case** buys about 1½ hours of listening.';
+    }
+    // the Battery card's explain sheet: a fuller read of the day
+    if (d.left == null || d.right == null) return 'Not enough recent listening to read your AirPods battery yet.';
+    const lo = Math.min(d.left, d.right);
+    const side = d.right < d.left ? 'right' : 'left';
+    const end = d.hours ? ` — it runs out around **${clockAt(d.hours)}**` : '';
+    const kase = d.case != null ? ` The case is at ${d.case}%${d.case_charging ? ' and charging' : ''}, enough for about ${Math.max(1, Math.floor(d.case / 35))} full recharge${d.case >= 70 ? 's' : ''}.` : '';
+    return `Your **${side} bud** is lower (${lo}%) because it handles the microphone on calls${end}.${kase} Swap one bud into the case at a time if you want to keep listening.`;
   },
 };

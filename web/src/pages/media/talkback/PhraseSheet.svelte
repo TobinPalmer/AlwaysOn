@@ -6,7 +6,7 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
-  import type { Phrases } from './stores.svelte';
+  import type { Phrases } from './stores.svelte.js';
 
   interface Props {
     open: boolean;

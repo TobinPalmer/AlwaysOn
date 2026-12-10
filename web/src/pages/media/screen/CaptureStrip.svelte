@@ -1,6 +1,6 @@
 <!--
   "Recent captures": a horizontal strip of the screenshots and clips taken on this phone (newest
-  first, edge fades). Tap opens one; long-press for Share / Ask AI / Delete. The header has the
+  first, edge fades). Tap opens one; long-press for Share / Save to Photos / Ask AI / Delete. The header has the
   clip recorder button; with nothing captured yet, a dashed tile takes the first screenshot.
 -->
 <script lang="ts">
@@ -9,7 +9,7 @@
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { ago } from '$lib/core/format';
-  import type { Capture } from './captures.svelte';
+  import type { Capture } from './captures.svelte.js';
 
   interface Props {
     list: Capture[];
@@ -28,6 +28,15 @@
   }
   let { list, loaded, recording, elapsed, canRecord, live, fresh = null, onopen, onshot, onrecord, menu }: Props = $props();
 
+  /** compact badge time: now · 26m · 3h · 2d · 5w */
+  function short(ts: number, at: number): string {
+    const s = Math.max(0, (at - ts) / 1000);
+    if (s < 60) return 'now';
+    if (s < 3600) return `${Math.floor(s / 60)}m`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h`;
+    if (s < 86400 * 7) return `${Math.floor(s / 86400)}d`;
+    return `${Math.floor(s / (86400 * 7))}w`;
+  }
   const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
   let row = $state<HTMLDivElement>();
@@ -82,7 +91,7 @@
             {#if c.kind === 'clip'}
               <span class="badge num"><Icon name="play" size={9} stroke={3} />{mmss(c.duration ?? 0)}</span>
             {/if}
-            <span class="when">{ago(c.ts, now)}</span>
+            <span class="when num" aria-hidden="true">{short(c.ts, now)}</span>
           </Pressable>
         </ContextMenu>
       {/each}

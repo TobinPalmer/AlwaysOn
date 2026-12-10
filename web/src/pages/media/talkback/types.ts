@@ -61,14 +61,16 @@ export interface TtsVoices {
 }
 
 export type SoundTint = 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
+/** `icon` is the shared-icon fallback (toasts); rows and pills draw <SoundGlyph> (local pawprint,
+ *  washer, cracked pane, pram and smoke-detector glyphs — see glyphs.ts). */
 export const SOUNDS: { kind: SoundKind; label: string; icon: IconName; tint: SoundTint; hint: string }[] = [
   { kind: 'doorbell', label: 'Doorbell', icon: 'door', tint: 'accent', hint: 'Chimes and ding-dongs' },
   { kind: 'knock', label: 'Knocking', icon: 'hand', tint: 'neutral', hint: 'Someone at the door' },
   { kind: 'alarm', label: 'Smoke alarm', icon: 'bell-ring', tint: 'bad', hint: 'Smoke and CO alarm beeps' },
-  { kind: 'baby', label: 'Baby crying', icon: 'bed', tint: 'cool', hint: 'Crying or fussing' },
-  { kind: 'glass', label: 'Glass breaking', icon: 'window', tint: 'cool', hint: 'A window or glass shattering' },
+  { kind: 'baby', label: 'Baby crying', icon: 'user', tint: 'cool', hint: 'Crying or fussing' },
+  { kind: 'glass', label: 'Glass breaking', icon: 'warning', tint: 'cool', hint: 'A window or glass shattering' },
   { kind: 'dog', label: 'Dog barking', icon: 'speaker-wave', tint: 'warn', hint: 'Barking or howling' },
-  { kind: 'appliance', label: 'Appliance beeps', icon: 'clock', tint: 'good', hint: 'Oven, microwave or washer done' },
+  { kind: 'appliance', label: 'Appliance beeps', icon: 'bell', tint: 'good', hint: 'Oven, microwave or washer done' },
 ];
 export const soundMeta = (k: SoundKind) => SOUNDS.find((s) => s.kind === k) ?? SOUNDS[0];
 

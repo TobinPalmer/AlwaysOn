@@ -15,8 +15,8 @@
   import { api, ApiError } from '$lib/core/api';
   import { sse } from '$lib/core/sse';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { session } from '$lib/core/session.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { session } from '$lib/core/session.svelte.js';
   import { bars, iconFor, kindLabel, signalLabel } from './device';
   import type { Device, Found } from './types';
 

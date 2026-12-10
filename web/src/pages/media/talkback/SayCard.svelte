@@ -3,7 +3,10 @@
   (POST /speak {text, rate, voice}). An AI step can rewrite the text first (politer / shorter /
   Spanish); the suggestion streams in as an inset quote you can use, speak straight away, or
   dismiss. Saved phrases (PhraseGrid): tap to speak, Edit for drag-to-reorder + delete. The voice
-  is picked inline from the PC's installed voices (GET /tts/voices); Options opens rate + chime.
+  is picked inline from the PC's installed voices (GET /tts/voices); under it, a "Chime Before
+  Speaking" switch row and a "Speaking Rate" row (opens the Voice sheet). Before you speak a
+  rewrite, the suggestion previews as a word diff: dropped words struck through on the original,
+  added words highlighted in the rewrite (translations show the original plainly).
 -->
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
@@ -15,12 +18,14 @@
   import type { IconName } from '$lib/ui/icons';
   import { api } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { rateLabel, type Phrases, type VoicePrefs } from './stores.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { rateLabel, type Phrases, type VoicePrefs } from './stores.svelte.js';
   import { voiceName, voiceQuality, langLabel, type TtsVoice } from './types';
   import PhraseGrid from './PhraseGrid.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
+  import { wordDiff } from './diff';
 
   type Mode = 'polite' | 'short' | 'es';
   interface Props {
@@ -163,7 +168,7 @@
     return [kind, region && region !== curRegion ? (region === 'GB' ? 'UK' : region) : null].filter(Boolean).join(' · ');
   };
   const curName = $derived(voice.current?.name ?? null);
-  const options = $derived([rateLabel(voice.rate) === 'Normal' ? null : `Rate ${rateLabel(voice.rate)}`, voice.chime ? 'Chime on' : null].filter(Boolean).join(' · '));
+  const rateText = $derived(rateLabel(voice.rate) === 'Normal' ? 'Normal' : `${voice.rate > 0 ? 'Faster' : 'Slower'} (${rateLabel(voice.rate)})`);
 
   function pick(v: TtsVoice) {
     if (v.name === curName) return;
@@ -171,6 +176,8 @@
   }
 
   const sugVoice = $derived(sug?.voice ? voice.voices.find((v) => v.name === sug?.voice) : null);
+  /** original → rewrite word diff, once the suggestion has settled (not for translations) */
+  const diff = $derived(sug?.done && sug.mode !== 'es' ? wordDiff(sug.from, sug.text) : null);
 </script>
 
 <Card title="Say it for me" icon="speaker-wave" label="Say it for me">
@@ -181,7 +188,7 @@
       void speak(text);
     }}
   >
-    <input bind:value={text} placeholder="Type something to say out loud…" maxlength="300" enterkeyhint="send" autocomplete="off" aria-label="Text to speak on your PC" />
+    <input bind:value={text} placeholder="Type something to say…" maxlength="300" enterkeyhint="send" autocomplete="off" aria-label="Text to speak on your PC" />
     <Button round variant="filled" icon="send" label="Speak on PC" loading={!!speaking && speaking === text.trim()} disabled={!text.trim() || !!speaking} onclick={() => speak(text)} />
   </form>
 
@@ -203,9 +210,24 @@
         <span class="sp"></span>
         <button class="x" aria-label="Dismiss suggestion" onclick={dismiss}><Icon name="close" size={14} stroke={2.4} /></button>
       </div>
-      <p class="sug-t" class:pending={!sug.done}>
-        {sug.text || ' '}{#if !sug.done}<span class="caret" aria-hidden="true"></span>{/if}
-      </p>
+      {#if sug.done}
+        <p class="sug-o" aria-label="Original: {sug.from}">
+          {#if diff}
+            {#each diff.from as r, i (i)}{#if r.op === 'del'}<del>{r.text}</del>{:else}{r.text}{/if}{r.gap}{/each}
+          {:else}
+            {sug.from}
+          {/if}
+        </p>
+        <p class="sug-t" aria-label="Rewrite: {sug.text}">
+          {#if diff}
+            {#each diff.to as r, i (i)}{#if r.op === 'add'}<ins>{r.text}</ins>{:else}{r.text}{/if}{r.gap}{/each}
+          {:else}
+            {sug.text}
+          {/if}
+        </p>
+      {:else}
+        <p class="sug-t pending">{sug.text || ' '}<span class="caret" aria-hidden="true"></span></p>
+      {/if}
       {#if sug.done}
         {#if sugVoice}
           <p class="sug-v"><Icon name="translate" size={13} stroke={2} />Read by {voiceName(sugVoice.name)} · {langLabel(sugVoice.lang)}</p>
@@ -234,9 +256,6 @@
   {#if voice.status !== 'unsupported'}
     <div class="sec-h">
       <h4 class="t-eyebrow">Voice</h4>
-      <button class="link opts" onclick={onvoice} aria-label="Voice options{options ? `: ${options}` : ''}">
-        {options || 'Options'}<Icon name="chevron-right" size={13} stroke={2.4} />
-      </button>
     </div>
     {#if voice.status === 'loading'}
       <div class="row voices" aria-hidden="true">
@@ -264,6 +283,17 @@
         {/if}
       </div>
     {/if}
+    <div class="opts">
+      <div class="opt">
+        <span class="ot">Chime Before Speaking</span>
+        <Switch checked={voice.chime} label="Chime before speaking" tint="accent" onchange={(c) => voice.setChime(c)} />
+      </div>
+      <Pressable class="tb-opt" feedback="highlight" label="Speaking rate: {rateText}" onclick={onvoice}>
+        <span class="ot">Speaking Rate</span>
+        <span class="ov">{rateText}</span>
+        <Icon name="chevron-right" size={14} stroke={2.4} />
+      </Pressable>
+    </div>
   {/if}
 </Card>
 
@@ -441,8 +471,60 @@
   .link.done {
     font-weight: var(--w-semibold);
   }
-  .link.opts {
+  /* delivery rows under the voice picker: hairline-separated, flush with the card padding */
+  .opts {
+    margin: var(--sp-3) 0 calc(-1 * var(--sp-2));
+    pointer-events: auto;
+    border-top: 0.5px solid var(--separator);
+  }
+  .opt,
+  .opts :global(.tb-opt) {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 48px;
+  }
+  .opt {
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .opts :global(.tb-opt) {
+    margin: 0 -8px;
+    padding: 0 8px;
+    border-radius: 10px;
+    color: var(--label-4);
+  }
+  .ot {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .ov {
+    font-size: var(--fs-body);
+    color: var(--label-3);
+  }
+  /* original line in the rewrite preview, with the words the rewrite drops struck through */
+  .sug-o {
+    margin: 4px 0 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--label-3);
+  }
+  .sug-o del {
+    text-decoration: line-through;
+    text-decoration-color: var(--bad);
+    text-decoration-thickness: 1.5px;
     color: var(--label-2);
+  }
+  .sug-t ins {
+    padding: 0 2px;
+    margin: 0 -2px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--label);
+    text-decoration: none;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
   }
   .hint {
     display: flex;

@@ -60,3 +60,50 @@ export interface AutoSwitch {
   /** ask on the phone instead of switching silently */
   ask: boolean;
 }
+
+// ---------------------------------------------------------------- library (extension)
+// GET /media/library?source=spotify · GET /media/library/list?uri= · GET /media/library/search?q=
+// POST /media/play {uri, context_uri?, shuffle?}
+
+export interface LibTrack {
+  uri: string;
+  title: string;
+  artist: string;
+  album?: string;
+  duration_s?: number;
+  artwork_url?: string | null;
+  explicit?: boolean;
+}
+export interface LibList {
+  uri: string;
+  kind: 'playlist' | 'album' | 'liked' | 'artist';
+  name: string;
+  /** "Spotify", "Tobin", or the album artist */
+  owner?: string;
+  description?: string | null;
+  count: number;
+  artwork_url?: string | null;
+  /** albums */
+  year?: number;
+  /** "Made For You" mixes */
+  made_for_you?: boolean;
+}
+export interface LibListDetail extends LibList {
+  duration_s?: number;
+  items: LibTrack[];
+}
+export interface Library {
+  source: string;
+  account?: { name: string; product?: string } | null;
+  liked: LibList;
+  playlists: LibList[];
+  albums: LibList[];
+}
+export interface LibSearch {
+  q: string;
+  top?: LibTrack | LibList | null;
+  tracks: LibTrack[];
+  playlists: LibList[];
+  albums: LibList[];
+  artists: { uri: string; name: string; artwork_url?: string | null; followers?: number }[];
+}

@@ -1,6 +1,8 @@
 <!--
-  Device detail sheet. AirPods: Left / Right / Case battery rows + a Find My-style "Play Sound"
-  (left / both / right, stop, auto-stops after 2 min). Other devices: battery history chart.
+  Device detail sheet. Header: kind · status (or "Last connected 2 days ago") · charging, with a
+  battery level on the right for every device that reports one. AirPods: Left / Right / Case battery
+  rows + a Find My-style "Play Sound" (left / both / right, stop, auto-stops after 2 min; asks to
+  confirm when the chosen buds are in your ears). Other devices: battery history chart.
   Then details, "Connect automatically", connect/disconnect and hold-to-forget.
   Connection mutations are callbacks so the page owns optimism + rollback; Play Sound talks to
   POST /bluetooth/devices/{address}/play-sound {side} and …/stop-sound itself (backend gap).
@@ -17,10 +19,10 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import BatteryHistory from './BatteryHistory.svelte';
   import BatteryLevel from './BatteryLevel.svelte';
-  import { iconFor, isPods, kindLabel } from './device';
+  import { iconFor, isPods, kindLabel, lastConnected } from './device';
   import type { Device, Pods } from './types';
 
   type SoundSide = 'left' | 'both' | 'right';
@@ -50,6 +52,33 @@
   });
 
   const status = (d: Device) => (busy === 'connect' ? 'Connecting…' : busy === 'disconnect' ? 'Disconnecting…' : d.connected ? 'Connected' : 'Not connected');
+  /** "Last connected 2 days ago" from the PC's Bluetooth history, when the agent sends it */
+  const lastSeen = (d: Device) => (d.connected ? null : lastConnected(d.last_connected_ms));
+
+  // ------------------------------------------------------------------ header: kind · status · charging + battery
+  const headBattery = $derived.by<{ percent: number; charging: boolean; label: string } | null>(() => {
+    if (!device?.connected) return null;
+    if (isPods(device) && pods?.connected) {
+      const buds = [pods.left, pods.right].filter((b) => b && b.percent != null) as { percent: number; charging: boolean }[];
+      if (!buds.length) return null;
+      const lo = Math.min(...buds.map((b) => b.percent));
+      const charging = buds.every((b) => b.charging);
+      return { percent: lo, charging, label: `AirPods ${lo}%${charging ? ', charging' : ''}` };
+    }
+    if (device.battery == null) return null;
+    return { percent: device.battery, charging: !!device.charging, label: `${device.name} ${device.battery}%${device.charging ? ', charging' : ''}` };
+  });
+  const headSub = $derived.by(() => {
+    if (!device) return undefined;
+    const st = busy ? status(device) : (lastSeen(device) ?? status(device));
+    // AirPods name themselves, so skip "Earbuds" and leave room for the case's charging state
+    const bits = isPods(device) ? [st] : [kindLabel(device), st];
+    if (device.connected && !busy) {
+      if (isPods(device) && pods?.connected && pods.case?.charging) bits.push('Case charging');
+      else if (!isPods(device) && device.charging) bits.push('Charging');
+    }
+    return bits.join(' · ');
+  });
 
   async function copy(text: string) {
     try {
@@ -82,13 +111,31 @@
   let playing = $state<SoundSide | null>(null);
   let soundBusy = $state(false);
   let soundUnsupported = $state(false);
+  /** the chosen buds are in someone's ears — Play Sound asks first */
+  let confirming = $state(false);
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
-  const inEar = $derived(!!(pods?.in_ear && (pods.in_ear.left || pods.in_ear.right)));
   const where = (s: SoundSide) => (s === 'both' ? 'both AirPods' : `the ${s} AirPod`);
+  function earWarning(s: SoundSide): string | null {
+    const e = pods?.in_ear;
+    if (!e) return null;
+    const l = s !== 'right' && e.left;
+    const r = s !== 'left' && e.right;
+    return l && r ? 'Both AirPods are in your ears' : l ? 'Your left AirPod is in your ear' : r ? 'Your right AirPod is in your ear' : null;
+  }
+  const warning = $derived(earWarning(side));
+
+  /** Play Sound, but confirm first when the chosen buds are in-ear (the chime gets loud) */
+  function request(s: SoundSide = side) {
+    if (earWarning(s)) {
+      confirming = true;
+      haptic('warning');
+    } else play(s);
+  }
 
   async function play(s: SoundSide = side) {
     if (!device || soundBusy) return;
     const d = device;
+    confirming = false;
     soundBusy = true;
     try {
       const r = await api.post<{ ok: boolean; until_ms?: number }>(`/bluetooth/devices/${encodeURIComponent(d.address)}/play-sound`, { side: s });
@@ -122,6 +169,7 @@
   function pickSide(s: SoundSide) {
     side = s;
     if (playing) play(s); // Find My lets you narrow it down while it's chiming
+    else if (confirming && !earWarning(s)) confirming = false;
   }
 
   // stop when the sheet closes or shows another device
@@ -130,6 +178,7 @@
     const isOpen = open;
     const addr = device?.address ?? null;
     untrack(() => {
+      confirming = false;
       if (playing && (!isOpen || (soundAddr && addr !== soundAddr))) stop(soundAddr);
     });
   });
@@ -140,14 +189,19 @@
     if (!autoplay || autoplayed || !open || !device || !isPods(device) || !device.connected) return;
     autoplayed = true;
     side = autoplay;
-    play(autoplay);
+    untrack(() => request(autoplay));
   });
 </script>
 
-<Sheet bind:open title={device?.name} subtitle={device ? `${kindLabel(device)} · ${status(device)}` : undefined} closeButton>
+<Sheet bind:open title={device?.name} subtitle={headSub} closeButton>
   {#snippet leading()}
     {#if device}
       <span class="chip" class:on={device.connected}><Icon name={iconFor(device)} size={20} stroke={1.8} /></span>
+    {/if}
+  {/snippet}
+  {#snippet trailing()}
+    {#if headBattery}
+      <span class="head-batt"><BatteryLevel percent={headBattery.percent} charging={headBattery.charging} {threshold} label={headBattery.label} /></span>
     {/if}
   {/snippet}
 
@@ -179,13 +233,18 @@
           <h3 class="t-eyebrow">Find</h3>
           <div class="surface card" class:live={playing}>
             <div class="find-head">
-              <span class="sound" class:on={playing} aria-hidden="true">
-                <Icon name={playing ? 'speaker-wave' : 'volume'} size={20} stroke={2} />
+              <span class="sound" class:on={playing} class:warn={confirming && !playing && warning} aria-hidden="true">
+                <Icon name={playing ? 'speaker-wave' : confirming && warning ? 'warning' : 'volume'} size={20} stroke={2} />
               </span>
-              <div class="find-text">
-                <strong>{playing ? 'Playing Sound…' : 'Play Sound'}</strong>
-                <span aria-live="polite">{playing ? `Chiming on ${where(playing)} · stops in 2 min` : 'A chime that gets gradually louder'}</span>
-              </div>
+              <p class="find-cap" class:strong={confirming && !playing && warning} aria-live="polite">
+                {#if playing}
+                  Chiming on {where(playing)} · stops in 2 min
+                {:else if confirming && warning}
+                  {warning} — play anyway? It starts quiet, then gets loud.
+                {:else}
+                  A chime that starts quiet and gets gradually louder.
+                {/if}
+              </p>
             </div>
             <Segmented
               size="sm"
@@ -200,24 +259,25 @@
             />
             {#if playing}
               <Button full variant="destructive" icon="stop" onclick={() => stop()}>Stop Sound</Button>
+            {:else if confirming && warning}
+              <div class="confirm">
+                <Button variant="gray" onclick={() => ((confirming = false), haptic('light'))}>Cancel</Button>
+                <Button variant="destructive" icon="play" loading={soundBusy} onclick={() => play()}>Play Anyway</Button>
+              </div>
             {:else}
-              <Button full variant="tinted" icon="play" loading={soundBusy} onclick={() => play()}>Play Sound</Button>
+              <Button full variant="tinted" icon="play" loading={soundBusy} onclick={() => request()}>Play Sound</Button>
             {/if}
           </div>
-          {#if inEar}
-            <p class="caution"><Icon name="warning" size={14} /> Take your AirPods out of your ears first — the sound gets loud.</p>
-          {:else}
-            <p class="gf">Plays from {pcName} over Bluetooth, like Find My.</p>
-          {/if}
+          <p class="gf">Plays from {pcName} over Bluetooth, like Find My.</p>
         </section>
       {/if}
 
       <ListGroup>
-        <ListRow title="Status" value={status(device)} />
+        <ListRow title="Status" value={status(device)} subtitle={lastSeen(device) ?? undefined} />
         {#if device.battery != null && !parts.length}
-          <ListRow title="Battery">
+          <ListRow title="Battery" subtitle={device.charging ? 'Charging' : undefined}>
             {#snippet accessory()}
-              <BatteryLevel percent={device.battery ?? 0} {threshold} />
+              <BatteryLevel percent={device.battery ?? 0} charging={!!device.charging} {threshold} />
             {/snippet}
           </ListRow>
         {/if}
@@ -354,36 +414,36 @@
     animation: none;
     opacity: 0;
   }
-  .find-text {
-    display: flex;
-    flex-direction: column;
+  .find-cap {
+    margin: 0;
     min-width: 0;
-  }
-  .find-text strong {
-    font-size: var(--fs-body);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .find-text span {
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
+    line-height: 1.3;
     color: var(--label-2);
   }
-  .caution,
+  .find-cap.strong {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .sound.warn {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .confirm {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+    gap: var(--sp-2);
+  }
+  .head-batt {
+    display: inline-flex;
+    align-items: center;
+    margin-right: var(--sp-1);
+  }
   .gf {
     margin: 7px var(--sp-4) 0;
     font-size: var(--fs-footnote);
     line-height: 1.35;
     color: var(--label-2);
-  }
-  .caution {
-    display: flex;
-    gap: 6px;
-    align-items: flex-start;
-    color: var(--warn);
-  }
-  .caution :global(svg) {
-    flex: none;
-    margin-top: 1px;
   }
   .forget {
     margin-top: var(--sp-4);

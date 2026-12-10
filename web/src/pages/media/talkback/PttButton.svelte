@@ -12,7 +12,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
-  import type { PushToTalk } from '../talk.svelte';
+  import type { PushToTalk } from '../talk.svelte.js';
 
   interface Props {
     ptt: PushToTalk;

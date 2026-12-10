@@ -5,7 +5,8 @@
 //   • talkbackRoutes — GET /tts/voices (installed SAPI voices), POST /speak {text, rate, voice, chime},
 //                     GET/PUT /mic/alerts {sounds, push, recent}.
 //   • talkbackAsk   — /ai/ask topics `talkback.rewrite` (polite / shorter / Spanish rewrites),
-//                     `talkback.summary` ("What did I miss?") and `talkback.translate` (live captions).
+//                     `talkback.summary` ("What did I miss?" over captions, or over the background
+//                     sound-alert log when `data.source === 'alerts'`) and `talkback.translate` (live captions).
 //   • a synthetic phone mic under automation (navigator.webdriver) so screenshots can show talking.
 
 import { fail, sleep, type Body, type MockRoute } from '$lib/mock/ext';
@@ -29,7 +30,8 @@ const alerts: Required<MicAlerts> = {
   sounds: { doorbell: true, knock: true, alarm: true, baby: false, glass: true, dog: false, appliance: false },
   push: true,
   recent: [
-    { kind: 'doorbell', confidence: 0.94, ts: Date.now() - 14 * MIN },
+    // 27 min ago lines up with the camera's "person" clip (mock/cameraEvents.ts), so Heard → opens it
+    { kind: 'doorbell', confidence: 0.94, ts: Date.now() - 27 * MIN - 4000 },
     { kind: 'dog', confidence: 0.88, ts: Date.now() - 128 * MIN },
     { kind: 'appliance', confidence: 0.91, ts: Date.now() - 196 * MIN },
   ],
@@ -157,10 +159,33 @@ const SOUND_WORDS: Record<SoundKind, string> = {
   appliance: 'An **appliance** beeped',
 };
 
+const ALERT_NOTES: Record<SoundKind, string> = {
+  doorbell: 'probably a delivery or a visitor — check the porch',
+  knock: 'someone was at the door',
+  alarm: '**check on the house now** if nobody is home',
+  baby: 'the baby woke up',
+  glass: '**worth a look on the camera**',
+  dog: 'likely reacting to the doorbell or someone outside',
+  appliance: 'the wash or the oven probably finished',
+};
+
+/** "What did I miss?" with nobody listening: a recap of the agent's background sound-alert log */
+function alertRecap(sounds: { kind: SoundKind; ts: number; alerted?: boolean }[]): string {
+  if (!sounds.length) return 'Nothing was heard at your PC today — all quiet.';
+  const at = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const old = [...sounds].sort((a, z) => a.ts - z.ts);
+  const urgent = old.some((s) => s.kind === 'alarm' || s.kind === 'glass');
+  const out = [urgent ? '**Something may need your attention.**' : `${old.length === 1 ? 'One sound' : `${old.length} sounds`} at home today — nothing urgent.`];
+  for (const s of old.slice(-4)) out.push(`- **${at(s.ts)}** · ${SOUND_WORDS[s.kind].replace(/\*\*/g, '')} — ${ALERT_NOTES[s.kind]}${s.alerted === false ? ' _(alerts are off for this)_' : ''}.`);
+  if (!urgent) out.push('- No smoke alarms or breaking glass.');
+  return out.join('\n');
+}
+
 function summary(b: Body): string {
-  const d = (b.data ?? {}) as { lines?: string[]; sounds?: { kind: SoundKind; ts: number }[] };
+  const d = (b.data ?? {}) as { lines?: string[]; sounds?: { kind: SoundKind; ts: number; alerted?: boolean }[]; source?: string };
   const lines = (d.lines ?? []).map(String);
   const sounds = d.sounds ?? [];
+  if (d.source === 'alerts') return alertRecap(sounds);
   const all = lines.join(' ').toLowerCase();
   const out: string[] = [];
   if (!lines.length && !sounds.length) return "Nothing yet — it's been quiet since you started listening.";

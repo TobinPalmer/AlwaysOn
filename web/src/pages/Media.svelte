@@ -3,7 +3,9 @@
   to skip, hold it for more. Growing line scrubber, transport, master volume with the current output
   named underneath, then lyrics · shuffle · love · repeat · Up Next. Below: per-app mixer with presets
   and an assistant that proposes real changes (queue, mixer, automations) for you to confirm.
-  `#/media?sheet=queue|lyrics|output` opens a sheet directly (the sheets mount before the track arrives).
+  The library button (nav bar, ••• menu, or the empty state) opens the Spotify library sheet: Liked
+  Songs, Made For You, playlists, albums and search, and plays a pick straight away.
+  `#/media?sheet=queue|lyrics|output|library` opens a sheet directly (the sheets mount before the track arrives).
   The header is always the large "Now Playing" title (matches the route placeholder, so no jump on
   cold load); the hero is masked off under the nav bar as you scroll so nothing ghosts through it,
   and a compact play/pause appears in the bar once the transport has scrolled away.
@@ -17,15 +19,15 @@
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import { topic, hub } from '$lib/core/live.svelte';
+  import { topic, hub } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { artUrl } from '$lib/core/media';
   import { clamp } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { optimistic, coalesce } from '$lib/core/actions';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { AudioDevice, MediaCommand } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
   import { ambientOf, type Hsl } from './media/ambient';
@@ -39,7 +41,8 @@
   import QueueSheet from './media/nowplaying/QueueSheet.svelte';
   import LyricsSheet from './media/nowplaying/LyricsSheet.svelte';
   import OutputSheet from './media/nowplaying/OutputSheet.svelte';
-  import { appLook, mmss } from './media/nowplaying/look';
+  import LibrarySheet from './media/nowplaying/LibrarySheet.svelte';
+  import { appLook, appBrand, mmss } from './media/nowplaying/look';
   import { setMetadata, setPosition, bindHandlers } from './media/nowplaying/session';
   import { untrack } from 'svelte';
   import type { Audio, NowPlaying, RepeatMode } from './media/nowplaying/types';
@@ -238,6 +241,7 @@
     { label: 'Copy Title', icon: 'copy', run: copyTitle },
     ...(has('apps') ? [{ label: `Open in ${m?.app || 'Spotify'}`, icon: 'external' as const, run: openApp }] : []),
     { label: 'Ask AI About This Song', icon: 'sparkle', run: askAbout },
+    { label: 'Browse Library', icon: 'music', run: () => (libraryOpen = true) },
     ...(lib ? [{ label: m?.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs', icon: 'star' as const, run: toggleLike }] : []),
     ...(m?.sleep_ends_ms !== undefined
       ? m?.sleep_ends_ms
@@ -272,7 +276,9 @@
   let outputOpen = $state(false);
   let queueOpen = $state(false);
   let lyricsOpen = $state(false);
+  let libraryOpen = $state(false);
   $effect(() => {
+    if (params.sheet === 'library') libraryOpen = true;
     if (params.sheet === 'output') outputOpen = true;
     if (params.sheet === 'queue') queueOpen = true;
     if (params.sheet === 'lyrics') lyricsOpen = true;
@@ -311,8 +317,12 @@
   // ---------------------------------------------------------------- hero under the nav bar
   // The nav bar is a translucent material; instead of letting the cover / volume bar ghost through
   // it, mask the hero off exactly at the bar's bottom edge (soft 28px edge) while scrolling.
+  // The control rows ([data-fade]: titles, scrubber, transport, volume, bottom bar, love) never get
+  // caught half-way through that soft edge: each fades out as one unit just before reaching it.
   let tucked = $state(false);
   let assist = $state<ReturnType<typeof AudioAssist>>();
+  const EDGE = 28;
+  const FADE = 36;
   function clipUnderNav(node: HTMLElement) {
     const sc = node.closest<HTMLElement>('[data-page-scroller]');
     const nav = sc?.querySelector<HTMLElement>('header.nav');
@@ -321,10 +331,17 @@
     const run = () => {
       raf = 0;
       const r = node.getBoundingClientRect();
-      const cut = Math.max(0, Math.round(nav.getBoundingClientRect().bottom - r.top));
+      const navBottom = nav.getBoundingClientRect().bottom;
+      const cut = Math.max(0, Math.round(navBottom - r.top));
       node.style.setProperty('--cut', `${cut}px`);
       node.classList.toggle('np-hero-clipped', cut > 0);
       tucked = cut > r.height - 150;
+      for (const row of node.querySelectorAll<HTMLElement>('[data-fade]')) {
+        const top = row.getBoundingClientRect().top;
+        const o = clamp((top - (navBottom + EDGE)) / FADE, 0, 1);
+        row.style.opacity = o >= 1 ? '' : o.toFixed(3);
+        row.style.visibility = o <= 0 ? 'hidden' : '';
+      }
     };
     const on = () => {
       if (!raf) raf = requestAnimationFrame(run);
@@ -360,13 +377,18 @@
         </Pressable>
       </span>
     {/if}
+    {#if m}
+      <Pressable class="np-nav-btn" label="Browse Library" haptic="tick" onclick={() => (libraryOpen = true)}>
+        <Glyph name="library" size={22} stroke={2} />
+      </Pressable>
+    {/if}
     {#if a}
       <Pressable class="np-nav-btn" label={active ? 'Ask about this song' : 'Ask about your sound'} haptic="tick" onclick={() => assist?.focus()}>
         <Icon name="sparkle" size={20} stroke={2.1} />
       </Pressable>
     {/if}
   {/snippet}
-  <div class="stage" style={washStyle}>
+  <div class="stage np-stage" style={washStyle}>
     {#if art}
       {#key art}
         <div class="backdrop" aria-hidden="true">
@@ -396,7 +418,10 @@
         <div class="empty">
           <EmptyState icon="music" title="Nothing playing" body="Start music or a video on your PC and it'll show up here with controls.">
             {#snippet action()}
-              {#if has('apps')}<Button variant="tinted" icon="play" loading={launching} onclick={openApp}>Open Spotify</Button>{/if}
+              <div class="empty-cta">
+                <Button variant="filled" icon="music" onclick={() => (libraryOpen = true)}>Browse Library</Button>
+                {#if has('apps')}<Button variant="tinted" icon="external" loading={launching} onclick={openApp}>Open Spotify</Button>{/if}
+              </div>
             {/snippet}
           </EmptyState>
         </div>
@@ -415,7 +440,7 @@
             {onskip}
           />
 
-          <div class="meta">
+          <div class="meta" data-fade>
             <div class="titles">
               {#key m.title}
                 <h2 class="title">{m.title}</h2>
@@ -429,7 +454,7 @@
             </ContextMenu>
           </div>
 
-          <div class="scrub" class:active={scrubbing} class:disabled={!canSeek}>
+          <div class="scrub" class:active={scrubbing} class:disabled={!canSeek} data-fade>
             <Scrubber
               label="Playback position"
               value={frac}
@@ -443,25 +468,28 @@
             <div class="times num">
               <span class="el">{mmss(shownPos)}</span>
               {#if m.app}
-                <span class="src"><Icon name={appLook({ name: m.app }).icon} size={11} stroke={2.4} />{m.app}</span>
+                {@const brand = appBrand(m.app)}
+                <span class="src" class:brand={!!brand} style={brand ? `--brand:${brand}` : ''}><Icon name={appLook({ name: m.app }).icon} size={11} stroke={2.4} />{m.app}</span>
               {/if}
-              <span class="rem">{dur ? `-${mmss(Math.max(0, dur - (shownPos ?? 0)))}` : 'Live'}</span>
+              <span class="rem">{dur ? `\u2212${mmss(Math.max(0, dur - (shownPos ?? 0)))}` : 'Live'}</span>
             </div>
           </div>
 
-          <Transport playing={m.playing} canPrevious={m.can_previous !== false} canNext={m.can_next !== false} onprevious={previous} ontoggle={() => cmd('toggle')} onnext={() => artwork?.skip('next')} />
+          <div data-fade>
+            <Transport playing={m.playing} canPrevious={m.can_previous !== false} canNext={m.can_next !== false} onprevious={previous} ontoggle={() => cmd('toggle')} onnext={() => artwork?.skip('next')} />
+          </div>
         </div>
 
       {#if a}
-        <div class="vol" class:active={volActive} class:muted={a.muted}>
+        <div class="vol" class:active={volActive} class:muted={a.muted} data-fade>
           <Pressable class="vi" label={a.muted ? 'Unmute' : 'Mute'} pressed={a.muted} haptic={false} feedback="none" onclick={toggleMute}>
-            <Icon name={a.muted ? 'volume-mute' : 'speaker'} size={18} stroke={2} />
+            {#if a.muted}<Icon name="volume-mute" size={18} stroke={2} />{:else}<Glyph name="speaker-low" size={18} stroke={2} />{/if}
           </Pressable>
           <Scrubber class="vs" label="Volume" value={a.volume} dim={a.muted} valuetext={a.muted ? 'Muted' : `${Math.round(a.volume * 100)}%`} bind:active={volActive} oninput={setVol} />
           <span class="vi end" aria-hidden="true"><Icon name="speaker-wave" size={18} stroke={2} /></span>
         </div>
 
-        <div class="bar">
+        <div class="bar" data-fade>
           {#if lib}
             <Pressable class="bb {lyricsOpen ? 'on' : ''}" label="Lyrics" disabled={m.has_lyrics === false} haptic="tick" onclick={() => (lyricsOpen = true)}>
               <Glyph name="lyrics" size={22} />
@@ -484,7 +512,7 @@
           {/if}
         </div>
         {#if lib || sleepLeft != null}
-          <div class="love">
+          <div class="love" data-fade>
             {#if lib}
               <Pressable class="heart {m.liked ? 'on' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
                 {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={20} /></span>{/key}
@@ -529,12 +557,22 @@
 <!-- always mounted so a cold `?sheet=` deep link opens right away (they show their own skeletons) -->
 <QueueSheet bind:open={queueOpen} m={m ?? null} {art} onshuffle={toggleShuffle} onrepeat={cycleRepeat} />
 <LyricsSheet bind:open={lyricsOpen} m={m ?? null} {pos} onseek={(t) => seekTo(t)} />
+<LibrarySheet bind:open={libraryOpen} m={m ?? null} />
 
 <style>
   .stage {
     position: relative;
     min-height: 100%;
     isolation: isolate;
+  }
+  /* the backdrop reaches up behind the large title (it's painted after it): lift the title above
+     the wash and pin it to the primary label colour so it never picks up the artwork's tint */
+  :global([data-page-scroller]:has(.np-stage) .large) {
+    position: relative;
+    z-index: 1;
+  }
+  :global([data-page-scroller]:has(.np-stage) .ltitle) {
+    color: var(--label);
   }
   /* the cover itself, blurred and scaled into a soft field of its colours (iOS Now Playing),
      plus one hue sampled from it to deepen the wash; fades into the page background */
@@ -563,6 +601,17 @@
     position: absolute;
     inset: 0;
     background: radial-gradient(120% 62% at 50% 34%, hsl(var(--h) var(--s) var(--l) / 0.55), hsl(var(--h) var(--s) var(--l) / 0.18) 62%, hsl(var(--h) var(--s) var(--l) / 0) 100%);
+  }
+  /* scrim behind the large title: the top of the field is tied to a darkened (dark theme) or
+     lightened (light theme) version of the artwork colour, so the title stays ≥ 7:1 on any cover */
+  .backdrop::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.82) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.55) 17%, hsl(var(--h, 220) var(--s, 10%) 6% / 0) 30%);
+  }
+  :global([data-theme='light']) .backdrop::after {
+    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.8) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.5) 17%, hsl(var(--h, 220) var(--s, 10%) 96% / 0) 30%);
   }
   :global([data-theme='light']) .backdrop img {
     opacity: 0.4;
@@ -634,6 +683,12 @@
     transform: none;
     pointer-events: auto;
   }
+  .empty-cta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--sp-3);
+  }
   :global(.np-nav-btn) {
     display: grid !important;
     place-items: center;
@@ -676,13 +731,23 @@
     animation: ao-fade-in 360ms 40ms var(--ease-out) both;
   }
   .meta :global(.more) {
+    position: relative;
+    isolation: isolate;
     display: grid;
     place-items: center;
-    width: 36px;
-    height: 36px;
-    margin: 4px -4px 0 0;
+    width: 44px;
+    height: 44px;
+    margin: 0 -8px 0 0;
     border-radius: 50%;
     color: var(--label);
+  }
+  /* 36pt visual disc inside the 44pt hit area */
+  .meta :global(.more)::before {
+    content: '';
+    position: absolute;
+    inset: 4px;
+    z-index: -1;
+    border-radius: 50%;
     background: color-mix(in srgb, var(--label) 12%, transparent);
   }
   .meta :global(.cm-host) {
@@ -706,6 +771,7 @@
     height: 16px;
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
     color: var(--label-3);
   }
   .times .el,
@@ -745,6 +811,19 @@
   }
   .scrub.active .src {
     opacity: 0;
+  }
+  /* the source app in its own colour (Spotify green, Apple Music red…): tinted pill, brand glyph,
+     label stays in the primary colour for contrast */
+  .src.brand {
+    background: color-mix(in srgb, var(--brand) 20%, transparent);
+    box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--brand) 40%, transparent);
+    color: var(--label);
+  }
+  .src.brand :global(svg) {
+    color: var(--brand);
+  }
+  :global([data-theme='light']) .src.brand :global(svg) {
+    color: color-mix(in srgb, var(--brand) 70%, #000);
   }
 
   /* ---- transport: times → glyph tops ≈ 20pt (play glyph sits 14px inside its 76px circle) */
@@ -845,22 +924,30 @@
   .love {
     display: flex;
     justify-content: center;
-    margin-top: var(--sp-3);
+    margin-top: var(--sp-2);
   }
   .love :global(.heart) {
+    position: relative;
+    isolation: isolate;
     display: inline-flex !important;
     align-items: center;
     gap: 7px;
-    min-height: 36px;
+    min-height: 44px;
     padding: 0 14px 0 12px;
     border-radius: var(--r-pill);
     color: var(--label-2);
-    background: color-mix(in srgb, var(--label) 9%, transparent);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
-    transition:
-      color var(--dur-ui) var(--ease-out),
-      background-color var(--dur-ui) var(--ease-out);
+    transition: color var(--dur-ui) var(--ease-out);
+  }
+  /* 36pt visual pill inside the 44pt hit area */
+  .love :global(.heart)::before {
+    content: '';
+    position: absolute;
+    inset: 4px 0;
+    z-index: -1;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--label) 9%, transparent);
   }
   .love :global(.heart.on) {
     color: var(--bad);

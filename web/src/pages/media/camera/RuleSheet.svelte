@@ -10,7 +10,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, timeOfDay } from '$lib/core/format';
   import ScheduleEditor from './ScheduleEditor.svelte';
   import type { WatchRule, WatchSchedule, WatchTest } from './types';

@@ -12,9 +12,9 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { rateLabel, type VoicePrefs } from './stores.svelte';
+  import { rateLabel, type VoicePrefs } from './stores.svelte.js';
   import { voiceName, voiceQuality, langLabel, type TtsVoice } from './types';
 
   interface Props {
@@ -88,9 +88,9 @@
           <Stepper value={voice.rate} min={-10} max={10} label="speaking rate" format={rateLabel} onchange={(r) => voice.setRate(r)} />
         {/snippet}
       </ListRow>
-      <ListRow title="Chime first" subtitle="A soft two-note tone">
+      <ListRow title="Chime Before Speaking" subtitle="A soft two-note tone">
         {#snippet accessory()}
-          <Switch checked={voice.chime} label="Chime first" tint="accent" onchange={(c) => voice.setChime(c)} />
+          <Switch checked={voice.chime} label="Chime before speaking" tint="accent" onchange={(c) => voice.setChime(c)} />
         {/snippet}
       </ListRow>
     </ListGroup>
