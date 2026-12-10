@@ -17,6 +17,30 @@ const jit = (v: number, f = 0.08) => v * (1 + (Math.random() * 2 - 1) * f);
 // ------------------------------------------------------------------ apps
 
 const APPS: App[] = [...APP_NAMES].sort((a, b) => a.localeCompare(b)).map((name) => ({ id: name.replace(/\W+/g, '.').toLowerCase() + '!App', name, icon_url: appIcon(name) }));
+
+// Demo launch history so Suggested shows real reasons ("Usually opened around 9 PM", "Opened with
+// Discord") on a fresh mock install. Same key/shape as apps/history.svelte.ts; only written once.
+(function seedLaunches() {
+  try {
+    if (typeof localStorage === 'undefined' || localStorage.getItem('ao.apps.launches')) return;
+    const id = (n: string) => n.replace(/\W+/g, '.').toLowerCase() + '!App';
+    const at = (daysAgo: number, h: number, m: number) => {
+      const d = new Date();
+      d.setDate(d.getDate() - daysAgo);
+      d.setHours(h, m, 0, 0);
+      return d.getTime();
+    };
+    const L: Record<string, number[]> = {};
+    const add = (n: string, t: number) => (L[id(n)] ??= []).push(t);
+    [[1, 21, 4], [2, 20, 52], [3, 21, 9], [4, 20, 58], [5, 21, 2], [6, 21, 11]].forEach(([d, h, m]) => add('OBS Studio', at(d, h, m)));
+    [[1, 19, 30], [2, 18, 10], [4, 20, 40]].forEach(([d, h, m]) => { add('Discord', at(d, h, m)); add('Battle.net', at(d, h, m + 3)); });
+    [[1, 9, 0], [2, 14, 0], [3, 17, 30], [5, 11, 0]].forEach(([d, h, m]) => add('Notion', at(d, h, m)));
+    add('Blender', at(2, 16, 20));
+    for (const k in L) L[k].sort((a, b) => a - b);
+    localStorage.setItem('ao.apps.launches', JSON.stringify(L));
+  } catch { /* storage unavailable */ }
+})();
+
 const EXE: Record<string, string> = {
   'Visual Studio Code': 'Code.exe', 'Google Chrome': 'chrome.exe', Spotify: 'Spotify.exe', Discord: 'Discord.exe', Terminal: 'WindowsTerminal.exe', 'File Explorer': 'explorer.exe',
   Steam: 'steam.exe', Obsidian: 'Obsidian.exe', Figma: 'Figma.exe', Notion: 'Notion.exe', Slack: 'slack.exe', 'OBS Studio': 'obs64.exe', Notepad: 'notepad.exe', 'Microsoft Edge': 'msedge.exe',

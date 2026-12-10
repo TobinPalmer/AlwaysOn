@@ -22,11 +22,13 @@
     pinned?: boolean;
     launch?: LaunchState;
     menu: MenuItem[];
-    /** small caption under the name (Suggested row) */
+    /** one-line reason under the name (Suggested list) */
     note?: string;
+    /** 'row': list row (icon · name + note · Open pill) for Suggested; default grid tile */
+    layout?: 'tile' | 'row';
     onlaunch: () => void;
   }
-  let { app, running, pinned = false, launch, menu, note, onlaunch }: Props = $props();
+  let { app, running, pinned = false, launch, menu, note, layout = 'tile', onlaunch }: Props = $props();
 
   let broken = $state(false);
   const src = $derived(iconSrc(app.icon_url, 128));
@@ -38,7 +40,7 @@
 </script>
 
 <ContextMenu items={menu} title={app.name}>
-  <Pressable class="tile" label={label} haptic={false} onclick={onlaunch}>
+  <Pressable class="tile {layout === 'row' ? 'trow' : ''}" label={note && layout === 'row' ? `${label}. ${note}` : label} haptic={false} onclick={onlaunch}>
     <span class="ic" class:busy={launch === 'launching'} class:fail={launch === 'timeout'} class:rm={settings.reducedMotion}>
       {#if !broken}
         <img src={src} alt="" width="58" height="58" loading="lazy" draggable="false" onerror={() => (broken = true)} />
@@ -55,9 +57,17 @@
       {/if}
       {#if pinned}<span class="pin" aria-hidden="true"><Icon name="pin" size={10} stroke={2.6} /></span>{/if}
     </span>
-    <span class="nm">{tileName(app.name)}</span>
-    {#if note}<span class="note">{note}</span>{/if}
-    <i class="run" class:on={running} class:rm={settings.reducedMotion} role={running ? 'img' : 'presentation'} aria-label={running ? 'running' : undefined}></i>
+    {#if layout === 'row'}
+      <span class="tx">
+        <span class="rn">{app.name}{#if running}<i class="run on" class:rm={settings.reducedMotion} aria-hidden="true"></i>{/if}</span>
+        {#if note}<span class="note">{note}</span>{/if}
+      </span>
+      <span class="cta" class:dim={launch === 'launching'} aria-hidden="true">{launch === 'launching' ? 'Opening' : launch === 'timeout' ? 'Retry' : 'Open'}</span>
+    {:else}
+      <span class="nm">{tileName(app.name)}</span>
+      {#if note}<span class="note">{note}</span>{/if}
+      <i class="run" class:on={running} class:rm={settings.reducedMotion} role={running ? 'img' : 'presentation'} aria-label={running ? 'running' : undefined}></i>
+    {/if}
   </Pressable>
 </ContextMenu>
 
@@ -195,6 +205,79 @@
     font-size: var(--fs-caption2);
     color: var(--label-3);
     line-height: 1.1;
+  }
+  /* Suggested list row: 40px icon, name + one-line reason, trailing Open pill */
+  :global(.tile.trow) {
+    flex-direction: row;
+    gap: var(--sp-3);
+    min-height: 60px;
+    padding: 8px var(--sp-4);
+    text-align: left;
+  }
+  :global(.trow) .ic,
+  :global(.trow) .ic img,
+  :global(.trow) .ph {
+    width: 40px;
+    height: 40px;
+    border-radius: 9px;
+    flex: none;
+  }
+  :global(.trow) .ic {
+    box-shadow: none;
+  }
+  :global(.trow) .warn {
+    width: 17px;
+    height: 17px;
+  }
+  .tx {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .rn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--fs-body);
+    color: var(--label);
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rn .run {
+    flex: none;
+    width: 6px;
+    height: 6px;
+  }
+  :global(.trow) .note {
+    margin: 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cta {
+    flex: none;
+    min-width: 64px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .cta.dim {
+    opacity: 0.5;
   }
   .run {
     width: 5px;

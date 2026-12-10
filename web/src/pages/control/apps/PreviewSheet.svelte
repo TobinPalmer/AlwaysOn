@@ -74,16 +74,19 @@
           <Thumb id={cur.id} icon={iconSrc(cur.icon_url, 128)} minimized={cur.minimized} w={720} every={2000} r="12px" eager connecting bind:live />
           {#if cur.minimized}<span class="minbadge"><Icon name="minimize" size={13} stroke={2.4} /> Minimized</span>
           {:else if !live}<span class="minbadge conn" role="status"><i aria-hidden="true"></i> Connecting…</span>{/if}
+        </div>
+        <!-- title + Live View sit under the thumbnail so nothing covers the window's own title bar -->
+        <div class="under" class:solo={!onlive}>
+          <p class="ttl">
+            {#if unsaved(cur.title)}<span class="ed">Edited</span>{/if}
+            {bareTitle(cur.title, cur.app)}
+          </p>
           {#if onlive}
             <Pressable class="livebtn" label="Live View of {onMon != null ? `Display ${onMon + 1}` : 'the screen'}" haptic="tick" onclick={() => onlive(cur)}>
               <i aria-hidden="true"></i> Live View
             </Pressable>
           {/if}
         </div>
-        <p class="ttl">
-          {#if unsaved(cur.title)}<span class="ed">Edited</span>{/if}
-          {bareTitle(cur.title, cur.app)}
-        </p>
         <div class="acts">
           {#each acts as a (a.label)}
             <Pressable class="act {a.tone ?? ''}" label={a.label} haptic="light" onclick={a.run}>
@@ -172,43 +175,50 @@
     background: currentColor;
     animation: ao-pulse 1.2s ease-in-out infinite;
   }
-  .shot :global(.livebtn) {
-    position: absolute !important;
-    right: 10px;
-    top: 10px;
+  .under {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin: var(--sp-3) var(--sp-1) 0;
+  }
+  .under :global(.livebtn) {
+    position: relative;
+    flex: none;
     display: inline-flex !important;
     align-items: center;
     gap: 6px;
     min-height: 32px;
     padding: 0 12px;
     border-radius: var(--r-pill);
-    background: rgb(0 0 0 / 0.6);
-    color: #fff;
+    background: var(--fill-3);
+    color: var(--label);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
-    -webkit-backdrop-filter: blur(10px);
-    backdrop-filter: blur(10px);
   }
   /* 44px hit area */
-  .shot :global(.livebtn)::after {
+  .under :global(.livebtn)::after {
     content: '';
     position: absolute;
     inset: -6px -4px;
   }
-  .shot :global(.livebtn i) {
+  .under :global(.livebtn i) {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #ff453a;
+    background: var(--bad);
   }
   .ttl {
-    margin: var(--sp-3) var(--sp-1) 0;
+    flex: 1;
+    min-width: 0;
+    margin: 0;
     font-size: var(--fs-subhead);
     color: var(--label-2);
-    text-align: center;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .under.solo .ttl {
+    text-align: center;
   }
   .ed {
     color: var(--warn);

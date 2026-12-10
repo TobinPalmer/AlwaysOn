@@ -54,7 +54,6 @@
   import { WinDrag } from './control/apps/drag.svelte.js';
   import { history } from './control/apps/history.svelte.js';
   import { displaysFor, loadDisplays } from './control/apps/displays.svelte.js';
-  import { edgeFade } from './control/apps/scroller';
   import { fadeIn, flipMs, rowOut } from './control/apps/transitions';
   import { iconSrc, plural, sameApp, shortApp } from './control/apps/util';
 
@@ -359,13 +358,6 @@
       ...(open.length ? [{ label: open.length > 1 ? `Quit (${open.length} windows)` : 'Quit', icon: 'close', destructive: true, run: () => closeMany(open, `Quit ${a.name}`) } satisfies MenuItem] : []),
     ];
   };
-  const tileNote = (why: string, a: App) => {
-    if (why === 'Pinned') return 'Pinned';
-    const t = history.last(a.id);
-    if (!t) return '';
-    const m = Math.round((Date.now() - t) / 60_000);
-    return m < 1 ? 'Just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
-  };
 
   // ------------------------------------------------------------------ Gemini
   let plan = $state<{ question: string; topic: string; title?: string; mode: 'chips' | 'list'; nonce: number } | null>(null);
@@ -382,7 +374,7 @@
     haptic('tick');
     plan = { question: 'Tidy up idle windows', title: 'Tidy Up', topic: 'apps.tidy', mode: 'list', nonce: Date.now() };
   }
-  const IDEAS = ['Set up for streaming', 'Close everything except Discord', 'Minimize everything'];
+  const IDEAS = ['Set up for streaming', 'Close all but Discord', 'Minimize all'];
 
   // deep links: #/apps?ask=…  / ?tidy=1
   $effect(() => {
@@ -417,7 +409,7 @@
       <SearchField bind:value={q} placeholder="Search apps or ask Gemini" onsubmit={(v) => v.trim() && !shownWins.length && !shownApps.length && askPlan(v.trim())} />
     </div>
     {#if !needle && !plan && has('windows')}
-      <div class="ideas" role="list" aria-label="Ask Gemini" use:edgeFade in:fadeIn={{ duration: 200 }}>
+      <div class="ideas" role="list" aria-label="Ask Gemini" in:fadeIn={{ duration: 200 }}>
         {#each IDEAS as idea (idea)}
           <div role="listitem">
             <Pressable class="idea" label="Ask Gemini: {idea}" onclick={() => askPlan(idea)}>
@@ -521,12 +513,14 @@
       {#if has('apps')}
         {#if !needle && (apps ? suggested.length : true)}
           <ListGroup header="Suggested">
-            <div class="grid">
+            <div class="sugg">
               {#if !apps}
-                {#each Array(4) as _, i (i)}<div class="lt"><Skeleton w={58} h={58} r="13px" delay={0} /><Skeleton w={46} h={10} delay={0} /></div>{/each}
+                {#each Array(3) as _, i (i)}
+                  <div class="sk-row sm"><Skeleton w={40} h={40} r="9px" delay={0} /><span class="sk-t"><Skeleton w="42%" h={14} delay={0} /><Skeleton w="64%" h={11} delay={0} /></span></div>
+                {/each}
               {:else}
                 {#each suggested as s (s.app.id)}
-                  <AppTile app={s.app} running={running.has(s.app.name.toLowerCase())} pinned={history.pinned(s.app.id)} launch={launchSt[s.app.id]} note={tileNote(s.why, s.app)} menu={appMenu(s.app)} onlaunch={() => launch(s.app)} />
+                  <AppTile layout="row" app={s.app} running={running.has(s.app.name.toLowerCase())} pinned={history.pinned(s.app.id)} launch={launchSt[s.app.id]} note={s.why} menu={appMenu(s.app)} onlaunch={() => launch(s.app)} />
                 {/each}
               {/if}
             </div>
@@ -602,7 +596,7 @@
   {displays}
   onlive={openLive}
 />
-<LiveView target={live} {displays} onclose={() => (live = null)} onbring={(w) => act(w, w.minimized ? 'restore' : 'focus')} />
+<LiveView target={live} {displays} onclose={() => (live = null)} onbring={(w) => act(w, w.minimized ? 'restore' : 'focus')} onclosewin={(w) => ((live = null), requestClose(w))} />
 <LaunchSheet app={launchOpen?.app ?? null} preset={launchOpen?.preset} {spaces} onclose={() => (launchOpen = null)} onlaunch={(a, o) => launch(a, o)} />
 <SaveSheet w={saveFor} onclose={() => (saveFor = null)} onsave={saveAndClose} ondiscard={discardAndClose} />
 
@@ -610,37 +604,12 @@
   .search {
     padding: 0 0 var(--sp-2);
   }
+  /* wrap instead of scrolling: every idea is visible, nothing is clipped at the screen edge */
   .ideas {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-2);
-    overflow-x: auto;
-    scrollbar-width: none;
-    margin: 0 calc(-1 * var(--sp-4));
-    padding: 2px var(--sp-4) var(--sp-2);
-    scroll-snap-type: x proximity;
-    /* the last chip can scroll fully clear of the trailing fade */
-    scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + 28px);
-    padding-inline-end: var(--sp-4);
-    --l: 0px;
-    /* trailing 28px fade always on (it only covers the spacer once scrolled to the end); the
-       leading fade appears once the row is scrolled */
-    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - 28px), transparent);
-    mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - 28px), transparent);
-  }
-  .ideas:global(.fade-l) {
-    --l: 24px;
-  }
-  .ideas::after {
-    content: '';
-    flex: none;
-    width: 20px;
-  }
-  .ideas::-webkit-scrollbar {
-    display: none;
-  }
-  .ideas > div {
-    flex: none;
-    scroll-snap-align: start;
+    padding: 2px 0 var(--sp-2);
   }
   .ideas :global(.idea) {
     display: inline-flex !important;
@@ -685,10 +654,26 @@
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
   }
+  /* same type + line box as the eyebrow header, and undo the accessory slot's negative margins so
+     the number sits on the header's baseline */
   .count {
+    display: block;
+    margin: 10px 8px 6px 0;
     font-size: var(--fs-footnote);
+    line-height: 1.385;
+    letter-spacing: 0.02em;
     color: var(--label-3);
-    padding: 0 8px;
+  }
+  .sugg {
+    display: flex;
+    flex-direction: column;
+  }
+  /* inset hairline that starts under the name, like iOS lists */
+  .sugg > :global(* + *) {
+    background: linear-gradient(var(--separator), var(--separator)) 68px 0 / calc(100% - 68px) 0.5px no-repeat;
+  }
+  .sk-row.sm {
+    min-height: 60px;
   }
   .sk-row {
     display: flex;
