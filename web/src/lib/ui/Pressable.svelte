@@ -77,6 +77,7 @@
 
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <label
   {id}
   class="pressable {cls}"
@@ -128,11 +129,11 @@
   .pressable:not(.fb-scale) {
     transform: none !important;
   }
-  .pressable.fb-highlight[data-pressed] {
+  .pressable.fb-highlight:global([data-pressed]) {
     opacity: 1 !important;
     background-color: var(--fill-2);
   }
-  .pressable:not(.fb-scale):not(.fb-highlight)[data-pressed] {
+  .pressable:not(.fb-scale):not(.fb-highlight):global([data-pressed]) {
     opacity: 1 !important;
   }
 </style>

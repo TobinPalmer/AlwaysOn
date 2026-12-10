@@ -112,6 +112,7 @@
   const C = 2 * Math.PI * R;
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
 <label
   for={id}
   class="hold {variant} tone-{tone}"
@@ -123,7 +124,7 @@
   tabindex={disabled ? -1 : 0}
   aria-label={variant === 'ring' ? label : undefined}
   aria-disabled={disabled || busy || undefined}
-  aria-description="Press and hold to confirm"
+  aria-roledescription="press and hold button"
   style="--p:{progress}"
   onpointerdown={down}
   onpointerup={up}

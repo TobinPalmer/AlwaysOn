@@ -6,7 +6,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { overlays } from '$lib/core/overlays.svelte';
-  import { command, type ProposedAction } from '$lib/core/ai';
+  import { command, runProposed, type ProposedAction } from '$lib/core/ai';
   import { listActions, runAction } from '$lib/core/actions';
   import { caps } from '$lib/core/session.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -104,8 +104,9 @@
     try {
       const r = await command(t, ctrl.signal);
       reply = r.reply ?? null;
-      proposed = r.actions;
-      for (const ran of r.ran ?? []) doneIds[ran.id] = ran.ok ? 'ok' : 'err';
+      // already-executed safe actions show as completed chips ahead of the ones needing a tap
+      proposed = [...r.ran.map((x) => ({ id: x.id, action: '', title: x.title ?? 'Done', proposal_id: x.id })), ...r.actions];
+      for (const ran of r.ran) doneIds[ran.id] = ran.ok ? 'ok' : 'err';
       haptic(proposed.length ? 'light' : 'success');
     } catch (e) {
       if (!ctrl.signal.aborted) error = (e as Error).message || 'The assistant is unavailable.';
@@ -122,7 +123,8 @@
     }
     doneIds[a.id] = 'run';
     try {
-      await runAction(a.id, (a as ProposedAction).args ?? {}, { silent: true });
+      if ('action' in a) await runProposed(a);
+      else await runAction(a.id, {}, { silent: true });
       doneIds[a.id] = 'ok';
       haptic('success');
       confirming = null;

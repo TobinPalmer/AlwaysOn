@@ -82,7 +82,7 @@
       stroke 400ms var(--ease-out),
       opacity 300ms var(--ease-out);
   }
-  [data-motion='reduce'] .val {
+  :global([data-motion='reduce']) .val {
     transition: none;
   }
   .center {

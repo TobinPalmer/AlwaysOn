@@ -277,6 +277,7 @@
 </script>
 
 <div class="chart" bind:this={wrap} style="height:{height}px">
+  <!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
   <canvas
     bind:this={canvas}
     data-scrub

@@ -157,7 +157,7 @@ class Router {
   }
 
   /** Reconcile state with the URL (initial load, back/forward, manual hash edits, href links). */
-  #fromUrl(initial: boolean) {
+  #fromUrl(initial: boolean): void {
     const { path, params } = parseHash();
     const gesture = this.#pendingGesture;
     this.#pendingGesture = false;

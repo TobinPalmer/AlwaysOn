@@ -163,6 +163,7 @@
   });
 </script>
 
+<!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
 <canvas bind:this={canvas} class="spark" style="height:{height}px" role="img" aria-label={label}></canvas>
 
 <style>

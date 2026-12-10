@@ -238,6 +238,7 @@
   });
 </script>
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="stack" bind:this={root} ontouchstart={tstart} ontouchend={tend} ontouchcancel={tend}>
   {#each TABS as t (t.id)}
     {#if nav.visited[t.id]}

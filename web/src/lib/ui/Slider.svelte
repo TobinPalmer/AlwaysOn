@@ -198,6 +198,7 @@
     background: var(--fill);
     /* clip children to the rounded rect even while transformed (Safari) */
     -webkit-mask-image: -webkit-radial-gradient(white, black);
+    mask-image: radial-gradient(white, black);
   }
   .fill {
     position: absolute;

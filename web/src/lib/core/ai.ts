@@ -1,58 +1,105 @@
-// AI helpers (ao-ai). Contract the UI expects (tolerant to small variations):
+// AI helpers (ao-ai, docs/API.md "AI"). Thin, typed wrappers over the agent endpoints:
 //
-//   POST /api/v1/ai/ask      {question, context?}  → text/event-stream
-//        data: {"delta":"partial text"}  (also accepts {"text"} / {"content"} / plain text lines)
-//        event: done
-//        event: error  data: {"error":"..."}
-//   POST /api/v1/ai/command  {text}  → {reply, actions:[{id,title,args,dangerous}]}
+//   ask(question, {topic, data})   POST /ai/ask  → SSE  meta → delta* → actions? → done | error
+//   command(text)                  POST /ai/command → {reply, actions (need confirm), executed}
+//   confirmProposal(id)            POST /ai/actions/confirm {proposal_id}
+//
+// Proposals come back as `ProposedAction` so the UI can treat them like plain actions; when
+// `proposal_id` is set, running it goes through /ai/actions/confirm (server-side audit trail).
 
 import type { ActionSpec } from '$lib/types/core';
+import type { AiBriefing, AiBriefingResponse, AiCommandResponse, Proposal } from '$lib/types/ai';
 import { api } from './api';
+import { runAction } from './actions';
 import { sse } from './sse';
 
 export interface AskContext {
-  /** what the user is looking at, e.g. "system", "miner" */
+  /** what the user is looking at, e.g. "system", "miner", "process" (→ `topic` in /ai/ask) */
   topic?: string;
-  /** card title */
+  /** card title, shown in the sheet header */
   title?: string;
   /** the data shown on the card (kept small) */
   data?: unknown;
 }
 
 export async function* ask(question: string, context?: AskContext, signal?: AbortSignal): AsyncGenerator<string> {
-  for await (const ev of sse('/ai/ask', { question, context }, { signal })) {
+  const body = {
+    topic: context?.topic ?? context?.title ?? 'general',
+    question: question || undefined,
+    data: context?.data ?? null,
+  };
+  for await (const ev of sse('/ai/ask', body, { signal })) {
     if (ev.event === 'done') return;
+    if (ev.event === 'meta' || ev.event === 'actions') continue;
     if (ev.event === 'error') {
       const j = ev.json as { error?: string } | undefined;
+      if (j?.error === 'cancelled') return;
       throw new Error(j?.error ?? (ev.data || 'The assistant ran into a problem'));
     }
-    const j = ev.json as { delta?: string; text?: string; content?: string; answer?: string; done?: boolean } | string | undefined;
+    const j = ev.json as { text?: string; delta?: string } | string | undefined;
     if (typeof j === 'string') yield j;
     else if (j && typeof j === 'object') {
-      const piece = j.delta ?? j.text ?? j.content ?? j.answer;
+      const piece = j.text ?? j.delta;
       if (piece) yield piece;
-      if (j.done) return;
     } else if (ev.data) yield ev.data;
   }
 }
 
 export interface ProposedAction {
+  /** action id (or proposal id when proposal_id is set — unique per chip) */
   id: string;
+  /** action id from GET /actions */
+  action: string;
   title: string;
   args?: Record<string, unknown>;
   dangerous?: boolean;
+  reason?: string;
+  proposal_id?: string;
 }
 
 export interface CommandResult {
   reply?: string;
   actions: ProposedAction[];
-  /** some backends may run safe actions right away and report them */
-  ran?: { id: string; ok: boolean; title?: string }[];
+  /** safe actions the server already ran */
+  ran: { id: string; ok: boolean; title?: string }[];
 }
 
+const fromProposal = (p: Proposal): ProposedAction => ({
+  id: p.proposal_id,
+  action: p.action,
+  title: p.title,
+  args: p.args,
+  dangerous: p.dangerous,
+  reason: p.reason,
+  proposal_id: p.proposal_id,
+});
+
 export async function command(text: string, signal?: AbortSignal): Promise<CommandResult> {
-  const r = await api.post<Partial<CommandResult> & { proposed?: ProposedAction[] }>('/ai/command', { text }, { signal, timeoutMs: 60000 });
-  return { reply: r.reply, actions: r.actions ?? r.proposed ?? [], ran: r.ran };
+  const r = await api.post<AiCommandResponse>('/ai/command', { text, execute: true }, { signal, timeoutMs: 60000 });
+  return {
+    reply: r.reply,
+    actions: (r.actions ?? []).filter((p) => p.status === 'proposed').map(fromProposal),
+    ran: (r.executed ?? []).map((p) => ({ id: p.proposal_id, ok: p.status === 'executed', title: p.title })),
+  };
+}
+
+/** Run a proposed action (via the proposal audit trail when there is one). */
+export async function runProposed(a: ProposedAction): Promise<unknown> {
+  if (a.proposal_id) {
+    const r = await api.post<Proposal>('/ai/actions/confirm', { proposal_id: a.proposal_id }, { timeoutMs: 30000 });
+    if (r && r.status === 'failed') throw new Error(r.error ?? `${a.title} failed`);
+    return r?.result;
+  }
+  return runAction(a.action, a.args ?? {}, { silent: true });
+}
+
+export async function briefing(): Promise<AiBriefing | null> {
+  return (await api.get<AiBriefingResponse>('/ai/briefing')).briefing;
+}
+
+export async function refreshBriefing(): Promise<AiBriefing | null> {
+  const r = await api.post<AiBriefingResponse | AiBriefing>('/ai/briefing/refresh', {}, { timeoutMs: 90000 });
+  return r && 'briefing' in r ? r.briefing : (r as AiBriefing);
 }
 
 export type { ActionSpec };

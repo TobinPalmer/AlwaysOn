@@ -22,7 +22,7 @@
   const DIGITS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 </script>
 
-<span class="roll num {cls}" aria-label={label ? `${label} ${text}` : text} role="text">
+<span class="roll num {cls}" aria-label={label ? `${label} ${text}` : text} role="img">
   {#each chars as ch (ch.key)}
     {#if ch.digit >= 0}
       <span class="col" aria-hidden="true">

@@ -275,6 +275,7 @@
           </div>
         {/if}
       </div>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="content" bind:this={scroller} ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchEnd}>
         {@render children()}
       </div>
@@ -322,7 +323,7 @@
     height: 200px;
     background: inherit;
   }
-  [data-theme='dark'] .panel {
+  :global([data-theme='dark']) .panel {
     background: var(--surface);
   }
   .grab-zone {

@@ -43,7 +43,7 @@
     transform: translateX(-100%);
     animation: ao-shimmer 1.6s var(--ease-in-out) infinite;
   }
-  [data-motion='reduce'] .sk::after {
+  :global([data-motion='reduce']) .sk::after {
     display: none;
   }
 </style>

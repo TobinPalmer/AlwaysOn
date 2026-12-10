@@ -76,7 +76,7 @@
     transform: translateX(calc(var(--i) * 100%));
     transition: transform var(--dur-spring-snappy) var(--spring-snappy);
   }
-  [data-theme='dark'] .thumb {
+  :global([data-theme='dark']) .thumb {
     background: oklch(0.42 0.008 var(--hue));
   }
   .seg :global(.opt) {
@@ -102,7 +102,7 @@
   .lbl.on {
     color: var(--label);
   }
-  .seg :global(.opt[data-pressed]) .lbl {
+  :global(.opt[data-pressed]) .lbl {
     opacity: 0.6;
   }
 </style>

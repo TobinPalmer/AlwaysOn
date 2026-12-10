@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+// Screenshot every key route on an iPhone 15 Pro viewport (393×852 @3x), dark + light, mock data.
+//
+//   pnpm shots                     build, then shoot all routes in both themes
+//   pnpm shots home control        only these routes (route paths, `/` allowed: settings/devices)
+//   pnpm shots --theme dark        one theme
+//   pnpm shots --no-build          reuse the existing dist/
+//   pnpm shots --dev               shoot the running dev server on :5173 instead of a preview
+//
+// Output: web/shots/<route with / → ->-<theme>.png  (git-ignored)
+import { spawn, execSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { findChromium } from './chromium.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const outDir = join(root, 'shots');
+
+const DEFAULT_ROUTES = [
+  'pair',
+  'home',
+  'control',
+  'more',
+  'settings',
+  'settings/devices',
+  'settings/agent',
+  'miner',
+  'system',
+];
+
+const argv = process.argv.slice(2);
+const flag = (n) => argv.includes(n);
+const opt = (n) => {
+  const i = argv.indexOf(n);
+  return i >= 0 ? argv[i + 1] : undefined;
+};
+const themeOpt = opt('--theme');
+const positional = argv.filter((a, i) => !a.startsWith('--') && argv[i - 1] !== '--theme');
+const routes = positional.length ? positional : DEFAULT_ROUTES;
+const themes = themeOpt ? [themeOpt] : ['dark', 'light'];
+const useDev = flag('--dev');
+const port = useDev ? 5173 : Number(opt('--port') ?? 4174);
+const base = `http://localhost:${port}`;
+
+async function waitFor(url, ms = 20000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+    } catch {
+      /* not up yet */
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Server at ${url} did not start`);
+}
+
+let server;
+if (!useDev) {
+  if (!flag('--no-build')) {
+    console.log('› vite build');
+    execSync('pnpm exec vite build --logLevel warn', { cwd: root, stdio: 'inherit' });
+  }
+  server = spawn('pnpm', ['exec', 'vite', 'preview', '--port', String(port), '--strictPort'], {
+    cwd: root,
+    stdio: 'ignore',
+    detached: process.platform !== 'win32',
+  });
+}
+const stop = () => {
+  if (!server) return;
+  try {
+    process.kill(-server.pid);
+  } catch {
+    server.kill();
+  }
+  server = undefined;
+};
+process.on('exit', stop);
+process.on('SIGINT', () => process.exit(130));
+
+try {
+  await waitFor(base + '/');
+  mkdirSync(outDir, { recursive: true });
+  const browser = await chromium.launch({ executablePath: findChromium() });
+  for (const theme of themes) {
+    for (const route of routes) {
+      const pair = route === 'pair';
+      const context = await browser.newContext({
+        viewport: { width: 393, height: 852 },
+        deviceScaleFactor: 3,
+        isMobile: true,
+        hasTouch: true,
+        colorScheme: theme,
+        reducedMotion: 'no-preference',
+        serviceWorkers: 'block',
+        userAgent:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      });
+      await context.addInitScript((appearance) => {
+        try {
+          const cur = JSON.parse(localStorage.getItem('ao.settings') || '{}');
+          localStorage.setItem('ao.settings', JSON.stringify({ ...cur, appearance }));
+        } catch {
+          /* ignore */
+        }
+      }, theme);
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+      const url = `${base}/?mock=1${pair ? '&unpaired=1' : ''}#/${route}`;
+      await page.goto(url, { waitUntil: 'networkidle' });
+      // let entrance springs, number rolls and sparklines settle
+      await page.waitForTimeout(1600);
+      const file = join(outDir, `${route.replace(/\//g, '-')}-${theme}.png`);
+      await page.screenshot({ path: file });
+      console.log(`✓ ${route.padEnd(18)} ${theme.padEnd(5)} → shots/${route.replace(/\//g, '-')}-${theme}.png`);
+      for (const e of errors) console.warn(`  ⚠ ${e}`);
+      await context.close();
+    }
+  }
+  await browser.close();
+} finally {
+  stop();
+}

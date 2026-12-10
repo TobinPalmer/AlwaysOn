@@ -156,6 +156,7 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="page {cls}"
   bind:this={scroller}
@@ -176,6 +177,7 @@
           </button>
         {/if}
       </div>
+      <!-- svelte-ignore a11y_hidden -->
       <h2 class="ntitle" class:show={!large || collapsed} aria-hidden={large ? 'true' : undefined}>{title}</h2>
       <div class="trail">
         {#if actions}{@render actions()}{/if}

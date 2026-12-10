@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const r = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 const AGENT = process.env.AO_AGENT ?? 'http://localhost:7777';
+const pkg = JSON.parse(readFileSync(r('./package.json'), 'utf8')) as { version: string };
 
 /**
  * Inline the entry stylesheet into index.html (critical CSS = all of the shell's CSS; it is small),
@@ -60,6 +61,7 @@ function serviceWorker(): Plugin {
 
 export default defineConfig({
   plugins: [svelte(), inlineEntryCss(), serviceWorker()],
+  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   resolve: {
     alias: {
       $lib: r('./src/lib'),

@@ -152,7 +152,7 @@ class Hub {
   }
 
   #persistSoon() {
-    if (this.#cacheTimer) return;
+    if (this.#cacheTimer || transport().kind === 'mock') return; // never mix simulated data into the real cache
     this.#cacheTimer = setTimeout(() => {
       this.#cacheTimer = undefined;
       try {
