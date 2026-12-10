@@ -1,6 +1,9 @@
 <!--
-  Miner settings: every `[miner]` option, applied immediately (coalesced PUT of the full config,
-  rolled back on error). Deep links: #/miner/config?section=rules|thermal|power|coins|…&coin=prl
+  Miner settings: every everyday `[miner]` option, applied immediately (shared coalesced PUT, rolled
+  back on error — see configStore). Crash recovery, start/stop actions, legacy import and BzMiner
+  plumbing live one level down on miner/advanced.
+  Deep links: #/miner/config?section=mining|rules|thermal|power|coins  ·  &coin=erg (highlights that
+  coin and opens its sheet)  ·  section=recovery|hooks|legacy|advanced → redirects to miner/advanced.
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -8,103 +11,107 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
   import { topic } from '$lib/core/live.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { duration, num } from '$lib/core/format';
+  import { duration } from '$lib/core/format';
+  import { nav } from '$lib/router/router.svelte';
   import type { PageProps } from '$lib/router/routes';
-  import type { MinerActionHook, MinerConfig, MinerConfigSaved, MinerLegacyImport, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
+  import type { MinerHistory, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
   import NumStep from './NumStep.svelte';
   import ThermalBar from './ThermalBar.svelte';
-  import { DAYS, daysText, hmText, coinColor } from './shared';
-  import { legacyResult, saveLegacyResult } from './prefs.svelte';
+  import PriceField from './PriceField.svelte';
+  import TouSheet from './TouSheet.svelte';
+  import AppPicker from './AppPicker.svelte';
+  import AppTile from './AppTile.svelte';
+  import { minerCfg, type MinerConfigX } from './configStore.svelte';
+  import { suggestWindow } from './ruleSuggest';
+  import { DAYS, daysText, hmText, coinColor, holdIcon, holdText, minToHm } from './shared';
 
   let { params }: PageProps = $props();
 
   const st = topic<MinerStatus>('miner');
-
-  let cfg = $state<MinerConfig | null>(null);
-  let saved: MinerConfig | null = null;
-  let err = $state<string | null>(null);
-  let saving = $state(false);
-  let justSaved = $state(false);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending = false;
-
-  async function load() {
-    err = null;
-    try {
-      const c = await api.get<MinerConfig>('/miner/config');
-      saved = structuredClone(c);
-      cfg = c;
-    } catch (e) {
-      err = (e as Error).message;
-    }
-  }
+  const cfg = $derived(minerCfg.cfg);
+  const save = (mut: (c: MinerConfigX) => void, delay = 0) => minerCfg.save(mut, delay);
   $effect(() => {
-    load();
+    minerCfg.load();
   });
 
-  /** Mutate the config now; persist after `delay` ms (coalesces stepper bursts / typing). */
-  function save(mut: (c: MinerConfig) => void, delay = 0) {
-    if (!cfg) return;
-    mut(cfg);
-    pending = true;
-    clearTimeout(timer);
-    timer = setTimeout(flush, delay);
-  }
-  async function flush() {
-    if (!cfg) return;
-    pending = false;
-    const body = $state.snapshot(cfg) as MinerConfig;
-    saving = true;
-    try {
-      const r = await api.put<MinerConfigSaved>('/miner/config', body);
-      saved = structuredClone(r.config);
-      if (!pending) cfg = r.config;
-      justSaved = true;
-      setTimeout(() => (justSaved = false), 1400);
-      if (r.restarted?.length) {
-        toast.show(`Restarted ${r.restarted.map((id) => coinName(id)).join(' and ')} with the new settings`, { icon: 'restart' });
-      }
-    } catch (e) {
-      if (saved) cfg = structuredClone(saved);
-      haptic('error');
-      toast.error(e);
-    } finally {
-      saving = false;
-    }
-  }
-
-  const coinName = (id: string) => st.value?.coins.find((c) => c.id === id)?.name ?? COIN_META[id]?.name ?? id.toUpperCase();
   const COIN_META: Record<string, { name: string; device: 'gpu' | 'cpu' }> = { prl: { name: 'Pearl', device: 'gpu' }, erg: { name: 'Ergo', device: 'gpu' }, xmr: { name: 'Monero', device: 'cpu' } };
+  const coinName = (id: string) => st.value?.coins.find((c) => c.id === id)?.name ?? COIN_META[id]?.name ?? id.toUpperCase();
   const deviceOf = (id: string) => st.value?.coins.find((c) => c.id === id)?.device ?? COIN_META[id]?.device ?? 'gpu';
   const hostOf = (pool: string) => pool.replace(/^stratum\+?\w*:\/\//, '');
 
   // ----- deep links
-  let didScroll = false;
+  const ADVANCED = ['recovery', 'restart', 'hooks', 'actions', 'notifications', 'legacy', 'advanced', 'engine'];
+  let didLink = false;
+  function flash(el: Element | null | undefined) {
+    if (!el) return;
+    el.classList.remove('flash');
+    void (el as HTMLElement).offsetWidth;
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 2000);
+  }
   $effect(() => {
     const sec = params.section;
-    if (!cfg || didScroll) return;
-    didScroll = true;
-    if (params.coin && cfg.coins[params.coin]) openCoin(params.coin);
-    if (!sec) return;
+    if (sec && ADVANCED.includes(sec)) {
+      nav.replace('miner/advanced', { section: sec });
+      return;
+    }
+    const c = cfg;
+    if (!c || didLink) return;
+    didLink = true;
+    const coin = params.coin && c.coins[params.coin] ? params.coin : null;
+    if (!sec && !coin) return;
     tick().then(() => {
-      const el = document.getElementById(`sec-${sec}`);
-      el?.scrollIntoView({ block: 'start', behavior: 'auto' });
-      el?.classList.add('flash');
-      setTimeout(() => el?.classList.remove('flash'), 1400);
+      const section = document.getElementById(`sec-${coin ? 'coins' : sec}`);
+      const row = coin ? document.querySelector(`[data-coin="${coin}"]`)?.closest('.lrow') : null;
+      (row ?? section)?.scrollIntoView({ block: row ? 'center' : 'start', behavior: 'auto' });
+      flash(section);
+      if (row) {
+        flash(row);
+        setTimeout(() => openCoin(coin!), 900);
+      }
     });
   });
+
+  // ----- live rules state + "mine anyway"
+  type Rules = MinerStatus['rules'] & { override_until_ms?: number | null };
+  const rules = $derived(st.value?.rules as Rules | undefined);
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 15_000);
+    return () => clearInterval(t);
+  });
+  const overrideUntil = $derived(rules?.override_until_ms && rules.override_until_ms > now ? rules.override_until_ms : null);
+  const clockOf = (ms: number) => {
+    const d = new Date(ms);
+    return hmText(minToHm(d.getHours() * 60 + d.getMinutes()));
+  };
+  let overriding = $state(false);
+  async function mineAnyway(minutes: number) {
+    overriding = true;
+    try {
+      await api.post('/miner/override', { minutes });
+      haptic(minutes ? 'success' : 'light');
+      now = Date.now();
+      if (minutes) toast.show(`Mining for the next hour — rules resume at ${clockOf(Date.now() + minutes * 60e3)}`, { icon: 'bolt' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      overriding = false;
+    }
+  }
 
   // ----- schedule windows
   let winOpen = $state(false);
@@ -135,9 +142,8 @@
     haptic('success');
     winOpen = false;
   }
-  function deleteWindow() {
-    if (winIdx == null || !cfg) return;
-    const i = winIdx;
+  function removeWindow(i: number) {
+    if (!cfg) return;
     const removed = $state.snapshot(cfg.rules.windows[i]) as MinerScheduleWindow;
     save((c) => c.rules.windows.splice(i, 1));
     winOpen = false;
@@ -145,24 +151,80 @@
   }
   const crossesMidnight = $derived(winDraft.end <= winDraft.start);
 
+  // ----- schedule suggestion from the last 30 days
+  const DISMISS_KEY = 'ao.miner.suggest.dismissed';
+  let hist = $state<MinerHistory | null>(null);
+  let dismissed = $state(typeof localStorage !== 'undefined' ? localStorage.getItem(DISMISS_KEY) : null);
+  $effect(() => {
+    api
+      .get<MinerHistory>('/miner/history', { query: { range: '30d' } })
+      .then((h) => (hist = h))
+      .catch(() => {});
+  });
+  const suggestion = $derived(hist && cfg ? suggestWindow(hist, cfg.rules.enabled ? cfg.rules.windows : []) : null);
+  const showSuggest = $derived(!!suggestion && dismissed !== `${suggestion.from}-${suggestion.to}`);
+  const spanText = (from: string, to: string) => `${hmText(from)}–${hmText(to)}`;
+  function applySuggestion() {
+    if (!cfg || !suggestion) return;
+    const prev = { enabled: cfg.rules.enabled, windows: $state.snapshot(cfg.rules.windows) as MinerScheduleWindow[] };
+    const s = suggestion;
+    haptic('success');
+    save((c) => {
+      c.rules.enabled = true;
+      c.rules.windows = structuredClone(s.windows);
+    });
+    toast.undo(`Mining now skips ${spanText(s.from, s.to)}`, () =>
+      save((c) => {
+        c.rules.enabled = prev.enabled;
+        c.rules.windows = prev.windows;
+      }),
+    );
+  }
+  function dismissSuggestion() {
+    if (!suggestion) return;
+    haptic('light');
+    dismissed = `${suggestion.from}-${suggestion.to}`;
+    localStorage.setItem(DISMISS_KEY, dismissed);
+  }
+
   // ----- pause-for apps
-  let appDraft = $state('');
-  function addApp() {
-    const v = appDraft.trim();
-    if (!v || !cfg) return;
-    const name = /\.\w+$/.test(v) ? v : `${v}.exe`;
-    if (cfg.rules.pause_processes.some((p) => p.toLowerCase() === name.toLowerCase())) {
-      toast.warning(`${name} is already on the list`);
-      return;
-    }
-    haptic('light');
-    save((c) => c.rules.pause_processes.push(name));
-    appDraft = '';
+  interface InstalledApp {
+    name: string;
+    exe: string;
+    source: string;
+    icon_url: string | null;
   }
-  function removeApp(p: string) {
-    haptic('light');
-    save((c) => (c.rules.pause_processes = c.rules.pause_processes.filter((x) => x !== p)));
+  let pickerOpen = $state(false);
+  let installed = $state<Record<string, InstalledApp>>({});
+  $effect(() => {
+    // names + icons for the list (backend gap: GET /apps/installed?kind=game)
+    api
+      .get<{ apps: InstalledApp[] }>('/apps/installed', { query: { kind: 'game' } })
+      .then((r) => (installed = Object.fromEntries(r.apps.map((a) => [a.exe.toLowerCase(), a]))))
+      .catch(() => {});
+  });
+  const SRC: Record<string, string> = { steam: 'Steam', xbox: 'Xbox', epic: 'Epic Games' };
+  const appOf = (exe: string) => installed[exe.toLowerCase()];
+  const appName = (exe: string) => appOf(exe)?.name ?? exe.replace(/\.exe$/i, '').replace(/^./, (ch) => ch.toUpperCase());
+  const appSub = (exe: string) => (appOf(exe) ? `${SRC[appOf(exe).source] ?? 'Game'} · ${exe}` : exe);
+  function setApp(exe: string, on: boolean) {
+    if (!cfg) return;
+    const lc = exe.toLowerCase();
+    const has = cfg.rules.pause_processes.some((p) => p.toLowerCase() === lc);
+    if (on && !has) save((c) => c.rules.pause_processes.push(exe));
+    if (!on && has) save((c) => (c.rules.pause_processes = c.rules.pause_processes.filter((p) => p.toLowerCase() !== lc)));
   }
+  function removeApp(exe: string) {
+    if (!cfg) return;
+    const i = cfg.rules.pause_processes.indexOf(exe);
+    haptic('light');
+    save((c) => c.rules.pause_processes.splice(i, 1));
+    toast.undo(`${appName(exe)} removed`, () => save((c) => c.rules.pause_processes.splice(Math.min(i, c.rules.pause_processes.length), 0, exe)));
+  }
+
+  // ----- power
+  let touOpen = $state(false);
+  const tou = $derived(cfg?.tou_rates ?? []);
 
   // ----- coin sheet
   let coinOpen = $state(false);
@@ -196,74 +258,16 @@
     save((c) => (c.coins[id][k] = v));
   }
   const masked = (w: string) => (w.length > 14 ? `${w.slice(0, 6)}••••••${w.slice(-6)}` : w ? '••••••' : '');
+  function setCoinEnabled(id: string, v: boolean) {
+    haptic('select');
+    save((c) => (c.coins[id].enabled = v));
+  }
 
   // ----- default coins
   let defOpen = $state(false);
   function toggleDefault(id: string) {
     haptic('select');
     save((c) => (c.default_coins = c.default_coins.includes(id) ? c.default_coins.filter((x) => x !== id) : [...c.default_coins, id]));
-  }
-
-  // ----- hooks
-  const HOOKS: { label: string; hook: MinerActionHook | null }[] = [
-    { label: 'Do Nothing', hook: null },
-    { label: 'Silent Mode', hook: { id: 'perf.set_mode', args: { mode: 'silent' } } },
-    { label: 'Balanced Mode', hook: { id: 'perf.set_mode', args: { mode: 'balanced' } } },
-    { label: 'Turbo Mode', hook: { id: 'perf.set_mode', args: { mode: 'turbo' } } },
-  ];
-  const hookKey = (h: MinerActionHook | null) => (h ? `${h.id}:${JSON.stringify(h.args)}` : 'none');
-  function hookLabel(h: MinerActionHook | null) {
-    if (!h) return 'Nothing';
-    return HOOKS.find((x) => hookKey(x.hook) === hookKey(h))?.label ?? h.id;
-  }
-  let hookOpen = $state<null | 'on_start_action' | 'on_stop_action'>(null);
-  let hookSheet = $state(false);
-  function pickHook(h: MinerActionHook | null) {
-    const k = hookOpen;
-    if (!k) return;
-    haptic('select');
-    save((c) => (c[k] = h ? structuredClone(h) : null));
-    hookSheet = false;
-  }
-
-  // ----- legacy
-  let legacy = $state(legacyResult());
-  let importing = $state(false);
-  async function reimport() {
-    importing = true;
-    try {
-      const r = await api.post<MinerLegacyImport>('/miner/import-legacy', { force: true });
-      if (!r.found) {
-        haptic('warning');
-        toast.warning('No legacy pearl setup found on this PC');
-        return;
-      }
-      saveLegacyResult(r);
-      legacy = legacyResult();
-      haptic('success');
-      toast.success(`Imported ${r.fields} setting${r.fields === 1 ? '' : 's'}${r.history_points ? ` and ${num(r.history_points)} history points` : ''}`);
-      await load();
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    } finally {
-      importing = false;
-    }
-  }
-
-  // ----- text fields (advanced)
-  let adv = $state({ bzminer_path: '', api_host: '' });
-  $effect(() => {
-    if (cfg && !pending) adv = { bzminer_path: cfg.bzminer_path, api_host: cfg.api_host };
-  });
-  function commitAdv(k: 'bzminer_path' | 'api_host') {
-    if (!cfg) return;
-    const v = adv[k].trim();
-    if (!v) {
-      adv[k] = cfg[k];
-      return;
-    }
-    if (v !== cfg[k]) save((c) => (c[k] = v));
   }
 
   const g = $derived(st.value?.gpu);
@@ -275,107 +279,147 @@
 <Page title="Miner Settings" large={false}>
   {#snippet actions()}
     <span class="saving" aria-live="polite">
-      {#if saving}<Spinner size={16} />{:else if justSaved}<span class="ok"><Icon name="check" size={16} stroke={2.6} /> Saved</span>{/if}
+      {#if minerCfg.saving}<Spinner size={16} />{:else if minerCfg.justSaved}<span class="ok"><Icon name="check" size={16} stroke={2.6} /> Saved</span>{/if}
     </span>
   {/snippet}
 
   {#if unsupported}
     <EmptyState icon="miner" title="No Miner on This PC" body="The agent on this PC doesn't include the miner module." />
-  {:else if err && !cfg}
-    <EmptyState icon="warning" tone="bad" title="Couldn't Load Settings" body={err}>
-      {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try Again</Button>{/snippet}
+  {:else if minerCfg.err && !cfg}
+    <EmptyState icon="warning" tone="bad" title="Couldn't Load Settings" body={minerCfg.err}>
+      {#snippet action()}<Button variant="tinted" icon="refresh" onclick={() => minerCfg.load()}>Try Again</Button>{/snippet}
     </EmptyState>
   {:else if !cfg}
     <div class="stack">
-      <Skeleton h="150px" r="var(--r-card)" />
-      <Skeleton h="260px" r="var(--r-card)" />
       <Skeleton h="200px" r="var(--r-card)" />
+      <Skeleton h="260px" r="var(--r-card)" delay={80} />
+      <Skeleton h="200px" r="var(--r-card)" delay={160} />
     </div>
   {:else}
     <div class="stack">
       <!-- ============================================================ mining -->
       <section id="sec-mining">
-        <ListGroup header="Mining" footer="The miner starts with your default coins when the PC boots, and picks up where it left off after the agent restarts.">
+        <ListGroup header="Mining" footer="Start Automatically mines your default coins whenever AlwaysOn starts with the PC. Resume After Restart picks up where it left off after an update or crash.">
           <ListRow title="Miner Enabled" icon="miner" iconTint="warn" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.enabled} label="Miner enabled" onchange={(v) => save((c) => (c.enabled = v))} />{/snippet}
           </ListRow>
-          <ListRow title="Start Automatically" subtitle="When the PC starts" icon="power" iconTint="good" chevron={false} disabled={!cfg.enabled}>
-            {#snippet accessory()}<Switch checked={cfg!.auto_start} disabled={!cfg!.enabled} label="Start automatically" onchange={(v) => save((c) => (c.auto_start = v))} />{/snippet}
+          <ListRow title="Start Automatically" subtitle="Resume mining when AlwaysOn starts" icon="power" iconTint="good" chevron={false} disabled={!cfg.enabled}>
+            {#snippet accessory()}<Switch checked={cfg!.auto_start} disabled={!cfg!.enabled} label="Start Automatically" onchange={(v) => save((c) => (c.auto_start = v))} />{/snippet}
           </ListRow>
           <ListRow title="Resume After Restart" subtitle="If it was mining before" icon="restart" iconTint="cool" chevron={false} disabled={!cfg.enabled}>
             {#snippet accessory()}<Switch checked={cfg!.resume_after_restart} disabled={!cfg!.enabled} label="Resume after restart" onchange={(v) => save((c) => (c.resume_after_restart = v))} />{/snippet}
           </ListRow>
-          <ListRow title="Default Coins" value={cfg.default_coins.length ? cfg.default_coins.map((id) => coinName(id)).join(', ') : 'None'} icon="coin" iconTint="warn" onclick={() => (defOpen = true)} />
+          <ListRow title="Default Coins" value={cfg.default_coins.length ? cfg.default_coins.map((id) => coinName(id)).join(', ') : 'None'} icon="coin" iconTint="warn" chevron onclick={() => (defOpen = true)} />
         </ListGroup>
       </section>
 
       <!-- ============================================================ rules -->
       <section id="sec-rules">
-        <ListGroup header="When to Mine" footer={cfg.rules.enabled ? 'Mining pauses on its own when any rule says no, and resumes after the delay once they all say yes. Idle detection works on Windows.' : 'Turn on to mine only on a schedule, when idle, on AC power or when no game is running.'}>
+        <ListGroup header="When to Mine" footer={cfg.rules.enabled ? 'Mining pauses on its own when any rule says no, and resumes after the delay once they all say yes.' : 'Turn on to mine only on a schedule, when idle, on AC power or when no game is running.'}>
           <ListRow title="Use Rules" icon="calendar" iconTint="bad" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.enabled} label="Use rules" onchange={(v) => save((c) => (c.rules.enabled = v))} />{/snippet}
           </ListRow>
           {#if cfg.rules.enabled}
+            {#if overrideUntil}
+              <ListRow title="Mining Anyway" subtitle={`Rules resume at ${clockOf(overrideUntil)}`} icon="bolt" iconTint="warn" chevron={false}>
+                {#snippet accessory()}<Button size="sm" variant="gray" loading={overriding} onclick={() => mineAnyway(0)}>End</Button>{/snippet}
+              </ListRow>
+            {:else if rules && !rules.allowed}
+              <ListRow title={holdText(rules.hold_reason)} subtitle="Your rules are holding the miner" icon={holdIcon(rules.hold_reason)} iconTint="neutral" chevron={false}>
+                {#snippet accessory()}<Button size="sm" variant="tinted" loading={overriding} onclick={() => mineAnyway(60)}>Mine 1 h</Button>{/snippet}
+              </ListRow>
+            {:else if rules}
+              <ListRow title="Mining Allowed Now" subtitle="Every rule says yes" icon="check-circle" iconTint="good" chevron={false} />
+            {/if}
             {#each cfg.rules.windows as w, i (i)}
-              <ListRow title={`${hmText(w.start)} – ${hmText(w.end)}`} subtitle={daysText(w.days)} icon="clock" iconTint="none" onclick={() => editWindow(i)} />
+              <ContextMenu
+                items={[
+                  { label: 'Edit', icon: 'edit', run: () => editWindow(i) },
+                  { label: 'Delete', icon: 'trash', destructive: true, run: () => removeWindow(i) },
+                ]}
+              >
+                <ListRow title={`${hmText(w.start)} – ${hmText(w.end)}`} subtitle={daysText(w.days)} icon="clock" iconTint="cool" chevron onclick={() => editWindow(i)} />
+              </ContextMenu>
             {/each}
-            <ListRow title={cfg.rules.windows.length ? 'Add Time Window' : 'Any Time — Add a Schedule'} icon="plus" iconTint="none" chevron={false} onclick={() => editWindow(null)} />
+            <ListRow title={cfg.rules.windows.length ? 'Add Time Window' : 'Any Time — Add a Schedule'} icon="plus" iconTint="good" chevron={false} onclick={() => editWindow(null)} />
           {/if}
         </ListGroup>
       </section>
 
+      {#if showSuggest && suggestion}
+        <div class="suggest" role="note">
+          <span class="sicon"><Icon name="sparkle" size={18} stroke={2} /></span>
+          <div class="stext">
+            <p class="stitle">Mining keeps stopping {spanText(suggestion.from, suggestion.to)}</p>
+            <p class="sbody">On {suggestion.days} of the last {suggestion.total} days — probably while you game. Leave that time out of the schedule so it stops getting in your way?</p>
+            <div class="sacts">
+              <Button size="sm" variant="filled" icon="plus" onclick={applySuggestion}>Skip {spanText(suggestion.from, suggestion.to)}</Button>
+              <Button size="sm" variant="plain" onclick={dismissSuggestion}>Not Now</Button>
+            </div>
+          </div>
+        </div>
+      {/if}
+
       {#if cfg.rules.enabled}
         <ListGroup>
-          <ListRow title="Only When Idle" subtitle={cfg.rules.require_idle ? `After ${cfg.rules.idle_minutes} min without input` : 'Mine even while you use the PC'} icon="moon" iconTint="cool" chevron={false}>
+          <ListRow title="Only When Idle" subtitle="Pause while you're using the PC" icon="moon" iconTint="cool" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.require_idle} label="Only when idle" onchange={(v) => save((c) => (c.rules.require_idle = v))} />{/snippet}
           </ListRow>
           {#if cfg.rules.require_idle}
-            <ListRow title="Idle For" chevron={false}>
+            <ListRow title="Idle For" subtitle="No mouse or keyboard input" icon="clock" iconTint="neutral" chevron={false}>
               {#snippet accessory()}<NumStep label="Idle minutes" value={cfg!.rules.idle_minutes} min={1} max={120} format={(v) => `${v} min`} onchange={(v) => save((c) => (c.rules.idle_minutes = v), 600)} />{/snippet}
             </ListRow>
           {/if}
           <ListRow title="Plugged In Only" subtitle="Pause on battery" icon="battery-charging" iconTint="good" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.require_ac_power} label="Plugged in only" onchange={(v) => save((c) => (c.rules.require_ac_power = v))} />{/snippet}
           </ListRow>
-          <ListRow title="Pause When GPU Busy" subtitle={cfg.rules.gpu_busy_pct ? 'Other apps using the GPU above this' : 'Off'} icon="gpu" iconTint="accent" chevron={false}>
+          <ListRow title="Pause When GPU Busy" subtitle={cfg.rules.gpu_busy_pct ? 'Other apps above this load' : 'Off'} icon="gpu" iconTint="accent" chevron={false}>
             {#snippet accessory()}<NumStep label="GPU busy threshold" value={cfg!.rules.gpu_busy_pct} min={0} max={95} step={5} format={(v) => (v ? `${v}%` : 'Off')} onchange={(v) => save((c) => (c.rules.gpu_busy_pct = v), 600)} />{/snippet}
           </ListRow>
-          <ListRow title="Resume Delay" icon="history" iconTint="neutral" chevron={false}>
+          <ListRow title="Resume Delay" subtitle="After every rule says yes" icon="history" iconTint="neutral" chevron={false}>
             {#snippet accessory()}<NumStep label="Resume delay" value={cfg!.rules.resume_delay_seconds} min={0} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.rules.resume_delay_seconds = v), 600)} />{/snippet}
           </ListRow>
         </ListGroup>
 
-        <ListGroup header="Pause for These Apps" footer="Mining stops while any of these are running — games, video editors, anything that needs the GPU.">
-          <div class="apps">
+        <section id="sec-apps">
+          <ListGroup header="Pause for These Apps" footer="Mining stops while any of these run — games, video editors, anything that needs the GPU. Long-press to remove.">
             {#each cfg.rules.pause_processes as p (p)}
-              <span class="app">
-                <span class="mono">{p}</span>
-                <button class="x" aria-label="Remove {p}" onclick={() => removeApp(p)}><Icon name="close" size={12} stroke={2.6} /></button>
-              </span>
+              <ContextMenu items={[{ label: 'Remove', icon: 'trash', destructive: true, run: () => removeApp(p) }]}>
+                <ListRow title={appName(p)} subtitle={appSub(p)} chevron={false}>
+                  {#snippet leading()}<AppTile name={p} src={appOf(p)?.icon_url} size={30} />{/snippet}
+                  {#snippet accessory()}
+                    <button class="rm press" aria-label="Remove {appName(p)}" onclick={() => removeApp(p)}><span><Icon name="close" size={12} stroke={2.8} /></span></button>
+                  {/snippet}
+                </ListRow>
+              </ContextMenu>
             {/each}
-            <form
-              class="addapp"
-              onsubmit={(e) => {
-                e.preventDefault();
-                addApp();
-              }}
-            >
-              <input bind:value={appDraft} placeholder="Add app, e.g. eldenring.exe" aria-label="App to pause for" autocapitalize="off" autocomplete="off" spellcheck="false" />
-              <Button size="sm" variant="tinted" icon="plus" label="Add app" disabled={!appDraft.trim()} onclick={addApp} />
-            </form>
-          </div>
-        </ListGroup>
+            <ListRow title={cfg.rules.pause_processes.length ? 'Add Apps…' : 'Choose Apps…'} subtitle="Running apps, installed games or any .exe" icon="plus" iconTint="good" chevron onclick={() => (pickerOpen = true)} />
+          </ListGroup>
+        </section>
       {/if}
 
       <!-- ============================================================ thermal -->
       <section id="sec-thermal">
-        <ListGroup header="Thermal Guard" footer={`Above "ease off" for ${cfg.thermal.sustain_seconds}s the guard duty-cycles mining; at "stop" it pauses for ${secs(cfg.thermal.cooldown_seconds)} and resumes once ${cfg.thermal.resume_margin_c}° cooler.`}>
+        <ListGroup header="Thermal Guard" footer={`Above "ease off" for ${cfg.thermal.sustain_seconds}s the guard duty-cycles mining; at "stop" it pauses for ${secs(cfg.thermal.cooldown_seconds)} and resumes once ${cfg.thermal.resume_margin_c}° cooler. Drag the marks on the bar or use the steppers.`}>
           <ListRow title="Thermal Guard" icon="shield" iconTint="good" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.thermal.enabled} label="Thermal guard" onchange={(v) => save((c) => (c.thermal.enabled = v))} />{/snippet}
           </ListRow>
           {#if cfg.thermal.enabled}
             <div class="preview">
-              <ThermalBar label="GPU now" icon="gpu" value={g?.temp_c} warnAt={cfg.thermal.gpu_reduce_c} badAt={cfg.thermal.gpu_stop_c} max={100} detail={g?.hotspot_c != null ? `Hotspot ${Math.round(g.hotspot_c)}°` : undefined} />
+              <ThermalBar
+                label="GPU now"
+                icon="gpu"
+                value={g?.temp_c}
+                warnAt={cfg.thermal.gpu_reduce_c}
+                badAt={cfg.thermal.gpu_stop_c}
+                max={100}
+                detail={g?.hotspot_c != null ? `Hotspot ${Math.round(g.hotspot_c)}°` : undefined}
+                onlimits={(w, b) =>
+                  save((c) => {
+                    c.thermal.gpu_reduce_c = w;
+                    c.thermal.gpu_stop_c = b;
+                  })}
+              />
             </div>
             <ListRow title="GPU Eases Off At" icon="thermometer" iconTint="warn" chevron={false}>
               {#snippet accessory()}<NumStep label="GPU ease off temperature" value={cfg!.thermal.gpu_reduce_c} min={60} max={cfg!.thermal.gpu_stop_c - 1} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_reduce_c = v), 700)} />{/snippet}
@@ -389,13 +433,13 @@
             <ListRow title="CPU Stops At" icon="cpu" iconTint="bad" chevron={false}>
               {#snippet accessory()}<NumStep label="CPU stop temperature" value={cfg!.thermal.cpu_stop_c} min={cfg!.thermal.cpu_reduce_c + 1} max={100} format={deg} onchange={(v) => save((c) => (c.thermal.cpu_stop_c = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="Sustained For" chevron={false}>
+            <ListRow title="Sustained For" icon="clock" iconTint="neutral" chevron={false}>
               {#snippet accessory()}<NumStep label="Sustain seconds" value={cfg!.thermal.sustain_seconds} min={5} max={120} step={5} format={secs} onchange={(v) => save((c) => (c.thermal.sustain_seconds = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="Cool-Down" chevron={false}>
+            <ListRow title="Cool-Down" icon="fan" iconTint="cool" chevron={false}>
               {#snippet accessory()}<NumStep label="Cooldown seconds" value={cfg!.thermal.cooldown_seconds} min={15} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.thermal.cooldown_seconds = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="Resume When Cooler By" chevron={false}>
+            <ListRow title="Resume When Cooler By" icon="thermometer" iconTint="good" chevron={false}>
               {#snippet accessory()}<NumStep label="Resume margin" value={cfg!.thermal.resume_margin_c} min={2} max={20} format={deg} onchange={(v) => save((c) => (c.thermal.resume_margin_c = v), 700)} />{/snippet}
             </ListRow>
           {/if}
@@ -405,9 +449,10 @@
       <!-- ============================================================ power -->
       <section id="sec-power">
         <ListGroup header="Power & Cost" footer="Used for the after-electricity numbers. Extra watts covers the rest of the system kept awake by mining (screen off, fans, chipset).">
-          <ListRow title="Electricity Price" icon="dollar" iconTint="good" chevron={false}>
-            {#snippet accessory()}<NumStep label="Electricity price per kWh" value={cfg!.electricity_usd_per_kwh} min={0} max={1} step={0.01} format={(v) => `$${v.toFixed(2)}`} onchange={(v) => save((c) => (c.electricity_usd_per_kwh = v), 700)} />{/snippet}
+          <ListRow title={tou.length ? 'Standard Rate' : 'Electricity Price'} subtitle={tou.length ? 'Outside time-of-use windows' : undefined} icon="dollar" iconTint="good" chevron={false}>
+            {#snippet accessory()}<PriceField value={cfg!.electricity_usd_per_kwh} label="Electricity price" onchange={(v) => save((c) => (c.electricity_usd_per_kwh = v))} />{/snippet}
           </ListRow>
+          <ListRow title="Time-of-Use Rates" subtitle={tou.length ? undefined : 'Peak and off-peak prices'} value={tou.length ? `${tou.length} ${tou.length === 1 ? 'rate' : 'rates'}` : 'Off'} icon="clock" iconTint="cool" chevron onclick={() => (touOpen = true)} />
           <ListRow title="Extra Watts" icon="bolt" iconTint="warn" chevron={false}>
             {#snippet accessory()}<NumStep label="Extra watts" value={cfg!.extra_watts} min={0} max={200} step={5} format={(v) => `${v} W`} onchange={(v) => save((c) => (c.extra_watts = v), 700)} />{/snippet}
           </ListRow>
@@ -418,99 +463,33 @@
       <section id="sec-coins">
         <ListGroup header="Coins" footer="Pool, wallet and tuning per coin. Changing these restarts that coin if it's mining.">
           {#each Object.entries(cfg.coins) as [id, c] (id)}
-            <ListRow
+            <ContextMenu
               title={coinName(id)}
-              subtitle={`${hostOf(c.pool)} · ${deviceOf(id).toUpperCase()}`}
-              value={!c.wallet ? 'No Wallet' : c.enabled ? 'On' : 'Off'}
-              icon="coin"
-              iconTint={id === 'prl' ? 'warn' : id === 'erg' ? 'good' : 'cool'}
-              onclick={() => openCoin(id)}
-            />
+              items={[
+                { label: 'Edit…', icon: 'edit', run: () => openCoin(id) },
+                { label: c.enabled ? 'Turn Off' : 'Turn On', icon: c.enabled ? 'pause' : 'play', disabled: !c.wallet, run: () => setCoinEnabled(id, !c.enabled) },
+              ]}
+            >
+              <ListRow
+                title={coinName(id)}
+                subtitle={`${hostOf(c.pool)} · ${deviceOf(id).toUpperCase()}`}
+                value={!c.wallet ? 'No Wallet' : c.enabled ? 'On' : 'Off'}
+                icon="coin"
+                iconTint={id === 'prl' ? 'warn' : id === 'erg' ? 'good' : 'cool'}
+                chevron
+                onclick={() => openCoin(id)}
+              >
+                <span hidden data-coin={id}></span>
+              </ListRow>
+            </ContextMenu>
           {/each}
         </ListGroup>
       </section>
 
-      <!-- ============================================================ recovery -->
-      <section id="sec-recovery">
-        <ListGroup header="Crash Recovery" footer={`After a crash the miner retries with growing waits (${secs(cfg.restart.base_seconds)} → ${secs(cfg.restart.max_seconds)}) and gives up after ${cfg.restart.limit} tries. ${secs(cfg.restart.healthy_reset_seconds)} of healthy mining resets the count.`}>
-          <ListRow title="Restart Attempts" icon="restart" iconTint="accent" chevron={false}>
-            {#snippet accessory()}<NumStep label="Restart attempts" value={cfg!.restart.limit} min={0} max={20} format={(v) => (v ? String(v) : 'Never')} onchange={(v) => save((c) => (c.restart.limit = v), 600)} />{/snippet}
-          </ListRow>
-          <ListRow title="First Wait" chevron={false}>
-            {#snippet accessory()}<NumStep label="First retry wait" value={cfg!.restart.base_seconds} min={5} max={120} step={5} format={secs} onchange={(v) => save((c) => (c.restart.base_seconds = v), 600)} />{/snippet}
-          </ListRow>
-          <ListRow title="Longest Wait" chevron={false}>
-            {#snippet accessory()}<NumStep label="Longest retry wait" value={cfg!.restart.max_seconds} min={60} max={3600} step={60} format={secs} onchange={(v) => save((c) => (c.restart.max_seconds = v), 600)} />{/snippet}
-          </ListRow>
-          <ListRow title="Pool Silence Restart" subtitle="No pool contact for this long" chevron={false}>
-            {#snippet accessory()}<NumStep label="Disconnect restart" value={cfg!.restart.disconnect_seconds} min={30} max={900} step={30} format={secs} onchange={(v) => save((c) => (c.restart.disconnect_seconds = v), 600)} />{/snippet}
-          </ListRow>
-          <ListRow title="Healthy Reset" chevron={false}>
-            {#snippet accessory()}<NumStep label="Healthy reset" value={cfg!.restart.healthy_reset_seconds} min={60} max={3600} step={60} format={secs} onchange={(v) => save((c) => (c.restart.healthy_reset_seconds = v), 600)} />{/snippet}
-          </ListRow>
-        </ListGroup>
-      </section>
-
-      <!-- ============================================================ hooks -->
-      <section id="sec-hooks">
-        <ListGroup header="Automation" footer="Run an action whenever mining starts or stops — for example switch to Silent mode so the fans calm down when you're done.">
-          <ListRow
-            title="When Mining Starts"
-            value={hookLabel(cfg.on_start_action)}
-            icon="play"
-            iconTint="good"
-            onclick={() => {
-              hookOpen = 'on_start_action';
-              hookSheet = true;
-            }}
-          />
-          <ListRow
-            title="When Mining Stops"
-            value={hookLabel(cfg.on_stop_action)}
-            icon="pause"
-            iconTint="neutral"
-            onclick={() => {
-              hookOpen = 'on_stop_action';
-              hookSheet = true;
-            }}
-          />
-          <ListRow title="Desktop Notifications" subtitle="Thermal stops, crashes, payouts" icon="bell" iconTint="bad" chevron={false}>
-            {#snippet accessory()}<Switch checked={cfg!.notify_desktop} label="Desktop notifications" onchange={(v) => save((c) => (c.notify_desktop = v))} />{/snippet}
-          </ListRow>
-        </ListGroup>
-      </section>
-
-      <!-- ============================================================ legacy -->
-      <section id="sec-legacy">
-        <ListGroup header="Legacy Pearl Setup" footer={legacy ? `Last import: ${legacy.fields} settings${legacy.mining_seconds ? `, ${duration(legacy.mining_seconds, 2)} of mining time` : ''}${legacy.history_points ? `, ${num(legacy.history_points)} history points` : ''}.` : 'Wallets, pool, mining time and history from the old pearl scripts.'}>
-          <ListRow title="Folder" value={cfg.legacy.dir || 'Not found'} mono icon="folder" iconTint="neutral" chevron={false} />
-          <ListRow title="Status" value={cfg.legacy.imported ? 'Imported' : 'Not imported'} icon={cfg.legacy.imported ? 'check-circle' : 'info'} iconTint={cfg.legacy.imported ? 'good' : 'neutral'} chevron={false} />
-          <div class="holdrow">
-            <HoldButton label={cfg.legacy.imported ? 'Hold to Re-import' : 'Hold to Import'} holdingLabel="Keep holding…" icon="download" tone="warn" full busy={importing} onconfirm={reimport} />
-            <span>Re-importing overwrites coin settings with the legacy values.</span>
-          </div>
-        </ListGroup>
-      </section>
-
       <!-- ============================================================ advanced -->
-      <section id="sec-advanced">
-        <ListGroup header="Advanced">
-          <label class="frow">
-            <span>BzMiner Path</span>
-            <input class="mono" bind:value={adv.bzminer_path} onblur={() => commitAdv('bzminer_path')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} autocapitalize="off" autocomplete="off" spellcheck="false" />
-          </label>
-          <label class="frow">
-            <span>API Host</span>
-            <input class="mono" bind:value={adv.api_host} onblur={() => commitAdv('api_host')} onkeydown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()} autocapitalize="off" autocomplete="off" spellcheck="false" />
-          </label>
-          <ListRow title="Pool Refresh" chevron={false}>
-            {#snippet accessory()}<NumStep label="Pool refresh" value={cfg!.pool_refresh_seconds} min={30} max={1800} step={30} format={secs} onchange={(v) => save((c) => (c.pool_refresh_seconds = v), 600)} />{/snippet}
-          </ListRow>
-          <ListRow title="Price Refresh" chevron={false}>
-            {#snippet accessory()}<NumStep label="Price refresh" value={cfg!.market_refresh_seconds} min={60} max={3600} step={60} format={secs} onchange={(v) => save((c) => (c.market_refresh_seconds = v), 600)} />{/snippet}
-          </ListRow>
-        </ListGroup>
-      </section>
+      <ListGroup>
+        <ListRow title="Advanced" subtitle="Crash recovery, start & stop actions, legacy import" icon="sliders" iconTint="neutral" to="miner/advanced" />
+      </ListGroup>
     </div>
   {/if}
 </Page>
@@ -540,7 +519,7 @@
     <p class="hint">{daysText(winDraft.days)}</p>
     <div class="sheetacts">
       <Button variant="filled" size="lg" full onclick={commitWindow}>{winIdx == null ? 'Add Window' : 'Save'}</Button>
-      {#if winIdx != null}<Button variant="plain" full onclick={deleteWindow}><span class="del">Delete Window</span></Button>{/if}
+      {#if winIdx != null}<Button variant="plain" full onclick={() => removeWindow(winIdx!)}><span class="del">Delete Window</span></Button>{/if}
     </div>
   </div>
 </Sheet>
@@ -549,9 +528,9 @@
 <Sheet bind:open={coinOpen} title={coinName(coinId)} subtitle={cc ? hostOf(cc.pool) : undefined} detents={['large']}>
   {#if cc && cfg}
     <div class="sheet" style="--cc:{coinColor(coinId)}">
-      <ListGroup>
+      <ListGroup footer={cc.wallet ? undefined : 'Add a wallet address below to mine this coin.'}>
         <ListRow title="Enabled" chevron={false}>
-          {#snippet accessory()}<Switch checked={cc.enabled} label="Coin enabled" onchange={(v) => save((c) => (c.coins[coinId].enabled = v))} />{/snippet}
+          {#snippet accessory()}<Switch checked={cc.enabled} disabled={!cc.wallet && !cc.enabled} label="Coin enabled" onchange={(v) => setCoinEnabled(coinId, v)} />{/snippet}
         </ListRow>
       </ListGroup>
       <ListGroup header="Account" footer="Wallet addresses stay on your PC and are redacted from logs.">
@@ -586,8 +565,8 @@
             {#snippet accessory()}<NumStep label="Reserve threads" value={cc.cpu_reserve_threads} min={0} max={32} format={(v) => `${v} thr`} onchange={(v) => save((c) => (c.coins[coinId].cpu_reserve_threads = v), 800)} />{/snippet}
           </ListRow>
         {/if}
-        <ListRow title="API Port" value={String(cc.api_port)} chevron={false} />
-        {#if cc.extra_args.length}<ListRow title="Extra Arguments" value={cc.extra_args.join(' ')} mono chevron={false} />{/if}
+        <ListRow title="API Port" value={String(cc.api_port)} icon="network" iconTint="neutral" chevron={false} />
+        {#if cc.extra_args.length}<ListRow title="Extra Arguments" value={cc.extra_args.join(' ')} mono icon="terminal" iconTint="neutral" chevron={false} />{/if}
       </ListGroup>
     </div>
   {/if}
@@ -606,21 +585,10 @@
   {/if}
 </Sheet>
 
-<!-- hooks -->
-<Sheet bind:open={hookSheet} title={hookOpen === 'on_start_action' ? 'When Mining Starts' : 'When Mining Stops'}>
-  {#if cfg && hookOpen}
-    <div class="sheet">
-      <ListGroup>
-        {#each HOOKS as h (h.label)}
-          <ListRow title={h.label} checked={hookKey(cfg[hookOpen]) === hookKey(h.hook)} haptic={false} onclick={() => pickHook(h.hook)} />
-        {/each}
-        {#if cfg[hookOpen] && !HOOKS.some((h) => hookKey(h.hook) === hookKey(cfg![hookOpen!]))}
-          <ListRow title={cfg[hookOpen]!.id} subtitle="Set in config.toml" checked chevron={false} />
-        {/if}
-      </ListGroup>
-    </div>
-  {/if}
-</Sheet>
+{#if cfg}
+  <AppPicker bind:open={pickerOpen} selected={cfg.rules.pause_processes} ontoggle={setApp} />
+  <TouSheet bind:open={touOpen} rates={tou} standard={cfg.electricity_usd_per_kwh} onchange={(r) => save((c) => (c.tou_rates = r), 400)} />
+{/if}
 
 <style>
   .stack {
@@ -630,20 +598,50 @@
     padding-bottom: var(--sp-6);
   }
   section {
+    position: relative;
     scroll-margin-top: calc(var(--safe-top) + var(--nav-h) + 8px);
-    border-radius: var(--r-card);
   }
-  section:global(.flash) :global(.group),
-  section:global(.flash) {
-    animation: flash 1.4s var(--ease-out);
+  /* deep-link highlight: a ring around the section + a tint over the linked row (opacity only) */
+  section::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+    border-radius: calc(var(--r-card) + 4px);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    opacity: 0;
+    pointer-events: none;
   }
-  @keyframes flash {
-    0%,
-    40% {
-      box-shadow: 0 0 0 3px var(--accent-soft);
+  section:global(.flash)::after {
+    animation: ring 1.8s var(--ease-out);
+  }
+  .stack :global(.lrow.flash) {
+    position: relative;
+  }
+  .stack :global(.lrow.flash)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--accent-soft);
+    pointer-events: none;
+    animation: ring 2s var(--ease-out) forwards;
+  }
+  @keyframes ring {
+    0% {
+      opacity: 0;
+    }
+    15%,
+    55% {
+      opacity: 1;
     }
     100% {
-      box-shadow: 0 0 0 3px transparent;
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    section:global(.flash)::after,
+    .stack :global(.lrow.flash)::after {
+      animation-duration: 2.4s;
+      animation-timing-function: steps(1, end);
     }
   }
   .saving {
@@ -667,41 +665,75 @@
     padding: var(--sp-3) var(--card-pad) var(--sp-2);
     border-bottom: 0.5px solid var(--separator);
   }
-  .apps {
+
+  /* schedule suggestion */
+  .suggest {
+    display: flex;
+    gap: var(--sp-3);
+    padding: var(--sp-4) var(--card-pad);
+    border-radius: var(--r-card);
+    background: var(--surface);
+    animation: ao-fade-in 0.3s var(--ease-out);
+  }
+  .sicon {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .stext {
+    flex: 1;
+    min-width: 0;
+  }
+  .stitle {
+    margin: 4px 0 2px;
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .sbody {
+    margin: 0;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.35;
+  }
+  .sacts {
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-2);
-    padding: var(--sp-3) var(--card-pad);
+    margin-top: var(--sp-3);
   }
-  .app {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 32px;
-    padding: 0 4px 0 12px;
-    border-radius: var(--r-pill);
-    background: var(--fill-2);
-    color: var(--label);
-    font-size: var(--fs-footnote);
-  }
-  .x {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
+
+  /* pause-for apps: 44 px remove target around a small filled circle */
+  .rm {
+    width: 44px;
+    height: 44px;
+    margin: -6px -10px -6px 0;
     border: 0;
+    padding: 0;
+    background: none;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    color: var(--label-2);
+  }
+  .rm span {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
     display: grid;
     place-items: center;
     background: var(--fill);
-    color: var(--label-2);
-    cursor: pointer;
   }
-  .addapp {
-    display: flex;
-    gap: var(--sp-2);
-    width: 100%;
-    margin-top: var(--sp-1);
+  .rm:hover span {
+    background: var(--fill-1, var(--fill));
+    color: var(--label);
   }
-  .addapp input,
+
   .frow input {
     flex: 1;
     min-width: 0;
@@ -713,7 +745,6 @@
     color: var(--label);
     font-size: var(--fs-subhead);
   }
-  .addapp input:focus,
   .frow input:focus {
     outline: 2px solid var(--accent-soft);
   }
@@ -748,17 +779,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .holdrow {
-    padding: var(--sp-3) var(--card-pad) var(--sp-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-  }
-  .holdrow > span {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    text-align: center;
   }
 
   .sheet {

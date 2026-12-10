@@ -99,6 +99,7 @@
     opacity: 0.45;
   }
   .b {
+    position: relative;
     width: 40px;
     height: 34px;
     display: grid;
@@ -114,6 +115,12 @@
   }
   .b:active:not(:disabled) {
     transform: scale(0.88);
+  }
+  /* 44 pt hit target without making the pill taller */
+  .b::before {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
   }
   .b:disabled {
     color: var(--label-4);

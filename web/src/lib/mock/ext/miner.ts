@@ -7,8 +7,10 @@
 //   starting | external | failed | cooling | retrying | held | stopped | nowallet
 
 import type { MockAction, MockRaw, MockRoute, Body } from '../ext';
-import { fail, publish, sseText } from '../ext';
+import { fail, publish, sseText, sse as sseStream, sleep, registerProposal } from '../ext';
+import type { Proposal } from '$lib/types/ai';
 import { S, setMiner } from '../sim';
+import { prices as earningsPrices, legacyPreview } from '../../../pages/miner/earnings/mock';
 import type {
   MinerCoin,
   MinerConfig,
@@ -97,13 +99,22 @@ const ORDER = ['prl', 'erg', 'xmr'];
 const START_MS = 6000;
 const STOP_MS = 2000;
 
-/** gpu_intensity → hashrate / power / temp factor (0 = BzMiner default = 1.0) */
-function gpuFactor(): number {
+/** gpu_intensity as a fraction of BzMiner's default (0 = default ≈ intensity 24) */
+const gpuX = () => {
   const i = config.coins.prl?.gpu_intensity ?? 0;
-  const f = i <= 0 ? 1 : clamp(0.55 + (i / 25) * 0.45, 0.4, 1.02);
+  return i <= 0 ? 1 : clamp(i / 24, 0.1, 1.4);
+};
+/** gpu_intensity → hashrate factor: saturates near the default (the last few % of hashrate cost the most power) */
+function gpuFactor(): number {
+  const x = gpuX();
+  const f = x <= 1 ? 1 - 0.9 * Math.pow(1 - x, 1.8) : 1 + 0.06 * (1 - Math.exp(-(x - 1) * 4));
   return f * (S.perfMode === 'turbo' ? 1.04 : S.perfMode === 'silent' ? 0.93 : 1);
 }
-const gpuTemp = () => round(S.gpuTemp - (1 - gpuFactor()) * 30 + (scenario === 'cooling' ? 18 : 0), 0);
+/** gpu_intensity → power factor: convex, so trimming intensity saves more watts than hashrate */
+function gpuPower(): number {
+  return (0.35 + 0.65 * Math.pow(gpuX(), 1.3)) * (S.perfMode === 'turbo' ? 1.12 : S.perfMode === 'silent' ? 0.88 : 1);
+}
+const gpuTemp = () => round(S.gpuTemp - (1 - gpuPower()) * 40 + (scenario === 'cooling' ? 18 : 0), 0);
 
 let scenario = '';
 let scenarioSeen = '';
@@ -122,6 +133,7 @@ function readScenario() {
   } else if (q === 'failed') {
     setMiner(false);
     Object.assign(p, { phase: 'failed', restarts: 5, frozen: true, error: 'BzMiner exited with code 1 — CUDA error 700: an illegal memory access was encountered (5 restarts in 10 min)' });
+    crashLog();
   } else if (q === 'cooling') {
     Object.assign(p, { phase: 'cooling', at: now(), frozen: true });
   } else if (q === 'retrying') {
@@ -273,10 +285,52 @@ function rulesState(): MinerStatus['rules'] {
       return a <= b ? mins >= a && mins < b : mins >= a || mins < b;
     });
   let hold: string | null = null;
-  if (scenario === 'held') hold = 'Game running: eldenring.exe';
+  const overridden = overrideUntil != null && overrideUntil > now();
+  if (overridden) hold = null;
+  else if (scenario === 'held') hold = 'Game running: eldenring.exe';
   else if (r.enabled && !active) hold = `Outside mining hours (${r.windows.map((w) => `${w.start}–${w.end}`).join(', ')})`;
   else if (r.enabled && r.require_ac_power && !S.plugged) hold = 'On battery';
-  return { enabled: r.enabled, allowed: !hold, hold_reason: hold, idle_s: 1260 + Math.round((now() - LOAD) / 1000), on_ac: S.plugged, schedule_active: active };
+  // `override_until_ms` isn't in the real API yet (backend gap: POST /miner/override {minutes})
+  return { enabled: r.enabled, allowed: !hold, hold_reason: hold, idle_s: 1260 + Math.round((now() - LOAD) / 1000), on_ac: S.plugged, schedule_active: active, override_until_ms: overridden ? overrideUntil : null } as MinerStatus['rules'];
+}
+
+/** "Mine anyway" rule override (mock-only endpoint; see backend gaps) */
+let overrideUntil: number | null = null;
+function override(b: Body) {
+  readScenario();
+  const min = Number(b.minutes ?? 60);
+  overrideUntil = min > 0 ? now() + min * 60e3 : null;
+  if (overrideUntil) {
+    for (const id of desired.size ? [...desired] : config.default_coins) {
+      const r = RT[id];
+      if (r && r.phase === 'paused') {
+        r.frozen = false;
+        r.phase = 'stopped';
+        startCoin(id, true);
+      }
+    }
+    pushLog('prl', `rules overridden for ${min} min — mining anyway`, 'stdout');
+  }
+  setTimeout(() => publish('miner'), 40);
+  return status();
+}
+
+function restart(ids: string[] | null) {
+  readScenario();
+  const targets = ids ?? ORDER.filter((id) => desired.has(id) || RT[id].phase !== 'stopped');
+  if (!targets.length) fail(409, 'Nothing is mining', 'conflict');
+  if (scenario === 'starting' || scenario === 'failed' || scenario === 'retrying' || scenario === 'cooling') scenario = '';
+  for (const id of targets) {
+    const r = RT[id];
+    if (!r) fail(404, `Unknown coin "${id}"`);
+    if (!config.coins[id].enabled || !config.coins[id].wallet) continue;
+    pushLog(id, 'restart requested — relaunching', 'stdout');
+    Object.assign(r, { phase: 'stopped', frozen: false, restarts: 0, error: null, nextRetry: null });
+    startCoin(id);
+  }
+  setTimeout(() => publish('miner'), 40);
+  setTimeout(() => publish('system'), 60);
+  return status();
 }
 
 function thermalOf(sensor: 'gpu' | 'cpu', temp: number): MinerThermal {
@@ -338,7 +392,7 @@ function buildCoin(id: string): MinerCoin {
   const accepted = id === 'prl' ? (mining || r.phase === 'paused' || r.phase === 'cooling' ? S.accepted - r.base : r.phase === 'starting' ? 0 : null) : mining ? r.acc : r.phase === 'starting' ? 0 : null;
   const rejected = id === 'prl' ? (accepted != null ? S.rejected - r.rejBase : null) : accepted != null ? r.rej : null;
   const scale = m.unit.startsWith('M') ? 1e6 : m.unit.startsWith('k') ? 1e3 : 1;
-  const power = hash == null ? null : id === 'xmr' ? round(34 + Math.random() * 3) : round(118 * gpuFactor() + (Math.random() - 0.5) * 3);
+  const power = hash == null ? null : id === 'xmr' ? round(34 + Math.random() * 3) : round(118 * gpuPower() + (Math.random() - 0.5) * 3);
   const daily = hash == null ? null : round((hash / m.refHash) * m.dailyAt, 2);
   const state: MinerState = r.phase;
   const uptime = r.startedAt && (mining || r.phase === 'paused' || r.phase === 'cooling') ? Math.round((t - r.startedAt) / 1000) : null;
@@ -386,8 +440,11 @@ function buildCoin(id: string): MinerCoin {
     next_retry_ms: r.phase === 'retrying' ? r.nextRetry : null,
     error: r.error,
     hashrate_drop: false,
+    hashrate_drop_info: null,
     price_usd: m.price,
     est_daily_usd: daily,
+    // not in the real API (backend gap): $/day at the coin's last measured hashrate, even while idle
+    ...({ projected_daily_usd: round(m.dailyAt * (id === 'prl' ? gpuFactor() : 1), 2) } as object),
     earnings,
   };
 }
@@ -465,7 +522,8 @@ function status(): MinerStatus {
       name: 'RTX 5080 Laptop',
       temp_c: gT,
       hotspot_c: gT + 11,
-      power_w: gpuOn ? round(118 * gpuFactor() + (Math.random() - 0.5) * 3) : 9,
+      mem_temp_c: null,
+      power_w: gpuOn ? round(118 * gpuPower() + (Math.random() - 0.5) * 3) : 9,
       power_limit_w: 175,
       fan_pct: Math.round(clamp((gT - 40) * 1.6, 0, 100)),
       usage: gpuOn ? Math.round(S.gpu) : 3,
@@ -505,6 +563,9 @@ function status(): MinerStatus {
     thermal_cpu: tCpu,
     rules,
     binary_ok: true,
+    legacy: config.legacy.imported
+      ? { imported: true, imported_ms: LOAD - 41 * 86400e3, mining_seconds: 1204380, history_points: 6120, fields: 7, coins: ['prl'] }
+      : { imported: false, imported_ms: null, mining_seconds: null, history_points: null, fields: null, coins: null },
     updated_ms: t,
   };
 }
@@ -673,7 +734,7 @@ const LOG: MinerLogLine[] = [];
 function pushLog(coin: string, line: string, stream: 'stdout' | 'stderr' = 'stdout', ts = now(), live = true) {
   const l: MinerLogLine = { ts, coin, stream, line };
   LOG.push(l);
-  if (LOG.length > 600) LOG.splice(0, LOG.length - 600);
+  if (LOG.length > 2000) LOG.splice(0, LOG.length - 2000); // agent keeps 2000 lines
   if (live) publish('miner.log', l);
 }
 
@@ -687,7 +748,7 @@ function linesFor(coin: string, ts: number, i: number, hash: number, acc: number
     if (r < 0.3) out.push([`new job #${(jobN++).toString(16)} from ${host}:${port} diff 4.29G height ${jobN.toLocaleString('en-US')}`, 'stdout']);
     if (r > 0.25 && r < 0.75) out.push([`share accepted (${acc}/${rej}/1) diff 4.29G ${Math.round(36 + hr(ts) * 14)}ms`, 'stdout']);
     if (r > 0.993) out.push([`share rejected: low difficulty share (${acc}/${rej + 1}/1)`, 'stderr']);
-    if (i % 5 === 0) out.push([`gpu0 ${(hash / 1e6).toFixed(2)} MH/s | ${Math.round(S.gpuTemp)}°C hot ${Math.round(S.gpuTemp + 11)}°C | fan ${Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100))}% | ${Math.round(118 * gpuFactor())} W | ${(hash / 68 / 1e3).toFixed(0)} kH/W`, 'stdout']);
+    if (i % 5 === 0) out.push([`gpu0 ${(hash / 1e6).toFixed(2)} MH/s | ${Math.round(S.gpuTemp)}°C hot ${Math.round(S.gpuTemp + 11)}°C | fan ${Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100))}% | ${Math.round(118 * gpuPower())} W | ${(hash / 68 / 1e3).toFixed(0)} kH/W`, 'stdout']);
   } else {
     if (r < 0.35) out.push([`new job from ${host}:${port} diff 120044 algo rx/0 height 3,541,${String(200 + i).padStart(3, '0')}`, 'stdout']);
     if (r > 0.6) out.push([`share accepted (${acc}/${rej}) diff 120044 ${Math.round(52 + hr(ts) * 14)}ms`, 'stdout']);
@@ -700,6 +761,9 @@ function linesFor(coin: string, ts: number, i: number, hash: number, acc: number
 (() => {
   if (!S.minerOn) return;
   const t0 = LOAD - 360e3;
+  // the 27-min-ago hashrate dip in the history EVENTS is a pool reconnect (DropSheet correlates it)
+  pushLog('prl', 'stratum: connection to pearl.herominers.com:1190 lost (read timeout 30s) — reconnecting', 'stderr', LOAD - 27 * 60e3 + 20e3, false);
+  pushLog('prl', 'stratum: reconnected to pearl.herominers.com:1190 — waiting for job', 'stdout', LOAD - 27 * 60e3 + 38e3, false);
   pushLog('prl', `stratum: connected to pearl.herominers.com:1190 (${config.coins.prl.worker})`, 'stdout', t0 - 4000, false);
   pushLog('prl', 'cuda: RTX 5080 Laptop GPU, 16303 MiB, compute 12.0, driver 581.42', 'stdout', t0 - 3000, false);
   let acc = S.accepted - 60;
@@ -777,14 +841,35 @@ function explain(): string {
 }
 
 function optimize(b: Body): string {
-  const d = (b.data ?? {}) as { goal?: string; proposal?: { summary?: string[] }; projected?: Record<string, number> };
+  type R = { intensity?: number; load_pct?: number | null; hashrate?: string; gpu_temp_c?: number; power_w?: number | null; fan_pct?: number | null; net_daily_usd?: number | null };
+  type H = { peak_gpu_temp_c?: number | null; peak_at?: string | null; thermal_dips?: number; hottest_hours?: string | null; minutes_near_guard?: number; avg_gpu_temp_c?: number | null };
+  const d = (b.data ?? {}) as { goal?: string; current?: R; recommended?: R | null; benchmark?: { measured?: string; points?: R[] } | null; history?: H | null; thermal?: { reduce_c?: number } };
   const goal = d.goal ?? 'balanced';
-  const lines = (d.proposal?.summary ?? []).map((s) => `- ${s}`).join('\n');
+  const reduce = d.thermal?.reduce_c ?? config.thermal.gpu_reduce_c;
+  const h = d.history ?? {};
+  const cur = d.current ?? {};
+  const rec = d.recommended;
+  const peak = h.peak_gpu_temp_c ?? 86;
+  const dips = h.thermal_dips ?? 0;
+  const hot = h.hottest_hours ?? 'mid-afternoon';
+  const week = dips
+    ? `Over the past week the GPU peaked at **${peak}°C**${h.peak_at ? ` (${h.peak_at})` : ''} and the thermal guard stepped in **${dips} time${dips > 1 ? 's' : ''}**, mostly around ${hot}.`
+    : `Over the past week the GPU peaked at **${peak}°C** and never tripped the guard — your cooling has headroom.`;
+  if (!rec || !d.benchmark?.points?.length) {
+    // history-only plan: no measurements yet, so suggest what to test
+    const load = goal === 'profit' ? '~100%' : goal === 'quiet' ? '~60%' : '~85%';
+    return `${week}\n\nWithout a benchmark I can only estimate, so here's a plan to test:\n\n- Start at **GPU load ${load}** for the ${goal === 'quiet' ? 'quiet' : goal} goal\n- ${dips ? `Watch ${hot} — that's when you get closest to the ${reduce}°C guard` : `Your temps stay well clear of ${reduce}°C, so there's room to push`}\n- Run the **benchmark** to measure the real curve — it takes about 5 minutes and puts everything back afterwards.`;
+  }
+  const dT = (cur.gpu_temp_c ?? rec.gpu_temp_c ?? 0) - (rec.gpu_temp_c ?? 0);
+  const dW = (cur.power_w ?? 0) - (rec.power_w ?? 0);
+  const same = (cur.intensity ?? 0) === (rec.intensity ?? 0);
+  if (same) return `${week}\n\nYou're **already at the best point** for this goal. The measured curve agrees: ${rec.hashrate} at ${rec.gpu_temp_c}°C is where the trade-off settles. Nothing to change.`;
+  const guard = (rec.gpu_temp_c ?? 0) + 6 < reduce ? `That leaves **${reduce - (rec.gpu_temp_c ?? 0)}°C** of headroom under the guard, so ${hot} should stay dip-free.` : `It runs within a few degrees of the ${reduce}°C guard, so expect the occasional dip on hot afternoons — the guard still protects the GPU.`;
   if (goal === 'profit')
-    return `To squeeze out the most profit, I'd let the GPU run a little harder and accept a few more degrees.\n\n${lines}\n\nAt $${config.electricity_usd_per_kwh}/kWh the extra power costs less than the extra hashrate earns, so net income goes up. The trade-off is **louder fans** and temps closer to the ${config.thermal.gpu_reduce_c}°C guard — it'll still protect the GPU, but you may see more thermal dips on warm afternoons like the one 3 hours ago.`;
+    return `${week}\n\nThe benchmark agrees with **GPU load ${rec.load_pct ?? '—'}%**: ${rec.hashrate} at ${rec.gpu_temp_c}°C${rec.net_daily_usd != null ? `, netting about **$${rec.net_daily_usd.toFixed(2)}/day**` : ''}. Past that point extra watts earn less than they cost at $${config.electricity_usd_per_kwh}/kWh.\n\n${guard}`;
   if (goal === 'quiet')
-    return `For a cool, quiet machine I'd trade a slice of hashrate for a big drop in heat and fan noise.\n\n${lines}\n\nPearl hashrate scales almost linearly with intensity, but power and heat drop faster than that at lower clocks, so **efficiency (H/W) improves**. You'll give up a bit of income per day, but the fans should settle near the low end and the thermal guard will basically never kick in.`;
-  return `A **balanced** setup keeps nearly all the income while taking the edge off heat and noise.\n\n${lines}\n\nYour GPU is currently hitting the thermal guard occasionally (like the dip 3 hours ago). Pulling intensity back slightly costs very little hashrate but keeps temps comfortably under ${config.thermal.gpu_reduce_c}°C, which means **fewer dips and steadier earnings** — often a net win.`;
+    return `${week}\n\nDropping to **GPU load ${rec.load_pct ?? '—'}%** is a good call: you keep ${rec.hashrate} while the GPU runs about **${Math.max(0, Math.round(dT))}°C cooler**${dW > 0 ? ` and draws ${Math.round(dW)} W less` : ''}${rec.fan_pct != null ? `, with fans near ${rec.fan_pct}%` : ''}.\n\n${guard}`;
+  return `${week}\n\n**GPU load ${rec.load_pct ?? '—'}%** is the knee of your curve — ${rec.hashrate} at ${rec.gpu_temp_c}°C. Above it each extra % of hashrate costs disproportionate heat${dT > 0 ? `; this point runs ${Math.round(dT)}°C cooler than now` : ''}.\n\n${guard}`;
 }
 
 function anomaly(b: Body): string {
@@ -792,6 +877,9 @@ function anomaly(b: Body): string {
   const depth = Math.round(d.depth_pct ?? 30);
   if (d.kind === 'thermal')
     return `This **${depth}% drop** ${d.when ? `at ${d.when} ` : ''}lines up with the GPU reaching **${Math.round(d.gpu_peak_c ?? 86)}°C** — right at your ${d.reduce_c ?? config.thermal.gpu_reduce_c}°C reduce threshold. The thermal guard duty-cycled the miner for about ${Math.round(d.minutes ?? 13)} minutes until it cooled, which is exactly what it's for.\n\n**Likely cause:** afternoon ambient heat or a blocked intake. Raising the back of the laptop or using **Balanced** in Optimize would keep it under the line.`;
+  // DropSheet asks only when nothing in the log/timeline/sensors explains the drop
+  if ((b.data as { evidence_found?: boolean } | undefined)?.evidence_found === false)
+    return `Nothing in the miner log or the PC timeline lines up with this **${depth}% ${d.kind === 'outage' ? 'outage' : 'dip'}** ${d.when ? `at ${d.when} ` : ''}— no pool reconnects, no driver errors and no rules pausing the miner. The GPU stayed ${d.gpu_peak_c != null ? `at **${Math.round(d.gpu_peak_c)}°C**, ` : ''}well under your ${d.reduce_c ?? config.thermal.gpu_reduce_c}°C guard, so it wasn't heat either.\n\n**Most likely:** another app briefly shared the GPU — a browser video, a game launcher updating or Windows' own GPU scheduling. Hashrate recovered on its own after ~${Math.round(d.minutes ?? 10)} minutes, so no action is needed. If it keeps happening at the same time of day, add that app to your **Mining Rules** so the miner steps aside cleanly.`;
   if (d.kind === 'outage') return `Hashrate went to **zero for ${Math.round(d.minutes ?? 10)} minutes** while the miner should have been running. The log shows a pool socket reconnect around then, so this was most likely a **pool or network hiccup** — the miner recovered on its own without a restart.`;
   return `A short **${depth}% dip** over ~${Math.round(d.minutes ?? 4)} minutes with normal temperatures. The log shows a **pool latency spike (412 ms) and a socket reconnect** at the same time, so shares were briefly delayed — a pool-side hiccup, not your PC. No action needed unless it becomes frequent.`;
 }
@@ -812,9 +900,77 @@ const logDoctor: MockRaw = [
     if (spikes) out += `- **Pool hiccup:** ${spikes} reconnect/latency line${spikes > 1 ? 's' : ''}. The socket recovered within a second, so no shares were lost.\n`;
     if (rej) out += `- **Rejected shares** are "low difficulty" — normal right after a new job arrives; nothing to fix at this rate.\n`;
     out += `- Hashrate and temps in the periodic stats lines are steady; no thermal throttling in this window.\n\n**Suggested fix:** none needed. If reconnects become frequent, try the pool's nearest region in Miner Settings → Coins → Pearl.`;
+    if (/CUDA error|illegal memory|exited with code [1-9]/i.test(text)) return doctorCrash(lines, init.signal);
     return sseText(out, init.signal, { feature: 'log_doctor' });
   },
 ];
+
+/** Crash diagnosis (CUDA 700 after an overclock) + `actions` as a bare Proposal[] like ao-ai sends. */
+function doctorCrash(lines: string[], signal?: AbortSignal | null): Response {
+  const text = lines.join('\n');
+  const crashes = (text.match(/exited with code [1-9]/gi) ?? []).length || 1;
+  const coin = 'prl';
+  const c = config.coins[coin];
+  const oc = c.extra_args.filter((a, i, all) => a.startsWith('--oc_') || all[i - 1]?.startsWith('--oc_'));
+  const mem = /--oc_mem_clock_offset\s+(\d+)/.exec(text)?.[1] ?? c.extra_args[c.extra_args.indexOf('--oc_mem_clock_offset') + 1];
+  const cur = c.gpu_intensity || 24;
+  const md =
+    `**Diagnosis:** BzMiner crashed **${crashes} time${crashes > 1 ? 's' : ''}** with **CUDA error 700 (illegal memory access)** on the RTX 5080, each within a minute of starting. That error almost always means the GPU is unstable at its current settings — not a driver or pool problem.\n\n` +
+    `- **Memory overclock:**${mem ? ` the miner launches with \`--oc_mem_clock_offset ${mem}\`, which` : ' the launch flags include an overclock that'} is past what this laptop's GDDR7 holds once it's hot (the last stats line shows the hotspot at 88°C).\n` +
+    `- **Intensity:** it's at ${c.gpu_intensity ? cur : 'the default (≈24)'}; dropping to **16** costs ~4% hashrate but gives the memory controller headroom.\n` +
+    `- The auto-restart gave up after ${Math.max(crashes, 5)} tries, so mining is stopped right now.\n\n` +
+    `**Suggested fix:** reset the overclock and lower intensity, then restart. If it still crashes, update the NVIDIA driver.`;
+  const props: Proposal[] = [
+    ...(cur > 16 ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Lower GPU intensity to 16', args: { coin, gpu_intensity: 16 }, reason: 'Less memory pressure; ~4% lower hashrate', dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
+    ...(oc.length ? [registerProposal({ proposal_id: '', action: 'miner.set_config', title: 'Reset overclock', args: { coin, extra_args: c.extra_args.filter((a) => !oc.includes(a)) }, reason: `Removes ${oc.filter((a) => a.startsWith('--')).join(', ')}`, dangerous: false, status: 'proposed', source: 'log-doctor', created_ms: Date.now() })] : []),
+    registerProposal({ proposal_id: '', action: 'miner.restart', title: 'Restart miner', args: { coins: [coin] }, reason: 'Relaunch BzMiner with the new settings', dangerous: true, status: 'proposed', source: 'log-doctor', created_ms: Date.now() }),
+  ];
+  return sseStream(async function* (sig) {
+    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3.8-flash-medium', feature: 'log_doctor', source: 'miner' }];
+    await sleep(520, sig);
+    const words = md.match(/\S+\s*/g) ?? [md];
+    for (let i = 0; i < words.length; i += 2) {
+      yield ['delta', { text: words.slice(i, i + 2).join('') }];
+      await sleep(22 + Math.random() * 30, sig);
+    }
+    yield ['actions', props];
+    yield ['done', { request_id: 'r' + Date.now(), text: md, model: 'gemini-3.8-flash-medium', latency_ms: 2400, warm: true, actions: props }];
+  }, signal);
+}
+
+/** Per-coin config patch for AI fixes — backend gap: action `miner.set_config {coin, gpu_intensity?, extra_args?}`. */
+function setCoinConfig(a: Body) {
+  const id = String(a.coin ?? 'prl');
+  if (!config.coins[id]) fail(404, `Unknown coin "${id}"`);
+  const next = structuredClone(config);
+  if (typeof a.gpu_intensity === 'number') next.coins[id].gpu_intensity = a.gpu_intensity;
+  if (Array.isArray(a.extra_args)) next.coins[id].extra_args = (a.extra_args as unknown[]).map(String);
+  return putConfig(next as unknown as Body);
+}
+
+/** `mock_miner=failed`: an overclock was applied and BzMiner keeps dying with CUDA 700. */
+let crashed = false;
+function crashLog() {
+  if (crashed) return;
+  crashed = true;
+  const c = config.coins.prl;
+  if (!c.extra_args.some((x) => x.startsWith('--oc_'))) c.extra_args = [...c.extra_args, '--oc_core_clock_offset', '150', '--oc_mem_clock_offset', '1500'];
+  const t0 = now() - 100e3;
+  pushLog('prl', 'config changed — restarting with new settings', 'stdout', t0);
+  for (let k = 0; k < 3; k++) {
+    const t = t0 + 2000 + k * 31e3;
+    pushLog('prl', `launching bzminer -a pearl -p ${c.pool} --http_port ${c.api_port} ${c.extra_args.join(' ')}`, 'stdout', t);
+    pushLog('prl', 'cuda: RTX 5080 Laptop GPU, 16303 MiB, compute 12.0, driver 581.42', 'stdout', t + 900);
+    pushLog('prl', `stratum: connected to pearl.herominers.com:1190 (${c.worker})`, 'stdout', t + 2100);
+    pushLog('prl', `new job #${(jobN++).toString(16)} from pearl.herominers.com:1190 diff 4.29G height ${jobN.toLocaleString('en-US')}`, 'stdout', t + 2600);
+    pushLog('prl', `new job #${(jobN++).toString(16)} from pearl.herominers.com:1190 diff 4.29G height ${jobN.toLocaleString('en-US')}`, 'stdout', t + 9800);
+    pushLog('prl', `gpu0 29.12 MH/s | 76°C hot 88°C | fan 58% | 124 W | 412 kH/W`, 'stdout', t + 12000);
+    pushLog('prl', 'gpu0: CUDA error 700 (cudaErrorIllegalAddress): an illegal memory access was encountered', 'stderr', t + 17400);
+    pushLog('prl', 'gpu0: kernel launch failed — device lost', 'stderr', t + 17500);
+    pushLog('prl', 'bzminer exited with code 1', 'stderr', t + 17900);
+    pushLog('prl', k < 2 ? `supervisor: restart ${k + 4}/5 in 10 s` : 'supervisor: 5 restarts in 10 min — giving up', 'stderr', t + 18200);
+  }
+}
 
 // ------------------------------------------------------------------------------------------ exports
 
@@ -822,8 +978,14 @@ export const routes: MockRoute[] = [
   ['GET', /^\/miner$/, () => status()],
   ['POST', /^\/miner\/(start|stop|pause|resume)$/, (b, m) => cmd(m[1], coinsArg(b))],
   ['POST', /^\/miner\/coin\/([\w-]+)\/(start|stop|pause|resume)$/, (_b, m) => cmd(m[2], [m[1]])],
+  ['POST', /^\/miner\/restart$/, (b) => restart(Array.isArray(b.coins) && b.coins.length ? (b.coins as string[]) : null)],
+  ['POST', /^\/miner\/coin\/([\w-]+)\/restart$/, (_b, m) => restart([m[1]])],
+  ['POST', /^\/miner\/override$/, (b) => override(b)],
   ['GET', /^\/miner\/history$/, (_b, _m, q) => history(q.get('range') ?? '1h')],
   ['GET', /^\/miner\/earnings$/, () => earnings()],
+  // backend gaps (Earnings page): price history, legacy-import dry run
+  ['GET', /^\/miner\/prices$/, (_b, _m, q) => earningsPrices(q.get('range') ?? '24h')],
+  ['GET', /^\/miner\/import-legacy\/preview$/, () => legacyPreview(config.legacy.imported)],
   ['GET', /^\/miner\/config$/, () => structuredClone(config)],
   ['PUT', /^\/miner\/config$/, (b) => putConfig(b)],
   ['GET', /^\/miner\/log$/, (_b, _m, q) => {
@@ -835,7 +997,27 @@ export const routes: MockRoute[] = [
     config.legacy.imported = true;
     return { found: true, coins: ['prl'], fields: 7, mining_seconds: 1204380, history_points: 6120 };
   }],
+  // backend gap: installed games for the Miner Settings "Pause for apps" picker
+  ['GET', /^\/apps\/installed$/, () => ({ apps: GAMES.map(([name, exe, source, bg, glyph, daysAgo]) => ({ id: `${source}:${exe}`, name, exe, source, icon_url: gameIcon(bg, glyph), last_played_ms: daysAgo == null ? null : now() - daysAgo * 86400e3 })) })],
 ];
+
+// [name, exe, source, tile colour, glyph, last played (days ago)] — mock icon art only
+const GAMES: [string, string, 'steam' | 'xbox' | 'epic', string, string, number | null][] = [
+  ['ELDEN RING', 'eldenring.exe', 'steam', '#3b3424', 'ER', 0.2],
+  ['Counter-Strike 2', 'cs2.exe', 'steam', '#de9b35', 'CS', 1],
+  ['Cyberpunk 2077', 'Cyberpunk2077.exe', 'steam', '#f3e600', 'C', 6],
+  ["Baldur's Gate 3", 'bg3.exe', 'steam', '#7a1f1f', 'B3', 12],
+  ['HELLDIVERS 2', 'helldivers2.exe', 'steam', '#e8c547', 'H2', 3],
+  ['Forza Horizon 5', 'ForzaHorizon5.exe', 'xbox', '#d6336c', 'F5', 9],
+  ['Starfield', 'Starfield.exe', 'xbox', '#1d2b45', 'S', 40],
+  ['Fortnite', 'FortniteClient-Win64-Shipping.exe', 'epic', '#5b3ccf', 'F', 2],
+  ['Rocket League', 'RocketLeague.exe', 'epic', '#0d6efd', 'RL', null],
+];
+function gameIcon(bg: string, g: string): string {
+  const light = /^#(e|f|d)/i.test(bg);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${bg}"/><text x="32" y="42" font-family="system-ui,Segoe UI,sans-serif" font-size="${g.length > 1 ? 24 : 32}" font-weight="800" text-anchor="middle" fill="${light ? '#1c1c1e' : '#ffffff'}">${g}</text></svg>`;
+  return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+}
 
 export const raw: MockRaw[] = [logDoctor];
 
@@ -844,6 +1026,8 @@ export const topics = { miner: status };
 export const actions: MockAction[] = [
   { id: 'miner.pause', title: 'Pause miner', args: null, dangerous: false, run: (a) => cmd('pause', coinsArg(a)) },
   { id: 'miner.resume', title: 'Resume miner', args: null, dangerous: true, run: (a) => cmd('resume', coinsArg(a)) },
+  { id: 'miner.restart', title: 'Restart miner', args: { coins: 'string[]?' }, dangerous: true, run: (a) => restart(Array.isArray(a.coins) && a.coins.length ? (a.coins as string[]) : null) },
+  { id: 'miner.set_config', title: 'Change coin settings', args: { coin: 'string', gpu_intensity: 'number?', extra_args: 'string[]?' }, dangerous: false, run: (a) => setCoinConfig(a) },
   { id: 'miner.set_coins', title: 'Choose coins to mine', args: { coins: 'string[]' }, dangerous: true, run: (a) => setCoins(Array.isArray(a.coins) ? (a.coins as string[]) : []) },
 ];
 

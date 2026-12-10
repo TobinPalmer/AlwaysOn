@@ -1,6 +1,8 @@
 <!--
   Miner log: BzMiner output tailing live (topic `miner.log`), colour-coded by kind, with search,
-  coin filter, errors-only, pause, tap-a-line actions and the AI Log Doctor.
+  coin filter, problems filter (scrolls to + flashes the first error), wrap / no-wrap, runs of
+  "new job" chatter folded into one expandable row, tap-a-line actions, Share/Export (•••) and the
+  AI Log Doctor (streamed diagnosis + confirmable fixes; `?doctor=1` opens it on load).
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -13,22 +15,23 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import Spinner from '$lib/ui/Spinner.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
   import { on, topic } from '$lib/core/live.svelte';
-  import { sse } from '$lib/core/sse';
-  import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { overlays } from '$lib/core/overlays.svelte';
   import { caps } from '$lib/core/session.svelte';
+  import { settings } from '$lib/core/settings.svelte';
   import { num } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
   import type { MinerLogLine, MinerStatus } from '$lib/types/miner';
   import { prefs } from './prefs.svelte';
-  import { classify, KIND_COLOR, splitMatches, logTime, type LogKind } from './log';
+  import { logPrefs } from './logprefs.svelte';
+  import { classify, KIND_COLOR, splitMatches, logClock, logTimeFull, foldJobs, logText, NEW_JOB, type LogKind, type LogItem } from './log';
+  import { doctorLine } from './doctor';
   import { coinColor } from './shared';
+  import LogDoctor from './LogDoctor.svelte';
 
   let { params }: PageProps = $props();
 
@@ -38,7 +41,7 @@
   const st = topic<MinerStatus>('miner');
   type Row = MinerLogLine & { id: number; kind: LogKind };
   let seq = 0;
-  const wrap = (l: MinerLogLine): Row => ({ ...l, id: ++seq, kind: classify(l) });
+  const wrapRow = (l: MinerLogLine): Row => ({ ...l, id: ++seq, kind: classify(l) });
 
   let rows = $state<Row[]>([]);
   let loaded = $state(false);
@@ -49,16 +52,19 @@
   let q = $state('');
   let selected = $state<number | null>(null);
   let unseen = $state(0);
+  let liveFrom = $state(Infinity); // rows with a higher id arrived live → fade in
   let atBottom = true;
 
   let listEl = $state<HTMLDivElement>();
   const scroller = () => listEl?.closest<HTMLElement>('[data-page-scroller]') ?? null;
+  const smooth = () => !settings.reducedMotion;
 
   async function load() {
     error = null;
     try {
       const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: 400 } });
-      rows = r.lines.map(wrap);
+      rows = r.lines.map(wrapRow);
+      liveFrom = seq;
       loaded = true;
       await tick();
       toBottom(false);
@@ -69,9 +75,9 @@
 
   $effect(() => {
     load();
-    const off = on<MinerLogLine>('miner.log', (l) => {
+    return on<MinerLogLine>('miner.log', (l) => {
       if (!loaded) return;
-      const r = wrap(l);
+      const r = wrapRow(l);
       if (paused) {
         held.push(r);
         heldCount = held.length;
@@ -79,7 +85,6 @@
       }
       append([r]);
     });
-    return off;
   });
 
   async function append(add: Row[]) {
@@ -93,10 +98,10 @@
     } else unseen += visibleAdded;
   }
 
-  function toBottom(smooth: boolean) {
+  function toBottom(anim: boolean) {
     const s = scroller();
     if (!s) return;
-    s.scrollTo({ top: s.scrollHeight, behavior: smooth && !document.documentElement.dataset.motion?.includes('reduce') ? 'smooth' : 'auto' });
+    s.scrollTo({ top: s.scrollHeight, behavior: anim && smooth() ? 'smooth' : 'auto' });
     unseen = 0;
     atBottom = true;
   }
@@ -132,32 +137,77 @@
   const coinOptions = $derived([{ value: 'all', label: 'All' }, ...coinsSeen.map((id) => ({ value: id, label: st.value?.coins.find((c) => c.id === id)?.symbol ?? id.toUpperCase() }))]);
   const coinFilter = $derived(coinsSeen.includes(prefs.logCoin) ? prefs.logCoin : 'all');
   const query = $derived(q.trim());
+  const isProblem = (r: Row) => r.kind === 'bad' || r.kind === 'warn';
   function matches(r: Row) {
     if (coinFilter !== 'all' && r.coin !== coinFilter) return false;
-    if (prefs.logErrorsOnly && r.kind !== 'bad' && r.kind !== 'warn') return false;
+    if (prefs.logErrorsOnly && !isProblem(r)) return false;
     if (query && !r.line.toLowerCase().includes(query.toLowerCase())) return false;
     return true;
   }
   const filtered = $derived(rows.filter(matches));
   const shown = $derived(filtered.length > SHOW ? filtered.slice(filtered.length - SHOW) : filtered);
-  const errCount = $derived(rows.filter((r) => r.kind === 'bad').length);
+  // searching shows every matching line; otherwise runs of "new job" chatter fold into one row
+  const items = $derived<LogItem<Row>[]>(query ? shown.map((r) => ({ t: 'line', r })) : foldJobs(shown));
+  const problemCount = $derived(rows.filter((r) => isProblem(r) && (coinFilter === 'all' || r.coin === coinFilter)).length);
   const filtering = $derived(coinFilter !== 'all' || prefs.logErrorsOnly || !!query);
+  const showCoin = $derived(coinOptions.length > 2 && coinFilter === 'all');
 
   const externalOnly = $derived(!!st.value && st.value.coins.some((c) => c.external) && !rows.length);
   const unsupported = $derived(caps.known && !caps.has('miner'));
 
-  function copy(r: Row) {
-    navigator.clipboard?.writeText(r.line).then(
+  // ----- folded "new job" runs
+  let openRuns = $state<Record<number, boolean>>({});
+  function toggleRun(key: number) {
+    haptic('tick');
+    openRuns[key] = !openRuns[key];
+  }
+
+  // ----- problems: scroll to + flash the first error, announce the count
+  let announce = $state('');
+  let flashId = $state<number | null>(null);
+  let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function toggleProblems() {
+    haptic('select');
+    prefs.logErrorsOnly = !prefs.logErrorsOnly;
+    if (!prefs.logErrorsOnly) {
+      announce = 'Showing all lines';
+      return;
+    }
+    const bad = filtered.filter((r) => r.kind === 'bad').length;
+    const warn = filtered.length - bad;
+    const pl = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+    announce = filtered.length ? `${pl(filtered.length, 'problem')}: ${pl(bad, 'error')}, ${pl(warn, 'warning')}` : 'No problems in the log';
+    await tick();
+    const first = shown.find((r) => r.kind === 'bad') ?? shown[0];
+    if (first) flashRow(first.id);
+  }
+  function flashRow(id: number) {
+    const el = listEl?.querySelector<HTMLElement>(`[data-id="${id}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: smooth() ? 'smooth' : 'auto' });
+    flashId = null;
+    clearTimeout(flashTimer);
+    requestAnimationFrame(() => {
+      flashId = id;
+      flashTimer = setTimeout(() => (flashId = null), 1800);
+    });
+  }
+
+  // ----- line actions
+  function copy(text: string, what = 'Line') {
+    navigator.clipboard?.writeText(text).then(
       () => {
         haptic('success');
-        toast.success('Line copied');
+        toast.success(`${what} copied`);
       },
       () => toast.error('Copy failed'),
     );
   }
   function explain(r: Row) {
+    const i = rows.indexOf(r);
     overlays.openExplain(
-      { topic: 'miner.log', title: 'Miner Log', data: { line: r.line, coin: r.coin, stream: r.stream, context: rows.slice(Math.max(0, rows.indexOf(r) - 6), rows.indexOf(r) + 3).map((x) => x.line) } },
+      { topic: 'miner.log', title: 'Miner Log', data: { line: r.line, coin: r.coin, stream: r.stream, context: rows.slice(Math.max(0, i - 6), i + 3).map((x) => x.line) } },
       'What does this log line mean, and do I need to do anything?',
     );
   }
@@ -166,69 +216,84 @@
     prefs.logCoin = r.coin;
     selected = null;
   }
+  function toggleWrap() {
+    haptic('select');
+    logPrefs.wrap = !logPrefs.wrap;
+  }
+
+  // ----- share / export (share sheet with a .txt file, download fallback)
+  const stamp = () => {
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  };
+  async function share() {
+    const src = filtered;
+    if (!src.length) return;
+    const name = `miner-log-${stamp()}.txt`;
+    const file = new File([logText(src)], name, { type: 'text/plain' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'Miner Log' });
+        haptic('success');
+        return;
+      } catch (e) {
+        if ((e as Error).name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    haptic('success');
+    toast.success(`Saved ${name}`);
+  }
+
+  let menu = $state<ContextMenu>();
+  const menuItems = $derived<MenuItem[]>([
+    { label: filtering ? `Share ${num(filtered.length)} Lines…` : 'Share Log…', icon: 'share', disabled: !filtered.length, run: share },
+    { label: 'Copy All', icon: 'copy', disabled: !filtered.length, run: () => copy(logText(filtered), filtering ? 'Filtered log' : 'Log') },
+    { label: 'Wrap Long Lines', icon: 'text', checked: logPrefs.wrap, run: toggleWrap },
+  ]);
 
   // ----- Log Doctor
   let docOpen = $state(false);
-  let docErr = $state<string | null>(null);
-  let docLines = $state(0);
-  let docCtl: AbortController | null = null;
-  const tw = new Typewriter();
+  let docCount = $state<number | null>(null);
+  let doc = $state<LogDoctor>();
+  const docLines = () => (filtering ? filtered : rows).slice(-250).map(doctorLine);
 
-  async function diagnose() {
-    docCtl?.abort();
-    const ctl = (docCtl = new AbortController());
-    tw.reset();
-    docErr = null;
-    docOpen = true;
-    const src = (filtering ? filtered : rows).slice(-250);
-    docLines = src.length;
-    try {
-      for await (const ev of sse('/ai/log-doctor', { source: 'miner', lines: src.map((r) => `${logTime(r.ts)} [${r.coin}] ${r.line}`) }, { signal: ctl.signal })) {
-        if (ev.event === 'done') break;
-        if (ev.event === 'meta' || ev.event === 'actions') continue;
-        if (ev.event === 'error') {
-          const j = ev.json as { error?: string } | undefined;
-          throw new Error(j?.error ?? (ev.data || 'The Log Doctor ran into a problem'));
-        }
-        const j = ev.json as { text?: string; delta?: string } | string | undefined;
-        const piece = typeof j === 'string' ? j : j && typeof j === 'object' ? (j.text ?? j.delta) : ev.data;
-        if (piece) tw.push(piece);
-      }
-      tw.end();
-      haptic('success');
-    } catch (e) {
-      if (ctl.signal.aborted) return;
-      tw.end();
-      docErr = (e as Error).message;
-      haptic('error');
-    }
-  }
-  function closeDoctor() {
-    docCtl?.abort();
-    docCtl = null;
+  function diagnose() {
+    haptic('light');
+    if (docOpen && doc) doc.run();
+    else docOpen = true;
   }
 
   let autoDoc = false;
   $effect(() => {
     if (params.doctor === '1' && loaded && !autoDoc) {
       autoDoc = true;
-      diagnose();
+      docOpen = true;
     }
   });
 </script>
 
-<Page title="Miner Log" large={false}>
+<Page title="Miner Log" large={false} class="logpage">
   {#snippet actions()}
     <Button round variant="plain" icon={paused ? 'play' : 'pause'} label={paused ? 'Resume stream' : 'Pause stream'} onclick={togglePause} />
     {#if caps.has('ai') || !caps.known}
       <Button round variant="plain" icon="sparkle" label="Diagnose with AI" disabled={!rows.length} onclick={diagnose} />
     {/if}
+    <ContextMenu bind:this={menu} items={menuItems}>
+      <Button round variant="plain" icon="ellipsis" label="Share and view options" onclick={() => menu?.show()} />
+    </ContextMenu>
   {/snippet}
 
   {#if unsupported}
     <EmptyState icon="miner" title="No Miner on This PC" body="The agent on this PC doesn't include the miner module." />
   {:else}
-    <div class="bar material">
+    <div class="bar">
       <SearchField bind:value={q} placeholder="Search output" cancel={false} />
       <div class="filters">
         {#if coinOptions.length > 2}
@@ -236,20 +301,13 @@
             <Segmented size="sm" label="Coin" options={coinOptions} value={coinFilter} onchange={(v) => (prefs.logCoin = v)} />
           </div>
         {/if}
-        <button
-          class="chip press"
-          class:on={prefs.logErrorsOnly}
-          aria-pressed={prefs.logErrorsOnly}
-          onclick={() => {
-            haptic('select');
-            prefs.logErrorsOnly = !prefs.logErrorsOnly;
-          }}
-        >
+        <button class="chip press" class:on={prefs.logErrorsOnly} aria-pressed={prefs.logErrorsOnly} onclick={toggleProblems}>
           <Icon name="warning" size={14} stroke={2.2} />
-          Problems{#if errCount}<span class="count num">{errCount}</span>{/if}
+          Problems{#if problemCount}<span class="count num">{problemCount}</span>{/if}
         </button>
       </div>
     </div>
+    <div class="sr-only" aria-live="polite" aria-atomic="true">{announce}</div>
 
     <div class="meta">
       {#if paused}
@@ -259,11 +317,14 @@
       {:else}
         <Badge tone="neutral">Idle</Badge>
       {/if}
-      <span class="num">{filtering ? `${num(filtered.length)} of ${num(rows.length)}` : num(rows.length)} lines</span>
-      {#if filtered.length > SHOW}<span>· showing last {SHOW}</span>{/if}
+      <span class="num">{filtering ? `${num(filtered.length)} of ${num(rows.length)}` : num(rows.length)} lines{filtered.length > SHOW ? ` · last ${SHOW}` : ''}</span>
+      <button class="wraptog press" class:on={logPrefs.wrap} aria-pressed={logPrefs.wrap} onclick={toggleWrap}>
+        <Icon name="text" size={14} stroke={2.2} />
+        Wrap
+      </button>
     </div>
 
-    <div class="log" bind:this={listEl} role="log" aria-live="off" aria-label="Miner output">
+    <div class="log" class:nowrap={!logPrefs.wrap} bind:this={listEl} role="log" aria-live="off" aria-label="Miner output">
       {#if error}
         <EmptyState icon="warning" tone="bad" title="Couldn't Load the Log" body={error}>
           {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try Again</Button>{/snippet}
@@ -275,7 +336,14 @@
       {:else if !rows.length}
         <EmptyState icon="terminal" title="No Output Yet" body="BzMiner's console output appears here as soon as the miner starts." />
       {:else if !shown.length}
-        <EmptyState compact icon="search" title="No Matches" body={query ? `Nothing matches “${query}”.` : 'No lines match these filters.'}>
+        {@const clean = prefs.logErrorsOnly && !query}
+        <EmptyState
+          compact
+          icon={clean ? 'check-circle' : 'search'}
+          tone={clean ? 'good' : undefined}
+          title={clean ? 'No Problems' : 'No Matches'}
+          body={query ? `Nothing matches “${query}”.` : clean ? 'No errors or warnings in the captured output.' : 'No lines match these filters.'}
+        >
           {#snippet action()}
             <Button
               variant="gray"
@@ -284,38 +352,37 @@
                 q = '';
                 prefs.logErrorsOnly = false;
                 prefs.logCoin = 'all';
-              }}>Clear Filters</Button
+              }}>{clean ? 'Show All Lines' : 'Clear Filters'}</Button
             >
           {/snippet}
         </EmptyState>
       {:else}
-        {#each shown as r (r.id)}
-          <div class="row k-{r.kind}" class:sel={selected === r.id}>
-            <button
-              class="line"
-              onclick={() => {
-                haptic('tick');
-                selected = selected === r.id ? null : r.id;
-              }}
-              aria-expanded={selected === r.id}
-            >
-              <span class="ts num">{logTime(r.ts)}</span>
-              {#if coinOptions.length > 2 && coinFilter === 'all'}<span class="coin" style="color:{coinColor(r.coin)}">{r.coin.toUpperCase()}</span>{/if}
-              <span class="txt" style="color:{KIND_COLOR[r.kind]}">
-                {#each splitMatches(r.line, query) as p, i (i)}{#if p.hit}<mark>{p.t}</mark>{:else}{p.t}{/if}{/each}
-              </span>
-            </button>
-            {#if selected === r.id}
-              <div class="acts">
-                <Button size="sm" variant="gray" icon="copy" onclick={() => copy(r)}>Copy</Button>
-                <Button size="sm" variant="tinted" icon="sparkle" onclick={() => explain(r)}>Explain</Button>
-                {#if coinFilter === 'all' && coinOptions.length > 2}
-                  <Button size="sm" variant="gray" icon="filter" onclick={() => onlyCoin(r)}>Only {r.coin.toUpperCase()}</Button>
+        <div class="rows">
+          {#each items as it (it.t === 'line' ? it.r.id : `j${it.key}`)}
+            {#if it.t === 'line'}
+              {@render line(it.r)}
+            {:else}
+              {@const open = !!openRuns[it.key]}
+              {@const first = it.rows[0]}
+              {@const last = it.rows[it.rows.length - 1]}
+              <div class="run" class:fresh={last.id > liveFrom}>
+                <button class="runbtn" aria-expanded={open} onclick={() => toggleRun(it.key)} title="{logTimeFull(first.ts)} – {logTimeFull(last.ts)}">
+                  <span class="ts num">{logClock(first.ts)}</span>
+                  {#if showCoin}<span class="coin" style="color:{coinColor(first.coin)}">{first.coin.toUpperCase()}</span>{/if}
+                  <span class="runlbl">
+                    <span class="chev" class:open><Icon name="chevron-right" size={10} stroke={2.8} /></span>
+                    <span class="n num">{it.rows.length}</span> new jobs{#if it.host}<span class="host">· {it.host}</span>{/if}
+                  </span>
+                </button>
+                {#if open}
+                  <div class="runrows">
+                    {#each it.rows as r (r.id)}{@render line(r)}{/each}
+                  </div>
                 {/if}
               </div>
             {/if}
-          </div>
-        {/each}
+          {/each}
+        </div>
       {/if}
     </div>
 
@@ -330,29 +397,58 @@
   {/if}
 </Page>
 
-<Sheet bind:open={docOpen} title="Log Doctor" subtitle={docLines ? `AI read of the last ${docLines} lines` : undefined} detents={['medium', 'large']} onclose={closeDoctor}>
-  <div class="doc">
-    {#if docErr}
-      <EmptyState compact icon="warning" tone="bad" title="Diagnosis Failed" body={docErr}>
-        {#snippet action()}<Button variant="tinted" icon="refresh" onclick={diagnose}>Try Again</Button>{/snippet}
-      </EmptyState>
-    {:else if !tw.shown}
-      <div class="thinking"><Spinner size={18} /> Reading the log…</div>
-    {:else}
-      <div class="md">
-        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-        {@html md(tw.shown)}{#if !tw.done}<span class="caret"></span>{/if}
-      </div>
-      {#if tw.done}
-        <div class="docacts">
-          <Button variant="gray" size="sm" icon="refresh" onclick={diagnose}>Run Again</Button>
+{#snippet line(r: Row)}
+  <div class="row k-{r.kind}" class:sel={selected === r.id} class:flash={flashId === r.id} class:fresh={r.id > liveFrom} data-id={r.id}>
+    <button
+      class="line"
+      title={logTimeFull(r.ts)}
+      onclick={() => {
+        haptic('tick');
+        selected = selected === r.id ? null : r.id;
+      }}
+      aria-expanded={selected === r.id}
+    >
+      <span class="ts num">{logClock(r.ts)}</span>
+      {#if showCoin}<span class="coin" style="color:{coinColor(r.coin)}">{r.coin.toUpperCase()}</span>{/if}
+      <span class="txt" style="color:{r.kind === 'job' && NEW_JOB.test(r.line) ? 'var(--label-3)' : KIND_COLOR[r.kind]}">
+        {#each splitMatches(r.line, query) as p, i (i)}{#if p.hit}<mark>{p.t}</mark>{:else}{p.t}{/if}{/each}
+      </span>
+    </button>
+    {#if selected === r.id}
+      <div class="acts">
+        <div class="when">
+          <Icon name="clock" size={12} stroke={2.2} />
+          <span>{logTimeFull(r.ts)} · {r.coin.toUpperCase()} · {r.stream}</span>
         </div>
-      {/if}
+        <div class="btns">
+          <Button size="sm" variant="gray" icon="copy" onclick={() => copy(r.line)}>Copy</Button>
+          {#if caps.has('ai') || !caps.known}
+            <Button size="sm" variant="tinted" icon="sparkle" onclick={() => explain(r)}>Explain</Button>
+          {/if}
+          {#if showCoin}
+            <Button size="sm" variant="gray" icon="filter" onclick={() => onlyCoin(r)}>Only {r.coin.toUpperCase()}</Button>
+          {/if}
+        </div>
+      </div>
     {/if}
   </div>
+{/snippet}
+
+<Sheet
+  bind:open={docOpen}
+  title="Log Doctor"
+  subtitle={docCount ? `AI read of the last ${num(docCount)} lines` : 'AI read of the miner log'}
+  detents={['medium', 'large']}
+  onclose={() => doc?.cancel()}
+>
+  <LogDoctor bind:this={doc} auto getLines={docLines} onstart={(n) => (docCount = n)} />
 </Sheet>
 
 <style>
+  /* Nav material: near-opaque so dense log text never reads through the title (shared .material is 72%). */
+  :global(.page.logpage > .nav .nav-bg) {
+    background: var(--material-solid);
+  }
   .bar {
     position: sticky;
     top: calc(var(--safe-top) + var(--nav-h));
@@ -363,6 +459,9 @@
     flex-direction: column;
     gap: var(--sp-2);
     border-bottom: 0.5px solid var(--separator);
+    background: var(--material-solid);
+    -webkit-backdrop-filter: blur(24px) saturate(1.8);
+    backdrop-filter: blur(24px) saturate(1.8);
   }
   .filters {
     display: flex;
@@ -374,6 +473,7 @@
     min-width: 0;
   }
   .chip {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -386,7 +486,12 @@
     border: 0;
     white-space: nowrap;
     margin-left: auto;
-    min-height: 32px;
+  }
+  .chip::after,
+  .wraptog::after {
+    content: '';
+    position: absolute;
+    inset: -6px -2px;
   }
   .chip.on {
     background: var(--bad-bg);
@@ -411,6 +516,27 @@
     color: var(--label-3);
     font-size: var(--fs-footnote);
   }
+  .wraptog {
+    position: relative;
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--r-pill);
+    border: 0;
+    background: var(--fill-3);
+    color: var(--label-2);
+    font: var(--w-semibold) var(--fs-footnote) / 1 inherit;
+    transition:
+      background-color var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
+  }
+  .wraptog.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
 
   .log {
     background: var(--surface);
@@ -419,9 +545,21 @@
     min-height: 240px;
     font-family: var(--font-mono);
     font-size: 12px;
-    line-height: 1.5;
+    line-height: 1.45;
     overflow: hidden;
     margin-bottom: var(--sp-6);
+  }
+  .log.nowrap {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .log.nowrap::-webkit-scrollbar {
+    display: none;
+  }
+  .nowrap .rows {
+    width: max-content;
+    min-width: 100%;
   }
   .sk {
     padding: var(--sp-4);
@@ -429,8 +567,12 @@
   .row {
     position: relative;
   }
+  .row.fresh,
+  .run.fresh {
+    animation: ao-fade-in 0.32s var(--ease-out);
+  }
   .row.k-bad {
-    background: color-mix(in srgb, var(--bad) 7%, transparent);
+    background: color-mix(in srgb, var(--bad) 8%, transparent);
   }
   .row.k-bad::before,
   .row.k-warn::before {
@@ -449,26 +591,51 @@
   .row.sel {
     background: var(--fill-3);
   }
-  .line {
+  .row.flash::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--bad);
+    opacity: 0;
+    pointer-events: none;
+    animation: flash 1.6s var(--ease-out);
+  }
+  @keyframes flash {
+    0%,
+    40% {
+      opacity: 0;
+    }
+    15%,
+    55% {
+      opacity: 0.28;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  .line,
+  .runbtn {
     display: flex;
     gap: 8px;
     width: 100%;
     text-align: left;
-    padding: 3px 12px;
+    padding: 2px 12px;
     background: none;
     border: 0;
     color: inherit;
     font: inherit;
     cursor: pointer;
-    min-height: 24px;
+    min-height: 22px;
     -webkit-tap-highlight-color: transparent;
   }
-  .line:active {
+  .line:active,
+  .runbtn:active {
     background: var(--fill-3);
   }
   .ts {
-    color: var(--label-4);
+    color: var(--label-3);
     flex: none;
+    font-variant-numeric: tabular-nums;
   }
   .coin {
     flex: none;
@@ -483,6 +650,11 @@
     overflow-wrap: anywhere;
     white-space: pre-wrap;
   }
+  .nowrap .txt {
+    white-space: pre;
+    overflow-wrap: normal;
+    padding-right: 12px;
+  }
   .k-info .txt {
     color: var(--label-2);
   }
@@ -492,13 +664,82 @@
     border-radius: 3px;
     padding: 0 1px;
   }
+
+  .runbtn {
+    position: sticky;
+    left: 0;
+    width: auto;
+    max-width: calc(100vw - 2 * var(--margin));
+  }
+  .runlbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    color: var(--label-3);
+    font-family: var(--font-ui);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-medium);
+    white-space: nowrap;
+  }
+  .runlbl .n {
+    color: var(--cool);
+    font-weight: var(--w-semibold);
+  }
+  .host {
+    color: var(--label-4);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chev {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    background: var(--fill-2);
+    color: var(--label-2);
+    transition: transform var(--dur-ui) var(--ease-out);
+  }
+  .chev.open {
+    transform: rotate(90deg);
+  }
+  .runrows {
+    position: relative;
+    animation: ao-fade-in 0.2s var(--ease-out);
+  }
+  .runrows::before {
+    content: '';
+    position: absolute;
+    left: 5px;
+    top: 3px;
+    bottom: 3px;
+    width: 1.5px;
+    border-radius: 1px;
+    background: color-mix(in srgb, var(--cool) 45%, transparent);
+  }
+
   .acts {
+    position: sticky;
+    left: 0;
+    max-width: calc(100vw - 2 * var(--margin));
+    padding: 2px 12px 10px 50px;
+    animation: ao-fade-in 0.18s var(--ease-out);
+    font-family: var(--font-ui);
+  }
+  .when {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--label-3);
+    font-size: var(--fs-caption1);
+    margin-bottom: 8px;
+  }
+  .btns {
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-2);
-    padding: 4px 12px 10px 74px;
-    animation: ao-fade-in 0.18s var(--ease-out);
-    font-family: var(--font-sans, inherit);
   }
 
   .jumpwrap {
@@ -525,54 +766,14 @@
     box-shadow: var(--shadow-2, 0 6px 20px rgb(0 0 0 / 0.18));
     animation: ao-fade-in 0.2s var(--ease-out);
   }
-
-  .doc {
-    padding: 0 var(--sp-1) var(--sp-5);
-    min-height: 200px;
-  }
-  .thinking {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    color: var(--label-2);
-    padding: var(--sp-5) 0;
-  }
-  .md {
-    font-size: var(--fs-body);
-    line-height: 1.45;
-    color: var(--label);
-  }
-  .md :global(p) {
-    margin: 0 0 0.7em;
-  }
-  .md :global(ul) {
-    margin: 0 0 0.7em;
-    padding-left: 1.2em;
-  }
-  .md :global(li) {
-    margin-bottom: 0.35em;
-  }
-  .md :global(strong) {
-    font-weight: var(--w-semibold);
-  }
-  .caret {
-    display: inline-block;
-    width: 2px;
-    height: 1em;
-    vertical-align: -2px;
-    background: var(--accent);
-    margin-left: 1px;
-    animation: blink 1s steps(2) infinite;
-  }
-  @keyframes blink {
-    50% {
-      opacity: 0;
-    }
-  }
-  .docacts {
-    margin-top: var(--sp-3);
-  }
-  :global([data-motion='reduce']) .caret {
+  :global([data-motion='reduce']) .row.fresh,
+  :global([data-motion='reduce']) .run.fresh,
+  :global([data-motion='reduce']) .chev {
     animation: none;
+    transition: none;
+  }
+  :global([data-motion='reduce']) .row.flash::after {
+    animation-duration: 2.4s;
+    animation-timing-function: steps(3);
   }
 </style>

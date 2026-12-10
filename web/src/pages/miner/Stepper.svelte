@@ -5,8 +5,10 @@
   interface Props {
     step: number;
     pool?: string;
+    /** seconds since the launch began — shown after the caption ("Connecting to … · 12 s") */
+    elapsed?: number | null;
   }
-  let { step, pool }: Props = $props();
+  let { step, pool, elapsed = null }: Props = $props();
   const STEPS = ['Launch', 'Connect', 'First Share', 'Mining'];
   const detail = $derived(
     [
@@ -29,7 +31,7 @@
       </li>
     {/each}
   </ol>
-  <p class="detail">{detail}…</p>
+  <p class="detail">{detail}…{#if elapsed != null}<span class="el num"> · {elapsed} s</span>{/if}</p>
 </div>
 
 <style>

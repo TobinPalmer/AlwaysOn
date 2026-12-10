@@ -1,35 +1,44 @@
 <!--
-  Optimize: pick a goal (profit / balanced / cool & quiet), see a concrete proposal with projected
-  hashrate, temperature, power and net income, read the AI's reasoning, then hold to apply
-  (undoable). Nothing changes without confirmation.
+  Optimize: a measured auto-tune instead of guesses.
+    1. Benchmark — steps BzMiner intensity through 5–6 settings via PUT /miner/config, ~60 s each,
+       measuring hashrate, GPU °C, power and fans from the live miner status (tune.svelte.ts).
+    2. Results — the hashrate-vs-temperature curve with the three goals as points; pick a goal and
+       the projection rolls to the measured numbers; changes are labelled in outcome terms.
+    3. Apply — a plain tap with an undo toast, then "Watching results…" compares the projection
+       with what actually happens over 10 minutes and offers Revert.
+    4. AI — checks the pick against the last 7 days of history (or plans from history alone).
+  Demo states on the mock agent: ?demo=intro | bench | results | watch
 -->
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { api } from '$lib/core/api';
   import { topic } from '$lib/core/live.svelte';
-  import { sse } from '$lib/core/sse';
   import { md } from '$lib/core/md';
   import { Typewriter } from '$lib/core/typewriter.svelte';
-  import { runAction } from '$lib/core/actions';
-  import { runProposed, type ProposedAction } from '$lib/core/ai';
+  import { ask, type ProposedAction } from '$lib/core/ai';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { money } from '$lib/core/format';
-  import type { MinerConfig, MinerConfigSaved, MinerStatus } from '$lib/types/miner';
-  import type { PerfState } from '$lib/types/system';
+  import { money, ago, timeOfDay } from '$lib/core/format';
+  import { nav } from '$lib/router/router.svelte';
+  import type { MinerConfig, MinerHistory, MinerStatus } from '$lib/types/miner';
   import type { IconName } from '$lib/ui/icons';
-  import { prefs, type Goal } from './prefs.svelte';
   import type { PageProps } from '$lib/router/routes';
-  import { digest, hashNum, primaryCoin } from './shared';
+  import { prefs, type Goal } from './prefs.svelte';
+  import { hashNum } from './shared';
+  import FrontierChart from './FrontierChart.svelte';
+  import { bench, watch, recommend, pointAt, loadPct, roundLoad, netOf, setIntensity, digestHistory, isQuick, sweepFor, type BenchPoint, type Econ, type HistoryDigest, type Reading } from './tune.svelte';
+  import { demoResult, demoWatch } from './optimizeDemo';
 
   let { params }: PageProps = $props();
   $effect(() => {
@@ -37,10 +46,7 @@
     if (g === 'profit' || g === 'balanced' || g === 'quiet') prefs.goal = g;
   });
 
-  type Mode = 'silent' | 'balanced' | 'turbo';
-
   const st = topic<MinerStatus>('miner');
-  const perfT = topic<PerfState>('perf');
   const m = $derived(st.value);
 
   let cfg = $state<MinerConfig | null>(null);
@@ -53,203 +59,122 @@
       err = (e as Error).message;
     }
   }
-  let perfFetched = $state<PerfState | null>(null);
   $effect(() => {
     load();
-    if (caps.has('perf') && !perfT.value)
-      api
-        .get<PerfState>('/perf')
-        .then((p) => (perfFetched = p))
-        .catch(() => {});
   });
-  const perf = $derived(perfT.value ?? perfFetched);
-  const modes = $derived((perf?.modes ?? []) as Mode[]);
-  const curMode = $derived((perf?.mode ?? null) as Mode | null);
 
-  const GOALS: { value: Goal; label: string; icon: IconName }[] = [
-    { value: 'profit', label: 'Max Profit', icon: 'dollar' },
-    { value: 'balanced', label: 'Balanced', icon: 'sliders' },
-    { value: 'quiet', label: 'Cool & Quiet', icon: 'fan' },
+  const GOALS: { value: Goal; label: string; short: string; icon: IconName }[] = [
+    { value: 'profit', label: 'Max Profit', short: 'Profit', icon: 'dollar' },
+    { value: 'balanced', label: 'Balanced', short: 'Balanced', icon: 'sliders' },
+    { value: 'quiet', label: 'Cool & Quiet', short: 'Quiet', icon: 'fan' },
   ];
-  const GOAL_BLURB: Record<Goal, string> = {
-    profit: 'Most income after electricity. Runs warmer and louder, still inside the thermal guard.',
-    balanced: 'Nearly all the income with the edge taken off heat and fan noise.',
-    quiet: 'Noticeably cooler and quieter, at the cost of some hashrate.',
+  const goalLabel = (g: Goal) => GOALS.find((x) => x.value === g)!.label;
+  const BLURB: Record<Goal, string> = {
+    profit: 'Most income after electricity, staying under the thermal guard.',
+    balanced: 'The knee of the curve: nearly all the hashrate, much less heat.',
+    quiet: 'The coolest setting that still keeps at least 70% of the hashrate.',
   };
 
-  // The GPU coin we tune (intensity applies to GPU coins only).
-  const coin = $derived(m?.coins.find((c) => c.device === 'gpu' && (c.running || c.desired)) ?? m?.coins.find((c) => c.device === 'gpu') ?? primaryCoin(m));
+  // the GPU coin we tune (intensity applies to GPU coins only)
+  const coin = $derived(m?.coins.find((c) => c.device === 'gpu' && (c.running || c.desired)) ?? m?.coins.find((c) => c.device === 'gpu' && c.enabled));
   const unit = $derived(coin?.display_unit ?? 'MH/s');
+  const mining = $derived(coin?.state === 'mining' && coin.hashrate != null);
+  const curInt = $derived(cfg && coin ? (cfg.coins[coin.id]?.gpu_intensity ?? 0) : 0);
 
-  // ----- simple, conservative response model (documented in the report; backend gap)
-  const eff = (i: number) => (i <= 0 ? 25 : Math.min(30, i));
-  const hashF = (i: number) => 0.55 + (Math.min(eff(i), 25) / 25) * 0.45;
-  const powF = (i: number) => 0.45 + 0.55 * Math.pow(Math.min(eff(i), 25) / 25, 1.2);
-  const MODE_H: Record<Mode, number> = { silent: 0.96, balanced: 1, turbo: 1.03 };
-  const MODE_P: Record<Mode, number> = { silent: 0.88, balanced: 1, turbo: 1.12 };
-  const MODE_T: Record<Mode, number> = { silent: -5, balanced: 0, turbo: 4 };
-
-  interface Plan {
-    intensity: number;
-    mode: Mode | null;
-    reduceC: number;
-    stopC: number;
-  }
-  const current = $derived<Plan | null>(
-    cfg && coin ? { intensity: cfg.coins[coin.id]?.gpu_intensity ?? 0, mode: curMode, reduceC: cfg.thermal.gpu_reduce_c, stopC: cfg.thermal.gpu_stop_c } : null,
-  );
-
-  function project(p: Plan) {
-    if (!current || !m) return null;
-    const mh = (x: Mode | null) => (x ? MODE_H[x] : 1);
-    const mp = (x: Mode | null) => (x ? MODE_P[x] : 1);
-    const mt = (x: Mode | null) => (x ? MODE_T[x] : 0);
-    const hr = (hashF(p.intensity) / hashF(current.intensity)) * (mh(p.mode) / mh(current.mode));
-    const pr = (powF(p.intensity) / powF(current.intensity)) * (mp(p.mode) / mp(current.mode));
-    const h0 = coin?.hashrate ?? null;
-    const t0 = m.gpu.temp_c;
-    const p0 = m.power_w;
-    const g0 = m.earnings.daily_usd_estimate;
-    const rate = m.earnings.electricity_usd_per_kwh;
-    const temp = t0 != null ? Math.round(45 + (t0 - 45) * pr + (mt(p.mode) - mt(current.mode))) : null;
-    const power = p0 != null ? Math.round(p0 * pr) : null;
-    const gross = g0 * hr;
-    const elec = power != null ? (power * 24 * rate) / 1000 : m.earnings.electricity_daily_usd * pr;
-    return { hash: h0 != null ? h0 * hr : null, hr, temp, power, gross, net: gross - elec };
-  }
-
-  const proposal = $derived.by<Plan | null>(() => {
-    if (!current || !m) return null;
-    const goal = prefs.goal;
-    const has = (x: Mode) => modes.includes(x);
-    const t0 = m.gpu.temp_c ?? 70;
-    let p: Plan;
-    if (goal === 'profit') p = { intensity: 0, mode: has('turbo') && t0 + 4 < current.reduceC - 3 ? 'turbo' : has('balanced') ? 'balanced' : current.mode, reduceC: current.reduceC, stopC: current.stopC };
-    else if (goal === 'balanced') p = { intensity: 20, mode: has('balanced') ? 'balanced' : current.mode, reduceC: current.reduceC, stopC: current.stopC };
-    else p = { intensity: 14, mode: has('silent') ? 'silent' : current.mode, reduceC: Math.min(current.reduceC, 82), stopC: Math.min(current.stopC, 87) };
-    // never raise the thermal guard; stop must stay above reduce
-    p.reduceC = Math.min(p.reduceC, current.reduceC);
-    p.stopC = Math.max(p.reduceC + 1, Math.min(p.stopC, current.stopC));
-    return p;
+  // ----- demo states (mock agent only)
+  let demoDone = false;
+  $effect(() => {
+    if (demoDone || !m || !cfg || !coin || !isQuick()) return;
+    demoDone = true;
+    const d = params.demo;
+    if (d === 'intro') {
+      bench.save(null);
+      if (watch.s) watch.finish('kept');
+      return;
+    }
+    const r = bench.result?.coin === coin.id && d !== 'results' ? bench.result : demoResult(m, coin.id, unit, curInt);
+    if (r !== bench.result) bench.save(r);
+    if (d === 'bench') {
+      bench.save(null);
+      bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, seed: r.points.slice(0, 2) });
+    } else if (d === 'watch') {
+      const e: Econ = { usdPerHash: null, rate: cfg.electricity_usd_per_kwh, reduceC: cfg.thermal.gpu_reduce_c };
+      const to = recommend(r, prefs.goal === 'profit' ? 'balanced' : prefs.goal, e);
+      const from = pointAt(r, curInt);
+      if (to && from && to.intensity !== from.intensity) {
+        watch.seed(demoWatch(r, coin.id, unit, prefs.goal === 'profit' ? 'balanced' : prefs.goal, from, to));
+        setIntensity(coin.id, to.intensity).then((c) => (cfg = c)).catch(() => {});
+      }
+    }
   });
 
-  const intText = (i: number) => (i ? String(i) : 'Default');
-  const modeText = (x: Mode | null) => (x ? x[0].toUpperCase() + x.slice(1) : '–');
+  // ----- results
+  const result = $derived(bench.result && coin && bench.result.coin === coin.id ? bench.result : null);
+  const econ = $derived<Econ>({
+    usdPerHash: coin?.hashrate && coin.est_daily_usd != null ? coin.est_daily_usd / coin.hashrate : null,
+    rate: cfg?.electricity_usd_per_kwh ?? m?.earnings.electricity_usd_per_kwh ?? 0.15,
+    reduceC: cfg?.thermal.gpu_reduce_c ?? m?.thermal_gpu.reduce_c ?? 85,
+  });
+  const recs = $derived(
+    result ? (Object.fromEntries(GOALS.map((g) => [g.value, recommend(result, g.value, econ)])) as Record<Goal, BenchPoint | null>) : null,
+  );
+  const nowPt = $derived(result ? pointAt(result, curInt) : null);
+  const target = $derived(recs?.[prefs.goal] ?? null);
+  const chartGoals = $derived(recs ? GOALS.filter((g) => recs[g.value]).map((g) => ({ goal: g.value, label: g.short, p: recs[g.value]! })) : []);
+  const netNow = $derived(nowPt && econ.usdPerHash ? netOf(nowPt, econ) : null);
+  const netNext = $derived(target && econ.usdPerHash ? netOf(target, econ) : null);
+
+  // One colour rule: better = green; the cost the goal knowingly accepts = grey; any other cost = red.
+  type Tone = 'good' | 'tradeoff' | 'cost' | 'flat';
+  type Metric = 'hash' | 'temp' | 'power' | 'net';
+  const higherIsBetter: Record<Metric, boolean> = { hash: true, temp: false, power: false, net: true };
+  const accepted: Record<Goal, Metric[]> = { profit: ['temp', 'power'], balanced: ['hash', 'net'], quiet: ['hash', 'net'] };
+  function tone(k: Metric, d: number | null, eps: number): Tone {
+    if (d == null || Math.abs(d) < eps) return 'flat';
+    const better = higherIsBetter[k] ? d > 0 : d < 0;
+    if (better) return 'good';
+    return accepted[prefs.goal].includes(k) ? 'tradeoff' : 'cost';
+  }
+  const sign = (v: number) => (v > 0 ? '+' : v < 0 ? '−' : '±');
+  const deltas = $derived.by(() => {
+    if (!nowPt || !target) return null;
+    const dh = nowPt.hash ? (target.hash / nowPt.hash - 1) * 100 : 0;
+    const dt = target.temp - nowPt.temp;
+    const dp = target.power - nowPt.power;
+    const dn = netNow != null && netNext != null ? netNext - netNow : null;
+    return {
+      hash: { t: tone('hash', dh, 0.5), s: `${sign(dh)}${Math.abs(dh).toFixed(0)}%` },
+      temp: { t: tone('temp', dt, 0.5), s: `${sign(dt)}${Math.abs(dt).toFixed(0)}°` },
+      power: { t: tone('power', dp, 1), s: `${sign(dp)}${Math.abs(dp).toFixed(0)} W` },
+      net: { t: tone('net', dn, 0.005), s: dn == null ? '' : `${sign(dn)}${money(Math.abs(dn))}` },
+    };
+  });
+
+  const loadText = (p: BenchPoint) => `${roundLoad(loadPct(result!, p))}%`;
+  const intText = (i: number) => (i ? `intensity ${i}` : 'default intensity');
   const changes = $derived.by(() => {
-    if (!current || !proposal) return [];
-    const out: { label: string; from: string; to: string; icon: IconName }[] = [];
-    if (proposal.intensity !== current.intensity) out.push({ label: 'GPU intensity', from: intText(current.intensity), to: intText(proposal.intensity), icon: 'gpu' });
-    if (proposal.mode && proposal.mode !== current.mode) out.push({ label: 'Performance mode', from: modeText(current.mode), to: modeText(proposal.mode), icon: 'gauge' });
-    if (proposal.reduceC !== current.reduceC) out.push({ label: 'Guard eases off at', from: `${current.reduceC}°`, to: `${proposal.reduceC}°`, icon: 'thermometer' });
-    if (proposal.stopC !== current.stopC) out.push({ label: 'Guard stops at', from: `${current.stopC}°`, to: `${proposal.stopC}°`, icon: 'shield' });
+    if (!result || !nowPt || !target || target.intensity === curInt) return [];
+    const out: { icon: IconName; label: string; from: string; to: string; sub?: string }[] = [
+      { icon: 'gpu', label: 'GPU load', from: loadText(nowPt), to: `~${loadText(target)}`, sub: `BzMiner ${intText(curInt)} → ${target.intensity || 'default'}` },
+    ];
+    if (nowPt.fan != null && target.fan != null && Math.abs(target.fan - nowPt.fan) >= 3) out.push({ icon: 'fan', label: 'Fans', from: `${nowPt.fan}%`, to: `~${target.fan}%`, sub: 'Follows the GPU’s own fan curve' });
     return out;
   });
-  const now = $derived(current ? project(current) : null);
-  const next = $derived(proposal ? project(proposal) : null);
-  const summaryLines = $derived(changes.map((c) => `${c.label}: ${c.from} → ${c.to}`));
+  const powerLimit = $derived(m?.gpu.power_limit_w ?? result?.powerLimit ?? null);
 
-  // ----- AI reasoning
-  const tw = new Typewriter();
-  let aiErr = $state<string | null>(null);
-  let aiActions = $state<ProposedAction[]>([]);
-  let ctl: AbortController | null = null;
-  let lastKey = '';
-  async function reason() {
-    if (!m || !next || !now) return;
-    ctl?.abort();
-    const c = (ctl = new AbortController());
-    tw.reset();
-    aiErr = null;
-    aiActions = [];
-    const body = {
-      topic: 'miner.optimize',
-      question: `Optimize my miner for ${GOALS.find((g) => g.value === prefs.goal)?.label}. Explain the trade-offs of this proposal.`,
-      data: {
-        goal: prefs.goal,
-        status: digest(m),
-        current: { intensity: current?.intensity, perf_mode: current?.mode, reduce_c: current?.reduceC, stop_c: current?.stopC },
-        proposal: { summary: summaryLines.length ? summaryLines : ['No changes — already tuned for this goal'] },
-        projected: { hashrate_pct: Math.round((next.hr - 1) * 100), gpu_temp_c: next.temp, power_w: next.power, net_daily_usd: +next.net.toFixed(2) },
-      },
-    };
-    try {
-      for await (const ev of sse('/ai/ask', body, { signal: c.signal })) {
-        if (ev.event === 'done') break;
-        if (ev.event === 'meta') continue;
-        if (ev.event === 'actions') {
-          const j = ev.json as { actions?: { proposal_id: string; action: string; title: string; args?: Record<string, unknown>; dangerous?: boolean; reason?: string }[] } | undefined;
-          aiActions = (j?.actions ?? []).map((p) => ({ id: p.proposal_id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: p.proposal_id }));
-          continue;
-        }
-        if (ev.event === 'error') {
-          const j = ev.json as { error?: string } | undefined;
-          throw new Error(j?.error ?? (ev.data || 'The assistant ran into a problem'));
-        }
-        const j = ev.json as { text?: string; delta?: string } | string | undefined;
-        const piece = typeof j === 'string' ? j : j && typeof j === 'object' ? (j.text ?? j.delta) : ev.data;
-        if (piece) tw.push(piece);
-      }
-      tw.end();
-    } catch (e) {
-      if (c.signal.aborted) return;
-      tw.end();
-      aiErr = (e as Error).message;
-    }
-  }
-  // stream once per goal (after data is ready), debounced so flicking the control doesn't spam
-  $effect(() => {
-    const key = `${prefs.goal}|${summaryLines.join(';')}`;
-    if (!next || !(caps.has('ai') || !caps.known) || key === lastKey) return;
-    const t = setTimeout(() => {
-      lastKey = key;
-      reason();
-    }, 450);
-    return () => clearTimeout(t);
-  });
-  $effect(() => () => ctl?.abort());
-
-  async function runAi(a: ProposedAction) {
-    try {
-      await runProposed(a);
-      haptic('success');
-      toast.success(a.title);
-      aiActions = aiActions.filter((x) => x.id !== a.id);
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    }
-  }
-
-  // ----- apply
+  // ----- apply / undo / revert
   let applying = $state(false);
-  let applied = $state<Goal | null>(null);
   async function apply() {
-    if (!cfg || !proposal || !current || !coin) return;
+    if (!coin || !target || !nowPt || !result) return;
     applying = true;
-    const prevCfg = $state.snapshot(cfg) as MinerConfig;
-    const prevMode = current.mode;
-    const nextCfg = structuredClone(prevCfg);
-    nextCfg.coins[coin.id].gpu_intensity = proposal.intensity;
-    nextCfg.thermal.gpu_reduce_c = proposal.reduceC;
-    nextCfg.thermal.gpu_stop_c = proposal.stopC;
+    const from = curInt;
+    const to = target.intensity;
+    const goal = prefs.goal;
     try {
-      const r = await api.put<MinerConfigSaved>('/miner/config', nextCfg);
-      cfg = r.config;
-      if (proposal.mode && proposal.mode !== prevMode && caps.has('perf')) await runAction('perf.set_mode', { mode: proposal.mode }, { silent: true });
+      cfg = await setIntensity(coin.id, to);
       haptic('success');
-      applied = prefs.goal;
-      const label = GOALS.find((g) => g.value === prefs.goal)?.label ?? 'goal';
-      toast.undo(`Optimized for ${label}`, async () => {
-        try {
-          const back = await api.put<MinerConfigSaved>('/miner/config', prevCfg);
-          cfg = back.config;
-          if (prevMode && proposal.mode && prevMode !== proposal.mode) await runAction('perf.set_mode', { mode: prevMode }, { silent: true });
-          applied = null;
-          toast.success('Restored previous settings');
-        } catch (e) {
-          toast.error(e);
-        }
-      });
+      watch.begin({ coin: coin.id, unit, goal, from, to, projected: { hash: target.hash, temp: target.temp, power: target.power }, before: { hash: nowPt.hash, temp: nowPt.temp, power: nowPt.power } });
+      toast.undo(`${goalLabel(goal)} applied · GPU load ~${loadText(target)}`, () => revert(true));
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -257,13 +182,163 @@
       applying = false;
     }
   }
+  let reverting = $state(false);
+  async function revert(fromToast = false) {
+    const s = watch.s;
+    if (!s) return;
+    reverting = true;
+    try {
+      cfg = await setIntensity(s.coin, s.from);
+      watch.finish('reverted');
+      haptic(fromToast ? 'success' : 'medium');
+      toast.success('Back to your previous setting');
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      reverting = false;
+    }
+  }
+  function keep() {
+    haptic('success');
+    watch.finish('kept');
+    toast.success('Keeping the new setting');
+  }
+  const w = $derived(watch.s && coin && watch.s.coin === coin.id ? watch.s : null);
+  const wLeft = $derived(w ? Math.max(0, Math.ceil((w.until - watch.now) / 1000)) : 0);
+  const mmss = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  const settling = $derived(!!w && watch.now < w.settleUntil);
+  const verdicts = $derived(w ? { hash: watch.verdict('hash'), temp: watch.verdict('temp'), power: watch.verdict('power') } : null);
+  const worse = $derived(verdicts ? (Object.entries(verdicts).filter(([, v]) => v === 'worse').map(([k]) => k) as (keyof Reading)[]) : []);
+  const summary = $derived.by(() => {
+    const a = watch.actual;
+    if (!w || !a) return null;
+    if (!worse.length) return { tone: 'good' as const, text: watch.done ? 'Matches the projection. Worth keeping.' : 'On track with the projection so far.' };
+    const k = worse[0];
+    const d = a[k] - w.projected[k];
+    const text =
+      k === 'temp' ? `Running ${Math.abs(d).toFixed(0)}° warmer than projected` : k === 'hash' ? `Hashrate ${Math.abs((d / w.projected.hash) * 100).toFixed(0)}% below projection` : `Drawing ${Math.abs(d).toFixed(0)} W more than projected`;
+    return { tone: 'warn' as const, text: `${text}${watch.done ? '. A warm room often explains it; revert if it bothers you.' : ' so far.'}` };
+  });
 
-  const delta = (a: number | null | undefined, b: number | null | undefined) => (a == null || b == null ? null : b - a);
-  const sign = (v: number, d = 0) => `${v > 0 ? '+' : v < 0 ? '−' : '±'}${Math.abs(v).toFixed(d)}`;
+  // ----- benchmark controls
+  async function runBench() {
+    if (!cfg || !coin || !m) return;
+    haptic('medium');
+    await bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w });
+    if (bench.phase === 'done') {
+      haptic('success');
+      toast.success('Benchmark finished', { detail: 'Your previous setting is back' });
+    } else if (bench.phase === 'error') haptic('error');
+    load();
+  }
+  function stopBench() {
+    haptic('warning');
+    bench.cancel();
+  }
+  const benchLive = $derived.by(() => {
+    if (!bench.running || !bench.live || !coin) return null;
+    const c = bench.live.coins.find((x) => x.id === coin.id);
+    if (!c?.hashrate || bench.live.gpu.temp_c == null) return null;
+    return { hash: c.hashrate, temp: bench.live.gpu.temp_c, power: bench.live.power_w ?? bench.live.gpu.power_w };
+  });
+  let clock = $state(Date.now());
+  $effect(() => {
+    if (!bench.running) return;
+    const t = setInterval(() => (clock = Date.now()), 250);
+    return () => clearInterval(t);
+  });
+  const stageFrac = $derived(bench.stageEnd > bench.stageStart ? Math.min(1, Math.max(0, (clock - bench.stageStart) / (bench.stageEnd - bench.stageStart))) : 0);
+  const STAGE_TEXT = { applying: 'Restarting the miner with the new setting…', settling: 'Letting clocks and temperature settle…', measuring: 'Measuring', restoring: 'Restoring your setting…' } as const;
+  const etaS = $derived.by(() => {
+    if (!bench.running) return 0;
+    const per = bench.estimate(1);
+    const left = (bench.steps.length - bench.idx) * per - Math.min(per, clock - bench.stageStart);
+    return Math.max(0, Math.round(left / 1000));
+  });
+  const totalMin = $derived(Math.max(1, Math.round(bench.estimate(sweepFor(curInt).length) / 60000)));
+  const totalLabel = $derived(isQuick() ? `≈ ${Math.round(bench.estimate(sweepFor(curInt).length) / 1000)} s (demo)` : `≈ ${totalMin} min`);
+
+  // ----- AI: check against the last 7 days (or plan from history alone)
+  let hist = $state<HistoryDigest | null>(null);
+  $effect(() => {
+    const c = coin?.id;
+    const r = econ.reduceC;
+    if (!c) return;
+    api
+      .get<MinerHistory>('/miner/history', { query: { range: '7d' } })
+      .then((h) => (hist = digestHistory(h, c, r)))
+      .catch(() => (hist = null));
+  });
+  const tw = new Typewriter();
+  let aiErr = $state<string | null>(null);
+  let aiBusy = $state(false);
+  let aiActions = $state<ProposedAction[]>([]);
+  let aiFor = $state<Goal | null>(null);
+  let ctl: AbortController | null = null;
+  const reading = (p: BenchPoint) => ({ intensity: p.intensity, load_pct: result ? roundLoad(loadPct(result, p)) : null, hashrate: `${hashNum(p.hash, unit)} ${unit}`, gpu_temp_c: Math.round(p.temp), power_w: p.power, fan_pct: p.fan, net_daily_usd: econ.usdPerHash ? +netOf(p, econ).toFixed(2) : null });
+  async function askAi() {
+    if (!m || !coin) return;
+    ctl?.abort();
+    const c = (ctl = new AbortController());
+    haptic('light');
+    tw.reset();
+    aiErr = null;
+    aiActions = [];
+    aiBusy = true;
+    aiFor = prefs.goal;
+    const g = goalLabel(prefs.goal);
+    const q = result
+      ? `I benchmarked my GPU. For “${g}” the measured pick is shown under "recommended". Check it against my last 7 days of history and tell me if anything there should change the pick.`
+      : `I haven't benchmarked yet. From my last 7 days of mining history, what tuning would you suggest for “${g}”, and is a benchmark worth running?`;
+    try {
+      for await (const piece of ask(
+        q,
+        {
+          topic: 'miner.optimize',
+          title: 'Optimize',
+          data: {
+            goal: prefs.goal,
+            coin: coin.id,
+            gpu: m.gpu.name,
+            thermal: { reduce_c: econ.reduceC, stop_c: cfg?.thermal.gpu_stop_c },
+            electricity_usd_per_kwh: econ.rate,
+            current: nowPt ? reading(nowPt) : { intensity: curInt },
+            recommended: target ? reading(target) : null,
+            benchmark: result ? { measured: ago(result.at), points: result.points.map(reading) } : null,
+            history: hist,
+          },
+        },
+        c.signal,
+        { onActions: (a) => (aiActions = a) },
+      ))
+        tw.push(piece);
+      tw.end();
+    } catch (e) {
+      if (c.signal.aborted) return;
+      tw.end();
+      aiErr = (e as Error).message;
+    } finally {
+      if (ctl === c) aiBusy = false;
+    }
+  }
+  $effect(() => () => ctl?.abort());
+  const histLine = $derived.by(() => {
+    if (!hist) return [];
+    const out: { icon: IconName; text: string; tone?: 'warn' }[] = [];
+    if (hist.peak_gpu_temp_c != null) out.push({ icon: 'thermometer', text: `Peaked ${hist.peak_gpu_temp_c}°${hist.peak_at ? ` · ${hist.peak_at}` : ''}`, tone: hist.peak_gpu_temp_c >= econ.reduceC - 2 ? 'warn' : undefined });
+    if (hist.thermal_dips) out.push({ icon: 'trending-down', text: `${hist.thermal_dips} thermal dip${hist.thermal_dips > 1 ? 's' : ''}`, tone: 'warn' });
+    if (hist.hottest_hours) out.push({ icon: 'clock', text: `Hottest ${hist.hottest_hours}` });
+    if (hist.mining_hours) out.push({ icon: 'pickaxe', text: `${Math.round(hist.mining_hours)} h mined` });
+    return out;
+  });
+
   const unsupported = $derived(caps.known && !caps.has('miner'));
+  const aiOk = $derived(caps.has('ai') || !caps.known);
+  const ready = $derived(!!cfg && !!m);
 </script>
 
-<Page title="Optimize" subtitle="Trade hashrate against heat and noise">
+<Page title="Optimize" subtitle="Measure your GPU, then pick a goal">
   {#snippet header()}
     <Segmented options={GOALS} value={prefs.goal} onchange={(v) => (prefs.goal = v)} label="Goal" />
   {/snippet}
@@ -274,100 +349,212 @@
     <EmptyState icon="warning" tone="bad" title="Couldn't Load Settings" body={err}>
       {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try Again</Button>{/snippet}
     </EmptyState>
-  {:else if !cfg || !m || !current || !proposal || !now || !next}
+  {:else if !ready}
     <div class="stack">
-      <Skeleton h="180px" r="var(--r-card)" />
-      <Skeleton h="140px" r="var(--r-card)" />
+      <Skeleton h="300px" r="var(--r-card)" />
+      <Skeleton h="150px" r="var(--r-card)" />
     </div>
+  {:else if !coin}
+    <EmptyState icon="gpu" title="No GPU Coin" body="Optimize tunes GPU mining. Enable a GPU coin in Miner Settings first.">
+      {#snippet action()}<Button variant="tinted" icon="settings" onclick={() => nav.push('miner/config')}>Miner Settings</Button>{/snippet}
+    </EmptyState>
   {:else}
     <div class="stack">
-      <p class="blurb">{GOAL_BLURB[prefs.goal]}</p>
-
-      <!-- projection -->
-      <Card title="Projected" icon="trending-up" tint={prefs.goal === 'profit' ? 'good' : prefs.goal === 'quiet' ? 'cool' : 'accent'} meta={coin ? coin.name : undefined}>
-        {#if coin?.hashrate == null}
-          <p class="warnline"><Icon name="info" size={15} /> Not mining right now, so these are estimates from your settings. Start the miner for a live baseline.</p>
-        {/if}
-        <div class="proj num">
-          <div class="pc">
-            <span class="k">Hashrate</span>
-            <b>{next.hash != null ? `${hashNum(next.hash, unit)}` : `${Math.round(next.hr * 100)}%`}<small>{next.hash != null ? unit : 'of now'}</small></b>
-            {#if Math.abs(next.hr - 1) > 0.004}<span class="d" class:down={next.hr < 1} class:up={next.hr > 1}>{sign((next.hr - 1) * 100)}%</span>{:else}<span class="d">no change</span>{/if}
-          </div>
-          <div class="pc">
-            <span class="k">GPU Temp</span>
-            <b>{next.temp != null ? `${next.temp}°` : '–'}</b>
-            {#if delta(now.temp, next.temp)}<span class="d" class:up={delta(now.temp, next.temp)! < 0} class:down={delta(now.temp, next.temp)! > 0}>{sign(delta(now.temp, next.temp)!)}°</span>{:else}<span class="d">no change</span>{/if}
-          </div>
-          <div class="pc">
-            <span class="k">Power</span>
-            <b>{next.power != null ? next.power : '–'}<small>W</small></b>
-            {#if delta(now.power, next.power)}<span class="d" class:up={delta(now.power, next.power)! < 0} class:down={delta(now.power, next.power)! > 0}>{sign(delta(now.power, next.power)!)} W</span>{:else}<span class="d">no change</span>{/if}
-          </div>
-          <div class="pc">
-            <span class="k">Net / Day</span>
-            <b>{money(next.net)}</b>
-            {#if Math.abs(next.net - now.net) >= 0.005}<span class="d" class:up={next.net > now.net} class:down={next.net < now.net}>{next.net > now.net ? '+' : '−'}{money(Math.abs(next.net - now.net))}</span>{:else}<span class="d">no change</span>{/if}
-          </div>
-        </div>
-        <p class="fine">Estimates from your current readings. Real results depend on room temperature and the pool.</p>
-      </Card>
-
-      <!-- changes -->
-      <Card title="Changes" icon="sliders" tint="accent" meta={changes.length ? `${changes.length}` : undefined}>
-        {#if changes.length}
-          <ul class="changes">
-            {#each changes as c (c.label)}
-              <li>
-                <span class="ci"><Icon name={c.icon} size={16} /></span>
-                <span class="cl">{c.label}</span>
-                <span class="cv num"><s>{c.from}</s><Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
-              </li>
+      <!-- ============================================================ watching results -->
+      {#if w}
+        {@const a = watch.actual}
+        <Card title={watch.done ? 'Results In' : 'Watching Results…'} icon={watch.done ? (worse.length ? 'warning' : 'check-circle') : 'eye'} tint={watch.done ? (worse.length ? 'warn' : 'good') : 'accent'} meta={watch.done ? goalLabel(w.goal) : `${mmss(wLeft)} left`}>
+          <div class="wbar" aria-hidden="true"><span style="transform:scaleX({watch.progress})"></span></div>
+          <div class="wgrid num" role="table" aria-label="Projected versus actual">
+            <span class="wh" role="columnheader"></span>
+            <span class="wh" role="columnheader">Projected</span>
+            <span class="wh" role="columnheader">Actual</span>
+            <span class="wh" role="columnheader"></span>
+            {#each [{ k: 'hash', label: 'Hashrate', f: (n: number) => hashNum(n, w.unit), u: w.unit }, { k: 'temp', label: 'GPU temp', f: (n: number) => `${Math.round(n)}°`, u: '' }, { k: 'power', label: 'Power', f: (n: number) => String(Math.round(n)), u: 'W' }] as row (row.k)}
+              {@const k = row.k as keyof Reading}
+              {@const v = verdicts?.[k]}
+              <span class="wl">{row.label}</span>
+              <span class="wp">{row.f(w.projected[k])}<small>{row.u}</small></span>
+              <span class="wa">
+                {#if a}<NumberRoll value={a[k]} format={row.f} /><small>{row.u}</small>{:else}<span class="wait">{settling ? 'settling' : '–'}</span>{/if}
+              </span>
+              <span class="wv {v ?? ''}" aria-label={v ?? 'pending'}>
+                {#if v === 'match' || v === 'better'}<Icon name="check" size={15} stroke={2.6} />{:else if v === 'worse'}<Icon name="warning" size={15} stroke={2.2} />{/if}
+              </span>
             {/each}
+          </div>
+          {#if summary}
+            <p class="wsum {summary.tone}"><Icon name={summary.tone === 'good' ? 'check-circle' : 'info'} size={16} /> {summary.text}</p>
+          {:else}
+            <p class="wsum">{settling ? 'Giving the GPU a minute to warm up before comparing.' : 'Collecting readings…'}</p>
+          {/if}
+          <div class="wbtns">
+            <Button variant="gray" icon="restart" loading={reverting} onclick={() => revert()}>Revert</Button>
+            <Button variant={watch.done ? 'filled' : 'tinted'} icon="check" onclick={keep}>{watch.done ? 'Keep' : 'Keep It'}</Button>
+          </div>
+        </Card>
+      {/if}
+
+      <!-- ============================================================ benchmark running -->
+      {#if bench.running}
+        <Card title="Benchmarking" icon="gauge" tint="accent" meta={`${mmss(etaS)} left`}>
+          <div class="steps" aria-label="Step {bench.idx + 1} of {bench.steps.length}">
+            {#each bench.steps as s, i (s)}
+              <span class="seg" class:done={i < bench.points.length}>
+                <span style="transform:scaleX({i < bench.points.length ? 1 : i === bench.idx ? (bench.stage === 'measuring' ? stageFrac : bench.stage === 'settling' ? stageFrac * 0.3 : 0.04) : 0})"></span>
+              </span>
+            {/each}
+          </div>
+          <div class="stage">
+            <b>Step {Math.min(bench.idx + 1, bench.steps.length)} of {bench.steps.length}</b>
+            <span>{bench.stage === 'measuring' ? `${STAGE_TEXT.measuring} · ${Math.max(0, Math.ceil((bench.stageEnd - clock) / 1000))} s` : STAGE_TEXT[bench.stage]}</span>
+            <small>BzMiner {intText(bench.steps[bench.idx] ?? 0)}</small>
+          </div>
+          <div class="live num">
+            <div><span class="k">Hashrate</span><b><NumberRoll value={benchLive?.hash ?? null} format={(n) => hashNum(n, unit)} /><small>{unit}</small></b></div>
+            <div><span class="k">GPU</span><b><NumberRoll value={benchLive?.temp ?? null} format={(n) => `${Math.round(n)}°`} /></b></div>
+            <div><span class="k">Power</span><b><NumberRoll value={benchLive?.power ?? null} /><small>W</small></b></div>
+          </div>
+          <FrontierChart points={bench.points} {unit} live={benchLive} reduceC={econ.reduceC} height={150} />
+          <p class="fine">Mining continues the whole time. Your setting ({intText(curInt)}) comes back when it finishes. Keep this screen open.</p>
+          <div class="apply"><Button variant="gray" icon="stop" full onclick={stopBench}>Stop Benchmark</Button></div>
+        </Card>
+
+        <!-- ============================================================ results -->
+      {:else if result && target && nowPt && deltas}
+        <Card title="Projected" icon="trending-up" tint={prefs.goal === 'profit' ? 'good' : prefs.goal === 'quiet' ? 'cool' : 'accent'} meta={coin.name}>
+          <p class="blurb">{BLURB[prefs.goal]}</p>
+          <FrontierChart points={result.points} {unit} goals={chartGoals} selected={prefs.goal} now={nowPt} reduceC={econ.reduceC} onpick={(g) => { haptic('select'); prefs.goal = g; }} />
+          <div class="legend"><span class="lg now"></span>Now <span class="lg pt"></span>Measured <span class="lg sel"></span>{goalLabel(prefs.goal)}</div>
+          <div class="proj num">
+            <div class="pc">
+              <span class="k">Hashrate</span>
+              <b><NumberRoll value={target.hash} format={(n) => hashNum(n, unit)} /><small>{unit}</small></b>
+              <span class="d {deltas.hash.t}">{deltas.hash.t === 'flat' ? 'no change' : deltas.hash.s}</span>
+            </div>
+            <div class="pc">
+              <span class="k">GPU Temp</span>
+              <b><NumberRoll value={target.temp} format={(n) => `${Math.round(n)}°`} /></b>
+              <span class="d {deltas.temp.t}">{deltas.temp.t === 'flat' ? 'no change' : deltas.temp.s}</span>
+            </div>
+            <div class="pc">
+              <span class="k">Power</span>
+              <b><NumberRoll value={target.power} /><small>W</small></b>
+              <span class="d {deltas.power.t}">{deltas.power.t === 'flat' ? 'no change' : deltas.power.s}</span>
+            </div>
+            <div class="pc">
+              <span class="k">Net / Day</span>
+              <b><NumberRoll value={netNext} format={(n) => money(n)} /></b>
+              <span class="d {deltas.net.t}">{deltas.net.t === 'flat' || !deltas.net.s ? 'no change' : deltas.net.s}</span>
+            </div>
+          </div>
+          <p class="fine">
+            <span class="key good"></span>better <span class="key tradeoff"></span>the trade-off you chose <span class="key cost"></span>a cost · measured {ago(result.at)}{result.quick ? ' (demo run)' : ''}
+          </p>
+        </Card>
+
+        <Card title="What Changes" icon="sliders" tint="accent" meta={changes.length ? undefined : 'Nothing'}>
+          {#if changes.length}
+            <ul class="changes">
+              {#each changes as c (c.label)}
+                <li>
+                  <span class="ci"><Icon name={c.icon} size={16} /></span>
+                  <span class="cl">{c.label}{#if c.sub}<small>{c.sub}</small>{/if}</span>
+                  <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
+                </li>
+              {/each}
+              {#if powerLimit != null}
+                <li class="dim">
+                  <span class="ci n"><Icon name="bolt" size={16} /></span>
+                  <span class="cl">Power limit<small>Unchanged · tuning it needs an agent update</small></span>
+                  <span class="cv num">{powerLimit} W</span>
+                </li>
+              {/if}
+            </ul>
+            <div class="apply">
+              <Button variant="filled" icon="check" full loading={applying} disabled={!!w} onclick={apply}>Apply {goalLabel(prefs.goal)}</Button>
+            </div>
+            <p class="fine center">{w ? 'Finish watching the last change first.' : 'Takes a few seconds while the miner restarts. You can undo or revert.'}</p>
+          {:else}
+            <div class="done"><Icon name="check-circle" size={18} /> You're already at the {goalLabel(prefs.goal)} point (GPU load {loadText(target)}).</div>
+          {/if}
+        </Card>
+      {:else}
+        <!-- ============================================================ intro -->
+        <Card title="Find Your Sweet Spot" icon="gauge" tint="accent" meta={totalLabel}>
+          <p class="lead">Every GPU has a point where extra hashrate stops being worth the heat. A short benchmark finds yours.</p>
+          <ul class="how">
+            <li><span class="ci"><Icon name="sliders" size={16} /></span><span>Steps the miner through {sweepFor(curInt).length} GPU load levels</span></li>
+            <li><span class="ci"><Icon name="thermometer" size={16} /></span><span>Measures hashrate, temperature and power for about a minute each</span></li>
+            <li><span class="ci"><Icon name="chart" size={16} /></span><span>Plots the curve and picks a point for each goal</span></li>
           </ul>
-          {#if proposal.mode && proposal.mode !== current.mode && !caps.has('perf')}
-            <p class="fine">Performance modes aren't available on this PC, so only miner settings will change.</p>
+          {#if bench.phase === 'error' || bench.phase === 'cancelled'}
+            <p class="berr" class:bad={bench.phase === 'error'}>
+              <Icon name={bench.phase === 'error' ? 'error' : 'info'} size={15} />
+              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous setting is back.
+            </p>
           {/if}
           <div class="apply">
-            {#if applied === prefs.goal}
-              <div class="done"><Icon name="check-circle" size={18} /> Applied. You can undo from the notification.</div>
-            {:else}
-              <HoldButton label="Hold to Apply" holdingLabel="Applying…" icon="check" tone="accent" full busy={applying} onconfirm={apply} />
-            {/if}
+            <Button variant="filled" icon="play" full disabled={!mining} onclick={runBench}>Run Benchmark</Button>
           </div>
-        {:else}
-          <div class="done"><Icon name="check-circle" size={18} /> Already tuned for {GOALS.find((g) => g.value === prefs.goal)?.label}.</div>
-        {/if}
-      </Card>
+          <p class="fine center">{mining ? 'Mining continues throughout. Keep this screen open.' : `Start mining ${coin.name} first; the benchmark measures the running miner.`}</p>
+        </Card>
+      {/if}
 
-      <!-- AI -->
-      {#if caps.has('ai') || !caps.known}
-        <Card title="Why This" icon="sparkle" tint="accent">
-          {#if aiErr}
-            <div class="aierr">
-              <span>{aiErr}</span>
-              <Button size="sm" variant="tinted" icon="refresh" onclick={reason}>Retry</Button>
+      <!-- ============================================================ AI -->
+      {#if aiOk && !bench.running}
+        <Card title={result ? 'Check Against Your Week' : 'Plan From Your History'} icon="sparkle" tint="accent" meta={hist ? `${hist.days} days` : undefined}>
+          {#if histLine.length}
+            <div class="facts">
+              {#each histLine as f (f.text)}<span class="fact" class:warn={f.tone === 'warn'}><Icon name={f.icon} size={13} stroke={2.2} />{f.text}</span>{/each}
             </div>
-          {:else if !tw.shown}
-            <div class="thinking"><Spinner size={16} /> Thinking it through…</div>
-          {:else}
+          {/if}
+          {#if aiErr}
+            <div class="aierr"><span>{aiErr}</span><Button size="sm" variant="tinted" icon="refresh" onclick={askAi}>Retry</Button></div>
+          {:else if aiBusy && !tw.shown}
+            <div class="thinking"><Spinner size={16} /> Reading your last {hist?.days ?? 7} days…</div>
+          {:else if tw.shown}
             <div class="md">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html md(tw.shown)}{#if !tw.done}<span class="caret"></span>{/if}
             </div>
-          {/if}
-          {#if aiActions.length}
-            <div class="chips">
-              {#each aiActions as a (a.id)}
-                {#if a.dangerous}
-                  <HoldButton label={a.title} icon="wand" tone="warn" duration={900} onconfirm={() => runAi(a)} />
-                {:else}
-                  <Button size="sm" variant="tinted" icon="wand" onclick={() => runAi(a)}>{a.title}</Button>
-                {/if}
-              {/each}
-            </div>
+            {#if aiActions.length}<ProposalChips actions={aiActions} class="chips" onran={(x) => toast.success(x.title)} />{/if}
+            {#if tw.done && aiFor !== prefs.goal}
+              <div class="apply"><Button size="sm" variant="tinted" icon="sparkle" onclick={askAi}>Ask Again for {goalLabel(prefs.goal)}</Button></div>
+            {/if}
+          {:else}
+            <p class="lead small">{result ? 'The benchmark ran in today’s conditions. AI looks at your week (hot afternoons, thermal dips) to see if the pick should change.' : 'No time for a benchmark? AI can suggest a starting point from how your GPU behaved this week.'}</p>
+            <div class="apply"><Button variant="tinted" icon="sparkle" full onclick={askAi}>{result ? `Check ${goalLabel(prefs.goal)}` : `Suggest for ${goalLabel(prefs.goal)}`}</Button></div>
           {/if}
         </Card>
+      {/if}
+
+      <!-- ============================================================ benchmark (re-run) -->
+      {#if result && !bench.running}
+        <Card title="Benchmark" icon="gauge" tint="neutral" meta={`${result.points.length} settings`}>
+          <div class="brow">
+            <div class="bmeta">
+              <b>Measured {ago(result.at)}</b>
+              <span>{new Date(result.at).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} at {timeOfDay(result.at)}{result.perfMode ? ` · ${result.perfMode[0].toUpperCase()}${result.perfMode.slice(1)} mode` : ''}</span>
+            </div>
+            <Button size="sm" variant="tinted" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Run Again</Button>
+          </div>
+          {#if bench.phase === 'error' || bench.phase === 'cancelled'}
+            <p class="berr" class:bad={bench.phase === 'error'}>
+              <Icon name={bench.phase === 'error' ? 'error' : 'info'} size={15} />
+              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous setting is back.
+            </p>
+          {/if}
+          <div class="plrow">
+            <span class="cl">Also sweep power limit<small>Needs an agent update</small></span>
+            <Switch checked={false} disabled label="Also sweep power limit" />
+          </div>
+        </Card>
+      {:else if !result && !bench.running}
+        <div class="plrow solo">
+          <span class="cl">Also sweep power limit<small>Needs an agent update</small></span>
+          <Switch checked={false} disabled label="Also sweep power limit" />
+        </div>
       {/if}
     </div>
   {/if}
@@ -380,29 +567,15 @@
     gap: var(--gap);
     padding-bottom: var(--sp-6);
   }
-  .blurb {
-    margin: 0 2px;
+  .blurb,
+  .lead {
+    margin: 0 0 var(--sp-3);
     font-size: var(--fs-subhead);
     color: var(--label-2);
     line-height: 1.4;
   }
-  .warnline {
-    display: flex;
-    gap: 6px;
-    align-items: flex-start;
-    margin: 0 0 var(--sp-3);
+  .lead.small {
     font-size: var(--fs-footnote);
-    color: var(--label-2);
-  }
-  .proj {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--sp-4) var(--sp-3);
-  }
-  .pc {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
   }
   .k {
     font-size: var(--fs-caption1);
@@ -411,36 +584,116 @@
     text-transform: uppercase;
     letter-spacing: 0.03em;
   }
+  small {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    margin-left: 3px;
+  }
+  .fine {
+    margin: var(--sp-3) 0 0;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    line-height: 1.45;
+  }
+  .fine.center {
+    text-align: center;
+  }
+  .apply {
+    margin-top: var(--sp-4);
+  }
+
+  /* legend */
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: var(--sp-1) 0 var(--sp-4);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .lg {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex: none;
+    margin-left: 6px;
+  }
+  .lg:first-child {
+    margin-left: 0;
+  }
+  .lg.now {
+    border: 1.5px dashed var(--label-2);
+  }
+  .lg.pt {
+    background: var(--label-3);
+    width: 7px;
+    height: 7px;
+  }
+  .lg.sel {
+    background: var(--accent);
+  }
+
+  /* projection */
+  .proj {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-4) var(--sp-3);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+  }
+  .pc {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
   .pc b {
+    display: flex;
+    align-items: baseline;
     font-size: var(--fs-title2);
     font-weight: var(--w-bold);
     color: var(--label);
     line-height: 1.15;
-  }
-  .pc small {
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--label-3);
-    margin-left: 4px;
   }
   .d {
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     color: var(--label-3);
   }
-  .d.up {
+  .d.good {
     color: var(--good);
   }
-  .d.down {
-    color: var(--warn);
+  .d.cost {
+    color: var(--bad);
   }
-  .fine {
-    margin: var(--sp-3) 0 0;
-    font-size: var(--fs-caption1);
+  .d.tradeoff,
+  .d.flat {
     color: var(--label-3);
-    line-height: 1.4;
   }
-  .changes {
+  .key {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin: 0 3px 1px 0;
+    vertical-align: middle;
+  }
+  .key:not(:first-child) {
+    margin-left: 6px;
+  }
+  .key.good {
+    background: var(--good);
+  }
+  .key.tradeoff {
+    background: var(--label-3);
+  }
+  .key.cost {
+    background: var(--bad);
+  }
+
+  /* changes */
+  .changes,
+  .how {
     list-style: none;
     margin: 0;
     padding: 0;
@@ -451,7 +704,7 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    min-height: 44px;
+    min-height: 52px;
     border-bottom: 0.5px solid var(--separator);
   }
   .changes li:last-child {
@@ -463,14 +716,26 @@
     border-radius: 8px;
     display: grid;
     place-items: center;
-    background: var(--accent-softer);
+    background: var(--accent-soft);
     color: var(--accent);
     flex: none;
   }
+  .ci.n {
+    background: var(--fill-3);
+    color: var(--label-3);
+  }
   .cl {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
     color: var(--label);
     font-size: var(--fs-subhead);
+  }
+  .cl small {
+    margin: 1px 0 0;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-regular);
   }
   .cv {
     display: inline-flex;
@@ -478,16 +743,14 @@
     gap: 4px;
     font-size: var(--fs-subhead);
     color: var(--label-3);
-  }
-  .cv s {
-    text-decoration-thickness: 1px;
+    white-space: nowrap;
   }
   .cv b {
-    color: var(--accent);
+    color: var(--label);
     font-weight: var(--w-semibold);
   }
-  .apply {
-    margin-top: var(--sp-4);
+  .dim .cl {
+    color: var(--label-2);
   }
   .done {
     display: flex;
@@ -496,7 +759,242 @@
     color: var(--good);
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
-    padding: var(--sp-2) 0;
+    padding: var(--sp-1) 0;
+  }
+
+  /* intro */
+  .how {
+    gap: var(--sp-3);
+  }
+  .how li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    line-height: 1.35;
+  }
+  .berr {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: var(--sp-4) 0 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .berr.bad {
+    color: var(--bad);
+  }
+  .plrow {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-2);
+    border-top: 0.5px solid var(--separator);
+  }
+  .plrow .cl {
+    color: var(--label-2);
+  }
+  .plrow.solo {
+    margin: 0;
+    padding: 0 var(--sp-4);
+    border: 0;
+    background: var(--surface);
+    border-radius: var(--r-card);
+    box-shadow: var(--shadow-card);
+  }
+  .brow {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+  }
+  .bmeta {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .bmeta b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .bmeta span {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+
+  /* running */
+  .steps {
+    display: flex;
+    gap: 4px;
+    margin-bottom: var(--sp-3);
+  }
+  .seg {
+    flex: 1;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .seg span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 0.3s linear;
+  }
+  .stage {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin-bottom: var(--sp-3);
+  }
+  .stage b {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .stage span {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .stage small {
+    margin: 0;
+    font-weight: var(--w-regular);
+    font-size: var(--fs-caption1);
+  }
+  .live {
+    display: grid;
+    grid-template-columns: 1.3fr 1fr 1fr;
+    gap: var(--sp-3);
+    padding: var(--sp-3) 0;
+    border-top: 0.5px solid var(--separator);
+    margin-bottom: var(--sp-2);
+  }
+  .live > div {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .live b {
+    display: flex;
+    align-items: baseline;
+    font-size: var(--fs-title3);
+    font-weight: var(--w-bold);
+    color: var(--label);
+  }
+
+  /* watching */
+  .wbar {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--track);
+    overflow: hidden;
+    margin-bottom: var(--sp-3);
+  }
+  .wbar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 1s linear;
+  }
+  .wgrid {
+    display: grid;
+    grid-template-columns: 1fr auto auto 22px;
+    align-items: center;
+    column-gap: var(--sp-4);
+    row-gap: var(--sp-2);
+  }
+  .wh {
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    text-align: right;
+  }
+  .wl {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .wp,
+  .wa {
+    display: flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+  }
+  .wp {
+    color: var(--label-3);
+  }
+  .wa {
+    color: var(--label);
+  }
+  .wait {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-regular);
+    color: var(--label-3);
+  }
+  .wv {
+    display: grid;
+    place-items: center;
+    color: var(--label-3);
+  }
+  .wv.match,
+  .wv.better {
+    color: var(--good);
+  }
+  .wv.worse {
+    color: var(--warn);
+  }
+  .wsum {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+    margin: var(--sp-3) 0 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+  .wsum.good {
+    color: var(--good);
+  }
+  .wsum.warn {
+    color: var(--warn);
+  }
+  .wbtns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-2);
+    margin-top: var(--sp-4);
+  }
+
+  /* AI */
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: var(--sp-3);
+  }
+  .fact {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: var(--fill-3);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .fact.warn {
+    color: var(--warn);
+    background: var(--warn-bg);
   }
   .thinking {
     display: flex;
@@ -548,10 +1046,7 @@
   :global([data-motion='reduce']) .caret {
     animation: none;
   }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--sp-2);
+  :global(.chips) {
     margin-top: var(--sp-3);
   }
 </style>

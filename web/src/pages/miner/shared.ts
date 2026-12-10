@@ -229,7 +229,7 @@ export function detectAnomalies(points: MinerHistoryPoint[], stepS: number, redu
 }
 
 export const ANOMALY_LABEL: Record<AnomalyKind, string> = { thermal: 'Thermal Dip', dip: 'Hashrate Dip', outage: 'Brief Outage' };
-export const ANOMALY_TONE: Record<AnomalyKind, Tone> = { thermal: 'warn', dip: 'accent', outage: 'bad' };
+export const ANOMALY_TONE: Record<AnomalyKind, Tone> = { thermal: 'warn', dip: 'warn', outage: 'bad' };
 
 /** x-axis labels by span */
 export function xLabeler(from: number, to: number) {
@@ -300,4 +300,56 @@ export function hmText(s: string): string {
   const [h, m] = s.split(':').map(Number);
   d.setHours(h || 0, m || 0, 0, 0);
   return timeOfDay(d.getTime());
+}
+
+// ------------------------------------------------------------------------------ coin & state copy
+
+/** $/day for a coin: the live estimate, else the agent's idle projection (mock-only field today). */
+export function dailyOf(c: MinerCoin): number | null {
+  return c.est_daily_usd ?? (c as MinerCoin & { projected_daily_usd?: number | null }).projected_daily_usd ?? null;
+}
+
+/** "GPU" or "GPU · RandomX" — the algorithm only when it says something the coin name doesn't. */
+export function deviceAlgo(c: MinerCoin): string {
+  const dev = c.device.toUpperCase();
+  const a = c.algo.toLowerCase();
+  if (!a || a === c.name.toLowerCase() || a === c.id.toLowerCase()) return dev;
+  const nice: Record<string, string> = { randomx: 'RandomX', ergo: 'Autolykos', kawpow: 'KawPow', etchash: 'Etchash' };
+  return `${dev} · ${nice[a] ?? c.algo}`;
+}
+
+/** Glyph for why the rules hold the miner. */
+export function holdIcon(reason: string | null | undefined): import('$lib/ui/icons').IconName {
+  const r = (reason ?? '').toLowerCase();
+  if (/game|\.exe|app|running/.test(r)) return 'gamepad';
+  if (/battery|power|ac\b|plugged/.test(r)) return 'battery';
+  if (/idle|using|active|input/.test(r)) return 'user';
+  if (/gpu busy|gpu load/.test(r)) return 'gpu';
+  return 'clock';
+}
+
+/** "Paused while eldenring.exe runs" from the agent's hold reason. */
+export function holdText(reason: string | null | undefined): string {
+  if (!reason) return 'Paused by your mining rules';
+  const exe = reason.match(/([\w.-]+\.exe)/i)?.[1];
+  if (exe) return `Paused while ${exe} runs`;
+  const r = reason.toLowerCase();
+  if (r.includes('battery')) return 'Paused while on battery';
+  if (r.startsWith('outside')) {
+    const w = reason.match(/\(([^)]+)\)/)?.[1];
+    return w ? `Paused outside mining hours · ${w}` : 'Paused outside mining hours';
+  }
+  if (r.includes('idle') || r.includes('using')) return 'Paused while you use the PC';
+  return `Paused · ${reason}`;
+}
+
+/** A human headline for a crash, plus the raw line for the Details disclosure. */
+export function failSummary(error: string | null | undefined, restarts: number): { title: string; hint: string } {
+  const e = (error ?? '').toLowerCase();
+  const n = restarts > 1 ? `${restarts} times` : restarts === 1 ? 'once' : 'repeatedly';
+  if (/cuda|illegal memory|opencl|gpu fault|xid/.test(e)) return { title: `The GPU crashed ${n}`, hint: 'Often an unstable overclock or graphics driver.' };
+  if (/pool|connect|timed out|dns|stratum/.test(e)) return { title: `Couldn't reach the pool ${restarts > 1 ? `after ${restarts} tries` : ''}`.trim(), hint: 'The pool or your connection may be down.' };
+  if (/wallet|address|auth/.test(e)) return { title: 'The pool rejected the wallet', hint: 'Check the wallet address in Miner Settings.' };
+  if (/not found|no such file|binary/.test(e)) return { title: "BzMiner couldn't start", hint: 'Check the BzMiner path in Miner Settings.' };
+  return { title: `The miner stopped ${n}`, hint: 'The log has the details.' };
 }

@@ -1,14 +1,23 @@
 <!--
-  Hashrate area chart: wraps AreaChart with unit scaling, downsampling, a dashed average line and
-  translucent bands over detected drops (positioned over AreaChart's plot area: right pad 34 px).
+  Hashrate chart (home + History). Renders through MinerChart so every miner chart shares the
+  same axis rules: uniform y precision with the unit on the top tick, calendar x ticks with day
+  context, grey hatched "Paused" spans (gaps, not cliffs to 0), tappable warn drop bands and an
+  optional shared scrub crosshair.
+
+  Backward compatible: <HashChart {values} {times} {unit} {bands} {height} /> still works.
+  · values   raw H/s per point (0 = not mining → paused gap, unless the point is inside a band)
+  · bands    Band[] (f0/f1 as 0..1 fractions of the points index range, e.g. from anomalies)
+  · onband   (band, i) => void — makes the bands tappable (≥ 44 px hit areas)
+  · scrub    bindable 0..1 fraction of the time domain; bind the same $state on stacked charts
+  · paused   explicit paused regions; default: derived from values ≤ 0 outside bands
 -->
 <script lang="ts">
-  import AreaChart, { type Series } from '$lib/ui/AreaChart.svelte';
-  import { unitScale, toneVar, type Band } from './shared';
-  import { timeOfDay, dayDate } from '$lib/core/format';
+  import type { Series } from '$lib/ui/AreaChart.svelte';
+  import MinerChart, { type ChartBand, type ChartSeries, type RefLine, type XRegion } from './MinerChart.svelte';
+  import { bucketize, bucketValues, regionsOf } from './chartdata';
+  import { unitScale, type Band } from './shared';
 
   interface Props {
-    /** raw H/s */
     values: number[];
     times: number[];
     unit: string;
@@ -17,89 +26,97 @@
     bands?: Band[];
     avg?: boolean;
     label?: string;
+    /** legacy: extra overlay series (raw H/s, same length as values) */
     extra?: Series[];
+    onband?: (b: Band, i: number) => void;
+    scrub?: number | null;
+    paused?: XRegion[];
+    pausedLabel?: string;
+    /** bucket the series down to at most this many points */
+    points?: number;
   }
-  let { values, times, unit, color = 'var(--warn)', height = 168, bands = [], avg = true, label = 'Hashrate', extra = [] }: Props = $props();
 
-  const MAX = 180;
+  let {
+    values,
+    times,
+    unit,
+    color = 'var(--good)',
+    height = 168,
+    bands = [],
+    avg = true,
+    label = 'Hashrate',
+    extra = [],
+    onband,
+    scrub = $bindable(null),
+    paused,
+    pausedLabel = 'Paused',
+    points = 180,
+  }: Props = $props();
+
   const scale = $derived(unitScale(unit));
-  const ds = $derived.by(() => {
-    const n = values.length;
-    if (n <= MAX) return { v: values.map((x) => x / scale), t: times };
-    const v: number[] = [];
-    const t: number[] = [];
-    const size = n / MAX;
-    for (let b = 0; b < MAX; b++) {
-      const a = Math.floor(b * size);
-      const z = Math.max(a + 1, Math.floor((b + 1) * size));
-      let s = 0;
-      for (let i = a; i < z; i++) s += values[i];
-      v.push(s / (z - a) / scale);
-      t.push(times[Math.floor((a + z - 1) / 2)]);
+  const n = $derived(values.length);
+  // band membership per raw index (bands are index fractions)
+  const inBand = $derived.by(() => {
+    const m = new Uint8Array(n);
+    if (n < 2) return m;
+    for (const b of bands) {
+      const a = Math.max(0, Math.floor(b.f0 * (n - 1)));
+      const z = Math.min(n - 1, Math.ceil(b.f1 * (n - 1)));
+      for (let i = a; i <= z; i++) m[i] = 1;
     }
-    return { v, t };
-  });
-  const mean = $derived.by(() => {
-    const on = ds.v.filter((x) => x > 0);
-    return on.length ? on.reduce((a, b) => a + b, 0) / on.length : 0;
-  });
-  const span = $derived(times.length > 1 ? times[times.length - 1] - times[0] : 0);
-  const fmtV = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2));
-  const series = $derived<Series[]>([
-    { values: ds.v, color, label: unit, fill: true },
-    ...(avg && mean > 0 && ds.v.length > 2 ? [{ values: ds.v.map(() => mean), color: 'var(--label-3)', label: 'Average', fill: false, dashed: true }] : []),
-    ...extra,
-  ]);
-  const xLabel = (i: number) => {
-    const ts = ds.t[i];
-    if (ts == null) return '';
-    return span > 36 * 3600e3 ? `${dayDate(ts)}${span < 8 * 86400e3 ? ` ${timeOfDay(ts)}` : ''}` : timeOfDay(ts);
-  };
-  const top = $derived.by(() => {
-    let m = 0;
-    for (const x of ds.v) if (x > m) m = x;
     return m;
   });
-  /** tighter than the chart's 1/2/5 nice max so a steady 28 MH/s line isn't squashed under a 50 ceiling */
-  const ceil = $derived.by(() => {
-    if (top <= 0) return 1;
-    const v = top * 1.1;
-    const mag = 10 ** Math.floor(Math.log10(v));
-    const f = [1, 1.2, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10].find((k) => k * mag >= v) ?? 10;
-    return f * mag;
+  const on = (i: number) => values[i] > 0 || inBand[i] === 1;
+
+  const bs = $derived(bucketize(times, on, points));
+  const ts = $derived(bs.map((b) => b.t));
+  const hv = $derived(bucketValues(bs, (i) => values[i] / scale, on));
+  const mean = $derived.by(() => {
+    let s = 0;
+    let k = 0;
+    for (const v of hv)
+      if (v != null && v > 0) {
+        s += v;
+        k++;
+      }
+    return k ? s / k : 0;
   });
+  const regions = $derived(
+    paused ??
+      regionsOf(
+        bs.map((b) => !b.on),
+        ts,
+        pausedLabel,
+      ),
+  );
+
+  const series = $derived<ChartSeries[]>([
+    { values: hv, color, label, fill: true, width: 2 },
+    ...extra.map((e) => ({
+      values: bucketValues(bs, (i) => (e.values[i] ?? 0) / scale, on),
+      color: e.color,
+      label: e.label ?? '',
+      fill: false,
+      dashed: e.dashed,
+      width: 1.5,
+    })),
+  ]);
+  const refs = $derived<RefLine[]>(avg && mean > 0 ? [{ value: mean, color: 'var(--label-3)', label: 'Average', dashed: true }] : []);
+  const cbands = $derived<ChartBand[]>(bands.map((b) => ({ f0: b.f0, f1: b.f1, tone: b.tone, label: b.label })));
+  const fmt = (v: number) => `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${unit}`;
 </script>
 
-<div class="hc">
-  <AreaChart {series} {height} format={fmtV} {xLabel} max={ceil} {label} />
-  {#if bands.length}
-    <div class="bands" style="bottom:18px" aria-hidden="true">
-      {#each bands as b}
-        <span class="band" style="left:{b.f0 * 100}%; width:max(4px, {(b.f1 - b.f0) * 100}%); --b:{toneVar(b.tone)}"></span>
-      {/each}
-    </div>
-  {/if}
-</div>
-
-<style>
-  .hc {
-    position: relative;
-  }
-  .bands {
-    position: absolute;
-    top: 6px;
-    left: 0;
-    right: 34px;
-    pointer-events: none;
-  }
-  .band {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    background: color-mix(in srgb, var(--b) 16%, transparent);
-    border-left: 1.5px solid color-mix(in srgb, var(--b) 55%, transparent);
-    border-right: 1.5px solid color-mix(in srgb, var(--b) 55%, transparent);
-    border-radius: 3px;
-    animation: ao-fade-in 400ms var(--ease-out);
-  }
-</style>
+<MinerChart
+  {series}
+  times={ts}
+  {height}
+  min={0}
+  {unit}
+  format={fmt}
+  {refs}
+  paused={regions}
+  bands={cbands}
+  onband={onband ? (_b, i) => onband(bands[i], i) : undefined}
+  bind:scrub
+  {label}
+/>

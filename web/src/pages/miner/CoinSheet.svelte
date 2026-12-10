@@ -1,11 +1,10 @@
-<!-- Per-coin detail sheet: live stats, pool, earnings and per-coin start/pause/stop. -->
+<!-- Per-coin detail sheet: live stats, pool, earnings and per-coin start/pause/restart/stop (stop has an undo toast). -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
@@ -13,7 +12,7 @@
   import { duration, money, num, temp } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte';
   import type { MinerCoin, MinerStatus } from '$lib/types/miner';
-  import { STATE_LABEL, stateTone, coinColor, coinAmt } from './shared';
+  import { STATE_LABEL, stateTone, coinColor, coinAmt, dailyOf, deviceAlgo } from './shared';
 
   interface Props {
     open: boolean;
@@ -24,13 +23,16 @@
 
   let busy = $state<string | null>(null);
 
-  async function run(verb: 'start' | 'stop' | 'pause' | 'resume') {
-    if (!coin || busy) return;
+  async function run(verb: 'start' | 'stop' | 'pause' | 'resume' | 'restart', id = coin?.id) {
+    if (!id || busy) return;
     busy = verb;
+    const name = coin?.name ?? id.toUpperCase();
     try {
-      const r = await api.post<MinerStatus>(`/miner/coin/${encodeURIComponent(coin.id)}/${verb}`);
+      const r = await api.post<MinerStatus>(`/miner/coin/${encodeURIComponent(id)}/${verb}`);
       if (r?.coins) onstatus?.(r);
-      haptic(verb === 'stop' || verb === 'pause' ? 'medium' : 'success');
+      haptic(verb === 'stop' || verb === 'pause' || verb === 'restart' ? 'medium' : 'success');
+      if (verb === 'stop') toast.undo(`${name} stopped`, () => run('start', id), { icon: 'stop' });
+      else if (verb === 'restart') toast.show(`Restarting ${name}`, { icon: 'restart' });
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -52,9 +54,15 @@
   const e = $derived(coin?.earnings);
   const rejPct = $derived(coin?.accepted ? ((coin.rejected ?? 0) / Math.max(1, coin.accepted + (coin.rejected ?? 0))) * 100 : null);
   const live = $derived(!!coin && (coin.state === 'mining' || coin.state === 'paused' || coin.state === 'cooling'));
+  const daily = $derived(coin ? dailyOf(coin) : null);
+  function settings() {
+    if (!coin) return;
+    open = false;
+    nav.push('miner/config', { section: 'coins', coin: coin.id });
+  }
 </script>
 
-<Sheet bind:open title={coin?.name ?? 'Coin'} subtitle={coin ? `${coin.symbol} · ${coin.algo} · ${coin.device.toUpperCase()}` : undefined} detents={['large']} closeButton>
+<Sheet bind:open title={coin?.name ?? 'Coin'} subtitle={coin ? `${coin.symbol} · ${deviceAlgo(coin)}${daily != null ? ` · ${money(daily)}/day` : ''}` : undefined} detents={['large']} closeButton>
   {#if coin}
     <div class="body">
       <div class="hero">
@@ -69,9 +77,9 @@
         <div class="err" role="alert"><Icon name="error" size={18} /><span>{coin.error}</span></div>
       {/if}
       {#if !coin.enabled}
-        <div class="note"><Icon name="info" size={18} /><span>{coin.name} is disabled. Turn it on in Miner Settings to mine it.</span></div>
+        <div class="note"><Icon name="info" size={18} /><span>{coin.name} is turned off in Miner Settings.</span><Button size="sm" variant="tinted" onclick={settings}>Enable</Button></div>
       {:else if !coin.wallet_configured}
-        <div class="note"><Icon name="info" size={18} /><span>Add a {coin.symbol} wallet address in Miner Settings before mining.</span></div>
+        <div class="note"><Icon name="info" size={18} /><span>Add a {coin.symbol} wallet address before mining.</span><Button size="sm" variant="tinted" onclick={settings}>Add Wallet</Button></div>
       {/if}
 
       {#if live}
@@ -84,7 +92,9 @@
       {/if}
 
       <ListGroup header="Pool">
-        <ListRow title="Server" value={coin.pool} icon="server" iconTint="cool" onlongpress={() => copy(coin!.pool_url, 'Pool URL')} />
+        <ListRow title="Server" value={coin.pool} icon="server" iconTint="cool" onclick={() => copy(coin!.pool_url, 'Pool URL')}>
+          {#snippet accessory()}<Icon name="copy" size={16} />{/snippet}
+        </ListRow>
         <ListRow title="Connection" value={coin.connected == null ? '–' : coin.connected ? (coin.latency_ms != null ? `${coin.latency_ms} ms` : 'Connected') : 'Disconnected'} icon="network" iconTint={coin.connected ? 'good' : 'neutral'} />
         <ListRow title="Worker" value={coin.worker} icon="laptop" iconTint="neutral" />
         <ListRow title="Process" value={coin.external ? 'External session' : coin.pid != null ? `pid ${coin.pid} · API :${coin.api_port}` : `API :${coin.api_port}`} icon="terminal" iconTint="neutral" mono />
@@ -96,31 +106,30 @@
           <ListRow title="Today" value="{coinAmt(e.today, coin.symbol)} · {money(e.today_usd)}" />
           <ListRow title="Unpaid balance" value="{coinAmt(e.unpaid, coin.symbol)} · {money(e.unpaid_usd)}" />
           {#if e.lifetime != null}<ListRow title="Lifetime" value={coinAmt(e.lifetime, coin.symbol)} />{/if}
-          {#if coin.est_daily_usd != null}<ListRow title="Estimated" value="{money(coin.est_daily_usd)} / day" />{/if}
+          {#if daily != null}<ListRow title={coin.est_daily_usd != null ? 'Estimated' : 'Estimated if mining'} value="{money(daily)} / day" />{/if}
         </ListGroup>
       {/if}
 
       <div class="actions">
-        {#if coin.state === 'mining' || coin.state === 'starting'}
-          {#if coin.state === 'mining'}<Button variant="gray" size="lg" icon="pause" full loading={busy === 'pause'} onclick={() => run('pause')}>Pause</Button>{/if}
-          <Button variant="destructive" size="lg" icon="power" full loading={busy === 'stop'} onclick={() => run('stop')}>{coin.state === 'starting' ? 'Cancel' : 'Stop'}</Button>
+        {#if coin.state === 'mining'}
+          <Button variant="tinted" size="lg" icon="pause" full loading={busy === 'pause'} onclick={() => run('pause')}>Pause</Button>
+          <div class="row2">
+            {#if !coin.external}<Button variant="gray" size="lg" icon="restart" full loading={busy === 'restart'} onclick={() => run('restart')}>Restart</Button>{/if}
+            <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={() => run('stop')}>Stop</Button>
+          </div>
+        {:else if coin.state === 'starting'}
+          <Button variant="gray" size="lg" icon="close" full loading={busy === 'stop'} onclick={() => run('stop')}>Cancel</Button>
         {:else if coin.state === 'paused'}
-          <HoldButton label="Hold to Resume" holdingLabel="Resuming…" icon="play" tone="accent" full busy={busy === 'resume'} onconfirm={() => run('resume')} />
-          <Button variant="destructive" size="lg" icon="power" full loading={busy === 'stop'} onclick={() => run('stop')}>Stop</Button>
+          <Button size="lg" icon="play" full loading={busy === 'resume'} onclick={() => run('resume')}>Resume</Button>
+          <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={() => run('stop')}>Stop</Button>
         {:else if coin.state === 'cooling' || coin.state === 'retrying'}
-          <Button variant="destructive" size="lg" icon="power" full loading={busy === 'stop'} onclick={() => run('stop')}>Stop</Button>
+          <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={() => run('stop')}>Stop</Button>
+        {:else if coin.state === 'failed' && coin.enabled && coin.wallet_configured}
+          <Button size="lg" icon="restart" full loading={busy === 'restart'} onclick={() => run('restart')}>Try Again</Button>
         {:else if coin.enabled && coin.wallet_configured && coin.state !== 'stopping'}
-          <HoldButton label="Hold to Mine {coin.name}" holdingLabel="Starting…" icon="play" tone="accent" full busy={busy === 'start'} onconfirm={() => run('start')} />
+          <Button size="lg" icon="play" full loading={busy === 'start'} onclick={() => run('start')}>Mine {coin.name}</Button>
         {/if}
-        <Button
-          variant="plain"
-          icon="settings"
-          full
-          onclick={() => {
-            open = false;
-            nav.push('miner/config', { coin: coin!.id });
-          }}>{coin.name} Settings</Button
-        >
+        <Button variant="plain" icon="settings" full onclick={settings}>{coin.name} Settings</Button>
       </div>
     </div>
   {/if}
@@ -179,6 +188,17 @@
   .note {
     color: var(--label-2);
     background: var(--fill-3);
+  }
+  .note {
+    align-items: center;
+  }
+  .note span {
+    flex: 1;
+  }
+  .row2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: var(--sp-2);
   }
   .err :global(svg),
   .note :global(svg) {

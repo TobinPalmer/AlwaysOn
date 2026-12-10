@@ -27,9 +27,21 @@
     /** countdown total length in ms (for the ring fraction) */
     total?: number;
     held?: boolean;
+    /** sub-reason glyph while held by rules (gamepad / battery / clock / moon) */
+    holdIcon?: IconName;
     size?: number;
   }
-  let { state: st, value, unit, step = 0, until = null, total = 60000, held = false, size = 184 }: Props = $props();
+  let { state: st, value, unit, step = 0, until = null, total = 60000, held = false, holdIcon = 'clock', size = 184 }: Props = $props();
+
+  // ring morph on every state change: the ring dips and springs back while the colour crossfades
+  let ringEl = $state<HTMLDivElement>();
+  let prevSt: MinerState | null = null;
+  $effect(() => {
+    const s = st;
+    if (prevSt !== null && prevSt !== s && animate && ringEl?.animate)
+      ringEl.animate([{ transform: 'scale(1)' }, { transform: 'scale(0.92)', offset: 0.35 }, { transform: 'scale(1)' }], { duration: 620, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1.25)' });
+    prevSt = s;
+  });
 
   let now = $state(Date.now());
   $effect(() => {
@@ -64,10 +76,10 @@
   const icon = $derived<IconName>(
     (
       {
-        stopped: held ? 'clock' : 'miner',
+        stopped: held ? holdIcon : 'miner',
         starting: 'bolt',
         stopping: 'pause',
-        paused: 'pause',
+        paused: held ? holdIcon : 'pause',
         retrying: 'refresh',
         cooling: 'thermometer',
         failed: 'error',
@@ -78,7 +90,7 @@
     )[st],
   );
   const caption = $derived(
-    st === 'starting' ? STEP_LABEL[Math.min(3, step)] : st === 'stopped' ? (held ? 'On Hold' : 'Ready') : STATE_LABEL[st],
+    st === 'starting' ? STEP_LABEL[Math.min(3, step)] : held && (st === 'stopped' || st === 'paused') ? 'On Hold' : st === 'stopped' ? 'Ready' : STATE_LABEL[st],
   );
   const animate = $derived(!settings.reducedMotion);
 </script>
@@ -89,21 +101,27 @@
   class:starting={st === 'starting'}
   class:stopping={st === 'stopping'}
   class:paused={st === 'paused'}
+  class:held
   class:still={!animate}
   style="--c:{color}; --size:{size}px"
   role="img"
   aria-label="Miner {STATE_LABEL[st]}{st === 'mining' && value != null ? `, ${value.toFixed(1)} ${unit}` : ''}"
 >
-  <div class="glow" aria-hidden="true"></div>
-  <svg viewBox="0 0 100 100" aria-hidden="true">
-    <circle class="track" cx="50" cy="50" r={R} />
-    <circle class="arc" cx="50" cy="50" r={R} stroke-dasharray={C} stroke-dashoffset={C * (1 - frac)} />
-    {#if st === 'mining'}
-      <g class="spin slow"><circle class="glint" cx="50" cy="50" r={R} stroke-dasharray="10 {C}" /></g>
-    {:else if st === 'starting' || st === 'stopping'}
-      <g class="spin"><circle class="seek" cx="50" cy="50" r={R} stroke-dasharray="{C * 0.18} {C}" /></g>
-    {/if}
-  </svg>
+  {#key color}
+    <div class="glow" aria-hidden="true" in:fade={{ duration: animate ? 500 : 0 }} out:fade={{ duration: animate ? 500 : 0 }}></div>
+  {/key}
+  <div class="ringbox" bind:this={ringEl}>
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <circle class="track" cx="50" cy="50" r={R} />
+      <circle class="arc" cx="50" cy="50" r={R} stroke-dasharray={C} stroke-dashoffset={C * (1 - frac)} />
+      {#if st === 'mining' && animate}
+        <!-- the orbiting glint only exists while it moves: in a still frame it read as a rendering artifact -->
+        <g class="spin slow"><circle class="glint" cx="50" cy="50" r={R} stroke-dasharray="14 {C}" /></g>
+      {:else if st === 'starting' || st === 'stopping'}
+        <g class="spin"><circle class="seek" cx="50" cy="50" r={R} stroke-dasharray="{C * 0.18} {C}" /></g>
+      {/if}
+    </svg>
+  </div>
 
   <div class="center">
     {#key mode + (mode === 'icon' ? st + caption : '')}
@@ -151,6 +169,10 @@
   .still .glow {
     animation: none;
   }
+  .ringbox {
+    position: absolute;
+    inset: 0;
+  }
   svg {
     position: absolute;
     inset: 0;
@@ -177,14 +199,33 @@
   .stopping .arc {
     transition-duration: 1800ms;
   }
-  .paused .arc {
+  .paused:not(.held) .arc {
     opacity: 0.55;
+  }
+  /* light theme: the pale amber ring disappears on white; use a deeper warn for held/paused */
+  :global([data-theme='light']) .orb.paused .arc,
+  :global([data-theme='light']) .orb.held .arc {
+    stroke: color-mix(in oklch, var(--c) 78%, black);
+  }
+  :global([data-theme='light']) .orb.held .ic {
+    color: color-mix(in oklch, var(--c) 78%, black);
   }
   .glint {
     stroke: #fff;
     stroke-width: 3;
-    opacity: 0.7;
+    opacity: 0;
     mix-blend-mode: overlay;
+    animation: glint-in 800ms 600ms var(--ease-out) forwards;
+  }
+  @keyframes glint-in {
+    to {
+      opacity: 0.55;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .glint {
+      display: none;
+    }
   }
   .seek {
     stroke: var(--c);

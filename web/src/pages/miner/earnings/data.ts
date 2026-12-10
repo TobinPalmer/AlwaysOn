@@ -1,0 +1,274 @@
+// Earnings-page data helpers: per-day earnings from /miner/history, the all-time cumulative curve
+// from pool payouts, block-explorer links, price-history types and CSV export (taxes).
+
+import type { MinerEarningsCoin, MinerHistory, MinerPayment } from '$lib/types/miner';
+
+// ------------------------------------------------------------------------------------ explorers
+
+/**
+ * Block-explorer transaction URL per coin. The agent doesn't expose explorer URLs yet (backend gap:
+ * `explorer_tx` template on each `/miner/earnings` coin); a template from the API wins when present.
+ */
+const EXPLORER: Record<string, { name: string; tx: string }> = {
+  prl: { name: 'PRLScan', tx: 'https://prlscan.com/tx/{tx}' },
+  erg: { name: 'Ergo Explorer', tx: 'https://explorer.ergoplatform.com/en/transactions/{tx}' },
+  xmr: { name: 'XMRChain', tx: 'https://xmrchain.net/tx/{tx}' },
+};
+
+/** Optional fields a newer agent may add to `/miner/earnings` coins (see report). */
+export type EarningsCoinExt = MinerEarningsCoin & {
+  explorer_tx?: string | null;
+  /** coins not yet confirmed by the pool (counted in `balance` by some pools) */
+  immature?: number | null;
+};
+
+export function explorerOf(c: EarningsCoinExt): { name: string; url: (tx: string) => string } | null {
+  const tpl = c.explorer_tx ?? EXPLORER[c.id]?.tx;
+  if (!tpl) return null;
+  const name = EXPLORER[c.id]?.name ?? 'Explorer';
+  return { name, url: (tx) => tpl.replace('{tx}', encodeURIComponent(tx)) };
+}
+
+// ------------------------------------------------------------------------------------ prices
+
+/** `GET /miner/prices?range=24h` (backend gap; mocked) */
+export interface PriceSeries {
+  price_usd: number | null;
+  change_pct: number | null;
+  points: [ts: number, usd: number][];
+}
+export interface MinerPrices {
+  range: string;
+  updated_ms: number;
+  coins: Record<string, PriceSeries>;
+}
+
+/** `GET /miner/import-legacy/preview` (backend gap; mocked): dry run of the legacy import. */
+export interface LegacyPreview {
+  found: boolean;
+  dir: string | null;
+  already_imported: boolean;
+  coins: string[];
+  fields: number;
+  mining_seconds: number | null;
+  history_points: number;
+  new_history_points: number | null;
+  first_ms?: number | null;
+  last_ms?: number | null;
+}
+
+// ------------------------------------------------------------------------------------ daily
+
+export interface DayBar {
+  /** local midnight (ms) */
+  day: number;
+  gross: number;
+  power: number;
+  net: number;
+  /** minutes with a non-zero hashrate */
+  minutes: number;
+  /** today, still accumulating */
+  partial: boolean;
+  /** no samples at all (agent off / before install) */
+  empty: boolean;
+  /** 'pool' when gross came from pool-credited coins (`earned`), else the hashrate estimate */
+  source: 'pool' | 'estimate';
+}
+
+const midnight = (ts: number) => {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+};
+const nextDay = (day: number) => {
+  const d = new Date(day);
+  d.setDate(d.getDate() + 1);
+  return d.getTime();
+};
+
+/**
+ * Bucket history points into local days. Gross = Σ est_daily_usd × (step / 1 day); power =
+ * Σ (est − net) × step (the agent's own electricity model), falling back to power_w × price.
+ * When the history carries `earned` (pool balance+paid per coin), the day's gross is the pool-credited
+ * delta at today's price instead of the estimate.
+ */
+export function dailyBars(h: MinerHistory, days: number, prices: Record<string, number | null | undefined>, kwh: number): DayBar[] {
+  const today = midnight(Date.now());
+  const first = (() => {
+    const d = new Date(today);
+    d.setDate(d.getDate() - (days - 1));
+    return d.getTime();
+  })();
+  const map = new Map<number, DayBar>();
+  for (let d = first; d <= today; d = nextDay(d)) map.set(d, { day: d, gross: 0, power: 0, net: 0, minutes: 0, partial: d === today, empty: true, source: 'estimate' });
+  const frac = h.step_s / 86400;
+  // last `earned` per coin per day, for pool-credited gross
+  const lastEarned = new Map<number, Record<string, number>>();
+  for (const p of h.points) {
+    const day = midnight(p.ts);
+    const b = map.get(day);
+    if (!b) continue;
+    b.empty = false;
+    const est = p.est_daily_usd ?? 0;
+    const hs = Object.values(p.hashrate ?? {}).reduce((s, v) => s + (v ?? 0), 0);
+    if (hs > 0) b.minutes += h.step_s / 60;
+    b.gross += est * frac;
+    if (p.net_daily_usd != null && p.est_daily_usd != null) b.power += Math.max(0, est - p.net_daily_usd) * frac;
+    else if (p.power_w != null && hs > 0) b.power += ((p.power_w * 24 * kwh) / 1000) * frac;
+    if (p.earned) lastEarned.set(day, { ...(lastEarned.get(day) ?? {}), ...p.earned });
+  }
+  // pool-credited gross: delta of earned between consecutive day ends
+  if (lastEarned.size >= 2) {
+    let prev: Record<string, number> | null = null;
+    for (const b of map.values()) {
+      const cur = lastEarned.get(b.day);
+      if (cur && prev) {
+        let usd = 0;
+        for (const [coin, v] of Object.entries(cur)) {
+          const d = v - (prev[coin] ?? v);
+          if (d > 0) usd += d * (prices[coin] ?? 0);
+        }
+        b.gross = usd;
+        b.source = 'pool';
+      }
+      if (cur) prev = { ...(prev ?? {}), ...cur };
+    }
+  }
+  const out = [...map.values()];
+  for (const b of out) b.net = b.gross - b.power;
+  return out;
+}
+
+// ------------------------------------------------------------------------------------ all time
+
+export interface Cumulative {
+  values: number[];
+  times: number[];
+  /** first payout across coins (ms) */
+  since: number | null;
+}
+
+/**
+ * All-time cumulative earnings (USD at today's prices). Between payouts the pool balance grows
+ * roughly linearly to the threshold, so each coin's curve interpolates linearly between its payout
+ * totals and ends at paid + balance now. Summed across coins on an even time grid.
+ */
+export function cumulative(coins: MinerEarningsCoin[], n = 72): Cumulative {
+  const now = Date.now();
+  const curves: { t: number[]; v: number[] }[] = [];
+  let since: number | null = null;
+  for (const c of coins) {
+    const a = c.account;
+    const price = c.price_usd ?? 0;
+    if (!a || !price || (!a.payments.length && !a.balance)) continue;
+    const pays: MinerPayment[] = [...a.payments].sort((x, y) => x.ts - y.ts);
+    const t: number[] = [];
+    const v: number[] = [];
+    let total = 0;
+    if (pays.length) {
+      const gaps = pays.slice(1).map((p, i) => p.ts - pays[i].ts);
+      const lead = gaps.length ? gaps.reduce((s, g) => s + g, 0) / gaps.length : 7 * 86400;
+      t.push((pays[0].ts - lead) * 1000);
+      v.push(0);
+      for (const p of pays) {
+        total += p.amount;
+        t.push(p.ts * 1000);
+        v.push(total * price);
+      }
+      since = Math.min(since ?? Infinity, t[0]);
+    }
+    t.push(now);
+    v.push((total + a.balance) * price);
+    curves.push({ t, v });
+  }
+  if (!curves.length || since == null) return { values: [], times: [], since: null };
+  const t0 = since;
+  const times = Array.from({ length: n }, (_, i) => t0 + ((now - t0) * i) / (n - 1));
+  const at = (cv: { t: number[]; v: number[] }, x: number) => {
+    if (x <= cv.t[0]) return 0;
+    for (let i = 1; i < cv.t.length; i++) {
+      if (x <= cv.t[i]) {
+        const f = (x - cv.t[i - 1]) / Math.max(1, cv.t[i] - cv.t[i - 1]);
+        return cv.v[i - 1] + (cv.v[i] - cv.v[i - 1]) * f;
+      }
+    }
+    return cv.v[cv.v.length - 1];
+  };
+  return { values: times.map((x) => curves.reduce((s, cv) => s + at(cv, x), 0)), times, since };
+}
+
+// ------------------------------------------------------------------------------------ CSV
+
+const esc = (v: unknown) => {
+  const s = v == null ? '' : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+export const toCsv = (rows: unknown[][]) => rows.map((r) => r.map(esc).join(',')).join('\r\n') + '\r\n';
+
+const isoDay = (ms: number) => {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+
+export function payoutsCsv(coins: EarningsCoinExt[]): { csv: string; count: number } {
+  const rows: unknown[][] = [['Date (UTC)', 'Coin', 'Amount', 'Fee', 'Price USD (today)', 'Value USD (today)', 'Transaction ID', 'Explorer']];
+  const all: { c: EarningsCoinExt; p: MinerPayment }[] = [];
+  for (const c of coins) for (const p of c.account?.payments ?? []) all.push({ c, p });
+  all.sort((a, b) => b.p.ts - a.p.ts);
+  for (const { c, p } of all) {
+    const ex = explorerOf(c);
+    rows.push([
+      new Date(p.ts * 1000).toISOString().replace('.000Z', 'Z'),
+      c.symbol,
+      p.amount,
+      p.fee,
+      c.price_usd ?? '',
+      c.price_usd != null ? (p.amount * c.price_usd).toFixed(2) : '',
+      p.tx,
+      ex ? ex.url(p.tx) : '',
+    ]);
+  }
+  return { csv: toCsv(rows), count: all.length };
+}
+
+export function dailyCsv(bars: DayBar[]): string {
+  const rows: unknown[][] = [['Date', 'Gross USD', 'Electricity USD', 'Net USD', 'Mining hours', 'Source', 'Note']];
+  for (const b of bars) {
+    if (b.empty) continue;
+    rows.push([isoDay(b.day), b.gross.toFixed(4), b.power.toFixed(4), b.net.toFixed(4), (b.minutes / 60).toFixed(2), b.source === 'pool' ? 'pool-credited' : 'estimate', b.partial ? 'partial day' : '']);
+  }
+  return toCsv(rows);
+}
+
+/** iOS share sheet with the file (Save to Files / Mail), or a plain download elsewhere. */
+export async function shareFile(text: string, name: string, type = 'text/csv'): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  const blob = new Blob([text], { type });
+  const file = new File([blob], name, { type });
+  const n = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
+  if (n.share && n.canShare?.({ files: [file] })) {
+    try {
+      await n.share({ files: [file], title: name });
+      return 'shared';
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') return 'cancelled';
+    }
+  }
+  const u = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = u;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 4000);
+  return 'downloaded';
+}
+
+export const fileStamp = () => isoDay(Date.now());
+
+/** "7.06 PRL + 0.0041 XMR" — zero amounts dropped. */
+export function sumText(parts: { amount: number | null | undefined; symbol: string }[], fmt: (v: number) => string): string {
+  const nz = parts.filter((p) => p.amount != null && Math.abs(p.amount) > 1e-12);
+  return nz.length ? nz.map((p) => `${fmt(p.amount!)} ${p.symbol}`).join(' + ') : '–';
+}

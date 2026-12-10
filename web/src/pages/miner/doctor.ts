@@ -1,0 +1,108 @@
+// AI Log Doctor for the miner (POST /ai/log-doctor, SSE — docs/API.md "AI").
+//
+//   const r = await runLogDoctor(signal, { onText: (t) => tw.push(t), onActions: (a) => (fixes = a) });
+//   const r = await runLogDoctor(signal, { onText }, { lines: myLines });   // diagnose given lines
+//
+// Without `lines` it fetches the last `tail` (default 250) lines of `GET /miner/log` itself, so the
+// home page's failed hero can call it with no Log page context. Events: meta → delta* → actions? →
+// done | error. `actions` is a bare Proposal[]; `done.actions` repeats it — proposals are delivered
+// once to onActions as ProposedAction[] (render with <ProposalChips>, run via runProposed).
+// Resolves with the full text + proposals; rejects on error (not on abort — then it resolves with
+// what it had, `aborted: true`).
+
+import { api } from '$lib/core/api';
+import { sse } from '$lib/core/sse';
+import { proposalsFrom, type ProposedAction } from '$lib/core/ai';
+import type { MinerLogLine } from '$lib/types/miner';
+import { logTime } from './log';
+
+export interface DoctorHandlers {
+  /** streamed Markdown chunk */
+  onText?: (chunk: string) => void;
+  /** proposed fixes (pending, need confirm) — called at most once */
+  onActions?: (actions: ProposedAction[]) => void;
+  /** `meta` event (request_id, model…) */
+  onMeta?: (meta: Record<string, unknown>) => void;
+}
+
+export interface DoctorOptions {
+  /** lines to diagnose (already formatted); default: fetch the tail of /miner/log */
+  lines?: string[];
+  /** only this coin's lines when fetching */
+  coin?: string;
+  /** how many lines to fetch / send (default 250) */
+  tail?: number;
+}
+
+export interface DoctorResult {
+  text: string;
+  actions: ProposedAction[];
+  lines: number;
+  model?: string;
+  aborted?: boolean;
+}
+
+/** "12:04:31 [prl] share accepted…" — the line format the doctor reads. */
+export const doctorLine = (l: MinerLogLine) => `${logTime(l.ts)} [${l.coin}] ${l.line}`;
+
+export async function runLogDoctor(signal: AbortSignal, h: DoctorHandlers = {}, opts: DoctorOptions = {}): Promise<DoctorResult> {
+  const tail = opts.tail ?? 250;
+  let lines = opts.lines;
+  if (!lines) {
+    const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: tail, ...(opts.coin ? { coin: opts.coin } : {}) }, signal });
+    lines = r.lines.map(doctorLine);
+  }
+  lines = lines.slice(-tail);
+  const out: DoctorResult = { text: '', actions: [], lines: lines.length };
+  const deliver = (v: unknown) => {
+    if (out.actions.length) return;
+    const list = proposalsFrom(v);
+    if (!list.length) return;
+    out.actions = list;
+    h.onActions?.(list);
+  };
+  try {
+    for await (const ev of sse('/ai/log-doctor', { source: 'miner', lines }, { signal })) {
+      if (ev.event === 'meta') {
+        const m = (ev.json ?? {}) as Record<string, unknown>;
+        if (typeof m.model === 'string') out.model = m.model;
+        h.onMeta?.(m);
+        continue;
+      }
+      if (ev.event === 'actions') {
+        deliver(ev.json);
+        continue;
+      }
+      if (ev.event === 'done') {
+        deliver(ev.json);
+        break;
+      }
+      if (ev.event === 'error') {
+        const j = ev.json as { error?: string } | undefined;
+        if (j?.error === 'cancelled') return { ...out, aborted: true };
+        throw new Error(j?.error ?? (ev.data || 'The Log Doctor ran into a problem'));
+      }
+      const j = ev.json as { text?: string; delta?: string } | string | undefined;
+      const piece = typeof j === 'string' ? j : j && typeof j === 'object' ? (j.text ?? j.delta) : ev.data;
+      if (piece) {
+        out.text += piece;
+        h.onText?.(piece);
+      }
+    }
+  } catch (e) {
+    if (signal.aborted) return { ...out, aborted: true };
+    throw e;
+  }
+  return out;
+}
+
+/** First Markdown paragraph, stripped of formatting — a one-line diagnosis for a hero/notification. */
+export function doctorHeadline(text: string): string {
+  const first = text.split(/\n\s*\n/).find((p) => p.trim()) ?? '';
+  return first
+    .replace(/^\s*[-*]\s+/, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/[*_`]/g, '')
+    .replace(/^Summary:\s*/i, '')
+    .trim();
+}
