@@ -1,14 +1,24 @@
-// Mock: System page extras — downsampled long-range `/system/history` (the base mock only has the
-// 2 s ring) — and the system AI answer.
+// Mock: System page extras.
+//  - GET /system/history: downsampled long-range history (the base mock only has the 2 s ring), with
+//    disk and fan fields on every point.
+//  - topic `system`: the base sample plus the fields the System page wants but the agent doesn't send
+//    yet (backend gaps, see the report): NPU, per-core clocks + core clusters, NVENC/NVDEC load,
+//    displays, SMART health, a removable drive, per-process GPU use. Spread over the base sample, so
+//    every other page keeps working.
+//  - `/ai/ask` text for `system` and `system.thermal` (the Sensors "Why is it hot?" action), plus
+//    `askActions` proposals for it (merged by lib/mock/ext/monitor.ts).
 // Helpers from $lib/mock/ext are only touched inside functions (ext.ts imports the monitor mock
 // eagerly, so module-level use would hit the circular import).
 
 import type { Body, MockRoute } from '$lib/mock/ext';
+import * as X from '$lib/mock/ext';
+import type { Proposal } from '$lib/types/ai';
 import type { HistPoint } from '$lib/types/system';
-import { S } from '$lib/mock/sim';
-import { round } from './shared';
+import type { SysX } from '../system/types';
+import { S, system as baseSystem } from '$lib/mock/sim';
+import { GB, rnd, round } from './shared';
 
-type Pt = HistPoint & { disk_read: number; disk_write: number };
+type Pt = HistPoint & { disk_read: number; disk_write: number; fan_cpu?: number; fan_gpu?: number };
 
 // Deterministic noise so the long-range chart doesn't reshuffle on every reload.
 function noise(t: number, k: number) {
@@ -22,6 +32,9 @@ const smooth = (t: number, k: number, period: number) => {
   return noise(a, k) * (1 - e) + noise(a + 1, k) * e;
 };
 
+const fanCpu = (t: number | null) => Math.round(clamp(((t ?? 40) - 40) * 110, 0, 6400));
+const fanGpu = (t: number | null) => Math.round(clamp(((t ?? 40) - 40) * 120, 0, 6800));
+
 /** A plausible minute-resolution sample for any time in the last week. */
 function synth(ts: number): Pt {
   const d = new Date(ts);
@@ -34,8 +47,8 @@ function synth(ts: number): Pt {
   const burst = smooth(m, 1, 9) > 0.78 ? 28 * smooth(m, 2, 3) : 0;
   const cpu = clamp((night ? 6 : work ? 18 : 11) + burst + smooth(m, 3, 4) * 8 + (miner ? 4 : 0), 2, 96);
   const gpu = miner ? 95 + smooth(m, 4, 3) * 4 : work ? 6 + smooth(m, 5, 6) * 14 : h >= 19 && h < 22 ? 30 + smooth(m, 6, 5) * 50 : 3;
-  const cpuTemp = 44 + cpu * 0.42 + smooth(m, 7, 5) * 3;
-  const gpuTemp = miner ? 66 + smooth(m, 8, 7) * 6 + (h >= 4 && h < 4.1 ? 11 : 0) : 42 + gpu * 0.32;
+  const cpuTemp = 44 + cpu * 0.42 + smooth(m, 7, 5) * 3 + (burst > 20 ? 18 : 0);
+  const gpuTemp = miner ? 66 + smooth(m, 8, 7) * 6 + (h >= 4 && h < 4.1 ? 17 : 0) : 42 + gpu * 0.32;
   const rx = (miner ? 0.25e6 : 0.6e6) + (smooth(m, 9, 2) > 0.85 ? 30e6 * smooth(m, 10, 1) : 0) + (work ? 1.2e6 : 0);
   const tx = (miner ? 0.06e6 : 0.12e6) + (smooth(m, 11, 3) > 0.9 ? 6e6 : 0);
   // Docked at the 80% limit; one unplugged stretch each evening.
@@ -55,11 +68,20 @@ function synth(ts: number): Pt {
     battery_w: unplugged ? -round(18 + smooth(m, 14, 3) * 9) : battery < S.chargeLimit ? round(62 + smooth(m, 15, 2) * 8) : 0,
     disk_read: Math.round(smooth(m, 16, 2) > 0.8 ? 180e6 * smooth(m, 17, 1) : 0.4e6 + smooth(m, 18, 1) * 2e6),
     disk_write: Math.round(smooth(m, 19, 3) > 0.85 ? 90e6 * smooth(m, 20, 1) : 0.2e6 + smooth(m, 21, 1) * 1.2e6),
+    fan_cpu: fanCpu(cpuTemp),
+    fan_gpu: fanGpu(gpuTemp),
   };
 }
 
 function clamp(v: number, a: number, b: number) {
   return Math.max(a, Math.min(b, v));
+}
+
+/** The live 2 s ring, with disk/fan fields filled in (the base ring doesn't carry them). */
+function ringPoint(p: HistPoint): Pt {
+  const x = p as Partial<Pt>;
+  const s = synth(p.ts);
+  return { ...p, disk_read: x.disk_read ?? s.disk_read, disk_write: x.disk_write ?? s.disk_write, fan_cpu: fanCpu(p.cpu_temp), fan_gpu: fanGpu(p.gpu_temp) };
 }
 
 /** GET /system/history?points=&since=&window_ms= — the agent's contract (window ≤ 24 h). The mock also
@@ -71,9 +93,9 @@ function history(q: URLSearchParams) {
   const now = Date.now();
   const from = Math.max(now - windowMs, since);
   if (windowMs <= 600000) {
-    const ring = (S.history as Pt[]).filter((p) => p.ts > from);
+    const ring = S.history.filter((p) => p.ts > from).map(ringPoint);
     const step = Math.max(1, Math.ceil(ring.length / points));
-    const out: HistPoint[] = [];
+    const out: Pt[] = [];
     for (let i = 0; i < ring.length; i += step) {
       const g = ring.slice(i, i + step);
       const avg = (k: keyof Pt) => {
@@ -89,13 +111,125 @@ function history(q: URLSearchParams) {
   for (let t = from - (from % interval) + interval; t <= now - interval; t += interval) out.push(synth(t));
   // End on the live values so the chart meets the "now" sample.
   const live = S.history.at(-1);
-  if (live) out.push({ ...synth(now), ...live, disk_read: out.at(-1)?.disk_read ?? 0, disk_write: out.at(-1)?.disk_write ?? 0, ts: now });
+  if (live) out.push({ ...synth(now), ...ringPoint(live), ts: now });
   return { window_ms: windowMs, interval_ms: interval, points: out };
 }
 
 export const routes: MockRoute[] = [['GET', /^\/system\/history$/, (_b, _m, q) => history(q)]];
 
+// ------------------------------------------------------------------ topic `system` (extended)
+
+const P_THREADS = 8; // 4 × Zen 5 (SMT) → threads 0-7; 8 × Zen 5c → threads 8-23
+const load = { per: [] as number[], npu: 2, npuTarget: 2, enc: 11, dec: 2 };
+
+function walk(v: number, target: number, lo: number, hi: number, jitter: number, pull = 0.3) {
+  return clamp(v + (target - v) * pull + rnd(-jitter, jitter), lo, hi);
+}
+
+/** Per-thread load whose mean is the package usage (the base sim's isn't), P-cores busier. */
+function perCore(usage: number, n: number): number[] {
+  if (load.per.length !== n) load.per = Array.from({ length: n }, () => usage);
+  const raw = load.per.map((v, i) => walk(v, usage * (i < P_THREADS ? 1.7 : 0.65) + (i % 2 ? -3 : 3), 0, 100, 7, 0.45));
+  load.per = raw;
+  const mean = raw.reduce((a, b) => a + b, 0) / n || 1;
+  const k = usage / mean;
+  return raw.map((v) => round(clamp(v * k, 0, 100)));
+}
+
+function step() {
+  // NPU: mostly idle; Windows Studio Effects / Recall bursts now and then.
+  if (Math.random() < 0.05) load.npuTarget = rnd(18, 46);
+  else load.npuTarget += (2 - load.npuTarget) * 0.2;
+  load.npu = walk(load.npu, load.npuTarget, 0, 100, 1.5, 0.4);
+  // NVENC: the agent's own screen stream + the replay buffer; NVDEC: a video in Chrome.
+  load.enc = walk(load.enc, 11, 4, 40, 2);
+  load.dec = walk(load.dec, 3, 0, 30, 1.2);
+}
+
+
+export const topics = {
+  system: (): SysX => {
+    step();
+    const b = baseSystem();
+    const per = perCore(b.cpu.usage, b.cpu.per_core.length || 24);
+    const mhz = per.map((v, i) => Math.round(i < P_THREADS ? 2000 + v * 31 : 1600 + v * 17));
+    const disks: SysX['disks'] = [
+      ...b.disks.map((d) => ({
+        ...d,
+        smart:
+          d.mount.startsWith('C')
+            ? { status: 'healthy' as const, wear_pct: 3, temp_c: 41, power_on_hours: 2140, model: 'Samsung PM9A1 1TB' }
+            : { status: 'healthy' as const, wear_pct: 1, temp_c: 38, power_on_hours: 1820, model: 'WD_BLACK SN850X 2TB' },
+      })),
+      { name: 'T7 Shield', mount: 'E:\\', used: 388 * GB, total: 931 * GB, fs: 'exFAT', removable: true, read_bytes_s: Math.random() < 0.3 ? Math.round(rnd(20e6, 140e6)) : 0, write_bytes_s: 0, smart: null },
+    ];
+    const io = disks.reduce((a, d) => ({ read_bytes_s: a.read_bytes_s + (d.read_bytes_s ?? 0), write_bytes_s: a.write_bytes_s + (d.write_bytes_s ?? 0) }), { read_bytes_s: 0, write_bytes_s: 0 });
+    const g = b.gpu[0];
+    const gpuTop = [
+      ...(S.minerOn ? [{ pid: 4120, name: 'bzminer', gpu: round(Math.max(0, (g?.usage ?? 0) - 6)), vram: 5.2 * GB }] : []),
+      { pid: 2210, name: 'alwayson-agent', gpu: round(load.enc * 0.35), vram: 0.21 * GB },
+      { pid: 7724, name: 'chrome', gpu: round(2 + load.dec * 0.4), vram: 0.42 * GB },
+      { pid: 1488, name: 'dwm', gpu: 1.1, vram: 0.18 * GB },
+    ];
+    return {
+      ...b,
+      cpu: {
+        ...b.cpu,
+        per_core: per,
+        per_core_mhz: mhz,
+        clusters: [
+          { name: 'Zen 5', kind: 'performance', cores: 4, threads: Array.from({ length: P_THREADS }, (_, i) => i), max_mhz: 5100 },
+          { name: 'Zen 5c', kind: 'efficiency', cores: 8, threads: Array.from({ length: per.length - P_THREADS }, (_, i) => i + P_THREADS), max_mhz: 3300 },
+        ],
+        power_w: round(8 + b.cpu.usage * 0.55),
+      },
+      npu: { name: 'AMD XDNA 2', usage: round(load.npu), clock_mhz: load.npu > 4 ? 1800 : 400, power_w: round(0.3 + load.npu * 0.07), tops: 50 },
+      gpu: b.gpu.map((x) => ({ ...x, encoder_pct: Math.round(load.enc), decoder_pct: Math.round(load.dec) })),
+      displays: [
+        { name: 'Built-in display', internal: true, width: 2560, height: 1600, refresh_hz: 240, max_refresh_hz: 240, hdr: false, vrr: 'gsync', gpu: S.gpuMode === 'ultimate' ? 'dgpu' : 'igpu' },
+        { name: 'LG UltraGear 27GP850', internal: false, width: 2560, height: 1440, refresh_hz: 165, max_refresh_hz: 180, hdr: true, vrr: 'gsync', gpu: S.gpuMode === 'eco' ? 'igpu' : 'dgpu' },
+      ],
+      disks,
+      disk_io: io,
+      top: { ...b.top, gpu: gpuTop },
+    };
+  },
+};
+
+// ------------------------------------------------------------------ AI
+
+const hot = () => Math.max(S.cpuTemp, S.gpuTemp);
+
 export const ask: Record<string, (body: Body) => string> = {
   system: () =>
     `Your PC is **comfortably loaded**. CPU sits at ${Math.round(S.cpu)}% and ${Math.round(S.cpuTemp)}°C, well below the 95°C throttle point. The GPU is ${S.minerOn ? `pinned near ${Math.round(S.gpu)}% because the miner is running — that's expected` : 'idle'}, at ${Math.round(S.gpuTemp)}°C.\n\nMemory is ${Math.round(S.mem * 100)}% used with plenty available, and the C: drive has about 340 GB free. Nothing needs your attention.`,
+  'system.thermal': () => {
+    const fan = fanGpu(S.gpuTemp);
+    const lead = S.minerOn
+      ? `**The miner is the main source of heat.** It keeps the RTX 5080 near ${Math.round(S.gpu)}% load and ${Math.round(S.gpuTemp)}°C, which spins the GPU fan to about ${fan.toLocaleString()} rpm — that's most of the noise you hear.`
+      : `**Nothing heavy is running.** The GPU is idle at ${Math.round(S.gpuTemp)}°C and the CPU is at ${Math.round(S.cpu)}%.`;
+    const cpu =
+      S.cpuTemp >= 80
+        ? `The CPU is also warm at ${Math.round(S.cpuTemp)}°C — a short burst from Code and Chrome, which usually settles within a minute.`
+        : `The CPU is fine at ${Math.round(S.cpuTemp)}°C; the shared heat pipe just carries some of the GPU's heat over.`;
+    const mode = S.perfMode === 'silent' ? 'You are already in Silent mode, so the fans are capped.' : `You're in **${S.perfMode[0].toUpperCase() + S.perfMode.slice(1)}** mode, which lets the fans ramp up early.`;
+    const fix = S.minerOn
+      ? `Pausing the miner drops the GPU about 25°C within a couple of minutes. Switching to Silent keeps it mining but caps the fans, costing roughly 8% hashrate.`
+      : `If it still sounds loud, Silent mode caps the fans at the cost of a little peak performance.`;
+    return `${lead}\n\n${cpu} ${mode}\n\n${hot() >= 90 ? 'Temperatures are at the throttle point, so act now. ' : ''}${fix}`;
+  },
+};
+
+/** Proposals for /ai/ask by topic prefix (merged by lib/mock/ext/monitor.ts; see the shared-issue note there). */
+export const askActions: Record<string, (body: Body) => Proposal[]> = {
+  'system.thermal': (body) => {
+    const out: Proposal[] = [];
+    const add = (action: string, title: string, args: Record<string, unknown>, reason: string, dangerous = false) =>
+      out.push(X.registerProposal({ proposal_id: '', action, title, args, reason, dangerous, status: 'proposed', source: 'ask', created_ms: Date.now() }));
+    if (S.minerOn) add('miner.pause', 'Pause Miner', {}, 'Cools the GPU by about 25°C and quiets its fan.');
+    if (S.perfMode !== 'silent') add('perf.set_mode', 'Switch to Silent', { mode: 'silent' }, 'Caps fan speed; slightly lower peak performance.');
+    const top = ((body.data as { top?: { pid: number; name: string; cpu: number }[] } | null)?.top ?? []).find((p) => p.name !== 'bzminer' && p.cpu >= 2);
+    if (top) add('process.kill', `End ${top.name.replace(/\.exe$/i, '')}`, { pid: top.pid }, `Using ${top.cpu.toFixed(0)}% CPU right now.`, true);
+    return out;
+  },
 };

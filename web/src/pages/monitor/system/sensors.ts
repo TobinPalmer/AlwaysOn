@@ -1,0 +1,95 @@
+// Sensors on the System page: one model shared by the list rows and their detail sheets.
+
+import { bytes } from '$lib/core/format';
+import type { IconName } from '$lib/ui/icons';
+import { LIMITS, tone, type Tone } from './metrics';
+import type { HistP, SysX } from './types';
+
+export interface Sensor {
+  id: string;
+  title: string;
+  sub?: string;
+  kind: 'temp' | 'fan' | 'power' | 'volt';
+  value: number | null;
+  /** formatted value */
+  text: string;
+  unit: string;
+  tone: Tone;
+  /** [warm, hot] for temperature sensors */
+  limits?: readonly [number, number];
+  icon: IconName;
+  /** seconds per fan turn */
+  spin?: number;
+  /** field in /system/history that carries this sensor (range-aware chart), else the local buffer */
+  hist?: keyof HistP;
+  /** hub metric path for an automation trigger */
+  path?: string;
+}
+
+const fmtW = (w: number) => `${w.toFixed(w < 10 ? 1 : 0)} W`;
+
+export function sensorsOf(s: SysX | undefined): Sensor[] {
+  if (!s) return [];
+  const out: Sensor[] = [];
+  const temp = (id: string, title: string, v: number, limits: readonly [number, number], extra: Partial<Sensor> = {}) =>
+    out.push({ id, title, kind: 'temp', value: v, text: `${Math.round(v)}°`, unit: '°C', tone: tone(v, limits[0], limits[1]), limits, icon: 'thermometer', ...extra });
+  if (s.cpu.temp_c != null) temp('cpu-t', 'CPU package', s.cpu.temp_c, LIMITS.cpu, { hist: 'cpu_temp', path: 'system.cpu.temp_c' });
+  s.gpu.forEach((g, i) => {
+    if (g.temp_c != null) temp(`gpu-t-${g.index}`, s.gpu.length > 1 ? `GPU ${g.index + 1}` : 'GPU core', g.temp_c, LIMITS.gpu, { hist: i === 0 ? 'gpu_temp' : undefined, path: `system.gpu.${i}.temp_c` });
+  });
+  s.disks.forEach((d, i) => {
+    const t = d.smart?.temp_c;
+    if (t != null) temp(`ssd-t-${i}`, `${d.mount.replace(/\\$/, '')} SSD`, t, LIMITS.ssd, { sub: d.smart?.model ?? undefined });
+  });
+  if (s.battery?.temp_c != null) temp('bat-t', 'Battery', s.battery.temp_c, LIMITS.battery, { path: 'system.battery.temp_c' });
+  s.fans.forEach((f) => {
+    const key = f.name.toLowerCase();
+    out.push({
+      id: `fan-${key}`,
+      title: `${f.name} fan`,
+      kind: 'fan',
+      value: f.rpm,
+      text: f.rpm > 0 ? `${f.rpm.toLocaleString()} rpm` : 'Off',
+      unit: 'rpm',
+      tone: 'normal',
+      icon: 'fan',
+      spin: f.rpm > 0 ? Math.max(0.25, Math.min(3, 2400 / f.rpm)) : 0,
+      hist: key === 'cpu' ? 'fan_cpu' : key === 'gpu' ? 'fan_gpu' : undefined,
+    });
+  });
+  if (s.cpu.power_w != null) out.push({ id: 'cpu-p', title: 'CPU power', kind: 'power', value: s.cpu.power_w, text: fmtW(s.cpu.power_w), unit: 'W', tone: 'normal', icon: 'bolt' });
+  s.gpu.forEach((g, i) => {
+    if (g.power_w != null)
+      out.push({
+        id: `gpu-p-${g.index}`,
+        title: 'GPU power',
+        sub: g.power_limit_w ? `Limit ${Math.round(g.power_limit_w)} W` : undefined,
+        kind: 'power',
+        value: g.power_w,
+        text: fmtW(g.power_w),
+        unit: 'W',
+        tone: g.power_limit_w && g.power_w / g.power_limit_w > 0.95 ? 'warm' : 'normal',
+        icon: 'bolt',
+        hist: i === 0 ? 'gpu_power' : undefined,
+      });
+  });
+  if (s.npu?.power_w != null) out.push({ id: 'npu-p', title: 'NPU power', kind: 'power', value: s.npu.power_w, text: fmtW(s.npu.power_w), unit: 'W', tone: 'normal', icon: 'bolt' });
+  if (s.battery?.power_w != null && s.battery.power_w > 0)
+    out.push({ id: 'bat-p', title: s.battery.state === 'charging' ? 'Charging rate' : 'Battery drain', kind: 'power', value: s.battery.power_w, text: fmtW(s.battery.power_w), unit: 'W', tone: 'normal', icon: 'battery' });
+  if (s.battery?.voltage_v != null) out.push({ id: 'bat-v', title: 'Battery voltage', kind: 'volt', value: s.battery.voltage_v, text: `${s.battery.voltage_v.toFixed(2)} V`, unit: 'V', tone: 'normal', icon: 'bolt' });
+  return out;
+}
+
+/** Short summary for the AI: hottest temps and fans. */
+export function thermalSummary(s: SysX) {
+  return {
+    cpu_temp_c: s.cpu.temp_c,
+    gpu_temp_c: s.gpu[0]?.temp_c ?? null,
+    gpu_usage: s.gpu[0]?.usage ?? null,
+    gpu_power_w: s.gpu[0]?.power_w ?? null,
+    fans_rpm: Object.fromEntries(s.fans.map((f) => [f.name, f.rpm])),
+    cpu_usage: Math.round(s.cpu.usage),
+    top: s.top.cpu.slice(0, 5).map((p) => ({ pid: p.pid, name: p.name, cpu: p.cpu, mem: bytes(p.mem, 1) })),
+    top_gpu: (s.top.gpu ?? []).slice(0, 3).map((p) => ({ pid: p.pid, name: p.name, gpu: p.gpu })),
+  };
+}
