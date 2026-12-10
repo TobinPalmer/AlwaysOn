@@ -23,9 +23,10 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
-  import CoachMark from '$lib/ui/CoachMark.svelte';
-  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import CoachMark, { coachSeen, markCoach } from '$lib/ui/CoachMark.svelte';
+  import ContextMenu, { type MenuItem, type MenuEntry, type MenuSeparator } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
+  import { computers } from '$lib/core/computers.svelte.js';
   import { runAction, listActions } from '$lib/core/actions';
   import { runProposed } from '$lib/core/ai';
   import { haptic } from '$lib/core/haptics';
@@ -87,6 +88,8 @@
   let viewerSrc = $state('');
   let viewerName = $state<string | undefined>(undefined);
   let memoryOpen = $state(false);
+  /** memory ids from a reply's "Used N memories" footer: the sheet lists just those (Edit/Forget inline) */
+  let memoryOnly = $state<string[] | null>(null);
   let demoVoice = $state(false);
   let voiceOpen = $state(false);
   let voiceDemo = $state(false);
@@ -109,6 +112,8 @@
   let kb = $state(0);
   let pinned = $state(true);
   let fab = $state(false);
+  /** content has scrolled under the top bar: show its material */
+  let underBar = $state(false);
 
   const hasCap = $derived(!caps.known || caps.has('ai'));
   const offline = $derived(hub.status === 'offline');
@@ -191,7 +196,7 @@
   let doneTile = $state<Suggestion | null>(null);
   let fixUndo = $state<{ action: string; args: Record<string, unknown> } | null>(null);
   let undoingFix = $state(false);
-  const card = $derived(doneTile ?? (insightTile && !isHidden(insightTile.icon) ? insightTile : null));
+  const card = $derived(doneTile ?? (insightTile && !isHidden(insightTile.icon) && !(insightTile.kind && isHidden(`kind:${insightTile.kind}`)) ? insightTile : null));
   const fixAct = $derived(card?.proposal ?? null);
   let dismissMenu = $state<ReturnType<typeof ContextMenu>>();
 
@@ -287,9 +292,40 @@
       }
     });
   }
+  /** "Don't suggest this again": silences this kind of suggestion (e.g. Silent-for-cooling) for good, here and in chat */
+  async function muteKind() {
+    const s = card;
+    if (!s?.kind) return;
+    haptic('medium');
+    const k = `kind:${s.kind}`;
+    setHidden(k, -1);
+    fix = 'idle';
+    const what = s.proposal ? `“${s.proposal.title}”` : 'tips like this';
+    const note = { id: uid(), text: `Don’t suggest ${what} for ${TOPIC[s.icon] ?? 'this'} again; I’m fine with it as it is.`, created_ms: Date.now(), source: 'user' as const };
+    let saved = false;
+    try {
+      const r = await api.get<{ items?: { id: string }[] }>('/ai/memory');
+      await api.put('/ai/memory', { items: [...(r.items ?? []), note] });
+      saved = true;
+    } catch {
+      /* no memory endpoint: still silenced on this phone */
+    }
+    toast.undo(saved ? 'Won’t suggest this again. Saved to Memory.' : 'Won’t suggest this again on this phone.', async () => {
+      setHidden(k, null);
+      if (!saved) return;
+      try {
+        const r = await api.get<{ items?: { id: string }[] }>('/ai/memory');
+        await api.put('/ai/memory', { items: (r.items ?? []).filter((x) => x.id !== note.id) });
+      } catch {
+        /* left in memory; editable in the Memory sheet */
+      }
+    });
+  }
+  // Not now for anything; alerts can be muted by topic ("Don't warn about this"), suggestions by kind
   const dismissItems = $derived<MenuItem[]>([
     { label: 'Not now', icon: 'clock', run: snoozeInsight },
-    { label: 'Don’t warn about this', icon: 'bell-off', run: () => void muteInsight() },
+    ...(card?.level !== 'alert' && card?.kind ? [{ label: card.proposal ? 'Don’t suggest this again' : 'Don’t show tips like this', icon: 'eye-off', run: () => void muteKind() } satisfies MenuItem] : []),
+    ...(card?.level === 'alert' || !card?.level ? [{ label: 'Don’t warn about this', icon: 'bell-off', run: () => void muteInsight() } satisfies MenuItem] : []),
   ]);
 
   /** shows "More" only when the insight text really runs past three lines */
@@ -530,6 +566,7 @@
   function askChip(c: Chip) {
     if (composerDisabled || offline || chat.busy) return;
     haptic('medium');
+    markCoach('assistant-hold-chip');
     void sendChat(c.prompt);
   }
 
@@ -576,6 +613,7 @@
 
   // status chips: fade the trailing edge only when they overflow (and the leading edge once scrolled)
   let chipsOver = $state(false);
+  let chipsEl = $state<HTMLDivElement>();
   let chipsScrolled = $state(false);
   let chipsEnd = $state(false);
   function chipScroll(node: HTMLElement) {
@@ -587,10 +625,15 @@
     check();
     const ro = new ResizeObserver(check);
     ro.observe(node);
+    // chips arrive one topic at a time (system, miner, updates…): the row's own box doesn't resize when
+    // they do, so watch its children too, or the trailing fade never turns on
+    const mo = new MutationObserver(() => requestAnimationFrame(check));
+    mo.observe(node, { childList: true, subtree: true, characterData: true });
     node.addEventListener('scroll', check, { passive: true });
     return {
       destroy: () => {
         ro.disconnect();
+        mo.disconnect();
         node.removeEventListener('scroll', check);
       },
     };
@@ -601,6 +644,7 @@
     const d = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     pinned = d < 96;
     fab = d > 280;
+    underBar = scroller.scrollTop > 2;
   }
   function toBottom(smooth = false) {
     // the empty hero reads top-down; only conversations stick to the bottom
@@ -867,44 +911,25 @@
   function deleteChat() {
     const t = chat.current;
     if (!t) return;
+    haptic('warning');
     const r = chat.remove(t.id);
-    toast.undo('Chat deleted', r.undo);
-    setTimeout(r.commit, 5200);
+    const timer = setTimeout(r.commit, 5200);
+    // Undo puts the chat back in the list and re-opens it (store.remove's undo re-selects it too, but
+    // only if nothing else was opened meanwhile), so you land back in the conversation, not an empty one.
+    toast.undo('Chat deleted', () => {
+      clearTimeout(timer);
+      r.undo();
+      if (chat.currentId !== t.id) void chat.open(t.id);
+    });
   }
 
-  let renameOpen = $state(false);
-  let renameText = $state('');
-  let renameInput = $state<HTMLInputElement>();
-  // iOS rename: the field is focused with the whole name selected, so typing replaces it
-  $effect(() => {
-    if (!renameOpen || !renameInput) return;
-    const el = renameInput;
-    el.focus({ preventScroll: true });
-    el.select();
-    // the sheet animates in; select again once it has settled (some browsers drop the selection on transform)
-    const t = setTimeout(() => {
-      if (document.activeElement !== el) el.focus({ preventScroll: true });
-      el.select();
-    }, 320);
-    return () => clearTimeout(t);
-  });
+  // Rename works one way everywhere: inline in the Chats list (iOS Notes / Messages). The ••• menu's
+  // Rename opens the list with this chat's row already in edit mode, name selected.
+  let threadRename = $state<string | null>(null);
   function openRename() {
     if (!chat.current) return;
-    renameText = chat.current.title;
-    renameOpen = true;
-  }
-  async function saveRename(e?: Event) {
-    e?.preventDefault();
-    const t = chat.current;
-    const v = renameText.trim();
-    renameOpen = false;
-    if (!t || !v || v === t.title) return;
-    haptic('success');
-    try {
-      await chat.rename(t.id, v);
-    } catch {
-      toast.error('Couldn’t rename the chat');
-    }
+    threadRename = chat.current.id;
+    threadsOpen = true;
   }
 
   function setCommand(on: boolean) {
@@ -931,24 +956,29 @@
     if (target) void api.post('/ai/warm', { model: target }).catch(() => {});
   }
 
-  // Grouped: this chat first, then the assistant itself (ContextMenu has no separators yet — see report).
+  // iOS menu sections: this chat · the assistant · sharing in · delete last (red, on its own).
   // New chat lives here and in the Chats sheet (not as a 4th top-bar button), so the bar stays
   // history · model · ••• with the model pill centred. Auto-run lives in the composer.
-  const menuItems = $derived<MenuItem[]>([
-    ...(chat.current && !empty ? [{ label: 'New chat', icon: 'edit', run: newChat } satisfies MenuItem] : []),
+  const menuItems = $derived<MenuEntry[]>([
+    ...(chat.current ? [{ separator: true, label: 'This Chat' } satisfies MenuSeparator] : []),
+    ...(chat.current && !empty ? [{ label: 'New chat', icon: 'plus', run: newChat } satisfies MenuItem] : []),
     ...(chat.current
       ? [
-          { label: 'Rename', icon: 'edit', run: openRename } satisfies MenuItem,
+          { label: 'Rename', icon: 'pencil', run: openRename } satisfies MenuItem,
+          { label: chat.current.pinned ? 'Unpin' : 'Pin', icon: chat.current.pinned ? 'pin-off' : 'pin', run: () => chat.current && chat.togglePin(chat.current.id) } satisfies MenuItem,
           { label: 'Share chat', icon: 'share', run: shareChat, disabled: !chat.current.messages.length } satisfies MenuItem,
-          { label: 'Delete chat', icon: 'trash', destructive: true, run: deleteChat } satisfies MenuItem,
         ]
       : []),
-    { label: 'Memory', icon: 'sparkle', run: () => (memoryOpen = true) },
+    { separator: true, label: 'Assistant' },
     { label: 'Model', icon: 'sliders', run: () => (modelOpen = true) },
-    { label: 'Allowed actions', icon: 'shield', run: () => (allowedOpen = true) },
+    { label: 'Memory', icon: 'memory', run: () => (memoryOpen = true) },
     { label: 'AI usage', icon: 'chart', run: () => nav.push('usage') },
-    { label: 'Share to the Assistant…', icon: 'shortcut', run: () => (shareHelpOpen = true) },
+    { label: 'Allowed actions', icon: 'shield', run: () => (allowedOpen = true) },
     { label: chat.speakReplies ? 'Stop reading replies' : 'Read replies aloud', icon: chat.speakReplies ? 'volume-mute' : 'volume', run: toggleSpeak },
+    { label: 'Share to the Assistant…', icon: 'shortcut', run: () => (shareHelpOpen = true) },
+    // the top bar has no room for Page's computer chip (history · model · •••), so switching lives here
+    ...(computers.multiple ? [{ label: 'Switch computer…', icon: 'sidebar', run: () => (computers.drawer = true) } satisfies MenuItem] : []),
+    ...(chat.current ? [{ separator: true } satisfies MenuSeparator, { label: 'Delete chat', icon: 'trash', destructive: true, run: deleteChat } satisfies MenuItem] : []),
   ]);
   const menuTitle = $derived(modelLabel ? `Runs on ${pcName} · ${modelLabel}` : `Runs on ${pcName}`);
 
@@ -1114,7 +1144,7 @@
 </script>
 
 <div class="root" bind:this={wrap}>
-  <Page title="" large={false} back={false}>
+  <Page title="" large={false} back={false} computerChip={false}>
     <h1 class="sr-only">Assistant{chat.current ? ` — ${chat.current.title}` : ''}</h1>
 
     <div class="col">
@@ -1155,7 +1185,7 @@
             <p class="sub">{chat.commandMode ? `Tell ${pcName} what to do.` : `Ask anything about ${pcName}.`}</p>
 
             {#if chips.length}
-              <div class="chips" class:over={chipsOver} class:scrolled={chipsScrolled} class:end={chipsEnd} role="group" aria-label="Right now on {pcName}" use:chipScroll>
+              <div class="chips" class:over={chipsOver} class:scrolled={chipsScrolled} class:end={chipsEnd} role="group" aria-label="Right now on {pcName}" use:chipScroll bind:this={chipsEl}>
                 {#each chips as c (c.icon)}
                   <Pressable class="as-chip {c.tone}" onclick={() => openChip(c)} onlongpress={() => askChip(c)} haptic={false} label="{c.label}. Opens {c.page}. Hold to ask the assistant about it.">
                     <Icon name={c.icon} size={14} stroke={2.2} />{c.label}
@@ -1183,14 +1213,15 @@
                   </span>
                 </div>
               {:else}
-                <div class="as-tile insight {s.tint ?? 'warn'}" role="group" aria-label="Insight: {s.title}">
+                {@const lvl = s.level ?? 'alert'}
+                <div class="as-tile insight {lvl} {lvl === 'alert' ? (s.tint ?? 'warn') : ''}" role="group" aria-label="{lvl === 'alert' ? 'Alert' : lvl === 'suggestion' ? 'Suggestion' : 'Insight'}: {s.title}">
                   <span class="in-head">
                     <span class="t-ic {s.tint ?? 'warn'}"><Icon name={s.icon} size={18} stroke={2.1} /></span>
                     <span class="in-ttl">
                       <span class="in-eyebrow"><Icon name="sparkle" size={11} stroke={2.4} />{s.hint}</span>
                       <span class="t-title">{s.title}</span>
                     </span>
-                    <ContextMenu items={dismissItems} title="Hide this insight" bind:this={dismissMenu}>
+                    <ContextMenu items={dismissItems} title={lvl === 'alert' ? 'Hide this alert' : 'Hide this suggestion'} bind:this={dismissMenu}>
                       <button class="in-x" onclick={() => { haptic('tick'); dismissMenu?.show(); }} aria-label="Dismiss insight" aria-haspopup="menu"><Icon name="close" size={13} stroke={2.6} /></button>
                     </ContextMenu>
                   </span>
@@ -1238,7 +1269,11 @@
                   </ContextMenu>
                 {/each}
               </div>
-              <CoachMark id="assistant-hold-tile" title="Hold a suggestion" body="Edit it before sending, pin it to the top, or schedule it." icon="pin" anchor={tilesEl} />
+              {#if coachSeen('assistant-hold-chip') || !chips.length}<CoachMark id="assistant-hold-tile" title="Hold a suggestion" body="Edit it before sending, pin it to the top, or schedule it." icon="pin" anchor={tilesEl} />{/if}
+            {/if}
+            <!-- hold-to-ask on the status chips: taught once, before the tile tip (one coach mark at a time) -->
+            {#if chips.length && !coachSeen('assistant-hold-chip')}
+              <CoachMark id="assistant-hold-chip" title="Hold a chip to ask about it" body="Tap opens the page. Touch and hold asks the assistant, like “Is 66° OK for the GPU?”" icon="hand" anchor={chipsEl} placement="bottom" delay={900} />
             {/if}
           </section>
         {:else}
@@ -1246,7 +1281,7 @@
             {#each msgs as m, i (m.id)}
               {@const stamp = stampBefore(i)}
               {#if stamp}<div class="stamp">{stamp}</div>{/if}
-              <Message {m} last={m.id === lastBotId} {modelName} onimage={showImage} onfollowup={(t) => { pinned = true; chat.followup(t); }} />
+              <Message {m} last={m.id === lastBotId} {modelName} auto={!chat.model} onmemories={(ids) => { memoryOnly = ids; memoryOpen = true; }} onimage={showImage} onfollowup={(t) => { pinned = true; chat.followup(t); }} />
             {/each}
             {#each queued as q (q.id)}
               <div class="queued">
@@ -1265,7 +1300,7 @@
   </Page>
 
   <!-- top bar: chats · model · menu / new chat (Page's compact nav supplies the material behind it) -->
-  <div class="topbar">
+  <div class="topbar" class:solid={underBar && !empty}>
     <div class="tb-side">
       <button class="tb-btn" onclick={() => { haptic('tick'); threadsOpen = true; }} aria-label="Chats">
         <Icon name="history" size={22} stroke={2} />
@@ -1285,7 +1320,7 @@
   </div>
 
   {#if fab && !empty}
-    <button class="fab" style="bottom:calc(var(--tabbar-bottom) + 2px + {dockH}px + 12px); transform: translateY(calc(-1 * {dockLift}))" onclick={jump} aria-label="Scroll to latest">
+    <button class="fab" style="bottom:calc(var(--tabbar-bottom) + 2px + {dockH}px + 8px); transform: translateY(calc(-1 * {dockLift}))" onclick={jump} aria-label="Scroll to latest">
       <Icon name="arrow-down" size={18} stroke={2.4} />
     </button>
   {/if}
@@ -1325,14 +1360,15 @@
           }}
           onfocuschange={(f) => (composerFocused = f)}
           onlisteningchange={(l) => (dictating = l)}
+          voiceTip={!empty || ((coachSeen('assistant-hold-chip') || !chips.length) && coachSeen('assistant-hold-tile'))}
         />
       </div>
     </div>
   {/if}
 </div>
 
-<ThreadsSheet bind:open={threadsOpen} onpick={openThread} onask={askNew} />
-<MemorySheet bind:open={memoryOpen} />
+<ThreadsSheet bind:open={threadsOpen} bind:renameId={threadRename} onpick={openThread} onask={askNew} />
+<MemorySheet bind:open={memoryOpen} bind:only={memoryOnly} />
 <AllowedSheet bind:open={allowedOpen} />
 <ImageViewer bind:open={viewerOpen} src={viewerSrc} name={viewerName} />
 <VoiceMode bind:open={voiceOpen} demo={voiceDemo} onclose={() => (voiceDemo = false)} />
@@ -1352,13 +1388,6 @@
   {lastScreen}
   {capturing}
 />
-
-<Sheet bind:open={renameOpen} title="Rename chat" detents={['auto']}>
-  <form class="sheet-form" onsubmit={saveRename}>
-    <input class="field" bind:value={renameText} bind:this={renameInput} maxlength="80" aria-label="Chat name" enterkeyhint="done" autocomplete="off" />
-    <Button variant="filled" full disabled={!renameText.trim()} onclick={() => saveRename()}>Save</Button>
-  </form>
-</Sheet>
 
 <Sheet bind:open={shareHelpOpen} title="Share to the Assistant" detents={['auto', 'large']}>
   <div class="share-help">
@@ -1446,7 +1475,27 @@
     pointer-events: none;
   }
   .topbar > * {
+    position: relative;
     pointer-events: auto;
+  }
+  /* Its own thick chrome material once the conversation scrolls under it (Page's compact nav alone let
+     the user bubble read through the title). The material runs 16px past the bar and is masked to fade
+     out there, so text dissolves into the bar instead of showing through a hard edge. */
+  .topbar::before {
+    content: '';
+    position: absolute;
+    inset: 0 0 -16px;
+    background: var(--material-chrome);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-mask-image: linear-gradient(#000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(#000 calc(100% - 16px), transparent);
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+    pointer-events: none;
+  }
+  .topbar.solid::before {
+    opacity: 1;
   }
   .tb-side {
     display: flex;
@@ -1608,19 +1657,19 @@
     scrollbar-width: none;
     animation: ao-fade-in var(--dur-ui) var(--ease-out) 120ms both;
   }
-  /* overflowing: the trailing edge fades so the row reads as scrollable, not cut off; the leading edge
-     fades too once scrolled, and the trailing fade goes away at the end */
+  /* overflowing: the trailing edge fades (a firm ~36pt ramp, clear at the very edge) so the row reads as
+     scrollable, not cut off; the leading edge fades too once scrolled, and the trailing fade goes away at the end */
   .chips.over {
-    -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
-    mask-image: linear-gradient(90deg, #000 85%, transparent);
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 44px), transparent calc(100% - 8px));
+    mask-image: linear-gradient(90deg, #000 calc(100% - 44px), transparent calc(100% - 8px));
   }
   .chips.over.scrolled {
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
-    mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent);
+    -webkit-mask-image: linear-gradient(90deg, transparent 8px, #000 44px, #000 calc(100% - 44px), transparent calc(100% - 8px));
+    mask-image: linear-gradient(90deg, transparent 8px, #000 44px, #000 calc(100% - 44px), transparent calc(100% - 8px));
   }
   .chips.over.scrolled.end {
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%);
-    mask-image: linear-gradient(90deg, transparent, #000 15%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 8px, #000 44px);
+    mask-image: linear-gradient(90deg, transparent 8px, #000 44px);
   }
   .chips::-webkit-scrollbar {
     display: none;
@@ -1742,6 +1791,11 @@
   }
   .insight.bad {
     background: color-mix(in oklab, var(--bad) 10%, var(--surface));
+  }
+  /* within spec: a plain card (the accent icon carries the hue); only real alerts get the warm wash */
+  .insight.suggestion,
+  .insight.info {
+    background: var(--surface);
   }
   /* after the fix: the same card, now the result (a crossfade, nothing slides) */
   .insight.resolved {
@@ -2133,9 +2187,10 @@
     margin-left: -22px;
     border-radius: 50%;
     color: var(--label);
-    background: var(--material-thick);
-    -webkit-backdrop-filter: blur(20px) saturate(1.8);
-    backdrop-filter: blur(20px) saturate(1.8);
+    /* thick material (not the regular one): it floats over body text, so it must read as a control */
+    background: var(--material-solid);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
     box-shadow: var(--shadow-float);
     border: 0.5px solid var(--separator);
     animation: ao-fade-in var(--dur-ui) var(--ease-out) both;

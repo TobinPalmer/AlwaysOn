@@ -69,8 +69,8 @@ const poolOf = (model: string) => (/flash/.test(model) ? 'gemini_flash' : /^gemi
 // One deterministic month of usage (seeded RNG, so screenshots are stable): background briefings
 // every interval, anomaly checks, and chat/commands/explain mostly while you're awake. It feeds
 // three things: the runner's recent calls (last 26 h ≈ since the agent started), the persisted
-// daily history (`GET /ai/usage/history?days=N`) and the per-hour history the backend doesn't have
-// yet (`?hours=N`, backend gap). Quota pools are derived from the calls inside each pool's window.
+// daily history (`GET /ai/usage/history?days=N`) and the per-hour history
+// (`?hours=N`). Quota pools are derived from the calls inside each pool's window.
 
 type Call = AiRecentCall & { summary?: string };
 interface Tally { calls: number; errors: number; input_tokens: number; output_tokens: number }
@@ -447,11 +447,11 @@ interface Answer {
   sources?: string[];
   /** suggested next prompts (`done.followups`) */
   followups?: string[];
-  /** saved to memory while answering (`memory` event, backend gap) */
+  /** saved to memory while answering (`memory` event) */
   remember?: string;
-  /** memory ids the answer drew on (`done.memories_used`, backend gap) */
+  /** memory ids the answer drew on (`done.memories_used`) */
   memories?: string[];
-  /** inline live widgets (`done.widgets`, backend gap) */
+  /** inline live widgets (`done.widgets`) */
   widgets?: Record<string, unknown>[];
 }
 
@@ -682,10 +682,10 @@ function seedThreads() {
   );
   seedThread('th-screen', 'What’s on screen', 3 * 60, [['What’s on my screen?', 'On your main display:\n\n- **VS Code** with `routes.ts` open\n- **Spotify** playing *Midnight City* by M83\n- A Windows update reminder in the corner\n\nNothing looks wrong.', ['screen']]], 'gemini-4-carbon-medium');
   seedThread('th-miner', 'Miner check', 9 * 24 * 60, [['Is mining still worth it?', 'Yes. At **28.4 MH/s** you’re earning about **$3.42 a day** before electricity. Power costs about **$0.40 a day** at $0.15/kWh, so you clear about **$3.00 a day**, or roughly $90 a month.']]);
-  // Rich reply metadata on the seeded fan chat (backend gap: steps/sources/followups aren't persisted yet)
+  // Rich reply metadata on the seeded fan chat (persisted on the thread messages)
   const fans = THREADS.get('th-fans')!.messages;
-  Object.assign(fans[1], { steps: [{ id: 's1', label: 'Reading sensors', state: 'done' }, { id: 's2', label: 'Checking miner', state: 'done' }, { id: 's3', label: 'Comparing fan modes', state: 'done' }], sources: ['sensors', 'miner'] });
-  Object.assign(fans[3], { sources: ['sensors'], followups: ['Schedule Silent at night', 'Show the fan curve', 'Undo Silent mode'], widgets: [{ kind: 'sparkline', metric: 'gpu_temp', window_ms: 2 * 3600e3, label: 'GPU temp' }], memories_used: [{ id: 'm-pc', text: 'My PC is an ASUS ROG Zephyrus with an RTX 5080 Laptop GPU.' }, { id: 'm-fans', text: 'Prefers Silent fan mode in the evening, even if the hashrate drops a little.' }] });
+  Object.assign(fans[1], { route_reason: 'Answered by Flash: live-data lookup, no deep reasoning needed', steps: [{ id: 's1', label: 'Reading sensors', state: 'done' }, { id: 's2', label: 'Checking miner', state: 'done' }, { id: 's3', label: 'Comparing fan modes', state: 'done' }], sources: ['sensors', 'miner'] });
+  Object.assign(fans[3], { route_reason: 'Answered by Flash because it was a short question', sources: ['sensors'], followups: ['Schedule Silent at night', 'Show the fan curve', 'Undo Silent mode'], widgets: [{ kind: 'sparkline', metric: 'gpu_temp', window_ms: 2 * 3600e3, label: 'GPU temp' }], memories_used: [{ id: 'm-pc', text: 'My PC is an ASUS ROG Zephyrus with an RTX 5080 Laptop GPU.' }, { id: 'm-fans', text: 'Prefers Silent fan mode in the evening, even if the hashrate drops a little.' }] });
 }
 seedThreads();
 
@@ -699,13 +699,11 @@ const summary = (t: AiThread) => ({
   messages: t.messages.length,
   // raw Markdown like the agent sends (the app turns it into a plain one-line preview)
   preview: (t.messages[t.messages.length - 1]?.text ?? '').slice(0, 400),
-  // backend gap: `pinned` isn't stored by the agent yet
   pinned: PINNED.has(t.id),
-  // backend gap: AiThreadSummary has no `model` yet
   model: t.model ?? null,
 });
 
-/** Full-text thread search (backend gap: `GET /ai/threads?q=`): every term must appear in the title or a message. */
+/** Full-text thread search (`GET /ai/threads?q=`): every term must appear in the title or a message. */
 function searchThreads(q: string) {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   const plain = (s: string) => s.replace(/[#*`|>]/g, '').replace(/\s+/g, ' ').trim();
@@ -721,7 +719,7 @@ function searchThreads(q: string) {
   return out;
 }
 
-/** A short AI title (backend gap: `POST /ai/threads/{id}/title`). */
+/** A short AI title (`POST /ai/threads/{id}/title`). */
 function aiTitle(t: AiThread): string {
   const text = t.messages.map((m) => m.text).join(' ').toLowerCase();
   if (/silent/.test(text) && /fan|loud/.test(text)) return 'Quieting the fans with Silent mode';
@@ -736,7 +734,7 @@ function aiTitle(t: AiThread): string {
   return titleFor(t.messages[0]?.text ?? 'New chat');
 }
 
-// Assistant memory (backend gap: `GET/PUT /ai/memory`)
+// Assistant memory (`GET/PUT /ai/memory`)
 interface MemoryItem {
   id: string;
   text: string;
@@ -786,8 +784,8 @@ function chatStream(b: Body, init: RequestInit): Response {
   const a = answer(message, kinds, alt);
   const started = now();
   busy++;
-  // Auto routing explanation (backend gap: `meta.route_reason`)
-  const routeReason = b.model ? undefined : kinds.length ? 'Sent to the vision model because the message had a picture' : a.text.length > 600 ? 'Answered by Flash: a quick lookup of live data, no deep reasoning needed' : 'Answered by Flash because it was a short question';
+  // Auto routing explanation (`meta.route_reason`)
+  const routeReason = b.model ? undefined : kinds.length ? 'Sent to the vision model because it has an image' : a.text.length > 600 ? 'Answered by Flash: live-data lookup, no deep reasoning needed' : 'Answered by Flash because it was a short question';
   const used = (a.memories ?? []).map((id) => MEMORY.find((m) => m.id === id)).filter(Boolean).map((m) => ({ id: m!.id, text: m!.text }));
 
   return sse(async function* () {
@@ -810,7 +808,7 @@ function chatStream(b: Body, init: RequestInit): Response {
         yield ['error', { error: 'The model process exited unexpectedly (agy status 1). Try again.', request_id: requestId }];
         return;
       }
-      // Tool steps (backend gap: `step` events). The model's warm-up time is spent on them.
+      // Tool steps (`step` events). The model's warm-up time is spent on them.
       const steps = (a.steps ?? []).map((label, i) => ({ id: `s${i + 1}`, label, state: 'done' as const }));
       const wait = isWarm ? rnd(big ? 900 : 380, big ? 1600 : 760) : rnd(2400, 3400);
       if (steps.length) {
@@ -831,7 +829,7 @@ function chatStream(b: Body, init: RequestInit): Response {
       }
       const props = (a.props ?? []).map(([act, title, args, reason, effect]) => propose(act, title, args, reason, 'chat', effect));
       if (props.length) yield ['actions', props];
-      // the assistant saves a memory mid-chat (backend gap: `memory` event)
+      // the assistant saves a memory mid-chat (`memory` event)
       if (a.remember && !MEMORY.some((m) => m.text === a.remember)) {
         const remembered: MemoryItem = { id: 'm-' + Math.random().toString(36).slice(2, 8), text: a.remember, created_ms: now(), source: 'ai', thread_id: thread.id };
         MEMORY = [remembered, ...MEMORY];
@@ -986,7 +984,7 @@ export const routes: MockRoute[] = [
     },
   ],
   [
-    // Rename / pin (backend gap: `pinned`)
+    // Rename / pin / model
     'PATCH',
     /^\/ai\/threads\/([^/]+)$/,
     async (b, m) => {
@@ -1030,7 +1028,7 @@ export const routes: MockRoute[] = [
   ['GET', /^\/ai\/threads\/([^/]+)$/, (_b, m) => THREADS.get(decodeURIComponent(m[1])) ?? fail(404, 'No such chat')],
   ['DELETE', /^\/ai\/threads\/([^/]+)$/, (_b, m) => (THREADS.delete(decodeURIComponent(m[1])), { ok: true })],
   [
-    // Fork a chat at a message (backend gap): copies the first `keep` messages into a new thread.
+    // Fork a chat at a message: copies the first `keep` messages into a new thread.
     'POST',
     /^\/ai\/threads\/([^/]+)\/fork$/,
     (b, m) => {
@@ -1112,8 +1110,8 @@ export const routes: MockRoute[] = [
       return usageAi();
     },
   ],
-  // Persisted usage history. `?days=N` (default 14) is the real endpoint; `?hours=N` is a backend gap
-  // (the agent only keeps daily rows today) and returns `{hours:[{start_ms, calls, errors, …}]}`.
+  // Persisted usage history: `?days=N` (default 14) → `{days, totals}`; `?hours=N`
+  // → `{hours:[{start_ms, calls, errors, …}]}` (hourly buckets, 7 days kept).
   [
     'GET',
     /^\/ai\/usage\/history$/,

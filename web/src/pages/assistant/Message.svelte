@@ -37,8 +37,12 @@
     onimage?: (src: string, name?: string) => void;
     /** a follow-up chip was tapped ("Schedule Silent at night", "Undo") */
     onfollowup?: (text: string) => void;
+    /** "Used N memories" was tapped: open the memory sheet filtered to these ids (Edit/Forget there) */
+    onmemories?: (ids: string[]) => void;
+    /** Auto routing is on: name the model that answered and why on the action row */
+    auto?: boolean;
   }
-  let { m, last = false, modelName = (id) => id ?? 'Assistant', onimage, onfollowup }: Props = $props();
+  let { m, last = false, modelName = (id) => id ?? 'Assistant', onimage, onfollowup, onmemories, auto = false }: Props = $props();
 
   const typing = $derived(chat.isTyping(m));
   const shown = $derived(chat.display(m));
@@ -53,7 +57,16 @@
   // The top bar already names the current model, so the action row only does when this reply came
   // from a different one (an older reply, a per-chat override, Auto picking Pro…). Command is always
   // labelled. The model always stays in the details sheet.
-  const showModel = $derived(m.mode === 'command' || (!!m.model && modelName(m.model) !== modelName(undefined)));
+  const showModel = $derived(m.mode === 'command' || (!!m.model && (auto || modelName(m.model) !== modelName(undefined))));
+  // "Answered by Flash because it was a short question" → "short question" (Auto routing, shown next to the model)
+  function shortReason(r: string | undefined): string {
+    if (!r) return '';
+    let s = r.replace(/^.*?(?:\bbecause\b|:)\s*/i, '');
+    s = s.replace(/^(?:it was|it's|it is|this was|this is)\s+/i, '').replace(/^(?:an?|the)\s+/i, '');
+    s = s.split(/[,;—–(.]/)[0].trim();
+    return s.length > 26 ? s.slice(0, 25).trimEnd() + '…' : s;
+  }
+  const why = $derived(auto && m.mode !== 'command' ? shortReason(m.routeReason) : '');
   const hasDetails = $derived(!!(m.stats || m.routeReason || m.model));
   let usedOpen = $state(false);
 
@@ -391,7 +404,16 @@
         {/each}
         {#if m.memoriesUsed?.length}
           {#if sources.length}<span class="dot" aria-hidden="true">·</span>{/if}
-          <button class="used" onclick={() => { haptic('tick'); usedOpen = !usedOpen; }} aria-expanded={usedOpen}>
+          <button
+            class="used"
+            onclick={() => {
+              haptic('tick');
+              if (onmemories) onmemories(m.memoriesUsed?.map((u) => u.id) ?? []);
+              else usedOpen = !usedOpen;
+            }}
+            aria-expanded={onmemories ? undefined : usedOpen}
+            aria-haspopup={onmemories ? 'dialog' : undefined}
+          >
             <Icon name="memory" size={12} stroke={2.2} />Used {m.memoriesUsed.length} {m.memoriesUsed.length === 1 ? 'memory' : 'memories'}
           </button>
         {/if}
@@ -430,8 +452,8 @@
           <button class="tool" onclick={share} aria-label="Share reply"><Icon name="share" size={18} /></button>
         {/if}
         {#if hasDetails}
-          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details} aria-label="Reply details">
-            {#if m.mode === 'command'}Command{:else if showModel}{modelName(m.model)}{/if}{#if showModel && m.stats} · {/if}{#if m.stats}{secs(m.stats.latency_ms)}{:else if !showModel}<Icon name="info" size={16} />{/if}
+          <button class="meta" onclick={() => { haptic('tick'); details = !details; }} aria-expanded={details} aria-label={why ? `Reply details. Answered by ${modelName(m.model)}: ${why}` : 'Reply details'}>
+            {#if m.mode === 'command'}Command{:else if showModel}{modelName(m.model)}{#if why}: {why}{/if}{/if}{#if showModel && m.stats} · {/if}{#if m.stats}{secs(m.stats.latency_ms)}{:else if !showModel}<Icon name="info" size={16} />{/if}
           </button>
         {/if}
       </div>
@@ -822,10 +844,19 @@
   .md :global(tr:last-child td) {
     border-bottom: 0;
   }
+  /* value + delta cells may wrap (the pill moves under the value) instead of clipping off the right edge */
+  .md :global(td:has(.md-delta)) {
+    white-space: normal;
+    min-width: 6.5em;
+  }
+  .md :global(.md-v) {
+    white-space: nowrap;
+    margin-right: 6px;
+  }
   /* comparison deltas (md.ts): ↑4°C / ↓12% */
   .md :global(.md-delta) {
     display: inline-block;
-    margin-left: 6px;
+    white-space: nowrap;
     padding: 1px 6px;
     border-radius: var(--r-pill);
     font-size: var(--fs-caption2);

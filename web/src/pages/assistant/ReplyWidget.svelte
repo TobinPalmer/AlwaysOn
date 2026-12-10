@@ -1,12 +1,14 @@
 <!--
-  Inline live widget inside an assistant reply (`done.widgets`, backend gap):
-    {kind:'sparkline', metric:'gpu_temp', window_ms: 7200000}  → "GPU temp · last 2 h" chart with now / min / max
+  Inline live widget inside an assistant reply (`done.widgets`):
+    {kind:'sparkline', metric:'gpu_temp', window_ms: 7200000}  → "GPU temp · last 2 h" chart with now / min / max,
+                                                                  a "2h ago … now" axis and drag-to-scrub (value + haptic ticks)
     {kind:'processes', sort:'cpu', limit:5}                      → the busiest apps right now (live)
-  Tapping opens the full page (System / Processes).
+  The header (or the whole processes card) opens the full page (System / Processes). A failed
+  history fetch says so and offers Retry; "No history" is only for a genuinely empty series.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
-  import Sparkline from '$lib/ui/Sparkline.svelte';
+  import AreaChart from '$lib/ui/AreaChart.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { api } from '$lib/core/api';
   import { topic } from '$lib/core/live.svelte.js';
@@ -37,12 +39,15 @@
 
   let series = $state<number[] | null>(null);
   let failed = $state(false);
+  let attempt = $state(0);
 
   $effect(() => {
     if (w.kind !== 'sparkline' || !metric) return;
     const key = metric.key;
+    void attempt;
     let live = true;
     failed = false;
+    series = null;
     api
       .get<{ points?: HistPoint[] }>('/system/history', { query: { points: 72, window_ms: windowMs } })
       .then((r) => {
@@ -66,6 +71,23 @@
     return { now: series[series.length - 1], lo, hi };
   });
   const fmt = (v: number) => `${Math.round(v)}${metric?.unit ?? ''}`;
+  // y range hugs the data (temps live in 60–70, not 0–100) with a little headroom
+  const yMin = $derived(stats ? Math.max(0, Math.floor(stats.lo - Math.max(2, (stats.hi - stats.lo) * 0.25))) : 0);
+  const yMax = $derived(stats ? Math.ceil(stats.hi + Math.max(2, (stats.hi - stats.lo) * 0.25)) : 1);
+  // point i of n → "now" / "18m ago" / "1h 12m ago" (axis ends + scrub readout)
+  function when(i: number, n: number): string {
+    const ms = ((n - 1 - i) / Math.max(1, n - 1)) * windowMs;
+    const m = Math.round(ms / 60e3);
+    if (m < 1) return 'now';
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(m / 60);
+    const r = m % 60;
+    return r && h < 6 ? `${h}h ${r}m ago` : `${Math.round(m / 60)}h ago`;
+  }
+  function retry() {
+    haptic('light');
+    attempt++;
+  }
 
   // processes: live from the `system` topic
   const sys = topic<SystemSample>('system');
@@ -87,23 +109,37 @@
 </script>
 
 {#if w.kind === 'sparkline' && metric}
-  <button class="wd spark" onclick={open} aria-label="{metric.label}, last {span}{stats ? `: now ${fmt(stats.now)}, low ${fmt(stats.lo)}, high ${fmt(stats.hi)}` : ''}. Open System">
-    <span class="hd">
+  <div class="wd spark" role="group" aria-label="{metric.label}, last {span}{stats ? `: now ${fmt(stats.now)}, low ${fmt(stats.lo)}, high ${fmt(stats.hi)}` : ''}">
+    <button class="hd link" onclick={open} aria-label="{metric.label}, last {span}. Open System">
       <span class="ttl"><Icon name={metric.key.toString().includes('temp') ? 'thermometer' : 'activity'} size={14} stroke={2.2} />{metric.label} · last {span}</span>
       <Icon name="chevron-right" size={14} stroke={2.4} />
-    </span>
-    {#if stats && series && series.length > 1}
-      <span class="body">
+    </button>
+    {#if failed}
+      <div class="fail" role="alert">
+        <span class="empty">Couldn’t load history</span>
+        <button class="retry" onclick={retry}><Icon name="refresh" size={14} stroke={2.4} />Retry</button>
+      </div>
+    {:else if stats && series && series.length > 1}
+      <div class="body">
         <span class="now num">{fmt(stats.now)}</span>
-        <span class="chart"><Sparkline data={series} color={metric.color} height={44} dot label="{metric.label} over the last {span}" /></span>
-      </span>
-      <span class="range num"><span>Low {fmt(stats.lo)}</span><span>High {fmt(stats.hi)}</span></span>
-    {:else if failed || (series && series.length <= 1)}
+        <span class="range num"><span>Low {fmt(stats.lo)}</span><span>High {fmt(stats.hi)}</span></span>
+      </div>
+      <AreaChart
+        series={[{ values: series, color: metric.color, label: metric.label }]}
+        height={72}
+        min={yMin}
+        max={yMax}
+        grid={false}
+        format={fmt}
+        xLabel={when}
+        label="{metric.label} over the last {span}. Drag to read values"
+      />
+    {:else if series}
       <span class="empty">No history for this yet.</span>
     {:else}
-      <span class="body"><Skeleton w="100%" h={44} r="8px" /></span>
+      <div class="body"><Skeleton w="100%" h={72} r="8px" /></div>
     {/if}
-  </button>
+  </div>
 {:else if w.kind === 'processes'}
   <button class="wd procs" onclick={open} aria-label="{w.label ?? 'Busiest apps'}. Open Processes">
     <span class="hd">
@@ -142,12 +178,50 @@
     transition: transform var(--dur-press) var(--ease-out);
     animation: ao-rise-in var(--dur-spring-smooth) var(--spring-smooth) both;
   }
-  .wd:active {
+  button.wd:active {
     transform: scale(0.98);
   }
-  .wd:focus-visible {
+  .wd:focus-visible,
+  .link:focus-visible,
+  .retry:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+  }
+  .spark {
+    gap: 4px;
+  }
+  /* the header row is the "open System" target (44pt tall), the chart below scrubs */
+  .link {
+    min-height: 44px;
+    margin: -12px -14px 0;
+    padding: 0 14px;
+    border-radius: 16px 16px 0 0;
+    text-align: left;
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .link:active {
+    opacity: 0.6;
+  }
+  .fail {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 44px;
+  }
+  .retry {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 44px;
+    padding: 0 4px 0 12px;
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    transition: opacity var(--dur-press) var(--ease-out);
+  }
+  .retry:active {
+    opacity: 0.5;
   }
   .hd {
     display: flex;
@@ -168,7 +242,7 @@
     display: flex;
     align-items: flex-end;
     gap: 12px;
-    min-height: 44px;
+    min-height: 28px;
   }
   .now {
     flex: none;
@@ -178,13 +252,12 @@
     padding-bottom: 2px;
     font-variant-numeric: tabular-nums;
   }
-  .chart {
-    flex: 1;
-    min-width: 0;
-  }
   .range {
     display: flex;
-    justify-content: space-between;
+    flex: 1;
+    justify-content: flex-end;
+    gap: 12px;
+    padding-bottom: 2px;
     color: var(--label-3);
     font-size: var(--fs-caption1);
     font-variant-numeric: tabular-nums;

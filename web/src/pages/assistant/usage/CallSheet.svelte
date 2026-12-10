@@ -10,11 +10,10 @@
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import { ago } from '$lib/core/format';
   import type { AiRecentCall } from '$lib/types/ai';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { tok } from '../models';
-  import { estCost, feature, fmtMs, fmtUsd, isBackground, poolLabel, poolOfModel } from '../usage';
+  import { agoShort, estCost, feature, fmtMs, fmtUsd, isBackground, poolLabel, poolOfModel } from '../usage';
 
   type Call = AiRecentCall & { summary?: string };
   interface Props {
@@ -33,7 +32,7 @@
   const COLD_MS = 6000;
 </script>
 
-<Sheet bind:open title={f?.label ?? 'Request'} subtitle={call ? `${when.format(call.ts)} · ${ago(call.ts, now)}` : undefined}>
+<Sheet bind:open title={f?.label ?? 'Request'} subtitle={call ? `${when.format(call.ts)} · ${agoShort(call.ts, now)}` : undefined}>
   {#snippet leading()}
     {#if f && call}
       <span class="hicon tint-{call.ok ? f.tint : 'bad'}"><Icon name={call.ok ? f.icon : 'warning'} size={18} /></span>

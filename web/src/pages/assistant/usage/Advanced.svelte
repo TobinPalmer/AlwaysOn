@@ -28,11 +28,11 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
-  import { ago, duration } from '$lib/core/format';
+  import { duration } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import { effortLabel, tok } from '../models';
-  import { PRICE_NOTE, THIN, estCost, feature, fmtMs, fmtUsd, leftTint, poolLabel, poolOfModel } from '../usage';
+  import { PRICE_NOTE, THIN, agoShort, estCost, feature, fmtMs, fmtUsd, leftTint, poolLabel, poolOfModel } from '../usage';
   import { usageData as U, type Call } from './data.svelte.js';
   import CallSheet from './CallSheet.svelte';
 
@@ -244,7 +244,7 @@
           <p class="selcap num" aria-live="polite">
             {#if selCall}
               <b class:bad={!selCall.ok}>{selCall.ok ? fmtMs(selCall.latency_ms) : 'Failed'}</b>
-              · {feature(selCall.feature).label}{selCall.ok && !selCall.warm ? ' · cold start' : ''} · {ago(selCall.ts, now)}
+              · {feature(selCall.feature).label}{selCall.ok && !selCall.warm ? ' · cold start' : ''} · {agoShort(selCall.ts, now)}
               <Pressable class="open" feedback="scale" onclick={() => openCall(selCall)} label="Open request details">Details</Pressable>
             {:else if speed.warmAvg != null && speed.coldAvg != null}
               Warm {fmtMs(speed.warmAvg)} · cold start {fmtMs(speed.coldAvg)}{speed.failed ? ` · ${speed.failed} failed` : ''}
@@ -303,7 +303,7 @@
               <span class="ri tint-{c.ok ? f.tint : 'bad'}"><Icon name={c.ok ? f.icon : 'warning'} size={16} /></span>
               <span class="rmain">
                 <span class="rt">{c.summary ?? `${f.label} request`}</span>
-                <span class="rsub num"><span class="seg">{f.label} ·</span> <span class="seg">{U.nameOf(c.model)} ·</span> <span class="seg">{ago(c.ts, now)}</span></span>
+                <span class="rsub num"><span class="seg">{f.label} ·</span> <span class="seg">{U.nameOf(c.model)} ·</span> <span class="seg">{agoShort(c.ts, now)}</span></span>
               </span>
               <span class="rend">
                 <span class="rv num" class:bad={!c.ok}>{c.ok ? fmtMs(c.latency_ms) : 'Failed'}</span>

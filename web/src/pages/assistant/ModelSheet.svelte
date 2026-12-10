@@ -21,7 +21,7 @@
   import { session } from '$lib/core/session.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
   import type { AiModel, AiModelsResponse, AiStatus } from '$lib/types/ai';
-  import { capsOf, effortLabel, effortShort, familyLabel, firstWords, groupByModel, isWarm, nickname, rememberModelLabel, shortName, strengths, type ModelGroup } from './models';
+  import { deepestOf, effortLabel, effortShort, familyLabel, firstWords, groupByModel, isWarm, nickname, rememberModelLabel, shortName, strengths, type ModelGroup } from './models';
   import { leftTone } from './usage';
   import { chat } from './store.svelte.js';
 
@@ -51,7 +51,8 @@
   const def = $derived(data ? byId(data.defaults.chat) : undefined);
   const vision = $derived(data ? byId(data.defaults.vision) : undefined);
   const groupOf = (id: string | undefined) => (id ? groups.find((g) => g.variants.some((m) => m.id === id)) : undefined);
-  const deepest = $derived(groups.find((g) => capsOf(g, data?.defaults).deep && !capsOf(g, data?.defaults).vision));
+  // same single classification as the row lines (models.ts), so the footer can't contradict a row
+  const deepest = $derived(deepestOf(groups, data?.defaults));
 
   // ------------------------------------------------------------ copy derived from the models
   const autoLine = $derived.by(() => {

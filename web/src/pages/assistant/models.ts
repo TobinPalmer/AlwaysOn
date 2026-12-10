@@ -66,48 +66,70 @@ export function nickname(name: string): string {
   return words.join(' ') || name;
 }
 
-/** What a model is for, from the agent's fields: the default vision / fast / chat model and its effort range. */
+/**
+ * What a model is for, from the agent's fields: the default vision / fast / chat model and its effort
+ * range. Every model gets exactly ONE role (vision > deep > fast > balanced) so the row copy, the
+ * sheet footer and Auto routing can never call one model both the quickest and the deepest.
+ */
+export type ModelRole = 'vision' | 'deep' | 'fast' | 'balanced';
 export interface ModelCaps {
+  role: ModelRole;
   /** the agent's vision model (Auto sends photos here) */
   vision: boolean;
-  /** the agent's fast model, or a light model by name */
+  /** role === 'fast': the agent's fast model, or a light model by name */
   fast: boolean;
   /** the agent's default chat model */
   chat: boolean;
-  /** thinks hard: offers Extra High / Max effort, or is a flagship reasoning model by name */
+  /** role === 'deep': offers Extra High / Max effort, or is a flagship reasoning model by name */
   deep: boolean;
   /** several effort levels to choose from */
   efforts: number;
 }
 
 const RANK = ['low', 'medium', 'high', 'xhigh', 'max'];
+// whole words only: "gemini" must not match "mini"
+const LIGHT = /\b(flash|haiku|mini|lite|nano)\b/;
+const DEEP = /\b(neon|ultra|opus|deep|reasoner)\b/;
+const VISION = /\b(carbon|vision)\b/;
+
+function classify(name: string, opts: { vision: boolean; fast: boolean; topEffort: number }): ModelRole {
+  if (opts.vision) return 'vision';
+  if (opts.topEffort >= 3 || DEEP.test(name)) return 'deep';
+  if (opts.fast || LIGHT.test(name)) return 'fast';
+  return 'balanced';
+}
 
 export function capsOf(g: ModelGroup, defaults: AiModelsResponse['defaults'] | null | undefined): ModelCaps {
   const has = (id: string | undefined) => !!id && g.variants.some((m) => m.id === id);
   const n = g.name.toLowerCase();
-  const top = Math.max(...g.variants.map((m) => RANK.indexOf(m.effort ?? '')));
-  return {
-    vision: has(defaults?.vision) && defaults?.vision !== defaults?.chat,
-    fast: has(defaults?.fast) || /flash|haiku|mini|lite/.test(n),
-    chat: has(defaults?.chat),
-    deep: top >= 3 || /neon|ultra|opus|deep/.test(n),
-    efforts: g.variants.length,
-  };
+  const top = Math.max(-1, ...g.variants.map((m) => RANK.indexOf(m.effort ?? '')));
+  const role = classify(n, { vision: has(defaults?.vision) && defaults?.vision !== defaults?.chat, fast: has(defaults?.fast), topEffort: top });
+  return { role, vision: role === 'vision', fast: role === 'fast', chat: has(defaults?.chat), deep: role === 'deep', efforts: g.variants.length };
 }
 
-/** Candidate one-liners for a model, most specific first. */
+/** Candidate one-liners for a model, from its single role: one concrete trait each (speed, depth, vision, style). */
 function lines(g: ModelGroup, c: ModelCaps): string[] {
   const n = g.name.toLowerCase();
   const out: string[] = [];
-  if (c.vision) out.push('Best with photos and screenshots');
-  if (c.fast) out.push('Quickest answers for everyday questions');
-  if (/opus/.test(n)) out.push('Most careful on long, tricky fixes');
-  else if (/neon|ultra/.test(n)) out.push('Deep reasoning · takes its time');
-  else if (c.deep) out.push('Thinks longest on hard problems');
-  if (/sonnet/.test(n)) out.push('Clear writing and tidy scripts');
-  if (/gpt|oss|llama|mistral|qwen/.test(n)) out.push('Open model · a second opinion');
-  if (/pro/.test(n)) out.push('Strong all-rounder');
-  out.push(g.family === 'claude' ? 'Clear writing and tidy scripts' : 'General purpose', `${familyLabel(g.family)} · general purpose`, g.name);
+  switch (c.role) {
+    case 'vision':
+      out.push('Reads photos and screenshots', 'Best with images');
+      break;
+    case 'deep':
+      if (/opus/.test(n)) out.push('Most careful on long scripts · slowest');
+      else if (/neon|ultra/.test(n)) out.push('Deepest reasoning · slower, for hard problems');
+      out.push('Thinks longest on hard problems', 'Slow and thorough');
+      break;
+    case 'fast':
+      out.push(c.chat ? 'Fastest replies · Auto’s everyday pick' : 'Fastest replies for quick lookups', 'Quick, light answers');
+      break;
+    default:
+      if (/sonnet/.test(n)) out.push('Clear writing and tidy scripts');
+      if (/gpt|oss|llama|mistral|qwen/.test(n)) out.push('Open model · a second opinion');
+      if (/\bpro\b/.test(n)) out.push('Strong all-rounder');
+      out.push(c.efforts > 1 ? 'Balanced · pick how hard it thinks' : 'Balanced speed and depth');
+  }
+  out.push(`${familyLabel(g.family)} · ${c.role === 'balanced' ? 'balanced' : c.role}`, g.name);
   return out;
 }
 
@@ -115,7 +137,7 @@ function lines(g: ModelGroup, c: ModelCaps): string[] {
 export function strengths(groups: ModelGroup[], defaults: AiModelsResponse['defaults'] | null | undefined): Map<string, string> {
   const used = new Set<string>();
   const out = new Map<string, string>();
-  // specific models (vision, fast, deep) claim their lines first
+  // the defaults (vision, chat/fast) claim their lines first, then the deep models
   const order = [...groups].sort((a, b) => score(capsOf(b, defaults)) - score(capsOf(a, defaults)));
   for (const g of order) {
     const l = lines(g, capsOf(g, defaults)).find((x) => !used.has(x)) ?? g.name;
@@ -124,12 +146,19 @@ export function strengths(groups: ModelGroup[], defaults: AiModelsResponse['defa
   }
   return out;
 }
-const score = (c: ModelCaps) => (c.vision ? 4 : 0) + (c.fast ? 2 : 0) + (c.deep ? 1 : 0);
+const score = (c: ModelCaps) => (c.vision ? 4 : 0) + (c.chat ? 3 : 0) + (c.fast ? 2 : 0) + (c.deep ? 1 : 0);
+
+/** The one model to suggest for hard problems (role 'deep'), house family first. */
+export function deepestOf(groups: ModelGroup[], defaults: AiModelsResponse['defaults'] | null | undefined): ModelGroup | undefined {
+  return groups.find((g) => capsOf(g, defaults).role === 'deep');
+}
 
 /** One line on what a model is good at, by name alone (prefer `strengths()` when the list is known). */
 export function strength(name: string, family: string): string {
   const g: ModelGroup = { key: name, name, family: family as AiModel['family'], variants: [] };
-  return lines(g, { vision: /carbon|vision/i.test(name), fast: /flash|haiku|mini|lite/i.test(name), chat: false, deep: /neon|ultra|opus/i.test(name), efforts: 1 })[0];
+  const n = name.toLowerCase();
+  const role = classify(n, { vision: VISION.test(n), fast: false, topEffort: -1 });
+  return lines(g, { role, vision: role === 'vision', fast: role === 'fast', chat: false, deep: role === 'deep', efforts: 1 })[0];
 }
 
 // The top-bar pill shows the model name; remember the last one so a cold start never flashes "Assistant".

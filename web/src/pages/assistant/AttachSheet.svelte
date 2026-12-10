@@ -113,6 +113,24 @@
     return preview('/camera/snapshot', { w: 176, h: 112 }, (p) => (camPrev = p));
   });
 
+  // Tapping a row's thumbnail opens a large preview under it, so you can check what will be sent
+  // before attaching (a fresh, larger capture; the attached one is taken when you tap Attach).
+  let peek = $state<'screen' | 'pccam' | null>(null);
+  let peekPrev = $state<Preview | null>(null);
+  $effect(() => {
+    if (!open) peek = null;
+  });
+  $effect(() => {
+    if (!open || !peek) return;
+    return peek === 'screen'
+      ? preview('/screen/shot', { monitor: 0, max_width: 1080, quality: 72 }, (p) => (peekPrev = p))
+      : preview('/camera/snapshot', { w: 960, h: 540 }, (p) => (peekPrev = p));
+  });
+  function togglePeek(id: 'screen' | 'pccam') {
+    haptic('light');
+    peek = peek === id ? null : id;
+  }
+
   function picked(e: Event) {
     const el = e.currentTarget as HTMLInputElement;
     const files = [...(el.files ?? [])];
@@ -191,7 +209,7 @@
       icon: 'video',
       tint: 'var(--good)',
       title: 'PC camera',
-      sub: !canCamera ? 'No webcam found' : capturing === 'camera' ? 'Taking a snapshot…' : full ? FULL : 'Snapshot from the webcam',
+      sub: !canCamera ? 'No webcam found' : capturing === 'camera' ? 'Taking a snapshot…' : full ? FULL : camLive ? 'Snapshot from the webcam · already in use' : 'Snapshot from the webcam · light turns on briefly',
       disabled: !canCamera || full,
       run: () => ((open = false), oncamera()),
     },
@@ -217,22 +235,47 @@
 {/snippet}
 
 {#snippet row(r: Row, spin: boolean, prev?: Preview | null)}
-  <Pressable class="arow" disabled={r.disabled || (!!loading && loading !== r.id)} onclick={r.run} haptic={r.id === 'screen' || r.id === 'pccam' || r.id === 'photos' || r.id === 'take' ? 'select' : false} feedback="highlight" label="{r.title}: {r.sub}">
-    <span class="glyph" class:off={r.disabled} style="--c:{r.tint}" aria-hidden="true"><Icon name={r.icon} size={20} stroke={2} /></span>
-    <span class="txt">
-      <span class="t" class:off={r.disabled}>{r.title}</span>
-      <span class="s" class:why={r.disabled && full && r.sub === FULL}>{r.sub}</span>
-    </span>
-    {#if spin}
-      <Spinner size={18} />
-    {:else if prev?.state === 'ok'}
-      <img class="thumb" class:off={r.disabled} src={prev.url} alt="" />
-    {:else if prev?.state === 'loading'}
-      <span class="thumb-sk"><Skeleton w={44} h={28} r="6px" delay={0} /></span>
-    {:else if r.id === 'file'}
-      <Icon name="chevron-right" size={14} stroke={2.6} />
+  {@const peekable = (r.id === 'screen' || r.id === 'pccam') && prev?.state === 'ok' && !spin && !r.disabled}
+  <div class="rw">
+    <Pressable class="arow{peekable ? ' has-peek' : ''}" disabled={r.disabled || (!!loading && loading !== r.id)} onclick={r.run} haptic={r.id === 'screen' || r.id === 'pccam' || r.id === 'photos' || r.id === 'take' ? 'select' : false} feedback="highlight" label="{r.title}: {r.sub}">
+      <span class="glyph" class:off={r.disabled} style="--c:{r.tint}" aria-hidden="true"><Icon name={r.icon} size={20} stroke={2} /></span>
+      <span class="txt">
+        <span class="t" class:off={r.disabled}>{r.title}</span>
+        <span class="s" class:why={r.disabled && full && r.sub === FULL}>{r.sub}</span>
+      </span>
+      {#if spin}
+        <Spinner size={18} />
+      {:else if prev?.state === 'ok' && !peekable}
+        <img class="thumb" class:off={r.disabled} src={prev.url} alt="" />
+      {:else if prev?.state === 'loading'}
+        <span class="thumb-sk"><Skeleton w={44} h={28} r="6px" delay={0} /></span>
+      {:else if r.id === 'file'}
+        <Icon name="chevron-right" size={14} stroke={2.6} />
+      {/if}
+    </Pressable>
+    {#if peekable && prev?.state === 'ok'}
+      {@const id = r.id as 'screen' | 'pccam'}
+      <button class="peekbtn" onclick={() => togglePeek(id)} aria-expanded={peek === id} aria-label={peek === id ? `Hide ${r.title.toLowerCase()} preview` : `Preview ${r.title.toLowerCase()}`}>
+        <img class="thumb" src={prev.url} alt="" />
+        <span class="zoom" aria-hidden="true"><Icon name={peek === id ? 'chevron-up' : 'maximize'} size={10} stroke={2.8} /></span>
+      </button>
     {/if}
-  </Pressable>
+    {#if peek === r.id && peekable}
+      <div class="peek">
+        {#if peekPrev?.state === 'ok'}
+          <img class="big" src={peekPrev.url} alt="{r.title} preview" />
+        {:else if peekPrev?.state === 'error'}
+          <div class="big miss">Couldn’t load a preview</div>
+        {:else}
+          <div class="big"><Skeleton w="100%" h="100%" r="10px" delay={0} /></div>
+        {/if}
+        <div class="pk-row">
+          <span class="pk-cap">{r.id === 'screen' ? 'Live preview · a fresh screenshot is taken when you attach' : 'Live preview · the camera is already on'}</span>
+          <button class="pk-go" onclick={r.run}>Attach</button>
+        </div>
+      </div>
+    {/if}
+  </div>
 {/snippet}
 
 <Sheet bind:open title={page === 'file' ? (folder ?? 'Choose a file') : 'Add to message'} {subtitle} leading={page === 'file' ? back_ : undefined} detents={page === 'file' ? ['large'] : ['auto']}>
@@ -287,7 +330,13 @@
     text-align: left;
     color: var(--label-3);
   }
-  .list :global(.arow + .arow)::before {
+  .rw {
+    position: relative;
+  }
+  .list :global(.arow.has-peek) {
+    padding-right: calc(var(--sp-4) + 44px + 8px);
+  }
+  .rw + .rw::before {
     content: '';
     position: absolute;
     left: calc(var(--sp-4) + 32px + var(--sp-3));
@@ -348,6 +397,88 @@
   .thumb-sk {
     flex: none;
     width: 44px;
+  }
+  /* the thumbnail is its own 44pt target: tap for a large preview */
+  .peekbtn {
+    position: absolute;
+    top: 0;
+    right: calc(var(--sp-4) - 8px);
+    display: grid;
+    place-items: center;
+    width: 60px;
+    height: 58px;
+    transition: transform var(--dur-press) var(--ease-out);
+  }
+  .peekbtn:active {
+    transform: scale(0.95);
+  }
+  .peekbtn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -4px;
+    border-radius: 10px;
+  }
+  .zoom {
+    position: absolute;
+    right: 4px;
+    bottom: 11px;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    color: var(--label);
+    background: var(--material-thick, var(--surface));
+    box-shadow: 0 0 0 0.5px var(--separator);
+  }
+  .peek {
+    padding: 0 var(--sp-4) var(--sp-3);
+    animation: peek-in var(--dur-spring-smooth, 320ms) var(--spring-smooth, ease-out) both;
+  }
+  .big {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    object-fit: contain;
+    border-radius: 10px;
+    background: var(--fill-3);
+    box-shadow: 0 0 0 0.5px var(--separator);
+  }
+  .big.miss {
+    display: grid;
+    place-items: center;
+    color: var(--label-3);
+    font-size: var(--fs-footnote);
+  }
+  .pk-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin-top: 6px;
+  }
+  .pk-cap {
+    flex: 1;
+    min-width: 0;
+    color: var(--label-3);
+    font-size: var(--fs-caption1);
+  }
+  .pk-go {
+    min-height: 44px;
+    padding: 0 4px 0 12px;
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+  }
+  .pk-go:active {
+    opacity: 0.5;
+  }
+  @keyframes peek-in {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+  }
+  :global([data-motion='reduce']) .peek {
+    animation: none;
   }
   @keyframes thumb-in {
     from {

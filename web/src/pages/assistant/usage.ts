@@ -8,7 +8,7 @@ type Tint = 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
 const FEATURES: Record<string, { label: string; icon: IconName; tint: Tint }> = {
   chat: { label: 'Chat', icon: 'assistant', tint: 'accent' },
   command: { label: 'Commands', icon: 'command', tint: 'accent' },
-  ask: { label: 'Explain cards', icon: 'sparkle', tint: 'accent' },
+  ask: { label: 'Explain cards', icon: 'info', tint: 'cool' },
   briefing: { label: 'Home briefing', icon: 'home', tint: 'cool' },
   anomalies: { label: 'Anomaly watch', icon: 'activity', tint: 'warn' },
   vision: { label: 'Vision', icon: 'camera', tint: 'cool' },
@@ -18,6 +18,16 @@ const FEATURES: Record<string, { label: string; icon: IconName; tint: Tint }> = 
   automation: { label: 'Automation drafts', icon: 'automation', tint: 'neutral' },
   'log-doctor': { label: 'Log doctor', icon: 'package', tint: 'neutral' },
 };
+
+/** Compact relative time that pairs with "2h 24m to reset": "just now", "18m ago", "3h ago", "2d ago". */
+export function agoShort(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) return '–';
+  const s = Math.max(0, (now - ms) / 1000);
+  if (s < 45) return 'just now';
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
 
 export function feature(id: string): { label: string; icon: IconName; tint: Tint } {
   return FEATURES[id] ?? { label: id ? id[0].toUpperCase() + id.slice(1).replace(/[-_]/g, ' ') : 'Other', icon: 'sparkle', tint: 'neutral' };
@@ -158,7 +168,7 @@ export interface Tally {
   input_tokens: number;
   output_tokens: number;
 }
-/** One day (GET /ai/usage/history?days=N) or one hour (`?hours=N`, backend gap) of usage. */
+/** One day (GET /ai/usage/history?days=N) or one hour (`?hours=N`) of usage. */
 export interface HistBucket extends Tally {
   start_ms: number;
   date?: string;

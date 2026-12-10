@@ -23,6 +23,14 @@ export interface Suggestion {
   screen?: boolean;
   /** semantic tint of the icon */
   tint?: 'accent' | 'good' | 'warn' | 'bad' | 'cool';
+  /**
+   * What kind of insight this is, which sets its framing: `alert` = something is actually wrong (warn/bad
+   * tint, says what's wrong); `suggestion` = all is within spec but there's a worthwhile change (neutral
+   * card, accent icon, titled by its benefit); `info` = worth knowing, nothing to do.
+   */
+  level?: 'alert' | 'suggestion' | 'info';
+  /** stable id of this kind of insight ("Don't suggest this again" silences it by kind) */
+  kind?: string;
   /** a one-tap fix offered right on an insight tile (runs through the proposal flow, with confirm) */
   proposal?: InsightAction;
   /** a command that can't be undone (lock, sleep, restart…): tapping posts a proposal card to confirm instead of running */
@@ -78,6 +86,10 @@ const ago = (ms: number) => {
 /** the default cool-down fix (there's no GPU power-limit action yet — backend gap) */
 const SILENT: InsightAction = { title: 'Switch to Silent', effect: 'Quieter fans, a few degrees cooler, slightly lower hashrate', done: 'Silent on', expect: 'about 5 °C cooler in a few minutes', action: 'perf.set_mode', args: { mode: 'silent' } };
 const hours = (min: number) => (min >= 90 ? `${Math.round(min / 60)} hours` : `${Math.round(min)} min`);
+/** the GPU's rated comfort zone for these heuristics: alerts start here, below it's "within spec" */
+export const GPU_HOT_C = 80;
+/** an anomaly explanation that itself says nothing is wrong */
+const CALM = /\b(within spec|within (the )?normal|normal range|is normal|nothing (is )?wrong|safe range|not a problem|no cause for concern)\b/i;
 
 /**
  * The single most important thing going on, phrased as an insight (or null when all is well).
@@ -88,19 +100,33 @@ export function insight(s: LiveState): Suggestion | null {
   if (a && Date.now() - a.ts < 3 * 3600e3 && (a.explanation || a.title)) {
     const key = a.flags?.[0]?.key ?? '';
     const icon: IconName = /gpu|temp|therm|fan/.test(key) ? 'thermometer' : /mem/.test(key) ? 'memory' : /disk/.test(key) ? 'disk' : /miner|hash/.test(key) ? 'miner' : /net/.test(key) ? 'wifi' : 'sparkle';
-    return { icon, tint: 'warn', title: a.title, insight: a.explanation ?? a.flags?.[0]?.detail ?? 'Noticed by the anomaly watcher', hint: `Noticed ${ago(a.ts)}`, prompt: `You noticed "${a.title}" ${ago(a.ts)}. What's going on, and what should I do about it?`, proposal: a.proposal ?? (/gpu|temp|therm|fan/.test(key) ? SILENT : undefined), score: 1000 };
+    const thermal = icon === 'thermometer';
+    const proposal = a.proposal ?? (thermal ? SILENT : undefined);
+    const body = a.explanation ?? a.flags?.[0]?.detail ?? 'Noticed by the anomaly watcher';
+    const gpuC = s.system?.gpu?.[0]?.temp_c;
+    // In spec (the watcher says so, or the GPU is below the alert line right now): don't alarm — title it
+    // by what the fix would gain, on a neutral card. Out of spec keeps the warm alert framing.
+    const calm = CALM.test(body) || (thermal && gpuC != null && gpuC < GPU_HOT_C);
+    if (calm) {
+      // titled by the benefit: "Silent mode could cool the GPU ~5°C" (the gain read from the fix or the text)
+      const silent = proposal?.action === 'perf.set_mode' && (proposal.args as { mode?: string } | undefined)?.mode === 'silent';
+      const gain = /(\d+)\s*°\s*C\s*(cooler)?/i.exec(`${proposal?.expect ?? ''} ${proposal?.effect ?? ''} ${/cool[^.]*?(\d+\s*°\s*C)/i.exec(body)?.[1] ?? ''}`)?.[1];
+      const title = silent && thermal ? `Silent mode could cool the GPU ~${gain ?? 5}°C` : proposal ? `${proposal.title} could help` : a.title;
+      return { icon, tint: 'accent', level: proposal ? 'suggestion' : 'info', kind: `${proposal?.action ?? 'note'}:${icon}`, title, insight: body, hint: `Suggestion · ${ago(a.ts)}`, prompt: `You noticed "${a.title}" ${ago(a.ts)}. Is it worth changing anything?`, proposal, score: 1000 };
+    }
+    return { icon, tint: 'warn', level: 'alert', kind: `anomaly:${icon}`, title: a.title, insight: body, hint: `Noticed ${ago(a.ts)}`, prompt: `You noticed "${a.title}" ${ago(a.ts)}. What's going on, and what should I do about it?`, proposal, score: 1000 };
   }
   const m = s.miner;
   if (m && (m.state === 'failed' || m.state === 'offline')) {
     const err = (m as MinerStatus & { last_error?: string | null }).last_error;
-    return { icon: 'miner', tint: 'bad', title: m.state === 'failed' ? 'The miner stopped with an error' : 'The miner is offline', insight: err ? `It reported: ${err.slice(0, 90)}` : 'It isn’t earning right now. I can find out why and restart it.', hint: 'Needs attention', prompt: 'The miner stopped. Find out why and tell me how to get it running again.', score: 900 };
+    return { icon: 'miner', tint: 'bad', level: 'alert', kind: 'miner-down', title: m.state === 'failed' ? 'The miner stopped with an error' : 'The miner is offline', insight: err ? `It reported: ${err.slice(0, 90)}` : 'It isn’t earning right now. I can find out why and restart it.', hint: 'Needs attention', prompt: 'The miner stopped. Find out why and tell me how to get it running again.', score: 900 };
   }
   const job = s.packages?.job;
   if (job && (job.status === 'failed' || job.status === 'partial') && job.finished_ms && Date.now() - job.finished_ms < 24 * 3600e3)
-    return { icon: 'package', tint: 'bad', title: job.status === 'failed' ? 'An update failed' : 'Some updates didn’t install', insight: `The ${job.manager} job ${job.status === 'failed' ? 'failed' : 'only partly finished'} ${ago(job.finished_ms)}. I can read the log and suggest a fix.`, hint: 'Needs attention', prompt: `My ${job.manager} update ${job.status === 'failed' ? 'failed' : 'only partly finished'}. Read the log, tell me what went wrong and how to fix it.`, score: 800 };
+    return { icon: 'package', tint: 'bad', level: 'alert', kind: 'update-failed', title: job.status === 'failed' ? 'An update failed' : 'Some updates didn’t install', insight: `The ${job.manager} job ${job.status === 'failed' ? 'failed' : 'only partly finished'} ${ago(job.finished_ms)}. I can read the log and suggest a fix.`, hint: 'Needs attention', prompt: `My ${job.manager} update ${job.status === 'failed' ? 'failed' : 'only partly finished'}. Read the log, tell me what went wrong and how to fix it.`, score: 800 };
   const gpu = s.system?.gpu?.[0];
-  if (gpu?.temp_c != null && gpu.temp_c >= 80 && (s.gpuHotMin ?? 0) >= 45)
-    return { icon: 'thermometer', tint: gpu.temp_c >= 85 ? 'bad' : 'warn', title: `GPU hot for ${hours(s.gpuHotMin!)}`, insight: `It’s been at ${Math.round(gpu.temp_c)}°C or close to it the whole time. Silent mode trades a little hashrate for a cooler card.`, hint: 'Ongoing', prompt: `My GPU has been above 80°C for ${hours(s.gpuHotMin!)}. Is that a problem, and what should I change?`, proposal: SILENT, score: 700 };
+  if (gpu?.temp_c != null && gpu.temp_c >= GPU_HOT_C && (s.gpuHotMin ?? 0) >= 45)
+    return { icon: 'thermometer', tint: gpu.temp_c >= 85 ? 'bad' : 'warn', level: 'alert', kind: 'gpu-hot', title: `GPU hot for ${hours(s.gpuHotMin!)}`, insight: `It’s been at ${Math.round(gpu.temp_c)}°C or close to it the whole time. Silent mode trades a little hashrate for a cooler card.`, hint: 'Ongoing', prompt: `My GPU has been above 80°C for ${hours(s.gpuHotMin!)}. Is that a problem, and what should I change?`, proposal: SILENT, score: 700 };
   return null;
 }
 

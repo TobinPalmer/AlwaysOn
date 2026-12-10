@@ -5,6 +5,8 @@
   long-press › Open Chat, to close the sheet and open that chat.
   Stored on the PC: GET/PUT /ai/memory → {items:[{id,text,created_ms,source:'user'|'ai',thread_id?}]}.
   Saves are optimistic and roll back with a toast when the PC refuses.
+  `only` (ids) opens it filtered to the memories one answer drew on ("Used 2 memories" under a reply),
+  with the same tap-to-edit / swipe-to-forget, and a "Show All Memories" way out.
 -->
 <script lang="ts" module>
   export interface MemoryItem {
@@ -32,7 +34,7 @@
   import SwipeRow from './SwipeRow.svelte';
   import { chat } from './store.svelte.js';
 
-  let { open = $bindable(false) }: { open?: boolean } = $props();
+  let { open = $bindable(false), only = $bindable(null) }: { open?: boolean; only?: string[] | null } = $props();
 
   const MAX = 50;
   const MAX_LEN = 240;
@@ -68,6 +70,7 @@
     else {
       editing = null;
       draft = '';
+      only = null;
     }
   });
 
@@ -184,10 +187,25 @@
     ];
   };
 
-  const subtitle = $derived(items ? (items.length ? `${items.length} thing${items.length === 1 ? '' : 's'} remembered` : 'Nothing remembered yet') : 'Used in every chat');
+  /** the list on screen: everything, or just the memories one answer used */
+  const shown = $derived(items && only ? items.filter((i) => only!.includes(i.id)) : items);
+  const subtitle = $derived(
+    only
+      ? `${only.length} used in this answer`
+      : items
+        ? items.length
+          ? `${items.length} thing${items.length === 1 ? '' : 's'} remembered`
+          : 'Nothing remembered yet'
+        : 'Used in every chat',
+  );
+  function showAll() {
+    haptic('tick');
+    only = null;
+  }
 </script>
 
-<Sheet bind:open title="Memory" {subtitle} detents={['large']}>
+<Sheet bind:open title={only ? 'Memories Used' : 'Memory'} {subtitle} detents={only ? ['medium', 'large'] : ['large']}>
+  {#if !only}
   <form class="add surface" onsubmit={(e) => (e.preventDefault(), add())}>
     <textarea
       bind:this={addInput}
@@ -206,6 +224,7 @@
     </Pressable>
   </form>
   <p class="hint">For example “I mine overnight, so don’t suggest stopping the miner after 11 pm.”</p>
+  {/if}
 
   {#if loading && !items}
     <div class="sk" aria-busy="true">
@@ -215,12 +234,16 @@
     <EmptyState icon="warning" tone="warn" title="Couldn’t load memory" body={error} compact>
       {#snippet action()}<Button variant="tinted" icon="refresh" onclick={load}>Try again</Button>{/snippet}
     </EmptyState>
+  {:else if only && shown && !shown.length}
+    <EmptyState icon="sparkle" title="Already forgotten" body="The memories this answer used aren’t in Memory any more." compact>
+      {#snippet action()}<Button variant="tinted" onclick={showAll}>Show All Memories</Button>{/snippet}
+    </EmptyState>
   {:else if items && !items.length}
     <EmptyState icon="sparkle" title="Nothing remembered yet" body="Tell it about your habits and preferences: when you mine, how quiet you like the fans, what you use the PC for. It keeps them in mind in every chat." compact />
-  {:else if items}
-    <h3 class="gh t-eyebrow">Remembered</h3>
+  {:else if shown}
+    <h3 class="gh t-eyebrow">{only ? 'In this answer' : 'Remembered'}</h3>
     <div class="list surface">
-      {#each items as m (m.id)}
+      {#each shown as m (m.id)}
         {#if editing === m.id}
           <div class="edit">
             <textarea
@@ -266,11 +289,21 @@
         {/if}
       {/each}
     </div>
-    <p class="foot">Stored on your PC and added to every chat. Swipe left to forget, tap to edit.</p>
+    {#if only}
+      <p class="foot">Wrong or out of date? Tap to correct it, or swipe left to forget it. Changes apply to every chat.</p>
+      <div class="all"><Button variant="gray" size="sm" onclick={showAll}>Show All Memories</Button></div>
+    {:else}
+      <p class="foot">Stored on your PC and added to every chat. Swipe left to forget, tap to edit.</p>
+    {/if}
   {/if}
 </Sheet>
 
 <style>
+  .all {
+    display: flex;
+    justify-content: center;
+    margin-top: var(--sp-3);
+  }
   .add {
     display: flex;
     align-items: flex-end;

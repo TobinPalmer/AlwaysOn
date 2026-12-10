@@ -31,7 +31,6 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
-  import { ago } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { AgyPool, Automation, AutomationsTopic, UsageAiTopic } from '$lib/types/extras';
@@ -39,6 +38,7 @@
   import {
     BUDGETS,
     POOLS,
+    agoShort,
     SERIES,
     SERIES_COLOR,
     THIN,
@@ -354,7 +354,10 @@
     }
     return rows;
   });
-  const maxPerDay = $derived(Math.max(1, ...featList.map((f) => f.perDay)));
+  // bars show absolute share (0–100%), matching the labelled number: % of the daily quota when known,
+  // otherwise the share of all requests, never scaled to the busiest row
+  const totalPerDay = $derived(Math.max(1, featList.reduce((a, f) => a + f.perDay, 0)));
+  const barShare = (f: { pct: number | null; perDay: number }) => (f.pct != null ? f.pct / 100 : f.perDay / totalPerDay);
   // the top five (and the background rows, which own the budget) stay visible; the long tail folds
   let featAll = $state(false);
   const featTop = $derived(featList.filter((f, i) => i < 5 || isBackground(f.id)));
@@ -362,7 +365,7 @@
   const featMore = $derived(featList.length - featTop.length);
   const featMoreText = $derived.by(() => {
     const rest = featList.filter((f) => !featTop.includes(f));
-    return rest.length && rest.every((f) => f.pct != null && f.pct < 1) ? '<1% each' : rest.length ? `${fmtPerDay(rest.reduce((a, f) => a + f.perDay, 0))} a day` : '';
+    return rest.length && rest.every((f) => f.pct != null && f.pct < 1) ? '<1% each' : rest.length ? `${fmtPerDay(rest.reduce((a, f) => a + f.perDay, 0))} a day combined` : '';
   });
   const briefingOn = $derived(!!cfg && cfg.briefing_interval_min > 0);
   const isOn = (id: string) => (id === 'briefing' ? briefingOn : id === 'anomalies' ? !!cfg?.anomalies_enabled : true);
@@ -435,7 +438,7 @@
   // ------------------------------------------------------------------ misc
   const updatedMs = $derived(usage?.updated_ms ?? null);
   const offline = $derived(hub.status === 'offline' || hub.status === 'reconnecting');
-  const subtitle = $derived(updatedMs ? `${offline ? 'Offline · ' : ''}Quota checked ${ago(updatedMs, now)}` : offline ? 'Offline' : undefined);
+  const subtitle = $derived(updatedMs ? `${offline ? 'Offline · ' : ''}Quota checked ${agoShort(updatedMs, now)}` : offline ? 'Offline' : undefined);
   const loading = $derived(!usage && !st && !usageErr && !U.stErr);
   const failed = $derived(!usage && !st && (!!usageErr || !!U.stErr) && !loading);
 
@@ -570,7 +573,7 @@
 
       <!-- codex -->
       {#if codexWindows.length}
-        <Card title="Codex" icon="terminal" tint="neutral" stale={usageT.value ? usageT.stale : false} meta={codex?.as_of ? `Checked ${ago(Date.parse(codex.as_of), now)}` : undefined}>
+        <Card title="Codex" icon="terminal" tint="neutral" stale={usageT.value ? usageT.stale : false} meta={codex?.as_of ? `Checked ${agoShort(Date.parse(codex.as_of), now)}` : undefined}>
           {#snippet accessory()}
             {#if codex?.plan}<Badge tone="accent">{codex.plan.toUpperCase()}</Badge>{/if}
           {/snippet}
@@ -673,7 +676,7 @@
                       {fmtPerDay(f.perDay)} a day{f.model ? ` · ${U.nameOf(f.model)}` : ''}
                     {/if}
                   </span>
-                  <span class="fbar" aria-hidden="true"><span class="fill" style="transform:scaleX({Math.max(0.01, f.perDay / maxPerDay)});background:{seriesColor(f.id)}"></span></span>
+                  <span class="fbar" aria-hidden="true"><span class="fill" style="transform:scaleX({Math.max(0.01, Math.min(1, barShare(f)))});background:{seriesColor(f.id)}"></span></span>
                 </span>
                 {#if !(bg && !on)}
                   <span class="fv num">{f.pct != null ? fmtPoolPct(f.pct) : `${fmtPerDay(f.perDay)}/day`}</span>

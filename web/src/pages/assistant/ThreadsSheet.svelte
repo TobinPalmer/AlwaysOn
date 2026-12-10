@@ -1,12 +1,14 @@
 <!--
-  Chats list (Messages / Notes style). A compact header (compose on the leading side like Mail, Done on
-  the trailing side), a large "Chats" title that hands off to the small centred one as you scroll, and
-  one inset-grouped list (ListGroup) per section of two-line rows with hairlines inset to the text:
-  Pinned, then Today / Yesterday / Previous 7 Days / Older once there are enough chats to fill them
-  (fewer than 8 read as a single "Recent" list). A chat on a non-default model starts its preview with
-  the model name in tertiary text. Chats auto-archived (Off / 30 / 90 days, set from the footer's
-  Auto-archive button) collect in a collapsed "Archived" section at the bottom. The footer says how
-  many chats there are and whether they're synced with the PC (Retry when it isn't).
+  Chats list (Messages / Notes style). A compact header (Done on the leading side, compose
+  (square.and.pencil) on the trailing side like Messages and Notes), a large "Chats" title that hands off
+  to the small centred one as you scroll, and one inset-grouped list (ListGroup) per section of two-line
+  rows with hairlines inset to the text: Pinned, then Today / Yesterday / Previous 7 Days / Older once
+  there are enough chats to fill them (fewer than 8 read as a single "Recent" list). Rows lead with the
+  snippet (the per-chat model belongs to chat info, not the list). Chats auto-archived (Never / 30 / 90
+  days, set from the "Auto-archive" settings row at the bottom) collect in a collapsed "Archived"
+  section. The footer says how many chats there are and whether they're synced with the PC (Retry when
+  it isn't). `renameId` opens the sheet straight into inline rename of that chat (the ••• menu's Rename),
+  so renaming works one way everywhere.
   Swipe right to pin, swipe left to delete (a full swipe deletes straight away, with undo; the first
   time the sheet opens one row peeks its actions to teach the gesture); long-press for Rename, Generate
   title, Pin, Share as Markdown, Export PDF and Delete. Search matches titles and message text: chats
@@ -26,6 +28,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ApiError } from '$lib/core/api';
@@ -42,8 +45,10 @@
     onpick: (id: string | null) => void;
     /** "Ask about “query”" from an empty search: start a new chat with that question */
     onask?: (q: string) => void;
+    /** open straight into inline rename of this chat (cleared once editing starts) */
+    renameId?: string | null;
   }
-  let { open = $bindable(false), onpick, onask }: Props = $props();
+  let { open = $bindable(false), onpick, onask, renameId = $bindable(null) }: Props = $props();
 
   let q = $state('');
   let renaming = $state<string | null>(null);
@@ -84,7 +89,9 @@
   const archived = $derived([...chat.threads].filter((t) => chat.isArchived(t)).sort((a, b) => b.updated_ms - a.updated_ms));
   let archivedOpen = $state(false);
 
-  // ------------------------------------------------------------------ per-chat model override (preview prefix)
+  // ------------------------------------------------------------------ per-chat model override (VoiceOver only)
+  // The list leads with the snippet; a chat's model is chat info, so it's only spoken (full name, never
+  // a bare "4 Carbon" that reads like a count).
   let defaultModel = $state<string | null>(null);
   let names = $state<Record<string, string>>({});
   $effect(() => {
@@ -102,8 +109,17 @@
     if (!def || t.model === def) return null;
     const a = names[t.model] ?? shortName(null, t.model);
     const b = names[def] ?? shortName(null, def);
-    return a === b ? null : a.replace(/^(Gemini|Claude)\s+/, '');
+    return a === b ? null : a;
   }
+
+  // ••• menu → Rename: open on that row's inline field
+  $effect(() => {
+    const id = renameId;
+    if (!open || !id) return;
+    const t = chat.threads.find((x) => x.id === id);
+    renameId = null;
+    if (t) setTimeout(() => void startRename(t), 120);
+  });
 
   // ------------------------------------------------------------------ one-time swipe hint
   const HINT_KEY = 'ao.assistant.swipeHint';
@@ -209,7 +225,8 @@
     renaming = t.id;
     draft = t.title;
     await tick();
-    input?.focus();
+    input?.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+    input?.focus({ preventScroll: true });
     input?.select();
   }
   async function commitRename() {
@@ -261,7 +278,7 @@
   }
 
   const menu = (t: Thread) => [
-    { label: 'Rename', icon: 'edit' as const, run: () => startRename(t) },
+    { label: 'Rename', icon: 'pencil' as const, run: () => startRename(t) },
     { label: 'Generate title', icon: 'wand' as const, disabled: !t.synced, run: () => genTitle(t) },
     { label: t.pinned ? 'Unpin' : 'Pin', icon: t.pinned ? ('pin-off' as const) : ('pin' as const), run: () => pin(t) },
     { label: 'Share as Markdown', icon: 'share' as const, run: () => void exportMarkdown(t) },
@@ -269,7 +286,7 @@
     { label: 'Delete', icon: 'trash' as const, destructive: true, run: () => del(t) },
   ];
 
-  // ------------------------------------------------------------------ footer: auto-archive
+  // ------------------------------------------------------------------ settings row: auto-archive
   let archiveMenu = $state<ReturnType<typeof ContextMenu>>();
   const archiveItems = $derived(
     ([0, 30, 90] as const).map((d) => ({
@@ -315,7 +332,7 @@
   {:else}
     {@const badge = modelBadge(t)}
     <SwipeRow
-      label="{t.pinned ? 'Pinned. ' : ''}{t.title}, {stamp(t.updated_ms)}{badge ? `, uses ${badge}` : ''}"
+      label="{t.pinned ? 'Pinned. ' : ''}{t.title}, {stamp(t.updated_ms)}. {previewText(snippet ?? t.preview)}{badge ? `. Uses ${badge}` : ''}"
       selected={t.id === chat.currentId}
       onclick={() => pick(t.id)}
       menu={menu(t)}
@@ -339,7 +356,6 @@
           <span class="time num">{stamp(t.updated_ms)}</span>
         </div>
         <p class="prev">
-          {#if badge}<span class="via" title="This chat uses {badge}">{badge} · </span>{/if}
           {#if snippet !== null}
             {#each parts(previewText(snippet, 220), needle) as p, i (i)}{#if p.hit}<mark>{p.s}</mark>{:else}{p.s}{/if}{/each}
           {:else}
@@ -354,12 +370,16 @@
 <Sheet bind:open detents={['large']} onclose={reset} closeButton={false}>
   {#snippet header()}
     <div class="hdr">
-      <Pressable class="ts-compose" label="New chat" onclick={() => pick(null)} haptic="light">
-        <Icon name="edit" size={22} stroke={2} />
-      </Pressable>
+      <button class="done" onclick={done}>Done</button>
       <!-- decorative: the large title below is the heading; this one fades in once it scrolls away -->
       <div class="htitle" class:show={compact || !chat.threads.length} aria-hidden="true">Chats</div>
-      <button class="done" onclick={done}>Done</button>
+      <Pressable class="ts-compose" label="New chat" onclick={() => pick(null)} haptic="light">
+        <!-- square.and.pencil (no compose glyph in icons.ts yet; drawn to match Icon's stroke style) -->
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13" />
+          <path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5Z" />
+        </svg>
+      </Pressable>
     </div>
   {/snippet}
 
@@ -424,31 +444,26 @@
         {/if}
       </section>
     {/if}
+    <!-- settings for the list itself, at the bottom like Mail's -->
+    <ListGroup header="Settings" footer={chat.archiveDays ? `Chats you haven’t opened for ${chat.archiveDays} days move to Archived.` : 'Chats stay in the list until you delete them.'} class="ts-group">
+      <ContextMenu bind:this={archiveMenu} items={archiveItems} title="Archive chats untouched for…">
+        <ListRow
+          title="Auto-archive"
+          icon="archive"
+          iconTint="neutral"
+          iconStyle="tinted"
+          value={chat.archiveDays ? `After ${chat.archiveDays} days` : 'Never'}
+          chevron
+          haptic="tick"
+          onclick={() => void archiveMenu?.show()}
+        />
+      </ContextMenu>
+    </ListGroup>
   {/if}
 
   {#snippet footer()}
     {#if chat.threads.length || chat.syncError}
       <div class="tb">
-        <ContextMenu bind:this={archiveMenu} items={archiveItems} title="Archive chats untouched for…">
-          <button
-            class="arch"
-            class:on={!!chat.archiveDays}
-            onclick={() => { haptic('tick'); void archiveMenu?.show(); }}
-            aria-label="Auto-archive chats: {chat.archiveDays ? `after ${chat.archiveDays} days untouched` : 'off'}"
-            aria-haspopup="menu"
-          >
-            <!-- archive box (no `archive` glyph in icons.ts; drawn to match Icon's stroke style) -->
-            <svg class="arch-ic" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="5" rx="1.5" />
-              <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9" />
-              <path d="M10 13h4" />
-            </svg>
-            <span class="arch-txt" aria-hidden="true">
-              <span class="arch-k">Auto-archive</span>
-              <span class="arch-v">{chat.archiveDays ? `${chat.archiveDays} days` : 'Off'}</span>
-            </span>
-          </button>
-        </ContextMenu>
         <div class="status" role="status">
           {#if chat.syncError}
             <span class="s1 bad"><Icon name="cloud" size={12} stroke={2.4} />Couldn’t sync with {pc}</span>
@@ -469,7 +484,7 @@
 </Sheet>
 
 <style>
-  /* ---------------- header: compose · title · Done on one line ---------------- */
+  /* ---------------- header: Done · title · compose on one line ---------------- */
   .hdr {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
@@ -478,7 +493,7 @@
     padding: 0 var(--sp-2) 4px;
   }
   :global(.ts-compose) {
-    justify-self: start;
+    justify-self: end;
     width: 44px;
     height: 44px;
     display: grid !important;
@@ -498,7 +513,7 @@
     opacity: 1;
   }
   .done {
-    justify-self: end;
+    justify-self: start;
     min-width: 44px;
     height: 44px;
     padding: 0 var(--sp-2);
@@ -605,9 +620,6 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
-  }
-  .via {
-    color: var(--label-3);
   }
   .time {
     flex-shrink: 0;
@@ -741,51 +753,6 @@
     border-top: 0.5px solid var(--separator);
     min-height: 52px;
   }
-  .tb > :global(.cm-host) {
-    justify-self: start;
-    min-width: 0;
-  }
-  .arch {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-height: 44px;
-    max-width: 100%;
-    padding: 0 8px 0 6px;
-    border-radius: 12px;
-    color: var(--accent);
-    text-align: left;
-    transition: transform var(--dur-press) var(--ease-out);
-  }
-  .arch:active {
-    transform: scale(0.96);
-  }
-  .arch:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -2px;
-  }
-  .arch-ic {
-    flex: none;
-  }
-  .arch-txt {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    line-height: 1.2;
-    white-space: nowrap;
-  }
-  .arch-k {
-    color: var(--label-3);
-    font-size: var(--fs-caption2);
-  }
-  .arch-v {
-    color: var(--label-2);
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-  }
-  .arch.on .arch-v {
-    color: var(--accent);
-  }
   .tb-btn {
     justify-self: end;
     display: grid;
@@ -810,6 +777,7 @@
     font-weight: var(--w-semibold);
   }
   .status {
+    grid-column: 2;
     display: flex;
     flex-direction: column;
     align-items: center;

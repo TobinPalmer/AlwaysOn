@@ -25,6 +25,7 @@
   import { Dictation, canDictate, clock, primeSpeech } from './speech';
   import type { Attachment } from './store.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
+  import CoachMark, { coachSeen, markCoach } from '$lib/ui/CoachMark.svelte';
 
   interface Props {
     text?: string;
@@ -49,6 +50,8 @@
     demoVoice?: boolean;
     /** dictation started / ended (the page hides the tab bar while you talk) */
     onlisteningchange?: (listening: boolean) => void;
+    /** the page allows the one-time "Live voice" tip on the waveform button now (no other coach mark up) */
+    voiceTip?: boolean;
   }
   let {
     text = $bindable(''),
@@ -67,6 +70,7 @@
     onfocuschange,
     demoVoice = false,
     onlisteningchange,
+    voiceTip = false,
   }: Props = $props();
 
   type Ctx = { type: 'processes' | 'events' | 'file' | 'clipboard'; summary: string; text: string };
@@ -117,6 +121,22 @@
   const showVoiceMode = $derived(!!onvoicemode && !busy && !text.trim() && !atts.length);
   const hint = $derived(placeholder ?? (commandMode ? 'Tell your PC what to do' : 'Ask anything'));
   const elapsed = $derived(listening ? clock(now - startedAt) : '0:00');
+  // soft limit: the clock turns amber at 0:50 and dictation stops itself at 1:00 (long silences
+  // shouldn't keep the mic open), keeping what was heard in the field to edit or send
+  const WARN_MS = 50_000;
+  const LIMIT_MS = 60_000;
+  const nearLimit = $derived(listening && !demoVoice && now - startedAt >= WARN_MS);
+  $effect(() => {
+    if (!listening || demoVoice || !dictation || now - startedAt < LIMIT_MS) return;
+    untrack(() => {
+      haptic('warning');
+      sendOnEnd = false;
+      dictation?.stop();
+      toast.show('Stopped listening after a minute. Edit or send what was heard.', { icon: 'mic-off', duration: 3200 });
+    });
+  });
+  let voiceBtn = $state<HTMLButtonElement>();
+  const VOICE_TIP = 'assistant-live-voice';
 
   $effect(() => {
     const l = listening;
@@ -233,7 +253,7 @@
       if (!b.width) continue; // hidden in this layout
       if (!a || !a.width) {
         // appears in this layout (the ⚡ toggle): fade + scale up in place
-        running.push(el.animate({ opacity: [0, 1], transform: ['scale(0.6)', 'none'] }, { ...opts, duration: 280, delay: 70, fill: 'backwards' }));
+        running.push(el.animate({ opacity: [0, 1], transform: ['scale(0.95)', 'none'] }, { ...opts, duration: 280, delay: 70, fill: 'backwards' }));
         continue;
       }
       // positions relative to the composer's left / bottom edge (it grows upward from the dock)
@@ -412,6 +432,7 @@
   function voiceMode() {
     if (disabled) return;
     haptic('medium');
+    markCoach(VOICE_TIP);
     primeSpeech(); // unlock speech output inside this tap (iOS)
     onvoicemode?.();
   }
@@ -451,7 +472,7 @@
       {#if holdMode && !armed && showSlideHint}
         <span class="slide" style="transform:translateX({Math.max(-40, dx * 0.4)}px)"><Icon name="chevron-left" size={12} stroke={2.6} />Slide to cancel</span>
       {/if}
-      <span class="time" aria-label="Elapsed {elapsed}">{elapsed}</span>
+      <span class="time" class:warn={nearLimit} aria-label="Elapsed {elapsed}{nearLimit ? ', stops at 1:00' : ''}">{elapsed}{#if nearLimit}<span class="lim"> / 1:00</span>{/if}</span>
     </div>
   {/if}
 
@@ -556,7 +577,10 @@
       {#if busy}
         <button class="go stop" data-flip onclick={onstop} aria-label="Stop generating"><span class="sq"></span></button>
       {:else if showVoiceMode}
-        <button class="go ready" data-flip onclick={voiceMode} {disabled} aria-label="Start a voice conversation"><Icon name="waveform" size={20} stroke={2.4} /></button>
+        <button class="go ready" data-flip bind:this={voiceBtn} onclick={voiceMode} {disabled} aria-label="Start a voice conversation"><Icon name="waveform" size={20} stroke={2.4} /></button>
+        {#if voiceTip && !disabled && !coachSeen(VOICE_TIP)}
+          <CoachMark id={VOICE_TIP} title="Talk it through" body="Tap for a hands-free Live conversation. Hold the mic to dictate one message." icon="waveform" anchor={voiceBtn} action="Try It" onaction={voiceMode} delay={1400} />
+        {/if}
       {:else}
         <button class="go" data-flip class:ready={canSend} onclick={send} disabled={!canSend} aria-label={commandMode ? 'Run' : 'Send'}>
           <Icon name="arrow-up" size={20} stroke={2.8} />
@@ -651,6 +675,13 @@
     text-align: right;
     font-variant-numeric: tabular-nums;
     color: var(--label);
+    transition: color var(--dur-ui) var(--ease-out);
+  }
+  .time.warn {
+    color: var(--warn);
+  }
+  .lim {
+    color: var(--label-3);
   }
   .transcript {
     margin: 0;

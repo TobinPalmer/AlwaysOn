@@ -16,12 +16,12 @@ import { speak, stopSpeaking, SpeechStream } from './speech';
 import { reversal, snapshot, type Undo } from './undo';
 import { deltaFor, jobFor, notifyLocal, type Delta, type Job } from './delta';
 
-/** Inline live widget a reply asks for (`done.widgets`, backend gap). */
+/** Inline live widget a reply asks for (`done.widgets`). */
 export type Widget =
   | { kind: 'sparkline'; metric: string; window_ms?: number; label?: string }
   | { kind: 'processes'; sort?: 'cpu' | 'mem'; limit?: number; label?: string };
 
-/** A memory the assistant saved mid-chat (`memory` SSE event, backend gap). */
+/** A memory the assistant saved mid-chat (`memory` SSE event). */
 export interface MemoryNote {
   id: string;
   text: string;
@@ -279,7 +279,7 @@ function mergeMessages(local: Msg[], server: AiMessage[]): Msg[] {
       return lp && lp.status !== 'proposed' ? { ...sp, status: lp.status, error: lp.error, done_ms: lp.done_ms, undo: lp.undo, undone: lp.undone, auto: lp.auto, delta: lp.delta, job: lp.job } : sp;
     });
     const text = sm.role === 'user' ? stripContext(sm.text) : sm.text;
-    // forward-compatible: the agent may persist reply metadata (backend gap)
+    // reply metadata the agent persists on each message (steps, sources, follow-ups, widgets, memories, route)
     const meta = sm as AiMessage & { steps?: Step[]; sources?: string[]; followups?: string[]; widgets?: unknown; memories_used?: unknown; route_reason?: string };
     out.push({
       ...(match ?? {}),
@@ -520,7 +520,7 @@ class ChatStore {
       for (const s of r.threads ?? []) {
         seen.add(s.id);
         const pinned = (s as AiThreadSummary & { pinned?: boolean }).pinned;
-        // backend gap: AiThreadSummary.model (the chat's own model)
+        // AiThreadSummary.model: the chat's own model (null = the default)
         const model = (s as AiThreadSummary & { model?: string | null }).model;
         const t = this.threads.find((x) => x.id === s.id);
         if (t) {
@@ -1228,7 +1228,8 @@ class ChatStore {
     const i = this.threads.findIndex((x) => x.id === id);
     if (i < 0) return { undo: () => {}, commit: () => {} };
     const [t] = this.threads.splice(i, 1);
-    if (this.currentId === id) this.currentId = null;
+    const wasCurrent = this.currentId === id;
+    if (wasCurrent) this.currentId = null;
     this.save();
     let undone = false;
     return {
@@ -1236,6 +1237,8 @@ class ChatStore {
         undone = true;
         this.threads.splice(Math.min(i, this.threads.length), 0, t);
         this.save();
+        // put the user back in the chat they deleted (unless they've moved on to another one since)
+        if (wasCurrent && this.currentId == null) void this.open(t.id);
       },
       commit: () => {
         if (undone || !t.synced) return;
