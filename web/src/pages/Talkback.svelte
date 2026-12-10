@@ -213,7 +213,7 @@
   const subtitle = $derived(
     mode === 'talking'
       ? ptt.phase === 'connecting'
-        ? 'Connecting your microphone…'
+        ? 'Hear the room and talk through your PC'
         : ptt.locked
           ? 'Talking hands-free on the PC speakers'
           : 'Your voice is on the PC speakers'
@@ -221,9 +221,15 @@
         ? 'The PC microphone is open'
         : 'Hear the room and talk through your PC',
   );
-  /** the one footnote under the page (merged into "Listen For" when that group shows) */
-  const footnote = $derived(`Live audio only flows while this page is open${listeners.length ? ` · Listening now: ${listeners.join(', ')}` : ''}.`);
   const showAlerts = $derived(alertsOn && canListen);
+  /** the one footnote under the page (only who's listening when the alert groups already end it) */
+  const footnote = $derived(
+    showAlerts
+      ? listeners.length
+        ? `Listening now: ${listeners.join(', ')}.`
+        : ''
+      : `Live audio only flows while this page is open${listeners.length ? ` · Listening now: ${listeners.join(', ')}` : ''}.`,
+  );
 </script>
 
 <Page title="Talk & Listen" {subtitle}>
@@ -260,8 +266,9 @@
       {/if}
 
       {#if showAlerts}
-        <SoundAlertsCard {alerts} {captions} {footnote} />
-      {:else}
+        <SoundAlertsCard {alerts} {captions} />
+      {/if}
+      {#if footnote}
         <p class="foot">{footnote}</p>
       {/if}
     </div>

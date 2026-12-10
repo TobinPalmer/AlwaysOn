@@ -1,6 +1,7 @@
 <!--
-  24-hour scrubber under the live view (Ring / Nest style). Drag the strip under a fixed centre
-  playhead to scrub recorded footage; the right end is Live. Recorded spans are a bar along the
+  24-hour scrubber under the live view (Ring / Nest style). Drag the strip under a fixed playhead
+  pinned ~85% from the left, so recorded history fills the strip and only a sliver of future shows;
+  the right end is Live. Recorded spans are a bar along the
   bottom (gaps = not recorded), events are coloured ticks you can tap to jump to.
     <ScrubTimeline segments={footage.segments} events={ev.list} value={scrubTs} onchange={(ts) => (scrubTs = ts)} />
   `value` null = live. Programmatic changes to `value` (e.g. "Show on Timeline") scroll the strip.
@@ -30,6 +31,9 @@
   /** within this many ms of now counts as Live */
   const LIVE_SNAP = 90_000;
 
+  /** where the playhead sits, as a fraction of the strip's width from the left */
+  const HEAD = 0.85;
+
   let now = $state(Date.now());
   const start = $derived(now - SPAN * H);
   let el = $state<HTMLDivElement>();
@@ -43,8 +47,9 @@
   const reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   const x = (ts: number) => ((ts - start) / H) * PX;
   const shown = $derived(events.filter((e) => e.ts >= start && e.ts <= now));
-  /** half the viewport, in hours: how much of the future (right of Live) / pre-24 h is on screen */
-  const halfH = $derived(cw / 2 / PX);
+  /** viewport left / right of the playhead, in hours: how much pre-24 h / future (right of Live) is on screen */
+  const leftH = $derived((cw * HEAD) / PX);
+  const rightH = $derived((cw * (1 - HEAD)) / PX);
   const hourLabel = (t: number) => {
     const h = new Date(t).getHours();
     return h === 0 ? 'Midnight' : h === 12 ? 'Noon' : timeOfDay(t).replace(':00', '');
@@ -52,11 +57,11 @@
   // every hour gets a label (64 px apart fits "10 PM"); hours past Live are drawn dimmed over the hatch
   const hours = $derived.by(() => {
     const out: { x: number; label: string; future: boolean }[] = [];
-    const first = new Date(start - halfH * H);
+    const first = new Date(start - leftH * H);
     first.setMinutes(0, 0, 0);
-    const end = now + halfH * H - (28 / PX) * H; // keep the last label inside the strip
+    const end = now + rightH * H - (28 / PX) * H; // keep the last label inside the strip
     for (let t = first.getTime() + H; t <= end; t += H) {
-      if (x(t) < -cw / 2 + 28) continue;
+      if (x(t) < -cw * HEAD + 28) continue;
       out.push({ x: x(t), label: hourLabel(t), future: t > now });
     }
     return out;
@@ -68,8 +73,8 @@
   const labels = $derived(
     hours.map((h) => {
       const hw = h.label.length * 3.1 + 1; // ~half the label's width at caption2
-      const lo = sl - cw / 2 + EDGE + hw;
-      const hi = sl + cw / 2 - EDGE - hw;
+      const lo = sl - cw * HEAD + EDGE + hw;
+      const hi = sl + cw * (1 - HEAD) - EDGE - hw;
       const lx = Math.min(Math.max(h.x, lo), hi);
       const shift = Math.abs(lx - h.x);
       const edge = 1 - shift / (hw * 0.8);
@@ -222,12 +227,12 @@
       aria-valuenow={value ?? now}
       aria-valuetext={value == null ? 'Live' : timeOfDay(value)}
     >
-      <div class="track" style="width: {W}px">
+      <div class="track" style="width: {W}px; --head: {HEAD * 100}%; --tail: {(1 - HEAD) * 100}%">
         <div class="lane">
           <!-- past the 24 h window and the future: hatched, nothing to scrub -->
           {#if cw}
-            <span class="void" style="left: {-cw / 2}px; width: {cw / 2}px"></span>
-            <span class="void future" style="left: {W}px; width: {cw / 2}px"></span>
+            <span class="void" style="left: {-cw * HEAD}px; width: {cw * HEAD}px"></span>
+            <span class="void future" style="left: {W}px; width: {cw * (1 - HEAD)}px"></span>
           {/if}
           {#each labels as h (h.x)}
             <span class="hr" class:fut={h.future} style="left: {h.x}px"></span>
@@ -249,7 +254,7 @@
         </div>
       </div>
     </div>
-    <span class="head-line" class:live={viewing == null} aria-hidden="true"></span>
+    <span class="head-line" class:live={viewing == null} style="left: {HEAD * 100}%" aria-hidden="true"></span>
   </div>
 </div>
 
@@ -338,8 +343,9 @@
   .track {
     position: relative;
     height: 64px;
-    /* half the strip on each side so both ends can sit under the centre playhead */
-    padding-inline: 50%;
+    /* room before the start / after the end so both can sit under the playhead (85% from the left) */
+    padding-left: var(--head);
+    padding-right: var(--tail);
     box-sizing: content-box;
     -webkit-user-select: none;
     user-select: none;
@@ -424,7 +430,7 @@
   .now {
     position: absolute;
     top: 30px;
-    margin-left: 8px;
+    margin-left: 6px;
     padding: 1px 5px;
     border-radius: 4px;
     background: var(--surface);
@@ -438,7 +444,6 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    left: 50%;
     width: 2px;
     margin-left: -1px;
     border-radius: 1px;

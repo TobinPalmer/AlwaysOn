@@ -4,6 +4,10 @@
   labels via `bind:active`. Drags are relative (touch anywhere, slide — no accidental jumps); a mouse
   click without movement seeks to the click point. Pulling past either end rubber-bands the track.
   'select' haptic when the drag starts and ends. Keyboard: arrows / PageUp/Down / Home / End.
+  `knob` (default on, for volume-style use: the mixer rows) draws an iOS slider thumb — a 22px white
+  disc with a soft shadow that grows a little under the finger — on a steady 4px accent track, so it
+  reads as draggable at rest. The Now Playing progress + master volume pass knob={false} to keep the
+  Apple Music hairline.
 
     <Scrubber label="Playback position" value={frac} bind:active oninput={(v) => (scrub = v)} onchange={seek} />
 -->
@@ -21,13 +25,15 @@
     dim?: boolean;
     /** keyboard step */
     step?: number;
+    /** iOS slider thumb (volume-style); off = Apple Music hairline that thickens on touch */
+    knob?: boolean;
     /** true while the finger / mouse is down */
     active?: boolean;
     oninput?: (v: number) => void;
     onchange?: (v: number) => void;
     class?: string;
   }
-  let { value, label, valuetext, disabled = false, dim = false, step = 0.02, active = $bindable(false), oninput, onchange, class: cls = '' }: Props = $props();
+  let { value, label, valuetext, disabled = false, dim = false, knob = true, step = 0.02, active = $bindable(false), oninput, onchange, class: cls = '' }: Props = $props();
 
   let el = $state<HTMLDivElement>();
   let drag = $state<number | null>(null);
@@ -110,6 +116,7 @@
   class:active
   class:dim
   class:disabled
+  class:knob
   role="slider"
   tabindex={disabled ? -1 : 0}
   aria-label={label}
@@ -127,9 +134,19 @@
 >
   <div class="stretch" style="transform:scaleX({stretch});transform-origin:{over < 0 ? 'right' : 'left'} center">
     <div class="track">
-      <div class="fill" style="transform:translateX({(shown - 1) * 100}%)"></div>
+      {#if knob}
+        <!-- the fill ends under the thumb's centre, which travels between r and width − r -->
+        <div class="fill" style="transform:translateX(calc({shown - 1} * (100% - var(--kn)) - var(--kn) / 2))"></div>
+      {:else}
+        <div class="fill" style="transform:translateX({(shown - 1) * 100}%)"></div>
+      {/if}
     </div>
   </div>
+  {#if knob}
+    <div class="krail" aria-hidden="true">
+      <div class="kslide" style="transform:translateX(calc({shown * 100}% + {over}px))"><span class="thumb"></span></div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -195,11 +212,67 @@
     opacity: 1;
   }
 
+  /* ---- knob (iOS slider): steady 4px track, accent fill, white thumb */
+  .knob {
+    --kn: 22px;
+    height: 32px;
+    --sc-track: color-mix(in srgb, var(--label) 14%, transparent);
+    --sc-fill: var(--accent);
+    --sc-fill-active: var(--accent);
+  }
+  .knob .track,
+  .knob.active .track {
+    height: 4px;
+    border-radius: 2px;
+    transform: none;
+  }
+  .knob.dim.active .fill {
+    background: var(--sc-fill);
+  }
+  .krail {
+    position: absolute;
+    inset: 0 var(--kn) 0 0;
+    pointer-events: none;
+  }
+  .kslide {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+  }
+  .thumb {
+    width: var(--kn);
+    height: var(--kn);
+    border-radius: 50%;
+    background: #fff;
+    box-shadow:
+      0 0 0 0.5px rgb(0 0 0 / 0.06),
+      0 2px 6px rgb(0 0 0 / 0.18),
+      0 0.5px 1.5px rgb(0 0 0 / 0.12);
+    transition: transform var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  .active .thumb {
+    transform: scale(1.18);
+  }
+  .knob:focus-visible .track {
+    box-shadow: none;
+  }
+  .knob:focus-visible .thumb {
+    box-shadow:
+      0 0 0 3px var(--focus),
+      0 2px 6px rgb(0 0 0 / 0.18);
+  }
+  .knob.disabled .thumb {
+    box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.1);
+  }
+
+  :global([data-motion='reduce']) .thumb,
   :global([data-motion='reduce']) .track,
   :global([data-motion='reduce']) .stretch {
     transition: none;
   }
   @media (prefers-reduced-motion: reduce) {
+    .thumb,
     .track,
     .stretch {
       transition: none;

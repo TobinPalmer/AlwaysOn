@@ -2,10 +2,8 @@
   "Say it for me": type (or pick a saved phrase) and the PC reads it aloud with the chosen voice
   (POST /speak {text, rate, voice}). An AI step can rewrite the text first (politer / shorter /
   Spanish); the suggestion streams in as an inset quote you can use, speak straight away, or
-  dismiss. Saved phrases (PhraseGrid): tap to speak, Edit for drag-to-reorder + delete. The voice
-  is picked inline from the PC's installed voices (GET /tts/voices) — tapping a chip also plays a
-  ~2 s preview on this phone (preview.ts: closest Web Speech voice, chosen rate); under it, a "Chime Before
-  Speaking" switch row and a "Speaking Rate" row (opens the Voice sheet). Before you speak a
+  dismiss. Saved phrases (PhraseGrid): tap to speak, Edit for drag-to-reorder + delete. One
+  "Voice  Aria · Normal ›" row opens the Voice sheet (voice with preview, rate, chime). Before you speak a
   rewrite, the suggestion previews as a word diff: dropped words struck through on the original,
   added words highlighted in the rewrite (translations show the original plainly).
 -->
@@ -23,11 +21,9 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
   import { rateLabel, type Phrases, type VoicePrefs } from './stores.svelte.js';
-  import { voiceName, voiceQuality, langLabel, type TtsVoice } from './types';
+  import { voiceName, langLabel } from './types';
   import PhraseGrid from './PhraseGrid.svelte';
-  import Switch from '$lib/ui/Switch.svelte';
   import { wordDiff } from './diff';
-  import { canPreview, previewVoice, stopPreview } from './preview';
 
   type Mode = 'polite' | 'short' | 'es';
   interface Props {
@@ -139,60 +135,15 @@
 
   onDestroy(() => {
     ctrl?.abort();
-    previewCtl?.abort();
-    stopPreview();
   });
 
-  // ---------------------------------------------------------------- inline voice picker
-  /** the voices worth a chip: the current language first (natural before standard), then the
-   *  best voice of each other language; the rest live in the Voice sheet */
-  const chips = $derived.by(() => {
-    const all = voice.voices;
-    if (!all.length) return [] as TtsVoice[];
-    const base = (voice.current?.lang ?? all[0].lang).slice(0, 2).toLowerCase();
-    const rank = (v: TtsVoice) => (voiceQuality(v.name) === 'Natural' ? 0 : 1);
-    const mine = all.filter((v) => v.lang.toLowerCase().startsWith(base)).sort((a, b) => rank(a) - rank(b));
-    const others = new Map<string, TtsVoice>();
-    for (const v of [...all].sort((a, b) => rank(a) - rank(b))) {
-      const l = v.lang.slice(0, 2).toLowerCase();
-      if (l !== base && !others.has(l)) others.set(l, v);
-    }
-    const out = [...mine.slice(0, 4), ...others.values()];
-    // never hide the selected voice
-    const cur = voice.current;
-    if (cur && !out.includes(cur)) out.unshift(cur);
-    return out.slice(0, 6);
+  // ---------------------------------------------------------------- voice row (details live in the Voice sheet)
+  const voiceText = $derived.by(() => {
+    if (voice.status === 'loading') return null;
+    const n = voice.current ? voiceName(voice.current.name) : 'PC Default';
+    const r = rateLabel(voice.rate) === 'Normal' ? 'Normal' : voice.rate > 0 ? 'Faster' : 'Slower';
+    return `${n} · ${r}`;
   });
-  const baseLang = $derived((voice.current?.lang ?? voice.voices[0]?.lang ?? 'en').slice(0, 2).toLowerCase());
-  // quality only tells voices apart when the PC has both kinds; otherwise say who they sound like
-  const mixedQuality = $derived(new Set(voice.voices.map((v) => voiceQuality(v.name))).size > 1);
-  const chipSub = (v: TtsVoice) => {
-    if (v.lang.slice(0, 2).toLowerCase() !== baseLang) return langLabel(v.lang.slice(0, 2));
-    const region = v.lang.slice(3).toUpperCase();
-    const curRegion = (voice.current?.lang ?? '').slice(3).toUpperCase();
-    const kind = mixedQuality ? voiceQuality(v.name) : v.gender === 'female' ? 'Female' : v.gender === 'male' ? 'Male' : voiceQuality(v.name);
-    return [kind, region && region !== curRegion ? (region === 'GB' ? 'UK' : region) : null].filter(Boolean).join(' · ');
-  };
-  const curName = $derived(voice.current?.name ?? null);
-  const rateText = $derived(rateLabel(voice.rate) === 'Normal' ? 'Normal' : `${voice.rate > 0 ? 'Faster' : 'Slower'} (${rateLabel(voice.rate)})`);
-
-  function pick(v: TtsVoice) {
-    void preview(v);
-    if (v.name === curName) return;
-    voice.setVoice(v.name === voice.systemDefault ? null : v.name);
-  }
-
-  // ---------------------------------------------------------------- voice preview (on this phone)
-  let previewing = $state<string | null>(null);
-  let previewCtl: AbortController | null = null;
-  async function preview(v: TtsVoice) {
-    if (!canPreview) return;
-    previewCtl?.abort();
-    const c = (previewCtl = new AbortController());
-    previewing = v.name;
-    await previewVoice(v, voice.rate, c.signal);
-    if (previewCtl === c) previewing = null;
-  }
 
   const sugVoice = $derived(sug?.voice ? voice.voices.find((v) => v.name === sug?.voice) : null);
   /** original → rewrite word diff, once the suggestion has settled (not for translations) */
@@ -272,51 +223,17 @@
     <p class="hint">Drag to reorder · tap to edit · <Icon name="minus" size={11} stroke={3} /> to delete</p>
   {/if}
 
-  {#if voice.status !== 'unsupported'}
-    <div class="sec-h">
-      <h4 class="t-eyebrow">Voice</h4>
-    </div>
-    {#if voice.status === 'loading'}
-      <div class="row voices" aria-hidden="true">
-        {#each [78, 70, 84, 92] as w, i (i)}<Skeleton w={w} h={52} r="14px" delay={0} />{/each}
-      </div>
-    {:else if voice.status === 'error'}
-      <div class="verr">
-        <span>Couldn't load your PC's voices — using its default.</span>
-        <Button size="sm" variant="gray" icon="refresh" onclick={() => voice.load()}>Retry</Button>
-      </div>
-    {:else}
-      <div class="row voices" role="listbox" aria-label="Voice">
-        {#each chips as v (v.name)}
-          {@const on = v.name === curName}
-          <Pressable class="tb-voice {on ? 'on' : ''}" role="option" selected={on} label="{voiceName(v.name)}, {langLabel(v.lang)}{canPreview ? ' — plays a preview' : ''}" haptic="select" onclick={() => pick(v)}>
-            <span class="vn">{voiceName(v.name)}{#if previewing === v.name}<span class="pv"><Icon name="speaker-wave" size={13} stroke={2.4} /></span>{:else if on}<Icon name="check" size={13} stroke={2.8} />{/if}</span>
-            <span class="vs">{chipSub(v)}</span>
-          </Pressable>
-        {/each}
-        {#if voice.voices.length > chips.length}
-          <Pressable class="tb-voice more" label="All voices" onclick={onvoice}>
-            <span class="vn">All</span>
-            <span class="vs">{voice.voices.length} voices</span>
-          </Pressable>
-        {/if}
-      </div>
-      {#if canPreview}
-        <p class="hint vhint">Tap a voice to hear a preview on this phone.</p>
+  <div class="opts">
+    <Pressable class="tb-opt" feedback="highlight" haptic="tick" label="Voice: {voiceText ?? 'loading'}" onclick={onvoice}>
+      <span class="ot">Voice</span>
+      {#if voiceText}
+        <span class="ov">{voiceText}</span>
+      {:else}
+        <Skeleton w={96} h={14} />
       {/if}
-    {/if}
-    <div class="opts">
-      <div class="opt">
-        <span class="ot">Chime Before Speaking</span>
-        <Switch checked={voice.chime} label="Chime before speaking" onchange={(c) => voice.setChime(c)} />
-      </div>
-      <Pressable class="tb-opt" feedback="highlight" label="Speaking rate: {rateText}" onclick={onvoice}>
-        <span class="ot">Speaking Rate</span>
-        <span class="ov">{rateText}</span>
-        <Icon name="chevron-right" size={14} stroke={2.4} />
-      </Pressable>
-    </div>
-  {/if}
+      <Icon name="chevron-right" size={14} stroke={2.4} />
+    </Pressable>
+  </div>
 </Card>
 
 <style>
@@ -493,23 +410,17 @@
   .link.done {
     font-weight: var(--w-semibold);
   }
-  /* delivery rows under the voice picker: hairline-separated, flush with the card padding */
+  /* the Voice row: hairline above, flush with the card padding */
   .opts {
     margin: var(--sp-3) 0 calc(-1 * var(--sp-2));
     pointer-events: auto;
     border-top: 0.5px solid var(--separator);
   }
-  .opt,
   .opts :global(.tb-opt) {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
     min-height: 48px;
-  }
-  .opt {
-    border-bottom: 0.5px solid var(--separator);
-  }
-  .opts :global(.tb-opt) {
     margin: 0 -8px;
     padding: 0 8px;
     border-radius: 10px;
@@ -557,72 +468,14 @@
     color: var(--label-3);
   }
 
-  .voices {
-    margin-top: 0;
-  }
-  .row :global(.tb-voice) {
-    flex: none;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 1px;
-    min-width: 72px;
-    min-height: 52px;
-    padding: 6px 14px;
-    border-radius: 14px;
-    background: var(--fill-3);
-    white-space: nowrap;
-  }
-  .row :global(.tb-voice.on) {
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1.5px var(--accent);
-  }
-  .vn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .row :global(.tb-voice.on .vn) {
-    color: var(--accent);
-  }
-  .vs {
-    font-size: var(--fs-caption1);
-    color: var(--label-2);
-  }
-  .row :global(.tb-voice.more .vn) {
-    color: var(--accent);
-  }
-  .verr {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    font-size: var(--fs-footnote);
-    color: var(--label-2);
-  }
-  .verr span {
-    flex: 1;
-  }
-  .vhint {
-    margin-top: var(--sp-2);
-  }
-  .pv {
-    display: inline-grid;
-    color: var(--accent);
-    animation: ao-pulse 0.9s ease-in-out infinite;
-  }
   @media (prefers-reduced-motion: reduce) {
     .sug,
-    .caret,
-    .pv {
+    .caret {
       animation: none;
     }
   }
   :global([data-motion='reduce']) .sug,
-  :global([data-motion='reduce']) .caret,
-  :global([data-motion='reduce']) .pv {
+  :global([data-motion='reduce']) .caret {
     animation: none;
   }
 </style>

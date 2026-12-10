@@ -61,8 +61,11 @@
     if (n('person')) parts.push(plural(n('person'), 'person', 'people'));
     if (n('pet')) parts.push(plural(n('pet'), 'pet', 'pets'));
     if (n('motion')) parts.push(`${n('motion')} motion`);
-    return parts.join(' · ');
+    return parts.join(', ');
   }
+  const KINDS: EventKind[] = ['person', 'pet', 'motion'];
+  const tally = (items: CameraEvent[]) =>
+    KINDS.map((kind) => ({ kind, n: items.filter((e) => e.kind === kind).length })).filter((t) => t.n > 0);
 
   let swiped = $state<string | null>(null);
 
@@ -94,6 +97,46 @@
     if (f === filter) return;
     haptic('select');
     filter = f;
+    // when the bar is stuck, bring the top of the (now shorter) list back up under it
+    if (stuck && barEl) {
+      const sc = barEl.closest<HTMLElement>('[data-page-scroller]');
+      const nav = sc?.querySelector<HTMLElement>('header.nav');
+      const head = barEl.previousElementSibling as HTMLElement | null;
+      if (sc && nav && head) {
+        // the bar's natural (unstuck) top = just under the section heading
+        const natural = head.getBoundingClientRect().bottom + parseFloat(getComputedStyle(head).marginBottom) + parseFloat(getComputedStyle(barEl).marginTop);
+        const target = sc.scrollTop + natural - nav.getBoundingClientRect().bottom + 1;
+        requestAnimationFrame(() => sc.scrollTo({ top: target, behavior: 'instant' }));
+      }
+    }
+  }
+
+  // sticky filter bar: its material only shows once it's pinned under the nav bar
+  let stuck = $state(false);
+  let barEl: HTMLElement | undefined;
+  function stick(node: HTMLElement) {
+    barEl = node;
+    const sc = node.closest<HTMLElement>('[data-page-scroller]');
+    const nav = sc?.querySelector<HTMLElement>('header.nav');
+    if (!sc || !nav) return;
+    let raf = 0;
+    const run = () => {
+      raf = 0;
+      stuck = node.getBoundingClientRect().top <= nav.getBoundingClientRect().bottom + 0.5;
+    };
+    const on = () => {
+      if (!raf) raf = requestAnimationFrame(run);
+    };
+    sc.addEventListener('scroll', on, { passive: true });
+    addEventListener('resize', on);
+    run();
+    return {
+      destroy() {
+        sc.removeEventListener('scroll', on);
+        removeEventListener('resize', on);
+        cancelAnimationFrame(raf);
+      },
+    };
   }
   const dur = (s: number) => (s < 60 ? `0:${String(Math.round(s)).padStart(2, '0')}` : clock(s));
   const NONE: Record<F, string> = { all: 'No activity yet', person: 'No people', pet: 'No pets', motion: 'No other motion' };
@@ -104,14 +147,19 @@
     <h2 class="t-title3">Activity</h2>
     {#if ev.list.length}<span class="n num">{ev.list.length} events</span>{/if}
   </div>
-  <div class="chips" class:fl={fadeL} class:fr={fadeR} role="tablist" aria-label="Filter activity" use:chipsAction>
-    {#each FILTERS as f (f.v)}
-      <button class="chip" class:on={filter === f.v} role="tab" aria-selected={filter === f.v} onclick={() => pick(f.v)}>
-        {#if f.v !== 'all'}<KindIcon kind={f.v} size={14} stroke={2.2} />{/if}
-        {f.l}
-        {#if !ev.loading && ev.list.length}<span class="c num">{count(f.v)}</span>{/if}
-      </button>
-    {/each}
+  <!-- filter chips stick right under the nav bar (with their own material once stuck), so they never
+       slide underneath the translucent bar -->
+  <div class="bar" class:stuck use:stick>
+    <span class="bar-bg chrome-material" aria-hidden="true"></span>
+    <div class="chips" class:fl={fadeL} class:fr={fadeR} role="tablist" aria-label="Filter activity" use:chipsAction>
+      {#each FILTERS as f (f.v)}
+        <button class="chip" class:on={filter === f.v} role="tab" aria-selected={filter === f.v} onclick={() => pick(f.v)}>
+          {#if f.v !== 'all'}<KindIcon kind={f.v} size={14} stroke={2.2} />{/if}
+          {f.l}
+          {#if !ev.loading && ev.list.length}<span class="c num">{count(f.v)}</span>{/if}
+        </button>
+      {/each}
+    </div>
   </div>
 
 
@@ -173,14 +221,13 @@
               <span class="more-l">Show Less</span>
               <span class="more-ic up"><Icon name="chevron-down" size={14} stroke={2.6} /></span>
             {:else}
-              <span class="stack" aria-hidden="true">
-                {#each hidden.slice(0, 3) as h (h.id)}
-                  <span class="k k-{h.kind}"><KindIcon kind={h.kind} size={11} stroke={2.4} /></span>
+              <span class="more-l">Show {hidden.length} More</span>
+              <span class="sr">: {mix(hidden)}, {timeOfDay(hidden[hidden.length - 1].ts)} to {timeOfDay(hidden[0].ts)}</span>
+              <!-- what's tucked away: kind glyph + count, never truncated -->
+              <span class="tally" aria-hidden="true">
+                {#each tally(hidden) as t (t.kind)}
+                  <span class="tl-i"><span class="k k-{t.kind}"><KindIcon kind={t.kind} size={11} stroke={2.4} /></span><span class="num">{t.n}</span></span>
                 {/each}
-              </span>
-              <span class="more-t">
-                <span class="more-l">Show All {g.items.length}</span>
-                <span class="more-s num">{hidden.length} earlier · {mix(hidden)} · {timeOfDay(hidden[hidden.length - 1].ts)}–{timeOfDay(hidden[0].ts)}</span>
               </span>
               <span class="more-ic"><Icon name="chevron-down" size={14} stroke={2.6} /></span>
             {/if}
@@ -211,12 +258,30 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
+  /* sticks flush under the nav bar; overlaps its bottom hairline by a pixel so the two read as one bar */
+  .bar {
+    position: sticky;
+    top: calc(var(--safe-top) + var(--nav-h) - 1px);
+    z-index: calc(var(--z-nav) + 1);
+    margin: -6px calc(-1 * var(--margin)) calc(var(--sp-3) - 6px);
+  }
+  .bar-bg {
+    position: absolute;
+    inset: 0 calc(50% - 50vw);
+    opacity: 0;
+    box-shadow: 0 0.5px 0 var(--separator);
+    transition: opacity var(--dur-ui) var(--ease-out);
+    pointer-events: none;
+  }
+  .bar.stuck .bar-bg {
+    opacity: 1;
+  }
   .chips {
+    position: relative;
     display: flex;
     gap: var(--sp-2);
     overflow-x: auto;
     scrollbar-width: none;
-    margin: 0 calc(-1 * var(--margin)) var(--sp-3);
     padding: 2px var(--margin);
   }
   .chips {
@@ -288,8 +353,8 @@
     align-items: center;
     gap: var(--sp-3);
     width: 100%;
-    min-height: 52px;
-    padding: 8px var(--sp-4) 8px 12px;
+    min-height: 48px;
+    padding: 8px var(--sp-4) 8px 16px;
     border: 0;
     background: none;
     font: inherit;
@@ -326,39 +391,36 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
-  /* overlapping kind badges of what's tucked away, aligned under the thumbnails */
-  .stack {
-    flex: none;
-    display: flex;
-    width: 104px;
-    justify-content: center;
-  }
-  .stack .k {
-    width: 24px;
-    height: 24px;
-    box-shadow: 0 0 0 2px var(--surface);
-  }
-  .stack .k + .k {
-    margin-left: -6px;
-  }
-  .more-t {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
   .more-l {
     flex: 1;
+    min-width: 0;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
-  }
-  .more-s {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
     white-space: nowrap;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
     overflow: hidden;
-    text-overflow: ellipsis;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  /* kind glyph + count for each kind that's hidden */
+  .tally {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .tl-i {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+    white-space: nowrap;
   }
   .more-ic {
     flex: none;
@@ -521,6 +583,9 @@
     display: grid;
   }
   @media (prefers-reduced-motion: reduce) {
+    .bar-bg {
+      transition: none;
+    }
     .row.fresh,
     .row.reveal,
     .th img {

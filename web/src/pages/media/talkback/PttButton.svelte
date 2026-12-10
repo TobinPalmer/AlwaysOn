@@ -84,7 +84,7 @@
       : ptt.locked
         ? 'Tap to stop'
         : pending
-          ? 'Connecting…'
+          ? 'Keep holding'
           : chiming
             ? 'Chime playing…'
             : ptt.talking
@@ -94,18 +94,21 @@
                 : 'Hold to talk',
   );
   const where = $derived(output ?? 'your PC');
-  const live = $derived(pending ? `Connecting to ${where}…` : chiming ? `Start after the tick · on ${where}` : `Live on ${where}`);
+  const live = $derived(chiming ? `Start after the tick · on ${where}` : `Live on ${where}`);
+  // while connecting, the status card's CONNECTING pill and the disc spinner already say so
   const sub = $derived(
     blocked ??
       (busy
         ? `${busyWith} is talking right now`
-        : ptt.locked
-          ? `Locked · ${live}`
-          : ptt.talking
-            ? lockable && ptt.phase === 'live'
-              ? `${live} · slide up to lock`
-              : live
-            : `Plays on ${output ?? 'your PC speakers'}${chime ? ' after a chime' : ''}`),
+        : pending
+          ? ''
+          : ptt.locked
+            ? `Locked · ${live}`
+            : ptt.talking
+              ? lockable && ptt.phase === 'live'
+                ? `${live} · slide up to lock`
+                : live
+              : `Plays on ${output ?? 'your PC speakers'}${chime ? ' after a chime' : ''}`),
   );
   const aria = $derived(ptt.locked ? 'Stop talking' : busy ? `Talk unavailable, ${busyWith} is talking` : 'Hold to talk through your PC speakers');
 </script>
@@ -156,7 +159,7 @@
   </div>
   <div class="cap" id={capId}>
     <span class="l">{#if ptt.locked}<Icon name="lock" size={15} stroke={2.4} />{/if}{label}</span>
-    <span class="s" class:warn={busy}>{sub}</span>
+    <span class="s" class:warn={busy} aria-hidden={!sub || undefined}>{sub || '\u00a0'}</span>
   </div>
 </div>
 

@@ -1,6 +1,7 @@
 <!--
   Bluetooth: AirPods hero (L / R / case battery rings, ear detection, noise control), "Use for PC
-  audio" with undo, 24 h battery history + drain forecast + AI forecast, low-battery alerts, and the
+  audio" with undo, Automatic Ear Detection (pause / resume PC media as the buds come out / go back
+  in — client-side while this page is open, see media/airpods/earPause.svelte.ts), 24 h battery history + drain forecast + AI forecast, low-battery alerts, and the
   PC's other Bluetooth devices (connect / disconnect, auto-connect, forget, pair new).
   Params: ?sheet=pair opens the pairing sheet, ?device=<address|airpods> opens a device's details
   (add &sound=left|right|both to start Play Sound on the AirPods).
@@ -36,6 +37,7 @@
   import DeviceSheet from './media/airpods/DeviceSheet.svelte';
   import PairSheet from './media/airpods/PairSheet.svelte';
   import BatteryLevel from './media/airpods/BatteryLevel.svelte';
+  import { earPause } from './media/airpods/earPause.svelte.js';
   import { iconFor, isPods, kindLabel, lastConnected } from './media/airpods/device';
   import type { Alerts, Anc, BtTopic, Device, Pods } from './media/airpods/types';
 
@@ -134,13 +136,14 @@
   /** PC audio row copy: always the current state and what it means */
   const outName = $derived(currentOut ? shortName(currentOut.name) : 'another output');
   const pcAudioSub = $derived(podsOut?.default ? 'Calls, games and music play on your AirPods' : `On ${outName} · AirPods are idle`);
-  const pcAudioFoot = $derived(
-    podsOut?.default
-      ? fallbackOut
-        ? `Everything ${pcName} plays goes to your AirPods. Turn off to switch back to ${shortName(fallbackOut.name)}.`
-        : `Everything ${pcName} plays goes to your AirPods.`
-      : `Your AirPods stay connected but silent while ${pcName} plays on ${outName}. Turn on to move all PC sound to them.`,
-  );
+
+  // ------------------------------------------------------------------ automatic ear detection
+  const ear = earPause();
+  /** the PC can pause / resume its media and the buds report ear detection */
+  const earAvail = $derived(has('media') && pods?.connected === true && pods.in_ear != null);
+  $effect(() => {
+    ear.observe({ pods, playing: media?.playing, routed: podsOut?.default });
+  });
 
   // ------------------------------------------------------------------ noise control
   const ancSupported = $derived(pods?.connected === true && pods.anc != null);
@@ -165,14 +168,16 @@
   }
 
   // ------------------------------------------------------------------ ear detection / in use
+  /** matches the "Use for PC Audio" switch: idle while the PC plays elsewhere (drives text + dot) */
+  const idle = $derived(podsOut != null && !podsOut.default);
+  /** audio from the PC is reaching the buds right now (green dot) */
+  const streaming = $derived(!idle && !!pods?.in_use);
   const earLine = $derived.by(() => {
     if (!pods?.connected) return '';
     const e = pods.in_ear;
     const where = !e ? '' : e.left && e.right ? 'In both ears' : e.left ? 'In your left ear' : e.right ? 'In your right ear' : 'Out of your ears';
-    // matches the "Use for PC Audio" switch: idle while the PC plays elsewhere
-    const idle = podsOut != null && !podsOut.default;
-    const playing = !podsOut ? 'Connected to your PC' : idle ? (where ? 'Idle' : 'Connected · Idle') : pods.in_use ? 'Playing from PC' : 'PC audio';
-    return where ? `${where} · ${playing}` : playing;
+    const state = idle ? (where ? 'Idle' : 'Connected · Idle') : streaming ? 'Playing from PC' : podsOut ? 'PC audio' : 'Connected to your PC';
+    return where ? `${where} · ${state}` : state;
   });
 
   // ------------------------------------------------------------------ connect / disconnect
@@ -442,7 +447,7 @@
           </div>
           <Pressable class="name" label="{pods.name ?? 'AirPods'} details" onclick={() => podsDevice && openDetail(podsDevice)} haptic="light">
             <h2>{pods.name ?? 'AirPods'} <span class="info"><Icon name="chevron-right" size={16} stroke={2.4} /></span></h2>
-            <p class="status"><span class="live-dot" class:idle={!pods.in_use} aria-hidden="true"></span>{earLine}</p>
+            <p class="status"><span class="live-dot" class:idle={!streaming} aria-hidden="true"></span>{earLine}</p>
           </Pressable>
 
           {#if ancSupported && pods.anc}
@@ -470,17 +475,28 @@
     {/if}
 
     <!-- ------------------------------------------------------------ PC audio -->
-    {#if pods?.connected && podsOut}
-      <ListGroup footer={pcAudioFoot}>
-        <ListRow title="Use for PC Audio" icon="volume" iconTint={podsOut.default ? 'accent' : 'neutral'} subtitle={pcAudioSub}>
-          {#snippet accessory()}
-            <Switch checked={podsOut.default} disabled={outBusy || (audio != null && audio.can_switch === false)} label="Use AirPods for PC audio" onchange={(v: boolean) => usePods(v)} />
-          {/snippet}
-        </ListRow>
+    {#if pods?.connected && (podsOut || earAvail)}
+      <ListGroup>
+        {#if podsOut}
+          <ListRow title="Use for PC Audio" icon="volume" iconTint={podsOut.default ? 'accent' : 'neutral'} subtitle={pcAudioSub}>
+            {#snippet accessory()}
+              <Switch checked={podsOut.default} disabled={outBusy || (audio != null && audio.can_switch === false)} label="Use AirPods for PC audio" onchange={(v: boolean) => usePods(v)} />
+            {/snippet}
+          </ListRow>
+        {/if}
+        {#if earAvail}
+          <ListRow title="Automatic Ear Detection" icon="airpods" iconTint={ear.enabled ? 'accent' : 'neutral'} subtitle="Pause PC audio when you take them out">
+            {#snippet accessory()}
+              <Switch checked={ear.enabled} label="Automatic ear detection: pause PC audio when you take your AirPods out" onchange={(v: boolean) => ear.set(v)} />
+            {/snippet}
+          </ListRow>
+        {/if}
       </ListGroup>
-      {#if audio && audio.can_switch === false}
+      {#if podsOut && audio && audio.can_switch === false}
         <p class="note">This PC can’t switch outputs remotely.</p>
       {/if}
+    {/if}
+    {#if pods?.connected && podsOut}
       <ListGroup>
         <ListRow
           title="Now Playing"

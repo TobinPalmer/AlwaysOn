@@ -109,12 +109,10 @@
 
       <div class="meta">
         <span class="kind k-{event.kind}"><KindIcon kind={event.kind} size={14} />{KIND[event.kind]}</span>
+        <!-- the time is already in the sheet's subtitle; this line is just where + how long -->
         <span class="line">
-          <span class="sep" aria-hidden="true">·</span>
           {#if event.where}<span class="where">{event.where.charAt(0).toUpperCase() + event.where.slice(1)}</span><span class="sep" aria-hidden="true">·</span>{/if}
-          <span class="num">{timeOfDay(event.ts)}</span>
-          <span class="sep" aria-hidden="true">·</span>
-          <span class="num">{lasted(event.duration_s)}</span>
+          <span class="num" aria-label="Lasted {lasted(event.duration_s)}">{lasted(event.duration_s)}</span>
         </span>
       </div>
 
@@ -172,11 +170,11 @@
     grid-template-columns: 1fr 1.4fr;
     gap: var(--sp-2);
   }
-  /* one line: [Pet] On the sofa · 10:29 PM · 38s — a long zone truncates instead of wrapping */
+  /* one line: [Pet]  On the sofa · 38s — a long zone truncates instead of wrapping */
   .meta {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     min-width: 0;
     font-size: var(--fs-subhead);
     color: var(--label-2);

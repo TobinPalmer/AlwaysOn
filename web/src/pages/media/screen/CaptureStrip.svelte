@@ -1,7 +1,8 @@
 <!--
-  "Recent captures": a horizontal strip of the screenshots and clips taken on this phone (newest
-  first, edge fades). Tap opens one; long-press for Share / Save to Photos / Ask AI / Delete. The header has the
-  clip recorder button; with nothing captured yet, a dashed tile takes the first screenshot.
+  "Recent captures": a horizontally scrolling strip of the screenshots and clips taken on this phone
+  (newest first, edge fades) that always ends in a "See All" tile, so it never stops short. Tap opens
+  one; long-press for Share / Save to Photos / Ask AI / Delete. The header has the clip recorder
+  button; with nothing captured yet, a dashed tile takes the first screenshot.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
@@ -25,9 +26,11 @@
     onopen: (c: Capture) => void;
     onshot: () => void;
     onrecord: () => void;
+    /** "See All" tile: every capture */
+    onall: () => void;
     menu: (c: Capture) => MenuItem[];
   }
-  let { list, loaded, recording, elapsed, canRecord, live, fresh = null, onopen, onshot, onrecord, menu }: Props = $props();
+  let { list, loaded, recording, elapsed, canRecord, live, fresh = null, onopen, onshot, onrecord, onall, menu }: Props = $props();
 
   /** compact badge time: now · 26m · 3h · 2d · 5w */
   function short(ts: number, at: number): string {
@@ -64,7 +67,7 @@
 </script>
 
 <section class="caps" aria-label="Recent captures">
-  <!-- same header metrics as ListGroup's ("PC clipboard · See all" below), so the trailing actions line up -->
+  <!-- same header metrics as ListGroup's, so the trailing action lines up with other groups -->
   <div class="gh">
     <h3 class="t-eyebrow">Recent captures</h3>
     {#if canRecord}
@@ -107,6 +110,16 @@
           </Pressable>
         </ContextMenu>
       {/each}
+      {#if list.length < 2}
+        <Pressable class="cap add" label="Take a screenshot" onclick={onshot}>
+          <Icon name="plus" size={18} stroke={2.2} /><span>Screenshot</span>
+        </Pressable>
+      {/if}
+      <Pressable class="cap all" label={`See all ${list.length} capture${list.length === 1 ? '' : 's'}`} onclick={onall}>
+        <span class="all-ic"><Icon name="chevron-right" size={15} stroke={2.6} /></span>
+        <span class="all-l">See All</span>
+        <span class="all-n num">{list.length}</span>
+      </Pressable>
     {/if}
   </div>
 </section>
@@ -210,6 +223,49 @@
   .row :global(.cap.sk) {
     background: var(--skeleton);
     box-shadow: none;
+  }
+  /* dashed "take one" tile while there are fewer than two */
+  .row :global(.cap.add) {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    background: none;
+    box-shadow: none;
+    border: 1.5px dashed var(--separator, var(--hairline));
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
+  /* trailing "See All": grows into whatever room is left, so the strip always reaches the edge */
+  .row :global(.cap.all) {
+    flex: 1 0 84px;
+    min-width: 84px;
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    background: var(--fill-3);
+    box-shadow: none;
+    color: var(--accent);
+  }
+  .all-ic {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+  }
+  .all-l {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .all-n {
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
   }
   .row :global(.cap.blank) {
     display: flex !important;

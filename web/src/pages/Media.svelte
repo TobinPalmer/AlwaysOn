@@ -327,11 +327,13 @@
   // it, mask the hero off exactly at the bar's bottom edge (soft 28px edge) while scrolling.
   // The control rows ([data-fade]: titles, scrubber, transport, volume, bottom bar, love) never get
   // caught half-way through that soft edge: each fades out as one unit just before reaching it.
+  // The lower half (Sound Profiles, Apps, Ask) gets the same mask (`use:clipUnderNav={false}`: no
+  // row fades / mini-player tracking), so nothing shows through the bar in either theme.
   let tucked = $state(false);
   let assist = $state<ReturnType<typeof AudioAssist>>();
   const EDGE = 28;
   const FADE = 36;
-  function clipUnderNav(node: HTMLElement) {
+  function clipUnderNav(node: HTMLElement, hero = true) {
     const sc = node.closest<HTMLElement>('[data-page-scroller]');
     const nav = sc?.querySelector<HTMLElement>('header.nav');
     if (!sc || !nav) return;
@@ -343,6 +345,7 @@
       const cut = Math.max(0, Math.round(navBottom - r.top));
       node.style.setProperty('--cut', `${cut}px`);
       node.classList.toggle('np-hero-clipped', cut > 0);
+      if (!hero) return;
       tucked = cut > r.height - 150;
       for (const row of node.querySelectorAll<HTMLElement>('[data-fade]')) {
         const top = row.getBoundingClientRect().top;
@@ -472,6 +475,7 @@
               label="Playback position"
               value={frac}
               disabled={!canSeek}
+              knob={false}
               step={dur ? 5 / dur : 0.02}
               valuetext="{mmss(shownPos)} of {mmss(dur)}"
               bind:active={scrubbing}
@@ -504,7 +508,7 @@
           <Pressable class="vi" label={a.muted ? 'Unmute' : 'Mute'} pressed={a.muted} haptic={false} feedback="none" onclick={toggleMute}>
             {#if a.muted}<Icon name="volume-mute" size={18} stroke={2} />{:else}<Glyph name="speaker-low" size={18} stroke={2} />{/if}
           </Pressable>
-          <Scrubber class="vs" label="Volume" value={a.volume} dim={a.muted} valuetext={a.muted ? 'Muted' : `${Math.round(a.volume * 100)}%`} bind:active={volActive} oninput={setVol} />
+          <Scrubber class="vs" knob={false} label="Volume" value={a.volume} dim={a.muted} valuetext={a.muted ? 'Muted' : `${Math.round(a.volume * 100)}%`} bind:active={volActive} oninput={setVol} />
           <span class="vi end" aria-hidden="true"><Icon name="speaker-wave" size={18} stroke={2} /></span>
         </div>
 
@@ -535,7 +539,7 @@
       {/if}
 
       {#if a || m}
-        <div class="lower">
+        <div class="lower" use:clipUnderNav={false}>
           <!-- the mixer shows its own skeleton until the audio topic arrives -->
           <Mixer />
           {#if a}
@@ -1022,8 +1026,10 @@
     }
   }
 
+  /* widened into the side margins like .hero, so the mask box never trims the chip rail's bleed */
   .lower {
-    margin-top: var(--sp-8);
+    margin: var(--sp-8) calc(-1 * var(--margin)) 0;
+    padding: 0 var(--margin);
   }
 
   .empty {

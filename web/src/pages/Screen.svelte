@@ -2,9 +2,10 @@
   Screen: live view of a PC monitor (/stream/screen JPEG frames) that fits one phone screen.
     View      pinch / double-tap zoom (double-tap fits the window under your finger), "Window" pill
               zooms to the active window, expand button or two-finger double-tap → full screen
-    Control   tap = click · hold = right-click · hold + move = drag · two fingers = scroll ·
-              key strip (arrows, Esc, Tab, Win, Alt+Tab, Fn page, hold-to-send Ctrl+Alt+Del)
-    Keyboard  type / dictate into the focused field, paste from this phone, copy from the PC
+    Control   tap = click · hold = right-click · hold + move = drag · two fingers = scroll (a one-time coach
+              over the picture says so) · key strip (arrows, Esc, Tab, Win, Alt+Tab, Fn page, hold-to-send Ctrl+Alt+Del)
+    Keyboard  type / dictate into the focused field, paste from this phone, copy from the PC, send this
+              phone's clipboard; the PC's clipboard history lives on the Clipboard page ("PC Clipboard ›")
     Ask AI    prompt + chips derived from what's on screen (an error dialog → "Fix this"); the answer's
               proposed clicks / keys run as input actions (dangerous ones need a hold)
   Quality, default zoom and rotation live in the ⋯ sheet. The stream runs only while the page is on screen.
@@ -39,18 +40,18 @@
   import KeyStrip from './media/screen/KeyStrip.svelte';
   import Immersive from './media/screen/Immersive.svelte';
   import CaptureStrip from './media/screen/CaptureStrip.svelte';
-  import ClipHistory from './media/screen/ClipHistory.svelte';
   import TrackpadSheet from './media/screen/TrackpadSheet.svelte';
   import MonitorSheet from './media/screen/MonitorSheet.svelte';
   import ThumbToast from './media/screen/ThumbToast.svelte';
   import { captures, type Capture } from './media/screen/captures.svelte.js';
   import { ClipRecorder, canRecord } from './media/screen/recorder.svelte.js';
   import { copyFromPc, pasteFromPhone } from './media/screen/clip';
+  import { classify } from './media/screen/clipkind';
+  import type { ClipboardHistory, ClipboardTopic } from '$lib/types/desktop';
   import { PcAudio } from './media/screen/loopback.svelte.js';
   import { Dictation } from './control/input/dictation.svelte.js';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { transport } from '$lib/core/transport';
-  import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { runProposed, type ProposedAction } from '$lib/core/ai';
   import type { SuggestResponse, VisionSuggestion, WinRect } from './media/screen/types';
 
@@ -60,6 +61,7 @@
   const canStream = $derived(has('screen_stream') || has('screen'));
   const canControl = $derived(has('input'));
   const canAi = $derived(has('ai'));
+  const canClip = $derived(has('clipboard'));
   const canClipHistory = $derived(caps.known ? caps.has('clipboard_history') : true);
 
   // ---------------------------------------------------------------- preferences
@@ -331,6 +333,62 @@
       clipBusy = null;
     }
   }
+  /** "Send iPhone's clipboard": put what was copied on this phone onto the PC clipboard (no paste) */
+  let sendingClip = $state(false);
+  async function sendPhoneClip() {
+    if (sendingClip) return;
+    let t = '';
+    try {
+      t = await navigator.clipboard.readText();
+    } catch {
+      haptic('error');
+      toast.error(`Allow clipboard access to send ${phoneName}’s clipboard`);
+      return;
+    }
+    if (!t) {
+      toast.show(`${phoneName}’s clipboard is empty`, { icon: 'clipboard' });
+      return;
+    }
+    sendingClip = true;
+    try {
+      await api.post('/clipboard', { text: t });
+      haptic('success');
+      toast.success(`Sent ${t.length} character${t.length === 1 ? '' : 's'} to your PC`, { icon: 'clipboard', detail: 'Press Ctrl+V on the PC, or tap Paste above' });
+      void loadClip();
+    } catch (err) {
+      haptic('error');
+      toast.error(err);
+    } finally {
+      sendingClip = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- "PC Clipboard ›" row: the latest entry as its subtitle
+  const clipTopic = topic<ClipboardTopic>('clipboard');
+  let clipLatest = $state<string | null>(null);
+  async function loadClip() {
+    if (!canClipHistory) return;
+    try {
+      const r = await api.get<ClipboardHistory>('/clipboard/history', { retries: 0 });
+      const e = r.entries?.[0];
+      if (!e) clipLatest = 'Nothing copied yet';
+      else if (e.kind !== 'text' || !e.text) clipLatest = `Image · ${e.width ?? '?'}×${e.height ?? '?'}`;
+      else {
+        const c = classify(e.text);
+        // codes, passwords and keys never show here
+        clipLatest = c.secret ? `${c.label} · hidden` : e.text.replace(/\s+/g, ' ').trim();
+      }
+    } catch {
+      clipLatest = null;
+    }
+  }
+  $effect(() => {
+    if (!canClip) return;
+    void clipTopic.value?.changed_ms;
+    void clipTopic.value?.count;
+    untrack(() => void loadClip());
+  });
+
   async function copyPc() {
     if (clipBusy) return;
     clipBusy = 'copy';
@@ -386,9 +444,51 @@
     full = true;
   }
 
+  // ---------------------------------------------------------------- one-time gesture coach on the live view
+  let coachSeen = $state(load('ao.screen.coach', '0') === '1');
+  const coach = $derived(control && !coachSeen && !!stream.frame && !full);
+  function dismissCoach() {
+    if (coachSeen) return;
+    coachSeen = true;
+    save('ao.screen.coach', '1');
+  }
+
+  // ---------------------------------------------------------------- content scrolled under the collapsed nav bar is masked
+  // (the shared nav material lets bold text show through; same idea as Media's clipUnderNav)
+  function clipUnderNav(node: HTMLElement) {
+    const sc = node.closest<HTMLElement>('[data-page-scroller]');
+    const navEl = sc?.querySelector<HTMLElement>('header.nav');
+    if (!sc || !navEl) return;
+    let raf = 0;
+    const run = () => {
+      raf = 0;
+      const cut = Math.max(0, Math.round(navEl.getBoundingClientRect().bottom - node.getBoundingClientRect().top));
+      node.style.setProperty('--cut', `${cut}px`);
+      node.classList.toggle('under-nav', cut > 0);
+    };
+    const on = () => {
+      if (!raf) raf = requestAnimationFrame(run);
+    };
+    sc.addEventListener('scroll', on, { passive: true });
+    addEventListener('resize', on);
+    const ro = new ResizeObserver(on);
+    ro.observe(node);
+    run();
+    return {
+      destroy() {
+        sc.removeEventListener('scroll', on);
+        removeEventListener('resize', on);
+        ro.disconnect();
+        cancelAnimationFrame(raf);
+      },
+    };
+  }
+
   // ---------------------------------------------------------------- captures: screenshots + clips (kept on this phone)
   let view = $state<Capture | null>(null);
   let viewOpen = $state(false);
+  /** "See All": every capture on this phone in a grid */
+  let allOpen = $state(untrack(() => params.sheet) === 'captures');
   let shooting = $state(false);
   let flash = $state(0);
   /** id of the capture that just landed (pops into the strip) */
@@ -432,6 +532,7 @@
     haptic('light');
     clearTimeout(thumbT);
     thumb = null;
+    allOpen = false;
     view = c;
     viewOpen = true;
   }
@@ -620,6 +721,22 @@
     }
     return runProposed(a);
   }
+  /** the plan card already names the step, so the button just says "Do It" */
+  async function doFix() {
+    const a = fixAction;
+    if (!a || fixStatus[a.id] === 'run' || fixStatus[a.id] === 'ok') return;
+    fixStatus = { ...fixStatus, [a.id]: 'run' };
+    try {
+      await runFix(a);
+      fixStatus = { ...fixStatus, [a.id]: 'ok' };
+      haptic('success');
+      fixRan(a);
+    } catch (e) {
+      fixStatus = { ...fixStatus, [a.id]: 'err' };
+      haptic('error');
+      toast.error(e);
+    }
+  }
   function fixRan(a: ProposedAction) {
     toast.success('Done', { icon: 'check', detail: a.title, duration: 2200 });
     setTimeout(() => {
@@ -714,8 +831,8 @@
       <EmptyState icon="screen" title="Screen viewing is off" body="Turn on screen sharing in AlwaysOn on your PC to watch it from here." />
     </div>
   {:else}
-    <div class="vwrap" style="--ar:{aspect}">
-      <div class="box" class:controlling={control} class:paused={userPaused}>
+    <div class="vwrap" style="--ar:{aspect}" use:clipUnderNav>
+      <div class="box" class:controlling={control} class:paused={userPaused} onpointerdowncapture={dismissCoach}>
         <Viewer bind:this={viewer} bind:zoom src={stream.frame} {control} windows={winRects} send={sendInput} onfullscreen={enterFull} pill={false}>
           {#key flash}{#if flash}<span class="flash" aria-hidden="true"></span>{/if}{/key}
 
@@ -746,6 +863,18 @@
           <button class="expand" aria-label="Full screen" onpointerdown={(e) => e.stopPropagation()} onclick={enterFull}>
             <span class="expand-v"><Icon name="maximize" size={15} stroke={2.4} /></span>
           </button>
+          {#if coach && !hiddenMsg && !capErr}
+            <!-- one-time: goes away on the first touch of the picture (remembered on this phone) -->
+            <div class="coach" role="note" aria-label="Tap to click, hold to right-click, hold and move to drag, two fingers to scroll">
+              <div class="coach-card">
+                <span class="coach-i"><span class="coach-g"><Icon name="cursor" size={14} stroke={2.3} /></span><b>Tap</b>click</span>
+                <span class="coach-i"><span class="coach-g"><Icon name="hand" size={14} stroke={2.3} /></span><b>Hold</b>right-click</span>
+                <span class="coach-i"><span class="coach-g"><Icon name="drag-handle" size={14} stroke={2.3} /></span><b>Hold + move</b>drag</span>
+                <span class="coach-i"><span class="coach-g"><Icon name="arrow-down" size={14} stroke={2.3} /></span><b>Two fingers</b>scroll</span>
+              </div>
+              <span class="coach-f">Touch the screen to start</span>
+            </div>
+          {/if}
 
           {#if hiddenMsg}
             <div class="veil">
@@ -781,7 +910,7 @@
       </div>
     </div>
 
-    <div class="col">
+    <div class="col" use:clipUnderNav>
       {#if monitors.length > 1 || rectsOk || bpsTxt || canSound}
         <div class="vbar">
           {#if monitors.length > 1}
@@ -794,13 +923,13 @@
           {#if canSound}
             <Pressable
               class="vb-btn vb-snd {pc.on ? 'on' : ''}"
-              label={pc.on ? `PC sound on${pc.device ? ` from ${pc.device}` : ''} — turn off` : 'Play PC sound'}
+              label={`PC sound${pc.on && pc.device ? ` from ${pc.device}` : ''}`}
               pressed={pc.on}
               haptic={false}
               onclick={toggleSound}
             >
               <Icon name={pc.on ? 'speaker-wave' : 'volume-mute'} size={15} stroke={2.2} />
-              <span>Sound</span>
+              <span>{pc.on ? 'Sound On' : 'Sound Off'}</span>
               {#if pc.on}
                 {#if pc.status === 'connecting'}
                   <Spinner size={11} />
@@ -845,7 +974,6 @@
       {#if control}
         <div class="ctl-panel">
           <KeyStrip onkey={key} bleed="var(--margin)" />
-          <p class="hint">Tap to click · hold to right-click · hold and move to drag · two fingers to scroll</p>
         </div>
       {/if}
 
@@ -869,7 +997,11 @@
                       {#if fixAction.reason}<span class="pv-why">{fixAction.reason}</span>{/if}
                     </span>
                   </div>
-                  <ProposalChips class="fixp-chips" actions={[fixAction]} bind:status={fixStatus} runner={runFix} onran={fixRan} />
+                  {#if fixStatus[fixAction.id] !== 'ok'}
+                    <Button variant="filled" full icon="bolt" loading={fixStatus[fixAction.id] === 'run'} haptic={false} label={`Do it: ${fixAction.title}`} onclick={doFix}>
+                      {fixStatus[fixAction.id] === 'err' ? 'Try Again' : 'Do It'}
+                    </Button>
+                  {/if}
                   <div class="fixp-alt">
                     <Button variant="plain" size="sm" haptic="tick" onclick={() => (fixOpen = false)}>Not now</Button>
                     <Button variant="plain" size="sm" icon="sparkle" haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>Explain first</Button>
@@ -893,13 +1025,15 @@
             <input bind:value={aiField} placeholder="Ask about your screen…" enterkeyhint="send" autocomplete="off" aria-label="Ask AI about your screen" />
             <button type="submit" class="send" disabled={!aiField.trim()} aria-label="Ask"><Icon name="arrow-up" size={17} stroke={2.5} /></button>
           </form>
-          <div class="chips" role="list" aria-label="Suggestions" bind:this={chipRow} onscroll={chipEdges} style:--fl={chipL ? '28px' : '0px'} style:--fr={chipR ? '32px' : '0px'}>
-            {#each rowChips as c (c.label)}
-              <Pressable class="chip {c.tone ?? ''}" label={c.label} haptic={false} onclick={() => ask(c.prompt)}>
-                <Icon name={iconOf(c.icon)} size={14} stroke={2.2} /><span>{c.label}</span>
-              </Pressable>
-            {/each}
-          </div>
+          {#if !(fixOpen && fixAction)}
+            <div class="chips" role="list" aria-label="Suggestions" bind:this={chipRow} onscroll={chipEdges} style:--fl={chipL ? '28px' : '0px'} style:--fr={chipR ? '32px' : '0px'}>
+              {#each rowChips as c (c.label)}
+                <Pressable class="chip {c.tone ?? ''}" label={c.label} haptic={false} onclick={() => ask(c.prompt)}>
+                  <Icon name={iconOf(c.icon)} size={14} stroke={2.2} /><span>{c.label}</span>
+                </Pressable>
+              {/each}
+            </div>
+          {/if}
         </section>
       {/if}
 
@@ -915,12 +1049,18 @@
           onopen={openCapture}
           onshot={screenshot}
           onrecord={toggleRec}
+          onall={() => {
+            haptic('tick');
+            allOpen = true;
+          }}
           menu={captureMenu}
         />
       {/if}
 
-      {#if canClipHistory}
-        <ClipHistory onkey={key} phone={phoneName} />
+      {#if canClip}
+        <ListGroup class="pcclip">
+          <ListRow title="PC Clipboard" subtitle={clipLatest ?? 'Copy between this phone and your PC'} icon="clipboard" iconTint="neutral" to="clipboard" />
+        </ListGroup>
       {/if}
 
       {#if otherWatchers.length || otherControllers.length}
@@ -1036,6 +1176,14 @@
       {/if}
     </div>
 
+    {#if canClip}
+      <ListGroup class="kb-list">
+        <ListRow title="Send {phoneName}’s clipboard" subtitle="Puts what you copied here on the PC’s clipboard" icon="upload" iconTint="accent" haptic="tick" onclick={sendPhoneClip}>
+          {#snippet accessory()}{#if sendingClip}<Spinner size={16} />{/if}{/snippet}
+        </ListRow>
+      </ListGroup>
+    {/if}
+
     <KeyStrip onkey={key} bleed="var(--sp-4)" />
   </div>
 </Sheet>
@@ -1047,6 +1195,23 @@
 {#if monitors.length > 1}
   <MonitorSheet bind:open={monOpen} {monitors} current={monitor} frame={stream.frame} label={monLabel} onpick={pickMonitor} />
 {/if}
+
+<Sheet bind:open={allOpen} title="Captures" subtitle={`${captures.list.length} on this ${/iPad|Tablet/i.test(phoneName) ? 'device' : 'phone'}`}>
+  <div class="allcaps">
+    {#if !captures.list.length}
+      <EmptyState icon="image" title="No captures yet" body="Screenshots and clips you take of your PC are kept on this phone." />
+    {:else}
+      <div class="ac-grid">
+        {#each captures.list as c (c.id)}
+          <Pressable class="ac-cell" label={`${c.kind === 'clip' ? 'Clip' : 'Screenshot'}, ${capSub(c)}`} onclick={() => openCapture(c)}>
+            <img src={c.kind === 'clip' ? (c.poster ?? '') : c.url} alt="" loading="lazy" draggable="false" />
+            {#if c.kind === 'clip'}<span class="ac-badge num"><Icon name="play" size={9} stroke={3} />{mmss(c.duration ?? 0)}</span>{/if}
+          </Pressable>
+        {/each}
+      </div>
+    {/if}
+  </div>
+</Sheet>
 
 <Sheet bind:open={viewOpen} title={view?.kind === 'clip' ? 'Screen clip' : 'Screenshot'} subtitle={view ? capSub(view) : undefined}>
   {#snippet trailing()}
@@ -1351,9 +1516,10 @@
   .vbar :global(.vb-snd) {
     color: var(--label-2);
   }
+  /* on = filled accent, like the zoomed Window pill */
   .vbar :global(.vb-snd.on) {
-    color: var(--accent);
-    background: var(--accent-soft);
+    color: var(--on-accent);
+    background: var(--accent);
   }
   .meter {
     display: inline-flex;
@@ -1424,11 +1590,106 @@
     gap: 4px;
     animation: ao-fade-in 200ms var(--ease-out) both;
   }
-  .hint {
-    margin: 0 var(--sp-1);
+  .col :global(.pcclip),
+  .kb :global(.kb-list) {
+    margin: 0;
+  }
+
+  /* content scrolled under the collapsed nav bar (see clipUnderNav) */
+  :global(.under-nav) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent var(--cut), #000 calc(var(--cut) + 12px));
+    mask-image: linear-gradient(to bottom, transparent var(--cut), #000 calc(var(--cut) + 12px));
+  }
+
+  /* one-time gesture coach over the live picture (pointer-events pass through to the viewer) */
+  .coach {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 40px 12px 12px;
+    background: rgb(0 0 0 / 0.45);
+    pointer-events: none;
+    animation: ao-fade-in 280ms var(--ease-out) both;
+  }
+  .coach-card {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, auto));
+    gap: 6px 8px;
+  }
+  .coach-i {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 10px 0 4px;
+    border-radius: var(--r-pill);
+    background: rgb(20 20 22 / 0.72);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    color: rgb(255 255 255 / 0.78);
     font-size: var(--fs-caption1);
-    color: var(--label-3);
-    text-align: center;
+    white-space: nowrap;
+  }
+  .coach-i b {
+    color: #fff;
+    font-weight: var(--w-semibold);
+  }
+  .coach-g {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .coach-f {
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: rgb(255 255 255 / 0.85);
+  }
+
+  /* "See All" captures sheet */
+  .allcaps {
+    padding: 0 var(--sp-4) var(--sp-6);
+  }
+  .ac-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+    gap: 6px;
+  }
+  .ac-grid :global(.ac-cell) {
+    position: relative;
+    aspect-ratio: 16 / 10;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #0b0c0e;
+    box-shadow: 0 0 0 0.5px var(--hairline);
+  }
+  .ac-grid img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .ac-badge {
+    position: absolute;
+    left: 5px;
+    bottom: 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.62);
+    color: #fff;
+    font-size: 11px;
+    font-weight: var(--w-semibold);
   }
 
   .ai {
@@ -1559,9 +1820,6 @@
   .pv-why {
     font-size: var(--fs-footnote);
     color: var(--label-2);
-  }
-  .fixp :global(.fixp-chips) {
-    margin-top: 2px;
   }
   .fixp-alt {
     display: flex;
@@ -1811,6 +2069,7 @@
     .veil,
     .arow,
     .ctl-panel,
+    .coach,
     .rec,
     .pill.live .dot,
     .pill.recp .rdot {

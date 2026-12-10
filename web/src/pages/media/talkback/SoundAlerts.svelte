@@ -2,12 +2,11 @@
   Sound alerts: the PC watches its own microphone on-device for a few household sounds and pushes
   a notification to this phone (GET/PUT /mic/alerts). This runs on the agent whether or not anyone
   is listening; sounds heard while you listen also show up live (row badge + caption pill).
-  Two inset groups: "Sound Alerts" (push to this phone) and "Listen For" (one switch per sound).
+  Two inset groups: "Sound Alerts" (push to this phone; its subtitle says it works with nobody
+  listening) and "Notify Me About" (one switch per sound, a one-line privacy footer).
   A sound heard in the last day shows "Heard 27 min ago ▸" under its name; the whole subtitle
   line (44 pt tall, full width up to the switch) opens that moment on the camera — the motion clip
   if one was recorded, otherwise the footage scrubber at that time. One play.rectangle glyph either
-  way. `footnote` (the page's "only while this page is open" note) joins the group footer so the
-  page ends with a single, left-aligned footnote.
 --><script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -26,13 +25,8 @@
   interface Props {
     alerts: SoundAlerts;
     captions: LiveCaptions;
-    /** extra page note appended to the group footer */
-    footnote?: string;
   }
-  let { alerts, captions, footnote = '' }: Props = $props();
-
-  const privacy = 'Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening.';
-  const foot = $derived(footnote ? `${privacy} ${footnote}` : privacy);
+  let { alerts, captions }: Props = $props();
 
   const canCam = $derived(!caps.known || caps.has('camera'));
 
@@ -83,7 +77,7 @@
   }
 </script>
 
-<ListGroup header="Sound Alerts" class="tb-group" footer={alerts.status === 'error' ? footnote || undefined : undefined}>
+<ListGroup header="Sound Alerts" class="tb-group">
   {#if alerts.status === 'loading'}
     <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="46%" h={15} delay={0} /><Skeleton w="34%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
   {:else if alerts.status === 'error'}
@@ -92,7 +86,7 @@
       <Button size="sm" variant="gray" icon="refresh" onclick={() => alerts.load()}>Retry</Button>
     </div>
   {:else}
-    <ListRow title="Notify This Phone" subtitle="Even when AlwaysOn is closed" icon="bell-ring" iconTint="bad">
+    <ListRow title="Notify This Phone" subtitle="Even when no one is listening" icon="bell-ring" iconTint="bad">
       {#snippet accessory()}
         <Switch checked={alerts.push} label="Push notifications for sound alerts" tint="good" onchange={(c) => alerts.setPush(c)} />
       {/snippet}
@@ -101,7 +95,7 @@
 </ListGroup>
 
 {#if alerts.status !== 'error'}
-  <ListGroup header="Listen For" footer={foot} class="tb-group">
+  <ListGroup header="Notify Me About" footer="Recognised on your PC. Audio never leaves it." class="tb-group">
     {#if alerts.status === 'loading'}
       {#each [0, 1, 2, 3] as i (i)}
         <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="42%" h={15} delay={0} /><Skeleton w="30%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>

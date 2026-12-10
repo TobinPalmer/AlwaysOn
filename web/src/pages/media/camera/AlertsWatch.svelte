@@ -1,7 +1,8 @@
 <!--
-  Camera alerts + continuous AI watch: "Notify me" switches for people / pets / motion and
-  plain-language watch rules ("Tell me when someone enters the room"). Both keep motion detection
-  running on the PC, and the footer says so (the camera light stays on).
+  Camera alerts in one "Notify Me" group: the built-in People / Pets / Any motion switches and their
+  arming schedule, then custom AI watch rules in plain language ("Tell me when someone enters the
+  room"; swipe left to delete, long-press for more), then a composer row to describe a new one.
+  Everything here keeps motion detection running on the PC, and the footnote says so.
     <AlertsWatch canAi onchange={(n) => (watching = n)} />
 -->
 <script lang="ts">
@@ -21,6 +22,7 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import ScheduleEditor from './ScheduleEditor.svelte';
   import RuleSheet from './RuleSheet.svelte';
+  import SwipeDelete from './SwipeDelete.svelte';
   import { scheduleLabel, armingNext } from './schedule';
   import type { IconName } from '$lib/ui/icons';
   import type { EventKind, WatchTest } from './types';
@@ -52,6 +54,18 @@
   let draft = $state('');
   let adding = $state(false);
   let input = $state<HTMLInputElement>();
+  let focused = $state(false);
+  /** the rule row whose swipe-to-delete is open */
+  let swiped = $state<string | null>(null);
+
+  const paused = $derived(!!arming && arming.mode !== 'always' && !arming.armed_now);
+  const footnote = $derived(
+    paused
+      ? 'Alerts are paused while you’re using your PC, and reach this phone even when AlwaysOn is closed.'
+      : canAi
+        ? 'Alerts reach this phone even when AlwaysOn is closed, and watching keeps the camera light on.'
+        : 'Alerts reach this phone even when AlwaysOn is closed.',
+  );
 
   const EXAMPLES = $derived(
     desk
@@ -64,7 +78,6 @@
     return !!rules?.some((r) => r.prompt.toLowerCase() === t || t.endsWith(r.summary.toLowerCase()));
   };
   const examples = $derived(EXAMPLES.filter((x) => !taken(x)));
-  const placeholder = $derived(examples[0] ?? 'Describe what to watch for…');
 
   /** what a rule is about → its glyph + tile colour (matches the activity timeline's kind colours) */
   type Subject = 'person' | 'pet' | 'object' | 'motion';
@@ -182,8 +195,8 @@
       toast.error(e);
     }
   }
-  async function remove(r: WatchRule) {
-    haptic('medium');
+  async function remove(r: WatchRule, buzz = true) {
+    if (buzz) haptic('medium');
     if (ruleId === r.id) ruleOpen = false;
     if (preview?.id === r.id) preview = null;
     rules = (rules ?? []).filter((x) => x.id !== r.id);
@@ -206,11 +219,12 @@
 {/snippet}
 
 {#if failed}
-  <ListGroup header="Notify me">
+  <ListGroup header="Notify Me">
     <ListRow title="Couldn't load alert settings" icon="warning" iconTint="warn" chevron={false} onclick={load} value="Retry" />
   </ListGroup>
 {:else}
-  <ListGroup header="Notify me" footer={arming && arming.mode !== 'always' && !arming.armed_now ? 'Alerts are paused right now — you’re using your PC. They reach this phone even when AlwaysOn is closed.' : 'Alerts reach this phone even when AlwaysOn is closed.'}>
+  <!-- one group: built-in categories, the arming schedule, custom AI watches, then the composer -->
+  <ListGroup header="Notify Me" footer={footnote}>
     {#if !alerts}
       {#each [0, 1, 2] as i (i)}<div class="sk"><Skeleton w="38%" h={14} delay={i * 60} /></div>{/each}
     {:else}
@@ -230,15 +244,14 @@
         <ListRow title="Active" icon="clock" iconTint="neutral" value={scheduleLabel(arming)} chevron onclick={() => (armOpen = true)} />
       {/if}
     {/if}
-  </ListGroup>
 
-  {#if canAi}
-    <ListGroup header="Watch with AI" footer="The AI checks the camera when it sees motion. Watching keeps the camera light on.">
+    {#if canAi}
       {#if rules === null}
-        <div class="sk"><Skeleton w="60%" h={14} /></div>
+        <div class="sk sep"><Skeleton w="60%" h={14} /></div>
       {:else}
         {#each rules as r (r.id)}
           {@const s = SUBJECT[subject(r)]}
+          {@const sub = `${scheduleLabel(r.schedule, true)} · ${r.last_match_ms ? `Last seen ${timeOfDay(r.last_match_ms)}` : `Added ${ago(r.created_ms)}`}`}
           <ContextMenu
             items={[
               { label: 'Edit Schedule…', icon: 'clock', run: () => openRule(r) },
@@ -246,18 +259,26 @@
             ]}
             title={r.prompt}
           >
-            <ListRow
-              title={r.summary}
-              subtitle={`${scheduleLabel(r.schedule, true)} · ${r.last_match_ms ? `Last seen ${timeOfDay(r.last_match_ms)}` : `Added ${ago(r.created_ms)}`}`}
-              chevron
-              onclick={() => openRule(r)}
+            <SwipeDelete
+              open={swiped === r.id}
+              onopenchange={(o) => (swiped = o ? r.id : null)}
+              ondelete={() => remove(r, false)}
+              onselect={() => openRule(r)}
+              label="{r.summary}. {sub}"
             >
-              {#snippet leading()}
+              <span class="rrow">
                 <span class="chip" style="--chip:{s.color}" aria-hidden="true">
                   {#if s.kind}<KindIcon kind={s.kind} size={18} />{:else if s.icon}<Icon name={s.icon} size={18} stroke={2} />{/if}
                 </span>
-              {/snippet}
-            </ListRow>
+                <span class="rmain">
+                  <span class="rtext">
+                    <span class="rtitle">{r.summary}</span>
+                    <span class="rsub">{sub}</span>
+                  </span>
+                  <span class="rchev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
+                </span>
+              </span>
+            </SwipeDelete>
           </ContextMenu>
           {#if preview?.id === r.id}
             {@const t = preview.test}
@@ -282,30 +303,36 @@
             </div>
           {/if}
         {/each}
-        <form class="add" class:sep={rules.length > 0} onsubmit={submit}>
-          <input
-            bind:this={input}
-            bind:value={draft}
-            class="field"
-            {placeholder}
-            aria-label="Describe what to watch for"
-            enterkeyhint="send"
-            autocomplete="off"
-            maxlength="140"
-            disabled={adding}
-          />
-          <Button round variant="filled" icon="arrow-up" label="Start watching" loading={adding} disabled={draft.trim().length < 4} onclick={() => add()} />
-        </form>
-        {#if examples.length > 1 && !draft}
-          <div class="ex">
-            {#each examples.slice(1) as x (x)}
-              <button class="ex-chip" onclick={() => (haptic('select'), (draft = x), input?.focus())}>{x}</button>
-            {/each}
-          </div>
-        {/if}
+        <!-- the last row: describe a custom watch in plain words -->
+        <div class="add sep">
+          <form class="add-row" onsubmit={submit}>
+            <span class="chip add-ic" aria-hidden="true"><Icon name="sparkle" size={17} stroke={2} /></span>
+            <input
+              bind:this={input}
+              bind:value={draft}
+              class="field"
+              placeholder="Describe something to watch for…"
+              aria-label="Describe something to watch for"
+              enterkeyhint="send"
+              autocomplete="off"
+              maxlength="140"
+              disabled={adding}
+              onfocus={() => (focused = true)}
+              onblur={() => (focused = false)}
+            />
+            <Button round variant="filled" icon="arrow-up" label="Start watching" loading={adding} disabled={draft.trim().length < 4} onclick={() => add()} />
+          </form>
+          {#if focused && !draft && examples.length}
+            <div class="ex">
+              {#each examples as x (x)}
+                <button class="ex-chip" onpointerdown={(e) => e.preventDefault()} onclick={() => (haptic('select'), (draft = x), input?.focus())}>{x}</button>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {/if}
-    </ListGroup>
-  {/if}
+    {/if}
+  </ListGroup>
 {/if}
 
 {#if arming}
@@ -443,19 +470,86 @@
   .add {
     position: relative;
     display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4);
+    flex-direction: column;
   }
-  /* inset hairline above the composer, like the rows above it */
-  .add.sep::before {
+  .add-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
+  }
+  /* the composer's glyph: a soft accent chip in the same 30px slot as the rows' glyphs */
+  .add-ic {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  /* inset hairlines that start at the text column, like ListRow's */
+  .add.sep::before,
+  .sk.sep::before {
     content: '';
     position: absolute;
     top: 0;
-    left: var(--sp-4);
+    left: calc(var(--sp-4) + 30px + var(--sp-3));
     right: 0;
     height: 0.5px;
     background: var(--separator);
+  }
+  .sk.sep {
+    position: relative;
+  }
+
+  /* a custom AI watch: same metrics as a ListRow (chip, title + subtitle, chevron) */
+  .rrow {
+    display: flex;
+    align-items: center;
+    min-height: var(--row-h);
+    padding-left: var(--sp-4);
+  }
+  .rmain {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: var(--row-h);
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-left: var(--sp-3);
+    padding: 10px var(--sp-4) 10px 0;
+  }
+  .rmain::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .rtext {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .rtitle {
+    font-size: var(--fs-body);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rsub {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rchev {
+    display: grid;
+    color: var(--label-4);
+    margin-right: -4px;
   }
   .field {
     flex: 1;
@@ -481,8 +575,8 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-2);
-    margin-top: calc(-1 * var(--sp-1));
-    padding: 0 var(--sp-4) var(--sp-3);
+    padding: 0 var(--sp-4) var(--sp-3) calc(var(--sp-4) + 30px + var(--sp-3));
+    animation: ao-fade-in 200ms var(--ease-out) both;
   }
   .ex-chip {
     min-height: 32px;
@@ -548,6 +642,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .pv,
+    .ex,
     .shimmer {
       animation: none;
     }

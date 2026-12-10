@@ -57,7 +57,7 @@
           : { icon: 'phone', label: 'Pause during calls', q: 'Pause media when I start a call' };
     if (!active || !m) return [{ icon: 'play', label: 'Play lo-fi on Spotify', q: 'Play lo-fi on Spotify' }, sound, { icon: 'music', label: 'A playlist for focus', q: 'Make a playlist for deep focus' }];
     return [
-      { icon: 'music', label: `More like “${short(m.title ?? '')}”`, q: `Play more like “${m.title}” by ${m.artist}` },
+      { icon: 'music', label: `More like “${short(m.title ?? '', 20)}”`, q: `Play more like “${m.title}” by ${m.artist}` },
       { icon: 'sparkle', label: 'The story behind it', q: `What's the story behind “${m.title}” by ${m.artist}?` },
       sound,
     ];
@@ -70,6 +70,24 @@
   let status = $state<Record<string, 'run' | 'ok' | 'err'>>({});
   let input = $state<HTMLInputElement>();
   let section = $state<HTMLElement>();
+
+  // one horizontally scrolling chip row (Screen's AI rail): the edge fades only on the side that has more
+  let chipRow = $state<HTMLDivElement>();
+  let chipL = $state(false);
+  let chipR = $state(false);
+  function chipEdges() {
+    if (!chipRow) return;
+    chipL = chipRow.scrollLeft > 4;
+    chipR = chipRow.scrollLeft + chipRow.clientWidth < chipRow.scrollWidth - 4;
+  }
+  $effect(() => {
+    void chips.map((c) => c.label).join();
+    if (!chipRow) return;
+    requestAnimationFrame(chipEdges);
+    const ro = new ResizeObserver(chipEdges);
+    ro.observe(chipRow);
+    return () => ro.disconnect();
+  });
 
   const context = $derived<AskContext>({
     topic: 'media.assist',
@@ -169,7 +187,7 @@
 
 <section class="assist" bind:this={section} aria-labelledby="np-ask-hd">
   <h3 class="hd t-eyebrow" id="np-ask-hd">{active ? 'Ask About This Song' : 'Ask About Your Sound'}</h3>
-  <div class="chips" role="list">
+  <div class="chips" role="list" aria-label="Suggestions" bind:this={chipRow} onscroll={chipEdges} style:--fl={chipL ? '28px' : '0px'} style:--fr={chipR ? '32px' : '0px'}>
     {#each chips as c (c.q)}
       <div role="listitem" class="snap">
         {#if c.state === 'sleep'}
@@ -244,16 +262,27 @@
     font-weight: var(--w-regular);
     letter-spacing: 0.02em;
   }
-  /* chips wrap instead of running off the edge, so no label is ever cut mid-word (labels ≤ 22 chars) */
+  /* one scrolling row (same rail as Screen's AI chips): bleeds into the side margins and fades out
+     at whichever edge still has more */
   .chips {
     display: flex;
-    flex-wrap: wrap;
     gap: var(--sp-2);
-    padding: 0 0 var(--sp-3);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    margin: 0 calc(-1 * var(--margin)) var(--sp-3);
+    padding: 0 var(--margin);
+    scroll-padding-inline: var(--margin);
+    --fl: 0px;
+    --fr: 0px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+  }
+  .chips::-webkit-scrollbar {
+    display: none;
   }
   .snap {
     flex: none;
-    max-width: 100%;
   }
   .chips :global(.chip) {
     display: inline-flex !important;

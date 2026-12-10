@@ -29,6 +29,8 @@ export const BT = {
   inEarSince: T0 - 110 * MIN,
   /** case went on the charger at… */
   caseCharging: T0 - 40 * MIN,
+  /** ear detection (flip from devtools to try Automatic Ear Detection: BT.inEar.left = false; then publish) */
+  inEar: { left: true, right: true },
 };
 
 const podsDev = () => btDevices.find((d) => d.address === PODS);
@@ -54,8 +56,8 @@ export function pods(): Pods {
     case: { percent: caseNow(), charging: caseNow() < 100 },
     min_percent: Math.min(left, right),
     anc: BT.anc,
-    in_ear: { left: true, right: true },
-    in_use: true,
+    in_ear: { ...BT.inEar },
+    in_use: BT.inEar.left || BT.inEar.right,
   };
 }
 

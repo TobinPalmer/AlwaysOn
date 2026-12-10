@@ -2,8 +2,10 @@
   Talk & Listen status: one surface that is always explicit about privacy.
     off / connecting / error → a compact row (state + Listen / Cancel / Retry)
     listening                → waveform of what the PC mic hears, elapsed time, listening volume
+                               (knob + %, shown once "Tap to hear the audio" has unlocked playback)
     talking                  → your own voice level (PushToTalk.history) going to the PC speakers;
-                               a neutral CONNECTING pill until the first audio has reached the PC
+                               a neutral CONNECTING pill (the only connecting text on the page,
+                               beside the disc spinner) until the first audio has reached the PC
                                (ptt.phase), then red TALKING ("chime playing" → "speak now")
   State changes are announced through a persistent polite live region (the card itself re-renders
   and its clock ticks, so it isn't live).
@@ -11,13 +13,13 @@
 <script lang="ts">
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import Slider from '$lib/ui/Slider.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { clock } from '$lib/core/format';
   import type { MicListener } from '../listen.svelte.js';
   import type { PushToTalk } from '../talk.svelte.js';
   import { shortName, deviceDetail } from '../audio';
   import Waveform from './Waveform.svelte';
+  import VolumeSlider from './VolumeSlider.svelte';
   import type { TalkMode } from './types';
 
   interface Props {
@@ -87,21 +89,20 @@
         <Button size="sm" variant="gray" icon="stop" onclick={ontoggle}>Stop</Button>
       {/if}
     </div>
-    <div class="what">
-      {#if pending}
-        <strong>Getting your mic ready…</strong>
-        <span>Nothing is playing on your PC yet — keep holding.</span>
-      {:else if chiming}
-        <strong>Chime playing on your PC</strong>
-        <span>Start speaking after the tick.</span>
-      {:else if mode === 'talking'}
-        <strong>Your voice is playing on your PC</strong>
-        <span>{ptt.locked ? 'Locked on — tap End when you’re done.' : 'Let go of the button to stop.'}</span>
-      {:else}
-        <strong>Hearing {micName}</strong>
-        <span>{micDetail ?? 'Default input device'} · nothing is recorded</span>
-      {/if}
-    </div>
+    {#if !pending}
+      <div class="what">
+        {#if chiming}
+          <strong>Chime playing on your PC</strong>
+          <span>Start speaking after the tick.</span>
+        {:else if mode === 'talking'}
+          <strong>Your voice is playing on your PC</strong>
+          <span>{ptt.locked ? 'Locked on — tap End when you’re done.' : 'Let go of the button to stop.'}</span>
+        {:else}
+          <strong>Hearing {micName}</strong>
+          <span>{micDetail ?? 'Default input device'} · nothing is recorded</span>
+        {/if}
+      </div>
+    {/if}
     <Waveform
       data={mode === 'talking' ? ptt.history : mic.history}
       color={pending ? 'var(--label-4)' : mode === 'talking' ? 'var(--bad)' : 'var(--warn)'}
@@ -109,11 +110,13 @@
       label={mode === 'talking' ? 'Your voice level' : 'Sound level at the PC'}
     />
     {#if mode === 'listening'}
-      <div class="vol">
-        <Slider variant="line" label="Listening volume" icon="volume-mute" iconEnd="volume" value={volume} oninput={onvolume} onchange={onvolume} />
-      </div>
       {#if mic.blocked}
+        <!-- playback is still locked by the browser: the volume would do nothing yet -->
         <button class="unblock" onclick={() => mic.unblock()}><Icon name="volume" size={16} />Tap to hear the audio</button>
+      {:else}
+        <div class="vol">
+          <VolumeSlider label="Listening volume" value={volume} oninput={onvolume} onchange={onvolume} />
+        </div>
       {/if}
     {/if}
   </section>

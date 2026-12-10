@@ -1,4 +1,4 @@
-// What a PC clipboard entry is, for the Screen page's "PC clipboard" list: picks the row icon, the
+// What a PC clipboard entry is (Screen page: the "PC Clipboard" row subtitle; mock source apps): the
 // one-tap action, and whether it's a secret (one-time code / password / key) that is masked until
 // tapped and dropped from the list two minutes after it was copied — like iOS "From Messages" codes.
 

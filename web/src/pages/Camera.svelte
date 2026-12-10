@@ -8,6 +8,7 @@
   AI watch rules.
   Params (deep links / screenshots): ?full=1 immersive · ?event=<id|latest|person|pet|motion>
     · ?sheet=snap|privacy|alerts|rule · ?scrub=<minutes ago> (recorded footage)
+    · ?connecting=1 (holds the live view in its "Turning on the camera…" state, for screenshots)
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -103,7 +104,8 @@
   });
   const vis = usePageVisible({ focus: true });
   let stopped = $state(false);
-  const want = $derived(canCam && vis.value && !stopped);
+  const holdConnecting = untrack(() => params.connecting === '1');
+  const want = $derived(canCam && vis.value && !stopped && !holdConnecting);
 
   $effect(() => {
     if (want) untrack(() => !stream.wanted && stream.open({ device }));
@@ -503,7 +505,7 @@
   const devName = $derived(info?.device ?? devices?.find((d) => d.index === device)?.name ?? 'Camera');
   const quality = $derived(info ? `${info.height}p · ${stream.fps || info.fps} fps` : null);
   const phase = $derived<'live' | 'connecting' | 'error' | 'off' | 'away' | 'offline'>(
-    stopped ? 'off' : !vis.value ? 'away' : live ? 'live' : offline ? 'offline' : stream.status === 'error' ? 'error' : 'connecting',
+    holdConnecting ? 'connecting' : stopped ? 'off' : !vis.value ? 'away' : live ? 'live' : offline ? 'offline' : stream.status === 'error' ? 'error' : 'connecting',
   );
   const awayText = $derived(
     vis.reason === 'blur' ? 'Camera turned off while AlwaysOn isn’t focused' : vis.reason === 'background' ? 'Camera turned off in the background' : 'Camera turned off while you’re away',
@@ -700,6 +702,9 @@
           </Pressable>
         {/if}
       </div>
+      {#if phase === 'connecting'}
+        <p class="tiles-wait" aria-live="polite">Waiting for camera…</p>
+      {/if}
 
       {#if mic.on && mic.blocked}
         <button class="unblock" onclick={() => mic.unblock()}><Icon name="volume" size={16} />Tap to Hear Audio</button>
@@ -733,13 +738,14 @@
             {/each}
           </div>
         {:else}
-          <!-- empty: a dashed, thumbnail-sized tile that takes the first snapshot -->
-          <div class="strip">
-            <Pressable class="thumb blank" label="Take a snapshot" disabled={taking || phase === 'off'} haptic={false} onclick={() => snapshot()}>
-              {#if taking}<Spinner size={18} />{:else}<Icon name="camera" size={22} stroke={1.9} />{/if}
-              <span class="blank-l">Snapshot</span>
-            </Pressable>
-            <p class="blank-s">Snapshots and clips you take stay on this phone.</p>
+          <!-- empty: passive (the Snapshot tile above is the one way to take one) -->
+          <div class="empty">
+            <span class="stack-g" aria-hidden="true">
+              <span class="sg back"></span>
+              <span class="sg mid"></span>
+              <span class="sg front"><Icon name="image" size={18} stroke={1.9} /></span>
+            </span>
+            <p class="empty-t">Snapshots and clips you take stay on this phone</p>
           </div>
         {/if}
       </section>
@@ -1221,9 +1227,20 @@
     background: var(--bad);
     animation: ao-pulse 1.6s ease-in-out infinite;
   }
-  .tiles :global(.tile[aria-disabled='true']),
-  .tiles :global(.tile:disabled) {
-    color: var(--label-4);
+  /* disabled (camera not live yet): the tile keeps its surface; glyph + label at ~40% so they stay legible */
+  .tiles :global(.tile.disabled) {
+    opacity: 1;
+  }
+  .tiles :global(.tile.disabled .tile-ic),
+  .tiles :global(.tile.disabled .tile-l) {
+    opacity: 0.4;
+  }
+  .tiles-wait {
+    margin: calc(-1 * var(--sp-2)) 0 0;
+    text-align: center;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    animation: ao-fade-in 240ms var(--ease-out) both;
   }
   .tile-ic {
     display: grid;
@@ -1376,35 +1393,53 @@
     background: rgb(0 0 0 / 0.5);
     color: #fff;
   }
-  /* empty state: dashed placeholder the size of a thumbnail, plus a hint beside it */
-  .strip :global(.thumb.blank) {
-    display: flex !important;
-    flex-direction: column;
+  /* empty state: a quiet photo-stack glyph + one line; no button (the Snapshot tile does that) */
+  .empty {
+    display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 3px;
-    background: none;
-    box-shadow: none;
-    border: 1.5px dashed var(--separator, var(--hairline));
-    color: var(--accent);
-    animation: none;
+    gap: var(--sp-3);
+    min-height: 72px;
+    padding: 0 var(--sp-1);
   }
-  .strip :global(.thumb.blank.disabled) {
+  .stack-g {
+    position: relative;
+    flex: none;
+    width: 52px;
+    height: 44px;
+  }
+  .sg {
+    position: absolute;
+    left: 6px;
+    top: 6px;
+    width: 40px;
+    height: 30px;
+    border-radius: 7px;
+    background: var(--fill-2);
+  }
+  .sg.back {
+    transform: rotate(-10deg) translate(-3px, -1px);
+    background: var(--fill-3);
+  }
+  .sg.mid {
+    transform: rotate(6deg) translate(3px, -2px);
+    background: var(--fill-2);
+  }
+  .sg.front {
+    display: grid;
+    place-items: center;
+    top: 9px;
+    background: var(--surface);
+    box-shadow:
+      0 0 0 0.5px var(--separator),
+      0 2px 6px rgb(0 0 0 / 0.08);
     color: var(--label-3);
   }
-  .blank-l {
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-  }
-  .blank-s {
-    flex: 1;
-    min-width: 0;
-    align-self: center;
+  .empty-t {
     margin: 0;
-    padding-right: var(--sp-2);
     font-size: var(--fs-footnote);
     line-height: 1.35;
     color: var(--label-3);
+    text-wrap: pretty;
   }
   .t-clip {
     position: absolute;
@@ -1504,6 +1539,7 @@
     .pill.live .dot,
     .veil,
     .confirm,
+    .tiles-wait,
     .t-cap-t,
     .strip :global(.shot-i) {
       animation: none;
