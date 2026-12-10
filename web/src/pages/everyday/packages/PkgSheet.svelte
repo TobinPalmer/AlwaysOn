@@ -12,7 +12,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
-  import { hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, pinReason, type MgrX, type PkgX } from './model';
+  import { cveSummary, hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, pinReason, SEVERITY_LABEL, type MgrX, type PkgX } from './model';
 
   interface Props {
     open: boolean;
@@ -35,6 +35,7 @@
 
   const pending = $derived(!!m && !!u && m.updates.some((x) => x.id === u.id));
   const sec = $derived(!!u && isSecurity(u));
+  const cve = $derived(u ? cveSummary(u) : null);
   const major = $derived(!!u && !!m && isMajor(u, m));
   const restart = $derived(!!u && !!m && needsRestart(m, u));
   const notes = $derived(m && u ? notesUrl(m, u) : null);
@@ -43,11 +44,27 @@
   const single = $derived(!!m && !!u && (m.features.upgrade_selected || m.updates.length === 1) && !u.truncated);
   const size = (b?: number) => (!b ? null : b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
   const aiOk = $derived(!caps.known || caps.has('ai'));
-  // frozen per ask: AiAnswer re-asks whenever its context changes, and `m` is live
+  // frozen per ask: AiAnswer re-asks whenever its context changes, and `m` is live. Security updates send their CVEs
+  // so the answer leads with what's fixed and how severe it is, not "a routine release".
   const ctx = $derived.by(() => {
     void aiNonce;
-    return untrack(() => (m && u ? { topic: 'packages.item', title: u.name, data: { manager: m.name, update: { name: u.name, id: u.id, current: u.current, latest: u.latest, source: u.source, detail: u.detail, notes: notes, pinned: u.explicit || undefined } } } : { topic: 'packages.item' }));
+    return untrack(() =>
+      m && u
+        ? {
+            topic: 'packages.item',
+            title: u.name,
+            data: {
+              manager: m.name,
+              update: { name: u.name, id: u.id, current: u.current, latest: u.latest, source: u.source, detail: u.detail, notes: notes, pinned: u.explicit || undefined, security: isSecurity(u) || undefined, cves: u.cves?.length ? u.cves : undefined, regression: u.regression },
+              instructions: isSecurity(u) ? 'This is a security update. Open with the number of CVEs it fixes and the worst severity (say if any are exploited), list the CVE IDs with severity, then whether it is safe to install.' : undefined,
+            },
+          }
+        : { topic: 'packages.item' },
+    );
   });
+  const aiQuestion = $derived(
+    !u ? '' : sec ? `Which security vulnerabilities does ${u.name} ${u.latest} fix, how severe are they, and is it safe to update from ${u.current}?` : `What changed in ${u.name} ${u.latest}, and is it safe to update from ${u.current}?`,
+  );
   // pinned apps: "Update anyway" arms an in-place confirm first (resets after a few seconds / on close)
   let pinArm = $state(false);
   let armTimer: ReturnType<typeof setTimeout> | undefined;
@@ -79,12 +96,12 @@
       <AppIcon manager={m.id} id={u.id} name={u.name} size={64} glyph={wu ? (sec ? 'shield' : 'download') : undefined} tone={wu ? (sec ? 'bad' : 'accent') : undefined} done={!pending} />
       <div class="phv num" class:long={Math.max(u.current.length, u.latest.length) > 10}>
         <span class="phc"><small>Installed</small><span title={u.current}>{u.current}</span></span>
-        <span class="pha" aria-hidden="true"><Icon name="chevron-right" size={16} stroke={2.4} /></span>
+        <span class="pha" aria-hidden="true">→</span>
         <span class="phc new"><small>{pending ? 'Available' : 'Installed now'}</small><span title={u.latest}>{u.latest}</span></span>
       </div>
     </div>
 
-    {#if pending && (u.firmware || sec || major || restart || u.stops_miner || pinned)}
+    {#if pending && (u.firmware || sec || major || restart || u.stops_miner || pinned || u.regression)}
       <div class="flags">
         {#if pinned}
           <div class="flag pin">
@@ -96,7 +113,17 @@
           <p class="flag bad"><Icon name="warning" size={16} stroke={2} />Firmware never installs with Update All. Keep the PC plugged in and don’t interrupt it; it restarts on its own.</p>
         {/if}
         {#if sec}
-          <p class="flag bad"><Icon name="shield" size={16} stroke={2} />Includes security fixes. Install it soon.</p>
+          <p class="flag bad">
+            <Icon name="shield" size={16} stroke={2} />
+            {#if cve}
+              <span>Fixes {cve.count} {cve.count === 1 ? 'vulnerability' : 'vulnerabilities'}, worst {SEVERITY_LABEL[cve.worst]}{cve.exploited ? ', one exploited in the wild' : ''}. Install it soon.</span>
+            {:else}
+              Includes security fixes. Install it soon.
+            {/if}
+          </p>
+        {/if}
+        {#if u.regression}
+          <p class="flag warn"><Icon name="warning" size={16} stroke={2} /><span>Known regression: {u.regression}.</span></p>
         {/if}
         {#if major}
           <p class="flag warn"><Icon name="warning" size={16} stroke={2} />Major version ({majorLabel(u)}). It may change how things work.</p>
@@ -126,7 +153,7 @@
 
     {#if aiNonce}
       <div class="ai">
-        <AiAnswer context={ctx} question="What changed in {u.name} {u.latest}, and is it safe to update from {u.current}?" title="What’s changed" nonce={aiNonce} onclose={() => (aiNonce = 0)} />
+        <AiAnswer context={ctx} question={aiQuestion} title={sec ? 'What it fixes' : 'What’s changed'} nonce={aiNonce} onclose={() => (aiNonce = 0)} />
       </div>
     {/if}
 
@@ -152,7 +179,7 @@
         <Button full size="lg" icon="download" loading={busyAll} onclick={onupdateall}>{wu ? 'Install all Windows updates' : `Update everything in ${m.name}`}</Button>
       {/if}
       {#if pending && !aiNonce && aiOk}
-        <Button full variant="tinted" icon="sparkle" onclick={() => (aiNonce = Date.now())}>What changed? Is it safe?</Button>
+        <Button full variant="tinted" icon="sparkle" onclick={() => (aiNonce = Date.now())}>{sec ? 'What does it fix? Is it safe?' : 'What changed? Is it safe?'}</Button>
       {/if}
     </div>
 
@@ -207,8 +234,10 @@
     font-weight: var(--w-semibold);
   }
   .pha {
-    color: var(--label-4);
+    color: var(--label-3);
     margin-top: 14px;
+    font-size: var(--fs-headline);
+    line-height: 1;
   }
   .flags {
     display: flex;

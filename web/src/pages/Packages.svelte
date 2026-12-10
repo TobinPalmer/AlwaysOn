@@ -32,7 +32,7 @@
   import TonightSheet from './everyday/packages/TonightSheet.svelte';
   import RestartBanner from './everyday/packages/RestartBanner.svelte';
   import RunningCard from './everyday/packages/RunningCard.svelte';
-  import { approx, buildPlan, clock, hourLabel, impactOf, isSecurity, KIND_LABEL, needsRestart, notesUrl, requestsFor, SCOPE_LABEL, secondsUntil, sizeLabel, verDiff, type Ignored, type Maintenance, type MgrX, type PkgX, type PlanItem, type TopicX } from './everyday/packages/model';
+  import { approx, bucketsOf, clock, hourLabel, impactOf, isLastNight, isSecurity, KIND_LABEL, lastRunLine, needsRestart, notesUrl, overnightItems, overnightParts, requestsFor, SCOPE_LABEL, secondsUntil, sizeLabel, verDiff, type Ignored, type Maintenance, type MgrX, type PkgX, type PlanItem, type TopicX } from './everyday/packages/model';
 
   let { params }: PageProps = $props();
 
@@ -59,14 +59,26 @@
   const allQueued = $derived(managers.filter((m) => m.updates.length && m.id !== 'winupdate'));
   const allCount = $derived(allQueued.reduce((n, m) => n + m.updates.filter((u) => !u.explicit).length, 0));
   const winUpd = $derived(managers.find((m) => m.id === 'winupdate' && m.updates.length));
-  const plan = $derived(buildPlan(managers));
+  // one bucket split feeds every count on the page: hero breakdown, Update All, "Only the safe ones", the overnight row
+  const bk = $derived(bucketsOf(managers));
+  const plan = $derived(bk.plan);
   const nameOf = (id: string) => d?.managers.find((m) => m.id === id)?.name ?? id;
   const sideLabel = (m: MgrX) => (m.side === 'linux' ? (winHost ? 'WSL' : 'Linux') : null);
-  const hasPinned = $derived(allQueued.some((m) => m.updates.some((u) => u.explicit)));
-  // iOS-style group footer under the hero: what Update All leaves out, in full sentences
-  const heroNote = $derived(
-    [winUpd ? 'Windows Update installs on its own, from its section below.' : '', hasPinned ? 'Pinned apps are skipped. Update them one by one when it suits you.' : ''].filter(Boolean).join(' '),
+  /** "19 safe · 3 best tonight · 6 held back" (adds up to the badge) */
+  const bucketParts = $derived(
+    [
+      { n: bk.safe.length, label: 'safe', tone: 'good' },
+      { n: bk.tonight.length, label: 'best tonight', tone: 'cool' },
+      { n: bk.held.length, label: 'held back', tone: 'warn' },
+    ].filter((p) => p.n),
   );
+  // iOS-style group footer under the hero: why Update All's number is smaller than the badge, in full sentences
+  const heroNote = $derived.by(() => {
+    if (allCount >= total) return '';
+    const left = [winUpd ? `Windows Update (${bk.winupdate}) installs from its own section below` : '', bk.pinned ? `pinned apps (${bk.pinned}) wait until you update them yourself` : ''].filter(Boolean);
+    const tail = left.length ? `: ${left.join('; ')}.` : '.';
+    return `Update All installs ${allCount} of the ${total}${tail.replace(/^: ./, (s) => s.toUpperCase())}`;
+  });
   // what Update All means for the PC, shown before the hold completes
   const allItems = $derived(allQueued.flatMap((m) => m.updates.filter((u) => !u.explicit).map((u) => ({ m, u }))));
   const impact = $derived(impactOf(allItems));
@@ -388,6 +400,39 @@
   let aiFallback = $state<PlanItem[]>([]);
   let aiOff = $state<Record<string, boolean>>({});
   let aiRun = $state<'idle' | 'busy' | 'started'>('idle');
+  /** apps the finished answer names, in reading order: tap one to open its sheet */
+  let aiNamed = $state<PlanItem[]>([]);
+  const VENDOR = /^(Microsoft|Google|Mozilla|ASUS|NVIDIA|Valve|Logitech|Adobe|Python Software Foundation)\s+/i;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  function aliasesOf(u: PkgX): string[] {
+    const out = new Set([u.name]);
+    const short = u.name
+      .replace(VENDOR, '')
+      .replace(/\s*\(.*?\)\s*$/, '')
+      .replace(/\s+(LTS|for Windows.*)$/i, '')
+      .trim();
+    if (short.length >= 3) out.add(short);
+    if (u.id.length >= 4 && !/^[A-Z0-9]{10,}$/.test(u.id)) out.add(u.id);
+    return [...out];
+  }
+  function namedIn(text: string): PlanItem[] {
+    const hits: { it: PlanItem; at: number }[] = [];
+    for (const m of managers)
+      for (const u of m.updates) {
+        let at = -1;
+        for (const a of aliasesOf(u)) {
+          const i = text.search(new RegExp(`(^|[^\\w.-])${esc(a)}(?![\\w-])`, 'i'));
+          if (i >= 0 && (at < 0 || i < at)) at = i;
+        }
+        if (at >= 0) hits.push({ it: { m, u }, at });
+      }
+    return hits
+      .sort((a, b) => a.at - b.at)
+      .map((h) => h.it)
+      .slice(0, 6);
+  }
+  /** short chip label: "VS Code", "Chrome", "Node.js" */
+  const chipName = (u: PkgX) => (u.name.replace(VENDOR, '').replace(/\s*\(.*?\)\s*$/, '').replace(/\s+(LTS|for Windows.*)$/i, '').replace(/^Visual Studio Code$/, 'VS Code').trim() || u.name);
   function pickAi(p: { label: string; question: string }) {
     const safe = new Set(plan.run.map((i) => i.m.id + '\n' + i.u.id));
     aiMode = p.label === 'Security fixes' ? 'security' : 'whatsnew';
@@ -406,6 +451,7 @@
     aiFallback = (aiMode === 'security' ? plan.run.filter((i) => isSecurity(i.u)) : plan.run).slice(0, 3);
     aiOff = {};
     aiRun = 'idle';
+    aiNamed = [];
     aiQ = p;
     aiNonce = Date.now();
   }
@@ -459,38 +505,30 @@
       ? 'Installs through Windows Update. Some updates need a restart.'
       : [m.blurb, !m.features.upgrade_selected && m.updates.length > 1 ? `${m.name} updates everything at once.` : null].filter(Boolean).join('. ') || undefined);
   const maint = $derived(d?.maintenance ?? null);
-  /** "Off · Safe only · 21 updates after 3 AM" + what it does to mining, on a second line */
+  /** what tonight's window installs for the chosen scope: the same buckets as the hero, so "Safe only" reads 19 safe + 3 best tonight */
+  const nightN = $derived(maint ? overnightItems(bk, maint.scope, maint.policy).length : 0);
+  // last night's window (within ~a day): shown in the overnight row, linked to its log
+  const lastNight = $derived(maint?.last_run && isLastNight(maint.last_run, now) ? maint.last_run : null);
+  /** "3:00 AM · Safe only · 22 updates" / "19 safe + 3 best tonight" / mining / "Last night: 12 installed, 1 failed · Discord" */
   const nightSub = $derived.by(() => {
     if (!maint) return '';
-    const what = `${SCOPE_LABEL[maint.scope] ?? 'Safe only'}${maint.count != null ? ` · ${maint.count} ${maint.count === 1 ? 'update' : 'updates'}` : ''}`;
-    const when = maint.enabled && maint.next_ms ? `${clock(maint.next_ms)} · ${what}` : `Off · ${what} after ${hourLabel(maint.at)}`;
-    const mine = !hasMiner ? '' : maint.skip_mining ? 'Waits until mining stops' : maint.pause_miner ? `Pauses mining for ~${Math.max(1, maint.pause_min ?? 10)} min, then resumes` : 'Mining keeps running';
-    return mine ? `${when}\n${mine}` : when;
+    const scope = SCOPE_LABEL[maint.scope] ?? 'Safe only';
+    const count = `${nightN} ${nightN === 1 ? 'update' : 'updates'}`;
+    const when = maint.enabled && maint.next_ms ? `${clock(maint.next_ms)} · ${scope} · ${count}` : `Off · ${scope} · ${count} after ${hourLabel(maint.at)}`;
+    const parts = nightN ? overnightParts(bk, maint.scope, maint.policy) : '';
+    const mine = !hasMiner ? '' : maint.skip_mining ? 'Waits until mining stops' : maint.pause_miner ? `Pauses mining ~${Math.max(1, maint.pause_min ?? 10)} min, then resumes` : 'Mining keeps running';
+    return [when, parts, mine, lastNight ? `Last night: ${lastRunLine(lastNight)}` : ''].filter(Boolean).join('\n');
   });
-  // last night's window finished recently: a "Morning summary" row (and the in-app copy of its notification)
-  const morning = $derived(maint?.last_run?.job && now - maint.last_run.ts < 18 * 3_600_000 ? maint.last_run : null);
-  let toldRun = false;
-  $effect(() => {
-    const r = morning;
-    if (!r || toldRun) return;
-    toldRun = true;
-    untrack(() => {
-      try {
-        const key = 'ao.packages.seen_run';
-        if (localStorage.getItem(key) === String(r.ts)) return;
-        localStorage.setItem(key, String(r.ts));
-      } catch {
-        /* private mode: show it anyway */
-      }
-      toast.show(r.ok ? 'Overnight updates finished' : 'Overnight updates need a look', {
-        kind: r.ok ? 'success' : 'warning',
-        icon: 'moon',
-        detail: r.summary,
-        duration: 9000,
-        action: { label: 'View', run: () => openLog(r.job!) },
-      });
-    });
-  });
+  const lastFailed = $derived(lastNight?.failed?.length ?? (lastNight && !lastNight.ok ? 1 : 0));
+  /** the group header's Update / Update All: only when it does more than the row's own button (2+ installable,
+   *  or the manager can only update everything at once). NVIDIA App (1 update) and Armoury Crate (1 + BIOS on Details) hide it. */
+  function headerAll(m: MgrX) {
+    const n = m.updates.filter((u) => !u.firmware && !u.explicit).length;
+    if (n > 1) return true;
+    if (!n) return false;
+    const rowCanInstall = (m.features.upgrade_selected || m.updates.length === 1) && !m.updates.some((u) => u.truncated && !u.explicit);
+    return !rowCanInstall;
+  }
   const menuFor = (m: MgrX, u: PkgX) => {
     const notes = notesUrl(m, u);
     const canSingle = (m.features.upgrade_selected || m.updates.length === 1) && !u.truncated && !u.firmware;
@@ -512,6 +550,20 @@
 
 <!-- the answer's picks as a confirm card (VPN-fix-plan style): untick any, then one tap installs them -->
 {#snippet aiFooter()}
+  {#if aiNamed.length}
+    <div class="named">
+      <p class="nmh">In this answer</p>
+      <div class="nml" role="group" aria-label="Apps mentioned">
+        {#each aiNamed as it (pickKey(it))}
+          <Pressable class="nmc" haptic="tick" label="Open {it.u.name}" onclick={() => openPkg(it.m, it.u)}>
+            <AppIcon manager={it.m.id} id={it.u.id} name={it.u.name} size={22} glyph={it.m.id === 'winupdate' ? (isSecurity(it.u) ? 'shield' : 'download') : undefined} tone={it.m.id === 'winupdate' ? (isSecurity(it.u) ? 'bad' : 'accent') : undefined} />
+            <span class="nmn">{chipName(it.u)}</span>
+            <span class="nmx" aria-hidden="true"><Icon name="chevron-right" size={13} stroke={2.4} /></span>
+          </Pressable>
+        {/each}
+      </div>
+    </div>
+  {/if}
   {#if aiShown.length}
     <div class="picks">
       <p class="pkh">
@@ -627,14 +679,18 @@
           <span class="badge num">{total}</span>
           <div class="htxt">
             <h2>{total === 1 ? 'Update available' : 'Updates available'}</h2>
-            <p>Across {withUpd} {withUpd === 1 ? 'source' : 'sources'}{d.checking ? ' · checking…' : ''}</p>
+            {#if bucketParts.length > 1}
+              <p class="bk">
+                {#each bucketParts as p, i (p.label)}{#if i}<span class="bdot" aria-hidden="true"> · </span>{/if}<span class="bp tone-{p.tone}"><b class="num">{p.n}</b> {p.label}</span>{/each}
+              </p>
+            {/if}
+            <p class="src">Across {withUpd} {withUpd === 1 ? 'source' : 'sources'}{allCount && impact.bytes ? ` · ${sizeLabel(impact.bytes)}` : ''}{d.checking ? ' · checking…' : ''}</p>
           </div>
         </div>
-        {#if allCount && !d.upgrade_all_running && (restartN || (hasMiner && impact.pauseS) || impact.bytes)}
+        {#if allCount && !d.upgrade_all_running && (restartN || (hasMiner && impact.pauseS))}
           <ul class="impact" aria-label="What Update All does">
             {#if restartN}<li class="warn"><Icon name="restart" size={13} stroke={2.4} />{restartN} {restartN === 1 ? 'needs' : 'need'} a restart</li>{/if}
             {#if hasMiner && impact.pauseS}<li><Icon name="pause" size={13} stroke={2.6} />Mining pauses {approx(impact.pauseS)}</li>{/if}
-            {#if impact.bytes}<li><Icon name="download" size={13} stroke={2.4} />{sizeLabel(impact.bytes)}</li>{/if}
           </ul>
         {/if}
         <div class="hbtns">
@@ -676,14 +732,14 @@
     {#if maint}
       <ListGroup class="night-g">
         <ListRow title="Overnight updates" subtitle={nightSub} icon="moon" iconTint="cool" value={maint.enabled ? 'On' : undefined} chevron onclick={() => (tonightOpen = true)} />
-        {#if morning}
+        {#if lastNight?.job}
           <ListRow
-            title={morning.ok ? 'Morning summary' : 'Last night needs a look'}
-            subtitle="{morning.summary} · {ago(morning.ts, now)}"
-            icon={morning.ok ? 'check-circle' : 'warning'}
-            iconTint={morning.ok ? 'good' : 'warn'}
+            title="Last night’s log"
+            icon={lastFailed ? 'warning' : 'check-circle'}
+            iconTint={lastFailed ? 'warn' : 'good'}
+            value={lastFailed ? `${lastFailed} failed` : 'All installed'}
             chevron
-            onclick={() => openLog(morning.job!)}
+            onclick={() => openLog(lastNight.job!)}
           />
         {/if}
       </ListGroup>
@@ -692,7 +748,7 @@
     {#if total}
       <div class="chips"><AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pickAi} /></div>
       {#if aiQ}
-        <div class="ai"><AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} onactions={takeActions} footer={aiFooter} /></div>
+        <div class="ai"><AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} onactions={takeActions} ontext={(t) => (aiNamed = namedIn(t))} footer={aiFooter} /></div>
       {/if}
     {/if}
 
@@ -709,7 +765,7 @@
             <span class="gsp"></span>
             {#if mBusy}
               <Button variant="plain" size="sm" onclick={() => openLog(m.busy_job!)}>Progress</Button>
-            {:else if m.updates.length > 1 || (m.updates.length === 1 && !m.updates[0].firmware && !m.updates[0].explicit)}
+            {:else if headerAll(m)}
               <Button variant="plain" size="sm" loading={busy[m.id + '*']} onclick={() => upgrade(m)}>
                 {m.id === 'winupdate' ? 'Install' : 'Update'}{m.updates.length > 1 ? ' All' : ''}
               </Button>
@@ -809,12 +865,13 @@
   maintenance={maint}
   running={runningJobs.length > 0}
   onrun={runPlan}
+  oninstall={(it) => upgrade(it.m, [it.u.id])}
   onopen={(it) => ((planOpen = false), openPkg(it.m, it.u))}
   ontonight={() => ((planOpen = false), (tonightOpen = true))}
 />
 
 {#if maint}
-  <TonightSheet bind:open={tonightOpen} mt={maint} {hasMiner} {now} onsave={saveMaint} onlog={openLog} />
+  <TonightSheet bind:open={tonightOpen} mt={maint} {hasMiner} {now} count={nightN} parts={nightN ? overnightParts(bk, maint.scope, maint.policy) : ''} onsave={saveMaint} onlog={openLog} />
 {/if}
 
 <JobLog bind:open={logOpen} job={logJob} {nameOf} />
@@ -879,13 +936,46 @@
     text-wrap: pretty;
   }
   /* Update All roll-up: restarts, mining pause, download size */
+  .htxt .bk {
+    margin-top: 1px;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .bk b {
+    font-weight: var(--w-bold);
+  }
+  .bp.tone-good b {
+    color: var(--good);
+  }
+  .bp.tone-cool b {
+    color: var(--cool, var(--accent));
+  }
+  .bp.tone-warn b {
+    color: color-mix(in oklch, var(--warn) 82%, var(--label));
+  }
+  .bdot {
+    color: var(--label-3);
+  }
+  .htxt .src {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  /* Update All roll-up: one line that scrolls sideways rather than wrapping a lone chip */
   .impact {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
-    margin: 14px 0 0;
-    padding: 0;
+    margin: 14px calc(-1 * var(--card-pad)) 0;
+    padding: 0 var(--card-pad);
     list-style: none;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .impact::-webkit-scrollbar {
+    display: none;
+  }
+  .impact li {
+    flex: none;
   }
   .impact li {
     display: inline-flex;
@@ -910,6 +1000,48 @@
   :global(.night-g .sub) {
     white-space: pre-line;
     line-height: 1.35;
+  }
+
+  /* apps the answer names: tap to open */
+  .named {
+    margin-top: 12px;
+  }
+  .nmh {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+    margin-bottom: 6px;
+  }
+  .nml {
+    display: flex;
+    gap: 6px;
+    margin: 0 calc(-1 * var(--card-pad));
+    padding: 0 var(--card-pad) 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .nml::-webkit-scrollbar {
+    display: none;
+  }
+  .nml :global(.nmc) {
+    flex: none;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 7px;
+    min-height: 44px;
+    padding: 0 10px 0 8px;
+    border-radius: 22px;
+    background: var(--fill);
+  }
+  .nmn {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    white-space: nowrap;
+  }
+  .nmx {
+    display: grid;
+    color: var(--label-3);
   }
 
   /* AI picks */

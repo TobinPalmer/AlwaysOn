@@ -38,7 +38,8 @@
   import ProtectCheck from './everyday/vpn/ProtectCheck.svelte';
   import Rules from './everyday/vpn/Rules.svelte';
   import Guard from './everyday/vpn/Guard.svelte';
-  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, currentHost, routeOf, riskOf, type FixOption, type GuardAsk, type GuardKind, type LeakTest, type Revertable, type RevertTicket, type Risk, type TsPeer, type Vpn } from './everyday/vpn';
+  import SplitTunnelSheet from './everyday/vpn/SplitTunnel.svelte';
+  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, currentHost, routeOf, riskOf, type FixOption, type GuardAsk, type GuardKind, type LeakTest, type Revertable, type RevertTicket, type Risk, type SplitTunnel, type TsPeer, type Vpn } from './everyday/vpn';
 
   let { params }: PageProps = $props();
 
@@ -371,11 +372,31 @@
     }
   }
 
+  // ---------------------------------------------------------------- split tunnelling
+  // gap: GET/PUT /vpn/split-tunnel — the row stays hidden until the agent answers
+  let split = $state<SplitTunnel | null>(null);
+  let splitOpen = $state(false);
+  async function loadSplit() {
+    try {
+      split = await api.get<SplitTunnel>('/vpn/split-tunnel', { timeoutMs: 10000 });
+    } catch {
+      split = null;
+    }
+  }
+  const splitValue = $derived.by(() => {
+    if (!split) return '';
+    const n = split.apps.filter((a) => a.enabled).length;
+    const apps = `${n} app${n === 1 ? '' : 's'}`;
+    if (split.mode === 'include') return n ? `Only ${apps}` : 'No apps';
+    return n ? `${apps} bypass` : 'Off';
+  });
+
   // ---------------------------------------------------------------- live counter + throughput
   let now = $state(Date.now());
   $effect(() => {
-    if (!v?.since_ms || !heroOn) return;
-    const t = setInterval(() => (now = Date.now()), 1000);
+    // a 1 s tick for the connection timer, otherwise just enough to keep “Updated …” honest
+    const fast = !!v?.since_ms && heroOn;
+    const t = setInterval(() => (now = Date.now()), fast ? 1000 : 30000);
     return () => clearInterval(t);
   });
 
@@ -485,18 +506,27 @@
           toast.success(`${p.name} replied in ${r.latency_ms} ms · ${r.path === 'direct' ? 'direct' : `relayed via ${(r.relay ?? 'DERP').toUpperCase()}`}`);
         }
       }
+      delete pingErr[p.id];
     } catch (e) {
+      pingErr[p.id] = true;
       if (loud) toast.error(e);
     } finally {
       delete pinging[p.id];
     }
   }
+  let pingErr = $state<Record<string, boolean>>({});
   let pingedAll = false;
-  function pingAll() {
-    if (pingedAll || !ts || !tsOn) return;
+  /** ping every online device once on open (cached ones are skipped), then refresh them all every 30 s */
+  function pingAll(again = false) {
+    if (!ts || !tsOn || (pingedAll && !again)) return;
     pingedAll = true;
-    for (const p of ts.peers) if (p.online && !pingCache[p.id]) ping(p);
+    for (const p of ts.peers) if (p.online && !pinging[p.id] && (again || !pingCache[p.id])) ping(p);
   }
+  $effect(() => {
+    if (!tsOn) return;
+    const t = setInterval(() => document.visibilityState === 'visible' && untrack(() => pingAll(true)), 30000);
+    return () => clearInterval(t);
+  });
 
   async function wake(p: TsPeer) {
     const lan = lanAddr(p.addrs);
@@ -526,17 +556,19 @@
 
   function peerMenu(p: TsPeer): MenuItem[] {
     const os = p.os.toLowerCase();
-    const items: MenuItem[] = [
-      { label: 'Copy IP Address', icon: 'copy', run: () => copyText(p.ip, `${p.name}’s address`) },
-      { label: 'Copy MagicDNS Name', icon: 'link', run: () => copyText(p.dns, p.dns) },
-      { label: 'Ping', icon: 'activity', disabled: !p.online, run: () => ping(p, true) },
-    ];
+    const items: MenuItem[] = [];
+    // devices that advertise an exit node lead with it — it's the one thing you'd long-press them for
     if (p.exit_node_option)
       items.push(
         p.is_exit_node || ts?.exit_node_id === p.id
           ? { label: 'Stop Using as Exit Node', icon: 'arrow-up-circle', run: () => setExit(null) }
           : { label: 'Use as Exit Node', icon: 'arrow-up-circle', disabled: !p.online, run: () => setExit(p.id) },
       );
+    items.push(
+      { label: 'Copy IP Address', icon: 'copy', run: () => copyText(p.ip, `${p.name}’s address`) },
+      { label: 'Copy MagicDNS Name', icon: 'link', run: () => copyText(p.dns, p.dns) },
+      { label: 'Ping', icon: 'activity', disabled: !p.online, run: () => ping(p, true) },
+    );
     if (os === 'linux' || os === 'macos') items.push({ label: 'SSH', icon: 'terminal', disabled: !p.online, run: () => go(`ssh://${p.dns}`, `SSH to ${p.name}`) });
     if (os === 'windows') items.push({ label: 'Remote Desktop', icon: 'screen', disabled: !p.online, run: () => go(`rdp://full%20address=s:${p.dns}:3389`, `Remote Desktop to ${p.name}`) });
     if (os === 'macos') items.push({ label: 'Screen Sharing', icon: 'screen', disabled: !p.online, run: () => go(`vnc://${p.dns}`, `Screen Sharing to ${p.name}`) });
@@ -555,21 +587,25 @@
   };
   const latTone = (p: TsPeer, ms: number) => (relayed(p) || ms > 80 ? 'warn' : 'good');
   const peerLine = (p: TsPeer) =>
-    p.online ? `${p.ip} · ${relayed(p) ? `Relayed via ${relayName(p)}` : 'Direct'}` : `Offline · last seen ${ago(p.last_seen_ms, now)}`;
+    p.online ? `${p.ip} · ${relayed(p) ? `Relayed via ${relayName(p)}` : 'Direct'}` : `Last seen ${ago(p.last_seen_ms, now)}`;
+  const isExit = (p: TsPeer) => p.is_exit_node || ts?.exit_node_id === p.id;
 
   let menus = $state<Record<string, ReturnType<typeof ContextMenu> | undefined>>({});
 
   // ---------------------------------------------------------------- AI
-  type Prompt = { label: string; question: string };
-  const PROTECT = 'Am I Protected?';
-  const FASTEST = 'Fastest Server for Me?';
+  type Prompt = { id: 'protect' | 'explain' | 'fastest' | 'tailscale'; label: string; question: string };
+  /** not connected: the check chip connects first (through the guard), then runs the checks */
+  const connectFirst = $derived(!!heroName && !connected);
   const PROMPTS = $derived<Prompt[]>([
-    { label: PROTECT, question: 'Run a leak test.' },
-    { label: 'Explain My Connection', question: 'Explain my current VPN connection: where my traffic exits, the protocol, and anything I should change.' },
-    ...(ip?.installed ? [{ label: FASTEST, question: 'Which IPVanish server location is fastest for me, and when should I pick a far-away one?' }] : []),
-    ...(ts?.installed ? [{ label: 'What’s Tailscale Doing?', question: 'Explain what Tailscale is doing on this PC, which devices I can reach, and whether an exit node is in use.' }] : []),
+    { id: 'protect', label: connectFirst ? 'Connect & check' : 'Am I safe?', question: 'Run a leak test.' },
+    { id: 'explain', label: 'Explain connection', question: 'Explain my current VPN connection: where my traffic exits, the protocol, and anything I should change.' },
+    ...(ip?.installed ? [{ id: 'fastest' as const, label: 'Fastest server', question: 'Which IPVanish server location is fastest for me, and when should I pick a far-away one?' }] : []),
+    ...(ts?.installed ? [{ id: 'tailscale' as const, label: 'Tailscale status', question: 'Explain what Tailscale is doing on this PC, which devices I can reach, and whether an exit node is in use.' }] : []),
   ]);
   let aiQ = $state<Prompt | null>(null);
+  /** Connect & check: 'connecting' while the hold/connect call runs, 'wait' until the live topic shows the tunnel up */
+  let checkAfter = $state<'connecting' | 'wait' | null>(null);
+  const aiActive = $derived(checkAfter ? (PROMPTS[0]?.label ?? null) : aiQ ? (PROMPTS.find((p) => p.id === aiQ!.id)?.label ?? aiQ.label) : null);
   let aiNonce = $state(0);
   const aiContext = $derived({
     topic: 'vpn',
@@ -593,10 +629,32 @@
         : null,
     },
   });
-  function pick(p: Prompt) {
+  function runCheck() {
+    aiQ = PROMPTS[0];
+    aiNonce = Date.now();
+  }
+  async function pick(p: Prompt) {
+    if (p.id === 'protect' && connectFirst && heroName) {
+      if (pending || checkAfter) return;
+      aiQ = null;
+      checkAfter = 'connecting';
+      const ok = await conn(heroName, true);
+      checkAfter = ok ? 'wait' : null;
+      return;
+    }
+    checkAfter = null;
     aiQ = p;
     aiNonce = Date.now();
   }
+  // once the tunnel is really up, check IP / DNS / WebRTC / IPv6 / kill switch; give up if it never came up
+  $effect(() => {
+    if (checkAfter !== 'wait' || pending) return;
+    const up = heroOn;
+    untrack(() => {
+      checkAfter = null;
+      if (up) runCheck();
+    });
+  });
 
   // Am I Protected? — fixes offered for what actually failed, applied in a safe order (protect first, then connect)
   function fixPlan(r: LeakTest): FixOption[] {
@@ -654,7 +712,8 @@
       if (params.sheet === 'location' && ip?.installed) locOpen = true;
       else if (params.sheet === 'protocol' && ip?.installed) protoOpen = true;
       else if (params.sheet === 'exit') exitOpen = true;
-      if (params.check) pick(PROMPTS[0]);
+      if (params.check) runCheck();
+      if (params.sheet === 'split') splitOpen = true;
     });
   });
   $effect(() => {
@@ -679,6 +738,7 @@
       pingAll();
     }
     if (!ipCache || Date.now() - ipCache.fetched_ms > 60000) refreshIp();
+    loadSplit();
     return () => {
       clearTimeout(pubTimer);
       clearTimeout(pendingTimer);
@@ -686,7 +746,7 @@
   });
 </script>
 
-<Page title="VPN" onrefresh={enabled ? refresh : undefined}>
+<Page title="VPN" subtitle={enabled && v ? (live.stale ? 'Offline · showing the last known status' : `Updated ${ago(v.updated_ms, now)}`) : undefined} onrefresh={enabled ? refresh : undefined}>
   {#if !enabled}
     <div class="empty">
       <EmptyState icon="shield" title="No VPN on This PC" body="Install IPVanish or add a VPN connection in Windows Settings, and it’ll show up here.">
@@ -805,8 +865,8 @@
       {/if}
     </section>
 
-    <AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pick} />
-    {#if aiQ?.label === PROTECT}
+    <AiChips wrap prompts={PROMPTS} active={aiActive} onpick={(p) => pick(p as Prompt)} />
+    {#if aiQ?.id === 'protect'}
       <div class="ai">
         <ProtectCheck nonce={aiNonce} plan={fixPlan} facts={fixFacts} onfix={fix} onclose={() => (aiQ = null)} />
       </div>
@@ -814,7 +874,7 @@
       <div class="ai">
         <AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)}>
           {#snippet footer()}
-            {#if aiQ?.label === FASTEST}
+            {#if aiQ?.id === 'fastest'}
               <div class="aif"><Button size="sm" variant="tinted" icon="location" onclick={() => (locOpen = true)}>Choose Location</Button></div>
             {/if}
           {/snippet}
@@ -845,6 +905,9 @@
             {/snippet}
           </ListRow>
         {/if}
+        {#if split}
+          <ListRow title="Split Tunnelling" value={splitValue} icon="apps" iconTint={split.apps.some((a) => a.enabled) ? 'accent' : 'neutral'} chevron onclick={() => (splitOpen = true)} />
+        {/if}
         <ListRow title="Open IPVanish on PC" icon="external" iconTint="neutral" chevron={false} onclick={() => openApp()} />
       </ListGroup>
     {/if}
@@ -853,7 +916,7 @@
 
     <!-- ============================================================ other connections -->
     {#if others.length}
-      <ListGroup header="Other Connections" footer={live.stale ? 'Offline — showing the last known status.' : `Updated ${ago(v.updated_ms, now)}`}>
+      <ListGroup header="Other Connections">
         {#each others as p (p.name)}
           {@const on = p.status === 'Connected'}
           {@const busy = pending?.name === p.name}
@@ -901,29 +964,40 @@
       </ListGroup>
 
       {#if tsOn && peers.length}
-        <ListGroup header={`Devices · ${onlineCount} online`} footer="Tap a device to copy, ping, connect or wake it.">
+        <ListGroup header={`Devices · ${onlineCount} online`} footer={`Tap a device to use it as an exit node, copy its address, ping, connect or wake it.`}>
           {#each peers as p (p.id)}
             {@const ms = latency(p)}
+            {@const pg = pings[p.id]}
             <div class="peer" data-peer={p.id}>
               <ContextMenu bind:this={menus[p.id]} title={`${p.name} · ${p.dns}`} items={peerMenu(p)}>
-                <Pressable class="pmain" feedback="highlight" haptic="tick" onclick={() => menus[p.id]?.show()} label={`${p.name}, ${p.online ? 'online' : 'offline'}. Actions`}>
-                  <span class="pic" class:on={p.online} aria-hidden="true">
-                    <Icon name={osIcon(p.os)} size={18} stroke={1.8} />
+                <Pressable
+                  class="pmain"
+                  feedback="highlight"
+                  haptic="tick"
+                  onclick={() => menus[p.id]?.show()}
+                  label={`${p.name}, ${osLabel(p.os)}, ${p.online ? (ms != null ? `online, ${ms} milliseconds` : 'online') : `offline, last seen ${ago(p.last_seen_ms, now)}`}. Actions`}
+                >
+                  <span class="pic" class:on={p.online} aria-hidden="true" title={osLabel(p.os)}>
+                    <Icon name={osIcon(p.os, p.name)} size={18} stroke={1.8} />
                     <span class="dot"></span>
                   </span>
                   <span class="ptx">
                     <span class="pt">
                       {p.name}
-                      {#if p.is_exit_node || ts.exit_node_id === p.id}<span class="badge">Exit Node</span>{/if}
+                      {#if isExit(p)}<span class="badge">Exit Node</span>{/if}
                     </span>
                     <span class="ps">{peerLine(p)}</span>
                   </span>
-                  {#if pinging[p.id]}
-                    <span class="lat"><Spinner size={14} /></span>
-                  {:else if ms != null}
-                    <span class="lat {latTone(p, ms)}"><span class="ldot" aria-hidden="true"></span>{ms} ms</span>
-                  {:else}
-                    <span class="pos t-footnote">{osLabel(p.os)}</span>
+                  {#if p.online}
+                    {#if ms != null}
+                      <span class="lat {latTone(p, ms)}"><span class="ldot" aria-hidden="true"></span>{ms} ms</span>
+                    {:else if pg?.path === 'timeout'}
+                      <span class="lat warn">No reply</span>
+                    {:else if pinging[p.id] || (!pg && !pingErr[p.id])}
+                      <span class="lat"><Spinner size={14} /></span>
+                    {:else}
+                      <span class="lat">— ms</span>
+                    {/if}
                   {/if}
                 </Pressable>
               </ContextMenu>
@@ -952,6 +1026,9 @@
     </ListGroup>
   </Sheet>
 {/if}
+{#if split}
+  <SplitTunnelSheet bind:open={splitOpen} {split} connected={viaIpv} onsaved={(s) => (split = s)} />
+{/if}
 
 <Sheet bind:open={exitOpen} title="Exit Node" subtitle="Send all of this PC’s internet traffic through another device">
   {#if ts}
@@ -962,17 +1039,24 @@
       </ListRow>
       {#each opts as p (p.id)}
         {@const ms = latency(p)}
-        <ListRow
-          title={p.name}
-          subtitle={p.online
-            ? `${osLabel(p.os)} · ${relayed(p) ? `relayed via ${relayName(p)}` : 'direct'}${ms != null ? ` · ${ms} ms` : ''}`
-            : `Offline · last seen ${ago(p.last_seen_ms, now)}`}
-          checked={ts.exit_node_id === p.id}
-          disabled={!p.online || !!exitBusy}
-          onclick={() => setExit(p.id)}
-        >
-          {#snippet accessory()}{#if exitBusy === p.id}<Spinner size={18} />{/if}{/snippet}
-        </ListRow>
+          <ListRow
+            title={p.name}
+            subtitle={p.online
+              ? `${osLabel(p.os)} · ${relayed(p) ? `relayed via ${relayName(p)}` : 'direct'}${ms != null ? ` · ${ms} ms` : ''}`
+              : `${osLabel(p.os)} · last seen ${ago(p.last_seen_ms, now)}`}
+            value={p.online ? undefined : 'Offline'}
+            checked={ts.exit_node_id === p.id}
+            disabled={!p.online || !!exitBusy}
+            onclick={() => setExit(p.id)}
+          >
+            {#snippet leading()}
+              <span class="pic" class:on={p.online} aria-hidden="true">
+                <Icon name={osIcon(p.os, p.name)} size={18} stroke={1.8} />
+                <span class="dot"></span>
+              </span>
+            {/snippet}
+            {#snippet accessory()}{#if exitBusy === p.id}<Spinner size={18} />{/if}{/snippet}
+          </ListRow>
       {/each}
     </ListGroup>
     {#if !opts.length}
@@ -1281,10 +1365,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .pos {
-    color: var(--label-3);
-    flex-shrink: 0;
   }
   .lat {
     display: inline-flex;

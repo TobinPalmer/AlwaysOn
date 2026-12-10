@@ -8,19 +8,21 @@
     prompts: { label: string; question: string }[];
     active?: string | null;
     onpick: (p: { label: string; question: string }) => void;
+    /** Wrap onto extra lines instead of side-scrolling (for short chip sets that must never clip). */
+    wrap?: boolean;
   }
-  let { prompts, active = null, onpick }: Props = $props();
+  let { prompts, active = null, onpick, wrap = false }: Props = $props();
 </script>
 
 {#if !caps.known || caps.has('ai')}
-  <div class="chips" role="group" aria-label="Ask AI">
+  <div class="chips" class:wrap role="group" aria-label="Ask AI">
     {#each prompts as p (p.label)}
       <Pressable class="chip {active === p.label ? 'on' : ''}" haptic="select" onclick={() => onpick(p)} label={p.label}>
         <Icon name="sparkle" size={14} stroke={2.1} />
         <span>{p.label}</span>
       </Pressable>
     {/each}
-    <span class="tail" aria-hidden="true"></span>
+    {#if !wrap}<span class="tail" aria-hidden="true"></span>{/if}
   </div>
 {/if}
 
@@ -39,6 +41,14 @@
   /* lets the last chip scroll clear of the fade */
   .tail {
     flex: 0 0 20px;
+  }
+  .chips.wrap {
+    flex-wrap: wrap;
+    overflow: visible;
+    margin: 0 0 var(--sp-5);
+    padding: 2px 0;
+    mask-image: none;
+    -webkit-mask-image: none;
   }
   .chips::-webkit-scrollbar {
     display: none;

@@ -59,18 +59,20 @@
     return () => (live = false);
   });
 
-  const TONES = ['accent', 'good', 'warn', 'cool', 'bad'] as const;
-  const auto = $derived(TONES[[...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % TONES.length]);
+  // monogram tint: a stable hue per app name (purples skipped so tiles never read as the AI accent)
+  const hue = $derived.by(() => {
+    const h = [...name].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 300;
+    return h < 265 ? h : h + 60;
+  });
   const letter = $derived((name.replace(/^(Microsoft|Google|Mozilla|ASUS|NVIDIA)\s+/i, '').replace(/[^\p{L}\p{N}]/gu, '')[0] ?? '?').toUpperCase());
   const radius = $derived(Math.round(size * 0.27));
 </script>
 
-<span class="ai tone-{tone ?? auto}" class:shown={loaded && !failed} style="--s:{size}px;--r:{radius}px" aria-hidden="true">
-  {#if !loaded || failed}
-    <span class="mono" class:pending={!failed && !glyph}>
-      {#if glyph}<Icon name={glyph} size={Math.round(size * 0.52)} stroke={2} />{:else}{letter}{/if}
-    </span>
-  {/if}
+<span class="ai {tone ? `tone-${tone}` : 'auto'}" class:shown={loaded && !failed} style="--s:{size}px;--r:{radius}px;--h:{hue}" aria-hidden="true">
+  <!-- the monogram stays under the icon until it has faded in, so a row never shows an empty tile -->
+  <span class="mono">
+    {#if glyph}<Icon name={glyph} size={Math.round(size * 0.52)} stroke={2} />{:else}{letter}{/if}
+  </span>
   {#if url && !failed}
     <img src={url} alt="" draggable="false" onload={() => (loaded = true)} onerror={() => (failed = true)} />
   {/if}
@@ -99,14 +101,13 @@
     font-family: var(--font-rounded);
     font-size: calc(var(--s) * 0.46);
     font-weight: var(--w-bold);
-    background: color-mix(in srgb, var(--tone) 15%, var(--surface));
+    background: color-mix(in srgb, var(--tone) 16%, var(--surface));
     color: var(--tone);
-    transition: opacity 200ms var(--ease-out);
   }
-  /* while the real icon is on its way, show the tile without the letter so it doesn't flash */
-  .mono.pending {
-    color: transparent;
-    background: var(--fill);
+  /* hidden only once the icon is fully in (150 ms), so transparent icons don't sit on a letter */
+  .shown .mono {
+    opacity: 0;
+    transition: opacity 0s linear 150ms;
   }
   img {
     grid-area: 1 / 1;
@@ -115,14 +116,20 @@
     border-radius: inherit;
     object-fit: contain;
     opacity: 0;
-    transform: scale(0.94);
-    transition:
-      opacity 220ms var(--ease-out),
-      transform 260ms var(--ease-out);
+    transition: opacity 150ms var(--ease-out);
   }
   .shown img {
     opacity: 1;
-    transform: none;
+  }
+  :global([data-motion='reduce']) img,
+  :global([data-motion='reduce']) .shown .mono {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    img,
+    .shown .mono {
+      transition: none;
+    }
   }
   .ok {
     position: absolute;
@@ -144,6 +151,8 @@
       opacity: 0;
     }
   }
+  .auto { --tone: oklch(0.76 0.12 var(--h)); }
+  :global([data-theme='light']) .auto { --tone: oklch(0.56 0.14 var(--h)); }
   .tone-accent { --tone: var(--accent); }
   .tone-good { --tone: var(--good); }
   .tone-warn { --tone: var(--warn); }

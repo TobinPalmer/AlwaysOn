@@ -2,7 +2,8 @@
 // Real endpoints: /vpn, /vpn/connect|disconnect|open|refresh, /vpn/tailscale(/up|/down|/exit-node).
 // Gap endpoints (see the page's report): /vpn/servers, /vpn/location, /vpn/protocol, /vpn/kill-switch,
 // /vpn/dns-protection, /vpn/public-ip, /vpn/leak-test, /vpn/ping, /vpn/history, /vpn/tailscale/ping,
-// /vpn/tailscale/login, /vpn/tailscale/taildrop, plus `city`/`kill_switch`/`dns_protection`/`traffic` on the
+// /vpn/tailscale/login, /vpn/tailscale/taildrop, /vpn/split-tunnel (GET/PUT) + /vpn/split-tunnel/candidates, plus
+// `city`/`kill_switch`/`dns_protection`/`traffic` on the
 // topic and `key_expiry_ms`/`addrs`/`serve`/`via_tailscale` on the Tailscale status; lockout protection:
 // `revert_after_s` on /vpn/tailscale/down|exit-node, /vpn/kill-switch, /vpn/connect → `{revert_token, revert_at_ms}`,
 // POST /vpn/revert/{token}/keep|undo, GET /vpn/revert.
@@ -10,7 +11,8 @@
 import { publish, sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, hash } from './util';
-import type { GuardKind, LeakCheck, LeakTest, PendingRevert, PublicIpInfo, RevertTicket, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
+import type { GuardKind, LeakCheck, LeakTest, PendingRevert, PublicIpInfo, RevertTicket, SplitApp, SplitCandidate, SplitTunnel, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
+import { splitKind } from '../vpn';
 
 const DAY = 24 * HOUR;
 
@@ -167,7 +169,7 @@ const T = {
     { id: 'n1', name: 'tobins-iphone', os: 'iOS', ip: '100.88.12.4', online: true, last_seen_ms: 0, relay: null, exit_node_option: false, rx: 182e6, tx: 41e6, lat: 38, addrs: ['172.58.21.9:41641'], key: now() + 142 * DAY },
     { id: 'n2', name: 'macbook-air', os: 'macOS', ip: '100.101.7.33', online: true, last_seen_ms: 0, relay: 'sfo', exit_node_option: false, rx: 2.1e9, tx: 640e6, lat: 86, addrs: [], key: now() + 9 * DAY },
     { id: 'n3', name: 'homelab', os: 'linux', ip: '100.64.20.2', online: true, last_seen_ms: 0, relay: null, exit_node_option: true, rx: 9.4e9, tx: 3.3e9, lat: 3, addrs: ['192.168.1.10:41641'], key: null as number | null },
-    { id: 'n7', name: 'studio-pc', os: 'windows', ip: '100.94.61.15', online: false, last_seen_ms: now() - 9 * HOUR - 12 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 2, addrs: ['192.168.1.20:41641'], key: now() + 61 * DAY },
+    { id: 'n7', name: 'studio-pc', os: 'windows', ip: '100.94.61.15', online: false, last_seen_ms: now() - 9 * HOUR - 12 * MIN, relay: null, exit_node_option: true, rx: 0, tx: 0, lat: 2, addrs: ['192.168.1.20:41641'], key: now() + 61 * DAY },
     { id: 'n4', name: 'pixel-8', os: 'android', ip: '100.92.44.18', online: false, last_seen_ms: now() - 3 * HOUR - 20 * MIN, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 40, addrs: [], key: now() + 98 * DAY },
     { id: 'n5', name: 'nyc-vps', os: 'linux', ip: '100.70.3.91', online: true, last_seen_ms: 0, relay: 'nyc', exit_node_option: true, rx: 520e6, tx: 98e6, lat: 74, addrs: ['45.77.112.9:41641'], key: null as number | null },
     { id: 'n6', name: 'moms-ipad', os: 'iOS', ip: '100.79.150.6', online: false, last_seen_ms: now() - 4 * DAY, relay: null, exit_node_option: false, rx: 0, tx: 0, lat: 60, addrs: [], key: now() - 2 * DAY },
@@ -226,6 +228,57 @@ function armRevert(b: Record<string, unknown>, kind: GuardKind, label: string, u
   }, at - now());
   TICKETS.set(token, { kind, label, at, timer, undo });
   return { revert_token: token, revert_at_ms: at };
+}
+
+// ============================================================================================= split tunnelling
+
+/** a rounded app tile as an SVG data URL (stands in for the exe icon the agent would extract) */
+const tile = (bg: string, fg: string, mark: string) =>
+  `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="${bg}"/>${mark.startsWith('<') ? mark : `<text x="24" y="31" font-family="-apple-system,Segoe UI,Inter,sans-serif" font-size="${mark.length > 2 ? 15 : 19}" font-weight="800" text-anchor="middle" fill="${fg}">${mark}</text>`}</svg>`)}`;
+const ICON = {
+  xmrig: tile('#f26822', '#fff', '<path d="M14 34 30 18m-4-4 8 8m-6-10c4-1 8 0 10 2s3 6 2 10" stroke="#fff" stroke-width="3.4" fill="none" stroke-linecap="round"/>'),
+  steam: tile('#1b2838', '#fff', '<circle cx="29" cy="19" r="6" stroke="#fff" stroke-width="3" fill="none"/><circle cx="18" cy="31" r="4.5" fill="#fff"/><path d="M10 27l8 4 8-8" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round"/>'),
+  cs2: tile('#de9b35', '#1d1d1d', 'CS2'),
+  rl: tile('#0a62c9', '#fff', 'RL'),
+  chrome: tile('#ffffff', '#fff', '<circle cx="24" cy="24" r="15" fill="#db4437"/><path d="M24 24 11 31.5A15 15 0 0 0 24 39l7.5-13z" fill="#0f9d58"/><path d="M24 24h15a15 15 0 0 0-2-7.5L31.5 26z" fill="#f4b400"/><circle cx="24" cy="24" r="6.5" fill="#fff"/><circle cx="24" cy="24" r="5" fill="#4285f4"/>'),
+  firefox: tile('#20123a', '#fff', '<circle cx="24" cy="24" r="14" fill="#ff7139"/><circle cx="25" cy="25" r="8" fill="#592acb"/>'),
+  discord: tile('#5865f2', '#fff', '<rect x="12" y="15" width="24" height="18" rx="8" fill="#fff"/><circle cx="19.5" cy="24" r="2.3" fill="#5865f2"/><circle cx="28.5" cy="24" r="2.3" fill="#5865f2"/>'),
+  spotify: tile('#121212', '#fff', '<circle cx="24" cy="24" r="14" fill="#1ed760"/><path d="M16 20c5-1.5 11-1 15.5 1.6M17 25c4-1.1 8.7-.7 12.3 1.4M18 29.6c3.2-.8 6.6-.5 9.4 1" stroke="#121212" stroke-width="2.4" fill="none" stroke-linecap="round"/>'),
+  qbit: tile('#3d7ac4', '#fff', 'qB'),
+  obs: tile('#302e31', '#fff', '<circle cx="24" cy="24" r="14" stroke="#fff" stroke-width="3" fill="none"/><circle cx="24" cy="17" r="4" fill="#fff"/><circle cx="18" cy="28" r="4" fill="#fff"/><circle cx="30" cy="28" r="4" fill="#fff"/>'),
+  edge: tile('#0c59a4', '#fff', '<path d="M12 27c0-9 6-15 13-15 7 0 11 5 11 10H20c0 6 6 9 14 6-2 5-7 8-12 8-6 0-10-4-10-9z" fill="#3bd1e3"/>'),
+};
+const SPLIT_PATHS: Record<string, [name: string, path: string, icon: string]> = {
+  cs2: ['Counter-Strike 2', 'D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe', ICON.cs2],
+  steam: ['Steam', 'C:\\Program Files (x86)\\Steam\\steam.exe', ICON.steam],
+  rl: ['Rocket League', 'C:\\Program Files\\Epic Games\\rocketleague\\Binaries\\Win64\\RocketLeague.exe', ICON.rl],
+  xmrig: ['XMRig', 'C:\\Users\\tobin\\AppData\\Local\\AlwaysOn\\miners\\xmrig-6.21\\xmrig.exe', ICON.xmrig],
+  chrome: ['Google Chrome', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ICON.chrome],
+  firefox: ['Firefox', 'C:\\Program Files\\Mozilla Firefox\\firefox.exe', ICON.firefox],
+  edge: ['Microsoft Edge', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', ICON.edge],
+  discord: ['Discord', 'C:\\Users\\tobin\\AppData\\Local\\Discord\\app-1.0.9163\\Discord.exe', ICON.discord],
+  spotify: ['Spotify', 'C:\\Users\\tobin\\AppData\\Roaming\\Spotify\\Spotify.exe', ICON.spotify],
+  qbit: ['qBittorrent', 'C:\\Program Files\\qBittorrent\\qbittorrent.exe', ICON.qbit],
+  obs: ['OBS Studio', 'C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe', ICON.obs],
+};
+const splitApp = (k: keyof typeof SPLIT_PATHS, enabled: boolean): SplitApp => {
+  const [name, path, icon] = SPLIT_PATHS[k];
+  return { id: path.toLowerCase(), name, path, icon, kind: splitKind(name, path), enabled };
+};
+const SPLIT: SplitTunnel = {
+  mode: 'exclude',
+  apps: [splitApp('cs2', true), splitApp('steam', true), splitApp('rl', false), splitApp('xmrig', false), splitApp('chrome', false)],
+  updated_ms: now() - 4 * DAY,
+};
+/** what the add-app picker offers: running apps first, then installed games */
+function splitCandidates(): { apps: SplitCandidate[] } {
+  const running = new Set(['xmrig', 'steam', 'chrome', 'discord', 'spotify', 'obs', 'edge']);
+  return {
+    apps: (Object.keys(SPLIT_PATHS) as (keyof typeof SPLIT_PATHS)[]).map((k) => {
+      const [name, path, icon] = SPLIT_PATHS[k];
+      return { id: path.toLowerCase(), name, path, icon, kind: splitKind(name, path), running: running.has(k) };
+    }),
+  };
 }
 
 // ============================================================================================= routes
@@ -364,6 +417,24 @@ const vpnRoutes: MockRoute[] = [
     },
   ],
   ['GET', /^\/vpn\/history$/, async () => (await sleep(500), history())],
+  ['GET', /^\/vpn\/split-tunnel$/, async () => (await sleep(300), structuredClone(SPLIT))],
+  ['GET', /^\/vpn\/split-tunnel\/candidates$/, async () => (await sleep(450), splitCandidates())],
+  [
+    'PUT',
+    /^\/vpn\/split-tunnel$/,
+    async (b) => {
+      const mode = b.mode === 'include' ? 'include' : b.mode === 'exclude' ? 'exclude' : fail(400, 'mode must be include or exclude');
+      const apps = (Array.isArray(b.apps) ? b.apps : fail(400, 'apps must be a list')) as SplitApp[];
+      for (const a of apps) if (!a?.path || !/\.exe$/i.test(a.path)) fail(400, `${a?.name ?? 'That app'} isn’t a program IPVanish can route`);
+      SPLIT.mode = mode;
+      SPLIT.apps = apps.map((a) => ({ id: a.id || a.path.toLowerCase(), name: a.name, path: a.path, icon: a.icon ?? null, kind: a.kind ?? splitKind(a.name, a.path), enabled: a.enabled !== false }));
+      SPLIT.updated_ms = now();
+      // IPVanish re-reads split tunnelling on reconnect
+      if (S.vpn) await reconnect();
+      else await sleep(300);
+      return structuredClone(SPLIT);
+    },
+  ],
   ['GET', /^\/vpn\/public-ip$/, async () => (await sleep(reconnecting ? 1200 : 450), publicIp())],
   ['POST', /^\/vpn\/leak-test$/, async () => (await sleep(1800), leakTest())],
   ['GET', /^\/vpn\/tailscale$/, () => ({ ...tailscale(), via_tailscale: viaTailscale() })],

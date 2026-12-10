@@ -8,7 +8,9 @@
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
   import { caps } from '$lib/core/session.svelte.js';
+  import { haptic } from '$lib/core/haptics';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
   import { buildPlan, clock, isSecurity, verDiff, type Maintenance, type MgrX, type PlanItem } from './model';
@@ -22,8 +24,10 @@
     onrun: (items: PlanItem[]) => Promise<unknown>;
     onopen: (it: PlanItem) => void;
     ontonight: () => void;
+    /** "Install anyway" on a held-back update (one POST /packages/upgrade for it) */
+    oninstall: (it: PlanItem) => Promise<unknown>;
   }
-  let { open = $bindable(), managers, maintenance = null, running = false, onrun, onopen, ontonight }: Props = $props();
+  let { open = $bindable(), managers, maintenance = null, running = false, onrun, onopen, ontonight, oninstall }: Props = $props();
 
   const plan = $derived(buildPlan(managers));
   const key = (it: PlanItem) => `${it.m.id}|${it.u.id}`;
@@ -36,6 +40,8 @@
   $effect(() => {
     if (open && !wasOpen) {
       off = {};
+      armed = null;
+      started = {};
       nonce = Date.now();
     }
     wasOpen = open;
@@ -52,7 +58,7 @@
       data: {
         plan: {
           run: p.run.map((i) => ({ name: i.u.name, security: isSecurity(i.u) })),
-          hold: p.hold.map((i) => ({ name: i.u.name, id: i.u.id, from: i.u.current, to: i.u.latest, reason: i.reason ?? '' })),
+          hold: p.hold.map((i) => ({ name: i.u.name, id: i.u.id, from: i.u.current, to: i.u.latest, reason: i.reason ?? '', why: i.why })),
           later: p.later.map((i) => ({ name: i.u.name, reason: i.reason ?? '' })),
         },
       },
@@ -71,7 +77,57 @@
   }
   const short = (it: PlanItem) =>
     it.m.id === 'winupdate' ? it.u.name.replace(/^\d{4}-\d{2}\s+/, '').replace(/ for Windows 11, version \w+/, '').replace(/^Microsoft Defender Antivirus – /, 'Defender ') : it.u.name;
+
+  // "Install anyway": the first tap arms an in-place Confirm (resets after 4 s), the second installs.
+  // Firmware and Update-All-only items can't install on their own here: the button opens their sheet instead.
+  let armed = $state<string | null>(null);
+  let started = $state<Record<string, boolean>>({});
+  let armTimer: ReturnType<typeof setTimeout> | undefined;
+  const direct = (it: PlanItem) => !it.u.firmware && !it.u.truncated && (it.m.features.upgrade_selected || it.m.updates.length === 1);
+  function anyway(it: PlanItem) {
+    if (!direct(it)) return onopen(it);
+    armed = key(it);
+    haptic('warning');
+    clearTimeout(armTimer);
+    armTimer = setTimeout(() => (armed = null), 4000);
+  }
+  async function confirmInstall(it: PlanItem) {
+    const k = key(it);
+    clearTimeout(armTimer);
+    armed = null;
+    started[k] = true;
+    try {
+      await oninstall(it);
+    } catch {
+      started[k] = false;
+    }
+  }
+  $effect(() => () => clearTimeout(armTimer));
 </script>
+
+<!-- held-back row: an invisible full-row button opens the details, the Install anyway capsule is its sibling -->
+{#snippet held(it: PlanItem)}
+  {@const k = key(it)}
+  <div class="hr">
+    <Pressable class="hr-hit" feedback="highlight" haptic="tick" onclick={() => onopen(it)} label="{it.u.name}: {it.reason}. {it.why ?? ''} Details">
+      <span class="sr-only">Details</span>
+    </Pressable>
+    <span class="ico"><AppIcon manager={it.m.id} id={it.u.id} name={it.u.name} size={32} glyph={it.m.id === 'winupdate' ? 'download' : undefined} /></span>
+    <span class="pt">
+      <span class="pn">{short(it)}</span>
+      <span class="ps"><b class="why tone-{it.tone ?? 'neutral'}">{it.reason}</b>{#if it.why}<span class="wy"> · {it.why}</span>{/if}</span>
+    </span>
+    <span class="ha">
+      {#if started[k]}
+        <span class="hst"><Spinner size={15} />Started</span>
+      {:else if armed === k}
+        <Button variant="filled" size="sm" class="hp" haptic="medium" disabled={running} label="Confirm installing {it.u.name} {it.u.latest}" onclick={() => confirmInstall(it)}>Confirm</Button>
+      {:else}
+        <Button variant="gray" size="sm" class="hp" disabled={running} label="Install {it.u.name} anyway" onclick={() => anyway(it)}>Install anyway</Button>
+      {/if}
+    </span>
+  </div>
+{/snippet}
 
 {#snippet row(it: PlanItem, mode: 'run' | 'later' | 'hold')}
   {@const out = mode === 'run' && !!off[key(it)]}
@@ -138,8 +194,8 @@
   {/if}
 
   {#if plan.hold.length}
-    <ListGroup header="Hold back" footer="Open one to read its release notes or update it on its own.">
-      {#each plan.hold as it (key(it))}{@render row(it, 'hold')}{/each}
+    <ListGroup header="Held back ({plan.hold.length})" footer="Each waits for a reason. Tap one for its release notes, or install it anyway; the second tap confirms.">
+      {#each plan.hold as it (key(it))}{@render held(it)}{/each}
     </ListGroup>
   {/if}
 
@@ -274,5 +330,77 @@
     flex: none;
     color: var(--label-4);
     display: inline-flex;
+  }
+  .hr {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 58px;
+    padding: 8px var(--card-pad);
+  }
+  .hr + .hr::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: calc(var(--card-pad) + 44px);
+    right: 0;
+    border-top: 0.5px solid var(--separator);
+  }
+  .hr :global(.hr-hit) {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border-radius: 0;
+  }
+  .hr > :not(.ha) {
+    position: relative;
+    z-index: 1;
+    pointer-events: none;
+  }
+  .hr > .ha {
+    position: relative;
+    z-index: 1;
+  }
+  .hr .ps {
+    color: var(--label-2);
+  }
+  .wy {
+    color: var(--label-2);
+  }
+  .ha {
+    flex: none;
+    display: grid;
+    place-items: center;
+    min-width: 44px;
+  }
+  /* 30 px capsule, 44 px hit area (App Store style) */
+  .ha :global(.btn.hp) {
+    height: 30px;
+    padding: 0 12px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    animation: ao-fade-in 160ms var(--ease-out) both;
+  }
+  .ha :global(.btn.hp)::after {
+    content: '';
+    position: absolute;
+    inset: -7px -2px;
+  }
+  .hst {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 </style>

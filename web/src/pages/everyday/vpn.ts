@@ -240,6 +240,47 @@ export interface FixOption {
   sub: string;
 }
 
+// ------------------------------------------------------------------------------------ split tunnelling
+
+/** `exclude`: everything uses IPVanish except the listed apps; `include`: only the listed apps use it */
+export type SplitMode = 'exclude' | 'include';
+export type SplitKind = 'miner' | 'game' | 'browser' | 'app';
+export interface SplitApp {
+  /** stable id: the exe path lower-cased */
+  id: string;
+  name: string;
+  /** full exe path on the PC */
+  path: string;
+  /** data: URL of the exe's icon */
+  icon?: string | null;
+  kind?: SplitKind;
+  /** in the list but switched off = treated like the rest of the PC */
+  enabled: boolean;
+}
+/** gap: `GET /vpn/split-tunnel` / `PUT /vpn/split-tunnel {mode, apps}` → the IPVanish app's split-tunnel settings */
+export interface SplitTunnel {
+  mode: SplitMode;
+  apps: SplitApp[];
+  updated_ms?: number;
+}
+/** an app the picker offers (running processes + installed games) */
+export interface SplitCandidate {
+  id: string;
+  name: string;
+  path: string;
+  icon?: string | null;
+  kind: SplitKind;
+  running: boolean;
+}
+/** classify an exe for the leading glyph */
+export function splitKind(name: string, path: string): SplitKind {
+  const s = `${name} ${path}`.toLowerCase();
+  if (/xmrig|t-rex|trex|lolminer|gminer|nbminer|teamredminer|srbminer|miner/.test(s)) return 'miner';
+  if (/steamapps|epic games|xboxgames|\\games\\|riot|battle\.net/.test(s)) return 'game';
+  if (/chrome|msedge|firefox|brave|opera|vivaldi|arc\.exe|safari/.test(s)) return 'browser';
+  return 'app';
+}
+
 /** a speed test result remembered on the phone, keyed by whether the tunnel was up (network.speedtest topic) */
 export interface SpeedRun {
   via: string | null;
@@ -269,11 +310,15 @@ export const PROTOCOLS: { id: string; label: string; sub: string; badge?: string
   { id: 'openvpn_tcp', label: 'OpenVPN TCP', sub: 'Gets through strict hotel and office firewalls. Slowest.' },
 ];
 
-export function osIcon(os: string): IconName {
+/** device glyph from the OS plus a hint from the device name ("moms-ipad" → tablet, "studio-pc" → desktop) */
+export function osIcon(os: string, name = ''): IconName {
   const o = os.toLowerCase();
-  if (o === 'ios' || o === 'android') return 'phone';
-  if (o === 'macos' || o === 'windows') return 'laptop';
-  return 'server';
+  const n = name.toLowerCase();
+  if (o === 'ios' || o === 'ipados' || o === 'android') return /ipad|tab|pad\b/.test(n) ? 'tablet' : 'phone';
+  if (o === 'macos') return /imac|mini|studio|pro-desk|desktop/.test(n) ? 'desktop' : 'laptop';
+  if (o === 'windows') return /book|laptop|zephyrus|surface|xps|thinkpad|notebook/.test(n) ? 'laptop' : 'desktop';
+  if (o === 'linux' || o === 'freebsd') return /laptop|book|framework|thinkpad/.test(n) ? 'laptop' : 'server';
+  return 'devices';
 }
 
 export function osLabel(os: string) {
@@ -339,7 +384,10 @@ export interface VpnRule {
   template: string;
   /** short, sentence case — fits next to a switch on a 375 pt phone */
   title: string;
+  /** what happens while the rule is on */
   sub: string;
+  /** what happens while it's off — the subtitle always describes the current state */
+  subOff: string;
   icon: IconName;
   tint: 'accent' | 'good' | 'warn' | 'bad' | 'cool';
   cap?: string;
@@ -355,6 +403,7 @@ export const RULES: VpnRule[] = [
     template: 'vpn.miner',
     title: 'When mining starts',
     sub: 'Pool traffic always leaves through IPVanish',
+    subOff: 'Mining traffic uses your normal connection',
     icon: 'pickaxe',
     tint: 'warn',
     cap: 'miner',
@@ -372,7 +421,8 @@ export const RULES: VpnRule[] = [
   {
     template: 'vpn.torrent',
     title: 'When qBittorrent opens',
-    sub: 'Before the first peer connects',
+    sub: 'IPVanish is up before the first peer connects',
+    subOff: 'Torrents use your home IP unless IPVanish is on',
     icon: 'download',
     tint: 'cool',
     build: () => ({
@@ -389,7 +439,8 @@ export const RULES: VpnRule[] = [
   {
     template: 'vpn.wifi',
     title: 'On open Wi-Fi',
-    sub: 'Networks with no password',
+    sub: 'IPVanish turns on when a network has no password',
+    subOff: 'Open networks use your normal connection',
     icon: 'wifi',
     tint: 'accent',
     build: () => ({
@@ -407,7 +458,8 @@ export const RULES: VpnRule[] = [
   {
     template: 'vpn.reconnect',
     title: 'Reconnect if it drops',
-    sub: 'After 30 s, then notifies your phone',
+    sub: 'Back on after 30 s, then your phone is notified',
+    subOff: 'If IPVanish drops, it stays off until you reconnect',
     icon: 'refresh',
     tint: 'good',
     build: () => ({
@@ -424,7 +476,8 @@ export const RULES: VpnRule[] = [
   {
     template: 'vpn.gaming',
     title: 'Pause while gaming',
-    sub: 'Lower ping while a Steam game is open',
+    sub: 'IPVanish pauses while a Steam game is open',
+    subOff: 'Games go through IPVanish whenever it’s on',
     icon: 'gamepad',
     tint: 'bad',
     build: () => ({

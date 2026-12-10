@@ -148,7 +148,7 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
   const icon = (base: string, day: boolean) => (['clear', 'mostly-clear', 'partly-cloudy'].includes(base) ? `${base}-${day ? 'day' : 'night'}` : base);
 
   const h0 = Math.floor(hNow);
-  const hourly: WeatherHour[] = Array.from({ length: 24 }, (_, i) => {
+  const hourly48: WeatherHour[] = Array.from({ length: 48 }, (_, i) => {
     const h = h0 + i;
     const { code, peak } = codeFor(h, 1);
     const [cond, base] = W[code] ?? W[3];
@@ -164,6 +164,16 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
       uv: isDay(h + 0.5) ? Math.max(0, Math.round(D(k)[5] * Math.sin(Math.PI * ((hh + 0.5 - cl.sunrise) / (cl.sunset - cl.sunrise))))) : 0,
     };
   });
+  const hourly = hourly48.slice(0, 24);
+  const later_hourly = hourly48.slice(24);
+
+  // surface pressure (hPa): Sydney's falls ahead of the storm cell, dips under it and recovers behind the change
+  const pSeed = (hash(loc.name) % 10) / 10;
+  const pressureAt = (h: number) => {
+    if (!cl.storm) return cl.pressure + 1.4 * Math.sin(h / 7 + pSeed * 6);
+    const under = smooth((h - 15.5) / 0.8) * (1 - smooth((h - 18.5) / 1.5));
+    return cl.pressure + 3 - 4 * smooth((h - 6) / 9) - 2 * under + 5 * smooth((h - 18.5) / 8);
+  };
 
   const daily: WeatherDay[] = Array.from({ length: 10 }, (_, k) => {
     const [code, max, min, pop, sum, uv, wind] = D(k);
@@ -203,7 +213,7 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
 
   const past_hourly: WeatherPastHour[] = Array.from({ length: 24 }, (_, i) => {
     const h = h0 - 24 + i;
-    return { time: iso(d0 + h * HOUR), temp: Math.round(tempAt(h + 0.5)) };
+    return { time: iso(d0 + h * HOUR), temp: Math.round(tempAt(h + 0.5)), pressure: Math.round(pressureAt(h) * 10) / 10 };
   });
 
   const aqi = cl.aqi + (hash(loc.name) % 7);
@@ -214,7 +224,7 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
     current: {
       time: iso(T), temp: curTemp, feels_like: curTemp + (curTemp >= 28 ? 3 : curTemp <= 8 ? -3 : -1), humidity: Math.round(cl.humidity + (rNow > 0 ? 26 : 0) + (isDay(hNow) ? 0 : 12)), precip: Math.round(rNow * 10) / 10,
       code: curCode, condition: curCond, icon: icon(curBase, isDay(hNow)), cloud_cover: curCode <= 1 ? 12 : curCode === 2 ? 46 : 92,
-      wind: Math.round(cl.wind + (stormy ? 18 : 0) + jig), wind_dir: stormy ? 205 : cl.windDir, gust: Math.round(cl.gust + (stormy ? 34 : 0)), pressure: cl.pressure - (stormy ? 4 : 0),
+      wind: Math.round(cl.wind + (stormy ? 18 : 0) + jig), wind_dir: stormy ? 205 : cl.windDir, gust: Math.round(cl.gust + (stormy ? 34 : 0)), pressure: Math.round(pressureAt(hNow) * 10) / 10,
       visibility: rNow > 2 ? 4200 : 18000, uv: hourly[0].uv, is_day: isDay(hNow),
     },
     today: daily[0],
@@ -224,6 +234,7 @@ function build(cl: Climate, loc: { name: string; latitude: number; longitude: nu
     alerts,
     minutely,
     past_hourly,
+    later_hourly,
     updated_ms: now() - (refreshes ? 0 : 6 * MIN),
   };
 }
@@ -386,6 +397,58 @@ function generalAnswer(f: Record<string, unknown>): string {
   return `${now ? `${now.condition} and ${Math.round(now.temp)}${u} now.` : ''}${hot.length ? ` A heatwave ${and(hot.map((x) => dayName(x.date)))} (up to ${Math.round(Math.max(...hot.map((x) => x.max)))}${u}).` : ''}`.trim() || 'Here’s the forecast.';
 }
 
+interface PcCtx { miner?: boolean; miner_state?: string | null; gpu_c?: number | null; gpu_throttle_c?: number | null; mining_window?: string; perf_mode?: string | null }
+/** The GPU tracks the air it breathes roughly 1:1 at a fixed load (same model as pcplan.ts). */
+const gpuAt = (pc: PcCtx, nowOut: number, out: number) => (pc.gpu_c != null ? Math.round(pc.gpu_c + (out - nowOut)) : null);
+
+function mineAnswer(f: Record<string, unknown>): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const days = ((f.days ?? []) as DayCtx[]).slice(0, 7);
+  const pc = (f.pc ?? {}) as PcCtx;
+  const nowOut = (f.now as { temp: number } | undefined)?.temp ?? 25;
+  const work = pc.miner ? 'mining' : 'heavy work';
+  if (!days.length) return `Overnight, 1–7 AM, is the coolest stretch — the best time for ${work} on the PC.`;
+  const label = (x: DayCtx, i: number) => (i === 0 ? 'today' : i === 1 ? 'tomorrow' : dayName(x.date, false));
+  const lows = days.map((x) => x.min);
+  const all = days.map((x, i) => ({ x, i }));
+  const hot = all.filter(({ x }) => x.max >= 35);
+  const warm = all.filter(({ x }) => x.max >= 30 && x.max < 35);
+  const cool = all.filter(({ x }) => x.max < 30);
+  const highs = (g: typeof all) => span(Math.min(...g.map(({ x }) => x.max)), Math.max(...g.map(({ x }) => x.max)), u);
+  const names = (g: typeof all) => and(g.map(({ x, i }) => label(x, i)));
+  const gNight = gpuAt(pc, nowOut, Math.min(...lows));
+  const gHot = hot.length ? gpuAt(pc, nowOut, Math.max(...hot.map(({ x }) => x.max))) : null;
+  const head = `**1–7 AM is the best window every night this week** — it’s ${span(Math.min(...lows), Math.max(...lows), u)} outside then${gNight != null ? `, so the GPU settles around **${gNight} °C** at full ${pc.miner ? 'hashrate' : 'load'}` : ''}.`;
+  const b: string[] = [];
+  if (cool.length) b.push(`**Any time** ${names(cool)} — highs of ${highs(cool)} keep it comfortably cool.`);
+  if (warm.length) b.push(`**Evenings and nights** ${names(warm)} (${highs(warm)}): skip roughly noon–6 PM, when the fans work hardest.`);
+  if (hot.length)
+    b.push(`**Nights only** ${names(hot)} (${highs(hot)})${gHot != null ? ` — afternoon ${work} would push the GPU to about ${gHot} °C${pc.gpu_throttle_c != null && gHot >= pc.gpu_throttle_c ? `, past its ${pc.gpu_throttle_c} °C throttle limit` : ''}` : ''}.`);
+  const tail = hot.length && pc.miner ? `\n\nThe heat-wave plan above sets up nights-only mining for ${names(hot)} in one tap.` : '';
+  return `${head}\n\n${b.map((x) => `- ${x}`).join('\n')}${tail}`;
+}
+
+function runHotAnswer(f: Record<string, unknown>, date: string): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const days = (f.days ?? []) as DayCtx[];
+  const x = days.find((d) => d.date === date) ?? [...days].sort((a, b) => b.max - a.max)[0];
+  if (!x) return 'I don’t have a forecast for that day yet.';
+  const pc = (f.pc ?? {}) as PcCtx;
+  const nowOut = (f.now as { temp: number } | undefined)?.temp ?? 25;
+  const name = dayName(x.date);
+  const g = gpuAt(pc, nowOut, x.max);
+  const limit = pc.gpu_throttle_c ?? 85;
+  const load = pc.miner_state === 'mining' ? 'while mining' : 'under load';
+  if (x.max < 30)
+    return `**No — ${name} tops out at ${Math.round(x.max)}${u}.**${g != null ? ` Even at the warmest hour the GPU should stay around ${g} °C ${load}, well under its ${limit} °C limit.` : ' The PC will run at its usual temperatures.'}`;
+  const first = `**${x.max >= 35 ? 'Yes' : 'A little'} — ${name} peaks at ${Math.round(x.max)}${u}** around 2–4 PM${g != null ? `, which would take the GPU to about **${Math.min(g, limit)} °C** ${load}${g >= limit ? ` — right at its ${limit} °C throttle limit, with the fans near full speed` : ''}` : ''}.`;
+  const b: string[] = [];
+  if (pc.miner) b.push(`**Mine 1–7 AM only** that day (around ${Math.round(x.min)}${u} outside)${g != null ? ` — the GPU stays near ${Math.round(g - (x.max - x.min))} °C` : ''}.`);
+  b.push(`**Silent mode above ${x.max >= 35 ? 35 : 30}${u}** keeps the fans quiet through the afternoon.`);
+  b.push('Keep the laptop on a hard surface with its vents clear and out of direct sun.');
+  return `${first}\n\n${b.map((t) => `- ${t}`).join('\n')}`;
+}
+
 export const ext: MockExt = {
   routes: weatherRoutes,
   topics: { weather: pcTopic },
@@ -399,6 +462,9 @@ export const ext: MockExt = {
       const day = q.match(/Plan my \w+ \((\d{4}-\d{2}-\d{2})\)/);
       if (day) return dayPlanAnswer(f, day[1]);
       if (/wear/i.test(q)) return wearAnswer(f);
+      const hot = q.match(/run hot[^(]*\((\d{4}-\d{2}-\d{2})\)/i);
+      if (hot) return runHotAnswer(f, hot[1]);
+      if (/best hours|coolest hours/i.test(q)) return mineAnswer(f);
       if (/rain|week/i.test(q)) return rainAnswer(f);
       if (/plan|day/i.test(q)) return todayPlanAnswer(f);
       return generalAnswer(f);

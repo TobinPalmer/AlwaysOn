@@ -3,7 +3,7 @@
 // Real endpoints mirrored here: POST /notify, /speak, /find-pc, /open-url, GET /tts/voices,
 // /clipboard/history (+ copy / clear), POST /files/upload (fallback if the Files mock lacks it).
 // Backend gaps implemented here (see the page's report): /notify/history, /notify/scheduled,
-// /notify/schedule, /notify/phrases, `actions` on POST /notify with replies on topic `notify.reply`,
+// /notify/schedule, PATCH /notify/scheduled/{id}, /notify/phrases, `actions` on POST /notify with replies on topic `notify.reply`,
 // `flash` on /find-pc.
 import { EXT, publish, sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
@@ -87,6 +87,8 @@ interface Sched {
   rate?: number;
   voice?: string;
   actions?: string[];
+  vol?: number;
+  repeat?: string;
   device?: string;
 }
 const tonight = (() => {
@@ -228,6 +230,24 @@ const routes: MockRoute[] = [
     },
   ],
   ['DELETE', /^\/notify\/scheduled\/([^/]+)$/, (_b, m) => ((scheduled = scheduled.filter((s) => s.id !== decodeURIComponent(m[1]))), { ok: true })],
+  // change time and/or text of a scheduled send (gap: PATCH /notify/scheduled/{id})
+  [
+    'PATCH',
+    /^\/notify\/scheduled\/([^/]+)$/,
+    async (b, m) => {
+      await sleep(200);
+      const id = decodeURIComponent(m[1]);
+      const cur = scheduled.find((s) => s.id === id);
+      if (!cur) return fail(404, 'That scheduled send already went out');
+      const at = b.at_ms === undefined ? cur.at_ms : Number(b.at_ms);
+      if (!Number.isFinite(at) || at < now() + 30e3) fail(400, 'Pick a time in the future');
+      if (at > now() + 30 * DAY) fail(400, 'Schedules can be up to 30 days ahead');
+      const next: Sched = { ...cur, ...(b as unknown as Partial<Sched>), id, at_ms: at };
+      if (!String(next.text ?? next.title ?? '').trim()) fail(400, 'Nothing to send');
+      scheduled = scheduled.map((s) => (s.id === id ? next : s)).sort((x, y) => x.at_ms - y.at_ms);
+      return { scheduled: next };
+    },
+  ],
 
   // ---------------------------------------------------------------- phrases (gap)
   ['GET', /^\/notify\/phrases$/, () => phrases ?? {}],

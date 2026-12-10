@@ -32,6 +32,7 @@
   import PlanSheet from './everyday/weather/PlanSheet.svelte';
   import LocationSheet from './everyday/weather/LocationSheet.svelte';
   import AutomationSheet from './everyday/weather/AutomationSheet.svelte';
+  import DayGraph, { type DayPoint } from './everyday/weather/DayGraph.svelte';
   import { afternoonPlan, heatwavePlan, type PcState, type Plan } from './everyday/weather/pcplan';
   import { saveWxPrefs, wxPrefs } from './everyday/weather/places.svelte.js';
   import { aqiTone, compass, dayKey, deviceName, fromWall, hourLabel, monthDay, shortTime, toWall, tzDiffers, uvLabel, wallHour, wallMs, weekday, type WeatherX } from './everyday/wx';
@@ -161,7 +162,44 @@
 
   // ---------------------------------------------------------------- details
   const uvNow = $derived(d?.current.uv ?? 0);
-  const uvRest = $derived(d ? Math.max(0, ...d.hourly.slice(0, 12).map((h) => h.uv)) : 0);
+  /** "1 PM" for a sentence (the strip's "1PM" is too tight in prose) */
+  const spokenHour = (ms: number) => hourLabel(ms).replace(/([AP]M)$/, '\u00a0$1');
+  /** UV peak of the daylight we're in (or the next one after dark) + when it drops back under 3 */
+  const uvPeak = $derived.by(() => {
+    if (!d) return null;
+    const hs = d.hourly.slice(0, 24).flatMap((h) => {
+      const ms = wallMs(h.time);
+      return ms == null ? [] : [{ ms, uv: h.uv ?? 0 }];
+    });
+    const todayKey = dayKey(nowMs);
+    const key = d.current.is_day ? todayKey : (hs.find((h) => h.uv > 0) ? dayKey(hs.find((h) => h.uv > 0)!.ms) : null);
+    if (!key) return null;
+    const span = hs.filter((h) => dayKey(h.ms) === key);
+    if (!span.length) return null;
+    const pk = span.reduce((a, b) => (b.uv > a.uv ? b : a));
+    const peakNow = d.current.is_day && pk.ms <= hs[0].ms;
+    const safeAt = span.find((h) => h.ms > nowMs && h.uv < 3)?.ms ?? null;
+    return { uv: Math.round(Math.max(pk.uv, d.current.is_day ? uvNow : 0)), ms: pk.ms, day: key === todayKey ? 'today' : 'tomorrow', ahead: !peakNow, safeAt };
+  });
+  const uvNote = $derived.by(() => {
+    const p = uvPeak;
+    if (!p || p.uv < 1) return 'Low for the rest of the day.';
+    if (!d?.current.is_day) return `Peaks at ${p.uv} ${p.day} around ${spokenHour(p.ms)}.`;
+    if (p.ahead) return `Peaks at ${p.uv} around ${spokenHour(p.ms)}${p.uv >= 3 ? ' — use sun protection' : ''}.`;
+    if (uvNow >= 3) return p.safeAt ? `Use sun protection until about ${spokenHour(p.safeAt)}.` : 'Use sun protection until sunset.';
+    return 'Low for the rest of the day.';
+  });
+  const visNote = $derived.by(() => {
+    if (!d) return '';
+    const m = d.current.visibility;
+    const clear = imperial ? '6 mi' : '10 km';
+    if (m >= 10000 && rainAt && rainAt - nowMs < 12 * 3600e3) return `Clear now — expect it to drop in the ${spokenHour(rainAt)} rain.`;
+    if (m >= 15000) return `Perfectly clear — beyond the ${clear} of a typical clear day.`;
+    if (m >= 10000) return 'Clear — about what a typical clear day offers.';
+    if (m >= 4000) return `Light haze — below the ${clear} of a clear day.`;
+    return 'Fog or heavy rain is limiting visibility — drive carefully.';
+  });
+  const visCat = $derived(!d ? '' : d.current.visibility >= 10000 ? 'Clear' : d.current.visibility >= 4000 ? 'Hazy' : d.current.visibility >= 1000 ? 'Misty' : 'Foggy');
   const visDist = $derived.by(() => {
     if (!d) return { v: '–', u: '' };
     const m = d.current.visibility;
@@ -177,6 +215,22 @@
     const hpa = d.current.pressure;
     const f = clamp((hpa - 980) / 60, 0, 1);
     return imperial ? { v: (hpa * 0.02953).toFixed(2), u: 'inHg', f } : { v: String(Math.round(hpa)), u: 'hPa', f };
+  });
+  /** change over the last 3 h from past_hourly pressure (agent gap: `pressure` on past_hourly) */
+  const pTrend = $derived.by(() => {
+    if (!d?.past_hourly?.length) return null;
+    const target = nowMs - 3 * 3600e3;
+    let best: { ms: number; p: number } | null = null;
+    for (const x of d.past_hourly) {
+      const ms = wallMs(x.time);
+      if (ms == null || x.pressure == null) continue;
+      if (!best || Math.abs(ms - target) < Math.abs(best.ms - target)) best = { ms, p: x.pressure };
+    }
+    if (!best || Math.abs(best.ms - target) > 1.5 * 3600e3 || nowMs - best.ms < 3600e3) return null;
+    const dh = ((d.current.pressure - best.p) * 3 * 3600e3) / (nowMs - best.ms);
+    const dir: 'rising' | 'falling' | 'steady' = Math.abs(dh) < 0.7 ? 'steady' : dh > 0 ? 'rising' : 'falling';
+    const mag = imperial ? `${Math.abs(dh * 0.02953).toFixed(2)} inHg` : `${Math.abs(dh).toFixed(1)} hPa`;
+    return { dir, dh, delta: `${dh >= 0 ? '+' : '−'}${mag}` };
   });
   const precip24 = $derived(d ? d.hourly.slice(0, 24).reduce((n, h) => n + (h.precip || 0), 0) : 0);
   const nextWetDay = $derived(d ? d.daily.findIndex((x, i) => i > 0 && x.precip_prob >= 50) : -1);
@@ -202,6 +256,9 @@
     const trend = b?.rise && b.set ? Math.sign(b.set - b.rise - len) : 0;
     return `${h} h ${m} min of daylight${trend > 0 ? ' — days are getting longer' : trend < 0 ? ' — days are getting shorter' : ''}.`;
   });
+  /** how the air feels, from the dew point (°C) — shared by the Humidity and Dew point tiles so they agree */
+  type Comfort = 'sticky' | 'humid' | 'comfortable' | 'dry';
+  const comfortOf = (dc: number): Comfort => (dc >= 21 ? 'sticky' : dc >= 18 ? 'humid' : dc <= 10 ? 'dry' : 'comfortable');
   /** dew point (Magnus formula) in the topic's units + a comfort insight (thresholds in °C) */
   const dew = $derived.by(() => {
     if (!d) return null;
@@ -210,12 +267,15 @@
     const g = Math.log(rh / 100) + (17.62 * tc) / (243.12 + tc);
     const dc = (243.12 * g) / (17.62 - g);
     const v = imperial ? dc * 1.8 + 32 : dc;
+    const comfort = comfortOf(dc);
     const note =
-      dc >= 21 ? 'Oppressive — sweat won’t evaporate, so it feels sticky.' : dc >= 18 ? 'Muggy — most people will find it sticky.' : dc >= 16 ? 'Humid, but bearable.' : dc >= 10 ? 'Comfortable.' : dc >= 0 ? 'Dry and crisp.' : 'Very dry — skin and lips may feel parched.';
-    return { v, note };
+      comfort === 'sticky' ? 'Oppressive — sweat won’t evaporate, so it feels sticky.' : comfort === 'humid' ? 'Muggy — most people will notice the humidity.' : comfort === 'comfortable' ? (dc >= 16 ? 'Comfortable, with a touch of humidity.' : 'Comfortable.') : dc >= 0 ? 'Dry and crisp.' : 'Very dry — skin and lips may feel parched.';
+    return { v, comfort, note };
   });
   const pressureNote = $derived.by(() => {
     const hpa = d?.current.pressure ?? 1013;
+    if (pTrend?.dir === 'falling') return hpa < 1010 ? 'Low and falling — showers or storms are likely.' : 'Falling — the weather may turn unsettled.';
+    if (pTrend?.dir === 'rising') return hpa < 1010 ? 'Rising — the unsettled weather should start to clear.' : 'Rising — settled, clearer weather is on the way.';
     if (hpa < 1000) return 'Low pressure — unsettled, stormy weather is likely.';
     if (hpa < 1010) return 'Below average — clouds and showers are possible.';
     if (hpa <= 1022) return 'Near average — no big change on the way.';
@@ -245,14 +305,30 @@
   });
 
   // ---------------------------------------------------------------- AI
-  const PROMPTS = [
-    { label: 'What should I wear?', question: 'What should I wear today, given the forecast? Be specific about layers and timing.' },
-    { label: 'Plan my day', question: 'Plan my day around the weather: best time to be outside, when it rains, and anything to watch this week.' },
-    { label: 'Rain this week?', question: 'Will it rain this week? Which days and how much?' },
-  ];
+  // PC-aware questions only this app can answer, plus one personal one (Apple Weather covers the rest)
+  const hottest = $derived.by(() => {
+    if (!d) return null;
+    let bi = -1;
+    d.daily.slice(0, 7).forEach((x, i) => {
+      if (bi < 0 || x.max > d.daily[bi].max) bi = i;
+    });
+    return bi < 0 ? null : { x: d.daily[bi], i: bi, name: bi === 0 ? 'today' : bi === 1 ? 'tomorrow' : weekday(wallMs(d.daily[bi].date)!, 'long') };
+  });
+  const PROMPTS = $derived.by(() => {
+    const out: { label: string; question: string }[] = [];
+    if (has('miner')) out.push({ label: 'Best hours to mine this week', question: 'What are the best hours this week to mine on my PC, given the outside temperature? Name the days and hours, and how hot the GPU would run.' });
+    else out.push({ label: 'Coolest hours for heavy work', question: 'What are the coolest hours this week for heavy work on my PC (renders, games, updates)? Name the days and hours.' });
+    const h = hottest;
+    if (h && d) {
+      const on = h.i <= 1 ? h.name : `on ${h.name}`;
+      out.push({ label: `Will the PC run hot ${h.name}?`, question: `Will my PC run hot ${on} (${h.x.date})? It’s the hottest day this week at ${Math.round(h.x.max)}${d.units.temp}. Compare that with its GPU temperature and throttle limit, and say what I should change.` });
+    }
+    out.push({ label: 'What should I wear?', question: 'What should I wear today, given the forecast? Be specific about layers and timing.' });
+    return out;
+  });
   let aiQ = $state<{ label: string; question: string } | null>(null);
   let aiNonce = $state(0);
-  const aiContext = $derived({
+  const aiContext = $derived.by(() => ({
     topic: 'weather',
     title: 'Weather',
     data: d
@@ -265,9 +341,11 @@
           aqi: d.aqi?.us_aqi,
           warnings: (d.alerts ?? []).map((a) => ({ event: a.event, severity: a.severity, headline: a.headline })),
           viewing: viewingPc ? 'the PC’s location' : 'a place the user picked on their phone',
+          // the PC's own state, so answers about mining / heat use its real temperatures and limits
+          pc: { miner: pc.miner, miner_state: miner.value?.state ?? null, gpu_c: miner.value?.gpu?.temp_c ?? null, gpu_throttle_c: pc.gpuReduceC, perf_mode: pc.perfMode },
         }
       : null,
-  });
+  }));
   function pick(p: { label: string; question: string }) {
     aiQ = p;
     aiNonce = Date.now();
@@ -282,6 +360,37 @@
     sheetIdx = i;
     sheetOpen = true;
   }
+  /** that day's hours: observed (past_hourly) + forecast (hourly + later_hourly), for the day graph */
+  const sheetPoints: DayPoint[] = $derived.by(() => {
+    if (!d || !sheetDay) return [];
+    const key = sheetDay.date;
+    const out = new Map<number, DayPoint>();
+    for (const p of d.past_hourly ?? []) {
+      const ms = wallMs(p.time);
+      if (ms != null && dayKey(ms) === key) out.set(ms, { ms, temp: p.temp, pop: null, code: null, day: isDayAt(ms + 1800e3) });
+    }
+    for (const h of [...d.hourly, ...(d.later_hourly ?? [])]) {
+      const ms = wallMs(h.time);
+      if (ms != null && dayKey(ms) === key) out.set(ms, { ms, temp: h.temp, pop: h.precip_prob, code: h.code, day: isDayAt(ms + 1800e3) });
+    }
+    return [...out.values()].sort((a, b) => a.ms - b.ms);
+  });
+
+  // hourly strip: a selection tick each time a fling settles on a new hour
+  let hoursEl = $state<HTMLDivElement>();
+  $effect(() => {
+    const el = hoursEl;
+    if (!el) return;
+    let last = el.scrollLeft;
+    const native = 'onscrollsnapchange' in el;
+    const fn = () => {
+      if (native || Math.abs(el.scrollLeft - last) >= 20) haptic('select');
+      last = el.scrollLeft;
+    };
+    const ev = native ? 'scrollsnapchange' : 'scrollend';
+    el.addEventListener(ev, fn);
+    return () => el.removeEventListener(ev, fn);
+  });
 
   async function refresh() {
     if (place) {
@@ -485,7 +594,7 @@
     <!-- hourly -->
     <Card padding="none" {stale} label="Hourly forecast">
       <p class="sum">{summary}</p>
-      <div class="hours" role="list">
+      <div class="hours" role="list" bind:this={hoursEl}>
         {#each hours as h (h.kind + h.ms)}
           {#if h.kind === 'hour'}
             <div class="hr" role="listitem" aria-label="{h.now ? 'Now' : hourLabel(h.ms)}, {Math.round(h.temp)} degrees{h.pop >= 20 ? `, ${h.pop}% chance of rain` : ''}">
@@ -510,7 +619,7 @@
     <Card title="{d.daily.length}-day forecast" icon="calendar" tint="neutral" padding="none" {stale}>
       <div class="days">
         {#each d.daily as x, i (x.date)}
-          <Pressable class="day" feedback="highlight" onclick={() => openDay(x, i)} label="{longDay(x, i)}: {x.condition}, high {Math.round(x.max)}, low {Math.round(x.min)}">
+          <Pressable class="day" feedback="highlight" haptic="select" onclick={() => openDay(x, i)} label="{longDay(x, i)}: {x.condition}, high {Math.round(x.max)}, low {Math.round(x.min)}">
             <span class="dn">{dayName(x, i)}</span>
             <span class="dg">
               <WeatherGlyph code={x.code} size={26} />
@@ -534,8 +643,17 @@
         <p class="th"><Icon name="sun" size={14} stroke={2.1} />UV index</p>
         <p class="tv num">{Math.round(uvNow)}</p>
         <p class="tl">{uvLabel(uvNow)}</p>
-        <span class="uvbar" aria-hidden="true"><span class="uvdot" style="left:{clamp(uvNow / 11, 0, 1) * 100}%"></span></span>
-        <p class="tf">{uvRest < 3 ? 'Low for the rest of the day.' : `Peaks at ${Math.round(uvRest)} — use sun protection.`}</p>
+        <div class="uvw">
+          <span class="uvbar" aria-hidden="true">
+            {#if uvPeak && uvPeak.ahead && uvPeak.uv > Math.round(uvNow)}<span class="uvpk" style="left:{clamp(uvPeak.uv / 11, 0, 1) * 100}%"></span>{/if}
+            <span class="uvdot" style="left:{clamp(uvNow / 11, 0, 1) * 100}%"></span>
+          </span>
+          <p class="key" aria-hidden="true">
+            <span><i class="kd"></i>Now</span>
+            {#if uvPeak && uvPeak.ahead && uvPeak.uv > Math.round(uvNow)}<span><i class="kr"></i>Peak {uvPeak.uv} · {hourLabel(uvPeak.ms)}</span>{/if}
+          </p>
+        </div>
+        <p class="tf">{uvNote}</p>
       </Card>
 
       {#if sun}
@@ -558,14 +676,14 @@
         <p class="th"><Glyph name="droplet" size={14} stroke={2.1} />Precipitation</p>
         <p class="tv sm num">{precip24 < 0.005 ? '0' : precip24.toFixed(imperial ? 2 : 1)}<small>{d.units.precip === 'in' ? '″' : ' mm'}</small></p>
         <p class="tl sub">in the next 24 h</p>
-        <p class="tf">{rainAt ? `Rain likely from ${hourLabel(rainAt)}.` : nextWetDay > 0 ? `Next rain expected ${longDay(d.daily[nextWetDay], nextWetDay).toLowerCase()}.` : 'No rain expected.'}</p>
+        <p class="tf">{rainAt ? `Rain likely from ${hourLabel(rainAt)}.` : nextWetDay > 0 ? `Next rain expected ${nextWetDay === 1 ? 'tomorrow' : longDay(d.daily[nextWetDay], nextWetDay)}.` : 'No rain expected.'}</p>
       </Card>
 
       <Card padding="normal" {stale} class="wxt">
         <p class="th"><Glyph name="droplet" size={14} stroke={2.1} />Humidity</p>
         <p class="tv num">{Math.round(d.current.humidity)}%</p>
         <span class="hbar" aria-hidden="true"><span style="transform:scaleX({d.current.humidity / 100})"></span></span>
-        <p class="tf">The air feels {d.current.humidity >= 75 ? 'damp' : d.current.humidity <= 35 ? 'dry' : 'comfortable'} right now.</p>
+        <p class="tf">{dew ? `The air feels ${dew.comfort} right now.` : ''}</p>
       </Card>
 
       {#if dew}
@@ -579,7 +697,12 @@
       <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="eye" size={14} stroke={2.1} />Visibility</p>
         <p class="tv sm num">{visDist.v}<small> {visDist.u}</small></p>
-        <p class="tf">{d.current.visibility >= 10000 ? 'Perfectly clear view.' : d.current.visibility >= 4000 ? 'Light haze is reducing visibility.' : 'Fog is limiting visibility — drive carefully.'}</p>
+        <p class="tl">{visCat}</p>
+        <div class="uvw">
+          <span class="visbar" aria-hidden="true"><span class="uvdot" style="left:{clamp(d.current.visibility / 20000, 0, 1) * 100}%"></span></span>
+          <p class="key spread" aria-hidden="true"><span>Fog</span><span>Haze</span><span>Clear</span></p>
+        </div>
+        <p class="tf">{visNote}</p>
       </Card>
 
       <Card padding="normal" {stale} class="wxt">
@@ -593,6 +716,12 @@
           </svg>
         </div>
         <p class="tv sm num center">{pressure.v}<small> {pressure.u}</small></p>
+        {#if pTrend}
+          <p class="ptr" data-dir={pTrend.dir} aria-label="{pTrend.dir}, {pTrend.delta} in the last 3 hours">
+            <svg viewBox="0 0 16 16" aria-hidden="true" style="transform:rotate({pTrend.dir === 'rising' ? -45 : pTrend.dir === 'falling' ? 45 : 0}deg)"><path d="M2.5 8h10M8.5 3.5 13 8l-4.5 4.5" /></svg>
+            {pTrend.dir === 'steady' ? 'Steady' : pTrend.dir === 'rising' ? 'Rising' : 'Falling'} · {pTrend.delta} in 3 h
+          </p>
+        {/if}
         <p class="tf">{pressureNote}</p>
       </Card>
 
@@ -631,7 +760,7 @@
       {#if viewingPc}
         {d.location.source === 'config' ? 'Location from your PC’s settings' : 'Approximate location from your PC’s IP'} · Open-Meteo
       {:else}
-        {place?.kind === 'device' ? `From ${deviceName().replace(/^This/, 'this')}’s location` : 'Saved place'} · Open-Meteo · <button class="srcbtn" onclick={() => { wxPrefs.source = 'pc'; saveWxPrefs(); haptic('select'); }}>Show your PC’s weather</button>
+        {place?.kind === 'device' ? `From ${deviceName().replace(/^This/, 'this')}’s location` : 'Saved place'} · Open-Meteo · <button class="srcbtn" onclick={() => { if (wxPrefs.source !== 'pc') haptic('tick'); wxPrefs.source = 'pc'; saveWxPrefs(); }}>Show your PC’s weather</button>
       {/if}
     </p>
   {/if}
@@ -652,6 +781,7 @@
         <p class="sd-hl num">H:{t(sheetDay.max)}&ensp;L:{t(sheetDay.min)}</p>
       </div>
     </div>
+    <DayGraph points={sheetPoints} start={wallMs(sheetDay.date)!} {nowMs} {tone} />
     <ListGroup>
       <ListRow title="Chance of rain" icon="umbrella" iconTint="cool" value="{sheetDay.precip_prob}%" />
       <ListRow title="Rain" icon="cloud-rain" iconTint="cool" value={sheetDay.precip_sum > 0 ? `${sheetDay.precip_sum.toFixed(imperial ? 2 : 1)} ${d?.units.precip ?? ''}` : 'None'} />
@@ -798,12 +928,15 @@
     scrollbar-width: none;
     padding: 12px 8px 14px;
     overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: 8px;
   }
   .hours::-webkit-scrollbar {
     display: none;
   }
   .hr {
     flex: 0 0 58px;
+    scroll-snap-align: start;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1012,6 +1145,85 @@
     border-radius: 3px;
     background: var(--fill);
     overflow: hidden;
+  }
+  .uvw {
+    margin: auto 0;
+    padding-top: 10px;
+  }
+  .uvw .uvbar,
+  .visbar {
+    margin-top: 0;
+  }
+  .visbar {
+    position: relative;
+    display: block;
+    height: 5px;
+    border-radius: 3px;
+    background: linear-gradient(90deg, color-mix(in oklch, var(--label) 22%, transparent), color-mix(in oklch, var(--cool) 55%, transparent) 50%, var(--cool));
+  }
+  .uvpk {
+    position: absolute;
+    top: 50%;
+    width: 9px;
+    height: 9px;
+    margin: -4.5px 0 0 -4.5px;
+    border-radius: 50%;
+    background: var(--surface);
+    box-shadow: inset 0 0 0 2px var(--label-2);
+  }
+  .key {
+    display: flex;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+    white-space: nowrap;
+  }
+  .key.spread {
+    justify-content: space-between;
+    color: var(--label-3);
+  }
+  .key span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .kd,
+  .kr {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--label);
+  }
+  .kr {
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--label-2);
+  }
+  .ptr {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .ptr svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .ptr[data-dir='falling'] {
+    color: var(--warn);
+  }
+  .ptr[data-dir='rising'] {
+    color: var(--good);
   }
   .hbar span {
     display: block;

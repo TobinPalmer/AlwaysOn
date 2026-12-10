@@ -13,12 +13,15 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { MAX_PHRASE, phrases, type PhraseKind } from './phrases.svelte.js';
+  import type { Snippet } from 'svelte';
 
   interface Props {
     kind: PhraseKind;
     onpick: (text: string) => void;
+    /** chips rendered before the phrases (e.g. the AI "Write It" chip); give them class="chip" */
+    lead?: Snippet;
   }
-  let { kind, onpick }: Props = $props();
+  let { kind, onpick, lead }: Props = $props();
 
   const list = $derived(phrases.list[kind]);
   $effect(() => {
@@ -87,6 +90,7 @@
 
 <div class="wrap" class:fl={fadeL} class:fr={fadeR}>
   <div class="chips" role="group" aria-label="Your phrases — long-press to edit" bind:this={row} onscroll={measure}>
+    {@render lead?.()}
     {#each list as p, i (p)}
       <ContextMenu items={items(p, i)} title={p}>
         <Pressable class="chip" haptic="select" onclick={() => onpick(p)}>{p}</Pressable>
@@ -192,6 +196,12 @@
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--separator);
     color: var(--accent);
+  }
+  .chips :global(.chip.ai) {
+    color: var(--accent);
+  }
+  .chips :global(.chip.ai.on) {
+    background: var(--accent-soft);
   }
   :global([data-theme='light']) .chips :global(.chip:not(.add)) {
     box-shadow: var(--shadow-card), 0 0 0 0.5px var(--hairline);

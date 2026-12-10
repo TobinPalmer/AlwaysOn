@@ -17,8 +17,10 @@
 
   interface Props {
     meetings: CalendarEvent[];
+    /** every file found so far, keyed by event id (so the AI answer can cite them as chips) */
+    ondocs?: (docs: Record<string, FileEntry[]>) => void;
   }
-  let { meetings }: Props = $props();
+  let { meetings, ondocs }: Props = $props();
 
   let docs = $state<Record<string, FileEntry[] | 'error' | undefined>>({});
   let scheduled = $state<Record<string, boolean>>({});
@@ -35,7 +37,10 @@
       if (started.has(e.id)) continue;
       started.add(e.id);
       linkedDocs(e, ctrl.signal)
-        .then((r) => (docs[e.id] = r))
+        .then((r) => {
+          docs[e.id] = r;
+          ondocs?.(Object.fromEntries(Object.entries($state.snapshot(docs)).filter((x): x is [string, FileEntry[]] => Array.isArray(x[1]))));
+        })
         .catch(() => {
           if (!ctrl.signal.aborted) docs[e.id] = 'error';
         });

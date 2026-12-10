@@ -63,13 +63,26 @@ export const repeatLabel = (r: Repeat | null | undefined) => REPEATS.find((x) =>
 export type CalEvent = CalendarEvent & {
   editable?: boolean;
   notes?: string;
+  /** what the organiser wrote in the invite (ICS DESCRIPTION) */
+  description?: string;
   attendees?: Attendee[];
+  /** legacy name of `my_response` */
   rsvp?: Rsvp | null;
+  /** the owner's reply when they're invited (not the organiser) */
+  my_response?: Rsvp | null;
   recurrence?: Repeat | null;
   series_id?: string | null;
   alerts?: number[];
 };
 export const ext = (e: CalendarEvent) => e as CalEvent;
+export const notesOf = (e: CalendarEvent) => (ext(e).notes || ext(e).description || '').trim();
+const selfOf = (e: CalendarEvent) => ext(e).attendees?.find((a) => a.self);
+/** The owner is on the guest list of someone else's event, so Accept / Maybe / Decline applies. */
+export const invited = (e: CalendarEvent) => {
+  const me = selfOf(e);
+  return !!me && !me.organizer && (ext(e).attendees?.some((a) => a.organizer && !a.self) ?? true);
+};
+export const myResponse = (e: CalendarEvent): Rsvp | null => ext(e).my_response ?? ext(e).rsvp ?? selfOf(e)?.status ?? null;
 
 export interface EventInput {
   title: string;
@@ -89,10 +102,13 @@ export interface EventInput {
 export interface EventDraft extends EventInput {
   color?: string;
 }
+export type { DraftSpans } from './parse';
 
 export interface DraftResult {
   draft: EventDraft;
   explanation: string;
+  /** the words each field was read from ("Date ← ‘friday’"); optional, older agents omit it */
+  spans?: import('./parse').DraftSpans;
   warnings: string[];
   conflicts: { id: string; title: string; start_ms: number; end_ms: number }[];
   model?: string;
@@ -112,7 +128,7 @@ export const updateEvent = (id: string, p: Partial<EventInput>, scope: Scope = '
 /** Soft delete: the server keeps the event so `restoreEvent` brings back the same id and every field. */
 export const deleteEvent = (id: string, scope: Scope = 'this') => api.del<{ ok: boolean; restorable: boolean }>(`/calendar/events/${enc(id)}`, { query: { scope } });
 export const restoreEvent = (id: string) => api.post<CalEvent>(`/calendar/events/${enc(id)}/restore`);
-export const rsvp = (id: string, status: Rsvp) => api.post<CalEvent>(`/calendar/events/${enc(id)}/rsvp`, { status });
+export const rsvp = (id: string, response: Rsvp) => api.post<CalEvent>(`/calendar/events/${enc(id)}/rsvp`, { response });
 
 export const inputOf = (e: CalendarEvent): EventInput => {
   const x = ext(e);

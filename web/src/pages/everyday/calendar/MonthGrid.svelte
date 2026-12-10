@@ -1,4 +1,4 @@
-<!-- Month grid: 6×7 days with up to three calendar-colour dots, swipe between months (pager action:
+<!-- Month grid: 4–6 weeks × 7 days with up to three calendar-colour dots, swipe between months (pager action:
      spring + select haptic), pinch-in to go back to the week strip. -->
 <script lang="ts">
   import type { CalendarEvent } from '$lib/types/extras';
@@ -24,10 +24,16 @@
     const d = new Date(ms);
     return new Date(d.getFullYear(), d.getMonth() + n, 1).getTime();
   };
+  /** only the weeks that contain days of the month (4–6 rows, never a spare trailing week) */
   function grid(first: number) {
-    const start = addDays(first, -new Date(first).getDay());
-    return Array.from({ length: 42 }, (_, i) => addDays(start, i));
+    const f = new Date(first);
+    const lead = f.getDay();
+    const len = new Date(f.getFullYear(), f.getMonth() + 1, 0).getDate();
+    const start = addDays(first, -lead);
+    return Array.from({ length: Math.ceil((lead + len) / 7) * 7 }, (_, i) => addDays(start, i));
   }
+  /** cell 46px + 2px row gap; the viewport follows the shown month so neighbours don't stretch it */
+  const ROW = 48;
   const pages = $derived([-1, 0, 1].map((n) => {
     const first = shift(month, n);
     return { first, days: grid(first), m: new Date(first).getMonth() };
@@ -36,7 +42,7 @@
   const long = (day: number) => new Date(day).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
 </script>
 
-<div class="vp" bind:this={viewport} use:pager={{ onpage, onpinch }}>
+<div class="vp" style="height:{(pages[1].days.length / 7) * ROW - 2}px" bind:this={viewport} use:pager={{ onpage, onpinch }}>
   <div class="track">
     {#each pages as p, i (p.first)}
       <div class="pg" role="grid" aria-label={new Date(p.first).toLocaleDateString([], { month: 'long', year: 'numeric' })} aria-hidden={i !== 1} inert={i !== 1}>
@@ -65,9 +71,11 @@
   .vp {
     overflow: hidden;
     touch-action: pan-y;
+    transition: height var(--dur-ui) var(--ease-out);
   }
   .track {
     display: flex;
+    align-items: flex-start;
     transform: translate3d(-100%, 0, 0);
     will-change: transform;
   }

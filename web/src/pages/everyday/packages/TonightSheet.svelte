@@ -11,7 +11,7 @@
   import Stepper from '$lib/ui/Stepper.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { ago } from '$lib/core/format';
-  import { clock, hourLabel, SCOPE_LABEL, type Maintenance, type MaintenanceStep } from './model';
+  import { clock, hourLabel, isLastNight, lastRunLine, SCOPE_LABEL, type Maintenance, type MaintenanceStep } from './model';
 
   type Patch = Partial<Pick<Maintenance, 'enabled' | 'at' | 'idle_min' | 'scope' | 'pause_miner' | 'restart' | 'notify_done'>>;
   interface Props {
@@ -23,8 +23,12 @@
     onsave: (p: Patch) => Promise<unknown>;
     /** open a package job's log (the last run) */
     onlog?: (job: string) => void;
+    /** tonight's update count, from the page's shared buckets (falls back to the agent's `count`) */
+    count?: number;
+    /** "19 safe + 3 best tonight": the same bucket words as the Updates hero */
+    parts?: string;
   }
-  let { open = $bindable(), mt, hasMiner = true, now, onsave, onlog }: Props = $props();
+  let { open = $bindable(), mt, hasMiner = true, now, onsave, onlog, count, parts }: Props = $props();
 
   // optimistic local edits layered over the live value until the agent confirms
   let draft = $state<Patch>({});
@@ -53,6 +57,15 @@
   };
   const pauseMin = $derived(mt.pause_min ?? 0);
   const lr = $derived(mt.last_run ?? null);
+  const n = $derived(count ?? mt.count ?? 0);
+  const failed = $derived(lr?.failed ?? []);
+  /** "12 installed, 1 failed" */
+  const lrHead = $derived(lr ? lastRunLine(lr).split(' · ')[0] : '');
+  /** "Discord: Discord was running (exit code 1603)" or the agent's summary */
+  const lrSub = $derived(lr ? (failed.length ? failed.map((f) => (f.reason ? `${f.name}: ${f.reason}` : `${f.name} didn’t install`)).join(' · ') : lr.installed != null ? 'Everything installed' : lr.summary) : '');
+  const lrFoot = $derived(
+    lr ? [`Finished ${clock(lr.ts)}`, lr.restarted ? 'restarted once' : '', lr.paused_min ? `mining paused ${lr.paused_min} min` : ''].filter(Boolean).join(' · ') + (lr.job && onlog ? '. Tap for the full log.' : '.') : '',
+  );
 </script>
 
 <Sheet bind:open title="Overnight updates" detents={['large']}>
@@ -60,9 +73,25 @@
     <span class="ic" class:on={v.enabled} aria-hidden="true"><Icon name="moon" size={24} stroke={2} /></span>
     <div class="tx">
       <h3>{v.enabled ? (mt.next_ms ? `Next run ${clock(mt.next_ms)}` : 'On') : 'Install updates while you sleep'}</h3>
-      <p>{v.enabled ? `${SCOPE_LABEL[v.scope]} · ${mt.count ?? 0} ${mt.count === 1 ? 'update' : 'updates'} · after ${hourLabel(v.at)} once you’re away` : 'Updates go in overnight, so they never interrupt you.'}</p>
+      <p>{v.enabled ? `${SCOPE_LABEL[v.scope]} · ${n} ${n === 1 ? 'update' : 'updates'}${parts ? ` (${parts})` : ''} · after ${hourLabel(v.at)} once you’re away` : 'Updates go in overnight, so they never interrupt you.'}</p>
     </div>
   </div>
+
+  {#if lr}
+    <div class="lastg">
+      <ListGroup header={isLastNight(lr, now) ? 'Last night' : `Last run · ${ago(lr.ts, now)}`} footer={lrFoot}>
+        <ListRow
+          title={lrHead}
+          subtitle={lrSub}
+          icon={lr.ok && !failed.length ? 'check' : 'warning'}
+          iconTint={lr.ok && !failed.length ? 'good' : 'warn'}
+          value={lr.job && onlog ? 'Log' : undefined}
+          chevron={!!(lr.job && onlog)}
+          onclick={lr.job && onlog ? () => onlog(lr.job!) : undefined}
+        />
+      </ListGroup>
+    </div>
+  {/if}
 
   <ListGroup>
     <ListRow title="Overnight updates" icon="moon" iconTint="cool">
@@ -110,21 +139,6 @@
       </ListRow>
     </ListGroup>
   </div>
-
-  {#if lr}
-    <div class="lastg">
-      <ListGroup header="Last run">
-        <ListRow
-          title={lr.ok ? `Finished ${ago(lr.ts, now)}` : `Stopped early ${ago(lr.ts, now)}`}
-          subtitle={lr.summary}
-          icon={lr.ok ? 'check' : 'warning'}
-          iconTint={lr.ok ? 'good' : 'warn'}
-          chevron={!!(lr.job && onlog)}
-          onclick={lr.job && onlog ? () => onlog(lr.job!) : undefined}
-        />
-      </ListGroup>
-    </div>
-  {/if}
 </Sheet>
 
 <style>
@@ -162,9 +176,18 @@
   .dim {
     transition: opacity 200ms var(--ease-out);
   }
+  /* off: still reachable (set it up before turning it on), just quieter */
   .dim.off {
     opacity: 0.45;
-    pointer-events: none;
+  }
+  /* subtitles here explain a setting: wrap to two lines instead of cutting off */
+  .dim :global(.sub),
+  .lastg :global(.sub) {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
   .seg {
     padding: 10px var(--card-pad);
@@ -213,8 +236,5 @@
   .st small {
     font-size: var(--fs-footnote);
     color: var(--label-2);
-  }
-  .lastg :global(.sub) {
-    white-space: normal;
   }
 </style>

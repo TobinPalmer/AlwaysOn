@@ -134,7 +134,7 @@ export function afternoonPlan(d: WeatherTopic, pc: PcState, nowMs: number): Plan
       }
     }
   }
-  if (steps.some((s) => s.kind === 'perf')) effect.push({ id: 'fans', label: 'Fans', value: 'Quieter', sub: `Silent profile`, tone: 'neutral' });
+  if (steps.some((s) => s.kind === 'perf')) effect.push({ id: 'fans', label: 'Fans', value: 'Silent mode', sub: 'until you switch back', tone: 'neutral' });
   return {
     id: 'afternoon',
     title: `Hot afternoon · ${Math.round(peak.temp)}° ${when}`,
@@ -196,7 +196,7 @@ export function heatwavePlan(d: WeatherTopic, pc: PcState): Plan | null {
       title: `Mine ${MINE_RANGE} only on ${shortDays}`,
       detail: `Coolest hours, around ${Math.round(nightLo)}°. ${pc.minerWindows?.length ? `Other days keep ${windowLabel(pc.minerWindows)}` : 'Other days still mine any time'}`,
     });
-  if (pc.perfModes.includes('silent')) steps.push({ id: 'automation', kind: 'automation', icon: 'automation', title: automation.name, detail: 'New automation · runs whenever the PC’s weather crosses it' });
+  if (pc.perfModes.includes('silent')) steps.push({ id: 'automation', kind: 'automation', icon: 'automation', title: 'Silent fans in the heat', detail: `New automation · runs whenever it’s over ${thr}° outside` });
   if (!steps.length) return null;
 
   // expected effect: afternoon vs small-hours air on those days, and the mining hours given up
@@ -215,7 +215,7 @@ export function heatwavePlan(d: WeatherTopic, pc: PcState): Plan | null {
       effect.push({ id: 'usd', label: 'Mining', value: `−${usd(usdPerDay)}/day`, sub: `on ${shortDays}`, tone: 'cost' });
     }
   }
-  if (pc.perfModes.includes('silent')) effect.push({ id: 'fans', label: 'Fans', value: 'Quieter', sub: `Above ${thr}° outside`, tone: 'neutral' });
+  if (pc.perfModes.includes('silent')) effect.push({ id: 'fans', label: 'Fans', value: 'Silent mode', sub: `above ${thr}° outside`, tone: 'neutral' });
   return {
     id: 'heatwave',
     title: `Heat wave ${label} · up to ${Math.round(top)}°`,

@@ -1,7 +1,9 @@
 <!-- Auto-connect rules: each toggle is a real automation (POST /automations, tagged by `template`), so it shows
      up — and can be fine-tuned — in Automations. Toggles flip instantly and roll back if the PC says no.
      Every enabled rule says when it last fired on its own (GET /automations/{id}/runs, manual runs skipped), so the
-     owner can tell it actually works. Other automations that connect/disconnect the VPN are listed too. --><script lang="ts">
+     owner can tell it actually works. Other automations that connect/disconnect the VPN are listed too. Each subtitle
+     says what happens in the rule's *current* state; long-press a rule to fine-tune it in Automations. A Wi-Fi rule
+     (trigger `network.ssid != …`) gets its own Trusted Networks row instead of a toggle-plus-chevron hybrid. --><script lang="ts">
   import type { Automation, AutomationsTopic, RunResult } from '$lib/types/extras';
   import type { IconName } from '$lib/ui/icons';
   import { onMount } from 'svelte';
@@ -14,9 +16,10 @@
   import { nav } from '$lib/router/router.svelte.js';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import TrustedNetworks, { trustedOf } from './TrustedNetworks.svelte';
   import { RULES, type VpnRule } from '../vpn';
 
   const live = topic<AutomationsTopic>('automations');
@@ -52,27 +55,42 @@
   interface Item {
     key: string;
     title: string;
+    /** what the rule does while it's on */
     sub: string;
+    /** what happens instead while it's off */
+    subOff: string;
     icon: IconName;
     tint: VpnRule['tint'] | 'neutral';
     a: Automation | null;
     rule: VpnRule | null;
+    /** a “connect away from these networks” rule: gets a Trusted Networks row */
+    wifi: boolean;
   }
   const TEMPLATES = new Set(RULES.map((r) => r.template));
   const vpnAction = (a: Automation) => a.actions.find((s) => s.action === 'vpn.connect' || s.action === 'vpn.disconnect')?.action ?? null;
+  const isSsidRule = (a: Automation) => a.trigger.type === 'metric' && /(^|\.)ssid$/.test(a.trigger.path) && a.trigger.op === '!=' && vpnAction(a) === 'vpn.connect';
+  function ownSubs(a: Automation): Pick<Item, 'sub' | 'subOff'> {
+    if (isSsidRule(a)) return { sub: 'IPVanish turns on away from your trusted Wi-Fi', subOff: 'Other Wi-Fi uses your normal connection' };
+    const connects = vpnAction(a) === 'vpn.connect';
+    return {
+      sub: a.description || (connects ? 'Turns IPVanish on — made in Automations' : 'Turns IPVanish off — made in Automations'),
+      subOff: connects ? 'Won’t turn IPVanish on by itself' : 'Won’t turn IPVanish off by itself',
+    };
+  }
   const items = $derived<Item[]>([
-    ...rules.map((r) => ({ key: r.template, title: r.title, sub: r.sub, icon: r.icon, tint: r.tint, a: list.find((a) => a.template === r.template) ?? null, rule: r })),
+    ...rules.map((r) => ({ key: r.template, title: r.title, sub: r.sub, subOff: r.subOff, icon: r.icon, tint: r.tint, a: list.find((a) => a.template === r.template) ?? null, rule: r, wifi: false })),
     // the owner's own VPN automations (made in Automations) belong here too, so every rule that touches the VPN is in one place
     ...list
       .filter((a) => !(a.template && TEMPLATES.has(a.template)) && vpnAction(a))
       .map((a) => ({
         key: a.id,
         title: a.name,
-        sub: a.description || (vpnAction(a) === 'vpn.connect' ? 'Turns IPVanish on — made in Automations' : 'Turns IPVanish off — made in Automations'),
-        icon: 'automation' as IconName,
-        tint: 'neutral' as const,
+        ...ownSubs(a),
+        icon: (isSsidRule(a) ? 'wifi' : 'automation') as IconName,
+        tint: (isSsidRule(a) ? 'cool' : 'neutral') as Item['tint'],
         a,
         rule: null,
+        wifi: isSsidRule(a),
       })),
   ]);
   const isOn = (it: Item) => local[it.key] ?? it.a?.enabled ?? false;
@@ -156,40 +174,70 @@
     const a = it.a;
     if (!a || !isOn(it) || busy.has(it.key)) return null;
     const r = a.id in fired ? fired[a.id] : (a.last_result ?? null);
-    if (!r) return { tone: 'idle', text: 'On · hasn’t run yet', label: 'On, hasn’t run yet' };
+    if (!r) return { tone: 'idle', text: 'Hasn’t fired yet', label: 'On, hasn’t fired yet' };
     const when = ago(r.ts, now);
     if (!r.ok) return { tone: 'warn', text: `Last run failed ${when}`, label: `Last run failed ${when}` };
-    return { tone: 'good', text: `Last ran ${when}`, label: `Last ran ${when}${a.run_count > 1 ? `, ${a.run_count} runs in all` : ''}` };
+    return { tone: 'good', text: `Last fired ${when}`, label: `Last fired ${when}${a.run_count > 1 ? `, ${a.run_count} times in all` : ''}` };
   }
 
   const count = $derived(items.filter(isOn).length);
   const clash = $derived(ruleOn('vpn.gaming') && ruleOn('vpn.reconnect'));
+  /** the clash is called out on both toggles, where you'd actually fix it */
+  const clashText = (it: Item) =>
+    !clash ? null : it.key === 'vpn.gaming' ? 'Clashes with “Reconnect if it drops”' : it.key === 'vpn.reconnect' ? 'Turns IPVanish back on 30 s into a game' : null;
   const footer = $derived(
     clash
-      ? '“Reconnect if it drops” will turn IPVanish back on 30 s into a game. Turn one of them off.'
+      ? 'Two rules fight over gaming — turn one of them off.'
       : count
-        ? `${count} ${count === 1 ? 'rule is' : 'rules are'} running on the PC, even when your phone is off. Tap one to fine-tune it.`
+        ? `${count} ${count === 1 ? 'rule is' : 'rules are'} running on the PC, even when your phone is off. Touch and hold one to fine-tune it.`
         : 'Rules run on the PC as automations, even when your phone is off.',
   );
+
+  // ---------------------------------------------------------------- trusted networks / fine-tuning
+  let trustedFor = $state<Automation | null>(null);
+  let trustedOpen = $state(false);
+  function openTrusted(a: Automation) {
+    trustedFor = a;
+    trustedOpen = true;
+  }
+  function saved(next: Automation) {
+    fetched = [...(fetched ?? list).filter((x) => x.id !== next.id), next];
+    trustedFor = next;
+  }
+  const trustedValue = (a: Automation) => {
+    const t = trustedOf(a);
+    return t.length === 1 ? t[0] : `${t.length} networks`;
+  };
+  function menu(it: Item): MenuItem[] {
+    const id = it.a!.id;
+    return [
+      ...(it.wifi ? [{ label: 'Trusted Networks…', icon: 'wifi' as IconName, run: () => openTrusted(it.a!) }] : []),
+      { label: 'Edit in Automations', icon: 'automation', run: () => nav.push('automations', { edit: id }) },
+    ];
+  }
 </script>
 
 {#snippet row(it: Item)}
   {@const st = status(it)}
+  {@const on = isOn(it)}
+  {@const warn = clashText(it)}
   <span class="rrow-in">
     <span class="chip t-{it.tint}" aria-hidden="true"><Icon name={it.icon} size={18} stroke={2} /></span>
     <span class="rmain">
       <span class="rtx">
         <span class="rt">{it.title}</span>
-        <span class="rs">{it.sub}</span>
+        <span class="rs">{on ? it.sub : it.subOff}</span>
         {#if st}
           <span class="rst {st.tone}" aria-label={st.label}>
             {#if st.tone === 'warn'}<Icon name="warning" size={12} stroke={2.4} />{:else}<span class="rdot" aria-hidden="true"></span>{/if}
             <span>{st.text}</span>
           </span>
         {/if}
+        {#if warn}
+          <span class="rst warn" role="note"><Icon name="warning" size={12} stroke={2.4} /><span>{warn}</span></span>
+        {/if}
       </span>
-      <span class="racc"><Switch checked={isOn(it)} disabled={busy.has(it.key)} label={it.title} onchange={(c) => setItem(it, c)} /></span>
-      {#if it.a}<span class="rchev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
+      <span class="racc"><Switch checked={on} disabled={busy.has(it.key)} label={it.title} onchange={(c) => setItem(it, c)} /></span>
     </span>
   </span>
 {/snippet}
@@ -202,8 +250,13 @@
       {/if}
       {#each items as it (it.key)}
         {#if it.a}
-          {@const id = it.a.id}
-          <Pressable class="lrow rrow" feedback="highlight" haptic="tick" onclick={() => nav.push('automations', { edit: id })}>{@render row(it)}</Pressable>
+          {@const a = it.a}
+          <ContextMenu title={it.title} items={menu(it)}>
+            <div class="lrow rrow static">{@render row(it)}</div>
+          </ContextMenu>
+          {#if it.wifi}
+            <ListRow title="Trusted Networks" value={trustedValue(a)} icon="home" iconTint="neutral" chevron onclick={() => openTrusted(a)} />
+          {/if}
         {:else}
           <div class="lrow rrow static">{@render row(it)}</div>
         {/if}
@@ -211,6 +264,7 @@
       <ListRow title="Open in Automations" icon="automation" iconTint="accent" to="automations" />
     </ListGroup>
   </div>
+  <TrustedNetworks bind:open={trustedOpen} automation={trustedFor} onsaved={saved} />
 {/if}
 
 <style>
@@ -231,7 +285,9 @@
     margin-left: var(--sp-3);
     padding: 11px var(--sp-4) 11px 0;
   }
-  .vrules :global(.lrow + .rrow .rmain::before) {
+  .vrules :global(.lrow + .rrow .rmain::before),
+  .vrules :global(:is(.lrow, .cm-host) + .cm-host > .rrow .rmain::before),
+  .vrules :global(.cm-host + .rrow .rmain::before) {
     content: '';
     position: absolute;
     left: 0;
@@ -321,10 +377,5 @@
     display: flex;
     align-items: center;
     flex-shrink: 0;
-  }
-  .rchev {
-    display: flex;
-    color: var(--label-4);
-    margin-right: -4px;
   }
 </style>

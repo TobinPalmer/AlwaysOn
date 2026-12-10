@@ -32,8 +32,16 @@ export interface WeatherMinute {
 export interface WeatherPastHour {
   time: string;
   temp: number;
+  /** surface pressure (hPa) at the hour — drives the Pressure tile's 3-hour trend (backend gap: add `surface_pressure` to hourly) */
+  pressure?: number | null;
 }
-export type WeatherX = WeatherTopic & { alerts?: WeatherAlert[]; minutely?: WeatherMinute[] | null; past_hourly?: WeatherPastHour[] | null };
+export type WeatherX = WeatherTopic & {
+  alerts?: WeatherAlert[];
+  minutely?: WeatherMinute[] | null;
+  past_hourly?: WeatherPastHour[] | null;
+  /** hours 24–47 of the forecast (same shape as `hourly`), so the day sheet can graph all of tomorrow (backend gap) */
+  later_hourly?: WeatherTopic['hourly'] | null;
+};
 
 /** A place the user saved (or the phone's own fix). Lives on the phone (localStorage). */
 export interface Place {

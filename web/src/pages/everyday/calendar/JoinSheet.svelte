@@ -16,7 +16,8 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { untrack } from 'svelte';
-  import { api } from '$lib/core/api';
+  import { api, wsUrl } from '$lib/core/api';
+  import { transport, type SocketLike } from '$lib/core/transport';
   import { topic } from '$lib/core/live.svelte.js';
   import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
@@ -96,6 +97,73 @@
       unmuting = false;
     }
   }
+
+  // ------------------------------------------------ mic check: a short listen on /stream/mic for a live input level
+  // (level only — nothing is played back on the phone; the PC shows its "mic in use" indicator while it runs)
+  let testing = $state(false);
+  let level = $state(0);
+  let heard = $state(false);
+  let micErr = $state(false);
+  let sock: SocketLike | null = null;
+  let testTimer: ReturnType<typeof setTimeout> | undefined;
+  function feed(buf: ArrayBuffer) {
+    const s = new Int16Array(buf, 0, buf.byteLength >> 1);
+    let sum = 0;
+    for (let i = 0; i < s.length; i++) sum += (s[i] / 32768) ** 2;
+    const rms = Math.sqrt(sum / Math.max(1, s.length));
+    // -60 dB … 0 dB → 0 … 1, fast attack, slow release
+    const l = rms < 1e-5 ? 0 : Math.max(0, Math.min(1, (20 * Math.log10(rms) + 60) / 60));
+    level = l > level ? l : level * 0.8 + l * 0.2;
+    if (l > 0.35 && !heard) {
+      heard = true;
+      haptic('success');
+    }
+  }
+  function stopTest() {
+    clearTimeout(testTimer);
+    testing = false;
+    level = 0;
+    const s = sock;
+    sock = null;
+    try {
+      s?.close();
+    } catch {
+      /* already closed */
+    }
+  }
+  function testMic() {
+    if (testing) return stopTest();
+    haptic('light');
+    testing = true;
+    heard = false;
+    micErr = false;
+    try {
+      const ws = transport().socket(wsUrl('/stream/mic'));
+      if ('binaryType' in ws) (ws as unknown as WebSocket).binaryType = 'arraybuffer';
+      ws.onmessage = (ev) => {
+        if (sock !== ws) return;
+        const d = ev.data as unknown;
+        if (d instanceof ArrayBuffer) feed(d);
+        else if (d instanceof Blob) void d.arrayBuffer().then((b) => sock === ws && feed(b));
+      };
+      ws.onerror = () => {
+        if (sock !== ws) return;
+        micErr = true;
+        stopTest();
+      };
+      ws.onclose = () => sock === ws && stopTest();
+      sock = ws;
+      testTimer = setTimeout(stopTest, 10_000);
+    } catch {
+      micErr = true;
+      stopTest();
+    }
+  }
+  $effect(() => {
+    if (!open) untrack(stopTest);
+  });
+  $effect(() => () => stopTest());
+  const micSub = $derived(mic ? 'Muted on the PC' : micErr ? 'Couldn’t listen — try again' : testing ? (heard ? 'Sounds good — you’re coming through' : 'Say something…') : heard ? 'On · heard you just now' : 'On · tap Test to check the level');
 
   // ------------------------------------------------ join
   type Mark = 'idle' | 'run' | 'ok' | 'fail';
@@ -180,11 +248,19 @@
         <ListRow title="Camera" subtitle={shot ? 'Looks good — framing shown above' : shotErr ? 'Not available' : 'Checking…'} icon="camera" iconTint={shot ? 'good' : shotErr ? 'warn' : 'neutral'} />
       {/if}
       {#if mic != null}
-        <ListRow title="Microphone" subtitle={mic ? 'Muted on the PC' : 'On'} icon={mic ? 'mic-off' : 'mic'} iconTint={mic ? 'warn' : 'good'}>
+        <ListRow title="Microphone" subtitle={micSub} icon={mic ? 'mic-off' : 'mic'} iconTint={mic || micErr ? 'warn' : 'good'}>
           {#snippet accessory()}
-            {#if mic}<Button size="sm" variant="tinted" loading={unmuting} onclick={unmute}>Unmute</Button>{/if}
+            {#if mic}<Button size="sm" variant="tinted" loading={unmuting} onclick={unmute}>Unmute</Button>
+            {:else}<Button size="sm" variant={testing ? 'gray' : 'tinted'} onclick={testMic} label={testing ? 'Stop the microphone test' : 'Test the PC microphone'}>{testing ? 'Stop' : 'Test'}</Button>{/if}
           {/snippet}
         </ListRow>
+        {#if testing}
+          <div class="meter" role="meter" aria-label="PC microphone level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(level * 100)}>
+            {#each { length: 24 } as _, i (i)}
+              <i class:on={level * 24 > i} class:hot={i >= 20}></i>
+            {/each}
+          </div>
+        {/if}
       {/if}
     </ListGroup>
     {#if headset || minerOn || playing}
@@ -299,6 +375,26 @@
     font-weight: var(--w-semibold);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
+  }
+  .meter {
+    display: flex;
+    gap: 3px;
+    height: 22px;
+    align-items: center;
+    padding: 0 16px 12px 60px;
+  }
+  .meter i {
+    flex: 1;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--fill);
+    transition: background-color 80ms linear;
+  }
+  .meter i.on {
+    background: var(--good);
+  }
+  .meter i.on.hot {
+    background: var(--warn);
   }
   .ok {
     display: grid;

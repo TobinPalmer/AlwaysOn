@@ -6,9 +6,12 @@
 //   POST /files/move    {paths, dest}      → {ok, moved:[Entry]}
 //   POST /files/copy    {paths, dest}      → {ok, copied:[Entry]}
 //   POST /files/share   {path, ttl_s}      → {url, expires_ms, path}
+//   POST /files/share-zip {paths, ttl_s}   → {url, expires_ms, name, size, count}   (several items as one .zip link)
 //   GET  /files/preview?path=&size=        → image (HEIC → JPEG, PDF first page, video poster); `x-page-count` for PDFs
-//   GET  /files/semantic?q=&limit=         → {query, answer, results:[{entry, snippet, score, reason, matches}], indexed, elapsed_ms}
-//                                             reason: short "why it matched" line; matches: phrases to highlight in snippet
+//   GET  /files/semantic?q=&limit=&summary= → {query, answer, results:[{entry, snippet, score, reason, matches, inside}], indexed, sources, elapsed_ms}
+//                                             reason: short "why it matched" line; matches: phrases to highlight in snippet;
+//                                             inside: query words found in the file's contents (vs. only its name);
+//                                             sources: kinds of file the index reads; summary=1 → write `answer` (else "")
 //   GET  /files/duplicates?path=&min_size= → {path, groups:[{size, keep, entries:[Entry]}], wasted, scanned, elapsed_ms}
 //                                             path omitted = every fixed drive; keep = the copy we suggest keeping
 //   GET  /files/usage?path=                → {path, total, free, used, categories:[{id,label,size}], folders:[{name,path,size,items}], scanned_ms}
@@ -417,12 +420,12 @@ const KIND_WORDS: [RegExp, (e: FileEntry) => boolean][] = [
 ];
 const STOP = new Set(['the', 'a', 'an', 'from', 'my', 'of', 'in', 'on', 'find', 'show', 'me', 'that', 'with', 'for', 'i', 'to', 'where', 'is', 'file', 'files', 'and', 'last', 'this', 'year', 'haven', 't', 'opened', 'big']);
 
-function semantic(q: string, limit = 6) {
+function semantic(q: string, limit = 6, summary = true) {
   const ql = q.toLowerCase();
   const month = MONTHS.findIndex((m) => ql.includes(m) || new RegExp(`\\b${m.slice(0, 3)}\\b`).test(ql));
   const kinds = KIND_WORDS.filter(([re]) => re.test(ql)).map(([, f]) => f);
   const terms = ql.split(/[^a-z0-9]+/).filter((t) => t.length > 1 && !STOP.has(t) && !MONTHS.includes(t) && !KIND_WORDS.some(([re]) => re.test(t)));
-  const out: { entry: FileEntry; snippet: string; score: number; reason: string; matches: string[] }[] = [];
+  const out: { entry: FileEntry; snippet: string; score: number; reason: string; matches: string[]; inside: string[] }[] = [];
   const seen = new Set<string>();
   const quote = (ts: string[]) => ts.map((t) => `“${t}”`).reduce((a, t, i, all) => (i === 0 ? t : i === all.length - 1 ? `${a} and ${t}` : `${a}, ${t}`), '');
   const kindName = (e: FileEntry) => (e.ext === 'pdf' ? 'PDF' : /^(jpg|jpeg|png|heic|dng|webp)$/.test(e.ext ?? '') ? 'Photo' : /^(mp4|mov|mkv)$/.test(e.ext ?? '') ? 'Video' : /^(xlsx|csv)$/.test(e.ext ?? '') ? 'Spreadsheet' : /^(mp3|m4a|flac|wav)$/.test(e.ext ?? '') ? 'Audio' : 'Installer');
@@ -456,19 +459,21 @@ function semantic(q: string, limit = 6) {
     ].filter(Boolean).join(' · ');
     const snippet = ab ?? `${e.name} in ${baseOf(parentOf(e.path) ?? '')}`;
     const matches = [...inside, ...inName, ...(mon && snippet.includes(mon.slice(0, 3)) ? [mon.slice(0, 3)] : [])];
-    out.push({ entry: e, snippet, score: s, reason: reason || 'Similar topic', matches });
+    out.push({ entry: e, snippet, score: s, reason: reason || 'Similar topic', matches, inside });
   }
   out.sort((a, b) => b.score - a.score || (b.entry.modified_ms ?? 0) - (a.entry.modified_ms ?? 0));
   const top = out.slice(0, limit);
   const max = top[0]?.score ?? 1;
   const results = top.map((r, i) => ({ ...r, score: Math.round(Math.min(0.98, (r.score / max) * (0.97 - i * 0.035)) * 100) / 100 }));
   const best = results[0];
-  const answer = !best
+  const answer = !summary
+    ? ''
+    : !best
     ? `I couldn’t find anything on your PC that matches “${q}”. Try different words, or search by name instead.`
     : /lease/i.test(ql) && /Valencia/.test(best.entry.name)
       ? `The lease you signed in March is **${best.entry.name}** in Downloads — 14 pages, rent **$2,450/mo**, term through March 31, ${leaseYear() + 1}.`
       : `Best match: **${best.entry.name}** in ${baseOf(parentOf(best.entry.path) ?? '')}${results.length > 1 ? `, plus ${results.length - 1} more that look related` : ''}.`;
-  return { query: q, answer, results, indexed: 48210, elapsed_ms: 640 + (hash(q) % 500) };
+  return { query: q, answer, results, indexed: 48210, sources: ['PDFs', 'Office', 'text'], elapsed_ms: 640 + (hash(q) % 500) };
 }
 
 // ============================================================================================ duplicates
@@ -642,7 +647,7 @@ const filesRoutes: MockRoute[] = [
       const query = (q.get('q') ?? '').trim();
       if (query.length < 3) fail(400, 'Describe the file in a few words');
       await sleep(700 + Math.random() * 500);
-      return semantic(query, Number(q.get('limit') ?? 6));
+      return semantic(query, Number(q.get('limit') ?? 6), q.get('summary') === '1');
     },
   ],
   ['GET', /^\/files\/usage$/, async (_b, _m, q) => (await sleep(380), usage(q.get('path') ?? 'C:\\'))],
@@ -755,6 +760,22 @@ const filesRoutes: MockRoute[] = [
       await sleep(420);
       const id = (hash(path + now()) >>> 0).toString(36).slice(0, 6) + Math.random().toString(36).slice(2, 6);
       return { url: `https://tobin-pc.tail3c9a.ts.net/s/${id}`, expires_ms: now() + ttl, path };
+    },
+  ],
+  [
+    // backend gap: one link for several items, zipped on the PC as it streams
+    'POST',
+    /^\/files\/share-zip$/,
+    async (b) => {
+      const paths = Array.isArray(b.paths) ? b.paths.map(String) : [];
+      if (!paths.length) fail(400, 'Nothing to share');
+      const entries = paths.map((p) => findEntry(p) ?? fail(404, `${baseOf(p)} wasn’t found`));
+      const ttl = Math.min(30 * DAY, Math.max(300_000, Number(b.ttl_s ?? 86400) * 1000));
+      await sleep(520);
+      const size = entries.reduce((n, e) => n + (e.kind === 'dir' ? folderSize(e.path).size : (e.size ?? 0)), 0);
+      const par = parentOf(paths[0]);
+      const id = (hash(paths.join('|') + now()) >>> 0).toString(36).slice(0, 6) + Math.random().toString(36).slice(2, 6);
+      return { url: `https://tobin-pc.tail3c9a.ts.net/s/${id}`, expires_ms: now() + ttl, name: `${par ? baseOf(par) : 'Files'} (${paths.length} items).zip`, size, count: paths.length };
     },
   ],
   ['POST', /^\/files\/open$/, async (b) => (await sleep(300), { ok: true, path: b.path })],

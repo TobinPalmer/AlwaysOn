@@ -3,7 +3,7 @@
   import type { PageProps } from '$lib/router/routes';
   import type { AutomationsTopic, CalendarEvent, CalendarTopic } from '$lib/types/extras';
   import { topic } from '$lib/core/live.svelte.js';
-  import { api } from '$lib/core/api';
+  import { api, ApiError } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -28,6 +28,7 @@
   import JoinSheet from './everyday/calendar/JoinSheet.svelte';
   import MonthGrid from './everyday/calendar/MonthGrid.svelte';
   import PrepDocs from './everyday/calendar/PrepDocs.svelte';
+  import SwipeRow from './everyday/calendar/SwipeRow.svelte';
   import { pager, slideIn } from './everyday/calendar/pager';
   import SourceSheet from './everyday/calendar/SourceSheet.svelte';
   import AddCalendarSheet from './everyday/calendar/AddCalendarSheet.svelte';
@@ -35,10 +36,21 @@
   import { calsOf, colorOf, keyOf, providerOf, type CalSource } from './everyday/calendar/sources';
   import { settings } from '$lib/core/settings.svelte.js';
   import {
+    alertLabel,
+    ext,
+    invited,
+    myResponse,
+    notesOf,
+    repeatLabel,
+    rsvp,
+    type Attendee,
+    type Rsvp,
     deleteEvent,
+    openFileOnPc,
     dur,
     editable,
     freeSlots,
+    recurring,
     isVideo,
     anyStep,
     can,
@@ -240,6 +252,8 @@
   const timed = $derived(dayEvs.filter((e) => !e.all_day));
   const laid = $derived(columns(timed));
   const yOf = (ms: number) => ((ms - sel) / 3600e3 - h0) * HOUR;
+  /** the red now-line is on screen (today, inside the hours shown); hour labels within 12px of it hide */
+  const showNow = $derived(sel === today && now >= sel + h0 * 3600e3 && now <= sel + h1 * 3600e3);
   const hourText = (h: number) => (h === 12 ? 'Noon' : new Date(2000, 0, 1, h).toLocaleTimeString([], { hour: 'numeric' }));
   let tl = $state<HTMLDivElement>();
   /** which day the timeline was last scrolled for, and whether that day had events by then */
@@ -433,6 +447,30 @@
   // calls still ahead today — or, once the day's calls are over, tomorrow's (an evening "prep my day")
   const callsOn = (day: number) => events.filter((e) => !e.all_day && onDay(e, day) && e.end_ms > now && !!meetingOf(e));
   const prepMeetings = $derived((callsOn(today).length ? callsOn(today) : callsOn(addDays(today, 1))).slice(0, 3));
+  /** files PrepDocs found for those meetings, and what the AI answer said — the answer cites files as chips */
+  let prepFiles = $state<Record<string, FileEntry[]>>({});
+  let aiText = $state('');
+  const stem = (n: string) => n.replace(/\.[a-z0-9]{1,5}$/i, '').toLowerCase();
+  const cited = $derived.by(() => {
+    if (aiQ?.id !== 'prep' || !aiText) return [];
+    const t = aiText.toLowerCase();
+    return Object.values(prepFiles)
+      .flat()
+      .filter((f, i, all) => all.findIndex((x) => x.path === f.path) === i && stem(f.name).length >= 4 && t.includes(stem(f.name)));
+  });
+  let citing = $state<string | null>(null);
+  async function openCited(f: FileEntry) {
+    citing = f.path;
+    try {
+      await openFileOnPc(f.path);
+      haptic('success');
+      toast.success(`Opened “${f.name}” on your PC`, { icon: 'screen' });
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      citing = null;
+    }
+  }
   const aiContext = $derived({
     topic: `calendar.${aiQ?.id ?? 'day'}`,
     title: 'Calendar',
@@ -441,9 +479,16 @@
       events: events.filter((e) => e.end_ms > today && e.start_ms < addDays(today, 7)).map(brief),
       ...(aiQ?.id === 'free' ? { slots: [...slots].sort((a, b) => b.end - b.start - (a.end - a.start)).map((s) => ({ label: s.label, minutes: Math.round((s.end - s.start) / 60e3) })) } : {}),
       ...(aiQ?.event ? { event: brief(aiQ.event) } : {}),
+      ...(aiQ?.id === 'prep'
+        ? {
+            linked_files: prepMeetings.map((e) => ({ meeting: e.title, files: (prepFiles[e.id] ?? []).map((f) => f.name) })),
+            note: 'The linked files are already listed above your answer. When you refer to one, use its exact file name without the extension, and never say they are “below”.',
+          }
+        : {}),
     },
   });
   function pick(p: { label: string; question: string }) {
+    aiText = '';
     aiQ = PROMPTS.find((x) => x.label === p.label) ?? (p as Prompt);
     aiNonce = Date.now();
   }
@@ -499,7 +544,62 @@
   const evPlace = $derived(ev ? placeOf(ev) : null);
   function openEvent(e: CalendarEvent) {
     ev = e;
+    guestsAll = false;
     sheetOpen = true;
+  }
+
+  // ---------------------------------------------------------------- invitees + RSVP (backend gap: POST /calendar/events/{id}/rsvp {response})
+  /** optimistic replies, until the topic catches up */
+  let replies = $state<Record<string, Rsvp>>({});
+  let replying = $state<string | null>(null);
+  let guestsAll = $state(false);
+  const respOf = (e: CalendarEvent): Rsvp | null => replies[e.id] ?? myResponse(e);
+  const RSVP_WORD: Record<Rsvp, string> = { accepted: 'Going', tentative: 'Maybe', declined: 'Declined', needs_action: 'Awaiting reply' };
+  const RSVP_BTNS: { value: Rsvp; label: string; icon: 'check' | 'clock' | 'close' }[] = [
+    { value: 'accepted', label: 'Accept', icon: 'check' },
+    { value: 'tentative', label: 'Maybe', icon: 'clock' },
+    { value: 'declined', label: 'Decline', icon: 'close' },
+  ];
+  /** organiser first, then you, then everyone else by reply */
+  const guestsOf = (e: CalendarEvent): Attendee[] => {
+    const order: Record<Rsvp, number> = { accepted: 0, tentative: 1, needs_action: 2, declined: 3 };
+    return [...(ext(e).attendees ?? [])]
+      .map((a) => (a.self && replies[e.id] ? { ...a, status: replies[e.id] } : a))
+      .sort((a, b) => Number(!!b.organizer) - Number(!!a.organizer) || Number(!!b.self) - Number(!!a.self) || order[a.status ?? 'needs_action'] - order[b.status ?? 'needs_action']);
+  };
+  const guestSummary = (g: Attendee[]) => {
+    const n = (s: Rsvp) => g.filter((a) => (a.status ?? 'needs_action') === s).length;
+    return [n('accepted') && `${n('accepted')} going`, n('tentative') && `${n('tentative')} maybe`, n('declined') && `${n('declined')} declined`, n('needs_action') && `${n('needs_action')} awaiting`].filter(Boolean).join(' · ');
+  };
+  const initials = (name: string) =>
+    name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((w) => w[0]!.toUpperCase())
+      .join('');
+  const AVATAR = ['#0a84ff', '#30d158', '#ff9f0a', '#ff375f', '#64d2ff', '#ac8e68', '#ff6482'];
+  const avatarColor = (name: string) => AVATAR[[...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % AVATAR.length];
+  async function reply(e: CalendarEvent, r: Rsvp) {
+    const was = respOf(e);
+    if (was === r || replying) return;
+    haptic('select');
+    replies = { ...replies, [e.id]: r };
+    replying = e.id;
+    try {
+      await rsvp(e.id, r);
+      haptic('success');
+      toast.success(r === 'accepted' ? `You’re going to “${e.title}”` : r === 'tentative' ? 'Replied maybe' : `Declined “${e.title}”`, { icon: 'calendar' });
+      reloadWindow();
+    } catch (err) {
+      const { [e.id]: _, ...rest } = replies;
+      replies = was && was !== myResponse(e) ? { ...rest, [e.id]: was } : rest;
+      haptic('error');
+      if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) toast.warning('Your PC can’t send replies yet. Update AlwaysOn on the PC to RSVP from here.');
+      else toast.error(err);
+    } finally {
+      replying = null;
+    }
   }
   function menu(e: CalendarEvent) {
     const m = meetingOf(e);
@@ -581,32 +681,34 @@
   {@const p = placeOf(e)}
   {@const done = e.end_ms <= now}
   {@const isNow = !e.all_day && e.start_ms <= now && !done}
-  <ContextMenu items={menu(e)} title={e.title}>
-    <Pressable class="ev {done ? 'done' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}">
-      <span class="et num">
-        {#if e.all_day}
-          <b>All day</b>
-        {:else}
-          <b>{t12(Math.max(e.start_ms, day))}</b><small>{t12(Math.min(e.end_ms, addDays(day, 1)))}</small>
+  <SwipeRow id="{e.id}:{day}" leading={m && !m.call && !done ? { label: 'Join on PC', icon: 'screen', tone: 'accent', run: () => openJoin(e) } : null} trailing={editable(e) ? [{ label: 'Delete', icon: 'trash', tone: 'bad', run: () => remove(e) }] : []}>
+    <ContextMenu items={menu(e)} title={e.title}>
+      <Pressable class="ev {done ? 'done' : ''} {respOf(e) === 'declined' ? 'declined' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}{respOf(e) === 'declined' ? ', declined' : ''}">
+        <span class="et num">
+          {#if e.all_day}
+            <b>All day</b>
+          {:else}
+            <b>{t12(Math.max(e.start_ms, day))}</b><small>{t12(Math.min(e.end_ms, addDays(day, 1)))}</small>
+          {/if}
+        </span>
+        <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
+        <span class="em">
+          <span class="etl">{e.title}</span>
+          {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
+            <span class="es">
+              {#if isNow}<span class="nowtag">Now</span>{/if}
+              {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
+            </span>
+          {/if}
+        </span>
+        {#if m && !done}
+          <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(x) => (x.stopPropagation(), joinOnPhone(m))}>
+            <Icon name={m.call ? 'phone' : 'video'} size={18} />
+          </Pressable>
         {/if}
-      </span>
-      <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
-      <span class="em">
-        <span class="etl">{e.title}</span>
-        {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
-          <span class="es">
-            {#if isNow}<span class="nowtag">Now</span>{/if}
-            {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
-          </span>
-        {/if}
-      </span>
-      {#if m && !done}
-        <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(x) => (x.stopPropagation(), joinOnPhone(m))}>
-          <Icon name={m.call ? 'phone' : 'video'} size={18} />
-        </Pressable>
-      {/if}
-    </Pressable>
-  </ContextMenu>
+      </Pressable>
+    </ContextMenu>
+  </SwipeRow>
 {/snippet}
 
 <Page
@@ -642,7 +744,7 @@
             {#if live}
               <span class="live-dot" aria-hidden="true"></span>Now · {Math.max(1, Math.round((nextEv.end_ms - now) / 60e3))} min left
             {:else}
-              Up next · {until(nextEv.start_ms, now)}
+              <span class="cal-dot" aria-hidden="true"></span>Up next · {until(nextEv.start_ms, now)}
             {/if}
           </p>
           <h2 class="nt">{nextEv.title}</h2>
@@ -672,7 +774,6 @@
             </div>
           {/if}
         </div>
-        <span class="bar" aria-hidden="true"></span>
       </section>
       {#if laterToday && !live}
         <p class="later t-footnote">{laterToday} more later today</p>
@@ -798,7 +899,8 @@
         <div class="tl" bind:this={tl}>
           <div class="tl-in" style="height:{(h1 - h0) * HOUR + 20}px">
             {#each Array.from({ length: h1 - h0 + 1 }, (_, i) => h0 + i) as h (h)}
-              <div class="hl" style="top:{(h - h0) * HOUR + 10}px"><span class="num">{h === 24 ? '' : hourText(h)}</span></div>
+              {@const nearNow = showNow && Math.abs((h - h0) * HOUR - yOf(now)) < 12}
+              <div class="hl" style="top:{(h - h0) * HOUR + 10}px"><span class="num" class:hid={nearNow}>{h === 24 ? '' : hourText(h)}</span></div>
             {/each}
             <div class="lane">
               {#each laid as { e, col, cols } (e.id)}
@@ -817,7 +919,7 @@
                   </span>
                 </Pressable>
               {/each}
-              {#if sel === today && now >= sel + h0 * 3600e3 && now <= sel + h1 * 3600e3}
+              {#if showNow}
                 <div class="nowline" style="top:{yOf(now) + 10}px" aria-hidden="true">
                   <span class="now-t num">{t12(now)}</span>
                 </div>
@@ -877,7 +979,7 @@
   {/if}
 </Page>
 
-<Sheet bind:open={sheetOpen} title={ev?.title ?? ''} subtitle={ev?.calendar}>
+<Sheet bind:open={sheetOpen} title={ev?.title ?? ''}>
   {#snippet trailing()}
     {#if ev && editable(ev)}
       <Button variant="plain" size="sm" onclick={() => ev && openNew({ kind: 'edit', event: ev })}>Edit</Button>
@@ -885,7 +987,12 @@
   {/snippet}
   {#if ev}
     {@const e = ev}
+    {@const guests = guestsOf(e)}
+    {@const mine = respOf(e)}
+    {@const org = guests.find((a) => a.organizer && !a.self)}
+    {@const notes = notesOf(e)}
     <div class="sh" style="--ev:{e.color ?? 'var(--accent)'}">
+      <p class="sh-cal"><i aria-hidden="true"></i>{e.calendar}</p>
       <p class="sh-d">{dateLine(e)}</p>
       <p class="sh-t num">{range(e)}<span class="sep">·</span>{length(e)}</p>
       {#if e.end_ms > now}
@@ -894,23 +1001,51 @@
         <p class="sh-c past">Ended</p>
       {/if}
     </div>
-    <ListGroup>
-      <ListRow title="Calendar" value={e.calendar}>
-        {#snippet leading()}<span class="cdot" style="background:{e.color ?? 'var(--accent)'}"></span>{/snippet}
-      </ListRow>
-      {#if evPlace}
-        <ListRow title={evPlace} subtitle="Tap to copy" onclick={() => copy(evPlace!, 'Address')}>
-          {#snippet leading()}<span class="lg"><Icon name="location" size={18} stroke={1.9} /></span>{/snippet}
-          {#snippet accessory()}<Button variant="tinted" size="sm" icon="external" onclick={(x) => (x.stopPropagation(), directions(evPlace!))}>Maps</Button>{/snippet}
-        </ListRow>
-      {/if}
-      {#if evMeet}
-        <ListRow title={evMeet.call ? 'Phone call' : evMeet.provider} subtitle={evMeet.url.replace(/^(https?:\/\/|tel:)/, '')} onclick={() => copy(evMeet!.url, 'Link')}>
-          {#snippet leading()}<span class="lg"><Icon name={evMeet!.call ? 'bell-ring' : 'video'} size={18} stroke={1.9} /></span>{/snippet}
-          {#snippet accessory()}<span class="cp"><Icon name="copy" size={16} stroke={2} /></span>{/snippet}
-        </ListRow>
-      {/if}
-    </ListGroup>
+    {#if invited(e)}
+      <section class="rsvp" aria-label="Your reply">
+        <p class="rsvp-q">
+          {#if mine && mine !== 'needs_action'}
+            {RSVP_WORD[mine]}{org ? ` · invited by ${org.name}` : ''}
+          {:else}
+            {org ? `${org.name} invited you` : 'You’re invited'}
+          {/if}
+        </p>
+        {#if can(CAP.write) && e.end_ms > now}
+          <div class="rsvp-b" role="radiogroup" aria-label="Going?">
+            {#each RSVP_BTNS as b (b.value)}
+              <Pressable
+                class="rb rb-{b.value} {mine === b.value ? 'on' : ''}"
+                feedback="scale"
+                haptic={false}
+                role="radio"
+                selected={mine === b.value}
+                disabled={!!replying}
+                onclick={() => reply(e, b.value)}
+                label={b.label}
+              >
+                <Icon name={b.icon} size={15} stroke={2.4} /><span>{b.label}</span>
+              </Pressable>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+    {#if evPlace || evMeet}
+      <ListGroup>
+        {#if evPlace}
+          <ListRow title={evPlace} subtitle="Tap to copy" onclick={() => copy(evPlace!, 'Address')}>
+            {#snippet leading()}<span class="lg"><Icon name="location" size={18} stroke={1.9} /></span>{/snippet}
+            {#snippet accessory()}<Button variant="tinted" size="sm" icon="external" onclick={(x) => (x.stopPropagation(), directions(evPlace!))}>Maps</Button>{/snippet}
+          </ListRow>
+        {/if}
+        {#if evMeet}
+          <ListRow title={evMeet.call ? 'Phone call' : evMeet.provider} subtitle={evMeet.url.replace(/^(https?:\/\/|tel:)/, '')} onclick={() => copy(evMeet!.url, 'Link')}>
+            {#snippet leading()}<span class="lg"><Icon name={evMeet!.call ? 'bell-ring' : 'video'} size={18} stroke={1.9} /></span>{/snippet}
+            {#snippet accessory()}<span class="cp"><Icon name="copy" size={16} stroke={2} /></span>{/snippet}
+          </ListRow>
+        {/if}
+      </ListGroup>
+    {/if}
     <div class="sh-btns">
       {#if evMeet && e.end_ms > now}
         <Button full size="lg" icon={evMeet.call ? 'phone' : 'video'} onclick={() => joinOnPhone(evMeet!)}>{evMeet.call ? 'Call' : `Join ${evMeet.provider}`}</Button>
@@ -922,6 +1057,47 @@
         <Button full variant="tinted" icon="sparkle" onclick={() => prep(e)}>Prep with AI</Button>
       {/if}
     </div>
+    {#if guests.length}
+      {@const shown = guestsAll || guests.length <= 5 ? guests : guests.slice(0, 4)}
+      <ListGroup header="Invitees · {guests.length}" footer={guestSummary(guests)}>
+        {#each shown as a (a.email ?? a.name)}
+          {@const st = a.status ?? 'needs_action'}
+          <ListRow title={a.self ? `${a.name} (you)` : a.name} subtitle={a.organizer ? 'Organizer' : RSVP_WORD[st]}>
+            {#snippet leading()}
+              <span class="av" style="--av:{avatarColor(a.name)}" aria-hidden="true">{initials(a.name)}</span>
+            {/snippet}
+            {#snippet accessory()}
+              <span class="gst gst-{st}" aria-label={RSVP_WORD[st]}>
+                <Icon name={st === 'accepted' ? 'check' : st === 'declined' ? 'close' : st === 'tentative' ? 'clock' : 'ellipsis'} size={13} stroke={2.6} />
+              </span>
+            {/snippet}
+          </ListRow>
+        {/each}
+        {#if shown.length < guests.length}
+          <ListRow title="Show all {guests.length}" chevron onclick={() => (guestsAll = true)}>
+            {#snippet leading()}<span class="lg"><Icon name="user" size={18} stroke={1.9} /></span>{/snippet}
+          </ListRow>
+        {/if}
+      </ListGroup>
+    {/if}
+    {#if notes}
+      <ListGroup header="Notes">
+        <p class="sh-notes">{notes}</p>
+      </ListGroup>
+    {/if}
+    <ListGroup>
+      <ListRow title="Alert" value={ext(e).alerts?.length ? alertLabel(ext(e).alerts![0]) : 'None'}>
+        {#snippet leading()}<span class="lg"><Icon name="bell" size={18} stroke={1.9} /></span>{/snippet}
+      </ListRow>
+      <ListRow title="Repeat" value={repeatLabel(ext(e).recurrence ?? (ext(e).series_id ? 'weekly' : 'none'))}>
+        {#snippet leading()}<span class="lg"><Icon name="refresh" size={18} stroke={1.9} /></span>{/snippet}
+      </ListRow>
+    </ListGroup>
+    {#if editable(e)}
+      <ListGroup footer={recurring(e) ? 'Deletes only this occurrence. You can undo for a few seconds.' : undefined}>
+        <ListRow title="Delete Event" destructive onclick={() => remove(e)} />
+      </ListGroup>
+    {/if}
   {/if}
 </Sheet>
 
@@ -967,18 +1143,17 @@
     inset: 0;
     z-index: 0;
   }
-  .bar {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 5px;
+  .cal-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
     background: var(--ev);
+    flex: none;
   }
   .nx {
     position: relative;
     z-index: 1;
-    padding: var(--card-pad) var(--card-pad) var(--card-pad) calc(var(--card-pad) + 5px);
+    padding: var(--card-pad);
     pointer-events: none;
   }
   .nx :global(button) {
@@ -1359,6 +1534,11 @@
   .agenda :global(.ev.done .et) {
     opacity: 0.45;
   }
+  /* you declined: struck through, like iOS */
+  .agenda :global(.ev.declined .etl) {
+    text-decoration: line-through;
+    color: var(--label-3);
+  }
   .et {
     flex: 0 0 66px;
     display: flex;
@@ -1523,6 +1703,10 @@
     color: var(--label-3);
     white-space: nowrap;
   }
+  /* the now label sits in the gutter; an hour label under it would collide */
+  .hl span.hid {
+    visibility: hidden;
+  }
   .lane {
     position: absolute;
     inset: 0 8px 0 62px;
@@ -1603,9 +1787,23 @@
   /* ------------------------------------------------ sheet */
   .sh {
     padding: 2px 4px 18px;
-    border-left: 4px solid var(--ev);
-    padding-left: 14px;
-    margin: 0 0 18px;
+    margin: 0 0 4px;
+  }
+  .sh-cal {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 6px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .sh-cal i {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--ev);
+    flex: none;
   }
   .sh-d {
     font-size: var(--fs-headline);
@@ -1625,12 +1823,99 @@
   .sh-c.past {
     color: var(--label-3);
   }
-  .cdot {
-    display: block;
-    width: 12px;
-    height: 12px;
-    margin: 0 9px;
+  /* RSVP: iOS-style three-way reply under the time */
+  .rsvp {
+    margin: 0 0 var(--sp-5);
+    padding: 12px;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+  .rsvp-q {
+    padding: 0 4px 10px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .rsvp-q:last-child {
+    padding-bottom: 0;
+  }
+  .rsvp-b {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .rsvp-b :global(.rb) {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 44px;
+    border-radius: 12px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 13%, transparent);
+    transition:
+      background-color var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
+  }
+  .rsvp-b :global(.rb-accepted) {
+    --tone: var(--good);
+  }
+  .rsvp-b :global(.rb-tentative) {
+    --tone: var(--warn);
+  }
+  .rsvp-b :global(.rb-declined) {
+    --tone: var(--bad);
+  }
+  .rsvp-b :global(.rb.on) {
+    color: #fff;
+    background: var(--tone);
+  }
+  :global([data-motion='reduce']) .rsvp-b :global(.rb) {
+    transition: none;
+  }
+  .av {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
+    background: color-mix(in srgb, var(--av) 18%, var(--surface));
+    color: color-mix(in srgb, var(--av) 80%, var(--label));
+    font-size: 12px;
+    font-weight: var(--w-bold);
+    letter-spacing: 0.02em;
+  }
+  .gst {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    color: var(--label-3);
+    background: var(--fill, color-mix(in srgb, var(--label) 8%, transparent));
+  }
+  .gst-accepted {
+    color: var(--good);
+    background: color-mix(in srgb, var(--good) 15%, transparent);
+  }
+  .gst-declined {
+    color: var(--bad);
+    background: color-mix(in srgb, var(--bad) 13%, transparent);
+  }
+  .gst-tentative {
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+  }
+  .sh-notes {
+    padding: 12px var(--card-pad);
+    font-size: var(--fs-body);
+    line-height: 1.4;
+    color: var(--label);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .lg {
     display: grid;
@@ -1646,5 +1931,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    margin-bottom: var(--sp-5);
   }
 </style>

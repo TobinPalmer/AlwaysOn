@@ -176,6 +176,18 @@ export interface ShareLink {
 }
 export const shareLink = (path: string, ttl_s: number) => api.post<ShareLink>('/files/share', { path, ttl_s });
 
+/** One link for several items: the PC zips them on the fly (backend gap: POST /files/share-zip). */
+export interface ZipShareLink {
+  url: string;
+  expires_ms: number;
+  /** suggested download name, e.g. "Downloads (5 items).zip" */
+  name: string;
+  /** uncompressed total, when the agent knows it */
+  size: number | null;
+  count: number;
+}
+export const shareZipLink = (paths: string[], ttl_s: number) => api.post<ZipShareLink>('/files/share-zip', { paths, ttl_s });
+
 export async function openOnPc(e: FileEntry) {
   try {
     await api.post('/files/open', { path: e.path });

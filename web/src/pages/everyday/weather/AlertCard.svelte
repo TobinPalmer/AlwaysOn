@@ -32,6 +32,13 @@
   const tone = (a: WeatherAlert) => (a.severity === 'minor' ? 'cool' : a.severity === 'moderate' ? 'warn' : 'bad');
   const isHeat = (a: WeatherAlert) => /heat/i.test(a.event);
 
+  /** "Fri 11 Dec": a whole-day start, in the same short weekday style as the end time */
+  function dateLabel(ms: number, z: string): string {
+    const p: Record<string, string> = {};
+    for (const x of new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: z }).formatToParts(ms)) p[x.type] = x.value;
+    return `${weekday(ms, 'short', z)} ${p.day} ${p.month}`;
+  }
+
   function when(a: WeatherAlert): string {
     const z = tz || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const sameDay = (x: number) => dayKeyIn(x, tz) === dayKeyIn(nowMs, tz);
@@ -39,7 +46,7 @@
     if (a.onset_ms <= nowMs) return `Until ${at(a.ends_ms)}`;
     const w = toWall(a.onset_ms, tz);
     const startsMidnight = wallHour(w) === 0 && new Date(w).getUTCMinutes() === 0;
-    return `${startsMidnight ? weekday(a.onset_ms, 'long', z) : `From ${at(a.onset_ms)}`} – ${at(a.ends_ms)}`;
+    return `${startsMidnight ? dateLabel(a.onset_ms, z) : `From ${at(a.onset_ms)}`} – ${at(a.ends_ms)}`;
   }
 
   function show() {
@@ -73,7 +80,6 @@
             <h3>{a.event}</h3>
             <p class="meta">{a.onset_ms <= nowMs ? 'In effect · ' : ''}{when(a)}</p>
           </div>
-          <span class="sev">{a.severity}</span>
         </header>
         <p class="hd">{a.headline}</p>
         <p class="desc">{a.description}</p>
@@ -96,7 +102,7 @@
             >
           {/if}
           {#if a.url}
-            <Button variant="gray" icon="external" full onclick={() => window.open(a.url, '_blank', 'noopener')}>Full warning from {a.sender}</Button>
+            <Button variant="gray" icon="external" full onclick={() => window.open(a.url, '_blank', 'noopener')} label="Read the full warning from {a.sender}">Read Full Warning</Button>
           {/if}
         </div>
       </article>
@@ -184,17 +190,6 @@
     font-weight: var(--w-bold);
     letter-spacing: -0.01em;
     color: var(--tone);
-  }
-  .sev {
-    flex: none;
-    padding: 3px 8px;
-    border-radius: 999px;
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-bold);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--tone);
-    background: color-mix(in oklch, var(--tone) 14%, transparent);
   }
   .it .hd {
     margin-top: 12px;

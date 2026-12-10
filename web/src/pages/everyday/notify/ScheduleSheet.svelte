@@ -2,11 +2,12 @@
   "Send later" sheet: quick times (In 15 Minutes, In 1 Hour, Tonight, Tomorrow Morning) or your own
   time — typed the way you'd say it ("at 9", "friday 7pm", "every weekday at 8") or picked — with an
   optional repeat. The agent holds the job (`/notify/schedule`) so it fires even when this phone is
-  off. Opened empty (deep link, "Remind at…" chip) it asks for the message too; opened on a scheduled
-  item it edits it (Save · Send Now · Delete).
+  off. The message is always shown as an editable preview: prefilled from the composer (or the
+  scheduled item being edited), so a tweak doesn't mean closing the sheet. Opened on a scheduled item
+  it edits it (Save · Send Now · Delete).
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
@@ -18,14 +19,21 @@
 
   interface Props {
     open: boolean;
-    /** what will be sent, e.g. "Notification · Dinner’s ready" (shown when the message isn't editable here) */
+    /** what kind of send this is, e.g. "Notification to Zephyrus" (header of the preview) */
     summary: string;
     tone: string;
     pcName: string;
-    /** the message; editable in the sheet when it opens empty or when editing */
+    /** the message (bindable; prefilled by the page, editable here) */
     text?: string;
+    /** notifications: an optional title above the message (bindable) */
+    title?: string;
+    titled?: boolean;
     /** placeholder for the message field */
     placeholder?: string;
+    /** sent when the message is left empty (attention's "Over here!"); empty is then fine */
+    fallback?: string;
+    /** icon in the preview header */
+    icon?: Snippet;
     /** attention alerts are loud: confirm with a hold */
     hold?: boolean;
     /** offer Once / Daily / Weekdays / Weekly */
@@ -44,7 +52,11 @@
     tone,
     pcName,
     text = $bindable(''),
+    title = $bindable(''),
+    titled = false,
     placeholder = 'Message',
+    fallback = '',
+    icon,
     hold = false,
     repeatable = false,
     initial = null,
@@ -96,15 +108,12 @@
   let said = $state('');
   let repeat = $state<Repeat>('none');
   let busy = $state(false);
-  /** the message is asked for here (opened empty, or editing) */
-  let asks = $state(false);
 
   // fresh state each time it opens
   $effect(() => {
     if (!open) return;
     untrack(() => {
       now = Date.now();
-      asks = editing || !text.trim();
       said = '';
       const init = initial;
       repeat = init?.repeat ?? 'none';
@@ -135,7 +144,7 @@
     return t === null ? null : alignRepeat(t, repeat);
   });
   const past = $derived(chosen !== null && chosen <= now + 30_000);
-  const empty = $derived(!text.trim());
+  const empty = $derived(!text.trim() && !(titled && title.trim()) && !fallback);
   const ready = $derived(chosen !== null && !past && !empty);
   const when = $derived(chosen !== null ? fmtWhen(chosen, now).replace(/^Today at/, 'at') : '');
   const label = $derived(
@@ -175,6 +184,15 @@
     }
   }
 
+  function autosize(node: HTMLTextAreaElement, _v: string) {
+    const fit = () => {
+      node.style.height = 'auto';
+      node.style.height = `${Math.min(node.scrollHeight, 132)}px`;
+    };
+    requestAnimationFrame(fit);
+    return { update: () => requestAnimationFrame(fit) };
+  }
+
   const ids = $derived([...presets.map((p) => p.id), 'custom']);
   function onKey(e: KeyboardEvent) {
     const d = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
@@ -189,18 +207,25 @@
 
 <Sheet bind:open title={editing ? 'Edit Scheduled' : 'Send Later'} subtitle="Your PC sends it — this phone can be off" detents={['auto']}>
   <div class="sch">
-    {#if asks}
-      <label class="msg surface" style="--tone:{tone}">
-        <span class="wic" aria-hidden="true"><Icon name="text" size={16} stroke={2.2} /></span>
-        <span class="sr">Message</span>
-        <input class="min" bind:value={text} {placeholder} enterkeyhint="done" autocomplete="off" />
-      </label>
-    {:else}
-      <div class="what surface" style="--tone:{tone}">
-        <span class="wic" aria-hidden="true"><Icon name="clock" size={16} stroke={2.2} /></span>
-        <span class="wtx">{summary}</span>
+    <div class="msg surface" style="--tone:{tone}">
+      <div class="mhd">
+        <span class="wic" aria-hidden="true">{#if icon}{@render icon()}{:else}<Icon name="text" size={15} stroke={2.2} />{/if}</span>
+        <span class="mlb t-footnote">{summary}</span>
       </div>
-    {/if}
+      {#if titled}
+        <input class="min mtt" bind:value={title} placeholder="Title (optional)" aria-label="Title" maxlength="120" enterkeyhint="next" autocomplete="off" />
+      {/if}
+      <textarea
+        class="min marea"
+        bind:value={text}
+        use:autosize={text}
+        placeholder={fallback || placeholder}
+        aria-label="Message"
+        rows="1"
+        maxlength="1000"
+        enterkeyhint="done"
+      ></textarea>
+    </div>
 
     <!-- svelte-ignore a11y_interactive_supports_focus -->
     <div class="opts surface" role="listbox" aria-label="When" tabindex="-1" onkeydown={onKey}>
@@ -275,22 +300,28 @@
     gap: var(--sp-3);
     padding-bottom: var(--sp-2);
   }
-  .what,
   .msg {
     display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px var(--card-pad);
+    flex-direction: column;
+    padding: 10px var(--card-pad) 4px;
     border-radius: var(--r-card);
-  }
-  .msg {
-    padding-block: 6px;
-  }
-  /* keyboard / switch-control focus: the ring goes around the whole field (the input itself is
-     borderless). Browsers without :has() ring the input instead. */
-  .msg {
     transition: box-shadow var(--dur-fast) var(--ease-out);
   }
+  .mhd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .mlb {
+    min-width: 0;
+    color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* keyboard / switch-control focus: the ring goes around the whole card (the fields are
+     borderless). Browsers without :has() ring the field instead. */
   .msg:has(.min:focus-visible) {
     box-shadow: 0 0 0 2px var(--focus);
   }
@@ -306,13 +337,24 @@
     }
   }
   .min {
-    flex: 1;
-    min-width: 0;
+    display: block;
+    width: 100%;
     min-height: 44px;
     border: 0;
     background: none;
     color: var(--label);
     font: inherit;
+    font-size: var(--fs-body);
+  }
+  .mtt {
+    font-weight: var(--w-semibold);
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .marea {
+    resize: none;
+    padding: 11px 0;
+    line-height: 1.35;
+    overflow-y: auto;
   }
   .min::placeholder {
     color: var(--label-3);
@@ -328,18 +370,11 @@
     display: grid;
     place-items: center;
     flex-shrink: 0;
-    width: 30px;
-    height: 30px;
-    border-radius: 9px;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
     background: color-mix(in oklch, var(--tone) 16%, transparent);
     color: var(--tone);
-  }
-  .wtx {
-    min-width: 0;
-    color: var(--label);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .opts {
     border-radius: var(--r-card);

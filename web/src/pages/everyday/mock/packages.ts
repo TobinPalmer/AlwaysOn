@@ -2,14 +2,15 @@
 // Scenarios for screenshots: `#/packages?demo=running` starts an update, `#/packages?demo=restart` leaves a
 // Windows Update waiting for a restart, `#/packages?demo=restart_tonight` also schedules that restart for 3 AM
 // through the real power API (POST /power/restart {delay_s}, served by the control power mock).
-// `?demo=morning` puts last night's window 5 h ago (morning summary), `?demo=checkfail` fails the first check.
+// Last night's window (3 AM, 12 installed, Discord failed) is always seeded; `?demo=lastweek` moves it a week back,
+// `?demo=nightoff` switches the window off, `?demo=checkfail` fails the first check.
 import { publish, sleep, fail, EXT, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, DAY } from './util';
 import type { PackageJob, PackagesTopic } from '$lib/types/packages';
 import type { Proposal } from '$lib/types/ai';
 import type { Ignored, InstalledApp, Maintenance, MaintenanceStep, MgrKind, MgrX, PkgX, RestartRequired, TopicX, VersionEntry } from '../packages/model';
-import { buildPlan, hourLabel, isSecurity, needsRestart, pauseSecs, secondsUntil } from '../packages/model';
+import { bucketsOf, hourLabel, needsRestart, overnightItems, pauseSecs, secondsUntil } from '../packages/model';
 import { iconSvg } from '../packages/mock-icons';
 
 // ======================================================================================== data
@@ -22,7 +23,7 @@ const MGRS: Mgr[] = [
     id: 'winget', name: 'winget', side: 'host', version: '1.12.350', check: true, selected: true, kind: 'apps',
     updates: [
       u('Microsoft.VisualStudioCode', 'Microsoft Visual Studio Code', '1.106.2', '1.107.0', { source: 'winget', notes_url: 'https://code.visualstudio.com/updates/v1_107', size_bytes: 108 * MB }),
-      u('Google.Chrome', 'Google Chrome', '143.0.7499.41', '143.0.7499.110', { source: 'winget', security: true, notes_url: 'https://chromereleases.googleblog.com/2025/12/stable-channel-update-for-desktop.html', size_bytes: 118 * MB }),
+      u('Google.Chrome', 'Google Chrome', '143.0.7499.41', '143.0.7499.110', { source: 'winget', security: true, cves: [{ id: 'CVE-2025-13223', severity: 'high', title: 'Type confusion in V8', exploited: true }, { id: 'CVE-2025-13224', severity: 'high', title: 'Type confusion in V8' }], notes_url: 'https://chromereleases.googleblog.com/2025/12/stable-channel-update-for-desktop.html', size_bytes: 118 * MB }),
       u('Discord.Discord', 'Discord', '1.0.9213', '1.0.9218', { source: 'winget', size_bytes: 96 * MB }),
       u('Microsoft.PowerToys', 'PowerToys', '0.95.1', '0.96.0', { source: 'winget', notes_url: 'https://github.com/microsoft/PowerToys/releases/tag/v0.96.0', size_bytes: 254 * MB }),
       u('Git.Git', 'Git', '2.51.2', '2.52.0', { source: 'winget', notes_url: 'https://github.com/git/git/blob/master/Documentation/RelNotes/2.52.0.adoc', size_bytes: 64 * MB }),
@@ -37,14 +38,14 @@ const MGRS: Mgr[] = [
   {
     id: 'winupdate', name: 'Windows Update', side: 'host', version: '26200.7309', check: true, selected: true, kind: 'system',
     updates: [
-      u('KB5072033', '2026-12 Cumulative Update for Windows 11, version 25H2', '26200.7309', '26200.7462', { detail: 'KB5072033 · 812 MB · restart required', reboot: true, security: true, size_bytes: 812 * MB }),
+      u('KB5072033', '2026-12 Cumulative Update for Windows 11, version 25H2', '26200.7309', '26200.7462', { detail: 'KB5072033 · 812 MB · restart required', reboot: true, security: true, size_bytes: 812 * MB, cves: [{ id: 'CVE-2025-62221', severity: 'high', title: 'Cloud Files Mini Filter elevation of privilege', exploited: true }, { id: 'CVE-2025-62554', severity: 'critical', title: 'Office remote code execution' }, { id: 'CVE-2025-62549', severity: 'high', title: 'Routing and Remote Access remote code execution' }, { id: 'CVE-2025-64671', severity: 'medium', title: 'Copilot for JetBrains command injection' }] }),
       u('KB2267602', 'Microsoft Defender Antivirus – Security Intelligence Update', '1.441.188.0', '1.441.207.0', { detail: 'KB2267602 · 98 MB', security: true, size_bytes: 98 * MB }),
-      u('KB5071542', '.NET 8.0.22 Security Update for x64', '8.0.21', '8.0.22', { detail: 'KB5071542 · 61 MB', security: true, size_bytes: 61 * MB }),
+      u('KB5071542', '.NET 8.0.22 Security Update for x64', '8.0.21', '8.0.22', { detail: 'KB5071542 · 61 MB', security: true, size_bytes: 61 * MB, cves: [{ id: 'CVE-2025-55315', severity: 'critical', title: 'ASP.NET Core request smuggling' }] }),
     ],
   },
   {
     id: 'nvidia', name: 'NVIDIA App', side: 'host', version: '11.0.5.420', check: true, selected: true, kind: 'driver', blurb: 'Game Ready driver for the RTX 5080 Laptop GPU',
-    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, pause_s: 220, rollback: true, notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
+    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, pause_s: 220, rollback: true, regression: 'Stutter in some DX12 games until NVIDIA ships its promised hotfix', notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
   },
   {
     id: 'asus', name: 'Armoury Crate', side: 'host', version: '6.1.18', check: true, selected: true, kind: 'firmware', blurb: 'ASUS apps and BIOS for this Zephyrus',
@@ -62,7 +63,7 @@ const MGRS: Mgr[] = [
     updates: [
       u('npm', 'npm', '11.6.2', '11.7.0', { source: 'npmjs', notes_url: 'https://github.com/npm/cli/releases/tag/v11.7.0' }),
       u('typescript', 'typescript', '5.9.2', '5.9.3', { source: 'npmjs', notes_url: 'https://github.com/microsoft/TypeScript/releases/tag/v5.9.3' }),
-      u('vercel', 'vercel', '48.10.2', '50.1.0', { source: 'npmjs', notes_url: 'https://github.com/vercel/vercel/releases?q=vercel%4050', risk: 'Two majors at once: v49 dropped now.json and v50 changes the build output. Check deploy scripts first.' }),
+      u('vercel', 'vercel', '48.10.2', '50.1.0', { source: 'npmjs', notes_url: 'https://github.com/vercel/vercel/releases?q=vercel%4050', regression: 'vercel dev hangs on Windows in 50.1.0', risk: 'Two majors at once: v49 dropped now.json and v50 changes the build output. Check deploy scripts first.' }),
     ],
   },
   { id: 'pnpm', name: 'pnpm', side: 'host', version: '10.24.0', check: true, selected: true, kind: 'dev', updates: [u('pnpm', 'pnpm', '10.24.0', '10.25.1', { source: 'npmjs', notes_url: 'https://github.com/pnpm/pnpm/releases/tag/v10.25.1' })] },
@@ -70,8 +71,8 @@ const MGRS: Mgr[] = [
   {
     id: 'apt', name: 'apt (Ubuntu 24.04)', side: 'linux', version: '2.8.3', check: true, selected: true, kind: 'system',
     updates: [
-      u('openssl', 'openssl', '3.0.13-0ubuntu3.5', '3.0.13-0ubuntu3.6', { source: 'noble-security' }),
-      u('libssl3t64', 'libssl3t64', '3.0.13-0ubuntu3.5', '3.0.13-0ubuntu3.6', { source: 'noble-security' }),
+      u('openssl', 'openssl', '3.0.13-0ubuntu3.5', '3.0.13-0ubuntu3.6', { source: 'noble-security', cves: [{ id: 'CVE-2025-9230', severity: 'medium', title: 'Out-of-bounds read/write in CMS decryption' }, { id: 'CVE-2025-9232', severity: 'low', title: 'Out-of-bounds read in the HTTP client' }] }),
+      u('libssl3t64', 'libssl3t64', '3.0.13-0ubuntu3.5', '3.0.13-0ubuntu3.6', { source: 'noble-security', cves: [{ id: 'CVE-2025-9230', severity: 'medium', title: 'Out-of-bounds read/write in CMS decryption' }] }),
       u('curl', 'curl', '8.5.0-2ubuntu10.6', '8.5.0-2ubuntu10.7', { source: 'noble-updates' }),
       u('git', 'git', '1:2.43.0-1ubuntu7.3', '1:2.43.0-1ubuntu7.4', { source: 'noble-updates' }),
       u('tzdata', 'tzdata', '2025b-0ubuntu0.24.04.1', '2025c-0ubuntu0.24.04', { source: 'noble-updates' }),
@@ -83,8 +84,14 @@ const MGRS: Mgr[] = [
 
 const hashQ = () => new URLSearchParams((typeof location !== 'undefined' ? location.hash : '').split('?')[1] ?? '');
 const DEMO = hashQ().get('demo');
-/** last overnight window: this morning for `?demo=morning`, else last week */
-const NIGHT_AGO = DEMO === 'morning' ? 5 * HOUR + 20 * MIN : 6 * DAY + 21 * HOUR;
+/** last overnight window: ended at 3:41 AM last night (`?demo=lastweek` puts it a week back, so no "Last night" row) */
+const NIGHT_AGO = (() => {
+  const d = new Date(now());
+  d.setHours(3, 0, 0, 0);
+  if (d.getTime() > now() - 45 * MIN) d.setDate(d.getDate() - 1);
+  return now() - d.getTime() + (DEMO === 'lastweek' ? 6 * DAY : 0);
+})();
+const NIGHT_FAILED = [{ id: 'Discord.Discord', name: 'Discord', reason: 'Discord was running (exit code 1603)' }];
 
 const P = {
   lastCheck: now() - 47 * MIN,
@@ -100,7 +107,8 @@ const P = {
     { manager: 'winget', id: 'Microsoft.Teams.Classic', name: 'Microsoft Teams (classic)', version: null, latest: '1.8.00.2020', since_ms: now() - 31 * DAY },
   ] as Ignored[],
   restart: null as RestartRequired | null,
-  maint: { enabled: DEMO === 'morning', at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', policy: 'no_major', skip_gaming: true, skip_mining: false, notify_done: true, last_run: { ts: now() - NIGHT_AGO, ok: true, summary: '9 updated · restarted once · mining paused 11 min', job: 'j-night', count: 9 } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count' | 'pause_min'>,
+  // `?demo=nightoff`: the window is switched off (dimmed controls in the sheet)
+  maint: { enabled: DEMO !== 'nightoff', at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', policy: 'no_major', skip_gaming: true, skip_mining: false, notify_done: true, last_run: { ts: now() - NIGHT_AGO + 41 * MIN, ok: false, summary: '12 updated, 1 failed · restarted once · mining paused 11 min', job: 'j-night', count: 13, installed: 12, failed: NIGHT_FAILED, restarted: true, paused_min: 11 } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count' | 'pause_min'>,
   restorePoint: now() - 9 * DAY,
   discordQuit: false,
   wuPausedUntil: null as number | null,
@@ -115,26 +123,32 @@ const logs = new Map<string, string[]>();
 const ignoredFor = (mid: string, x: PkgX) => P.ignored.find((g) => g.manager === mid && g.id === x.id && (g.version === null || g.version === x.latest));
 const visible = (m: Mgr) => m.updates.filter((x) => !ignoredFor(m.id, x));
 
-const NIGHT_IDS = ['Spotify.Spotify', 'Mozilla.Firefox', 'Valve.Steam', 'Microsoft.Edge', '7zip.7zip', 'Microsoft.WindowsTerminal', 'Obsidian.Obsidian', 'VideoLAN.VLC', 'Python.Python.3.13'];
+const NIGHT_IDS = ['Discord.Discord', 'Spotify.Spotify', 'Mozilla.Firefox', 'Valve.Steam', 'Microsoft.Edge', '7zip.7zip', 'Microsoft.WindowsTerminal', 'Obsidian.Obsidian', 'VideoLAN.VLC', 'Python.Python.3.13', 'Notepad++.Notepad++', 'Microsoft.PowerShell', 'Brave.Brave'];
 function seedHistory() {
   const h = (id: string, manager: string, ids: string[], status: PackageJob['status'], ago: number, dur: number, log: string[]): PackageJob => {
     logs.set(id, log);
     return { id, manager, kind: 'upgrade', ids, status, started_ms: now() - ago, finished_ms: now() - ago + dur, steps_total: ids.length || 1, steps_done: ids.length || 1, current: null, results: (ids.length ? ids : [manager]).map((p, i) => ({ label: p, pkgs: [p], ok: status === 'success' || (status === 'partial' && i > 0), code: status === 'success' || (status === 'partial' && i > 0) ? 0 : 1603 })), log_tail: log };
   };
   P.history = [
-    h('j-h4', 'winget', ['Spotify.Spotify', 'Mozilla.Firefox', 'Microsoft.Teams', 'Valve.Steam'], 'success', 26 * HOUR, 4 * MIN + 12e3, ['▶ winget upgrade Spotify.Spotify', 'Found Spotify [Spotify.Spotify] Version 1.2.77.358', 'Successfully installed', '✓ exit code 0', '▶ winget upgrade Mozilla.Firefox', 'Successfully installed', '✓ exit code 0', '▶ winget upgrade Microsoft.Teams', 'Successfully installed', '✓ exit code 0', '▶ winget upgrade Valve.Steam', 'Successfully installed', '✓ exit code 0']),
+    h('j-h4', 'winget', ['Microsoft.Teams', 'Adobe.Acrobat.Reader.64-bit', 'Logitech.GHUB', 'Microsoft.OneDrive'], 'success', 30 * HOUR, 4 * MIN + 12e3, ['Microsoft.Teams', 'Adobe.Acrobat.Reader.64-bit', 'Logitech.GHUB', 'Microsoft.OneDrive'].flatMap((id) => [`▶ winget upgrade ${id}`, 'Successfully installed', '✓ exit code 0'])),
     h('j-h3', 'apt', [], 'success', 3 * DAY, 2 * MIN + 40e3, ['▶ sudo apt-get upgrade -y', 'Reading package lists...', 'The following packages will be upgraded:', '  libc6 libc-bin locales', '3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.', 'Setting up libc6:amd64 (2.39-0ubuntu8.6) ...', '✓ exit code 0']),
     h('j-h2', 'winget', ['NVIDIA.GeForceExperience', 'Microsoft.Edge'], 'partial', 5 * DAY, 6 * MIN, ['▶ winget upgrade NVIDIA.GeForceExperience', 'Downloading https://us.download.nvidia.com/GFE/GFEClient/3.28.0.417/GeForce_Experience_v3.28.0.417.exe', 'Installer failed with exit code: 1603', '✗ exit code 1603', '▶ winget upgrade Microsoft.Edge', 'Successfully installed', '✓ exit code 0']),
     h('j-h1', 'rustup', ['stable-x86_64-unknown-linux-gnu'], 'success', 9 * DAY, 58e3, ['▶ rustup update stable', "info: syncing channel updates for 'stable-x86_64-unknown-linux-gnu'", 'stable-x86_64-unknown-linux-gnu updated - rustc 1.91.1 (ed61e7d7e 2025-11-07)', '✓ exit code 0']),
     // the overnight window (opened from the morning summary notification / \"Last run\")
-    h('j-night', 'winget', NIGHT_IDS, 'success', NIGHT_AGO, 41 * MIN, [
+    // partial: the first id (Discord) fails, the other 12 install
+    h('j-night', 'winget', NIGHT_IDS, 'partial', NIGHT_AGO, 41 * MIN, [
       '▶ Overnight updates · Safe only · started 3:00 AM (idle 15 min, on AC power)',
       '▶ pausing miner (miner.stop) · BzMiner stopped cleanly, GPU 41 °C',
-      ...NIGHT_IDS.flatMap((id) => [`▶ winget upgrade --id ${id} --exact --silent`, 'Successfully installed', '✓ exit code 0']),
+      '▶ winget upgrade --id Discord.Discord --exact --silent',
+      'Starting package install...',
+      'Installer failed with exit code: 1603',
+      'Another version of this product is already running (Discord.exe, pid 18244).',
+      '✗ exit code 1603',
+      ...NIGHT_IDS.slice(1).flatMap((id) => [`▶ winget upgrade --id ${id} --exact --silent`, 'Successfully installed', '✓ exit code 0']),
       '▶ restarting to finish (Windows Update asked for it) · 3:24 AM',
       '▶ agent back online · 3:39 AM',
       '▶ resuming miner (miner.start) · 3:41 AM · mining paused 11 min',
-      `■ success · ${NIGHT_IDS.length}/${NIGHT_IDS.length} upgraded · restarted once`,
+      `■ partial · ${NIGHT_IDS.length - 1}/${NIGHT_IDS.length} upgraded · restarted once`,
     ]),
   ].sort((a, b) => b.started_ms - a.started_ms);
 }
@@ -165,15 +179,10 @@ function nextAt(at: string) {
 }
 function maintenance(): Maintenance {
   const mx = managersX();
-  const plan = buildPlan(mx);
   const pol = P.maint.policy ?? 'no_major';
   const scope = P.maint.scope;
-  // safe: the plan's low-risk items (now + tonight) · all: every app update · drivers: all + GPU driver. Never BIOS / pinned.
-  const pool =
-    scope === 'safe'
-      ? [...plan.run, ...plan.later].filter((i) => i.m.kind !== 'driver')
-      : mx.flatMap((m) => m.updates.filter((x) => !x.firmware && !x.explicit && (scope === 'drivers' || m.kind !== 'driver')).map((x) => ({ m, u: x })));
-  const items = pol === 'security' ? pool.filter((i) => isSecurity(i.u)) : pool;
+  // the same buckets the page shows: safe + best tonight · all adds held apps · drivers adds the GPU driver. Never BIOS / pinned.
+  const items = overnightItems(bucketsOf(mx), scope, pol);
   const count = items.length;
   const restarts = items.filter((i) => needsRestart(i.m, i.u)).length;
   // the miner stays off for the whole window: ~25 s per package, plus driver installs, plus a restart
@@ -641,13 +650,14 @@ const packagesRaw: MockRaw[] = [
 
 // ======================================================================================== AI
 
-type PlanCtx = { run?: { name: string; security?: boolean }[]; hold?: { name: string; id: string; from: string; to: string; reason: string }[]; later?: { name: string; reason: string }[] };
+type PlanCtx = { run?: { name: string; security?: boolean }[]; hold?: { name: string; id: string; from: string; to: string; reason: string; why?: string }[]; later?: { name: string; reason: string }[] };
 const WHY: Record<string, string> = {
   'OpenJS.NodeJS.LTS': 'a new major line. Native addons need a rebuild, and a few of your global tools still pin Node 22.',
-  vercel: 'two majors at once: v49 removed legacy `now.json` support and v50 changes the default build output. Check your deploy scripts first.',
+  vercel: 'two majors at once: v49 removed legacy `now.json` support and v50 changes the default build output, and 50.1.0 has a known bug where `vercel dev` hangs on Windows. Wait for 50.1.1.',
   'OBSProject.OBSStudio': 'pinned on purpose. Update it yourself when you’re not streaming.',
   'ASUS.BIOS.GU605MY': 'firmware. It needs AC power and a restart and shouldn’t be interrupted, so run it from its detail sheet while you’re at the PC.',
   'Microsoft.WindowsAppRuntime.1…': 'winget shortened its ID, so it only installs as part of Update All.',
+  'NVIDIA.GameReadyDriver': 'players report stutter in some DX12 games on 591.44 and NVIDIA has promised a hotfix. Wait for it unless you need the new Game Ready profiles.',
 };
 
 type SumCtx = { now?: { name: string; security?: boolean }[]; tonight?: { name: string; reason: string }[]; hold?: { name: string; id: string; reason: string; risk?: string | null }[] };
@@ -669,7 +679,7 @@ function safetyAnswer(p: PlanCtx) {
   const out = [`**Yes for ${run.length} of them.** They’re patch and minor releases from the official sources with no widely reported regressions${sec.length ? `, and ${sec.length} include security fixes (${sec.slice(0, 3).join(', ')}${sec.length > 3 ? '…' : ''}), so don’t wait on those` : ''}.`];
   if (p.hold?.length) {
     out.push('', '**Hold back for now:**');
-    for (const h of p.hold) out.push(`- **${h.name} ${h.from} → ${h.to}**: ${WHY[h.id] ?? h.reason.toLowerCase() + '.'}`);
+    for (const h of p.hold) out.push(`- **${h.name} ${h.from} → ${h.to}**: ${WHY[h.id] ?? (h.why ? h.why.charAt(0).toLowerCase() + h.why.slice(1) + '.' : h.reason.toLowerCase() + '.')}`);
   }
   if (p.later?.length) out.push('', `**Tonight:** ${p.later.map((l) => l.name).join(', ')} ${p.later.length === 1 ? 'needs' : 'need'} a restart or a mining pause. Let the overnight window install ${p.later.length === 1 ? 'it' : 'them'} while you’re away.`);
   return out.join('\n');
@@ -735,6 +745,28 @@ function updatesActions(c: UpdCtx): Proposal[] {
   }));
 }
 
+// ---- one security update (topic `packages.item`, `security: true`): lead with the CVEs it fixes and how bad they are
+type CveCtx = { id: string; severity: string; title?: string; exploited?: boolean };
+function securityItemAnswer(u: { name: string; current: string; latest: string; cves?: CveCtx[] }) {
+  const cves = u.cves ?? [];
+  const rank = ['critical', 'high', 'medium', 'low'];
+  const sorted = [...cves].sort((a, b) => rank.indexOf(a.severity) - rank.indexOf(b.severity));
+  const worst = sorted[0]?.severity;
+  const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+  const exploited = cves.filter((c) => c.exploited);
+  const out: string[] = [];
+  if (cves.length) {
+    out.push(`**Fixes ${cves.length} ${cves.length === 1 ? 'vulnerability' : 'vulnerabilities'}, worst rated ${cap(worst!)}.**${exploited.length ? ` ${exploited.length === 1 ? 'One is' : `${exploited.length} are`} already being exploited in the wild.` : ''}`, '');
+    for (const c of sorted.slice(0, 4)) out.push(`- **${c.id}** (${cap(c.severity)}${c.exploited ? ', exploited' : ''}): ${c.title ?? 'details withheld until most users have updated'}.`);
+    if (sorted.length > 4) out.push(`- plus ${sorted.length - 4} more.`);
+  } else {
+    out.push(`**A security release.** The vendor hasn’t published CVE details yet, which usually means the fix is still rolling out.`);
+  }
+  out.push('', `- **Is it safe?** Yes. ${u.name} ${u.current} → ${u.latest} is a patch release from the official source with no reported regressions.`);
+  out.push('', `Recommendation: **install it today**${exploited.length ? ', before anything else' : ''}.`);
+  return out.join('\n');
+}
+
 export const ext: MockExt = {
   routes: packagesRoutes,
   raw: packagesRaw,
@@ -745,7 +777,8 @@ export const ext: MockExt = {
   ask: {
     'packages.updates': (b) => updatesAnswer((b.data as UpdCtx | null) ?? {}),
     packages: (b) => {
-      const d = b.data as { manager?: string; update?: { name?: string; current?: string; latest?: string }; groups?: SumCtx } | null;
+      const d = b.data as { manager?: string; update?: { name?: string; current?: string; latest?: string; security?: boolean; cves?: { id: string; severity: string; title?: string; exploited?: boolean }[] }; groups?: SumCtx } | null;
+      if (d?.update?.name && d.update.security) return securityItemAnswer({ name: d.update.name, current: d.update.current ?? '', latest: d.update.latest ?? '', cves: d.update.cves });
       if (d?.update?.name)
         return `**${d.update.name} ${d.update.current} → ${d.update.latest}** is a routine maintenance release.\n\n- **What changed:** bug fixes and stability improvements, plus security patches bundled from upstream dependencies.\n- **Is it safe?** Yes. It’s from the official source, and there are no widely reported regressions.\n- **Heads-up:** close the app first, or the installer may ask to restart it.\n\nRecommendation: **update now**.`;
       if (d?.groups) return summaryAnswer(d.groups);

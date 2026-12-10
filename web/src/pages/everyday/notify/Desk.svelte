@@ -2,7 +2,7 @@
   A small, recognisable Windows 11 desktop used as the live preview on Send to PC: Bloom-style
   wallpaper, centred taskbar (Start, Search, Task View, Edge, Explorer, AlwaysOn) with the tray and
   clock, plus what the send will do there: a toast (with quick-reply buttons), dropped files landing
-  on the desktop / the clipboard flyout, or the screen flashing for "Get attention". The taskbar
+  on the desktop / the clipboard flyout, or the full-screen takeover for "Get attention" (the screen dims behind the message). The taskbar
   shows the PC's own weather (topic `weather`) and its time (in the weather location's timezone —
   the agent doesn't report its timezone yet). A reply flies up out of the toast when it lands.
   `arrival` / `landed` / `flashes` counters replay the matching entrance animation. Screen readers
@@ -48,6 +48,8 @@
     message?: string;
     flashes?: number;
     pcName?: string;
+    /** attention: who's calling ("Tobin’s iPhone"), shown on the takeover */
+    from?: string;
     /** fly-away target (the toast card) */
     target?: HTMLElement | null;
   }
@@ -65,6 +67,7 @@
     message = '',
     flashes = 0,
     pcName = 'PC',
+    from = '',
     target = $bindable(null),
   }: Props = $props();
 
@@ -108,7 +111,7 @@
     } else if (kind === 'drop') {
       parts.push(files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'} ${dest === 'clipboard' ? 'on the clipboard' : 'on the desktop'}.` : `Files land ${dest === 'clipboard' ? 'on the clipboard' : 'on the desktop'}.`);
     } else {
-      parts.push(`The screen flashes and says “${message.trim() || 'Over here!'}”${ringing ? ' — ringing now' : ''}.`);
+      parts.push(`The whole screen dims and shows “${message.trim() || 'Over here!'}” in large type with a Dismiss button, and the PC says it out loud${ringing ? ' — ringing now' : ''}.`);
     }
     parts.push(`Clock ${clock}${temp ? `, ${temp} ${wx?.current.condition ?? ''}` : ''}.`);
     return parts.join(' ');
@@ -153,7 +156,7 @@
           <span class="tdots"><Icon name="ellipsis" size={10} /></span>
           <span class="tx"><Icon name="close" size={8} stroke={2.4} /></span>
         </div>
-        <strong class="tt">{shown.title.trim() || 'AlwaysOn'}</strong>
+        {#if shown.title.trim()}<strong class="tt">{shown.title.trim()}</strong>{/if}
         <span class="tb">{shown.body.trim() || (shown.title.trim() ? '' : 'Your message appears here.')}</span>
         {#if shown.input}
           <span class="tin" class:hit={typed}>{typed ? replied : 'Type a reply'}</span>
@@ -185,12 +188,18 @@
       </div>
     {/key}
   {:else if kind === 'attention'}
+    <!-- full-screen takeover: everything else dims behind the message until someone dismisses it -->
     {#key flashes}
-      <div class="flashlayer" class:go={flashes > 0} aria-hidden="true"></div>
-      <div class="bubble" class:go={flashes > 0}>
-        <span class="bic"><Glyph name="speaker-wave" size={14} stroke={2.2} /></span>
-        <span class="btx">“{message.trim() || 'Over here!'}”</span>
+      <div class="takeover" class:go={flashes > 0}>
+        <span class="tk-ring" aria-hidden="true">
+          <span class="tk-wave w1"></span><span class="tk-wave w2"></span>
+          <span class="bic"><Glyph name="speaker-wave" size={16} stroke={2.2} /></span>
+        </span>
+        <span class="tk-msg">{message.trim() || 'Over here!'}</span>
+        <span class="tk-from">{from ? `From ${from}` : 'Find My PC'} · AlwaysOn</span>
+        <span class="tk-btn">Dismiss</span>
       </div>
+      <div class="flashlayer" class:go={flashes > 0} aria-hidden="true"></div>
     {/key}
   {/if}
 
@@ -665,55 +674,121 @@
       opacity: 0;
     }
   }
-  .bubble {
+  /* full-screen takeover (covers the taskbar too) */
+  .takeover {
     position: absolute;
-    left: 50%;
-    top: 38%;
-    translate: -50% -50%;
+    inset: 0;
+    z-index: 3;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 7px;
-    padding: 8px 12px 8px 8px;
-    border-radius: 999px;
-    background: oklch(0.25 0.01 260 / 0.92);
-    border: 0.5px solid oklch(1 0 0 / 0.14);
-    box-shadow: 0 8px 24px oklch(0 0 0 / 0.35);
-    max-width: 80%;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 12%;
+    text-align: center;
+    background: oklch(0.14 0.03 262 / 0.8);
+    backdrop-filter: blur(10px) saturate(1.2);
+    -webkit-backdrop-filter: blur(10px) saturate(1.2);
+    color: oklch(0.98 0 0);
   }
-  :global([data-theme='light']) .bubble {
-    background: oklch(0.985 0.003 250 / 0.96);
+  :global([data-theme='light']) .takeover {
+    background: oklch(0.97 0.008 250 / 0.82);
     color: oklch(0.2 0.01 260);
-    border-color: oklch(0 0 0 / 0.08);
   }
-  .bubble.go {
-    animation: pop var(--dur-spring-bouncy) var(--spring-bouncy) both;
+  .takeover.go {
+    animation: takeover var(--dur-spring-snappy) var(--spring-snappy) both;
   }
-  @keyframes pop {
+  @keyframes takeover {
     from {
       opacity: 0;
-      transform: scale(0.6);
+      transform: scale(1.06);
     }
     to {
       opacity: 1;
       transform: none;
     }
   }
-  .bic {
+  .tk-ring {
+    position: relative;
     display: grid;
     place-items: center;
-    width: 24px;
-    height: 24px;
+    width: 40px;
+    height: 40px;
+    margin-bottom: 4px;
+  }
+  .tk-wave {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in oklch, var(--warn), var(--bad) 55%);
+    opacity: 0.35;
+    transform: scale(1.15);
+  }
+  .w2 {
+    opacity: 0.18;
+    transform: scale(1.45);
+  }
+  .takeover.go .tk-wave {
+    animation: wave 1.5s var(--ease-out) 3 both;
+  }
+  .takeover.go .w2 {
+    animation-delay: 0.3s;
+  }
+  @keyframes wave {
+    from {
+      opacity: 0.6;
+      transform: scale(0.9);
+    }
+    to {
+      opacity: 0;
+      transform: scale(1.8);
+    }
+  }
+  .bic {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
     flex-shrink: 0;
     border-radius: 50%;
     background: color-mix(in oklch, var(--warn), var(--bad) 55%);
     color: var(--tile-on-bg);
+    box-shadow: 0 4px 14px color-mix(in oklch, var(--warn), var(--bad) 55%, transparent 50%);
   }
-  .btx {
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
+  .tk-msg {
+    max-width: 100%;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+  }
+  .tk-from {
+    font-size: 9px;
+    opacity: 0.7;
+  }
+  .tk-btn {
+    margin-top: 6px;
+    min-width: 78px;
+    padding: 4px 14px;
+    border-radius: 4px;
+    background: oklch(1 0 0 / 0.14);
+    border: 0.5px solid oklch(1 0 0 / 0.14);
+    font-size: 9.5px;
+    font-weight: 600;
+  }
+  :global([data-theme='light']) .tk-btn {
+    background: oklch(0 0 0 / 0.06);
+    border-color: oklch(0 0 0 / 0.1);
+  }
+  .flashlayer {
+    z-index: 4;
   }
 
   /* ---------------------------------------------------------------- taskbar */
@@ -847,7 +922,7 @@
   :global([data-motion='reduce']) .desk * {
     animation-duration: 1ms !important;
   }
-  /* reduced motion: no flashing at all — the bubble and a steady edge glow say it instead */
+  /* reduced motion: no flashing at all — the takeover and a steady edge glow say it instead */
   :global([data-motion='reduce']) .flashlayer.go {
     animation: none !important;
     opacity: 0;

@@ -20,6 +20,27 @@ export interface PkgX extends PackageUpdate {
   rollback?: boolean;
   /** how long the miner stays paused while this installs (agent estimate, seconds) */
   pause_s?: number;
+  /** CVEs this release fixes, worst first (winget/MSRC/USN metadata) */
+  cves?: Cve[];
+  /** a widely reported regression in this exact version, in plain words: holds it back */
+  regression?: string;
+}
+export interface Cve {
+  id: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  /** short plain-words title ("V8 type confusion") */
+  title?: string;
+  /** exploited in the wild */
+  exploited?: boolean;
+}
+export const SEVERITY_LABEL: Record<Cve['severity'], string> = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low' };
+/** "2 CVEs · worst High" style summary for a security update (null when the agent sent none) */
+export function cveSummary(u: PkgX): { count: number; worst: Cve['severity']; exploited: boolean } | null {
+  const list = u.cves ?? [];
+  if (!list.length) return null;
+  const order: Cve['severity'][] = ['critical', 'high', 'medium', 'low'];
+  const worst = order.find((s) => list.some((c) => c.severity === s)) ?? 'low';
+  return { count: list.length, worst, exploited: list.some((c) => c.exploited) };
 }
 
 export type MgrKind = 'apps' | 'system' | 'driver' | 'firmware' | 'miner' | 'dev';
@@ -62,7 +83,7 @@ export interface Maintenance {
   /** how long mining would pause tonight with this scope (agent estimate, minutes) */
   pause_min?: number;
   /** last finished window; `job` is its package job (opens the log from the morning notification) */
-  last_run?: { ts: number; ok: boolean; summary: string; job?: string | null; count?: number } | null;
+  last_run?: LastRun | null;
   /** auto-update policy for the window (on top of `scope`) */
   policy?: Policy;
   /** don't start while a game is in the foreground */
@@ -72,6 +93,29 @@ export interface Maintenance {
   /** push a notification to the phone when the window finishes */
   notify_done?: boolean;
 }
+export interface LastRun {
+  ts: number;
+  ok: boolean;
+  summary: string;
+  job?: string | null;
+  count?: number;
+  /** updates that installed (backend gap: `maintenance.last_run.installed`) */
+  installed?: number;
+  /** updates that failed, by name (backend gap: `maintenance.last_run.failed`) */
+  failed?: { id: string; name: string; reason?: string }[];
+  restarted?: boolean;
+  /** minutes the miner was paused */
+  paused_min?: number;
+}
+/** "12 installed, 1 failed · Discord" (falls back to the agent's summary on older agents) */
+export function lastRunLine(r: LastRun): string {
+  if (r.installed == null && !r.failed) return r.summary;
+  const f = r.failed ?? [];
+  const head = [`${r.installed ?? 0} installed`, f.length ? `${f.length} failed` : ''].filter(Boolean).join(', ');
+  return f.length ? `${head} · ${f.map((x) => x.name).join(', ')}` : head;
+}
+/** last run started within the past ~day: it reads as "Last night" */
+export const isLastNight = (r: LastRun, now = Date.now()) => now - r.ts < 30 * 3_600_000;
 export interface RestorePoint {
   supported: boolean;
   last_ms: number | null;
@@ -248,6 +292,8 @@ export interface PlanItem {
   m: MgrX;
   u: PkgX;
   reason?: string;
+  /** one plain-words line behind a hold ("Global npm packages may need reinstalling") */
+  why?: string;
   tone?: 'warn' | 'bad' | 'neutral' | 'accent';
   notes?: string | null;
 }
@@ -259,7 +305,10 @@ export interface Plan {
   security: number;
 }
 
-/** Deterministic: semver-major, pinned, firmware → hold; restart / miner-stopping → tonight; the rest runs now. */
+/**
+ * Deterministic: firmware, known regressions, semver-major, pinned and GPU drivers → hold; restart /
+ * miner-stopping → tonight; the rest runs now. Held items carry a one-line `why` in plain words.
+ */
 export function buildPlan(managers: MgrX[]): Plan {
   const run: PlanItem[] = [];
   const hold: PlanItem[] = [];
@@ -269,20 +318,83 @@ export function buildPlan(managers: MgrX[]): Plan {
     const mine: PlanItem[] = [];
     for (const u of m.updates) {
       const notes = notesUrl(m, u);
-      if (u.firmware) hold.push({ m, u, reason: 'Firmware — install by hand', tone: 'bad', notes });
-      else if (isMajor(u, m)) hold.push({ m, u, reason: `Major version (${majorLabel(u)})`, tone: 'warn', notes });
-      else if (u.explicit) hold.push({ m, u, reason: 'Pinned', tone: 'neutral', notes });
+      if (u.firmware) hold.push({ m, u, reason: 'Firmware', why: 'Needs AC power and a restart. Install it while you’re at the PC', tone: 'bad', notes });
+      else if (u.regression) hold.push({ m, u, reason: 'Known regression', why: u.regression, tone: 'bad', notes });
+      else if (isMajor(u, m)) hold.push({ m, u, reason: `Major version ${majorLabel(u)}`, why: u.risk ? shortRisk(u.risk) : 'May change settings, plugins or scripts', tone: 'warn', notes });
+      else if (u.explicit) hold.push({ m, u, reason: 'Pinned', why: u.risk ? shortRisk(u.risk) : 'You pinned it, so it waits for you', tone: 'neutral', notes });
+      else if (m.kind === 'driver') hold.push({ m, u, reason: 'GPU driver', why: 'The screen flickers and mining pauses while it installs', tone: 'accent', notes });
       else if (needsRestart(m, u)) later.push({ m, u, reason: 'Needs a restart', tone: 'accent', notes });
       else if (u.stops_miner) later.push({ m, u, reason: 'Pauses mining', tone: 'accent', notes });
-      else if (u.truncated) hold.push({ m, u, reason: 'Only with Update All', tone: 'neutral', notes });
+      else if (u.truncated) hold.push({ m, u, reason: 'Only with Update All', why: 'winget shortened its ID, so it can’t install on its own', tone: 'neutral', notes });
       else mine.push({ m, u, notes });
     }
     // a manager that can't target single packages only runs when every update is low-risk
     if (!m.features.upgrade_selected && mine.length && mine.length !== m.updates.length) {
-      for (const it of mine) hold.push({ ...it, reason: `${m.name} updates everything at once`, tone: 'neutral' });
+      for (const it of mine) hold.push({ ...it, reason: 'All at once', why: `${m.name} can only update everything together`, tone: 'neutral' });
     } else run.push(...mine);
   }
   return { run, hold, later, security: run.filter((i) => isSecurity(i.u)).length };
+}
+/** first clause of an agent risk note, for a one-line reason ("Node 22 → 24 is a major release: global …" → "Global …") */
+function shortRisk(s: string) {
+  const tail = s.includes(': ') ? s.slice(s.indexOf(': ') + 2) : s;
+  const one = tail.split(/(?<=\.)\s/)[0].replace(/\.$/, '');
+  return one.charAt(0).toUpperCase() + one.slice(1);
+}
+
+// ------------------------------------------------------------------------------------ buckets
+/**
+ * The one split of every pending update the page talks about. The hero breakdown, "Only the safe ones",
+ * the plan sheet, the overnight count and the mock agent all derive from this, so the numbers always add up:
+ * `safe + tonight + held = total`, and Update All = total − Windows Update − pinned.
+ */
+export interface Buckets {
+  plan: Plan;
+  total: number;
+  /** low-risk, no restart, no mining pause (plan.run) */
+  safe: PlanItem[];
+  /** low-risk but restarts the PC or pauses mining (plan.later) */
+  tonight: PlanItem[];
+  /** majors, regressions, pinned, drivers, firmware (plan.hold) */
+  held: PlanItem[];
+  /** Windows Update entries: they install from their own section, never with Update All */
+  winupdate: number;
+  /** pinned apps + firmware: never part of Update All */
+  pinned: number;
+  /** what Update All installs */
+  updateAll: number;
+}
+export function bucketsOf(managers: MgrX[]): Buckets {
+  const plan = buildPlan(managers);
+  const live = managers.filter((m) => m.available);
+  const total = live.reduce((n, m) => n + m.updates.length, 0);
+  const winupdate = live.filter((m) => m.id === 'winupdate').reduce((n, m) => n + m.updates.length, 0);
+  const pinned = live.filter((m) => m.id !== 'winupdate').reduce((n, m) => n + m.updates.filter((u) => u.explicit).length, 0);
+  return { plan, total, safe: plan.run, tonight: plan.later, held: plan.hold, winupdate, pinned, updateAll: total - winupdate - pinned };
+}
+/** "19 safe · 3 best tonight · 6 held back" */
+export function bucketLine(b: Buckets): string {
+  return [b.safe.length ? `${b.safe.length} safe` : '', b.tonight.length ? `${b.tonight.length} best tonight` : '', b.held.length ? `${b.held.length} held back` : ''].filter(Boolean).join(' · ');
+}
+/** What the overnight window installs for a scope: safe + best tonight; `all` adds held apps; `drivers` adds GPU drivers. Never pinned / firmware. */
+export function overnightItems(b: Buckets, scope: Maintenance['scope'], policy?: Policy): PlanItem[] {
+  const extra = scope === 'safe' ? [] : b.held.filter((i) => !i.u.firmware && !i.u.explicit && (scope === 'drivers' || i.m.kind !== 'driver'));
+  const items = [...b.safe, ...b.tonight, ...extra];
+  return policy === 'security' ? items.filter((i) => isSecurity(i.u)) : items;
+}
+/** "19 safe + 3 best tonight" for the overnight window, in the hero's bucket words */
+export function overnightParts(b: Buckets, scope: Maintenance['scope'], policy?: Policy): string {
+  const items = new Set(overnightItems(b, scope, policy));
+  const n = (l: PlanItem[]) => l.filter((i) => items.has(i)).length;
+  const parts = [
+    [n(b.safe), 'safe'],
+    [n(b.tonight), 'best tonight'],
+    [n(b.held), 'held back'],
+  ] as const;
+  return parts
+    .filter(([k]) => k)
+    .map(([k, l]) => `${k} ${l}`)
+    .join(' + ');
 }
 
 /** `{manager, ids?}` requests for a selection (ids omitted when the whole manager is selected). */

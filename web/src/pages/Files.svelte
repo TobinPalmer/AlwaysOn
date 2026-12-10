@@ -58,7 +58,7 @@
   import {
     CLEANUP_DAYS, KIND_LABEL, SORT_DESC_DEFAULT, SORT_LABEL, badName, baseName, cleanupCandidates, crumbs, kindOf, parentPath, posterable,
     sortEntries, textual, thumbable, when,
-    type SortKey,
+    type SortKey, type FileKind,
   } from './everyday/files';
 
   let { params }: PageProps = $props();
@@ -293,7 +293,25 @@
     reason?: string;
     /** proposed: phrases to highlight in the snippet */
     matches?: string[];
+    /** proposed: query words found in the file's contents (not just its name) */
+    inside?: string[];
   }
+  /** a query reads like a sentence (3+ words or a question): worth reading file contents and summarising */
+  const isNatural = (s: string) => {
+    const t = s.trim();
+    return t.split(/\s+/).filter(Boolean).length >= 3 || /\?$/.test(t) || /^(what|where|which|who|when|how|why|find|show)\b/i.test(t);
+  };
+  const natural = $derived(isNatural(q));
+  const low = (s: string) => s.toLowerCase();
+  /** words this hit matched inside the file (falls back to snippet highlights the name doesn't explain) */
+  const insideOf = (h: SemHit) =>
+    h.inside ?? (h.matches ?? []).filter((t) => low(h.snippet).includes(low(t)) && !low(h.entry.name).includes(low(t)));
+  const quoteAll = (ts: string[]) => ts.map((t) => `“${t}”`).reduce((a, t, i, all) => (i === 0 ? t : i === all.length - 1 ? `${a} and ${t}` : `${a}, ${t}`), '');
+  /** "why" line under a content hit: never cite the file name under a found-by-contents heading */
+  const whyOf = (h: SemHit, contentOnly: boolean) => {
+    const parts = (h.reason ?? '').split(' · ').filter((p) => p && !(contentOnly && /in the name$/.test(p)));
+    return parts.join(' · ') || (contentOnly ? 'Matched by what’s inside' : 'Similar topic');
+  };
   const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   /** split a snippet into plain / highlighted runs (no {@html}: snippets are file contents) */
   function marks(text: string, terms: string[] | undefined) {
@@ -313,23 +331,42 @@
     results: SemHit[];
     indexed: number;
     elapsed_ms: number;
+    /** proposed: what kinds of file the index reads ("PDFs", "Office", "text") */
+    sources?: string[];
   }
   let sem = $state<SemResult | null>(null);
   let semBusy = $state(false);
   let semErr = $state<string | null>(null);
+  /** the query the content search is (or was last) run for */
+  let semFor = $state<string | null>(null);
   let semSeq = 0;
   $effect(() => {
-    if ((sem && sem.query !== q) || !q) untrack(() => ((sem = null), (semErr = null), (semBusy = false), semSeq++));
+    if ((semFor !== null && semFor !== q) || !q) untrack(() => ((sem = null), (semErr = null), (semBusy = false), (semFor = null), semSeq++));
   });
-  async function askSemantic() {
-    if (q.length < 3 || semBusy) return;
-    haptic('light');
+  // sentence-like queries read file contents on their own (once typing settles); one-word ones wait for a tap
+  $effect(() => {
+    const term = q;
+    if (!enabled || !aiOn || mode === 'recent' || !natural || term.length < 3) return;
+    const t = setTimeout(() => untrack(() => semFor !== term && void askSemantic(false)), 650);
+    return () => clearTimeout(t);
+  });
+  const semMeta = $derived(sem ? [`${sem.indexed.toLocaleString()} files indexed`, sem.sources?.length ? sem.sources.join(', ') : ''].filter(Boolean).join(' · ') : '');
+  /** name matches, by path, for de-duplicating the content results */
+  const namePaths = $derived(new Set((remote ? (rows ?? []) : []).map((e) => low(e.path))));
+  /** content hits on files already listed by name: shown as an "Also mentions" line on that row */
+  const alsoHits = $derived(new Map((sem?.results ?? []).filter((h) => namePaths.has(low(h.entry.path)) && insideOf(h).length).map((h) => [low(h.entry.path), h])));
+  const semRows = $derived((sem?.results ?? []).filter((h) => !namePaths.has(low(h.entry.path))).slice(0, 6));
+  const semByContent = $derived(semRows.length > 0 && semRows.every((h) => insideOf(h).length > 0));
+  async function askSemantic(manual = true) {
+    if (q.length < 3 || (semBusy && semFor === q)) return;
+    if (manual) haptic('light');
     const my = ++semSeq;
     semBusy = true;
     semErr = null;
     const term = q;
+    semFor = term;
     try {
-      const r = await api.get<SemResult>('/files/semantic', { query: { q: term, limit: 6 }, timeoutMs: 30_000 });
+      const r = await api.get<SemResult>('/files/semantic', { query: { q: term, limit: 12, summary: isNatural(term) ? 1 : undefined }, timeoutMs: 30_000 });
       if (my !== semSeq) return;
       sem = { ...r, query: term };
     } catch (e) {
@@ -373,18 +410,36 @@
     return n === 0 ? 'Empty' : `${n} ${n === 1 ? 'item' : 'items'}`;
   });
 
-  // summarize the selection
+  // summarize the selection: only text-like files can be read here; say what was skipped instead of glossing over it
+  const SUM_READ_MAX = 6;
+  const KIND_NOUN: Record<FileKind, [string, string]> = {
+    folder: ['folder', 'folders'], image: ['image', 'images'], video: ['video', 'videos'], audio: ['audio file', 'audio files'], pdf: ['PDF', 'PDFs'],
+    archive: ['archive', 'archives'], app: ['program', 'programs'], disk: ['disk image', 'disk images'], text: ['large text file', 'large text files'],
+    code: ['large source file', 'large source files'], doc: ['Word document', 'Word documents'], sheet: ['spreadsheet', 'spreadsheets'],
+    slide: ['presentation', 'presentations'], link: ['shortcut', 'shortcuts'], other: ['file', 'files'],
+  };
+  const andList = (xs: string[]) => (xs.length < 2 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
   let sumOpen = $state(false);
   let sumNonce = $state(0);
   let sumCtx = $state<AskContext>({ topic: 'files.selection' });
   let sumN = $state(0);
+  let sumRead = $state(0);
+  /** "2 images and 1 video" (or "") */
+  let sumSkipped = $state('');
   async function summarizeSel(list = pickedList) {
     if (!list.length) return;
     haptic('light');
+    const canRead = list.filter((e) => e.kind !== 'dir' && textual(e));
+    const readable = canRead.slice(0, SUM_READ_MAX);
+    const counts = new Map<string, number>();
+    for (const e of list) if (!canRead.includes(e)) counts.set(kindOf(e), (counts.get(kindOf(e)) ?? 0) + 1);
+    const skipped = [...counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${KIND_NOUN[k as FileKind][n === 1 ? 0 : 1]}`);
+    if (canRead.length > readable.length) skipped.push(`${canRead.length - readable.length} more text ${canRead.length - readable.length === 1 ? 'file' : 'files'} (reads ${SUM_READ_MAX} at most)`);
     sumN = list.length;
+    sumRead = readable.length;
+    sumSkipped = andList(skipped);
     sumNonce = 0;
     sumOpen = true;
-    const readable = list.filter((e) => e.kind !== 'dir' && textual(e)).slice(0, 3);
     const texts = await Promise.all(
       readable.map((e) =>
         api
@@ -398,7 +453,11 @@
     sumCtx = {
       topic: 'files.selection',
       title: `${list.length} ${list.length === 1 ? 'item' : 'items'}`,
-      data: { files: list.slice(0, 40).map((e) => ({ name: e.name, size: e.size, kind: e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)], text: text.get(e.path) || undefined })) },
+      data: {
+        files: list.slice(0, 40).map((e) => ({ name: e.name, size: e.size, kind: e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)], text: text.get(e.path) || undefined })),
+        read: readable.length,
+        skipped: sumSkipped || undefined,
+      },
     };
     sumNonce = Date.now();
   }
@@ -530,8 +589,20 @@
 
   let linkOpen = $state(false);
   let linkEntry = $state<FileEntry | null>(null);
+  let linkEntries = $state<FileEntry[] | null>(null);
   function openLink(e: FileEntry) {
+    linkEntries = null;
     linkEntry = e;
+    linkOpen = true;
+  }
+  /** selection bar Share: one file gets a plain link, several get one zip link */
+  function shareSel() {
+    const list = pickedList;
+    if (!list.length) return;
+    haptic('light');
+    if (list.length === 1 && list[0].kind !== 'dir') return openLink(list[0]);
+    linkEntry = null;
+    linkEntries = list;
     linkOpen = true;
   }
 
@@ -754,7 +825,7 @@
       // ?q=…&ai=1 on the root: run the AI search right away
       if (params.q && params.ai && mode !== 'recent') {
         await tick();
-        void askSemantic();
+        void askSemantic(false);
       }
       return;
     }
@@ -830,16 +901,17 @@
   <span class="fck" class:on aria-hidden="true">{#if on}<Icon name="check" size={13} stroke={3} />{/if}</span>
 {/snippet}
 
-{#snippet fileRow(e: FileEntry, ctx: 'list' | 'found' | 'recent', sub?: string, hit?: SemHit)}
+{#snippet fileRow(e: FileEntry, ctx: 'list' | 'found' | 'recent', sub?: string, hit?: SemHit, also?: SemHit)}
   {@const on = !!picked[e.path]}
+  {@const alsoTerms = also ? insideOf(also) : []}
   <SwipeRow id={e.path} leading={leadFor(e)} trailing={trailFor(e)} disabled={selecting}>
     <ContextMenu title={e.name} items={menuFor(e, ctx)}>
       <Pressable
-        class="frow{hit ? ' tall' : ''}"
+        class="frow{hit || also ? ' tall' : ''}"
         feedback="highlight"
         onclick={() => tapEntry(e)}
         pressed={selecting ? on : undefined}
-        label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}{hit?.reason ? `, ${hit.reason}` : ''}"
+        label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}{hit ? `, ${whyOf(hit, semByContent)}` : ''}{alsoTerms.length ? `, also mentions ${alsoTerms.join(', ')}` : ''}"
       >
         {#if selecting}{@render check(on)}{/if}
         <span class="fl">{@render thumbFor(e, 40)}</span>
@@ -851,9 +923,16 @@
           </span>
           {#if hit}
             <span class="fwhy">
-              <span class="fwr"><Icon name="sparkle" size={11} stroke={2.4} /><span>{hit.reason || 'Matched by what’s inside'}</span></span>
+              <span class="fwr"><Icon name="sparkle" size={11} stroke={2.4} /><span>{whyOf(hit, semByContent)}</span></span>
               {#if hit.snippet}
-                <span class="fwq">{#each marks(hit.snippet, hit.matches) as s, i (i)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</span>
+                <span class="fwq">{#each marks(hit.snippet, semByContent ? insideOf(hit) : hit.matches) as s, i (i)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</span>
+              {/if}
+            </span>
+          {:else if also && alsoTerms.length}
+            <span class="fwhy">
+              <span class="fwr"><Icon name="sparkle" size={11} stroke={2.4} /><span>Also mentions {quoteAll(alsoTerms)}</span></span>
+              {#if also.snippet}
+                <span class="fwq">{#each marks(also.snippet, alsoTerms) as s, i (i)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</span>
               {/if}
             </span>
           {/if}
@@ -914,10 +993,17 @@
 {/snippet}
 
 {#snippet listSkeleton()}
-  <div class="fsk surface" aria-hidden="true">
-    {#each [62, 44, 70, 52, 38, 58] as w}
-      <div class="fskr"><Skeleton w={40} h={40} r="10px" /><span class="fskt"><Skeleton w="{w}%" h={14} r="7px" /><Skeleton w="{w / 2 + 8}%" h={11} r="6px" /></span></div>
-    {/each}
+  <!-- same geometry as the loaded list (sort bar + 60px rows with a 40px icon slot) so nothing jumps when it lands -->
+  <div class="fskw" role="status" aria-label="Loading folder">
+    <div class="fbar" aria-hidden="true"><Skeleton w={112} h={12} r="6px" delay={0} /></div>
+    <div class="flist surface" aria-hidden="true">
+      {#each [58, 42, 66, 50, 36, 62, 46, 54] as w, i (i)}
+        <div class="fskr">
+          <span class="fl"><Skeleton w={36} h={36} r="9px" delay={0} /></span>
+          <span class="fskt"><Skeleton w="{w}%" h={13} r="6px" delay={0} /><Skeleton w="{Math.round(w / 2 + 10)}%" h={10} r="5px" delay={0} /></span>
+        </div>
+      {/each}
+    </div>
   </div>
 {/snippet}
 
@@ -926,7 +1012,7 @@
     <SearchField
       bind:value={query}
       placeholder={mode === 'recent' ? 'Search recent files' : mode === 'root' ? 'Search all your files' : scope === 'pc' ? 'Search all your files' : `Search ${title}`}
-      onsubmit={() => (aiOn && q.length >= 3 && fromServer && !rows?.length ? askSemantic() : undefined)}
+      onsubmit={() => (aiOn && q.length >= 3 && mode !== 'recent' && !sem ? askSemantic() : undefined)}
     />
     {#if mode === 'folder' && q}
       <div class="fscope">
@@ -948,50 +1034,72 @@
 {#snippet semBlock()}
   {#if aiOn && q.length >= 3 && mode !== 'recent'}
     {#if sem}
-      <section class="sem" aria-label="AI search results">
+      <section class="sem" class:first={natural} aria-label="Results from file contents">
         <div class="semh">
           <span class="semi" aria-hidden="true"><Icon name="sparkle" size={14} stroke={2.2} /></span>
-          <span class="t-eyebrow">Found by what’s inside</span>
-          <span class="semn">{sem.indexed.toLocaleString()} files indexed</span>
+          <span class="semhm">
+            <span class="t-eyebrow">{semRows.length && !semByContent ? 'Related files' : 'Found by what’s inside'}</span>
+            {#if semMeta}<span class="semn">{semMeta}</span>{/if}
+          </span>
         </div>
-        {#if sem.answer}<div class="sema surface">{@html md(sem.answer)}</div>{/if}
-        {#if sem.results.length}
+        <!-- the written answer only earns its place for sentence-like questions; for one word it just repeats the list -->
+        {#if natural && sem.answer}<div class="sema surface">{@html md(sem.answer)}</div>{/if}
+        {#if semRows.length}
           <div class="flist surface">
-            {#each sem.results as h (h.entry.path)}
+            {#each semRows as h (h.entry.path)}
               {@render fileRow(h.entry, 'found', placed(h.entry), h)}
             {/each}
           </div>
+        {:else}
+          <p class="semnone">{alsoHits.size ? `No other files mention “${q}”.` : `Nothing inside your files matches “${q}”.`}</p>
         {/if}
       </section>
-    {:else}
-      <Pressable class="semask" feedback="highlight" onclick={askSemantic} disabled={semBusy} label="Find files by what’s inside them with AI">
-        <span class="semi" aria-hidden="true">{#if semBusy}<span class="spin"></span>{:else}<Icon name="sparkle" size={15} stroke={2.2} />{/if}</span>
+    {:else if semBusy || (natural && !semErr)}
+      <div class="semask busy" class:first={natural} role="status">
+        <span class="semi" aria-hidden="true"><span class="spin"></span></span>
         <span class="semt">
-          <span class="semtt">{semBusy ? 'Reading your files…' : `Find “${q}” by what’s inside`}</span>
-          <span class="semts">{semErr ?? 'Ask AI to match file contents, not just names'}</span>
+          <span class="semtt">Reading your files…</span>
+          <span class="semts">Searching inside PDFs, Office docs and text files</span>
         </span>
-        {#if !semBusy}<span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
+      </div>
+    {:else}
+      <Pressable class="semask" feedback="highlight" onclick={() => askSemantic()} label="Search inside files for {q}">
+        <span class="semi" aria-hidden="true"><Icon name="search" size={15} stroke={2.3} /></span>
+        <span class="semt">
+          <span class="semtt">Search inside files</span>
+          <span class="semts">{semErr ?? `Look for “${q}” in PDFs, Office docs and text`}</span>
+        </span>
+        <span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
       </Pressable>
     {/if}
   {/if}
 {/snippet}
 
 {#snippet results()}
-  <!-- server search results (root, or folder when q ≥ 2) -->
+  <!-- server search results (root, or folder when q ≥ 2). Sentence-like queries lead with the content search. -->
+  {@const semFirst = natural && aiOn && q.length >= 3}
+  {#if semFirst}{@render semBlock()}{/if}
   {#if !rows || (searching && !rows.length)}
-    {#if searching || !rows}
+    {#if (searching || !rows) && !semFirst}
       <p class="fsrch" role="status"><span class="spin sm"></span>Searching {scope === 'pc' ? 'all your files' : title}…</p>
     {/if}
   {:else if !rows.length}
     {#if searchErr}
       <EmptyState compact icon="warning" tone="warn" title="Search didn’t finish" body={searchErr} />
-    {:else}
-      <EmptyState compact icon="search" title="No results" body="No file names in {scope === 'pc' ? 'your files' : title} match “{q}”." />
+    {:else if !semFirst}
+      <EmptyState
+        compact
+        icon="search"
+        title="No file names match “{q}”"
+        body={aiOn && q.length >= 3 ? 'It might still be inside a document — search the contents below.' : `Nothing in ${scope === 'pc' ? 'your files' : title} is named like that.`}
+      />
     {/if}
   {:else}
-    <div class="fbar">
+    <div class="fbar" class:fafter={semFirst}>
       <span class="fbl">
-        {#if fromServer && found}
+        {#if fromServer && found && semFirst}
+          File names containing “{q}”
+        {:else if fromServer && found}
           {found.results.length}{found.truncated ? '+' : ''} {found.results.length === 1 ? 'match' : 'matches'} {scope === 'pc' ? 'in all files' : `in ${title} and subfolders`}
         {:else}
           Matches in this folder
@@ -1001,14 +1109,14 @@
     </div>
     <div class="flist surface" class:dim={searching && !fromServer}>
       {#each rows as e (e.path)}
-        {@render fileRow(e, fromServer ? 'found' : 'list')}
+        {@render fileRow(e, fromServer ? 'found' : 'list', undefined, undefined, alsoHits.get(low(e.path)))}
       {/each}
     </div>
     {#if found?.truncated && fromServer}
       <p class="ffoot">Showing the best {found.results.length} matches. Type more to narrow it down.</p>
     {/if}
   {/if}
-  {@render semBlock()}
+  {#if !semFirst}{@render semBlock()}{/if}
 {/snippet}
 
 <Page {title} {subtitle} {actions} onrefresh={enabled ? () => load(true) : undefined}>
@@ -1105,6 +1213,22 @@
           {/if}
         </ListGroup>
 
+        {#if sug}
+          <section class="dsug surface" aria-label="Storage suggestion">
+            <div class="dsh">
+              <span class="dsi" aria-hidden="true"><Icon name="wand" size={17} stroke={2} /></span>
+              <span class="dsm">
+                <span class="dst">{sug.title}</span>
+                <span class="dss">{sug.sub}</span>
+              </span>
+              <Pressable class="dsx" onclick={hideHint} label="Hide this suggestion for a week"><Icon name="close" size={12} stroke={2.6} /></Pressable>
+            </div>
+            <div class="dsa">
+              <Button variant="tinted" size="sm" onclick={() => sug && openCleanup(downloadsDir, sug.view, sug.drive)}>Review</Button>
+            </div>
+          </section>
+        {/if}
+
         {#if roots && (roots.drives.length || roots.other.length)}
           <ListGroup header="Drives">
             {#each [...roots.drives, ...roots.other] as r (r.id)}
@@ -1138,17 +1262,6 @@
                   </Pressable>
                 {/if}
               </div>
-              {#if sug && sug.drive.id === r.id}
-                <div class="dsug" role="group" aria-label="Storage suggestion">
-                  <span class="dsi" aria-hidden="true"><Icon name="wand" size={17} stroke={2} /></span>
-                  <span class="dsm">
-                    <span class="dst">{sug.title}</span>
-                    <span class="dss">{sug.sub}</span>
-                  </span>
-                  <Button variant="filled" size="sm" onclick={() => sug && openCleanup(downloadsDir, sug.view, sug.drive)}>Review</Button>
-                  <Pressable class="dsx" onclick={hideHint} label="Hide this suggestion for a week"><Icon name="close" size={12} stroke={2.6} /></Pressable>
-                </div>
-              {/if}
             {/each}
           </ListGroup>
         {/if}
@@ -1169,7 +1282,7 @@
       </nav>
     {/if}
 
-    {#if source && (mode === 'folder' || source.length > 6)}
+    {#if mode === 'folder' ? !(err && !source) : source && source.length > 6}
       {@render searchBox()}
     {/if}
 
@@ -1186,7 +1299,7 @@
           {/if}
         {/snippet}
       </EmptyState>
-    {:else if !shown}
+    {:else if !shown || params.debug === 'skeleton'}
       {@render listSkeleton()}
     {:else if remote}
       {@render results()}
@@ -1214,7 +1327,6 @@
           title="Free Up Space"
           icon="wand"
           tint="accent"
-          ai={{ topic: 'files.cleanup', title: 'Downloads cleanup', data: { folder: title, total: cleanupSize, items: cleanup.map((e) => ({ name: e.name, size: e.size ?? 0, age_days: Math.floor((Date.now() - (e.modified_ms ?? Date.now())) / 86400e3) })) } }}
         >
           <div class="clb">
             <p class="clt">
@@ -1258,7 +1370,7 @@
 {#if selecting}
   {@const none = !pickedList.length}
   <div class="selbar surface" role="toolbar" aria-label="Selection actions">
-    <Pressable class="sba" onclick={() => shareFiles(pickedList)} disabled={none || pickedHasDir || pickedSize > BLOB_MAX * 2} label="Share">
+    <Pressable class="sba" onclick={() => shareSel()} disabled={none} label="Share">
       <Icon name="share" size={22} stroke={2} /><span>Share</span>
     </Pressable>
     <Pressable class="sba" onclick={() => openPicker('move', pickedList)} disabled={none || pickedLocked} label="Move">
@@ -1292,12 +1404,20 @@
   ondelete={(e) => doTrash([e])}
   onshowinfolder={(e) => showInFolder(e)}
 />
-<ShareLinkSheet bind:open={linkOpen} entry={linkEntry} />
+<ShareLinkSheet bind:open={linkOpen} entry={linkEntry} entries={linkEntries} />
 <FolderPicker bind:open={pickOpen} op={pickOp} items={pickItems} {roots} start={mode === 'folder' ? here : null} onpick={onPick} />
 <CleanupSheet bind:open={cleanOpen} dir={cleanDir} {aiOn} view={cleanView} scope={cleanScope} onchange={() => void load(true)} />
 <StorageSheet bind:open={storeOpen} drive={storeDrive} {aiOn} explain={storeExplain} onopen={(p) => ((storeOpen = false), after(() => openFolder(p)))} oncleanup={cleanupFromStorage} />
 
-<Sheet bind:open={sumOpen} title="Summary" subtitle="{sumN} {sumN === 1 ? 'item' : 'items'}">
+<Sheet bind:open={sumOpen} title="Summary" subtitle={sumSkipped ? `${sumRead} of ${sumN} read` : `${sumN} ${sumN === 1 ? 'item' : 'items'}`}>
+  {#if sumSkipped}
+    <p class="sumskip">
+      <Icon name="info" size={15} stroke={2.1} />
+      <span>
+        {#if sumRead}Read {sumRead} text {sumRead === 1 ? 'file' : 'files'}. {/if}<b>{sumSkipped} skipped</b> — only text files can be read here, so {sumRead ? 'the rest are' : 'they’re'} described by name and size.
+      </span>
+    </p>
+  {/if}
   {#if sumNonce}
     <AiAnswer context={sumCtx} question="Summarize these files in a few bullet points. Mention anything I need to act on." title="Summary" nonce={sumNonce} onclose={() => (sumOpen = false)} />
   {:else}
@@ -1797,9 +1917,28 @@
   }
 
   /* ------------------------------------------------------------ skeleton, upload */
-  .fsk {
-    border-radius: var(--r-card);
-    overflow: hidden;
+  .fskw {
+    animation: fsk-in 200ms var(--ease-out) 160ms both;
+  }
+  @keyframes fsk-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  .fskw .fskr {
+    position: relative;
+    padding: 8px var(--sp-4);
+  }
+  .fskw .fskr + .fskr::before {
+    content: '';
+    position: absolute;
+    left: calc(var(--sp-4) + 52px);
+    right: 0;
+    top: 0;
+    border-top: 0.5px solid var(--separator);
   }
   .fskr {
     display: flex;
@@ -1959,29 +2098,25 @@
     border-radius: 50%;
     color: var(--accent);
   }
-  .dsug + .drw::before {
-    content: '';
-    position: absolute;
-    left: calc(var(--sp-4) + 44px);
-    right: 0;
-    top: 0;
-    border-top: 0.5px solid var(--separator);
-    z-index: 1;
-  }
-  /* "drive nearly full" suggestion, tucked under the drive it is about */
+  /* "drive nearly full" suggestion: a full-width banner above Drives */
   .dsug {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: -4px var(--sp-4) 12px calc(var(--sp-4) + 44px);
-    padding: 10px 4px 10px 12px;
-    border-radius: 12px;
-    background: var(--accent-soft);
+    margin: 0 0 var(--sp-6);
+    padding: 12px 4px 12px var(--sp-4);
     animation: f-rise 320ms var(--ease-out) both;
+  }
+  .dsh {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
   }
   .dsi {
     flex: none;
     display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--accent-soft);
     color: var(--accent);
   }
   .dsm {
@@ -1990,6 +2125,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    padding-top: 1px;
   }
   .dst {
     font-size: var(--fs-subhead);
@@ -1997,17 +2133,21 @@
     color: var(--label);
   }
   .dss {
-    font-size: var(--fs-caption1);
+    font-size: var(--fs-footnote);
     line-height: 1.3;
     color: var(--label-2);
+  }
+  .dsa {
+    display: flex;
+    padding: 10px var(--sp-4) 0 44px;
   }
   .dsug :global(.dsx) {
     flex: none;
     display: grid !important;
     place-items: center;
-    width: 32px;
+    width: 44px;
     height: 44px;
-    margin: -6px 0;
+    margin: -8px 0 -8px -6px;
     color: var(--label-3);
   }
 
@@ -2147,7 +2287,7 @@
   }
   .semh {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     padding: 0 var(--sp-4);
   }
@@ -2155,10 +2295,30 @@
     width: 22px;
     height: 22px;
   }
+  .semhm {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding-top: 3px;
+  }
   .semn {
-    margin-left: auto;
     font-size: var(--fs-caption1);
     color: var(--label-3);
+  }
+  .sem.first,
+  :global(.semask.first) {
+    margin-top: var(--sp-2);
+  }
+  .semnone {
+    margin: 0;
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .fbar.fafter {
+    margin-top: var(--sp-6);
   }
   .sema {
     padding: 12px var(--sp-4);

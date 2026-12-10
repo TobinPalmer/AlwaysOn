@@ -7,13 +7,13 @@
   import SearchField from '$lib/ui/SearchField.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { deviceName, type GeoResult } from '../wx';
-  import { addPlace, locate, removePlace, saveWxPrefs, wxPrefs, type Source } from './places.svelte.js';
+  import { deviceName, type GeoResult, type Place } from '../wx';
+  import { addPlace, locate, removePlace, restorePlace, saveWxPrefs, wxPrefs, type Source } from './places.svelte.js';
+  import SwipeRow from './SwipeRow.svelte';
 
   interface Props {
     open?: boolean;
@@ -54,10 +54,18 @@
   });
 
   function pick(s: Source) {
-    haptic('select');
+    if (wxPrefs.source !== s) haptic('tick');
     wxPrefs.source = s;
     saveWxPrefs();
     open = false;
+  }
+
+  function remove(p: Place) {
+    const index = wxPrefs.saved.findIndex((x) => x.id === p.id);
+    const wasSource = wxPrefs.source === p.id;
+    removePlace(p.id);
+    haptic('medium');
+    toast.undo(`Removed ${p.name}`, () => restorePlace(p, index, wasSource));
   }
 
   async function usePhone() {
@@ -87,7 +95,7 @@
   const sub = (p: { admin?: string; country?: string }) => [p.admin, p.country].filter((x, i, a) => x && a.indexOf(x) === i).join(', ');
 </script>
 
-<Sheet bind:open title="Location" subtitle="Whose weather to show" detents={['large']}>
+<Sheet bind:open title="Location" subtitle="Whose weather to show" detents={['medium', 'large']}>
   <div class="search">
     <SearchField bind:value={q} placeholder="Add a city or town" />
   </div>
@@ -102,12 +110,13 @@
     </ListGroup>
   {:else}
     <ListGroup footer="Your PC’s forecast drives its automations and fan suggestions, whichever one you’re viewing.">
-      <ListRow title="Your PC · {pcName || 'Unknown'}" subtitle={pcFromConfig ? 'Location from AlwaysOn settings' : 'Approximate, from the PC’s IP address'} icon="laptop" iconTint="accent" checked={wxPrefs.source === 'pc'} onclick={() => pick('pc')} />
+      <ListRow title="Your PC · {pcName || 'Unknown'}" subtitle={pcFromConfig ? 'Location from AlwaysOn settings' : 'Approximate, from the PC’s IP address'} icon="laptop" iconTint="accent" haptic={false} checked={wxPrefs.source === 'pc'} onclick={() => pick('pc')} />
       <ListRow
         title={device}
         subtitle={locating ? 'Finding your location…' : wxPrefs.phone ? `${wxPrefs.phone.name || 'Current location'} · ${ago(wxPrefs.phone.at_ms)}` : 'Use this phone’s location'}
         icon="phone"
         iconTint="good"
+        haptic={false}
         checked={wxPrefs.source === 'phone' && !locating}
         onclick={usePhone}
       >
@@ -115,26 +124,15 @@
       </ListRow>
     </ListGroup>
 
-    {#if wxPrefs.saved.length}
-      <ListGroup header="Saved places">
+    <div class="places">
+      <ListGroup header="Saved places" footer={wxPrefs.saved.length ? 'Swipe left on a place to remove it.' : 'Search above to save a city — handy for trips or family elsewhere.'}>
         {#each wxPrefs.saved as p (p.id)}
-          <ListRow title={p.name} subtitle={sub(p)} icon="star" iconTint="warn" checked={wxPrefs.source === p.id} onclick={() => pick(p.id)}>
-            {#snippet accessory()}
-              <Pressable
-                class="wxloc-rm"
-                label="Remove {p.name}"
-                haptic="light"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  removePlace(p.id);
-                  toast.show(`Removed ${p.name}`);
-                }}><Icon name="minus" size={14} stroke={3} /></Pressable
-              >
-            {/snippet}
-          </ListRow>
+          <SwipeRow id={p.id} trailing={[{ label: 'Delete', icon: 'trash', tone: 'bad', run: () => remove(p) }]}>
+            <ListRow title={p.name} subtitle={sub(p)} icon="star" iconTint="warn" haptic={false} checked={wxPrefs.source === p.id} onclick={() => pick(p.id)} />
+          </SwipeRow>
         {/each}
       </ListGroup>
-    {/if}
+    </div>
   {/if}
 </Sheet>
 
@@ -150,13 +148,13 @@
     color: var(--accent);
     display: grid;
   }
-  :global(.wxloc-rm) {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    display: grid !important;
-    place-items: center;
-    color: #fff;
-    background: var(--bad);
+  .places :global(.sw + .sw .main::before) {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--separator);
   }
 </style>

@@ -27,8 +27,10 @@
     onran?: (a: ProposedAction, result: unknown) => void;
     /** extra content under the answer once streaming is done (e.g. result rows) */
     footer?: Snippet;
+    /** the full answer text, once it finished streaming (e.g. to link the apps it names) */
+    ontext?: (text: string) => void;
   }
-  let { context, question, nonce, title, onclose, onactions, onran, footer }: Props = $props();
+  let { context, question, nonce, title, onclose, onactions, onran, footer, ontext }: Props = $props();
   let proposed = $state<ProposedAction[]>([]);
 
   let tw = $state(new Typewriter());
@@ -49,8 +51,15 @@
       else proposed = a;
     };
     try {
-      for await (const piece of ask(q, c, my.signal, { onActions: take })) t.push(piece);
-      if (!my.signal.aborted) haptic('light');
+      let full = '';
+      for await (const piece of ask(q, c, my.signal, { onActions: take })) {
+        t.push(piece);
+        full += piece;
+      }
+      if (!my.signal.aborted) {
+        haptic('light');
+        ontext?.(full);
+      }
     } catch (e) {
       if (!my.signal.aborted) error = (e as Error).message || 'The assistant is unavailable right now.';
     } finally {

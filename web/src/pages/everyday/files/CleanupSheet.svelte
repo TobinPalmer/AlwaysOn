@@ -201,11 +201,6 @@
 </script>
 
 <Sheet bind:open title="Free Up Space" subtitle={SUBTITLE[tab](where, on)} detents={['large']}>
-  {#snippet trailing()}
-    {#if items?.length}
-      <Button variant="plain" size="sm" onclick={toggleAll}>{all ? 'Deselect All' : 'Select All'}</Button>
-    {/if}
-  {/snippet}
 
   <div class="cl-seg">
     <Segmented
@@ -252,6 +247,12 @@
       {/key}
     {/if}
 
+    {#if items?.length}
+      <div class="cl-bar">
+        <Button variant="plain" size="sm" onclick={toggleAll}>{all ? 'Deselect All' : 'Select All'}</Button>
+        <span class="cl-count">{items.length} {noun(items.length)}</span>
+      </div>
+    {/if}
     <div class="cl-list surface">
       {#if !items}
         {#each [0, 1, 2, 3, 4] as i (i)}
@@ -332,6 +333,19 @@
   }
   .cl-ai {
     margin-bottom: var(--sp-4);
+  }
+  .cl-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 36px;
+    padding: 0 var(--sp-4) 4px calc(var(--sp-4) - 10px);
+  }
+  .cl-count {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    font-variant-numeric: tabular-nums;
   }
   .cl-list {
     border-radius: var(--r-card);

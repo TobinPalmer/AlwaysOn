@@ -45,6 +45,8 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
+  import { computers } from '$lib/core/computers.svelte.js';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Glyph from './everyday/Glyph.svelte';
   import ModePicker from './everyday/notify/ModePicker.svelte';
@@ -57,14 +59,22 @@
     speakSeconds, splitDraft, withSend, type ModeMeta, type Sent,
   } from './everyday/send';
   import {
-    addHistory, clearHistory, hasReplies, hasSchedule, loadHistory, loadLocal, loadScheduled, removeHistory, restoreHistory,
-    saveLocal, schedule, unschedule, type Scheduled,
+    addHistory, clearHistory, hasRepeat, hasReplies, hasSchedule, loadHistory, loadLocal, loadScheduled, removeHistory, restoreHistory,
+    saveLocal, schedule, unschedule, updateScheduled, type Scheduled,
   } from './everyday/notify/history';
+  import { fmtTime, repeatLabel, type Repeat } from './everyday/notify/when';
+  import { cachedPcName, rememberPcName } from './everyday/notify/pcname';
   import { deviceName } from './everyday/wx';
 
   let { params }: PageProps = $props();
 
-  const pcName = $derived(session.info?.name || session.info?.hostname || 'your PC');
+  // the last known name paints on the first frame; /info (or the computers list) confirms it
+  const cachedPc = cachedPcName(untrack(() => computers.activeId));
+  const livePc = $derived(session.info?.name || session.info?.hostname || '');
+  const pcName = $derived(livePc || computers.active?.name || cachedPc || 'your PC');
+  $effect(() => {
+    if (livePc) rememberPcName(untrack(() => computers.activeId), livePc);
+  });
   const aiOn = $derived(!caps.known || caps.has('ai'));
   const avail = (m: ModeMeta) => !m.cap || !caps.known || m.cap.some((c) => caps.has(c));
   /** "iPhone" — recorded on each send so other phones can tell who sent it */
@@ -110,7 +120,15 @@
   function pickMode(m: ModeMeta) {
     if (m.id === mode) return;
     stopRewrite();
+    aiAsk = false;
     mode = m.id;
+  }
+
+  // "Write It for Me" on an empty composer: ask for the gist, then the AI chips take it from there
+  let aiAsk = $state(false);
+  function askAi() {
+    aiAsk = true;
+    focusField();
   }
 
   // ---------------------------------------------------------------- history (server when the agent keeps it)
@@ -124,6 +142,16 @@
     if (h.status === 'fulfilled') (sends = h.value.list), (server = h.value.server);
     if (s.status === 'fulfilled') scheduled = s.value;
     histLoading = false;
+    // a reply that landed while the live socket was away still lights up the preview
+    const got = awaiting ? sends.find((x) => x.id === awaiting)?.reply : null;
+    if (got) (replied = got.text), (awaiting = null);
+    return [h, s] as const;
+  }
+  let loadDone: Promise<unknown> = Promise.resolve();
+  /** pull-to-refresh (and coming back to the app): replies tapped on the PC, sends from other phones, schedules that ran */
+  async function refresh() {
+    const [h] = await loadAll();
+    if (h.status === 'rejected') toast.error(h.reason);
   }
 
   function remember(s: Sent) {
@@ -300,6 +328,7 @@
         title = '';
         body = '';
       } else setText('');
+      aiAsk = false;
       flashSent();
     } catch (e) {
       haptic('error');
@@ -406,26 +435,85 @@
   }
 
   // ---------------------------------------------------------------- schedule
+  // The sheet edits its own copy of the message: prefilled from the composer for a new one, from the
+  // item for an existing one (tap a Scheduled row).
   let schedOpen = $state(false);
-  const schedSummary = $derived(
-    `${meta.noun} · ${(mode === 'notify' ? [title.trim(), body.trim()].filter(Boolean).join(' — ') : text.trim()) || (mode === 'attention' ? 'Over here!' : '')}`,
-  );
-  async function confirmSchedule(at: number) {
-    const s = compose();
-    const item =
-      mode === 'attention'
-        ? { at, mode: 'attention' as const, text: attn.trim() || 'Over here!', device: myDevice }
-        : s && s.mode !== 'drop'
-          ? { at, mode: s.mode, title: s.title, text: s.text, rate: s.rate, voice: s.voice, actions: s.actions, device: myDevice }
-          : null;
+  let schedText = $state('');
+  let schedTitle = $state('');
+  let schedEdit = $state<Scheduled | null>(null);
+  const schedMode = $derived<Mode>(schedEdit?.mode ?? mode);
+  const schedMeta = $derived(modeMeta(schedMode));
+  const schedInitial = $derived(schedEdit ? { at: schedEdit.at, repeat: schedEdit.repeat } : null);
+  const schedSummary = $derived(`${schedMode === 'notify' ? 'Notification' : schedMode === 'speak' ? 'Spoken' : schedMode === 'attention' ? 'Attention' : schedMeta.noun} on ${pcName}`);
+
+  function openSchedule() {
+    schedEdit = null;
+    schedTitle = mode === 'notify' ? title : '';
+    schedText = text;
+    schedOpen = true;
+  }
+  function editScheduled(s: Scheduled) {
+    schedEdit = s;
+    schedTitle = s.title ?? '';
+    schedText = s.mode === 'attention' && s.text === 'Over here!' ? '' : s.text;
+    schedOpen = true;
+  }
+
+  /** what the sheet would schedule, from its own (edited) message */
+  function schedItem(at: number, repeat: Repeat): Omit<Scheduled, 'id'> | null {
+    const m = schedMode;
+    const t = schedText.trim();
+    const repeatOpt = repeat !== 'none' ? { repeat } : {};
+    if (schedEdit) {
+      const { id: _id, ...rest } = schedEdit;
+      const out = { ...rest, at, title: m === 'notify' ? schedTitle.trim() || undefined : rest.title, text: m === 'attention' ? t || 'Over here!' : t, repeat: repeat !== 'none' ? repeat : undefined };
+      return out.text || out.title ? out : null;
+    }
+    if (m === 'attention') return { at, mode: 'attention', text: t || 'Over here!', vol: attnVol, device: myDevice, ...repeatOpt };
+    if (m === 'notify') return t || schedTitle.trim() ? { at, mode, title: schedTitle.trim() || undefined, text: t, actions: replyActions.length ? [...replyActions] : undefined, device: myDevice, ...repeatOpt } : null;
+    if (m === 'speak') return t ? { at, mode, text: t, rate, voice: voice ?? undefined, device: myDevice, ...repeatOpt } : null;
+    return null;
+  }
+
+  async function confirmSchedule(at: number, repeat: Repeat) {
+    const item = schedItem(at, repeat);
     if (!item) return;
+    const editing = schedEdit;
     try {
-      const r = await schedule(item);
-      scheduled = [...(scheduled ?? []), r].sort((a, b) => a.at - b.at);
+      const r = editing ? await updateScheduled(editing.id, item) : await schedule(item);
+      scheduled = [...(scheduled ?? []).filter((x) => x.id !== editing?.id), r].sort((a, b) => a.at - b.at);
       haptic('success');
-      toast.success(`Scheduled for ${when(r.at)}`, { icon: 'clock' });
-      if (mode === 'notify') (title = ''), (body = '');
-      else setText('');
+      toast.success(editing ? `Moved to ${when(r.at)}` : `Scheduled for ${when(r.at)}`, { icon: 'clock' });
+      if (!editing) {
+        if (mode === 'notify') (title = ''), (body = '');
+        else setText('');
+      }
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+      throw e;
+    }
+  }
+
+  /** Edit sheet → Send Now: deliver the (edited) item right away and drop the schedule. */
+  async function sendScheduledNow() {
+    const s = schedEdit;
+    if (!s) return;
+    const t = schedText.trim();
+    try {
+      if (s.mode === 'attention') {
+        await api.post('/find-pc', { message: t || undefined, volume: s.vol ?? attnVol, flash: true }, { timeoutMs: 20000 });
+      } else {
+        const msg: Sent = { id: newId(), mode: s.mode, title: s.mode === 'notify' ? schedTitle.trim() || undefined : undefined, text: t, rate: s.rate, voice: s.voice, actions: s.actions, device: myDevice, at: Date.now() };
+        const id = await deliver(msg);
+        if (id) msg.id = id;
+        remember(msg);
+        if (msg.mode === 'notify' && msg.actions?.length) awaiting = msg.id;
+      }
+      scheduled = (scheduled ?? []).filter((x) => x.id !== s.id);
+      unschedule(s.id).catch(() => {});
+      haptic('success');
+      toast.success(s.mode === 'speak' ? 'Speaking on PC' : s.mode === 'attention' ? 'Calling out on PC' : 'Notification sent');
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -548,6 +636,7 @@
       if (wantTitle && d.title) title = d.title;
       setText(d.body);
       haptic('light');
+      aiAsk = false;
       toast.undo('Written for you', () => {
         if (mode !== m) return;
         title = before.title;
@@ -897,7 +986,7 @@
 
   // ---------------------------------------------------------------- lifecycle
   onMount(() => {
-    void loadAll();
+    loadDone = loadAll();
     const vv = window.visualViewport;
     const onVV = () => {
       if (!vv) return;
@@ -911,7 +1000,10 @@
     const ro = new ResizeObserver(measureGo);
     if (root) ro.observe(root);
     if (sc) ro.observe(sc);
-    const onVis = () => (alertPerm = readPerm());
+    const onVis = () => {
+      alertPerm = readPerm();
+      if (document.visibilityState === 'visible') void loadAll();
+    };
     document.addEventListener('visibilitychange', onVis);
     return () => {
       vv?.removeEventListener('resize', onVV);
@@ -927,8 +1019,12 @@
   onMount(() => {
     // deep links: ?mode=speak&text=…  ?sheet=voice|schedule
     if (typeof params.text === 'string' && params.text) untrack(() => setText(params.text as string));
+    // ?title=… (notify) and ?replies=1 (quick-reply buttons on) seed the composer too
+    if (typeof params.title === 'string' && params.title && mode === 'notify') title = params.title;
+    if (params.replies && repliesOn) (replyOn = true), (replies = replies.length ? replies : REPLY_PRESETS.slice(0, 2));
     if (params.sheet === 'voice' && mode === 'speak') voiceOpen = true;
-    else if (params.sheet === 'schedule' && hasSchedule()) schedOpen = true;
+    else if (params.sheet === 'schedule' && hasSchedule()) openSchedule();
+    else if (params.sheet === 'edit' && hasSchedule()) void loadDone.then(() => scheduled?.[0] && editScheduled(scheduled[0]));
   });
   onDestroy(() => {
     stopRewrite();
@@ -976,14 +1072,14 @@
 {#snippet aiChips()}
   <div class="chips" role="group" aria-label="Write with AI">
     <Pressable
-      class="chip ai {rewriting === 'draft' ? 'on' : ''}"
+      class="chip ai {rewriting === 'draft' || (aiAsk && !rewriting) ? 'on' : ''}"
       haptic="select"
       disabled={!!rewriting && rewriting !== 'draft'}
       onclick={() => (rewriting === 'draft' ? stopRewrite() : writeIt())}
       label={rewriting === 'draft' ? 'Stop writing' : 'Write it for me'}
     >
       {#if rewriting === 'draft'}<Spinner size={13} />{:else}<Icon name="wand" size={14} stroke={2.1} />{/if}
-      <span>Write It</span>
+      <span>Write It for Me</span>
     </Pressable>
     {#each STYLES as st (st.id)}
       <Pressable
@@ -998,6 +1094,12 @@
       </Pressable>
     {/each}
   </div>
+{/snippet}
+
+{#snippet aiLead()}
+  <Pressable class="chip ai {aiAsk ? 'on' : ''}" haptic="select" onclick={askAi} label="Write it for me: type a few words and AI writes the rest">
+    <Icon name="wand" size={14} stroke={2.1} /><span>Write It for Me</span>
+  </Pressable>
 {/snippet}
 
 {#snippet sendBtn()}
@@ -1033,8 +1135,8 @@
           variant="gray"
           icon="clock"
           label="Later"
-          haptic={canSend || mode === 'attention' ? 'tick' : false}
-          onclick={() => (canSend || mode === 'attention' ? (schedOpen = true) : nudge())}
+          haptic="tick"
+          onclick={openSchedule}
         />
       {/if}
     </div>
@@ -1052,7 +1154,7 @@
 
 <svelte:window onpointerdown={() => (pointerDown = true)} onpointerup={onPointerUp} onpointercancel={onPointerUp} />
 
-<Page title="Send to PC" subtitle={`To ${pcName}`} actions={navActions}>
+<Page title="Send to PC" subtitle={`To ${pcName}`} actions={navActions} onrefresh={refresh}>
   <div class="snd" bind:this={root} style:--go-bottom={goBottom}>
     <ModePicker modes={MODES} value={mode} available={avail} onchange={pickMode} />
 
@@ -1062,7 +1164,7 @@
       </div>
     {:else if mode === 'attention'}
       <!-- ================================================================ get attention -->
-      <Desk kind="attention" message={attn} {flashes} {pcName} />
+      <Desk kind="attention" message={attn} {flashes} {ringing} {pcName} from={myDevice} />
       <div class="comp surface" data-composer onfocusin={compIn} onfocusout={compOut}>
         <input
           class="fin url"
@@ -1192,7 +1294,7 @@
             bind:value={body}
             use:autosize={body}
             readonly={!!rewriting}
-            placeholder="Message — or a few words for AI to write it"
+            placeholder={aiAsk ? 'A few words, like “dinner in 10”' : 'Message, or a few words for AI'}
             aria-label="Message"
             rows="2"
             maxlength="1000"
@@ -1205,7 +1307,7 @@
             bind:value={speakText}
             use:autosize={speakText}
             readonly={!!rewriting}
-            placeholder="What should your PC say?"
+            placeholder={aiAsk ? 'A few words, like “leaving in 5”' : 'What should your PC say?'}
             aria-label="Text to speak"
             rows="3"
             maxlength="2000"
@@ -1360,7 +1462,7 @@
 
       <!-- your phrases when empty, AI once there's text -->
       {#if (mode === 'notify' || mode === 'speak') && !text.trim() && !(mode === 'notify' && title.trim())}
-        <div class="pchips"><PhraseChips kind={mode} onpick={(p) => (setText(p), focusField())} /></div>
+        <div class="pchips"><PhraseChips kind={mode} onpick={(p) => (setText(p), focusField())} lead={aiOn ? aiLead : undefined} /></div>
       {:else if mode === 'link' && !url.trim()}
         <div class="chips" role="group" aria-label="Quick links">
           {#each LINKS as l (l.label)}
@@ -1400,17 +1502,17 @@
 
     <!-- ================================================================ scheduled -->
     {#if scheduled?.length}
-      <ListGroup header="Scheduled" footer="Your PC sends these itself, even when this phone is off.">
+      <ListGroup header="Scheduled" footer="Your PC sends these itself, even when this phone is off. Tap one to change it.">
         {#each scheduled as s (s.id)}
           {@const m = modeMeta(s.mode)}
           <div class="rrow" style="--tone:{m.tone}">
-            <div class="rmain static">
+            <Pressable class="rmain" feedback="highlight" haptic="tick" onclick={() => editScheduled(s)} label={`Change scheduled send: ${s.text}, ${when(s.at)}`}>
               <span class="ric" aria-hidden="true"><Icon name="clock" size={17} stroke={1.9} /></span>
               <span class="rtx">
                 <span class="rt">{s.mode === 'notify' ? [s.title, s.text].filter(Boolean).join(' — ') : s.text}</span>
-                <span class="rs">{m.noun} · {when(s.at).replace(/^./, (c) => c.toUpperCase())}</span>
+                <span class="rs">{m.noun} · {s.repeat && s.repeat !== 'none' ? `${repeatLabel(s.repeat, s.at)} at ${fmtTime(s.at)}` : when(s.at).replace(/^./, (c) => c.toUpperCase())}</span>
               </span>
-            </div>
+            </Pressable>
             <Pressable class="ragain cancel" haptic="light" onclick={() => cancelScheduled(s)} label={`Cancel scheduled send: ${s.text}`}>
               <Icon name="close" size={14} stroke={2.6} />
             </Pressable>
@@ -1450,13 +1552,45 @@
           </ContextMenu>
         {/each}
       </ListGroup>
-    {:else if !histLoading}
+    {:else if histLoading}
+      <ListGroup header="Recent">
+        {#each [0, 1, 2] as i (i)}
+          <div class="rrow sk" aria-hidden="true">
+            <div class="rmain-sk">
+              <Skeleton w="32px" h={32} r="9px" />
+              <span class="rtx sk-tx"><Skeleton w={['72%', '58%', '66%'][i]} h={14} /><Skeleton w={['38%', '44%', '30%'][i]} h={11} /></span>
+            </div>
+          </div>
+        {/each}
+      </ListGroup>
+    {:else}
       <p class="hint t-footnote empty">Things you send show up here so you can send them again with one tap.</p>
     {/if}
   </div>
 </Page>
 
-<ScheduleSheet bind:open={schedOpen} summary={schedSummary} tone={meta.tone} {pcName} onconfirm={confirmSchedule} />
+<ScheduleSheet
+  bind:open={schedOpen}
+  bind:text={schedText}
+  bind:title={schedTitle}
+  titled={schedMode === 'notify'}
+  summary={schedSummary}
+  tone={schedMeta.tone}
+  {pcName}
+  placeholder={schedMode === 'speak' ? 'What should your PC say?' : 'Message'}
+  fallback={schedMode === 'attention' ? 'Over here!' : ''}
+  hold={schedMode === 'attention'}
+  repeatable={hasRepeat()}
+  initial={schedInitial}
+  editing={!!schedEdit}
+  onconfirm={confirmSchedule}
+  onsendnow={sendScheduledNow}
+  ondelete={() => {
+    if (schedEdit) cancelScheduled(schedEdit);
+  }}
+>
+  {#snippet icon()}{@render modeIcon(schedMeta, 15)}{/snippet}
+</ScheduleSheet>
 <VoiceSheet bind:open={voiceOpen} value={voice} onchange={(v) => ((voice = v), haptic('select'))} bind:voices />
 
 <style>
@@ -2100,8 +2234,7 @@
     right: 0;
     border-top: 0.5px solid var(--separator);
   }
-  .rrow :global(.rmain),
-  .rmain.static {
+  .rrow :global(.rmain) {
     flex: 1;
     min-width: 0;
     display: flex !important;
@@ -2151,6 +2284,19 @@
   .rwait {
     color: var(--label-3);
     font-weight: var(--w-regular);
+  }
+  .rmain-sk {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 60px;
+    padding: 8px var(--card-pad);
+  }
+  .sk-tx {
+    flex: 1;
+    gap: 7px;
   }
   .rrow :global(.ragain) {
     display: grid !important;

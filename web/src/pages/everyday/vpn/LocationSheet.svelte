@@ -124,10 +124,9 @@
       </span>
       {#if busy === k}
         <Spinner size={18} />
-      {:else if cur}
-        <span class="cur"><Icon name="check" size={18} stroke={2.6} /></span>
       {:else}
         {@render meters(ci)}
+        {#if cur}<span class="cur" aria-label="Current location"><Icon name="check" size={18} stroke={2.6} /></span>{/if}
       {/if}
     </Pressable>
     <Pressable class="star {isFav(c.code, ci.name) ? 'on' : ''}" haptic={false} onclick={() => toggleFav(c, ci)} label={isFav(c.code, ci.name) ? `Remove ${ci.name} from favourites` : `Add ${ci.name} to favourites`}>
@@ -208,10 +207,9 @@
             </span>
             {#if c.cities.length === 1 && busy === key(c.code, c.cities[0].name)}
               <Spinner size={18} />
-            {:else if c.cities.length === 1 && isCur(c.code, c.cities[0].name)}
-              <span class="cur"><Icon name="check" size={18} stroke={2.6} /></span>
             {:else}
               {@render meters(b)}
+              {#if c.cities.length === 1 && isCur(c.code, c.cities[0].name)}<span class="cur" aria-label="Current location"><Icon name="check" size={18} stroke={2.6} /></span>{/if}
             {/if}
             {#if c.cities.length > 1}
               <span class="chev" class:open={open1}><Icon name="chevron-down" size={16} stroke={2.2} /></span>

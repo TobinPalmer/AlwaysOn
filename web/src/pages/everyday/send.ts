@@ -44,7 +44,7 @@ export interface LinkInfo {
 }
 
 const APP: Record<string, [string, IconName | null, GlyphName | null]> = {
-  spotify: ['Opens in Spotify', 'music', null],
+  spotify: ['Opens in Spotify', null, 'spotify'],
   steam: ['Opens in Steam', 'apps', null],
   discord: ['Opens in Discord', 'apps', null],
   slack: ['Opens in Slack', 'apps', null],
@@ -86,12 +86,21 @@ export function parseLink(raw: string): LinkInfo | null {
   return { url: `https://www.google.com/search?q=${encodeURIComponent(s)}`, ok: true, title: `“${s}”`, detail: 'Searches Google in your browser', icon: 'search' };
 }
 
+/** Brand mark for well-known sites; the globe for everything else. */
+function siteGlyph(host: string): GlyphName {
+  const h = host.toLowerCase();
+  if (/(^|\.)(youtube\.com|youtu\.be)$/.test(h)) return 'youtube';
+  if (h === 'mail.google.com' || h === 'gmail.com') return 'gmail';
+  if (/(^|\.)spotify\.com$/.test(h)) return 'spotify';
+  return 'globe';
+}
+
 function web(s: string): LinkInfo {
   try {
     const u = new URL(s);
     const host = u.hostname.replace(/^www\./, '');
     const path = decodeURIComponent(u.pathname + u.search).replace(/\/$/, '');
-    return { url: u.href, ok: !!host, title: host + (path.length > 1 ? path : ''), detail: 'Opens in your default browser', glyph: 'globe' };
+    return { url: u.href, ok: !!host, title: host + (path.length > 1 ? path : ''), detail: 'Opens in your default browser', glyph: siteGlyph(host) };
   } catch {
     return { url: s, ok: false, title: 'That link doesn’t look right', detail: 'Check for typos or missing parts.', icon: 'warning' };
   }

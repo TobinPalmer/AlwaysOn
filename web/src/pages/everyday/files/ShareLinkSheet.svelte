@@ -1,9 +1,11 @@
 <!--
   Share Link: a time-limited download link served through the agent's tunnel, so a file on the
   PC can be sent to someone without uploading it anywhere. POST /files/share {path, ttl_s}.
+  Several items (`entries`) go out as one .zip link: POST /files/share-zip {paths, ttl_s} (backend gap).
 -->
 <script lang="ts">
   import type { FileEntry } from '$lib/types/system';
+  import { ApiError } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { bytes } from '$lib/core/format';
@@ -15,13 +17,17 @@
   import FileIcon from '../FileIcon.svelte';
   import FileThumb from '../FileThumb.svelte';
   import { KIND_LABEL, kindOf } from '../files';
-  import { copyText, shareLink, type ShareLink } from './ops';
+  import { copyText, shareLink, shareZipLink } from './ops';
 
   interface Props {
     open: boolean;
     entry: FileEntry | null;
+    /** several items: shared as one zipped link (takes precedence over `entry`) */
+    entries?: FileEntry[] | null;
   }
-  let { open = $bindable(false), entry }: Props = $props();
+  let { open = $bindable(false), entry, entries = null }: Props = $props();
+  const multi = $derived(entries && entries.length > 1 ? entries : null);
+  const one = $derived(multi ? null : (entries?.[0] ?? entry));
 
   const TTL = [
     { value: '3600', label: '1 Hour' },
@@ -29,24 +35,41 @@
     { value: String(7 * 86400), label: '7 Days' },
   ];
   let ttl = $state('86400');
-  let link = $state<ShareLink | null>(null);
+  let link = $state<{ url: string; expires_ms: number; name?: string; size?: number | null } | null>(null);
   let err = $state<string | null>(null);
   let seq = 0;
 
   async function make() {
-    if (!entry) return;
+    if (!multi && !one) return;
     const my = ++seq;
     link = null;
     err = null;
     try {
-      const r = await shareLink(entry.path, Number(ttl));
+      const r = multi ? await shareZipLink(multi.map((e) => e.path), Number(ttl)) : await shareLink(one!.path, Number(ttl));
       if (my === seq) link = r;
     } catch (x) {
-      if (my === seq) err = x instanceof Error ? x.message : 'Couldn’t create a link';
+      if (my !== seq) return;
+      err =
+        multi && x instanceof ApiError && x.status === 404
+          ? 'Sharing several items at once needs an update on your PC. Share them one at a time for now.'
+          : x instanceof Error
+            ? x.message
+            : 'Couldn’t create a link';
     }
   }
   $effect(() => {
-    if (open && entry) void make();
+    if (open && (multi || one)) void make();
+  });
+
+  const multiSize = $derived(multi ? multi.reduce((n, e) => n + (e.kind === 'dir' ? 0 : (e.size ?? 0)), 0) : 0);
+  const multiName = $derived(multi ? `${multi[0].name} and ${multi.length - 1} more` : '');
+  const multiSub = $derived.by(() => {
+    if (!multi) return '';
+    const dirs = multi.filter((e) => e.kind === 'dir').length;
+    const files = multi.length - dirs;
+    const parts = [files ? `${files} ${files === 1 ? 'file' : 'files'}` : '', dirs ? `${dirs} ${dirs === 1 ? 'folder' : 'folders'}` : ''].filter(Boolean).join(', ');
+    const size = link?.size ?? multiSize;
+    return `${parts} · one .zip${size ? ` · ${bytes(size)}` : ''}`;
   });
 
   const expires = $derived.by(() => {
@@ -59,10 +82,12 @@
   });
 
   async function send() {
-    if (!link || !entry) return;
+    if (!link) return;
+    const title = multi ? (link.name ?? `${multi.length} items`) : (one?.name ?? 'File');
+    const text = multi ? `${multi.length} items (.zip)` : one ? `${one.name} (${bytes(one.size)})` : title;
     try {
       if (navigator.share) {
-        await navigator.share({ title: entry.name, text: `${entry.name} (${bytes(entry.size)})`, url: link.url });
+        await navigator.share({ title, text, url: link.url });
         haptic('success');
       } else copyText(link.url, 'Link copied');
     } catch (x) {
@@ -71,13 +96,24 @@
   }
 </script>
 
-<Sheet bind:open title="Share Link" subtitle="Anyone with the link can download it">
-  {#if entry}
+<Sheet bind:open title="Share Link" subtitle="Anyone with the link can download {multi ? 'them' : 'it'}">
+  {#if multi || one}
     <div class="sl-file">
-      {#if entry.kind === 'dir'}<FileIcon kind="folder" size={44} />{:else}<FileThumb {entry} size={44} />{/if}
+      {#if multi}
+        <FileIcon kind="archive" ext="zip" size={44} />
+      {:else if one?.kind === 'dir'}
+        <FileIcon kind="folder" size={44} />
+      {:else if one}
+        <FileThumb entry={one} size={44} />
+      {/if}
       <span class="sl-t">
-        <span class="sl-n">{entry.name}</span>
-        <span class="sl-s">{entry.kind === 'dir' ? 'Folder · sent as a .zip' : `${KIND_LABEL[kindOf(entry)]} · ${bytes(entry.size)}`}</span>
+        {#if multi}
+          <span class="sl-n">{multiName}</span>
+          <span class="sl-s">{multiSub}</span>
+        {:else if one}
+          <span class="sl-n">{one.name}</span>
+          <span class="sl-s">{one.kind === 'dir' ? 'Folder · sent as a .zip' : `${KIND_LABEL[kindOf(one)]} · ${bytes(one.size)}`}</span>
+        {/if}
       </span>
     </div>
 
@@ -106,7 +142,9 @@
     <div class="sl-btns">
       <Button full size="lg" icon="share" disabled={!link} onclick={send}>Send Link</Button>
     </div>
-    <p class="sl-note">The file stays on your PC and downloads straight from it. The link stops working when it expires or your PC is off.</p>
+    <p class="sl-note">
+      {multi ? 'Your PC zips them as they download — nothing is uploaded anywhere.' : 'The file stays on your PC and downloads straight from it.'} The link stops working when it expires or your PC is off.
+    </p>
   {/if}
 </Sheet>
 

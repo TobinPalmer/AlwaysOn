@@ -2,10 +2,12 @@
 //
 // Real agent: topic `calendar`, GET /calendar?from=&to=, POST /calendar/refresh (docs/API.md).
 // Backend gaps implemented here (see the page report):
-//   POST   /calendar/draft        {text, now_ms?, tz?} → {draft, explanation, warnings[], conflicts[], model, latency_ms}
+//   POST   /calendar/draft        {text, now_ms?, tz?} → {draft{…, attendees[]}, explanation, spans{date,time,duration,typical,location,attendees,calendar}, warnings[], conflicts[], model, latency_ms}
 //   POST   /calendar/events       EventInput → CalendarEvent
 //   PATCH  /calendar/events/{id}  Partial<EventInput> → CalendarEvent
 //   DELETE /calendar/events/{id}  → {ok}
+//   POST   /calendar/events/{id}/rsvp  {response: accepted|tentative|declined|needs_action} → CalendarEvent
+//   events[].{attendees[{name,email,status,organizer,self}], description, notes, alerts[], recurrence, my_response}
 //   sources[].{id,color,provider,host,calendars,updated_ms}, events[].editable
 //   POST   /calendar/sources              {name,url,color,provider} → {source}   (validates + test-fetches the feed)
 //   PATCH  /calendar/sources/{id}         {color?, name?}           → {source}
@@ -14,6 +16,7 @@
 //   GET /files/search             fallback only (the Files mock module is merged first and wins if it has one)
 import { publish, sleep, fail, type Body, type MockRoute, type MockExt, type MockAction } from '$lib/mock/ext';
 import { now, MIN, HOUR, DAY, hash } from './util';
+import { parseEvent } from '../calendar/parse';
 import type { CalendarEvent, CalendarTopic } from '$lib/types/extras';
 import type { FileEntry } from '$lib/types/system';
 
@@ -103,8 +106,85 @@ const HOLIDAYS: [m: number, d: number, title: string][] = [
 const added: CalendarEvent[] = [];
 const removed = new Set<string>();
 const patches = new Map<string, Partial<CalendarEvent>>();
-const rsvps = new Map<string, string>();
+/** the owner's reply to invites, by event id (POST /calendar/events/{id}/rsvp) */
+const rsvps = new Map<string, Rsvp>();
 let seq = 1;
+
+// ---------------------------------------------------------------- invite details (backend gap)
+// events[].{attendees[], description, notes, alerts[], recurrence, my_response}. Keyed by title so the
+// generated repeats of a meeting carry the same invite; edits and created events override by id.
+type Rsvp = 'accepted' | 'tentative' | 'declined' | 'needs_action';
+interface Person {
+  name: string;
+  email?: string;
+  status?: Rsvp;
+  organizer?: boolean;
+  self?: boolean;
+}
+interface Meta {
+  attendees?: Person[];
+  description?: string;
+  notes?: string;
+  alerts?: number[];
+  recurrence?: 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly';
+}
+const guest = (name: string, status: Rsvp = 'accepted', organizer = false): Person => ({ name, email: `${name.split(' ')[0].toLowerCase()}@northwind.dev`, status, ...(organizer ? { organizer } : {}) });
+const me = (status: Rsvp = 'accepted', organizer = false): Person => ({ name: 'Tobin Ellis', email: 'tobin@northwind.dev', status, self: true, ...(organizer ? { organizer } : {}) });
+const EXTRAS: Record<string, Meta> = {
+  Standup: { recurrence: 'weekdays', alerts: [5], attendees: [guest('Priya Nair', 'accepted', true), me(), guest('Jordan Lee'), guest('Maya Chen'), guest('Sam Rivera', 'tentative')], description: 'Yesterday, today, blockers. 15 minutes, cameras optional.' },
+  'Design review — Files & Updates': {
+    alerts: [10],
+    attendees: [guest('Maya Chen', 'accepted', true), me('needs_action'), guest('Priya Nair'), guest('Jordan Lee'), guest('Sam Rivera', 'tentative'), guest('Alex Kim', 'declined')],
+    description: 'Walk-through of the new Files and Updates screens. Please skim the review notes beforehand and bring your questions about the Windows Update flow.',
+  },
+  'Lunch with Alex': { alerts: [30], attendees: [me('accepted', true), guest('Alex Kim')], notes: 'Alex is bringing the climbing guidebook. Ask about the Tahoe cabin.' },
+  '1:1 with Priya': { recurrence: 'weekly', alerts: [5], attendees: [me('accepted', true), guest('Priya Nair')], notes: 'Running notes: Documents\\Work\\1-1 Priya — running notes.md' },
+  'Focus: ship pairing flow': { alerts: [-1] },
+  'Climbing with Sam': { alerts: [60], attendees: [me('accepted', true), guest('Sam Rivera', 'tentative')] },
+  Dentist: { alerts: [1440], notes: 'Bring the insurance card. Cleaning + x-rays.' },
+  'Sprint planning': {
+    recurrence: 'weekly',
+    alerts: [15],
+    attendees: [guest('Priya Nair', 'accepted', true), me('tentative'), guest('Jordan Lee'), guest('Maya Chen'), guest('Sam Rivera'), guest('Alex Kim', 'needs_action')],
+    description: 'Sprint 48 planning. Bring estimates for your backlog items; we’ll lock scope by the end of the hour.',
+  },
+  'Quarterly review': {
+    alerts: [10],
+    attendees: [guest('Dana Whitfield', 'accepted', true), me('needs_action'), guest('Priya Nair'), guest('Maya Chen'), guest('Jordan Lee', 'tentative'), guest('Chris Ortega'), guest('Alex Kim', 'declined'), guest('Sam Rivera')],
+    description: 'Q4 metrics, roadmap check-in and hiring plan. Deck and metrics sheet are in the shared drive.',
+  },
+  'Team holiday party': { alerts: [60], attendees: [guest('Maya Chen', 'accepted', true), me(), guest('Priya Nair'), guest('Jordan Lee'), guest('Sam Rivera'), guest('Alex Kim', 'tentative'), guest('Dana Whitfield')], description: 'Drinks and dinner at the Interval. Plus-ones welcome — reply so we can book the room.' },
+  'Interview: frontend candidate': { alerts: [10], attendees: [guest('Recruiting', 'accepted', true), me(), guest('Jordan Lee')], description: 'Pairing interview, 60 min. Rubric is attached in the hiring folder.' },
+  'Product sync': { recurrence: 'weekly', alerts: [10], attendees: [guest('Jordan Lee', 'accepted', true), me('needs_action'), guest('Maya Chen'), guest('Priya Nair')], description: 'Weekly cross-team sync. Agenda in the doc linked from the invite.' },
+  'Mom’s birthday dinner': { alerts: [120], attendees: [me('accepted', true), guest('Mom'), guest('Dad'), guest('Ellie Ellis', 'tentative')], notes: 'Pick up the cake from Tartine by 6.' },
+  Gym: { recurrence: 'weekly', alerts: [-1] },
+  'Family dinner': { recurrence: 'weekly', alerts: [60] },
+};
+/** created / edited events: their own invite details (wins over EXTRAS) */
+const metas = new Map<string, Meta>();
+
+function withMeta(e: CalendarEvent): CalendarEvent {
+  const m: Meta = { ...(e.id.startsWith('u') ? {} : EXTRAS[e.title]), ...metas.get(e.id) };
+  const r = rsvps.get(e.id);
+  const attendees = m.attendees?.map((a) => (a.self && r ? { ...a, status: r } : a));
+  const self = attendees?.find((a) => a.self);
+  const my_response = self && !self.organizer ? (self.status ?? 'needs_action') : null;
+  return { ...e, ...m, alerts: (m.alerts ?? (e.all_day ? [] : [10])).filter((x) => x >= 0), attendees, my_response } as CalendarEvent;
+}
+/** EventInput fields → Meta; keeps the owner + organiser rows when the guest list is edited */
+function metaOf(b: Body, cur?: CalendarEvent): Meta {
+  const out: Meta = {};
+  if ('notes' in b) out.notes = String(b.notes ?? '') || undefined;
+  if ('alert' in b) out.alerts = [Number(b.alert ?? -1)];
+  if ('recurrence' in b) out.recurrence = (b.recurrence as Meta['recurrence']) ?? 'none';
+  if ('attendees' in b) {
+    const old = ((cur as { attendees?: Person[] } | undefined)?.attendees ?? []) as Person[];
+    const keep = old.filter((a) => a.self || a.organizer);
+    const list = ((b.attendees as Person[] | undefined) ?? []).filter((a) => a?.name && !keep.some((k) => k.name === a.name));
+    out.attendees = [...(keep.length ? keep : list.length ? [me('accepted', true)] : []), ...list.map((a) => ({ name: a.name, email: a.email, status: old.find((o) => o.name === a.name)?.status ?? ('needs_action' as Rsvp) }))];
+  }
+  return out;
+}
 
 const midnight = (ms = now()) => {
   const d = new Date(ms);
@@ -183,12 +263,10 @@ function eventsIn(from: number, to: number): CalendarEvent[] {
   return out
     .filter((e) => !removed.has(e.id) && live.has(e.calendar))
     .map((e) => {
-      const p = patches.get(e.id);
-      const r = rsvps.get(e.id);
-      if (!p && !r) return e;
-      const m = { ...e, ...p };
-      const made = p ? make(m.id, m.start_ms, m.end_ms, m.title, m.calendar, m.all_day, m.location, m.url) : e;
-      return r ? ({ ...made, rsvp: r } as CalendarEvent) : made;
+      const pt = patches.get(e.id);
+      if (!pt) return withMeta(e);
+      const m = { ...e, ...pt };
+      return withMeta(make(m.id, m.start_ms, m.end_ms, m.title, m.calendar, m.all_day, m.location, m.url));
     })
     .filter((e) => e.start_ms < to && e.end_ms > from)
     .sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms);
@@ -232,152 +310,24 @@ const parseMs = (v: string | null, dflt: number) => {
 };
 
 // ---------------------------------------------------------------- natural-language draft ("Dentist Tue 3pm")
-const WD = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const fmtT = (ms: number) => new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-const fmtD = (ms: number) => new Date(ms).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
-
+// Same parser the page falls back to on-device; the agent would run the LLM here and answer the same shape.
 function draftFrom(text: string, t0: number) {
-  let rest = ` ${text.trim()} `;
-  const notes: string[] = [];
-  const cut = (re: RegExp) => {
-    const m = rest.match(re);
-    if (m) rest = rest.replace(m[0], ' ');
-    return m;
-  };
-  const today = midnight(t0);
-  let day: number | null = null;
-  let dayWord = '';
-
-  // ---- day
-  let m = cut(/\s(today|tonight|tomorrow|tmrw|tmr)\b/i);
-  if (m) {
-    const w = m[1].toLowerCase();
-    day = w.startsWith('to') && w !== 'tomorrow' ? today : addDays(today, 1);
-    dayWord = w === 'tonight' ? 'tonight' : w.startsWith('tod') ? 'today' : 'tomorrow';
-  }
-  if (day === null) {
-    m = cut(/\s(?:on\s+)?(next\s+|this\s+)?(sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)(?:day|nesday|rsday|urday|sday)?\b/i);
-    if (m) {
-      const idx = WD.indexOf(m[2].toLowerCase().slice(0, 3));
-      let diff = (idx - new Date(today).getDay() + 7) % 7 || 7;
-      if (m[1]?.trim().toLowerCase() === 'next' && diff < 7) diff += 7;
-      day = addDays(today, diff);
-      dayWord = new Date(day).toLocaleDateString('en-US', { weekday: 'long' });
-    }
-  }
-  if (day === null) {
-    m = cut(/\s(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/i);
-    if (m) {
-      const d = new Date(today);
-      d.setMonth(MONTHS.indexOf(m[1].toLowerCase().slice(0, 3)), Number(m[2]));
-      if (d.getTime() < today) d.setFullYear(d.getFullYear() + 1);
-      day = d.getTime();
-      dayWord = fmtD(day);
-    }
-  }
-  if (day === null) {
-    m = cut(/\s(?:on\s+)?(\d{1,2})\/(\d{1,2})\b/);
-    if (m) {
-      const d = new Date(today);
-      d.setMonth(Number(m[1]) - 1, Number(m[2]));
-      if (d.getTime() < today) d.setFullYear(d.getFullYear() + 1);
-      day = d.getTime();
-      dayWord = fmtD(day);
-    }
-  }
-
-  // ---- time (range first)
-  const hr = (h: string, mm: string | undefined, mer: string | undefined, fallbackPm: boolean) => {
-    const n = Number(h);
-    let H: number;
-    if (mer) H = (n % 12) + (/^p/i.test(mer) ? 12 : 0);
-    else if (n === 0 || n >= 13) H = n % 24; // 24-hour clock ("15:00", "0:30")
-    else if (n === 12) H = 12; // bare "12:30" is lunchtime, not half past midnight
-    else H = n + (fallbackPm ? 12 : 0);
-    return H + Number(mm ?? 0) / 60;
-  };
-  let startH: number | null = null;
-  let endH: number | null = null;
-  m = cut(/\s(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)?\s*(?:-|–|to|until)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)?\b/i);
-  if (m && (m[3] || m[6] || m[2] || m[5])) {
-    const mer2 = m[6] ?? m[3];
-    endH = hr(m[4], m[5], mer2, Number(m[4]) < 8);
-    startH = hr(m[1], m[2], m[3] ?? (mer2 && Number(m[1]) <= Number(m[4]) ? mer2 : undefined), Number(m[1]) < 8);
-    if (startH >= endH) startH -= 12;
-  } else if (m) rest = ` ${text} `; // "3-4" without any marker: leave it for the title
-  if (startH === null) {
-    m = cut(/\s(?:at\s+|@\s*)?(noon|midday|midnight)\b/i);
-    if (m) startH = /mid/i.test(m[1]) && !/day/i.test(m[1]) ? 0 : 12;
-  }
-  if (startH === null) {
-    m = cut(/\s(?:at\s+|@\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.|a|p)\b/i) ?? cut(/\s(?:at\s+|@\s*)(\d{1,2})(?::(\d{2}))?()\b/i) ?? cut(/\s()(\d{1,2}):(\d{2})()\b/);
-    if (m) {
-      if (m[1] === '') startH = hr(m[2], m[3], undefined, Number(m[2]) < 8);
-      else startH = hr(m[1], m[2], m[3] || undefined, Number(m[1]) < 8);
-    }
-  }
-  if (dayWord === 'tonight' && startH === null) startH = 19;
-
-  // ---- duration
-  let dur: number | null = null;
-  m = cut(/\sfor\s+(an?|half an|\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|m|mins?|minutes?)\b/i);
-  if (m) {
-    const n = /half/i.test(m[1]) ? 0.5 : /^an?$/i.test(m[1]) ? 1 : Number(m[1]);
-    dur = /^h/i.test(m[2]) ? n * 60 : n;
-  }
-
-  // ---- location ("at Tartine", "@ Blue Bottle"), capitalised so "at work" stays in the title
-  let location: string | undefined;
-  m = cut(/\s(?:at|@|in)\s+((?:[A-Z0-9][\w'’&.-]*)(?:\s+(?:[A-Z0-9&][\w'’&.-]*|St|Ave|on|of|the|and))*)\s*$/);
-  if (m) location = m[1].trim();
-
-  // ---- title
-  let title = rest.replace(/\s+/g, ' ').replace(/\s(on|at|from|for)\s*$/i, '').trim();
-  title = title.replace(/^(add|schedule|create|book|put|remind me to|new)\s+/i, '');
-  if (!title) title = 'New event';
-  title = title[0].toUpperCase() + title.slice(1);
-
-  const low = title.toLowerCase();
-  const cal: Cal = /\b(standup|sync|review|1:1|one on one|interview|planning|retro|meeting|client|demo|sprint|offsite|work)\b/.test(low)
-    ? 'Work'
-    : /\b(mom|dad|family|kids|grandma|grandpa|sister|brother|birthday|anniversary)\b/.test(low)
-      ? 'Family'
-      : 'Personal';
-  const dflt = /\b(standup)\b/.test(low) ? 15 : /\b(coffee|call|1:1|chat)\b/.test(low) ? 30 : /\b(dinner|party|movie|concert)\b/.test(low) ? 120 : 60;
-
-  const allDay = startH === null && endH === null;
-  if (day === null) {
-    day = !allDay && today + (startH ?? 0) * HOUR < t0 ? addDays(today, 1) : today;
-    dayWord = day === today ? 'today' : 'tomorrow';
-    if (!allDay) notes.push(`No day given, so I picked the next ${fmtT(day + (startH ?? 0) * HOUR)} (${dayWord})`);
-  }
-  let s: number;
-  let e: number;
-  if (allDay) {
-    s = day;
-    e = addDays(day, 1);
-    notes.push(`No time given, so it’s an all-day event on ${fmtD(day)}`);
-  } else {
-    s = day + (startH ?? 9) * HOUR;
-    e = endH !== null ? day + endH * HOUR : s + (dur ?? dflt) * MIN;
-    if (!notes.length) notes.push(`“${dayWord}” → ${fmtD(day)}`);
-    notes.push(endH !== null ? `${fmtT(s)}–${fmtT(e)}` : dur ? `${fmtT(s)} for ${dur} min` : `${fmtT(s)} · ${dflt} min is typical for this kind of event`);
-  }
-  if (location) notes.push(`location “${location}”`);
-  notes.push(`${cal} calendar`);
-
-  const conflicts = allDay
+  const p = parseEvent(text, t0);
+  const cal = p.calendar in CAL ? p.calendar : 'Personal';
+  const s = p.start_ms;
+  const e = p.end_ms;
+  const conflicts = p.all_day
     ? []
     : eventsIn(s, e)
         .filter((x) => !x.all_day)
         .map((x) => ({ id: x.id, title: x.title, start_ms: x.start_ms, end_ms: x.end_ms }));
   const warnings: string[] = [];
-  if (!allDay && s < t0) warnings.push('That time has already passed today.');
+  if (!p.all_day && s < t0) warnings.push('That time has already passed today.');
   if (conflicts.length) warnings.push(`Overlaps ${conflicts.map((c) => c.title).join(', ')}.`);
   return {
-    draft: { title, start_ms: s, end_ms: e, all_day: allDay, location, calendar: cal, color: CAL[cal] },
-    explanation: notes.join(' · '),
+    draft: { title: p.title, start_ms: s, end_ms: e, all_day: p.all_day, location: p.location, calendar: cal, color: CAL[cal], attendees: p.attendees },
+    explanation: p.notes.join(' · '),
+    spans: p.spans,
     warnings,
     conflicts,
     model: 'gemini-3-flash',
@@ -533,8 +483,9 @@ const calendarRoutes: MockRoute[] = [
       const e = make(`u${seq++}-${Date.now().toString(36)}`, Number(b.start_ms), Number(b.end_ms), String(b.title).trim(), String(b.calendar), !!b.all_day, (b.location as string) || undefined, (b.url as string) || undefined);
       added.push(e);
       removed.delete(e.id);
+      metas.set(e.id, metaOf(b));
       changed();
-      return e;
+      return withMeta(e);
     },
   ],
   [
@@ -552,6 +503,7 @@ const calendarRoutes: MockRoute[] = [
         const n = { ...added[i], ...p };
         added[i] = make(n.id, n.start_ms, n.end_ms, n.title, n.calendar, n.all_day, n.location, n.url);
       } else patches.set(cur.id, { ...patches.get(cur.id), ...p });
+      metas.set(cur.id, { ...(cur.id.startsWith('u') ? {} : EXTRAS[cur.title]), ...metas.get(cur.id), ...metaOf(b, cur) });
       changed();
       return findAny(cur.id);
     },
@@ -584,8 +536,10 @@ const calendarRoutes: MockRoute[] = [
     /^\/calendar\/events\/([^/]+)\/rsvp$/,
     async (b, m) => {
       const cur = findAny(decodeURIComponent(m[1])) ?? fail(404, 'Event not found');
-      const s = String(b.status);
-      if (!['accepted', 'tentative', 'declined', 'needs_action'].includes(s)) fail(400, 'status must be accepted, tentative, declined or needs_action');
+      const s = String(b.response ?? b.status) as Rsvp;
+      if (!['accepted', 'tentative', 'declined', 'needs_action'].includes(s)) fail(400, 'response must be accepted, tentative, declined or needs_action');
+      const self = (cur as { attendees?: Person[] }).attendees?.find((a) => a.self);
+      if (!self || self.organizer) fail(409, 'You aren’t a guest on this event');
       await sleep(300);
       rsvps.set(cur.id, s);
       changed();
@@ -611,8 +565,20 @@ interface SlotLite {
 const ask: Record<string, (b: Body) => string> = {
   calendar: () =>
     `Here’s your day:\n\n- **Design review — Files & Updates** is the big one. Skim the Files and Updates screens beforehand and bring the open questions about Windows Update.\n- **Lunch with Alex** at Tartine is a 15-minute walk from the office — leave by 12:15.\n- You have a clear **focus block at 4 PM**; protect it for the pairing flow.\n- **Climbing at 6:30** — rain is expected after 5, so take the bus rather than biking.\n\nTomorrow starts with the dentist at 11, so nothing to prep tonight.`,
-  'calendar.prep': () =>
-    `Three calls and one in-person lunch today.\n\n- **Design review (10:30, Zoom)** — the review notes and the Figma flows are below; the Windows Update questions doc is the one people will ask about.\n- **1:1 with Priya (2:00, Teams)** — your running notes have two open items from last week.\n- **Lunch with Alex** at Tartine — leave by 12:15.\n- Your **4 PM focus block** is the only long gap; protect it.\n\nTap **Open on PC** to have the docs waiting on your desktop before each meeting.`,
+  // cites the linked docs the page sends as data.docs [{n, name, meeting}] with [n] markers (rendered as chips)
+  'calendar.prep': (b) => {
+    const docs = (b.data as { docs?: { n: number; name: string; meeting: string }[] } | undefined)?.docs ?? [];
+    const cite = (re: RegExp, max = 2) =>
+      docs
+        .filter((d) => re.test(d.meeting) || re.test(d.name))
+        .slice(0, max)
+        .map((d) => ` [${d.n}]`)
+        .join('');
+    const dr = cite(/design review|files & updates/i);
+    const wu = cite(/windows update/i, 1);
+    const oo = cite(/priya/i, 1);
+    return `Three calls and one in-person lunch today.\n\n- **Design review (10:30, Zoom)** — skim the review notes${dr || ''}${wu ? `; the Windows Update questions${wu} are what people will ask about` : ''}.\n- **1:1 with Priya (2:00, Teams)** — your running notes${oo} have two open items from last week.\n- **Lunch with Alex** at Tartine — leave by 12:15.\n- Your **4 PM focus block** is the only long gap; protect it.\n\n${docs.length ? 'Tap a document to open it on your PC now, or **Open before each meeting** to have them waiting.' : 'No linked documents turned up on your PC for today’s meetings.'}`;
+  },
   'calendar.free': (b) => {
     const d = b.data as { slots?: SlotLite[] } | undefined;
     const s = d?.slots ?? [];
