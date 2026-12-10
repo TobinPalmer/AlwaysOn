@@ -20,7 +20,13 @@
   const s = $derived(t.value);
 
   const clean = (n: string) => n.replace(/\.exe$/i, '');
-  const rows = $derived((s?.top.cpu ?? []).filter((p) => p.cpu >= 0).slice(0, 5));
+  // busiest first: the agent's list isn't guaranteed to be sorted (filter copies, then sort and take five)
+  const rows = $derived(
+    (s?.top.cpu ?? [])
+      .filter((p) => p.cpu >= 0)
+      .sort((a, b) => b.cpu - a.cpu)
+      .slice(0, 5),
+  );
   const peak = $derived(Math.max(5, ...rows.map((p) => p.cpu)));
   const mem = $derived((s?.top.mem ?? []).slice(0, 2));
   const pctText = (p: TopProc) => (p.cpu < 0.1 ? '0%' : `${p.cpu.toFixed(p.cpu < 10 ? 1 : 0)}%`);

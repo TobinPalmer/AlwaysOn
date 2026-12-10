@@ -12,6 +12,10 @@
 // `request()` stacks: the most recent outstanding request wins and the bar returns to the base mode
 // when every requester has released. The legacy `html[data-ao-tabs]` attribute (Assistant) keeps
 // working alongside this.
+//
+// The app shell (App.svelte) requests 'hidden' on public / onboarding routes (routes.ts
+// `public: true`) and resets the base mode to 'visible' on every navigation, so prefer `request()`
+// from an `$effect` for anything that should persist while a page is on screen.
 
 export type TabBarMode = 'visible' | 'minimized' | 'hidden';
 

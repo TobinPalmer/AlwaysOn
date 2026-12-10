@@ -1,6 +1,11 @@
 <!--
   App shell: picks the transport (real / ?mock=1), boots the session, then shows either the
   pairing screen (unpaired) or the tabbed navigation stack with the global overlays.
+  Public / onboarding routes (routes.ts `public: true`, e.g. pair?preview=success while paired) get
+  the whole screen: the tab bar is hidden and the command bar isn't mounted. Every navigation resets
+  the tab bar's base mode (pages use the scoped `tabbar.request()` to keep it hidden).
+  Mini player: while something is playing, the Now Playing bar floats just above the tab bar on the
+  Home and More tab roots; html[data-ao-mini] grows that tab's bottom inset so content clears it.
 -->
 <script lang="ts">
   import { onMount, tick } from 'svelte';
@@ -21,6 +26,12 @@
   import Layer from '$lib/ui/Layer.svelte';
   import { computers } from '$lib/core/computers.svelte.js';
   import { settings } from '$lib/core/settings.svelte.js';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { tabbar } from '$lib/ui/tabbar.svelte.js';
+  import { fly } from 'svelte/transition';
+  import MiniPlayer from './pages/media/nowplaying/MiniPlayer.svelte';
+  import type { NowPlaying } from './pages/media/nowplaying/types';
   import Computers from './pages/core/computers/Computers.svelte';
   import ComputerDrawer from './pages/core/computers/ComputerDrawer.svelte';
   import AddComputerSheet from './pages/core/computers/AddComputerSheet.svelte';
@@ -77,6 +88,35 @@
     });
   });
 
+  // ── public routes own the screen: no tab bar, no command bar ──
+  const isPublic = $derived(session.state === 'paired' && !!nav.current?.route.public);
+  $effect(() => {
+    if (isPublic) return tabbar.request('hidden');
+  });
+  // a page's imperative setMode() shouldn't leak into the next screen
+  $effect(() => {
+    void nav.current?.key;
+    tabbar.setMode('visible');
+  });
+
+  // ── mini player above the tab bar on the Home / More roots ──
+  const mediaT = topic<NowPlaying>('media');
+  const miniTab = $derived.by(() => {
+    if (!ready || session.state !== 'paired' || isPublic || nav.depth !== 0) return null;
+    const t = nav.activeTab;
+    if (t !== 'home' && t !== 'more') return null;
+    if (tabbar.mode !== 'visible' || (caps.known && !caps.has('media'))) return null;
+    return t;
+  });
+  // only subscribe to `media` while the dock could show (short-circuits before .value)
+  const mini = $derived(miniTab && mediaT.value?.active && mediaT.value?.title ? miniTab : null);
+  $effect(() => {
+    const el = document.documentElement;
+    if (mini) el.setAttribute('data-ao-mini', mini);
+    else el.removeAttribute('data-ao-mini');
+  });
+  $effect(() => () => document.documentElement.removeAttribute('data-ao-mini'));
+
   function pairParams(): Record<string, string> {
     const q = location.hash.split('?')[1] ?? '';
     const p: Record<string, string> = {};
@@ -99,10 +139,17 @@
   {#key computers.epoch}
     <StackView />
   {/key}
+  {#if mini}
+    <div class="mini-dock" transition:fly={{ y: 24, duration: settings.reducedMotion ? 0 : 280 }}>
+      <MiniPlayer />
+    </div>
+  {/if}
   <TabBar />
   <ConnectionPill />
-  <Toaster />
-  <CommandBar />
+  <Toaster tabbar={!isPublic} />
+  {#if !isPublic}
+    <CommandBar />
+  {/if}
   <ExplainSheet />
   <ComputerDrawer />
 {/if}
@@ -119,6 +166,24 @@
     position: fixed;
     inset: 0;
     background: var(--bg-grouped);
+  }
+  .mini-dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(var(--tabbar-h) + var(--tabbar-bottom) + 8px);
+    z-index: var(--z-tabbar);
+    width: min(calc(100% - 2 * 14px), 440px);
+    margin: 0 auto;
+  }
+  /* the tab showing the dock scrolls its content clear of it (Page pads by --tabbar-inset) */
+  :global(html[data-ao-mini='home'] .tab[data-tab='home']),
+  :global(html[data-ao-mini='more'] .tab[data-tab='more']) {
+    --tabbar-inset: calc(var(--tabbar-h) + var(--tabbar-bottom) + 64px);
+  }
+  /* toasts rise above the dock instead of covering it */
+  :global(html[data-ao-mini] .toaster.above-tabbar) {
+    bottom: calc(var(--tabbar-h) + var(--tabbar-bottom) + 76px);
   }
   .pair-root {
     position: fixed;

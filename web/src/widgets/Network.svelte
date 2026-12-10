@@ -1,7 +1,8 @@
 <!--
   Network: live download/upload throughput (topic `system` → net, bits/s) plus the connection
   (topic `network` → SSID / Ethernet, signal, latency).
-  small  — big download number, upload underneath, connection line.
+  small  — top-anchored: big download number, upload underneath, connection line; a mini trend fills
+           whatever room is left at the bottom (it shrinks first, so text never clips).
   medium — both rates side by side over a ~3 min trend (down filled, up as a line).
 -->
 <script lang="ts">
@@ -72,12 +73,6 @@
 >
   {#if s}
     {#if small}
-      <div class="mini" aria-hidden="true">
-        {#if rx.length > 1}
-          <div class="layer"><Sparkline data={rx} color="var(--cool)" height={38} min={0} max={peak} dot={false} strokeWidth={1.75} /></div>
-          <div class="layer"><Sparkline data={tx} color="var(--good)" height={38} min={0} max={peak} fill={false} strokeWidth={1.5} dot={false} /></div>
-        {/if}
-      </div>
       <div class="big">
         <span class="arrow down"><Icon name="arrow-down" size={18} stroke={2.5} /></span>
         <span class="metric v"><NumberRoll value={down.v} format={(x) => x.toFixed(down.d)} /></span>
@@ -87,6 +82,12 @@
       {#if linkName}
         <span class="sub" class:bad={offline}><Icon name={linkIcon} size={13} stroke={2} /><span class="ell">{linkName}</span></span>
       {/if}
+      <div class="mini" aria-hidden="true">
+        {#if rx.length > 1}
+          <div class="layer"><Sparkline data={rx} color="var(--cool)" height={38} min={0} max={peak} dot={false} strokeWidth={1.75} /></div>
+          <div class="layer"><Sparkline data={tx} color="var(--good)" height={38} min={0} max={peak} fill={false} strokeWidth={1.5} dot={false} /></div>
+        {/if}
+      </div>
     {:else}
       <div class="pair">
         <div class="m">
@@ -126,11 +127,11 @@
 <style>
   .mini {
     position: relative;
-    flex: 1 1 auto;
+    /* the decorative trend takes the leftover room at the bottom and gives it up first */
+    flex: 0 1 38px;
     min-height: 0;
     max-height: 38px;
-    height: 38px;
-    margin: auto 0 var(--sp-2);
+    margin-top: auto;
     overflow: hidden;
   }
   .big {
@@ -138,6 +139,7 @@
     align-items: baseline;
     gap: 4px;
     min-width: 0;
+    flex-shrink: 0;
   }
   .big .arrow {
     align-self: center;
@@ -168,6 +170,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
   }
@@ -175,6 +178,12 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
+    margin-top: 2px;
+    /* room for descenders ("Lighthouse 5G") — never clipped by the card edge */
+    line-height: 1.3;
+    min-height: 1.3em;
+    padding-bottom: 1px;
     font-size: var(--fs-footnote);
     color: var(--label-2);
     white-space: nowrap;
@@ -194,7 +203,6 @@
     color: var(--bad) !important;
   }
   .sk {
-    margin-top: auto;
     display: flex;
     flex-direction: column;
     gap: 10px;

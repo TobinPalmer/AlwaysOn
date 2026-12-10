@@ -88,7 +88,6 @@
 
 <style>
   .big {
-    margin-top: auto;
     display: flex;
     align-items: center;
     justify-content: space-between;

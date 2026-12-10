@@ -4,7 +4,8 @@
   focus the grip and use the arrow keys / Move buttons) to reorder, minus to remove (with Undo), "+"
   opens the Add sheet with live previews and a size picker. Layout persists in settings.widgets
   ({ order, hidden, sizes, stacks }). Pull down (or the search button) opens the command bar.
-  Demo params: ?edit=1  ?empty=1  ?offline=1  ?add=1  ?briefing=error|expanded|quiet
+  Demo params: ?edit=1  ?empty=1  ?offline=1  ?add=1  ?briefing=error|expanded|quiet|writing
+  Empty Home and the Add sheet both offer "Use Suggested Layout" (DEFAULT_ORDER/DEFAULT_HIDDEN, Undo toast).
 -->
 <script lang="ts">
   import { flip } from 'svelte/animate';
@@ -158,6 +159,37 @@
   function resize(id: string, size: WidgetSize) {
     haptic('select');
     commit({ sizes: { ...sizes, [id]: size } });
+  }
+
+  // ------------------------------------------------------------------ suggested layout
+  /** the shipped default: DEFAULT_ORDER minus DEFAULT_HIDDEN, every widget at its first size, no stacks */
+  const suggested = (): Layout => ({ order: [...DEFAULT_ORDER], hidden: [...DEFAULT_HIDDEN], sizes: {}, stacks: [] });
+  const isSuggested = $derived.by(() => {
+    if (wparams.empty === '1') return false;
+    const want = DEFAULT_ORDER.filter((id) => !DEFAULT_HIDDEN.includes(id) && available(id));
+    const sizedDefault = (id: string) => !sizes[id] || sizes[id] === sizesOf(widgetById.get(id)!)[0];
+    return want.length === visible.length && want.every((id, i) => visible[i] === id && sizedDefault(id)) && !stacksRaw.some((s) => s.length > 1);
+  });
+  /** one tap back to the suggested layout, with Undo (it can replace a lot of arranging) */
+  function useSuggested() {
+    const prev = current();
+    haptic('success');
+    settings.set('widgets', suggested());
+    addOpen = false;
+    editing = false;
+    say('Suggested layout restored');
+    toast.show('Restored Suggested Layout', {
+      icon: 'wand',
+      duration: 6000,
+      action: {
+        label: 'Undo',
+        run: () => {
+          settings.set('widgets', prev);
+          haptic('select');
+          say('Previous layout restored');
+        },
+      },
+    });
   }
 
   // ------------------------------------------------------------------ stacks
@@ -645,22 +677,55 @@
   {/if}
 
   {#if !visible.length && !editing}
-    <EmptyState
-      icon="apps"
-      title="No widgets on Home"
-      body="Add widgets to see your PC at a glance — stats, media, the miner, your next event and more."
-      action={{ label: 'Add Widgets', icon: 'plus', variant: 'filled', onclick: () => (addOpen = true) }}
-    />
+    <div class="empty">
+      <!-- composed illustration: a miniature Home — one wide widget over two squares, theme tokens only -->
+      <div class="eart" aria-hidden="true">
+        <span class="etile wide">
+          <i class="edot" style:--t="var(--accent)"></i>
+          <b class="eline w60"></b>
+          <span class="ebars"><i style:--h="38%"></i><i style:--h="64%"></i><i style:--h="46%"></i><i style:--h="82%"></i><i style:--h="58%"></i><i style:--h="70%"></i></span>
+        </span>
+        <span class="etile">
+          <i class="edot" style:--t="var(--good)"></i>
+          <b class="ebig"></b>
+          <b class="eline w50"></b>
+        </span>
+        <span class="etile">
+          <i class="edot" style:--t="var(--warn)"></i>
+          <span class="ering"></span>
+        </span>
+        <span class="eplus"><Icon name="plus" size={16} stroke={2.6} /></span>
+      </div>
+      <h2 class="etitle">No Widgets on Home</h2>
+      <p class="ebody">Add widgets to see your PC at a glance — stats, media, the miner, your next event and more.</p>
+      <div class="eacts">
+        <Button variant="filled" icon="plus" onclick={() => (addOpen = true)}>Add Widgets</Button>
+        <Button variant="gray" icon="wand" onclick={useSuggested}>Use Suggested Layout</Button>
+      </div>
+    </div>
   {/if}
 </Page>
+
+{#snippet suggestRow()}
+  <div class="suggest">
+    <span class="gico"><Icon name="wand" size={18} /></span>
+    <div class="gt">
+      <strong>Suggested Layout</strong>
+      <span>{isSuggested ? 'Home is using it now.' : 'The recommended widgets, sizes and order — in one tap.'}</span>
+    </div>
+    <Button variant="tinted" size="sm" disabled={isSuggested} onclick={useSuggested}>{isSuggested ? 'In Use' : 'Use'}</Button>
+  </div>
+{/snippet}
 
 <Sheet bind:open={addOpen} title="Add Widgets" detents={['large']}>
   {#if !addable.length}
     <EmptyState compact icon="check-circle" tone="good" title="Every widget is on Home" body="Remove one to see it here again." />
+    {@render suggestRow()}
   {:else}
     <div class="gsearch">
       <SearchField bind:value={query} placeholder="Search Widgets" cancel={false} />
     </div>
+    {#if !query.trim()}{@render suggestRow()}{/if}
     {#if !found.length}
       <EmptyState compact icon="search" title="No Results for “{query.trim()}”" body="Try a widget name like Battery or Network." />
     {/if}
@@ -1034,6 +1099,133 @@
   }
 
   /* add sheet */
+  .suggest {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: var(--sp-3) 0 var(--sp-4);
+    margin-bottom: var(--sp-2);
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .suggest .gt span {
+    line-height: 1.3;
+  }
+
+  /* empty Home */
+  .empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: var(--sp-8, 48px) var(--sp-4) var(--sp-6);
+  }
+  .eart {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    width: 148px;
+    margin-bottom: var(--sp-5, 20px);
+  }
+  .etile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    aspect-ratio: 1;
+    padding: 10px;
+    border-radius: 14px;
+    background: var(--fill);
+    box-shadow: inset 0 0 0 0.5px var(--separator);
+  }
+  .etile.wide {
+    grid-column: 1 / -1;
+    aspect-ratio: auto;
+    height: 64px;
+  }
+  .edot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--t);
+  }
+  .eline {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--fill-2, var(--separator));
+  }
+  .w60 {
+    width: 60%;
+  }
+  .w50 {
+    width: 50%;
+  }
+  .ebig {
+    width: 70%;
+    height: 14px;
+    margin-top: auto;
+    border-radius: 4px;
+    background: var(--label-3);
+    opacity: 0.55;
+  }
+  .ebars {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 34px;
+  }
+  .ebars i {
+    width: 6px;
+    height: var(--h);
+    border-radius: 2px;
+    background: color-mix(in oklch, var(--accent) 55%, transparent);
+  }
+  .ering {
+    width: 30px;
+    height: 30px;
+    margin: auto 0 0 auto;
+    border-radius: 50%;
+    border: 4px solid var(--track, var(--separator));
+    border-top-color: var(--warn);
+    border-right-color: var(--warn);
+    transform: rotate(-20deg);
+  }
+  .eplus {
+    position: absolute;
+    right: -10px;
+    bottom: -10px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--on-accent, #fff);
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--bg);
+  }
+  .etitle {
+    margin: 0;
+    font-size: var(--fs-title3);
+    font-weight: var(--w-semibold);
+  }
+  .ebody {
+    margin: 6px 0 0;
+    max-width: 34ch;
+    font-size: var(--fs-subhead);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .eacts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--sp-3);
+    margin-top: var(--sp-5, 20px);
+  }
   .gallery {
     display: flex;
     flex-direction: column;

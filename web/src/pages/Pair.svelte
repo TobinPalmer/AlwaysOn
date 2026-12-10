@@ -23,6 +23,7 @@
   import { api, ApiError, setToken } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { Info, PairConfirmResponse } from '$lib/types/core';
   import type { PageProps } from '$lib/router/routes';
   import { classify, NETWORK_LABEL, type Health } from './core/pair/devices';
@@ -394,7 +395,15 @@
 </div>
 
 {#if done}
-  <PairSuccess from={fromRect} {device} info={heroInfo} {via} hold={params.preview === 'success'} ondone={() => session.boot()} />
+  <PairSuccess
+    from={fromRect}
+    {device}
+    info={heroInfo}
+    {via}
+    hold={params.preview === 'success'}
+    ondone={() => session.boot()}
+    action={{ label: session.state === 'paired' ? 'Done' : 'Open Home', onclick: () => (session.state !== 'paired' ? session.boot() : nav.depth > 0 ? nav.back() : nav.tab('home')) }}
+  />
 {/if}
 
 <ScanSheet bind:open={scanOpen} onscan={onScan} />

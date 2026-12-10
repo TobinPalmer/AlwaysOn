@@ -42,7 +42,7 @@
     inset: -7px -4px;
   }
   .switch.disabled {
-    opacity: 0.4;
+    opacity: 0.5;
     cursor: default;
   }
   input {
@@ -63,6 +63,10 @@
   }
   .on .track {
     background: var(--good);
+  }
+  /* keep an unchecked disabled track visible on light backgrounds */
+  .switch.disabled:not(.on) .track {
+    box-shadow: inset 0 0 0 1px var(--separator);
   }
   .on[data-tint='accent'] .track {
     background: var(--accent);

@@ -6,19 +6,22 @@
   replaced by the on-device composition — so the briefing can't disagree with the cards below.
 
   Reveal: sentence by sentence as they complete, each fading in (≤ 600 ms for a whole briefing; instant
-  with reduced motion). The shimmer shows until the first sentence is on screen; "Writing…" clears the
-  moment the reply is complete. Rewrites itself when the facts move past a threshold (≤ every 45 s).
+  with reduced motion). The shimmer shows until the first sentence is on screen; after that, skeleton fact
+  rows hold the space of the rows still streaming (no blank band). One loading signal: the refresh button's
+  spinner (no "Writing…" text). Rewrites itself when the facts move past a threshold (≤ every 45 s).
 
   Every bullet deep-links (updates → Packages, miner → Miner …); bullets that imply an action carry a
   one-tap chip (Install 28 updates tonight · Switch to Silent mode · Pause miner for Design review);
-  risky ones hold-to-confirm. Server proposals (ask onActions) attach to the matching bullet.
+  ones that need a confirm hold-to-confirm (accent tint; red only for data-destroying actions). Chips whose
+  action is already true by the live facts (miner already paused, nothing to install, already Silent) are
+  dropped — AI-proposed ones too. Server proposals (ask onActions) attach to the matching bullet.
 
   Offline: the last briefing (persisted in localStorage) with "As of 9:12 AM"; with none cached, the
   same briefing composed from the last-known stats; with no stats, an explicit paused state. No spinner.
   Error: message stacked above a full-width Try Again (the header refresh hides).
   Haptics: only from taps (Retry, chips) — never from state changes.
 
-  Demo params: home?briefing=error | quiet   home?offline=1
+  Demo params: home?briefing=error | quiet | writing (frozen mid-stream)   home?offline=1
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -42,6 +45,7 @@
     reconcile,
     composeBriefing,
     chipsFor,
+    actionSatisfied,
     kindOfAction,
     KIND_LINK,
     type BriefFacts,
@@ -50,7 +54,7 @@
   import { homeRunner, tonightLabel, cancelAutomation, type Scheduled } from './home-actions';
   import { homeOffline, lastSeenAt } from '$pages/core/home/offline.svelte.js';
   import type { AiBriefing } from '$lib/types/ai';
-  import type { SystemSample } from '$lib/types/system';
+  import type { SystemSample, PerfState } from '$lib/types/system';
   import type { MinerStatus } from '$lib/types/miner';
   import type { PackagesTopic } from '$lib/types/packages';
   import type { CalendarTopic } from '$lib/types/extras';
@@ -67,6 +71,7 @@
   const pk = topic<PackagesTopic>('packages');
   const cal = topic<CalendarTopic>('calendar');
   const legacy = topic<Legacy>('ai.briefing');
+  const perf = topic<PerfState>('perf');
 
   // ------------------------------------------------------------------ facts (same sources as the widgets)
   let alerts = $state<TimelineEntry[] | null>(null);
@@ -77,7 +82,7 @@
   );
   const facts = $derived.by<BriefFacts | null>(() =>
     ready
-      ? buildFacts({ name: session.info?.name, system: sys.value, miner: miner.value, packages: pk.value, calendar: cal.value, alerts })
+      ? buildFacts({ name: session.info?.name, system: sys.value, miner: miner.value, packages: pk.value, calendar: cal.value, alerts, perfMode: perf.value?.mode ?? null })
       : null,
   );
 
@@ -130,6 +135,7 @@
   let basis = $state<BriefFacts | null>(null);
   let genAt = $state(0);
   let proposed = $state<ProposedAction[]>([]);
+  let chipStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
   let ctl: AbortController | null = null;
 
   const legacyText = (b: AiBriefing | null | undefined) => (b ? [b.text, ...b.bullets.map((x) => `- ${x}`)].join('\n') : '');
@@ -166,6 +172,13 @@
       if (demo === 'error') {
         await new Promise((r) => setTimeout(r, 500));
         throw new Error('The assistant didn’t answer in time.');
+      }
+      if (demo === 'writing') {
+        // screenshot state: frozen mid-stream (lead + the first fact row, skeleton rows for the rest)
+        const full = composeBriefing({ ...f, mode: 'exceptions', noteworthy: true });
+        const [lead, first] = full.split('\n').filter((l) => l.trim());
+        text = first ? `${lead}\n${first}` : lead;
+        return;
       }
       const data = demo === 'quiet' ? { ...f, mode: 'exceptions', noteworthy: false } : f;
       const stream = ask(briefingPrompt(f), { topic: 'home.briefing', title: 'Briefing', data }, ac.signal, {
@@ -262,20 +275,30 @@
   const quiet = $derived(status === 'done' && !parsed.bullets.length && !!basis && !basis.noteworthy && basis.mode === 'exceptions');
   const pcName = $derived(session.info?.name ?? 'your PC');
 
+  // one loading signal: the refresh button's spinner (plus skeleton rows in the body); no "Writing…" text
   const meta = $derived(
-    writing ? 'Writing…' : status === 'offline' && text ? `As of ${timeOfDay(genAt)}` : status === 'done' && genAt ? `as of ${timeOfDay(genAt)}` : undefined,
+    writing ? undefined : status === 'offline' && text ? `As of ${timeOfDay(genAt)}` : status === 'done' && genAt ? `as of ${timeOfDay(genAt)}` : undefined,
   );
+  /** skeleton fact rows while the reply streams: fill up to three rows so the card doesn't jump */
+  const pendingRows = $derived(writing && text ? Math.max(0, (parsed.bullets.length ? 3 : 2) - parsed.bullets.length) : 0);
 
-  // one-tap actions: each attached to the first bullet of a matching kind; leftovers under the text
-  type Chip = ProposedAction & { kinds: BriefKind[] };
+  // one-tap actions: each attached to the first bullet of a matching kind; leftovers under the text.
+  // Derived from the facts, and dropped when what they'd do is already true by the LIVE facts (miner
+  // already paused, nothing left to install, already Silent…) — AI-proposed actions included. A chip
+  // the user just ran keeps showing its result.
+  type Chip = ProposedAction & { kinds: BriefKind[]; tone?: 'confirm' | 'destructive' };
   const chipPlan = $derived.by(() => {
     const f = basis;
+    const live = facts ?? basis;
     const byBullet = new Map<number, ProposedAction>();
     const rest: ProposedAction[] = [];
-    if (!f || status !== 'done' || offline) return { byBullet, rest };
+    if (!f || !live || status !== 'done' || offline) return { byBullet, rest };
+    const keep = (c: { id: string; action: string; args?: Record<string, unknown> }) =>
+      chipStatus[c.id] === 'run' || chipStatus[c.id] === 'ok' || !actionSatisfied(c.action, c.args, live);
     const local: Chip[] = chipsFor(f, tonightLabel());
     const server: Chip[] = proposed.filter((p) => !local.some((l) => l.action === p.action)).map((p) => ({ ...p, kinds: kindOfAction(p.action) }));
     for (const c of [...local, ...server]) {
+      if (!keep(c)) continue;
       const { kinds, ...a } = c;
       const i = parsed.bullets.findIndex((b, j) => !!b.kind && kinds.includes(b.kind) && !byBullet.has(j));
       if (i >= 0) byBullet.set(i, a);
@@ -283,7 +306,6 @@
     }
     return { byBullet, rest };
   });
-  let chipStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
 
   function ran(a: ProposedAction, result: unknown) {
     if (a.id === 'updates-tonight') {
@@ -347,12 +369,12 @@
       {#each sentences as s, i (i)}<span class="sent" style={delay(i)}>{s}</span>{/each}
     </p>
 
-    {#if parsed.bullets.length}
+    {#if parsed.bullets.length || pendingRows}
       <ul class="rows">
         {#each parsed.bullets as b, i (i)}
           {@const k = b.kind ? KIND_LINK[b.kind] : null}
           {@const chip = chipPlan.byBullet.get(i)}
-          <li class="k-{b.kind ?? 'none'}" style={delay(sentences.length + i)}>
+          <li class="k-{b.kind ?? 'none'}" style={writing ? undefined : delay(sentences.length + i)}>
             {#if k}
               <Pressable class="brow" feedback="highlight" to={k.to} params={k.params} label="{b.text}. {k.label}">
                 <span class="bico"><Icon name={k.icon} size={15} /></span>
@@ -369,6 +391,12 @@
             {#if chip}
               <ProposalChips actions={[chip]} bind:status={chipStatus} runner={homeRunner} onran={ran} class="bchip" />
             {/if}
+          </li>
+        {/each}
+        {#each Array.from({ length: pendingRows }) as _, i (i)}
+          <li class="skrow" aria-hidden="true">
+            <span class="skico"></span>
+            <span class="skline" style="width: {[82, 64, 72][(parsed.bullets.length + i) % 3]}%"></span>
           </li>
         {/each}
       </ul>
@@ -486,6 +514,30 @@
     flex: none;
     color: var(--label-3);
   }
+  /* streaming: placeholder fact rows (same 44pt geometry as .brow) so the card never shows a blank band */
+  .skrow {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+    padding: 6px calc(var(--card-pad) * 0.5);
+  }
+  .skico,
+  .skline {
+    background: linear-gradient(90deg, var(--skeleton) 0%, var(--skeleton-hi, var(--fill)) 50%, var(--skeleton) 100%);
+    background-size: 200% 100%;
+    animation: shim 1.4s linear infinite;
+  }
+  .skico {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+  }
+  .skline {
+    height: 12px;
+    border-radius: 6px;
+  }
   /* a bullet's action sits under its text, aligned with it (icon 26 + gap 10) */
   .rows :global(.bchip) {
     margin: 0 0 6px calc(var(--card-pad) * 0.5 + 36px);
@@ -553,14 +605,18 @@
   :global([data-motion='reduce']) .sent,
   :global([data-motion='reduce']) .quiet,
   :global([data-motion='reduce']) .rows li,
-  :global([data-motion='reduce']) .shimmer span {
+  :global([data-motion='reduce']) .shimmer span,
+  :global([data-motion='reduce']) .skico,
+  :global([data-motion='reduce']) .skline {
     animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
     .sent,
     .quiet,
     .rows li,
-    .shimmer span {
+    .shimmer span,
+    .skico,
+    .skline {
       animation: none;
     }
   }

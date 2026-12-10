@@ -100,7 +100,7 @@ class Session {
     }
     if (settings.current.security?.lock && settings.current.security.credentialId) {
       // awaited so the overlay is up before the first page paints
-      await import('$pages/core/settings/lock.svelte')
+      await import('$pages/core/settings/lock.svelte.js')
         .then((m) => m.armLock())
         .catch(() => {
           /* lock module failed to load: leave the app usable */

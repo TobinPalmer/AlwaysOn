@@ -36,11 +36,13 @@
 //    on the Computers screen rather than the last computer.
 //
 // Query hooks (screenshots / links): ?computers=1 (overview), ?drawer=1 (sidebar open),
-// ?computer=<id> (enter that one), ?addcomputer=1 (Add Computer sheet), ?pair=<url>&code=<code>
-// (pair a computer), and with ?mock=1 also ?offline=mac (simulate the MacBook being offline).
+// ?computer=<id> (enter that one), ?addcomputer=1 (Add Computer sheet), ?manage=<id> (that
+// computer's Manage sheet), ?pair=<url>&code=<code> (pair a computer), and with ?mock=1 also
+// ?offline=mac (simulate the MacBook being offline).
 
 import type { Info } from '$lib/types/core';
 import type { TailscaleStatus } from '$lib/types/extras';
+import { untrack } from 'svelte';
 import { api, ApiError, setTarget, type ApiTarget } from './api';
 import { hub } from './live.svelte.js';
 import { session, deviceName } from './session.svelte.js';
@@ -86,6 +88,8 @@ export interface Summary {
   gpu: { name: string | null; usage: number | null; temp_c: number | null; power_w?: number | null } | null;
   battery: { percent: number; state: string; plugged: boolean; time_to_empty_s?: number | null; time_to_full_s?: number | null } | null;
   miner: { state: string; message?: string | null; power_w?: number | null; coins: { id: string; symbol: string; device: string; state: string; hashrate_text: string | null }[]; net_daily_usd?: number | null } | null;
+  /** Preferred Wake-on-LAN MAC (= `wake.macs[0].mac`); null when unknown. Newer agents only. */
+  mac?: string | null;
   wake: { macs: { mac: string; kind: string; name?: string }[]; lan_ip: string | null };
   caps: { miner: boolean; battery: boolean; gpu: boolean; wol: boolean };
   ts: number;
@@ -110,6 +114,33 @@ export interface ComputerStatus {
   summary?: Summary;
   checkedAt: number;
   ms?: number;
+}
+
+/** `POST /find-pc` reply. */
+export interface FindResult {
+  ok: boolean;
+  spoke: boolean;
+  notified: boolean;
+  flashed: boolean;
+  restore: { volume: number; muted: boolean } | null;
+}
+
+/** `POST /vpn/tailscale/ping` reply (`path` is `relay` per docs; older agents say `derp`). */
+export interface PingResult {
+  id: string;
+  ip: string;
+  latency_ms: number | null;
+  path: 'direct' | 'relay' | 'derp' | 'timeout' | (string & {});
+  relay: string | null;
+  endpoint: string | null;
+}
+
+function hostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
 }
 
 export interface Candidate {
@@ -181,6 +212,8 @@ class Computers {
   adding = $state<{ url?: string; code?: string } | null>(null);
   /** The overview was opened from inside the app (shows a Done button back to the active computer). */
   overviewReturn = $state(false);
+  /** Id of the computer whose Manage sheet is open (sidebar ⓘ, a card's context menu, ?manage=). */
+  managing = $state<string | null>(null);
 
   #mock = false;
   #watchers = 0;
@@ -240,6 +273,8 @@ class Computers {
     const pairUrl = q.get('pair');
     if (pairUrl) this.adding = { url: normalizeUrl(pairUrl) ?? pairUrl, code: q.get('code') ?? undefined };
     else if (q.get('addcomputer') === '1') this.adding = {};
+    const manage = byId(q.get('manage'));
+    if (manage) this.managing = manage.id;
 
     const remember = () => {
       if (document.visibilityState !== 'hidden' || !this.activeId) return;
@@ -470,7 +505,9 @@ class Computers {
   watch(): () => void {
     this.#watchers++;
     if (this.#watchers === 1) {
-      this.refreshAll();
+      // untracked: callers run this inside an $effect, which must not re-run (stop + restart the
+      // poll) every time a refresh writes `status`
+      untrack(() => this.refreshAll());
       this.#timer = setInterval(() => {
         if (document.visibilityState === 'visible') this.refreshAll();
       }, POLL_MS);
@@ -563,7 +600,46 @@ class Computers {
     const relay = c && this.wakeRelay(c);
     if (!c || !relay) throw new Error('No computer can wake it right now');
     for (const mac of c.macs ?? []) await api.post('/network/wol', { mac }, { target: this.target(relay), retries: 0 });
+    // poll it a little faster for the next minute so the card flips to Online as soon as it answers
+    for (const t of [8, 16, 30, 45, 60]) setTimeout(() => void this.refresh(id), t * 1000);
     return relay.name;
+  }
+
+  // ───────────── remote actions (any paired computer, not just the one on screen) ─────────────
+
+  /** `POST /find-pc` on `id`: unmute, speak, toast and flash its windows so you can find it. */
+  async find(id: string, message?: string): Promise<FindResult> {
+    const c = this.list.find((x) => x.id === id);
+    if (!c) throw new Error('Unknown computer');
+    return api.post<FindResult>('/find-pc', { message, volume: 1, flash: true }, { target: this.target(c), retries: 0, timeoutMs: 20_000 });
+  }
+
+  /** `POST /power/{lock|sleep}` on `id` (immediate). Sleeping marks it offline right away. */
+  async power(id: string, action: 'lock' | 'sleep'): Promise<void> {
+    const c = this.list.find((x) => x.id === id);
+    if (!c) throw new Error('Unknown computer');
+    await api.post('/power/' + action, {}, { target: this.target(c), retries: 0, timeoutMs: 8000 });
+    if (action === 'sleep' && id !== this.activeId) {
+      const prev = this.status[id];
+      this.status[id] = { state: 'offline', summary: prev?.summary, checkedAt: Date.now() };
+      this.#update(id, { lastSeen: Date.now() });
+    }
+  }
+
+  /** Another reachable computer that can `tailscale ping` `c` (the one on screen first). */
+  pingRelay(c: Computer): Computer | undefined {
+    const ok = (x: Computer) => x.id !== c.id && !!x.url && /\.ts\.net$/i.test(hostname(c.url)) && this.status[x.id]?.state !== 'offline' && this.status[x.id]?.state !== 'unpaired';
+    const active = this.active;
+    return active && ok(active) ? active : this.list.find(ok);
+  }
+
+  /** `POST /vpn/tailscale/ping {id: <its tailnet name>}` from `pingRelay(c)`: direct or relayed, and how fast. */
+  async ping(id: string): Promise<PingResult & { via: string }> {
+    const c = this.list.find((x) => x.id === id);
+    const relay = c && this.pingRelay(c);
+    if (!c || !relay) throw new Error('No other computer can test the connection right now');
+    const r = await api.post<PingResult>('/vpn/tailscale/ping', { id: hostname(c.url).split('.')[0] }, { target: this.target(relay), retries: 0, timeoutMs: 20_000 });
+    return { ...r, via: relay.name };
   }
 
   // ───────────── add / pair ─────────────

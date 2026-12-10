@@ -24,7 +24,7 @@
   import { settings, ACCENTS, type Appearance, type Density, type MotionPref, type Accent, type Settings } from '$lib/core/settings.svelte.js';
   import { caps, session } from '$lib/core/session.svelte.js';
   import { hub } from '$lib/core/live.svelte.js';
-  import { hapticsSupported, haptic } from '$lib/core/haptics';
+  import { hapticsSupported, haptic, isIOS } from '$lib/core/haptics';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import { TABS } from '$lib/router/routes';
@@ -188,7 +188,7 @@
     </div>
   </ListGroup>
 
-  <ListGroup header="Layout & Feel" footer={hapticsSupported ? 'Vibration feedback on supported phones. iPhone doesn’t allow web apps to vibrate.' : undefined}>
+  <ListGroup header="Layout & Feel" footer={hapticsSupported ? (isIOS ? 'Haptics use iPhone’s system switch feedback.' : 'Vibration feedback on supported devices.') : undefined}>
     <ListRow title="Density">
       {#snippet accessory()}
         <Segmented
@@ -206,16 +206,17 @@
     <div class="preview" data-d={s.density} aria-label={`Preview of the ${s.density} layout`} role="img">
       {#each ['comfortable', 'compact'] as d (d)}
         <div class="pv {d}" class:on={s.density === d} aria-hidden="true">
-          <div class="ptiles">
-            <span class="ptile"><Icon name="cpu" size={16} /><b>34%</b><small>CPU</small></span>
-            <span class="ptile"><Icon name="gpu" size={16} /><b>61°</b><small>GPU</small></span>
-            <span class="ptile"><Icon name="memory" size={16} /><b>48%</b><small>Memory</small></span>
-          </div>
           <span class="prow">
-            <span class="pchip"><Icon name="wifi" size={14} stroke={2.2} /></span>
-            <span class="ptitle">Wi‑Fi</span>
-            <span class="pval">Home</span>
-            <Icon name="chevron-right" size={13} stroke={2.4} />
+            <span class="pchip" style="--c:var(--accent)"><Icon name="cpu" size={14} stroke={2.2} /></span>
+            <span class="pmain"><span class="ptitle">Processor</span><span class="pval">34%</span></span>
+          </span>
+          <span class="prow">
+            <span class="pchip" style="--c:var(--good)"><Icon name="gpu" size={14} stroke={2.2} /></span>
+            <span class="pmain"><span class="ptitle">Graphics</span><span class="pval">61°</span></span>
+          </span>
+          <span class="prow">
+            <span class="pchip" style="--c:var(--cool)"><Icon name="wifi" size={14} stroke={2.2} /></span>
+            <span class="pmain"><span class="ptitle">Wi‑Fi</span><span class="pval">Home</span></span>
           </span>
         </div>
       {/each}
@@ -267,8 +268,8 @@
   </ListGroup>
 
   <ListGroup header="About" footer="AlwaysOn keeps your PC one tap away. Nothing leaves your network unless you use the Assistant.">
-    <ListRow title="App Version" value={version} mono />
-    <ListRow title="Agent Version" value={session.info?.version ?? '–'} mono to="settings/agent" chevron />
+    <ListRow title="App Version" value={version} />
+    <ListRow title="Agent Version" value={session.info?.version ?? '–'} to="settings/agent" chevron />
   </ListGroup>
 
   <ListGroup>
@@ -505,11 +506,12 @@
     color: oklch(0.25 0.04 70);
   }
 
-  /* ── density preview: two static mock-ups (real comfortable / compact metrics) crossfading with a
-     slight scale — opacity + transform only, nothing re-lays out ── */
+  /* ── density preview: a borderless mini row list drawn at the real comfortable / compact row
+     heights (no card-in-card). The two versions crossfade with a slight scale — opacity + transform
+     only, nothing re-lays out ── */
   .preview {
     display: grid;
-    padding: var(--sp-1) var(--sp-4) var(--sp-4) 0;
+    padding: 2px var(--sp-4) var(--sp-2) 0;
     margin-left: var(--sp-4);
     border-bottom: 0.5px solid var(--separator);
   }
@@ -518,10 +520,9 @@
     align-self: start;
     display: flex;
     flex-direction: column;
-    gap: var(--pv-gap);
     opacity: 0;
     transform: scale(0.97);
-    transform-origin: 50% 0;
+    transform-origin: 0 0;
     transition:
       opacity var(--dur-ui) var(--ease-out),
       transform var(--dur-spring) var(--spring-snappy);
@@ -531,65 +532,40 @@
     transform: none;
   }
   .pv.comfortable {
-    --pv-gap: 12px;
-    --pv-pad: 16px;
-    --pv-tile: 76px;
     --pv-row: 48px;
+    --pv-chip: 28px;
+    --pv-gap: 12px;
   }
   .pv.compact {
-    --pv-gap: 8px;
-    --pv-pad: 12px;
-    --pv-tile: 64px;
-    --pv-row: 44px;
-  }
-  .ptiles {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--pv-gap);
-  }
-  .ptile {
-    height: var(--pv-tile);
-    border-radius: 14px;
-    background: var(--fill);
-    padding: 0 var(--pv-pad);
-    display: grid;
-    grid-template-columns: auto 1fr;
-    grid-template-rows: 1fr 1fr;
-    column-gap: 6px;
-    align-items: center;
-    color: var(--accent);
-  }
-  .ptile :global(svg) {
-    grid-row: 1 / 3;
-  }
-  .ptile b {
-    align-self: end;
-    font-size: var(--fs-subhead);
-    color: var(--label);
-    font-variant-numeric: tabular-nums;
-  }
-  .ptile small {
-    align-self: start;
-    font-size: var(--fs-caption2, 11px);
-    color: var(--label-3);
+    --pv-row: 38px;
+    --pv-chip: 24px;
+    --pv-gap: 10px;
   }
   .prow {
     height: var(--pv-row);
-    border-radius: 12px;
-    background: var(--fill);
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 0 var(--pv-pad) 0 10px;
-    color: var(--label-4);
+    gap: var(--pv-gap);
+  }
+  .pmain {
+    flex: 1;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .prow + .prow .pmain {
+    border-top: 0.5px solid var(--separator);
   }
   .pchip {
-    width: 26px;
-    height: 26px;
+    width: var(--pv-chip);
+    height: var(--pv-chip);
+    flex: none;
     border-radius: 7px;
     display: grid;
     place-items: center;
-    background: var(--cool);
+    background: var(--c);
     color: #fff;
   }
   .ptitle {
@@ -600,6 +576,7 @@
   .pval {
     font-size: var(--fs-subhead);
     color: var(--label-3);
+    font-variant-numeric: tabular-nums;
   }
 
   .inlineerr {

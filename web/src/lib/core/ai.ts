@@ -160,6 +160,9 @@ export interface ProposedAction {
   title: string;
   args?: Record<string, unknown>;
   dangerous?: boolean;
+  /** how a `dangerous` chip is styled: 'confirm' = still hold-to-confirm but accent-tinted (e.g. a
+   *  scheduled update install — consequential, not destructive); 'destructive' (default) = red */
+  tone?: 'confirm' | 'destructive';
   reason?: string;
   proposal_id?: string;
 }

@@ -14,6 +14,10 @@
   `actions`: put round icon <Button round variant="plain" icon=… label=…>s or <AIButton>s here — the
   nav bar gives them one toolbar look (plain accent glyph, 44pt). Custom elements: class="nav-action".
   The nav bar is sticky: once the large title scrolls away it turns into a solid compact bar.
+  `computerChip` (default true): on tab roots, when 2+ computers are paired, the nav bar shows the
+  current computer (sidebar glyph + name; opens the computer drawer). It is left out automatically
+  when the page draws its own top bar — i.e. it passes a `leading` snippet, or an empty `title` with
+  `large={false}` (Assistant) — and never shows on pushed pages. `computerChip={false}` hides it.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
@@ -49,7 +53,8 @@
     commandPull?: boolean;
     /** no horizontal padding on the body (full-bleed content) */
     bleed?: boolean;
-    /** tab roots with 2+ computers show the current computer's chip (opens the sidebar); false hides it */
+    /** tab roots with 2+ computers show the current computer's chip (opens the sidebar); false hides it.
+     *  Never shown when the page brings its own top bar (`leading` snippet, or empty title + large={false}). */
     computerChip?: boolean;
     class?: string;
     children: Snippet;
@@ -77,7 +82,9 @@
 
   const layer = getLayer();
   const showBack = $derived(back ?? !!layer?.prevTitle);
-  const showChip = $derived(computerChip && computers.multiple && !!layer?.entry.route.tab && !layer?.prevTitle && !showBack);
+  // pages that draw their own top bar (a `leading` snippet, or no title at all) keep it to themselves
+  const ownBar = $derived(!!leading || (!large && !title));
+  const showChip = $derived(computerChip && !ownBar && computers.multiple && !!layer?.entry.route.tab && !layer?.prevTitle && !showBack);
   const backLabel = $derived(layer?.prevTitle ?? 'Back');
 
   let scroller = $state<HTMLDivElement>();

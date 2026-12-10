@@ -206,7 +206,8 @@
         {#if detail}
           <span class="sub detail">
             {#if subIcon}<Icon name={subIcon} size={12} stroke={2.2} />{/if}
-            <span>{detail}</span>
+            <!-- wraps between " · " segments (never mid-IP) instead of truncating on narrow screens -->
+            <span class="dwrap">{#each detail.split(' · ') as part, i (i)}{#if i}<span class="dsep"> · </span>{/if}<span class="nw">{part}</span>{/each}</span>
           </span>
         {/if}
       </span>
@@ -384,6 +385,17 @@
   }
   .sub.detail {
     color: var(--label-3);
+    align-items: flex-start;
+  }
+  .sub.detail > :global(svg) {
+    margin-top: 0.2em;
+  }
+  .sub > span.dwrap {
+    white-space: normal;
+    overflow: visible;
+  }
+  .nw {
+    white-space: nowrap;
   }
   .sub > span {
     overflow: hidden;

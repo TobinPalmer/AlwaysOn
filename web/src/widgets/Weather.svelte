@@ -1,6 +1,6 @@
 <!--
   Weather: place, big temperature, condition and today's high/low (topic `weather`).
-  small  — the square: temperature, glyph, condition, H/L.
+  small  — the square, top-anchored under the title: temperature, glyph, condition, H/L.
   medium — the same on one row, plus an hourly strip for the next six hours (rain chance when ≥ 30 %).
 -->
 <script lang="ts">
@@ -86,7 +86,6 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-top: auto;
   }
   .deg {
     font-size: 40px;

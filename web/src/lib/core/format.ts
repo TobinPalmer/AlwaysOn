@@ -87,7 +87,9 @@ const dayIndex = (ms: number) => {
  * reads "yesterday" — never "24 hr ago" next to "yesterday". Days are counted in calendar days.
  * Future times mirror it ("in 2 hr", "tomorrow", "in 3 days").
  */
-export function ago(ms: number | null | undefined, now = Date.now()): string {
+export function ago(ms: number | null | undefined, opts: number | { compact?: boolean; now?: number } = Date.now()): string {
+  const now = typeof opts === 'number' ? opts : (opts.now ?? Date.now());
+  if (typeof opts === 'object' && opts.compact) return agoShort(ms, now);
   if (!ms) return '–';
   const diff = (ms - now) / 1000;
   const a = Math.abs(diff);
@@ -100,6 +102,26 @@ export function ago(ms: number | null | undefined, now = Date.now()): string {
   const d = new Date(ms);
   const sameYear = d.getFullYear() === new Date(now).getFullYear();
   return d.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/**
+ * Compact relative time that pairs with `duration()` ("2h 24m"): "just now" / "18m ago" / "2h ago" /
+ * "3d ago" / "5w ago" / "4mo ago" / "2y ago"; future: "in 18m", "in 2h". Plain elapsed units (no
+ * calendar-day logic), so it fits narrow rows and chips. Same as `ago(ms, { compact: true })`.
+ */
+export function agoShort(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) return '–';
+  const diff = (ms - now) / 1000;
+  const a = Math.abs(diff);
+  if (a < 45) return diff < 0 ? 'just now' : 'now';
+  const v =
+    a < 3600 ? `${Math.max(1, Math.min(59, Math.round(a / 60)))}m`
+    : a < 86400 ? `${Math.max(1, Math.min(23, Math.round(a / 3600)))}h`
+    : a < 14 * 86400 ? `${Math.round(a / 86400)}d`
+    : a < 60 * 86400 ? `${Math.round(a / (7 * 86400))}w`
+    : a < 365 * 86400 ? `${Math.max(2, Math.round(a / (30.44 * 86400)))}mo`
+    : `${Math.max(1, Math.round(a / (365.25 * 86400)))}y`;
+  return diff < 0 ? `${v} ago` : `in ${v}`;
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });

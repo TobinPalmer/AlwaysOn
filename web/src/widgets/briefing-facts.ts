@@ -48,6 +48,8 @@ export interface BriefFacts {
     hot: boolean;
     /** GPU load ≥ 95 % (normal while mining, but worth a "why?") */
     gpu_maxed: boolean;
+    /** current performance mode (perf topic), when known — lets the briefing skip "Switch to Silent" when already silent */
+    perf_mode?: string | null;
   } | null;
   miner: {
     state: string;
@@ -91,8 +93,10 @@ export interface FactSources {
   alerts?: TimelineEntry[] | null;
   /** one-shot update install already scheduled (from the automations topic) */
   updatesScheduledMs?: number | null;
-  /** updates installed recently (timeline, packages source) */
+  /** installed updates recently (timeline, packages source) */
   installedRecent?: number | null;
+  /** current performance mode (perf topic) */
+  perfMode?: string | null;
   now?: number;
 }
 
@@ -121,6 +125,7 @@ export function buildFacts(src: FactSources): BriefFacts {
         mem_pct: r1(s.mem.percent),
         hot: (s.cpu.temp_c ?? 0) >= 90 || (g?.temp_c ?? 0) >= 85 || s.mem.percent >= 92,
         gpu_maxed: (g?.usage ?? 0) >= 95,
+        perf_mode: src.perfMode ?? null,
       }
     : null;
 
@@ -461,8 +466,39 @@ export interface BriefChip {
   args?: Record<string, unknown>;
   reason?: string;
   dangerous?: boolean;
+  /** ProposalChips tone: 'confirm' = hold-to-confirm with an accent tint (not destructive) */
+  tone?: 'confirm' | 'destructive';
   /** bullet kinds this chip belongs to, in preference order */
   kinds: BriefKind[];
+}
+
+const MINER_RUNNING = ['mining', 'starting', 'retrying', 'cooling'];
+
+/**
+ * True when what `action` would do is already the case according to the facts (or the facts can't
+ * vouch for it at all), so the chip must not be offered: never "Pause miner" while it's paused,
+ * never "Install updates" with nothing pending or an install already running/scheduled, never
+ * "Switch to Silent" in Silent mode. Applied to the on-device chips AND to AI-proposed actions.
+ */
+export function actionSatisfied(action: string, args: Record<string, unknown> | undefined, f: BriefFacts): boolean {
+  const m = f.miner;
+  const u = f.updates;
+  if (action.startsWith('miner.')) {
+    if (!m) return true;
+    const running = MINER_RUNNING.includes(m.state);
+    if (action === 'miner.pause' || action === 'miner.stop') return !running || m.state === 'stopping';
+    if (action === 'miner.start' || action === 'miner.resume') return running;
+    if (action === 'miner.restart') return !(m.state === 'failed' || m.state === 'retrying' || m.drop_pct != null);
+    return false;
+  }
+  if (action.startsWith('packages.') && /upgrade|update|install/.test(action)) {
+    return !u || u.total <= 0 || u.running || !!u.scheduled_ms;
+  }
+  if (action === 'perf.set_mode') {
+    const want = typeof args?.mode === 'string' ? args.mode : null;
+    return !!want && !!f.pc?.perf_mode && f.pc.perf_mode === want;
+  }
+  return false;
 }
 
 /**
@@ -481,18 +517,19 @@ export function chipsFor(f: BriefFacts, tonight: string): BriefChip[] {
       title: `Install ${plural(f.updates.total, 'update')} tonight`,
       reason: `Runs once at ${tonight} while you sleep. Some apps may restart; your PC stays on.`,
       dangerous: true,
+      tone: 'confirm',
       kinds: ['updates'],
     });
-  if (f.pc?.hot) out.push({ id: 'silent', action: 'perf.set_mode', args: { mode: 'silent' }, title: 'Switch to Silent mode', reason: 'Lower fan noise and heat; slightly lower performance.', kinds: ['system', 'alerts'] });
+  if (f.pc?.hot && f.pc.perf_mode !== 'silent') out.push({ id: 'silent', action: 'perf.set_mode', args: { mode: 'silent' }, title: 'Switch to Silent mode', reason: 'Lower fan noise and heat; slightly lower performance.', kinds: ['system', 'alerts'] });
   if (m) {
     if (ev && m.state === 'mining')
       out.push({ id: 'pause-miner', action: 'miner.pause', title: `Pause miner for ${ev.title}`, reason: `${ev.title} ${f.calendar?.current?.id === ev.id ? 'is on now' : `starts at ${clock(ev.start_ms)}`}`, kinds: ['calendar', 'miner'] });
     else if (m.state === 'paused' && m.hold_reason && /therm|hot|temp/i.test(m.hold_reason))
-      out.push({ id: 'miner-resume', action: 'miner.resume', title: 'Resume mining anyway', reason: `It paused because ${m.hold_reason.charAt(0).toLowerCase()}${m.hold_reason.slice(1)}. Resuming overrides the thermal guard.`, dangerous: true, kinds: ['miner', 'system'] });
+      out.push({ id: 'miner-resume', action: 'miner.resume', title: 'Resume mining anyway', reason: `It paused because ${m.hold_reason.charAt(0).toLowerCase()}${m.hold_reason.slice(1)}. Resuming overrides the thermal guard.`, dangerous: true, tone: 'confirm', kinds: ['miner', 'system'] });
     else if (m.state === 'failed' || m.state === 'retrying' || m.drop_pct != null)
       out.push({ id: 'miner-restart', action: 'miner.restart', title: 'Restart miner', reason: m.drop_pct != null ? `Hashrate is ${m.drop_pct}% below normal.` : 'The miner stopped unexpectedly.', kinds: ['miner'] });
   }
-  return out;
+  return out.filter((c) => !actionSatisfied(c.action, c.args, f));
 }
 
 /** Which bullet kind a server-proposed action belongs to (ask() onActions). */

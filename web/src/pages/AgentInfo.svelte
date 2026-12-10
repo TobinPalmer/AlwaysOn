@@ -122,6 +122,8 @@
   const distro = (d: string) => d.replace(/-(?=\d)/, ' ');
   const hw = $derived([shortCpu(st?.cpu.name), shortGpu(st?.gpus[0]?.name)].filter(Boolean).join(' · '));
   let showMissing = $state(false);
+  /** process details (PID, threads, bind address) live behind a collapsed "Advanced" disclosure */
+  let showAdvanced = $state(false);
 </script>
 
 <Page title="Your PC" large={false}>
@@ -138,8 +140,8 @@
     <ListRow title="Hostname" value={(st?.hostname ?? info?.hostname ?? '–').replace(/-/g, '\u2011')} onlongpress={() => copyValue('Hostname', st?.hostname ?? info?.hostname)} />
     <ListRow title="Software" value={osName} />
     {#if st?.os.build}<ListRow title="Build" value={st.os.build} />{/if}
-    {#if st}<ListRow title="Processor" subtitle={st.cpu.name} value={`${st.cpu.cores ?? '?'}C / ${st.cpu.threads}T`} />{/if}
-    {#if st?.gpus.length}<ListRow title="Graphics" subtitle={st.gpus.map((g) => g.name).join(', ')} value={st.gpus[0].vram ? bytes(st.gpus[0].vram, 0) : undefined} />{/if}
+    {#if st}<ListRow title="Processor" subtitle={st.cpu.name} value={`${st.cpu.cores != null ? `${st.cpu.cores} cores · ` : ''}${st.cpu.threads} threads`} />{/if}
+    {#if st?.gpus.length}<ListRow title="Graphics" subtitle={st.gpus.map((g) => g.name).join(', ')} value={st.gpus[0].vram ? `${bytes(st.gpus[0].vram, 0)} VRAM` : undefined} />{/if}
     {#if st}<ListRow title="Memory" value={bytes(st.memory.total, 0)} />{/if}
     <ListRow title="Uptime" value={sys.value ? duration(sys.value.uptime_s) : st?.boot_time_ms ? duration((now - st.boot_time_ms) / 1000) : '–'} />
     {#if info?.wsl?.enabled}<ListRow title="WSL" value={info.wsl.distro ? distro(info.wsl.distro) : 'Enabled'} />{/if}
@@ -151,7 +153,16 @@
     {#if agent && !restarting}
       <ListRow title="Memory" value={bytes(agent.memory_bytes)} />
       <ListRow title="CPU" value={`${agent.cpu_pct.toFixed(1)}%`} />
-      {#if agent.pid != null}<ListRow title="Process ID" value={String(agent.pid)} />{/if}
+      {#if agent.pid != null || agent.threads != null || agent.bind}
+        <ListRow title="Advanced" onclick={() => (showAdvanced = !showAdvanced)} chevron={false} haptic="select">
+          {#snippet accessory()}<span class="tw" class:open={showAdvanced} aria-hidden="true"><Icon name="chevron-right" size={14} stroke={2.4} /></span>{/snippet}
+        </ListRow>
+        {#if showAdvanced}
+          {#if agent.pid != null}<ListRow title="Process ID" value={String(agent.pid)} onlongpress={() => copyValue('Process ID', String(agent?.pid ?? ''))} />{/if}
+          {#if agent.threads != null}<ListRow title="Threads" value={String(agent.threads)} />{/if}
+          {#if agent.bind}<ListRow title="Listening On" value={agent.bind} />{/if}
+        {/if}
+      {/if}
     {/if}
     {#if agent?.reboot_pending}
       <ListRow icon="restart" iconTint="warn" title="PC Restart Pending" subtitle="An update will finish when the PC restarts." />

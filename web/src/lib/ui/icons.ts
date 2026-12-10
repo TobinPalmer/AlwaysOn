@@ -332,6 +332,9 @@ export const icons = {
   location: '<path d="M12 21.5s-7-6.2-7-12a7 7 0 0 1 14 0c0 5.8-7 12-7 12Z"/><circle cx="12" cy="9.5" r="2.5"/>',
   'bell-ring': BELL + '<path d="M2.75 8.5A9.5 9.5 0 0 1 5.5 3.25M21.25 8.5A9.5 9.5 0 0 0 18.5 3.25"/>',
   video: '<rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l5-3v9l-5-3Z"/>',
+  // square.and.pencil (new message / new chat)
+  compose:
+    '<path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13"/><path d="M17.7 3.8a1.9 1.9 0 0 1 2.7 2.7l-8.1 8.1-3.6.9.9-3.6Z"/>',
   // Tailscale mark: 3×3 dots, the "T" solid and the rest faint
   tailscale: [
     [5, 5, 0.35], [12, 5, 0.35], [19, 5, 0.35],

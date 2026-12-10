@@ -77,6 +77,7 @@
     !m ? 'neutral' : m.state === 'mining' ? 'good' : m.state === 'failed' ? 'bad' : ['cooling', 'retrying', 'starting', 'stopping'].includes(m.state) ? 'warn' : 'neutral',
   );
   const running = $derived(!!m && ['mining', 'starting', 'retrying', 'cooling'].includes(m.state));
+  const shares = new Intl.NumberFormat();
 
   async function toggle() {
     if (!m || busy) return;
@@ -101,7 +102,7 @@
       <Button
         size="sm"
         variant={running ? 'gray' : 'tinted'}
-        icon={running ? 'pause' : 'play'}
+        icon={running ? 'stop' : 'play'}
         loading={busy}
         disabled={running ? !m.can_stop : !m.can_start}
         haptic="medium"
@@ -129,7 +130,7 @@
     <div class="foot num">
       <span>GPU {temp(m.thermal_gpu?.temp_c ?? coin?.temp_c)}</span>
       <span>{m.power_w != null ? `${Math.round(m.power_w)} W` : '–'}</span>
-      <span>{coin?.accepted ?? 0} shares</span>
+      <span>{shares.format(coin?.accepted ?? 0)} {(coin?.accepted ?? 0) === 1 ? 'share' : 'shares'}</span>
       <span class="sp"></span>
       <span>{money(m.earnings.unpaid_usd)} unpaid</span>
     </div>

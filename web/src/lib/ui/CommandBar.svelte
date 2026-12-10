@@ -7,7 +7,13 @@
   • Ask: the reply streams in token by token (with a caret) from /ai/ask; Stop cancels. Follow-ups
     continue the same conversation in place; actions the assistant proposes arrive as confirmable
     chips (dangerous ones need a hold). Falls back to /ai/command if streaming is unavailable.
-  • Recents fill the field (editable) — the trailing arrow sends one straight away.
+  • Empty field (Spotlight-style): Recent — the last 3 pages / actions opened from here (topped
+    up with recently visited pages), then Recent Questions (fill the field, editable — the
+    trailing arrow sends one straight away), then Try Asking chips derived from live state: "Pause
+    the miner" only while it's mining, "Why is my fan loud?" only when fans/temps run high,
+    "Install updates" only with updates pending, over a generic fallback set.
+  • Screen readers: the answer card is aria-busy while streaming (no per-token chatter); the
+    finished answer is announced once from a separate visually-hidden live region.
   • Voice: Web Speech mic in the field (hidden where unsupported).
   • A real modal: Tab is trapped inside, the rest of the app is inert, focus returns to the invoker.
   • Deep links for testing/screenshots: `#/<page>?cmd=<query>` opens it (`cmd=1` → empty),
@@ -22,7 +28,14 @@
   import { portal } from '$lib/core/motion';
   import { md } from '$lib/core/md';
   import { highlight } from '$lib/core/fuzzy';
-  import { search, loadActions, cachedActions, groupTitle, hitKey, type Hit } from '$lib/core/search';
+  import { search, loadActions, cachedActions, groupTitle, hitKey, allowed, type Hit } from '$lib/core/search';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { findRoute } from '$lib/router/routes';
+  import type { SystemSample } from '$lib/types/system';
+  import type { MinerStatus } from '$lib/types/miner';
+  import type { PackagesTopic } from '$lib/types/packages';
+  import type { IconName } from './icons';
   import { settings } from '$lib/core/settings.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import type { ActionSpec } from '$lib/types/core';
@@ -32,7 +45,13 @@
   import ProposalChips from './ProposalChips.svelte';
 
   const RECENTS_KEY = 'ao.cmd-recents';
-  const SUGGESTIONS = ['Why is my fan loud?', "What's using my CPU?", 'Lock my PC', 'Pause the miner', 'Turn the volume down', 'Any updates pending?'];
+  const RECENT_ITEMS_KEY = 'ao.cmd-recent-items';
+  /** always-sensible asks, after the live-state ones */
+  const GENERIC = ["How's my PC doing?", "What's using my CPU?", 'Lock my PC', 'Turn the volume down'];
+
+  type RecentItem =
+    | { kind: 'page'; path: string; params?: Record<string, string>; title: string; icon: IconName }
+    | { kind: 'action'; id: string; title: string; dangerous?: boolean };
 
   type St = 'ok' | 'err' | 'run';
   type Item = { kind: 'ask' } | { kind: 'chat' } | Hit;
@@ -76,6 +95,9 @@
   let confirmAct = $state<ActionSpec | null>(null);
   let actError = $state<string | null>(null);
   let recents = $state<string[]>(loadRecents());
+  let recentItems = $state<RecentItem[]>(loadRecentItems());
+  /** final answer text for the visually-hidden live region (set once per finished turn) */
+  let announce = $state('');
   let sel = $state(0);
   let closing = $state(false);
   let listening = $state(false);
@@ -100,11 +122,66 @@
       /* private mode */
     }
   }
+  function loadRecentItems(): RecentItem[] {
+    try {
+      const v = JSON.parse(localStorage.getItem(RECENT_ITEMS_KEY) || '[]');
+      return Array.isArray(v) ? v.filter((r) => r && (r.kind === 'page' ? typeof r.path === 'string' : r.kind === 'action' && typeof r.id === 'string')) : [];
+    } catch {
+      return [];
+    }
+  }
+  const recentKey = (r: RecentItem) => (r.kind === 'page' ? `p:${r.path}?${new URLSearchParams(r.params ?? {})}` : `a:${r.id}`);
+  function rememberItem(r: RecentItem) {
+    const k = recentKey(r);
+    recentItems = [r, ...recentItems.filter((x) => recentKey(x) !== k)].slice(0, 3);
+    try {
+      localStorage.setItem(RECENT_ITEMS_KEY, JSON.stringify(recentItems));
+    } catch {
+      /* private mode */
+    }
+  }
+  /** last 3 pages/actions run from here, topped up with recently visited pages (router history) */
+  const recentRows = $derived.by((): RecentItem[] => {
+    const out: RecentItem[] = recentItems.filter((r) => r.kind === 'action' || (findRoute(r.path) && allowed(findRoute(r.path)?.cap)));
+    for (const path of settings.current.recents ?? []) {
+      if (out.length >= 3) break;
+      const r = findRoute(path);
+      if (!r || r.public || !allowed(r.cap) || out.some((x) => x.kind === 'page' && x.path === r.path && !x.params)) continue;
+      out.push({ kind: 'page', path: r.path, title: r.title, icon: r.icon });
+    }
+    return out.slice(0, 3);
+  });
 
   const isOpen = $derived(overlays.command.open);
   const last = $derived(turns[turns.length - 1]);
   const busy = $derived(last?.status === 'stream');
   const conversing = $derived(turns.length > 0);
+
+  // ---------------------------------------------------------------- live suggestions
+  // Topics are only read while the bar is open, so they subscribe lazily and drop on close.
+  const sysT = topic<SystemSample>('system');
+  const minerT = topic<MinerStatus>('miner');
+  const pkgT = topic<PackagesTopic>('packages');
+  const suggestions = $derived.by((): string[] => {
+    if (!isOpen) return GENERIC;
+    const live: string[] = [];
+    const sys = sysT.value;
+    if (sys) {
+      const g = sys.gpu?.[0];
+      const rpm = Math.max(0, ...(sys.fans ?? []).map((f) => f.rpm || 0));
+      const loud = rpm >= 3500 || (g?.fan_pct ?? 0) >= 60 || (sys.cpu?.temp_c ?? 0) >= 80 || (g?.temp_c ?? 0) >= 78;
+      if (loud) live.push('Why is my fan loud?');
+    }
+    if (!caps.known || caps.has('miner')) {
+      const st = minerT.value?.state;
+      if (st === 'mining') live.push('Pause the miner');
+      else if (st === 'paused') live.push('Resume the miner');
+    }
+    if (!caps.known || caps.has('packages')) {
+      if ((pkgT.value?.total_updates ?? 0) > 0) live.push('Install updates');
+    }
+    return [...live, ...GENERIC.filter((g) => !live.includes(g))];
+  });
 
   // every openCommand() call (fresh object, bumped seq) re-initialises the bar
   $effect(() => {
@@ -129,6 +206,7 @@
     actState = {};
     confirmAct = null;
     actError = null;
+    announce = '';
     sel = 0;
     seen.clear();
     tick().then(() => {
@@ -258,6 +336,7 @@
     stopListening();
     haptic('tick');
     remember(t);
+    announce = '';
     const history = turns
       .filter((x) => x.text)
       .slice(-4)
@@ -283,6 +362,7 @@
       }
       if (c.signal.aborted) return;
       turn.status = 'done';
+      announce = spoken(turn.text);
       haptic(turn.actions.length ? 'light' : 'success');
       follow();
     } catch (e) {
@@ -290,6 +370,7 @@
       if (turn.text) {
         turn.status = 'error';
         turn.error = (e as Error).message || 'The reply was cut off.';
+        announce = `${spoken(turn.text)} ${turn.error}`;
         return;
       }
       // streaming unavailable → one-shot /ai/command (runs safe actions, proposes the rest)
@@ -300,16 +381,25 @@
         turn.actions = [...r.ran.map((x) => ({ id: x.id, action: '', title: x.title ?? 'Done', proposal_id: x.id })), ...r.actions];
         for (const ran of r.ran) turn.chip[ran.id] = ran.ok ? 'ok' : 'err';
         turn.status = 'done';
+        announce = spoken(turn.text);
         haptic(r.actions.length ? 'light' : 'success');
       } catch (e2) {
         if (c.signal.aborted) return;
         turn.status = 'error';
         turn.error = (e2 as Error).message || 'The assistant is unavailable.';
+        announce = turn.error;
         haptic('error');
       }
     } finally {
       if (ctrl === c) ctrl = null;
     }
+  }
+
+  /** Plain text of a markdown answer, for the one-shot screen-reader announcement. */
+  function spoken(text: string): string {
+    const d = document.createElement('div');
+    d.innerHTML = md(text);
+    return (d.textContent ?? '').replace(/\s+/g, ' ').trim();
   }
 
   function stop() {
@@ -389,6 +479,7 @@
       await runAction(a.id, {}, { silent: true });
       actState[a.id] = 'ok';
       confirmAct = null;
+      rememberItem({ kind: 'action', id: a.id, title: a.title, dangerous: a.dangerous || undefined });
       haptic('success');
     } catch (e) {
       actState[a.id] = 'err';
@@ -411,10 +502,18 @@
   function activate(it: Item) {
     if (it.kind === 'ask') void submit();
     else if (it.kind === 'chat') openChat();
-    else if (it.kind === 'page') go(it.r.path);
-    else if (it.kind === 'jump') go(it.j.path, it.j.params);
+    else if (it.kind === 'page') openPage({ kind: 'page', path: it.r.path, title: it.r.title, icon: it.r.icon });
+    else if (it.kind === 'jump') openPage({ kind: 'page', path: it.j.path, params: it.j.params, title: it.j.title, icon: it.j.icon });
     else void runSpec(it.a);
   }
+
+  function openPage(r: Extract<RecentItem, { kind: 'page' }>) {
+    rememberItem(r);
+    go(r.path, r.params);
+  }
+  /** a recent action row runs the live spec when known (dangerous ones still need the hold) */
+  const specFor = (r: Extract<RecentItem, { kind: 'action' }>): ActionSpec =>
+    specs.find((s) => s.id === r.id) ?? ({ id: r.id, title: r.title, dangerous: r.dangerous ?? false } as ActionSpec);
 
   /** Recent query: fill the field so it can be edited (the field's arrow sends it). */
   function fillRecent(s: string) {
@@ -540,9 +639,11 @@
       </form>
       <button class="cancel" onclick={close}>Cancel</button>
 
+      <!-- the finished answer, announced once (the streaming card itself is not a live region) -->
+      <p class="sr" role="status" aria-live="polite" aria-atomic="true">{announce}</p>
       <div class="results" id="cmd-results" bind:this={scroller}>
         {#if conversing}
-          <section class="card material ai" use:riseOnce={'conv'} aria-live="polite">
+          <section class="card material ai" use:riseOnce={'conv'} aria-busy={busy}>
             {#each turns as t (t.id)}
               <article class="turn" aria-busy={t.status === 'stream'}>
                 <p class="you">{t.q}</p>
@@ -619,10 +720,46 @@
           </div>
           <p class="hint" aria-hidden="true">Return {items[sel]?.kind === 'ask' ? 'asks' : items[sel]?.kind === 'action' ? 'runs' : 'opens'} the highlighted row</p>
         {:else if !q.trim() && !conversing}
+          {#if recentRows.length}
+            <section class="sugg" use:riseOnce={'recent-items'}>
+              <h3 class="t-eyebrow">Recent</h3>
+              <div class="card material list">
+                {#each recentRows as r (recentKey(r))}
+                  {#if r.kind === 'page'}
+                    <button class="row" onclick={() => openPage(r)}>
+                      <span class="ric"><Icon name={r.icon} size={17} stroke={2} /></span>
+                      <span class="rt">{r.title}</span>
+                      <span class="rk">{r.params ? 'Go' : 'Page'}</span>
+                    </button>
+                  {:else}
+                    {@const a = specFor(r)}
+                    {@const st = actState[a.id]}
+                    <button class="row" onclick={() => runSpec(a)}>
+                      <span class="ric" class:bad={a.dangerous}>
+                        {#if st === 'run'}<Spinner size={15} />{:else if st === 'ok'}<Icon name="check" size={17} stroke={2.4} />{:else}<Icon
+                            name={a.dangerous ? 'warning' : 'bolt'}
+                            size={17}
+                            stroke={2}
+                          />{/if}
+                      </span>
+                      <span class="rt">{a.title}</span>
+                      <span class="rk">{st === 'ok' ? 'Done' : st === 'err' ? 'Failed' : 'Action'}</span>
+                    </button>
+                    {#if confirmAct?.id === a.id}
+                      {@const c = confirmAct}
+                      <div class="row-confirm">
+                        <HoldButton label="Hold to {c.title}" icon="warning" busy={actState[c.id] === 'run'} onconfirm={() => runSpec(c, true)} />
+                      </div>
+                    {/if}
+                  {/if}
+                {/each}
+              </div>
+            </section>
+          {/if}
           {#if recents.length}
             <section class="sugg" use:riseOnce={'recents'}>
               <header class="sh">
-                <h3 class="t-eyebrow">Recent</h3>
+                <h3 class="t-eyebrow">Recent Questions</h3>
                 <button class="sh-btn" onclick={clearRecents}>Clear</button>
               </header>
               <div class="card material recents">
@@ -643,7 +780,7 @@
           <section class="sugg" use:riseOnce={'try'}>
             <h3 class="t-eyebrow">Try asking</h3>
             <div class="chips">
-              {#each SUGGESTIONS.filter((s) => !recents.includes(s)).slice(0, recents.length ? 3 : 5) as s (s)}
+              {#each suggestions.filter((s) => !recents.includes(s)).slice(0, recents.length || recentRows.length ? 4 : 5) as s (s)}
                 <button class="chip ghost" onclick={() => submit(s)}><Icon name="sparkle" size={13} stroke={2} />{s}</button>
               {/each}
             </div>

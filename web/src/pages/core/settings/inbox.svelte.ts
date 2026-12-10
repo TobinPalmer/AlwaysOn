@@ -34,6 +34,8 @@ class Inbox {
   unread = $state(0);
   /** any error among the unread */
   urgent = $state(false);
+  /** newest unread alert that isn't about package updates (those have their own row), or null */
+  top = $state.raw<TimelineEntry | null>(null);
   #loading: Promise<void> | null = null;
   #last = 0;
   #watchers = 0;
@@ -48,6 +50,7 @@ class Inbox {
         const fresh = es.filter((e) => e.ts > this.seen && needsAttention(e.level));
         this.unread = Math.min(99, fresh.length);
         this.urgent = fresh.some((e) => e.level === 'error');
+        this.top = fresh.filter((e) => e.source !== 'packages').sort((a, b) => b.ts - a.ts)[0] ?? null;
         this.#last = Date.now();
       })
       .catch(() => {})
@@ -61,6 +64,7 @@ class Inbox {
     this.seen = ts;
     this.unread = 0;
     this.urgent = false;
+    this.top = null;
     try {
       localStorage.setItem(KEY, String(ts));
     } catch {
@@ -78,6 +82,7 @@ class Inbox {
         if (!d || !needsAttention(d.level) || d.ts <= this.seen) return;
         this.unread = Math.min(99, this.unread + 1);
         if (d.level === 'error') this.urgent = true;
+        if (d.source !== 'packages' && (!this.top || d.ts >= this.top.ts)) this.top = d;
       });
     }
     let done = false;

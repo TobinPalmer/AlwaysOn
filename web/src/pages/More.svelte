@@ -3,7 +3,8 @@
   • PC card on top (core/more/PcCard): live status (connection, OS, uptime, CPU/temp/memory or a
     pending power schedule → Your PC) plus quick Lock / Sleep / Restart (Sleep & Restart hold to confirm).
   • Alerts row = the single "needs attention" number (unread alerts + security updates, the same
-    count as the More tab badge) with a plain-words breakdown; Settings right beneath.
+    count as the More tab badge); its subtitle is the newest unread alert (security updates are
+    already counted on the Updates row, so they aren't repeated); Settings right beneath.
   • Pinned (long-press any row → Pin) and Recent (visits tracked by the router) up top.
   • Each page gets its own coloured tile and a live trailing value (Updates badge, Battery %,
     Miner earnings, Camera state…) streamed from topics while this page is on screen.
@@ -166,12 +167,12 @@
     }
     const pkg = read(pkgT, 'packages');
     if (pkg) {
-      // security updates are part of the "needs attention" total; the row names them, the subtitle
-      // carries the full count (no second, conflicting red badge)
+      // security updates are part of the "needs attention" total; the trailing value names them, the
+      // subtitle carries the plain total (no repeated security count, no second red badge)
       const sec = securityUpdates(pkg);
       const n = pkg.total_updates;
       v.packages = n
-        ? { text: sec ? `${sec} security` : `${n}`, tone: sec ? 'bad' : undefined, sub: `${n} update${n === 1 ? '' : 's'} ready${sec ? ` · ${sec} security` : ''}` }
+        ? { text: sec ? `${sec} security` : `${n}`, tone: sec ? 'bad' : undefined, sub: `${n} update${n === 1 ? '' : 's'} ready` }
         : { text: pkg.checking ? 'Checking…' : 'Up to Date' };
     }
     const wx = read(wxT, 'weather');
@@ -198,6 +199,15 @@
   const info = $derived(session.info);
   const need = $derived(attention(read(pkgT, 'packages')));
   const needTo = $derived(!need.alerts && need.security ? 'packages' : 'inbox');
+  /** Alerts subtitle: the newest unread non-update alert (the Updates row already counts security
+   *  updates), else the unread count, else a plain note that security updates are waiting. */
+  const alertSub = $derived.by(() => {
+    const top = inbox.top;
+    if (top && need.alerts) return need.alerts > 1 ? `${top.title} · ${need.alerts - 1} more` : top.title;
+    if (need.alerts) return `${need.alerts} unread alert${need.alerts === 1 ? '' : 's'}`;
+    if (need.security) return 'Security updates are ready to install';
+    return 'Nothing needs your attention';
+  });
 
   // ------------------------------------------------------------------ search
   const results = $derived(q ? search(q, specs, { pages: 8, jumps: 3, actions: 5 }) : null);
@@ -307,7 +317,7 @@
       <PcCard {live} />
     </ListGroup>
     <ListGroup>
-      <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={need.summary || 'Nothing needs your attention'} to={needTo}>
+      <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={alertSub} to={needTo}>
         {#snippet accessory()}
           {#if need.total}<Badge tone="bad" count={need.total} />{/if}
         {/snippet}

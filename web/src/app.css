@@ -137,7 +137,7 @@
   --material-solid: oklch(0.22 calc(var(--tint) * 1.5) var(--hue) / 0.96);
   --material-thick: oklch(0.2 calc(var(--tint) * 1.5) var(--hue) / 0.84);
   /* systemChromeMaterial (nav bars): opaque enough that scrolled content never reads through */
-  --material-chrome: oklch(0.19 calc(var(--tint) * 1.5) var(--hue) / 0.84);
+  --material-chrome: oklch(0.19 calc(var(--tint) * 1.5) var(--hue) / 0.9);
   --scrim: oklch(0.05 0.005 var(--hue) / 0.55);
   --shadow-card: inset 0 0.5px 0 oklch(1 0 0 / 0.05);
   --shadow-pop: 0 0 0 0.5px oklch(1 0 0 / 0.08), 0 12px 40px oklch(0 0 0 / 0.5), 0 2px 8px oklch(0 0 0 / 0.3);
@@ -159,6 +159,8 @@
   --sys-gpu: oklch(0.78 0.12 190);
   --sys-npu: oklch(0.74 0.15 330);
   --sys-disk: oklch(0.72 0.13 290);
+  /* disk write: orange, its own hue next to violet read */
+  --sys-diskw: oklch(0.76 0.15 52);
 }
 
 [data-theme='dark'][data-black] {
@@ -190,7 +192,7 @@
   --material: oklch(0.985 0.003 var(--hue) / 0.72);
   --material-solid: oklch(0.985 0.003 var(--hue) / 0.96);
   --material-thick: oklch(0.975 0.003 var(--hue) / 0.86);
-  --material-chrome: oklch(0.975 0.003 var(--hue) / 0.84);
+  --material-chrome: oklch(0.975 0.003 var(--hue) / 0.92);
   --scrim: oklch(0.2 0.01 var(--hue) / 0.3);
   --shadow-card: 0 0.5px 0 oklch(0.3 0.01 var(--hue) / 0.04), 0 1px 3px oklch(0.3 0.01 var(--hue) / 0.04), 0 6px 20px oklch(0.3 0.01 var(--hue) / 0.04);
   --shadow-pop: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 12px 40px oklch(0.3 0.01 var(--hue) / 0.18), 0 2px 8px oklch(0.3 0.01 var(--hue) / 0.08);
@@ -212,6 +214,7 @@
   --sys-gpu: oklch(0.6 0.11 195);
   --sys-npu: oklch(0.58 0.17 335);
   --sys-disk: oklch(0.55 0.15 290);
+  --sys-diskw: oklch(0.64 0.17 48);
 }
 
 :root {
@@ -221,6 +224,12 @@
   --accent-softer: oklch(var(--a-l) var(--a-c) var(--a-h) / 0.1);
   --on-accent: oklch(0.99 0.004 var(--a-h));
   --focus: var(--accent);
+  /* sticky-bar blur. Chromium drops (renders crisp) backdrop blurs above ~20px on short bars, so only
+     WebKit on iOS (where it renders properly) gets the thicker 30px radius. */
+  --chrome-blur: blur(20px) saturate(180%);
+}
+@supports (-webkit-touch-callout: none) {
+  :root { --chrome-blur: blur(30px) saturate(180%); }
 }
 [data-theme='dark'] { --on-accent: oklch(0.17 0.02 var(--a-h)); }
 [data-theme='dark'][data-accent='graphite'] { --accent: oklch(0.86 0.01 260); --on-accent: oklch(0.18 0.01 260); }
@@ -398,6 +407,19 @@ canvas,
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+/* Keyboard focus ring for bare text fields. Many fields set `outline: none` on their <input> (a ring
+   on every tap looks wrong on a phone), which also hid focus from keyboard users. Text fields match
+   :focus-visible on every focus, so this only applies where a fine pointer exists (desktop, iPad
+   with a trackpad/keyboard) and the phone look is unchanged. The specificity (0,3,1) is just enough
+   to beat a component's `input { outline: none }` / `.field input:focus { … }`.
+   Opt out on fields that draw their own focus (e.g. a ring on the pill around the input):
+     <input data-focus-ring="own" …>   and style   .field:has(input:focus-visible) { … } */
+@media (any-pointer: fine) {
+  :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden']), textarea, select):not([data-focus-ring='own']):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+}
 
 ::selection {
   background: var(--accent-soft);
@@ -455,17 +477,17 @@ canvas,
   }
 }
 
-/* Chrome material for sticky bars (scroll-edge nav): blur + saturate over an ~84% opaque fill (both
-   themes). Keep the radius ≤ ~20px: Chromium silently drops backdrop blurs ≥ ~24px on short bars
-   (the content then shows through crisp), which is exactly the "barely blurred" look. */
+/* Chrome material for sticky bars (scroll-edge nav, sheet headers): blur + saturate over a thick
+   fill (--material-chrome). The fill alone keeps scrolled text illegible even where the blur is
+   weak or unsupported; the blur only adds the colour bleed. */
 .chrome-material {
   background: var(--material-solid);
 }
 @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
   .chrome-material {
     background: var(--material-chrome);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: var(--chrome-blur);
+    backdrop-filter: var(--chrome-blur);
   }
 }
 

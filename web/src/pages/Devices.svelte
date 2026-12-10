@@ -1,8 +1,8 @@
 <!--
   Paired devices: who can reach this PC.
   - "Pair New Device…" opens the invite sheet (QR + one-time code) — no trip to the PC.
-  - Active (used in the last 30 days) / Inactive groups; the icon tile is filled accent when the device
-    was active in the last 24 h, soft accent when active this month, grey only when stale.
+  - Active (used in the last 30 days) / Inactive groups; every active device gets the same filled
+    accent icon tile, inactive ones are grey (the Inactive group's footer says why).
   - Swipe a row left → Revoke → hold-to-confirm sheet → removed with a 5 s Undo window (the DELETE is
     only sent when the window closes, or immediately if you leave the page).
   - Tap a row for details (this session, network, address, place, paired date), to rename it, and an
@@ -37,7 +37,6 @@
     whereLine,
     network,
     isStale,
-    isRecent,
     lastActive,
     NETWORK_ICON,
     NETWORK_LABEL,
@@ -124,9 +123,9 @@
   const inactive = $derived(devices?.filter((d) => isStale(d, now)) ?? []);
   const staleDays = $derived(security?.stale_days ?? STALE_DAYS);
 
-  function tint(d: PairedDevice): 'accent' | 'soft' | 'neutral' {
-    if (isRecent(d, now)) return 'accent';
-    return isStale(d, now) ? 'neutral' : 'soft';
+  /** one treatment for every active device; grey only in the Inactive group (explained in its footer) */
+  function tint(d: PairedDevice): 'accent' | 'neutral' {
+    return isStale(d, now) ? 'neutral' : 'accent';
   }
   function subtitle(d: PairedDevice) {
     return `${shortKind(d)} · ${lastActive(d, now)}`;
@@ -283,7 +282,7 @@
         </ListGroup>
       {/if}
       {#if inactive.length}
-        <ListGroup header="Inactive" footer="Not used in {staleDays} days. Revoke any you don’t recognise.">
+        <ListGroup header="Inactive" footer="Greyed out because they haven’t connected in {staleDays} days. Revoke any you don’t recognise.">
           {#each inactive as d (d.id)}{@render row(d)}{/each}
         </ListGroup>
       {/if}

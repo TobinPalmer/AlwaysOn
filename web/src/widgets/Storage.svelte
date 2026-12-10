@@ -102,7 +102,6 @@
 
 <style>
   .list {
-    margin-top: auto;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -210,7 +209,6 @@
     gap: 3px;
   }
   .empty {
-    margin-top: auto;
     display: flex;
     align-items: center;
     gap: 6px;

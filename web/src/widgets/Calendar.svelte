@@ -1,6 +1,7 @@
 <!--
   Up Next: the next timed event with a live countdown (topic `calendar`).
-  small  — relative time ("in 12 min", "Tomorrow"), title, start time, and a "+2 more" line.
+  small  — top-anchored: relative time while it's close ("in 12 min", "in 3 h"), or — more than 6 h out —
+           the absolute start ("Tomorrow" eyebrow over "9:00 AM"); then title, a sub line, and "+2 more".
   medium — while an event runs: "Now · 18 min left" with a progress bar; plus the following event.
 -->
 <script lang="ts">
@@ -60,12 +61,22 @@
   const dayWord = (ms: number) => {
     const d = new Date(ms);
     // later today: "in 2 h" reads faster than repeating the clock time
-    if (d.toDateString() === new Date(now).toDateString()) return `in ${Math.round((ms - now) / 3600e3)} h`;
+    if (d.toDateString() === new Date(now).toDateString()) return ms - now > 6 * 3600e3 ? 'Later today' : `in ${Math.round((ms - now) / 3600e3)} h`;
     if (d.toDateString() === new Date(now + 86_400_000).toDateString()) return 'Tomorrow';
     return d.toLocaleDateString([], { weekday: 'long' });
   };
   /** small sub line: start time, or "until 9:15 AM" while it runs */
   const smallSub = $derived(!next ? '' : running ? `until ${timeOfDay(next.end_ms)}` : timeOfDay(next.start_ms));
+  /** more than 6 h away, a countdown ("in 8 h") is noise — show when it actually starts */
+  const far = $derived(!!next && !running && next.start_ms - now > 6 * 3600e3);
+  const farDay = (ms: number) => {
+    const d = new Date(ms);
+    if (d.toDateString() === new Date(now).toDateString()) return 'Today';
+    if (d.toDateString() === new Date(now + 86_400_000).toDateString()) return 'Tomorrow';
+    return d.toLocaleDateString([], { weekday: 'long' });
+  };
+  /** far: the hero already carries the start time, so the sub line gives the place or the end */
+  const farSub = $derived(!next ? '' : next.location || `until ${timeOfDay(next.end_ms)}`);
   const soon = $derived(!!next && next.start_ms - now < 15 * 60e3);
 </script>
 
@@ -73,9 +84,14 @@
   {#if c}
     {#if next}
       {#if small}
-        <span class="when num" class:soon>{when}</span>
+        {#if far}
+          <span class="day">{farDay(next.start_ms)}</span>
+          <span class="when num">{timeOfDay(next.start_ms)}</span>
+        {:else}
+          <span class="when num" class:soon>{when}</span>
+        {/if}
         <span class="title" class:one={!!later}>{next.title}</span>
-        <span class="sub num">{smallSub}</span>
+        <span class="sub num">{far ? farSub : smallSub}</span>
         {#if later}<span class="more num">+{later} more</span>{/if}
       {:else}
         <div class="ev" style:--ev={next.color ?? 'var(--bad)'}>
@@ -114,8 +130,13 @@
 </Card>
 
 <style>
+  .day {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--bad);
+    line-height: 1.25;
+  }
   .when {
-    margin-top: auto;
     font-size: var(--fs-title2);
     font-weight: var(--w-bold);
     letter-spacing: -0.024em;

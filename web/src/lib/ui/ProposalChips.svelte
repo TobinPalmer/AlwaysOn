@@ -1,6 +1,7 @@
 <!--
   Confirmable chips for actions the AI proposed (ask() onActions, command(), chat).
-  Safe ones run on tap; dangerous ones reveal a hold-to-confirm button first. Runs through
+  Safe ones run on tap; dangerous ones reveal a hold-to-confirm button first (red, or accent when
+  the action has tone: 'confirm' — consequential but not destructive). Runs through
   runProposed(), i.e. POST /ai/actions/confirm when the action has a proposal_id.
 
     <ProposalChips actions={proposed} />
@@ -28,12 +29,16 @@
   let { actions, status = $bindable({}), onran, onerror, runner, class: cls = '' }: Props = $props();
 
   let confirming = $state<ProposedAction | null>(null);
+  /** red only for actions that destroy data / interrupt the user; 'confirm' keeps the hold but uses accent */
+  const destructive = (a: ProposedAction) => (a.tone ? a.tone === 'destructive' : !!a.dangerous);
+  /** needs hold-to-confirm */
+  const held = (a: ProposedAction) => !!a.dangerous || !!a.tone;
   let error = $state<string | null>(null);
 
   async function run(a: ProposedAction, confirmed = false) {
-    if (a.dangerous && !confirmed) {
+    if (held(a) && !confirmed) {
       confirming = confirming?.id === a.id ? null : a;
-      haptic(confirming ? 'warning' : 'tick');
+      haptic(confirming ? (destructive(a) ? 'warning' : 'select') : 'tick');
       return;
     }
     status[a.id] = 'run';
@@ -61,7 +66,7 @@
         {@const st = status[a.id]}
         <button
           class="chip"
-          class:danger={a.dangerous}
+          class:danger={destructive(a)}
           class:ok={st === 'ok'}
           class:sel={confirming?.id === a.id}
           disabled={st === 'run' || st === 'ok'}
@@ -73,7 +78,7 @@
               name="refresh"
               size={15}
               stroke={2.2}
-            />{:else if a.dangerous}<Icon name="warning" size={15} stroke={2.2} />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
+            />{:else if destructive(a)}<Icon name="warning" size={15} stroke={2.2} />{:else}<Icon name="bolt" size={15} stroke={2.2} />{/if}
           <span>{a.title}</span>
         </button>
       {/each}
@@ -82,7 +87,11 @@
       {@const c = confirming}
       <div class="confirm">
         {#if c.reason}<p class="why">{c.reason}</p>{/if}
-        <HoldButton label="Hold to {c.title}" icon="warning" busy={status[c.id] === 'run'} onconfirm={() => run(c, true)} />
+        <HoldButton
+          label="Hold to {c.title}"
+          icon={destructive(c) ? 'warning' : 'bolt'}
+          tone={destructive(c) ? 'bad' : 'accent'}
+          busy={status[c.id] === 'run'} onconfirm={() => run(c, true)} />
       </div>
     {/if}
     {#if error}<p class="err"><Icon name="warning" size={15} stroke={2.2} />{error}</p>{/if}

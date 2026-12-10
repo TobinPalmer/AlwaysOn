@@ -274,10 +274,13 @@
   :global(.tabitem[data-pressed]) .ic {
     transform: scale(0.88);
   }
+  /* Badges sit on the glyph's top-right corner (pushed up and out so only the corner is covered),
+     ringed in the bar's own fill so they read as cut out of the glyph. */
   .badge {
     position: absolute;
-    top: -3px;
-    left: calc(50% + 5px);
+    top: -2px;
+    left: calc(100% - 6px);
+    translate: 0 -40%;
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
@@ -289,17 +292,18 @@
     line-height: 18px;
     text-align: center;
     font-variant-numeric: tabular-nums;
-    box-shadow: 0 0 0 2px var(--bg);
+    box-shadow: 0 0 0 2px var(--material-solid);
     animation: badge-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
   }
   .dot {
     position: absolute;
-    top: 0;
-    left: calc(50% + 7px);
+    top: -2px;
+    left: calc(100% - 5px);
+    translate: 0 -30%;
     width: 10px;
     height: 10px;
     border-radius: 50%;
-    box-shadow: 0 0 0 2px var(--bg);
+    box-shadow: 0 0 0 2px var(--material-solid);
     animation: badge-in var(--dur-spring-bouncy) var(--spring-bouncy) both;
   }
   .dot.bad {
@@ -311,7 +315,7 @@
   .dot.info {
     width: 8px;
     height: 8px;
-    top: 1px;
+    top: -1px;
     background: var(--accent);
   }
   @keyframes badge-in {

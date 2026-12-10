@@ -45,7 +45,7 @@ export const TILES: TileDef[] = [
   { id: 'screen', title: 'Screen', icon: 'screen', w: 1, h: 1, cap: 'screen', blurb: 'View your screen live' },
   { id: 'fans', title: 'Fans', icon: 'fan', w: 2, h: 2, cap: 'fans', blurb: 'Live RPM and a cooling boost' },
   { id: 'camera', title: 'Camera', icon: 'camera', w: 2, h: 2, cap: 'camera', blurb: 'Snapshot from the webcam' },
-  { id: 'dnd', title: 'Do Not Disturb', icon: 'bell-off', w: 2, h: 1, cap: 'dnd', blurb: 'Silence Windows notifications' },
+  { id: 'dnd', title: 'Focus', icon: 'moon', w: 2, h: 1, cap: 'dnd', blurb: 'Do Not Disturb · silence notifications' },
   { id: 'night', title: 'Night Light', icon: 'sunset', w: 2, h: 1, cap: 'night_light', blurb: 'Warmer colours on the display' },
 ];
 

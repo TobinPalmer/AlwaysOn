@@ -2,6 +2,8 @@
 // a control behaves, looks and reads (icon, tint, caption) the same everywhere.
 //   ctl.setAwake(true, 60) · ctl.toggleMic() · ctl.setMode('silent') · ctl.runPower('sleep', 900) …
 //   qcItem('awake') → { name, state: 'On' | '45 min left', icon, on, tint, run } for a circle control.
+// Lit means ACTIVE, app-wide: Microphone / Sound are lit while live ('On'), unlit when muted ('Muted').
+// (The toggles still call /audio/mic-mute and /audio/mute — tapping a lit circle mutes it.)
 // Everything is optimistic (flip now, roll back + error haptic + toast when the PC says no). Haptics
 // fire only from these user-initiated calls — never from state changes.
 import { topic } from '$lib/core/live.svelte.js';
@@ -306,13 +308,16 @@ export function qcItem(id: QcId, now = Date.now()): QcItem {
     }
     case 'mic': {
       const a = c.audio.value;
-      const st = a?.mic_muted == null ? 'Unavailable' : c.micMuted ? 'Muted' : 'On';
-      return { ...base, name: 'Microphone', state: st, icon: c.micMuted ? 'mic-off' : 'mic', on: c.micMuted, tint: 'bad', disabled: a?.mic_muted == null, label: `Mute microphone, ${st}` };
+      const ok = a?.mic_muted != null;
+      const live = ok && !c.micMuted;
+      const st = !ok ? 'Unavailable' : live ? 'On' : 'Muted';
+      return { ...base, name: 'Microphone', state: st, icon: live || !ok ? 'mic' : 'mic-off', on: live, tint: 'accent', disabled: !ok, label: `Microphone, ${st}` };
     }
     case 'sound': {
       const a = c.audio.value;
-      const st = c.muted ? 'Muted' : a ? `${Math.round(a.volume * 100)}%` : '—';
-      return { ...base, name: 'Sound', state: st, icon: c.muted ? 'volume-mute' : 'volume', on: c.muted, tint: 'bad', disabled: !a, label: `Mute sound, ${c.muted ? 'muted' : `on, ${st}`}` };
+      const live = !!a && !c.muted;
+      const st = !a ? 'Unavailable' : live ? `On · ${Math.round(a.volume * 100)}%` : 'Muted';
+      return { ...base, name: 'Sound', state: st, icon: a && c.muted ? 'volume-mute' : 'volume', on: live, tint: 'accent', disabled: !a, label: `Sound, ${!a ? 'unavailable' : live ? `on, ${Math.round(a.volume * 100)} percent` : 'muted'}` };
     }
     case 'vpn': {
       const v = c.vpn.value;

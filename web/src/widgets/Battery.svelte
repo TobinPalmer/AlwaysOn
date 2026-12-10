@@ -84,7 +84,7 @@
         </div>
       {/if}
     {:else}
-      <span class="sub" style="margin-top:auto">No battery — desktop power</span>
+      <span class="sub">No battery — desktop power</span>
     {/if}
   {:else}
     <Skeleton lines={small ? 2 : 3} />
@@ -93,7 +93,6 @@
 
 <style>
   .big {
-    margin-top: auto;
     display: flex;
     align-items: center;
     justify-content: space-between;

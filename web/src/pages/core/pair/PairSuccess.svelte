@@ -2,12 +2,15 @@
   The pairing success moment. The pairing glyph flies from where it sat on the form to the centre
   (FLIP), its halo bursts once while the chip fills green and the check draws itself, the PC's
   identity rises in, then the whole screen dissolves into Home (whose widgets stagger in on first
-  mount). Reduced motion: a still frame and a plain fade.
+  mount). Reduced motion: a still frame and a plain fade. The moment owns the whole screen: the
+  glyph + copy sit at the optical centre, and the bottom edge carries either "Opening Home…" or, when
+  held (design review / reached while already paired), an explicit action button.
     <PairSuccess from={glyphRect} device="iPhone" info={session.info} ondone={() => session.boot()} />
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte.js';
   import type { Info } from '$lib/types/core';
@@ -21,8 +24,10 @@
     /** keep the frame on screen (screenshots / design review) */
     hold?: boolean;
     ondone?: () => void;
+    /** bottom button shown instead of "Opening Home…" (only while `hold`) */
+    action?: { label: string; onclick: () => void } | null;
   }
-  let { from = null, device, info, via = null, hold = false, ondone }: Props = $props();
+  let { from = null, device, info, via = null, hold = false, ondone, action = null }: Props = $props();
 
   let glyph = $state<HTMLElement>();
   let morph = $state(false);
@@ -65,8 +70,8 @@
       <span class="burst"></span>
       <span class="chip">
         <span class="fill"></span>
-        <span class="laptop"><Icon name="laptop" size={34} /></span>
-        <svg class="check" viewBox="0 0 24 24" width="40" height="40">
+        <span class="laptop"><Icon name="laptop" size={44} /></span>
+        <svg class="check" viewBox="0 0 24 24" width="54" height="54">
           <path d="M5.5 12.75 10 17.25 18.75 7.5" pathLength="1" />
         </svg>
       </span>
@@ -84,7 +89,13 @@
       <span class="live"><i></i>Connected</span>
     </div>
   </div>
-  <p class="foot rise" style="--d: 3">Opening Home…</p>
+  <div class="foot rise" style="--d: 3">
+    {#if hold && action}
+      <Button size="lg" full onclick={action.onclick}>{action.label}</Button>
+    {:else}
+      <p>Opening Home…</p>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -121,22 +132,24 @@
     gap: var(--sp-3);
     width: 100%;
     max-width: 380px;
+    /* optical centre: a touch above the geometric middle */
+    padding-bottom: 6vh;
     text-align: center;
   }
 
   .glyph {
     position: relative;
-    width: 96px;
-    height: 96px;
+    width: 132px;
+    height: 132px;
     display: grid;
     place-items: center;
     margin-bottom: var(--sp-5);
   }
   .chip {
     position: relative;
-    width: 84px;
-    height: 84px;
-    border-radius: 24px;
+    width: 116px;
+    height: 116px;
+    border-radius: 32px;
     display: grid;
     place-items: center;
     overflow: hidden;
@@ -148,7 +161,7 @@
       transform 520ms var(--spring-bouncy);
   }
   .morph .chip {
-    border-radius: 42px; /* squircle → circle as it becomes the check */
+    border-radius: 58px; /* squircle → circle as it becomes the check */
     transform: scale(1.1);
   }
   .fill {
@@ -279,6 +292,13 @@
     box-shadow: 0 0 0 3px var(--good-bg);
   }
   .foot {
+    width: 100%;
+    max-width: 380px;
+    min-height: 50px;
+    display: grid;
+    place-items: center;
+  }
+  .foot p {
     margin: 0;
     font-size: var(--fs-footnote);
     color: var(--label-3);

@@ -6,7 +6,8 @@
     [brightness][volume][lock ][sleep  ]
     [    1x2   ][ 1x2  ][displ][screen ]
     [fans 2x2          ][camera 2x2    ]
-    [do not disturb    ][night light   ]
+    [focus (DND)       ][night light   ]
+  then a contextual AI row ("Why is the fan loud?" / "Why is it running hot?" / "Ask about performance"),
   then Restart / Shut Down. Everything that cuts off remote access (Sleep, Display Off, Restart,
   Shut Down) goes through PowerSheet: plain-words consequences, Now/Later scheduling, hold to confirm.
   Toggles are optimistic (flip now, revert + error haptic + toast on failure); sliders coalesce. The
@@ -53,6 +54,9 @@
   import { nav } from '$lib/router/router.svelte.js';
   import { longpress } from '$lib/core/motion';
   import { num, timeOfDay } from '$lib/core/format';
+  import { level } from '$lib/ui/levels';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { fanSnapshot, fanContext, perfContext } from './core/control/explain';
   import type { DisplayState, MediaState, ViewerState } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
@@ -174,6 +178,18 @@
     e.preventDefault();
     void moveTile(id, d);
   }
+
+  // SpringBoard-style jiggle: every tile gets its own stable phase, direction and a ±15% duration,
+  // seeded from its id (same recipe as Home), so no two tiles wobble in lockstep.
+  function rnd(s: string, salt: number) {
+    let h = 2166136261 ^ salt;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return ((h >>> 0) % 10000) / 10000;
+  }
+  const jiggle = (id: string) => {
+    const dur = 0.34 * (0.85 + rnd(id, 7) * 0.3);
+    return `--jd: ${dur.toFixed(3)}s; --d: ${(-rnd(id, 13) * dur).toFixed(3)}s; --dir: ${rnd(id, 29) > 0.5 ? 1 : -1}`;
+  };
 
   // drag to reorder (same model as Home: hit the middle 70% of a neighbour → move before it)
   let grid = $state<HTMLDivElement>();
@@ -307,6 +323,38 @@
   // the title already says the mode, so the subtitle is just the live value
   const perfSub = $derived(!mode ? (has('perf') ? 'Unavailable' : 'Not supported') : maxRpm != null ? `${num(maxRpm)} rpm` : MODES[mode].blurb);
 
+  // ------------------------------------------------------------------ AI: one contextual question about performance
+  // Picks the question the user is most likely asking right now: hot → "Why is it running hot?",
+  // loud fans → "Why is the fan loud?", otherwise a generic "Ask about performance". Opens the same
+  // streamed Explain sheet (with live telemetry as context) as the Fans / Performance modules.
+  const FAN_LOUD_RPM = 3000;
+  const aiOk = $derived(!caps.known || caps.has('ai'));
+  const aiAsk = $derived.by(() => {
+    const s = system.value;
+    if (!s) return null;
+    const cpuT = s.cpu.temp_c ?? null;
+    const gpuT = s.gpu?.[0]?.temp_c ?? null;
+    const hotCpu = level('cpu_temp', cpuT);
+    const hotGpu = level('gpu_temp', gpuT);
+    const hot = hotCpu === 'warn' || hotCpu === 'bad' || hotGpu === 'warn' || hotGpu === 'bad';
+    const loudFan = fans.length ? fans.reduce((a, b) => (b.rpm > a.rpm ? b : a)) : null;
+    if (hot) {
+      const parts = [cpuT != null ? `CPU ${Math.round(cpuT)}°` : '', gpuT != null ? `GPU ${Math.round(gpuT)}°` : ''].filter(Boolean);
+      return { q: 'Why is it running hot?', sub: parts.join(' · '), kind: 'fans' as const, tint: 'warn' as const };
+    }
+    if (loudFan && loudFan.rpm >= FAN_LOUD_RPM && !boost.active) {
+      return { q: 'Why is the fan loud?', sub: `${loudFan.name.replace(/\s*fan$/i, '')} fan ${num(loudFan.rpm)} rpm${mode ? ` · ${MODES[mode].label} mode` : ''}`, kind: 'fans' as const, tint: 'cool' as const };
+    }
+    const sub = [mode ? `${MODES[mode].label} mode` : '', `CPU ${Math.round(s.cpu.usage)}%`, cpuT != null ? `${Math.round(cpuT)}°` : ''].filter(Boolean).join(' · ');
+    return { q: 'Ask about performance', sub, kind: 'perf' as const, tint: 'accent' as const };
+  });
+  function askAi() {
+    const a = aiAsk;
+    if (!a) return;
+    const snap = fanSnapshot(system.value, perf.value, boost.active, miner.value);
+    overlays.openExplain(a.kind === 'fans' ? fanContext(snap) : perfContext(snap), a.kind === 'perf' ? 'How is my PC performing right now, and should I change anything?' : a.q);
+  }
+
   // ------------------------------------------------------------------ modules (long-press → full controls in a sheet)
   const MODULE_OF: Partial<Record<TileId, ModuleKind>> = { fans: 'fans', perf: 'perf', volume: 'audio', brightness: 'display' };
   let moduleKind = $state<ModuleKind>('fans');
@@ -429,6 +477,8 @@
   const setDnd = (on: boolean, minutes?: number) => ctl.setDnd(on, minutes);
   const setNight = (on: boolean) => ctl.setNight(on);
   const dndSub = $derived(qcItem('dnd', now).state);
+  /** the wide tile reads "Focus" (like iOS); the subtitle names the mode while it's on */
+  const focusSub = $derived(!dnd ? 'Unavailable' : dnd.enabled ? (dnd.until_ms ? `Until ${timeOfDay(dnd.until_ms)}` : 'Do Not Disturb') : 'Off');
   const nightSub = $derived(qcItem('night', now).state);
 
   // ------------------------------------------------------------------ stale (offline cache) dimming
@@ -539,7 +589,7 @@
           style={drag?.id === id ? `transform: translate3d(${drag.x}px, ${drag.y}px, 0) scale(1.03)` : ''}
           animate:flip={{ duration: drag?.id === id ? 0 : flipMs, easing: (x) => 1 - Math.pow(1 - x, 3) }}
         >
-          <div class="inner" class:small={t.w === 1} style="--d: {(i % 4) * -0.11}s; --dir: {i % 2 ? -1 : 1}">
+          <div class="inner" class:small={t.w === 1} style={jiggle(id)}>
             {#if MODULE_OF[id]}
               {@const k = MODULE_OF[id]!}
               <div
@@ -577,8 +627,10 @@
             <button class="minus" aria-label="Remove {t.title}" onclick={() => hide(id)} transition:scale={{ duration: 220, start: 0.4 }}>
               <Icon name="minus" size={14} stroke={3} />
             </button>
+            <!-- small tiles: the whole tile is the drag handle; the grip stays for keyboard / VoiceOver only -->
             <button
               class="grip"
+              class:kbd={t.w === 1}
               data-handle={id}
               aria-label="Reorder {t.title}, position {i + 1} of {shown.length}"
               aria-describedby="cc-reorder-hint"
@@ -609,6 +661,16 @@
         <div class="reset"><Button variant="plain" size="sm" onclick={resetLayout}>Reset to Default</Button></div>
       </div>
     {:else}
+      {#if aiOk && aiAsk}
+        <Pressable class="ask" label="{aiAsk.q}. Ask AI, {aiAsk.sub}" haptic="light" onclick={askAi}>
+          <span class="ask-ic" aria-hidden="true"><Icon name="sparkle" size={17} stroke={2} /></span>
+          <span class="ask-tx">
+            <b>{aiAsk.q}</b>
+            {#if aiAsk.sub}<span class="num">{aiAsk.sub}</span>{/if}
+          </span>
+          <span class="ask-go" aria-hidden="true">Ask<Icon name="chevron-right" size={13} stroke={2.6} /></span>
+        </Pressable>
+      {/if}
       <h2 class="sec">Power</h2>
       <div class="power">
         <Tile icon="restart" title="Restart" subtitle={sched?.action === 'restart' ? `At ${timeOfDay(sched.at_ms)}` : 'Now or later'} tint="warn" toggle={false} haptic="medium" disabled={!canOp('restart') || !!busyOp} onclick={() => openSheet('restart')} />
@@ -636,7 +698,7 @@
     <div class="block np">
       <Pressable class="np-hit" label="Now Playing" to="media" feedback="none"><span class="sr-only">Now Playing</span></Pressable>
       <div class="np-top">
-        <span class="np-art">{#if art}<img src={art} alt="" />{:else}<Icon name="music" size={16} />{/if}</span>
+        <span class="np-art">{#if art}<img src={art} alt="" />{:else}<Icon name="music" size={24} />{/if}</span>
         <span class="np-app">{m?.active ? m.app : 'Now Playing'}</span>
       </div>
       <div class="np-meta">
@@ -728,7 +790,7 @@
   {:else if id === 'camera'}
     <CameraTile disabled={!has('camera')} auto={params.snap === '1'} />
   {:else if id === 'dnd'}
-    <Tile icon={dnd?.enabled ? 'bell-off' : 'bell'} title="Do Not Disturb" subtitle={dndSub} on={!!dnd?.enabled} tint="cool" disabled={!dnd} onclick={() => setDnd(!dnd?.enabled)} />
+    <Tile icon="moon" title="Focus" subtitle={focusSub} label="Focus, Do Not Disturb, {dndSub}" on={!!dnd?.enabled} tint="cool" disabled={!dnd} onclick={() => setDnd(!dnd?.enabled)} />
   {:else if id === 'night'}
     <Tile icon="sunset" title="Night Light" subtitle={nightSub} on={!!night?.enabled} tint="warn" disabled={!night} onclick={() => setNight(!night?.enabled)} />
   {/if}
@@ -829,7 +891,7 @@
 
   /* jiggle */
   .editing .inner {
-    animation: jiggle 0.36s ease-in-out infinite alternate;
+    animation: jiggle var(--jd, 0.34s) ease-in-out infinite alternate;
     animation-delay: var(--d);
   }
   .editing .inner.small {
@@ -913,6 +975,15 @@
     content: '';
     position: absolute;
     inset: -9px;
+  }
+  /* small tiles: no visible grip (the tile itself drags); it appears only on keyboard focus */
+  .grip.kbd {
+    clip-path: inset(50%);
+    opacity: 0;
+  }
+  .grip.kbd:focus-visible {
+    clip-path: none;
+    opacity: 1;
   }
   .minus:focus-visible,
   .grip:focus-visible,
@@ -1064,6 +1135,14 @@
     background: var(--accent);
     color: var(--on-accent);
   }
+  .cb.on.good {
+    background: var(--good);
+    color: oklch(0.2 0.03 150);
+  }
+  .cb.on.cool {
+    background: var(--cool);
+    color: oklch(0.2 0.03 230);
+  }
   .cap {
     display: flex;
     flex-direction: column;
@@ -1091,10 +1170,11 @@
     opacity: 0.45;
   }
 
-  /* now playing */
+  /* now playing: artwork top-left (sized to the module), title + artist, transport — spread to fill */
   .np {
     display: flex;
     flex-direction: column;
+    justify-content: space-between;
     padding: 12px;
     overflow: hidden;
   }
@@ -1106,20 +1186,22 @@
   }
   .np-top {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
+    min-height: 0;
     pointer-events: none;
   }
   .np-art {
-    width: 38px;
-    height: 38px;
-    border-radius: 9px;
+    width: clamp(44px, calc(var(--cell) * 0.72), 76px);
+    aspect-ratio: 1;
+    border-radius: 12px;
     overflow: hidden;
     background: var(--fill);
     color: var(--label-3);
     display: grid;
     place-items: center;
     flex-shrink: 0;
+    box-shadow: 0 2px 8px oklch(0 0 0 / 0.18);
   }
   .np-art img {
     width: 100%;
@@ -1127,6 +1209,7 @@
     object-fit: cover;
   }
   .np-app {
+    margin-top: 2px;
     font-size: var(--fs-caption1);
     color: var(--label-3);
     font-weight: var(--w-semibold);
@@ -1137,7 +1220,6 @@
   .np-meta {
     display: flex;
     flex-direction: column;
-    margin-top: auto;
     min-width: 0;
     pointer-events: none;
   }
@@ -1158,7 +1240,7 @@
   .np-ctl {
     display: flex;
     justify-content: space-between;
-    margin: 4px -6px -6px;
+    margin: 0 -6px -6px;
   }
   .np-ctl :global(.np-b) {
     flex: 1;
@@ -1247,6 +1329,60 @@
   }
   .sched {
     margin-bottom: var(--gap);
+  }
+
+  /* AI: one contextual question, a compact row under the grid */
+  .cc :global(.ask) {
+    display: flex !important;
+    align-items: center;
+    gap: 12px;
+    min-height: 56px;
+    margin-top: var(--gap);
+    padding: 8px 14px 8px 10px;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    color: var(--label);
+  }
+  .ask-ic {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    flex: none;
+    color: var(--accent);
+    background: var(--accent-softer, color-mix(in oklch, var(--accent) 14%, transparent));
+  }
+  .ask-tx {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    line-height: 1.25;
+  }
+  .ask-tx b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ask-tx span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ask-go {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
   }
 
   .sec {

@@ -108,6 +108,61 @@
           (gpuDuty != null && gpuT != null ? ` GPU at ${Math.round(gpuT)} degrees runs its fan at ${Math.round(gpuDuty)} percent.` : ''),
   );
 
+  // axis ticks, placed as % of the svg box (viewBox has a 6-unit margin on every side)
+  const VX = (t: number) => ((6 + x(t)) / (W + 12)) * 100;
+  const VY = (p: number) => ((6 + y(p)) / (H + 12)) * 100;
+  const X_TICKS = [20, 40, 60, 80, 100];
+  const Y_TICKS = [100, 50, 0];
+
+  // scrub: drag (or arrow-key) across the chart → a guide line, pins on both curves and a bubble
+  // reading "72°C · CPU 65% · GPU 58%". Ticks a haptic every 5 °C.
+  let scrub = $state<number | null>(null);
+  let plotEl = $state<HTMLDivElement>();
+  let scrubPid = -1;
+  const scrubCpu = $derived(scrub == null ? null : dutyAt(curves?.cpu.points, scrub));
+  const scrubGpu = $derived(scrub == null ? null : dutyAt(curves?.gpu.points, scrub));
+  const scrubText = $derived(scrub == null ? '' : `${scrub}°C · CPU ${Math.round(scrubCpu ?? 0)}% · GPU ${Math.round(scrubGpu ?? 0)}%`);
+  function setScrub(t: number) {
+    const v = Math.round(Math.min(100, Math.max(20, t)));
+    if (scrub != null && Math.floor(v / 5) !== Math.floor(scrub / 5)) haptic('tick');
+    scrub = v;
+  }
+  function scrubAt(e: PointerEvent) {
+    const r = plotEl?.getBoundingClientRect();
+    if (!r?.width) return;
+    const fx = ((e.clientX - r.left) / r.width) * (W + 12) - 6;
+    setScrub(20 + (fx / W) * 80);
+  }
+  function scrubDown(e: PointerEvent) {
+    if (e.button > 0) return;
+    scrubPid = e.pointerId;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    haptic('select');
+    scrubAt(e);
+  }
+  function scrubMove(e: PointerEvent) {
+    if (e.pointerId === scrubPid) scrubAt(e);
+  }
+  function scrubEnd(e: PointerEvent) {
+    if (e.pointerId !== scrubPid) return;
+    scrubPid = -1;
+    scrub = null;
+  }
+  function scrubKey(e: KeyboardEvent) {
+    const step = e.shiftKey ? 10 : e.key === 'PageUp' || e.key === 'PageDown' ? 10 : 1;
+    const base = scrub ?? Math.round(cpuT ?? 60);
+    let next: number | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'PageUp') next = base + step;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown' || e.key === 'PageDown') next = base - step;
+    else if (e.key === 'Home') next = 20;
+    else if (e.key === 'End') next = 100;
+    else if (e.key === 'Escape' && scrub != null) next = null;
+    else return;
+    e.preventDefault();
+    if (next == null) scrub = null;
+    else setScrub(next);
+  }
+
   let now = $state(Date.now());
   $effect(() => {
     if (!open || !boost.state.active) return;
@@ -246,16 +301,59 @@
     {#if curves}
       <ListGroup header="Fan Curve · {MODES[curves.mode].label}" footer={curves.cpu.custom || curves.gpu.custom ? 'Your custom curve. Dots show where each fan is right now.' : 'The built-in curve for this mode. Dots show where each fan is right now.'}>
         <div class="chart">
-          <svg viewBox="-6 -6 {W + 12} {H + 12}" role="img" aria-label={curveLabel} preserveAspectRatio="none">
-            {#each [40, 60, 80] as t (t)}<line class="grid" x1={x(t)} x2={x(t)} y1="0" y2={H} />{/each}
-            {#each [25, 50, 75] as p (p)}<line class="grid" x1="0" x2={W} y1={y(p)} y2={y(p)} />{/each}
-            <path class="c gpu" d={path(curves.gpu.points)} />
-            <path class="c cpu" d={path(curves.cpu.points)} />
-            {#if gpuDuty != null && gpuT != null}<circle class="dot gpu" cx={x(gpuT)} cy={y(gpuDuty)} r="5" />{/if}
-            {#if cpuDuty != null && cpuT != null}<circle class="dot cpu" cx={x(cpuT)} cy={y(cpuDuty)} r="5" />{/if}
-          </svg>
-          <div class="axis num" aria-hidden="true"><span>20°</span><span>40°</span><span>60°</span><span>80°</span><span>100°</span></div>
-          <div class="legend" aria-hidden="true"><span><i class="cpu"></i>CPU</span><span><i class="gpu"></i>GPU</span></div>
+          <p class="sr-only">{curveLabel}</p>
+          <div class="frame">
+            <div class="yax num" aria-hidden="true">
+              {#each Y_TICKS as p (p)}<span style="top: {VY(p)}%">{p}%</span>{/each}
+            </div>
+            <div
+              class="plot"
+              class:scrubbing={scrub != null}
+              bind:this={plotEl}
+              role="slider"
+              tabindex="0"
+              aria-label="Fan speed at temperature. Use the arrow keys to explore the curve"
+              aria-valuemin={20}
+              aria-valuemax={100}
+              aria-valuenow={scrub ?? Math.round(cpuT ?? 60)}
+              aria-valuetext={scrub != null ? `${scrub} degrees: CPU fan ${Math.round(scrubCpu ?? 0)} percent, GPU fan ${Math.round(scrubGpu ?? 0)} percent` : 'Not exploring'}
+              onpointerdown={scrubDown}
+              onpointermove={scrubMove}
+              onpointerup={scrubEnd}
+              onpointercancel={scrubEnd}
+              onkeydown={scrubKey}
+              onblur={() => (scrub = null)}
+            >
+              <svg viewBox="-6 -6 {W + 12} {H + 12}" aria-hidden="true" preserveAspectRatio="none">
+                {#each [40, 60, 80] as t (t)}<line class="grid" x1={x(t)} x2={x(t)} y1="0" y2={H} />{/each}
+                {#each [25, 75] as p (p)}<line class="grid" x1="0" x2={W} y1={y(p)} y2={y(p)} />{/each}
+                {#each [0, 50, 100] as p (p)}<line class="grid major" x1="0" x2={W} y1={y(p)} y2={y(p)} />{/each}
+                <path class="c gpu" d={path(curves.gpu.points)} />
+                <path class="c cpu" d={path(curves.cpu.points)} />
+                <g class="here">
+                  {#if gpuDuty != null && gpuT != null}<circle class="dot gpu" cx={x(gpuT)} cy={y(gpuDuty)} r="5" />{/if}
+                  {#if cpuDuty != null && cpuT != null}<circle class="dot cpu" cx={x(cpuT)} cy={y(cpuDuty)} r="5" />{/if}
+                </g>
+                {#if scrub != null}
+                  <line class="guide" x1={x(scrub)} x2={x(scrub)} y1="0" y2={H} />
+                  {#if scrubGpu != null}<circle class="dot gpu" cx={x(scrub)} cy={y(scrubGpu)} r="5" />{/if}
+                  {#if scrubCpu != null}<circle class="dot cpu" cx={x(scrub)} cy={y(scrubCpu)} r="5" />{/if}
+                {/if}
+              </svg>
+              {#if scrub != null}
+                <span class="bubble num" aria-hidden="true" style="left: clamp(84px, {VX(scrub)}%, calc(100% - 84px))">{scrubText}</span>
+              {/if}
+            </div>
+            <span></span>
+            <div class="xax num" aria-hidden="true">
+              {#each X_TICKS as t (t)}<span style="left: {VX(t)}%">{t}°C</span>{/each}
+            </div>
+          </div>
+          <div class="legend num" aria-hidden="true">
+            <span><i class="cpu"></i>CPU{#if cpuT != null && cpuDuty != null}<em>{Math.round(cpuT)}°C · {Math.round(cpuDuty)}%</em>{/if}</span>
+            <span><i class="gpu"></i>GPU{#if gpuT != null && gpuDuty != null}<em>{Math.round(gpuT)}°C · {Math.round(gpuDuty)}%</em>{/if}</span>
+            <span class="tip">Drag to explore</span>
+          </div>
         </div>
       </ListGroup>
     {/if}
@@ -433,18 +531,103 @@
   }
 
   .chart {
-    padding: 14px 16px 12px;
+    padding: 40px 16px 12px 10px;
   }
-  .chart svg {
+  /* [y labels][plot] / [ ][x labels] */
+  .frame {
+    display: grid;
+    grid-template-columns: 34px 1fr;
+    grid-template-rows: 140px auto;
+  }
+  .yax,
+  .xax {
+    position: relative;
+    font-size: var(--fs-caption2);
+    color: var(--label-3);
+  }
+  .yax span {
+    position: absolute;
+    right: 6px;
+    transform: translateY(-50%);
+    line-height: 1;
+  }
+  .xax {
+    height: 20px;
+  }
+  .xax span {
+    position: absolute;
+    top: 6px;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    line-height: 1;
+  }
+  .xax span:first-child {
+    transform: translateX(-30%);
+  }
+  .xax span:last-child {
+    transform: translateX(-70%);
+  }
+  .plot {
+    position: relative;
+    height: 140px;
+    touch-action: pan-y;
+    cursor: ew-resize;
+    border-radius: 6px;
+    outline: none;
+  }
+  .plot:focus-visible {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  .plot svg {
     display: block;
     width: 100%;
-    height: 140px;
+    height: 100%;
     overflow: visible;
   }
   .grid {
     stroke: var(--separator);
     stroke-width: 1;
     vector-effect: non-scaling-stroke;
+    opacity: 0.6;
+  }
+  .grid.major {
+    opacity: 1;
+  }
+  .here {
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .scrubbing .here {
+    opacity: 0.3;
+  }
+  .guide {
+    stroke: var(--label-3);
+    stroke-width: 1.5;
+    stroke-dasharray: 3 3;
+    vector-effect: non-scaling-stroke;
+  }
+  .bubble {
+    position: absolute;
+    top: -34px;
+    transform: translateX(-50%);
+    padding: 4px 10px;
+    border-radius: var(--r-pill);
+    background: var(--label);
+    color: var(--surface);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    pointer-events: none;
+    box-shadow: 0 4px 14px oklch(0 0 0 / 0.2);
+    animation: bubble-in var(--dur-ui) var(--ease-out);
+  }
+  @keyframes bubble-in {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(4px) scale(0.96);
+    }
+  }
+  :global([data-motion='reduce']) .bubble {
+    animation: none;
   }
   .c {
     fill: none;
@@ -470,19 +653,23 @@
   .dot.gpu {
     fill: var(--warn);
   }
-  .axis {
-    display: flex;
-    justify-content: space-between;
-    margin-top: 6px;
-    font-size: var(--fs-caption2);
-    color: var(--label-3);
-  }
   .legend {
     display: flex;
-    gap: 14px;
-    margin-top: 8px;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin: 8px 0 0 6px;
     font-size: var(--fs-caption1);
     color: var(--label-2);
+  }
+  .legend em {
+    font-style: normal;
+    color: var(--label);
+    font-weight: var(--w-medium);
+    margin-left: 2px;
+  }
+  .legend .tip {
+    margin-left: auto;
+    color: var(--label-3);
   }
   .legend span {
     display: inline-flex;
