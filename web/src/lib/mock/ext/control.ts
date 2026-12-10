@@ -468,7 +468,11 @@ export const raw: MockRaw[] = [
 
 export const ask = {
   'clipboard.cleanup': (b: Body) => (clipText(b) === SAMPLE ? CLEAN : generic('cleanup', clipText(b))),
-  'clipboard.translate': (b: Body) => (clipText(b) === SAMPLE ? TRANSLATE : generic('translate', clipText(b))),
+  'clipboard.translate': (b: Body) => {
+    const lang = String((b.data as { language?: string } | null)?.language ?? 'Spanish');
+    if (lang === 'English') return clipText(b) === SAMPLE ? CLEAN : generic('cleanup', clipText(b));
+    return clipText(b) === SAMPLE && lang === 'Spanish' ? TRANSLATE : `(${lang.slice(0, 2).toUpperCase()}) ${clipText(b)}`;
+  },
   'clipboard.summarize': (b: Body) => (clipText(b) === SAMPLE ? SUMMARY : generic('summarize', clipText(b))),
   'shell.command': (b: Body) => nlCommand(String(b.question ?? '')),
 };
