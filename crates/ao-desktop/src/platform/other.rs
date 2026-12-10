@@ -1,0 +1,68 @@
+//! Non-Windows platforms (Linux dev build, macOS port): everything reports `Unsupported`.
+//! A macOS port would replace these with MediaRemote / CoreAudio / ScreenCaptureKit /
+//! AVFoundation implementations behind `#[cfg(target_os = "macos")]`.
+
+use super::*;
+use ao_core::{ApiError, ApiResult};
+
+fn nope<T>(what: &str) -> ApiResult<T> {
+    Err(ApiError::unsupported(what.to_string()))
+}
+
+pub fn init_process() {}
+
+pub fn media_state() -> ApiResult<Option<MediaState>> {
+    nope("media")
+}
+pub fn media_artwork() -> ApiResult<Option<(Vec<u8>, String)>> {
+    nope("media")
+}
+pub fn media_command(_c: MediaCmd) -> ApiResult<()> {
+    nope("media")
+}
+
+pub fn audio_state() -> ApiResult<AudioState> {
+    nope("audio")
+}
+pub fn set_volume(_v: f32) -> ApiResult<()> {
+    nope("audio")
+}
+pub fn set_mute(_m: bool) -> ApiResult<()> {
+    nope("audio")
+}
+pub fn set_mic_mute(_m: bool) -> ApiResult<()> {
+    nope("audio")
+}
+pub fn set_default_output(_id: &str) -> ApiResult<()> {
+    nope("audio")
+}
+
+pub fn monitors() -> ApiResult<Vec<Monitor>> {
+    nope("screen")
+}
+pub fn screen_capturer(_monitor: usize) -> ApiResult<Box<dyn ScreenCapturer>> {
+    nope("screen")
+}
+pub fn set_cursor_pos(_x: i32, _y: i32) -> ApiResult<()> {
+    nope("input")
+}
+
+pub fn list_windows() -> ApiResult<Vec<WindowInfo>> {
+    nope("windows")
+}
+pub fn window_action(_id: i64, _a: WindowAction) -> ApiResult<()> {
+    nope("windows")
+}
+pub fn icon_png(_parsing_name: &str, _size: i32) -> ApiResult<Vec<u8>> {
+    nope("icons")
+}
+pub fn exe_for_pid(_pid: u32) -> Option<String> {
+    None
+}
+
+pub fn camera_devices() -> ApiResult<Vec<CameraDevice>> {
+    nope("camera")
+}
+pub fn camera_open(_device: Option<&str>, _w: u32, _h: u32, _fps: u32) -> ApiResult<Box<dyn CameraSource>> {
+    nope("camera")
+}
