@@ -17,7 +17,7 @@
   import { rubber } from '$lib/core/motion';
   import { ago } from '$lib/core/format';
   import type { ShellJob } from '$lib/types/extras';
-  import { STATUS, dirLabel, isDangerous, joinMeta, shellMeta, statusText } from '../term';
+  import { STATUS, dirLabel, isDangerous, joinMeta, runTime, shellMeta, statusText } from '../term';
   import { stripAnsi } from './ansi';
   import { fadeEnd, softBreaks } from './fade';
   import { markCoach } from '$lib/ui/CoachMark.svelte';
@@ -40,13 +40,22 @@
     ondelete: () => void;
     /** hand a started plan to the page (shown as the Fix It card) */
     onadopt: (plan: FixPlan) => void;
+    /** name the shell in the meta line (only when rows from several shells are mixed, e.g. All Tabs) */
+    showShell?: boolean;
   }
-  let { job, now, active, open, aiOn, menu, runner, onopenchange, onselect, onrunagain, oncopy, ondelete, onadopt }: Props = $props();
+  let { job, now, active, open, aiOn, menu, runner, onopenchange, onselect, onrunagain, oncopy, ondelete, onadopt, showShell = false }: Props = $props();
 
   const running = $derived(job.status === 'running');
   const tone = $derived(running && job.waiting ? 'warn' : STATUS[job.status].tone);
   const failed = $derived(job.status === 'failed' || job.status === 'timeout' || job.status === 'error');
   const ACT = $derived(running ? 144 : 216);
+  const took = $derived(runTime(job, now));
+  // the trailing slot: what you need to know at a glance. A success's check icon already says "Exit 0",
+  // so it shows how long it took; failures show their exit code; a live run its elapsed time.
+  const slot = $derived(running ? (job.waiting ? 'Needs Input' : took) : job.status === 'success' ? took : statusText(job));
+  const slotTone = $derived(running && !job.waiting ? 'accent' : job.status === 'success' ? 'time' : tone);
+  // meta: [shell when mixed] · [duration, when the slot shows a status instead] · relative time
+  const metaText = $derived(joinMeta(showShell && shellMeta(job.shell).label, !running && job.status !== 'success' && took, ago(job.started_ms, now)));
 
   // ------------------------------------------------------------------ swipe
   let x = $state(0);
@@ -235,7 +244,7 @@
         style="transform:translate3d({x}px,0,0)"
         role="button"
         tabindex="0"
-        aria-label="{job.command}, {running && job.waiting ? 'waiting for input' : statusText(job)}, {ago(job.started_ms, now)}"
+        aria-label="{job.command}, {running && job.waiting ? 'waiting for input' : running ? `running for ${took}` : `${statusText(job)}, took ${took}`}, {ago(job.started_ms, now)}{showShell ? `, ${shellMeta(job.shell).label}` : ''}"
         onpointerdown={down}
         onpointermove={move}
         onpointerup={up}
@@ -251,10 +260,10 @@
         <span class="main">
           <span class="l1">
             <span class="cmd">{job.command}</span>
-            <span class="st tone-{tone} num">{running && job.waiting ? 'Needs Input' : statusText(job)}</span>
+            <span class="st tone-{slotTone} num">{slot}</span>
           </span>
           <span class="l2 num">
-            <span>{joinMeta(shellMeta(job.shell).label, ago(job.started_ms, now), `${job.line_count} line${job.line_count === 1 ? '' : 's'}`)}</span>{#if job.cwd}<span class="sep" aria-hidden="true">{' · '}</span><span class="cwd"><Icon name="folder" size={11} /><span class="sr">in </span>{dirLabel(job.cwd)}</span>{/if}
+            <span>{metaText}</span>{#if job.cwd}<span class="sep" aria-hidden="true">{' · '}</span><span class="cwd"><Icon name="folder" size={11} /><span class="sr">in </span>{dirLabel(job.cwd)}</span>{/if}
           </span>
           {#if job.preview}<span class="l3">{job.preview}</span>{/if}
           {#if failed && aiOn}
@@ -477,6 +486,10 @@
     flex: none;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
+  }
+  .st.tone-time {
+    font-weight: var(--w-regular);
+    color: var(--label-3);
   }
   .l2 {
     font-size: var(--fs-footnote);

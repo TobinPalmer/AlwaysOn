@@ -1,7 +1,9 @@
 <script lang="ts">
   // The AI "Fix It" plan, step by step: each step explains what it learned, proposes one command and
   // waits for Run (tap) — or Hold to Run when the command is dangerous. The step's output streams in
-  // the output card above; when it ends, the assistant reads it and proposes the next step.
+  // the output card above; when it ends, the assistant reads it and proposes the next step. When the
+  // assistant is done, the plan re-runs the original command itself and ends on "Fixed: exit 0" (or the
+  // next diagnosis, when it still fails).
   import Card from '$lib/ui/Card.svelte';
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
@@ -28,9 +30,14 @@
 
   const waiting = (s: Step) => !!s.jobId && !!jobs?.find((j) => j.id === s.jobId)?.waiting;
   const ran = $derived(plan.steps.filter((s) => s.state === 'done').length);
+  const ok = (s: Step) => s.code === 0 || s.status === 'success';
+  const meta = $derived(
+    plan.outcome?.fixed ? 'Fixed' : plan.finished ? `${ran} step${ran === 1 ? '' : 's'} run` : plan.checking ? 'Checking the fix' : `Step ${plan.steps.length}`,
+  );
+  const out = $derived(plan.outcome);
 </script>
 
-<Card title="Fix It" icon="wand" tint="cool" meta={plan.finished ? `${ran} step${ran === 1 ? '' : 's'} run` : `Step ${plan.steps.length}`}>
+<Card title="Fix It" icon="wand" tint={out?.fixed ? 'good' : 'cool'} {meta}>
   {#snippet accessory()}
     {#if plan.finished}
       <Button variant="plain" size="sm" icon="close" round label="Close plan" onclick={onclose} />
@@ -42,13 +49,14 @@
   <ol class="steps">
     {#each plan.steps as s (s.n)}
       {@const danger = !!s.command && isDangerous(s.command)}
-      <li class="step st-{s.state}" class:last={s === plan.current}>
+      <li class="step st-{s.state}" class:last={s === plan.current} class:failed={s.state === 'done' && !ok(s) && s.status !== 'cancelled'}>
         <span class="dot" aria-hidden="true">
-          {#if s.state === 'done' && (s.code === 0 || s.status === 'success')}<Icon name="check" size={13} stroke={2.8} />
+          {#if s.state === 'done' && ok(s)}<Icon name="check" size={13} stroke={2.8} />
           {:else if s.state === 'done'}<Icon name="close" size={13} stroke={2.8} />
           {:else if s.state === 'skipped'}<Icon name="minus" size={13} stroke={2.8} />
           {:else if s.state === 'final'}<Icon name="sparkle" size={13} />
           {:else if s.state === 'running' || s.state === 'starting' || s.state === 'thinking'}<Spinner size={12} />
+          {:else if s.kind === 'check'}<Icon name="restart" size={13} stroke={2.4} />
           {:else}{s.n}{/if}
         </span>
         <div class="body">
@@ -70,9 +78,9 @@
               {#if danger && s.command}<DangerNote command={s.command} showCommand={false} />{/if}
               <div class="acts">
                 {#if danger}
-                  <HoldButton label="Hold to Run" holdingLabel="Keep holding…" icon="play" tone="bad" full onconfirm={() => plan.run(s)} />
+                  <HoldButton label={s.kind === 'check' ? 'Hold to Run Again' : 'Hold to Run'} holdingLabel="Keep holding…" icon="play" tone="bad" full onconfirm={() => plan.run(s)} />
                 {:else}
-                  <Button variant="filled" icon="play" full haptic="medium" onclick={() => plan.run(s)}>Run Step {s.n}</Button>
+                  <Button variant="filled" icon="play" full haptic="medium" onclick={() => plan.run(s)}>{s.kind === 'check' ? 'Run It Again' : `Run Step ${s.n}`}</Button>
                 {/if}
                 <Button variant="gray" onclick={() => plan.skip(s)}>Skip</Button>
               </div>
@@ -82,11 +90,11 @@
             {:else if s.state === 'running'}
               <button type="button" class="st link" class:warn-t={waiting(s)} onclick={() => s.jobId && onopen(s.jobId)}>
                 <Icon name={waiting(s) ? 'keyboard' : 'terminal'} size={14} />
-                {waiting(s) ? 'Waiting for your input in the output above' : 'Running — output above'}
+                {waiting(s) ? 'Waiting for your input in the output above' : s.kind === 'check' ? 'Checking — output above' : 'Running — output above'}
               </button>
             {:else if s.state === 'done'}
               <button type="button" class="st link" onclick={() => s.jobId && onopen(s.jobId)}>
-                <span class:good={s.status === 'success'} class:bad={s.status !== 'success'}>{statusText({ status: s.status ?? 'failed', code: s.code })}</span>
+                <span class:good={ok(s)} class:bad-t={!ok(s)}>{s.kind === 'check' ? (ok(s) ? 'Fixed: exit 0' : `Still failing: ${statusText({ status: s.status ?? 'failed', code: s.code })}`) : statusText({ status: s.status ?? 'failed', code: s.code })}</span>
                 · View output <Icon name="chevron-right" size={12} />
               </button>
               {#if s === plan.current && s.status === 'cancelled' && !plan.finished}
@@ -100,6 +108,18 @@
       </li>
     {/each}
   </ol>
+  {#if out}
+    <div class="result" class:fixed={out.fixed} role="status">
+      <span class="r-ic"><Icon name={out.fixed ? 'check-circle' : 'warning'} size={20} /></span>
+      <span class="r-txt">
+        <span class="r-t">{out.fixed ? 'Fixed: exit 0' : `Still failing: ${statusText({ status: out.status, code: out.code }).toLowerCase()}`}</span>
+        <span class="r-s">{out.fixed ? 'The original command runs cleanly now.' : 'Open its output and ask AI about it, or try another way.'}</span>
+      </span>
+      {#if out.jobId}
+        <Button variant="plain" size="sm" onclick={() => out.jobId && onopen(out.jobId)}>View Output</Button>
+      {/if}
+    </div>
+  {/if}
   {#if plan.finished}
     <p class="fine">AI can make mistakes. Every step ran only after you confirmed it.</p>
   {/if}
@@ -165,6 +185,53 @@
   .st-done .dot {
     background: var(--good-bg);
     color: var(--good);
+  }
+  .st-done.failed .dot {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .result {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: var(--sp-4);
+    padding: 12px 8px 12px 14px;
+    border-radius: var(--r-inner);
+    background: color-mix(in srgb, var(--warn) 12%, transparent);
+    animation: ao-rise-in var(--dur-ui) var(--ease-out);
+  }
+  .result.fixed {
+    background: var(--good-bg);
+  }
+  .r-ic {
+    flex: none;
+    display: grid;
+    color: var(--warn);
+  }
+  .fixed .r-ic {
+    color: var(--good);
+  }
+  .r-txt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .r-t {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .r-s {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .bad-t {
+    color: var(--bad);
+  }
+  :global([data-motion='reduce']) .result {
+    animation: none;
   }
   .st-skipped .dot {
     background: var(--fill-3);

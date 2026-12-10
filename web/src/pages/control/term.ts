@@ -203,10 +203,21 @@ export function statusText(j: Pick<ShellJob, 'status' | 'code'>): string {
   return STATUS[j.status].label;
 }
 
+/** Run time in the control area's copy: "320 ms", "6.2 s", "45 s", "2 min 5 s", "15 min", "1 hr 30 min". */
 export function duration(ms: number): string {
   if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
   const s = ms / 1000;
   if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${Math.round(s % 60)}s`;
+  const total = Math.round(s);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (h) return m ? `${h} hr ${m} min` : `${h} hr`;
+  return m < 10 && sec ? `${m} min ${sec} s` : `${m} min`;
 }
+
+/** How long a run took (or has been running). */
+export const runTime = (j: Pick<ShellJob, 'started_ms' | 'ended_ms'>, now = Date.now()) => duration(Math.max(0, (j.ended_ms ?? now) - j.started_ms));
+
+/** Shell families: PowerShell 5 and 7 share commands, WSL and Bash do too. */
+export const shellFamily = (s: ShellKind) => (s === 'pwsh' ? 'powershell' : s === 'bash' ? 'wsl' : s);

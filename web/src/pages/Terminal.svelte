@@ -41,6 +41,7 @@
     pushDir,
     pushHistory,
     savedLabel,
+    shellFamily,
     shellMeta,
     statusText,
     storeSaved,
@@ -158,6 +159,10 @@
   const shell = $derived<ShellKind>(sess?.shell ?? 'powershell');
   const cwd = $derived(sess?.cwd ?? null);
   const meta = $derived(shellMeta(shell));
+  /** saved chips for this tab's shell (PowerShell 5/7 and WSL/Bash share commands); the rest are in the Saved sheet */
+  const chips = $derived(saved.filter((s) => shellFamily(s.shell) === shellFamily(shell)));
+  /** Answer: the time the run pill asked to focus the output's input line */
+  let answerAt = $state(0);
   const trimmed = $derived(command.trim());
   const isSaved = $derived(saved.some((s) => s.command === trimmed && s.shell === shell));
   const dInfo = $derived(trimmed ? dangerInfo(trimmed) : null);
@@ -721,6 +726,7 @@
       openJob({ id: p.job }, true, { command: p.command, shell: sh ?? undefined, cwd: p.cwd || null }).then(() => {
         const a = active;
         if (p.fix && aiOn && a?.id === p.job && failedTone(a)) startPlan(a);
+        else if (p.answer && a?.id === p.job && a.waiting) answerAt = Date.now();
       });
     } else if (p.run) {
       const s = saved.find((x) => x.id === p.run) ?? saved.find((x) => (x.label ?? '').toLowerCase() === p.run.toLowerCase());
@@ -737,7 +743,13 @@
       aiQ = p.ai;
       suggest();
       tick().then(() => into(composerEl));
-    }
+    } else if (sh) void sessions.target(sh);
+  }
+
+  /** the run pill's Answer: open that run's output and focus its input line */
+  async function answer(j: Job) {
+    if (active?.id !== j.id) await openJob(j);
+    answerAt = Date.now();
   }
 
   // ================================================================== lifecycle
@@ -980,9 +992,9 @@
                 <span class="tag good"><Icon name="eye" size={12} /> Read-only</span>
               {/if}
             </div>
-            {#if saved.length}
-              <div class="chips" role="list" aria-label="Saved commands" use:fadeEnd>
-                {#each saved as s (s.id)}
+            {#if chips.length}
+              <div class="chips" role="list" aria-label="Saved {meta.name} commands" use:fadeEnd>
+                {#each chips as s (s.id)}
                   {@const asks = paramsOf(s.command).length > 0}
                   <ContextMenu items={savedMenu(s)} title={s.command}>
                     <Pressable class="chip {s.command === trimmed && s.shell === shell ? 'on' : ''}" haptic="select" label="{savedLabel(s)}{asks ? ', asks for values' : ''}: {s.command}" onclick={() => useSaved(s)}>
@@ -1160,6 +1172,7 @@
                 oncopy={() => copyOutput(j)}
                 ondelete={() => remove(j)}
                 onadopt={adopt}
+                showShell={allTabs}
               />
             {/each}
           </ListGroup>
@@ -1177,7 +1190,7 @@
 
 {#if pill}
   {@const pj = pill.job}
-  <RunPill job={pj} more={pill.more} {now} onopen={() => (active?.id === pj.id ? into(outCardEl) : openJob(pj))} />
+  <RunPill job={pj} more={pill.more} {now} onopen={() => (active?.id === pj.id ? into(outCardEl) : openJob(pj))} onanswer={() => answer(pj)} />
 {/if}
 
 <CwdSheet bind:open={cwdOpen} {shell} value={cwd} canBrowse={filesOn} onpick={setCwd} />

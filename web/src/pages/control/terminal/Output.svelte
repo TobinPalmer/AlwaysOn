@@ -10,6 +10,7 @@
   import { api, ApiError } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import { STATUS, dirLabel, duration, isProcessRelated, shellMeta, statusText } from '../term';
   import { highlight, type Tok } from './ansi';
@@ -22,8 +23,10 @@
     rows: Row[];
     loading?: boolean;
     elapsed: number;
+    /** set to Date.now() to focus the input line (Answer from the run pill or ?answer=1) */
+    focusInput?: number;
   }
-  let { job, rows, loading = false, elapsed }: Props = $props();
+  let { job, rows, loading = false, elapsed, focusInput = 0 }: Props = $props();
 
   const running = $derived(job.status === 'running');
   const tone = $derived(STATUS[job.status].tone);
@@ -41,6 +44,7 @@
   /** rows.length when we last answered — a secret reply isn't echoed, so the prompt line stays last */
   let answered = $state(-1);
   let wrap = $state(localStorage.getItem('ao.terminal.wrap') === '1');
+  let inEl = $state<HTMLInputElement>();
 
   // ------------------------------------------------------------------ scrolling
   let termEl = $state<HTMLElement>();
@@ -195,6 +199,23 @@
 
   // ------------------------------------------------------------------ processes affordance
   const processy = $derived(isProcessRelated(job.command, rows.slice(0, 3).map((r) => r.plain).join('\n')));
+
+  // ------------------------------------------------------------------ Answer: bring the input line into view and focus it
+  // `focusInput` is the time of the request: it waits for the input line to exist (the output may still be
+  // loading), handles each request once, and a stale one doesn't refocus when the card mounts again later.
+  let focused = 0;
+  $effect(() => {
+    const n = focusInput;
+    const el = inEl;
+    if (!n || !el || n === focused || Date.now() - n > 5000) return;
+    focused = n;
+    untrack(() =>
+      tick().then(() => {
+        el.focus({ preventScroll: true });
+        el.closest('.stdin')?.scrollIntoView({ behavior: settings.reducedMotion ? 'auto' : 'smooth', block: 'center' });
+      }),
+    );
+  });
 </script>
 
 <div class="out">
@@ -293,6 +314,7 @@
       >
         <span class="chev" aria-hidden="true">{secret ? '' : '›'}{#if secret}<Icon name="key" size={14} />{/if}</span>
         <input
+          bind:this={inEl}
           bind:value={input}
           type={secret && !reveal_ ? 'password' : 'text'}
           class:mono={!secret || reveal_}

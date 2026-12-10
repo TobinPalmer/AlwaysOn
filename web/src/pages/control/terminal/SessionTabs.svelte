@@ -1,6 +1,7 @@
 <script lang="ts">
   // Session tabs: one pill per shell session (name + working folder). Tap to switch, × to close the
-  // active one, touch and hold to rename or close, + to open a new session in any shell.
+  // active one, touch and hold to rename or close, + to open a new session in any shell. Tabs that don't
+  // fit collapse into a "+N" pill (the active one always stays visible) that lists them in a sheet.
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -11,7 +12,7 @@
   import { ApiError } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { SHELLS, dirLabel } from '../term';
+  import { SHELLS, dirLabel, shellMeta } from '../term';
   import { fadeEnd } from './fade';
   import type { Session, Sessions } from './sessions.svelte.js';
   import type { ShellKind } from '$lib/types/extras';
@@ -28,6 +29,48 @@
   let renameOpen = $state(false);
   let newName = $state('');
   let strip = $state<HTMLElement>();
+  let moreOpen = $state(false);
+
+  // ------------------------------------------------------------------ overflow: which tabs fit
+  // Every tab is measured in a hidden copy of the strip (in its real state: the active one is wider,
+  // it has the ×), then as many as fit are shown in order, the active one always among them.
+  const GAP = 6;
+  const ADD = 40;
+  const MORE = 52;
+  let rowW = $state(0);
+  let widths = $state<Record<string, number>>({});
+  const layout = $derived.by(() => {
+    const list = sessions.list;
+    const act = sessions.active?.id ?? null;
+    if (!rowW || list.some((s) => !widths[s.id])) return { shown: list, hidden: [] as Session[] };
+    const w = (s: Session) => widths[s.id] + GAP;
+    const avail = rowW - ADD;
+    if (list.reduce((a, s) => a + w(s), 0) <= avail) return { shown: list, hidden: [] as Session[] };
+    const room = avail - MORE - GAP;
+    const keep = new Set<string>();
+    let used = 0;
+    const a = list.find((s) => s.id === act);
+    if (a) {
+      keep.add(a.id);
+      used += w(a);
+    }
+    for (const s of list) {
+      if (keep.has(s.id)) continue;
+      if (used + w(s) > room) break;
+      keep.add(s.id);
+      used += w(s);
+    }
+    return { shown: list.filter((s) => keep.has(s.id)), hidden: list.filter((s) => !keep.has(s.id)) };
+  });
+  const hiddenRunning = $derived(layout.hidden.reduce((n, s) => n + (running[s.id] ?? 0), 0));
+  $effect(() => {
+    if (!layout.hidden.length) moreOpen = false;
+  });
+  function pick(s: Session) {
+    moreOpen = false;
+    haptic('select');
+    sessions.select(s.id);
+  }
 
   const fail = (e: unknown, msg: string) => {
     haptic('error');
@@ -71,30 +114,61 @@
   }
 </script>
 
-<div class="tabs" role="tablist" aria-label="Shell sessions" bind:this={strip} use:fadeEnd>
-  {#each sessions.list as s (s.id)}
-    {@const on = s.id === sessions.active?.id}
-    <ContextMenu
-      title={s.name}
-      items={[
-        { label: 'Rename…', icon: 'edit', run: () => startRename(s) },
-        { label: 'Close Session', icon: 'close', destructive: true, disabled: sessions.list.length < 2, run: () => close(s) },
-      ]}
-    >
-      <div class="tab" class:on>
-        <Pressable role="tab" selected={on} class="t-main" haptic="select" label="{s.name}, in {dirLabel(s.cwd)}" onclick={() => sessions.select(s.id)}>
-          {#if running[s.id]}<span class="live" aria-label="{running[s.id]} running"></span>{/if}
-          <span class="nm">{s.name}</span>
-          <span class="cw mono">{dirLabel(s.cwd)}</span>
-        </Pressable>
-        {#if on && sessions.list.length > 1}
-          <button type="button" class="x" aria-label="Close {s.name}" onclick={() => close(s)}><Icon name="close" size={10} stroke={3} /></button>
-        {/if}
-      </div>
-    </ContextMenu>
-  {/each}
-  <button type="button" class="add" aria-label="New session" onclick={() => ((addOpen = true), haptic('select'))}><Icon name="plus" size={16} stroke={2.4} /></button>
+{#snippet face(s: Session, on: boolean)}
+  {#if running[s.id]}<span class="live" aria-label="{running[s.id]} running"></span>{/if}
+  <span class="nm">{s.name}</span>
+  <span class="cw mono">{dirLabel(s.cwd)}</span>
+  {#if on && sessions.list.length > 1}<span class="x-sp"></span>{/if}
+{/snippet}
+
+<div class="tabs" bind:this={strip} use:fadeEnd>
+  <div class="row" role="tablist" aria-label="Shell sessions" bind:clientWidth={rowW}>
+    {#each layout.shown as s (s.id)}
+      {@const on = s.id === sessions.active?.id}
+      <ContextMenu
+        title={s.name}
+        items={[
+          { label: 'Rename…', icon: 'edit', run: () => startRename(s) },
+          { label: 'Close Session', icon: 'close', destructive: true, disabled: sessions.list.length < 2, run: () => close(s) },
+        ]}
+      >
+        <div class="tab" class:on>
+          <Pressable role="tab" selected={on} class="t-main" haptic="select" label="{s.name}, in {dirLabel(s.cwd)}" onclick={() => sessions.select(s.id)}>
+            {#if running[s.id]}<span class="live" aria-label="{running[s.id]} running"></span>{/if}
+            <span class="nm">{s.name}</span>
+            <span class="cw mono">{dirLabel(s.cwd)}</span>
+          </Pressable>
+          {#if on && sessions.list.length > 1}
+            <button type="button" class="x" aria-label="Close {s.name}" onclick={() => close(s)}><Icon name="close" size={10} stroke={3} /></button>
+          {/if}
+        </div>
+      </ContextMenu>
+    {/each}
+    {#if layout.hidden.length}
+      <button type="button" class="more" aria-label="{layout.hidden.length} more session{layout.hidden.length === 1 ? '' : 's'}{hiddenRunning ? `, ${hiddenRunning} running` : ''}" aria-haspopup="dialog" onclick={() => ((moreOpen = true), haptic('select'))}>
+        {#if hiddenRunning}<span class="live" aria-hidden="true"></span>{/if}+{layout.hidden.length}
+      </button>
+    {/if}
+    <button type="button" class="add" aria-label="New session" onclick={() => ((addOpen = true), haptic('select'))}><Icon name="plus" size={16} stroke={2.4} /></button>
+  </div>
+  <!-- hidden copy for measuring each tab at its natural width (zero-size, so it never adds scroll width) -->
+  <div class="measure" aria-hidden="true" inert>
+    <div class="m-row">
+      {#each sessions.list as s (s.id)}
+        {@const on = s.id === sessions.active?.id}
+        <div class="tab" class:on bind:offsetWidth={widths[s.id]}><span class="t-main m">{@render face(s, on)}</span></div>
+      {/each}
+    </div>
+  </div>
 </div>
+
+<Sheet bind:open={moreOpen} title="More Sessions" detents={['auto']}>
+  <ListGroup>
+    {#each layout.hidden as s (s.id)}
+      <ListRow title={s.name} subtitle="{shellMeta(s.shell).name} · {dirLabel(s.cwd)}{running[s.id] ? ` · ${running[s.id]} running` : ''}" icon="terminal" iconTint={s.shell === 'wsl' ? 'good' : s.shell === 'cmd' ? 'neutral' : 'accent'} haptic={false} onclick={() => pick(s)} />
+    {/each}
+  </ListGroup>
+</Sheet>
 
 <Sheet bind:open={addOpen} title="New Session" detents={['auto']}>
   <ListGroup footer={sessions.remote === false ? 'This agent keeps no sessions yet, so tabs live on this phone and each remembers its folder.' : 'Each session keeps its own folder and history on the PC.'}>
@@ -119,14 +193,44 @@
 
 <style>
   .tabs {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+    position: relative;
     overflow-x: auto;
     scrollbar-width: none;
     margin: 0 calc(-1 * var(--margin-r)) 0 calc(-1 * var(--margin));
     padding: 2px var(--margin-r) 2px var(--margin);
     scroll-padding-inline: var(--margin) calc(var(--margin-r) + 28px);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .measure {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .m-row {
+    display: flex;
+    gap: 6px;
+    width: max-content;
+  }
+  .measure .tab {
+    width: max-content;
+  }
+  .t-main.m {
+    padding-right: 14px;
+  }
+  .on .t-main.m {
+    padding-right: 4px;
+  }
+  .x-sp {
+    width: 34px;
   }
   /* more tabs off to the right: fade the edge instead of hard-clipping a pill */
   .tabs:global([data-more]) {
@@ -221,8 +325,28 @@
     background: var(--fill-3);
     color: var(--accent);
   }
-  .add:active {
+  .add:active,
+  .more:active {
     scale: 0.94;
+  }
+  .more {
+    position: relative;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 52px;
+    height: 40px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    font: inherit;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
   }
   .rn {
     display: flex;

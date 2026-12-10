@@ -49,6 +49,9 @@ class Cancelled extends Error {}
 let jobSeq = 36;
 const jobs: Job[] = [];
 let dockerKeyFixed = false;
+/** Fix It demo state: the plan's change makes the original command pass when it re-runs */
+let curveFixed = false;
+let spoolerFixed = false;
 
 // ------------------------------------------------------------------ runner
 function emit(job: Job, stream: Stream, line: string) {
@@ -107,10 +110,11 @@ function newJob(shell: ShellKind, command: string, cwd: string | null, started =
 }
 
 // ------------------------------------------------------------------ sessions
-let sessSeq = 3;
+let sessSeq = 4;
 const sessions: Session[] = [
   { id: 's1', name: 'PowerShell', shell: 'powershell', cwd: 'C:\\Users\\tobin\\dev\\alwayson', created_ms: T0 - 2 * 86400e3, last_used_ms: T0 - 20 * 60e3 },
   { id: 's2', name: 'Ubuntu', shell: 'wsl', cwd: '/home/tobin/dev/alwayson', created_ms: T0 - 86400e3, last_used_ms: T0 - 70e3 },
+  { id: 's3', name: 'Command Prompt', shell: 'cmd', cwd: 'C:\\Users\\tobin\\Downloads', created_ms: T0 - 3 * 3600e3, last_used_ms: T0 - 2 * 3600e3 },
 ];
 function sessionFor(shell: ShellKind): string | null {
   const fam = (s: ShellKind) => (s === 'pwsh' ? 'powershell' : s === 'bash' ? 'wsl' : s);
@@ -289,6 +293,14 @@ const pytest: Script = async (x) => {
   await x.out('rootdir: /home/tobin/dev/alwayson/tools/sensors');
   await x.out(`collected ${c('1', '42 items')}`, 260);
   await x.out('', 60);
+  if (curveFixed) {
+    await x.out(`tests/test_curve.py ${c('32', '..........')}           ${c('32', '[ 23%]')}`, 420);
+    await x.out(`tests/test_sensors.py ${c('32', '...............')}   ${c('32', '[ 59%]')}`, 520);
+    await x.out(`tests/test_bridge.py ${c('32', '.................')}${c('32', '[100%]')}`, 480);
+    await x.out('', 60);
+    await x.out(`${c('32', '==============')} ${c('1;32', '42 passed')}${c('32', ' in 3.71s ===============')}`, 200);
+    return 0;
+  }
   await x.out(`tests/test_curve.py ${c('32', '..........')}           ${c('32', '[ 23%]')}`, 420);
   await x.out(`tests/test_sensors.py ${c('32', '.......')}${c('31', 'F')}${c('32', '.......')}   ${c('31', '[ 59%]')}`, 520);
   await x.out(`tests/test_bridge.py ${c('32', '.................')}${c('31', '[100%]')}`, 480);
@@ -403,7 +415,15 @@ function scriptFor(cmd: string): Script {
       ['stdout', 'MsMpEng       3920    61.88    288'],
     ]);
   if (/^get-service/.test(c0)) return lines([['stdout', ''], ['stdout', c('32;1', ' Status StartType')], ['stdout', c('32;1', ' ------ ---------')], ['stdout', 'Running Automatic']]);
-  if (/start-process .*runas/.test(c0)) return lines([['stdout', 'Opened an elevated PowerShell window on the PC. Approve the UAC prompt there to continue.']]);
+  if (/start-process .*runas/.test(c0)) {
+    spoolerFixed = true;
+    return lines([['stdout', 'Opened an elevated PowerShell window on the PC and granted your account permission to restart the Print Spooler.']]);
+  }
+  if (/^sed -i .*curve\.py/.test(c0)) {
+    curveFixed = true;
+    return lines([]);
+  }
+  if (/(re)?start-service|stop-service/.test(c0) && spoolerFixed) return lines([['stdout', "WARNING: Waiting for service 'Print Spooler (Spooler)' to stop..."], ['stdout', 'Print Spooler restarted.']]);
   if (/(re)?start-service|stop-service/.test(c0))
     return lines(
       [
@@ -523,14 +543,19 @@ function nlCommand(q: string): string {
   return `\`\`\`${hit[1]}\n${hit[2]}\n\`\`\`\n${hit[3]}${parts ? `\n\n${parts}` : ''}`;
 }
 
-type Step = { command: string; code: number | null; tail: string[]; skipped?: boolean };
-/** Multi-step fix plan: one message per step — what we learned, then the next command (or DONE). */
+type Step = { command: string; code: number | null; tail: string[]; skipped?: boolean; verify?: boolean };
+/** Multi-step fix plan: one message per step — what we learned, then the next command (or DONE).
+ *  After DONE the app re-runs the original command itself (a `verify` step); the scripts above make
+ *  that pass once the plan's change ran (`curveFixed`, `spoolerFixed`, `dockerKeyFixed`). */
 function planStep(b: Body): string {
   const d = (b.data ?? {}) as { failed?: Step; history?: Step[]; shell?: ShellKind };
   const failed = d.failed ?? { command: '', code: null, tail: [] };
   const h = d.history ?? [];
   const last = h[h.length - 1];
   const text = failed.tail.join('\n');
+  // the app's re-run still failed: a fresh look at the new output
+  if (last?.verify && last.code !== 0)
+    return `Your command still exits with code ${last.code ?? '?'} after that change, so something else is in the way. The rest needs a closer look than one-line steps — open its output and ask about it.\n\nDONE`;
   if (/apt/.test(failed.command) && /NO_PUBKEY|not signed/i.test(text)) {
     const n = h.filter((s) => !s.skipped).length;
     if (last && !last.skipped && last.code !== 0)
@@ -544,12 +569,15 @@ function planStep(b: Body): string {
   }
   if (/restart-service/i.test(failed.command)) {
     if (!h.length) return 'Windows refused to stop the **Print Spooler** because this PowerShell isn’t running as administrator.\n\nFirst, a read-only check of the service’s current state:\n\n```powershell\nGet-Service Spooler | Select-Object Status, StartType\n```';
-    if (h.length === 1) return 'The Spooler is **running** and starts automatically, so only the permission is missing. Restart it from an elevated window — approve the UAC prompt on the PC:\n\n```powershell\nStart-Process powershell -Verb RunAs -ArgumentList \'-Command Restart-Service Spooler -Force\'\n```';
-    return 'The elevated window restarts the Spooler as soon as you approve the prompt on the PC. Nothing else to do here.\n\nDONE';
+    if (h.length === 1) return 'The Spooler is **running** and starts automatically, so only the permission is missing. Fix it from an elevated window — approve the UAC prompt on the PC:\n\n```powershell\nStart-Process powershell -Verb RunAs -ArgumentList \'-Command Restart-Service Spooler -Force\'\n```';
+    return 'The elevated window restarted the Spooler and your account can restart it from now on. I’ll run your command again to check.\n\nDONE';
   }
   if (/pytest/.test(failed.command)) {
-    if (!h.length) return '**One test failed:** `test_fan_curve_clamp` expects the fan curve to cap at 100 %, but `FanCurve.at(95)` extrapolates to **104 %**.\n\nLet’s look at how `at()` handles values past the last point:\n\n```wsl\ngrep -n "def at" -A6 src/sensors/curve.py\n```';
-    return 'Line 37 extrapolates past the last point and never clamps. Wrap it in `min(100.0, …)` and re-run the tests — that’s a code change, so I’ll stop here.\n\nDONE';
+    const n = h.filter((s) => !s.skipped && !s.verify).length;
+    if (!n) return '**One test failed:** `test_fan_curve_clamp` expects the fan curve to cap at 100 %, but `FanCurve.at(95)` extrapolates to **104 %**.\n\nLet’s look at how `at()` handles values past the last point:\n\n```wsl\ngrep -n "def at" -A6 src/sensors/curve.py\n```';
+    if (n === 1)
+      return 'Line 37 extrapolates past the last point and never clamps. Cap it at 100 % — this edits that one line of `curve.py`:\n\n```wsl\nsed -i \'37s/return p1 + \\(.*\\)$/return min(100.0, p1 + \\1)/\' src/sensors/curve.py\n```';
+    return '**Clamped.** `at()` now tops out at 100 % past the last point. I’ll run the tests again to check.\n\nDONE';
   }
   if (!h.length)
     return `It exited with code ${failed.code ?? '?'}. Let’s re-run it with more detail to see what went wrong:\n\n\`\`\`${d.shell ?? 'powershell'}\n${failed.command}${/^(Get-|Set-|New-)/i.test(failed.command) ? ' -Verbose' : ''}\n\`\`\``;
