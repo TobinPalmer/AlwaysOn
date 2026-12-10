@@ -54,6 +54,9 @@ async fn resume(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
 
 async fn coin_action(Path((id, action)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let m = miner()?;
+    if action == "takeover" {
+        return Ok(Json(m.takeover(&id).await?));
+    }
     let coins = Some(vec![id]);
     Ok(Json(match action.as_str() {
         "start" => m.start(coins).await?,

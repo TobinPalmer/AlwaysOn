@@ -38,6 +38,9 @@ pub struct MinerConfig {
     /// Profit switching: per device, mine the enabled coin (with a wallet) that nets the most
     /// after electricity, and idle the device while electricity costs more than any coin pays.
     pub auto_switch: bool,
+    /// Hysteresis for `auto_switch`: only move a device to another coin when it nets at least this
+    /// many USD/day more than the current one.
+    pub auto_switch_min_gain_usd: f64,
     /// GPU tuning applied live by the agent (no miner restart). `None` = driver default.
     pub gpu_oc: GpuOc,
     /// Time-of-use electricity windows (local time); the first matching window wins, otherwise
@@ -274,6 +277,7 @@ impl Default for MinerConfig {
             on_stop_action: None,
             legacy: LegacyConfig::default(),
             auto_switch: false,
+            auto_switch_min_gain_usd: 0.10,
             gpu_oc: GpuOc::default(),
             tou_rates: Vec::new(),
         }
@@ -342,6 +346,9 @@ impl MinerConfig {
             }
         }
         let t = &self.thermal;
+        if !self.auto_switch_min_gain_usd.is_finite() || !(0.0..=100.0).contains(&self.auto_switch_min_gain_usd) {
+            return Err("auto_switch_min_gain_usd must be 0–100 (USD/day)".into());
+        }
         if t.gpu_reduce_c >= t.gpu_stop_c || t.cpu_reduce_c >= t.cpu_stop_c {
             return Err("thermal: *_reduce_c must be below *_stop_c".into());
         }

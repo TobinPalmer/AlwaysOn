@@ -683,6 +683,7 @@ below `reduce_c − resume_margin_c`).
 | POST | `/miner/pause` | `{coins?}` → `MinerStatus` (keeps processes, pauses via BzMiner API) |
 | POST | `/miner/resume` | `{coins?}` → `MinerStatus` |
 | POST | `/miner/coin/{id}/{start\|stop\|restart\|pause\|resume}` | → `MinerStatus` |
+| POST | `/miner/coin/{id}/takeover` | → `MinerStatus` + `takeover {coin, pid, pool, worker, gpu_intensity, extra_args, dropped_args, bzminer_path}`. Adopts a BzMiner started outside AlwaysOn (`external: true`) with no stop/start gap: finds its Linux process (WSL on Windows; the one on the coin's `api_port`, else the only one without an http port, same algo), copies its pool/wallet/worker/intensity/flags into the coin config (flags not allowed in `extra_args` are dropped and listed in `dropped_args`), then watches it: Stop kills it, an exit relaunches it with the copied settings. Its earlier output isn't available; after an agent restart it shows as external again. `409` not external / already managed / process not found (other user, Windows-native) / uses a config file (`-c`) / no wallet / unknown pool |
 | GET | `/miner/history?range=1h\|6h\|24h\|7d\|30d` | → `{range, from_ms, to_ms, step_s, points:[{ts, hashrate:{coin:H/s}, accepted:{coin:n}, gpu_temp_c, cpu_temp_c, power_w, est_daily_usd, net_daily_usd, unpaid_usd, earned:{coin:coins}}]}` (fields omitted when unknown; 30 s points ≤ 24 h, 5 min points beyond; 40 days kept) |
 | GET | `/miner/earnings?refresh=1` | → `{coins:[{id, symbol, name, wallet_configured, pool, pool_api, price_usd, network:{hashps, block_seconds, reward, pool_fee, min_payout}, account:{balance, paid, total, hashrate, last_share, shares_good, workers:[{name, hashrate, last_share}], payments:[{ts, tx, amount, fee}]}, balance_usd, paid_usd, total_usd, fetched_ms, error}], price_updated_ms, market_error}` (`refresh=1` re-fetches CoinGecko/HeroMiners now) |
 | GET | `/miner/config` | → `MinerConfig` (contains wallet addresses — authenticated clients only) |
@@ -730,7 +731,8 @@ See `MinerConfig` in `web/src/lib/types/miner.ts` and `docs/MINER.md`. Key field
 `pause_processes`, `gpu_busy_pct`), `electricity_usd_per_kwh`, `extra_watts`, `notify_desktop`,
 `on_start_action`/`on_stop_action` (`{id, args}` — run any registered action, e.g. a fan profile),
 `auto_switch` (bool: every 60 s switch each device to the most profitable measured coin; 30 min cooldown, needs
-+max($0.02, 5 %)/day; idles when every coin loses money), `gpu_oc {power_limit_w?: 60–175, core_lock_mhz?: 1000–2700,
+`auto_switch_min_gain_usd` more per day (default 0.10, 0–100; a paying coin always beats a losing one); idles when every
+coin loses money), `gpu_oc {power_limit_w?: 60–175, core_lock_mhz?: 1000–2700,
 mem_offset_mhz?}` (applied live with `nvidia-smi -pl` / `-lgc`, no miner restart; reset to driver defaults when
 cleared; `mem_offset_mhz` is reported unsupported in `gpu_oc.error`), `tou_rates [{from:"HH:MM", to:"HH:MM", price}]`
 (time-of-use $/kWh; `electricity_usd_per_kwh` outside them; electricity cost uses the 24 h average),
@@ -738,7 +740,7 @@ cleared; `mem_offset_mhz` is reported unsupported in `gpu_oc.error`), `tou_rates
 
 Status additions: `rules.override_until_ms`, `rules.override_until_app`; `gpu.driver_version`,
 `gpu.power_limit_default_w/min_w/max_w`; `gpu_oc {power_limit_w, core_lock_mhz, mem_offset_mhz:null, configured,
-error, applied_ms, supported:{power_limit, core_lock, mem_offset}}`; `auto_switch {enabled, idle:[coin], last}`;
+error, applied_ms, supported:{power_limit, core_lock, mem_offset}}`; `auto_switch {enabled, min_gain_usd, idle:[coin], last}`;
 `earnings.electricity_rate_now_usd_per_kwh`, `earnings.electricity_rate_avg_usd_per_kwh`; per coin `backup_pool`,
 `on_backup_pool`. `/miner/earnings` payments gain `price_usd` (price when the agent first saw the payout, within 6 h)
 and `usd` (null for older payouts).

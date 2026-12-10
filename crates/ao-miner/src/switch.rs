@@ -52,7 +52,8 @@ fn name_of(c: &[Candidate], id: &str) -> String {
 }
 
 /// Pure decision for one device. `current = None` means auto-switch idled the device.
-pub fn decide(current: Option<&str>, cands: &[Candidate], now: i64, last_switch_ms: Option<i64>) -> Option<Decision> {
+/// `min_gain` = USD/day another coin must beat the current one by (`auto_switch_min_gain_usd`).
+pub fn decide(current: Option<&str>, cands: &[Candidate], now: i64, last_switch_ms: Option<i64>, min_gain: f64) -> Option<Decision> {
     if last_switch_ms.is_some_and(|t| now - t < MIN_SWITCH_MS) {
         return None;
     }
@@ -65,7 +66,8 @@ pub fn decide(current: Option<&str>, cands: &[Candidate], now: i64, last_switch_
                 return Some((None, -cur.net, format!("Peak rate — {} cost more than it earned", cur.name)));
             }
             let gain = best.net - cur.net;
-            if best.id != cur.id && gain > 0.02_f64.max(0.05 * cur.net.abs()) {
+            // A coin that pays beats one that loses money even below the minimum gain.
+            if best.id != cur.id && gain > 0.0 && (gain >= min_gain.max(0.0) || (cur.net < 0.0 && best.net > 0.0)) {
                 let why = if cur.net > 0.0 {
                     format!("{} paid {:.0}% more", best.name, gain / cur.net * 100.0)
                 } else {
@@ -138,7 +140,8 @@ pub fn tick(m: &Miner, now: i64) {
                 })
                 .collect();
             let last = st.p.last_switch_ms.get(&dev).copied();
-            let Some((to, gain, reason)) = decide(current.as_deref(), &cands, now, last) else { continue };
+            let min_gain = st.cfg.auto_switch_min_gain_usd;
+            let Some((to, gain, reason)) = decide(current.as_deref(), &cands, now, last, min_gain) else { continue };
             if let Some(c) = &current {
                 st.p.desired.remove(c);
             }
@@ -196,31 +199,38 @@ mod tests {
         Candidate { id: id.into(), name: id.to_uppercase(), net }
     }
 
+    const G: f64 = 0.10;
+
     #[test]
     fn switches_to_clearly_better_coin() {
-        let d = decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.2)], 0, None).unwrap();
+        let d = decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.2)], 0, None, G).unwrap();
         assert_eq!(d.0.as_deref(), Some("prl"));
         assert!((d.1 - 0.2).abs() < 1e-9);
         assert_eq!(d.2, "PRL paid 20% more");
         // within the hysteresis band: stay
-        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.03)], 0, None).is_none());
+        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.03)], 0, None, G).is_none());
+        // a larger configured minimum gain holds it
+        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.2)], 0, None, 0.5).is_none());
+        // zero minimum: any real gain switches
+        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.03)], 0, None, 0.0).is_some());
+        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 1.0)], 0, None, 0.0).is_none());
         // cooldown
-        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 2.0)], MIN_SWITCH_MS - 1, Some(0)).is_none());
+        assert!(decide(Some("erg"), &[c("erg", 1.0), c("prl", 2.0)], MIN_SWITCH_MS - 1, Some(0), G).is_none());
         // unknown current coin: leave it
-        assert!(decide(Some("xmr"), &[c("prl", 2.0)], 0, None).is_none());
+        assert!(decide(Some("xmr"), &[c("prl", 2.0)], 0, None, G).is_none());
     }
 
     #[test]
     fn idles_and_resumes() {
-        let d = decide(Some("prl"), &[c("prl", -0.11), c("erg", -0.3)], 0, None).unwrap();
+        let d = decide(Some("prl"), &[c("prl", -0.11), c("erg", -0.3)], 0, None, G).unwrap();
         assert_eq!(d.0, None);
         assert_eq!(d.2, "Peak rate — PRL cost more than it earned");
-        assert!(decide(None, &[c("prl", 0.01)], 0, None).is_none());
-        let d = decide(None, &[c("prl", 0.4), c("erg", 0.1)], 0, None).unwrap();
+        assert!(decide(None, &[c("prl", 0.01)], 0, None, G).is_none());
+        let d = decide(None, &[c("prl", 0.4), c("erg", 0.1)], 0, None, G).unwrap();
         assert_eq!(d.0.as_deref(), Some("prl"));
         assert_eq!(d.2, "PRL pays again");
         // one coin still pays: switch to it rather than idle
-        let d = decide(Some("prl"), &[c("prl", -0.1), c("erg", 0.2)], 0, None).unwrap();
+        let d = decide(Some("prl"), &[c("prl", -0.1), c("erg", 0.2)], 0, None, G).unwrap();
         assert_eq!(d.0.as_deref(), Some("erg"));
     }
 }

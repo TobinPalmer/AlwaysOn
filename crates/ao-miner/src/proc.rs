@@ -17,6 +17,9 @@ pub struct Proc {
     pub started_ms: i64,
     pub linux_pid: Arc<Mutex<Option<u32>>>,
     pub exit: Arc<Mutex<Option<i32>>>,
+    /// Adopted via takeover: a BzMiner started outside AlwaysOn. We only watch it (no output),
+    /// `pid()` is the miner itself, and stopping it needs [`kill_pid`] (it lacks our cwd marker).
+    pub adopted: bool,
     kill: Option<oneshot::Sender<()>>,
 }
 
@@ -52,7 +55,36 @@ const LAUNCH: &str = r#"echo "AOPID $$"; d="$HOME/.cache/alwayson/miner/$1"; shi
 pub fn spawn(ctx: &Ctx, coin: &str, bzminer: &str, args: &[String], sink: LineSink) -> std::io::Result<Proc> {
     let mut argv: Vec<&str> = vec!["-c", LAUNCH, "sh", coin, bzminer];
     argv.extend(args.iter().map(String::as_str));
-    let mut c = cmd::linux_command(ctx, "sh", &argv, false);
+    run_sh(ctx, &argv, sink, false)
+}
+
+/// Prints the watched pid, then lives exactly as long as that process does.
+const WATCH: &str = r#"echo "AOPID $1"; while kill -0 "$1" 2>/dev/null; do sleep 2; done"#;
+
+/// Watch an already-running BzMiner (takeover). The returned `Proc` exits when the miner does.
+pub fn adopt(ctx: &Ctx, pid: u32, sink: LineSink) -> std::io::Result<Proc> {
+    let pid = pid.to_string();
+    run_sh(ctx, &["-c", WATCH, "sh", &pid], sink, true)
+}
+
+/// Stop an adopted BzMiner by pid: only if its executable is still a bzminer (pid reuse guard).
+pub async fn kill_pid(ctx: &Ctx, pid: u32) -> bool {
+    let script = format!(
+        r#"p={pid}; e=$(readlink "/proc/$p/exe" 2>/dev/null) || exit 0
+case "$e" in *bzminer*) ;; *) exit 0;; esac
+kill -TERM "$p" 2>/dev/null; i=0
+while [ $i -lt 16 ]; do kill -0 "$p" 2>/dev/null || {{ echo stopped; exit 0; }}; sleep 0.25; i=$((i+1)); done
+kill -KILL "$p" 2>/dev/null; echo forced"#
+    );
+    let out = cmd::linux(ctx, &script, false, Duration::from_secs(15)).await;
+    if !out.ok() {
+        tracing::warn!("miner kill_pid failed: {} {}", out.code, out.stderr.trim());
+    }
+    out.stdout.contains("stopped") || out.stdout.contains("forced")
+}
+
+fn run_sh(ctx: &Ctx, argv: &[&str], sink: LineSink, adopted: bool) -> std::io::Result<Proc> {
+    let mut c = cmd::linux_command(ctx, "sh", argv, false);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn()?;
     let stdout = child.stdout.take();
@@ -78,7 +110,7 @@ pub fn spawn(ctx: &Ctx, coin: &str, bzminer: &str, args: &[String], sink: LineSi
             *exit.lock() = Some(code);
         });
     }
-    Ok(Proc { started_ms: ao_core::now_ms(), linux_pid, exit, kill: Some(kill_tx) })
+    Ok(Proc { started_ms: ao_core::now_ms(), linux_pid, exit, adopted, kill: Some(kill_tx) })
 }
 
 async fn read_lines<R: AsyncRead + Unpin>(r: R, stream: &'static str, sink: LineSink, pid: Option<Arc<Mutex<Option<u32>>>>) {

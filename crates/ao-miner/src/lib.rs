@@ -27,6 +27,7 @@ mod routes;
 mod rules;
 mod supervisor;
 mod switch;
+mod takeover;
 mod thermal;
 mod tou;
 

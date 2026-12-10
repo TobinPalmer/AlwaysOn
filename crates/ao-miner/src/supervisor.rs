@@ -339,7 +339,7 @@ impl Miner {
         }
     }
 
-    fn push_log(&self, coin: &str, stream: &str, line: &str) {
+    pub(crate) fn push_log(&self, coin: &str, stream: &str, line: &str) {
         let l = LogLine { ts: now_ms(), coin: coin.into(), stream: stream.into(), line: line.chars().take(1000).collect() };
         self.ctx.hub().emit("miner.log", &l);
         let mut logs = self.logs.lock();
@@ -518,7 +518,7 @@ impl Miner {
             .collect()
     }
 
-    fn check_can_mine(&self) -> ApiResult<()> {
+    pub(crate) fn check_can_mine(&self) -> ApiResult<()> {
         if !crate::platform::SUPPORTED {
             return Err(ApiError::unsupported("mining (BzMiner runs on Windows via WSL or Linux)"));
         }
@@ -1217,6 +1217,10 @@ impl Miner {
 
     async fn stop_proc(&self, id: &'static str, p: Option<Proc>) {
         let ctx = self.ctx.clone();
+        // An adopted (taken-over) BzMiner lacks our cwd marker: kill it by pid.
+        if let Some(pid) = p.as_ref().filter(|p| p.adopted).and_then(|p| p.pid()) {
+            proc::kill_pid(&ctx, pid).await;
+        }
         let n = proc::sweep(&ctx, Some(id)).await;
         if let Some(mut p) = p {
             if p.wait_exit(Duration::from_secs(3)).await.is_none() {
@@ -1956,6 +1960,7 @@ pub fn status_json(st: &State) -> Value {
         "gpu_oc": crate::gpu::status(st),
         "auto_switch": {
             "enabled": cfg.auto_switch,
+            "min_gain_usd": cfg.auto_switch_min_gain_usd,
             "idle": st.p.auto_idle,
             "last": st.p.switches.back(),
         },
