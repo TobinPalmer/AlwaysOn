@@ -27,16 +27,37 @@ async fn info(State(ctx): State<Ctx>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
-struct Limit {
+struct TimelineParams {
     #[serde(default = "default_limit")]
     limit: usize,
+    since: Option<i64>,
+    before: Option<i64>,
+    /// Comma-separated sources.
+    source: Option<String>,
+    /// Comma-separated levels (`warn` = `warning`).
+    level: Option<String>,
+    q: Option<String>,
 }
 fn default_limit() -> usize {
     100
 }
 
-async fn timeline(State(ctx): State<Ctx>, Query(q): Query<Limit>) -> Json<Value> {
-    Json(json!({ "entries": ctx.timeline().recent(q.limit.min(500)) }))
+fn csv(s: Option<&str>) -> impl Iterator<Item = &str> {
+    s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty())
+}
+
+/// `GET /timeline?limit=&since=&before=&source=a,b&level=warning,error&q=` → `{entries}` newest first.
+async fn timeline(State(ctx): State<Ctx>, Query(p): Query<TimelineParams>) -> Json<Value> {
+    use ao_core::timeline::{Level, TimelineQuery};
+    let q = TimelineQuery {
+        since: p.since,
+        before: p.before,
+        sources: csv(p.source.as_deref()).map(String::from).collect(),
+        levels: csv(p.level.as_deref()).filter_map(Level::parse).collect(),
+        q: p.q,
+        limit: p.limit.clamp(1, 500),
+    };
+    Json(json!({ "entries": ctx.timeline().query(&q) }))
 }
 
 async fn list_actions(State(ctx): State<Ctx>) -> Json<Value> {

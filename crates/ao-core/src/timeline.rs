@@ -12,8 +12,62 @@ use crate::hub::Hub;
 pub enum Level {
     Info,
     Success,
+    /// Serialized as `"warning"` (canonical). `"warn"` is accepted on input for older clients.
+    #[serde(alias = "warn")]
     Warning,
     Error,
+}
+
+impl Level {
+    /// Lenient parse (`warn`/`warning`, case-insensitive). Unknown → `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "success" | "ok" => Some(Self::Success),
+            "warning" | "warn" => Some(Self::Warning),
+            "error" | "err" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Filters for [`Timeline::query`]. Empty fields don't filter.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineQuery {
+    /// Only entries with `ts > since` (ms).
+    pub since: Option<i64>,
+    /// Only entries with `ts < before` (ms) – for paging backwards.
+    pub before: Option<i64>,
+    /// Allowed sources (exact match).
+    pub sources: Vec<String>,
+    /// Allowed levels.
+    pub levels: Vec<Level>,
+    /// Case-insensitive substring of title/detail/source.
+    pub q: Option<String>,
+    pub limit: usize,
+}
+
+impl TimelineQuery {
+    pub fn matches(&self, e: &TimelineEntry) -> bool {
+        if self.since.is_some_and(|s| e.ts <= s) || self.before.is_some_and(|b| e.ts >= b) {
+            return false;
+        }
+        if !self.sources.is_empty() && !self.sources.iter().any(|s| s == &e.source) {
+            return false;
+        }
+        if !self.levels.is_empty() && !self.levels.contains(&e.level) {
+            return false;
+        }
+        if let Some(q) = self.q.as_deref().map(str::to_lowercase).filter(|q| !q.is_empty()) {
+            let hit = e.title.to_lowercase().contains(&q)
+                || e.source.to_lowercase().contains(&q)
+                || e.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(&q));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// One entry in the activity timeline shown in the app.
@@ -95,8 +149,49 @@ impl Timeline {
         self.push(source, Level::Error, title, None)
     }
 
+    /// Newest first, filtered.
+    pub fn query(&self, q: &TimelineQuery) -> Vec<TimelineEntry> {
+        self.ring.lock().iter().rev().filter(|e| q.matches(e)).take(q.limit).cloned().collect()
+    }
+
     /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<TimelineEntry> {
         self.ring.lock().iter().rev().take(limit).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ts: i64, source: &str, level: Level, title: &str) -> TimelineEntry {
+        TimelineEntry { id: ts.to_string(), ts, source: source.into(), level, title: title.into(), detail: Some("more".into()) }
+    }
+
+    #[test]
+    fn level_warn_alias() {
+        let l: Level = serde_json::from_str("\"warn\"").unwrap();
+        assert_eq!(l, Level::Warning);
+        assert_eq!(serde_json::to_string(&Level::Warning).unwrap(), "\"warning\"");
+        assert_eq!(Level::parse("WARN"), Some(Level::Warning));
+        assert_eq!(Level::parse("nope"), None);
+    }
+
+    #[test]
+    fn query_filters() {
+        let e = entry(100, "miner", Level::Warning, "GPU hot");
+        let mut q = TimelineQuery { limit: 10, ..Default::default() };
+        assert!(q.matches(&e));
+        q.since = Some(100);
+        assert!(!q.matches(&e));
+        q.since = Some(99);
+        q.sources = vec!["miner".into()];
+        q.levels = vec![Level::Warning, Level::Error];
+        q.q = Some("gpu".into());
+        assert!(q.matches(&e));
+        q.q = Some("MORE".into());
+        assert!(q.matches(&e));
+        q.before = Some(100);
+        assert!(!q.matches(&e));
     }
 }

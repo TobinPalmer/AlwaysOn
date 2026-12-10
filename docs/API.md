@@ -17,7 +17,7 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 | GET | `/devices` · DELETE `/devices/{id}` | paired phones |
 | GET | `/info` | `{name, os, version, caps: {<cap>: bool}, wsl, started_ms}` |
 | GET | `/snapshot` | latest value of every hub topic `{topic: data}` |
-| GET | `/timeline?limit=` | `[{id, ts, level, source, title, body?}]` |
+| GET | `/timeline?limit=&since=&before=&source=&level=&q=` | `{entries:[{id, ts, level, source, title, detail?}]}` newest first. `limit` 1-500 (default 100); `since`/`before` epoch ms (exclusive); `source`/`level` comma lists; `q` case-insensitive substring of title/detail/source |
 | GET | `/actions` · POST `/actions/{id}` | registry; body = args JSON → `{ok, result}` |
 | WS | `/ws` | see below |
 
@@ -50,6 +50,8 @@ miner, packages, ai, weather, calendar, usage, vpn, airpods, automations, shortc
 | `weather` · `calendar` · `usage.ai` · `vpn` · `airpods` | per module | |
 | `ai.briefing` | `{text, bullets[], generated_ms, model}` | 30 min |
 | `alert` | `{level, title, body, source}` (emit) | |
+
+Levels everywhere (timeline, alerts, automations) are `info|success|warning|error`; `warn` is accepted on input and normalised to `warning`.
 | `timeline` | timeline entry (emit) | |
 
 ## Module endpoints
