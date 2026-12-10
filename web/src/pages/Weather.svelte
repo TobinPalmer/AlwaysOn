@@ -1,6 +1,11 @@
+<!-- Weather: the PC's forecast (or this phone's / a saved place's), official warnings, next-hour rain,
+     "Your PC & the weather" suggestions (confirmable plans + weather automations), hourly / 10-day / details.
+     Deep links (screenshots): ?sheet=locations|alerts|plan|heatwave|automation · ?day=<0-9> · mock: ?at=HH -->
 <script lang="ts">
   import type { PageProps } from '$lib/router/routes';
-  import type { WeatherDay, WeatherTopic } from '$lib/types/extras';
+  import type { WeatherDay } from '$lib/types/extras';
+  import type { PerfState } from '$lib/types/system';
+  import type { MinerConfig, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte';
@@ -22,14 +27,67 @@
   import Glyph from './everyday/Glyph.svelte';
   import AiChips from './everyday/AiChips.svelte';
   import AiAnswer from './everyday/AiAnswer.svelte';
-  import { aqiTone, compass, hourLabel, localMs, uvLabel } from './everyday/wx';
+  import AlertCard from './everyday/weather/AlertCard.svelte';
+  import RainMinutes from './everyday/weather/RainMinutes.svelte';
+  import PlanSheet from './everyday/weather/PlanSheet.svelte';
+  import LocationSheet from './everyday/weather/LocationSheet.svelte';
+  import AutomationSheet from './everyday/weather/AutomationSheet.svelte';
+  import { afternoonPlan, heatwavePlan, type PcState, type Plan } from './everyday/weather/pcplan';
+  import { saveWxPrefs, wxPrefs } from './everyday/weather/places.svelte';
+  import { aqiTone, compass, deviceName, hourLabel, localMs, uvLabel, type WeatherX } from './everyday/wx';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
-  const w = topic<WeatherTopic>('weather');
-  const d = $derived(w.value);
+  const w = topic<WeatherX>('weather');
+  const pcD = $derived(w.value);
   const enabled = $derived(!caps.known || caps.has('weather'));
+  const has = (c: string) => !caps.known || caps.has(c);
+
+  // ---------------------------------------------------------------- which forecast (PC / phone / saved place)
+  const place = $derived.by(() => {
+    const s = wxPrefs.source;
+    if (s === 'pc') return null;
+    if (s === 'phone') return wxPrefs.phone ? { ...wxPrefs.phone, kind: 'device' as const } : null;
+    const p = wxPrefs.saved.find((x) => x.id === s);
+    return p ? { ...p, kind: 'place' as const } : null;
+  });
+  const placeKey = $derived(place ? `${place.kind}:${place.latitude.toFixed(3)},${place.longitude.toFixed(3)}` : '');
+  let alt = $state<{ key: string; data: WeatherX } | null>(null);
+  let altErr = $state<string | null>(null);
+  async function loadPlace(signal?: AbortSignal) {
+    const p = place;
+    const key = placeKey;
+    if (!p) return;
+    altErr = null;
+    try {
+      const q = new URLSearchParams({ lat: String(p.latitude), lon: String(p.longitude), name: p.name, source: p.kind });
+      const r = await api.get<WeatherX>(`/weather?${q}`);
+      if (signal?.aborted || key !== placeKey) return;
+      alt = { key, data: r };
+      // the phone's fix has no name until the agent reverse-geocodes it
+      if (p.kind === 'device' && wxPrefs.phone && !wxPrefs.phone.name && r.location.name) {
+        wxPrefs.phone.name = r.location.name;
+        saveWxPrefs();
+      }
+    } catch (e) {
+      if (signal?.aborted) return;
+      altErr = e instanceof Error ? e.message : String(e);
+    }
+  }
+  $effect(() => {
+    if (!placeKey) return;
+    const ac = new AbortController();
+    void loadPlace(ac.signal);
+    return () => ac.abort();
+  });
+  const viewingPc = $derived(!place);
+  const d: WeatherX | null | undefined = $derived(place ? (alt?.key === placeKey ? alt.data : null) : pcD);
+  const stale = $derived(viewingPc && w.stale);
   const imperial = $derived(d?.units.system !== 'metric');
+  /** "now" of the forecast (Open-Meteo local wall clock), so every derived piece agrees with the data */
+  const nowMs = $derived(localMs(d?.current.time) ?? Date.now());
+  const placeName = $derived(d?.location.name || (place?.kind === 'device' ? 'Current location' : place?.name) || 'Current location');
+  let locOpen = $state(false);
   const t = (v: number | null | undefined) => (v == null ? '–' : `${Math.round(v)}°`);
 
   // ---------------------------------------------------------------- derived forecast pieces
@@ -120,7 +178,7 @@
   const nextWetDay = $derived(d ? d.daily.findIndex((x, i) => i > 0 && x.precip_prob >= 50) : -1);
   const today = $derived(d?.today ?? d?.daily[0] ?? null);
   const sun = $derived.by(() => {
-    const now = Date.now();
+    const now = nowMs;
     const s0 = sunTimes[0];
     const s1 = sunTimes[1];
     if (!s0?.rise || !s0.set) return null;
@@ -157,6 +215,8 @@
           next_hours: d.hourly.slice(0, 14).map((h) => ({ t: h.time.slice(11, 16), temp: h.temp, pop: h.precip_prob, cond: h.condition })),
           days: d.daily.map((x) => ({ date: x.date, cond: x.condition, min: x.min, max: x.max, pop: x.precip_prob, rain: x.precip_sum })),
           aqi: d.aqi?.us_aqi,
+          warnings: (d.alerts ?? []).map((a) => ({ event: a.event, severity: a.severity, headline: a.headline })),
+          viewing: viewingPc ? 'the PC’s location' : 'a place the user picked on their phone',
         }
       : null,
   });
@@ -176,6 +236,12 @@
   }
 
   async function refresh() {
+    if (place) {
+      await loadPlace();
+      if (altErr) toast.error(altErr);
+      else haptic('success');
+      return;
+    }
     try {
       await api.post('/weather/refresh');
       haptic('success');
@@ -183,11 +249,116 @@
       toast.error(e);
     }
   }
+
+  // ---------------------------------------------------------------- warnings + next-hour rain
+  const alerts = $derived((d?.alerts ?? []).filter((a) => a.ends_ms > nowMs));
+  let alertsOpen = $state(false);
+  const rainSoon = $derived(d?.minutely?.length ? d.minutely.some((m) => m.precip_rate > 0) : false);
+
+  // ---------------------------------------------------------------- your PC & the weather
+  const perf = topic<PerfState>('perf');
+  const miner = topic<MinerStatus>('miner');
+  let minerWindows = $state<MinerScheduleWindow[] | null>(null);
+  let minerCfgLoaded = false;
+  $effect(() => {
+    if (minerCfgLoaded || !caps.known || !caps.has('miner')) return;
+    minerCfgLoaded = true;
+    api
+      .get<MinerConfig>('/miner/config')
+      .then((c) => (minerWindows = c.rules.enabled && c.rules.windows.length ? c.rules.windows : null))
+      .catch(() => {});
+  });
+  const pc: PcState = $derived({
+    perfMode: perf.value?.mode ?? null,
+    perfModes: perf.value?.modes ?? [],
+    miner: caps.has('miner') && !!miner.value && miner.value.state !== 'failed',
+    gpuReduceC: miner.value?.thermal_gpu?.reduce_c ?? null,
+    minerWindows,
+  });
+  const canSilent = $derived(pc.perfModes.includes('silent'));
+  const canAutomate = $derived(has('automations'));
+  // plans are about the PC, so they follow the PC's forecast whichever place is on screen
+  const plans = $derived.by(() => {
+    if (!pcD || !pcD.hourly.length) return [] as Plan[];
+    const now = localMs(pcD.current.time) ?? Date.now();
+    return [afternoonPlan(pcD, pc, now), heatwavePlan(pcD, pc)].filter((p): p is Plan => !!p);
+  });
+  const heatPlan = $derived(plans.find((p) => p.id === 'heatwave') ?? null);
+  const showPcCard = $derived(viewingPc && !!pcD && (plans.length > 0 || (canAutomate && (canSilent || pc.miner))));
+  // snapshot on open: applying a step changes the live PC state (and so the plan) under the open sheet
+  let planOpen = $state(false);
+  let planShown = $state<Plan | null>(null);
+  let planPc = $state<PcState>({ perfMode: null, perfModes: [], miner: false, gpuReduceC: null, minerWindows: null });
+  function openPlan(p: Plan) {
+    haptic('light');
+    planShown = p;
+    planPc = $state.snapshot(pc);
+    planOpen = true;
+  }
+  const planData = $derived(
+    pcD
+      ? {
+          outside_now: `${Math.round(pcD.current.temp)}${pcD.units.temp}`,
+          gpu_c: miner.value?.gpu?.temp_c ?? null,
+          cpu_c: miner.value?.cpu?.temp_c ?? null,
+          miner_state: miner.value?.state ?? null,
+        }
+      : {},
+  );
+  let autoOpen = $state(false);
+
+  // ---------------------------------------------------------------- deep links
+  let linkedSheet = false;
+  $effect(() => {
+    const s = params.sheet;
+    if (linkedSheet || !s) return;
+    if (s === 'locations' || s === 'location') locOpen = true;
+    else if (s === 'automation') autoOpen = true;
+    else if (s === 'alerts') {
+      if (!d) return;
+      alertsOpen = alerts.length > 0;
+    } else if (s === 'plan' || s === 'heatwave') {
+      if (!pcD || (has('perf') && !perf.value)) return;
+      const p = s === 'heatwave' ? heatPlan : plans[0];
+      if (p) openPlan(p);
+    }
+    linkedSheet = true;
+  });
+  let linkedDay = false;
+  $effect(() => {
+    if (linkedDay || params.day == null || !d) return;
+    const i = Number(params.day);
+    if (d.daily[i]) openDay(d.daily[i], i);
+    linkedDay = true;
+  });
 </script>
 
-<Page title="Weather" subtitle={d ? (w.stale ? `Offline · updated ${ago(d.updated_ms)}` : `Updated ${ago(d.updated_ms)}`) : undefined} onrefresh={enabled ? refresh : undefined}>
+<Page
+  title="Weather"
+  subtitle={d ? (stale ? `Offline · updated ${ago(d.updated_ms)}` : `${viewingPc ? 'Your PC' : place?.kind === 'device' ? deviceName() : 'Saved place'} · updated ${ago(d.updated_ms)}`) : undefined}
+  onrefresh={enabled ? refresh : undefined}
+>
+  {#snippet actions()}
+    {#if enabled}<Button variant="plain" round icon="location" label="Choose location" onclick={() => (locOpen = true)} />{/if}
+  {/snippet}
+
   {#if !enabled}
     <EmptyState icon="cloud-sun" title="Weather is off" body="Turn on the weather module in your PC’s AlwaysOn settings to see the forecast here." />
+  {:else if place && altErr && !d}
+    <EmptyState icon="cloud" title="Couldn’t load {place.name || 'this place'}" body={altErr} tone="warn">
+      {#snippet action()}
+        <div class="ea">
+          <Button variant="tinted" icon="refresh" onclick={refresh}>Try again</Button>
+          <Button
+            variant="plain"
+            onclick={() => {
+              wxPrefs.source = 'pc';
+              saveWxPrefs();
+            }}>Show your PC’s weather</Button
+          >
+        </div>
+      {/snippet}
+    </EmptyState>
   {:else if !d}
     <div class="hero sk"><Skeleton w="100%" h={300} r="var(--r-card)" /></div>
     <div class="sk-row"><Skeleton w={150} h={36} r="18px" /><Skeleton w={110} h={36} r="18px" /></div>
@@ -200,10 +371,12 @@
     </EmptyState>
   {:else}
     <!-- hero -->
-    <section class="hero on-sky" class:stale={w.stale} aria-label="Current conditions">
+    <section class="hero on-sky" class:stale aria-label="Current conditions">
       <WeatherScene code={d.current.code} day={d.current.is_day} />
       <div class="hc">
-        <p class="loc"><Glyph name="location" size={12} />{d.location.name || 'Current location'}</p>
+        <Pressable class="loc" feedback="scale" onclick={() => (locOpen = true)} label="Location: {placeName}. Change location">
+          <Glyph name="location" size={12} />{placeName}<span class="locchev"><Icon name="chevron-down" size={13} stroke={2.6} /></span>
+        </Pressable>
         <p class="big num" aria-label="{Math.round(d.current.temp)} degrees">{Math.round(d.current.temp)}<span class="deg">°</span></p>
         <p class="cond">{d.current.condition}</p>
         {#if today}<p class="hl num">H:{t(today.max)}&ensp;L:{t(today.min)}</p>{/if}
@@ -220,9 +393,46 @@
       <div class="ai"><AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} /></div>
     {/if}
 
-    <!-- hourly -->
     <div class="cards">
-    <Card padding="none" stale={w.stale} label="Hourly forecast">
+    {#if alerts.length}
+      <AlertCard {alerts} {nowMs} {stale} bind:open={alertsOpen} onprepare={viewingPc && heatPlan ? () => openPlan(heatPlan) : undefined} />
+    {/if}
+
+    {#if rainSoon && d.minutely}
+      <RainMinutes minutes={d.minutely} {imperial} {stale} />
+    {/if}
+
+    {#if showPcCard}
+      <Card title="Your PC & the weather" icon="laptop" tint="accent" padding="none" {stale}>
+        <div class="pcrows">
+          {#each plans as p (p.id)}
+            <Pressable class="pcrow" feedback="highlight" haptic={false} onclick={() => openPlan(p)} label="{p.title}. {p.question}">
+              <span class="pci" data-tone={p.tone} aria-hidden="true"><Icon name={p.icon} size={18} stroke={2.1} /></span>
+              <span class="pct">
+                <span class="pcc" data-tone={p.tone}>{p.title}</span>
+                <span class="pch">{p.question}</span>
+              </span>
+              <span class="pcgo">Review</span>
+            </Pressable>
+          {:else}
+            <p class="pcok">Nothing to change — the forecast won’t push your PC’s temperatures today.</p>
+          {/each}
+          {#if canAutomate && (canSilent || pc.miner)}
+            <Pressable class="pcrow auto" feedback="highlight" haptic="light" onclick={() => (autoOpen = true)} label="Create a weather automation">
+              <span class="pci" data-tone="accent" aria-hidden="true"><Icon name="automation" size={18} stroke={2.1} /></span>
+              <span class="pct">
+                <span class="pch">Weather automation</span>
+                <span class="pcq">Quiet the fans or pause mining when it’s hot or about to rain</span>
+              </span>
+              <span class="pcchev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.4} /></span>
+            </Pressable>
+          {/if}
+        </div>
+      </Card>
+    {/if}
+
+    <!-- hourly -->
+    <Card padding="none" {stale} label="Hourly forecast">
       <p class="sum">{summary}</p>
       <div class="hours" role="list">
         {#each hours as h (h.kind + h.ms)}
@@ -246,7 +456,7 @@
     </Card>
 
     <!-- N-day -->
-    <Card title="{d.daily.length}-day forecast" icon="calendar" tint="neutral" padding="none" stale={w.stale}>
+    <Card title="{d.daily.length}-day forecast" icon="calendar" tint="neutral" padding="none" {stale}>
       <div class="days">
         {#each d.daily as x, i (x.date)}
           <Pressable class="day" feedback="highlight" onclick={() => openDay(x, i)} label="{longDay(x, i)}: {x.condition}, high {Math.round(x.max)}, low {Math.round(x.min)}">
@@ -269,7 +479,7 @@
 
     <!-- details -->
     <div class="grid">
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="sun" size={14} stroke={2.1} />UV index</p>
         <p class="tv num">{Math.round(uvNow)}</p>
         <p class="tl">{uvLabel(uvNow)}</p>
@@ -277,7 +487,7 @@
         <p class="tf">{uvRest < 3 ? 'Low for the rest of the day.' : `Peaks at ${Math.round(uvRest)} — use sun protection.`}</p>
       </Card>
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Glyph name="wind" size={14} stroke={2.1} />Wind</p>
         <div class="wind">
           <svg viewBox="0 0 100 100" class="dial" aria-hidden="true">
@@ -300,7 +510,7 @@
       </Card>
 
       {#if sun}
-        <Card padding="normal" stale={w.stale} class="wxt">
+        <Card padding="normal" {stale} class="wxt">
           <p class="th"><Glyph name={sun.next.rise ? 'sunrise' : 'sunset'} size={14} stroke={2.1} />{sun.next.rise ? 'Sunrise' : 'Sunset'}</p>
           <p class="tv sm num">{timeOfDay(sun.next.ms)}</p>
           <svg viewBox="0 0 120 50" class="arc" aria-hidden="true">
@@ -314,33 +524,33 @@
         </Card>
       {/if}
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="thermometer" size={14} stroke={2.1} />Feels like</p>
         <p class="tv num">{t(d.current.feels_like)}</p>
         <p class="tf">{feelsNote}</p>
       </Card>
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Glyph name="droplet" size={14} stroke={2.1} />Precipitation</p>
         <p class="tv sm num">{precip24 < 0.005 ? '0' : precip24.toFixed(imperial ? 2 : 1)}<small>{d.units.precip === 'in' ? '″' : ' mm'}</small></p>
         <p class="tl sub">in the next 24 h</p>
         <p class="tf">{rainAt ? `Rain likely from ${hourLabel(rainAt)}.` : nextWetDay > 0 ? `Next rain expected ${longDay(d.daily[nextWetDay], nextWetDay).toLowerCase()}.` : 'No rain expected.'}</p>
       </Card>
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Glyph name="droplet" size={14} stroke={2.1} />Humidity</p>
         <p class="tv num">{Math.round(d.current.humidity)}%</p>
         <span class="hbar" aria-hidden="true"><span style="transform:scaleX({d.current.humidity / 100})"></span></span>
         <p class="tf">The air feels {d.current.humidity >= 75 ? 'damp' : d.current.humidity <= 35 ? 'dry' : 'comfortable'} right now.</p>
       </Card>
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="eye" size={14} stroke={2.1} />Visibility</p>
         <p class="tv sm num">{visDist.v}<small> {visDist.u}</small></p>
         <p class="tf">{d.current.visibility >= 10000 ? 'Perfectly clear view.' : d.current.visibility >= 4000 ? 'Light haze is reducing visibility.' : 'Fog is limiting visibility — drive carefully.'}</p>
       </Card>
 
-      <Card padding="normal" stale={w.stale} class="wxt">
+      <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="gauge" size={14} stroke={2.1} />Pressure</p>
         <div class="press">
           <svg viewBox="0 0 100 60" aria-hidden="true">
@@ -354,7 +564,7 @@
       </Card>
 
       {#if d.aqi?.us_aqi != null}
-        <Card padding="normal" stale={w.stale} class="wxt wide">
+        <Card padding="normal" {stale} class="wxt wide">
           <p class="th"><Icon name="activity" size={14} stroke={2.1} />Air quality</p>
           <div class="aq">
             <p class="tv num" data-tone={aqiTone(d.aqi.us_aqi)}>{d.aqi.us_aqi}</p>
@@ -369,10 +579,20 @@
     </div>
 
     <p class="src t-footnote">
-      {d.location.source === 'config' ? 'Location from settings' : 'Approximate location from your PC’s IP'} · Open-Meteo
+      {#if viewingPc}
+        {d.location.source === 'config' ? 'Location from your PC’s settings' : 'Approximate location from your PC’s IP'} · Open-Meteo
+      {:else}
+        {place?.kind === 'device' ? `From ${deviceName().replace(/^This/, 'this')}’s location` : 'Saved place'} · Open-Meteo · <button class="srcbtn" onclick={() => { wxPrefs.source = 'pc'; saveWxPrefs(); haptic('select'); }}>Show your PC’s weather</button>
+      {/if}
     </p>
   {/if}
 </Page>
+
+<LocationSheet bind:open={locOpen} pcName={pcD?.location.name ?? ''} pcFromConfig={pcD?.location.source === 'config'} />
+<PlanSheet bind:open={planOpen} plan={planShown} pc={planPc} data={planData} />
+{#if pcD}
+  <AutomationSheet bind:open={autoOpen} imperial={pcD.units.system !== 'metric'} unit={pcD.units.temp} {canSilent} canMiner={pc.miner} />
+{/if}
 
 <Sheet bind:open={sheetOpen} title={sheetDay ? longDay(sheetDay, sheetIdx) : ''} subtitle={sheetDay ? new Date(localMs(sheetDay.date)!).toLocaleDateString([], { month: 'long', day: 'numeric' }) : ''}>
   {#if sheetDay}
@@ -438,13 +658,28 @@
     padding-top: 26px;
     text-shadow: 0 1px 12px rgba(0, 0, 0, 0.18);
   }
-  .loc {
+  .hc :global(.loc) {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    min-height: 32px;
+    padding: 0 10px;
+    border-radius: 16px;
     font-size: var(--fs-title3);
     font-weight: var(--w-semibold);
     letter-spacing: -0.01em;
+    color: inherit;
+  }
+  .locchev {
+    display: inline-grid;
+    opacity: 0.75;
+    margin-left: 1px;
+  }
+  .ea {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
   }
   .big {
     margin: 2px 0 -4px 22px;
@@ -841,6 +1076,101 @@
     margin: var(--sp-6) 0 var(--sp-4);
     text-align: center;
     color: var(--label-3);
+  }
+  .srcbtn {
+    color: var(--accent);
+    font: inherit;
+    font-weight: var(--w-semibold);
+    background: none;
+    border: 0;
+    padding: 6px 0;
+    cursor: pointer;
+  }
+
+  .pcrows :global(.pcrow) {
+    display: flex !important;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 64px;
+    padding: 10px var(--sp-5);
+    text-align: left;
+    position: relative;
+  }
+  .pcrows :global(.pcrow + .pcrow)::before,
+  .pcrows .pcok + :global(.pcrow)::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: calc(var(--sp-5) + 44px);
+    right: 0;
+    border-top: 0.5px solid var(--separator);
+  }
+  .pci {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    color: var(--tone);
+    background: color-mix(in oklch, var(--tone) 15%, transparent);
+  }
+  .pci[data-tone='warn'] {
+    --tone: var(--warn);
+  }
+  .pci[data-tone='bad'] {
+    --tone: var(--bad);
+  }
+  .pci[data-tone='accent'] {
+    --tone: var(--accent);
+  }
+  .pct {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .pch {
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    line-height: 1.3;
+    text-wrap: pretty;
+  }
+  .pcc {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--warn);
+  }
+  .pcc[data-tone='bad'] {
+    color: var(--bad);
+  }
+  .pcq {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    text-wrap: pretty;
+  }
+  .pcgo {
+    flex: none;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+    background: color-mix(in oklch, var(--accent) 13%, transparent);
+  }
+  .pcchev {
+    flex: none;
+    display: grid;
+    color: var(--label-3);
+  }
+  .pcok {
+    padding: 12px var(--sp-5);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    text-wrap: pretty;
   }
 
   .sd {

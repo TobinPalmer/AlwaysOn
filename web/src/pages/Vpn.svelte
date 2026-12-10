@@ -1,12 +1,16 @@
 <script lang="ts" module>
-  import type { TailscaleStatus } from './everyday/vpn';
+  import type { PublicIpInfo, TailscaleStatus, TsPing } from './everyday/vpn';
+  // survive tab switches so the page paints instantly on return
   let tsCache: TailscaleStatus | null | undefined;
+  let ipCache: PublicIpInfo | null = null;
+  const pingCache: Record<string, TsPing> = {};
 </script>
 
 <script lang="ts">
   import type { PageProps } from '$lib/router/routes';
-  import type { VpnActionResponse, VpnProfile, VpnTopic } from '$lib/types/extras';
-  import { onMount } from 'svelte';
+  import type { VpnActionResponse, VpnProfile } from '$lib/types/extras';
+  import type { NetworkStatus, SystemSample } from '$lib/types/system';
+  import { onMount, tick, untrack } from 'svelte';
   import { topic } from '$lib/core/live.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte';
@@ -24,63 +28,113 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import AiChips from './everyday/AiChips.svelte';
   import AiAnswer from './everyday/AiAnswer.svelte';
-  import { PROTOCOL, flagSrc, osIcon, osLabel, since, type TsPeer } from './everyday/vpn';
+  import Emblem from './everyday/vpn/Emblem.svelte';
+  import Flag from './everyday/vpn/Flag.svelte';
+  import Throughput from './everyday/vpn/Throughput.svelte';
+  import LocationSheet from './everyday/vpn/LocationSheet.svelte';
+  import ProtectCheck from './everyday/vpn/ProtectCheck.svelte';
+  import Rules from './everyday/vpn/Rules.svelte';
+  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, type TsPeer, type Vpn } from './everyday/vpn';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
-  type Vpn = VpnTopic & { since_ms?: number | null };
   const live = topic<Vpn>('vpn');
   let fetched = $state<Vpn | null>(null);
   let err = $state<ApiError | null>(null);
-  const v = $derived(live.value ?? fetched);
+  /** a fresher REST reply (location/protocol/kill switch) wins until the next topic frame */
+  let fetchedAt = 0;
+  const v = $derived(live.value && (!fetched || live.ts >= fetchedAt) ? live.value : (fetched ?? live.value ?? null));
   const enabled = $derived(!caps.known || caps.has('vpn'));
 
   async function load() {
     try {
       fetched = await api.get<Vpn>('/vpn', { timeoutMs: 15000 });
+      fetchedAt = Date.now();
       err = null;
     } catch (e) {
       if (!v) err = e instanceof ApiError ? e : new ApiError(0, 'internal', 'Couldn’t load VPN status');
     }
   }
+  function accept(r: Vpn) {
+    fetched = r;
+    fetchedAt = Date.now();
+  }
 
-  // ---------------------------------------------------------------- tailscale (optional endpoint)
+  // ---------------------------------------------------------------- tailscale
   let ts = $state<TailscaleStatus | null | undefined>(tsCache);
   async function loadTs() {
     try {
       ts = tsCache = await api.get<TailscaleStatus>('/vpn/tailscale', { timeoutMs: 10000 });
     } catch {
-      ts = tsCache = null;
+      if (ts === undefined) ts = tsCache = null;
     }
   }
   const tsOn = $derived(ts?.backend_state === 'Running');
   const exitPeer = $derived(ts?.peers.find((p) => p.id === ts?.exit_node_id) ?? null);
-  const peers = $derived(
-    ts ? [...ts.peers].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)) : [],
-  );
+  const peers = $derived<TsPeer[]>(ts ? [...ts.peers].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)) : []);
   const onlineCount = $derived(peers.filter((p) => p.online).length);
 
-  onMount(() => {
-    if (!live.value) load();
-    if (ts === undefined) loadTs();
-  });
-
-  async function refresh() {
-    await Promise.all([api.post('/vpn/refresh').catch((e) => toast.error(e)), loadTs()]);
-    if (!live.value) await load();
+  // ---------------------------------------------------------------- public IP (refreshed after every change)
+  const net = topic<NetworkStatus>('network');
+  let pub = $state<PublicIpInfo | null>(ipCache);
+  let pubBusy = $state(false);
+  let pubFailed = $state(false);
+  let pubSeq = 0;
+  let pubTimer: ReturnType<typeof setTimeout> | undefined;
+  /** the network topic's cached `public` when the geo lookup isn't available (read only then, so it isn't subscribed otherwise) */
+  const pubShown = $derived<PublicIpInfo | null>(
+    pub ??
+      (pubFailed && net.value?.public
+        ? { ip: net.value.public.ip, city: null, region: null, country: net.value.public.country, country_code: net.value.public.country, isp: null, vpn: !!v?.connected, fetched_ms: net.value.public.fetched_ms }
+        : null),
+  );
+  function refreshIp(delay = 0) {
+    clearTimeout(pubTimer);
+    pubBusy = true;
+    pubTimer = setTimeout(async () => {
+      const seq = ++pubSeq;
+      try {
+        const r = await api.get<PublicIpInfo>('/vpn/public-ip?refresh=1', { timeoutMs: 15000 });
+        if (seq !== pubSeq) return;
+        pub = ipCache = r;
+        pubFailed = false;
+      } catch {
+        if (seq === pubSeq) pubFailed = true;
+      } finally {
+        if (seq === pubSeq) pubBusy = false;
+      }
+    }, delay);
+  }
+  async function copyText(text: string, what: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      haptic('light');
+      toast.success(`Copied ${what}`);
+    } catch {
+      toast.show(text);
+    }
   }
 
   // ---------------------------------------------------------------- state
   const ip = $derived(v?.ipvanish);
   const viaIpv = $derived(!!ip?.connected);
-  const activeProfile = $derived(v?.profiles.find((p) => p.status === 'Connected' && p.name !== 'IPVanish') ?? null);
   const connected = $derived(!!v?.connected);
 
   let pending = $state<{ name: string; to: 'on' | 'off' } | null>(null);
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   const isOn = (name: string) => (name === 'IPVanish' ? viaIpv : v?.profiles.some((p) => p.name === name && p.status === 'Connected')) ?? false;
+
+  // the hero is IPVanish when it's installed (its controls live right under it); otherwise the first Windows profile
+  const heroName = $derived(ip?.installed ? 'IPVanish' : (v?.profiles.find((p) => p.status === 'Connected')?.name ?? v?.profiles[0]?.name ?? null));
+  const heroOn = $derived(heroName ? isOn(heroName) : false);
+  const heroProfile = $derived(heroName && heroName !== 'IPVanish' ? (v?.profiles.find((p) => p.name === heroName) ?? null) : null);
+  const others = $derived(v?.profiles.filter((p) => p.name !== heroName) ?? []);
+  const otherOn = $derived(others.find((p) => p.status === 'Connected') ?? null);
+  const heroBusy = $derived(!!pending && pending.name === heroName);
+  const phase = $derived<'on' | 'off' | 'connecting' | 'disconnecting'>(heroBusy ? (pending!.to === 'on' ? 'connecting' : 'disconnecting') : heroOn ? 'on' : 'off');
 
   // settle the optimistic state once the live topic agrees
   $effect(() => {
@@ -90,6 +144,18 @@
       pending = null;
     }
   });
+
+  // re-check the public address whenever the tunnel comes up or goes down — from here, a rule, or the PC
+  let lastConnected: boolean | undefined;
+  $effect(() => {
+    const c = v ? connected : undefined;
+    untrack(() => {
+      if (c !== undefined && lastConnected !== undefined && c !== lastConnected) refreshIp(500);
+      if (c !== undefined) lastConnected = c;
+    });
+  });
+
+  let rules = $state<ReturnType<typeof Rules>>();
 
   async function setConn(name: string, on: boolean) {
     if (pending) return;
@@ -108,14 +174,23 @@
         pending = null;
         haptic('warning');
         toast.warning(r.message || `Couldn’t ${on ? 'connect' : 'disconnect'} ${name}`);
-      } else if (r.message && /dialog|opened/i.test(r.message)) {
+        return false;
+      }
+      if (r.message && /dialog|opened/i.test(r.message)) {
         pending = null;
         toast.show(r.message, { icon: 'info' });
       }
+      if (name === 'IPVanish') {
+        if (on) rules?.connected();
+        else rules?.manualDisconnect();
+      }
+      if (!live.value) load();
+      return true;
     } catch (e) {
       pending = null;
       haptic('error');
       toast.error(e);
+      return false;
     }
   }
 
@@ -139,20 +214,96 @@
     }
   }
 
-  // hero target: what the big button acts on
-  const heroName = $derived(viaIpv ? 'IPVanish' : (activeProfile?.name ?? (ip?.installed ? 'IPVanish' : (v?.profiles[0]?.name ?? null))));
-  const heroBusy = $derived(!!pending && pending.name === heroName);
-  const phase = $derived<'on' | 'off' | 'connecting' | 'disconnecting'>(
-    pending ? (pending.to === 'on' ? 'connecting' : 'disconnecting') : connected ? 'on' : 'off',
-  );
+  async function refresh() {
+    await Promise.all([api.post('/vpn/refresh').catch((e) => toast.error(e)), loadTs()]);
+    if (!live.value) await load();
+    refreshIp();
+  }
 
-  // live connected-for counter
+  // ---------------------------------------------------------------- location / protocol / kill switch
+  const locLabel = $derived(ip?.city ? `${ip.city}, ${ip.country ?? ip.country_code ?? ''}`.replace(/, $/, '') : (ip?.country ?? 'Fastest'));
+  const locShort = $derived(ip?.city ?? ip?.country ?? 'Fastest');
+  let locOpen = $state(false);
+  let protoOpen = $state(false);
+  let protoBusy = $state<string | null>(null);
+  let killBusy = $state(false);
+
+  async function setLocation(cc: string | null, city: string | null) {
+    try {
+      const r = await api.post<Vpn>('/vpn/location', { country_code: cc, city }, { timeoutMs: 60000 });
+      accept(r);
+      haptic('success');
+      const where = r.ipvanish.city ?? r.ipvanish.country ?? 'the fastest server';
+      toast.success(r.connected ? `Now connected via ${where}` : `IPVanish will connect to ${where}`);
+      refreshIp(r.connected ? 300 : 0);
+      return true;
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+      return false;
+    }
+  }
+
+  async function setProto(id: string) {
+    if (ip?.protocol === id) return void (protoOpen = false);
+    protoBusy = id;
+    try {
+      const r = await api.post<Vpn>('/vpn/protocol', { protocol: id }, { timeoutMs: 60000 });
+      accept(r);
+      haptic('success');
+      protoOpen = false;
+      toast.success(r.connected ? `Reconnected with ${PROTOCOL[id]}` : `IPVanish will use ${PROTOCOL[id]}`);
+      if (r.connected) refreshIp(300);
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      protoBusy = null;
+    }
+  }
+
+  async function setKill(on: boolean) {
+    killBusy = true;
+    try {
+      accept(await api.post<Vpn>('/vpn/kill-switch', { enabled: on }));
+      haptic(on ? 'success' : 'light');
+      return true;
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+      return false;
+    } finally {
+      killBusy = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- live counter + throughput
   let now = $state(Date.now());
   $effect(() => {
-    if (!v?.since_ms || !viaIpv) return;
+    if (!v?.since_ms || !heroOn) return;
     const t = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(t);
   });
+
+  const sys = topic<SystemSample>('system');
+  let down = $state<number[]>([]);
+  let up = $state<number[]>([]);
+  $effect(() => {
+    if (!heroOn) {
+      untrack(() => {
+        down = [];
+        up = [];
+      });
+      return;
+    }
+    const s = sys.value;
+    if (!s) return;
+    untrack(() => {
+      down = [...down.slice(-29), mbps(s.net.rx_bps)];
+      up = [...up.slice(-29), mbps(s.net.tx_bps)];
+    });
+  });
+  const session = $derived(v?.traffic ? v.traffic.rx_bytes + v.traffic.tx_bytes : null);
 
   // ---------------------------------------------------------------- tailscale actions
   let tsBusy = $state(false);
@@ -161,6 +312,7 @@
     try {
       ts = tsCache = await api.post<TailscaleStatus>(`/vpn/tailscale/${on ? 'up' : 'down'}`, undefined, { timeoutMs: 30000 });
       haptic(on ? 'success' : 'light');
+      if (on) pingAll();
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -180,6 +332,7 @@
       exitOpen = false;
       const p = ts.peers.find((x) => x.id === id);
       toast.success(p ? `Internet traffic now goes through ${p.name}` : 'Exit node turned off');
+      refreshIp(300);
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -188,26 +341,108 @@
     }
   }
 
-  async function copyIp(p: { name: string; ip: string }) {
+  // latency: `tailscale ping` reports the path too, so direct vs relayed is measured, not guessed
+  let pings = $state<Record<string, TsPing>>({ ...pingCache });
+  let pinging = $state<Record<string, boolean>>({});
+  async function ping(p: TsPeer, loud = false) {
+    pinging[p.id] = true;
     try {
-      await navigator.clipboard.writeText(p.ip);
-      haptic('light');
-      toast.success(`Copied ${p.name}’s address`);
-    } catch {
-      toast.show(p.ip);
+      const r = await api.post<TsPing>('/vpn/tailscale/ping', { id: p.id }, { timeoutMs: 15000 });
+      pings[p.id] = pingCache[p.id] = r;
+      if (loud) {
+        if (r.path === 'timeout' || r.latency_ms == null) {
+          haptic('warning');
+          toast.warning(`${p.name} didn’t reply`);
+        } else {
+          haptic('success');
+          toast.success(`${p.name} replied in ${r.latency_ms} ms · ${r.path === 'direct' ? 'direct' : `relayed via ${(r.relay ?? 'DERP').toUpperCase()}`}`);
+        }
+      }
+    } catch (e) {
+      if (loud) toast.error(e);
+    } finally {
+      delete pinging[p.id];
+    }
+  }
+  let pingedAll = false;
+  function pingAll() {
+    if (pingedAll || !ts || !tsOn) return;
+    pingedAll = true;
+    for (const p of ts.peers) if (p.online && !pingCache[p.id]) ping(p);
+  }
+
+  async function wake(p: TsPeer) {
+    const lan = lanAddr(p.addrs);
+    if (!lan) return;
+    try {
+      const { devices } = await api.get<{ devices: { ip: string; mac: string }[] }>('/network/devices', { timeoutMs: 10000 });
+      const d = devices.find((x) => x.ip === lan);
+      if (!d?.mac) {
+        haptic('warning');
+        return void toast.warning(`${p.name} isn’t on this PC’s network right now`);
+      }
+      await api.post('/network/wol', { mac: d.mac });
+      haptic('success');
+      toast.success(`Sent a wake-up signal to ${p.name}`);
+      setTimeout(loadTs, 20000);
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
     }
   }
 
+  function go(url: string, what: string) {
+    haptic('light');
+    location.href = url;
+    toast.show(`Opening ${what}…`, { icon: 'external' });
+  }
+
+  function peerMenu(p: TsPeer): MenuItem[] {
+    const os = p.os.toLowerCase();
+    const items: MenuItem[] = [
+      { label: 'Copy IP Address', icon: 'copy', run: () => copyText(p.ip, `${p.name}’s address`) },
+      { label: 'Copy MagicDNS Name', icon: 'link', run: () => copyText(p.dns, p.dns) },
+      { label: 'Ping', icon: 'activity', disabled: !p.online, run: () => ping(p, true) },
+    ];
+    if (p.exit_node_option)
+      items.push(
+        p.is_exit_node || ts?.exit_node_id === p.id
+          ? { label: 'Stop Using as Exit Node', icon: 'arrow-up-circle', run: () => setExit(null) }
+          : { label: 'Use as Exit Node', icon: 'arrow-up-circle', disabled: !p.online, run: () => setExit(p.id) },
+      );
+    if (os === 'linux' || os === 'macos') items.push({ label: 'SSH', icon: 'terminal', disabled: !p.online, run: () => go(`ssh://${p.dns}`, `SSH to ${p.name}`) });
+    if (os === 'windows') items.push({ label: 'Remote Desktop', icon: 'screen', disabled: !p.online, run: () => go(`rdp://full%20address=s:${p.dns}:3389`, `Remote Desktop to ${p.name}`) });
+    if (os === 'macos') items.push({ label: 'Screen Sharing', icon: 'screen', disabled: !p.online, run: () => go(`vnc://${p.dns}`, `Screen Sharing to ${p.name}`) });
+    if (!p.online && lanAddr(p.addrs) && (!caps.known || caps.has('network'))) items.push({ label: `Wake ${p.name}`, icon: 'power', run: () => wake(p) });
+    return items;
+  }
+
+  const relayed = (p: TsPeer) => {
+    const pg = pings[p.id];
+    return pg && pg.path !== 'timeout' ? pg.path === 'derp' : !!p.relay;
+  };
+  const relayName = (p: TsPeer) => (pings[p.id]?.relay ?? p.relay ?? 'DERP').toUpperCase();
+  const latency = (p: TsPeer) => {
+    const pg = pings[p.id];
+    return p.online && pg && pg.latency_ms != null ? pg.latency_ms : null;
+  };
+  const latTone = (p: TsPeer, ms: number) => (relayed(p) || ms > 80 ? 'warn' : 'good');
   const peerLine = (p: TsPeer) =>
-    p.online ? `${p.ip} · ${p.relay ? `Relayed via ${p.relay.toUpperCase()}` : 'Direct'}` : `Last seen ${ago(p.last_seen_ms, now)}`;
+    p.online ? `${p.ip} · ${relayed(p) ? `Relayed via ${relayName(p)}` : 'Direct'}` : `Offline · last seen ${ago(p.last_seen_ms, now)}`;
+
+  let menus = $state<Record<string, ReturnType<typeof ContextMenu> | undefined>>({});
 
   // ---------------------------------------------------------------- AI
-  const PROMPTS = $derived([
-    { label: 'Am I Protected?', question: 'Is my internet traffic protected right now? Explain simply.' },
+  type Prompt = { label: string; question: string };
+  const PROTECT = 'Am I Protected?';
+  const FASTEST = 'Fastest Server for Me?';
+  const PROMPTS = $derived<Prompt[]>([
+    { label: PROTECT, question: 'Run a leak test.' },
     { label: 'Explain My Connection', question: 'Explain my current VPN connection: where my traffic exits, the protocol, and anything I should change.' },
+    ...(ip?.installed ? [{ label: FASTEST, question: 'Which IPVanish server location is fastest for me, and when should I pick a far-away one?' }] : []),
     ...(ts?.installed ? [{ label: 'What’s Tailscale Doing?', question: 'Explain what Tailscale is doing on this PC, which devices I can reach, and whether an exit node is in use.' }] : []),
   ]);
-  let aiQ = $state<{ label: string; question: string } | null>(null);
+  let aiQ = $state<Prompt | null>(null);
   let aiNonce = $state(0);
   const aiContext = $derived({
     topic: 'vpn',
@@ -215,19 +450,80 @@
     data: {
       connected,
       name: v?.name ?? null,
-      ipvanish: ip ? { connected: ip.connected, country: ip.country, server: ip.server, protocol: ip.protocol } : null,
+      location: viaIpv ? locLabel : null,
+      protocol: ip?.protocol ? PROTOCOL[ip.protocol] : null,
+      kill_switch: ip?.kill_switch ?? null,
+      public_ip: pubShown ? { ip: pubShown.ip, place: placeLine(pubShown), vpn: pubShown.vpn } : null,
+      ipvanish: ip ? { connected: ip.connected, country: ip.country, city: ip.city ?? null, server: ip.server, protocol: ip.protocol } : null,
       profiles: v?.profiles.map((p) => ({ name: p.name, status: p.status, tunnel: p.tunnel })) ?? [],
-      tailscale: ts ? { running: tsOn, exit_node: exitPeer?.name ?? null, online_peers: onlineCount, peers: ts.peers.length } : null,
+      tailscale: ts
+        ? {
+            running: tsOn,
+            exit_node: exitPeer?.name ?? null,
+            online_peers: onlineCount,
+            peers: ts.peers.map((p) => ({ name: p.name, online: p.online, path: p.online ? (relayed(p) ? 'relayed' : 'direct') : null, latency_ms: latency(p) })),
+          }
+        : null,
     },
   });
-  function pick(p: { label: string; question: string }) {
+  function pick(p: Prompt) {
     aiQ = p;
     aiNonce = Date.now();
   }
 
-  // the IPVanish app's own protocol is the truth; the Windows profile's tunnel type can differ
-  const profSub = (p: VpnProfile) =>
-    [p.server, p.name === 'IPVanish' && ip?.protocol ? PROTOCOL[ip.protocol] : p.tunnel].filter(Boolean).join(' · ');
+  async function fix(o: { connect: boolean; kill: boolean }) {
+    let ok = true;
+    if (o.kill && !ip?.kill_switch) ok = (await setKill(true)) && ok;
+    if (o.connect && !viaIpv) ok = (await setConn('IPVanish', true)) !== false && ok;
+    return ok;
+  }
+
+  const profSub = (p: VpnProfile) => [p.server, p.tunnel].filter(Boolean).join(' · ');
+
+  // ---------------------------------------------------------------- deep links (Shortcuts, notifications, other pages)
+  // ?action=connect|disconnect  ?sheet=location|protocol|exit  ?check=1  ?peer=<device>
+  let didAction = false;
+  let didPeer = false;
+  $effect(() => {
+    if (!v || didAction) return;
+    didAction = true;
+    untrack(() => {
+      const a = params.action;
+      if (a === 'connect' && heroName && !heroOn) setConn(heroName, true);
+      else if (a === 'disconnect' && heroName && heroOn) setConn(heroName, false);
+      if (params.sheet === 'location' && ip?.installed) locOpen = true;
+      else if (params.sheet === 'protocol' && ip?.installed) protoOpen = true;
+      else if (params.sheet === 'exit') exitOpen = true;
+      if (params.check) pick(PROMPTS[0]);
+    });
+  });
+  $effect(() => {
+    const name = params.peer;
+    if (!name || didPeer || !tsOn) return;
+    const p = peers.find((x) => x.name === name || x.id === name);
+    const m = p ? menus[p.id] : undefined;
+    if (!m) return;
+    didPeer = true;
+    untrack(async () => {
+      await tick();
+      document.querySelector(`[data-peer="${p!.id}"]`)?.scrollIntoView({ block: 'center', behavior: 'instant' });
+      setTimeout(() => m.show(), 350);
+    });
+  });
+
+  onMount(() => {
+    if (!live.value) load();
+    if (ts === undefined) loadTs().then(pingAll);
+    else {
+      loadTs();
+      pingAll();
+    }
+    if (!ipCache || Date.now() - ipCache.fetched_ms > 60000) refreshIp();
+    return () => {
+      clearTimeout(pubTimer);
+      clearTimeout(pendingTimer);
+    };
+  });
 </script>
 
 <Page title="VPN" onrefresh={enabled ? refresh : undefined}>
@@ -249,65 +545,93 @@
         <Skeleton w={104} h={104} r="50%" />
         <Skeleton w={160} h={26} r="8px" />
         <Skeleton w={200} h={16} r="6px" />
+        <Skeleton w={230} h={30} r="var(--r-pill)" />
         <div class="sk-btn"><Skeleton h={50} r="var(--r-pill)" /></div>
       </div>
     {/if}
   {:else}
     <!-- ============================================================ hero -->
     <section class="hero surface" data-phase={phase} class:stale={live.stale}>
-      <div class="emb" aria-hidden="true">
-        <span class="halo"></span>
-        <span class="spin"></span>
-        <span class="disc">
-          <Icon name="shield" size={46} stroke={1.6} />
-          {#if phase === 'on'}<span class="tick"><Icon name="check" size={18} stroke={3} /></span>{/if}
-        </span>
-      </div>
+      <Emblem {phase} stale={live.stale} />
 
       <h2 class="st" aria-live="polite">
         {phase === 'on' ? 'Connected' : phase === 'connecting' ? 'Connecting…' : phase === 'disconnecting' ? 'Disconnecting…' : 'Not Connected'}
       </h2>
       <p class="where">
-        {#if phase === 'on' && viaIpv}
-          {#if flagSrc(ip?.flag_png_base64)}<img class="flag" src={flagSrc(ip?.flag_png_base64)} alt="" />{:else if ip?.country_code}<span class="cc">{ip.country_code}</span>{/if}
-          <span>IPVanish{ip?.country ? ` · ${ip.country}` : ''}</span>
-        {:else if phase === 'on' && activeProfile}
-          <span>{activeProfile.name}{activeProfile.server ? ` · ${activeProfile.server}` : ''}</span>
+        {#if phase === 'on' && heroName === 'IPVanish'}
+          <Flag code={ip?.country_code} png={ip?.flag_png_base64} size={20} />
+          <span>IPVanish · {locLabel}</span>
+        {:else if phase === 'on' && heroProfile}
+          <span>{heroProfile.name}{heroProfile.server ? ` · ${heroProfile.server}` : ''}</span>
+        {:else if phase === 'connecting'}
+          <span>{heroName === 'IPVanish' ? `IPVanish · ${locLabel}` : heroName}</span>
+        {:else if phase === 'off' && otherOn}
+          <span>{otherOn.name} is connected · {heroName} is off</span>
         {:else if phase === 'off'}
           <span>Sites can see this PC’s real IP address</span>
         {:else}
-          <span>{pending?.name}</span>
+          <span>{heroName}</span>
         {/if}
       </p>
 
-      {#if phase === 'on' && (viaIpv || activeProfile)}
+      <!-- what websites actually see -->
+      {#if pubShown || pubBusy}
+        {@const exposed = !!pubShown && !pubShown.vpn && !connected}
+        <Pressable
+          class="pip {exposed ? 'exposed' : pubShown?.vpn ? 'hidden' : ''} {pubBusy ? 'busy' : ''}"
+          feedback="scale"
+          haptic="tick"
+          disabled={!pubShown}
+          label={pubShown ? `Public IP ${pubShown.ip}, ${placeLine(pubShown)}. Copy` : 'Checking public IP'}
+          onclick={() => pubShown && copyText(pubShown.ip, 'public IP address')}
+        >
+          <span class="pip-ic" aria-hidden="true">
+            {#if pubBusy}<Spinner size={13} />{:else}<Icon name={pubShown?.vpn ? 'lock' : 'globe'} size={14} stroke={2.2} />{/if}
+          </span>
+          {#if pubShown}
+            <span class="pip-ip">{pubShown.ip}</span>
+            {#if placeLine(pubShown)}<span class="pip-dot" aria-hidden="true">·</span><span class="pip-pl">{placeLine(pubShown)}</span>{/if}
+          {:else}
+            <span class="pip-pl">Checking public IP…</span>
+          {/if}
+        </Pressable>
+      {/if}
+
+      {#if phase === 'on'}
+        {#if down.length}
+          <div class="tpw"><Throughput {down} {up} /></div>
+        {/if}
         <dl class="stats">
-          {#if viaIpv}
-            <div><dt>Time</dt><dd class="dd-time">{v.since_ms ? since(v.since_ms, now) : '—'}</dd></div>
-            <div><dt>Server</dt><dd>{ip?.server?.split('.')[0] ?? '—'}</dd></div>
+          {#if heroName === 'IPVanish'}
+            <div><dt>Time</dt><dd class="num">{v.since_ms ? since(v.since_ms, now) : '—'}</dd></div>
+            {#if session != null}
+              <div><dt>Data</dt><dd class="num">{bytes(session)}</dd></div>
+            {:else}
+              <div><dt>Server</dt><dd>{ip?.server?.split('.')[0] ?? '—'}</dd></div>
+            {/if}
             <div><dt>Protocol</dt><dd>{ip?.protocol ? PROTOCOL[ip.protocol] : '—'}</dd></div>
-          {:else if activeProfile}
-            <div><dt>Tunnel</dt><dd>{activeProfile.tunnel || '—'}</dd></div>
-            <div><dt>Server</dt><dd>{activeProfile.server?.split('.')[0] ?? '—'}</dd></div>
+          {:else if heroProfile}
+            <div><dt>Tunnel</dt><dd>{heroProfile.tunnel || '—'}</dd></div>
+            <div><dt>Server</dt><dd>{heroProfile.server?.split('.')[0] ?? '—'}</dd></div>
           {/if}
         </dl>
       {/if}
 
       {#if heroName}
         <div class="act">
-          {#if connected && !pending}
-            {#if viaIpv && ip?.can_disconnect === false}
+          {#if heroOn && !pending}
+            {#if heroName === 'IPVanish' && ip?.can_disconnect === false}
               <Button full size="lg" variant="gray" icon="external" onclick={() => openApp('Disconnect from the IPVanish app on your PC.')}>Disconnect in IPVanish</Button>
             {:else}
               <Button full size="lg" variant="gray" onclick={() => setConn(heroName!, false)}>Disconnect</Button>
             {/if}
           {:else}
             <Button full size="lg" icon={pending ? undefined : 'shield'} loading={heroBusy} disabled={!!pending} onclick={() => setConn(heroName!, true)}>
-              {pending ? (pending.to === 'on' ? 'Connecting…' : 'Disconnecting…') : `Connect ${heroName}`}
+              {heroBusy ? (pending!.to === 'on' ? 'Connecting…' : 'Disconnecting…') : heroName === 'IPVanish' ? (ip?.city || ip?.country ? `Connect to ${locShort}` : 'Connect IPVanish') : `Connect ${heroName}`}
             </Button>
           {/if}
         </div>
-        {#if viaIpv && ip?.can_disconnect === false && phase === 'on'}
+        {#if heroName === 'IPVanish' && ip?.can_disconnect === false && phase === 'on'}
           <p class="note t-footnote">{ip.protocol ? PROTOCOL[ip.protocol] : 'This'} connections are managed by the IPVanish app.</p>
         {:else if phase === 'off' && heroName === 'IPVanish' && ip?.requires_windows_dialog}
           <p class="note t-footnote">Windows will ask for your IPVanish password on the PC.</p>
@@ -316,31 +640,67 @@
     </section>
 
     <AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pick} />
-    {#if aiQ}
-      <div class="ai"><AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} /></div>
+    {#if aiQ?.label === PROTECT}
+      <div class="ai">
+        <ProtectCheck
+          nonce={aiNonce}
+          target={ip?.installed ? `IPVanish · ${locShort}${ip?.protocol ? ` · ${PROTOCOL[ip.protocol]}` : ''}` : (heroName ?? 'VPN')}
+          connected={connected}
+          killSwitch={!!ip?.kill_switch}
+          onfix={fix}
+          onclose={() => (aiQ = null)}
+        />
+      </div>
+    {:else if aiQ}
+      <div class="ai">
+        <AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)}>
+          {#snippet footer()}
+            {#if aiQ?.label === FASTEST}
+              <div class="aif"><Button size="sm" variant="tinted" icon="location" onclick={() => (locOpen = true)}>Choose Location</Button></div>
+            {/if}
+          {/snippet}
+        </AiAnswer>
+      </div>
     {/if}
 
-    <!-- ============================================================ connections -->
-    {#if v.profiles.length || ip?.installed}
-      <ListGroup header="Connections" footer={live.stale ? 'Offline — showing the last known status.' : `Updated ${ago(v.updated_ms, now)}`}>
-        {#each v.profiles as p (p.name)}
+    <!-- ============================================================ IPVanish controls -->
+    {#if ip?.installed}
+      <ListGroup header="IPVanish" footer="The kill switch blocks the internet if the VPN drops, so your real address never leaks.">
+        <ListRow title="Location" value={locLabel} chevron onclick={() => (locOpen = true)}>
+          {#snippet leading()}
+            <span class="lic" aria-hidden="true">
+              {#if ip?.country_code}<Flag code={ip.country_code} png={ip.flag_png_base64} size={22} />{:else}<Icon name="bolt" size={16} stroke={2} />{/if}
+            </span>
+          {/snippet}
+        </ListRow>
+        <ListRow title="Protocol" value={ip.protocol ? PROTOCOL[ip.protocol] : 'Automatic'} icon="key" iconTint="neutral" chevron onclick={() => (protoOpen = true)} />
+        <ListRow title="Kill Switch" icon="lock" iconTint={ip.kill_switch ? 'good' : 'neutral'}>
+          {#snippet accessory()}
+            {#if killBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={!!ip?.kill_switch} label="Kill switch" onchange={setKill} />{/if}
+          {/snippet}
+        </ListRow>
+        <ListRow title="Open IPVanish on PC" icon="external" iconTint="neutral" chevron={false} onclick={() => openApp()} />
+      </ListGroup>
+    {/if}
+
+    <Rules bind:this={rules} />
+
+    <!-- ============================================================ other connections -->
+    {#if others.length}
+      <ListGroup header="Other Connections" footer={live.stale ? 'Offline — showing the last known status.' : `Updated ${ago(v.updated_ms, now)}`}>
+        {#each others as p (p.name)}
           {@const on = p.status === 'Connected'}
           {@const busy = pending?.name === p.name}
-          <ListRow title={p.name} subtitle={profSub(p)} icon={p.name === 'IPVanish' ? 'shield' : 'vpn'} iconTint={on ? 'good' : 'neutral'}>
+          <ListRow title={p.name} subtitle={profSub(p)} icon="vpn" iconTint={on ? 'good' : 'neutral'}>
             {#snippet accessory()}
               {#if busy}
                 <span class="rbusy"><Spinner size={18} /></span>
-              {:else if on && p.name === 'IPVanish' && ip?.can_disconnect === false}
-                <Button size="sm" variant="tinted" onclick={() => openApp('Disconnect from the IPVanish app on your PC.')}>Open App</Button>
               {:else}
                 <Switch checked={on} disabled={!!pending} label={`${p.name} VPN`} onchange={(c) => setConn(p.name, c)} />
               {/if}
             {/snippet}
           </ListRow>
         {/each}
-        {#if ip?.installed}
-          <ListRow title="Open IPVanish" subtitle="Change server or protocol on the PC" icon="external" iconTint="accent" chevron={false} onclick={() => openApp()} />
-        {/if}
       </ListGroup>
     {/if}
 
@@ -349,9 +709,7 @@
       <ListGroup header="Tailscale" footer={tsOn ? `${ts.tailnet}${ts.magic_dns ? ' · MagicDNS on' : ''}` : 'Your devices can’t reach this PC while Tailscale is off.'}>
         <ListRow title="Tailscale" subtitle={tsOn ? `${ts.self.name} · ${ts.self.ip}` : ts.backend_state === 'NeedsLogin' ? 'Signed out — log in on the PC' : 'Off'}>
           {#snippet leading()}
-            <span class="tsi" class:on={tsOn} aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="18" height="18"><g fill="currentColor">{#each [[6, 6], [12, 6], [18, 6], [6, 12], [12, 12], [18, 12], [6, 18], [12, 18], [18, 18]] as [cx, cy], i (i)}<circle {cx} {cy} r="2.3" opacity={[1, 3, 4, 5, 7].includes(i) ? 1 : 0.35} />{/each}</g></svg>
-            </span>
+            <span class="tsi" class:on={tsOn} aria-hidden="true"><Icon name="tailscale" size={18} /></span>
           {/snippet}
           {#snippet accessory()}
             {#if tsBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={tsOn} label="Tailscale" disabled={ts?.backend_state === 'NeedsLogin'} onchange={setTs} />{/if}
@@ -359,7 +717,7 @@
         </ListRow>
         <ListRow
           title="Exit Node"
-          value={exitPeer?.name ?? 'None'}
+          value={exitPeer ? `${exitPeer.name}${latency(exitPeer) != null ? ` · ${latency(exitPeer)} ms` : ''}` : 'None'}
           icon="arrow-up-circle"
           iconTint={exitPeer ? 'accent' : 'neutral'}
           disabled={!tsOn}
@@ -367,29 +725,37 @@
           onclick={() => (exitOpen = true)}
         />
         {#if tsOn}
-          <ListRow title="This PC’s Address" subtitle={ts.self.dns} value={ts.self.ip} icon="copy" iconTint="neutral" chevron={false} onclick={() => copyIp({ name: 'This PC', ip: ts!.self.ip })} />
+          <ListRow title="This PC’s Address" subtitle={ts.self.dns} value={ts.self.ip} icon="copy" iconTint="neutral" chevron={false} onclick={() => copyText(ts!.self.ip, 'this PC’s Tailscale address')} />
         {/if}
       </ListGroup>
 
       {#if tsOn && peers.length}
-        <ListGroup header={`Devices · ${onlineCount} online`} footer="Tap a device to copy its Tailscale address.">
+        <ListGroup header={`Devices · ${onlineCount} online`} footer="Tap a device to copy, ping, connect or wake it.">
           {#each peers as p (p.id)}
-            <div class="peer">
-              <Pressable class="pmain" feedback="highlight" haptic="tick" onclick={() => copyIp(p)} label={`${p.name}, ${p.online ? 'online' : 'offline'}. Copy address ${p.ip}`}>
-                <span class="pic" class:on={p.online} aria-hidden="true">
-                  <Icon name={osIcon(p.os)} size={18} stroke={1.8} />
-                  <span class="dot"></span>
-                </span>
-                <span class="ptx">
-                  <span class="pt">{p.name}</span>
-                  <span class="ps">{peerLine(p)}</span>
-                </span>
-                {#if p.is_exit_node}
-                  <span class="badge">Exit Node</span>
-                {:else}
-                  <span class="pos t-footnote">{osLabel(p.os)}</span>
-                {/if}
-              </Pressable>
+            {@const ms = latency(p)}
+            <div class="peer" data-peer={p.id}>
+              <ContextMenu bind:this={menus[p.id]} title={`${p.name} · ${p.dns}`} items={peerMenu(p)}>
+                <Pressable class="pmain" feedback="highlight" haptic="tick" onclick={() => menus[p.id]?.show()} label={`${p.name}, ${p.online ? 'online' : 'offline'}. Actions`}>
+                  <span class="pic" class:on={p.online} aria-hidden="true">
+                    <Icon name={osIcon(p.os)} size={18} stroke={1.8} />
+                    <span class="dot"></span>
+                  </span>
+                  <span class="ptx">
+                    <span class="pt">
+                      {p.name}
+                      {#if p.is_exit_node || ts.exit_node_id === p.id}<span class="badge">Exit Node</span>{/if}
+                    </span>
+                    <span class="ps">{peerLine(p)}</span>
+                  </span>
+                  {#if pinging[p.id]}
+                    <span class="lat"><Spinner size={14} /></span>
+                  {:else if ms != null}
+                    <span class="lat {latTone(p, ms)}"><span class="ldot" aria-hidden="true"></span>{ms} ms</span>
+                  {:else}
+                    <span class="pos t-footnote">{osLabel(p.os)}</span>
+                  {/if}
+                </Pressable>
+              </ContextMenu>
             </div>
           {/each}
         </ListGroup>
@@ -398,7 +764,23 @@
   {/if}
 </Page>
 
-<!-- ============================================================ exit node picker -->
+<!-- ============================================================ sheets -->
+{#if ip?.installed}
+  <LocationSheet bind:open={locOpen} current={{ cc: ip.country_code ?? null, city: ip.city ?? null }} connected={viaIpv} onpick={setLocation} />
+
+  <Sheet bind:open={protoOpen} title="Protocol" subtitle={viaIpv ? 'Changing it reconnects IPVanish for a moment' : 'Used the next time IPVanish connects'}>
+    <ListGroup>
+      {#each PROTOCOLS as pr (pr.id)}
+        <ListRow title={pr.label} subtitle={pr.sub} checked={ip.protocol === pr.id || (pr.id === 'openvpn_udp' && ip.protocol === 'openvpn')} disabled={!!protoBusy} onclick={() => setProto(pr.id)}>
+          {#snippet accessory()}
+            {#if protoBusy === pr.id}<Spinner size={18} />{:else if pr.badge}<span class="rec">{pr.badge}</span>{/if}
+          {/snippet}
+        </ListRow>
+      {/each}
+    </ListGroup>
+  </Sheet>
+{/if}
+
 <Sheet bind:open={exitOpen} title="Exit Node" subtitle="Send all of this PC’s internet traffic through another device">
   {#if ts}
     {@const opts = ts.peers.filter((p) => p.exit_node_option)}
@@ -407,9 +789,12 @@
         {#snippet accessory()}{#if exitBusy === 'none'}<Spinner size={18} />{/if}{/snippet}
       </ListRow>
       {#each opts as p (p.id)}
+        {@const ms = latency(p)}
         <ListRow
           title={p.name}
-          subtitle={p.online ? `${osLabel(p.os)} · ${p.relay ? `relayed via ${p.relay.toUpperCase()}` : 'direct'} · ${bytes(p.rx_bytes + p.tx_bytes)} this session` : `Offline · last seen ${ago(p.last_seen_ms, now)}`}
+          subtitle={p.online
+            ? `${osLabel(p.os)} · ${relayed(p) ? `relayed via ${relayName(p)}` : 'direct'}${ms != null ? ` · ${ms} ms` : ''}`
+            : `Offline · last seen ${ago(p.last_seen_ms, now)}`}
           checked={ts.exit_node_id === p.id}
           disabled={!p.online || !!exitBusy}
           onclick={() => setExit(p.id)}
@@ -439,101 +824,10 @@
     border-radius: var(--r-card);
     text-align: center;
     margin-bottom: var(--sp-5);
-    --tone: var(--label-3);
-  }
-  .hero[data-phase='on'] {
-    --tone: var(--good);
-  }
-  .hero[data-phase='connecting'],
-  .hero[data-phase='disconnecting'] {
-    --tone: var(--accent);
   }
   .sk-btn {
     align-self: stretch;
     margin-top: var(--sp-4);
-  }
-  .emb {
-    position: relative;
-    width: 116px;
-    height: 116px;
-    display: grid;
-    place-items: center;
-    margin-bottom: var(--sp-3);
-  }
-  .halo {
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    background: radial-gradient(closest-side, color-mix(in oklch, var(--tone) 34%, transparent), transparent);
-    opacity: 0;
-    transform: scale(0.8);
-    transition:
-      opacity var(--dur-move) var(--ease-out),
-      transform var(--dur-move) var(--ease-out);
-  }
-  .hero[data-phase='on'] .halo {
-    opacity: 1;
-    transform: scale(1.12);
-    animation: breathe 4s var(--ease-in-out) infinite alternate;
-  }
-  @keyframes breathe {
-    to {
-      transform: scale(1.22);
-      opacity: 0.6;
-    }
-  }
-  .spin {
-    position: absolute;
-    inset: 4px;
-    border-radius: 50%;
-    border: 3px solid transparent;
-    border-top-color: var(--accent);
-    border-right-color: color-mix(in oklch, var(--accent) 40%, transparent);
-    opacity: 0;
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .hero[data-phase='connecting'] .spin,
-  .hero[data-phase='disconnecting'] .spin {
-    opacity: 1;
-    animation: rot 0.9s linear infinite;
-  }
-  @keyframes rot {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  .disc {
-    position: relative;
-    display: grid;
-    place-items: center;
-    width: 96px;
-    height: 96px;
-    border-radius: 50%;
-    background: var(--fill-2);
-    color: var(--label-3);
-    transition:
-      background-color var(--dur-move) var(--ease-out),
-      color var(--dur-move) var(--ease-out),
-      transform var(--dur-move) var(--ease-out);
-  }
-  .hero[data-phase='on'] .disc {
-    background: var(--good);
-    color: var(--tile-on-bg);
-    box-shadow: 0 10px 28px color-mix(in oklch, var(--good) 38%, transparent);
-  }
-  .hero[data-phase='connecting'] .disc,
-  .hero[data-phase='disconnecting'] .disc {
-    transform: scale(0.9);
-    color: var(--accent);
-  }
-  .tick {
-    position: absolute;
-    display: grid;
-    place-items: center;
-    inset: 0;
-    padding-top: 2px;
-    color: inherit;
-    pointer-events: none;
   }
   .st {
     margin: 0;
@@ -551,27 +845,74 @@
     font-size: var(--fs-callout);
     min-height: 22px;
   }
-  .flag {
-    width: 22px;
-    height: 16px;
-    border-radius: 3px;
-    object-fit: cover;
-    box-shadow: 0 0 0 0.5px var(--hairline);
-  }
-  .cc {
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-bold);
-    padding: 1px 5px;
-    border-radius: 4px;
-    background: var(--fill);
+
+  /* public IP pill */
+  .hero :global(.pip) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-height: 32px;
+    margin-top: var(--sp-1);
+    padding: 5px 12px 5px 8px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3, var(--fill));
     color: var(--label-2);
+    font-size: var(--fs-footnote);
+  }
+  .hero :global(.pip.exposed) {
+    background: var(--warn-bg);
+    color: var(--label);
+  }
+  .hero :global(.pip.hidden) {
+    background: var(--good-bg);
+    color: var(--label);
+  }
+  .pip-ic {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    color: var(--label-3);
+  }
+  .hero :global(.pip.exposed .pip-ic) {
+    color: var(--warn);
+  }
+  .hero :global(.pip.hidden .pip-ic) {
+    color: var(--good);
+  }
+  .pip-ip {
+    font-family: var(--font-mono);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pip-dot {
+    color: var(--label-3);
+  }
+  .pip-pl {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hero :global(.pip.busy .pip-ip),
+  .hero :global(.pip.busy .pip-pl) {
+    opacity: 0.5;
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+
+  .tpw {
+    align-self: stretch;
+    margin-top: var(--sp-4);
   }
   .stats {
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
     align-self: stretch;
-    margin: var(--sp-4) 0 0;
+    margin: var(--sp-3) 0 0;
     padding: var(--sp-3) 0;
     border-top: 0.5px solid var(--separator);
     border-bottom: 0.5px solid var(--separator);
@@ -596,7 +937,7 @@
     white-space: nowrap;
     padding: 0 6px;
   }
-  .stats .dd-time {
+  .stats .num {
     font-variant-numeric: tabular-nums;
   }
   .act {
@@ -608,11 +949,11 @@
     margin: var(--sp-3) var(--sp-3) 0;
     text-align: center;
   }
-  .hero.stale .disc {
-    opacity: 0.6;
-  }
   .ai {
     margin-bottom: var(--sp-5);
+  }
+  .aif {
+    margin-top: var(--sp-3);
   }
 
   .rbusy {
@@ -621,9 +962,27 @@
     width: 51px;
     height: 31px;
   }
+  .lic {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--fill);
+    color: var(--accent);
+  }
+  .rec {
+    padding: 3px 8px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
 
   /* ---------------------------------------------------------------- tailscale */
   .tsi {
+    position: relative;
     display: grid;
     place-items: center;
     width: 30px;
@@ -631,13 +990,25 @@
     border-radius: 8px;
     background: var(--fill);
     color: var(--label-2);
-    transition:
-      background-color var(--dur-ui) var(--ease-out),
-      color var(--dur-ui) var(--ease-out);
+    overflow: hidden;
+  }
+  /* crossfade a solid layer instead of animating background-color */
+  .tsi::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--label);
+    opacity: 0;
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .tsi :global(svg) {
+    position: relative;
   }
   .tsi.on {
-    background: var(--label);
     color: var(--surface);
+  }
+  .tsi.on::before {
+    opacity: 1;
   }
   .peer {
     position: relative;
@@ -649,6 +1020,7 @@
     right: 0;
     left: calc(var(--card-pad) + 32px + 12px);
     border-top: 0.5px solid var(--separator);
+    z-index: 1;
   }
   .peer :global(.pmain) {
     display: flex !important;
@@ -670,7 +1042,7 @@
     color: var(--label-3);
   }
   .pic.on {
-    background: color-mix(in oklch, var(--accent) 15%, transparent);
+    background: var(--accent-soft);
     color: var(--accent);
   }
   .dot {
@@ -691,8 +1063,12 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    text-align: left;
   }
   .pt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     color: var(--label);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -710,18 +1086,35 @@
     color: var(--label-3);
     flex-shrink: 0;
   }
+  .lat {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
+  }
+  .ldot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .lat.good {
+    color: var(--good);
+  }
+  .lat.warn {
+    color: var(--warn);
+  }
   .badge {
     flex-shrink: 0;
-    padding: 3px 8px;
+    padding: 2px 7px;
     border-radius: var(--r-pill);
     background: var(--accent-soft);
     color: var(--accent);
-    font-size: var(--fs-caption1);
+    font-size: var(--fs-caption2);
     font-weight: var(--w-semibold);
-  }
-
-  :global([data-motion='reduce']) .halo,
-  :global([data-motion='reduce']) .spin {
-    animation: none !important;
   }
 </style>

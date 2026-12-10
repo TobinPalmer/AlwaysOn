@@ -1,0 +1,240 @@
+<!-- Detail sheet for one pending update: big app icon, the version change, plain-language risk flags, release
+     notes, the action that fits (Update / pinned / Update All only / hold-to-install firmware), an AI "what
+     changed, is it safe?" answer and "skip this version" / "never update" (POST /packages/ignore, backend gap). -->
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import HoldButton from '$lib/ui/HoldButton.svelte';
+  import ListGroup from '$lib/ui/ListGroup.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
+  import { caps } from '$lib/core/session.svelte';
+  import AiAnswer from '../AiAnswer.svelte';
+  import AppIcon from './AppIcon.svelte';
+  import { hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, type MgrX, type PkgX } from './model';
+
+  interface Props {
+    open: boolean;
+    /** live manager (updates disappear from it once installed) */
+    m: MgrX | null;
+    u: PkgX | null;
+    /** side label for the manager ("WSL"), if any */
+    side?: string | null;
+    busy?: boolean;
+    busyAll?: boolean;
+    mining?: boolean;
+    /** start with the AI answer open */
+    aiNonce?: number;
+    onupdate: () => Promise<unknown> | void;
+    onupdateall: () => Promise<unknown> | void;
+    onlog: (job: string) => void;
+    onignore: (version: string | null) => Promise<unknown> | void;
+  }
+  let { open = $bindable(), m, u, side = null, busy = false, busyAll = false, mining = false, aiNonce = $bindable(0), onupdate, onupdateall, onlog, onignore }: Props = $props();
+
+  const pending = $derived(!!m && !!u && m.updates.some((x) => x.id === u.id));
+  const sec = $derived(!!u && isSecurity(u));
+  const major = $derived(!!u && !!m && isMajor(u, m));
+  const restart = $derived(!!u && !!m && needsRestart(m, u));
+  const notes = $derived(m && u ? notesUrl(m, u) : null);
+  const wu = $derived(m?.id === 'winupdate');
+  const locked = $derived(!!m?.busy_job);
+  const single = $derived(!!m && !!u && (m.features.upgrade_selected || m.updates.length === 1) && !u.truncated);
+  const size = (b?: number) => (!b ? null : b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
+  const aiOk = $derived(!caps.known || caps.has('ai'));
+  // frozen per ask: AiAnswer re-asks whenever its context changes, and `m` is live
+  const ctx = $derived.by(() => {
+    void aiNonce;
+    return untrack(() => (m && u ? { topic: 'packages', title: u.name, data: { manager: m.name, update: { name: u.name, id: u.id, current: u.current, latest: u.latest, source: u.source, detail: u.detail, notes: notes } } } : { topic: 'packages' }));
+  });
+  let ignoring = $state<string | false>(false);
+  async function ignore(v: string | null) {
+    ignoring = v ?? 'always';
+    try {
+      await onignore(v);
+    } finally {
+      ignoring = false;
+    }
+  }
+</script>
+
+<Sheet bind:open title={u?.name ?? ''} subtitle={m ? `${m.name}${side ? ` (${side})` : ''}` : undefined} detents={['auto', 'large']}>
+  {#if m && u}
+    <div class="ph">
+      <AppIcon manager={m.id} id={u.id} name={u.name} size={64} glyph={wu ? (sec ? 'shield' : 'download') : undefined} tone={wu ? (sec ? 'bad' : 'accent') : undefined} done={!pending} />
+      <div class="phv num" class:long={Math.max(u.current.length, u.latest.length) > 10}>
+        <span class="phc"><small>Installed</small><span title={u.current}>{u.current}</span></span>
+        <span class="pha" aria-hidden="true"><Icon name="chevron-right" size={16} stroke={2.4} /></span>
+        <span class="phc new"><small>{pending ? 'Available' : 'Installed now'}</small><span title={u.latest}>{u.latest}</span></span>
+      </div>
+    </div>
+
+    {#if pending && (u.firmware || sec || major || restart || u.stops_miner)}
+      <div class="flags">
+        {#if u.firmware}
+          <p class="flag bad"><Icon name="warning" size={16} stroke={2} />Firmware. Keep the PC plugged in and don’t interrupt it. It restarts on its own.</p>
+        {/if}
+        {#if sec}
+          <p class="flag bad"><Icon name="shield" size={16} stroke={2} />Includes security fixes. Install it soon.</p>
+        {/if}
+        {#if major}
+          <p class="flag warn"><Icon name="warning" size={16} stroke={2} />Major version ({majorLabel(u)}). It may change how things work.</p>
+        {/if}
+        {#if restart && !u.firmware}
+          <p class="flag"><Icon name="restart" size={16} stroke={2} />Needs a restart to finish.</p>
+        {/if}
+        {#if u.stops_miner}
+          <p class="flag"><Icon name="pause" size={16} stroke={2.2} />{mining ? 'Mining pauses while it installs, then starts again.' : 'Pauses mining while it installs.'}</p>
+        {/if}
+      </div>
+    {/if}
+
+    <ListGroup>
+      {#if notes}
+        <ListRow title="Release notes" value={hostOf(notes)} icon="external" iconTint="accent" onclick={() => window.open(notes, '_blank', 'noopener')} />
+      {/if}
+      <ListRow title="Package ID" value={u.id} mono />
+      {#if u.source}<ListRow title="Source" value={u.source === 'msstore' ? 'Microsoft Store' : u.source} />{/if}
+      {#if size(u.size_bytes)}<ListRow title="Download" value={size(u.size_bytes)!} />{/if}
+      {#if u.detail}<ListRow title="Details" subtitle={u.detail} />{/if}
+    </ListGroup>
+
+    {#if pending && (u.explicit || u.truncated)}
+      <p class="note">
+        {#if u.firmware}BIOS updates never install with Update All.{:else if u.explicit}This app is pinned, so Update All skips it. Update it here when it suits you.{/if}
+        {#if u.truncated}winget shortened this package’s ID, so it can only install as part of updating everything in {m.name}.{/if}
+      </p>
+    {/if}
+
+    {#if aiNonce}
+      <div class="ai">
+        <AiAnswer context={ctx} question="What changed in {u.name} {u.latest}, and is it safe to update from {u.current}?" title="What’s changed" nonce={aiNonce} onclose={() => (aiNonce = 0)} />
+      </div>
+    {/if}
+
+    <div class="sbtns">
+      {#if !pending}
+        <p class="done"><Icon name="check-circle" size={18} stroke={2} />Updated to {u.latest}</p>
+      {:else if locked}
+        <Button full size="lg" variant="gray" icon="terminal" onclick={() => onlog(m!.busy_job!)}>Updating {m.name}… View progress</Button>
+      {:else if u.firmware}
+        <HoldButton full icon="download" tone="warn" label="Hold to install {u.latest}" holdingLabel="Keep holding…" onconfirm={onupdate} />
+      {:else if single}
+        <Button full size="lg" icon="download" loading={busy} onclick={onupdate}>{wu ? 'Install' : 'Update to'} {wu ? 'now' : u.latest}</Button>
+      {:else}
+        <Button full size="lg" icon="download" loading={busyAll} onclick={onupdateall}>{wu ? 'Install all Windows updates' : `Update everything in ${m.name}`}</Button>
+      {/if}
+      {#if pending && !aiNonce && aiOk}
+        <Button full variant="tinted" icon="sparkle" onclick={() => (aiNonce = Date.now())}>What changed? Is it safe?</Button>
+      {/if}
+    </div>
+
+    {#if pending && !wu}
+      <div class="skip">
+        <ListGroup footer="Skipped updates move to the Skipped list, where you can undo it.">
+          <ListRow title="Skip version {u.latest}" subtitle="Ask again when a newer version comes out" icon="eye-off" iconTint="neutral" onclick={() => ignore(u!.latest)} disabled={!!ignoring} />
+          <ListRow title="Never update {u.name.length > 22 ? 'this app' : u.name}" icon="pin-off" iconTint="neutral" onclick={() => ignore(null)} disabled={!!ignoring} />
+        </ListGroup>
+      </div>
+    {/if}
+  {/if}
+</Sheet>
+
+<style>
+  .ph {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin: 0 4px 18px;
+  }
+  .phv {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .phc {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+  .phc small {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    font-weight: var(--w-medium);
+  }
+  .phc span {
+    font-size: var(--fs-headline);
+    color: var(--label-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .long .phc span {
+    font-size: var(--fs-subhead);
+  }
+  .phc.new span {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .pha {
+    color: var(--label-4);
+    margin-top: 14px;
+  }
+  .flags {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: -4px 0 16px;
+  }
+  .flag {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-medium);
+    background: var(--fill);
+    color: var(--label-2);
+  }
+  .flag :global(svg) {
+    flex: none;
+  }
+  .flag.bad {
+    background: color-mix(in srgb, var(--bad) 12%, transparent);
+    color: var(--bad);
+  }
+  .flag.warn {
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+    color: color-mix(in srgb, var(--warn) 75%, var(--label));
+  }
+  .note {
+    margin: -8px 4px 16px;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .ai {
+    margin-bottom: var(--sp-5);
+  }
+  .sbtns {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .skip {
+    margin-top: var(--sp-6);
+  }
+  .done {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 50px;
+    color: var(--good);
+    font-weight: var(--w-semibold);
+  }
+</style>

@@ -2,13 +2,15 @@
 import type { IconName } from '$lib/ui/icons';
 import type { GlyphName } from './Glyph.svelte';
 
-export type SendMode = 'notify' | 'speak' | 'link' | 'clip';
-export type Mode = SendMode | 'find';
+/** modes that make a history entry (attention is a one-off alert, not a message) */
+export type SendMode = 'notify' | 'speak' | 'link' | 'clip' | 'drop';
+export type Mode = SendMode | 'attention';
 
 export interface ModeMeta {
   id: Mode;
   label: string;
-  cap: string | null;
+  /** any of these caps enables the mode (null = always) */
+  cap: string[] | null;
   tone: string;
   icon?: IconName;
   glyph?: GlyphName;
@@ -18,13 +20,15 @@ export interface ModeMeta {
 }
 
 export const MODES: ModeMeta[] = [
-  { id: 'notify', label: 'Notify', cap: 'notify', tone: 'var(--bad)', icon: 'bell', verb: 'Show Notification', noun: 'Notification', missing: 'Notifications aren’t available on this PC.' },
-  { id: 'speak', label: 'Speak', cap: 'tts', tone: 'var(--accent)', glyph: 'speaker-wave', verb: 'Speak on PC', noun: 'Spoken', missing: 'Text-to-speech needs Windows or macOS.' },
+  { id: 'notify', label: 'Notify', cap: ['notify'], tone: 'var(--bad)', icon: 'bell', verb: 'Show Notification', noun: 'Notification', missing: 'Notifications aren’t available on this PC.' },
+  { id: 'speak', label: 'Speak', cap: ['tts'], tone: 'var(--accent)', glyph: 'speaker-wave', verb: 'Speak on PC', noun: 'Spoken', missing: 'Text-to-speech needs Windows or macOS.' },
   { id: 'link', label: 'Link', cap: null, tone: 'var(--cool)', icon: 'link', verb: 'Open on PC', noun: 'Link', missing: '' },
-  { id: 'clip', label: 'Clipboard', cap: 'clipboard', tone: 'var(--warn)', icon: 'clipboard', verb: 'Copy to PC', noun: 'Clipboard', missing: 'This PC has no desktop session to copy into.' },
-  { id: 'find', label: 'Find PC', cap: 'audio', tone: 'var(--good)', glyph: 'bell-ring', verb: 'Play Sound', noun: 'Find', missing: 'Find needs audio control on this PC.' },
+  { id: 'clip', label: 'Clipboard', cap: ['clipboard'], tone: 'var(--warn)', icon: 'clipboard', verb: 'Copy to PC', noun: 'Clipboard', missing: 'This PC has no desktop session to copy into.' },
+  { id: 'drop', label: 'Drop', cap: ['files'], tone: 'var(--good)', icon: 'image', verb: 'Send to Desktop', noun: 'Drop', missing: 'File access is turned off on this PC.' },
+  { id: 'attention', label: 'Attention', cap: ['audio', 'tts'], tone: 'color-mix(in oklch, var(--warn), var(--bad) 55%)', glyph: 'bell-ring', verb: 'Get Attention', noun: 'Attention', missing: 'Getting attention needs sound or speech on this PC.' },
 ];
-export const modeMeta = (m: Mode) => MODES.find((x) => x.id === m)!;
+export const modeMeta = (m: Mode) => MODES.find((x) => x.id === m) ?? MODES[0];
+export const isMode = (m: unknown): m is Mode => MODES.some((x) => x.id === m);
 
 // ------------------------------------------------------------------------------------------ links
 
@@ -95,39 +99,81 @@ function web(s: string): LinkInfo {
 
 // ---------------------------------------------------------------------------------------- recents
 
+export interface Reply {
+  text: string;
+  at: number;
+  /** who answered on the PC (Windows user name), when known */
+  by?: string;
+}
+
+/** One sent item. Server-side (`/notify/history`) when the agent has it, else this phone only. */
 export interface Sent {
   id: string;
   mode: SendMode;
   title?: string;
   text: string;
   rate?: number;
+  voice?: string;
+  /** quick-reply buttons offered on the Windows toast */
+  actions?: string[];
+  reply?: Reply | null;
+  /** which phone sent it ("iPhone", "Pixel 9") — shown when it isn't this one */
+  device?: string;
+  /** drop: where the files went */
+  dest?: 'desktop' | 'clipboard';
+  size?: number;
   at: number;
 }
 
-const KEY = 'ao.everyday.sends';
-const MAX = 12;
+export const MAX_SENDS = 30;
 
-export function loadSends(): Sent[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? '[]');
-    return Array.isArray(v) ? v.filter((x) => x && typeof x.text === 'string' && MODES.some((m) => m.id === x.mode)).slice(0, MAX) : [];
-  } catch {
-    return [];
-  }
+/** same message (re-sending moves it to the top instead of duplicating it) */
+export const sameSend = (a: Pick<Sent, 'mode' | 'text' | 'title'>, b: Pick<Sent, 'mode' | 'text' | 'title'>) =>
+  a.mode === b.mode && a.text === b.text && (a.title ?? '') === (b.title ?? '');
+
+export function withSend(list: Sent[], s: Sent): Sent[] {
+  return [s, ...list.filter((x) => x.id !== s.id && !(sameSend(x, s) && !x.reply))].slice(0, MAX_SENDS);
 }
 
-export function saveSends(list: Sent[]) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(list.slice(0, MAX)));
-  } catch {
-    /* private mode */
-  }
+export const newId = () => Math.random().toString(36).slice(2, 10);
+
+/** text for a recents row */
+export function recentLine(s: Sent): string {
+  if (s.mode === 'notify') return [s.title, s.text].filter(Boolean).join(' — ');
+  if (s.mode === 'link') return parseLink(s.text)?.title ?? s.text;
+  return s.text;
 }
 
-/** newest first; re-sending the same thing moves it to the top instead of duplicating it */
-export function withSend(list: Sent[], s: Omit<Sent, 'id' | 'at'>): Sent[] {
-  const same = (x: Sent) => x.mode === s.mode && x.text === s.text && (x.title ?? '') === (s.title ?? '');
-  return [{ ...s, id: Math.random().toString(36).slice(2, 10), at: Date.now() }, ...list.filter((x) => !same(x))].slice(0, MAX);
+// ---------------------------------------------------------------------------------------- replies
+
+/** Default quick replies offered on the toast (Windows shows up to 5 buttons; we cap at 3). */
+export const REPLY_PRESETS = ['On my way', 'Give me 5', 'Can’t right now', 'OK'];
+export const MAX_REPLIES = 3;
+
+// ---------------------------------------------------------------------------------------- files
+
+export function fmtBytes(n: number) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${Math.round(n / 1024)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(n < 10 * 1024 ** 2 ? 1 : 0)} MB`;
+  return `${(n / 1024 ** 3).toFixed(1)} GB`;
+}
+
+/** "IMG_4821.jpg", "IMG_4821.jpg and 2 more" */
+export function filesLine(names: string[]) {
+  if (!names.length) return '';
+  return names.length === 1 ? names[0] : `${names[0]} and ${names.length - 1} more`;
+}
+
+// ---------------------------------------------------------------------------------------- AI drafts
+
+/** First line of a notify draft is the title when the model returns two lines. */
+export function splitDraft(s: string, wantTitle: boolean): { title: string; body: string } {
+  const clean = cleanRewrite(s);
+  if (!wantTitle) return { title: '', body: clean };
+  const lines = clean.split(/\n+/).map((l) => l.replace(/^(title|message|body)\s*:\s*/i, '').trim()).filter(Boolean);
+  if (lines.length < 2) return { title: '', body: lines[0] ?? '' };
+  return { title: lines[0].replace(/[.:]$/, ''), body: lines.slice(1).join(' ') };
 }
 
 /** rough speaking time at the chosen rate (SAPI −10..10, ~2.6 words/s at 0) */

@@ -39,9 +39,70 @@ export const KIND_LABEL: Record<FileKind, string> = {
   link: 'Shortcut', other: 'File',
 };
 
-/** Images the agent can thumbnail (no HEIC/RAW decode on the PC). */
-export const thumbable = (e: FileEntry) =>
-  kindOf(e) === 'image' && !['heic', 'heif', 'raw', 'cr2', 'nef', 'arw', 'dng', 'ico'].includes(e.ext ?? '');
+const extOf = (e: Pick<FileEntry, 'ext'>) => (e.ext ?? '').toLowerCase();
+/** Formats the PC's image decoder can't read (HEIC/RAW): `/files/thumb` fails for these. */
+const NO_DECODE = new Set(['heic', 'heif', 'raw', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'ico']);
+
+/** Images `/files/thumb` can thumbnail (no HEIC/RAW decode on the PC). */
+export const thumbable = (e: FileEntry) => e.kind !== 'dir' && kindOf(e) === 'image' && !NO_DECODE.has(extOf(e));
+
+/** HEIC/RAW photos: only previewable through the server transcode (`/files/preview`). */
+export const transcoded = (e: FileEntry) => e.kind !== 'dir' && kindOf(e) === 'image' && NO_DECODE.has(extOf(e)) && extOf(e) !== 'ico';
+
+/** Files with a server-rendered poster (`/files/preview`): HEIC → JPEG, PDF first page, video frame. */
+export const posterable = (e: FileEntry) => {
+  if (e.kind === 'dir') return false;
+  const k = kindOf(e);
+  return transcoded(e) || k === 'pdf' || k === 'video';
+};
+
+export type PreviewKind = 'image' | 'heic' | 'pdf' | 'video' | 'audio' | 'text' | null;
+/** What Quick Look can show for a file. */
+export function previewKind(e: FileEntry): PreviewKind {
+  if (e.kind === 'dir') return null;
+  const k = kindOf(e);
+  if (thumbable(e)) return 'image';
+  if (transcoded(e)) return 'heic';
+  if (k === 'pdf') return 'pdf';
+  if (k === 'video') return 'video';
+  if (k === 'audio') return 'audio';
+  if (textual(e)) return 'text';
+  return null;
+}
+
+/** Photos and videos go to the Photos library via the share sheet ("Save Image / Save Video"). */
+export const photoLike = (e: FileEntry) => {
+  const k = kindOf(e);
+  return e.kind !== 'dir' && (k === 'image' || k === 'video');
+};
+
+/** Installers / disk images / setup archives that are safe to clear out of Downloads once old. */
+export function installerLike(e: FileEntry): boolean {
+  if (e.kind === 'dir') return false;
+  const k = kindOf(e);
+  if (k === 'app' && !['bat', 'cmd', 'ps1', 'lnk'].includes(extOf(e))) return true;
+  if (k === 'disk') return true;
+  return k === 'archive' && /setup|install|installer|windows|win(64|x64)|x64|amd64|portable|driver|resolve|sdk/i.test(e.name);
+}
+
+export const CLEANUP_DAYS = 30;
+/** Old installers in a folder listing, largest first (what the AI cleanup proposes). */
+export function cleanupCandidates(list: FileEntry[], now = Date.now()): FileEntry[] {
+  const cutoff = now - CLEANUP_DAYS * 86400e3;
+  return list.filter((e) => installerLike(e) && (e.modified_ms ?? now) < cutoff).sort((a, b) => (b.size ?? 0) - (a.size ?? 0));
+}
+
+/** "3 days", "5 weeks", "4 months" since `ms`. */
+export function age(ms: number | null, now = Date.now()): string {
+  if (!ms) return '';
+  const d = Math.max(0, Math.floor((now - ms) / 86400e3));
+  if (d < 1) return 'today';
+  if (d < 14) return `${d} ${d === 1 ? 'day' : 'days'}`;
+  if (d < 60) return `${Math.round(d / 7)} weeks`;
+  if (d < 365) return `${Math.round(d / 30)} months`;
+  const y = Math.round(d / 365);
+  return `${y} ${y === 1 ? 'year' : 'years'}`;
+}
 
 /** Text-like files we can preview / summarize (first 64 KB). */
 export const textual = (e: FileEntry) => {
@@ -64,7 +125,7 @@ export function sortEntries(list: FileEntry[], key: SortKey, desc: boolean, fold
   });
 }
 
-export const SORT_LABEL: Record<SortKey, string> = { name: 'Name', date: 'Date', size: 'Size', kind: 'Kind' };
+export const SORT_LABEL: Record<SortKey, string> = { name: 'Name', date: 'Date Modified', size: 'Size', kind: 'Kind' };
 /** Natural default direction per key (newest/largest first). */
 export const SORT_DESC_DEFAULT: Record<SortKey, boolean> = { name: false, date: true, size: true, kind: false };
 

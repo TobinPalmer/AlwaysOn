@@ -1,7 +1,43 @@
-// Weather helpers: WMO code → visual kind, sky palettes, time parsing for Open-Meteo local ISO strings.
+// Weather helpers: WMO code → visual kind, sky palettes, time parsing for Open-Meteo local ISO strings,
+// plus the extra (not-yet-in-lib/types) payload fields the Weather page understands.
+import type { WeatherTopic } from '$lib/types/extras';
 
 export type Sky = 'clear' | 'mostly-clear' | 'partly' | 'cloudy' | 'fog' | 'drizzle' | 'rain' | 'storm' | 'snow';
 
+// ------------------------------------------------------------------ payload extensions (backend gap)
+/** Official warning for the location (`WeatherTopic.alerts`, newest/most severe first). */
+export interface WeatherAlert {
+  id: string;
+  event: string; // "Severe Thunderstorm Warning"
+  severity: 'minor' | 'moderate' | 'severe' | 'extreme';
+  headline: string;
+  description: string;
+  instruction?: string;
+  onset_ms: number;
+  ends_ms: number;
+  sender: string;
+  url?: string;
+}
+/** One minute of the next hour (`WeatherTopic.minutely`, 60 entries). Rate is mm/h (metric) or in/h. */
+export interface WeatherMinute {
+  time: string;
+  precip_rate: number;
+}
+export type WeatherX = WeatherTopic & { alerts?: WeatherAlert[]; minutely?: WeatherMinute[] | null };
+
+/** A place the user saved (or the phone's own fix). Lives on the phone (localStorage). */
+export interface Place {
+  id: string;
+  name: string;
+  admin?: string;
+  country?: string;
+  latitude: number;
+  longitude: number;
+}
+/** `GET /weather/geocode?q=` result row. */
+export type GeoResult = Omit<Place, 'id'>;
+
+// ------------------------------------------------------------------ codes & palettes
 export function skyOf(code: number | null | undefined): Sky {
   const c = code ?? 2;
   if (c === 0) return 'clear';
@@ -45,6 +81,7 @@ export function skyGradient(sky: Sky, day: boolean): [string, string] {
   }
 }
 
+// ------------------------------------------------------------------ time & formatting
 /** Open-Meteo returns local wall-clock ISO without offset ("2026-12-09T07:14"); parse as local. */
 export function localMs(s: string | null | undefined): number | null {
   if (!s) return null;
@@ -59,6 +96,8 @@ export function localMs(s: string | null | undefined): number | null {
 }
 
 export const hourLabel = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric' }).replace(/\s?([AP])M/i, (_m, a: string) => a.toUpperCase() + 'M');
+export const shortTime = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?([AP])M/i, (_m, a: string) => ' ' + a.toUpperCase() + 'M');
+export const weekday = (ms: number, style: 'short' | 'long' = 'short') => new Date(ms).toLocaleDateString([], { weekday: style });
 
 export function compass(deg: number): string {
   return ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'][Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
@@ -76,4 +115,19 @@ export function aqiTone(aqi: number | null | undefined): 'good' | 'warn' | 'bad'
   if (aqi == null || aqi <= 50) return 'good';
   if (aqi <= 100) return 'warn';
   return 'bad';
+}
+
+/** °C from a value in the topic's units. */
+export const toC = (v: number, imperial: boolean) => (imperial ? (v - 32) / 1.8 : v);
+/** A °C threshold expressed in the topic's units (rounded). */
+export const fromC = (c: number, imperial: boolean) => Math.round(imperial ? c * 1.8 + 32 : c);
+
+/** "This iPhone" / "This iPad" / "This phone" — how the device running the PWA calls itself. */
+export function deviceName(): string {
+  if (typeof navigator === 'undefined') return 'This phone';
+  const ua = navigator.userAgent;
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'This iPad';
+  if (/iPhone/.test(ua)) return 'This iPhone';
+  if (/Android/.test(ua)) return 'This phone';
+  return 'This device';
 }

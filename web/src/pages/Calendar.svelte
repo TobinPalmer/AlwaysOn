@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { tick, untrack } from 'svelte';
   import type { PageProps } from '$lib/router/routes';
-  import type { CalendarEvent, CalendarTopic } from '$lib/types/extras';
+  import type { AutomationsTopic, CalendarEvent, CalendarTopic } from '$lib/types/extras';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte';
@@ -18,17 +19,39 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
-  import Glyph from './everyday/Glyph.svelte';
   import AiChips from './everyday/AiChips.svelte';
   import AiAnswer from './everyday/AiAnswer.svelte';
   import { addDays, columns, dayStart, dayTitle, length, meetingOf, onDay, placeOf, range, t12, until, type Meeting } from './everyday/cal';
+  import NewEventSheet from './everyday/calendar/NewEventSheet.svelte';
+  import JoinSheet from './everyday/calendar/JoinSheet.svelte';
+  import MonthGrid from './everyday/calendar/MonthGrid.svelte';
+  import PrepDocs from './everyday/calendar/PrepDocs.svelte';
+  import { pager, slideIn } from './everyday/calendar/pager';
+  import {
+    createEvent,
+    deleteEvent,
+    dur,
+    editable,
+    freeSlots,
+    inputOf,
+    isVideo,
+    meetingAutomation,
+    stepsOf,
+    MEETING_END,
+    MEETING_START,
+    type MeetingSteps,
+    type Seed,
+    type Slot,
+  } from './everyday/calendar/model';
 
   let { params }: PageProps = $props();
 
   const cal = topic<CalendarTopic>('calendar');
   const d = $derived(cal.value);
   const enabled = $derived(!caps.known || caps.has('calendar'));
+  const hasAi = $derived(!caps.known || caps.has('ai'));
 
   // ticking clock for countdowns / now line
   let now = $state(Date.now());
@@ -38,29 +61,80 @@
   });
   const today = $derived(dayStart(now));
 
-  // ---------------------------------------------------------------- events (topic + wider fetched window)
-  let extra = $state<CalendarEvent[]>([]);
-  let fetched = false;
-  $effect(() => {
-    if (!d || fetched) return;
-    fetched = true;
-    const from = addDays(dayStart(Date.now()), -7);
-    const to = addDays(from, 7 * 6);
-    api
-      .get<{ events: CalendarEvent[] }>('/calendar', { query: { from, to } })
-      .then((r) => (extra = r.events ?? []))
-      .catch(() => {});
+  // ---------------------------------------------------------------- selection
+  const initial = untrack(() => {
+    const p = params?.date;
+    if (p && /^\d{4}-\d{2}-\d{2}$/.test(p)) {
+      const [y, m, dd] = p.split('-').map(Number);
+      return new Date(y, m - 1, dd).getTime();
+    }
+    return dayStart(Date.now());
   });
+  let sel = $state(initial);
+  let view = $state<'list' | 'day'>(untrack(() => (params?.view === 'day' ? 'day' : 'list')));
+  /** the strip above the agenda: one week (swipe ±1 week) or the whole month (pinch out / tap the month) */
+  let strip = $state<'week' | 'month'>(untrack(() => (params?.view === 'month' ? 'month' : 'week')));
+
+  const monthOf = (ms: number) => {
+    const x = new Date(ms);
+    return new Date(x.getFullYear(), x.getMonth(), 1).getTime();
+  };
+  const shiftMonth = (ms: number, n: number) => {
+    const x = new Date(ms);
+    return new Date(x.getFullYear(), x.getMonth() + n, 1).getTime();
+  };
+  const weekStart = (ms: number) => addDays(dayStart(ms), -new Date(ms).getDay());
+
+  // ---------------------------------------------------------------- events (live topic + fetched months around the selection)
+  let cache = $state<Record<number, CalendarEvent[]>>({});
+  let gone = $state<string[]>([]); // optimistic deletes
+  let gen = 0;
+  const pending = new Set<number>();
+  function load(m: number) {
+    if (pending.has(m) || cache[m]) return;
+    pending.add(m);
+    const my = gen;
+    api
+      .get<{ events: CalendarEvent[] }>('/calendar', { query: { from: addDays(m, -7), to: addDays(shiftMonth(m, 1), 7) } })
+      .then((r) => {
+        if (my === gen) cache[m] = r.events ?? [];
+      })
+      .catch(() => {})
+      .finally(() => pending.delete(m));
+  }
+  $effect(() => {
+    if (!d) return;
+    const m = monthOf(sel);
+    for (const n of [-1, 0, 1]) load(shiftMonth(m, n));
+  });
+  function reloadWindow() {
+    gen++;
+    pending.clear();
+    cache = {};
+  }
   const events = $derived.by(() => {
     const live = d?.events ?? [];
     const lo = d?.range.from_ms ?? Infinity;
     const hi = d?.range.to_ms ?? -Infinity;
-    const ids = new Set(live.map((e) => e.id));
-    // the live topic wins inside its range; the fetched window fills the rest of the strip
-    const rest = extra.filter((e) => !ids.has(e.id) && (e.end_ms <= lo || e.start_ms >= hi));
-    return [...live, ...rest].sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms);
+    const out = new Map<string, CalendarEvent>();
+    for (const e of live) out.set(e.id, e);
+    // the live topic wins inside its range; fetched months fill the rest
+    for (const list of Object.values(cache)) for (const e of list) if (!out.has(e.id) && (e.end_ms <= lo || e.start_ms >= hi)) out.set(e.id, e);
+    for (const id of gone) out.delete(id);
+    return [...out.values()].sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms);
   });
   const forDay = (day: number) => events.filter((e) => onDay(e, day));
+  /** writable calendars (read-only subscriptions such as holidays excluded) for the new-event sheet */
+  const calendars = $derived.by(() => {
+    const seen = new Map<string, { name: string; color: string; n: number }>();
+    for (const e of events) {
+      if (!editable(e)) continue;
+      const c = seen.get(e.calendar) ?? { name: e.calendar, color: e.color ?? 'var(--accent)', n: 0 };
+      c.n++;
+      seen.set(e.calendar, c);
+    }
+    return [...seen.values()].sort((a, b) => b.n - a.n).map(({ name, color }) => ({ name, color }));
+  });
 
   // ---------------------------------------------------------------- up next
   const nextEv = $derived(events.filter((e) => !e.all_day && e.end_ms > now && e.start_ms < addDays(today, 8)).sort((a, b) => a.start_ms - b.start_ms)[0] ?? null);
@@ -70,39 +144,44 @@
   const progress = $derived(nextEv && live ? (now - nextEv.start_ms) / (nextEv.end_ms - nextEv.start_ms) : 0);
   const laterToday = $derived(events.filter((e) => !e.all_day && onDay(e, today) && e.start_ms > now && e !== nextEv).length);
 
-  // ---------------------------------------------------------------- selection + week strip
-  const initial = (() => {
-    const p = params?.date;
-    if (p && /^\d{4}-\d{2}-\d{2}$/.test(p)) {
-      const [y, m, dd] = p.split('-').map(Number);
-      return new Date(y, m - 1, dd).getTime();
-    }
-    return dayStart(Date.now());
-  })();
-  let sel = $state(initial);
-  let view = $state<'list' | 'day'>('list');
-
-  const weekStart = (ms: number) => addDays(dayStart(ms), -new Date(ms).getDay());
-  const firstWeek = $derived(addDays(weekStart(today), -7));
-  const weeks = $derived(Array.from({ length: 6 }, (_, w) => Array.from({ length: 7 }, (_, i) => addDays(firstWeek, w * 7 + i))));
-  const dowLetters = $derived(weeks[0].map((ms) => new Date(ms).toLocaleDateString([], { weekday: 'narrow' })));
+  // ---------------------------------------------------------------- week strip / month grid
+  const wk0 = $derived(weekStart(sel));
+  const weeks = $derived([-1, 0, 1].map((n) => Array.from({ length: 7 }, (_, i) => addDays(wk0, n * 7 + i))));
+  const dowLetters = $derived(weeks[1].map((ms) => new Date(ms).toLocaleDateString([], { weekday: 'narrow' })));
   const dots = (day: number) => [...new Set(forDay(day).map((e) => e.color ?? 'var(--accent)'))].slice(0, 3);
   const monthLabel = $derived(new Date(sel).toLocaleDateString([], { month: 'long', year: 'numeric' }));
+  let weekVp = $state<HTMLDivElement>();
+  let monthVp = $state<HTMLDivElement>();
 
-  let strip = $state<HTMLDivElement>();
-  let stripW = $state(0);
-  let didScroll = false;
-  $effect(() => {
-    // keep the selected day's week in view (instant on first layout, smooth afterwards)
-    const w = Math.floor((sel - firstWeek) / (7 * 86_400_000) + 1e-6);
-    if (!strip || !stripW || w < 0 || w > 5) return;
-    strip.scrollTo({ left: w * stripW, behavior: didScroll ? 'smooth' : 'instant' });
-    didScroll = true;
-  });
   function choose(day: number) {
     if (day === sel) return;
     haptic('select');
     sel = day;
+  }
+  /** programmatic jump (Today, month taps): spring the strip in from the side when its page changes */
+  async function jump(day: number) {
+    if (day === sel) return;
+    const dir = day > sel ? 1 : -1;
+    const moved = strip === 'week' ? weekStart(day) !== wk0 : monthOf(day) !== monthOf(sel);
+    choose(day);
+    if (!moved) return;
+    await tick();
+    slideIn(strip === 'week' ? weekVp : monthVp, dir);
+  }
+  function pageWeek(delta: -1 | 1) {
+    sel = addDays(sel, delta * 7);
+  }
+  function pageMonth(delta: -1 | 1) {
+    const m = shiftMonth(monthOf(sel), delta);
+    sel = m === monthOf(today) ? today : m;
+  }
+  function setStrip(s: 'week' | 'month') {
+    if (s === strip) return;
+    haptic('select');
+    strip = s;
+  }
+  function pinch(dir: 'out' | 'in') {
+    setStrip(dir === 'out' ? 'month' : 'week');
   }
 
   // ---------------------------------------------------------------- agenda
@@ -133,19 +212,6 @@
     if (m.call) location.href = m.url;
     else window.open(m.url, '_blank', 'noopener');
   }
-  let opening = $state<string | null>(null);
-  async function openOnPc(url: string) {
-    opening = url;
-    try {
-      await api.post('/open-url', { url });
-      haptic('success');
-      toast.success('Opened on your PC');
-    } catch (e) {
-      toast.error(e);
-    } finally {
-      opening = null;
-    }
-  }
   function directions(place: string) {
     window.open(`https://maps.apple.com/?q=${encodeURIComponent(place)}`, '_blank', 'noopener');
   }
@@ -161,20 +227,62 @@
   async function refresh() {
     try {
       await api.post('/calendar/refresh');
-      fetched = false;
+      reloadWindow();
       haptic('success');
     } catch (e) {
       toast.error(e);
     }
   }
 
+  // ---------------------------------------------------------------- join on PC (camera / mic check → wake → open)
+  let joinOpen = $state(false);
+  let joinEv = $state<CalendarEvent | null>(null);
+  function openJoin(e: CalendarEvent) {
+    sheetOpen = false;
+    joinEv = e;
+    joinOpen = true;
+  }
+
+  // ---------------------------------------------------------------- new / edit event
+  let newOpen = $state(false);
+  let seed = $state<Seed | null>(null);
+  function openNew(s: Seed = { kind: 'nl' }) {
+    sheetOpen = false;
+    seed = s;
+    newOpen = true;
+  }
+  function saved(e: CalendarEvent) {
+    reloadWindow();
+    if (!e.all_day && dayStart(e.start_ms) !== sel && !onDay(e, sel)) jump(dayStart(e.start_ms));
+  }
+  async function remove(e: CalendarEvent) {
+    gone = [...gone, e.id];
+    try {
+      await deleteEvent(e.id);
+      haptic('success');
+      toast.undo(`Deleted “${e.title}”`, () =>
+        void createEvent(inputOf(e))
+          .then(() => (reloadWindow(), toast.show('Event restored', { icon: 'calendar' })))
+          .catch((err) => toast.error(err)),
+      );
+      reloadWindow();
+    } catch (err) {
+      haptic('error');
+      toast.error(err);
+    } finally {
+      gone = gone.filter((id) => id !== e.id);
+    }
+  }
+
   // ---------------------------------------------------------------- AI
-  const PROMPTS = [
-    { label: 'Prep my day', question: 'Help me prepare for today: what’s coming up, what should I get ready for each meeting, and when do I have time to focus?' },
-    { label: 'When am I free?', question: 'When do I have free blocks of an hour or more this week (9 AM–6 PM)? List them by day.' },
-    { label: 'Summarize tomorrow', question: 'Summarize my day tomorrow in a few bullets, including when I need to leave for anything in person.' },
+  type PromptId = 'prep' | 'free' | 'tomorrow' | 'event';
+  type Prompt = { id: PromptId; label: string; question: string; event?: CalendarEvent };
+  const PROMPTS: Prompt[] = [
+    { id: 'prep', label: 'Prep my day', question: 'Help me prepare for today: what’s coming up, what should I get ready for each meeting, and when do I have time to focus?' },
+    { id: 'free', label: 'When am I free?', question: 'When do I have free blocks of an hour or more this week (9 AM–6 PM)? Point out the best one for deep work.' },
+    { id: 'tomorrow', label: 'Summarize tomorrow', question: 'Summarize my day tomorrow in a few bullets, including when I need to leave for anything in person.' },
   ];
-  let aiQ = $state<{ label: string; question: string } | null>(null);
+  let aiQ = $state<Prompt | null>(null);
   let aiNonce = $state(0);
   const brief = (e: CalendarEvent) => ({
     title: e.title,
@@ -183,17 +291,78 @@
     place: placeOf(e) ?? undefined,
     meeting: meetingOf(e)?.provider,
   });
+  const slots = $derived(freeSlots(events, now));
+  /** meetings still ahead today, for the linked docs under "Prep my day" */
+  // calls still ahead today — or, once the day's calls are over, tomorrow's (an evening "prep my day")
+  const callsOn = (day: number) => events.filter((e) => !e.all_day && onDay(e, day) && e.end_ms > now && !!meetingOf(e));
+  const prepMeetings = $derived((callsOn(today).length ? callsOn(today) : callsOn(addDays(today, 1))).slice(0, 3));
   const aiContext = $derived({
-    topic: 'calendar',
+    topic: `calendar.${aiQ?.id ?? 'day'}`,
     title: 'Calendar',
     data: {
       now: new Date(now).toString(),
       events: events.filter((e) => e.end_ms > today && e.start_ms < addDays(today, 7)).map(brief),
+      ...(aiQ?.id === 'free' ? { slots: [...slots].sort((a, b) => b.end - b.start - (a.end - a.start)).map((s) => ({ label: s.label, minutes: Math.round((s.end - s.start) / 60e3) })) } : {}),
+      ...(aiQ?.event ? { event: brief(aiQ.event) } : {}),
     },
   });
   function pick(p: { label: string; question: string }) {
-    aiQ = p;
+    aiQ = PROMPTS.find((x) => x.label === p.label) ?? (p as Prompt);
     aiNonce = Date.now();
+  }
+  function prep(e: CalendarEvent) {
+    sheetOpen = false;
+    aiQ = {
+      id: 'event',
+      event: e,
+      label: `Prep: ${e.title}`,
+      question: `Help me prepare for “${e.title}” (${range(e)}, ${dayTitle(dayStart(e.start_ms), now)}). What should I bring, review or decide beforehand, and when should I leave or join?`,
+    };
+    aiNonce = Date.now();
+  }
+  function hold(s: Slot) {
+    openNew({ kind: 'hold', slot: s });
+  }
+
+  // ---------------------------------------------------------------- meeting mode (automations around video calls)
+  const LEAD = 2;
+  const autos = topic<AutomationsTopic>('automations');
+  const hasAutos = $derived(!caps.known || caps.has('automations'));
+  const hasMiner = $derived(!caps.known || caps.has('miner'));
+  const mStart = $derived(autos.value?.automations.find((a) => a.template === MEETING_START));
+  const mEnd = $derived(autos.value?.automations.find((a) => a.template === MEETING_END));
+  const OFF: MeetingSteps = { wake: false, miner: false, focus: false };
+  let localSteps = $state<MeetingSteps | null>(null);
+  const steps = $derived(localSteps ?? (mStart?.enabled ? (stepsOf(mStart) ?? OFF) : OFF));
+  const anyStep = (s: MeetingSteps) => s.wake || s.miner || s.focus;
+  let modeBusy = $state(false);
+  async function setStep(k: keyof MeetingSteps, on: boolean) {
+    const was = anyStep(steps);
+    const s = { ...steps, [k]: on };
+    localSteps = s;
+    modeBusy = true;
+    try {
+      if (!anyStep(s)) {
+        await Promise.all([mStart, mEnd].filter((a) => !!a).map((a) => api.put(`/automations/${a!.id}`, { enabled: false })));
+      } else {
+        await Promise.all(
+          (['start', 'end'] as const).map((edge) => {
+            const body = meetingAutomation(edge, s, LEAD);
+            const cur = edge === 'start' ? mStart : mEnd;
+            return cur ? api.put(`/automations/${cur.id}`, body) : api.post('/automations', body);
+          }),
+        );
+      }
+      haptic('success');
+      if (!was && anyStep(s)) toast.success('Your PC will get ready before video calls', { icon: 'automation' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      // the automations topic reflects the result; drop the optimistic copy once it has
+      setTimeout(() => (localSteps = null), 600);
+      modeBusy = false;
+    }
   }
 
   // ---------------------------------------------------------------- event sheet
@@ -209,34 +378,74 @@
     const m = meetingOf(e);
     const p = placeOf(e);
     return [
-      ...(m ? [{ label: m.call ? 'Call' : `Join ${m.provider}`, icon: m.call ? ('phone' as const) : ('camera' as const), run: () => joinOnPhone(m) }] : []),
-      ...(m && !m.call ? [{ label: 'Open on PC', icon: 'screen' as const, run: () => openOnPc(m.url) }] : []),
+      ...(m ? [{ label: m.call ? 'Call' : `Join ${m.provider}`, icon: m.call ? ('phone' as const) : ('video' as const), run: () => joinOnPhone(m) }] : []),
+      ...(m && !m.call ? [{ label: 'Join on PC', icon: 'screen' as const, run: () => openJoin(e) }] : []),
       ...(m ? [{ label: 'Copy link', icon: 'link' as const, run: () => copy(m.url, 'Link') }] : []),
       ...(p ? [{ label: 'Directions', icon: 'external' as const, run: () => directions(p) }] : []),
-      ...(!caps.known || caps.has('ai') ? [{ label: 'Prep with AI', icon: 'sparkle' as const, run: () => prep(e) }] : []),
+      ...(hasAi ? [{ label: 'Prep with AI', icon: 'sparkle' as const, run: () => prep(e) }] : []),
+      ...(editable(e) ? [{ label: 'Edit', icon: 'edit' as const, run: () => openNew({ kind: 'edit', event: e }) }] : []),
+      ...(editable(e) ? [{ label: 'Delete', icon: 'trash' as const, destructive: true, run: () => remove(e) }] : []),
     ];
-  }
-  function prep(e: CalendarEvent) {
-    sheetOpen = false;
-    pick({ label: `Prep: ${e.title}`, question: `Help me prepare for “${e.title}” (${range(e)}, ${dayTitle(dayStart(e.start_ms), now)}). What should I bring, review or decide beforehand, and when should I leave or join?` });
   }
   const dateLine = (e: CalendarEvent) => {
     const a = new Date(e.start_ms).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
     if (!e.all_day || e.end_ms - e.start_ms <= 86_400_000) return a;
     return `${a} – ${new Date(e.end_ms - 1).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}`;
   };
+
+  // ---------------------------------------------------------------- deep links: ?sheet=new[&q=…] | join | event, ?ai=prep|free|tomorrow, ?view=day|month
+  let linked = false;
+  $effect(() => {
+    if (linked || !d) return;
+    linked = true;
+    untrack(() => {
+      const s = params?.sheet;
+      if (s === 'new') openNew({ kind: 'nl', text: params?.q });
+      else if (s === 'join') {
+        const e = events.find((x) => isVideo(x) && x.end_ms > now);
+        if (e) openJoin(e);
+      } else if (s === 'event') {
+        const e = (params?.id && events.find((x) => x.id === params.id)) || nextEv;
+        if (e) openEvent(e);
+      } else if (s === 'edit') {
+        const e = events.find((x) => editable(x) && !x.all_day && x.end_ms > now);
+        if (e) openNew({ kind: 'edit', event: e });
+      } else if (s === 'hold' && slots[0]) hold(slots[0]);
+      const a = PROMPTS.find((p) => p.id === params?.ai);
+      if (a) pick(a);
+    });
+  });
 </script>
 
-{#snippet todayBtn()}
+{#snippet navActions()}
   {#if d && sel !== today}
-    <Button variant="plain" size="sm" onclick={() => choose(today)}>Today</Button>
+    <Button variant="plain" size="sm" onclick={() => jump(today)}>Today</Button>
   {/if}
+  {#if d && calendars.length}
+    <Button variant="plain" round icon="plus" label="New event" onclick={() => openNew()} />
+  {/if}
+{/snippet}
+
+{#snippet dayCell(day: number, cls: string)}
+  {@const ds = dots(day)}
+  <Pressable
+    class="dc {cls} {day === sel ? 'sel' : ''} {day === today ? 'today' : ''} {day < today ? 'past' : ''}"
+    feedback="scale"
+    haptic={false}
+    selected={day === sel}
+    role="tab"
+    onclick={() => choose(day)}
+    label="{new Date(day).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}{ds.length ? `, ${forDay(day).length} events` : ''}"
+  >
+    <span class="dn num">{new Date(day).getDate()}</span>
+    <span class="dd">{#each ds as c (c)}<i style="background:{c}"></i>{/each}</span>
+  </Pressable>
 {/snippet}
 
 <Page
   title="Calendar"
   subtitle={new Date(now).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}
-  actions={todayBtn}
+  actions={navActions}
   onrefresh={enabled ? refresh : undefined}
 >
   {#if !enabled}
@@ -271,8 +480,8 @@
           </p>
           {#if nextPlace || nextMeet}
             <p class="np">
-              {#if nextPlace}<Glyph name="location" size={13} stroke={2} /><span>{nextPlace}</span>
-              {:else if nextMeet}<Glyph name={nextMeet.call ? 'bell-ring' : 'video'} size={13} stroke={2} /><span>{nextMeet.call ? 'Phone call' : nextMeet.provider}</span>{/if}
+              {#if nextPlace}<Icon name="location" size={13} stroke={2} /><span>{nextPlace}</span>
+              {:else if nextMeet}<Icon name={nextMeet.call ? 'bell-ring' : 'video'} size={13} stroke={2} /><span>{nextMeet.call ? 'Phone call' : nextMeet.provider}</span>{/if}
             </p>
           {/if}
           {#if live}
@@ -281,9 +490,9 @@
           {#if nextMeet || nextPlace}
             <div class="nb">
               {#if nextMeet}
-                <Button icon={nextMeet.call ? 'phone' : undefined} onclick={() => joinOnPhone(nextMeet!)}>{#if nextMeet.call}Call{:else}<span class="bi"><Glyph name="video" size={20} />Join</span>{/if}</Button>
+                <Button icon={nextMeet.call ? 'phone' : 'video'} onclick={() => joinOnPhone(nextMeet!)}>{nextMeet.call ? 'Call' : 'Join'}</Button>
                 {#if !nextMeet.call}
-                  <Button variant="gray" icon="screen" loading={opening === nextMeet.url} onclick={() => openOnPc(nextMeet!.url)}>Join on PC</Button>
+                  <Button variant="gray" icon="screen" onclick={() => openJoin(nextEv!)}>Join on PC</Button>
                 {/if}
               {:else if nextPlace}
                 <Button variant="gray" icon="external" onclick={() => directions(nextPlace!)}>Directions</Button>
@@ -310,81 +519,102 @@
 
     <div class="chips"><AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pick} /></div>
     {#if aiQ}
-      <div class="ai"><AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} /></div>
+      <div class="ai">
+        <AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)}>
+          {#snippet footer()}
+            {#if aiQ?.id === 'free'}
+              <div class="slots">
+                {#each slots.slice(0, 5) as s (s.start)}
+                  <div class="slot">
+                    <span class="slot-t num">{s.label}</span>
+                    <span class="slot-d num">{dur(s.end - s.start)}</span>
+                    <Button size="sm" variant="tinted" icon="plus" onclick={() => hold(s)}>Hold</Button>
+                  </div>
+                {:else}
+                  <p class="slot-none">No free hour in your working hours this week.</p>
+                {/each}
+              </div>
+            {/if}
+          {/snippet}
+        </AiAnswer>
+        {#if aiQ.id === 'prep'}
+          <div class="docs"><PrepDocs meetings={prepMeetings} /></div>
+        {/if}
+      </div>
     {/if}
 
-    <!-- week strip -->
+    <!-- week strip / month grid -->
     <section class="wk surface" aria-label="Choose a day">
       <div class="wk-h">
-        <p class="month">{monthLabel}</p>
+        <Pressable class="month" haptic={false} onclick={() => setStrip(strip === 'week' ? 'month' : 'week')} label="{monthLabel}, {strip === 'week' ? 'show month' : 'show week'}">
+          <span>{monthLabel}</span>
+          <span class="chev" class:open={strip === 'month'}><Icon name="chevron-down" size={15} stroke={2.4} /></span>
+        </Pressable>
         <div class="seg"><Segmented size="sm" bind:value={view} label="View" options={[{ value: 'list', label: 'List' }, { value: 'day', label: 'Day' }]} /></div>
       </div>
       <div class="dow" aria-hidden="true">{#each dowLetters as l, i (i)}<span>{l}</span>{/each}</div>
-      <div class="pages" bind:this={strip} bind:clientWidth={stripW}>
-        {#each weeks as wk, w (w)}
-          <div class="pg" role="group" aria-label="Week of {new Date(wk[0]).toLocaleDateString([], { month: 'long', day: 'numeric' })}">
-            {#each wk as day (day)}
-              {@const ds = dots(day)}
-              <Pressable
-                class="dc {day === sel ? 'sel' : ''} {day === today ? 'today' : ''} {day < today ? 'past' : ''}"
-                feedback="scale"
-                haptic={false}
-                selected={day === sel}
-                role="tab"
-                onclick={() => choose(day)}
-                label="{new Date(day).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}{ds.length ? `, ${forDay(day).length} events` : ''}"
-              >
-                <span class="dn num">{new Date(day).getDate()}</span>
-                <span class="dd">{#each ds as c (c)}<i style="background:{c}"></i>{/each}</span>
-              </Pressable>
+      {#if strip === 'week'}
+        <div class="vp" bind:this={weekVp} use:pager={{ onpage: pageWeek, onpinch: pinch }}>
+          <div class="track">
+            {#each weeks as wk, w (wk[0])}
+              <div class="pg" role="group" aria-label="Week of {new Date(wk[0]).toLocaleDateString([], { month: 'long', day: 'numeric' })}" aria-hidden={w !== 1} inert={w !== 1}>
+                {#each wk as day (day)}{@render dayCell(day, '')}{/each}
+              </div>
             {/each}
           </div>
-        {/each}
-      </div>
+        </div>
+      {:else}
+        <MonthGrid month={monthOf(sel)} {sel} {today} {forDay} onpick={choose} onpage={pageMonth} onpinch={pinch} bind:viewport={monthVp} />
+      {/if}
     </section>
 
     {#if view === 'list'}
       <!-- agenda -->
       <div class="agenda">
-      {#each agenda as g (g.day)}
-        <ListGroup header={dayTitle(g.day, now)}>
-          {#if !g.evs.length}
-            <div class="none">No events</div>
-          {/if}
-          {#each g.evs as e (e.id)}
-            {@const m = meetingOf(e)}
-            {@const p = placeOf(e)}
-            {@const done = e.end_ms <= now}
-            {@const isNow = !e.all_day && e.start_ms <= now && !done}
-            <ContextMenu items={menu(e)} title={e.title}>
-              <Pressable class="ev {done ? 'done' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}">
-                <span class="et num">
-                  {#if e.all_day}
-                    <b>All day</b>
-                  {:else}
-                    <b>{t12(Math.max(e.start_ms, g.day))}</b><small>{t12(Math.min(e.end_ms, addDays(g.day, 1)))}</small>
-                  {/if}
-                </span>
-                <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
-                <span class="em">
-                  <span class="etl">{e.title}</span>
-                  {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
-                    <span class="es">
-                      {#if isNow}<span class="nowtag">Now</span>{/if}
-                      {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
-                    </span>
-                  {/if}
-                </span>
-                {#if m && !done}
-                  <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(ev) => (ev.stopPropagation(), joinOnPhone(m))}>
-                    {#if m.call}<Icon name="phone" size={18} />{:else}<Glyph name="video" size={19} />{/if}
-                  </Pressable>
+        {#each agenda as g (g.day)}
+          <ListGroup header={dayTitle(g.day, now)}>
+            {#if !g.evs.length}
+              <div class="none">
+                <span>No events</span>
+                {#if calendars.length && g.day >= today}
+                  <Button variant="plain" size="sm" icon="plus" onclick={() => openNew()}>Add</Button>
                 {/if}
-              </Pressable>
-            </ContextMenu>
-          {/each}
-        </ListGroup>
-      {/each}
+              </div>
+            {/if}
+            {#each g.evs as e (e.id)}
+              {@const m = meetingOf(e)}
+              {@const p = placeOf(e)}
+              {@const done = e.end_ms <= now}
+              {@const isNow = !e.all_day && e.start_ms <= now && !done}
+              <ContextMenu items={menu(e)} title={e.title}>
+                <Pressable class="ev {done ? 'done' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}">
+                  <span class="et num">
+                    {#if e.all_day}
+                      <b>All day</b>
+                    {:else}
+                      <b>{t12(Math.max(e.start_ms, g.day))}</b><small>{t12(Math.min(e.end_ms, addDays(g.day, 1)))}</small>
+                    {/if}
+                  </span>
+                  <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
+                  <span class="em">
+                    <span class="etl">{e.title}</span>
+                    {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
+                      <span class="es">
+                        {#if isNow}<span class="nowtag">Now</span>{/if}
+                        {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
+                      </span>
+                    {/if}
+                  </span>
+                  {#if m && !done}
+                    <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(x) => (x.stopPropagation(), joinOnPhone(m))}>
+                      <Icon name={m.call ? 'phone' : 'video'} size={18} />
+                    </Pressable>
+                  {/if}
+                </Pressable>
+              </ContextMenu>
+            {/each}
+          </ListGroup>
+        {/each}
       </div>
     {:else}
       <!-- day grid -->
@@ -429,14 +659,36 @@
       </section>
     {/if}
 
+    <!-- meeting mode -->
+    {#if hasAutos}
+      <ListGroup
+        header="Before video calls"
+        footer={anyStep(steps) ? `Runs ${LEAD} min before each video call on your calendar and switches back when it ends.` : `Get your PC ready ${LEAD} min before each video call, then switch back when it ends.`}
+      >
+        <ListRow title="Wake the screen" subtitle="Keeps the PC awake through the call" icon="screen" iconTint="accent">
+          {#snippet accessory()}<Switch checked={steps.wake} disabled={modeBusy} label="Wake the screen before video calls" onchange={(v) => setStep('wake', v)} />{/snippet}
+        </ListRow>
+        {#if hasMiner}
+          <ListRow title="Pause mining" subtitle="Frees the GPU for video" icon="pickaxe" iconTint="warn">
+            {#snippet accessory()}<Switch checked={steps.miner} disabled={modeBusy} label="Pause mining during video calls" onchange={(v) => setStep('miner', v)} />{/snippet}
+          </ListRow>
+        {/if}
+        <ListRow title="Turn on Focus" subtitle="Silences notifications on the PC" icon="moon" iconTint="cool">
+          {#snippet accessory()}<Switch checked={steps.focus} disabled={modeBusy} label="Turn on Focus during video calls" onchange={(v) => setStep('focus', v)} />{/snippet}
+        </ListRow>
+      </ListGroup>
+    {/if}
+
     <!-- sources -->
     <ListGroup header="Calendars" footer="Synced from your PC · updated {ago(d.updated_ms, now)}">
       {#each d.sources as s (s.name)}
+        {@const color = (s as typeof s & { color?: string }).color}
         <ListRow
           title={s.name}
           subtitle={s.ok ? `${s.count} event${s.count === 1 ? '' : 's'} · ${s.kind === 'ics' ? 'iCal link' : 'Zebar'}` : (s.error ?? 'Couldn’t sync')}
           icon={s.ok ? 'calendar' : 'warning'}
           iconTint={s.ok ? 'bad' : 'warn'}
+          iconColor={s.ok ? color : undefined}
         />
       {/each}
     </ListGroup>
@@ -444,13 +696,18 @@
 </Page>
 
 <Sheet bind:open={sheetOpen} title={ev?.title ?? ''} subtitle={ev?.calendar}>
+  {#snippet trailing()}
+    {#if ev && editable(ev)}
+      <Button variant="plain" size="sm" onclick={() => ev && openNew({ kind: 'edit', event: ev })}>Edit</Button>
+    {/if}
+  {/snippet}
   {#if ev}
     {@const e = ev}
     <div class="sh" style="--ev:{e.color ?? 'var(--accent)'}">
       <p class="sh-d">{dateLine(e)}</p>
       <p class="sh-t num">{range(e)}<span class="sep">·</span>{length(e)}</p>
       {#if e.end_ms > now}
-        <p class="sh-c">{e.start_ms <= now ? `Happening now · ends ${until(e.end_ms, now).replace(/^in /, 'in ')}` : e.all_day ? `Starts ${dayStart(e.start_ms) === addDays(dayStart(now), 1) ? 'tomorrow' : new Date(e.start_ms).toLocaleDateString([], { weekday: 'long' })}` : `Starts ${until(e.start_ms, now)}`}</p>
+        <p class="sh-c">{e.start_ms <= now ? `Happening now · ends ${until(e.end_ms, now)}` : e.all_day ? `Starts ${dayStart(e.start_ms) === addDays(dayStart(now), 1) ? 'tomorrow' : new Date(e.start_ms).toLocaleDateString([], { weekday: 'long' })}` : `Starts ${until(e.start_ms, now)}`}</p>
       {:else}
         <p class="sh-c past">Ended</p>
       {/if}
@@ -461,30 +718,33 @@
       </ListRow>
       {#if evPlace}
         <ListRow title={evPlace} subtitle="Tap to copy" onclick={() => copy(evPlace!, 'Address')}>
-          {#snippet leading()}<span class="lg"><Glyph name="location" size={18} stroke={1.9} /></span>{/snippet}
+          {#snippet leading()}<span class="lg"><Icon name="location" size={18} stroke={1.9} /></span>{/snippet}
           {#snippet accessory()}<Button variant="tinted" size="sm" icon="external" onclick={(x) => (x.stopPropagation(), directions(evPlace!))}>Maps</Button>{/snippet}
         </ListRow>
       {/if}
       {#if evMeet}
         <ListRow title={evMeet.call ? 'Phone call' : evMeet.provider} subtitle={evMeet.url.replace(/^(https?:\/\/|tel:)/, '')} onclick={() => copy(evMeet!.url, 'Link')}>
-          {#snippet leading()}<span class="lg"><Glyph name={evMeet!.call ? 'bell-ring' : 'video'} size={18} stroke={1.9} /></span>{/snippet}
+          {#snippet leading()}<span class="lg"><Icon name={evMeet!.call ? 'bell-ring' : 'video'} size={18} stroke={1.9} /></span>{/snippet}
           {#snippet accessory()}<span class="cp"><Icon name="copy" size={16} stroke={2} /></span>{/snippet}
         </ListRow>
       {/if}
     </ListGroup>
     <div class="sh-btns">
       {#if evMeet && e.end_ms > now}
-        <Button full size="lg" icon={evMeet.call ? 'phone' : undefined} onclick={() => joinOnPhone(evMeet!)}>{#if evMeet.call}Call{:else}<span class="bi"><Glyph name="video" size={22} />Join {evMeet.provider}</span>{/if}</Button>
+        <Button full size="lg" icon={evMeet.call ? 'phone' : 'video'} onclick={() => joinOnPhone(evMeet!)}>{evMeet.call ? 'Call' : `Join ${evMeet.provider}`}</Button>
         {#if !evMeet.call}
-          <Button full variant="gray" icon="screen" loading={opening === evMeet.url} onclick={() => openOnPc(evMeet!.url)}>Join on PC</Button>
+          <Button full variant="gray" icon="screen" onclick={() => openJoin(e)}>Join on PC</Button>
         {/if}
       {/if}
-      {#if !caps.known || caps.has('ai')}
+      {#if hasAi}
         <Button full variant="tinted" icon="sparkle" onclick={() => prep(e)}>Prep with AI</Button>
       {/if}
     </div>
   {/if}
 </Sheet>
+
+<NewEventSheet bind:open={newOpen} {seed} {calendars} {events} onsaved={saved} ondelete={remove} />
+<JoinSheet bind:open={joinOpen} event={joinEv} />
 
 <style>
   .sk-row {
@@ -633,6 +893,42 @@
   .ai {
     margin-bottom: var(--sp-5);
   }
+  .slots {
+    margin-top: 12px;
+    border-top: 0.5px solid var(--separator);
+  }
+  .slot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .slot:last-child {
+    border-bottom: 0;
+  }
+  .slot-t {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .slot-d {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    white-space: nowrap;
+  }
+  .slot-none {
+    padding-top: 12px;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .docs {
+    margin-top: var(--sp-5);
+  }
 
   /* ------------------------------------------------ week strip */
   .wk {
@@ -647,9 +943,22 @@
     gap: 12px;
     padding: 0 var(--card-pad) 8px;
   }
-  .month {
+  .wk-h :global(.month) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
     font-size: var(--fs-headline);
     font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .chev {
+    display: grid;
+    color: var(--accent);
+    transition: transform var(--dur-ui) var(--ease-out);
+  }
+  .chev.open {
+    transform: rotate(180deg);
   }
   .seg {
     width: 132px;
@@ -667,19 +976,17 @@
     color: var(--label-3);
     text-transform: uppercase;
   }
-  .pages {
-    display: flex;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: none;
-    overscroll-behavior-x: contain;
+  .vp {
+    overflow: hidden;
+    touch-action: pan-y;
   }
-  .pages::-webkit-scrollbar {
-    display: none;
+  .track {
+    display: flex;
+    transform: translate3d(-100%, 0, 0);
+    will-change: transform;
   }
   .pg {
     flex: 0 0 100%;
-    scroll-snap-align: start;
   }
   .pg :global(.dc) {
     display: flex !important;
@@ -731,7 +1038,11 @@
 
   /* ------------------------------------------------ agenda */
   .none {
-    padding: 14px var(--card-pad);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 48px;
+    padding: 4px 8px 4px var(--card-pad);
     color: var(--label-3);
     font-size: var(--fs-subhead);
   }
@@ -778,11 +1089,6 @@
     font-size: var(--fs-caption1);
     color: var(--label-3);
     white-space: nowrap;
-  }
-  .bi {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
   }
   .agenda :global(.jn) {
     flex: 0 0 auto;

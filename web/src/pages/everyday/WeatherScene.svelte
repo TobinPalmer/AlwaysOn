@@ -1,5 +1,7 @@
 <!-- Animated sky behind the Weather hero: gradient + sun/moon/stars + drifting clouds + rain/snow/lightning/fog.
-     Pure CSS/SVG (transform/opacity animations only), honours Reduce Motion. Raw colours are scene art. -->
+     Pure CSS/SVG (transform/opacity animations only), honours Reduce Motion. Raw colours are scene art.
+     Sun/moon/clouds stay in the outer thirds (the centre column belongs to the hero text, which also gets a
+     soft radial scrim), and every loop pauses while the hero is offscreen or the app is hidden. -->
 <script lang="ts">
   import { skyGradient, skyOf, type Sky } from './wx';
 
@@ -8,6 +10,22 @@
     day: boolean;
   }
   let { code, day }: Props = $props();
+
+  let el = $state<HTMLDivElement>();
+  let onscreen = $state(true);
+  let hidden = $state(false);
+  $effect(() => {
+    if (!el) return;
+    const io = typeof IntersectionObserver === 'function' ? new IntersectionObserver(([e]) => (onscreen = e.isIntersecting)) : null;
+    io?.observe(el);
+    const vis = () => (hidden = document.hidden);
+    vis();
+    document.addEventListener('visibilitychange', vis);
+    return () => {
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', vis);
+    };
+  });
 
   const sky: Sky = $derived(skyOf(code));
   const grad = $derived(skyGradient(sky, day));
@@ -30,27 +48,28 @@
   const clouds: Cloud[] = $derived.by(() => {
     switch (sky) {
       case 'mostly-clear':
-        return [{ x: 8, y: 40, w: 150, o: 0.75, t: 70, d: -20 }];
+        return [{ x: 68, y: 58, w: 128, o: 0.7, t: 70, d: -20 }];
       case 'partly':
         return [
-          { x: 44, y: 22, w: 210, o: 0.92, t: 60, d: -12 },
-          { x: -6, y: 48, w: 170, o: 0.7, t: 80, d: -40 },
+          { x: 63, y: 25, w: 150, o: 0.92, t: 60, d: -12 },
+          { x: -20, y: 60, w: 158, o: 0.62, t: 80, d: -40 },
         ];
       case 'clear':
         return [];
       default:
+        // overcast / wet skies: a cloud deck hugging the top corners and the lower edges
         return [
-          { x: -10, y: 4, w: 260, o: 0.55, t: 90, d: -10 },
-          { x: 40, y: 14, w: 280, o: 0.7, t: 70, d: -30 },
-          { x: 0, y: 34, w: 230, o: 0.85, t: 60, d: -50 },
-          { x: 58, y: 44, w: 200, o: 0.75, t: 75, d: -5 },
+          { x: -24, y: -12, w: 230, o: 0.5, t: 90, d: -10 },
+          { x: 60, y: -16, w: 250, o: 0.6, t: 70, d: -30 },
+          { x: -22, y: 62, w: 190, o: 0.55, t: 60, d: -50 },
+          { x: 72, y: 56, w: 170, o: 0.5, t: 75, d: -5 },
         ];
     }
   });
   const CLOUD = 'M27 75a27 27 0 0 1-3-53.9A42 42 0 0 1 104 12a32 32 0 1 1 6 63z';
 </script>
 
-<div class="scene" class:night={!day} class:heavy class:storm={sky === 'storm'} style="--top:{grad[0]};--bot:{grad[1]}" aria-hidden="true">
+<div bind:this={el} class="scene" class:paused={!onscreen || hidden} class:night={!day} class:heavy class:storm={sky === 'storm'} style="--top:{grad[0]};--bot:{grad[1]}" aria-hidden="true">
   {#if stars}
     {#each STARS as s, i (i)}
       <span class="star" style="left:{s.x}%;top:{s.y}%;width:{s.s}px;height:{s.s}px;animation-duration:{s.t}s;animation-delay:-{s.d}s"></span>
@@ -96,6 +115,7 @@
   {#if sky === 'storm'}
     <span class="flash"></span>
   {/if}
+  <span class="scrim"></span>
   <span class="shade"></span>
 </div>
 
@@ -107,6 +127,19 @@
     background: linear-gradient(180deg, var(--top), var(--bot));
     contain: strict;
     pointer-events: none;
+  }
+  .paused,
+  .paused * {
+    animation-play-state: paused !important;
+  }
+  /* soft radial scrim behind the centred hero text */
+  .scrim {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 44% 50% at 50% 42%, rgba(8, 18, 38, 0.2), rgba(8, 18, 38, 0.08) 55%, transparent 78%);
+  }
+  .night .scrim {
+    background: radial-gradient(ellipse 44% 50% at 50% 42%, rgba(4, 8, 18, 0.32), transparent 76%);
   }
   /* bottom shade keeps white text legible over light skies */
   .shade {
@@ -129,14 +162,14 @@
 
   .sun {
     position: absolute;
-    top: 14%;
-    right: 12%;
-    width: 84px;
-    height: 84px;
+    top: 9%;
+    right: 6%;
+    width: 68px;
+    height: 68px;
   }
   .sun.low {
-    top: 10%;
-    right: 26%;
+    top: 8%;
+    right: 9%;
   }
   .sun .disc {
     position: absolute;
@@ -147,7 +180,7 @@
   }
   .halo {
     position: absolute;
-    inset: -90px;
+    inset: -70px;
     border-radius: 50%;
     background: radial-gradient(circle, rgba(255, 236, 170, 0.45) 0%, rgba(255, 236, 170, 0.12) 40%, transparent 68%);
     animation: breathe 7s ease-in-out infinite alternate;
@@ -159,20 +192,20 @@
 
   .moon {
     position: absolute;
-    top: 13%;
-    right: 16%;
-    width: 58px;
-    height: 58px;
+    top: 10%;
+    right: 9%;
+    width: 46px;
+    height: 46px;
   }
   .moon .halo {
-    inset: -70px;
+    inset: -54px;
     background: radial-gradient(circle, rgba(220, 230, 255, 0.22) 0%, transparent 62%);
   }
   .crescent {
     position: absolute;
     inset: 0;
     border-radius: 50%;
-    box-shadow: inset -14px 8px 0 0 #f4eed7;
+    box-shadow: inset -11px 6px 0 0 #f4eed7;
     transform: rotate(-18deg);
     filter: drop-shadow(0 0 12px rgba(244, 238, 215, 0.45));
   }
@@ -194,8 +227,8 @@
     fill: rgba(170, 182, 206, calc(var(--o) * 0.38));
   }
   @keyframes drift {
-    from { transform: translateX(-28px); }
-    to { transform: translateX(34px); }
+    from { transform: translateX(-16px); }
+    to { transform: translateX(18px); }
   }
 
   .fog {

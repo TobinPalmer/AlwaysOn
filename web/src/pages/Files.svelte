@@ -6,15 +6,17 @@
 
 <script lang="ts">
   import type { PageProps } from '$lib/router/routes';
-  import type { FileEntry, FileList, DeleteResult, UploadResult } from '$lib/types/system';
+  import type { FileEntry, FileList, FileRoot, FileSearchResult, UploadResult } from '$lib/types/system';
   import type { IconName } from '$lib/ui/icons';
-  import { tick } from 'svelte';
-  import { api, ApiError, authedUrl } from '$lib/core/api';
+  import type { AskContext } from '$lib/core/ai';
+  import { tick, untrack } from 'svelte';
+  import { api, ApiError } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte';
   import { nav } from '$lib/router/router.svelte';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import { bytes } from '$lib/core/format';
+  import { md } from '$lib/core/md';
   import Page from '$lib/ui/Page.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
@@ -24,15 +26,24 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
+  import Card from '$lib/ui/Card.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
   import SearchField from '$lib/ui/SearchField.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import FileIcon from './everyday/FileIcon.svelte';
-  import FileThumb, { thumbUrl } from './everyday/FileThumb.svelte';
+  import FileThumb from './everyday/FileThumb.svelte';
   import AiAnswer from './everyday/AiAnswer.svelte';
-  import { filePrefs, saveFilePrefs } from './everyday/prefs.svelte';
+  import QuickLook from './everyday/files/QuickLook.svelte';
+  import FolderPicker from './everyday/files/FolderPicker.svelte';
+  import ShareLinkSheet from './everyday/files/ShareLinkSheet.svelte';
+  import CleanupSheet from './everyday/files/CleanupSheet.svelte';
+  import StorageSheet from './everyday/files/StorageSheet.svelte';
+  import SwipeRow, { type SwipeAction } from './everyday/files/SwipeRow.svelte';
+  import { BLOB_MAX, copyText, openOnPc, saveLabel, saveToPhone, shareFiles, transfer, trash } from './everyday/files/ops';
+  import { filePrefs, isFav, moveFav, saveFilePrefs, toggleFav, type FileFav } from './everyday/prefs.svelte';
   import {
-    KIND_LABEL, SORT_DESC_DEFAULT, SORT_LABEL, badName, baseName, crumbs, kindOf, parentPath, sortEntries, textual, thumbable, when,
+    CLEANUP_DAYS, KIND_LABEL, SORT_DESC_DEFAULT, SORT_LABEL, badName, baseName, cleanupCandidates, crumbs, kindOf, parentPath, posterable,
+    sortEntries, textual, thumbable, when,
     type SortKey,
   } from './everyday/files';
 
@@ -92,7 +103,10 @@
     void mode;
     void path;
     void filePrefs.hidden;
-    query = '';
+    untrack(() => {
+      query = '';
+      exitSelect();
+    });
     void load();
   });
 
@@ -102,39 +116,199 @@
   };
   const quick = $derived((roots?.quick ?? []).filter((r) => r.path));
   const downloadsDir = $derived(roots?.quick.find((r) => r.id === 'downloads')?.path ?? roots?.home ?? null);
-  const protectedPaths = $derived(new Set([...(roots?.quick ?? []), ...(roots?.drives ?? []), ...(roots?.other ?? [])].map((r) => (r.path ?? '').replace(/[\\/]+$/, '').toLowerCase())));
-  const isProtected = (p: string) => protectedPaths.has(p.replace(/[\\/]+$/, '').toLowerCase());
+  const trimLower = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+  const protectedPaths = $derived(new Set([...(roots?.quick ?? []), ...(roots?.drives ?? []), ...(roots?.other ?? [])].map((r) => trimLower(r.path ?? ''))));
+  const isProtected = (p: string) => protectedPaths.has(trimLower(p));
+  const here = $derived(listing?.path ?? path);
+  const inDownloads = $derived(mode === 'folder' && !!downloadsDir && trimLower(here) === trimLower(downloadsDir));
 
-  const trail = $derived(mode === 'folder' ? crumbs(listing?.path ?? path, roots) : []);
+  const trail = $derived(mode === 'folder' ? crumbs(here, roots) : []);
   const title = $derived(mode === 'root' ? 'Files' : mode === 'recent' ? 'Recent' : (trail.at(-1)?.name ?? baseName(path)));
 
+  const sortKey = $derived<SortKey>(mode === 'recent' ? filePrefs.rsort : filePrefs.sort);
+  const sortDesc = $derived(mode === 'recent' ? filePrefs.rdesc : filePrefs.desc);
+
   let query = $state('');
+  const q = $derived(query.trim());
   const source = $derived(mode === 'folder' ? (listing?.entries ?? null) : mode === 'recent' ? recent : null);
   const shown = $derived.by(() => {
     if (!source) return null;
-    const q = query.trim().toLowerCase();
-    const list = q ? source.filter((e) => e.name.toLowerCase().includes(q)) : source;
-    return mode === 'recent' && filePrefs.sort === 'name' && !filePrefs.desc ? list : sortEntries(list, filePrefs.sort, filePrefs.desc, mode === 'folder');
+    const ql = q.toLowerCase();
+    const list = ql ? source.filter((e) => e.name.toLowerCase().includes(ql)) : source;
+    return sortEntries(list, sortKey, sortDesc, mode === 'folder');
   });
   const counts = $derived.by(() => {
     const l = source ?? [];
     const dirs = l.filter((e) => e.kind === 'dir').length;
     return { dirs, files: l.length - dirs, size: l.reduce((n, e) => n + (e.kind === 'dir' ? 0 : (e.size ?? 0)), 0) };
   });
+  const cleanup = $derived(inDownloads && listing ? cleanupCandidates(listing.entries) : []);
+  const cleanupSize = $derived(cleanup.reduce((n, e) => n + (e.size ?? 0), 0));
+
+  // ---------------------------------------------------------------- search (server-side, recursive)
+  const scope = $derived<'folder' | 'pc'>(mode === 'root' ? 'pc' : filePrefs.scope);
+  const remote = $derived(mode !== 'recent' && q.length >= 2);
+  let found = $state<FileSearchResult | null>(null);
+  let searching = $state(false);
+  let searchErr = $state<string | null>(null);
+  let sseq = 0;
+  $effect(() => {
+    const term = q;
+    const base = scope === 'pc' ? (roots?.home ?? null) : here;
+    const hidden = filePrefs.hidden;
+    if (!remote || !base) {
+      sseq++;
+      found = null;
+      searching = false;
+      searchErr = null;
+      return;
+    }
+    const my = ++sseq;
+    searching = true;
+    const ctl = new AbortController();
+    const t = setTimeout(async () => {
+      try {
+        const r = await api.get<FileSearchResult>('/files/search', { query: { path: base, q: term, hidden: hidden || undefined, limit: 100 }, signal: ctl.signal });
+        if (my !== sseq) return;
+        found = r;
+        searchErr = null;
+      } catch (e) {
+        if (my !== sseq || ctl.signal.aborted) return;
+        found = null;
+        searchErr = e instanceof Error ? e.message : 'Search failed';
+      } finally {
+        if (my === sseq) searching = false;
+      }
+    }, 300);
+    return () => {
+      clearTimeout(t);
+      ctl.abort();
+    };
+  });
+  function setScope(s: 'folder' | 'pc') {
+    haptic('select');
+    filePrefs.scope = s;
+    saveFilePrefs();
+  }
+  /** rows to show: server results once they arrive (unsorted, best match first), else the local filter */
+  const rows = $derived<FileEntry[] | null>(remote && found && found.query === q ? found.results : shown);
+  const fromServer = $derived(remote && !!found && found.query === q);
+
+  // AI search by what's inside (proposed /files/semantic)
+  interface SemHit {
+    entry: FileEntry;
+    snippet: string;
+    score: number;
+  }
+  interface SemResult {
+    query: string;
+    answer: string;
+    results: SemHit[];
+    indexed: number;
+    elapsed_ms: number;
+  }
+  let sem = $state<SemResult | null>(null);
+  let semBusy = $state(false);
+  let semErr = $state<string | null>(null);
+  let semSeq = 0;
+  $effect(() => {
+    if ((sem && sem.query !== q) || !q) untrack(() => ((sem = null), (semErr = null), (semBusy = false), semSeq++));
+  });
+  async function askSemantic() {
+    if (q.length < 3 || semBusy) return;
+    haptic('light');
+    const my = ++semSeq;
+    semBusy = true;
+    semErr = null;
+    const term = q;
+    try {
+      const r = await api.get<SemResult>('/files/semantic', { query: { q: term, limit: 6 }, timeoutMs: 30_000 });
+      if (my !== semSeq) return;
+      sem = { ...r, query: term };
+    } catch (e) {
+      if (my !== semSeq) return;
+      semErr = e instanceof ApiError && e.status === 404 ? 'AI search isn’t available on this PC yet.' : e instanceof Error ? e.message : 'AI search failed';
+    } finally {
+      if (my === semSeq) semBusy = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- selection
+  let selecting = $state(false);
+  let picked = $state<Record<string, FileEntry>>({});
+  const pickedList = $derived(Object.values(picked));
+  const pickedSize = $derived(pickedList.reduce((n, e) => n + (e.kind === 'dir' ? 0 : (e.size ?? 0)), 0));
+  const pickedLocked = $derived(pickedList.some((e) => isProtected(e.path)));
+  const pickedHasDir = $derived(pickedList.some((e) => e.kind === 'dir'));
+  function startSelect(first?: FileEntry) {
+    haptic('select');
+    selecting = true;
+    picked = first ? { [first.path]: first } : {};
+  }
+  function exitSelect() {
+    selecting = false;
+    picked = {};
+  }
+  function togglePick(e: FileEntry) {
+    haptic('tick');
+    if (picked[e.path]) delete picked[e.path];
+    else picked[e.path] = e;
+  }
+  const allPicked = $derived(!!rows?.length && rows.every((e) => picked[e.path]));
+  function pickAll() {
+    haptic('select');
+    picked = allPicked ? {} : Object.fromEntries((rows ?? []).map((e) => [e.path, e]));
+  }
   const subtitle = $derived.by(() => {
+    if (selecting) return pickedList.length ? `${pickedList.length} selected${pickedSize ? ` · ${bytes(pickedSize)}` : ''}` : 'Select items';
     if (mode === 'root' || !source) return undefined;
     const n = source.length;
     return n === 0 ? 'Empty' : `${n} ${n === 1 ? 'item' : 'items'}`;
   });
+
+  // summarize the selection
+  let sumOpen = $state(false);
+  let sumNonce = $state(0);
+  let sumCtx = $state<AskContext>({ topic: 'files.selection' });
+  let sumN = $state(0);
+  async function summarizeSel(list = pickedList) {
+    if (!list.length) return;
+    haptic('light');
+    sumN = list.length;
+    sumNonce = 0;
+    sumOpen = true;
+    const readable = list.filter((e) => e.kind !== 'dir' && textual(e)).slice(0, 3);
+    const texts = await Promise.all(
+      readable.map((e) =>
+        api
+          .get<Response>('/files/download', { query: { path: e.path }, raw: true, headers: { Range: 'bytes=0-4095' } })
+          .then((r) => r.text())
+          .then((t) => t.slice(0, 4096))
+          .catch(() => ''),
+      ),
+    );
+    const text = new Map(readable.map((e, i) => [e.path, texts[i]]));
+    sumCtx = {
+      topic: 'files.selection',
+      title: `${list.length} ${list.length === 1 ? 'item' : 'items'}`,
+      data: { files: list.slice(0, 40).map((e) => ({ name: e.name, size: e.size, kind: e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)], text: text.get(e.path) || undefined })) },
+    };
+    sumNonce = Date.now();
+  }
 
   // ---------------------------------------------------------------- navigation
   function openFolder(p: string) {
     haptic('tick');
     nav.push('files', { path: p });
   }
-  function openEntry(e: FileEntry) {
+  function tapEntry(e: FileEntry) {
+    if (selecting) return togglePick(e);
     if (e.kind === 'dir') openFolder(e.path);
-    else openDetail(e);
+    else openLook(e);
+  }
+  function showInFolder(e: FileEntry) {
+    const p = parentPath(e.path);
+    if (p) openFolder(p);
   }
   let crumbEl = $state<HTMLElement>();
   $effect(() => {
@@ -145,17 +319,20 @@
   // ---------------------------------------------------------------- sort / view menu
   let viewMenu = $state<ContextMenu>();
   function setSort(k: SortKey) {
-    if (filePrefs.sort === k) filePrefs.desc = !filePrefs.desc;
-    else {
-      filePrefs.sort = k;
-      filePrefs.desc = SORT_DESC_DEFAULT[k];
-    }
+    haptic('select');
+    if (mode === 'recent') {
+      if (filePrefs.rsort === k) filePrefs.rdesc = !filePrefs.rdesc;
+      else ((filePrefs.rsort = k), (filePrefs.rdesc = SORT_DESC_DEFAULT[k]));
+    } else if (filePrefs.sort === k) filePrefs.desc = !filePrefs.desc;
+    else ((filePrefs.sort = k), (filePrefs.desc = SORT_DESC_DEFAULT[k]));
     saveFilePrefs();
   }
+  const dirWord = (k: SortKey, desc: boolean) => (k === 'name' || k === 'kind' ? (desc ? 'Z–A' : 'A–Z') : k === 'date' ? (desc ? 'Newest' : 'Oldest') : desc ? 'Largest' : 'Smallest');
   const viewItems = $derived<MenuItem[]>([
+    ...(source?.length ? [{ label: 'Select', icon: 'check-circle' as IconName, run: () => startSelect() }] : []),
     ...(['name', 'date', 'size', 'kind'] as SortKey[]).map((k) => ({
-      label: filePrefs.sort === k ? `${SORT_LABEL[k]} · ${k === 'name' || k === 'kind' ? (filePrefs.desc ? 'Z–A' : 'A–Z') : k === 'date' ? (filePrefs.desc ? 'Newest' : 'Oldest') : filePrefs.desc ? 'Largest' : 'Smallest'}` : SORT_LABEL[k],
-      icon: filePrefs.sort === k ? ((filePrefs.desc ? 'arrow-down' : 'arrow-up') as IconName) : undefined,
+      label: sortKey === k ? `${SORT_LABEL[k]} · ${dirWord(k, sortDesc)}` : SORT_LABEL[k],
+      icon: sortKey === k ? ((sortDesc ? 'arrow-down' : 'arrow-up') as IconName) : undefined,
       run: () => setSort(k),
     })),
     {
@@ -167,6 +344,7 @@
       ? [
           { label: filePrefs.hidden ? 'Hide Hidden Files' : 'Show Hidden Files', icon: (filePrefs.hidden ? 'eye-off' : 'eye') as IconName, run: () => ((filePrefs.hidden = !filePrefs.hidden), saveFilePrefs()) },
           { label: 'New Folder', icon: 'plus' as IconName, run: () => startMkdir() },
+          { label: isFav(here) ? 'Remove from Favorites' : 'Add to Favorites', icon: 'star' as IconName, run: () => favToggle({ path: here, name: title, kind: 'dir' }) },
         ]
       : []),
   ]);
@@ -212,151 +390,143 @@
     }
   }
 
-  // ---------------------------------------------------------------- file actions
-  const BLOB_MAX = 64 * 1024 * 1024;
-  async function fetchBlob(e: FileEntry): Promise<Blob> {
-    const r = await api.get<Response>('/files/download', { query: { path: e.path }, raw: true, timeoutMs: 120_000 });
-    return r.blob();
+  // ---------------------------------------------------------------- favorites
+  function favToggle(e: { path: string; name: string; kind: string }) {
+    const on = toggleFav(e);
+    haptic(on ? 'success' : 'light');
+    toast.show(on ? `Added “${e.name}” to Favorites` : `Removed “${e.name}” from Favorites`, { icon: 'star' });
   }
-  function save(href: string, name: string) {
-    const a = document.createElement('a');
-    a.href = href;
-    a.download = name;
-    a.rel = 'noopener';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-  let busy = $state<Record<string, boolean>>({});
-  async function download(e: FileEntry) {
-    if ((e.size ?? 0) > BLOB_MAX) {
-      save(authedUrl('/files/download', { path: e.path }), e.name);
-      toast.show(`Downloading ${e.name}…`, { icon: 'download' });
-      return;
-    }
-    busy['dl' + e.path] = true;
+  const favExt = (name: string) => (name.includes('.') ? (name.split('.').pop() ?? '').toLowerCase() : null);
+  const favKind = (f: FileFav) => kindOf({ kind: 'file', name: f.name, ext: favExt(f.name), mime: null });
+  async function openFav(f: FileFav) {
+    if (f.dir) return openFolder(f.path);
+    haptic('tick');
     try {
-      const u = URL.createObjectURL(await fetchBlob(e));
-      save(u, e.name);
-      setTimeout(() => URL.revokeObjectURL(u), 60_000);
-      haptic('success');
+      openLook(await api.get<FileEntry>('/files/stat', { query: { path: f.path } }));
     } catch (x) {
-      toast.error(x);
-    } finally {
-      busy['dl' + e.path] = false;
+      if (x instanceof ApiError && x.status === 404) toast.warning(`“${f.name}” was moved or deleted`, { detail: 'Remove it from Favorites, or find it with Search.' });
+      else toast.error(x);
     }
-  }
-  async function share(e: FileEntry) {
-    busy['sh' + e.path] = true;
-    try {
-      const blob = await fetchBlob(e);
-      const file = new File([blob], e.name, { type: e.mime ?? blob.type });
-      if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: e.name });
-      } else {
-        const u = URL.createObjectURL(blob);
-        save(u, e.name);
-        setTimeout(() => URL.revokeObjectURL(u), 60_000);
-        toast.show('Sharing isn’t available here, so it was downloaded', { icon: 'download' });
-      }
-    } catch (x) {
-      if ((x as DOMException)?.name !== 'AbortError') toast.error(x);
-    } finally {
-      busy['sh' + e.path] = false;
-    }
-  }
-  async function openOnPc(e: FileEntry) {
-    try {
-      await api.post('/files/open', { path: e.path });
-      haptic('success');
-      toast.show(`Opened ${e.name} on your PC`, { icon: 'screen' });
-    } catch (x) {
-      toast.error(x);
-    }
-  }
-  function copyPath(e: FileEntry) {
-    navigator.clipboard?.writeText(e.path).then(
-      () => toast.success('Path copied', { icon: 'copy' }),
-      () => toast.warning('Couldn’t copy'),
-    );
   }
 
-  function menuFor(e: FileEntry): MenuItem[] {
+  // ---------------------------------------------------------------- sheets: quick look, share link, move/copy, cleanup, storage
+  let lookOpen = $state(false);
+  let lookEntry = $state<FileEntry | null>(null);
+  let lookSum = $state(false);
+  function openLook(e: FileEntry, summarize = false) {
+    lookEntry = e;
+    lookSum = summarize;
+    lookOpen = true;
+  }
+  /** let one sheet finish closing before the next opens */
+  const after = (fn: () => void) => setTimeout(fn, 320);
+
+  let linkOpen = $state(false);
+  let linkEntry = $state<FileEntry | null>(null);
+  function openLink(e: FileEntry) {
+    linkEntry = e;
+    linkOpen = true;
+  }
+
+  let pickOpen = $state(false);
+  let pickOp = $state<'move' | 'copy'>('move');
+  let pickItems = $state<FileEntry[]>([]);
+  function openPicker(op: 'move' | 'copy', list: FileEntry[]) {
+    if (!list.length) return;
+    haptic('light');
+    pickOp = op;
+    pickItems = list;
+    pickOpen = true;
+  }
+  async function onPick(dest: string) {
+    const list = pickItems;
+    const op = pickOp;
+    const out = await transfer(op, list, dest, () => void load(true));
+    if (!out) return;
+    if (op === 'move') {
+      list.forEach((e, i) => out[i] && moveFav(e.path, out[i].path, out[i].name));
+      drop(new Set(list.map((e) => e.path)));
+      if (lookEntry && list.some((e) => e.path === lookEntry?.path)) lookEntry = out[list.findIndex((e) => e.path === lookEntry?.path)] ?? lookEntry;
+    }
+    if (selecting) exitSelect();
+  }
+
+  let cleanOpen = $state(false);
+  let cleanDir = $state<string | null>(null);
+  function openCleanup(dir = downloadsDir) {
+    if (!dir) return;
+    haptic('light');
+    cleanDir = dir;
+    cleanOpen = true;
+  }
+
+  let storeOpen = $state(false);
+  let storeDrive = $state<FileRoot | null>(null);
+  const defaultDrive = $derived.by(() => {
+    const ds = (roots?.drives ?? []).filter((d) => d.path && d.total);
+    return ds.find((d) => /^c:/i.test(d.path ?? '')) ?? ds.sort((a, b) => (b.total! - (b.free ?? 0)) / b.total! - (a.total! - (a.free ?? 0)) / a.total!)[0] ?? null;
+  });
+  function openStorage(d: FileRoot | null = defaultDrive) {
+    if (!d) return;
+    haptic('light');
+    storeDrive = d;
+    storeOpen = true;
+  }
+
+  // ---------------------------------------------------------------- file actions
+  function drop(paths: Set<string>) {
+    if (listing) listing = { ...listing, entries: listing.entries.filter((x) => !paths.has(x.path)) };
+    if (recent) recent = recent.filter((x) => !paths.has(x.path));
+    if (found) found = { ...found, results: found.results.filter((x) => !paths.has(x.path)) };
+    for (const p of paths) delete picked[p];
+  }
+  async function doTrash(list: FileEntry[]) {
+    const ok = list.filter((e) => !isProtected(e.path));
+    if (!ok.length) return;
+    drop(new Set(ok.map((e) => e.path)));
+    if (selecting) exitSelect();
+    if (!(await trash(ok, () => void load(true)))) void load(true);
+  }
+
+  function menuFor(e: FileEntry, ctx: 'list' | 'found' | 'recent' = mode === 'recent' ? 'recent' : 'list'): MenuItem[] {
     const dir = e.kind === 'dir';
     const prot = isProtected(e.path);
+    const fav = isFav(e.path);
     return [
-      dir ? { label: 'Open', icon: 'folder', run: () => openFolder(e.path) } : { label: 'Quick Look', icon: 'eye', run: () => openDetail(e) },
+      dir ? { label: 'Open', icon: 'folder', run: () => openFolder(e.path) } : { label: 'Quick Look', icon: 'eye', run: () => openLook(e) },
       { label: 'Open on PC', icon: 'screen', run: () => openOnPc(e) },
       ...(!dir
         ? [
-            { label: 'Download', icon: 'download' as IconName, run: () => download(e) },
-            { label: 'Share', icon: 'share' as IconName, disabled: (e.size ?? 0) > BLOB_MAX, run: () => share(e) },
+            { label: saveLabel(e), icon: (saveLabel(e) === 'Save to Photos' ? 'image' : 'download') as IconName, run: () => saveToPhone(e) },
+            { label: 'Share', icon: 'share' as IconName, disabled: (e.size ?? 0) > BLOB_MAX, run: () => shareFiles([e]) },
+            { label: 'Share Link', icon: 'link' as IconName, run: () => openLink(e) },
           ]
         : []),
-      ...(!dir && textual(e) && aiOn ? [{ label: 'Summarize', icon: 'sparkle' as IconName, run: () => openDetail(e, true) }] : []),
-      ...(mode === 'recent' ? [{ label: 'Show in Folder', icon: 'folder' as IconName, run: () => showInFolder(e) }] : []),
-      { label: 'Copy Path', icon: 'copy', run: () => copyPath(e) },
+      ...(!dir && textual(e) && aiOn ? [{ label: 'Summarize', icon: 'sparkle' as IconName, run: () => openLook(e, true) }] : []),
+      ...(ctx !== 'list' ? [{ label: 'Show in Folder', icon: 'folder' as IconName, run: () => showInFolder(e) }] : []),
+      { label: fav ? 'Remove from Favorites' : 'Add to Favorites', icon: 'star', run: () => favToggle(e) },
+      ...(!prot ? [{ label: 'Move…', icon: 'folder' as IconName, run: () => openPicker('move', [e]) }] : []),
+      { label: 'Copy…', icon: 'copy', run: () => openPicker('copy', [e]) },
+      { label: 'Copy Path', icon: 'copy', run: () => copyText(e.path, 'Path copied') },
+      ...(ctx !== 'found' && !selecting ? [{ label: 'Select', icon: 'check-circle' as IconName, run: () => startSelect(e) }] : []),
       ...(!prot
         ? [
             { label: 'Rename', icon: 'edit' as IconName, run: () => startRename(e) },
-            { label: 'Move to Recycle Bin', icon: 'trash' as IconName, destructive: true, run: () => askDelete(e) },
+            { label: 'Move to Recycle Bin', icon: 'trash' as IconName, destructive: true, run: () => doTrash([e]) },
           ]
         : []),
     ];
   }
-  function showInFolder(e: FileEntry) {
-    const p = parentPath(e.path);
-    if (p) openFolder(p);
-  }
-
-  // ---------------------------------------------------------------- detail sheet
-  let detailOpen = $state(false);
-  let sel = $state<FileEntry | null>(null);
-  let preview = $state<{ kind: 'image'; url: string } | { kind: 'text'; text: string; more: boolean } | null>(null);
-  let previewErr = $state(false);
-  let sumNonce = $state(0);
-  let wantSum = false;
-  let previewCtl: AbortController | null = null;
-
-  function openDetail(e: FileEntry, summarize = false) {
-    sel = e;
-    preview = null;
-    previewErr = false;
-    sumNonce = 0;
-    wantSum = summarize;
-    detailOpen = true;
-    previewCtl?.abort();
-    const ctl = (previewCtl = new AbortController());
-    if (thumbable(e)) {
-      void thumbUrl(e.path, e.modified_ms, 1024).then((u) => {
-        if (ctl.signal.aborted) return;
-        if (u) preview = { kind: 'image', url: u };
-        else previewErr = true;
-      });
-    } else if (textual(e)) {
-      api
-        .get<Response>('/files/download', { query: { path: e.path }, raw: true, headers: { Range: 'bytes=0-65535' }, signal: ctl.signal })
-        .then((r) => r.text())
-        .then((t) => {
-          if (ctl.signal.aborted) return;
-          preview = { kind: 'text', text: t.slice(0, 65536), more: (e.size ?? 0) > 65536 };
-          if (wantSum) sumNonce = Date.now();
-        })
-        .catch(() => !ctl.signal.aborted && (previewErr = true));
-    }
-  }
-  const sumContext = $derived(
-    sel && preview?.kind === 'text'
-      ? { topic: 'file', title: sel.name, data: { name: sel.name, path: sel.path, size: sel.size, truncated: preview.more, text: preview.text.slice(0, 16000) } }
-      : { topic: 'file' },
-  );
-  const fullDate = (ms: number | null) => {
-    if (!ms) return '–';
-    const d = new Date(ms);
-    const w = when(ms);
-    if (/^(Today|Yesterday)/.test(w)) return w;
-    return d.toLocaleString([], { month: 'short', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}), hour: 'numeric', minute: '2-digit' });
+  const leadFor = (e: FileEntry): SwipeAction => {
+    const fav = isFav(e.path);
+    return { label: fav ? 'Unfavorite' : 'Favorite', icon: 'star', tone: 'warn', filled: !fav, run: () => favToggle(e) };
   };
+  const trailFor = (e: FileEntry): SwipeAction[] => [
+    e.kind === 'dir' || (e.size ?? 0) > BLOB_MAX
+      ? { label: 'Move', icon: 'folder', tone: 'gray', run: () => openPicker(isProtected(e.path) ? 'copy' : 'move', [e]) }
+      : { label: 'Share', icon: 'share', tone: 'accent', run: () => shareFiles([e]) },
+    ...(!isProtected(e.path) ? [{ label: 'Delete', icon: 'trash' as IconName, tone: 'bad' as const, run: () => doTrash([e]) }] : []),
+  ];
 
   // ---------------------------------------------------------------- new folder / rename
   let nameOpen = $state(false);
@@ -386,7 +556,7 @@
     void focusName(false);
   }
   function startRename(e: FileEntry) {
-    detailOpen = false;
+    lookOpen = false;
     nameMode = 'rename';
     nameTarget = e;
     nameValue = e.name;
@@ -405,12 +575,12 @@
     nameErr = null;
     try {
       if (nameMode === 'mkdir') {
-        const dir = listing?.path ?? path;
-        await api.post<FileEntry>('/files/mkdir', { parent: dir, name });
+        await api.post<FileEntry>('/files/mkdir', { parent: here, name });
         toast.success(`Created “${name}”`, { icon: 'folder' });
       } else if (nameTarget) {
         const r = await api.post<FileEntry>('/files/rename', { path: nameTarget.path, new_name: name });
-        if (sel?.path === nameTarget.path) sel = r;
+        if (lookEntry?.path === nameTarget.path) lookEntry = r;
+        moveFav(nameTarget.path, r.path, r.name);
         toast.success(`Renamed to “${r.name}”`, { icon: 'edit' });
       }
       haptic('success');
@@ -431,33 +601,47 @@
     }
   }
 
-  // ---------------------------------------------------------------- delete
-  let delOpen = $state(false);
-  let delTarget = $state<FileEntry | null>(null);
-  let delBusy = $state(false);
-  function askDelete(e: FileEntry) {
-    detailOpen = false;
-    delTarget = e;
-    delOpen = true;
-  }
-  async function doDelete() {
-    const e = delTarget;
-    if (!e) return;
-    delBusy = true;
+  // ---------------------------------------------------------------- deep links (?sheet=look|share|move|copy|cleanup|storage|summary, ?file=, ?drive=, ?select=, ?q=)
+  let applied = '';
+  $effect(() => {
+    const key = JSON.stringify([params.sheet, params.file, params.drive, params.select, params.q, params.ai, path, mode]);
+    const ready = !!roots && (mode === 'folder' ? !!listing : !!recent);
+    if (!enabled || !ready || applied === key) return;
+    applied = key;
+    untrack(() => void applyParams());
+  });
+  async function resolveFile(): Promise<FileEntry | null> {
+    const f = params.file;
+    const pool = mode === 'folder' ? (listing?.entries ?? []) : (recent ?? []);
+    if (!f) return pool.find((e) => e.kind !== 'dir') ?? null;
+    const hit = pool.find((e) => e.name === f || e.path === f);
+    if (hit) return hit;
     try {
-      const r = await api.post<DeleteResult>('/files/delete', { paths: [e.path] });
-      haptic('success');
-      delOpen = false;
-      if (listing) listing = { ...listing, entries: listing.entries.filter((x) => x.path !== e.path) };
-      if (recent) recent = recent.filter((x) => x.path !== e.path);
-      toast.success(r.permanent ? `Deleted “${e.name}”` : `Moved “${e.name}” to the Recycle Bin`, { icon: 'trash' });
-      void load(true);
-    } catch (x) {
-      haptic('error');
-      toast.error(x);
-    } finally {
-      delBusy = false;
+      return await api.get<FileEntry>('/files/stat', { query: { path: /[\\/]/.test(f) ? f : `${here}${here.includes('/') ? '/' : '\\'}${f}` } });
+    } catch {
+      return null;
     }
+  }
+  async function applyParams() {
+    if (params.q) query = params.q;
+    const n = Number(params.select);
+    if (params.select) {
+      selecting = true;
+      const pool = (mode === 'folder' ? listing?.entries : recent) ?? [];
+      picked = n > 0 ? Object.fromEntries(sortEntries(pool, sortKey, sortDesc, mode === 'folder').filter((e) => e.kind !== 'dir').slice(0, n).map((e) => [e.path, e])) : {};
+    }
+    const s = params.sheet;
+    if (!s) return;
+    if (s === 'cleanup') return openCleanup(inDownloads ? here : downloadsDir);
+    if (s === 'storage') return openStorage([...(roots?.drives ?? []), ...(roots?.other ?? [])].find((d) => d.name.includes(params.drive ?? '\0') || d.path?.toLowerCase().startsWith((params.drive ?? '\0').toLowerCase())) ?? defaultDrive);
+    if (s === 'summary') return void summarizeSel();
+    if (s === 'mkdir' && mode === 'folder') return startMkdir();
+    const e = await resolveFile();
+    if (!e) return;
+    if (s === 'look') openLook(e, !!params.ai);
+    else if (s === 'share') openLink(e);
+    else if (s === 'move' || s === 'copy') openPicker(s, [e]);
+    else if (s === 'rename') startRename(e);
   }
 
   // ---------------------------------------------------------------- display helpers
@@ -468,6 +652,7 @@
     const p = parentPath(e.path);
     return p ? (roots?.quick.find((r) => r.path && r.path.toLowerCase() === p.toLowerCase())?.name ?? baseName(p)) : '';
   };
+  const placed = (e: FileEntry) => [where(e), short(e.modified_ms), e.kind === 'dir' ? '' : bytes(e.size)].filter(Boolean).join(' · ');
   const driveFrac = (total: number | null, free: number | null) => (total && free != null ? Math.min(1, Math.max(0, 1 - free / total)) : null);
   const driveTone = (total: number | null, free: number | null) => (!total || free == null ? 'accent' : free / total < 0.08 ? 'bad' : free / total < 0.18 ? 'warn' : 'accent');
   const errText = (e: ApiError) =>
@@ -478,21 +663,27 @@
         : e.status === 403
           ? { icon: 'lock' as IconName, title: 'No access', body: 'Windows didn’t let AlwaysOn open this folder.' }
           : { icon: 'warning' as IconName, title: 'Couldn’t open this folder', body: e.message };
+  const cellImg = (e: FileEntry) => e.kind !== 'dir' && (thumbable(e) || posterable(e));
 </script>
 
 <input class="fpick" type="file" multiple bind:this={picker} onchange={onPicked} tabindex="-1" aria-hidden="true" />
 
 {#snippet actions()}
   {#if enabled}
-    {#if mode === 'folder'}
-      <Button variant="plain" round icon="upload" label="Upload from phone" disabled={!!up || !listing} onclick={() => pickUpload(listing?.path ?? null)} />
-    {:else if mode === 'root'}
-      <Button variant="plain" round icon="upload" label="Upload to Downloads" disabled={!!up || !downloadsDir} onclick={() => pickUpload(downloadsDir)} />
-    {/if}
-    {#if mode !== 'root'}
-      <ContextMenu bind:this={viewMenu} items={viewItems}>
-        <Button variant="plain" round icon="ellipsis" label="Sort and view options" onclick={() => viewMenu?.show()} />
-      </ContextMenu>
+    {#if selecting}
+      <Button variant="plain" size="sm" disabled={!rows?.length} onclick={pickAll}>{allPicked ? 'Deselect All' : 'Select All'}</Button>
+      <Button variant="plain" size="sm" onclick={() => (haptic('tick'), exitSelect())}><b>Done</b></Button>
+    {:else}
+      {#if mode === 'folder'}
+        <Button variant="plain" round icon="upload" label="Upload from phone" disabled={!!up || !listing} onclick={() => pickUpload(listing?.path ?? null)} />
+      {:else if mode === 'root'}
+        <Button variant="plain" round icon="upload" label="Upload to Downloads" disabled={!!up || !downloadsDir} onclick={() => pickUpload(downloadsDir)} />
+      {/if}
+      {#if mode !== 'root'}
+        <ContextMenu bind:this={viewMenu} items={viewItems}>
+          <Button variant="plain" round icon="ellipsis" label="Select, sort and view options" onclick={() => viewMenu?.show()} />
+        </ContextMenu>
+      {/if}
     {/if}
   {/if}
 {/snippet}
@@ -505,34 +696,58 @@
   {/if}
 {/snippet}
 
-{#snippet fileRow(e: FileEntry)}
-  <ContextMenu title={e.name} items={menuFor(e)}>
-    <Pressable class="frow" feedback="highlight" onclick={() => openEntry(e)} label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}">
-      <span class="fl">{@render thumbFor(e, 40)}</span>
-      <span class="fm">
-        <span class="fn" class:hid={e.hidden}>{e.name}</span>
-        <span class="fs">{mode === 'recent' ? [where(e), short(e.modified_ms), bytes(e.size)].filter(Boolean).join(' · ') : meta(e)}</span>
-      </span>
-      {#if e.kind === 'dir'}
-        <span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
-      {/if}
-    </Pressable>
-  </ContextMenu>
+{#snippet check(on: boolean)}
+  <span class="fck" class:on aria-hidden="true">{#if on}<Icon name="check" size={13} stroke={3} />{/if}</span>
+{/snippet}
+
+{#snippet fileRow(e: FileEntry, ctx: 'list' | 'found' | 'recent', sub?: string)}
+  {@const on = !!picked[e.path]}
+  <SwipeRow id={e.path} leading={leadFor(e)} trailing={trailFor(e)} disabled={selecting}>
+    <ContextMenu title={e.name} items={menuFor(e, ctx)}>
+      <Pressable
+        class="frow"
+        feedback="highlight"
+        onclick={() => tapEntry(e)}
+        pressed={selecting ? on : undefined}
+        label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}"
+      >
+        {#if selecting}{@render check(on)}{/if}
+        <span class="fl">{@render thumbFor(e, 40)}</span>
+        <span class="fm">
+          <span class="fn" class:hid={e.hidden}>{e.name}</span>
+          <span class="fs">
+            {#if isFav(e.path)}<span class="fstar" aria-label="Favorite"><Icon name="star" size={11} stroke={0} /></span>{/if}
+            {sub ?? (ctx === 'list' ? meta(e) : placed(e))}
+          </span>
+        </span>
+        {#if e.kind === 'dir' && !selecting}
+          <span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
+        {/if}
+      </Pressable>
+    </ContextMenu>
+  </SwipeRow>
 {/snippet}
 
 {#snippet fileCell(e: FileEntry)}
+  {@const on = !!picked[e.path]}
   <ContextMenu title={e.name} items={menuFor(e)}>
-    <Pressable class="fcell" onclick={() => openEntry(e)} label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}">
-      <span class="fca">
+    <Pressable
+      class="fcell"
+      onclick={() => tapEntry(e)}
+      pressed={selecting ? on : undefined}
+      label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}"
+    >
+      <span class="fca" class:picked={on}>
         {#if e.kind === 'dir'}
           <FileIcon kind="folder" size={76} />
-        {:else if thumbable(e)}
+        {:else if cellImg(e)}
           <FileThumb entry={e} size={112} fill radius={12} />
         {:else}
           <FileIcon kind={kindOf(e)} ext={e.ext} size={68} />
         {/if}
+        {#if selecting}<span class="fcck">{@render check(on)}</span>{/if}
       </span>
-      <span class="fcn" class:hid={e.hidden}>{e.name}</span>
+      <span class="fcn" class:hid={e.hidden}>{#if isFav(e.path)}<span class="fstar" aria-label="Favorite"><Icon name="star" size={10} stroke={0} /></span>{/if}{e.name}</span>
       <span class="fcs">{e.kind === 'dir' ? short(e.modified_ms) : bytes(e.size)}</span>
     </Pressable>
   </ContextMenu>
@@ -559,6 +774,96 @@
   </div>
 {/snippet}
 
+{#snippet searchBox()}
+  <div class="fsearch">
+    <SearchField
+      bind:value={query}
+      placeholder={mode === 'recent' ? 'Search recent files' : mode === 'root' ? 'Search all your files' : scope === 'pc' ? 'Search all your files' : `Search ${title}`}
+      onsubmit={() => (aiOn && q.length >= 3 && fromServer && !rows?.length ? askSemantic() : undefined)}
+    />
+    {#if mode === 'folder' && q}
+      <div class="fscope">
+        <Segmented
+          size="sm"
+          label="Search in"
+          options={[
+            { value: 'folder', label: `“${title}”` },
+            { value: 'pc', label: 'All Files' },
+          ]}
+          value={scope}
+          onchange={(v) => setScope(v as 'folder' | 'pc')}
+        />
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet semBlock()}
+  {#if aiOn && q.length >= 3 && mode !== 'recent'}
+    {#if sem}
+      <section class="sem" aria-label="AI search results">
+        <div class="semh">
+          <span class="semi" aria-hidden="true"><Icon name="sparkle" size={14} stroke={2.2} /></span>
+          <span class="t-eyebrow">Found by what’s inside</span>
+          <span class="semn">{sem.indexed.toLocaleString()} files indexed</span>
+        </div>
+        {#if sem.answer}<div class="sema surface">{@html md(sem.answer)}</div>{/if}
+        {#if sem.results.length}
+          <div class="flist surface">
+            {#each sem.results as h (h.entry.path)}
+              {@render fileRow(h.entry, 'found', h.snippet || placed(h.entry))}
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {:else}
+      <Pressable class="semask" feedback="highlight" onclick={askSemantic} disabled={semBusy} label="Find files by what’s inside them with AI">
+        <span class="semi" aria-hidden="true">{#if semBusy}<span class="spin"></span>{:else}<Icon name="sparkle" size={15} stroke={2.2} />{/if}</span>
+        <span class="semt">
+          <span class="semtt">{semBusy ? 'Reading your files…' : `Find “${q}” by what’s inside`}</span>
+          <span class="semts">{semErr ?? 'Ask AI to match file contents, not just names'}</span>
+        </span>
+        {#if !semBusy}<span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
+      </Pressable>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet results()}
+  <!-- server search results (root, or folder when q ≥ 2) -->
+  {#if !rows || (searching && !rows.length)}
+    {#if searching || !rows}
+      <p class="fsrch" role="status"><span class="spin sm"></span>Searching {scope === 'pc' ? 'all your files' : title}…</p>
+    {/if}
+  {:else if !rows.length}
+    {#if searchErr}
+      <EmptyState compact icon="warning" tone="warn" title="Search didn’t finish" body={searchErr} />
+    {:else}
+      <EmptyState compact icon="search" title="No results" body="No file names in {scope === 'pc' ? 'your files' : title} match “{q}”." />
+    {/if}
+  {:else}
+    <div class="fbar">
+      <span class="fbl">
+        {#if fromServer && found}
+          {found.results.length}{found.truncated ? '+' : ''} {found.results.length === 1 ? 'match' : 'matches'} {scope === 'pc' ? 'in all files' : `in ${title} and subfolders`}
+        {:else}
+          Matches in this folder
+        {/if}
+      </span>
+      {#if searching}<span class="spin sm" aria-label="Searching"></span>{/if}
+    </div>
+    <div class="flist surface" class:dim={searching && !fromServer}>
+      {#each rows as e (e.path)}
+        {@render fileRow(e, fromServer ? 'found' : 'list')}
+      {/each}
+    </div>
+    {#if found?.truncated && fromServer}
+      <p class="ffoot">Showing the best {found.results.length} matches. Type more to narrow it down.</p>
+    {/if}
+  {/if}
+  {@render semBlock()}
+{/snippet}
+
 <Page {title} {subtitle} {actions} onrefresh={enabled ? () => load(true) : undefined}>
   {#if !enabled}
     <EmptyState icon="folder" title="Files is off" body="Turn on the files module in your PC’s AlwaysOn settings to browse and share files from here." />
@@ -571,73 +876,113 @@
         {#snippet action()}<Button variant="tinted" icon="refresh" loading={loading} onclick={() => load()}>Try Again</Button>{/snippet}
       </EmptyState>
     {:else}
-      <section class="rec" aria-label="Recent files">
-        <div class="rech">
-          <h3 class="t-eyebrow">Recent</h3>
-          {#if recent?.length}<Button variant="plain" size="sm" onclick={() => nav.push('files', { recent: '1' })}>See All</Button>{/if}
-        </div>
-        <div class="recs">
-          {#if !recent}
-            {#each [0, 1, 2, 3] as i (i)}
-              <div class="rc"><Skeleton w={104} h={104} r="14px" /><Skeleton w={80} h={12} r="6px" /><Skeleton w={48} h={10} r="5px" /></div>
-            {/each}
-          {:else if !recent.length}
-            <p class="recnone">Files you change on your PC will show up here.</p>
-          {:else}
-            {#each recent.slice(0, 12) as e (e.path)}
-              <ContextMenu title={e.name} items={menuFor(e)}>
-                <Pressable class="rc" onclick={() => openDetail(e)} label="{e.name}, {KIND_LABEL[kindOf(e)]}, {when(e.modified_ms)}">
-                  <span class="rca" class:img={thumbable(e)}>
-                    {#if thumbable(e)}
-                      <FileThumb entry={e} size={104} fill radius={14} />
-                    {:else}
-                      <FileIcon kind={kindOf(e)} ext={e.ext} size={56} />
-                    {/if}
-                  </span>
-                  <span class="rcn">{e.name}</span>
-                  <span class="rcs">{short(e.modified_ms)}</span>
-                </Pressable>
+      {@render searchBox()}
+      {#if remote}
+        {@render results()}
+      {:else}
+        <section class="rec" aria-label="Recent files">
+          <div class="rech">
+            <h3 class="t-eyebrow">Recent</h3>
+            {#if recent?.length}<Button variant="plain" size="sm" onclick={() => nav.push('files', { recent: '1' })}>See All</Button>{/if}
+          </div>
+          <div class="recs">
+            {#if !recent}
+              {#each [0, 1, 2, 3] as i (i)}
+                <div class="rc"><Skeleton w={104} h={104} r="14px" /><Skeleton w={80} h={12} r="6px" /><Skeleton w={48} h={10} r="5px" /></div>
+              {/each}
+            {:else if !recent.length}
+              <p class="recnone">Files you change on your PC will show up here.</p>
+            {:else}
+              {#each recent.slice(0, 12) as e (e.path)}
+                <ContextMenu title={e.name} items={menuFor(e, 'recent')}>
+                  <Pressable class="rc" onclick={() => openLook(e)} label="{e.name}, {KIND_LABEL[kindOf(e)]}, {when(e.modified_ms)}">
+                    <span class="rca" class:img={cellImg(e)}>
+                      {#if cellImg(e)}
+                        <FileThumb entry={e} size={104} fill radius={14} />
+                      {:else}
+                        <FileIcon kind={kindOf(e)} ext={e.ext} size={56} />
+                      {/if}
+                    </span>
+                    <span class="rcn">{e.name}</span>
+                    <span class="rcs">{short(e.modified_ms)}</span>
+                  </Pressable>
+                </ContextMenu>
+              {/each}
+            {/if}
+          </div>
+        </section>
+
+        {#if filePrefs.favs.length}
+          <ListGroup header="Favorites">
+            {#each filePrefs.favs as f (f.path)}
+              <ContextMenu
+                title={f.name}
+                items={[
+                  ...(f.dir ? [] : [{ label: 'Show in Folder', icon: 'folder' as IconName, run: () => { const p = parentPath(f.path); if (p) openFolder(p); } }]),
+                  { label: 'Copy Path', icon: 'copy', run: () => copyText(f.path, 'Path copied') },
+                  { label: 'Remove from Favorites', icon: 'star', destructive: true, run: () => favToggle({ path: f.path, name: f.name, kind: f.dir ? 'dir' : 'file' }) },
+                ]}
+              >
+                <ListRow title={f.name} subtitle={f.dir ? undefined : baseName(parentPath(f.path) ?? '')} onclick={() => openFav(f)} chevron={f.dir}>
+                  {#snippet leading()}
+                    {#if f.dir}<FileIcon kind="folder" size={32} />{:else}<FileIcon kind={favKind(f)} ext={favExt(f.name)} size={32} />{/if}
+                  {/snippet}
+                </ListRow>
               </ContextMenu>
             {/each}
-          {/if}
-        </div>
-      </section>
-
-      <ListGroup header="Locations">
-        {#if !roots}
-          {#each [0, 1, 2, 3, 4] as i (i)}
-            <div class="fskr loc"><Skeleton w={32} h={32} r="8px" /><Skeleton w="{40 + ((i * 17) % 30)}%" h={14} r="7px" /></div>
-          {/each}
-        {:else}
-          {#each quick as r (r.id)}
-            <ListRow title={r.id === 'home' ? `${r.name} (Home)` : r.name} onclick={() => openFolder(r.path!)} chevron>
-              {#snippet leading()}<FileIcon kind="folder" size={32} glyph={QUICK_GLYPH[r.id] ?? 'folder'} />{/snippet}
-            </ListRow>
-          {/each}
+          </ListGroup>
         {/if}
-      </ListGroup>
 
-      {#if roots && (roots.drives.length || roots.other.length)}
-        <ListGroup header="Drives">
-          {#each [...roots.drives, ...roots.other] as r (r.id)}
-            {@const f = driveFrac(r.total, r.free)}
-            <Pressable class="drv" feedback="highlight" onclick={() => r.path && openFolder(r.path)} disabled={!r.path} label="{r.name}{r.free != null ? `, ${bytes(r.free, 0)} free` : ''}">
-              <span class="dri tone-{r.kind === 'wsl' ? 'good' : r.kind === 'removable' ? 'warn' : 'neutral'}" aria-hidden="true">
-                <Icon name={r.kind === 'wsl' ? 'terminal' : 'disk'} size={19} stroke={2} />
-              </span>
-              <span class="drm">
-                <span class="drt"><span class="drn">{r.name}</span>{#if r.kind === 'removable'}<span class="drk">Removable</span>{/if}</span>
-                {#if f != null}
-                  <span class="drb tone-{driveTone(r.total, r.free)}" aria-hidden="true"><span style="transform:scaleX({Math.max(0.02, f)})"></span></span>
-                  <span class="drs">{bytes(r.free, 0)} free of {bytes(r.total, 0)}</span>
-                {:else}
-                  <span class="drs">{r.path}</span>
-                {/if}
-              </span>
-              <span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
-            </Pressable>
-          {/each}
+        <ListGroup header="Locations">
+          {#if !roots}
+            {#each [0, 1, 2, 3, 4] as i (i)}
+              <div class="fskr loc"><Skeleton w={32} h={32} r="8px" /><Skeleton w="{40 + ((i * 17) % 30)}%" h={14} r="7px" /></div>
+            {/each}
+          {:else}
+            {#each quick as r (r.id)}
+              <ListRow title={r.id === 'home' ? `${r.name} (Home)` : r.name} onclick={() => openFolder(r.path!)} chevron>
+                {#snippet leading()}<FileIcon kind="folder" size={32} glyph={QUICK_GLYPH[r.id] ?? 'folder'} />{/snippet}
+              </ListRow>
+            {/each}
+          {/if}
         </ListGroup>
+
+        {#if roots && (roots.drives.length || roots.other.length)}
+          <ListGroup header="Drives">
+            {#each [...roots.drives, ...roots.other] as r (r.id)}
+              {@const f = driveFrac(r.total, r.free)}
+              <div class="drw">
+                <ContextMenu
+                  title={r.name}
+                  items={[
+                    { label: 'Open', icon: 'folder', disabled: !r.path, run: () => r.path && openFolder(r.path) },
+                    ...(r.total ? [{ label: 'Show Storage', icon: 'chart' as IconName, run: () => openStorage(r) }] : []),
+                  ]}
+                >
+                  <Pressable class="drv" feedback="highlight" onclick={() => r.path && openFolder(r.path)} disabled={!r.path} label="{r.name}{r.free != null ? `, ${bytes(r.free, 0)} free` : ''}">
+                    <span class="dri tone-{r.kind === 'wsl' ? 'good' : r.kind === 'removable' ? 'warn' : 'neutral'}" aria-hidden="true">
+                      <Icon name={r.kind === 'wsl' ? 'terminal' : 'disk'} size={19} stroke={2} />
+                    </span>
+                    <span class="drm">
+                      <span class="drt"><span class="drn">{r.name}</span>{#if r.kind === 'removable'}<span class="drk">Removable</span>{/if}</span>
+                      {#if f != null}
+                        <span class="drb tone-{driveTone(r.total, r.free)}" aria-hidden="true"><span style="transform:scaleX({Math.max(0.02, f)})"></span></span>
+                        <span class="drs">{bytes(r.free, 0)} free of {bytes(r.total, 0)}</span>
+                      {:else}
+                        <span class="drs">{r.path}</span>
+                      {/if}
+                    </span>
+                  </Pressable>
+                </ContextMenu>
+                {#if r.total}
+                  <Pressable class="drinfo" onclick={() => openStorage(r)} label="Storage on {r.name}">
+                    <Icon name="info" size={21} stroke={1.9} />
+                  </Pressable>
+                {/if}
+              </div>
+            {/each}
+          </ListGroup>
+        {/if}
       {/if}
     {/if}
   {:else}
@@ -655,8 +1000,8 @@
       </nav>
     {/if}
 
-    {#if source && source.length > 6}
-      <div class="fsearch"><SearchField bind:value={query} placeholder={mode === 'recent' ? 'Search recent files' : `Search ${title}`} /></div>
+    {#if source && (mode === 'folder' || source.length > 6)}
+      {@render searchBox()}
     {/if}
 
     {@render uploadCard()}
@@ -674,6 +1019,8 @@
       </EmptyState>
     {:else if !shown}
       {@render listSkeleton()}
+    {:else if remote}
+      {@render results()}
     {:else if !source?.length}
       <EmptyState
         icon={mode === 'recent' ? 'clock' : 'folder'}
@@ -683,19 +1030,35 @@
         {#snippet action()}
           {#if mode === 'folder'}
             <div class="ebtns">
-              <Button variant="tinted" icon="upload" disabled={!!up} onclick={() => pickUpload(listing?.path ?? path)}>Upload</Button>
+              <Button variant="tinted" icon="upload" disabled={!!up} onclick={() => pickUpload(here)}>Upload</Button>
               <Button variant="gray" icon="plus" onclick={startMkdir}>New Folder</Button>
             </div>
           {/if}
         {/snippet}
       </EmptyState>
     {:else if !shown.length}
-      <EmptyState compact icon="search" title="No results" body="Nothing in {title} matches “{query.trim()}”." />
+      <EmptyState compact icon="search" title="No results" body="Nothing in {title} matches “{q}”." />
     {:else}
+      {#if cleanup.length && !q && !selecting}
+        <Card
+          class="fclean"
+          title="Free Up Space"
+          icon="wand"
+          tint="accent"
+          ai={{ topic: 'files.cleanup', title: 'Downloads cleanup', data: { folder: title, total: cleanupSize, items: cleanup.map((e) => ({ name: e.name, size: e.size ?? 0, age_days: Math.floor((Date.now() - (e.modified_ms ?? Date.now())) / 86400e3) })) } }}
+        >
+          <div class="clb">
+            <p class="clt">
+              <b>{bytes(cleanupSize, cleanupSize >= 10 * 1024 ** 3 ? 0 : 1)}</b> in {cleanup.length} old {cleanup.length === 1 ? 'installer' : 'installers'} you haven’t touched in {CLEANUP_DAYS}+ days.
+            </p>
+            <Button variant="tinted" size="sm" onclick={() => openCleanup(here)}>Review</Button>
+          </div>
+        </Card>
+      {/if}
       <div class="fbar">
-        <Pressable class="fbt" onclick={() => setSort(filePrefs.sort)} label="Sorted by {SORT_LABEL[filePrefs.sort]}, tap to reverse">
-          Sorted by {SORT_LABEL[filePrefs.sort]}
-          <Icon name={filePrefs.desc ? 'arrow-down' : 'arrow-up'} size={13} stroke={2.4} />
+        <Pressable class="fbt" onclick={() => setSort(sortKey)} label="Sorted by {SORT_LABEL[sortKey]}, tap to reverse">
+          Sorted by {SORT_LABEL[sortKey]}
+          <Icon name={sortDesc ? 'arrow-down' : 'arrow-up'} size={13} stroke={2.4} />
         </Pressable>
         {#if filePrefs.hidden && mode === 'folder'}<span class="fbl">Showing hidden files</span>{/if}
       </div>
@@ -708,7 +1071,7 @@
       {:else}
         <div class="flist surface" class:dim={loading}>
           {#each shown as e (e.path)}
-            {@render fileRow(e)}
+            {@render fileRow(e, mode === 'recent' ? 'recent' : 'list')}
           {/each}
         </div>
       {/if}
@@ -719,76 +1082,57 @@
       {/if}
     {/if}
   {/if}
+  {#if selecting}<div class="selpad" aria-hidden="true"></div>{/if}
 </Page>
 
-<!-- ============================================================ detail -->
-<Sheet bind:open={detailOpen} title={sel?.name ?? ''} subtitle={sel ? `${KIND_LABEL[kindOf(sel)]} · ${bytes(sel.size)}` : undefined} onclose={() => previewCtl?.abort()}>
-  {#if sel}
-    {@const e = sel}
-    <div class="pv" class:pvimg={thumbable(e)} class:pvtxt={textual(e)}>
-      {#if thumbable(e)}
-        {#if preview?.kind === 'image'}
-          <img src={preview.url} alt={e.name} />
-        {:else if previewErr}
-          <FileIcon kind="image" ext={e.ext} size={96} />
-        {:else}
-          <Skeleton w="100%" h={240} r="14px" />
-        {/if}
-      {:else if textual(e)}
-        {#if preview?.kind === 'text'}
-          <pre class="pvt">{preview.text}{preview.more ? '\n…' : ''}</pre>
-        {:else if previewErr}
-          <div class="pvic"><FileIcon kind={kindOf(e)} ext={e.ext} size={88} /><span>Preview unavailable</span></div>
-        {:else}
-          <div class="pvsk"><Skeleton w="82%" h={12} r="6px" /><Skeleton w="64%" h={12} r="6px" /><Skeleton w="90%" h={12} r="6px" /><Skeleton w="48%" h={12} r="6px" /></div>
-        {/if}
-      {:else}
-        <div class="pvic"><FileIcon kind={kindOf(e)} ext={e.ext} size={96} /></div>
-      {/if}
-    </div>
-
-    <div class="acts">
-      <Pressable class="act" onclick={() => download(e)} disabled={busy['dl' + e.path]} label="Download to phone">
-        <span class="aci">{#if busy['dl' + e.path]}<span class="spin"></span>{:else}<Icon name="download" size={22} stroke={2} />{/if}</span>
-        <span class="acl">Download</span>
-      </Pressable>
-      <Pressable class="act" onclick={() => share(e)} disabled={busy['sh' + e.path] || (e.size ?? 0) > BLOB_MAX} label="Share">
-        <span class="aci">{#if busy['sh' + e.path]}<span class="spin"></span>{:else}<Icon name="share" size={22} stroke={2} />{/if}</span>
-        <span class="acl">Share</span>
-      </Pressable>
-      <Pressable class="act" onclick={() => openOnPc(e)} label="Open on PC">
-        <span class="aci"><Icon name="screen" size={22} stroke={2} /></span>
-        <span class="acl">Open on PC</span>
-      </Pressable>
-    </div>
-
-    {#if textual(e) && aiOn}
-      {#if sumNonce}
-        <div class="fai"><AiAnswer context={sumContext} question="Summarize this file in a few bullet points. Mention anything I need to act on." title="Summary" nonce={sumNonce} onclose={() => (sumNonce = 0)} /></div>
-      {:else}
-        <div class="fai"><Button full variant="tinted" icon="sparkle" disabled={preview?.kind !== 'text'} onclick={() => (sumNonce = Date.now())}>Summarize This File</Button></div>
-      {/if}
-    {/if}
-
-    <ListGroup>
-      <ListRow title="Kind" value={KIND_LABEL[kindOf(e)]} />
-      <ListRow title="Size" value={e.size != null ? `${bytes(e.size)}` : '–'} />
-      <ListRow title="Modified" value={fullDate(e.modified_ms)} />
-      {#if parentPath(e.path)}
-        <ListRow title="Where" value={where(e)} onclick={() => ((detailOpen = false), showInFolder(e))} chevron />
-      {/if}
-    </ListGroup>
-    <Pressable class="fpath" onclick={() => copyPath(e)} label="Copy path">
-      <span class="fpt">{e.path}</span>
-      <span class="fpc" aria-hidden="true"><Icon name="copy" size={16} stroke={2} /></span>
+<!-- ============================================================ selection toolbar -->
+{#if selecting}
+  {@const none = !pickedList.length}
+  <div class="selbar surface" role="toolbar" aria-label="Selection actions">
+    <Pressable class="sba" onclick={() => shareFiles(pickedList)} disabled={none || pickedHasDir || pickedSize > BLOB_MAX * 2} label="Share">
+      <Icon name="share" size={22} stroke={2} /><span>Share</span>
     </Pressable>
-
-    {#if !isProtected(e.path)}
-      <div class="sbtns">
-        <Button full variant="gray" icon="edit" onclick={() => startRename(e)}>Rename</Button>
-        <HoldButton full tone="bad" icon="trash" label="Move to Recycle Bin" holdingLabel="Keep holding…" busy={delBusy} onconfirm={() => ((delTarget = e), doDelete().then(() => (detailOpen = false)))} />
-      </div>
+    <Pressable class="sba" onclick={() => openPicker('move', pickedList)} disabled={none || pickedLocked} label="Move">
+      <Icon name="folder" size={22} stroke={2} /><span>Move</span>
+    </Pressable>
+    <Pressable class="sba" onclick={() => openPicker('copy', pickedList)} disabled={none} label="Copy">
+      <Icon name="copy" size={22} stroke={2} /><span>Copy</span>
+    </Pressable>
+    {#if aiOn}
+      <Pressable class="sba" onclick={() => summarizeSel()} disabled={none} label="Summarize with AI">
+        <Icon name="sparkle" size={22} stroke={2} /><span>Summarize</span>
+      </Pressable>
     {/if}
+    <Pressable class="sba bad" onclick={() => doTrash(pickedList)} disabled={none || pickedLocked} label="Move to Recycle Bin">
+      <Icon name="trash" size={22} stroke={2} /><span>Delete</span>
+    </Pressable>
+  </div>
+{/if}
+
+<!-- ============================================================ sheets -->
+<QuickLook
+  bind:open={lookOpen}
+  entry={lookEntry}
+  {roots}
+  {aiOn}
+  summarize={lookSum}
+  locked={lookEntry ? isProtected(lookEntry.path) : false}
+  onrename={(e) => startRename(e)}
+  onmove={(e, op) => ((lookOpen = false), after(() => openPicker(op, [e])))}
+  onsharelink={(e) => ((lookOpen = false), after(() => openLink(e)))}
+  ondelete={(e) => doTrash([e])}
+  onshowinfolder={(e) => showInFolder(e)}
+/>
+<ShareLinkSheet bind:open={linkOpen} entry={linkEntry} />
+<FolderPicker bind:open={pickOpen} op={pickOp} items={pickItems} {roots} start={mode === 'folder' ? here : null} onpick={onPick} />
+<CleanupSheet bind:open={cleanOpen} dir={cleanDir} {aiOn} onchange={() => void load(true)} />
+<StorageSheet bind:open={storeOpen} drive={storeDrive} {aiOn} onopen={(p) => ((storeOpen = false), after(() => openFolder(p)))} oncleanup={() => after(() => openCleanup())} />
+
+<Sheet bind:open={sumOpen} title="Summary" subtitle="{sumN} {sumN === 1 ? 'item' : 'items'}">
+  {#if sumNonce}
+    <AiAnswer context={sumCtx} question="Summarize these files in a few bullet points. Mention anything I need to act on." title="Summary" nonce={sumNonce} onclose={() => (sumOpen = false)} />
+  {:else}
+    <div class="sumsk" aria-label="Reading files…"><Skeleton w="86%" h={13} r="6px" /><Skeleton w="64%" h={13} r="6px" /><Skeleton w="78%" h={13} r="6px" /></div>
   {/if}
 </Sheet>
 
@@ -822,24 +1166,6 @@
     </p>
     <Button full size="lg" loading={nameBusy} disabled={badName(nameValue) || nameUnchanged} onclick={() => submitName()}>{nameMode === 'mkdir' ? 'Create Folder' : 'Rename'}</Button>
   </form>
-</Sheet>
-
-<!-- ============================================================ delete -->
-<Sheet bind:open={delOpen} title="Move to Recycle Bin?">
-  {#if delTarget}
-    <div class="dlh">
-      {#if delTarget.kind === 'dir'}<FileIcon kind="folder" size={52} />{:else}<FileThumb entry={delTarget} size={52} />{/if}
-      <span class="dlt">
-        <span class="dln">{delTarget.name}</span>
-        <span class="dls">{delTarget.kind === 'dir' ? 'Folder and everything in it' : `${KIND_LABEL[kindOf(delTarget)]} · ${bytes(delTarget.size)}`}</span>
-      </span>
-    </div>
-    <p class="dlp">You can restore it from the Recycle Bin on your PC.</p>
-    <div class="sbtns">
-      <HoldButton full tone="bad" icon="trash" label="Hold to Move to Recycle Bin" holdingLabel="Keep holding…" busy={delBusy} onconfirm={doDelete} />
-      <Button full variant="gray" onclick={() => (delOpen = false)}>Cancel</Button>
-    </div>
-  {/if}
 </Sheet>
 
 <style>
@@ -940,14 +1266,6 @@
     padding: 10px var(--sp-4) !important;
     position: relative;
     text-align: left;
-  }
-  :global(.drv + .drv)::before {
-    content: '';
-    position: absolute;
-    left: calc(var(--sp-4) + 44px);
-    right: 0;
-    top: 0;
-    border-top: 0.5px solid var(--separator);
   }
   .dri {
     flex: none;
@@ -1300,134 +1618,6 @@
     flex-wrap: wrap;
   }
 
-  /* ------------------------------------------------------------ detail sheet */
-  .pv {
-    display: grid;
-    place-items: center;
-    margin-bottom: var(--sp-4);
-  }
-  .pvimg img {
-    display: block;
-    width: 100%;
-    max-height: 44vh;
-    object-fit: contain;
-    border-radius: 14px;
-    background: var(--fill-3);
-    animation: ev-fade 280ms var(--ease-out);
-  }
-  .pvtxt {
-    place-items: stretch;
-  }
-  .pvt {
-    margin: 0;
-    max-height: 28vh;
-    overflow: auto;
-    padding: 14px 16px;
-    border-radius: 14px;
-    background: var(--fill-3);
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    line-height: 1.55;
-    color: var(--label-2);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    animation: ev-fade 280ms var(--ease-out);
-  }
-  .pvsk {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 16px;
-    border-radius: 14px;
-    background: var(--fill-3);
-  }
-  .pvic {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: var(--sp-4) 0;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  @keyframes ev-fade {
-    from {
-      opacity: 0;
-    }
-  }
-  .acts {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-    margin-bottom: var(--sp-4);
-  }
-  :global(.act) {
-    display: flex !important;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-    padding: 12px 6px 10px !important;
-    border-radius: 14px;
-    background: var(--fill-3);
-  }
-  .aci {
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    color: var(--accent);
-  }
-  .acl {
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .spin {
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    border: 2.4px solid var(--accent-soft);
-    border-top-color: var(--accent);
-    animation: ev-spin 800ms linear infinite;
-  }
-  @keyframes ev-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  .fai {
-    margin-bottom: var(--sp-4);
-  }
-  :global(.fpath) {
-    display: flex !important;
-    align-items: flex-start;
-    gap: 10px;
-    width: 100%;
-    margin: calc(-1 * var(--sp-3)) 0 var(--sp-5);
-    padding: 10px var(--sp-4) !important;
-    border-radius: 12px;
-    text-align: left;
-  }
-  .fpt {
-    flex: 1;
-    min-width: 0;
-    font-family: var(--font-mono);
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    overflow-wrap: anywhere;
-  }
-  .fpc {
-    flex: none;
-    color: var(--accent);
-    display: grid;
-    padding-top: 1px;
-  }
-  .sbtns {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding-bottom: var(--sp-2);
-  }
 
   /* ------------------------------------------------------------ name sheet */
   .nform {
@@ -1475,42 +1665,273 @@
     color: var(--bad);
   }
 
-  /* ------------------------------------------------------------ delete sheet */
-  .dlh {
+  /* ------------------------------------------------------------ drive row + storage info button */
+  .drw {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 4px 0 var(--sp-3);
   }
-  .dlt {
+  .drw > :global(.cm-host) {
+    flex: 1;
+    min-width: 0;
+  }
+  .drw + .drw::before {
+    content: '';
+    position: absolute;
+    left: calc(var(--sp-4) + 44px);
+    right: 0;
+    top: 0;
+    border-top: 0.5px solid var(--separator);
+    z-index: 1;
+  }
+  .drw :global(.drinfo) {
+    flex: none;
+    display: grid !important;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin-right: 6px;
+    border-radius: 50%;
+    color: var(--accent);
+  }
+
+  /* ------------------------------------------------------------ search scope + status */
+  .fscope {
+    margin-top: 10px;
+  }
+  .fsrch {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: var(--sp-6) 0;
+    font-size: var(--fs-subhead);
+    color: var(--label-3);
+  }
+  .spin {
+    flex: none;
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 2.2px solid var(--accent-soft);
+    border-top-color: var(--accent);
+    animation: f-spin 800ms linear infinite;
+  }
+  .spin.sm {
+    width: 14px;
+    height: 14px;
+    border-width: 2px;
+  }
+  @keyframes f-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* ------------------------------------------------------------ AI (semantic) search */
+  :global(.semask) {
+    display: flex !important;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 60px;
+    margin-top: var(--sp-4);
+    padding: 10px var(--sp-4) !important;
+    border-radius: var(--r-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    text-align: left;
+  }
+  .semi {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .semt {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
-  .dln {
-    font-size: var(--fs-headline);
-    font-weight: var(--w-semibold);
+  .semtt {
+    font-size: var(--fs-body);
     color: var(--label);
-    overflow-wrap: anywhere;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .dls {
+  .semts {
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  .dlp {
+  .sem {
+    margin-top: var(--sp-6);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .semh {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 var(--sp-4);
+  }
+  .semh .semi {
+    width: 22px;
+    height: 22px;
+  }
+  .semn {
+    margin-left: auto;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .sema {
+    padding: 12px var(--sp-4);
+    border-radius: var(--r-card);
     font-size: var(--fs-subhead);
+    line-height: 1.45;
+    color: var(--label);
+  }
+  .sema :global(p) {
+    margin: 0;
+  }
+  .sema :global(p + p),
+  .sema :global(ul) {
+    margin: 6px 0 0;
+  }
+  .sema :global(ul) {
+    padding-left: 18px;
+  }
+
+  /* ------------------------------------------------------------ cleanup suggestion */
+  :global(.fclean) {
+    margin-bottom: var(--sp-4);
+  }
+  .clb {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .clt {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-subhead);
+    line-height: 1.35;
     color: var(--label-2);
-    margin-bottom: var(--sp-5);
+  }
+  .clt b {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+
+  /* ------------------------------------------------------------ favorites mark, selection */
+  .fstar {
+    display: inline-grid;
+    vertical-align: -1px;
+    margin-right: 4px;
+    color: var(--warn);
+  }
+  .fstar :global(svg) {
+    fill: currentColor;
+  }
+  .fck {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1.5px solid var(--label-4);
+    color: #fff;
+    transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+  }
+  .fck.on {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .fca {
+    position: relative;
+  }
+  .fca.picked {
+    opacity: 0.82;
+  }
+  .fcck {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+  }
+  .fcck .fck {
+    background: color-mix(in oklab, var(--surface) 70%, transparent);
+    border-color: #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
+  }
+  .fcck .fck.on {
+    background: var(--accent);
+  }
+  .selpad {
+    height: 76px;
+  }
+  .selbar {
+    position: fixed;
+    z-index: 30;
+    left: max(var(--margin), calc(50% - 280px));
+    right: max(var(--margin), calc(50% - 280px));
+    bottom: calc(var(--tabbar-space) - 6px);
+    display: flex;
+    justify-content: space-around;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 22px;
+    box-shadow: var(--shadow-float, 0 8px 30px rgb(0 0 0 / 0.18));
+    animation: f-rise 260ms var(--ease-out);
+  }
+  .selbar :global(.sba) {
+    flex: 1;
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 54px;
+    border-radius: 16px;
+    color: var(--accent);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+  }
+  .selbar :global(.sba.bad) {
+    color: var(--bad);
+  }
+  .selbar :global(.sba[disabled]),
+  .selbar :global(.sba[aria-disabled='true']) {
+    color: var(--label-4);
+  }
+  @keyframes f-rise {
+    from {
+      opacity: 0;
+      transform: translateY(16px);
+    }
+  }
+  .sumsk {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 0 var(--sp-5);
   }
 
   :global([data-motion='reduce']) .upb > span,
   :global([data-motion='reduce']) .flist,
-  :global([data-motion='reduce']) .fgrid {
+  :global([data-motion='reduce']) .fgrid,
+  :global([data-motion='reduce']) .fck {
     transition: none;
   }
-  :global([data-motion='reduce']) .pvimg img,
-  :global([data-motion='reduce']) .pvt {
+  :global([data-motion='reduce']) .selbar {
     animation: none;
   }
 </style>
