@@ -18,6 +18,7 @@ mod input;
 mod layouts;
 mod media;
 mod misc;
+mod notify_store;
 mod platform;
 mod screen;
 mod sound;
@@ -31,6 +32,7 @@ pub fn router() -> ModRouter {
         .merge(audio::routes())
         .merge(display::routes())
         .merge(misc::routes())
+        .merge(notify_store::routes())
         .merge(cliphist::routes())
         .merge(apps::routes())
         .merge(layouts::routes())

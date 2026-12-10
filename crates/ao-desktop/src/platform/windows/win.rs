@@ -13,10 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
+    EnumWindows, FlashWindowEx, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
     SetWindowPlacement, ShowWindow, BringWindowToTop, GWL_EXSTYLE, GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WS_EX_TOOLWINDOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, FLASHWINFO, FLASHW_ALL, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -169,4 +169,17 @@ pub fn set_window_rect(id: i64, r: &WindowRect) -> ApiResult<()> {
     wp.rcNormalPosition = RECT { left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height };
     wp.showCmd = if r.maximized { SW_SHOWMAXIMIZED.0 as u32 } else { SW_SHOWNORMAL.0 as u32 };
     unsafe { SetWindowPlacement(h, &wp).ae() }
+}
+
+/// Flash the caption + taskbar button of every visible top-level window (Find my PC) ~10 times.
+/// Returns how many windows were asked to flash.
+pub fn flash_windows() -> ApiResult<usize> {
+    let mut hs: Vec<HWND> = Vec::new();
+    unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut hs as *mut _ as isize)).ae()? };
+    for &h in &hs {
+        let fi = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: h, dwFlags: FLASHW_ALL, uCount: 10, dwTimeout: 0 };
+        // Return value is the previous flash state, not success.
+        let _ = unsafe { FlashWindowEx(&fi) };
+    }
+    Ok(hs.len())
 }

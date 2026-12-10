@@ -71,7 +71,8 @@ pub enum InputMsg {
     Monitor { index: usize },
 }
 
-fn abs_point(m: &Monitor, x: f64, y: f64) -> (i32, i32) {
+/// Normalized 0..1 point on `m` → virtual-desktop physical pixel.
+pub fn abs_point(m: &Monitor, x: f64, y: f64) -> (i32, i32) {
     let x = x.clamp(0.0, 1.0);
     let y = y.clamp(0.0, 1.0);
     let px = m.x + ((m.width.saturating_sub(1)) as f64 * x).round() as i32;

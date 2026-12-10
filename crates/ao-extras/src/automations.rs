@@ -1232,6 +1232,10 @@ pub fn start(ctx: &Ctx) {
         Ok(pause_view())
     });
     a.register(
+        spec("game.running", "Which game is running right now (fullscreen game, the miner's game list, or a launcher's game folder)"),
+        |ctx, _b: Value| async move { Ok(json!({"game": crate::platform::game_running(&game_patterns(&ctx)).await})) },
+    );
+    a.register(
         spec("alert.send", "Send an alert to the phone app").args(json!({"title": "string", "body": "string (optional)", "level": "info|warning|error (optional)", "desktop": "bool: also show a desktop notification"})),
         |ctx, a: Value| async move {
             let title = a["title"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad("title is required"))?.to_string();

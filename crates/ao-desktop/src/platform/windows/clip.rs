@@ -1,6 +1,9 @@
 //! Clipboard change detection without opening the clipboard (so we never block other apps).
 use windows::core::w;
-use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW};
+use windows::Win32::System::DataExchange::{
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// Bumps on every clipboard change; cheap, needs no clipboard lock.
 pub fn clipboard_seq() -> Option<u32> {
@@ -18,5 +21,17 @@ pub fn clipboard_private() -> bool {
         ]
         .into_iter()
         .any(|f| f != 0 && IsClipboardFormatAvailable(f).is_ok())
+    }
+}
+
+/// Process that put the current content on the clipboard: the clipboard owner window's process,
+/// else (owner-less `SetClipboardData` callers) the foreground window's process at copy time.
+pub fn clipboard_owner_pid() -> Option<u32> {
+    unsafe {
+        let owner = GetClipboardOwner().ok().filter(|h| !h.is_invalid());
+        let hwnd = owner.or_else(|| Some(GetForegroundWindow()).filter(|h| !h.is_invalid()))?;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
     }
 }

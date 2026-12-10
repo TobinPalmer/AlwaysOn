@@ -41,6 +41,13 @@ if ($countryCode) {
         }
     }
 }
+# bytes through the tunnel interface (counters start when the interface comes up)
+$traffic = $null
+$ifName = if ($viaProfile) { 'IPVanish' } elseif ($adapter) { $adapter.Name } else { ($profiles | Where-Object { $_.ConnectionStatus -eq 'Connected' } | Select-Object -First 1).Name }
+if ($ifName) {
+    $ni = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $ifName -and $_.OperationalStatus -eq 'Up' } | Select-Object -First 1
+    if ($ni) { $st = $ni.GetIPStatistics(); $traffic = [pscustomobject]@{ rx_bytes = [int64]$st.BytesReceived; tx_bytes = [int64]$st.BytesSent } }
+}
 $list = @($profiles | Where-Object { $_ } | ForEach-Object {
     [pscustomobject]@{ name = $_.Name; server = $_.ServerAddress; tunnel = [string]$_.TunnelType; status = [string]$_.ConnectionStatus; remember_credential = [bool]$_.RememberCredential }
 })
@@ -58,6 +65,7 @@ $list = @($profiles | Where-Object { $_ } | ForEach-Object {
         can_disconnect = [bool]$viaProfile
     }
     profiles = $list
+    traffic = $traffic
 } | ConvertTo-Json -Compress -Depth 5
 "#;
 
@@ -140,9 +148,17 @@ if ($d.Count -gt 0) {
     if ($null -ne $_.Data) { $props["$($_.InstanceId)|$($_.KeyName)"] = $_.Data }
   }
 }
+# DEVPKEY_Bluetooth_LastConnectedTime (FILETIME). Queried per device node: batched
+# Get-PnpDeviceProperty calls mis-pair this key with instance ids.
+$kl = '{2BD67D8B-8BEB-48D5-87E0-6CDA3428040A} 11'
+$last = @{}
+foreach ($x in @($d | Where-Object { $_.InstanceId -match '^(BTHENUM|BTHLE)\\DEV_' })) {
+  $p = Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName $kl
+  if ($p -and $p.Data -is [datetime]) { $last[$x.InstanceId] = ([DateTimeOffset]$p.Data).ToUnixTimeMilliseconds() }
+}
 ConvertTo-Json -Compress -InputObject @($d | ForEach-Object {
   [pscustomobject]@{ id = $_.InstanceId; name = [string]$_.FriendlyName; present = [bool]$_.Present
-    connected = $props["$($_.InstanceId)|$kc"]; battery = $props["$($_.InstanceId)|$kb"] }
+    connected = $props["$($_.InstanceId)|$kc"]; battery = $props["$($_.InstanceId)|$kb"]; last = $last[$_.InstanceId] }
 })
 "#;
 
@@ -165,6 +181,7 @@ pub async fn bt_nodes() -> Result<Vec<BtNode>, ApiError> {
             connected: n["connected"].as_bool(),
             battery: n["battery"].as_f64(),
             present: n["present"].as_bool().unwrap_or(false),
+            last_connected_ms: n["last"].as_i64().filter(|t| *t > 0),
         })
         .collect())
 }
@@ -244,4 +261,14 @@ pub async fn ensure_airpods_helper(exe: &std::path::Path) {
         ps_quote(&exe.to_string_lossy())
     );
     let _ = cmd::powershell(&script, Duration::from_secs(20)).await;
+}
+
+/// The IPVanish app's data folder (settings JSON + cached server catalog), if present.
+pub fn ipvanish_dir() -> Option<PathBuf> {
+    Some(local_appdata()?.join("IPVanish").join("VPN")).filter(|d| d.is_dir())
+}
+
+/// Raw output of three ICMP echo probes (parsed by `super::parse_ping`).
+pub async fn ping_raw(host: &str) -> String {
+    cmd::run("ping", &["-n", "3", "-w", "1000", host], Duration::from_secs(10)).await.stdout
 }

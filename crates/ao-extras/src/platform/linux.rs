@@ -69,7 +69,7 @@ pub async fn bt_nodes() -> Result<Vec<BtNode>, ApiError> {
             .find_map(|l| l.trim().strip_prefix("Battery Percentage:"))
             .and_then(|s| s.split('(').nth(1))
             .and_then(|s| s.trim_end_matches(')').trim().parse::<f64>().ok());
-        nodes.push(BtNode { id: mac.to_string(), name: name.to_string(), connected: Some(connected), battery, present: true });
+        nodes.push(BtNode { id: mac.to_string(), name: name.to_string(), connected: Some(connected), battery, present: true, last_connected_ms: None });
     }
     Ok(nodes)
 }
@@ -122,4 +122,14 @@ pub async fn game_running(patterns: &[String]) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+/// No IPVanish desktop app data on Linux.
+pub fn ipvanish_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Raw output of three ICMP echo probes (parsed by `super::parse_ping`).
+pub async fn ping_raw(host: &str) -> String {
+    cmd::run("ping", &["-n", "-c", "3", "-W", "1", "-i", "0.3", host], std::time::Duration::from_secs(10)).await.stdout
 }

@@ -7,6 +7,8 @@ use axum::routing::{get, post};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -49,9 +51,40 @@ pub fn shape_airpods(s: &Value) -> Value {
     v
 }
 
+/// address → last time the agent saw the device connected (persisted in `bluetooth/seen.json`).
+static SEEN: Mutex<Option<BTreeMap<String, i64>>> = Mutex::new(None);
+
+/// Merge the agent's own "last seen connected" memory into `last_connected_ms` (connected = now).
+/// Returns true when the memory changed enough to be worth saving (new device or > 10 min newer).
+pub fn apply_seen(devices: &mut [Value], seen: &mut BTreeMap<String, i64>, now: i64) -> bool {
+    let mut dirty = false;
+    for d in devices.iter_mut() {
+        let Some(addr) = d["address"].as_str().map(str::to_string) else { continue };
+        if d["connected"].as_bool() == Some(true) {
+            let prev = seen.insert(addr.clone(), now);
+            dirty |= prev.is_none_or(|p| now - p > 600_000);
+        }
+        let best = d["last_connected_ms"].as_i64().max(seen.get(&addr).copied());
+        d["last_connected_ms"] = json!(best);
+    }
+    dirty
+}
+
+fn merge_seen(ctx: &Ctx, devices: &mut [Value]) {
+    let path = ctx.paths().sub("bluetooth").join("seen.json");
+    let mut g = SEEN.lock();
+    let seen = g.get_or_insert_with(|| std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
+    if apply_seen(devices, seen, now_ms()) {
+        if let Ok(s) = serde_json::to_string(&*seen) {
+            let _ = std::fs::write(&path, s);
+        }
+    }
+}
+
 pub async fn refresh_devices(ctx: &Ctx) -> ApiResult<Value> {
     let nodes = platform::bt_nodes().await?;
-    let devices = platform::group_nodes(&nodes);
+    let mut devices = platform::group_nodes(&nodes);
+    merge_seen(ctx, &mut devices);
     let airpods = ctx.hub().latest("airpods").map(|a| (*a).clone());
     let v = json!({"devices": devices, "airpods": airpods, "updated_ms": now_ms()});
     low_battery(ctx, &devices);
@@ -60,7 +93,6 @@ pub async fn refresh_devices(ctx: &Ctx) -> ApiResult<Value> {
 }
 
 fn low_battery(ctx: &Ctx, devices: &[Value]) {
-    use parking_lot::Mutex;
     use std::collections::HashSet;
     use std::sync::OnceLock;
     static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -244,5 +276,25 @@ pub fn start(ctx: &Ctx) {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_memory() {
+        let mut devs = vec![
+            json!({"address": "A", "connected": true, "last_connected_ms": 5}),
+            json!({"address": "B", "connected": false, "last_connected_ms": null}),
+            json!({"address": "C", "connected": false, "last_connected_ms": 7}),
+        ];
+        let mut seen = BTreeMap::from([("B".to_string(), 50), ("C".to_string(), 3)]);
+        assert!(apply_seen(&mut devs, &mut seen, 1_000_000));
+        assert_eq!(devs[0]["last_connected_ms"], 1_000_000);
+        assert_eq!(devs[1]["last_connected_ms"], 50);
+        assert_eq!(devs[2]["last_connected_ms"], 7);
+        assert!(!apply_seen(&mut devs, &mut seen, 1_000_100));
     }
 }

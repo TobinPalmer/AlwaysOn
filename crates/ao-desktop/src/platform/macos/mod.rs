@@ -18,6 +18,7 @@ mod capture;
 mod clip;
 mod media;
 mod screen;
+mod toast;
 mod windows;
 
 pub use audio::*;
@@ -25,6 +26,7 @@ pub use capture::*;
 pub use clip::*;
 pub use media::*;
 pub use screen::*;
+pub use toast::*;
 pub use windows::*;
 
 use std::io::Read;

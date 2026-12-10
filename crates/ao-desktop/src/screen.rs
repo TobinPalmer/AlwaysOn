@@ -2,7 +2,7 @@
 //! control (WS `/stream/input`, `POST /input/*`). Topic `screen` {active, viewers, controllers}.
 
 use crate::input::{self, Btn, Cmd, Dir, InputMsg};
-use crate::platform::{self, Monitor};
+use crate::platform::{self, Monitor, UiElement};
 use crate::stream::{pump, Incoming, Msg};
 use crate::util::{blocking, caller_name, fmt_duration, ViewerGuard};
 use ao_core::actions::spec;
@@ -398,8 +398,17 @@ struct InputBody {
 /// One-shot remote-input message (same schema as the `/stream/input` WS).
 async fn post_input(Json(b): Json<InputBody>) -> ApiResult<Json<Value>> {
     let msg: InputMsg = serde_json::from_value(b.msg).map_err(|e| ApiError::bad(format!("input: {e}")))?;
+    let m = monitor_or_default(b.monitor).await;
+    for c in input::to_cmds(&msg, &m) {
+        input::exec(c).await?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Monitor `index` (else the first; else a 1×1 dummy so normalized maths stays sane).
+async fn monitor_or_default(index: usize) -> Monitor {
     let mons = blocking(platform::monitors).await.unwrap_or_default();
-    let m = mons.get(b.monitor).or_else(|| mons.first()).cloned().unwrap_or(Monitor {
+    mons.get(index).or_else(|| mons.first()).cloned().unwrap_or(Monitor {
         index: 0,
         name: String::new(),
         x: 0,
@@ -407,11 +416,41 @@ async fn post_input(Json(b): Json<InputBody>) -> ApiResult<Json<Value>> {
         width: 1,
         height: 1,
         primary: true,
-    });
-    for c in input::to_cmds(&msg, &m) {
-        input::exec(c).await?;
+    })
+}
+
+/// A UI element's rect → `{x,y,w,h}` normalized to `m` (clipped to it), but only when it
+/// plausibly is the click target: non-empty, contains the clicked pixel and covers at most a
+/// quarter of the monitor (a whole window / pane isn't a useful outline).
+fn norm_bounds(m: &Monitor, px: i32, py: i32, e: &UiElement) -> Option<Value> {
+    let (mw, mh) = (m.width as i64, m.height as i64);
+    if e.width <= 0 || e.height <= 0 || mw <= 0 || mh <= 0 {
+        return None;
     }
-    Ok(Json(json!({ "ok": true })))
+    let (ex0, ey0) = (e.x as i64, e.y as i64);
+    let (ex1, ey1) = (ex0 + e.width as i64, ey0 + e.height as i64);
+    let (px, py) = (px as i64, py as i64);
+    if px < ex0 || px >= ex1 || py < ey0 || py >= ey1 {
+        return None;
+    }
+    let (mx, my) = (m.x as i64, m.y as i64);
+    let (x0, y0, x1, y1) = (ex0.max(mx), ey0.max(my), ex1.min(mx + mw), ey1.min(my + mh));
+    if x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) * 4 > mw * mh {
+        return None;
+    }
+    let r = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    Some(json!({
+        "x": r((x0 - mx) as f64 / mw as f64),
+        "y": r((y0 - my) as f64 / mh as f64),
+        "w": r((x1 - x0) as f64 / mw as f64),
+        "h": r((y1 - y0) as f64 / mh as f64),
+    }))
+}
+
+/// `{x, y}` (0..1) + `monitor` from action args.
+fn point_args(a: &Value) -> ApiResult<(f64, f64, usize)> {
+    let unit = |k: &str| a.get(k).and_then(Value::as_f64).filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| ApiError::bad(format!("{k} must be a number 0..1")));
+    Ok((unit("x")?, unit("y")?, a.get("monitor").and_then(Value::as_u64).unwrap_or(0) as usize))
 }
 
 pub fn start(ctx: &Ctx) {
@@ -448,6 +487,48 @@ pub fn start(ctx: &Ctx) {
             Ok(json!({ "ok": true }))
         },
     );
+    // Dangerous: a click can confirm anything, so AI proposals of it always need a tap.
+    ctx.actions().register(
+        spec("input.click", "Click on the screen")
+            .args(json!({
+                "x": "float 0..1 of the monitor width",
+                "y": "float 0..1 of the monitor height",
+                "monitor": "index (default 0 = the one in screenshots)",
+                "button": "left|right|middle (default left)",
+                "double": "bool?",
+                "bounds": "{x,y,w,h} 0..1: rect of the control being clicked (optional, shown to the user)",
+            }))
+            .danger(),
+        |c, a: Value| async move {
+            let (x, y, monitor) = point_args(&a)?;
+            let button: Option<Btn> = match a.get("button") {
+                None | Some(Value::Null) => None,
+                Some(b) => Some(serde_json::from_value(b.clone()).map_err(|_| ApiError::bad("button must be left, right or middle"))?),
+            };
+            let double = a.get("double").and_then(Value::as_bool).unwrap_or(false);
+            let m = monitor_or_default(monitor).await;
+            for cmd in input::to_cmds(&InputMsg::Click { button, x: Some(x), y: Some(y), double }, &m) {
+                input::exec(cmd).await?;
+            }
+            c.timeline().info("screen", format!("Clicked at {:.0}%, {:.0}% of monitor {} (action)", x * 100.0, y * 100.0, m.index));
+            Ok(json!({ "ok": true }))
+        },
+    );
+    ctx.actions().register(
+        spec("input.element_at", "Find the UI control under a screen point").args(json!({ "x": "float 0..1", "y": "float 0..1", "monitor": "index (default 0)" })),
+        |_c, a: Value| async move {
+            let (x, y, monitor) = point_args(&a)?;
+            let m = monitor_or_default(monitor).await;
+            let (px, py) = input::abs_point(&m, x, y);
+            let el = blocking(move || platform::element_at(px, py)).await?;
+            let bounds = el.as_ref().and_then(|e| norm_bounds(&m, px, py, e));
+            Ok(json!({
+                "bounds": bounds,
+                "name": el.as_ref().map(|e| e.name.clone()),
+                "control": el.as_ref().map(|e| e.control.clone()),
+            }))
+        },
+    );
 }
 
 pub fn routes() -> ModRouter {
@@ -459,4 +540,48 @@ pub fn routes() -> ModRouter {
         .route("/input", post(post_input))
         .route("/input/text", post(post_text))
         .route("/input/key", post(post_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> Monitor {
+        Monitor { index: 0, name: String::new(), x, y, width: w, height: h, primary: true }
+    }
+
+    fn el(x: i32, y: i32, w: i32, h: i32) -> UiElement {
+        UiElement { x, y, width: w, height: h, name: "Update".into(), control: "button".into() }
+    }
+
+    #[test]
+    fn bounds_normalized_to_monitor() {
+        // Second monitor to the right of a 1920-wide primary.
+        let m = mon(1920, 0, 2000, 1000);
+        let b = norm_bounds(&m, 2150, 120, &el(2120, 100, 200, 50)).unwrap();
+        assert_eq!(b, json!({ "x": 0.1, "y": 0.1, "w": 0.1, "h": 0.05 }));
+    }
+
+    #[test]
+    fn bounds_rejected_when_implausible() {
+        let m = mon(0, 0, 2000, 1000);
+        // point outside the element
+        assert!(norm_bounds(&m, 10, 10, &el(100, 100, 50, 20)).is_none());
+        // a whole window
+        assert!(norm_bounds(&m, 500, 500, &el(0, 0, 1600, 900)).is_none());
+        // empty
+        assert!(norm_bounds(&m, 100, 100, &el(100, 100, 0, 20)).is_none());
+        // clipped to the monitor edge
+        let b = norm_bounds(&m, 5, 5, &el(-50, 0, 100, 100)).unwrap();
+        assert_eq!(b, json!({ "x": 0.0, "y": 0.0, "w": 0.025, "h": 0.1 }));
+    }
+
+    #[test]
+    fn click_point_args() {
+        assert_eq!(point_args(&json!({ "x": 0.5, "y": 0.25 })).unwrap(), (0.5, 0.25, 0));
+        assert_eq!(point_args(&json!({ "x": 0, "y": 1, "monitor": 1 })).unwrap(), (0.0, 1.0, 1));
+        assert!(point_args(&json!({ "x": 1.5, "y": 0.2 })).is_err());
+        assert!(point_args(&json!({ "x": 640, "y": 480 })).is_err());
+        assert!(point_args(&json!({ "y": 0.2 })).is_err());
+    }
 }

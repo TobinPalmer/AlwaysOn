@@ -64,6 +64,7 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .route("/actions/{id}", post(run_action))
         .route("/ws", get(ws::handler))
         .merge(auth::routes())
+        .merge(crate::push::routes())
         .merge(ao_system::router())
         .merge(ao_desktop::router())
         .merge(ao_miner::router())

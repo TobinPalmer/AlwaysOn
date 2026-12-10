@@ -52,12 +52,14 @@ pub async fn clipboard_get() -> ApiResult<Value> {
 }
 
 pub async fn clipboard_set_text(text: String) -> ApiResult<()> {
+    crate::cliphist::note_self_set();
     blocking(move || clipboard()?.set_text(text).map_err(|e| ApiError::internal(format!("clipboard: {e}")))).await
 }
 
 async fn clipboard_set_image(data: String) -> ApiResult<()> {
     let b64 = data.split_once("base64,").map(|(_, b)| b).unwrap_or(&data);
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| ApiError::bad(format!("image: {e}")))?;
+    crate::cliphist::note_self_set();
     blocking(move || {
         let img = image::load_from_memory(&bytes).map_err(|e| ApiError::bad(format!("image: {e}")))?.to_rgba8();
         let (w, h) = img.dimensions();
@@ -97,21 +99,30 @@ async fn post_clipboard(State(ctx): State<Ctx>, Json(b): Json<ClipBody>) -> ApiR
 
 // ---------------------------------------------------------------- notify / speak / open
 
-#[derive(Deserialize)]
-struct NotifyBody {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    body: String,
+// POST /notify lives in notify_store (interactive toasts, receipts, replies).
+
+/// Speech in progress (aborting the task drops the child, which `kill_on_drop` ends).
+static SPEAKING: parking_lot::Mutex<Vec<tokio::task::AbortHandle>> = parking_lot::Mutex::new(Vec::new());
+
+fn track_speech(h: tokio::task::JoinHandle<()>) {
+    let mut v = SPEAKING.lock();
+    v.retain(|a| !a.is_finished());
+    v.push(h.abort_handle());
 }
 
-async fn post_notify(State(ctx): State<Ctx>, Json(b): Json<NotifyBody>) -> ApiResult<Json<Value>> {
-    if b.title.is_empty() && b.body.is_empty() {
-        return Err(ApiError::bad("title or body required"));
+/// Stop anything being spoken right now. Returns how many utterances were cut off.
+pub fn stop_speaking() -> usize {
+    let mut v = SPEAKING.lock();
+    let n = v.iter().filter(|a| !a.is_finished()).count();
+    for a in v.drain(..) {
+        a.abort();
     }
-    let title = if b.title.is_empty() { "AlwaysOn".to_string() } else { b.title };
-    ctx.notify_desktop(&title, &b.body);
-    Ok(Json(json!({ "ok": true })))
+    n
+}
+
+async fn post_speak_stop() -> Json<Value> {
+    let n = stop_speaking();
+    Json(json!({ "ok": true, "stopped": n }))
 }
 
 pub async fn speak(text: &str, rate: Option<i32>, voice: Option<&str>) -> ApiResult<()> {
@@ -127,12 +138,12 @@ pub async fn speak(text: &str, rate: Option<i32>, voice: Option<&str>) -> ApiRes
             ps_string(&text)
         );
         // Fire and forget: speaking can take a while.
-        tokio::spawn(async move {
+        track_speech(tokio::spawn(async move {
             let o = cmd::powershell(&script, Duration::from_secs(300)).await;
             if !o.ok() {
                 tracing::warn!("speak failed: {}", o.stderr.trim());
             }
-        });
+        }));
         Ok(())
     } else if cfg!(target_os = "macos") {
         let mut c = cmd::command("say");
@@ -144,9 +155,9 @@ pub async fn speak(text: &str, rate: Option<i32>, voice: Option<&str>) -> ApiRes
             c.arg("-r").arg((175 + r.clamp(-10, 10) * 12).to_string());
         }
         c.arg(text);
-        tokio::spawn(async move {
+        track_speech(tokio::spawn(async move {
             let _ = cmd::run_cmd(c, Duration::from_secs(300)).await;
-        });
+        }));
         Ok(())
     } else {
         Err(ApiError::unsupported("tts"))
@@ -229,13 +240,16 @@ struct FindBody {
     message: Option<String>,
     #[serde(default)]
     volume: Option<f64>,
+    /// Flash every window's caption/taskbar button too (default true).
+    #[serde(default)]
+    flash: Option<bool>,
 }
 
 const FIND_TEXT: &str = "Over here! I'm over here! Over here!";
 
 /// Unmute, turn the volume up, say something and pop a notification. Returns the previous
 /// volume so the phone can restore it.
-pub async fn find_pc(ctx: &Ctx, message: Option<String>, volume: Option<f64>) -> ApiResult<Value> {
+pub async fn find_pc(ctx: &Ctx, message: Option<String>, volume: Option<f64>, flash: bool) -> ApiResult<Value> {
     let prev = crate::audio::current(ctx).await.ok();
     let mut audio_ok = true;
     if crate::audio::set_mute(ctx, Some(false)).await.is_err() {
@@ -245,6 +259,7 @@ pub async fn find_pc(ctx: &Ctx, message: Option<String>, volume: Option<f64>) ->
         audio_ok = false;
     }
     let text = message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| FIND_TEXT.into());
+    let flashed = flash && blocking(crate::platform::flash_windows).await.is_ok_and(|n| n > 0);
     let spoke = speak(&text, Some(0), None).await.is_ok();
     ctx.notify_desktop("Find My PC", "Someone is looking for this PC from their phone.");
     ctx.timeline().info("desktop", "Find My PC triggered");
@@ -255,26 +270,37 @@ pub async fn find_pc(ctx: &Ctx, message: Option<String>, volume: Option<f64>) ->
         "ok": true,
         "spoke": spoke,
         "notified": true,
+        "flashed": flashed,
         "restore": prev.map(|p| json!({ "volume": p.volume, "muted": p.muted })),
     }))
 }
 
 async fn post_find_pc(State(ctx): State<Ctx>, body: Option<Json<FindBody>>) -> ApiResult<Json<Value>> {
     let b = body.map(|b| b.0).unwrap_or_default();
-    Ok(Json(find_pc(&ctx, b.message, b.volume).await?))
+    Ok(Json(find_pc(&ctx, b.message, b.volume, b.flash.unwrap_or(true)).await?))
 }
 
 const URL_SCHEMES: &[&str] = &[
     "http", "https", "mailto", "tel", "spotify", "steam", "discord", "ms-settings", "zoommtg", "msteams", "slack", "obsidian",
 ];
 
+fn url_scheme_ok(url: &str) -> bool {
+    let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+    URL_SCHEMES.contains(&scheme.as_str())
+}
+
+/// Would `open_url` accept this (scheme allow-list, no control chars / quotes, ≤ 4 KB)?
+pub fn url_allowed(url: &str) -> bool {
+    let url = url.trim();
+    url_scheme_ok(url) && !(url.chars().any(|c| c.is_control() || c == '"') || url.len() > 4096)
+}
+
 pub async fn open_url(url: &str) -> ApiResult<()> {
     let url = url.trim();
-    let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
-    if !URL_SCHEMES.contains(&scheme.as_str()) {
+    if !url_scheme_ok(url) {
         return Err(ApiError::bad(format!("only {} URLs can be opened", URL_SCHEMES.join(", "))));
     }
-    if url.chars().any(|c| c.is_control() || c == '"') || url.len() > 4096 {
+    if !url_allowed(url) {
         return Err(ApiError::bad("invalid URL"));
     }
     if cfg!(windows) {
@@ -311,6 +337,8 @@ pub fn start(ctx: &Ctx) {
     crate::cliphist::start(ctx, has_display);
     ctx.set_cap("notify", true);
     ctx.set_cap("tts", cfg!(any(windows, target_os = "macos")));
+    ctx.set_cap("tts_stop", cfg!(any(windows, target_os = "macos")));
+    crate::notify_store::start(ctx);
 
     let a = ctx.actions();
     a.register(spec("clipboard.set", "Copy text to the computer's clipboard").args(json!({ "text": "string" })), |c, a: Value| async move {
@@ -322,13 +350,17 @@ pub fn start(ctx: &Ctx) {
     a.register(spec("clipboard.get", "Read the computer's clipboard"), |_c, _a| async move { clipboard_get().await });
     a.register(
         spec("desktop.find_pc", "Make the computer speak out loud at full volume so you can find it").args(json!({ "message": "optional text to say" })),
-        |c, a: Value| async move { find_pc(&c, a.get("message").and_then(|x| x.as_str()).map(String::from), None).await },
+        |c, a: Value| async move { find_pc(&c, a.get("message").and_then(|x| x.as_str()).map(String::from), None, true).await },
     );
     a.register(spec("desktop.notify", "Show a notification on the computer").args(json!({ "title": "string", "body": "string" })), |c, a: Value| async move {
         let title = a.get("title").and_then(|x| x.as_str()).unwrap_or("AlwaysOn");
         let body = a.get("body").and_then(|x| x.as_str()).unwrap_or("");
-        c.notify_desktop(title, body);
-        Ok(json!({ "ok": true }))
+        let id = crate::notify_store::new_id();
+        crate::notify_store::show(&c, &id, title, body, &[], false);
+        Ok(json!({ "ok": true, "id": id }))
+    });
+    a.register(spec("desktop.stop_speaking", "Stop anything the computer is saying out loud"), |_c, _a: Value| async move {
+        Ok(json!({ "ok": true, "stopped": stop_speaking() }))
     });
     a.register(spec("desktop.speak", "Say something out loud on the computer").args(json!({ "text": "string", "rate": "-10..10 (optional)" })), |_c, a: Value| async move {
         let t = a.get("text").and_then(|x| x.as_str()).ok_or_else(|| ApiError::bad("text required"))?;
@@ -347,8 +379,9 @@ pub fn routes() -> ModRouter {
     Router::new()
         .route("/clipboard", get(get_clipboard).post(post_clipboard))
         .route("/clipboard/image", get(get_clipboard_image))
-        .route("/notify", post(post_notify))
+        .route("/notify", post(crate::notify_store::post_notify))
         .route("/speak", post(post_speak))
+        .route("/speak/stop", post(post_speak_stop))
         .route("/tts/voices", get(get_voices))
         .route("/find-pc", post(post_find_pc))
         .route("/open-url", post(post_open_url))

@@ -6,6 +6,7 @@ mod clip;
 mod media;
 mod screen;
 mod shell;
+mod toast;
 mod win;
 
 pub use audio::*;
@@ -14,6 +15,7 @@ pub use clip::*;
 pub use media::*;
 pub use screen::*;
 pub use shell::*;
+pub use toast::*;
 pub use win::*;
 
 use ao_core::{ApiError, ApiResult};

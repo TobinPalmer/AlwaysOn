@@ -173,6 +173,51 @@ pub fn split_actions(text: &str) -> (String, Vec<Proposed>) {
     (clean.trim().to_string(), found)
 }
 
+/// A normalized `{x,y,w,h}` rect: every value in 0..1, non-empty, inside the unit square.
+fn unit_rect(b: &Value) -> Option<Value> {
+    let g = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| (0.0..=1.0).contains(v));
+    let (x, y, w, h) = (g("x")?, g("y")?, g("w")?, g("h")?);
+    (w > 0.0 && h > 0.0 && x + w <= 1.001 && y + h <= 1.001).then(|| json!({ "x": x, "y": y, "w": w, "h": h }))
+}
+
+/// Does the rect contain the point (with a little slack for rounding / model imprecision)?
+fn rect_contains(b: &Value, px: f64, py: f64) -> bool {
+    const E: f64 = 0.01;
+    let g = |k: &str| b.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
+    px >= g("x") - E && px <= g("x") + g("w") + E && py >= g("y") - E && py <= g("y") + g("h") + E
+}
+
+/// The model's `bounds` for a click at `(x, y)`, if sane.
+fn model_bounds(args: &Value, x: f64, y: f64) -> Option<Value> {
+    args.get("bounds").and_then(unit_rect).filter(|b| rect_contains(b, x, y))
+}
+
+/// Give `input.click` proposals a `bounds {x,y,w,h}` (0..1 of the monitor) so the UI can
+/// outline the control about to be clicked: the OS UI-automation rect of the element under the
+/// point (`input.element_at`) when available, else the model's own `bounds` if sane, else none.
+pub async fn add_click_bounds(ctx: &Ctx, items: &mut [Proposed]) {
+    let lookup = ctx.actions().spec("input.element_at").is_some();
+    for p in items.iter_mut().filter(|p| p.action == "input.click").take(8) {
+        let unit = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|v| (0.0..=1.0).contains(v));
+        let (Some(x), Some(y)) = (unit(p.args.get("x")), unit(p.args.get("y"))) else { continue };
+        let mut found = None;
+        if lookup {
+            let q = json!({ "x": x, "y": y, "monitor": p.args.get("monitor").cloned().unwrap_or(json!(0)) });
+            let run = ctx.actions().run(ctx.clone(), "input.element_at", q);
+            if let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(3), run).await {
+                found = r.get("bounds").and_then(unit_rect).filter(|b| rect_contains(b, x, y));
+            }
+        }
+        let bounds = found.or_else(|| model_bounds(&p.args, x, y));
+        if let Some(o) = p.args.as_object_mut() {
+            match bounds {
+                Some(b) => o.insert("bounds".into(), b),
+                None => o.remove("bounds"),
+            };
+        }
+    }
+}
+
 /// Streams deltas through while hiding a trailing ```actions / ```meta block.
 #[derive(Default)]
 pub struct DeltaFilter {
@@ -317,6 +362,21 @@ impl Proposals {
 mod tests {
     use super::*;
 
+    #[test]
+    fn click_bounds_validation() {
+        let a = json!({ "x": 0.5, "y": 0.5, "bounds": { "x": 0.45, "y": 0.48, "w": 0.1, "h": 0.04 } });
+        assert_eq!(model_bounds(&a, 0.5, 0.5), Some(json!({ "x": 0.45, "y": 0.48, "w": 0.1, "h": 0.04 })));
+        // point outside the rect
+        assert_eq!(model_bounds(&a, 0.9, 0.9), None);
+        // pixels instead of fractions, empty, out of the unit square, missing
+        assert_eq!(model_bounds(&json!({ "bounds": { "x": 640, "y": 480, "w": 80, "h": 30 } }), 0.5, 0.5), None);
+        assert_eq!(model_bounds(&json!({ "bounds": { "x": 0.4, "y": 0.4, "w": 0, "h": 0.1 } }), 0.4, 0.4), None);
+        assert_eq!(model_bounds(&json!({ "bounds": { "x": 0.9, "y": 0.4, "w": 0.5, "h": 0.1 } }), 0.95, 0.45), None);
+        assert_eq!(model_bounds(&json!({}), 0.5, 0.5), None);
+        // extra keys are dropped
+        let b = unit_rect(&json!({ "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2, "label": "x" })).unwrap();
+        assert_eq!(b.as_object().unwrap().len(), 4);
+    }
     #[test]
     fn split() {
         let t = "Sure.\n\n```actions\n[{\"action\":\"perf.set_mode\",\"args\":{\"mode\":\"silent\"},\"reason\":\"quiet\",\"effect\":\"~5°C cooler\"}]\n```\n";

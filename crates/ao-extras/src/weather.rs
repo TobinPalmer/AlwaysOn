@@ -1,7 +1,7 @@
 //! Weather via Open-Meteo (forecast + air quality). Location from config or IP geolocation.
 use ao_core::actions::spec;
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -116,16 +116,21 @@ fn col<'a>(v: &'a Value, block: &str, key: &str) -> &'a [Value] {
     v[block][key].as_array().map(|a| a.as_slice()).unwrap_or(&[])
 }
 
-pub async fn fetch(ctx: &Ctx) -> anyhow::Result<Value> {
-    let c: WeatherConfig = ctx.module_config("weather");
-    let loc = location(ctx, &c).await?;
-    let imperial = c.units != "metric";
+/// Open-Meteo forecast query for one point.
+pub fn forecast_query(lat: f64, lon: f64, imperial: bool) -> Vec<(&'static str, String)> {
     let mut q: Vec<(&str, String)> = vec![
-        ("latitude", loc.latitude.to_string()),
-        ("longitude", loc.longitude.to_string()),
+        ("latitude", lat.to_string()),
+        ("longitude", lon.to_string()),
         ("current", "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,surface_pressure,visibility,uv_index,is_day".into()),
         ("hourly", "temperature_2m,apparent_temperature,precipitation_probability,precipitation,weather_code,wind_speed_10m,relative_humidity_2m,uv_index,is_day".into()),
         ("daily", "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max,precipitation_sum,uv_index_max,wind_speed_10m_max".into()),
+        ("minutely_15", "precipitation".into()),
+        // 15-minute steps around "now": the one ending at the current step, then the next 75 minutes
+        ("past_minutely_15", "1".into()),
+        ("forecast_minutely_15", "6".into()),
+        // hourly: the last 24 h (past_hourly) + the next 48 h; daily stays at forecast_days
+        ("past_hours", "24".into()),
+        ("forecast_hours", "48".into()),
         ("timezone", "auto".into()),
         ("forecast_days", "10".into()),
     ];
@@ -134,6 +139,194 @@ pub async fn fetch(ctx: &Ctx) -> anyhow::Result<Value> {
         q.push(("wind_speed_unit", "mph".into()));
         q.push(("precipitation_unit", "inch".into()));
     }
+    q
+}
+
+/// Open-Meteo local ISO ("2026-12-10T19:15") → "wall ms" (the string read as UTC).
+fn wall_ms(s: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok().map(|t| t.and_utc().timestamp_millis())
+}
+
+fn wall_iso(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
+}
+
+/// The next 60 minutes of precipitation rate (per hour) from Open-Meteo's 15-minute sums. Each 15-minute value is the
+/// sum over the preceding 15 minutes, so minute `t` belongs to the first step ending after it. `None` without 15-minute data.
+pub fn minutely(f: &Value, now_ms: i64, imperial: bool) -> Option<Vec<Value>> {
+    let steps: Vec<(i64, f64)> = col(f, "minutely_15", "time")
+        .iter()
+        .zip(col(f, "minutely_15", "precipitation"))
+        .filter_map(|(t, p)| Some((wall_ms(t.as_str()?)?, p.as_f64().unwrap_or(0.0))))
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    let offset = f["utc_offset_seconds"].as_i64().unwrap_or(0) * 1000;
+    let t0 = (now_ms + offset).div_euclid(60_000) * 60_000;
+    let scale = if imperial { 1000.0 } else { 100.0 };
+    let out: Vec<Value> = (0..60)
+        .map(|m| t0 + m * 60_000)
+        .map_while(|t| steps.iter().find(|(s, _)| *s > t).map(|(_, p)| json!({"time": wall_iso(t), "precip_rate": (p * 4.0 * scale).round() / scale})))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Pure payload builder (forecast + optional air quality + alerts). `now_ms` is a real epoch.
+pub fn build(f: &Value, aq: Option<&Value>, loc: &Location, imperial: bool, alerts: Vec<Value>, now_ms: i64) -> Value {
+    let cur = &f["current"];
+    let is_day = cur["is_day"].as_i64().unwrap_or(1) == 1;
+    let code = cur["weather_code"].as_i64().unwrap_or(-1);
+    let (cond, icon) = describe(code, is_day);
+    let current = json!({
+        "time": cur["time"], "temp": cur["temperature_2m"], "feels_like": cur["apparent_temperature"],
+        "humidity": cur["relative_humidity_2m"], "precip": cur["precipitation"], "code": code, "condition": cond, "icon": icon,
+        "cloud_cover": cur["cloud_cover"], "wind": cur["wind_speed_10m"], "wind_dir": cur["wind_direction_10m"], "gust": cur["wind_gusts_10m"],
+        "pressure": cur["surface_pressure"], "visibility": cur["visibility"], "uv": cur["uv_index"], "is_day": is_day,
+    });
+
+    // hourly: next 24 h starting at the current hour; past_hourly: the 24 h before it
+    let times = col(f, "hourly", "time");
+    let now_s = cur["time"].as_str().unwrap_or("");
+    let start = times.iter().position(|t| t.as_str().map(|t| t[..13.min(t.len())] >= now_s[..13.min(now_s.len())]).unwrap_or(false)).unwrap_or(0);
+    let hourly: Vec<Value> = (start..(start + 24).min(times.len()))
+        .map(|i| {
+            let code = col(f, "hourly", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
+            let day = col(f, "hourly", "is_day").get(i).and_then(|v| v.as_i64()).unwrap_or(1) == 1;
+            let (c, ic) = describe(code, day);
+            json!({
+                "time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i), "feels_like": col(f, "hourly", "apparent_temperature").get(i),
+                "precip_prob": col(f, "hourly", "precipitation_probability").get(i), "precip": col(f, "hourly", "precipitation").get(i),
+                "code": code, "condition": c, "icon": ic, "wind": col(f, "hourly", "wind_speed_10m").get(i),
+                "humidity": col(f, "hourly", "relative_humidity_2m").get(i), "uv": col(f, "hourly", "uv_index").get(i),
+            })
+        })
+        .collect();
+    let past_hourly: Vec<Value> = (start.saturating_sub(24)..start)
+        .filter_map(|i| Some(json!({"time": times[i], "temp": col(f, "hourly", "temperature_2m").get(i)?.as_f64()?})))
+        .collect();
+    let days = col(f, "daily", "time");
+    let daily: Vec<Value> = (0..days.len())
+        .map(|i| {
+            let code = col(f, "daily", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
+            let (c, ic) = describe(code, true);
+            json!({
+                "date": days[i], "code": code, "condition": c, "icon": ic,
+                "max": col(f, "daily", "temperature_2m_max").get(i), "min": col(f, "daily", "temperature_2m_min").get(i),
+                "sunrise": col(f, "daily", "sunrise").get(i), "sunset": col(f, "daily", "sunset").get(i),
+                "precip_prob": col(f, "daily", "precipitation_probability_max").get(i), "precip_sum": col(f, "daily", "precipitation_sum").get(i),
+                "uv_max": col(f, "daily", "uv_index_max").get(i), "wind_max": col(f, "daily", "wind_speed_10m_max").get(i),
+            })
+        })
+        .collect();
+    let aqi = aq.map(|a| {
+        let c = &a["current"];
+        json!({
+            "us_aqi": c["us_aqi"], "category": c["us_aqi"].as_f64().map(aqi_category), "pm2_5": c["pm2_5"], "pm10": c["pm10"],
+            "ozone": c["ozone"], "no2": c["nitrogen_dioxide"],
+        })
+    });
+    json!({
+        "location": loc,
+        "units": if imperial { json!({"temp": "°F", "wind": "mph", "precip": "in", "system": "imperial"}) } else { json!({"temp": "°C", "wind": "km/h", "precip": "mm", "system": "metric"}) },
+        "timezone": f["timezone"],
+        "current": current,
+        "today": daily.first(),
+        "hourly": hourly,
+        "daily": daily,
+        "aqi": aqi,
+        "alerts": alerts,
+        "minutely": minutely(f, now_ms, imperial),
+        "past_hourly": past_hourly,
+        "updated_ms": now_ms,
+    })
+}
+
+fn rfc3339_ms(v: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t| t.timestamp_millis())
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "extreme" => 3,
+        "severe" => 2,
+        "moderate" => 1,
+        _ => 0,
+    }
+}
+
+/// NWS `alerts/active?point=` GeoJSON → `WeatherAlert[]` (still-active only, most severe then newest first).
+pub fn parse_nws(v: &Value, now_ms: i64, page_url: &str) -> Vec<Value> {
+    let mut out: Vec<(u8, i64, Value)> = v["features"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|f| {
+            let p = &f["properties"];
+            let id = p["id"].as_str().or(f["id"].as_str())?;
+            let event = p["event"].as_str()?;
+            let severity = match p["severity"].as_str().unwrap_or("") {
+                "Extreme" => "extreme",
+                "Severe" => "severe",
+                "Moderate" => "moderate",
+                _ => "minor",
+            };
+            let onset = rfc3339_ms(&p["onset"]).or_else(|| rfc3339_ms(&p["effective"])).unwrap_or(now_ms);
+            let ends = rfc3339_ms(&p["ends"]).or_else(|| rfc3339_ms(&p["expires"]))?;
+            if ends < now_ms {
+                return None;
+            }
+            let mut a = json!({
+                "id": id, "event": event, "severity": severity,
+                "headline": p["headline"].as_str().unwrap_or(event),
+                "description": p["description"].as_str().unwrap_or("").trim(),
+                "onset_ms": onset, "ends_ms": ends,
+                "sender": p["senderName"].as_str().unwrap_or("National Weather Service"),
+                "url": page_url,
+            });
+            if let Some(i) = p["instruction"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
+                a["instruction"] = json!(i);
+            }
+            Some((severity_rank(severity), onset, a))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    out.into_iter().map(|(_, _, a)| a).collect()
+}
+
+/// Rough US bounding boxes (lower 48, Alaska, Hawaii, Puerto Rico); NWS answers 400 outside its area anyway.
+fn in_us(lat: f64, lon: f64) -> bool {
+    (24.0..=50.0).contains(&lat) && (-125.5..=-66.0).contains(&lon)
+        || (51.0..=72.0).contains(&lat) && (-170.0..=-129.0).contains(&lon)
+        || (18.5..=22.5).contains(&lat) && (-161.0..=-154.5).contains(&lon)
+        || (17.5..=18.7).contains(&lat) && (-68.0..=-64.5).contains(&lon)
+}
+
+/// Official alerts: NWS (keyless) for US points; elsewhere there is no free keyless source, so `[]`.
+async fn alerts(ctx: &Ctx, lat: f64, lon: f64) -> Vec<Value> {
+    if !in_us(lat, lon) {
+        return vec![];
+    }
+    let r = ctx
+        .http()
+        .get("https://api.weather.gov/alerts/active")
+        .query(&[("point", format!("{lat:.4},{lon:.4}"))])
+        .header("User-Agent", "AlwaysOn agent (weather alerts)")
+        .header("Accept", "application/geo+json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await;
+    let v: Option<Value> = match r {
+        Ok(r) if r.status().is_success() => r.json().await.ok(),
+        _ => None,
+    };
+    let page = format!("https://forecast.weather.gov/MapClick.php?lat={lat:.4}&lon={lon:.4}");
+    v.map(|v| parse_nws(&v, now_ms(), &page)).unwrap_or_default()
+}
+
+async fn fetch_for(ctx: &Ctx, loc: Location, imperial: bool) -> anyhow::Result<Value> {
+    let q = forecast_query(loc.latitude, loc.longitude, imperial);
     let f: Value = ctx.http().get("https://api.open-meteo.com/v1/forecast").query(&q).send().await?.error_for_status()?.json().await?;
     let aq: Option<Value> = async {
         ctx.http()
@@ -147,67 +340,14 @@ pub async fn fetch(ctx: &Ctx) -> anyhow::Result<Value> {
             .ok()
     }
     .await;
+    let alerts = alerts(ctx, loc.latitude, loc.longitude).await;
+    Ok(build(&f, aq.as_ref(), &loc, imperial, alerts, now_ms()))
+}
 
-    let cur = &f["current"];
-    let is_day = cur["is_day"].as_i64().unwrap_or(1) == 1;
-    let code = cur["weather_code"].as_i64().unwrap_or(-1);
-    let (cond, icon) = describe(code, is_day);
-    let current = json!({
-        "time": cur["time"], "temp": cur["temperature_2m"], "feels_like": cur["apparent_temperature"],
-        "humidity": cur["relative_humidity_2m"], "precip": cur["precipitation"], "code": code, "condition": cond, "icon": icon,
-        "cloud_cover": cur["cloud_cover"], "wind": cur["wind_speed_10m"], "wind_dir": cur["wind_direction_10m"], "gust": cur["wind_gusts_10m"],
-        "pressure": cur["surface_pressure"], "visibility": cur["visibility"], "uv": cur["uv_index"], "is_day": is_day,
-    });
-
-    // hourly: next 24 h starting at the current hour
-    let times = col(&f, "hourly", "time");
-    let now_s = cur["time"].as_str().unwrap_or("");
-    let start = times.iter().position(|t| t.as_str().map(|t| t[..13.min(t.len())] >= now_s[..13.min(now_s.len())]).unwrap_or(false)).unwrap_or(0);
-    let hourly: Vec<Value> = (start..(start + 24).min(times.len()))
-        .map(|i| {
-            let code = col(&f, "hourly", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
-            let day = col(&f, "hourly", "is_day").get(i).and_then(|v| v.as_i64()).unwrap_or(1) == 1;
-            let (c, ic) = describe(code, day);
-            json!({
-                "time": times[i], "temp": col(&f, "hourly", "temperature_2m").get(i), "feels_like": col(&f, "hourly", "apparent_temperature").get(i),
-                "precip_prob": col(&f, "hourly", "precipitation_probability").get(i), "precip": col(&f, "hourly", "precipitation").get(i),
-                "code": code, "condition": c, "icon": ic, "wind": col(&f, "hourly", "wind_speed_10m").get(i),
-                "humidity": col(&f, "hourly", "relative_humidity_2m").get(i), "uv": col(&f, "hourly", "uv_index").get(i),
-            })
-        })
-        .collect();
-    let days = col(&f, "daily", "time");
-    let daily: Vec<Value> = (0..days.len())
-        .map(|i| {
-            let code = col(&f, "daily", "weather_code").get(i).and_then(|v| v.as_i64()).unwrap_or(-1);
-            let (c, ic) = describe(code, true);
-            json!({
-                "date": days[i], "code": code, "condition": c, "icon": ic,
-                "max": col(&f, "daily", "temperature_2m_max").get(i), "min": col(&f, "daily", "temperature_2m_min").get(i),
-                "sunrise": col(&f, "daily", "sunrise").get(i), "sunset": col(&f, "daily", "sunset").get(i),
-                "precip_prob": col(&f, "daily", "precipitation_probability_max").get(i), "precip_sum": col(&f, "daily", "precipitation_sum").get(i),
-                "uv_max": col(&f, "daily", "uv_index_max").get(i), "wind_max": col(&f, "daily", "wind_speed_10m_max").get(i),
-            })
-        })
-        .collect();
-    let aqi = aq.as_ref().map(|a| {
-        let c = &a["current"];
-        json!({
-            "us_aqi": c["us_aqi"], "category": c["us_aqi"].as_f64().map(aqi_category), "pm2_5": c["pm2_5"], "pm10": c["pm10"],
-            "ozone": c["ozone"], "no2": c["nitrogen_dioxide"],
-        })
-    });
-    Ok(json!({
-        "location": loc,
-        "units": if imperial { json!({"temp": "°F", "wind": "mph", "precip": "in", "system": "imperial"}) } else { json!({"temp": "°C", "wind": "km/h", "precip": "mm", "system": "metric"}) },
-        "timezone": f["timezone"],
-        "current": current,
-        "today": daily.first(),
-        "hourly": hourly,
-        "daily": daily,
-        "aqi": aqi,
-        "updated_ms": now_ms(),
-    }))
+pub async fn fetch(ctx: &Ctx) -> anyhow::Result<Value> {
+    let c: WeatherConfig = ctx.module_config("weather");
+    let loc = location(ctx, &c).await?;
+    fetch_for(ctx, loc, c.units != "metric").await
 }
 
 async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
@@ -229,22 +369,116 @@ async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
 }
 
 pub fn router() -> ModRouter {
-    axum::Router::new().route("/weather", get(h_get)).route("/weather/refresh", post(h_refresh))
+    axum::Router::new().route("/weather", get(h_get)).route("/weather/refresh", post(h_refresh)).route("/weather/geocode", get(h_geocode))
 }
 
-async fn h_get(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
-    if let Some(v) = ctx.hub().latest("weather") {
-        if v.get("current").is_some() {
-            return Ok(Json((*v).clone()));
+#[derive(Deserialize)]
+struct PlaceQuery {
+    lat: Option<String>,
+    lon: Option<String>,
+    name: Option<String>,
+    source: Option<String>,
+    units: Option<String>,
+}
+
+/// Forecasts for other places (`GET /weather?lat&lon`): not published, cached 10 min per rounded point.
+static PLACE_CACHE: parking_lot::Mutex<Vec<(String, i64, Value)>> = parking_lot::Mutex::new(Vec::new());
+const PLACE_TTL_MS: i64 = 10 * 60 * 1000;
+
+async fn h_get(State(ctx): State<Ctx>, Query(q): Query<PlaceQuery>) -> ApiResult<Json<Value>> {
+    if q.lat.is_none() && q.lon.is_none() {
+        if let Some(v) = ctx.hub().latest("weather") {
+            if v.get("current").is_some() {
+                return Ok(Json((*v).clone()));
+            }
         }
+        return Ok(Json(refresh(&ctx).await?));
     }
-    Ok(Json(refresh(&ctx).await?))
+    let num = |s: &Option<String>| s.as_deref().and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite());
+    let (lat, lon) = match (num(&q.lat), num(&q.lon)) {
+        (Some(lat), Some(lon)) if lat.abs() <= 90.0 && lon.abs() <= 180.0 => (lat, lon),
+        _ => return Err(ApiError::bad("lat/lon out of range")),
+    };
+    let imperial = match q.units.as_deref() {
+        Some("metric") => false,
+        Some("imperial") => true,
+        _ => ctx.module_config::<WeatherConfig>("weather").units != "metric",
+    };
+    let name = q.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Current location".into());
+    let source = q.source.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "query".into());
+    let key = format!("{lat:.2},{lon:.2},{imperial}");
+    let now = now_ms();
+    let hit = PLACE_CACHE.lock().iter().find(|(k, t, _)| *k == key && now - t < PLACE_TTL_MS).map(|(_, _, v)| v.clone());
+    let mut v = match hit {
+        Some(v) => v,
+        None => {
+            let loc = Location { latitude: lat, longitude: lon, name: name.clone(), source: source.clone(), fetched_ms: now };
+            let v = fetch_for(&ctx, loc, imperial).await.map_err(ApiError::internal)?;
+            let mut c = PLACE_CACHE.lock();
+            c.retain(|(k, t, _)| *k != key && now - t < PLACE_TTL_MS);
+            if c.len() >= 16 {
+                c.remove(0);
+            }
+            c.push((key, now, v.clone()));
+            v
+        }
+    };
+    v["location"]["name"] = json!(name);
+    v["location"]["source"] = json!(source);
+    v["location"]["latitude"] = json!(lat);
+    v["location"]["longitude"] = json!(lon);
+    Ok(Json(v))
 }
 
 async fn h_refresh(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     // force a new IP lookup too
     let _ = std::fs::remove_file(cache_file(&ctx));
     Ok(Json(refresh(&ctx).await?))
+}
+
+/// Open-Meteo geocoding response → `GeoResult[]`.
+pub fn parse_geocode(v: &Value) -> Vec<Value> {
+    v["results"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let mut g = json!({"name": r["name"].as_str()?, "latitude": r["latitude"].as_f64()?, "longitude": r["longitude"].as_f64()?});
+            for (k, src) in [("admin", "admin1"), ("country", "country")] {
+                if let Some(s) = r[src].as_str().filter(|s| !s.is_empty()) {
+                    g[k] = json!(s);
+                }
+            }
+            Some(g)
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct GeoQuery {
+    q: Option<String>,
+}
+
+async fn h_geocode(State(ctx): State<Ctx>, Query(q): Query<GeoQuery>) -> ApiResult<Json<Value>> {
+    let s = q.q.unwrap_or_default();
+    let s = s.trim();
+    if s.chars().count() < 2 {
+        return Ok(Json(json!({"results": []})));
+    }
+    let v: Value = ctx
+        .http()
+        .get("https://geocoding-api.open-meteo.com/v1/search")
+        .query(&[("name", s), ("count", "6"), ("language", "en"), ("format", "json")])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(ApiError::internal)?
+        .json()
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({"results": parse_geocode(&v)})))
 }
 
 pub fn start(ctx: &Ctx) {
@@ -267,4 +501,95 @@ pub fn start(ctx: &Ctx) {
             tokio::time::sleep(Duration::from_secs(if ok { mins * 60 } else { 120 })).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc() -> Location {
+        Location { latitude: -33.87, longitude: 151.21, name: "Sydney".into(), source: "ip".into(), fetched_ms: 0 }
+    }
+
+    fn forecast() -> Value {
+        let base = wall_ms("2026-12-09T19:00").unwrap();
+        let times: Vec<String> = (0..72).map(|i| wall_iso(base + i * 3_600_000)).collect();
+        let temps: Vec<f64> = (0..72).map(|i| i as f64).collect();
+        json!({
+            "utc_offset_seconds": 39600, "timezone": "Australia/Sydney",
+            "current": {"time": "2026-12-10T19:00", "temperature_2m": 22.3, "weather_code": 61, "is_day": 1},
+            "hourly": {"time": times, "temperature_2m": temps, "weather_code": vec![3; 72]},
+            "daily": {"time": ["2026-12-10", "2026-12-11"], "weather_code": [61, 0], "temperature_2m_max": [25, 27], "temperature_2m_min": [18, 19]},
+            "minutely_15": {
+                "time": ["2026-12-10T18:45", "2026-12-10T19:00", "2026-12-10T19:15", "2026-12-10T19:30", "2026-12-10T19:45", "2026-12-10T20:00", "2026-12-10T20:15"],
+                "precipitation": [0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0]
+            }
+        })
+    }
+
+    #[test]
+    fn payload() {
+        // 19:03:30 Sydney wall time (UTC+11)
+        let now = wall_ms("2026-12-10T08:03").unwrap() + 30_000;
+        let v = build(&forecast(), None, &loc(), false, vec![], now);
+        assert_eq!(v["timezone"], "Australia/Sydney");
+        assert_eq!(v["hourly"][0]["time"], "2026-12-10T19:00");
+        assert_eq!(v["hourly"].as_array().unwrap().len(), 24);
+        let past = v["past_hourly"].as_array().unwrap();
+        assert_eq!(past.len(), 24);
+        assert_eq!(past[0], json!({"time": "2026-12-09T19:00", "temp": 0.0}));
+        assert_eq!(past[23]["time"], "2026-12-10T18:00");
+        let m = v["minutely"].as_array().unwrap();
+        assert_eq!(m.len(), 60);
+        assert_eq!(m[0], json!({"time": "2026-12-10T19:03", "precip_rate": 2.0}));
+        assert_eq!(m[12]["precip_rate"], 0.0); // 19:15 belongs to the step ending 19:30
+        assert_eq!(m[27]["precip_rate"], 4.0); // 19:30
+        assert_eq!(m[59]["time"], "2026-12-10T20:02");
+        assert_eq!(v["alerts"], json!([]));
+        assert_eq!(v["today"]["condition"], "Light rain");
+        // no 15-minute block → null
+        let mut f = forecast();
+        f.as_object_mut().unwrap().remove("minutely_15");
+        assert!(build(&f, None, &loc(), true, vec![], now)["minutely"].is_null());
+    }
+
+    #[test]
+    fn nws_alerts() {
+        let v = json!({"features": [
+            {"id": "https://api.weather.gov/alerts/a", "properties": {"id": "a", "event": "Dense Fog Advisory", "severity": "Moderate",
+                "headline": "Dense Fog Advisory until 10AM", "description": "* WHAT...Fog.\n", "instruction": "Slow down.",
+                "onset": "2026-12-09T23:53:00-08:00", "effective": "2026-12-09T23:53:00-08:00", "ends": null, "expires": "2026-12-10T10:00:00-08:00", "senderName": "NWS San Francisco CA"}},
+            {"id": "b", "properties": {"id": "b", "event": "Winter Storm Warning", "severity": "Severe", "headline": null, "description": "Snow.",
+                "instruction": null, "onset": "2026-12-10T04:00:00-08:00", "ends": "2026-12-11T04:00:00-08:00", "senderName": "NWS Reno NV"}},
+            {"id": "c", "properties": {"id": "c", "event": "Old", "severity": "Extreme", "onset": "2026-12-08T04:00:00-08:00", "ends": "2026-12-09T04:00:00-08:00"}},
+            {"id": "d", "properties": {"id": "d", "event": "Rip Current Statement", "severity": "Unknown", "effective": "2026-12-10T03:00:00-05:00", "expires": "2026-12-11T03:00:00-05:00"}}
+        ]});
+        let now = rfc3339_ms(&json!("2026-12-10T08:00:00Z")).unwrap();
+        let a = parse_nws(&v, now, "https://example/page");
+        let ids: Vec<&str> = a.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["b", "a", "d"]); // severe, moderate, minor; expired dropped
+        assert_eq!(a[0]["headline"], "Winter Storm Warning");
+        assert!(a[0].get("instruction").is_none());
+        assert_eq!(a[1]["instruction"], "Slow down.");
+        assert_eq!(a[1]["description"], "* WHAT...Fog.");
+        assert_eq!(a[1]["ends_ms"], rfc3339_ms(&json!("2026-12-10T18:00:00Z")).unwrap());
+        assert_eq!(a[2]["severity"], "minor");
+        assert_eq!(a[2]["sender"], "National Weather Service");
+        assert!(in_us(37.77, -122.42) && in_us(61.2, -149.9) && in_us(21.3, -157.8));
+        assert!(!in_us(-33.87, 151.21) && !in_us(51.5, -0.13) && !in_us(45.5, -73.0 + 20.0));
+    }
+
+    #[test]
+    fn geocode() {
+        let v = json!({"results": [
+            {"name": "Sydney", "latitude": -33.86785, "longitude": 151.20732, "country": "Australia", "admin1": "New South Wales"},
+            {"name": "Sydney", "latitude": 46.1351, "longitude": -60.1831, "country": "Canada", "admin1": ""},
+            {"name": "Broken"}
+        ]});
+        assert_eq!(parse_geocode(&v), vec![
+            json!({"name": "Sydney", "admin": "New South Wales", "country": "Australia", "latitude": -33.86785, "longitude": 151.20732}),
+            json!({"name": "Sydney", "country": "Canada", "latitude": 46.1351, "longitude": -60.1831}),
+        ]);
+        assert!(parse_geocode(&json!({"generationtime_ms": 0.1})).is_empty());
+    }
 }

@@ -5,6 +5,7 @@ use ao_core::{Ctx, ModRouter};
 pub mod automations;
 pub mod bluetooth;
 pub mod calendar;
+pub mod ipvanish;
 pub mod platform;
 pub mod shell;
 pub mod shortcuts;
@@ -13,6 +14,7 @@ pub mod suggestions;
 pub mod tailscale;
 pub mod usage;
 pub mod vpn;
+pub mod vpn_tools;
 pub mod weather;
 
 /// HTTP routes, mounted under `/api/v1` (behind auth).

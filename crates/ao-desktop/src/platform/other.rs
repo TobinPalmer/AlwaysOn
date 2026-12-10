@@ -83,6 +83,20 @@ pub fn clipboard_seq() -> Option<u32> {
 pub fn clipboard_private() -> bool {
     false
 }
+/// No portable way to learn which app owns the clipboard (X11/Wayland selections).
+pub fn clipboard_owner_pid() -> Option<u32> {
+    None
+}
+pub fn flash_windows() -> ApiResult<usize> {
+    nope("window flashing")
+}
+/// D-Bus notification actions need a session main loop per toast; not wired up.
+pub fn toast_supported() -> bool {
+    false
+}
+pub fn toast_show(_tag: &str, _xml: &str, _cb: ToastCallback) -> ApiResult<()> {
+    nope("interactive notifications")
+}
 pub fn window_rect(_id: i64) -> ApiResult<WindowRect> {
     nope("windows")
 }

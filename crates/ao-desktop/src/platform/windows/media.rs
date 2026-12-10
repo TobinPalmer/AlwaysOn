@@ -1,13 +1,14 @@
 //! Now playing via GlobalSystemMediaTransportControlsSessionManager (GSMTC).
 
 use super::WinRes;
-use crate::platform::{MediaCmd, MediaState};
+use crate::platform::{MediaCmd, MediaState, RepeatMode};
 use ao_core::{ApiError, ApiResult};
 use parking_lot::Mutex;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as AutoRepeat;
 use windows::Storage::Streams::DataReader;
 
 static MGR: Mutex<Option<Manager>> = Mutex::new(None);
@@ -110,6 +111,18 @@ pub fn media_state() -> ApiResult<Option<MediaState>> {
             st.can_next = c.IsNextEnabled().unwrap_or(false);
             st.can_previous = c.IsPreviousEnabled().unwrap_or(false);
             st.can_seek = c.IsPlaybackPositionEnabled().unwrap_or(false);
+            // Only report shuffle / repeat when the player accepts changes to them.
+            if c.IsShuffleEnabled().unwrap_or(false) {
+                st.shuffle = Some(info.IsShuffleActive().and_then(|r| r.Value()).unwrap_or(false));
+            }
+            if c.IsRepeatEnabled().unwrap_or(false) {
+                let mode = info.AutoRepeatMode().and_then(|r| r.Value()).unwrap_or(AutoRepeat::None);
+                st.repeat = Some(match mode {
+                    AutoRepeat::Track => RepeatMode::One,
+                    AutoRepeat::List => RepeatMode::All,
+                    _ => RepeatMode::Off,
+                });
+            }
         }
     }
     if let Ok(tl) = s.GetTimelineProperties() {
@@ -178,6 +191,15 @@ pub fn media_command(c: MediaCmd) -> ApiResult<()> {
         MediaCmd::Seek(sec) => {
             let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
             s.TryChangePlaybackPositionAsync(start + (sec.max(0.0) * 1e7) as i64).ae()?.join().ae()?
+        }
+        MediaCmd::Shuffle(on) => s.TryChangeShuffleActiveAsync(on).ae()?.join().ae()?,
+        MediaCmd::Repeat(m) => {
+            let mode = match m {
+                RepeatMode::Off => AutoRepeat::None,
+                RepeatMode::One => AutoRepeat::Track,
+                RepeatMode::All => AutoRepeat::List,
+            };
+            s.TryChangeAutoRepeatModeAsync(mode).ae()?.join().ae()?
         }
     };
     if ok {

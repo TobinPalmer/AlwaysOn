@@ -40,9 +40,23 @@ pub struct Device {
     /// loopback, i.e. a local reverse proxy such as `tailscale serve`).
     #[serde(default)]
     pub last_ip: Option<String>,
+    /// Permission categories this device may NOT use (`camera` | `mic` | `screen`); empty = all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied: Vec<String>,
 }
 
+/// Permission categories a device can be denied (enforced in [`require_auth`]).
+pub const PERMISSIONS: [&str; 3] = ["camera", "mic", "screen"];
+
 impl Device {
+    fn permissions(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        for p in PERMISSIONS {
+            m.insert(p.into(), json!(!self.denied.iter().any(|d| d == p)));
+        }
+        m.into()
+    }
+
     fn to_json(&self, me: Option<&str>) -> serde_json::Value {
         json!({
             "id": self.id,
@@ -55,6 +69,7 @@ impl Device {
             "last_network": self.last_ip.as_deref().map(classify_network),
             // No GeoIP database on the PC; never guessed.
             "last_location": null,
+            "permissions": self.permissions(),
         })
     }
 }
@@ -122,6 +137,32 @@ struct Store {
     /// One-time codes created by the CLI (`alwayson pair`): code -> expiry ms.
     #[serde(default)]
     cli_codes: HashMap<String, i64>,
+    /// Addresses whose pairing requests are refused (`pairing.block`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked: Vec<BlockedIp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlockedIp {
+    ip: String,
+    at: i64,
+    #[serde(default)]
+    by: Option<String>,
+}
+
+/// Canonical form of a single IP address (IPv4-mapped IPv6 folded to IPv4); `None` if invalid.
+pub fn normalize_ip(raw: &str) -> Option<String> {
+    let ip: std::net::IpAddr = raw.trim().trim_start_matches('[').trim_end_matches(']').parse().ok()?;
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        p => p,
+    };
+    Some(ip.to_string())
+}
+
+fn is_blocked(paths: &Paths, ip: Option<&str>) -> bool {
+    let Some(ip) = ip.and_then(normalize_ip) else { return false };
+    load(paths).blocked.iter().any(|b| b.ip == ip)
 }
 
 fn hash(token: &str) -> String {
@@ -180,7 +221,22 @@ struct RequestBody {
     device: String,
 }
 
-async fn pair_request(State(ctx): State<Ctx>, Json(b): Json<RequestBody>) -> ApiResult<Json<serde_json::Value>> {
+/// Refusal for blocked addresses: deliberately vague, no toast, no timeline spam.
+fn blocked_refusal(ip: Option<&str>) -> ApiError {
+    tracing::info!("pairing attempt from blocked address {}", ip.unwrap_or("?"));
+    ApiError::Conflict("Pairing isn't available from this network.".into())
+}
+
+async fn pair_request(
+    State(ctx): State<Ctx>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<RequestBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ip = client_ip(Some(peer), &headers);
+    if is_blocked(ctx.paths(), ip.as_deref()) {
+        return Err(blocked_refusal(ip.as_deref()));
+    }
     if too_many_failures() {
         return Err(ApiError::Conflict("Too many attempts. Try again in a few minutes.".into()));
     }
@@ -202,7 +258,16 @@ struct ConfirmBody {
     request_id: Option<String>,
 }
 
-async fn pair_confirm(State(ctx): State<Ctx>, headers: HeaderMap, Json(b): Json<ConfirmBody>) -> ApiResult<Response> {
+async fn pair_confirm(
+    State(ctx): State<Ctx>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(b): Json<ConfirmBody>,
+) -> ApiResult<Response> {
+    let ip = client_ip(Some(peer), &headers);
+    if is_blocked(ctx.paths(), ip.as_deref()) {
+        return Err(blocked_refusal(ip.as_deref()));
+    }
     if too_many_failures() {
         return Err(ApiError::Conflict("Too many attempts. Try again in a few minutes.".into()));
     }
@@ -241,7 +306,8 @@ async fn pair_confirm(State(ctx): State<Ctx>, headers: HeaderMap, Json(b): Json<
         created: now,
         last_seen: now,
         user_agent: ua,
-        last_ip: None,
+        last_ip: ip,
+        denied: Vec::new(),
     };
     store.devices.push(device.clone());
     save(ctx.paths(), &store);
@@ -297,6 +363,13 @@ pub async fn require_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     let h = hash(&token);
     let store = load(ctx.paths());
     let dev = store.devices.iter().find(|d| d.token_hash == h).cloned().ok_or(ApiError::Unauthorized)?;
+    if let Some(cat) = permission_for_path(req.uri().path()) {
+        if dev.denied.iter().any(|d| d == cat) {
+            let what = if cat == "mic" { "microphone" } else { cat };
+            let body = json!({ "error": format!("{} isn't allowed to use the {what}.", dev.name), "code": "forbidden", "permission": cat });
+            return Ok((axum::http::StatusCode::FORBIDDEN, Json(body)).into_response());
+        }
+    }
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = client_ip(peer, req.headers());
     // Touch last_seen at most once a minute per device, and immediately when the address changes.
@@ -335,9 +408,104 @@ async fn list_devices(State(ctx): State<Ctx>, axum::Extension(me): axum::Extensi
     Json(json!({ "devices": list, "security": { "rotation_days": null, "stale_days": sec.stale_days } }))
 }
 
+/// Which permission category a request path needs (pure). Only routes that capture the camera,
+/// microphone or screen *contents* are covered; lists (`/camera/devices`, `/screen/monitors`) stay open.
+pub fn permission_for_path(path: &str) -> Option<&'static str> {
+    let p = path.strip_prefix("/api/v1").unwrap_or(path).trim_end_matches('/');
+    match p {
+        "/camera/snapshot" | "/stream/camera" | "/actions/camera.snapshot" => Some("camera"),
+        "/stream/mic" => Some("mic"),
+        "/screen/shot" | "/stream/screen" | "/actions/screen.screenshot" => Some("screen"),
+        _ => None,
+    }
+}
+
+/// `{camera?, mic?, screen?}`: `false` denies, `true` allows again, absent = unchanged.
+#[derive(Debug, Default, Deserialize)]
+pub struct PermPatch {
+    pub camera: Option<bool>,
+    pub mic: Option<bool>,
+    pub screen: Option<bool>,
+}
+
+impl PermPatch {
+    fn entries(&self) -> [(&'static str, Option<bool>); 3] {
+        [("camera", self.camera), ("mic", self.mic), ("screen", self.screen)]
+    }
+    fn is_empty(&self) -> bool {
+        self.entries().iter().all(|(_, v)| v.is_none())
+    }
+}
+
+/// Apply a permission patch to a deny list (pure). Returns `(newly denied, newly allowed)`.
+pub fn apply_permissions(denied: &mut Vec<String>, patch: &PermPatch) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    for (k, v) in patch.entries() {
+        let has = denied.iter().any(|d| d == k);
+        match v {
+            Some(false) if !has => {
+                denied.push(k.to_string());
+                off.push(k);
+            }
+            Some(true) if has => {
+                denied.retain(|d| d != k);
+                on.push(k);
+            }
+            _ => {}
+        }
+    }
+    denied.sort();
+    (off, on)
+}
+
+/// Find a device by id, or by (case-insensitive) name when unambiguous (pure).
+fn find_device(devices: &[Device], key: &str) -> Result<usize, String> {
+    let key = key.trim();
+    if let Some(i) = devices.iter().position(|d| d.id == key) {
+        return Ok(i);
+    }
+    let hits: Vec<usize> = devices.iter().enumerate().filter(|(_, d)| d.name.eq_ignore_ascii_case(key)).map(|(i, _)| i).collect();
+    match hits.as_slice() {
+        [i] => Ok(*i),
+        [] => Err(format!("No paired device called {key}")),
+        _ => Err(format!("Several devices are called {key}; use the device id")),
+    }
+}
+
+fn permission_sentence(name: &str, off: &[&str], on: &[&str]) -> String {
+    let list = |v: &[&str]| v.iter().map(|p| if *p == "mic" { "microphone" } else { p }).collect::<Vec<_>>().join(", ");
+    match (off.is_empty(), on.is_empty()) {
+        (false, true) => format!("{name} can no longer use the {}", list(off)),
+        (true, false) => format!("{name} can use the {} again", list(on)),
+        _ => format!("{name} can no longer use the {}; can use the {} again", list(off), list(on)),
+    }
+}
+
+/// Change a device's permissions (by id or name). Returns the device JSON.
+fn set_permissions(ctx: &Ctx, key: &str, patch: &PermPatch, me: Option<&str>) -> ApiResult<serde_json::Value> {
+    if patch.is_empty() {
+        return Err(ApiError::bad("Give at least one of camera, mic, screen"));
+    }
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    let i = find_device(&s.devices, key).map_err(ApiError::NotFound)?;
+    let (off, on) = apply_permissions(&mut s.devices[i].denied, patch);
+    let out = s.devices[i].to_json(me);
+    let name = s.devices[i].name.clone();
+    if !off.is_empty() || !on.is_empty() {
+        save(ctx.paths(), &s);
+        drop(_g);
+        ctx.timeline().info("auth", permission_sentence(&name, &off, &on));
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 struct RenameBody {
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    permissions: Option<PermPatch>,
 }
 
 /// Pure validation for device names: trimmed, 1-40 chars, no control characters.
@@ -361,7 +529,17 @@ async fn rename_device(
     AxPath(id): AxPath<String>,
     Json(b): Json<RenameBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name = valid_device_name(&b.name).map_err(ApiError::bad)?;
+    if b.name.is_none() && b.permissions.is_none() {
+        return Err(ApiError::bad("Nothing to change"));
+    }
+    let mut out = None;
+    if let Some(p) = b.permissions.as_ref().filter(|p| !p.is_empty()) {
+        out = Some(set_permissions(&ctx, &id, p, Some(&me.id))?);
+    }
+    let Some(raw) = b.name.as_deref() else {
+        return out.map(Json).ok_or_else(|| ApiError::bad("Nothing to change"));
+    };
+    let name = valid_device_name(raw).map_err(ApiError::bad)?;
     let _g = lock();
     let mut s = load(ctx.paths());
     let d = s.devices.iter_mut().find(|d| d.id == id).ok_or_else(|| ApiError::NotFound("Device not found".into()))?;
@@ -449,6 +627,110 @@ async fn cancel_invite(State(ctx): State<Ctx>) -> Json<serde_json::Value> {
     Json(json!({ "ok": true }))
 }
 
+/// Invalidate every outstanding pairing code (phone requests, CLI codes, invites). Paired devices
+/// are untouched. Returns how many codes were live.
+fn revoke_codes(ctx: &Ctx) -> usize {
+    let n_pending = {
+        let mut p = pending();
+        let n = p.len();
+        p.clear();
+        n
+    };
+    INVITE.get_or_init(Default::default).lock().take();
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    let now = ao_core::now_ms();
+    let n_cli = s.cli_codes.values().filter(|e| **e > now).count();
+    if !s.cli_codes.is_empty() {
+        s.cli_codes.clear();
+        save(ctx.paths(), &s);
+    }
+    drop(_g);
+    let n = n_pending + n_cli;
+    ctx.timeline().info("auth", format!("Pairing codes revoked ({n})"));
+    n
+}
+
+fn block_ip(ctx: &Ctx, raw: &str, by: Option<&str>) -> ApiResult<serde_json::Value> {
+    let ip = normalize_ip(raw).ok_or_else(|| ApiError::bad("Not an IP address"))?;
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    if !s.blocked.iter().any(|b| b.ip == ip) {
+        if s.blocked.len() >= 500 {
+            return Err(ApiError::Conflict("Block list is full (500); remove some first".into()));
+        }
+        s.blocked.push(BlockedIp { ip: ip.clone(), at: ao_core::now_ms(), by: by.map(str::to_string) });
+        save(ctx.paths(), &s);
+        drop(_g);
+        ctx.timeline().info("auth", format!("Blocked pairing from {ip}"));
+    }
+    Ok(json!({ "ok": true, "ip": ip }))
+}
+
+fn blocked_json(s: &Store) -> serde_json::Value {
+    let list: Vec<_> = s.blocked.iter().map(|b| json!({ "ip": b.ip, "at": b.at, "by": b.by, "network": classify_network(&b.ip) })).collect();
+    json!({ "blocked": list })
+}
+
+async fn list_blocked(State(ctx): State<Ctx>) -> Json<serde_json::Value> {
+    Json(blocked_json(&load(ctx.paths())))
+}
+
+#[derive(Deserialize)]
+struct BlockBody {
+    ip: String,
+}
+
+async fn post_blocked(State(ctx): State<Ctx>, axum::Extension(me): axum::Extension<AuthedDevice>, Json(b): Json<BlockBody>) -> ApiResult<Json<serde_json::Value>> {
+    block_ip(&ctx, &b.ip, Some(&me.name)).map(Json)
+}
+
+async fn delete_blocked(State(ctx): State<Ctx>, AxPath(raw): AxPath<String>) -> ApiResult<Json<serde_json::Value>> {
+    let ip = normalize_ip(&raw).ok_or_else(|| ApiError::bad("Not an IP address"))?;
+    let _g = lock();
+    let mut s = load(ctx.paths());
+    let before = s.blocked.len();
+    s.blocked.retain(|b| b.ip != ip);
+    if s.blocked.len() == before {
+        return Err(ApiError::NotFound(format!("{ip} isn't blocked")));
+    }
+    save(ctx.paths(), &s);
+    drop(_g);
+    ctx.timeline().info("auth", format!("Unblocked pairing from {ip}"));
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn post_revoke(State(ctx): State<Ctx>) -> Json<serde_json::Value> {
+    Json(json!({ "ok": true, "revoked": revoke_codes(&ctx) }))
+}
+
+/// Actions used by the timeline's quick fixes.
+pub fn register_actions(ctx: &Ctx) {
+    use ao_core::actions::spec;
+    let a = ctx.actions();
+    a.register(
+        spec("pairing.block", "Block pairing requests from an address").args(json!({ "ip": "IPv4/IPv6 address" })).danger(),
+        |c, a: serde_json::Value| async move {
+            let ip = a.get("ip").and_then(|v| v.as_str()).ok_or_else(|| ApiError::bad("ip is required"))?;
+            block_ip(&c, ip, None)
+        },
+    );
+    a.register(spec("pairing.revoke_codes", "Invalidate every outstanding pairing code (paired devices stay signed in)"), |c, _a| async move {
+        Ok(json!({ "ok": true, "revoked": revoke_codes(&c) }))
+    });
+    a.register(
+        spec("devices.set_permission", "Change whether a paired device may use the camera, microphone or screen")
+            .args(json!({ "device": "device id or name", "camera": "bool?", "mic": "bool?", "screen": "bool?" }))
+            .danger(),
+        |c, a: serde_json::Value| async move {
+            let key = a.get("device").and_then(|v| v.as_str()).ok_or_else(|| ApiError::bad("device is required"))?.to_string();
+            let patch: PermPatch = serde_json::from_value(a)?;
+            let dev = set_permissions(&c, &key, &patch, None)?;
+            Ok(json!({ "ok": true, "device": dev }))
+        },
+    );
+}
+
 async fn logout(State(ctx): State<Ctx>, axum::Extension(me): axum::Extension<AuthedDevice>) -> Response {
     let _ = revoke_device(State(ctx), AxPath(me.id)).await;
     let mut r = Json(json!({ "ok": true })).into_response();
@@ -469,6 +751,9 @@ pub fn routes() -> Router<Ctx> {
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(revoke_device).patch(rename_device))
         .route("/pair/invite", post(create_invite).delete(cancel_invite))
+        .route("/pair/revoke", post(post_revoke))
+        .route("/pair/blocked", get(list_blocked).post(post_blocked))
+        .route("/pair/blocked/{ip}", delete(delete_blocked))
 }
 
 // ---------- CLI ----------
@@ -553,9 +838,53 @@ mod tests {
 
     #[test]
     fn stale() {
-        let d = |id: &str, seen: i64| Device { id: id.into(), name: id.into(), token_hash: String::new(), created: 0, last_seen: seen, user_agent: String::new(), last_ip: None };
+        let d = |id: &str, seen: i64| Device { id: id.into(), name: id.into(), token_hash: String::new(), created: 0, last_seen: seen, user_agent: String::new(), last_ip: None, denied: vec![] };
         let day = 86_400_000;
         let ids = stale_ids(&[d("a", 100 * day), d("b", 60 * day)], 30, 100 * day);
         assert_eq!(ids, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn ips() {
+        assert_eq!(normalize_ip(" 192.168.1.4 ").as_deref(), Some("192.168.1.4"));
+        assert_eq!(normalize_ip("::ffff:10.0.0.1").as_deref(), Some("10.0.0.1"));
+        assert_eq!(normalize_ip("[fe80::1]").as_deref(), Some("fe80::1"));
+        assert_eq!(normalize_ip("10.0.0.0/8"), None);
+        assert_eq!(normalize_ip("example.com"), None);
+    }
+
+    #[test]
+    fn permission_paths() {
+        assert_eq!(permission_for_path("/camera/snapshot"), Some("camera"));
+        assert_eq!(permission_for_path("/api/v1/stream/camera"), Some("camera"));
+        assert_eq!(permission_for_path("/stream/mic"), Some("mic"));
+        assert_eq!(permission_for_path("/screen/shot"), Some("screen"));
+        assert_eq!(permission_for_path("/actions/screen.screenshot"), Some("screen"));
+        assert_eq!(permission_for_path("/camera/devices"), None);
+        assert_eq!(permission_for_path("/stream/talk"), None);
+    }
+
+    #[test]
+    fn permission_patch() {
+        let mut denied = vec![];
+        let (off, on) = apply_permissions(&mut denied, &PermPatch { camera: Some(false), mic: Some(true), screen: None });
+        assert_eq!((off, on), (vec!["camera"], vec![]));
+        assert_eq!(denied, vec!["camera".to_string()]);
+        let (off, on) = apply_permissions(&mut denied, &PermPatch { camera: Some(false), screen: Some(false), ..Default::default() });
+        assert_eq!((off, on), (vec!["screen"], vec![]));
+        let (off, on) = apply_permissions(&mut denied, &PermPatch { camera: Some(true), ..Default::default() });
+        assert_eq!((off, on), (vec![], vec!["camera"]));
+        assert_eq!(denied, vec!["screen".to_string()]);
+        assert_eq!(permission_sentence("iPad", &["camera", "mic"], &[]), "iPad can no longer use the camera, microphone");
+    }
+
+    #[test]
+    fn device_lookup() {
+        let d = |id: &str, name: &str| Device { id: id.into(), name: name.into(), token_hash: String::new(), created: 0, last_seen: 0, user_agent: String::new(), last_ip: None, denied: vec![] };
+        let list = [d("a1", "iPhone"), d("b2", "iPad"), d("c3", "ipad")];
+        assert_eq!(find_device(&list, "a1"), Ok(0));
+        assert_eq!(find_device(&list, "IPHONE"), Ok(0));
+        assert!(find_device(&list, "iPad").is_err());
+        assert!(find_device(&list, "Pixel").is_err());
     }
 }

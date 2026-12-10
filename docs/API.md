@@ -11,12 +11,14 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/health` | `{ok, app, version, name, hostname, addr, machine_id, platform}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null), `machine_id` = random per-install id (uuid in `<data>/machine-id`, not derived from hardware), `platform` = `windows\|macos\|linux`. Used by the PWA to discover and dedupe computers on the tailnet |
-| POST | `/pair/request` | `{device}` → `{request_id}`; PC shows a toast with a 6-digit code |
-| POST | `/pair/confirm` | `{code, device, request_id?}` → `{token, device_id}` + cookie |
+| POST | `/pair/request` | `{device}` → `{request_id}`; PC shows a toast with a 6-digit code. 409 "Pairing isn't available from this network." when the caller's address is on the pairing block list (no toast, no timeline entry) |
+| POST | `/pair/confirm` | `{code, device, request_id?}` → `{token, device_id}` + cookie. Same block-list check |
+| POST | `/pair/revoke` | (authed) → `{ok, revoked}`: invalidates every outstanding code (phone requests, `alwayson pair` codes, invites); paired devices stay signed in. Action `pairing.revoke_codes` |
+| GET | `/pair/blocked` · POST · DELETE `/pair/blocked/{ip}` | (authed) `{blocked:[{ip, at, by, network}]}`. POST `{ip}` → `{ok, ip}` (single IPv4/IPv6 address, IPv4-mapped folded; 400 otherwise; max 500 → 409); DELETE → `{ok}` (404 if not blocked). Blocked addresses can't request or confirm pairing; already-paired devices are unaffected. Address = TCP peer (`X-Forwarded-For` only from loopback). Stored in `devices.json`. Action `pairing.block {ip}` ⚠️ |
 | POST | `/pair/invite` | (authed) → `{code, expires_in: 300, url}`: a one-time code a paired phone can show/share so another phone pairs without a toast on the PC. `url` = `http://<lan ip>:<port>/#/pair?code=…`. A new invite replaces the previous one; `DELETE /pair/invite` revokes it |
 | GET | `/auth/me` · POST `/auth/logout` | |
-| GET | `/devices` | `{devices:[{id, name, created, last_seen, user_agent, current, last_ip, last_network, last_location}], security:{rotation_days, stale_days}}`. `last_ip` = peer address of the last authenticated request (`X-Forwarded-For` only honoured from loopback); `last_network` = `lan\|tailscale\|remote` classified from it; `last_location` always null (no GeoIP). `rotation_days` null (tokens don't rotate); `stale_days` from config `[security] stale_days` (unset = never) — devices unseen for longer are unpaired hourly (timeline entry) |
-| PATCH | `/devices/{id}` | `{name}` (1-40 chars, no control chars) → device. 404 unknown id |
+| GET | `/devices` | `{devices:[{id, name, created, last_seen, user_agent, current, last_ip, last_network, last_location, permissions:{camera, mic, screen}}], security:{rotation_days, stale_days}}`. `permissions` false = that device gets 403 `{error, code:"forbidden", permission}` from the routes that capture it: camera → `/camera/snapshot`, `/stream/camera`, action `camera.snapshot`; mic → `/stream/mic`; screen → `/screen/shot`, `/stream/screen`, action `screen.screenshot` (device lists, remote input, talkback, PC-sound loopback and server-side AI attachments `/ai/vision` / `/ai/chat {kind:"screen"\|"camera"}` are not covered). `last_ip` = peer address of the last authenticated request (`X-Forwarded-For` only honoured from loopback); `last_network` = `lan\|tailscale\|remote` classified from it; `last_location` always null (no GeoIP). `rotation_days` null (tokens don't rotate); `stale_days` from config `[security] stale_days` (unset = never) — devices unseen for longer are unpaired hourly (timeline entry) |
+| PATCH | `/devices/{id}` | `{name?, permissions?: {camera?, mic?, screen?}}` (name 1-40 chars, no control chars; permission `false` denies, `true` allows again) → device. 404 unknown id. Action `devices.set_permission {device (id or unambiguous name), camera?, mic?, screen?}` ⚠️ → `{ok, device}`; changes write an `auth` timeline entry |
 | DELETE | `/devices/{id}` | unpair (also drops its timeline ack state and push subscriptions) |
 | GET | `/info` | `{name, hostname, os, version, caps: {<cap>: bool}, wsl, started, machine_id}` (`started` = agent start, epoch ms) |
 | GET | `/summary` | One-shot status card for the PWA's Computers screen (polled every 5 s for computers that aren't on screen, instead of a WebSocket): `{machine_id, name, hostname, platform, version, started, uptime_s, idle_s, cpu:{usage, temp_c, name}, mem:{percent}, gpu:{name, usage, temp_c, power_w}\|null, battery:{percent, state, plugged, time_to_empty_s, time_to_full_s}\|null, miner:{state, message, power_w, coins:[{id, symbol, device, state, hashrate_text}], net_daily_usd}\|null, wake:{macs:[{mac, kind: ethernet\|wifi, name}] (wired first), lan_ip}, caps:{miner, battery, gpu, wol}, ts}`. Built from the cached hub topics (no extra sampling) |
@@ -27,6 +29,25 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 | GET | `/timeline/days?since=&until=` | `{days:[{date: "YYYY-MM-DD", count, attention}]}` ascending, local time zone, read from the timeline log file (default `since` = 62 days ago). `attention` = unacked, unmuted warning/error entries |
 | GET | `/timeline/mutes` · POST · DELETE `/timeline/mutes/{id}` | `{rules:[{id, source, match, label, created_ms}]}`. POST `{source, match, label?}` → the rule (an identical existing rule is returned instead of a duplicate; max 200 → 409); DELETE → `{ok}` (404 "No such rule"). An entry is muted when `source` equals and the entry title's *kind key* (digit runs replaced by `#`, like the PWA's `kindKey`) equals `match`. Muted entries are flagged `muted`, excluded from `unread`/`attention`, and never pushed. Stored in config `[timeline] mutes` |
 | GET | `/actions` · POST `/actions/{id}` | registry; body = args JSON → `{ok, result}` |
+| GET | `/push/vapid` | `{public_key}`: base64url P-256 VAPID application server key (created on first use, `<data>/push_vapid.key`) for `pushManager.subscribe({applicationServerKey})` |
+| POST | `/push/subscribe` | `{subscription:{endpoint, keys:{p256dh, auth}}, categories?: ["temps","miner","updates","camera","offline"] (default all), quiet?: {from:"HH:MM", to:"HH:MM", tz?}, recap?: {morning, evening, tz?}}` → `{ok, id}`. Re-subscribing the same endpoint updates it. `endpoint` must be a public https URL (no IP literals/localhost); keys must be a 65-byte P-256 point + 16-byte auth secret; `tz` = IANA name (default: PC zone). Bound to the calling device (dropped when it is unpaired). Max 20 |
+| DELETE | `/push/subscribe?endpoint=` | → `{ok, removed}`: the caller's subscription for that endpoint (all of the caller's when omitted) |
+| GET | `/push/subscriptions` | `{subscriptions:[{id, device, mine, service (push service origin), categories, quiet, recap, created_ms, last_ok_ms, failures}]}` |
+| POST | `/push/test` | → `{ok, sent}` to the caller's subscriptions; 400 when it has none, 500 when every push service rejected it |
+
+**Web Push:** RFC 8291 `aes128gcm` + RFC 8292 VAPID (ES256), `ring` crypto, sent with the agent's HTTP client
+(TTL `[push] ttl_s`, default 4 h; VAPID `sub` = `[push] subject`). Payload (service-worker `push` event, JSON):
+`{title, body, tag, url, level, source, category, ts}` — the SW should `showNotification(title, {body, tag, data:{url}})`
+and open `url` on `notificationclick`. Pushed: hub `alert`s, plus timeline warnings/errors whose category is one of
+the five toggles; an alert is delivered when its category is enabled on the subscription (categories outside the
+five — "other" — always go through), outside quiet hours, not muted by a timeline mute rule, ≤ 30/h per
+subscription, and the same title only once per 2 min. Categories: `miner` (source contains miner), `updates`
+(packages), `camera` (camera/motion), `temps` (thermal sources or temperature words), `offline` (sleep/shutdown/
+hibernate power entries). 404/410 from the push service drops the subscription. **Daily recap:** with
+`recap.morning` / `recap.evening`, a deterministic summary of the timeline (last 11 h / 13 h: event count, warnings
+and errors by source, the device's unread count, latest warning) is pushed at 08:00 / 21:00 in `recap.tz` (sent up
+to 90 min late if the agent was asleep; once per slot). Actions `push.test`, `push.recap {period?: morning\|evening}`.
+Caps `push`, `push_recap` (always true), `push_subscribed` (≥ 1 subscription).
 | WS | `/ws` | see below |
 
 ### WebSocket `/ws`
@@ -115,13 +136,24 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | GET | `/clipboard` | → `{kind:"text",text,truncated} \| {kind:"image",image:dataURL,width,height} \| {kind:"empty"}` |
 | GET | `/clipboard/image` | → PNG |
 | POST | `/clipboard` | `{text}` or `{image: base64/data URL (png/jpeg)}` |
-| GET | `/clipboard/history` | → `{entries:[{id, ts, kind:"text"\|"image", text?, chars?, width?, height?}], max:25}`, newest first. In memory only (cleared on restart); text cut to 4000 chars (`chars` = full length); images record size only; identical clips move to the top. Clips that password managers mark private (Windows `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` / `CanIncludeInClipboardHistory`) are never recorded. Cap `clipboard_history` |
+| GET | `/clipboard/history` | → `{entries:[{id, ts, kind:"text"\|"image", text?, chars?, width?, height?, source_app}], max:25}`, newest first. In memory only (cleared on restart); text cut to 4000 chars (`chars` = full length); images keep a ≤ 512 px JPEG thumbnail (alpha composited on white); `source_app` = exe file name of the app that copied it (Windows: clipboard owner window's process, else the foreground window's; macOS: the frontmost app; `ao-agent.exe` for clips set through the API; null when unknown / Linux); identical clips move to the top. Clips that password managers mark private (Windows `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` / `CanIncludeInClipboardHistory`) are never recorded. Cap `clipboard_history` |
 | DELETE | `/clipboard/history` | clear → `{ok}` |
 | POST | `/clipboard/history/{id}/copy` | put a text clip back on the clipboard → `{ok}`; 404 unknown id |
-| POST | `/notify` | `{title, body}` → desktop toast |
+| DELETE | `/clipboard/history/{id}` | → `{ok}`; 404 unknown id |
+| GET | `/clipboard/history/{id}/thumb?size=160` | → JPEG thumbnail of an image clip, longest side `size` (32-1024, never upscaled past the stored 512 px); 404 "no such image" |
+| POST | `/notify` | `{title, body, actions?: [label] (≤ 5), reply_input?: bool}` → `{ok, id, interactive}`. Windows: WinRT toast with buttons / a reply box when `interactive` (cap `notify_actions`); a button press emits `notify.reply {id, reply: label, at_ms, by}`, a typed reply the same with the text, and delivery/clicks/dismissals emit `notify.status {id, status: delivered\|seen\|dismissed, at_ms}` — both also update the history entry with that `id`. Only received while the agent that showed the toast keeps running (no COM activator: a click after an agent restart just opens the app). Elsewhere a plain notification and caps false |
+| GET | `/notify/history` | → `{entries:[{id, mode: notify\|speak\|link\|clip\|drop, title?, text, rate?, voice?, actions?, reply_input?, reply?:{text, at_ms, by}, status?, status_at?, device?, dest?, size?, at_ms}], max:50}` newest first (Send-to-PC log, `<data>/desktop/notify.json`) |
+| POST | `/notify/history` | entry object (same shape; `id` optional, re-posting an id updates it; text ≤ 5000) → `{entry}`. Early replies/receipts for that id are merged in |
+| DELETE | `/notify/history` · `/notify/history/{id}` | → `{ok}` / `{ok, removed}` |
+| GET | `/notify/scheduled` | → `{scheduled:[{id, at_ms, mode: notify\|speak\|link\|clip\|attention, title?, text, rate?, voice?, actions?, reply_input?, vol?, repeat?: daily\|weekdays\|weekly, device?}]}` soonest first |
+| POST | `/notify/schedule` | `{at_ms (30 s – 30 days ahead), mode, text, …}` → `{scheduled}` (max 100). The agent runs it at `at_ms` (10 s tick) even with the phone offline: notify = toast, speak = TTS, link = open URL (same allow-list as `/open-url`), clip = clipboard, attention = find-pc style alert (`vol`). `repeat` reschedules to the next day / weekday / week; a run missed by > 30 min (PC asleep) is skipped with a timeline entry |
+| PATCH | `/notify/scheduled/{id}` | partial `Sched` → `{scheduled}` (merged and re-validated; 404 unknown id) |
+| DELETE | `/notify/scheduled/{id}` | → `{ok, removed}` |
+| GET/PUT | `/notify/phrases` | quick phrases `{<group>: [string]}` (≤ 20 groups, ≤ 50 per list, ≤ 300 chars) → GET the object / PUT `{ok}` |
+| POST | `/speak/stop` | → `{ok, stopped}`: stops any TTS still talking (cap `tts_stop`, Windows/macOS) |
 | POST | `/speak` | `{text, rate?: -10..10, voice?}` → TTS (System.Speech; `say` on macOS), returns immediately |
 | GET | `/tts/voices` | → `{voices:[{name, lang, gender: "female"\|"male"\|null}], default: name\|null}` (installed SAPI voices on Windows, `say -v ?` on macOS; 501 elsewhere). Pass a `name` as `voice` to `/speak` |
-| POST | `/find-pc` | `{message?, volume?: 0.1..1 (default 1)}` → `{ok, spoke, notified, restore:{volume, muted}\|null}`. Unmutes, sets the volume, speaks the message (default "Over here! …"), shows a toast and writes a timeline entry. `restore` is the previous volume so the phone can put it back with `/audio/volume` + `/audio/mute`. 501 if neither audio nor TTS works |
+| POST | `/find-pc` | `{message?, volume?: 0.1..1 (default 1), flash?: bool (default true)}` → `{ok, spoke, notified, flashed, restore:{volume, muted}\|null}`. Unmutes, sets the volume, speaks the message (default "Over here! …"), shows a toast, flashes every visible top-level window's taskbar button / caption (Windows `FlashWindowEx`, 10 flashes; `flashed:false` elsewhere) and writes a timeline entry. `restore` is the previous volume so the phone can put it back with `/audio/volume` + `/audio/mute`. 501 if neither audio nor TTS works |
 | POST | `/open-url` | `{url}` (http/https/mailto/tel/spotify/steam/discord/ms-settings/zoommtg/msteams/slack/obsidian) — launched un-elevated via explorer.exe |
 | GET | `/apps?refresh=1` | → `{apps:[{id,name,icon_url}]}` (Get-StartApps, cached 10 min) |
 | GET | `/apps/icon?id=&size=` | → PNG (shell icon, 16–256 px) |
@@ -185,7 +217,8 @@ and `screen` list the current viewers.
 `media.shuffle {on?}`, `media.repeat {mode}`, `media.sleep_timer {minutes?}` (omit = cancel), `media.play_uri {uri?, context_uri?, shuffle?}`,
 `audio.set_volume {value|delta}`, `audio.mute {muted?}`, `audio.mic_mute {muted?}`, `audio.set_device {id|name}`, `audio.set_app_volume {id|app, volume?, muted?}`,
 `audio.route_app {id, device_id?}`, `audio.auto_switch {id, enabled?=true}`,
-`display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
+`display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`, `desktop.stop_speaking`,
+`notify.scheduled`, `notify.unschedule {id}`,
 `desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
 `layouts.list`, `layouts.restore {id|name}` (danger: may close apps),
@@ -202,6 +235,8 @@ point, else omitted.
 ### Caps
 
 `media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `clipboard_history`, `notify`, `tts`,
+`tts_stop` (Windows/macOS), `notify_history`, `notify_schedule`, `notify_repeat` (always true), `notify_actions` /
+`notify_reply_input` / `notify_receipts` (Windows WinRT toasts only),
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists), `audio_app_output` (Windows per-app
 routing factory available), `audio_auto_switch`, `mic_alerts` (always false), `layouts` (Windows/macOS),
@@ -231,6 +266,12 @@ host the Linux-side tools are added as `rustup-wsl`, `cargo-wsl`, `npm-wsl`, `pn
 | GET | `/packages/search` | `?manager=&q=` | `[{id, name, version, source?, description?}]` |
 | POST | `/packages/install` | `{manager, id, source?}` | `{job}` |
 | POST | `/packages/uninstall` | `{manager, id, confirm: true}` — **dangerous** | `{job}` |
+| GET | `/packages/maintenance` | | `Maintenance` (below) |
+| PUT | `/packages/maintenance` | partial `{enabled?, at?: "HH:MM", idle_min? (0–240), scope?: safe\|all\|drivers, pause_miner?, restart?: if_needed\|never, policy?: security\|no_major\|off, skip_gaming?, skip_mining?, notify_done?}` | `Maintenance` (400 on a bad value) |
+| DELETE | `/packages/maintenance` | | `Maintenance` with `enabled: false` |
+| POST | `/packages/restore_point` | `{description?}` (optional body, ≤ 200 chars) | `{ok, ts}` — `Checkpoint-Computer`; needs an **elevated** agent (409 with a plain message if not elevated, System Restore is off, or Windows' one-per-24 h limit hits; never elevates). 501 off Windows (cap `restore_point`) |
+| GET | `/packages/versions` | `?module=nvlddmkm.sys` and/or `?vendor=nvidia\|amd\|intel` (`manager=` is an alias for vendor) | `[{version, installed_ms, current, inf}]` — the device's packages in the Windows driver store (`pnputil /enum-devices /drivers`), newest first. 404 no device, 501 off Windows (cap `driver_rollback`) |
+| POST | `/packages/rollback` | `{module?, vendor?\|manager?, version?, confirm: true}` — **dangerous** | `{job, device, from, to}` — removes the current package (`pnputil /delete-driver oemNN.inf /uninstall`, exit 3010 = ok + restart) so Windows falls back to the next-best package of the same provider, like Device Manager's Roll Back. 409 when there's no older package of that provider in the store, `version` isn't that package, or the agent isn't elevated. The job runs under the pseudo-manager `drivers` |
 
 Only one job per manager at a time (409 otherwise). Winget upgrades run per package with `--exact --silent
 --accept-package-agreements --accept-source-agreements --disable-interactivity` (elevated agent ⇒ no UAC);
@@ -238,20 +279,41 @@ ids truncated by winget (`…`) are flagged `truncated` and skipped. Packages in
 table are flagged `explicit` and still upgraded individually. Exit codes "no applicable update"/"reboot
 required" count as success. A re-check runs after each job.
 
+Update extras (omitted when empty/false): `notes_url`, `reboot`, `stops_miner` (display drivers), `firmware`,
+`security`, `size_bytes`, `risk` (one-line reason the update is risky: firmware, pinned, truncated id, display
+driver, semver-major — npm/cargo/pnpm/winget only), `rollback` (a display driver whose previous version can be
+restored via `/packages/rollback`).
+
+`Maintenance` = `{enabled, at, idle_min, scope, pause_miner, restart, policy, skip_gaming, skip_mining, notify_done,
+last_run:{ts, ok, summary, job?, count?}|null, next_ms|null, steps:[{id: wait|pause|install|restart|resume, label,
+detail}], count, pause_min, running}` (persisted in `packages/maintenance.json`; defaults 03:00, 15 min idle, `safe`,
+`no_major`, skip gaming). The scheduler checks every minute inside `at`…`at`+4 h: it waits until the PC has been idle
+`idle_min`, is on AC, no game is running (`skip_gaming`, via action `game.running`) and the miner isn't mining
+(`skip_mining`); otherwise at the window end it records "Skipped tonight: …". A run pauses the miner (`pause_miner`),
+upgrades the selected updates manager by manager, then restarts via `power.restart {delay_s:120}` when `restart =
+if_needed` and an update needs it, else resumes the miner; it writes `last_run`, a timeline entry and an alert
+(`notify_done`). Selection: `safe` = no drivers and no risky updates, `all` = no drivers, `drivers` = everything;
+`policy` `security` = security updates only, `no_major` = skip semver-major. Firmware, pinned and truncated ids are
+never installed; a manager that can't target single packages only runs when all of its updates qualify.
+
 Topics:
-- `packages` — `{managers:[{id,name,side:"host"|"linux",available,checking,updates:[{id,name,current,latest,source?,explicit?,truncated?,detail?}],error?,version?,last_check_ms,features:{check,upgrade_selected,search,install,uninstall},busy_job?}], total_updates, last_check_ms, checking, job:{id,manager,kind,status,started_ms,finished_ms,steps_total,steps_done,current}|null, jobs:[…], upgrade_all_running}`.
+- `packages` — `{managers:[{id,name,side:"host"|"linux",available,checking,updates:[{id,name,current,latest,source?,explicit?,truncated?,detail?, …extras}],error?,version?,last_check_ms,features:{check,upgrade_selected,search,install,uninstall},busy_job?}], total_updates, last_check_ms, checking, job:{id,manager,kind,status,started_ms,finished_ms,steps_total,steps_done,current}|null, jobs:[…], upgrade_all_running, policy, maintenance: Maintenance, restore_point:{supported, last_ms|null}, disk:{drive, free_bytes}|null, winupdate_paused_until_ms|null}` (restore point / disk / Windows Update pause refresh every 10 min).
   Job `status`: `running|success|partial|failed|cancelled`.
 - `packages.log` (emit) — `{job, line, stream: "stdout"|"stderr"|"meta"}`.
 - `alert` when new updates are found and when jobs finish/fail; timeline source `packages`.
 
-Actions: `packages.check {manager?}`, `packages.upgrade {manager, ids?}`, `packages.upgrade_all` (danger).
+Actions: `packages.check {manager?}`, `packages.upgrade {manager, ids?}`, `packages.upgrade_all` (danger),
+`packages.restore_point {description?}`, `driver.rollback {module, vendor?}` (danger; waits for the job →
+`{ok, from, to, device, job}`; the timeline's crash fix).
+
+Caps: `packages_maintenance` (true), `restore_point`, `driver_rollback` (Windows).
 
 Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`, `disabled = []` (manager ids),
 `winget_include_unknown = false`, `upgrade_all_includes_windows_update = false`, `job_timeout_min = 60`.
 
 ## Extras (`ao-extras`)
 
-Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `automation_suggestions`, `shortcuts`, `shell`.
+Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `automation_suggestions`, `shortcuts`, `shell`, `vpn_leak_test`, `vpn_history`, `vpn_ping`, `vpn_kill_switch`, `vpn_dns_protection`, `taildrop`.
 TS types: `web/src/lib/types/extras.ts`.
 
 ### Weather — topic `weather` (15 min)
@@ -261,6 +323,14 @@ timezone, current:{time,temp,feels_like,humidity,precip,code,condition,icon,clou
 today: Day, hourly:[24 × {time,temp,feels_like,precip_prob,precip,code,condition,icon,wind,humidity,uv}],
 daily:[10 × Day{date,code,condition,icon,max,min,sunrise,sunset,precip_prob,precip_sum,uv_max,wind_max}],
 aqi:{us_aqi,category,pm2_5,pm10,ozone,no2}|null, updated_ms}`. Action `weather.refresh`.
+Also on the payload: `timezone` (IANA, from Open-Meteo), `past_hourly` (the 24 h before the current hour, same item shape as
+`hourly`), `minutely` (next 2 h in 15-min steps from Open-Meteo `minutely_15`: `[{time, precip_rate}]` in mm/h or in/h;
+`null` where the model has no 15-min data) and `alerts` (`[{id, event, severity:"minor"|"moderate"|"severe"|"extreme",
+headline, description, instruction?, onset_ms, ends_ms, sender, url}]`, most severe first; only the free keyless NWS
+api.weather.gov for US coordinates — `[]` elsewhere, BoM/other agencies aren't available keyless).
+`GET /weather?lat=&lon=&name=&source=&units=` → the same payload for another place (not published; cached 10 min per
+point; 400 for out-of-range coordinates). `GET /weather/geocode?q=` → `{results:[{name, admin?, country?, latitude,
+longitude}]}` (Open-Meteo geocoding, ≤ 6; `q` shorter than 2 chars → `[]`).
 Config `[weather]`: `enabled`, `latitude`/`longitude`/`location_name` (else IP location via ipwho.is → ip-api, cached 24 h),
 `units = "imperial"|"metric"`, `interval_min = 15`.
 
@@ -293,6 +363,17 @@ Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,count
 | POST | `/vpn/connect` | `{name?}` (default `IPVanish`) | `rasdial` when credentials are saved, else opens the Windows dial dialog on the PC; opens the IPVanish app if there is no RAS profile |
 | POST | `/vpn/disconnect` | `{name?}` (default: connected one) | `rasdial /disconnect` — IKEv2 only; 409 for OpenVPN/WireGuard (use the app) |
 | POST | `/vpn/open` | | launches the IPVanish app |
+| GET | `/vpn/public-ip` | `?refresh=1` | `{ip, city, region, country, country_code, isp, vpn, fetched_ms}` (ip-api.com, ipwho.is fallback; cached 60 s). `vpn` = the address belongs to a VPN/hosting network (or differs from the remembered home IP while tunnelled). The home IP is remembered whenever the PC is online without a tunnel |
+| POST | `/vpn/leak-test` | | `{ok, ran_ms, duration_ms, public, checks:[{id:"ip"\|"dns"\|"ipv6"\|"killswitch", label, level:"pass"\|"warn"\|"fail", value, detail}]}`. DNS resolvers via bash.ws, IPv6 via api6.ipify.org, kill switch from the IPVanish settings (row omitted without IPVanish). No WebRTC row (browser-only) |
+| POST | `/vpn/ping` | `{servers:[{country_code, city}]}` (≤ 30) | `{results:[{country_code, city, ping_ms\|null, loss_pct, load}], measured_ms}` — ICMP to the least-loaded in-service server of each city from the IPVanish app's cached server list; 501 without IPVanish (cap `vpn_ping`) |
+| GET | `/vpn/history` | `?days=7` (≤ 60) | `{events:[{ts, kind:"connect"\|"disconnect"\|"drop"\|"reconnect", name, location, duration_s, bytes, by:"phone"\|"agent"\|"pc"\|null}] (newest first), days:[{day (local midnight ms), bytes, connected_s, drops}] (oldest first)}`. Recorded by the agent from status polls (persisted 60 days / 300 events); an unrequested disconnect followed by a reconnect within 3 min is a `drop` + `reconnect` |
+| POST | `/vpn/kill-switch` | `{enabled}` | **501** — IPVanish has no sanctioned CLI/API to change it (cap `vpn_kill_switch` false); the state is read-only in `ipvanish.kill_switch` |
+| POST | `/vpn/dns-protection` | `{enabled}` | **501** — same (cap `vpn_dns_protection` false); read-only in `ipvanish.dns_protection` |
+Extra payload fields: `ipvanish.city`, `ipvanish.kill_switch`, `ipvanish.dns_protection` (from the app's
+`%LOCALAPPDATA%\IPVanish\VPN\Settings\appsettings*.json`; the password there is never read out), protocol
+`openvpn_udp`/`openvpn_tcp` (refined from the app's OpenVPN setting), and top-level `traffic:{rx_bytes, tx_bytes}` (the
+tunnel adapter's counters since it came up; Windows only, null elsewhere).
+Caps `vpn_leak_test`, `vpn_history` (true), `vpn_ping` (IPVanish installed), `vpn_kill_switch`, `vpn_dns_protection` (false).
 Actions `vpn.connect {name?}`, `vpn.disconnect {name?}`, `vpn.refresh`. Timeline on connect/disconnect.
 Config `[vpn]`: `interval_s = 15`, `idle_interval_s = 120`.
 
@@ -307,13 +388,21 @@ exit_node_option, is_exit_node, rx_bytes, tx_bytes}]}`. `name` = first label of 
 | POST | `/vpn/tailscale/up` | | `tailscale up` (no flags, so saved prefs are kept) → `TailscaleStatus`. 409 when signed out ("Sign in to Tailscale on the PC first") or when the CLI refuses (message = its first output line, e.g. Linux operator permissions) |
 | POST | `/vpn/tailscale/down` | | `tailscale down` → `TailscaleStatus`. Devices that reach this PC over the tailnet lose access |
 | POST | `/vpn/tailscale/exit-node` | `{id: peer id\|name\|ip \| null}` | `tailscale set --exit-node=<ip>` (null clears it) → `TailscaleStatus`. 409 "Turn Tailscale on first" / "That device can’t be used as an exit node right now" (not offered or offline); 404 unknown peer |
-Actions `tailscale.up`, `tailscale.down` (danger), `tailscale.exit_node {id|name}` (danger). Timeline source `vpn`.
+| POST | `/vpn/tailscale/ping` | `{id: peer id\|name\|ip}` | `{id, ip, latency_ms\|null, path:"direct"\|"relay"\|"timeout", relay\|null, endpoint\|null}` (`tailscale ping -c 5 --timeout 3s`, stops early once direct); 404 unknown peer, 409 when Tailscale is off |
+| POST | `/vpn/tailscale/login` | | `{auth_url}` — runs `tailscale login` and returns the login URL it prints (open it on the phone); `{auth_url:null, done:true}` when already signed in |
+| POST | `/vpn/tailscale/taildrop` | `?peer=<id\|name\|ip>`, multipart files | `{ok, peer, files:[{name, size}]}` — `tailscale file cp` to that device (cap `taildrop`); 404 unknown peer, 409 offline / CLI error |
+Extra status fields: `self.key_expiry_ms`, per peer `addrs` (direct endpoints), `key_expiry_ms` (null = never),
+`created_ms`, `tags`, and top-level `serve:[{url, target, funnel}]` (`tailscale serve status --json`).
+Actions `tailscale.up`, `tailscale.down` (danger), `tailscale.exit_node {id|name}` (danger), `tailscale.ping {id}`. Timeline source `vpn`.
 
 ### Bluetooth & AirPods — topics `bluetooth` (60 s watched) and `airpods` (10 s watched)
 Devices from PnP (`BTHENUM`/`BTHLE` nodes grouped by address; connected = DEVPKEY `{83DA6326…} 15`, battery = `{104EA319…} 2`)
 or `bluetoothctl` on Linux. AirPods from the Zebar AirPods helper's `%LOCALAPPDATA%\ZebarAirPods\status.json`
 (the helper is started hidden if not running and `start_airpods_helper = true`).
-`GET /bluetooth` → `{devices:[{address,name,connected,battery,kind:"classic"|"le"}], airpods, updated_ms}`,
+`GET /bluetooth` → `{devices:[{address,name,connected,battery,charging,last_connected_ms,kind:"classic"|"le"}], airpods, updated_ms}`
+(`last_connected_ms` = the newer of Windows `DEVPKEY_Bluetooth_LastConnectedTime` `{2BD67D8B…} 11` and the last time the agent saw the device
+connected, persisted in `bluetooth/seen.json`; now while connected; null if never seen. `charging` is always null: no PnP / BlueZ /
+IOBluetooth property reports a peripheral's charging state — AirPods charging comes from `airpods`),
 `POST /bluetooth/refresh` (re-reads devices + AirPods, returns the same shape as `GET /bluetooth`),
 `POST /bluetooth/connect` / `POST /bluetooth/disconnect` `{address}` → `{ok, device}` (404 `Device not found`, 409 with
 the BlueZ reason on failure; cap `bluetooth_connect`, Linux/bluetoothctl only: Windows has no public API to reconnect a paired
@@ -396,7 +485,8 @@ Actions: `automation.run {id}`, `automation.set_enabled {id, enabled}`, `automat
 → `{ok, automation, warnings}` (unknown actions dropped with a warning; drafts containing dangerous actions are created
 disabled with `allow_dangerous: false`, so the user must review them in the editor), `alert.send {title, body?, level?, desktop?}`
 (emits `alert` + timeline; `desktop: true` also shows a desktop toast), `automations.pause {minutes?|until_ms?|while?|indefinite?}`
-→ `Pause`, `automations.resume` → `Pause`. Timeline source `automations` per run and on pause/resume.
+→ `Pause`, `automations.resume` → `Pause`, `game.running` → `{game: string|null}` (the same game detection as
+`while: "gaming"`). Timeline source `automations` per run and on pause/resume.
 
 ### Shortcuts — topic `shortcuts` (on change)
 `{id, name, icon (lucide name), color, actions: Step[], order, created_ms, updated_ms, last_run_ms, last_result, dangerous}`,

@@ -1,4 +1,4 @@
-//! OS-specific bits for the VPN and Bluetooth feeds.
+//! OS-specific bits for the VPN, Bluetooth and game-detection feeds (plus shared pure parsers).
 //!
 //! Every backend exposes the same functions; unsupported platforms return `ApiError::Unsupported`.
 #[cfg(windows)]
@@ -32,6 +32,8 @@ pub struct BtNode {
     pub connected: Option<bool>,
     pub battery: Option<f64>,
     pub present: bool,
+    /// Windows `DEVPKEY_Bluetooth_LastConnectedTime` (epoch ms); None elsewhere.
+    pub last_connected_ms: Option<i64>,
 }
 
 /// Path fragments (lower-case, `/` separators) of launcher-managed game installs.
@@ -140,6 +142,7 @@ pub fn group_nodes(nodes: &[BtNode]) -> Vec<Value> {
         le: bool,
         classic: bool,
         present: bool,
+        last: Option<i64>,
     }
     let mut by: BTreeMap<String, D> = BTreeMap::new();
     for n in nodes {
@@ -161,6 +164,7 @@ pub fn group_nodes(nodes: &[BtNode]) -> Vec<Value> {
         if let Some(b) = n.battery {
             d.battery = Some(d.battery.map_or(b, |x: f64| x.max(b)));
         }
+        d.last = d.last.max(n.last_connected_ms);
     }
     let mut v: Vec<Value> = by
         .into_iter()
@@ -170,6 +174,9 @@ pub fn group_nodes(nodes: &[BtNode]) -> Vec<Value> {
                 "name": d.name.or(d.fallback).unwrap_or_else(|| mac.clone()),
                 "connected": d.connected,
                 "battery": d.battery,
+                // No Bluetooth PnP / BlueZ / IOBluetooth property reports a peripheral's charging state.
+                "charging": Value::Null,
+                "last_connected_ms": d.last,
                 "kind": if d.le && !d.classic { "le" } else { "classic" },
             })
         })
@@ -178,6 +185,29 @@ pub fn group_nodes(nodes: &[BtNode]) -> Vec<Value> {
         b["connected"].as_bool().cmp(&a["connected"].as_bool()).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
     v
+}
+
+/// Parse `ping` output (Windows `Reply from …: bytes=32 time=12ms TTL=57` / `time<1ms`, Unix
+/// `64 bytes from …: icmp_seq=1 ttl=57 time=12.3 ms`) into (average round trip ms, loss %).
+pub fn parse_ping(out: &str, sent: u32) -> (Option<f64>, f64) {
+    let mut times = vec![];
+    for line in out.lines() {
+        let l = line.to_ascii_lowercase();
+        if !l.contains("ttl") {
+            continue;
+        }
+        let Some(i) = l.find("time").or_else(|| l.find("zeit")) else { continue };
+        let rest = l[i..].trim_start_matches(|c: char| c.is_alphabetic());
+        let rest = rest.trim_start_matches(['=', '<', ' ']);
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+        if let Ok(t) = num.replace(',', ".").parse::<f64>() {
+            times.push(t);
+        }
+    }
+    let sent = sent.max(1) as f64;
+    let got = (times.len() as f64).min(sent);
+    let avg = (!times.is_empty()).then(|| (times.iter().sum::<f64>() / times.len() as f64 * 10.0).round() / 10.0);
+    (avg, ((sent - got) / sent * 1000.0).round() / 10.0)
 }
 
 #[cfg(test)]
@@ -215,14 +245,25 @@ mod tests {
     #[test]
     fn grouping() {
         let nodes = vec![
-            BtNode { id: r"BTHENUM\DEV_A0B1C2D3E4F5\x".into(), name: "AirPods Pro".into(), connected: Some(true), battery: None, present: true },
-            BtNode { id: r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}_VID&0001004C\7&1&0&A0B1C2D3E4F5_C00000000".into(), name: "AirPods Pro Hands-Free".into(), connected: None, battery: Some(80.0), present: true },
-            BtNode { id: r"BTHLE\DEV_112233445566\y".into(), name: "MX Master".into(), connected: Some(false), battery: None, present: true },
+            BtNode { id: r"BTHENUM\DEV_A0B1C2D3E4F5\x".into(), name: "AirPods Pro".into(), connected: Some(true), battery: None, present: true, last_connected_ms: Some(5) },
+            BtNode { id: r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}_VID&0001004C\7&1&0&A0B1C2D3E4F5_C00000000".into(), name: "AirPods Pro Hands-Free".into(), connected: None, battery: Some(80.0), present: true, last_connected_ms: Some(9) },
+            BtNode { id: r"BTHLE\DEV_112233445566\y".into(), name: "MX Master".into(), connected: Some(false), battery: None, present: true, last_connected_ms: None },
         ];
         let g = group_nodes(&nodes);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0]["name"], "AirPods Pro");
         assert_eq!(g[0]["battery"], 80.0);
         assert_eq!(g[1]["kind"], "le");
+        assert_eq!(g[0]["last_connected_ms"], 9);
+        assert!(g[1]["last_connected_ms"].is_null() && g[1]["charging"].is_null());
+    }
+
+    #[test]
+    fn ping_output() {
+        let win = "Pinging 1.2.3.4 with 32 bytes of data:\r\nReply from 1.2.3.4: bytes=32 time=20ms TTL=57\r\nRequest timed out.\r\nReply from 1.2.3.4: bytes=32 time<1ms TTL=57\r\n\r\nPing statistics for 1.2.3.4:\r\n    Packets: Sent = 3, Received = 2, Lost = 1 (33% loss),\r\nApproximate round trip times in milli-seconds:\r\n    Minimum = 1ms, Maximum = 20ms, Average = 10ms\r\n";
+        assert_eq!(parse_ping(win, 3), (Some(10.5), 33.3));
+        let unix = "PING 1.2.3.4 (1.2.3.4) 56(84) bytes of data.\n64 bytes from 1.2.3.4: icmp_seq=1 ttl=57 time=12.3 ms\n64 bytes from 1.2.3.4: icmp_seq=2 ttl=57 time=13.7 ms\n64 bytes from 1.2.3.4: icmp_seq=3 ttl=57 time=12.0 ms\n\n--- 1.2.3.4 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 602ms\nrtt min/avg/max/mdev = 12.0/12.6/13.7/0.7 ms\n";
+        assert_eq!(parse_ping(unix, 3), (Some(12.7), 0.0));
+        assert_eq!(parse_ping("", 3), (None, 100.0));
     }
 }

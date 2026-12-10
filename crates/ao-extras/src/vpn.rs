@@ -1,6 +1,9 @@
 //! VPN status (topic `vpn`): IPVanish like Zebar's ipvanish-status.ps1 plus Windows RAS / NetworkManager
-//! profiles. Connect/disconnect through the OS dialer.
-use crate::platform;
+//! profiles. Connect/disconnect through the OS dialer. IPVanish settings (kill switch, DNS protection, picked
+//! location, OpenVPN UDP/TCP) and city names come from the app's own files (`ipvanish.rs`); public IP, leak test,
+//! pings and history live in `vpn_tools.rs`.
+use crate::ipvanish::{self, City, Settings};
+use crate::{platform, vpn_tools};
 use ao_core::actions::spec;
 use ao_core::timeline::Level;
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
@@ -27,9 +30,42 @@ impl Default for VpnConfig {
     }
 }
 
+/// Add what the IPVanish app's files know to the platform's `ipvanish` object: the picked (or connected)
+/// location's city, the kill switch / DNS protection settings and the OpenVPN transport.
+fn enrich(ip: &mut Value, s: Option<&Settings>, cat: Option<&[City]>) {
+    if !ip.is_object() || ip["installed"].as_bool() != Some(true) {
+        return;
+    }
+    ip["city"] = Value::Null;
+    let Some(s) = s else { return };
+    ip["kill_switch"] = json!(s.kill_switch);
+    ip["dns_protection"] = json!(s.dns_protection);
+    let proto = match ip["protocol"].as_str() {
+        Some("openvpn") => s.protocol.clone().filter(|p| p.starts_with("openvpn")).or(Some("openvpn".into())),
+        Some(p) => Some(p.to_string()),
+        None => s.protocol.clone(),
+    };
+    ip["protocol"] = json!(proto);
+    let connected = ip["connected"].as_bool() == Some(true);
+    let pick = if connected { s.last.as_ref().or(s.selected.as_ref()) } else { s.selected.as_ref().or(s.last.as_ref()) };
+    if let Some((cc, code)) = pick {
+        let city = cat.and_then(|c| ipvanish::find_city(c, cc, code));
+        ip["city"] = json!(city.map(|c| c.name.clone()));
+        let current = ip["country_code"].as_str().unwrap_or_default();
+        if !current.eq_ignore_ascii_case(cc) {
+            if let Some(c) = city.filter(|c| !c.country.is_empty()) {
+                ip["country_code"] = json!(cc);
+                ip["country"] = json!(c.country);
+            }
+        }
+    }
+}
+
 /// Summarize the platform status into the topic payload.
-fn shape(raw: Value) -> Value {
-    let ip = &raw["ipvanish"];
+fn shape(raw: Value, s: Option<&Settings>, cat: Option<&[City]>) -> Value {
+    let mut ip = raw["ipvanish"].clone();
+    enrich(&mut ip, s, cat);
+    let ip = &ip;
     let profiles = raw["profiles"].as_array().cloned().unwrap_or_default();
     let other = profiles.iter().find(|p| p["status"] == "Connected");
     let connected = ip["connected"].as_bool().unwrap_or(false) || other.is_some();
@@ -43,6 +79,7 @@ fn shape(raw: Value) -> Value {
         "name": name,
         "ipvanish": ip,
         "profiles": profiles,
+        "traffic": raw.get("traffic").cloned().unwrap_or(Value::Null),
         "updated_ms": now_ms(),
     })
 }
@@ -62,10 +99,12 @@ fn since_ms(prev: Option<&Value>, v: &Value, now: i64) -> Value {
 
 pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
     let raw = platform::vpn_status().await?;
-    let mut v = shape(raw);
+    let (s, cat) = if raw["ipvanish"]["installed"].as_bool() == Some(true) { ipvanish::load().await } else { (None, None) };
+    let mut v = shape(raw, s.as_ref(), cat.as_deref().map(Vec::as_slice));
     let prev = ctx.hub().latest("vpn");
     v["since_ms"] = since_ms(prev.as_deref(), &v, now_ms());
     if let Some(p) = prev.as_ref().filter(|p| p.get("connected").is_some()) {
+        vpn_tools::record(p, &v);
         if p["connected"] != v["connected"] {
             if v["connected"].as_bool() == Some(true) {
                 let loc = v["ipvanish"]["country"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" ({c})")).unwrap_or_default();
@@ -114,6 +153,7 @@ pub fn router() -> ModRouter {
         .route("/vpn/connect", post(h_connect))
         .route("/vpn/disconnect", post(h_disconnect))
         .route("/vpn/open", post(h_open))
+        .merge(vpn_tools::router())
 }
 
 async fn h_get(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
@@ -126,9 +166,11 @@ async fn h_refresh(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     Ok(Json(refresh(&ctx).await?))
 }
 async fn h_connect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiResult<Json<Value>> {
+    vpn_tools::note_request("phone");
     Ok(Json(connect(&ctx, body.map(|b| b.0).unwrap_or_default().name).await?))
 }
 async fn h_disconnect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiResult<Json<Value>> {
+    vpn_tools::note_request("phone");
     Ok(Json(disconnect(&ctx, body.map(|b| b.0).unwrap_or_default().name).await?))
 }
 async fn h_open(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
@@ -140,6 +182,7 @@ fn arg_name(a: &Value) -> Option<String> {
 }
 
 pub fn start(ctx: &Ctx) {
+    vpn_tools::start(ctx);
     let c: VpnConfig = ctx.module_config("vpn");
     if !c.enabled {
         ctx.set_cap("vpn", false);
@@ -149,9 +192,11 @@ pub fn start(ctx: &Ctx) {
     ctx.set_cap("vpn", cfg!(any(windows, target_os = "linux", target_os = "macos")));
     let a = ctx.actions();
     a.register(spec("vpn.connect", "Connect the VPN").args(json!({"name": "profile name (default IPVanish)"})), |ctx, a: Value| async move {
+        vpn_tools::note_request("agent");
         connect(&ctx, arg_name(&a)).await
     });
     a.register(spec("vpn.disconnect", "Disconnect the VPN").args(json!({"name": "profile name (default: the connected one)"})), |ctx, a: Value| async move {
+        vpn_tools::note_request("agent");
         disconnect(&ctx, arg_name(&a)).await
     });
     a.register(spec("vpn.refresh", "Refresh VPN status"), |ctx, _| async move { refresh(&ctx).await });
@@ -197,5 +242,29 @@ mod tests {
         let other = json!({"connected": true, "name": "Work"});
         assert_eq!(since_ms(Some(&up), &other, 9), json!(9)); // switched connection
         assert_eq!(since_ms(Some(&up), &off, 9), Value::Null);
+    }
+
+    #[test]
+    fn ipvanish_enrich() {
+        let cat = vec![City { country_code: "US".into(), country: "United States".into(), code: "chi".into(), name: "Chicago".into(), servers: vec![] },
+                       City { country_code: "NL".into(), country: "Netherlands".into(), code: "ams".into(), name: "Amsterdam".into(), servers: vec![] }];
+        let s = Settings { kill_switch: Some(false), dns_protection: Some(true), ipv6_protection: Some(true),
+                           selected: Some(("NL".into(), "ams".into())), last: Some(("US".into(), "chi".into())), protocol: Some("openvpn_tcp".into()) };
+        let raw = json!({"ipvanish": {"installed": true, "connected": true, "protocol": "openvpn", "country": "United States", "country_code": "US"},
+                         "profiles": [], "traffic": {"rx_bytes": 10, "tx_bytes": 2}});
+        let v = shape(raw.clone(), Some(&s), Some(&cat));
+        assert_eq!(v["ipvanish"]["city"], "Chicago");
+        assert_eq!(v["ipvanish"]["protocol"], "openvpn_tcp");
+        assert_eq!(v["ipvanish"]["kill_switch"], false);
+        assert_eq!(v["traffic"]["rx_bytes"], 10);
+        let mut off = raw;
+        off["ipvanish"]["connected"] = json!(false);
+        off["ipvanish"]["protocol"] = Value::Null;
+        let v = shape(off, Some(&s), Some(&cat));
+        assert_eq!((v["ipvanish"]["city"].as_str(), v["ipvanish"]["country"].as_str()), (Some("Amsterdam"), Some("Netherlands")));
+        assert_eq!(v["ipvanish"]["protocol"], "openvpn_tcp");
+        let none = shape(json!({"ipvanish": {"installed": false, "connected": false}, "profiles": []}), None, None);
+        assert!(none["ipvanish"].get("city").is_none());
+        assert!(none["traffic"].is_null());
     }
 }

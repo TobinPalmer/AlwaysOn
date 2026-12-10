@@ -150,7 +150,7 @@ pub fn parse_sp_nodes(doc: &Value) -> Vec<BtNode> {
                     lr.into_iter().reduce(f64::min)
                 })
             });
-            Some(BtNode { id: addr, name, connected: Some(connected), battery: battery.flatten(), present: true })
+            Some(BtNode { id: addr, name, connected: Some(connected), battery: battery.flatten(), present: true, last_connected_ms: None })
         })
         .collect()
 }
@@ -344,4 +344,14 @@ mod tests {
         println!("{}", rt.block_on(vpn_status()).unwrap());
         println!("blueutil: {:?}", blueutil());
     }
+}
+
+/// The IPVanish macOS app keeps its settings elsewhere (not parsed yet).
+pub fn ipvanish_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Raw output of three ICMP echo probes (parsed by `super::parse_ping`; -W is milliseconds on macOS).
+pub async fn ping_raw(host: &str) -> String {
+    cmd::run("/sbin/ping", &["-n", "-c", "3", "-W", "1000", host], std::time::Duration::from_secs(10)).await.stdout
 }

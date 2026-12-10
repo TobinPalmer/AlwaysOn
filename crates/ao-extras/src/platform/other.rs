@@ -34,3 +34,9 @@ pub async fn ensure_airpods_helper(_exe: &std::path::Path) {}
 pub async fn game_running(_patterns: &[String]) -> Option<String> {
     None
 }
+pub fn ipvanish_dir() -> Option<std::path::PathBuf> {
+    None
+}
+pub async fn ping_raw(_host: &str) -> String {
+    String::new()
+}

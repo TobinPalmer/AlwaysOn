@@ -148,7 +148,10 @@ async fn run_stream(ai: Arc<Ai>, prep: Prep, tx: Tx) {
     match r {
         Ok(result) => {
             let (text, meta_block) = split_meta(&result.text);
-            let (text, items) = split_actions(&text);
+            let (text, mut items) = split_actions(&text);
+            if job.propose {
+                crate::protocol::add_click_bounds(&ai.ctx, &mut items).await;
+            }
             let proposals = if job.propose { ai.proposals.create(&ai.ctx, job.source, items) } else { vec![] };
             if !proposals.is_empty() {
                 let _ = tx.send(("actions", json!(proposals))).await;

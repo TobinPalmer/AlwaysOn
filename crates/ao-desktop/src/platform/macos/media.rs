@@ -10,7 +10,7 @@
 //! First use triggers the Automation permission prompt ("AlwaysOn wants to control Spotify").
 
 use super::{process_names, run_timeout};
-use crate::platform::{MediaCmd, MediaState};
+use crate::platform::{MediaCmd, MediaState, RepeatMode};
 use ao_core::{ApiError, ApiResult};
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -135,6 +135,9 @@ fn to_state(player: Player, p: &Parsed) -> MediaState {
             Player::Spotify => p.art.starts_with("http"),
             Player::Music => num(&p.art).unwrap_or(0.0) >= 1.0,
         },
+        // Not read back (would need extra AppleScript per poll); the commands below still work.
+        shuffle: None,
+        repeat: None,
     }
 }
 
@@ -247,6 +250,7 @@ pub fn media_command(c: MediaCmd) -> ApiResult<()> {
             MediaCmd::Next => media_remote(4),
             MediaCmd::Previous => media_remote(5),
             MediaCmd::Seek(_) => Err(ApiError::unsupported("seeking needs Spotify or Music")),
+            MediaCmd::Shuffle(_) | MediaCmd::Repeat(_) => Err(ApiError::unsupported("shuffle / repeat need Spotify or Music")),
         };
     };
     let verb = match c {
@@ -256,6 +260,17 @@ pub fn media_command(c: MediaCmd) -> ApiResult<()> {
         MediaCmd::Next => "next track".to_string(),
         MediaCmd::Previous => "previous track".to_string(),
         MediaCmd::Seek(s) => format!("set player position to {:.2}", s.max(0.0)),
+        MediaCmd::Shuffle(on) => match player {
+            Player::Spotify => format!("set shuffling to {on}"),
+            Player::Music => format!("set shuffle enabled to {on}"),
+        },
+        MediaCmd::Repeat(m) => match (player, m) {
+            // Spotify's dictionary only has a boolean `repeating`.
+            (Player::Spotify, m) => format!("set repeating to {}", m != RepeatMode::Off),
+            (Player::Music, RepeatMode::Off) => "set song repeat to off".to_string(),
+            (Player::Music, RepeatMode::One) => "set song repeat to one".to_string(),
+            (Player::Music, RepeatMode::All) => "set song repeat to all".to_string(),
+        },
     };
     osascript(&format!("tell application id \"{}\" to {verb}", player.bundle()), Duration::from_secs(4))?;
     *LAST.lock() = Some(player);

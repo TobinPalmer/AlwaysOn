@@ -164,3 +164,16 @@ pub trait ScreenCapturer: Send {
     fn capture(&mut self) -> ao_core::ApiResult<Frame>;
     fn monitor(&self) -> &Monitor;
 }
+
+/// What happened to an interactive toast (Send to PC).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToastEvent {
+    /// Handed to the OS and notifications are enabled for the sender.
+    Shown,
+    /// Clicked: `args` = the button's / toast's arguments, `input` = the reply box text.
+    Activated { args: String, input: Option<String> },
+    /// Gone: `by_user` = swiped away / closed (not timed out into Action Center).
+    Dismissed { by_user: bool },
+}
+
+pub type ToastCallback = std::sync::Arc<dyn Fn(ToastEvent) + Send + Sync>;
