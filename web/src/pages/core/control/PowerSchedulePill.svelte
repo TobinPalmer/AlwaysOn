@@ -18,9 +18,9 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { duration, timeOfDay } from '$lib/core/format';
   import type { IconName } from '$lib/ui/icons';

@@ -1,7 +1,7 @@
 <!--
   Fans module (2×2): live CPU/GPU fan RPM and temperatures from the `system` topic, a spinning fan
   glyph whose speed follows the RPM, and a Boost button (full-speed curve for 15 min, auto-restores).
-  Tapping the body opens the Performance page (full fan-curve editor).
+  Tapping (or long-pressing) the body opens the Fans module sheet (curve, temps, boost durations).
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
@@ -11,15 +11,17 @@
   import { num } from '$lib/core/format';
   import { level } from '$lib/ui/levels';
   import type { SystemSample, PerfState } from '$lib/types/system';
-  import { boost } from './boost.svelte';
+  import { boost } from './boost.svelte.js';
 
   interface Props {
     sys: SystemSample | undefined;
     perf: PerfState | undefined;
     disabled?: boolean;
     onboost: () => void;
+    /** open the full Fans module (sheet) */
+    onopen: () => void;
   }
-  let { sys, perf, disabled = false, onboost }: Props = $props();
+  let { sys, perf, disabled = false, onboost, onopen }: Props = $props();
 
   const fans = $derived(sys?.fans ?? []);
   const cpuFan = $derived(fans.find((f) => /cpu/i.test(f.name)) ?? fans[0]);
@@ -48,7 +50,7 @@
 </script>
 
 <div class="fans" class:boosting={boost.state.active}>
-  <Pressable class="hit" label="Fans — open Performance" to="performance" feedback="none" {disabled}><span class="sr-only">Open Performance</span></Pressable>
+  <Pressable class="hit" label="Fans — show fan curve and boost options" onclick={onopen} feedback="none" {disabled}><span class="sr-only">Fan details</span></Pressable>
   <div class="head">
     <span class="glyph" class:spinning={spin > 0} style="--spin:{spin || 1}s"><Icon name="fan" size={18} stroke={2} /></span>
     <span class="ht">Fans</span>
@@ -140,12 +142,15 @@
     font-size: var(--fs-caption1);
     color: var(--label-2);
   }
+  /* the readings fill the space between header and Boost, centred, so there's no dead band */
   .rows {
     position: relative;
-    margin-top: auto;
+    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    justify-content: center;
+    gap: 8px;
     pointer-events: none;
   }
   /* NumberRoll's clipped digit columns have no usable text baseline, so every cell is bottom-aligned
@@ -157,9 +162,6 @@
     align-items: end;
     gap: 4px;
     line-height: 1.1;
-  }
-  .row + .row {
-    margin-top: 3px;
   }
   .rl {
     font-size: var(--fs-caption2);

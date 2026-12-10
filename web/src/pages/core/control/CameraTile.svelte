@@ -42,10 +42,10 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { ago, timeOfDay } from '$lib/core/format';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { ViewerState } from '$lib/types/desktop';
 
   interface Props {
@@ -126,7 +126,7 @@
       <span class="t">Camera</span>
       <span class="s">{busy ? 'Taking snapshot…' : 'Tap for a snapshot'}</span>
     </span>
-    <span class="led-note"><span class="ld" aria-hidden="true"></span>The camera light blinks once</span>
+    <span class="led-note"><span class="ld" aria-hidden="true"></span>Light blinks once</span>
   {/if}
 
   {#if ledOn}
@@ -308,9 +308,18 @@
     font-size: var(--fs-footnote);
     color: var(--label-2);
   }
+  /* footer pinned bottom-left, one line; the dot sits on the text's first baseline */
   .led-note {
-    display: inline-flex;
-    align-items: center;
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    display: flex;
+    justify-content: flex-start;
+    align-items: first baseline;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
     gap: 5px;
     font-size: var(--fs-caption2);
     color: var(--label-2);

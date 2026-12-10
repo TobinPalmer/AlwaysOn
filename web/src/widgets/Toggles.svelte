@@ -1,96 +1,170 @@
 <!--
-  Quick controls: the four things you reach for most, as Control-Center circles.
-  Optimistic: the tile flips instantly, rolls back with a toast if the PC says no.
+  Quick Controls: the user's pick of Control-tab controls as Control-Center circles — 4 in a 2×2 at
+  small (half column), 8 in a 4×2 at medium/large. Same catalogue, icons, tints and captions as the
+  Control tab (core/control/tiles.ts → QCS, ctl.svelte.ts → qcItem), so Keep Awake is the cup there
+  and here, Silent is the leaf, and every circle says its state underneath (On / Off / 42% / Until 10 PM).
+  "Edit" in the header opens the picker sheet (QcEditSheet; saved per device). Sleep / Display Off go
+  through the same hold-to-confirm PowerSheet as Control. Optimistic: flips now, rolls back with a toast.
+  Demo/screenshot param: home?qcedit=1 opens the picker.
 -->
 <script lang="ts">
-  import Tile from '$lib/ui/Tile.svelte';
-  import { topic } from '$lib/core/live.svelte';
-  import { api } from '$lib/core/api';
-  import { optimistic, runAction } from '$lib/core/actions';
-  import { toast } from '$lib/core/toast.svelte';
-  import { haptic } from '$lib/core/haptics';
-  import type { PerfState, PowerState } from '$lib/types/system';
-  import type { AudioState } from '$lib/types/desktop';
+  import { untrack } from 'svelte';
+  import Card from '$lib/ui/Card.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
+  import PowerSheet from '$pages/core/control/PowerSheet.svelte';
+  import QcEditSheet from '$pages/core/control/QcEditSheet.svelte';
+  import { ctl, qcItem, runQc, type SheetOp } from '$pages/core/control/ctl.svelte.js';
+  import { qcPrefs } from '$pages/core/control/qc.svelte.js';
+  import { boost } from '$pages/core/control/boost.svelte.js';
+  import { quick } from '$pages/core/control/quick.svelte.js';
+  import { QC, QC_COUNT, type QcSize } from '$pages/core/control/tiles';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { WidgetProps } from './index';
 
-  // single size (full width); accepts the registry props so Home can pass them uniformly
-  let _props: WidgetProps = $props();
+  let { size = 'medium', params = {} }: WidgetProps = $props();
 
-  const power = topic<PowerState>('power');
-  const audio = topic<AudioState>('audio');
-  const perf = topic<PerfState>('perf');
+  const qsize = $derived<QcSize>(size === 'small' ? 'small' : 'medium');
+  const ids = $derived(qcPrefs.get(qsize).filter((id) => !QC[id].cap || ctl.has(QC[id].cap!)).slice(0, QC_COUNT[qsize]));
 
-  const awake = $derived(!!power.value?.keep_awake.active);
-  const muted = $derived(!!audio.value?.muted);
-  const silent = $derived(perf.value?.mode === 'silent');
-  let locking = $state(false);
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(t);
+  });
+  const items = $derived(ids.map((id) => qcItem(id, now)));
 
-  async function lock() {
-    locking = true;
-    try {
-      await api.post('/power/lock');
-      haptic('success');
-      toast.success('PC locked');
-    } catch (e) {
-      toast.error(e);
-    } finally {
-      locking = false;
-    }
-  }
+  // DND / Night Light / Fan Boost aren't live topics: fetch once when one of them is on the widget
+  $effect(() => {
+    if (ids.includes('dnd') || ids.includes('night')) void quick.load((c) => ctl.has(c));
+    if (ids.includes('boost')) void boost.refresh();
+  });
 
-  function setAwake(on: boolean) {
-    optimistic({
-      apply: () => power.patch((p) => ({ ...p, keep_awake: { ...p.keep_awake, active: on, since_ms: on ? Date.now() : null } })),
-      rollback: () => power.patch((p) => ({ ...p, keep_awake: { ...p.keep_awake, active: !on } })),
-      run: () => api.post('/power/keep-awake', { enabled: on }),
-    });
-  }
-
-  function setMuted(on: boolean) {
-    optimistic({
-      apply: () => audio.patch((a) => ({ ...a, muted: on })),
-      rollback: () => audio.patch((a) => ({ ...a, muted: !on })),
-      run: () => api.post('/audio/mute', { muted: on }),
-    });
-  }
-
-  function setSilent(on: boolean) {
-    const prev = perf.value?.mode ?? 'balanced';
-    const next = on ? 'silent' : prev === 'silent' ? 'balanced' : prev;
-    optimistic({
-      apply: () => perf.patch((p) => ({ ...p, mode: next })),
-      rollback: () => perf.patch((p) => ({ ...p, mode: prev })),
-      run: () => runAction('perf.set_mode', { mode: next }, { silent: true }),
-    });
+  let editOpen = $state(untrack(() => params.qcedit === '1'));
+  let sheetOpen = $state(false);
+  let sheetOp = $state<SheetOp>('sleep');
+  function confirm(op: SheetOp) {
+    if (ctl.busyOp) return;
+    sheetOp = op;
+    sheetOpen = true;
   }
 </script>
 
-<div class="row" role="group" aria-label="Quick controls">
-  <div class="c"><Tile shape="circle" icon="lock" title="Lock" toggle={false} busy={locking} haptic="medium" onclick={lock} /></div>
-  <div class="c">
-    <Tile shape="circle" icon={awake ? 'sun' : 'moon'} title="Keep Awake" on={awake} tint="warn" onclick={() => setAwake(!awake)} />
+<Card title="Quick Controls" icon="control" tint="accent" class={qsize === 'small' ? 'half' : ''}>
+  {#snippet accessory()}
+    <Button variant="plain" size="sm" label="Edit Quick Controls" onclick={() => (editOpen = true)}>Edit</Button>
+  {/snippet}
+  <div class="qc {qsize}" role="group" aria-label="Quick controls">
+    {#each items as q (q.id)}
+      <Pressable class="cq" label={q.label} pressed={q.toggle ? q.on : undefined} haptic={q.toggle ? 'select' : 'medium'} disabled={q.disabled} onclick={() => runQc(q.id, confirm)}>
+        <span class="cb {q.on ? `on ${q.tint}` : ''}">
+          {#if q.busy}<Spinner size={18} />{:else}<Icon name={q.icon} size={20} stroke={2} />{/if}
+        </span>
+        <span class="cap" aria-hidden="true"><b>{q.name}</b><span class="st num">{q.state}</span></span>
+      </Pressable>
+    {:else}
+      <p class="empty">No controls. Tap Edit to add some.</p>
+    {/each}
   </div>
-  <div class="c">
-    <Tile shape="circle" icon={muted ? 'volume-mute' : 'volume'} title={muted ? 'Muted' : 'Sound'} on={muted} tint="bad" onclick={() => setMuted(!muted)} />
-  </div>
-  <div class="c">
-    <Tile shape="circle" icon="fan" title="Silent" on={silent} tint="cool" disabled={!perf.value?.modes.includes('silent')} onclick={() => setSilent(!silent)} />
-  </div>
-</div>
+</Card>
+
+<QcEditSheet bind:open={editOpen} size={qsize} />
+<PowerSheet
+  bind:open={sheetOpen}
+  op={sheetOp}
+  awake={ctl.awake}
+  wol={caps.known && caps.has('wol')}
+  mining={ctl.minerRunning}
+  scheduled={ctl.sched}
+  onrun={(op, d) => ctl.runPower(op, d)}
+  onkeepawake={() => ctl.setAwake(true)}
+/>
 
 <style>
-  .row {
+  .qc {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    padding: var(--sp-3) var(--sp-2) var(--sp-2);
-    border-radius: var(--r-card);
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    row-gap: 6px;
+    margin: -4px -6px -6px;
   }
-  .c {
+  .qc.small {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .qc :global(.cq) {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    padding: 6px 2px;
+    border-radius: 14px;
+  }
+  .qc :global(.cq[aria-disabled='true']) {
+    opacity: 0.45;
+  }
+  .cb {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--fill);
+    color: var(--label);
+    flex: none;
+    transition:
+      background-color var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
+  }
+  .cb.on.warn {
+    background: var(--warn);
+    color: oklch(0.22 0.04 70);
+  }
+  .cb.on.bad {
+    background: var(--bad);
+    color: oklch(0.99 0 0);
+  }
+  .cb.on.accent {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .cb.on.good {
+    background: var(--good);
+    color: oklch(0.2 0.03 150);
+  }
+  .cb.on.cool {
+    background: var(--cool);
+    color: oklch(0.2 0.03 230);
+  }
+  .cap {
     display: flex;
     flex-direction: column;
     align-items: center;
-    min-width: 0;
+    max-width: 100%;
+    line-height: 1.2;
+    font-size: var(--fs-caption2);
+    text-align: center;
+  }
+  .cap b,
+  .cap .st {
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cap b {
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .cap .st {
+    color: var(--label-2);
+  }
+  .empty {
+    grid-column: 1 / -1;
+    padding: 12px 8px;
+    text-align: center;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
 </style>

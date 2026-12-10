@@ -15,6 +15,14 @@
 //   ask['fans.control'|'perf.control']  "Why is the fan loud?" answered FROM body.data (the live snapshot
 //                                  Control.svelte builds: temps, RPM, top processes, mode, boost, miner).
 //
+// NOT gaps (real agent API, served by other mocks — the Control tab uses these shapes as-is):
+//   power.scheduled {action, at_ms, in_s, delay_s, scheduled_ms}  (crates/ao-system/src/power.rs;
+//                                  POST /power/{op} {delay_s?} — pages/control/mock/power.ts)
+//   GET /power/plans · POST /power/plan {id}  (Performance module's power plans — same mock)
+//   POST /audio/session {id, volume?, muted?}  (Volume module's per-app sliders — ext/media.ts)
+//   POST /audio/device {id}               (Volume module's output picker — ext/media.ts)
+//   POST /display/night-light {enabled, strength}  (Brightness module's warmth slider — below)
+//
 // Demo hook (mock only): `#/control?demo=privacy` makes a second device appear to be watching the
 // camera and listening to the mic, so the privacy sheet has something to show.
 // `demo=sched` (any route) schedules a restart ~4½ min out through the control area's own

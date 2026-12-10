@@ -1,7 +1,6 @@
 <!--
   Control: an iOS Control-Center grid for the PC. 4 columns of square cells (container-query sized);
-  the tiles, their order and which are shown live in settings.controls {order, hidden} (Edit → jiggle,
-  drag to reorder, minus to remove, "Add Controls" list). Default layout:
+  the tiles, their order and which are shown live in settings.controls {order, hidden}. Default layout:
     [quick toggles 2x2][now playing 2x2]
     [performance wide ][miner wide     ]
     [brightness][volume][lock ][sleep  ]
@@ -10,9 +9,14 @@
     [do not disturb    ][night light   ]
   then Restart / Shut Down. Everything that cuts off remote access (Sleep, Display Off, Restart,
   Shut Down) goes through PowerSheet: plain-words consequences, Now/Later scheduling, hold to confirm.
-  Toggles are optimistic (flip now, revert + error haptic + toast on failure); sliders coalesce.
-  Long-press any tile for options; Performance and Fans offer "Why is the fan loud?" (AI, live telemetry).
-  Screenshot/deep-link params: ?edit=1 · ?sheet=sleep|display_off|restart|shutdown|schedule|privacy · ?snap=1
+  Toggles are optimistic (flip now, revert + error haptic + toast on failure); sliders coalesce. The
+  actions + captions are shared with Home's Quick Controls widget (core/control/ctl.svelte.ts).
+  Long-press Fans, Performance, Volume or Brightness to open the full module in a sheet (fan curve,
+  power plans, per-app volume, Night Light — ModuleSheet); other tiles long-press to a menu.
+  Edit → jiggle: drag (pointer), the grip + arrow keys or the Move buttons (keyboard / VoiceOver),
+  ⊖ removes with an Undo toast, "Add Controls" opens a sheet of the hidden tiles.
+  Screenshot/deep-link params: ?edit=1 · ?add=1 (with edit) · ?module=fans|perf|audio|display ·
+  ?sheet=sleep|display_off|restart|shutdown|schedule|privacy · ?snap=1
 -->
 <script lang="ts">
   import { flip } from 'svelte/animate';
@@ -24,52 +28,44 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import PowerSheet, { type SheetOp } from './core/control/PowerSheet.svelte';
+  import PowerSheet from './core/control/PowerSheet.svelte';
   import PrivacySheet, { type Kind } from './core/control/PrivacySheet.svelte';
   import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
   import FanTile from './core/control/FanTile.svelte';
   import CameraTile from './core/control/CameraTile.svelte';
-  import { TILE, DEFAULT_ORDER, isTile, type TileId } from './core/control/tiles';
-  import { boost } from './core/control/boost.svelte';
-  import { quick } from './core/control/quick.svelte';
-  import { remember } from './core/control/schedule';
-  import { fanSnapshot, fanContext, perfContext } from './core/control/explain';
-  import { topic } from '$lib/core/live.svelte';
+  import ModuleSheet, { type ModuleKind } from './core/control/ModuleSheet.svelte';
+  import { TILE, DEFAULT_ORDER, isTile, resetControlLayout, type TileId } from './core/control/tiles';
+  import { ctl, qcItem, MODES, type SheetOp } from './core/control/ctl.svelte.js';
+  import { boost } from './core/control/boost.svelte.js';
+  import { quick } from './core/control/quick.svelte.js';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { artUrl } from '$lib/core/media';
-  import { coalesce, optimistic, runAction } from '$lib/core/actions';
-  import { toast } from '$lib/core/toast.svelte';
+  import { coalesce } from '$lib/core/actions';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { nav } from '$lib/router/router.svelte';
-  import { duration, num, timeOfDay } from '$lib/core/format';
-  import type { PerfMode, PerfState, PowerOp, PowerScheduled, PowerState, SystemSample } from '$lib/types/system';
-  import type { AudioState, DisplayState, MediaState, ViewerState } from '$lib/types/desktop';
-  import type { MinerStatus } from '$lib/types/miner';
-  import type { VpnTopic } from '$lib/types/extras';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { longpress } from '$lib/core/motion';
+  import { num, timeOfDay } from '$lib/core/format';
+  import type { DisplayState, MediaState, ViewerState } from '$lib/types/desktop';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
 
   let { params }: PageProps = $props();
 
-  const power = topic<PowerState>('power');
-  const audio = topic<AudioState>('audio');
+  const { power, audio, perf, system, miner, screen } = ctl;
   const display = topic<DisplayState>('display');
-  const perf = topic<PerfState>('perf');
-  const system = topic<SystemSample>('system');
   const media = topic<MediaState>('media');
-  const miner = topic<MinerStatus>('miner');
-  const vpn = topic<VpnTopic>('vpn');
   const camera = topic<ViewerState>('camera');
   const mic = topic<ViewerState>('mic');
-  const screen = topic<ViewerState>('screen');
 
-  const has = (c: string) => !caps.known || caps.has(c);
+  const has = (c: string) => ctl.has(c);
   const wol = $derived(caps.known && caps.has('wol'));
 
   $effect(() => {
@@ -99,8 +95,16 @@
     settings.set('controls', { order: [...nextVisible, ...rest], hidden: nextHidden });
   }
 
+  // screen-reader announcements for edit-mode changes
+  let liveMsg = $state('');
+  function say(msg: string) {
+    liveMsg = '';
+    void tick().then(() => (liveMsg = msg));
+  }
+
   // ------------------------------------------------------------------ edit mode
   let editing = $state(untrack(() => params.edit === '1')); // deep link #/control?edit=1 (initial only)
+  let addOpen = $state(untrack(() => params.edit === '1' && params.add === '1'));
   function startEditing() {
     if (editing) return;
     haptic('medium');
@@ -108,14 +112,28 @@
   }
   function stopEditing() {
     editing = false;
+    addOpen = false;
     haptic('light');
   }
   function hide(id: TileId) {
+    const prev = { order: [...order], hidden: [...hidden] };
     haptic('light');
     save(
       visible.filter((v) => v !== id),
       [...hidden, id],
     );
+    say(`${TILE[id].title} removed`);
+    toast.show(`${TILE[id].title} hidden`, {
+      icon: 'minus',
+      duration: 5000,
+      action: {
+        label: 'Undo',
+        run: () => {
+          settings.set('controls', prev);
+          say(`${TILE[id].title} restored`);
+        },
+      },
+    });
   }
   function unhide(id: TileId) {
     haptic('select');
@@ -123,10 +141,38 @@
       [...visible, id],
       [...hidden].filter((h) => h !== id),
     );
+    say(`${TILE[id].title} added`);
+    if (hiddenList.length <= 1) addOpen = false;
   }
   function resetLayout() {
     haptic('select');
-    settings.set('controls', { order: [...DEFAULT_ORDER], hidden: [] });
+    resetControlLayout();
+    say('Default layout restored');
+  }
+
+  // keyboard / VoiceOver reorder: grip + arrow keys, or the visually-hidden Move buttons
+  async function moveTile(id: TileId, delta: number) {
+    const list = [...visible];
+    const i = list.indexOf(id);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= list.length) {
+      haptic('warning');
+      say(`${TILE[id].title} is already ${delta < 0 ? 'first' : 'last'}`);
+      return;
+    }
+    list.splice(i, 1);
+    list.splice(j, 0, id);
+    save(list, [...hidden]);
+    haptic('tick');
+    say(`${TILE[id].title} moved to position ${j + 1} of ${list.length}`);
+    await tick();
+    (document.querySelector(`[data-handle="${id}"]`) as HTMLElement | null)?.focus();
+  }
+  function handleKey(e: KeyboardEvent, id: TileId) {
+    const d = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : 0;
+    if (!d) return;
+    e.preventDefault();
+    void moveTile(id, d);
   }
 
   // drag to reorder (same model as Home: hit the middle 70% of a neighbour → move before it)
@@ -136,6 +182,7 @@
   let ptr = { x: 0, y: 0, gx: 0, gy: 0, pid: -1, armed: false, sx: 0, sy: 0, id: 'conn' as TileId };
   let raf = 0;
   let scroller: HTMLElement | null = null;
+  const flipMs = $derived(settings.reducedMotion ? 0 : 250);
 
   function gridPoint(cx: number, cy: number) {
     const r = grid!.getBoundingClientRect();
@@ -225,122 +272,16 @@
     dragOrder = null;
   }
 
-  // ------------------------------------------------------------------ quick toggles
-  const awake = $derived(!!power.value?.keep_awake.active);
-  const awakeUntil = $derived(power.value?.keep_awake.until_ms ?? null);
-  const micMuted = $derived(!!audio.value?.mic_muted);
-  const muted = $derived(!!audio.value?.muted);
-  const vpnOn = $derived(!!vpn.value?.connected);
-  let vpnBusy = $state(false);
+  // ------------------------------------------------------------------ quick toggles (shared with Home's widget)
+  const awake = $derived(ctl.awake);
   let now = $state(Date.now());
   $effect(() => {
     const id = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(id);
   });
-
-  function setAwake(on: boolean, minutes?: number) {
-    const prev = power.value?.keep_awake;
-    optimistic({
-      apply: () => power.patch((p) => ({ ...p, keep_awake: { ...p.keep_awake, active: on, until_ms: on && minutes ? Date.now() + minutes * 60_000 : null } })),
-      rollback: () => prev && power.patch((p) => ({ ...p, keep_awake: prev })),
-      run: async () => {
-        const r = await api.post<PowerState>('/power/keep-awake', { enabled: on, ...(minutes ? { minutes } : {}) });
-        if (r?.keep_awake) power.patch((p) => ({ ...p, keep_awake: r.keep_awake }));
-        return r;
-      },
-    });
-    toast.show(on ? (minutes ? `Keeping your PC awake for ${duration(minutes * 60)}` : 'Keeping your PC awake') : 'Normal sleep restored', { icon: on ? 'coffee' : 'sleep', duration: 1800 });
-  }
-  function toggleMic() {
-    const on = !micMuted;
-    optimistic({
-      apply: () => audio.patch((a) => ({ ...a, mic_muted: on })),
-      rollback: () => audio.patch((a) => ({ ...a, mic_muted: !on })),
-      run: () => api.post('/audio/mic-mute', { muted: on }),
-    });
-  }
-  function toggleMute() {
-    const on = !muted;
-    optimistic({
-      apply: () => audio.patch((a) => ({ ...a, muted: on })),
-      rollback: () => audio.patch((a) => ({ ...a, muted: !on })),
-      run: () => api.post('/audio/mute', { muted: on }),
-    });
-  }
-  async function toggleVpn() {
-    if (vpnBusy || !vpn.value) return;
-    vpnBusy = true;
-    const on = !vpnOn;
-    vpn.patch((v) => ({ ...v, connected: on }));
-    try {
-      await api.post(on ? '/vpn/connect' : '/vpn/disconnect', {});
-      haptic('success');
-    } catch (e) {
-      vpn.patch((v) => ({ ...v, connected: !on }));
-      haptic('error');
-      toast.error(e);
-    } finally {
-      vpnBusy = false;
-    }
-  }
-
-  interface Quad {
-    id: string;
-    name: string;
-    state: string;
-    icon: IconName;
-    on: boolean;
-    tint: 'warn' | 'bad' | 'accent';
-    disabled: boolean;
-    label: string;
-    run: () => void;
-  }
-  const quads = $derived<Quad[]>([
-    {
-      id: 'awake',
-      name: 'Keep Awake',
-      state: awake ? (awakeUntil ? `${duration(Math.max(60, (awakeUntil - now) / 1000))} left` : 'On') : 'Off',
-      icon: 'coffee',
-      on: awake,
-      tint: 'warn',
-      disabled: !power.value,
-      label: `Keep awake, ${awake ? 'on' : 'off'}`,
-      run: () => setAwake(!awake),
-    },
-    {
-      id: 'mic',
-      name: 'Microphone',
-      state: audio.value?.mic_muted == null ? 'Unavailable' : micMuted ? 'Muted' : 'On',
-      icon: micMuted ? 'mic-off' : 'mic',
-      on: micMuted,
-      tint: 'bad',
-      disabled: audio.value?.mic_muted == null,
-      label: `Mute microphone, ${micMuted ? 'muted' : 'on'}`,
-      run: toggleMic,
-    },
-    {
-      id: 'sound',
-      name: 'Sound',
-      state: muted ? 'Muted' : audio.value ? `${Math.round(audio.value.volume * 100)}%` : '—',
-      icon: muted ? 'volume-mute' : 'volume',
-      on: muted,
-      tint: 'bad',
-      disabled: !audio.value,
-      label: `Mute sound, ${muted ? 'muted' : 'on'}`,
-      run: toggleMute,
-    },
-    {
-      id: 'vpn',
-      name: 'VPN',
-      state: !has('vpn') || !vpn.value ? 'Unavailable' : vpnBusy ? (vpnOn ? 'Connecting…' : 'Disconnecting…') : vpnOn ? (vpn.value.name ?? 'Connected') : 'Off',
-      icon: 'vpn',
-      on: vpnOn,
-      tint: 'accent',
-      disabled: !has('vpn') || !vpn.value || vpnBusy,
-      label: `VPN, ${vpnOn ? 'connected' : 'off'}`,
-      run: toggleVpn,
-    },
-  ]);
+  const setAwake = (on: boolean, minutes?: number) => ctl.setAwake(on, minutes);
+  const QUAD_RUN = { awake: () => setAwake(!ctl.awake), mic: () => ctl.toggleMic(), sound: () => ctl.toggleMute(), vpn: () => void ctl.toggleVpn() };
+  const quads = $derived((['awake', 'mic', 'sound', 'vpn'] as const).map((id) => ({ ...qcItem(id, now), run: QUAD_RUN[id] })));
 
   // ------------------------------------------------------------------ now playing
   const m = $derived(media.value);
@@ -359,93 +300,28 @@
   }
 
   // ------------------------------------------------------------------ performance + fans
-  const MODES: Record<PerfMode, { label: string; icon: IconName; tint: 'good' | 'accent' | 'warn'; blurb: string }> = {
-    silent: { label: 'Silent', icon: 'leaf', tint: 'good', blurb: 'Quiet fans, lower power' },
-    balanced: { label: 'Balanced', icon: 'gauge', tint: 'accent', blurb: 'Everyday default' },
-    turbo: { label: 'Turbo', icon: 'bolt', tint: 'warn', blurb: 'Full power, louder fans' },
-  };
-  const mode = $derived(perf.value?.mode ?? null);
-  const modes = $derived(perf.value?.modes ?? []);
+  const mode = $derived(ctl.mode);
+  const modes = $derived(ctl.modes);
   const fans = $derived(system.value?.fans ?? []);
   const maxRpm = $derived(fans.length ? Math.max(...fans.map((f) => f.rpm)) : null);
-  const perfSub = $derived(!mode ? (has('perf') ? 'Unavailable' : 'Not supported') : maxRpm != null ? `Performance · ${num(maxRpm)} rpm` : 'Performance');
-  let modeBusy = $state(false);
-  async function setMode(next: PerfMode) {
-    if (modeBusy || next === mode) return;
-    const prev = mode;
-    modeBusy = true;
-    const r = await optimistic({
-      apply: () => perf.patch((p) => ({ ...p, mode: next })),
-      rollback: () => perf.patch((p) => ({ ...p, mode: prev })),
-      run: async () => {
-        await runAction('perf.set_mode', { mode: next }, { silent: true });
-        return true;
-      },
-    });
-    modeBusy = false;
-    if (r) {
-      haptic('success');
-      toast.show(`${MODES[next].label} mode`, { icon: MODES[next].icon, duration: 1600 });
-    }
-  }
+  // the title already says the mode, so the subtitle is just the live value
+  const perfSub = $derived(!mode ? (has('perf') ? 'Unavailable' : 'Not supported') : maxRpm != null ? `${num(maxRpm)} rpm` : MODES[mode].blurb);
 
-  const snap = () => fanSnapshot(system.value, perf.value, boost.active, miner.value);
-  const explainFans = () => overlays.openExplain(fanContext(snap()), 'Why is the fan loud?');
-  const explainPerf = () => overlays.openExplain(perfContext(snap()), 'Which mode should I use right now?');
-
-  async function startBoost(minutes: number) {
-    try {
-      await boost.start(minutes, perf.value);
-      haptic('success');
-      toast.show(`Fans on full for ${minutes} min`, { icon: 'wind', duration: 2200 });
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    }
+  // ------------------------------------------------------------------ modules (long-press → full controls in a sheet)
+  const MODULE_OF: Partial<Record<TileId, ModuleKind>> = { fans: 'fans', perf: 'perf', volume: 'audio', brightness: 'display' };
+  let moduleKind = $state<ModuleKind>('fans');
+  let moduleOpen = $state(false);
+  const moduleTile = $derived((Object.keys(MODULE_OF) as TileId[]).find((t) => MODULE_OF[t] === moduleKind) ?? 'fans');
+  /** user gesture (tap / long-press / right-click / keyboard) → haptic here, never from deep links */
+  function openModule(k: ModuleKind, buzz = true) {
+    if (editing) return;
+    if (buzz) haptic('medium');
+    moduleKind = k;
+    moduleOpen = true;
   }
-  async function stopBoost() {
-    try {
-      await boost.stop();
-      haptic('light');
-      toast.show('Fan Boost ended · your curve is back', { icon: 'fan', duration: 2000 });
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    }
-  }
-  const toggleBoost = () => (boost.active ? stopBoost() : startBoost(15));
 
   // ------------------------------------------------------------------ miner
   const mn = $derived(miner.value);
-  const minerRunning = $derived(!!mn && ['mining', 'starting', 'retrying', 'cooling'].includes(mn.state));
-  const minerSub = $derived.by(() => {
-    if (!mn) return has('miner') ? 'Unavailable' : 'Not set up';
-    if (mn.state === 'starting') return 'Starting…';
-    if (mn.state === 'stopping') return 'Stopping…';
-    if (mn.state === 'mining') return mn.coins.find((c) => c.running)?.hashrate_text ?? 'Mining';
-    if (mn.state === 'cooling') return 'Cooling down';
-    return mn.rules.hold_reason ? 'On hold' : 'Off';
-  });
-  let minerBusy = $state(false);
-  async function toggleMiner() {
-    if (!mn || minerBusy) return;
-    minerBusy = true;
-    const prev = mn;
-    const start = !minerRunning;
-    miner.patch((v) => ({ ...v, state: start ? 'starting' : 'stopping' }));
-    try {
-      const r = await api.post<MinerStatus>(start ? '/miner/start' : '/miner/stop');
-      if (r?.state) miner.patch(() => r);
-      haptic('success');
-      toast.show(start ? 'Miner started' : 'Miner stopped', { icon: 'pickaxe', duration: 1600 });
-    } catch (e) {
-      miner.patch(() => prev);
-      haptic('error');
-      toast.error(e);
-    } finally {
-      minerBusy = false;
-    }
-  }
 
   // ------------------------------------------------------------------ sliders
   let vol = $state(0);
@@ -467,7 +343,7 @@
   function onVol(v: number) {
     volDrag = true;
     clearTimeout(volT);
-    if (muted && v > 0) audio.patch((a) => ({ ...a, muted: false }));
+    if (ctl.muted && v > 0) audio.patch((a) => ({ ...a, muted: false }));
     sendVol(v);
   }
   function onBri(v: number) {
@@ -475,76 +351,26 @@
     clearTimeout(briT);
     sendBri(v);
   }
-  const volIcon = (v: number): IconName => (muted || v === 0 ? 'volume-mute' : 'volume');
+  const volIcon = (v: number): IconName => (ctl.muted || v === 0 ? 'volume-mute' : 'volume');
   const briIcon = (v: number): IconName => (v < 0.35 ? 'moon' : 'sun');
 
   // ------------------------------------------------------------------ power (lock / sheet ops / schedule)
-  const ops = $derived(new Set(power.value?.actions ?? []));
-  const canOp = (op: PowerOp) => !!power.value && (!power.value.actions?.length || ops.has(op));
-  let busyOp = $state<PowerOp | null>(null);
-  let displayOffAt = $state(0);
-
-  async function lock() {
-    if (busyOp) return;
-    busyOp = 'lock';
-    try {
-      await api.post('/power/lock');
-      haptic('success');
-      toast.success('PC locked');
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    } finally {
-      busyOp = null;
-    }
-  }
+  const canOp = (op: Parameters<typeof ctl.canOp>[0]) => ctl.canOp(op);
+  const busyOp = $derived(ctl.busyOp);
 
   let sheetOpen = $state(false);
   let sheetOp = $state<SheetOp>('sleep');
   let sheetLater = $state(false);
   function openSheet(op: SheetOp, later = false) {
-    if (busyOp) return;
+    if (ctl.busyOp) return;
     sheetOp = op;
     sheetLater = later;
     sheetOpen = true;
   }
 
-  const DONE: Record<SheetOp, string> = {
-    sleep: 'Your PC is going to sleep',
-    display_off: 'Display turned off',
-    restart: 'Restarting your PC',
-    shutdown: 'Shutting down your PC',
-  };
-  const NAME: Record<string, string> = { sleep: 'Sleep', display_off: 'Display off', restart: 'Restart', shutdown: 'Shut down', hibernate: 'Hibernate', lock: 'Lock', logout: 'Sign out' };
-
-  async function runPower(op: SheetOp, delay_s: number) {
-    if (busyOp) return;
-    busyOp = op;
-    const t0 = Date.now();
-    try {
-      const r = await api.post<Partial<PowerState> & { ok?: boolean }>(`/power/${op}`, delay_s > 0 ? { delay_s } : {});
-      haptic('success');
-      if (delay_s > 0) {
-        remember(delay_s, t0);
-        const mine: PowerScheduled = { action: op, at_ms: t0 + delay_s * 1000, in_s: delay_s, delay_s, scheduled_ms: t0 };
-        const got = r?.scheduled;
-        power.patch((p) => ({ ...p, scheduled: got ? { ...mine, ...got, delay_s: got.delay_s ?? delay_s, scheduled_ms: got.scheduled_ms ?? t0 } : mine }));
-        toast.success(`${NAME[op]} at ${timeOfDay(t0 + delay_s * 1000)}`, { icon: 'clock' });
-      } else {
-        if (op === 'display_off') displayOffAt = Date.now();
-        toast.success(DONE[op]);
-      }
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-      throw e;
-    } finally {
-      busyOp = null;
-    }
-  }
-
-  // pending schedule: the Live-Activity pill (PowerSchedulePill) owns countdown + cancel/undo
-  const sched = $derived(power.value?.scheduled ?? null);
+  // pending schedule: the Live-Activity pill (PowerSchedulePill) owns countdown + cancel/undo.
+  // Shape is the agent's own: power.scheduled {action, at_ms, in_s, delay_s, scheduled_ms}.
+  const sched = $derived(ctl.sched);
 
   // ------------------------------------------------------------------ privacy (who's using camera / mic / screen)
   const viewerStates = $derived<Record<Kind, ViewerState | undefined>>({ camera: camera.value, mic: mic.value, screen: screen.value });
@@ -584,36 +410,26 @@
   }
 
   // ------------------------------------------------------------------ deep-link / screenshot params
+  // Only the param is tracked: openSheet reads ctl.busyOp, which must not re-open the sheet when a
+  // power request settles. No haptics here — a URL-opened sheet is not a user gesture.
   $effect(() => {
     const s = params.sheet;
-    if (s === 'privacy') privacyOpen = true;
-    else if (s === 'schedule') openSheet('restart', true);
-    else if (s === 'sleep' || s === 'display_off' || s === 'restart' || s === 'shutdown') openSheet(s);
+    const mod = params.module;
+    untrack(() => {
+      if (s === 'privacy') privacyOpen = true;
+      else if (s === 'schedule') openSheet('restart', true);
+      else if (s === 'sleep' || s === 'display_off' || s === 'restart' || s === 'shutdown') openSheet(s);
+      if (mod === 'fans' || mod === 'perf' || mod === 'audio' || mod === 'display') openModule(mod, false);
+    });
   });
 
   // ------------------------------------------------------------------ dnd + night light
   const dnd = $derived(quick.dnd);
   const night = $derived(quick.night);
-  async function setDnd(on: boolean, minutes?: number) {
-    try {
-      await quick.setDnd(on, minutes);
-      haptic(on ? 'success' : 'light');
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    }
-  }
-  async function setNight(on: boolean) {
-    try {
-      await quick.setNight(on);
-      haptic(on ? 'success' : 'light');
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    }
-  }
-  const dndSub = $derived(!dnd ? 'Unavailable' : dnd.enabled ? (dnd.until_ms ? `Until ${timeOfDay(dnd.until_ms)}` : 'On') : 'Off');
-  const nightSub = $derived(!night ? 'Unavailable' : night.enabled ? `On · ${Math.round(night.strength * 100)}% warm` : 'Off');
+  const setDnd = (on: boolean, minutes?: number) => ctl.setDnd(on, minutes);
+  const setNight = (on: boolean) => ctl.setNight(on);
+  const dndSub = $derived(qcItem('dnd', now).state);
+  const nightSub = $derived(qcItem('night', now).state);
 
   // ------------------------------------------------------------------ stale (offline cache) dimming
   const staleOf = (id: TileId): boolean => {
@@ -641,8 +457,7 @@
     }
   };
 
-  // ------------------------------------------------------------------ long-press menus
-  const menus: Partial<Record<TileId, ReturnType<typeof ContextMenu>>> = $state({});
+  // ------------------------------------------------------------------ long-press menus (non-module tiles)
   const common = (id: TileId): MenuItem[] => [
     { label: 'Edit Controls', icon: 'edit', run: startEditing },
     { label: 'Remove', icon: 'minus', destructive: true, run: () => hide(id) },
@@ -658,23 +473,6 @@
         ];
       case 'media':
         return [{ label: 'Open Media', icon: 'music', run: () => nav.push('media') }, ...common(id)];
-      case 'perf':
-        return [
-          ...modes.map((md) => ({ label: MODES[md].label, icon: MODES[md].icon, checked: md === mode, run: () => setMode(md) })),
-          { label: 'Why Is the Fan Loud?', icon: 'sparkle', run: explainFans },
-          { label: 'Which Mode Should I Use?', icon: 'sparkle', run: explainPerf },
-          { label: 'Performance Settings', icon: 'sliders', run: () => nav.push('performance') },
-          ...common(id),
-        ];
-      case 'fans':
-        return [
-          ...(boost.active
-            ? [{ label: 'End Fan Boost', icon: 'fan' as IconName, run: stopBoost }]
-            : [15, 30, 60].map((mins) => ({ label: `Boost for ${mins} min`, icon: 'wind' as IconName, disabled: !perf.value?.fan_curves_supported, run: () => startBoost(mins) }))),
-          { label: 'Why Is the Fan Loud?', icon: 'sparkle', run: explainFans },
-          { label: 'Edit Fan Curves', icon: 'sliders', run: () => nav.push('performance') },
-          ...common(id),
-        ];
       case 'miner':
         return [{ label: 'Open Miner', icon: 'pickaxe', run: () => nav.push('miner') }, ...common(id)];
       case 'sleep':
@@ -709,6 +507,7 @@
     {/if}
   {/snippet}
 
+  <div class="sr-only" aria-live="assertive" role="status">{liveMsg}</div>
   <div class="cc">
     {#if inUse.length && !editing}
       <div class="privacy-row" transition:fade={{ duration: 160 }}>
@@ -738,19 +537,37 @@
           aria-label={t.title}
           bind:this={els[id]}
           style={drag?.id === id ? `transform: translate3d(${drag.x}px, ${drag.y}px, 0) scale(1.03)` : ''}
-          animate:flip={{ duration: drag?.id === id ? 0 : 320, easing: (x) => 1 - Math.pow(1 - x, 3) }}
+          animate:flip={{ duration: drag?.id === id ? 0 : flipMs, easing: (x) => 1 - Math.pow(1 - x, 3) }}
         >
           <div class="inner" class:small={t.w === 1} style="--d: {(i % 4) * -0.11}s; --dir: {i % 2 ? -1 : 1}">
-            <ContextMenu items={menuFor(id)} title={t.title} disabled={editing} bind:this={menus[id]}>
-              {@render tile(id)}
-            </ContextMenu>
+            {#if MODULE_OF[id]}
+              {@const k = MODULE_OF[id]!}
+              <div
+                class="mod"
+                role="group"
+                aria-label={t.title}
+                use:longpress={() => openModule(k)}
+                oncontextmenu={(e) => {
+                  if (editing) return;
+                  e.preventDefault();
+                  openModule(k);
+                }}
+              >
+                {@render tile(id)}
+              </div>
+              {#if !editing}
+                <button class="sr-only" onclick={() => openModule(k, false)}>More {t.title} controls</button>
+              {/if}
+            {:else}
+              <ContextMenu items={menuFor(id)} title={t.title} disabled={editing}>
+                {@render tile(id)}
+              </ContextMenu>
+            {/if}
           </div>
           {#if editing}
             <div
               class="shield"
-              role="button"
-              tabindex="-1"
-              aria-label="Drag {t.title}"
+              aria-hidden="true"
               onpointerdown={(e) => down(e, id)}
               onpointermove={move}
               onpointerup={up}
@@ -760,6 +577,21 @@
             <button class="minus" aria-label="Remove {t.title}" onclick={() => hide(id)} transition:scale={{ duration: 220, start: 0.4 }}>
               <Icon name="minus" size={14} stroke={3} />
             </button>
+            <button
+              class="grip"
+              data-handle={id}
+              aria-label="Reorder {t.title}, position {i + 1} of {shown.length}"
+              aria-describedby="cc-reorder-hint"
+              onkeydown={(e) => handleKey(e, id)}
+              onclick={() => say('Use the arrow keys, or the Move buttons, to reorder')}
+              transition:scale={{ duration: 220, start: 0.4 }}
+            >
+              <Icon name="grip" size={14} stroke={2.6} />
+            </button>
+            <div class="movers">
+              <button class="mv" aria-label="Move {t.title} earlier" disabled={i === 0} onclick={() => moveTile(id, -1)}><Icon name="chevron-left" size={18} stroke={2.6} /></button>
+              <button class="mv" aria-label="Move {t.title} later" disabled={i === shown.length - 1} onclick={() => moveTile(id, 1)}><Icon name="chevron-right" size={18} stroke={2.6} /></button>
+            </div>
           {/if}
         </div>
       {/each}
@@ -767,17 +599,13 @@
 
     {#if editing}
       <div class="add" transition:fade={{ duration: 180 }}>
-        {#if hiddenList.length}
-          <ListGroup header="Add Controls">
-            {#each hiddenList as id (id)}
-              {@const t = TILE[id]}
-              <ListRow title={t.title} subtitle={t.blurb} icon={t.icon} iconTint="neutral" onclick={() => unhide(id)} haptic={false}>
-                {#snippet accessory()}<span class="plus"><Icon name="plus" size={14} stroke={3} /></span>{/snippet}
-              </ListRow>
-            {/each}
-          </ListGroup>
-        {/if}
-        <p class="hint">Drag controls to rearrange them. Tap <span class="mi"><Icon name="minus" size={9} stroke={3.5} /></span> to remove one.</p>
+        <Button variant="tinted" full icon="plus" disabled={!hiddenList.length} onclick={() => (addOpen = true)}>
+          {hiddenList.length ? `Add Controls (${hiddenList.length})` : 'All Controls Shown'}
+        </Button>
+        <p class="hint" id="cc-reorder-hint">
+          Drag a control, or focus its <span class="mi"><Icon name="grip" size={9} stroke={3} /></span> grip and use the arrow keys, to rearrange. Tap
+          <span class="mi"><Icon name="minus" size={9} stroke={3.5} /></span> to remove one.
+        </p>
         <div class="reset"><Button variant="plain" size="sm" onclick={resetLayout}>Reset to Default</Button></div>
       </div>
     {:else}
@@ -829,13 +657,14 @@
       icon={mode ? MODES[mode].icon : 'gauge'}
       title={mode ? MODES[mode].label : 'Performance'}
       subtitle={perfSub}
-      label="Performance mode: {mode ? MODES[mode].label : 'unavailable'}. Opens a menu"
+      label="Performance mode: {mode ? MODES[mode].label : 'unavailable'}. Opens performance options"
       on={!!mode}
       tint={mode ? MODES[mode].tint : 'accent'}
-      busy={modeBusy}
+      busy={ctl.modeBusy}
       toggle={false}
+      haptic="medium"
       disabled={!has('perf') || !modes.length}
-      onclick={() => menus.perf?.show()}
+      onclick={() => openModule('perf', false)}
     >
       <span class="updown" aria-hidden="true"><Icon name="chevron-down" size={14} stroke={2.4} /></span>
     </Tile>
@@ -843,13 +672,13 @@
     <Tile
       icon="pickaxe"
       title="Miner"
-      subtitle={minerSub}
-      on={minerRunning}
+      subtitle={ctl.minerSub}
+      on={ctl.minerRunning}
       tint="warn"
-      busy={minerBusy}
+      busy={ctl.minerBusy}
       disabled={!has('miner') || !mn}
       haptic="medium"
-      onclick={toggleMiner}
+      onclick={() => ctl.toggleMiner()}
     />
   {:else if id === 'brightness'}
     <Slider
@@ -874,7 +703,7 @@
       onchange={() => (volT = setTimeout(() => (volDrag = false), 800))}
     />
   {:else if id === 'lock'}
-    <Pressable class="sq" label="Lock PC" haptic="medium" disabled={!canOp('lock') || busyOp === 'lock'} onclick={lock}>
+    <Pressable class="sq" label="Lock PC" haptic="medium" disabled={!canOp('lock') || busyOp === 'lock'} onclick={() => ctl.lock()}>
       <Icon name="lock" size={24} stroke={2} />
       <span class="sqcap">Lock</span>
     </Pressable>
@@ -884,7 +713,7 @@
       <span class="sqcap">{sched?.action === 'sleep' ? timeOfDay(sched.at_ms) : 'Sleep'}</span>
     </Pressable>
   {:else if id === 'display'}
-    {@const off = now - displayOffAt < 60_000}
+    {@const off = now - ctl.displayOffAt < 60_000}
     <Pressable class="sq {off ? 'is-off' : ''}" label="Turn display off. Opens a confirmation" haptic="medium" disabled={!canOp('display_off') || busyOp === 'display_off'} onclick={() => openSheet('display_off')}>
       <Icon name="display-off" size={24} stroke={2} />
       <span class="sqcap">{off ? 'Turned Off' : 'Display Off'}</span>
@@ -895,7 +724,7 @@
       <span class="sqcap">Screen</span>
     </Pressable>
   {:else if id === 'fans'}
-    <FanTile sys={system.value} perf={perf.value} disabled={!perf.value} onboost={toggleBoost} />
+    <FanTile sys={system.value} perf={perf.value} disabled={!perf.value} onboost={() => ctl.toggleBoost()} onopen={() => openModule('fans', false)} />
   {:else if id === 'camera'}
     <CameraTile disabled={!has('camera')} auto={params.snap === '1'} />
   {:else if id === 'dnd'}
@@ -911,12 +740,32 @@
   later={sheetLater}
   {awake}
   {wol}
-  mining={minerRunning}
+  mining={ctl.minerRunning}
   scheduled={sched}
-  onrun={runPower}
+  onrun={(op, d) => ctl.runPower(op, d)}
   onkeepawake={() => setAwake(true)}
 />
 <PrivacySheet bind:open={privacyOpen} states={viewerStates} busy={stopBusy} onstop={stopStream} />
+<ModuleSheet bind:open={moduleOpen} kind={moduleKind} onedit={startEditing} onremove={() => hide(moduleTile)} ondisplayoff={() => openSheet('display_off')} />
+
+<Sheet bind:open={addOpen} title="Add Controls" detents={hiddenList.length > 4 ? ['medium', 'large'] : ['auto']} closeButton>
+  {#if hiddenList.length}
+    <ListGroup footer="Added controls go to the end of the grid. Drag them anywhere.">
+      {#each hiddenList as id (id)}
+        {@const t = TILE[id]}
+        <ListRow title={t.title} subtitle={t.blurb} icon={t.icon} iconTint="neutral" onclick={() => unhide(id)} haptic={false}>
+          {#snippet accessory()}<span class="plus"><Icon name="plus" size={14} stroke={3} /></span>{/snippet}
+        </ListRow>
+      {/each}
+    </ListGroup>
+  {:else}
+    <div class="empty">
+      <span class="empty-ic" aria-hidden="true"><Icon name="check" size={22} stroke={2.6} /></span>
+      <p><b>Every control is in your grid</b></p>
+      <p>Tap <span class="mi"><Icon name="minus" size={9} stroke={3.5} /></span> on a control to remove it. Removed controls wait here until you add them back.</p>
+    </div>
+  {/if}
+</Sheet>
 
 <style>
   .cc {
@@ -955,6 +804,7 @@
     opacity: 0.55;
   }
   .inner,
+  .inner > .mod,
   .inner > :global(.cm-host),
   .inner > :global(.cm-host > *) {
     height: 100%;
@@ -1039,10 +889,65 @@
       0 0 0 0.5px var(--separator),
       0 2px 8px oklch(0 0 0 / 0.22);
   }
-  .minus::after {
+  .grip {
+    position: absolute;
+    z-index: 6;
+    top: -7px;
+    right: -7px;
+    width: 26px;
+    height: 26px;
+    border: 0;
+    padding: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--label);
+    background: var(--surface-3, var(--fill));
+    box-shadow:
+      0 0 0 0.5px var(--separator),
+      0 2px 8px oklch(0 0 0 / 0.22);
+    cursor: grab;
+  }
+  .minus::after,
+  .grip::after {
     content: '';
     position: absolute;
     inset: -9px;
+  }
+  .minus:focus-visible,
+  .grip:focus-visible,
+  .mv:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  /* Move earlier/later: visually hidden until focused (VoiceOver swipes to them; keyboard tabs to them) */
+  .movers {
+    position: absolute;
+    z-index: 7;
+    right: 8px;
+    bottom: 8px;
+    display: flex;
+    gap: 6px;
+  }
+  .mv {
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--label);
+    background: var(--surface-3, var(--fill));
+    box-shadow: 0 2px 8px oklch(0 0 0 / 0.22);
+    clip-path: inset(50%);
+    opacity: 0;
+  }
+  .mv:focus-visible {
+    clip-path: none;
+    opacity: 1;
+  }
+  .mv:disabled {
+    display: none;
   }
   .add {
     margin-top: var(--sp-6);
@@ -1080,6 +985,32 @@
   }
   .done {
     font-weight: var(--w-semibold);
+  }
+  .empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: var(--sp-4) var(--sp-6) var(--sp-8);
+    text-align: center;
+    color: var(--label-2);
+    font-size: var(--fs-subhead);
+    line-height: 1.35;
+  }
+  .empty b {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+    font-size: var(--fs-body);
+  }
+  .empty-ic {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    margin-bottom: 6px;
+    background: color-mix(in oklch, var(--good) 18%, transparent);
+    color: var(--good);
   }
 
   /* blocks (2x2 custom modules) */

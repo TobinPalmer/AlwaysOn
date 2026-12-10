@@ -47,6 +47,18 @@ class Quick {
       throw e;
     }
   }
+
+  /** Night Light warmth (0..1) from the Display module's slider; turning it up also turns it on. */
+  async setNightStrength(strength: number) {
+    const prev = this.night;
+    this.night = { enabled: true, strength };
+    try {
+      this.night = await api.post<NightState>('/display/night-light', { enabled: true, strength });
+    } catch (e) {
+      this.night = prev;
+      throw e;
+    }
+  }
 }
 
 export const quick = new Quick();

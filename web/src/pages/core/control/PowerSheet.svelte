@@ -17,7 +17,7 @@
   import { duration, timeOfDay } from '$lib/core/format';
   import { haptic } from '$lib/core/haptics';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import type { IconName } from '$lib/ui/icons';
   import type { PowerScheduled } from '$lib/types/system';
   import type { PackagesTopic } from '$lib/types/packages';
