@@ -256,6 +256,16 @@ pub fn airpods_helper_default() -> Option<std::path::PathBuf> {
 
 pub async fn ensure_airpods_helper(_exe: &std::path::Path) {}
 
+/// A running game: a process from the user's list or one started from a Steam library.
+/// `ps -axo comm=` prints each executable's full path on macOS.
+pub async fn game_running(patterns: &[String]) -> Option<String> {
+    let out = cmd::run("ps", &["-axo", "comm="], T).await;
+    out.stdout.lines().map(str::trim).find_map(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        super::is_game_process(name, path, patterns).then(|| super::game_label(name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

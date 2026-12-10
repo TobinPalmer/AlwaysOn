@@ -111,6 +111,11 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | POST | `/windows/{id}/{focus\|close\|minimize\|maximize\|restore}` | → `{ok}` |
 | GET | `/glazewm` | → `{workspaces}` (501 if GlazeWM IPC at ws://127.0.0.1:6123 unreachable) |
 | POST | `/glazewm/workspace` | `{name}` → `command focus --workspace <name>` |
+| GET | `/layouts` | → `{layouts:[Layout]}`; `Layout = {id, name, icon, summary, apps:[app], focus, windows:[{app, workspace, monitor}], close:[app], created_ms}`. `workspace` is the GlazeWM workspace (`"Desktop"` when GlazeWM wasn't running at save time); `monitor` = display index of the saved rect. Stored in `<data>/desktop/layouts.json` (max 30) |
+| POST | `/layouts` | `{name, icon?, close?:[app]}` → `Layout`: snapshots the open, non-minimized windows (app, exe, GlazeWM workspace, restored rect + maximized, monitor, focused workspace). 400 if no windows |
+| PATCH | `/layouts/{id}` | `{name?, icon?, close?}` → `Layout` (404 `Layout not found`) |
+| DELETE | `/layouts/{id}` | → `{ok}` |
+| POST | `/layouts/{id}/restore` | `{}` → `{ok, id, launched:[app], moved, closed:[app]}` (id or name). Closes windows of `close` apps (normal close request: unsaved work prompts), moves running windows (exe match, then app name) to their GlazeWM workspace (`focus --container-id` + `move --workspace`) or, without GlazeWM, back to the saved rect (`SetWindowPlacement`; Windows only), launches missing apps (Start-menu fuzzy name, else the saved exe via explorer.exe) and places them once their window appears (~4–10 s), then focuses the saved workspace / window |
 | GET | `/screen/monitors` | → `{monitors:[{index,name,x,y,width,height,primary}]}` (index 0 = primary) |
 | GET | `/screen/shot?monitor=&scale=&max_width=&quality=` | → JPEG (timeline entry) |
 | POST | `/input/text` | `{text}` (≤10 000 chars) → typed on the PC |
@@ -161,6 +166,7 @@ and `screen` list the current viewers.
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`,
 `desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
 `windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
+`layouts.list`, `layouts.restore {id|name}` (danger: may close apps),
 `screen.screenshot {monitor?, max_width?}` → `{image: data URL, width, height}`, `input.text {text}`,
 `input.key {key, modifiers?}`.
 
@@ -169,7 +175,8 @@ and `screen` list the current viewers.
 `media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `clipboard_history`, `notify`, `tts`,
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists), `audio_app_output` (Windows per-app
-routing factory available), `audio_auto_switch`, `mic_alerts` (always false).
+routing factory available), `audio_auto_switch`, `mic_alerts` (always false), `layouts` (Windows/macOS),
+`layouts_placement` (window rects saved/restored; Windows only — macOS layouts launch/close/focus only).
 
 ## Packages (`ao-packages`)
 
@@ -212,7 +219,7 @@ Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`,
 
 ## Extras (`ao-extras`)
 
-Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `shortcuts`, `shell`.
+Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `automation_suggestions`, `shortcuts`, `shell`.
 TS types: `web/src/lib/types/extras.ts`.
 
 ### Weather — topic `weather` (15 min)

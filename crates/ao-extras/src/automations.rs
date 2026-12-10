@@ -474,6 +474,177 @@ fn save_runs(s: &St) {
 
 static STATE: OnceLock<Arc<St>> = OnceLock::new();
 
+// ---------------------------------------------------------------- global pause
+
+/// Global pause: while active the engine never fires automatically (manual runs still work).
+/// Persisted to `extras/automation_pause.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Pause {
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    /// `gaming`: until the game that is running (or starts within [`GAME_GRACE_MS`]) exits.
+    #[serde(default, rename = "while")]
+    pub while_: Option<String>,
+    #[serde(default)]
+    pub indefinite: bool,
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    /// A game was seen since the pause began (`while: gaming`).
+    #[serde(default)]
+    pub game_seen: bool,
+    /// Name of the game currently holding the pause.
+    #[serde(default)]
+    pub game: Option<String>,
+}
+
+/// `while: gaming` with no game seen for this long after pausing → resume.
+const GAME_GRACE_MS: i64 = 30 * 60_000;
+
+impl Pause {
+    pub fn active(&self, now: i64) -> bool {
+        self.indefinite || self.while_.is_some() || self.until_ms.is_some_and(|u| u > now)
+    }
+
+    /// `{paused, until_ms, while, indefinite, since_ms, game}`; an expired pause reads as unpaused.
+    pub fn view(&self, now: i64) -> Value {
+        if !self.active(now) {
+            return json!({"paused": false, "until_ms": null, "while": null, "indefinite": false, "since_ms": null, "game": null});
+        }
+        json!({"paused": true, "until_ms": self.until_ms, "while": self.while_, "indefinite": self.indefinite, "since_ms": self.since_ms, "game": self.game})
+    }
+
+    /// Build from a PUT body `{until_ms?|minutes?|while?|indefinite?}` (precedence: until_ms/minutes, while, indefinite).
+    pub fn from_body(b: &Value, now: i64) -> ApiResult<Pause> {
+        let until = b["until_ms"].as_i64().or_else(|| b["minutes"].as_f64().filter(|m| *m > 0.0).map(|m| now + (m * 60_000.0) as i64));
+        let wh = b["while"].as_str().filter(|s| !s.is_empty());
+        let mut p = Pause { since_ms: Some(now), ..Default::default() };
+        if let Some(u) = until {
+            if u <= now {
+                return Err(ApiError::bad("until_ms must be in the future"));
+            }
+            p.until_ms = Some(u);
+        } else if let Some(w) = wh {
+            if w != "gaming" {
+                return Err(ApiError::bad("while must be 'gaming'"));
+            }
+            p.while_ = Some(w.into());
+        } else if b["indefinite"].as_bool() == Some(true) {
+            p.indefinite = true;
+        } else {
+            return Err(ApiError::bad("until_ms, while or indefinite is required"));
+        }
+        Ok(p)
+    }
+}
+
+static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+fn pause_file(ctx: &Ctx) -> PathBuf {
+    ctx.paths().sub("extras").join("automation_pause.json")
+}
+
+pub fn paused() -> bool {
+    PAUSE.lock().as_ref().is_some_and(|p| p.active(now_ms()))
+}
+
+fn pause_view() -> Value {
+    PAUSE.lock().clone().unwrap_or_default().view(now_ms())
+}
+
+/// Replace the pause (None = resume), persist, publish and log.
+fn set_pause(ctx: &Ctx, p: Option<Pause>, why: Option<&str>) {
+    let was = paused();
+    *PAUSE.lock() = p.clone();
+    let f = pause_file(ctx);
+    match &p {
+        Some(p) => {
+            if let Err(e) = steps::save_json(&f, p) {
+                tracing::warn!("automations: saving pause failed: {e}");
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    let now = paused();
+    if now != was || why.is_some() {
+        let title = if now { "Automations paused".to_string() } else { "Automations resumed".to_string() };
+        ctx.timeline().info("automations", match why {
+            Some(w) => format!("{title} ({w})"),
+            None => title,
+        });
+    }
+    if let Some(s) = STATE.get() {
+        save_and_publish(ctx, s);
+    }
+}
+
+fn pause_reason(p: &Pause) -> String {
+    if p.indefinite {
+        "until resumed".into()
+    } else if p.while_.is_some() {
+        "while gaming".into()
+    } else if let Some(u) = p.until_ms.and_then(chrono::DateTime::from_timestamp_millis) {
+        format!("until {}", u.with_timezone(&Local).format("%H:%M"))
+    } else {
+        "paused".into()
+    }
+}
+
+/// Clear an expired `until_ms` pause (called every minute).
+fn expire_pause(ctx: &Ctx) {
+    let expired = PAUSE.lock().as_ref().is_some_and(|p| p.until_ms.is_some() && !p.active(now_ms()));
+    if expired {
+        set_pause(ctx, None, Some("pause ended"));
+    }
+}
+
+/// The user's game list: the miner's `rules.pause_processes`.
+fn game_patterns(ctx: &Ctx) -> Vec<String> {
+    let v = ctx.module_config::<Value>("miner");
+    v["rules"]["pause_processes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// What a `while: gaming` pause should do after a probe.
+#[derive(Debug, PartialEq)]
+enum GameStep {
+    Keep,
+    Update(Pause),
+    Resume(&'static str),
+}
+
+fn game_step(p: &Pause, game: Option<String>, now: i64) -> GameStep {
+    match game {
+        Some(g) if !p.game_seen || p.game.as_deref() != Some(g.as_str()) => GameStep::Update(Pause { game_seen: true, game: Some(g), ..p.clone() }),
+        Some(_) => GameStep::Keep,
+        None if p.game_seen => GameStep::Resume("game closed"),
+        None if now - p.since_ms.unwrap_or(now) > GAME_GRACE_MS => GameStep::Resume("no game started"),
+        None => GameStep::Keep,
+    }
+}
+
+async fn watch_gaming(ctx: Ctx) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let Some(p) = PAUSE.lock().clone().filter(|p| p.while_.as_deref() == Some("gaming")) else { continue };
+        let game = crate::platform::game_running(&game_patterns(&ctx)).await;
+        // the pause may have changed while probing
+        if PAUSE.lock().as_ref() != Some(&p) {
+            continue;
+        }
+        match game_step(&p, game, now_ms()) {
+            GameStep::Keep => {}
+            GameStep::Update(np) => set_pause(&ctx, Some(np), None),
+            GameStep::Resume(why) => set_pause(&ctx, None, Some(why)),
+        }
+    }
+}
+
+/// Current automations (empty before start).
+pub fn list() -> Vec<Automation> {
+    STATE.get().map(|s| s.list.lock().clone()).unwrap_or_default()
+}
+
 fn st() -> ApiResult<&'static Arc<St>> {
     STATE.get().ok_or_else(|| ApiError::unsupported("automations not started"))
 }
@@ -483,7 +654,7 @@ fn save_and_publish(ctx: &Ctx, s: &St) {
     if let Err(e) = steps::save_json(&s.file, &list) {
         tracing::warn!("automations: save failed: {e}");
     }
-    ctx.hub().publish("automations", json!({"automations": list, "updated_ms": now_ms()}));
+    ctx.hub().publish("automations", json!({"automations": list, "pause": pause_view(), "updated_ms": now_ms()}));
 }
 
 fn validate(ctx: &Ctx, a: &Automation) -> ApiResult<()> {
@@ -568,6 +739,10 @@ fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
         if !a.enabled {
             return Ok(());
         }
+        if paused() {
+            tracing::debug!("automation {} skipped: automations are paused", a.name);
+            return Ok(());
+        }
         if let Some(l) = a.last_run_ms {
             if now_ms() - l < a.cooldown_s as i64 * 1000 {
                 return Ok(());
@@ -592,7 +767,8 @@ fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        let r = run_steps(&ctx, &a.actions, a.allow_dangerous, &reason, &["automation.run"]).await;
+        let mut r = run_steps(&ctx, &a.actions, a.allow_dangerous, &reason, &["automation.run"]).await;
+        r.trigger_context = trigger_context(&reason);
         let s = STATE.get().expect("state");
         s.rt.lock().entry(a.id.clone()).or_default().running = false;
         if let Some(x) = s.list.lock().iter_mut().find(|x| x.id == a.id) {
@@ -615,6 +791,28 @@ fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
 }
 
 // ---------------------------------------------------------------- engine
+
+/// `{path, value, threshold, held_s}` from a metric reason (`system.gpu.0.temp_c = 88 > 85 for 60s`).
+pub fn trigger_context(reason: &str) -> Option<Value> {
+    let (path, rest) = reason.split_once(" = ")?;
+    if path.contains(' ') {
+        return None;
+    }
+    let mut it = rest.split(' ');
+    let value = it.next()?;
+    let op = it.next()?;
+    if ![">", ">=", "<", "<=", "==", "!=", "contains"].contains(&op) {
+        return None;
+    }
+    let threshold = it.next()?;
+    let held = match (it.next(), it.next()) {
+        (Some("for"), Some(s)) => s.strip_suffix('s').and_then(|s| s.parse::<u64>().ok()),
+        _ => None,
+    };
+    let num = |s: &str| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number).unwrap_or_else(|| json!(s));
+    let value = num(value);
+    value.is_number().then(|| json!({"path": path, "value": value, "threshold": num(threshold), "held_s": held}))
+}
 
 fn topic_matches(pattern: &str, topic: &str) -> bool {
     match pattern.strip_suffix('*') {
@@ -704,6 +902,7 @@ fn on_event(ctx: &Ctx, topic: &str, data: &Value) {
 
 fn tick(ctx: &Ctx) {
     let Ok(s) = st() else { return };
+    expire_pause(ctx);
     let now = Local::now();
     let minute = now.timestamp() / 60;
     let list: Vec<Automation> = s.list.lock().iter().filter(|a| a.enabled && matches!(a.trigger, Trigger::Schedule { .. })).cloned().collect();
@@ -734,6 +933,7 @@ pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/automations", get(h_list).post(h_create))
         .route("/automations/templates", get(h_templates))
+        .route("/automations/pause", get(h_pause_get).put(h_pause_put).delete(h_pause_delete))
         .route("/automations/{id}", get(h_get).put(h_update).delete(h_delete))
         .route("/automations/{id}/run", post(h_run))
         .route("/automations/{id}/runs", get(h_runs))
@@ -742,6 +942,25 @@ pub fn router() -> ModRouter {
 async fn h_list(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let s = st()?;
     Ok(Json(json!({"automations": *s.list.lock()})))
+}
+
+async fn h_pause_get() -> Json<Value> {
+    Json(pause_view())
+}
+
+/// `PUT /automations/pause {until_ms?|minutes?|while?|indefinite?}`.
+async fn h_pause_put(State(ctx): State<Ctx>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let p = Pause::from_body(&body, now_ms())?;
+    let why = pause_reason(&p);
+    set_pause(&ctx, Some(p), Some(&why));
+    Ok(Json(pause_view()))
+}
+
+async fn h_pause_delete(State(ctx): State<Ctx>) -> Json<Value> {
+    if PAUSE.lock().is_some() {
+        set_pause(&ctx, None, None);
+    }
+    Json(pause_view())
 }
 
 async fn h_templates() -> Json<Value> {
@@ -940,6 +1159,7 @@ pub fn start(ctx: &Ctx) {
     if STATE.set(s.clone()).is_err() {
         return;
     }
+    *PAUSE.lock() = std::fs::read_to_string(pause_file(ctx)).ok().and_then(|t| serde_json::from_str::<Pause>(&t).ok()).filter(|p| p.active(now_ms()));
     ctx.set_cap("automations", true);
     save_and_publish(ctx, &s);
 
@@ -996,6 +1216,22 @@ pub fn start(ctx: &Ctx) {
         },
     );
     a.register(
+        spec("automations.pause", "Pause all automations (manual runs still work)")
+            .args(json!({"minutes": "number (optional)", "until_ms": "epoch ms (optional)", "while": "'gaming' (optional)", "indefinite": "bool (optional)"})),
+        |ctx, b: Value| async move {
+            let p = Pause::from_body(&b, now_ms())?;
+            let why = pause_reason(&p);
+            set_pause(&ctx, Some(p), Some(&why));
+            Ok(pause_view())
+        },
+    );
+    a.register(spec("automations.resume", "Resume automations after a pause"), |ctx, _b: Value| async move {
+        if PAUSE.lock().is_some() {
+            set_pause(&ctx, None, None);
+        }
+        Ok(pause_view())
+    });
+    a.register(
         spec("alert.send", "Send an alert to the phone app").args(json!({"title": "string", "body": "string (optional)", "level": "info|warning|error (optional)", "desktop": "bool: also show a desktop notification"})),
         |ctx, a: Value| async move {
             let title = a["title"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad("title is required"))?.to_string();
@@ -1027,6 +1263,7 @@ pub fn start(ctx: &Ctx) {
             }
         }
     });
+    tokio::spawn(watch_gaming(ctx.clone()));
     // schedules
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -1052,12 +1289,42 @@ mod tests {
     fn run_ring() {
         let mut m = HashMap::new();
         for i in 0..(RUNS_KEEP as i64 + 5) {
-            push_run(&mut m, "a", RunResult { ok: true, ts: i, duration_ms: 1, reason: "t".into(), steps: vec![] });
+            push_run(&mut m, "a", RunResult { ok: true, ts: i, duration_ms: 1, reason: "t".into(), steps: vec![], summary: None, trigger_context: None });
         }
         let v = &m["a"];
         assert_eq!(v.len(), RUNS_KEEP);
         assert_eq!(v[0].ts, 5);
         assert_eq!(v.last().unwrap().ts, RUNS_KEEP as i64 + 4);
+    }
+
+    #[test]
+    fn trigger_ctx() {
+        assert_eq!(trigger_context("system.gpu.0.temp_c = 88 > 85 for 60s"), Some(json!({"path": "system.gpu.0.temp_c", "value": 88.0, "threshold": 85.0, "held_s": 60})));
+        assert_eq!(trigger_context("system.battery.percent = 14 <= 15").unwrap()["held_s"], Value::Null);
+        assert_eq!(trigger_context("schedule (01:00)"), None);
+        assert_eq!(trigger_context("miner.state = running == running"), None);
+    }
+
+    #[test]
+    fn pause_rules() {
+        let now = 1_000_000;
+        assert!(Pause::from_body(&json!({}), now).is_err());
+        assert!(Pause::from_body(&json!({"until_ms": now - 1}), now).is_err());
+        assert!(Pause::from_body(&json!({"while": "music"}), now).is_err());
+        let p = Pause::from_body(&json!({"until_ms": now + 60_000, "indefinite": true}), now).unwrap();
+        assert!(p.active(now) && !p.indefinite && !p.active(now + 60_000));
+        assert_eq!(p.view(now)["since_ms"], json!(now));
+        assert_eq!(p.view(now + 61_000), json!({"paused": false, "until_ms": null, "while": null, "indefinite": false, "since_ms": null, "game": null}));
+        assert_eq!(Pause::from_body(&json!({"minutes": 30}), now).unwrap().until_ms, Some(now + 1_800_000));
+        let g = Pause::from_body(&json!({"while": "gaming"}), now).unwrap();
+        assert_eq!(g.view(now)["while"], "gaming");
+        assert_eq!(game_step(&g, None, now + 60_000), GameStep::Keep);
+        assert_eq!(game_step(&g, None, now + GAME_GRACE_MS + 1), GameStep::Resume("no game started"));
+        let GameStep::Update(seen) = game_step(&g, Some("Hades".into()), now) else { panic!() };
+        assert!(seen.game_seen && seen.game.as_deref() == Some("Hades"));
+        assert_eq!(game_step(&seen, Some("Hades".into()), now), GameStep::Keep);
+        assert_eq!(game_step(&seen, None, now), GameStep::Resume("game closed"));
+        assert!(Pause::from_body(&json!({"indefinite": true}), now).unwrap().active(i64::MAX));
     }
 
     #[test]

@@ -136,7 +136,7 @@ async fn codex(c: &UsageConfig) -> Value {
         for d in &dirs {
             collect_jsonl(d, &mut files, 0);
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         for (_, f) in files.iter().take(30) {
             if let Some(rl) = read_tail(f, 2 * 1024 * 1024).as_deref().and_then(parse_codex_tail) {
                 return Some(codex_summary(&rl));

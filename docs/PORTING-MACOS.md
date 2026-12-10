@@ -67,7 +67,9 @@ The macOS bodies below were written without a Mac to compile on. They follow the
 | `restart_adapter(name)` | `netsh interface set interface admin=disabled/enabled` | `Unsupported` (candidate: `networksetup -setairportpower`) | `Unsupported` |
 | `event_log(levels, hours, limit)` | `Get-WinEvent` System + Application → JSON | `Unsupported` (501; `log show` is too slow for a phone request) | `journalctl -o json -r -p …` |
 | `ao-desktop::platform::app_output_supported()` / `set_app_output(pid, device?)` | undocumented `IAudioPolicyConfig` WinRT factory (`Windows.Media.Internal.AudioPolicyConfig`, EarTrumpet's approach; two IIDs, pre/post build 21390) | `false` / `Unsupported` — CoreAudio has no per-process routing (cap `audio_app_output` false) | same as macOS |
+| `ao-desktop::platform::window_rect(id)` / `set_window_rect(id, rect)` | `GetWindowPlacement` / `SetWindowPlacement` (restored rect in workspace coords, physical px, + maximized) — saved layouts | `Unsupported` (cap `layouts_placement` false; candidate: AX `kAXPositionAttribute`/`kAXSizeAttribute` on the matching AXWindow, unimplemented) | `Unsupported` |
 | `AudioSession.output` (field) | `GetPersistedDefaultAudioEndpoint` per pid; the mixer also lists apps routed to non-default outputs | always `None` (no sessions on macOS) | — |
+| `ao-extras::platform::game_running(patterns)` → `Option<String>` (automation pause "while gaming") | one PowerShell call: `SHQueryUserNotificationState` (D3D fullscreen / presentation mode) + process list matched against the miner's game list and launcher folders (`steamapps\common`, Epic, GOG, Xbox) | `ps -axo comm=` matched against the game list only (no fullscreen probe) | `/proc/*/comm` + `exe` path (game list + `steamapps/common`) |
 
 ## Capabilities you'll gain as you go
 

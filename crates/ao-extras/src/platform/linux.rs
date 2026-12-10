@@ -102,3 +102,24 @@ pub fn airpods_helper_default() -> Option<std::path::PathBuf> {
 }
 
 pub async fn ensure_airpods_helper(_exe: &std::path::Path) {}
+
+/// A running game: a process from the user's list or one started from a Steam library (`/proc`).
+pub async fn game_running(patterns: &[String]) -> Option<String> {
+    let patterns = patterns.to_vec();
+    tokio::task::spawn_blocking(move || {
+        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+            if !e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+            let exe = std::fs::read_link(e.path().join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            if super::is_game_process(comm.trim(), &exe, &patterns) {
+                return Some(super::game_label(comm.trim()));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}

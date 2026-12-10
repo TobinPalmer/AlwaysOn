@@ -31,3 +31,6 @@ pub fn airpods_helper_default() -> Option<std::path::PathBuf> {
     None
 }
 pub async fn ensure_airpods_helper(_exe: &std::path::Path) {}
+pub async fn game_running(_patterns: &[String]) -> Option<String> {
+    None
+}

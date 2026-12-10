@@ -34,6 +34,9 @@ pub struct StepResult {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// How long the step took (excluding its `delay_s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +47,12 @@ pub struct RunResult {
     /// What started the run (`manual`, `schedule 01:00`, `system.gpu.0.temp_c = 87 > 85`…).
     pub reason: String,
     pub steps: Vec<StepResult>,
+    /// Plain-English sentence describing the failure (failed runs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Metric that fired the run: `{path, value, threshold, held_s}` (metric triggers only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_context: Option<Value>,
 }
 
 /// Steps that reference dangerous actions.
@@ -65,6 +74,7 @@ pub async fn run_steps(ctx: &Ctx, steps: &[Step], allow_dangerous: bool, reason:
         if let Some(d) = s.delay_s.filter(|d| *d > 0.0) {
             tokio::time::sleep(Duration::from_secs_f64(d.min(3600.0))).await;
         }
+        let t1 = now_ms();
         let r = if forbid.contains(&s.action.as_str()) {
             Err(format!("{} cannot be used here", s.action))
         } else {
@@ -79,8 +89,8 @@ pub async fn run_steps(ctx: &Ctx, steps: &[Step], allow_dangerous: bool, reason:
         };
         let step_ok = r.is_ok();
         out.push(match r {
-            Ok(v) => StepResult { action: s.action.clone(), ok: true, result: Some(v), error: None },
-            Err(e) => StepResult { action: s.action.clone(), ok: false, result: None, error: Some(e) },
+            Ok(v) => StepResult { action: s.action.clone(), ok: true, result: Some(v), error: None, ms: Some(now_ms() - t1) },
+            Err(e) => StepResult { action: s.action.clone(), ok: false, result: None, error: Some(e), ms: Some(now_ms() - t1) },
         });
         if !step_ok {
             ok = false;
@@ -89,7 +99,26 @@ pub async fn run_steps(ctx: &Ctx, steps: &[Step], allow_dangerous: bool, reason:
             }
         }
     }
-    RunResult { ok, ts: t0, duration_ms: now_ms() - t0, reason: reason.to_string(), steps: out }
+    let summary = failure_summary(ctx, steps.len(), &out);
+    RunResult { ok, ts: t0, duration_ms: now_ms() - t0, reason: reason.to_string(), steps: out, summary, trigger_context: None }
+}
+
+/// "Step 2 of 3 (Set performance mode) failed: …" for the first failed step.
+fn failure_summary(ctx: &Ctx, total: usize, out: &[StepResult]) -> Option<String> {
+    let (i, s) = out.iter().enumerate().find(|(_, s)| !s.ok)?;
+    let title = ctx.actions().spec(&s.action).map(|sp| sp.title.clone());
+    Some(summary_sentence(i, total, &s.action, title.as_deref(), s.error.as_deref().unwrap_or("")))
+}
+
+pub fn summary_sentence(i: usize, total: usize, action: &str, title: Option<&str>, error: &str) -> String {
+    let what = title.filter(|t| !t.is_empty()).unwrap_or(action);
+    let err = error.trim().trim_end_matches('.');
+    let pos = if total > 1 { format!("Step {} of {total}", i + 1) } else { "The only step".into() };
+    if err.is_empty() {
+        format!("{pos} ({what}) failed.")
+    } else {
+        format!("{pos} ({what}) failed: {err}.")
+    }
 }
 
 /// One-line summary of failed steps for the timeline.
@@ -112,5 +141,16 @@ pub fn merge(base: &mut Value, patch: &Value) {
         for (k, v) in p {
             b.insert(k.clone(), v.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries() {
+        assert_eq!(summary_sentence(1, 3, "perf.set_mode", Some("Set the performance mode"), "Armoury Crate service not responding."), "Step 2 of 3 (Set the performance mode) failed: Armoury Crate service not responding.");
+        assert_eq!(summary_sentence(0, 1, "x.y", None, ""), "The only step (x.y) failed.");
     }
 }

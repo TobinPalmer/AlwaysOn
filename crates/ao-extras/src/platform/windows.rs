@@ -203,6 +203,40 @@ pub fn airpods_helper_default() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+const GAME_PROBE: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -Namespace AO -Name GameProbe -MemberDefinition @'
+[DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+'@
+$st = 0; [void][AO.GameProbe]::SHQueryUserNotificationState([ref]$st)
+$fgp = [uint32]0; [void][AO.GameProbe]::GetWindowThreadProcessId([AO.GameProbe]::GetForegroundWindow(), [ref]$fgp)
+$fg = if ($fgp) { (Get-Process -Id $fgp).ProcessName } else { $null }
+$names = @(__NAMES__)
+$re = 'steamapps\common\|\Epic Games\|\XboxGames\|GOG Galaxy\Games\|\Riot Games\|\EA Games\|Ubisoft Game Launcher\games\'
+$procs = @(Get-Process | Where-Object { ($_.Path -and $_.Path -match $re) -or ($names -contains $_.ProcessName.ToLower()) } |
+  ForEach-Object { [pscustomobject]@{ n = $_.ProcessName; p = [string]$_.Path } })
+[pscustomobject]@{ state = $st; fg = $fg; procs = $procs } | ConvertTo-Json -Compress -Depth 3
+"#;
+
+/// The game that is running right now, if any: an exclusive-fullscreen Direct3D app
+/// (`SHQueryUserNotificationState`), a process from the user's game list, or anything running
+/// from a launcher's game folder (Steam, Epic, Xbox, GOG, Riot, EA, Ubisoft).
+pub async fn game_running(patterns: &[String]) -> Option<String> {
+    let names: Vec<String> = patterns
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .map(|p| p.strip_suffix(".exe").unwrap_or(&p).to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| ps_quote(&p))
+        .collect();
+    let script = GAME_PROBE.replace("__NAMES__", &names.join(","));
+    let out = cmd::powershell(&script, Duration::from_secs(30)).await;
+    let v: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+    super::parse_game_probe(&v, patterns)
+}
+
 /// Start the helper hidden if it is not already running (as airpods-status.ps1 does).
 pub async fn ensure_airpods_helper(exe: &std::path::Path) {
     let script = format!(
