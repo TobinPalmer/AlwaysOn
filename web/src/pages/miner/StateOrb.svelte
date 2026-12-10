@@ -12,7 +12,7 @@
   import type { IconName } from '$lib/ui/icons';
   import type { MinerState } from '$lib/types/miner';
   import { clock } from '$lib/core/format';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { stateTone, toneVar, STATE_LABEL } from './shared';
 
   interface Props {
@@ -106,10 +106,31 @@
     st === 'starting' ? STEP_LABEL[Math.min(3, step)] : held && (st === 'stopped' || st === 'paused') ? 'On Hold' : st === 'stopped' ? 'Ready' : STATE_LABEL[st],
   );
   const animate = $derived(!settings.reducedMotion);
+
+  // the infinite glow / glint / seek loops pause while the orb is scrolled offscreen or the tab is
+  // hidden (animation-play-state, so they resume mid-cycle without a jump)
+  let rootEl = $state<HTMLDivElement>();
+  let onscreen = $state(true);
+  let tabVisible = $state(typeof document === 'undefined' ? true : !document.hidden);
+  $effect(() => {
+    const el = rootEl;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((es) => (onscreen = es[es.length - 1]?.isIntersecting ?? true));
+    io.observe(el);
+    return () => io.disconnect();
+  });
+  $effect(() => {
+    const vis = () => (tabVisible = !document.hidden);
+    document.addEventListener('visibilitychange', vis);
+    return () => document.removeEventListener('visibilitychange', vis);
+  });
+  const frozen = $derived(!onscreen || !tabVisible);
 </script>
 
 <div
+  bind:this={rootEl}
   class="orb"
+  class:frozen
   class:mining={st === 'mining'}
   class:starting={st === 'starting'}
   class:stopping={st === 'stopping'}
@@ -325,6 +346,11 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  .frozen .glow,
+  .frozen .spin,
+  .frozen .glint {
+    animation-play-state: paused;
   }
   @keyframes breathe {
     0%,

@@ -1,15 +1,18 @@
 <!--
-  Hashrate vs GPU temperature for the Optimize page. Measured benchmark points, the frontier through
-  them, the three goals as labelled points (the selected one springs between them), "Now" as a ring,
-  an optional live reading (pulsing) while a benchmark runs, and the thermal-guard line.
+  Hashrate vs GPU temperature for the Optimize page. Measured benchmark points (one per configuration
+  — power limit, clock lock, memory offset, intensity), the frontier through them, the three goals as
+  labelled points (the selected one springs between them and carries its settings), "Now" as a dashed
+  ring (named in the legend), an optional live reading (pulsing) while a benchmark runs, and the
+  thermal-guard line. Y ticks are round numbers on a domain rounded outward to whole steps; labels
+  dodge the Now ring, the dots and each other.
 
     <FrontierChart points={result.points} unit="MH/s" goals={[{ goal: 'profit', label: 'Profit', p }]} selected="balanced" now={p0} reduceC={85} />
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import type { Goal } from './prefs.svelte';
-  import { frontier, type BenchPoint } from './tune.svelte';
-  import { hashNum, joinMeta } from './shared';
+  import type { Goal } from './prefs.svelte.js';
+  import { frontier, sameTune, tuneKey, type BenchPoint } from './tune.svelte.js';
+  import { hashNum, joinMeta, unitScale } from './shared';
 
   interface Props {
     points: BenchPoint[];
@@ -30,18 +33,31 @@
 
   const all = $derived([...points.map((p) => ({ h: p.hash, t: p.temp })), ...(live ? [{ h: live.hash, t: live.temp }] : [])]);
   const dom = $derived.by(() => {
-    if (!all.length) return { t0: 50, t1: 80, h0: 0, h1: 1 };
+    if (!all.length) return { t0: 50, t1: 80, h0: 0, h1: 1, step: 0.5 };
     const ts = all.map((p) => p.t);
     const hs = all.map((p) => p.h);
     let t0 = Math.floor((Math.min(...ts) - 3) / 5) * 5;
     let t1 = Math.ceil((Math.max(...ts) + 3) / 5) * 5;
     if (reduceC != null && reduceC > t1 && reduceC - t1 <= 6) t1 = Math.ceil((reduceC + 1) / 5) * 5;
     if (t1 - t0 < 15) t0 = t1 - 15;
-    const hMax = Math.max(...hs);
-    const hMin = Math.min(...hs);
-    const span = Math.max(hMax - hMin, hMax * 0.1);
-    return { t0, t1, h0: Math.max(0, hMin - span * 0.18), h1: hMax + span * 0.12 };
+    // hashrate: whole nice steps in display units, rounded outward, so the ticks are round numbers and
+    // a little measurement noise doesn't move them
+    const k = unitScale(unit);
+    const hMax = Math.max(...hs) / k;
+    const hMin = Math.min(...hs) / k;
+    const span = Math.max(hMax - hMin, hMax * 0.1, 1e-9);
+    const step = niceStep(span / 3);
+    let h0 = Math.floor((hMin - span * 0.06) / step) * step;
+    let h1 = Math.ceil((hMax + span * 0.06) / step) * step;
+    if (h0 < 0) h0 = 0;
+    if (h1 <= h0) h1 = h0 + step;
+    return { t0, t1, h0: h0 * k, h1: h1 * k, step: step * k };
   });
+  function niceStep(raw: number) {
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const f = raw / p;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+  }
   const x = (t: number) => PAD.l + ((t - dom.t0) / (dom.t1 - dom.t0)) * (w - PAD.l - PAD.r);
   const y = (h: number) => PAD.t + (1 - (h - dom.h0) / (dom.h1 - dom.h0 || 1)) * (height - PAD.t - PAD.b);
 
@@ -56,15 +72,20 @@
     return out;
   });
   const yTicks = $derived.by(() => {
-    const n = 3;
-    return Array.from({ length: n }, (_, i) => dom.h0 + ((i + 0.5) / n) * (dom.h1 - dom.h0));
+    const n = Math.round((dom.h1 - dom.h0) / dom.step);
+    return Array.from({ length: n + 1 }, (_, i) => dom.h0 + i * dom.step);
   });
+  const yDec = $derived.by(() => {
+    const s = dom.step / unitScale(unit);
+    return s >= 1 ? 0 : s >= 0.5 && Math.abs(s * 2 - Math.round(s * 2)) < 1e-9 ? 1 : 2;
+  });
+  const tickText = (h: number) => (h / unitScale(unit)).toFixed(yDec);
 
   // goal markers: merge goals that landed on the same point
   const markers = $derived.by(() => {
-    const m = new Map<number, { p: BenchPoint; labels: string[]; goals: Goal[] }>();
+    const m = new Map<string, { p: BenchPoint; labels: string[]; goals: Goal[] }>();
     for (const g of goals) {
-      const k = g.p.intensity;
+      const k = tuneKey(g.p);
       const e = m.get(k) ?? { p: g.p, labels: [], goals: [] };
       e.labels.push(g.label);
       e.goals.push(g.goal);
@@ -74,11 +95,46 @@
   });
   const sel = $derived(goals.find((g) => g.goal === selected)?.p ?? null);
 
-  function labelPos(p: BenchPoint) {
-    const px = x(p.temp);
-    const anchor = px < PAD.l + 40 ? 'start' : px > w - PAD.r - 40 ? 'end' : 'middle';
-    return { px, py: y(p.hash) - 12, anchor };
-  }
+  /** the chosen point's settings, short enough for a chart label: "95 W", "+1000 mem", "Stock" */
+  const setting = (p: BenchPoint) => (p.pl ? `${p.pl} W` : p.mem ? `+${p.mem} mem` : p.intensity ? `Intensity ${p.intensity}` : 'Stock');
+  const labelText = (mk: { p: BenchPoint; labels: string[]; goals: Goal[] }) =>
+    selected != null && mk.goals.includes(selected) ? joinMeta(...mk.labels, setting(mk.p)) : joinMeta(...mk.labels);
+
+  type Box = { x0: number; y0: number; x1: number; y1: number };
+  const hits = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+  /**
+   * Label placement with collision avoidance: the selected label is placed first, then the rest.
+   * Each tries above the dot, below it, then to either side, and takes the first spot that is inside
+   * the plot and clear of the Now ring, every dot and the labels already placed.
+   */
+  const labels = $derived.by(() => {
+    const out = new Map<string, { px: number; py: number; anchor: 'start' | 'middle' | 'end' }>();
+    const taken: Box[] = [];
+    const dot = (cx: number, cy: number, r: number): Box => ({ x0: cx - r, y0: cy - r, x1: cx + r, y1: cy + r });
+    if (now) taken.push(dot(x(now.temp), y(now.hash), 10));
+    if (reduceC != null && reduceC >= dom.t0 && reduceC <= dom.t1) taken.push({ x0: x(reduceC) - 66, y0: PAD.t - 22, x1: x(reduceC) + 2, y1: PAD.t - 8 });
+    for (const p of points) taken.push(dot(x(p.temp), y(p.hash), 4.5));
+    for (const mk of markers) taken.push(dot(x(mk.p.temp), y(mk.p.hash), 6.5));
+    const order = [...markers].sort((a, b) => Number(selected != null && b.goals.includes(selected)) - Number(selected != null && a.goals.includes(selected)));
+    for (const mk of order) {
+      const px = x(mk.p.temp);
+      const py = y(mk.p.hash);
+      const tw = labelText(mk).length * 6.3;
+      // centred over the dot, unless that would run off an edge (then it hangs inward from the dot)
+      const over = (ly: number) =>
+        px - tw / 2 < 2 ? { px: px - 6, py: ly, anchor: 'start' as const } : px + tw / 2 > w - 2 ? { px: px + 6, py: ly, anchor: 'end' as const } : { px, py: ly, anchor: 'middle' as const };
+      const cands = [over(py - 12), over(py - 21), over(py + 20), { px: px - 10, py: py + 4, anchor: 'end' as const }, { px: px + 10, py: py + 4, anchor: 'start' as const }];
+      const boxOf = (c: (typeof cands)[number]): Box => {
+        const lx = c.anchor === 'start' ? c.px : c.anchor === 'end' ? c.px - tw : c.px - tw / 2;
+        return { x0: lx, y0: c.py - 9, x1: lx + tw, y1: c.py + 2.5 };
+      };
+      const inside = (b: Box) => b.y0 >= 0 && b.y1 <= height - PAD.b + 2 && b.x0 >= -2 && b.x1 <= w + 2;
+      const pick = cands.find((c) => inside(boxOf(c)) && !taken.some((t) => hits(t, boxOf(c)))) ?? cands[0];
+      taken.push(boxOf(pick));
+      out.set(tuneKey(mk.p), pick);
+    }
+    return out;
+  });
   // When "Now" moves (a goal was applied) draw a fading trail from the old spot and a landing ripple,
   // so the eye follows the ring travelling to the chosen point.
   let trail = $state<{ x1: number; y1: number; x2: number; y2: number; k: number } | null>(null);
@@ -88,7 +144,7 @@
     const n = now;
     const p = prevNow;
     prevNow = n;
-    if (!n || !p || p.intensity === n.intensity) return;
+    if (!n || !p || sameTune(p, n)) return;
     const k = ++trailK;
     untrack(() => (trail = { x1: x(p.temp), y1: y(p.hash), x2: x(n.temp), y2: y(n.hash), k }));
     setTimeout(() => {
@@ -107,7 +163,7 @@
     <!-- grid -->
     {#each yTicks as h (h)}
       <line class="grid" x1={PAD.l} x2={w - PAD.r} y1={y(h)} y2={y(h)} />
-      <text class="ax" x={PAD.l - 6} y={y(h) + 3.5} text-anchor="end">{hashNum(h, unit)}</text>
+      <text class="ax" x={PAD.l - 6} y={y(h) + 3.5} text-anchor="end">{tickText(h)}</text>
     {/each}
     {#each xTicks as t (t)}
       <text class="ax" x={x(t)} y={height - 6} text-anchor="middle">{t}°</text>
@@ -125,7 +181,7 @@
     {#if front.length > 1}<path class="line" d={path} />{/if}
 
     <!-- measured points -->
-    {#each points as p, i (p.intensity)}
+    {#each points as p, i (tuneKey(p) + ':' + i)}
       <g style="transform:translate({x(p.temp)}px,{y(p.hash)}px)">
         <circle class="pt" class:thr={p.throttled} r="3.5" style="animation-delay:{i * 40}ms" />
       </g>
@@ -147,8 +203,8 @@
     {/if}
 
     <!-- goal markers -->
-    {#each markers as mk (mk.p.intensity)}
-      {@const lp = labelPos(mk.p)}
+    {#each markers as mk (tuneKey(mk.p))}
+      {@const lp = labels.get(tuneKey(mk.p)) ?? { px: x(mk.p.temp), py: y(mk.p.hash) - 12, anchor: 'middle' }}
       {@const on = selected != null && mk.goals.includes(selected)}
       <g
         class="mk"
@@ -159,9 +215,9 @@
         onclick={() => onpick?.(mk.goals[0])}
         onkeydown={(e) => e.key === 'Enter' && onpick?.(mk.goals[0])}
       >
-        <circle class="hit" cx={lp.px} cy={y(mk.p.hash)} r="18" />
-        <circle class="gdot" cx={lp.px} cy={y(mk.p.hash)} r="5" />
-        <text class="gl" x={lp.px} y={lp.py} text-anchor={lp.anchor}>{joinMeta(...mk.labels)}</text>
+        <circle class="hit" cx={x(mk.p.temp)} cy={y(mk.p.hash)} r="18" />
+        <circle class="gdot" cx={x(mk.p.temp)} cy={y(mk.p.hash)} r="5" />
+        <text class="gl" x={lp.px} y={lp.py} text-anchor={lp.anchor}>{labelText(mk)}</text>
       </g>
     {/each}
 

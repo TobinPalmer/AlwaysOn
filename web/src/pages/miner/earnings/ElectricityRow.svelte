@@ -10,8 +10,8 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { fly, fade } from 'svelte/transition';
   import { money } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
-  import { minerCfg, type TouRate } from '../configStore.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { minerCfg, type TouRate } from '../configStore.svelte.js';
   import PriceField from '../PriceField.svelte';
   import TouSheet from '../TouSheet.svelte';
   import { hmText, joinMeta } from '../shared';

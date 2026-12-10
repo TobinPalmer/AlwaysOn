@@ -1,10 +1,13 @@
 <!--
   Launch progress: Launch → Connect → First Share → Mining, with the time each finished step took
-  under its label and the current step's own elapsed time in the caption ("Connecting to … · 12 s").
+  under its label and the current step's own elapsed time in the caption ("Connecting to … · 12 s",
+  only once it passes 5 s). The current step's dot carries an indeterminate spinning ring; each step
+  that completes while watched draws its checkmark with a light haptic (both still under reduce-motion).
   After 60 s in total a soft "taking longer than usual" note offers the log (`onlog`).
 --><script lang="ts">
   import { untrack } from 'svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import { haptic } from '$lib/core/haptics';
 
   interface Props {
     step: number;
@@ -48,6 +51,17 @@
     return a != null && b != null ? Math.max(0, Math.round(b - a)) : null;
   };
   const curElapsed = $derived(elapsed != null && began[Math.min(3, step)] != null ? Math.max(0, Math.round(elapsed - began[Math.min(3, step)])) : null);
+  /** the raw clock only appears once a step is visibly slow ("· 1 s" read as noise) */
+  const SHOW_ELAPSED_S = 5;
+
+  // steps already done when we mounted show a static check; ones that finish while watched draw it
+  const doneAtMount = untrack(() => step);
+  let lastStep = untrack(() => step);
+  $effect(() => {
+    const s = step;
+    if (s > lastStep) haptic('light');
+    lastStep = s;
+  });
   const slow = $derived(elapsed != null && elapsed >= SLOW_S && step < 3);
 </script>
 
@@ -57,14 +71,17 @@
       {@const t = i < step ? stepTime(i) : null}
       <li class:done={i < step} class:cur={i === step}>
         <span class="dot">
-          {#if i < step}<Icon name="check" size={11} stroke={3} />{/if}
+          {#if i < step}
+            <svg class="ck" class:draw={i >= doneAtMount} viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 6.4l2.3 2.3 4.7-5" pathLength="1" /></svg>
+          {/if}
+          {#if i === step && step < 3}<span class="ring" aria-hidden="true"></span>{/if}
         </span>
         <span class="lbl">{s}</span>
         <span class="tm num" aria-hidden={t == null}>{t != null ? `${t} s` : ''}</span>
       </li>
     {/each}
   </ol>
-  <p class="detail">{detail}…{#if curElapsed != null}<span class="el num">{' · '}{curElapsed} s</span>{/if}</p>
+  <p class="detail">{detail}…{#if curElapsed != null && curElapsed > SHOW_ELAPSED_S}<span class="el num">{' · '}{curElapsed} s</span>{/if}</p>
   {#if slow}
     <p class="slow" role="status">
       <Icon name="clock" size={13} />
@@ -130,13 +147,51 @@
   .cur .dot {
     background: var(--accent);
     box-shadow: 0 0 0 4px var(--accent-soft);
-    animation: pulse 1.2s ease-in-out infinite;
   }
-  :global([data-motion='reduce']) .cur .dot {
+  /* indeterminate ring around the current step: a quarter arc orbiting the dot */
+  .ring {
+    position: absolute;
+    inset: -5px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    border-top-color: var(--accent);
+    border-right-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    animation: ring-spin 0.9s linear infinite;
+  }
+  .ck {
+    display: block;
+    overflow: visible;
+  }
+  .ck path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+  .ck.draw path {
+    animation: ck-draw 360ms 80ms var(--ease-out) backwards;
+  }
+  .done .dot:has(.ck.draw) {
+    animation: pop 360ms var(--ease-out);
+  }
+  :global([data-motion='reduce']) .ring {
+    animation: none;
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  :global([data-motion='reduce']) .ck.draw path,
+  :global([data-motion='reduce']) .done .dot:has(.ck.draw) {
     animation: none;
   }
   @media (prefers-reduced-motion: reduce) {
-    .cur .dot {
+    .ring {
+      animation: none;
+      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    }
+    .ck.draw path,
+    .done .dot:has(.ck.draw) {
       animation: none;
     }
   }
@@ -197,9 +252,19 @@
     outline: 2px solid var(--accent);
     border-radius: 6px;
   }
-  @keyframes pulse {
+  @keyframes ring-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes ck-draw {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+  @keyframes pop {
     50% {
-      transform: scale(1.15);
+      transform: scale(1.18);
     }
   }
 </style>

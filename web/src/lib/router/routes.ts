@@ -60,6 +60,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'miner/earnings', title: 'Earnings', icon: 'dollar', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Earnings.svelte') },
   { path: 'miner/config', title: 'Miner Settings', icon: 'settings', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Config.svelte') },
   { path: 'miner/advanced', title: 'Advanced', icon: 'sliders', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Advanced.svelte') },
+  { path: 'miner/config/thermal', title: 'Thermal Guard', icon: 'shield', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Thermal.svelte') },
   { path: 'miner/optimize', title: 'Optimize', icon: 'wand', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Optimize.svelte') },
   { path: 'assistant', title: 'Assistant', icon: 'assistant', tab: 'assistant', cap: 'ai', summary: 'Ask anything about your PC', load: () => import('$pages/Assistant.svelte') },
   { path: 'more', title: 'More', icon: 'more', tab: 'more', load: () => import('$pages/More.svelte') },

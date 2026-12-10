@@ -18,9 +18,9 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { ProposedAction } from '$lib/core/ai';
   import { runLogDoctor, type DoctorResult } from './doctor';
 

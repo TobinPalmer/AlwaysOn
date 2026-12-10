@@ -6,6 +6,7 @@
   When the price feed is down the page says so and shows the last known prices with their time.
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -18,20 +19,21 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Switch from '$lib/ui/Switch.svelte';
+  import Segmented from '$lib/ui/Segmented.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import AIButton from '$lib/ui/AIButton.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { ago, dayDate, money, num, timeOfDay } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { MinerEarningsCoin, MinerEarningsReport, MinerHistory, MinerPayment, MinerStatus } from '$lib/types/miner';
   import type { PageProps } from '$lib/router/routes';
   import { autoHash, coinAmt, coinColor, joinMeta } from './shared';
-  import { minerCfg } from './configStore.svelte';
+  import { minerCfg } from './configStore.svelte.js';
   import { enablePush, syncPush } from '../core/settings/push';
   import {
     dailyBars,
@@ -40,6 +42,7 @@
     fileStamp,
     payoutsCsv,
     readKnown,
+    receiptUsd,
     shareFile,
     sumText,
     touAverage,
@@ -47,11 +50,12 @@
     type EarningsCoinExt,
     type KnownPrices,
     type MinerPrices,
+    type PaymentExt,
   } from './earnings/data';
   import DailyChart from './earnings/DailyChart.svelte';
   import ElectricityRow from './earnings/ElectricityRow.svelte';
   import GoalCard from './earnings/GoalCard.svelte';
-  import { earningsGoal } from './earnings/goal.svelte';
+  import { earningsGoal } from './earnings/goal.svelte.js';
   import AllTime from './earnings/AllTime.svelte';
 
   let { params }: PageProps = $props();
@@ -178,6 +182,13 @@
       (a, b) => Number(b.wallet_configured) - Number(a.wallet_configured) || (b.total_usd ?? 0) - (a.total_usd ?? 0),
     ),
   );
+  // one coin's pool account at a time (Segmented); coins without a wallet fold into one "Not Mining" row
+  const dataCoins = $derived(coins.filter((c) => c.wallet_configured));
+  const idleCoins = $derived(coins.filter((c) => !c.wallet_configured));
+  let coinSel = $state<string | null>(untrack(() => params.coin) ?? null);
+  const selId = $derived(dataCoins.find((c) => c.id === coinSel)?.id ?? dataCoins[0]?.id ?? null);
+  const shownCoins = $derived(dataCoins.filter((c) => c.id === selId));
+  let idleOpen = $state(false);
   const proj = $derived(
     E && powerDay != null && netDay != null
       ? [
@@ -193,6 +204,17 @@
     if (earningsGoal.usd && !hist['30d']) void loadHist('30d');
   });
   const bars30 = $derived(barsFor('30d'));
+  // deep link #/miner/earnings?goal=60 (assistant / Shortcuts: "set my mining goal to $60")
+  $effect(() => {
+    const g = Number(params.goal);
+    if (params.goal && g > 0 && g <= 100000) untrack(() => earningsGoal.set(Math.round(g * 100) / 100));
+  });
+  // goal planning: gross/day, the miner's draw (kW) and the rates, so the projection follows the schedule
+  const econ = $derived(
+    E && powerDay != null && kwh > 0 && E.daily_usd_estimate > 0
+      ? { grossDay: E.daily_usd_estimate, kw: powerDay / kwh / 24, standard: stdKwh, tou: minerCfg.cfg?.tou_rates ?? [] }
+      : null,
+  );
 
   // ------------------------------------------------------------------ unpaid breakdown
   let unpaidOpen = $state(false);
@@ -271,12 +293,15 @@
     if (!rep) return;
     exporting = true;
     try {
-      // price at receipt needs the long price history (backend gap: GET /miner/prices?range=all,
-      // or GET /miner/payouts.csv with the price at each payout); without it rows are estimates
-      const history = await api
-        .get<MinerPrices>('/miner/prices', { query: { range: 'all' } })
-        .then((p) => p.coins)
-        .catch(() => null);
+      // the agent records each payout's price when it first sees it (backend gap: `price_usd` on payments);
+      // older payouts fall back to the long price history (GET /miner/prices?range=all), else today's price
+      const needHistory = rep.coins.some((c) => c.account?.payments.some((p) => receiptUsd(p as PaymentExt) == null));
+      const history = needHistory
+        ? await api
+            .get<MinerPrices>('/miner/prices', { query: { range: 'all' } })
+            .then((p) => p.coins)
+            .catch(() => null)
+        : null;
       const { csv, count, estimated } = payoutsCsv(rep.coins as EarningsCoinExt[], history);
       if (!count) {
         toast.show('No payouts to export yet', { icon: 'info' });
@@ -470,7 +495,7 @@
         </div>
       {/if}
 
-      <div id="goal" class="anchor"><GoalCard bars={bars30} {netDay} /></div>
+      <div id="goal" class="anchor"><GoalCard bars={bars30} {netDay} {econ} /></div>
 
       {#if err && !rep}
         <EmptyState icon="warning" tone="bad" title="Couldn't Reach the Pools" body={err}>
@@ -490,7 +515,17 @@
           </section>
         {/each}
       {:else}
-        {#each coins as c (c.id)}
+        {#if dataCoins.length > 1}
+          <div class="coinseg">
+            <Segmented
+              label="Coin"
+              value={selId ?? ''}
+              options={dataCoins.map((c) => ({ value: c.id, label: c.name }))}
+              onchange={(v) => (coinSel = v)}
+            />
+          </div>
+        {/if}
+        {#each shownCoins as c (c.id)}
           {@const po = payoutOf(c)}
           {@const ps = prices?.coins[c.id]}
           {@const up = (ps?.change_pct ?? 0) >= 0}
@@ -525,16 +560,7 @@
               {/if}
             </header>
 
-            {#if !c.wallet_configured}
-              <div class="card nowallet">
-                <Icon name="key" size={22} />
-                <div>
-                  <b>No wallet set up</b>
-                  <span>Add a {c.name} wallet address to mine {c.symbol} and track payouts from {c.pool}.</span>
-                </div>
-                <Button size="sm" variant="tinted" onclick={() => nav.push('miner/config', { section: 'coins', coin: c.id })}>Add</Button>
-              </div>
-            {:else if c.error || !c.account}
+            {#if c.error || !c.account}
               <div class="card nowallet bad">
                 <Icon name="warning" size={22} />
                 <div>
@@ -571,9 +597,14 @@
                 <div class="grid num">
                   <div><span class="k">Paid</span><b>{coinAmt(a.paid)}</b><span class="dim">{c.paid_usd != null ? money(c.paid_usd) : priceMap[c.id] != null ? `≈ ${money(a.paid * (priceMap[c.id] as number))}` : '–'}</span></div>
                   <div><span class="k">All Time</span><b>{coinAmt(a.total)}</b><span class="dim">{c.total_usd != null ? money(c.total_usd) : priceMap[c.id] != null ? `≈ ${money(a.total * (priceMap[c.id] as number))}` : '–'}</span></div>
-                  <div><span class="k">Pool Sees</span><b>{autoHash(a.hashrate)}</b><span class="dim">local {autoHash(localHash(c.id))}</span></div>
+                  {#if a.hashrate != null || localHash(c.id) != null}
+                    <div><span class="k">Pool Sees</span><b>{autoHash(a.hashrate)}</b><span class="dim">{localHash(c.id) != null ? `local ${autoHash(localHash(c.id))}` : 'not mining here now'}</span></div>
+                  {:else}
+                    <div><span class="k">Hashrate</span><b class="idle">Not mining</b><span class="dim">{a.last_share ? `last share ${ago(a.last_share * 1000)}` : 'no shares yet'}</span></div>
+                  {/if}
                   <div>
-                    <span class="k">Good Shares</span><b>{a.shares_good != null ? num(a.shares_good) : '–'}</b><span class="dim">{a.last_share ? `last ${ago(a.last_share * 1000)}` : '–'}</span>
+                    <span class="k">Good Shares</span><b>{a.shares_good != null ? num(a.shares_good) : '–'}</b>
+                    {#if a.hashrate != null || localHash(c.id) != null}<span class="dim">{a.last_share ? `last ${ago(a.last_share * 1000)}` : 'none yet'}</span>{:else}<span class="dim">all time</span>{/if}
                   </div>
                 </div>
               </div>
@@ -595,24 +626,27 @@
               {/if}
 
               {#if a.payments.length}
-                {@const list = showAll[c.id] ? a.payments : a.payments.slice(0, 5)}
+                {@const pays = a.payments as PaymentExt[]}
+                {@const list = showAll[c.id] ? pays : pays.slice(0, 5)}
+                {@const recorded = pays.some((p) => receiptUsd(p) != null)}
                 <ListGroup
                   header="Payouts"
-                  footer={joinMeta(`${a.payments.length} payout${a.payments.length > 1 ? 's' : ''}`, `${ex ? `tap to open in ${ex.name}, ` : ''}touch and hold for more`)}
+                  footer={joinMeta(`${pays.length} payout${pays.length > 1 ? 's' : ''}`, recorded ? 'USD value when received' : c.price_usd ? 'USD at today\'s price' : null)}
                 >
                   {#each list as p (p.tx)}
+                    {@const atReceipt = receiptUsd(p)}
                     <ContextMenu items={payMenu(c, p)} title={joinMeta(`${coinAmt(p.amount)} ${c.symbol}`, dayDate(p.ts * 1000))}>
                       <ListRow
                         title={`${coinAmt(p.amount)} ${c.symbol}`}
                         subtitle={joinMeta(dayDate(p.ts * 1000), `${p.tx.slice(0, 6)}…${p.tx.slice(-4)}`)}
-                        value={c.price_usd ? money(p.amount * c.price_usd) : undefined}
+                        value={atReceipt != null ? money(atReceipt) : c.price_usd ? `${money(p.amount * c.price_usd)} now` : undefined}
                         icon="arrow-down"
                         iconTint="good"
                         chevron={false}
                         haptic="light"
                         onclick={() => openTx(c, p)}
                       >
-                        {#snippet accessory()}<span class="ext"><Icon name={ex ? 'external' : 'copy'} size={15} /></span>{/snippet}
+                        {#snippet accessory()}<span class="ext" aria-hidden="true"><Icon name={ex ? 'external' : 'copy'} size={16} stroke={2} /></span>{/snippet}
                       </ListRow>
                     </ContextMenu>
                   {/each}
@@ -633,6 +667,35 @@
             {/if}
           </section>
         {/each}
+        {#if idleCoins.length}
+          <ListGroup footer={idleOpen ? 'Add a wallet address to start mining a coin and tracking its pool account here.' : undefined}>
+            <ListRow
+              title="Not Mining"
+              subtitle={idleCoins.map((c) => c.name).join(', ')}
+              value={String(idleCoins.length)}
+              icon="sleep"
+              iconTint="neutral"
+              chevron={false}
+              haptic="select"
+              onclick={() => (idleOpen = !idleOpen)}
+            >
+              {#snippet accessory()}<span class="disc" class:open={idleOpen} aria-hidden="true"><Icon name="chevron-down" size={16} stroke={2.4} /></span>{/snippet}
+            </ListRow>
+            {#if idleOpen}
+              {#each idleCoins as c (c.id)}
+                <ListRow
+                  title={c.name}
+                  subtitle={joinMeta(c.symbol, c.pool, c.price_usd != null ? money(c.price_usd) : null)}
+                  icon="coin"
+                  iconColor={coinColor(c.id)}
+                  chevron={false}
+                >
+                  {#snippet accessory()}<Button size="sm" variant="tinted" onclick={() => nav.push('miner/config', { section: 'coins', coin: c.id })}>Add Wallet</Button>{/snippet}
+                </ListRow>
+              {/each}
+            {/if}
+          </ListGroup>
+        {/if}
       {/if}
 
       <AllTime st={st.value} {rep} />
@@ -872,8 +935,39 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    padding: 0 2px;
+    padding: 0 var(--sp-4);
     min-height: 28px;
+  }
+  .coinseg {
+    margin-top: var(--sp-3);
+  }
+  .coinseg + .coin {
+    animation: coinIn 260ms var(--ease-out) both;
+  }
+  @keyframes coinIn {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  .idle {
+    color: var(--label-2);
+  }
+  .disc {
+    display: grid;
+    place-items: center;
+    color: var(--label-3);
+    transition: transform 220ms var(--ease-out);
+  }
+  .disc.open {
+    transform: rotate(180deg);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .disc,
+    .coinseg + .coin {
+      transition: none;
+      animation: none;
+    }
   }
   .dot {
     width: 10px;
@@ -1043,7 +1137,7 @@
   .ext {
     display: grid;
     place-items: center;
-    color: var(--label-4);
+    color: var(--label-3);
     margin-left: var(--sp-2);
   }
   .foot {

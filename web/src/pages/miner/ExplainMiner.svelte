@@ -61,7 +61,7 @@
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
   import { money, timeOfDay, ago } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { MinerConfig, MinerStatus } from '$lib/types/miner';
   import { primaryCoin, digest, holdText, failSummary, joinMeta, STATE_LABEL, type Anomaly, type Tone } from './shared';
 

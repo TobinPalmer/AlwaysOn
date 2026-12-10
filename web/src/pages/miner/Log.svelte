@@ -24,17 +24,17 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api } from '$lib/core/api';
-  import { on, topic } from '$lib/core/live.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { on, topic } from '$lib/core/live.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { num } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
   import type { MinerLogLine, MinerStatus } from '$lib/types/miner';
-  import { prefs } from './prefs.svelte';
-  import { logPrefs } from './logprefs.svelte';
+  import { prefs } from './prefs.svelte.js';
+  import { logPrefs } from './logprefs.svelte.js';
   import { classify, KIND_COLOR, splitMatches, logClock, logTimeFull, foldJobs, logText, findJumpTarget, NEW_JOB, type LogKind, type LogItem } from './log';
   import { doctorLine } from './doctor';
   import { coinColor, joinMeta } from './shared';
@@ -50,7 +50,7 @@
   let seq = 0;
   const wrapRow = (l: MinerLogLine): Row => ({ ...l, id: ++seq, kind: classify(l) });
 
-  let rows = $state<Row[]>([]);
+  let rows = $state.raw<Row[]>([]);
   let loaded = $state(false);
   let ready = $state(false); // loaded + first scroll done (deep-link jumps wait for it)
   let error = $state<string | null>(null);
@@ -130,8 +130,9 @@
   });
 
   function togglePause() {
-    haptic('select');
     paused = !paused;
+    haptic(paused ? 'select' : 'light');
+    announce = paused ? 'Stream paused' : 'Stream resumed';
     if (!paused && held.length) {
       const h = held;
       held = [];
@@ -167,8 +168,30 @@
     }
     return from ? filtered.slice(from) : filtered;
   });
-  // searching shows every matching line; otherwise runs of "new job" chatter fold into one row
-  const items = $derived<LogItem<Row>[]>(query ? shown.map((r) => ({ t: 'line', r })) : foldJobs(shown));
+  // searching shows every matching line; otherwise runs of "new job" chatter fold into one row.
+  // Items are reused by identity (line id / run key + length) so a live append only touches the
+  // keyed each block's new row instead of re-running every row's template effects.
+  const lineCache = new Map<number, LogItem<Row>>();
+  const runCache = new Map<number, LogItem<Row>>();
+  function stable(list: LogItem<Row>[]): LogItem<Row>[] {
+    if (lineCache.size + runCache.size > 3 * MAX) {
+      lineCache.clear();
+      runCache.clear();
+    }
+    return list.map((it) => {
+      if (it.t === 'line') {
+        const c = lineCache.get(it.r.id);
+        if (c) return c;
+        lineCache.set(it.r.id, it);
+        return it;
+      }
+      const c = runCache.get(it.key);
+      if (c && c.t === 'jobs' && c.rows.length === it.rows.length && c.rows[0] === it.rows[0] && c.rows[c.rows.length - 1] === it.rows[it.rows.length - 1]) return c;
+      runCache.set(it.key, it);
+      return it;
+    });
+  }
+  const items = $derived<LogItem<Row>[]>(stable(query ? shown.map((r) => ({ t: 'line', r })) : foldJobs(shown)));
   const problemCount = $derived(rows.filter((r) => isProblem(r) && (coinFilter === 'all' || r.coin === coinFilter)).length);
   const filtering = $derived(coinFilter !== 'all' || prefs.logErrorsOnly || !!query);
   const showCoin = $derived(coinOptions.length > 2 && coinFilter === 'all');
@@ -291,6 +314,37 @@
     logPrefs.wrap = !logPrefs.wrap;
   }
 
+  // ----- row size estimates for `content-visibility: auto`: off-screen rows skip style/layout/paint
+  // entirely; the estimate (wrapped text lines at the current width) keeps the scroll height honest
+  // until a row has rendered once, after which the browser remembers its real size (`auto`).
+  let cols = $state(44);
+  let colsW = 0;
+  function measureCols() {
+    const el = listEl;
+    if (!el || el.clientWidth === colsW) return;
+    colsW = el.clientWidth;
+    const probe = document.createElement('span');
+    probe.textContent = '0'.repeat(20);
+    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre';
+    el.append(probe);
+    const ch = probe.getBoundingClientRect().width / 20 || 7.5;
+    probe.remove();
+    const fixed = 24 + 8 * ch + 8 + (showCoin ? 3 * ch + 8 : 0);
+    cols = Math.max(12, Math.floor((colsW - fixed) / ch));
+  }
+  $effect(() => {
+    const el = listEl;
+    void showCoin;
+    if (!el) return;
+    colsW = 0;
+    const ro = new ResizeObserver(measureCols);
+    ro.observe(el);
+    measureCols();
+    return () => ro.disconnect();
+  });
+  /** text lines a row will wrap to (1 in no-wrap mode); a little slack for word-boundary breaks */
+  const estLines = (s: string) => (logPrefs.wrap ? Math.max(1, Math.ceil((s.length * 1.08) / cols)) : 1);
+
   // ----- no-wrap: horizontal scroll with edge fades that show there's more line to either side
   let fadeL = $state(false);
   let fadeR = $state(false);
@@ -353,6 +407,7 @@
     { label: filtering ? `Share ${num(filtered.length)} Lines…` : 'Share Log…', icon: 'share', disabled: !filtered.length, run: share },
     { label: 'Copy All', icon: 'copy', disabled: !filtered.length, run: () => copy(logText(filtered), filtering ? 'Filtered log' : 'Log') },
     { label: 'Wrap Lines', icon: 'text', checked: logPrefs.wrap, run: toggleWrap },
+    { label: paused ? 'Resume Stream' : 'Pause Stream', icon: paused ? 'play' : 'pause', run: togglePause },
   ]);
 
   // ----- Log Doctor
@@ -378,12 +433,11 @@
 
 <Page title="Miner Log" large={false} class="logpage">
   {#snippet actions()}
-    <Button round variant="plain" icon={paused ? 'play' : 'pause'} label={paused ? 'Resume stream' : 'Pause stream'} onclick={togglePause} />
     {#if caps.has('ai') || !caps.known}
       <Button round variant="plain" icon="sparkle" label="Diagnose with AI" disabled={!rows.length} onclick={diagnose} />
     {/if}
     <ContextMenu bind:this={menu} items={menuItems}>
-      <Button round variant="plain" icon="ellipsis" label="Share and view options" onclick={() => menu?.show()} />
+      <Button round variant="plain" icon="ellipsis" label="Share, wrap and pause options" onclick={() => menu?.show()} />
     </ContextMenu>
   {/snippet}
 
@@ -408,17 +462,13 @@
 
     <div class="meta">
       {#if paused}
-        <Badge tone="warn">{joinMeta('Paused', heldCount > 0 && `${num(heldCount)} waiting`)}</Badge>
+        <Badge tone="warn">Paused</Badge>
       {:else if st.value?.state === 'mining' || st.value?.state === 'starting'}
         <Badge tone="good" live>Live</Badge>
       {:else}
         <Badge tone="neutral">Idle</Badge>
       {/if}
       <span class="num">{joinMeta(`${filtering ? `${num(filtered.length)} of ${num(rows.length)}` : num(rows.length)} lines`, shown.length < filtered.length && `last ${num(shown.length)}`)}</span>
-      <button class="wraptog press" class:on={logPrefs.wrap} aria-pressed={logPrefs.wrap} onclick={toggleWrap}>
-        <Icon name="text" size={14} stroke={2.2} />
-        Wrap
-      </button>
     </div>
 
     <div class="log" class:nowrap={!logPrefs.wrap} class:fl={fadeL} class:fr={fadeR} bind:this={listEl} role="log" aria-live="off" aria-label="Miner output">
@@ -485,7 +535,18 @@
       {/if}
     </div>
 
-    {#if unseen > 0}
+    {#if paused}
+      <!-- iOS Console style: the stream is held, one tap resumes (and flushes what arrived meanwhile) -->
+      <div class="jumpwrap">
+        <button class="jump held material press" onclick={togglePause} aria-label={heldCount ? `Paused, ${heldCount} new lines waiting. Resume` : 'Paused. Resume'}>
+          <Icon name="pause" size={13} stroke={2.6} />
+          <span class="hl">Paused</span>
+          {#if heldCount > 0}<span class="hn num">{num(heldCount)} new</span>{/if}
+          <span class="dot" aria-hidden="true">·</span>
+          <span class="res">Resume</span>
+        </button>
+      </div>
+    {:else if unseen > 0}
       <div class="jumpwrap">
         <button class="jump material press" onclick={() => toBottom(true)}>
           <Icon name="arrow-down" size={15} stroke={2.4} />
@@ -497,7 +558,7 @@
 </Page>
 
 {#snippet line(r: Row)}
-  <div class="row k-{r.kind}" class:sel={selected === r.id} class:flash={flashId === r.id} class:jumped={jumpId === r.id} class:fresh={r.id > liveFrom} data-id={r.id}>
+  <div class="row k-{r.kind}" class:sel={selected === r.id} class:flash={flashId === r.id} class:jumped={jumpId === r.id} class:fresh={r.id > liveFrom} data-id={r.id} style="--l:{estLines(r.line)}; --n:{r.line.length}">
     <button
       class="line"
       title={logTimeFull(r.ts)}
@@ -586,8 +647,7 @@
     white-space: nowrap;
     margin-left: auto;
   }
-  .chip::after,
-  .wraptog::after {
+  .chip::after {
     content: '';
     position: absolute;
     inset: -6px -2px;
@@ -615,37 +675,16 @@
     color: var(--label-3);
     font-size: var(--fs-footnote);
   }
-  .wraptog {
-    position: relative;
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 11px;
-    border-radius: var(--r-pill);
-    border: 0;
-    background: var(--fill-3);
-    color: var(--label-2);
-    font: var(--w-semibold) var(--fs-footnote) / 1 inherit;
-    transition:
-      background-color var(--dur-ui) var(--ease-out),
-      color var(--dur-ui) var(--ease-out);
-  }
-  .wraptog.on {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
 
   .log {
     background: var(--surface);
     border-radius: var(--r-card);
     padding: 6px 0 12px;
     min-height: 240px;
-    /* caption1 monospaced: fits ~50 columns on a phone */
+    /* 12.5px monospaced: readable, ~42 columns of text beside the timestamp on a phone */
     font-family: var(--font-mono);
-    font-size: var(--fs-caption1);
-    line-height: 1.42;
+    font-size: 12.5px;
+    line-height: 1.4;
     overflow: hidden;
     /* breathing room under the card, never closer than the home indicator */
     margin-bottom: max(var(--sp-6), calc(var(--safe-bottom) + var(--sp-4)));
@@ -696,6 +735,13 @@
   }
   .row {
     position: relative;
+    /* off-screen rows skip style, layout and paint; the estimate is replaced by the real size
+       once a row has rendered (auto), so the 600-row window scrolls at 60 fps */
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto max(28px, calc(var(--l, 1) * 1.4em + 10px));
+  }
+  .nowrap .row {
+    contain-intrinsic-inline-size: auto calc(var(--n, 60) * 1ch + 120px);
   }
   .row.fresh,
   .run.fresh {
@@ -767,14 +813,19 @@
     gap: 8px;
     width: 100%;
     text-align: left;
-    padding: 2px 12px;
+    padding: 5px 12px;
     background: none;
     border: 0;
     color: inherit;
     font: inherit;
     cursor: pointer;
-    min-height: 22px;
+    min-height: 28px;
     -webkit-tap-highlight-color: transparent;
+  }
+  .line:focus-visible,
+  .runbtn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
   .line:active,
   .runbtn:active {
@@ -908,7 +959,34 @@
     color: var(--accent);
     font: var(--w-semibold) var(--fs-footnote) / 1 inherit;
     box-shadow: var(--shadow-2, 0 6px 20px rgb(0 0 0 / 0.18));
-    animation: ao-fade-in 0.2s var(--ease-out);
+    animation: pill-in 0.5s var(--spring-snappy);
+  }
+  @keyframes pill-in {
+    from {
+      opacity: 0;
+      transform: translateY(-36px) scale(0.92);
+    }
+  }
+  .jump.held {
+    gap: 5px;
+    padding: 0 16px 0 13px;
+    color: var(--label);
+  }
+  .jump.held :global(svg) {
+    color: var(--warn);
+  }
+  .hn {
+    color: var(--label-2);
+    font-weight: var(--w-regular);
+  }
+  .jump.held .dot {
+    color: var(--label-3);
+  }
+  .res {
+    color: var(--accent);
+  }
+  :global([data-motion='reduce']) .jump {
+    animation: ao-fade-in 0.2s linear;
   }
   :global([data-motion='reduce']) .row.fresh,
   :global([data-motion='reduce']) .run.fresh,

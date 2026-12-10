@@ -11,11 +11,11 @@
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { dayDate, duration, num } from '$lib/core/format';
   import type { MinerLegacyImport, MinerLegacyStatus } from '$lib/types/miner';
-  import { saveLegacyResult } from '../prefs.svelte';
+  import { saveLegacyResult } from '../prefs.svelte.js';
   import type { LegacyPreview } from './data';
   import { joinMeta } from '../shared';
 

@@ -1,11 +1,12 @@
 <!--
   "Choose Coins" sheet (#/miner?sheet=coins): one radio group per device (GPU / CPU) because the
   agent mines one coin per device. Every coin shows its $/day next to the name, the best payer per
-  device gets a "Best" badge, and coins that are off / wallet-less say so briefly ("Off",
-  "No wallet") with an inline "Enable" / "Add Wallet" text button. The CTA crossfades from
-  "No Changes" to the action ("Switch to Monero", "Mine Pearl + Monero") as soon as the draft differs.
+  device gets a "Best" badge. Coins that can't be picked render as disabled radio rows with a
+  trailing accessory ("Add Wallet" / "Turn On"). iOS sheet pattern: Cancel / Done in the nav bar
+  (Done is bold and disabled until the draft differs), the estimate line sits in the footer.
   "Auto — Most Profitable" hands the choice to the agent (`miner.auto_switch`, a proposed field —
-  backend gap); on agents without it, it picks the best payers once and says so.
+  backend gap); on agents without it, it picks the best payers once and says so. Recent automatic
+  switches (GET /miner/switches — backend gap) are listed under the Auto toggle.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
@@ -13,15 +14,16 @@
   import Badge from '$lib/ui/Badge.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
-  import { fade } from 'svelte/transition';
   import { runAction } from '$lib/core/actions';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { money } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { api } from '$lib/core/api';
   import type { MinerCoin, MinerStatus } from '$lib/types/miner';
   import { coinColor, dailyOf, deviceAlgo, joinMeta, STATE_LABEL } from './shared';
-  import { minerCfg, type MinerConfigX } from './configStore.svelte';
+  import { minerCfg, type MinerConfigX } from './configStore.svelte.js';
+  import { relDay } from './when';
 
   interface Props {
     open: boolean;
@@ -36,7 +38,6 @@
   ];
 
   const usable = (c: MinerCoin) => c.enabled && c.wallet_configured;
-  const reduce = () => document.documentElement.dataset.motion === 'reduce';
   const isOn = (c: MinerCoin) => c.desired || (c.running && c.state !== 'stopping');
   const current = $derived(m ? m.coins.filter(isOn).map((c) => c.id) : []);
 
@@ -57,6 +58,7 @@
       return;
     }
     void minerCfg.load();
+    void loadSwitches();
   });
   $effect(() => {
     if (!open || seeded || !m) return;
@@ -140,6 +142,36 @@
     }
   }
 
+  // ---- recent automatic switches (GET /miner/switches — backend gap)
+  interface AutoSwitch {
+    ts_ms: number;
+    device: Dev;
+    from: string | null;
+    to: string | null;
+    gain_usd_day: number;
+    reason: string;
+  }
+  /** null = loading / unknown (route missing): show nothing rather than a false empty state */
+  let switches = $state<AutoSwitch[] | null>(null);
+  async function loadSwitches() {
+    try {
+      const r = await api.get<{ switches?: AutoSwitch[] }>('/miner/switches');
+      switches = [...(r.switches ?? [])].sort((a, b) => b.ts_ms - a.ts_ms).slice(0, 3);
+    } catch {
+      switches = null;
+    }
+  }
+  function switchTitle(s: AutoSwitch) {
+    if (s.to && s.from) return `Switched to ${name(s.to)}`;
+    if (s.to) return `Started ${name(s.to)}`;
+    return `Paused ${s.device.toUpperCase()}`;
+  }
+
+  const cancel = () => {
+    haptic('tick');
+    open = false;
+  };
+
   async function apply() {
     if (same || applying || !m) return;
     applying = true;
@@ -182,7 +214,28 @@
   }
 </script>
 
-<Sheet bind:open title="Choose Coins" subtitle="One coin per device — the GPU and CPU can mine together" detents={['auto']} closeButton>
+<Sheet bind:open title="Choose Coins" subtitle="One coin per device" detents={['auto']} closeButton={false} class="ao-choose">
+  {#snippet leading()}
+    <Button variant="plain" class="nb" onclick={cancel}>Cancel</Button>
+  {/snippet}
+  {#snippet trailing()}
+    <Button variant="plain" class="nb done" disabled={same} loading={applying} haptic={false} label={same ? 'Done — no changes' : cta} onclick={apply}>Done</Button>
+  {/snippet}
+  {#snippet footer()}
+    {#if m}
+      <p class="est num" aria-live="polite">
+        {#if same}
+          {#if resolved.length}
+            Mining {resolved.map(name).join(' + ')} · about <b>{money(total)}/day</b> before electricity
+          {:else}
+            Not mining
+          {/if}
+        {:else}
+          <span class="act">{cta}</span>{#if resolved.length}&ensp;·&ensp;about <b>{money(total)}/day</b> before electricity{/if}
+        {/if}
+      </p>
+    {/if}
+  {/snippet}
   {#if m}
     <div class="choose">
       <section class="grp">
@@ -197,6 +250,22 @@
             </span>
             <Switch checked={auto} label="Auto — mine the most profitable coin" disabled={!minerCfg.cfg && !minerCfg.err} onchange={setAuto} />
           </div>
+          {#if switches && (switches.length || auto)}
+            <div class="hist" role="list" aria-label="Recent automatic switches">
+              {#each switches as s (s.ts_ms)}
+                <div class="hrow" role="listitem">
+                  <span class="hsym"><Icon name={s.device} size={13} /></span>
+                  <span class="txt">
+                    <span class="ht">{switchTitle(s)}</span>
+                    <span class="s">{joinMeta(relDay(s.ts_ms), s.reason)}</span>
+                  </span>
+                  {#if s.gain_usd_day > 0}<span class="gain num">+{money(s.gain_usd_day)}<small>/day</small></span>{/if}
+                </div>
+              {:else}
+                <p class="hempty">No switches yet — Auto moves when another coin pays more.</p>
+              {/each}
+            </div>
+          {/if}
         </div>
         {#if minerCfg.cfg && !supportsAuto}
           <p class="gf">This PC's agent can't switch on its own yet — Auto picks the best payers when you apply.</p>
@@ -234,14 +303,22 @@
                         {#if ok}
                           {joinMeta(deviceAlgo(c), c.running && c.state !== 'mining' && STATE_LABEL[c.state])}
                         {:else}
-                          {c.enabled ? 'No wallet' : 'Off'}
+                          {joinMeta(deviceAlgo(c), c.wallet_configured ? 'Turned off' : 'Needs a wallet')}
                         {/if}
                       </span>
                     </span>
                     {#if ok}<span class="radio" class:on={checked} aria-hidden="true"><Icon name="check" size={13} stroke={3} /></span>{/if}
                   </button>
                   {#if !ok}
-                    <Button size="sm" variant="plain" loading={enabling === c.id} onclick={() => (c.enabled ? fix(c) : enable(c))}>{c.enabled ? 'Add Wallet' : 'Enable'}</Button>
+                    <Button
+                      size="sm"
+                      variant="tinted"
+                      class="acc"
+                      loading={enabling === c.id}
+                      label={c.wallet_configured ? `Turn on ${c.name}` : `Add a wallet for ${c.name}`}
+                      onclick={() => (c.wallet_configured ? enable(c) : fix(c))}>{c.wallet_configured ? 'Turn On' : 'Add Wallet'}</Button
+                    >
+                    <span class="radio dis" aria-hidden="true"></span>
                   {/if}
                 </div>
               {/each}
@@ -256,26 +333,6 @@
           </section>
         {/if}
       {/each}
-      <div class="foot">
-        <p class="est num" class:hide={same || !resolved.length} aria-hidden={same || !resolved.length}>About <b>{money(total)}/day</b> before electricity</p>
-        <Button
-          class="cta"
-          variant={same ? 'gray' : resolved.length || auto ? 'filled' : 'destructive'}
-          size="lg"
-          full
-          disabled={same}
-          loading={applying}
-          haptic={false}
-          label={cta}
-          onclick={apply}
-        >
-          <span class="swap">
-            {#key cta}
-              <span class="lbl" in:fade={{ duration: reduce() ? 0 : 180, delay: reduce() ? 0 : 60 }} out:fade={{ duration: reduce() ? 0 : 120 }}>{cta}</span>
-            {/key}
-          </span>
-        </Button>
-      </div>
     </div>
   {/if}
 </Sheet>
@@ -341,13 +398,14 @@
   }
   .opt {
     all: unset;
+    box-sizing: border-box;
     flex: 1;
     min-width: 0;
     display: flex;
     align-items: center;
     gap: var(--sp-3);
     min-height: 60px;
-    padding: 8px 0 8px var(--sp-4);
+    padding: 7px 0 7px var(--sp-4);
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
     transition: background-color 250ms;
@@ -403,6 +461,7 @@
     gap: 8px;
     min-width: 0;
     font-size: var(--fs-body);
+    line-height: 1.25;
     color: var(--label);
   }
   .t :global(.badge) {
@@ -418,6 +477,7 @@
   }
   .s {
     font-size: var(--fs-footnote);
+    line-height: 1.25;
     color: var(--label-3);
     white-space: nowrap;
     overflow: hidden;
@@ -457,39 +517,99 @@
     color: var(--on-accent, #fff);
     transform: scale(1.04);
   }
-  .foot {
+  /* disabled radio row: dimmed glyph + trailing accessory */
+  .off .sym {
+    opacity: 0.7;
+  }
+  .row :global(.acc) {
+    flex: none;
+  }
+  .radio.dis {
+    box-shadow: inset 0 0 0 1.5px var(--fill);
+  }
+  /* recent auto switches, inset under the Auto row */
+  .hist {
+    position: relative;
+    padding: 2px var(--sp-3) 6px 62px;
+  }
+  .hist::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 62px;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .hrow {
     display: flex;
-    flex-direction: column;
+    align-items: center;
     gap: var(--sp-2);
+    min-height: 40px;
+  }
+  .hsym {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    color: var(--label-2);
+    background: var(--fill-2);
+  }
+  .ht {
+    font-size: var(--fs-subhead);
+    line-height: 1.25;
+    color: var(--label);
+  }
+  .gain {
+    flex: none;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--good);
+  }
+  .gain small {
+    font-weight: var(--w-regular);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .hempty {
+    margin: 0;
+    padding: 10px 0 6px;
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+    color: var(--label-3);
   }
   .est {
     margin: 0;
     text-align: center;
     font-size: var(--fs-footnote);
+    line-height: 1.3;
     color: var(--label-2);
-    transition: opacity 200ms var(--ease-out);
-  }
-  .est.hide {
-    opacity: 0;
   }
   .est b {
     color: var(--label);
     font-weight: var(--w-semibold);
   }
-  /* CTA: tint crossfades with the label (gray "No Changes" → filled action) */
-  .foot :global(.cta) {
-    transition:
-      background-color 280ms var(--ease-out),
-      color 280ms var(--ease-out);
+  .est .act {
+    color: var(--label);
+    font-weight: var(--w-semibold);
   }
-  .swap {
-    display: inline-grid;
+  /* nav-bar Cancel / Done (iOS sheet): centred title, equal side slots, bold Done */
+  :global(.panel.ao-choose .titles) {
+    text-align: center;
   }
-  .lbl {
-    grid-area: 1 / 1;
+  :global(.panel.ao-choose .lead),
+  :global(.panel.ao-choose .trail) {
+    min-width: 76px;
   }
-  :global([data-motion='reduce']) .foot :global(.cta),
-  :global([data-motion='reduce']) .est {
-    transition: none;
+  :global(.panel.ao-choose .trail) {
+    justify-content: flex-end;
+  }
+  :global(.ao-choose .nb) {
+    min-height: 44px;
+  }
+  :global(.ao-choose .nb.done) {
+    font-weight: var(--w-semibold);
   }
 </style>

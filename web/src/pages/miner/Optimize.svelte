@@ -1,11 +1,13 @@
 <!--
   Optimize: a measured auto-tune instead of guesses.
-    1. Benchmark — the agent steps BzMiner intensity through 5–6 settings (POST /miner/benchmark, polled,
-       so the phone can lock), measuring hashrate, GPU °C, power and fans; older agents fall back to a
-       sweep driven from this page via PUT /miner/config (tune.svelte.ts).
+    1. Benchmark — the agent steps the GPU through ~7 configurations (power limit, core-clock lock, memory
+       offset and BzMiner intensity; POST /miner/benchmark, polled, so the phone can lock), measuring
+       hashrate, GPU °C, power and fans; older agents fall back to a sweep driven from this page via
+       PUT /miner/config (tune.svelte.ts). Flags stale results (driver / perf mode changed, > 30 days)
+       and can re-run automatically after a driver update.
     2. Results — the hashrate-vs-temperature curve with the three goals as points; pick a goal and
        the projection rolls to the measured numbers; changes are labelled in outcome terms.
-    3. Apply — a plain tap with an undo toast, then "Watching results…" compares the projection
+    3. Apply — a plain tap through the shared config store (minerCfg) with an undo toast, then "Watching results…" compares the projection
        with what actually happens over 10 minutes and offers Revert.
     4. AI — checks the pick against the last 7 days of history (or plans from history alone).
   Demo states on the mock agent: ?demo=intro | bench | results | watch | driver
@@ -22,24 +24,28 @@
   import Icon from '$lib/ui/Icon.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { ask, type ProposedAction } from '$lib/core/ai';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { money, ago, timeOfDay } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
-  import type { MinerConfig, MinerHistory, MinerStatus } from '$lib/types/miner';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { money } from '$lib/core/format';
+  import { nav } from '$lib/router/router.svelte.js';
+  import type { MinerHistory, MinerStatus } from '$lib/types/miner';
+  import type { PerfState } from '$lib/types/system';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
-  import { prefs, type Goal } from './prefs.svelte';
+  import { prefs, type Goal } from './prefs.svelte.js';
   import { hashNum, joinMeta } from './shared';
   import FrontierChart from './FrontierChart.svelte';
-  import { bench, watch, recommend, pointAt, loadPct, roundLoad, netOf, setIntensity, digestHistory, isQuick, sweepFor, driverOf, type BenchPoint, type Econ, type HistoryDigest, type Reading } from './tune.svelte';
+  import { bench, watch, recommend, pointAt, loadPct, roundLoad, netOf, applyTune, digestHistory, isQuick, sweepFor, driverOf, tuneOfCfg, tuneShort, tuneWire, sameTune, autoBench, STOCK, type BenchPoint, type Econ, type HistoryDigest, type Reading, type Tune } from './tune.svelte.js';
   import { demoResult, demoWatch } from './optimizeDemo';
+  import { GPU_PL, minerCfg } from './configStore.svelte.js';
+  import { relDay, daysSince } from './when';
 
   let { params }: PageProps = $props();
   $effect(() => {
@@ -50,26 +56,23 @@
   const st = topic<MinerStatus>('miner');
   const m = $derived(st.value);
 
-  let cfg = $state<MinerConfig | null>(null);
-  let err = $state<string | null>(null);
-  async function load() {
-    err = null;
-    try {
-      cfg = await api.get<MinerConfig>('/miner/config');
-    } catch (e) {
-      err = (e as Error).message;
-    }
-  }
+  // the shared [miner] config (Miner Settings / Advanced see applied changes at once)
+  const cfg = $derived(minerCfg.cfg);
+  const err = $derived(minerCfg.err);
+  const load = () => minerCfg.load();
   $effect(() => {
-    load();
+    untrack(load);
   });
+  const perfT = topic<PerfState>('perf');
+  const perfMode = $derived(perfT.value?.mode ?? null);
 
-  const GOALS: { value: Goal; label: string; short: string; icon: IconName }[] = [
-    { value: 'profit', label: 'Max Profit', short: 'Profit', icon: 'dollar' },
-    { value: 'balanced', label: 'Balanced', short: 'Balanced', icon: 'sliders' },
-    { value: 'quiet', label: 'Cool & Quiet', short: 'Quiet', icon: 'fan' },
+  // `label` is the segment title (short enough to sit inside the control); `name` is used in prose
+  const GOALS: { value: Goal; label: string; name: string; short: string; icon: IconName }[] = [
+    { value: 'profit', label: 'Max Profit', name: 'Max Profit', short: 'Profit', icon: 'dollar' },
+    { value: 'balanced', label: 'Balanced', name: 'Balanced', short: 'Balanced', icon: 'sliders' },
+    { value: 'quiet', label: 'Quiet', name: 'Cool & Quiet', short: 'Quiet', icon: 'fan' },
   ];
-  const goalLabel = (g: Goal) => GOALS.find((x) => x.value === g)!.label;
+  const goalLabel = (g: Goal) => GOALS.find((x) => x.value === g)!.name;
   const BLURB: Record<Goal, string> = {
     profit: 'Most income after electricity, staying under the thermal guard.',
     balanced: 'The knee of the curve: nearly all the hashrate, much less heat.',
@@ -80,7 +83,9 @@
   const coin = $derived(m?.coins.find((c) => c.device === 'gpu' && (c.running || c.desired)) ?? m?.coins.find((c) => c.device === 'gpu' && c.enabled));
   const unit = $derived(coin?.display_unit ?? 'MH/s');
   const mining = $derived(coin?.state === 'mining' && coin.hashrate != null);
-  const curInt = $derived(cfg && coin ? (cfg.coins[coin.id]?.gpu_intensity ?? 0) : 0);
+  /** what the PC runs now: intensity + power limit / core lock / memory offset */
+  const curTune = $derived<Tune>(cfg && coin ? tuneOfCfg(cfg, coin.id) : STOCK);
+  const tuneOf = (p: BenchPoint): Tune => ({ intensity: p.intensity, pl: p.pl, core: p.core, mem: p.mem });
 
   // ----- demo states (mock agent only)
   let demoDone = false;
@@ -93,22 +98,23 @@
       if (watch.s) watch.finish('kept');
       return;
     }
-    const r = bench.result?.coin === coin.id && d !== 'results' ? bench.result : demoResult(m, coin.id, unit, curInt);
+    const fresh = bench.result?.coin === coin.id && d !== 'results' && bench.result.points.some((p) => p.pl != null);
+    const r = fresh && bench.result ? bench.result : demoResult(m, coin.id, unit, curTune, perfMode ?? 'balanced');
     if (r !== bench.result) bench.save(r);
     if (d === 'bench') {
       bench.save(null);
-      bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, seed: r.points.slice(0, 2), demoSkip: 2 });
+      bench.start(cfg, coin.id, unit, { perfMode, powerLimit: m.gpu.power_limit_w, seed: r.points.slice(0, 2), demoSkip: 2 });
     } else if (d === 'driver') {
-      localStorage.removeItem(DRIVER_KEY);
-      driverDismissed = null;
-      bench.save({ ...r, driver: '576.88', at: Date.now() - 23 * 86400e3 });
+      localStorage.removeItem(REBENCH_KEY);
+      rebenchDismissed = null;
+      bench.save({ ...r, driver: '576.88', at: Date.now() - 34 * 86400e3 });
     } else if (d === 'watch') {
       const e: Econ = { usdPerHash: null, rate: cfg.electricity_usd_per_kwh, reduceC: cfg.thermal.gpu_reduce_c };
       const to = recommend(r, prefs.goal === 'profit' ? 'balanced' : prefs.goal, e);
-      const from = pointAt(r, curInt);
-      if (to && from && to.intensity !== from.intensity) {
+      const from = pointAt(r, curTune);
+      if (to && from && !sameTune(to, from)) {
         watch.seed(demoWatch(r, coin.id, unit, prefs.goal === 'profit' ? 'balanced' : prefs.goal, from, to));
-        setIntensity(coin.id, to.intensity).then((c) => (cfg = c)).catch(() => {});
+        applyTune(coin.id, tuneOf(to)).catch(() => {});
       }
     }
   });
@@ -116,9 +122,9 @@
   // ----- results
   const result = $derived(bench.result && coin && bench.result.coin === coin.id ? bench.result : null);
 
-  // ----- driver updates → suggest a re-tune (MinerStatus.gpu.driver_version is a backend gap)
-  const DRIVER_KEY = 'ao.miner.driver.dismissed';
-  let driverDismissed = $state(typeof localStorage !== 'undefined' ? localStorage.getItem(DRIVER_KEY) : null);
+  // ----- stale results → suggest a re-run (MinerStatus.gpu.driver_version is a backend gap)
+  const REBENCH_KEY = 'ao.miner.rebench.dismissed';
+  let rebenchDismissed = $state(typeof localStorage !== 'undefined' ? localStorage.getItem(REBENCH_KEY) : null);
   const driverNow = $derived(driverOf(m));
   $effect(() => {
     // results from before we tracked drivers: assume they ran on today's driver
@@ -126,21 +132,43 @@
     const d = driverNow;
     if (r && r.driver === undefined && d) untrack(() => bench.save({ ...r, driver: d }));
   });
-  const driverChanged = $derived(!!result?.driver && !!driverNow && result.driver !== driverNow && driverDismissed !== driverNow);
-  function dismissDriver() {
+  const driverChanged = $derived(!!result?.driver && !!driverNow && result.driver !== driverNow);
+  const ageDays = $derived(result ? daysSince(result.at) : 0);
+  const tooOld = $derived(ageDays > 30);
+  const modeChanged = $derived(!!result?.perfMode && !!perfMode && result.perfMode !== perfMode);
+  const modeName = (x: string | null | undefined) => (x ? `${x[0].toUpperCase()}${x.slice(1)} mode` : null);
+  /** why the result may no longer hold (shown in the Benchmark card; the prompt card is dismissible) */
+  const staleFlags = $derived.by(() => {
+    if (!result) return [];
+    const out: { key: string; title: string; sub: string }[] = [];
+    if (driverChanged) out.push({ key: 'driver', title: 'Driver changed since benchmark', sub: `${result.driver} → ${driverNow}` });
+    if (modeChanged) out.push({ key: 'mode', title: 'Performance mode changed', sub: `${modeName(result.perfMode)} → ${modeName(perfMode)}` });
+    if (tooOld) out.push({ key: 'age', title: `Measured ${ageDays} days ago`, sub: 'Seasons and dust move the sweet spot' });
+    return out;
+  });
+  const staleKey = $derived(staleFlags.length && result ? `${result.at}|${driverNow ?? ''}|${perfMode ?? ''}` : null);
+  const showRebench = $derived(!!staleKey && rebenchDismissed !== staleKey);
+  function dismissRebench() {
     haptic('light');
-    driverDismissed = driverNow;
-    if (driverNow) localStorage.setItem(DRIVER_KEY, driverNow);
+    rebenchDismissed = staleKey;
+    if (staleKey) localStorage.setItem(REBENCH_KEY, staleKey);
   }
-
-  /** "24h ago" — compact, so the caption never wraps mid-phrase */
-  function agoShort(ms: number) {
-    const s = Math.max(0, (Date.now() - ms) / 1000);
-    if (s < 60) return 'just now';
-    if (s < 3600) return `${Math.round(s / 60)}m ago`;
-    if (s < 48 * 3600) return `${Math.round(s / 3600)}h ago`;
-    return `${Math.round(s / 86400)}d ago`;
+  function setAuto(v: boolean) {
+    haptic('select');
+    autoBench.on = v;
+    // applies to the next driver update; "Re-run Now" covers the current one
+    if (v && driverNow && !driverChanged) autoBench.markDone(driverNow);
   }
+  // Auto re-benchmark: once per new driver version, when the miner is running and nothing else is going on
+  $effect(() => {
+    if (!autoBench.on || !driverChanged || !driverNow || !mining || bench.running || w || !cfg) return;
+    if (autoBench.doneFor === driverNow) return;
+    untrack(() => {
+      autoBench.markDone(driverNow);
+      toast.show(`GPU driver ${driverNow} detected — re-benchmarking`, { icon: 'gauge' });
+      runBench();
+    });
+  });
   const econ = $derived<Econ>({
     usdPerHash: coin?.hashrate && coin.est_daily_usd != null ? coin.est_daily_usd / coin.hashrate : null,
     rate: cfg?.electricity_usd_per_kwh ?? m?.earnings.electricity_usd_per_kwh ?? 0.15,
@@ -149,7 +177,7 @@
   const recs = $derived(
     result ? (Object.fromEntries(GOALS.map((g) => [g.value, recommend(result, g.value, econ)])) as Record<Goal, BenchPoint | null>) : null,
   );
-  const nowPt = $derived(result ? pointAt(result, curInt) : null);
+  const nowPt = $derived(result ? pointAt(result, curTune) : null);
   const target = $derived(recs?.[prefs.goal] ?? null);
   const chartGoals = $derived(recs ? GOALS.filter((g) => recs[g.value]).map((g) => ({ goal: g.value, label: g.short, p: recs[g.value]! })) : []);
   const netNow = $derived(nowPt && econ.usdPerHash ? netOf(nowPt, econ) : null);
@@ -181,30 +209,43 @@
     };
   });
 
-  const loadText = (p: BenchPoint) => `${roundLoad(loadPct(result!, p))}%`;
-  const intText = (i: number) => (i ? `intensity ${i}` : 'default intensity');
+  const unchangedTarget = $derived(!target || sameTune(target, curTune));
+  type Change = { icon: IconName; label: string; from: string; to: string; changed: boolean; sub?: string };
   const changes = $derived.by(() => {
-    if (!result || !nowPt || !target || target.intensity === curInt) return [];
-    const out: { icon: IconName; label: string; from: string; to: string; sub?: string }[] = [
-      { icon: 'gpu', label: 'GPU load', from: loadText(nowPt), to: `~${loadText(target)}`, sub: `BzMiner ${intText(curInt)} → ${target.intensity || 'default'}` },
+    if (!result || !nowPt || !target || unchangedTarget) return [];
+    const a = curTune;
+    const b = target;
+    const pl = (t: Tune) => (t.pl ? `${t.pl} W` : `Default (${m?.gpu.power_limit_w ?? GPU_PL.max} W)`);
+    const core = (t: Tune) => (t.core ? `${t.core} MHz` : 'Unlocked');
+    const mem = (t: Tune) => (t.mem ? `${t.mem > 0 ? '+' : '−'}${Math.abs(t.mem)} MHz` : '+0 MHz');
+    const int = (t: Tune) => (t.intensity ? String(t.intensity) : 'Default');
+    const out: Change[] = [
+      { icon: 'bolt', label: 'GPU Power Limit', from: pl(a), to: pl(b), changed: a.pl !== b.pl, sub: 'The big lever for hashrate per watt' },
+      { icon: 'gauge', label: 'Core Clock Lock', from: core(a), to: core(b), changed: a.core !== b.core, sub: 'Stops boost spikes that only add heat' },
+      { icon: 'memory', label: 'Memory Offset', from: mem(a), to: mem(b), changed: a.mem !== b.mem, sub: 'A little hashrate for a few watts' },
+      { icon: 'sliders', label: 'BzMiner Intensity', from: int(a), to: int(b), changed: a.intensity !== b.intensity, sub: b.intensity !== a.intensity ? 'Restarts the miner' : undefined },
     ];
-    if (nowPt.fan != null && target.fan != null && Math.abs(target.fan - nowPt.fan) >= 3) out.push({ icon: 'fan', label: 'Fans', from: `${nowPt.fan}%`, to: `~${target.fan}%`, sub: 'Follows the GPU’s own fan curve' });
+    if (nowPt.fan != null && target.fan != null && Math.abs(target.fan - nowPt.fan) >= 3) out.push({ icon: 'fan', label: 'Fans', from: `${nowPt.fan}%`, to: `~${target.fan}%`, changed: true, sub: 'Follows the GPU’s own fan curve' });
     return out;
   });
+  const restarts = $derived(!!target && target.intensity !== curTune.intensity);
 
   // ----- apply / undo / revert
   let applying = $state(false);
   async function apply() {
     if (!coin || !target || !nowPt || !result) return;
     applying = true;
-    const from = curInt;
-    const to = target.intensity;
+    const from = curTune;
+    const to = tuneOf(target);
     const goal = prefs.goal;
+    const projected = { hash: target.hash, temp: target.temp, power: target.power };
+    const before = { hash: nowPt.hash, temp: nowPt.temp, power: nowPt.power };
     try {
-      cfg = await setIntensity(coin.id, to);
+      // c.coins[id].gpu_intensity + c.gpu_oc through the shared store (rolls back + toasts on error)
+      if (!(await applyTune(coin.id, to))) return;
       haptic('success');
-      watch.begin({ coin: coin.id, unit, goal, from, to, projected: { hash: target.hash, temp: target.temp, power: target.power }, before: { hash: nowPt.hash, temp: nowPt.temp, power: nowPt.power } });
-      toast.undo(joinMeta(`${goalLabel(goal)} applied`, `GPU load ~${loadText(target)}`), () => revert(true));
+      watch.begin({ coin: coin.id, unit, goal, from, to, projected, before });
+      toast.undo(joinMeta(`${goalLabel(goal)} applied`, tuneShort(to)), () => revert(true));
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -218,10 +259,10 @@
     if (!s) return;
     reverting = true;
     try {
-      cfg = await setIntensity(s.coin, s.from);
+      if (!(await applyTune(s.coin, s.from))) return;
       watch.finish('reverted');
       haptic(fromToast ? 'success' : 'medium');
-      toast.success('Back to your previous setting');
+      toast.success('Back to your previous settings');
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -232,7 +273,7 @@
   function keep() {
     haptic('success');
     watch.finish('kept');
-    toast.success('Keeping the new setting');
+    toast.success('Keeping the new settings');
   }
   const w = $derived(watch.s && coin && watch.s.coin === coin.id ? watch.s : null);
   const wLeft = $derived(w ? Math.max(0, Math.ceil((w.until - watch.now) / 1000)) : 0);
@@ -257,7 +298,7 @@
     return bench.onFinish((r, phase) => {
       if (phase === 'done') {
         haptic('success');
-        toast.success('Benchmark finished', { detail: r ? `${r.points.length} settings measured — your previous setting is back` : 'Your previous setting is back' });
+        toast.success('Benchmark finished', { detail: r ? `${r.points.length} configurations measured — your previous settings are back` : 'Your previous settings are back' });
       } else if (phase === 'error') haptic('error');
       load();
     });
@@ -265,7 +306,7 @@
   async function runBench() {
     if (!cfg || !coin || !m) return;
     haptic('medium');
-    await bench.start(cfg, coin.id, unit, { perfMode: null, powerLimit: m.gpu.power_limit_w, goal: prefs.goal });
+    await bench.start(cfg, coin.id, unit, { perfMode, powerLimit: m.gpu.power_limit_w, goal: prefs.goal });
   }
   function stopBench() {
     haptic('warning');
@@ -284,15 +325,16 @@
     return () => clearInterval(t);
   });
   const stageFrac = $derived(bench.stageEnd > bench.stageStart ? Math.min(1, Math.max(0, (clock - bench.stageStart) / (bench.stageEnd - bench.stageStart))) : 0);
-  const STAGE_TEXT = { applying: 'Restarting the miner with the new setting…', settling: 'Letting clocks and temperature settle…', measuring: 'Measuring', restoring: 'Restoring your setting…' } as const;
+  const STAGE_TEXT = { applying: 'Applying the next configuration…', settling: 'Letting clocks and temperature settle…', measuring: 'Measuring', restoring: 'Restoring your settings…' } as const;
   const etaS = $derived.by(() => {
     if (!bench.running) return 0;
     const per = bench.estimate(1);
     const left = (bench.steps.length - bench.idx) * per - Math.min(per, clock - bench.stageStart);
     return Math.max(0, Math.round(left / 1000));
   });
-  const totalMin = $derived(Math.max(1, Math.round(bench.estimate(sweepFor(curInt).length) / 60000)));
-  const totalLabel = $derived(isQuick() ? `≈ ${Math.round(bench.estimate(sweepFor(curInt).length) / 1000)} s (demo)` : `≈ ${totalMin} min`);
+  const sweepLen = $derived(sweepFor(curTune).length);
+  const totalMin = $derived(Math.max(1, Math.round(bench.estimate(sweepLen) / 60000)));
+  const totalLabel = $derived(isQuick() ? `≈ ${Math.round(bench.estimate(sweepLen) / 1000)} s (demo)` : `≈ ${totalMin} min`);
 
   // ----- AI: check against the last 7 days (or plan from history alone)
   let hist = $state<HistoryDigest | null>(null);
@@ -311,7 +353,7 @@
   let aiActions = $state<ProposedAction[]>([]);
   let aiFor = $state<Goal | null>(null);
   let ctl: AbortController | null = null;
-  const reading = (p: BenchPoint) => ({ intensity: p.intensity, load_pct: result ? roundLoad(loadPct(result, p)) : null, hashrate: `${hashNum(p.hash, unit)} ${unit}`, gpu_temp_c: Math.round(p.temp), power_w: p.power, fan_pct: p.fan, net_daily_usd: econ.usdPerHash ? +netOf(p, econ).toFixed(2) : null });
+  const reading = (p: BenchPoint) => ({ settings: tuneShort(p), ...tuneWire(p), load_pct: result ? roundLoad(loadPct(result, p)) : null, hashrate: `${hashNum(p.hash, unit)} ${unit}`, gpu_temp_c: Math.round(p.temp), power_w: p.power, fan_pct: p.fan, net_daily_usd: econ.usdPerHash ? +netOf(p, econ).toFixed(2) : null });
   async function askAi() {
     if (!m || !coin) return;
     ctl?.abort();
@@ -338,9 +380,9 @@
             gpu: m.gpu.name,
             thermal: { reduce_c: econ.reduceC, stop_c: cfg?.thermal.gpu_stop_c },
             electricity_usd_per_kwh: econ.rate,
-            current: nowPt ? reading(nowPt) : { intensity: curInt },
+            current: nowPt ? reading(nowPt) : tuneWire(curTune),
             recommended: target ? reading(target) : null,
-            benchmark: result ? { measured: agoShort(result.at), points: result.points.map(reading) } : null,
+            benchmark: result ? { measured: relDay(result.at), perf_mode: result.perfMode, driver: result.driver, stale: staleFlags.map((f) => f.title), points: result.points.map(reading) } : null,
             history: hist,
           },
         },
@@ -361,7 +403,7 @@
   const histLine = $derived.by(() => {
     if (!hist) return [];
     const out: { icon: IconName; text: string; tone?: 'warn' }[] = [];
-    if (hist.peak_gpu_temp_c != null) out.push({ icon: 'thermometer', text: joinMeta(`Peaked ${hist.peak_gpu_temp_c}°`, hist.peak_at), tone: hist.peak_gpu_temp_c >= econ.reduceC - 2 ? 'warn' : undefined });
+    if (hist.peak_gpu_temp_c != null) out.push({ icon: 'thermometer', text: joinMeta(`Peak ${hist.peak_gpu_temp_c}°C`, hist.peak_at), tone: hist.peak_gpu_temp_c >= econ.reduceC - 2 ? 'warn' : undefined });
     if (hist.thermal_dips) out.push({ icon: 'trending-down', text: `${hist.thermal_dips} thermal dip${hist.thermal_dips > 1 ? 's' : ''}`, tone: 'warn' });
     if (hist.hottest_hours) out.push({ icon: 'clock', text: `Hottest ${hist.hottest_hours}` });
     if (hist.mining_hours) out.push({ icon: 'pickaxe', text: `${Math.round(hist.mining_hours)} h mined` });
@@ -425,7 +467,7 @@
           {/if}
           <div class="wbtns">
             <Button variant="gray" icon="restart" loading={reverting} onclick={() => revert()}>Revert</Button>
-            <Button variant={watch.done ? 'filled' : 'tinted'} icon="check" onclick={keep}>{watch.done ? 'Keep' : 'Keep It'}</Button>
+            <Button variant={watch.done ? 'filled' : 'tinted'} icon="check" onclick={keep}>Keep</Button>
           </div>
         </Card>
       {/if}
@@ -434,7 +476,7 @@
       {#if bench.running}
         <Card title="Benchmarking" icon="gauge" tint="accent" meta={`${mmss(etaS)} left`}>
           <div class="steps" aria-label="Step {bench.idx + 1} of {bench.steps.length}">
-            {#each bench.steps as s, i (s)}
+            {#each bench.steps as s, i (i)}
               <span class="seg" class:done={i < bench.points.length}>
                 <span style="transform:scaleX({i < bench.points.length ? 1 : i === bench.idx ? (bench.stage === 'measuring' ? stageFrac : bench.stage === 'settling' ? stageFrac * 0.3 : 0.04) : 0})"></span>
               </span>
@@ -443,7 +485,7 @@
           <div class="stage">
             <b>Step {Math.min(bench.idx + 1, bench.steps.length)} of {bench.steps.length}</b>
             <span>{bench.stage === 'measuring' ? joinMeta(STAGE_TEXT.measuring, `${Math.max(0, Math.ceil((bench.stageEnd - clock) / 1000))} s`) : STAGE_TEXT[bench.stage]}</span>
-            <small>BzMiner {intText(bench.steps[bench.idx] ?? 0)}</small>
+            <small>{tuneShort(bench.steps[bench.idx] ?? STOCK)}</small>
           </div>
           <div class="live num">
             <div><span class="k">Hashrate</span><b><NumberRoll value={benchLive?.hash ?? null} format={(n) => hashNum(n, unit)} /><small>{unit}</small></b></div>
@@ -452,21 +494,24 @@
           </div>
           <FrontierChart points={bench.points} {unit} live={benchLive} reduceC={econ.reduceC} height={150} />
           {#if bench.agent}
-            <p class="fine agentnote"><Icon name="lock" size={13} stroke={2.2} /> Runs on your PC — lock your phone or leave this page; you'll be notified when it's done. Mining continues and {intText(curInt)} comes back at the end.</p>
+            <p class="fine agentnote"><Icon name="lock" size={13} stroke={2.2} /> Runs on your PC — lock your phone or leave this page; you'll be notified when it's done. Mining continues and your current settings come back at the end.</p>
           {:else}
-            <p class="fine">This PC's agent can't run the benchmark on its own yet, so this page drives it — leaving pauses it. Mining continues and {intText(curInt)} comes back at the end.</p>
+            <p class="fine">This PC's agent can't run the benchmark on its own yet, so this page drives it — leaving pauses it. Mining continues and your current settings come back at the end.</p>
           {/if}
           <div class="apply"><Button variant="gray" icon="stop" full onclick={stopBench}>Stop Benchmark</Button></div>
         </Card>
 
         <!-- ============================================================ results -->
       {:else if result && target && nowPt && deltas}
-        {#if driverChanged}
-          <Card title="Driver Updated" icon="refresh" tint="warn" meta={driverNow ?? undefined}>
-            <p class="lead">Your GPU driver changed from {result.driver} to {driverNow} since this benchmark. New drivers can move the sweet spot — re-tune to keep the picks accurate.</p>
+        {#if showRebench}
+          <Card title="Re-Benchmark Recommended" icon="refresh" tint="warn" meta={driverChanged ? (driverNow ?? undefined) : undefined}>
+            <p class="lead">
+              {#if driverChanged}Your GPU driver changed from {result.driver} to {driverNow} since this benchmark — new drivers can move the sweet spot.{:else if modeChanged}This benchmark ran in {modeName(result.perfMode)}; the laptop is in {modeName(perfMode)} now, which changes clocks and heat.{:else}This benchmark is {ageDays} days old. Room temperature and dust shift the curve over time.{/if}
+              A fresh run keeps the picks accurate.
+            </p>
             <div class="dbtns">
-              <Button variant="gray" onclick={dismissDriver}>Not Now</Button>
-              <Button variant="filled" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Re-Tune</Button>
+              <Button variant="gray" onclick={dismissRebench}>Not Now</Button>
+              <Button variant="filled" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Re-run Now</Button>
             </div>
           </Card>
         {/if}
@@ -500,7 +545,7 @@
             <span class="kk"><span class="key good"></span>better</span>
             <span class="kk"><span class="key tradeoff"></span>the trade-off you chose</span>
             <span class="kk"><span class="key cost"></span>a cost</span>
-            <span class="when">Measured {agoShort(result.at)}{result.quick ? ' (demo)' : ''}</span>
+            <span class="when">Measured {relDay(result.at)}{result.quick ? ' (demo)' : ''}</span>
           </div>
         </Card>
 
@@ -508,19 +553,23 @@
           {#if changes.length}
             <ul class="changes">
               {#each changes as c (c.label)}
-                <li>
+                <li class:same={!c.changed}>
                   <span class="ci"><Icon name={c.icon} size={16} /></span>
-                  <span class="cl">{c.label}{#if c.sub}<small>{c.sub}</small>{/if}</span>
-                  <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
+                  <span class="cl">{c.label}{#if c.sub && c.changed}<small>{c.sub}</small>{/if}</span>
+                  {#if c.changed}
+                    <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
+                  {:else}
+                    <span class="cv num" aria-label="{c.from}, unchanged">{c.from}</span>
+                  {/if}
                 </li>
               {/each}
             </ul>
             <div class="apply">
               <Button variant="filled" icon="check" full loading={applying} disabled={!!w} onclick={apply}>Apply {goalLabel(prefs.goal)}</Button>
             </div>
-            <p class="fine center">{w ? 'Finish watching the last change first.' : 'Takes a few seconds while the miner restarts. You can undo or revert.'}</p>
+            <p class="fine center">{w ? 'Finish watching the last change first.' : restarts ? 'Takes a few seconds while the miner restarts. You can undo or revert.' : 'Applies live — no miner restart. You can undo or revert.'}</p>
           {:else}
-            <div class="done"><Icon name="check-circle" size={18} /> You're already at the {goalLabel(prefs.goal)} point (GPU load {loadText(target)}).</div>
+            <div class="done"><Icon name="check-circle" size={18} /> You're already at the {goalLabel(prefs.goal)} point ({tuneShort(curTune)}).</div>
           {/if}
         </Card>
       {:else}
@@ -528,14 +577,14 @@
         <Card title="Find Your Sweet Spot" icon="gauge" tint="accent" meta={totalLabel}>
           <p class="lead">Every GPU has a point where extra hashrate stops being worth the heat. A short benchmark finds yours.</p>
           <ul class="how">
-            <li><span class="ci"><Icon name="sliders" size={16} /></span><span>Steps the miner through {sweepFor(curInt).length} GPU load levels</span></li>
+            <li><span class="ci"><Icon name="sliders" size={16} /></span><span>Steps through {sweepLen} configurations — power limit, clock lock, memory offset and intensity</span></li>
             <li><span class="ci"><Icon name="thermometer" size={16} /></span><span>Measures hashrate, temperature and power for about a minute each</span></li>
             <li><span class="ci"><Icon name="chart" size={16} /></span><span>Plots the curve and picks a point for each goal</span></li>
           </ul>
           {#if bench.phase === 'error' || bench.phase === 'cancelled'}
             <p class="berr" class:bad={bench.phase === 'error'}>
               <Icon name={bench.phase === 'error' ? 'error' : 'info'} size={15} />
-              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous setting is back.
+              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous settings are back.
             </p>
           {/if}
           <div class="apply">
@@ -575,18 +624,29 @@
 
       <!-- ============================================================ benchmark (re-run) -->
       {#if result && !bench.running}
-        <Card title="Benchmark" icon="gauge" tint="neutral" meta={`${result.points.length} settings`}>
+        <Card title="Benchmark" icon="gauge" tint="neutral" meta={`${result.points.length} configurations`}>
           <div class="brow">
             <div class="bmeta">
-              <b>Measured {agoShort(result.at)}</b>
-              <span>{joinMeta(`${new Date(result.at).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} at ${timeOfDay(result.at)}`, result.perfMode && `${result.perfMode[0].toUpperCase()}${result.perfMode.slice(1)} mode`, result.driver && `Driver ${result.driver}`)}</span>
+              <b>Measured {relDay(result.at)}{result.quick ? ' (demo)' : ''}</b>
+              <span>{joinMeta(modeName(result.perfMode), result.driver && `Driver ${result.driver}`) || 'Mode and driver not recorded'}</span>
             </div>
-            <Button size="sm" variant="tinted" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Run Again</Button>
+            <Button size="sm" variant="tinted" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Re-run Now</Button>
+          </div>
+          {#if staleFlags.length}
+            <ul class="flags">
+              {#each staleFlags as f (f.key)}
+                <li><Icon name="warning" size={15} stroke={2.2} /><span><b>{f.title}</b><small>{f.sub}</small></span></li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="arow">
+            <span class="al"><b>Auto Re-Benchmark</b><small>Runs once after each GPU driver update</small></span>
+            <Switch checked={autoBench.on} label="Auto re-benchmark after driver updates" onchange={setAuto} />
           </div>
           {#if bench.phase === 'error' || bench.phase === 'cancelled'}
             <p class="berr" class:bad={bench.phase === 'error'}>
               <Icon name={bench.phase === 'error' ? 'error' : 'info'} size={15} />
-              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous setting is back.
+              {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous settings are back.
             </p>
           {/if}
         </Card>
@@ -777,6 +837,77 @@
   .cv b {
     color: var(--label);
     font-weight: var(--w-semibold);
+  }
+  .changes li.same .ci {
+    background: var(--fill-3);
+    color: var(--label-3);
+  }
+  .changes li.same .cl {
+    color: var(--label-2);
+  }
+  .flags {
+    list-style: none;
+    margin: var(--sp-3) 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+  .flags li {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .flags li :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+  .flags span {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .flags b {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .flags small {
+    margin: 0;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-regular);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .arow {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 44px;
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+  }
+  .al {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .al b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-regular);
+    color: var(--label);
+  }
+  .al small {
+    margin: 0;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-regular);
   }
   .done {
     display: flex;

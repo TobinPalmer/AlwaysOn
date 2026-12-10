@@ -19,12 +19,12 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
-  import { duration } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { duration, money } from '$lib/core/format';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import type { MinerHistory, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
   import NumStep from './NumStep.svelte';
@@ -33,10 +33,10 @@
   import TouSheet from './TouSheet.svelte';
   import AppPicker from './AppPicker.svelte';
   import AppTile from './AppTile.svelte';
-  import { minerCfg, type MinerConfigX } from './configStore.svelte';
+  import { minerCfg, setPowerLimit, GPU_PL, type MinerConfigX } from './configStore.svelte.js';
   import { suggestWindow, allowedMask } from './ruleSuggest';
   import { DAYS, daysText, hmText, coinColor, holdIcon, holdText, minToHm, joinMeta } from './shared';
-  import { loadInstalled, appOf, appName, appIcon } from './apps.svelte';
+  import { loadInstalled, appOf, appName, appIcon } from './apps.svelte.js';
   import { walletError, walletHint, poolError } from './wallet';
   import WalletScan from './WalletScan.svelte';
 
@@ -324,6 +324,21 @@
   const deg = (v: number) => `${v}°`;
   let thermalHelp = $state(false);
   const secs = (v: number) => (v >= 120 ? duration(v, 2) : `${v}s`);
+
+  // ----- GPU power limit (gpu_oc is a proposed agent field — rows hide when the agent omits it)
+  const ocOn = $derived(cfg?.gpu_oc !== undefined);
+  const plW = $derived(cfg?.gpu_oc?.power_limit_w ?? GPU_PL.max);
+  const clocksSet = $derived(cfg?.gpu_oc?.core_lock_mhz != null || cfg?.gpu_oc?.mem_offset_mhz != null);
+  /** Live draw + power cost under the cap: the agent's estimate, projected down to the new cap
+   *  while the status topic catches up (the cap only clips — it never raises draw). */
+  const powerEst = $derived.by(() => {
+    const s = st.value;
+    const w = s?.gpu.power_w;
+    if (!s || w == null || w < 20) return null;
+    const draw = Math.min(plW, w);
+    const E = s.earnings;
+    return { w: Math.round(draw), day: Math.max(0, E.electricity_daily_usd + ((draw - w) * 24 * E.electricity_usd_per_kwh) / 1000) };
+  });
 </script>
 
 <Page title="Miner Settings" large={false}>
@@ -451,7 +466,7 @@
         </ListGroup>
 
         <section id="sec-apps">
-          <ListGroup header="Pause for These Apps" footer="Mining stops while any of these run — games, video editors, anything that needs the GPU. Long-press to remove.">
+          <ListGroup header="Pause for These Apps" footer="Mining stops while any of these run — games, video editors, anything that needs the GPU.">
             {#each cfg.rules.pause_processes as p (p)}
               <ContextMenu items={[{ label: 'Remove', icon: 'trash', destructive: true, run: () => removeApp(p) }]}>
                 <ListRow title={appName(p)} subtitle={appSub(p)} chevron={false}>
@@ -490,28 +505,29 @@
                   })}
               />
             </div>
-            <ListRow title="GPU Ease Off" icon="thermometer" iconTint="warn" chevron={false}>
-              {#snippet accessory()}<NumStep label="GPU ease off temperature" value={cfg!.thermal.gpu_reduce_c} min={60} max={cfg!.thermal.gpu_stop_c - 1} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_reduce_c = v), 700)} />{/snippet}
+            <ListRow title="Pause At" icon="pause" iconTint="bad" chevron={false}>
+              {#snippet accessory()}<NumStep label="GPU pause temperature" value={cfg!.thermal.gpu_stop_c} min={cfg!.thermal.gpu_reduce_c + 1} max={95} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_stop_c = v), 700)} />{/snippet}
             </ListRow>
-            <ListRow title="GPU Stop" icon="thermometer" iconTint="bad" chevron={false}>
-              {#snippet accessory()}<NumStep label="GPU stop temperature" value={cfg!.thermal.gpu_stop_c} min={cfg!.thermal.gpu_reduce_c + 1} max={95} format={deg} onchange={(v) => save((c) => (c.thermal.gpu_stop_c = v), 700)} />{/snippet}
-            </ListRow>
-            <ListRow title="CPU Ease Off" icon="cpu" iconTint="warn" chevron={false}>
-              {#snippet accessory()}<NumStep label="CPU ease off temperature" value={cfg!.thermal.cpu_reduce_c} min={60} max={cfg!.thermal.cpu_stop_c - 1} format={deg} onchange={(v) => save((c) => (c.thermal.cpu_reduce_c = v), 700)} />{/snippet}
-            </ListRow>
-            <ListRow title="CPU Stop" icon="cpu" iconTint="bad" chevron={false}>
-              {#snippet accessory()}<NumStep label="CPU stop temperature" value={cfg!.thermal.cpu_stop_c} min={cfg!.thermal.cpu_reduce_c + 1} max={100} format={deg} onchange={(v) => save((c) => (c.thermal.cpu_stop_c = v), 700)} />{/snippet}
-            </ListRow>
-            <ListRow title="Sustained For" icon="clock" iconTint="neutral" chevron={false}>
-              {#snippet accessory()}<NumStep label="Sustain seconds" value={cfg!.thermal.sustain_seconds} min={5} max={120} step={5} format={secs} onchange={(v) => save((c) => (c.thermal.sustain_seconds = v), 700)} />{/snippet}
-            </ListRow>
-            <ListRow title="Cool-Down" icon="fan" iconTint="cool" chevron={false}>
-              {#snippet accessory()}<NumStep label="Cooldown seconds" value={cfg!.thermal.cooldown_seconds} min={15} max={900} step={15} format={secs} onchange={(v) => save((c) => (c.thermal.cooldown_seconds = v), 700)} />{/snippet}
-            </ListRow>
-            <ListRow title="Resume Margin" icon="thermometer" iconTint="good" chevron={false}>
-              {#snippet accessory()}<NumStep label="Resume margin" value={cfg!.thermal.resume_margin_c} min={2} max={20} format={deg} onchange={(v) => save((c) => (c.thermal.resume_margin_c = v), 700)} />{/snippet}
+            <ListRow title="Resume At" icon="play" iconTint="good" chevron={false}>
+              {#snippet accessory()}
+                <NumStep
+                  label="GPU resume temperature"
+                  value={cfg!.thermal.gpu_reduce_c - cfg!.thermal.resume_margin_c}
+                  min={cfg!.thermal.gpu_reduce_c - 20}
+                  max={cfg!.thermal.gpu_reduce_c - 2}
+                  format={deg}
+                  onchange={(v) => save((c) => (c.thermal.resume_margin_c = c.thermal.gpu_reduce_c - v), 700)}
+                />
+              {/snippet}
             </ListRow>
           {/if}
+          <ListRow
+            title="Customize…"
+            subtitle={cfg.thermal.enabled ? joinMeta(`Ease off ${deg(cfg.thermal.gpu_reduce_c)}`, 'CPU', 'timing') : 'Limits, timing, GPU clocks'}
+            icon="sliders"
+            iconTint="neutral"
+            to="miner/config/thermal"
+          />
         </ListGroup>
         <p class="gfoot">
           Eases off when hot, pauses at the stop mark, then resumes once cooler.
@@ -521,7 +537,12 @@
 
       <!-- ============================================================ power -->
       <section id="sec-power">
-        <ListGroup header="Power & Cost" footer="Used for the after-electricity numbers. Extra watts covers the rest of the system kept awake by mining (screen off, fans, chipset).">
+        <ListGroup
+          header="Power & Cost"
+          footer={ocOn
+            ? 'A lower GPU power limit runs cooler and cheaper for a small hashrate loss — applied live, no restart. Extra Watts covers the rest of the PC kept awake by mining (screen off, fans, chipset).'
+            : 'Used for the after-electricity numbers. Extra Watts covers the rest of the PC kept awake by mining (screen off, fans, chipset).'}
+        >
           <ListRow title={tou.length ? 'Standard Rate' : 'Electricity Price'} subtitle={tou.length ? 'Outside time-of-use windows' : undefined} icon="dollar" iconTint="good" chevron={false}>
             {#snippet accessory()}<PriceField value={cfg!.electricity_usd_per_kwh} label="Electricity price" onchange={(v) => save((c) => (c.electricity_usd_per_kwh = v))} />{/snippet}
           </ListRow>
@@ -529,6 +550,12 @@
           <ListRow title="Extra Watts" icon="bolt" iconTint="warn" chevron={false}>
             {#snippet accessory()}<NumStep label="Extra watts" value={cfg!.extra_watts} min={0} max={200} step={5} format={(v) => `${v} W`} onchange={(v) => save((c) => (c.extra_watts = v), 700)} />{/snippet}
           </ListRow>
+          {#if ocOn}
+            <ListRow title="GPU Power Limit" subtitle={powerEst ? `~${powerEst.w} W · ${money(powerEst.day)}/day in power` : `Board default ${GPU_PL.max} W`} icon="gpu" iconTint="accent" chevron={false}>
+              {#snippet accessory()}<NumStep label="GPU power limit" value={plW} min={GPU_PL.min} max={GPU_PL.max} step={GPU_PL.step} format={(v) => (v >= GPU_PL.max ? 'Default' : `${v} W`)} onchange={(v) => setPowerLimit(v, 700)} />{/snippet}
+            </ListRow>
+            <ListRow title="Clocks & Memory" value={clocksSet ? 'Custom' : 'Default'} icon="gauge" iconTint="neutral" to="miner/config/thermal" params={{ section: 'gpu' }} />
+          {/if}
         </ListGroup>
       </section>
 
@@ -561,7 +588,7 @@
 
       <!-- ============================================================ advanced -->
       <ListGroup>
-        <ListRow title="Advanced" subtitle="Crash recovery, start & stop actions, legacy import" icon="sliders" iconTint="neutral" to="miner/advanced" />
+        <ListRow title="Advanced" subtitle="Crash recovery, actions, import" icon="sliders" iconTint="neutral" to="miner/advanced" />
       </ListGroup>
     </div>
   {/if}
@@ -676,7 +703,7 @@
       <ul class="explain">
         <li><span class="xi warn"><Icon name="thermometer" size={17} stroke={2.2} /></span><div><b>Ease Off</b><p>After {secs(cfg.thermal.sustain_seconds)} above the ease-off mark, mining runs in short bursts so the GPU or CPU can cool.</p></div></li>
         <li><span class="xi bad"><Icon name="pause" size={17} stroke={2.2} /></span><div><b>Stop</b><p>At the stop mark mining pauses for at least {secs(cfg.thermal.cooldown_seconds)}.</p></div></li>
-        <li><span class="xi good"><Icon name="play" size={17} stroke={2.2} /></span><div><b>Resume</b><p>It starts again once the temperature is {cfg.thermal.resume_margin_c}° below the mark that paused it.</p></div></li>
+        <li><span class="xi good"><Icon name="play" size={17} stroke={2.2} /></span><div><b>Resume</b><p>It starts again once the temperature is back under {deg(cfg.thermal.gpu_reduce_c - cfg.thermal.resume_margin_c)} on the GPU ({cfg.thermal.resume_margin_c}° below the ease-off mark).</p></div></li>
       </ul>
       <p class="hint">Drag the marks on the bar or use the steppers. The guard watches the GPU hotspot too when the driver reports it.</p>
       <Button variant="filled" size="lg" full onclick={() => (thermalHelp = false)}>Done</Button>

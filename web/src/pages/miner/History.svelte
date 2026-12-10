@@ -28,10 +28,10 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import AIButton from '$lib/ui/AIButton.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { getTimeline } from '$lib/core/timeline';
   import { dayDate, duration, money, num, timeOfDay } from '$lib/core/format';
@@ -43,7 +43,7 @@
   import MinerChart, { whenText } from './MinerChart.svelte';
   import DropSheet, { dropFromInfo } from './DropSheet.svelte';
   import { bucketize, bucketValues, regionsOf, type XRegion } from './chartdata';
-  import { CHART_RANGES, chartRangeOf, historyRangeOf, prefs, type ChartRange } from './prefs.svelte';
+  import { CHART_RANGES, chartRangeOf, historyRangeOf, prefs, type ChartRange } from './prefs.svelte.js';
   import { ANOMALY_LABEL, ANOMALY_TONE, coinColor, detectAnomalies, hashNum, holdText, joinMeta, primaryCoin, totalHash, unitScale, type Anomaly, type AnomalyKind, type Band } from './shared';
 
   let { params }: PageProps = $props();
@@ -371,6 +371,11 @@
       : null,
   );
   const unsupported = $derived(caps.known && !caps.has('miner'));
+  function askAI() {
+    if (!aiData) return;
+    haptic('light');
+    overlays.openExplain({ topic: 'miner.history', title: 'Miner History', data: aiData }, 'Summarize how my miner did over this period');
+  }
   const fmtT = (v: number) => `${Math.round(v)}°C`;
   const fmtW = (v: number) => `${Math.round(v)} W`;
   const fmtUsd = (v: number) => `${v < 0 ? '−' : ''}$${Math.abs(v).toFixed(2)}/day`;
@@ -379,7 +384,9 @@
 
 <Page title="Miner History" onrefresh={() => load(range)}>
   {#snippet actions()}
-    {#if aiData}<AIButton context={{ topic: 'miner.history', title: 'Miner History', data: aiData }} question="Summarize how my miner did over this period" />{/if}
+    {#if aiData && (caps.has('ai') || !caps.known)}
+      <Button round variant="plain" icon="sparkle" label="Summarize with AI" onclick={askAI} />
+    {/if}
   {/snippet}
   {#snippet header()}
     <Segmented options={CHART_RANGES} value={range} onchange={pickRange} label="Range" />
@@ -659,11 +666,9 @@
     min-width: 0;
   }
   .k {
-    font-size: var(--fs-caption1);
+    font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
-    color: var(--label-3);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    color: var(--label-2);
   }
   .v {
     font-size: var(--fs-title2);
@@ -688,7 +693,8 @@
     color: var(--bad);
   }
   .chart {
-    margin-right: calc(-1 * var(--card-pad) + 6px);
+    /* the chart's y labels sit inside the plot, right-aligned to the content inset */
+    margin-top: var(--sp-1);
   }
   .legend {
     display: flex;

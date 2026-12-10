@@ -1,6 +1,8 @@
 <!--
   Monthly goal: a net-earnings target (after electricity) with month-to-date progress, the
-  end-of-month projection at the current net/day, and a mark for where you "should" be today.
+  end-of-month projection at the current net/day within your mining schedule, and a mark for where
+  you "should" be today. When behind, it proposes the smallest schedule extension that closes the gap
+  (cheapest hours first) and applies it in one tap — confirm sheet, then an undo toast.
   One per-page preference, stored on this phone (earningsGoal). Unset → a single "Set" row.
 -->
 <script lang="ts">
@@ -14,18 +16,29 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { money } from '$lib/core/format';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { joinMeta } from '../shared';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import type { MinerScheduleWindow } from '$lib/types/miner';
+  import { hmText, joinMeta } from '../shared';
+  import { minerCfg } from '../configStore.svelte.js';
   import type { DayBar } from './data';
-  import { earningsGoal } from './goal.svelte';
+  import { earningsGoal } from './goal.svelte.js';
+  import { hoursText, planExtension, scheduledDay, type Economics, type Extension } from './plan';
 
   interface Props {
     /** last-30-days bars (null while loading) */
     bars: DayBar[] | null;
-    /** projected net per day (after electricity) */
+    /** projected net per day (after electricity), mining around the clock */
     netDay: number | null;
+    /** gross/day, draw and rates — lets the projection follow the schedule (null while loading) */
+    econ?: Economics | null;
   }
-  let { bars, netDay }: Props = $props();
+  let { bars, netDay: netDay24, econ = null }: Props = $props();
+
+  // the miner only runs inside "When to Mine" windows: project with what the schedule allows
+  const rules = $derived(minerCfg.cfg?.rules);
+  const windows = $derived(rules?.enabled && rules.windows.length ? rules.windows : null);
+  const sched = $derived(econ ? scheduledDay(econ, windows) : null);
+  const netDay = $derived(sched ? sched.net : netDay24);
 
   const goal = $derived(earningsGoal.usd);
 
@@ -66,9 +79,38 @@
   });
   const meta = $derived(
     goal && mtd != null && mtd < goal
-      ? joinMeta(netDay != null ? `${money(netDay)}/day now` : null, need != null ? `needs ${money(need)}/day` : null)
+      ? joinMeta(
+          netDay != null ? `${money(netDay)}/day${sched && sched.hours < 23.9 ? ` over ${hoursText(sched.hours)}` : ' now'}` : null,
+          need != null ? `needs ${money(need)}/day` : null,
+        )
       : undefined,
   );
+
+  // ---- behind pace: the smallest schedule extension that closes the gap
+  const plan = $derived.by((): Extension | null => {
+    if (!econ || !windows || !goal || pace == null || mtd == null || pace >= goal || mtd >= goal) return null;
+    const days = Math.floor(month.remaining);
+    if (days < 1) return null;
+    const p = planExtension(econ, windows as MinerScheduleWindow[], goal - pace, days);
+    return p && p.perDay * days >= 0.5 ? p : null;
+  });
+  const planEnd = $derived(plan ? (pace ?? 0) + plan.perDay * Math.floor(month.remaining) : null);
+  const planWhen = $derived(plan ? (plan.offPeak ? (plan.overnight ? 'overnight, off-peak' : 'at the off-peak rate') : plan.overnight ? 'overnight' : 'a day') : '');
+  const planMoved = $derived(plan ? (plan.after.end !== plan.before.end ? { k: 'until', v: plan.after.end } : { k: 'from', v: plan.after.start }) : null);
+  let confirmOpen = $state(false);
+  function applyPlan() {
+    const p = plan;
+    const cfg = minerCfg.cfg;
+    if (!p || !cfg) return;
+    const prev = $state.snapshot(cfg.rules.windows) as MinerScheduleWindow[];
+    const i = p.index;
+    minerCfg.save((c) => {
+      if (c.rules.windows[i]) c.rules.windows[i] = { ...p.after };
+    });
+    confirmOpen = false;
+    haptic('success');
+    toast.undo(`Mining now runs ${planMoved?.k} ${hmText(planMoved?.v ?? '')}`, () => minerCfg.save((c) => (c.rules.windows = prev)));
+  }
 
   // ---- editor
   let open = $state(false);
@@ -137,9 +179,34 @@
         <p class="st {status.tone}"><Icon name={status.icon} size={15} /><span>{status.text}</span></p>
       {/if}
       {#if meta}<p class="meta num">{meta}</p>{/if}
+      {#if plan && planMoved}
+        <div class="plan">
+          <span class="pi"><Icon name="clock" size={16} stroke={2.2} /></span>
+          <div class="pt">
+            <b>Mine {hoursText(plan.hours)} more {planWhen}</b>
+            <span class="num">{plan.enough ? `to hit ${money(goal)}` : `to reach about ${money(planEnd)}`} · +{money(plan.perDay)}/day</span>
+          </div>
+          <Button size="sm" variant="tinted" onclick={() => (confirmOpen = true)}>Extend</Button>
+        </div>
+      {/if}
     {/if}
   </Card>
 {/if}
+
+<Sheet bind:open={confirmOpen} title="Extend Mining Hours" subtitle="When to Mine" detents={['medium']}>
+  {#snippet leading()}<Button variant="plain" size="sm" onclick={() => (confirmOpen = false)}>Cancel</Button>{/snippet}
+  {#if plan && planMoved}
+    <div class="body">
+      <ListGroup footer="Your other rules (plugged in, paused apps, thermal guard) still apply. Undo from the notice, or edit it in Miner Settings.">
+        <ListRow title="Now" value="{hmText(plan.before.start)} – {hmText(plan.before.end)}" icon="clock" iconTint="neutral" chevron={false} />
+        <ListRow title="After" value="{hmText(plan.after.start)} – {hmText(plan.after.end)}" icon="clock" iconTint="accent" chevron={false} />
+        <ListRow title="Adds" value="{hoursText(plan.hours)} a day · +{money(plan.perDay)}" icon="trending-up" iconTint="good" chevron={false} />
+        <ListRow title="By {month.last}" value={money(planEnd)} icon="star" iconTint="accent" chevron={false} />
+      </ListGroup>
+      <Button variant="filled" size="lg" full onclick={applyPlan}>Mine {planMoved.k === 'until' ? 'Until' : 'From'} {hmText(planMoved.v)}</Button>
+    </div>
+  {/if}
+</Sheet>
 
 <Sheet bind:open title="Monthly Goal" subtitle="Net earnings after electricity" detents={['medium']}>
   {#snippet leading()}<Button variant="plain" size="sm" onclick={() => (open = false)}>Cancel</Button>{/snippet}
@@ -276,6 +343,40 @@
   }
   .neg {
     color: var(--bad);
+  }
+  .plan {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-3);
+    border-top: 0.5px solid var(--separator);
+  }
+  .pi {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .pt b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .pt span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
   .body {
     display: flex;

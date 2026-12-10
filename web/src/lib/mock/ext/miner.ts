@@ -10,6 +10,7 @@ import type { MockAction, MockRaw, MockRoute, Body } from '../ext';
 import { fail, publish, sseText, sse as sseStream, sleep, registerProposal } from '../ext';
 import type { Proposal } from '$lib/types/ai';
 import { S, setMiner } from '../sim';
+import { transport } from '$lib/core/transport';
 import { prices as earningsPrices, legacyPreview, pricesDown } from '../../../pages/miner/earnings/mock';
 import type {
   MinerCoin,
@@ -40,9 +41,18 @@ const GPU_DRIVER = '581.42';
 // ------------------------------------------------------------------------------------------ config
 
 // auto_switch: proposed agent field (profit switching — the agent picks the best-paying enabled coin per device)
-const config: MinerConfig & { auto_switch?: boolean } = {
+// gpu_oc: proposed agent field (backend gap) — GPU tuning applied by the agent on the Windows host
+// (nvidia-smi -pl / --lock-gpu-clocks, NVAPI mem offset) because NVML writes don't work inside WSL.
+// null = driver default. Applies live (no miner restart).
+export interface MinerGpuOc {
+  power_limit_w: number | null;
+  core_lock_mhz: number | null;
+  mem_offset_mhz: number | null;
+}
+const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc } = {
   enabled: true,
   auto_switch: false,
+  gpu_oc: { power_limit_w: null, core_lock_mhz: null, mem_offset_mhz: null },
   bzminer_path: '/opt/bzminer/bzminer',
   api_host: '127.0.0.1',
   auto_start: true,
@@ -112,11 +122,41 @@ const gpuX = () => {
 function gpuFactor(): number {
   const x = gpuX();
   const f = x <= 1 ? 1 - 0.9 * Math.pow(1 - x, 1.8) : 1 + 0.06 * (1 - Math.exp(-(x - 1) * 4));
-  return f * (S.perfMode === 'turbo' ? 1.04 : S.perfMode === 'silent' ? 0.93 : 1);
+  return f * (S.perfMode === 'turbo' ? 1.04 : S.perfMode === 'silent' ? 0.93 : 1) * ocFactors()[1];
 }
 /** gpu_intensity → power factor: convex, so trimming intensity saves more watts than hashrate */
-function gpuPower(): number {
+function gpuPowerRaw(): number {
   return (0.35 + 0.65 * Math.pow(gpuX(), 1.3)) * (S.perfMode === 'turbo' ? 1.12 : S.perfMode === 'silent' ? 0.88 : 1);
+}
+/** Default board power limit (W) of the laptop 5080 and the draw at gpuPower() = 1. */
+export const GPU_TDP_W = 175;
+const GPU_DRAW_W = 118;
+const GPU_MIN_PL_W = 60;
+/** gpu_oc → [power factor, hashrate factor]: a cap below the natural draw clips power; hashrate falls
+ *  sub-linearly (Pearl is core-bound, so ~0.35 exponent). A core-clock lock trims both a little;
+ *  a memory offset adds a sliver of hashrate for a few watts. */
+function ocFactors(): [number, number] {
+  const oc = config.gpu_oc;
+  let p = gpuPowerRaw();
+  let h = 1;
+  if (oc?.core_lock_mhz) {
+    const r = clamp(oc.core_lock_mhz / 2100, 0.5, 1.1);
+    p *= 0.55 + 0.45 * r * r;
+    h *= 0.7 + 0.3 * r;
+  }
+  if (oc?.mem_offset_mhz) {
+    p *= 1 + oc.mem_offset_mhz / 40000;
+    h *= 1 + oc.mem_offset_mhz / 60000;
+  }
+  const cap = oc?.power_limit_w ? clamp(oc.power_limit_w, GPU_MIN_PL_W, GPU_TDP_W) / GPU_DRAW_W : Infinity;
+  if (p > cap) {
+    h *= Math.pow(cap / p, 0.35);
+    p = cap;
+  }
+  return [p, h];
+}
+function gpuPower(): number {
+  return ocFactors()[0];
 }
 const gpuTemp = () => round(S.gpuTemp - (1 - gpuPower()) * 40 + (scenario === 'cooling' ? 18 : 0), 0);
 
@@ -177,11 +217,21 @@ function advance() {
   const t = now();
   for (const [id, r] of Object.entries(RT)) {
     if (r.frozen) continue;
+    // mock_miner=failed: while the crashing overclock is still in the launch flags it dies again
+    // (Log Doctor then offers the next fix); once the overclock is gone it recovers normally
+    if (id === 'prl' && crashed && r.phase === 'starting' && t - r.at >= START_MS - 1500 && config.coins.prl.extra_args.some((x) => x.startsWith('--oc_'))) {
+      Object.assign(r, { phase: 'failed', restarts: 5, frozen: true, startedAt: null, error: 'BzMiner exited with code 1 — CUDA error 700: an illegal memory access was encountered (5 restarts in 10 min)' });
+      setMiner(false);
+      pushLog(id, 'gpu0: CUDA error 700 (cudaErrorIllegalAddress): an illegal memory access was encountered', 'stderr');
+      pushLog(id, 'bzminer exited with code 1', 'stderr');
+      continue;
+    }
     if (r.phase === 'starting' && t - r.at >= START_MS) {
       r.phase = 'mining';
       r.startedAt = t;
       if (id === 'prl') {
-        r.base = S.accepted;
+        // the line below is the first accepted share, so the session count starts at 1
+        r.base = S.accepted - 1;
         r.rejBase = S.rejected;
       }
       pushLog(id, `${META[id].name}: first share accepted — mining`, 'stdout');
@@ -435,7 +485,8 @@ function buildCoin(id: string): MinerCoin {
     pool: m.host,
     pool_url: cc.pool,
     connected,
-    latency_ms: connected ? Math.round((id === 'xmr' ? 58 : 38) + Math.random() * 9) : null,
+    // slow drift (not per-request noise) so every view of the same tick agrees within a ms
+    latency_ms: connected ? Math.round((id === 'xmr' ? 58 : 38) + 4 + Math.sin(t / 90e3 + (id === 'xmr' ? 1 : 0)) * 3) : null,
     worker: cc.worker,
     api_port: cc.api_port,
     power_w: power,
@@ -529,9 +580,10 @@ function status(): MinerStatus {
       name: 'RTX 5080 Laptop',
       temp_c: gT,
       hotspot_c: gT + 11,
-      mem_temp_c: null,
-      power_w: gpuOn ? round(118 * gpuPower() + (Math.random() - 0.5) * 3) : 9,
-      power_limit_w: 175,
+      // GDDR7 junction (NVML memory temp, now reported by the agent): memory-hard algos run it warm
+      mem_temp_c: Math.round(gT + (gpuOn ? 8 : 2)),
+      power_w: gpuOn ? round(Math.min(GPU_DRAW_W * gpuPower() + (Math.random() - 0.5) * 3, config.gpu_oc?.power_limit_w ?? GPU_TDP_W)) : 9,
+      power_limit_w: config.gpu_oc?.power_limit_w ?? GPU_TDP_W,
       fan_pct: Math.round(clamp((gT - 40) * 1.6, 0, 100)),
       usage: gpuOn ? Math.round(S.gpu) : 3,
       core_mhz: gpuOn ? Math.round(1785 * Math.min(1, gpuFactor() + 0.05)) : 420,
@@ -671,12 +723,17 @@ const totalHashOf = (p: MinerHistoryPoint) => Object.values(p.hashrate ?? {}).re
 
 // ------------------------------------------------------------------------------------------ earnings
 
-const PAYMENTS: MinerPayment[] = (() => {
-  const out: MinerPayment[] = [];
+// usd / price_usd: proposed agent fields (backend gap) — the USD value and coin price recorded when the
+// payout was first seen, so payout rows and the tax CSV don't use today's price.
+const PAYMENTS: (MinerPayment & { usd?: number; price_usd?: number })[] = (() => {
+  const out: (MinerPayment & { usd?: number; price_usd?: number })[] = [];
   let ts = Math.floor(LOAD / 1000) - 3600 * 31;
   for (let i = 0; i < 24; i++) {
     const hex = Array.from({ length: 64 }, (_, j) => '0123456789abcdef'[Math.floor(hr(i * 97 + j * 13.3) * 16)]).join('');
-    out.push({ ts, tx: hex, amount: round(50 + hr(i * 5.3) * 2.6, 4), fee: 0.01 });
+    const amount = round(50 + hr(i * 5.3) * 2.6, 4);
+    // price drifts back in time: a gentle downtrend with noise (≈ ±12 %)
+    const price = round(META.prl.price * (1 - i * 0.006 + (hr(i * 3.7) - 0.5) * 0.12), 4);
+    out.push({ ts, tx: hex, amount, fee: 0.01, price_usd: price, usd: round(amount * price, 2) });
     ts -= Math.round(3600 * (110 + hr(i * 2.9) * 40));
   }
   return out;
@@ -752,6 +809,22 @@ function autoPicks(): string[] {
     if (!best[d] || META[id].dailyAt > META[best[d]].dailyAt) best[d] = id;
   }
   return Object.values(best);
+}
+
+/** GET /miner/switches (backend gap): what auto_switch did recently, newest first. `from`/`to` null =
+ *  that device idled (electricity cost more than any coin paid). gain_usd_day = net/day gained. */
+function switches() {
+  const t = now();
+  const h = 3600e3;
+  return {
+    switches: [
+      { ts_ms: t - 3.2 * h, device: 'cpu', from: null, to: 'xmr', gain_usd_day: 0.08, reason: 'Off-peak rate started — Monero pays again' },
+      { ts_ms: t - 9.6 * h, device: 'gpu', from: null, to: 'prl', gain_usd_day: 0.42, reason: 'Off-peak rate started' },
+      { ts_ms: t - 14.1 * h, device: 'gpu', from: 'prl', to: null, gain_usd_day: 0.11, reason: 'Peak rate — Pearl cost more than it earned' },
+      { ts_ms: t - 14.3 * h, device: 'cpu', from: 'xmr', to: null, gain_usd_day: 0.03, reason: 'Peak rate — Monero cost more than it earned' },
+      { ts_ms: t - 51 * h, device: 'gpu', from: 'erg', to: 'prl', gain_usd_day: 0.31, reason: 'Pearl paid 9% more after a difficulty drop' },
+    ],
+  };
 }
 
 // ------------------------------------------------------------------------------------------ log
@@ -834,6 +907,15 @@ function putConfig(b: Body) {
   if (th.gpu_stop_c <= th.gpu_reduce_c) fail(400, 'GPU stop temperature must be above the reduce temperature');
   if (th.cpu_stop_c <= th.cpu_reduce_c) fail(400, 'CPU stop temperature must be above the reduce temperature');
   if (th.gpu_stop_c > 95) fail(400, 'GPU stop temperature can be at most 95°C');
+  // gpu_oc (proposed agent field): each override is null (= driver default) or a finite number in range
+  const oc = (next as { gpu_oc?: Partial<MinerGpuOc> | null }).gpu_oc;
+  if (oc != null) {
+    const bad = (v: unknown, lo: number, hi: number) => v != null && (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi);
+    if (typeof oc !== 'object') fail(400, 'gpu_oc must be an object');
+    if (bad(oc.power_limit_w, 60, 175)) fail(400, 'GPU power limit must be 60–175 W');
+    if (bad(oc.core_lock_mhz, 1000, 2700)) fail(400, 'Core clock lock must be 1000–2700 MHz');
+    if (bad(oc.mem_offset_mhz, -1000, 2000)) fail(400, 'Memory offset must be between −1000 and +2000 MHz');
+  }
   const restarted: string[] = [];
   for (const id of ORDER) {
     const a = config.coins[id];
@@ -1005,11 +1087,20 @@ function crashLog() {
 }
 
 // ------------------------------------------------------------------------------------------ benchmark + pool test (backend gaps)
-// Agent-side gpu_intensity sweep (Optimize page) so it keeps running while the phone is locked:
-//   POST /miner/benchmark {coin, goal?} → {id}   GET /miner/benchmark → job   DELETE → cancel + restore
-// Steps run on the agent's clock (quick timings here); the original intensity is restored at the end.
+// Agent-side sweep (Optimize page) over gpu_intensity AND gpu_oc (power limit / core lock / memory
+// offset) so it keeps running while the phone is locked:
+//   POST /miner/benchmark {coin, goal?, sweep?: [{gpu_intensity, power_limit_w, core_lock_mhz, mem_offset_mhz}]}
+//     → {id}   GET /miner/benchmark → job   DELETE → cancel + restore
+// Steps run on the agent's clock (quick timings here); the original intensity + gpu_oc are restored at the end.
 
-interface BenchJobPoint {
+interface BenchTune {
+  gpu_intensity: number;
+  power_limit_w: number | null;
+  core_lock_mhz: number | null;
+  mem_offset_mhz: number | null;
+}
+interface BenchJobPoint extends BenchTune {
+  /** = gpu_intensity (older clients read this) */
   intensity: number;
   hashrate: number;
   temp_c: number;
@@ -1025,14 +1116,14 @@ interface BenchJob {
   coin: string;
   unit: string;
   goal: string | null;
-  steps: number[];
+  steps: BenchTune[];
   idx: number;
   stage: 'applying' | 'settling' | 'measuring' | 'restoring';
   stage_started_ms: number;
   stage_ends_ms: number;
   started_ms: number;
   finished_ms: number | null;
-  baseline: number;
+  baseline: BenchTune;
   perf_mode: string | null;
   power_limit_w: number | null;
   driver_version: string | null;
@@ -1043,11 +1134,27 @@ const BENCH_T = { applying: 2500, settling: 1500, measuring: 4000 };
 const BENCH_STEP = BENCH_T.applying + BENCH_T.settling + BENCH_T.measuring;
 let benchJob: BenchJob | null = null;
 let benchTimer: ReturnType<typeof setInterval> | undefined;
+const benchOc = (t: BenchTune): MinerGpuOc => ({ power_limit_w: t.power_limit_w, core_lock_mhz: t.core_lock_mhz, mem_offset_mhz: t.mem_offset_mhz });
+const benchSame = (a: BenchTune, b: BenchTune) => a.gpu_intensity === b.gpu_intensity && a.power_limit_w === b.power_limit_w && a.core_lock_mhz === b.core_lock_mhz && a.mem_offset_mhz === b.mem_offset_mhz;
+const benchLabel = (t: BenchTune) =>
+  [t.power_limit_w ? `${t.power_limit_w} W cap` : 'default power', t.core_lock_mhz && `${t.core_lock_mhz} MHz`, t.mem_offset_mhz && `+${t.mem_offset_mhz} mem`, `intensity ${t.gpu_intensity || 'default'}`].filter(Boolean).join(' · ');
+/** put a configuration on the GPU (intensity restarts the miner on a real agent; gpu_oc applies live) */
+function benchSet(coin: string, t: BenchTune) {
+  config.coins[coin].gpu_intensity = t.gpu_intensity;
+  config.gpu_oc = benchOc(t);
+}
+const benchTuneOf = (raw: unknown): BenchTune => {
+  const r = (raw ?? {}) as Partial<BenchTune>;
+  const pl = Number(r.power_limit_w) || null;
+  return { gpu_intensity: clamp(Math.round(Number(r.gpu_intensity) || 0), 0, 32), power_limit_w: pl && pl < GPU_TDP_W ? clamp(pl, GPU_MIN_PL_W, GPU_TDP_W) : null, core_lock_mhz: Number(r.core_lock_mhz) || null, mem_offset_mhz: Number(r.mem_offset_mhz) || null };
+};
 
-function benchSample(coin: string, intensity: number): BenchJobPoint {
+function benchSample(coin: string, t: BenchTune): BenchJobPoint {
+  // measure with the step's intensity + gpu_oc in place (ocFactors() models the cap / lock / offset)
   const cc = config.coins[coin];
   const prev = cc.gpu_intensity;
-  cc.gpu_intensity = intensity;
+  const prevOc = config.gpu_oc;
+  benchSet(coin, t);
   const hs: number[] = [];
   const ps: number[] = [];
   for (let k = 0; k < 6; k++) {
@@ -1056,8 +1163,10 @@ function benchSample(coin: string, intensity: number): BenchJobPoint {
   }
   const temp = gpuTemp();
   cc.gpu_intensity = prev;
+  config.gpu_oc = prevOc;
   return {
-    intensity,
+    ...t,
+    intensity: t.gpu_intensity,
     hashrate: Math.round(hs.reduce((s, v) => s + v, 0) / hs.length),
     temp_c: round(temp + (Math.random() - 0.5), 1),
     power_w: Math.round(ps.reduce((s, v) => s + v, 0) / ps.length),
@@ -1072,9 +1181,9 @@ function benchFinish(state: BenchJob['state'], error: string | null = null) {
   const j = benchJob;
   if (!j) return;
   clearInterval(benchTimer);
-  config.coins[j.coin].gpu_intensity = j.baseline;
+  benchSet(j.coin, j.baseline);
   Object.assign(j, { state, error, finished_ms: now(), stage: 'restoring', stage_started_ms: now(), stage_ends_ms: now() });
-  pushLog(j.coin, state === 'done' ? `benchmark: finished ${j.points.length} steps — intensity restored to ${j.baseline || 'default'}` : `benchmark: ${state} — intensity restored to ${j.baseline || 'default'}`);
+  pushLog(j.coin, state === 'done' ? `benchmark: finished ${j.points.length} steps — restored ${benchLabel(j.baseline)}` : `benchmark: ${state} — restored ${benchLabel(j.baseline)}`);
   publish('miner');
 }
 
@@ -1091,9 +1200,10 @@ function benchTick() {
   const stage: BenchJob['stage'] = into < BENCH_T.applying ? 'applying' : into < BENCH_T.applying + BENCH_T.settling ? 'settling' : 'measuring';
   const t0 = j.started_ms + step * BENCH_STEP + (stage === 'applying' ? 0 : stage === 'settling' ? BENCH_T.applying : BENCH_T.applying + BENCH_T.settling);
   if (j.idx !== step || j.stage !== stage) {
-    if (j.idx !== step || config.coins[j.coin].gpu_intensity !== j.steps[step]) {
-      config.coins[j.coin].gpu_intensity = j.steps[step];
-      pushLog(j.coin, `benchmark: step ${step + 1}/${j.steps.length} — intensity ${j.steps[step] || 'default'}`);
+    const cur: BenchTune = { gpu_intensity: config.coins[j.coin].gpu_intensity, ...(config.gpu_oc ?? { power_limit_w: null, core_lock_mhz: null, mem_offset_mhz: null }) };
+    if (j.idx !== step || !benchSame(cur, j.steps[step])) {
+      benchSet(j.coin, j.steps[step]);
+      pushLog(j.coin, `benchmark: step ${step + 1}/${j.steps.length} — ${benchLabel(j.steps[step])}`);
     }
     Object.assign(j, { idx: step, stage, stage_started_ms: t0, stage_ends_ms: t0 + BENCH_T[stage] });
   }
@@ -1101,13 +1211,15 @@ function benchTick() {
 
 function benchStart(b: Body): { id: string } {
   const coin = String(b.coin ?? 'prl');
-  if (!config.coins[coin] || META[coin]?.device !== 'gpu') fail(400, 'The benchmark tunes GPU intensity — pick a GPU coin');
+  if (!config.coins[coin] || META[coin]?.device !== 'gpu') fail(400, 'The benchmark tunes GPU coins — pick a GPU coin');
   if (benchJob?.state === 'running') fail(409, 'A benchmark is already running');
   if (RT[coin].phase !== 'mining') fail(409, `${META[coin].name} isn't mining — start it first`);
-  const baseline = config.coins[coin].gpu_intensity;
-  const steps = [0, 22, 18, 14, 10];
-  if (!steps.includes(baseline)) steps.push(baseline);
-  steps.sort((a, c) => (a === 0 ? -1 : c === 0 ? 1 : c - a));
+  const baseline = benchTuneOf({ gpu_intensity: config.coins[coin].gpu_intensity, ...config.gpu_oc });
+  // the client sends its sweep; otherwise: stock, memory offset, tightening power caps with a clock lock
+  const steps: BenchTune[] = Array.isArray(b.sweep) && b.sweep.length
+    ? (b.sweep as unknown[]).slice(0, 12).map(benchTuneOf)
+    : [{}, { mem_offset_mhz: 1000 }, { power_limit_w: 105, mem_offset_mhz: 1000 }, { power_limit_w: 95, core_lock_mhz: 1950, mem_offset_mhz: 1000 }, { power_limit_w: 85, core_lock_mhz: 1800, mem_offset_mhz: 1000 }, { power_limit_w: 75, core_lock_mhz: 1650, mem_offset_mhz: 1000 }, { gpu_intensity: 18, power_limit_w: 70, core_lock_mhz: 1500, mem_offset_mhz: 1000 }].map(benchTuneOf);
+  if (!steps.some((s) => benchSame(s, baseline))) steps.push(baseline);
   // demo/screenshot helper: start part-way through
   const skip = clamp(Number(b._demo_skip ?? 0) || 0, 0, steps.length - 1);
   const t = now() - skip * BENCH_STEP - (skip ? BENCH_T.applying + 600 : 0);
@@ -1131,7 +1243,7 @@ function benchStart(b: Body): { id: string } {
     points: [],
     error: null,
   };
-  pushLog(coin, `benchmark: sweeping ${steps.length} intensity steps (agent-side)`);
+  pushLog(coin, `benchmark: sweeping ${steps.length} configurations — power limit, clock lock, memory offset, intensity (agent-side)`);
   benchTick();
   clearInterval(benchTimer);
   benchTimer = setInterval(benchTick, 500);
@@ -1178,6 +1290,8 @@ export const routes: MockRoute[] = [
   ['POST', /^\/miner\/override$/, (b) => override(b)],
   ['GET', /^\/miner\/history$/, (_b, _m, q) => history(q.get('range') ?? '1h')],
   ['GET', /^\/miner\/earnings$/, () => earnings()],
+  // backend gap (Choose Coins sheet): recent auto_switch decisions
+  ['GET', /^\/miner\/switches$/, () => switches()],
   // backend gaps (Earnings page): price history, legacy-import dry run
   ['GET', /^\/miner\/prices$/, (_b, _m, q) => earningsPrices(q.get('range') ?? '24h')],
   ['GET', /^\/miner\/import-legacy\/preview$/, () => legacyPreview(config.legacy.imported)],
@@ -1228,7 +1342,97 @@ function gameIcon(bg: string, art: string): string {
   return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
 }
 
-export const raw: MockRaw[] = [logDoctor];
+// ---- Ask About My Miner (POST /ai/ask topic `miner`): a short state-aware answer that always ends
+// with actionable proposals, like the real agent's `actions`. Other topics fall through.
+let askBypass = false;
+class MinerAskRe extends RegExp {
+  [Symbol.match](s: string): RegExpMatchArray | null {
+    return askBypass ? null : super[Symbol.match](s);
+  }
+}
+function askForward(init: RequestInit): Promise<Response> {
+  askBypass = true; // the mock's raw loop runs synchronously, so the flag only covers this call
+  try {
+    return transport().fetch('/api/v1/ai/ask', init);
+  } finally {
+    askBypass = false;
+  }
+}
+const askProp = (action: string, title: string, args: Body, reason: string, dangerous = false): Proposal =>
+  registerProposal({ proposal_id: '', action, title, args, reason, dangerous, status: 'proposed', source: 'ask', created_ms: Date.now() });
+
+function minerAnswer(q: string): { text: string; actions: Proposal[] } {
+  readScenario();
+  const st = status();
+  const p = st.coins.find((c) => c.id === 'prl') ?? st.coins[0];
+  const cur = config.coins.prl.gpu_intensity || 24;
+  const holdExe = /([\w.-]+\.exe)/i.exec(st.rules.hold_reason ?? '')?.[1] ?? null;
+  const game = holdExe ? (GAMES.find((g) => g[1].toLowerCase() === holdExe.toLowerCase())?.[0] ?? holdExe) : null;
+  if (p?.state === 'failed') {
+    const c = config.coins.prl;
+    const oc = c.extra_args.filter((a, i, all) => a.startsWith('--oc_') || all[i - 1]?.startsWith('--oc_'));
+    return {
+      text: `BzMiner crashed **${p.restarts} times** with a CUDA illegal memory access, so the supervisor stopped retrying. That almost always means the GPU is unstable at its current settings${oc.length ? ' — the memory overclock in the launch flags is the likely culprit' : ''}. Reset it, then restart; lowering intensity adds headroom if it still crashes.`,
+      actions: [
+        ...(oc.length ? [askProp('miner.set_config', 'Reset Overclock', { coin: 'prl', extra_args: c.extra_args.filter((a) => !oc.includes(a)) }, `Removes ${oc.filter((a) => a.startsWith('--')).join(', ')}`)] : []),
+        ...(cur > 16 ? [askProp('miner.set_config', 'Lower Intensity to 16', { coin: 'prl', gpu_intensity: 16 }, 'Less memory pressure; ~4% lower hashrate')] : []),
+        askProp('miner.restart', 'Restart Miner', { coins: ['prl'] }, 'Relaunch BzMiner with the current settings', true),
+      ],
+    };
+  }
+  if (st.rules.hold_reason && !st.rules.allowed) {
+    const name = game ?? 'the game';
+    const until = askProp('miner.override', `Mine Until ${name} Closes`, { until: 'app_exit' }, 'Ignores this rule once; it applies again next time');
+    if (/gam|lower load|less load/i.test(q.split('\n')[0]))
+      return {
+        text: `Yes — at **intensity 12** the miner uses roughly 40% of the GPU, which most games won't notice at 60 fps. You'd earn about half the usual rate while ${name} runs. Lower the load first, then mine until the game closes.`,
+        actions: [askProp('miner.set_config', 'Lower Intensity to 12', { coin: 'prl', gpu_intensity: 12 }, '~40% GPU load; about half the hashrate'), until],
+      };
+    return {
+      text: `It's on hold because your rules pause mining while **${name}** is running, so the game gets the whole GPU. It resumes on its own as soon as ${name} closes — nothing is wrong. You can mine anyway for a while if you'd rather.`,
+      actions: [askProp('miner.override', 'Mine Anyway for 1 Hour', { minutes: 60 }, 'The rule applies again after an hour'), until],
+    };
+  }
+  if (p?.state === 'cooling' || st.thermal.state !== 'normal') {
+    return {
+      text: `The **thermal guard** paused mining because the GPU reached ${st.thermal_gpu.stop_c}°C; it resumes by itself below ${st.thermal_gpu.reduce_c - config.thermal.resume_margin_c}°C, usually within a minute. If it keeps happening, a lower intensity runs several degrees cooler for a small hashrate cost.`,
+      actions: cur > 16 ? [askProp('miner.set_config', 'Lower Intensity to 16', { coin: 'prl', gpu_intensity: 16 }, '~6°C cooler; ~5% less hashrate')] : [askProp('miner.pause', 'Pause Until Cooler', {}, 'Stops the miner until you resume it')],
+    };
+  }
+  if (p?.state === 'mining') {
+    const next = Math.max(12, cur - 4);
+    return {
+      text: `Everything looks **healthy**: ${p.hashrate_text} with ${p.rejected} rejected of ${p.accepted} shares, and the GPU at ${st.gpu.temp_c}°C — under the ${st.thermal_gpu.reduce_c}°C guard. You're netting about **$${st.earnings.net_daily_usd.toFixed(2)}/day** after electricity. Dropping intensity a notch would run a few degrees cooler on hot afternoons.`,
+      actions: next < cur ? [askProp('miner.set_config', `Lower Intensity to ${next}`, { coin: 'prl', gpu_intensity: next }, '~4°C cooler; ~5% less hashrate')] : [askProp('miner.restart', 'Restart Miner', { coins: ['prl'] }, 'Relaunch BzMiner', true)],
+    };
+  }
+  return {
+    text: `The miner is **${p?.state ?? 'stopped'}** and nothing is holding it. At current prices Pearl would earn about **$${st.earnings.daily_usd_estimate.toFixed(2)}/day** before ~$${st.earnings.electricity_daily_usd.toFixed(2)} of electricity — worth running while the PC is idle.`,
+    actions: [askProp('miner.start', 'Start Mining', {}, 'Starts your saved coins')],
+  };
+}
+
+const minerAsk: MockRaw = [
+  'POST',
+  new MinerAskRe('^/ai/ask$'),
+  (b, init) => {
+    if (String(b.topic ?? '') !== 'miner') return askForward(init);
+    const { text, actions } = minerAnswer(String(b.question ?? b.prompt ?? ''));
+    return sseStream(async function* (sig) {
+      yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3-flash', feature: 'ask', topic: 'miner' }];
+      await sleep(480, sig);
+      const words = text.match(/\S+\s*/g) ?? [text];
+      for (let i = 0; i < words.length; i += 2) {
+        yield ['delta', { text: words.slice(i, i + 2).join('') }];
+        await sleep(24 + Math.random() * 32, sig);
+      }
+      yield ['actions', actions];
+      yield ['done', { request_id: 'r' + Date.now(), text, model: 'gemini-3-flash', latency_ms: 1700, warm: true, actions }];
+    }, init.signal);
+  },
+];
+
+export const raw: MockRaw[] = [logDoctor, minerAsk];
 
 export const topics = { miner: status };
 
@@ -1238,6 +1442,8 @@ export const actions: MockAction[] = [
   { id: 'miner.restart', title: 'Restart miner', args: { coins: 'string[]?' }, dangerous: true, run: (a) => restart(Array.isArray(a.coins) && a.coins.length ? (a.coins as string[]) : null) },
   { id: 'miner.set_config', title: 'Change coin settings', args: { coin: 'string', gpu_intensity: 'number?', extra_args: 'string[]?' }, dangerous: false, run: (a) => setCoinConfig(a) },
   { id: 'miner.set_coins', title: 'Choose coins to mine', args: { coins: 'string[]' }, dangerous: true, run: (a) => setCoins(Array.isArray(a.coins) ? (a.coins as string[]) : []) },
+  // backend gap: the real API has no rule override yet (POST /miner/override {minutes?|until?:'app_exit'})
+  { id: 'miner.override', title: 'Mine anyway', args: { minutes: 'number?', until: 'string?' }, dangerous: false, run: (a) => override(a) },
 ];
 
 export const ask: Record<string, (b: Body) => string> = {

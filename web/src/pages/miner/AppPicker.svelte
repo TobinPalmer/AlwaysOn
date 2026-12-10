@@ -12,11 +12,11 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import { api, authedUrl } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import type { WindowsState } from '$lib/types/desktop';
   import type { ProcGroup } from '$lib/types/system';
   import AppTile from './AppTile.svelte';
-  import { loadInstalled, installed, prettyExe } from './apps.svelte';
+  import { loadInstalled, installed, prettyExe } from './apps.svelte.js';
   import { joinMeta } from './shared';
 
   interface Props {

@@ -34,17 +34,17 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import { topic, on } from '$lib/core/live.svelte';
+  import { topic, on } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { runProposed, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { duration, money, num, timeOfDay } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
-  import type { MinerConfig, MinerConfigSaved, MinerHistory, MinerHistoryPoint, MinerLogLine, MinerStatus } from '$lib/types/miner';
+  import type { MinerHistory, MinerHistoryPoint, MinerLogLine, MinerStatus } from '$lib/types/miner';
   import StateOrb from './miner/StateOrb.svelte';
   import Stepper from './miner/Stepper.svelte';
   import HashChart from './miner/HashChart.svelte';
@@ -55,12 +55,12 @@
   import DropSheet, { dropFromInfo, dropCause, type Cause } from './miner/DropSheet.svelte';
   import ExplainMiner from './miner/ExplainMiner.svelte';
   import { runLogDoctor, doctorHeadline } from './miner/doctor';
-  import { prefs, CHART_RANGES, type ChartRange } from './miner/prefs.svelte';
+  import { prefs, CHART_RANGES, type ChartRange } from './miner/prefs.svelte.js';
   import { classify, KIND_COLOR } from './miner/log';
-  import { loadInstalled, appName, appIcon } from './miner/apps.svelte';
+  import { loadInstalled, appName, appIcon } from './miner/apps.svelte.js';
+  import { minerCfg, setPowerLimit, GPU_PL } from './miner/configStore.svelte.js';
   import {
     STATE_LABEL,
-    stateTone,
     unitScale,
     primaryCoin,
     startStep,
@@ -118,30 +118,14 @@
     prevState = s;
   });
 
-  // ----- config (limits, rules, auto-start)
-  let cfg = $state<MinerConfig | null>(null);
-  async function loadCfg() {
-    try {
-      cfg = await api.get<MinerConfig>('/miner/config');
-    } catch {
-      /* optional; rows fall back to status */
-    }
+  // ----- config (limits, rules, auto-start, GPU power cap): the shared store Miner Settings uses, so
+  // a thermal-limit drag here can't overwrite a power-limit change made there with a stale copy
+  const cfg = $derived(minerCfg.cfg);
+  function loadCfg() {
+    return minerCfg.load();
   }
-  async function saveCfg(mut: (c: MinerConfig) => void) {
-    if (!cfg) return;
-    const prev = $state.snapshot(cfg) as MinerConfig;
-    const next = structuredClone(prev);
-    mut(next);
-    cfg = next;
-    try {
-      const r = await api.put<MinerConfigSaved>('/miner/config', next);
-      cfg = r.config;
-      if (r.restarted?.length) toast.show(`Restarted ${r.restarted.map((id) => id.toUpperCase()).join(', ')} with new settings`, { icon: 'restart' });
-    } catch (e) {
-      cfg = prev;
-      haptic('error');
-      toast.error(e);
-    }
+  function saveCfg(mut: (c: NonNullable<typeof minerCfg.cfg>) => void) {
+    minerCfg.save(mut);
   }
 
   // ----- history
@@ -253,7 +237,7 @@
     if (c.kind === 'restart' && /settings/i.test(c.title)) return 'Restarted for new settings';
     return CAUSE_SHORT[c.kind];
   }
-  let dropWhy = $state<{ key: number; text: string } | null>(null);
+  let dropWhy = $state<{ key: number; text: string; cause: Cause } | null>(null);
   const bannerKey = $derived(bannerDrop?.drop.start ?? null);
   $effect(() => {
     const key = bannerKey;
@@ -262,7 +246,7 @@
     const ac = new AbortController();
     dropCause(d, { coin: untrack(() => coin?.id), reduceC: untrack(() => reduceC), signal: ac.signal })
       .then((c) => {
-        if (!ac.signal.aborted) dropWhy = { key, text: causeText(c, d) };
+        if (!ac.signal.aborted) dropWhy = { key, text: causeText(c, d), cause: c };
       })
       .catch(() => {});
     return () => ac.abort();
@@ -273,15 +257,88 @@
     const why = dropWhy?.key === b.drop.start ? dropWhy.text : b.drop.kind === 'thermal' && b.drop.gpuPeak != null ? `GPU hit ${Math.round(b.drop.gpuPeak)}°` : 'Checking the log…';
     return b.live ? joinMeta(`${b.drop.minutes} min so far`, why) : joinMeta(`${b.drop.minutes} min`, why);
   });
+  // one-tap remedy for a known cause, right in the banner (real endpoints only)
+  const dropCauseNow = $derived(bannerDrop && dropWhy?.key === bannerDrop.drop.start ? dropWhy.cause : null);
+  const backupPool = $derived(coin ? (cfg?.coins[coin.id]?.backup_pool ?? null) : null);
+  const causeExe = $derived(dropCauseNow?.kind === 'game' ? ([dropCauseNow.body, ...dropCauseNow.evidence.map((e) => e.text)].join(' ').match(/([\w.-]+\.exe)/i)?.[1] ?? null) : null);
+  type Remedy = { label: string; run: () => void };
+  const remedy = $derived.by<Remedy | null>(() => {
+    const c = dropCauseNow;
+    if (!c || !coin) return null;
+    if (c.kind === 'pool') return backupPool ? { label: 'Switch Pool', run: switchPool } : { label: 'Pool Settings', run: () => coinSettings(coin!.id) };
+    if (c.kind === 'thermal' && coin.device === 'gpu') return { label: 'Run Cooler', run: runCooler };
+    if (c.kind === 'game' && causeExe && bannerDrop?.live) return { label: closeArm ? 'Tap to Confirm' : `Close ${appName(causeExe)}`, run: closeApp };
+    if (c.kind === 'driver') return { label: 'Ask Doctor', run: () => (explainOpen = true) };
+    return null;
+  });
+  /** pool drop: swap to the configured backup pool (the config PUT restarts the coin on it) */
+  function switchPool() {
+    const id = coin?.id;
+    const bp = backupPool;
+    if (!id || !bp || !cfg) return;
+    const main = cfg.coins[id].pool;
+    haptic('medium');
+    saveCfg((c) => {
+      c.coins[id].pool = bp;
+      c.coins[id].backup_pool = main;
+    });
+    toast.undo(`Switched to ${bp.replace(/^[a-z+]+:\/\//i, '').replace(/:\d+$/, '')}`, () =>
+      saveCfg((c) => {
+        c.coins[id].pool = main;
+        c.coins[id].backup_pool = bp;
+      }),
+      { icon: 'network' },
+    );
+  }
+  /** thermal drop: step the GPU power cap down 15 W (live, no restart) */
+  function runCooler() {
+    const cur = cfg?.gpu_oc?.power_limit_w ?? m?.gpu.power_limit_w ?? GPU_PL.max;
+    const prev = cfg?.gpu_oc?.power_limit_w ?? null;
+    const next = Math.max(GPU_PL.min, Math.round((cur - 15) / GPU_PL.step) * GPU_PL.step);
+    haptic('medium');
+    setPowerLimit(next, 0);
+    toast.undo(`GPU limited to ${next} W`, () => setPowerLimit(prev, 0), { icon: 'bolt' });
+  }
+  /** a game is still running while hashrate is down: end it (two taps — it isn't undoable) */
+  let closeArm = $state(false);
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
+  async function closeApp() {
+    const exe = causeExe;
+    if (!exe) return;
+    if (!closeArm) {
+      closeArm = true;
+      haptic('warning');
+      clearTimeout(closeTimer);
+      closeTimer = setTimeout(() => (closeArm = false), 3500);
+      return;
+    }
+    closeArm = false;
+    try {
+      const r = await api.post<{ killed: number }>('/processes/kill-by-name', { name: exe });
+      if (!r.killed) throw new Error(`Couldn't close ${appName(exe)}`);
+      haptic('success');
+      toast.show(`Closed ${appName(exe)}`, { icon: 'check-circle' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  function openBannerDrop() {
+    const b = bannerDrop;
+    if (!b) return;
+    if (b.live) {
+      if (day) openDrop(b.drop, day.points, day.step_s, true);
+    } else openDayDrop(b.drop);
+  }
 
   // ----- proactive Optimize nudge (one card at a time: only when no drop banner is showing)
   const optimizeNudge = $derived.by(() => {
     if (!m || m.state !== 'mining' || bannerDrop || !aiOn) return null;
     const gt = m.gpu.temp_c;
     const margin = gt != null ? reduceC - gt : null;
-    if (m.earnings.net_daily_usd < 0) return { title: 'Mining costs more than it earns', body: joinMeta(`Net ${money(m.earnings.net_daily_usd)}/day`, 'a lower power limit may fix that') };
-    if (thermalToday.length >= 2) return { title: `Thermal Guard eased off ${thermalToday.length}× today`, body: 'A lower power limit keeps most of the hashrate with less heat' };
-    if (margin != null && margin <= 3) return { title: `GPU ${Math.round(gt!)}°, ${Math.max(0, Math.round(margin))}° under the guard`, body: 'A lower power limit keeps most of the hashrate with less heat' };
+    if (m.earnings.net_daily_usd < 0) return { title: 'Mining costs more than it earns', body: joinMeta(`Net ${money(m.earnings.net_daily_usd)}/day`, 'Lower GPU load to use less power') };
+    if (thermalToday.length >= 2) return { title: `Thermal Guard eased off ${thermalToday.length}× today`, body: 'Lower GPU load to run cooler' };
+    if (margin != null && margin <= 3) return { title: `GPU ${Math.round(gt!)}°, ${Math.max(0, Math.round(margin))}° under the guard`, body: 'Lower GPU load to run cooler' };
     return null;
   });
 
@@ -307,10 +364,13 @@
     if (busy) return;
     busy = verb;
     const optimisticState = ({ start: 'starting', stop: 'stopping', pause: 'paused', resume: 'starting' } as const)[verb];
+    // pause / resume: the medium tap lands with the orb's ring morph (both start on this frame)
+    const morph = verb === 'pause' || verb === 'resume';
+    if (morph) haptic('medium');
     t.patch((v) => ({ ...v, state: optimisticState }));
     try {
       apply(await api.post<MinerStatus>(`/miner/${verb}`, body));
-      haptic(verb === 'start' || verb === 'resume' ? 'success' : 'medium');
+      if (!morph) haptic(verb === 'start' ? 'success' : 'medium');
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -402,11 +462,17 @@
       busy = null;
     }
   }
-  const anywayItems = $derived<MenuItem[]>([
-    { label: 'Mine Anyway for 30 Minutes', icon: 'clock', run: () => mineAnyway(30) },
-    { label: 'Mine Anyway for 1 Hour', icon: 'clock', run: () => mineAnyway(60) },
-    ...(holdExe ? [{ label: `Until ${holdApp ?? 'the Game'} Closes`, icon: 'gamepad' as const, run: () => mineAnyway('app') }] : []),
-  ]);
+  const anywayItems = $derived.by<MenuItem[]>(() => {
+    const d = new Date();
+    const toMidnight = Math.floor((new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() - d.getTime()) / 60e3);
+    return [
+      { label: 'For 15 Minutes', icon: 'clock', run: () => mineAnyway(15) },
+      { label: 'For 1 Hour', icon: 'clock', run: () => mineAnyway(60) },
+      ...(holdExe ? [{ label: `Until ${holdApp ?? 'the Game'} Closes`, icon: 'gamepad' as const, run: () => mineAnyway('app') }] : []),
+      ...(toMidnight > 75 ? [{ label: 'For the Rest of the Day', icon: 'moon' as const, run: () => mineAnyway(toMidnight) }] : []),
+    ];
+  });
+  let anywayMenu = $state<ReturnType<typeof ContextMenu>>();
   // live countdown while the override runs
   let clock = $state(Date.now());
   $effect(() => {
@@ -544,6 +610,7 @@
     const d = { key, text: '', actions: [] as ProposedAction[], busy: true, err: null as string | null };
     doc = d;
     docStatus = {};
+    tried = [];
     const cur = () => (doc?.key === key ? doc : null);
     runLogDoctor(
       ac.signal,
@@ -574,43 +641,62 @@
   });
   const docHead = $derived(doc ? doctorHeadline(doc.text) : '');
   let docOpen = $state(false);
-  // the Doctor's primary fix becomes the main button (with an undo toast); "Restart Miner" is secondary
+  // The Doctor's primary fix becomes the single main button: it applies the fix and restarts, then
+  // watches the miner topic — "Fixed, first share accepted 12 s after restart" once the coin mines
+  // with accepted > 0, or "Still crashing" + the next untried fix if it fails again.
   const isRestart = (a: ProposedAction) => /restart|start/i.test(a.action);
-  const docFix = $derived(doc && !doc.busy ? (doc.actions.find((a) => !a.dangerous && !isRestart(a)) ?? null) : null);
-  const docRest = $derived(doc ? doc.actions.filter((a) => a !== docFix && !isRestart(a)) : []);
-  let fixState = $state<{ key: string; busy: boolean; done: boolean } | null>(null);
-  const fixDone = $derived(!!fixState?.done && fixState.key === doc?.key);
+  let tried = $state<string[]>([]);
+  const docFix = $derived(doc && !doc.busy ? (doc.actions.find((a) => !a.dangerous && !isRestart(a) && !tried.includes(a.title)) ?? null) : null);
+  let fixBusy = $state(false);
+  type FixWatch = { title: string; at: number; left: boolean; phase: 'watching' | 'ok' | 'failed'; secs: number };
+  let watch = $state<FixWatch | null>(null);
   async function applyFix(a: ProposedAction) {
-    const key = doc?.key;
-    if (!key || fixState?.busy) return;
-    fixState = { key, busy: true, done: false };
-    const prev = cfg ? ($state.snapshot(cfg) as MinerConfig) : null;
+    if (fixBusy || busy) return;
+    fixBusy = true;
+    const prev = minerCfg.cfg ? $state.snapshot(minerCfg.cfg) : null;
     try {
       await runProposed(a);
-      haptic('success');
-      fixState = { key, busy: false, done: true };
-      loadCfg();
-      toast.undo(
-        `${a.title} applied`,
-        () => {
-          if (!prev) return;
-          api
-            .put<MinerConfigSaved>('/miner/config', prev)
-            .then((r) => {
-              cfg = r.config;
-              fixState = null;
-              haptic('light');
-            })
-            .catch((e) => toast.error(e));
-        },
-        { icon: 'wand' },
-      );
     } catch (e) {
-      fixState = null;
+      fixBusy = false;
       haptic('error');
       toast.error(e);
+      return;
     }
+    tried = [...tried, a.title];
+    await minerCfg.load();
+    watch = { title: a.title, at: Date.now(), left: false, phase: 'watching', secs: 0 };
+    toast.undo(
+      `${a.title} applied`,
+      () => {
+        if (prev) minerCfg.save((c) => Object.assign(c, prev));
+        tried = tried.filter((x) => x !== a.title);
+        watch = null;
+        haptic('light');
+      },
+      { icon: 'wand' },
+    );
+    fixBusy = false;
+    await control('start').catch(() => {});
   }
+  $effect(() => {
+    const w = watch;
+    if (!w || w.phase !== 'watching' || !m || !coin) return;
+    const s = m.state;
+    if (s !== 'failed' && !w.left) w.left = true;
+    if (s === 'mining' && (coin.accepted ?? 0) > 0) {
+      watch = { ...w, phase: 'ok', secs: Math.max(1, Math.round((Date.now() - w.at) / 1000)) };
+      haptic('success');
+    } else if (s === 'failed' && w.left) {
+      watch = { ...w, phase: 'failed' };
+      haptic('error');
+    } else if (s === 'stopped' || s === 'stopping') watch = null;
+  });
+  // the confirmation stays a while, then the hero goes back to normal
+  $effect(() => {
+    if (watch?.phase !== 'ok') return;
+    const id = setTimeout(() => (watch = null), 45e3);
+    return () => clearTimeout(id);
+  });
 
   // ----- derived display bits
   const step = $derived(startStep(coin));
@@ -619,17 +705,19 @@
   );
   const countTotal = $derived(m?.state === 'cooling' ? (cfg?.thermal.cooldown_seconds ?? 60) * 1000 : (cfg?.restart.base_seconds ?? 10) * 4000);
   const fail = $derived(m?.state === 'failed' && coin ? failSummary(coin.error, coin.restarts) : null);
+  // one latency for the hero subline and the Pool tile (they used to read separately and disagree)
+  const latency = $derived(m?.state === 'mining' ? (coin?.latency_ms ?? null) : null);
   const subline = $derived.by(() => {
     if (!m || !coin) return '';
-    if (m.state === 'mining') return joinMeta(coin.pool, coin.latency_ms != null ? `${coin.latency_ms} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null);
-    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdLine;
+    if (m.state === 'mining') return joinMeta(coin.pool, latency != null ? `${latency} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null);
+    // held: the rule's end condition ("Resumes when ELDEN RING closes"); the orb already says On Hold
+    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Resumes when ${holdApp} closes` : holdLine;
     if (m.state === 'stopped') return coin.wallet_configured ? `Ready to mine ${coin.name} on ${coin.device === 'gpu' ? (m.gpu.name ?? 'the GPU') : 'the CPU'}` : `Add a wallet to start mining`;
     if (m.state === 'paused') return 'Process kept alive — resumes instantly';
     if (m.state === 'starting' || m.state === 'failed') return '';
     return m.message ?? STATE_LABEL[m.state];
   });
   const notMining = $derived(!!m && m.state !== 'mining');
-  const nowText = $derived(!m ? '' : held ? 'On Hold' : STATE_LABEL[m.state]);
   const isStarting = $derived(m?.state === 'starting');
 
   // ----- per-device tiles (GPU / CPU): live sensors always, hashrate only while that device mines
@@ -684,7 +772,25 @@
     const perDay = coinsPer(d.est_daily_usd ?? coin.est_daily_usd, coin.id);
     const f = Math.min(1, d.unpaid / d.min_payout);
     const days = perDay ? Math.max(0, (d.min_payout - d.unpaid) / perDay) : null;
-    return { f, unpaid: d.unpaid, min: d.min_payout, usd: d.unpaid_usd, days, symbol: coin.symbol };
+    return { f, unpaid: d.unpaid, min: d.min_payout, usd: d.unpaid_usd, days, symbol: coin.symbol, name: coin.name };
+  });
+  // Per Week / Per Month / All Time are all-coin USD: the coin line under them only shows an amount
+  // when one coin earns (otherwise the symbols), so it never reads as the USD total's equivalent
+  const earning = $derived(m ? m.coins.filter((c) => (c.est_daily_usd ?? 0) > 0) : []);
+  function perCoins(days: number) {
+    if (earning.length === 1) return coinAmt(coinsPer(earning[0].est_daily_usd! * days, earning[0].id), earning[0].symbol);
+    return earning.map((c) => c.symbol).join(' + ') || 'Not mining';
+  }
+  const lifetimeCoins = $derived.by(() => {
+    const cs = (m?.coins ?? []).filter((c) => (c.earnings?.lifetime ?? 0) > 0);
+    if (cs.length === 1) return coinAmt(cs[0].earnings!.lifetime!, cs[0].symbol);
+    return cs.length ? cs.map((c) => c.symbol).join(' + ') : null;
+  });
+  const legacyNote = $derived.by(() => {
+    const s = m?.legacy?.imported ? m.legacy.mining_seconds : null;
+    if (!s) return null;
+    const d = Math.floor(s / 86400);
+    return `Includes ${d >= 1 ? `${d} day${d === 1 ? '' : 's'}` : duration(s)} from your previous Pearl setup`;
   });
 
   const TH_LABEL = { normal: 'Normal', reducing: 'Easing Off', cooling: 'Cooling', stopped: 'Stopped' } as const;
@@ -739,7 +845,6 @@
       <Card stale={t.stale} class="hero-card" label="Miner status" onlongpress={() => heroMenu?.show()}>
         {#if m && coin}
           <div class="hero-top">
-            <Badge tone={held ? 'warn' : stateTone(m.state)} live={m.state === 'mining'}>{held && m.state !== 'mining' ? 'On Hold' : STATE_LABEL[m.state]}</Badge>
             <Pressable class="coin-pill" label="{coin.name} details" onclick={() => openCoin(coin.id)}>
               <span class="cdot" style="background:{coinColor(coin.id)}"></span>{coin.name}<span class="sym">{coin.symbol}</span><Icon name="chevron-right" size={14} />
             </Pressable>
@@ -763,10 +868,13 @@
               <b>{fail.title}</b>
               <span>{fail.hint}</span>
               {#if coin.error}
-                <button class="disc" aria-expanded={showRaw} onclick={() => (showRaw = !showRaw)}>
+                <button class="disc" aria-expanded={showRaw} aria-controls="fail-raw" onclick={() => (showRaw = !showRaw)}>
                   Details<Icon name="chevron-down" size={13} class={showRaw ? 'up' : ''} />
                 </button>
-                {#if showRaw}<pre class="raw mono">{coin.error}</pre>{/if}
+                <!-- height animates via grid rows 0fr → 1fr (instant under reduce-motion) -->
+                <div class="raw-wrap" class:open={showRaw} id="fail-raw" inert={!showRaw}>
+                  <div class="raw-in"><pre class="raw mono">{coin.error}</pre></div>
+                </div>
               {/if}
             </div>
           {:else if subline}
@@ -774,52 +882,67 @@
           {/if}
           {#if m.state === 'starting'}
             <div class="stepper-wrap"><Stepper {step} pool={coin.pool} {elapsed} onlog={() => nav.push('miner/log')} /></div>
+            {#if watch?.phase === 'watching'}
+              <p class="hint watch"><Icon name="sparkle" size={13} />Applied “{watch.title}” — watching for the first accepted share…</p>
+            {/if}
+          {/if}
+          {#if m.state === 'mining' && watch?.phase === 'ok'}
+            <div class="doc ok" role="status">
+              <span class="doc-k"><Icon name="check-circle" size={13} />Log Doctor</span>
+              <p class="doc-t">Fixed — first share accepted {watch.secs} s after restart</p>
+            </div>
           {/if}
 
-          <!-- failed: the Log Doctor's diagnosis, with its primary fix as the main button -->
+          <!-- failed: the Log Doctor's diagnosis (tap anywhere on it for the full write-up); its primary
+               fix is the main button below -->
           {#if fail && aiOn && doc}
             <div class="doc" aria-live="polite">
-              <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
               {#if doc.err}
+                <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
                 <p class="doc-t muted">Couldn't diagnose: {doc.err}</p>
               {:else if docHead}
-                <button class="doc-t clamp" onclick={() => (docOpen = true)} aria-label="Read the full diagnosis">{docHead}</button>
-                {#if !doc.busy}
-                  <button class="doc-more" onclick={() => (docOpen = true)}>More<Icon name="chevron-right" size={12} /></button>
-                {/if}
+                <button class="doc-hit" onclick={() => (docOpen = true)} aria-label="Log Doctor: {docHead}. Read the full diagnosis">
+                  <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
+                  {#if watch?.phase === 'failed'}
+                    <span class="doc-again">Still crashing after “{watch.title}”.{docFix ? ' Try the next fix:' : ''}</span>
+                  {/if}
+                  <span class="doc-t clamp">{docHead}</span>
+                  {#if !doc.busy}<span class="doc-more">More<Icon name="chevron-right" size={12} /></span>{/if}
+                </button>
               {:else}
+                <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
                 <p class="doc-t muted reading">Reading the last 150 log lines…</p>
-              {/if}
-              {#if docFix && !fixDone}
-                <Button size="lg" icon="wand" full loading={fixState?.busy && fixState.key === doc.key} onclick={() => applyFix(docFix!)}>{docFix.title}</Button>
-              {:else if fixDone}
-                <p class="doc-ok"><Icon name="check-circle" size={15} />Fix applied — restart the miner to try it.</p>
-              {/if}
-              {#if docRest.length}
-                <ProposalChips actions={docRest} bind:status={docStatus} onran={() => haptic('success')} />
               {/if}
             </div>
           {/if}
 
           <div class="controls">
             {#if m.state === 'mining'}
-              <Button variant="tinted" size="lg" icon="pause" full loading={busy === 'pause'} onclick={() => control('pause').catch(() => {})}>Pause</Button>
+              <Button variant="tinted" size="lg" icon="pause" full haptic={false} loading={busy === 'pause'} onclick={() => control('pause').catch(() => {})}>Pause</Button>
             {:else if m.state === 'starting'}
               <Button variant="gray" size="lg" icon="close" full loading={busy === 'stop'} onclick={() => control('stop').catch(() => {})}>Cancel</Button>
             {:else if m.state === 'stopping'}
               <Button variant="gray" size="lg" full loading disabled>Stopping…</Button>
             {:else if held && !overriding && (m.state === 'paused' || m.state === 'stopped')}
+              <!-- split button: the common 1 h override + a chevron for the other durations -->
               <div class="anyway">
-                <ContextMenu items={anywayItems} title="Mine Anyway">
-                  <Button size="lg" icon="play" full loading={busy === 'override'} onclick={() => mineAnyway(60)}>Mine Anyway · 1 h</Button>
+                <ContextMenu bind:this={anywayMenu} items={anywayItems} title="Mine Anyway">
+                  <div class="split">
+                    <Button size="lg" icon="play" loading={busy === 'override'} onclick={() => mineAnyway(60)}>Mine Anyway · 1 h</Button>
+                    <Button size="lg" round icon="chevron-down" label="More durations" haptic="tick" disabled={busy === 'override'} class="split-chev" onclick={() => anywayMenu?.show()} />
+                  </div>
                 </ContextMenu>
               </div>
             {:else if m.state === 'paused'}
-              <Button size="lg" icon="play" full loading={busy === 'resume'} onclick={() => control('resume').catch(() => {})}>Resume</Button>
+              <Button size="lg" icon="play" full haptic={false} loading={busy === 'resume'} onclick={() => control('resume').catch(() => {})}>Resume</Button>
             {:else if m.state === 'cooling' || m.state === 'retrying'}
               <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={stopMining}>Stop Mining</Button>
             {:else if m.state === 'failed'}
-              <Button variant={docFix && !fixDone ? 'tinted' : 'filled'} size="lg" icon="restart" full loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Miner</Button>
+              {#if docFix}
+                <Button size="lg" icon="wand" full loading={fixBusy} onclick={() => applyFix(docFix!)}>{docFix.title}</Button>
+              {:else}
+                <Button size="lg" icon="restart" full loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Miner</Button>
+              {/if}
             {:else if m.can_start}
               <Button size="lg" icon="play" full loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Start Mining</Button>
             {:else if m.state === 'stopped'}
@@ -830,6 +953,12 @@
             </ContextMenu>
           </div>
 
+          {#if m.state === 'failed' && docFix}
+            <div class="secondary">
+              <Button variant="plain" icon="restart" loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Without Changes</Button>
+            </div>
+          {/if}
+
           {#if overriding}
             <p class="hint">
               <span class="ovr">{overrideApp ? `Mining anyway until ${appName(overrideApp)} closes` : `Mining anyway · ${overrideLeft} left`}</span><span class="nw"
@@ -838,11 +967,10 @@
             </p>
           {:else if held && m.state !== 'mining'}
             <p class="hint">
-              {holdApp ? `Resumes when ${holdApp} closes` : 'Resumes once your rules allow it'}<span class="nw"
+              {holdApp ? `Paused by your ${holdApp} rule` : 'Resumes once your rules allow it'}<span class="nw"
                 >{' · '}<button class="link" onclick={() => nav.push('miner/config', { section: 'rules' })}>Rules<Icon name="chevron-right" size={12} /></button></span
               >
             </p>
-            <p class="hint sub">Touch and hold Mine Anyway for more durations.</p>
           {:else if m.state === 'cooling' || m.state === 'retrying'}
             <p class="hint">{m.state === 'cooling' ? 'Resumes automatically once the GPU cools down.' : `Restart ${coin.restarts} of ${cfg?.restart.limit ?? 5} — retries with backoff.`}</p>
           {/if}
@@ -873,13 +1001,16 @@
         {/if}
         {#if bannerDrop}
           {@const b = bannerDrop}
-          <div class="banner warn">
+          <div class="banner warn" class:stacked={!!remedy}>
             <span class="bi"><Icon name="trending-down" size={17} /></span>
             <div class="bt">
               <b>{b.live ? `${Math.round(b.drop.depth * 100)}% below normal · since ${timeOfDay(b.drop.start)}` : `Dipped ${Math.round(b.drop.depth * 100)}% · ${timeOfDay(b.drop.start)}`}</b>
               <span>{dropSub}</span>
             </div>
-            <button class="bbtn" onclick={() => (b.live ? day && openDrop(b.drop, day.points, day.step_s, true) : openDayDrop(b.drop))}>Why?</button>
+            <div class="bacts">
+              <button class="bbtn" onclick={openBannerDrop}>Why?</button>
+              {#if remedy}<button class="bbtn solid" class:armed={closeArm} onclick={remedy.run}>{remedy.label}</button>{/if}
+            </div>
           </div>
         {:else if optimizeNudge}
           <div class="banner accent">
@@ -900,7 +1031,7 @@
             <div class:dim={notMining}><span class="k">Peak</span><span class="v">{live && notMining ? '—' : fmtH(stats.peak)}</span></div>
             <div class:dim={notMining}><span class="k">Low</span><span class="v">{live && notMining ? '—' : fmtH(stats.low)}</span></div>
             {#if m && notMining}
-              <div><span class="k">Now</span><span class="v now" style="--c:var(--{held ? 'warn' : stateTone(m.state)})">{nowText}</span></div>
+              <div><span class="k">Now</span><span class="v off" aria-label="No live hashrate">—</span></div>
             {:else}
               <div><span class="k">Mining</span><span class="v">{Math.round(stats.up * 100)}%</span></div>
             {/if}
@@ -923,7 +1054,7 @@
             {#snippet action()}<Button size="sm" variant="tinted" onclick={() => loadHist(prefs.range)}>Retry</Button>{/snippet}
           </EmptyState>
         {:else if prefs.range === 'live'}
-          <div class="collect"><Skeleton h="150px" r="12px" /><span>{notMining && m ? `${nowText} — no live samples` : 'Collecting live samples…'}</span></div>
+          <div class="collect"><Skeleton h="150px" r="12px" /><span>{notMining && m ? 'Not mining — no live samples' : 'Collecting live samples…'}</span></div>
         {:else}
           <Skeleton h="172px" r="12px" />
         {/if}
@@ -944,7 +1075,7 @@
                 <span class="ts">{coin.rejected ?? 0} rejected{#if rejPct != null}{' · '}<b class="rej {rejTone}">{rejPct < 1 ? rejPct.toFixed(2) : rejPct.toFixed(1)}%</b>{/if}</span>
               {:else}
                 <span class="tv metric off">—</span>
-                <span class="ts">{nowText}</span>
+                <span class="ts">Not mining</span>
               {/if}
             </div>
           </Card>
@@ -959,7 +1090,7 @@
               {#if isStarting}
                 <span class="tv metric off" aria-label="Not yet">—</span>
               {:else}
-                <span class="tv metric" class:off={!mining}>{mining && coin.latency_ms != null ? coin.latency_ms : '—'}{#if mining && coin.latency_ms != null}<small>ms</small>{/if}</span>
+                <span class="tv metric" class:off={latency == null}>{latency ?? '—'}{#if latency != null}<small>ms</small>{/if}</span>
               {/if}
               <span class="ts ell">{coin.pool}</span>
             </div>
@@ -1006,17 +1137,17 @@
             <div>
               <span class="k">Per Week</span>
               <span class="ev num" class:off={!est}>{est ? money(E.daily_usd_estimate * 7) : '—'}</span>
-              <span class="cn">{est && coin ? coinAmt(coinsPer((coin.est_daily_usd ?? 0) * 7, coin.id), coin.symbol) : 'Not mining'}</span>
+              <span class="cn">{est ? perCoins(7) : 'Not mining'}</span>
             </div>
             <div>
               <span class="k">Per Month</span>
               <span class="ev num" class:off={!est}>{est ? money(E.daily_usd_estimate * 30) : '—'}</span>
-              <span class="cn">{est && coin ? coinAmt(coinsPer((coin.est_daily_usd ?? 0) * 30, coin.id), coin.symbol) : 'Not mining'}</span>
+              <span class="cn">{est ? perCoins(30) : 'Not mining'}</span>
             </div>
             <div>
               <span class="k">All Time</span>
               <span class="ev num">{money(E.lifetime_usd)}</span>
-              <span class="cn">{coin?.earnings?.lifetime != null ? coinAmt(coin.earnings.lifetime, coin.symbol) : duration(m.total_mining_seconds, 2)}</span>
+              <span class="cn">{lifetimeCoins ?? duration(m.total_mining_seconds, 2)}</span>
             </div>
           </div>
           {#if est}<div class="netline num">
@@ -1027,7 +1158,7 @@
           {#if payout}
             <div class="payout">
               <div class="pl num">
-                <span>Unpaid <b>{coinAmt(payout.unpaid, payout.symbol)}</b>{' · '}{money(payout.usd)}</span>
+                <span>{payout.name} Unpaid <b>{coinAmt(payout.unpaid, payout.symbol)}</b>{' · '}{money(payout.usd)}</span>
                 <span class="pr">{Math.round(payout.f * 100)}% of {coinAmt(payout.min, payout.symbol)}</span>
               </div>
               <div class="pbar"><span style="transform:scaleX({payout.f})"></span></div>
@@ -1035,7 +1166,7 @@
             </div>
           {/if}
           <p class="peta at-foot">
-            {joinMeta(`${duration(m.total_mining_seconds, 2)} mining in total`, m.legacy?.imported && m.legacy.mining_seconds ? `includes ${duration(m.legacy.mining_seconds)} from the old pearl setup` : null)}
+            {joinMeta(`${duration(m.total_mining_seconds, 2)} mining in total`, legacyNote)}
           </p>
           {#if E.error}<p class="err-line"><Icon name="warning" size={14} />{E.error}</p>{/if}
         </Card>
@@ -1046,7 +1177,7 @@
         <div id="thermal">
           <Card title="Thermal Guard" icon="thermometer" tint="cool" stale={t.stale}>
             {#snippet accessory()}
-              <Badge tone={TH_TONE[m!.thermal.state]} live={m!.thermal.state !== 'normal'}>{TH_LABEL[m!.thermal.state]}{m!.thermal.state === 'reducing' ? ` · L${m!.thermal.level}` : ''}</Badge>
+              <span class="th-badge"><Badge tone={TH_TONE[m!.thermal.state]} live={m!.thermal.state !== 'normal'}>{TH_LABEL[m!.thermal.state]}{m!.thermal.state === 'reducing' ? ` · L${m!.thermal.level}` : ''}</Badge></span>
             {/snippet}
             {#if m.thermal.message}<p class="th-msg">{m.thermal.message}</p>{/if}
             <div class="bars">
@@ -1086,8 +1217,21 @@
                       })
                   : undefined}
               />
-              {#if m.gpu.power_limit_w}
-                <ThermalBar label="GPU Power" icon="bolt" value={m.gpu.power_w} warnAt={m.gpu.power_limit_w * 0.85} badAt={m.gpu.power_limit_w} min={0} max={m.gpu.power_limit_w * 1.08} format={(v) => `${Math.round(v)} W`} warnWord="high" badWord="limit" />
+              {#if m.gpu.power_w != null || m.gpu.power_limit_w}
+                <!-- live draw is the fill, the configured cap is the draggable handle (live, no restart) -->
+                <ThermalBar
+                  label="GPU Power"
+                  icon="bolt"
+                  value={m.gpu.power_w}
+                  min={0}
+                  max={GPU_PL.max}
+                  cap={cfg?.gpu_oc?.power_limit_w ?? null}
+                  capMin={GPU_PL.min}
+                  capMax={GPU_PL.max}
+                  capStep={GPU_PL.step}
+                  format={(v) => `${Math.round(v)} W`}
+                  oncap={cfg ? (w) => setPowerLimit(w, 0) : undefined}
+                />
               {/if}
             </div>
             <p class="foot">
@@ -1103,7 +1247,7 @@
 
       <!-- ===================================================== coins -->
       {#if m}
-        <ListGroup header="Coins" footer="Swipe a coin for quick actions, or touch and hold for more.">
+        <ListGroup header="Coins">
           {#snippet action()}
             <Button size="sm" variant="plain" onclick={() => (chooseOpen = true)}>Choose</Button>
           {/snippet}
@@ -1139,7 +1283,7 @@
 
       <!-- ===================================================== log preview (tap a line → that moment in the log) -->
       {#if m}
-        <Card title="Live Log" icon="terminal" tint="neutral" to="miner/log" padding="tight">
+        <Card title="Live Log" icon="terminal" tint="neutral" to="miner/log">
           {#if tail.length}
             <div class="tail mono" aria-live="off">
               {#each tail as l (l.k)}
@@ -1167,7 +1311,7 @@
     <div class="doc-sheet">
       <div class="doc-full surface">{@html md(doc.text)}</div>
       {#if doc.actions.length}
-        <div class="doc-chips surface"><ProposalChips actions={doc.actions.filter((a) => a !== docFix || !fixDone)} bind:status={docStatus} onran={() => haptic('success')} /></div>
+        <div class="doc-chips surface"><ProposalChips actions={doc.actions.filter((a) => !tried.includes(a.title))} bind:status={docStatus} onran={() => haptic('success')} /></div>
       {/if}
       <Button
         variant="tinted"
@@ -1192,7 +1336,7 @@
   .hero-top {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     gap: var(--sp-2);
   }
   :global(.coin-pill) {
@@ -1273,6 +1417,31 @@
     outline: 2px solid var(--accent);
     border-radius: 8px;
   }
+  .raw-wrap {
+    display: grid;
+    grid-template-rows: 0fr;
+    width: 100%;
+    opacity: 0;
+    transition:
+      grid-template-rows 280ms var(--ease-out),
+      opacity 200ms var(--ease-out);
+  }
+  .raw-wrap.open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .raw-in {
+    min-height: 0;
+    overflow: hidden;
+  }
+  :global([data-motion='reduce']) .raw-wrap {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .raw-wrap {
+      transition: none;
+    }
+  }
   .raw {
     margin: 4px 0 0;
     width: 100%;
@@ -1286,7 +1455,6 @@
     text-align: left;
     white-space: pre-wrap;
     word-break: break-word;
-    animation: ao-fade-in 200ms var(--ease-out);
   }
   .stepper-wrap {
     margin-top: var(--sp-2);
@@ -1315,10 +1483,6 @@
     color: var(--label-3);
     text-wrap: balance;
   }
-  .hint.sub {
-    margin-top: 2px;
-    font-size: var(--fs-caption1);
-  }
   .hint .nw {
     white-space: nowrap;
   }
@@ -1338,6 +1502,36 @@
   }
   .anyway > :global(.cm-host) {
     display: block;
+  }
+  /* split button: the two halves read as one pill with a hairline gap */
+  .split {
+    display: flex;
+    gap: 2px;
+  }
+  .split > :global(.btn:first-child) {
+    flex: 1 1 0;
+    min-width: 0;
+    border-start-end-radius: 6px;
+    border-end-end-radius: 6px;
+  }
+  .split > :global(.split-chev) {
+    flex: none;
+    width: 52px;
+    padding-inline: 0;
+    border-start-start-radius: 6px;
+    border-end-start-radius: 6px;
+  }
+  .secondary {
+    display: flex;
+    justify-content: center;
+    margin-top: var(--sp-1);
+  }
+  .hint.watch {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    color: var(--accent);
   }
   .doc {
     margin-top: var(--sp-3);
@@ -1364,42 +1558,53 @@
     color: var(--label);
   }
   .doc-t.clamp {
-    all: unset;
-    cursor: pointer;
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label);
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;
     line-clamp: 3;
     overflow: hidden;
   }
-  .doc-t.clamp:focus-visible,
-  .doc-more:focus-visible {
-    outline: 2px solid var(--accent);
-    border-radius: 6px;
-  }
-  .doc-more {
+  /* the whole diagnosis is one button into the sheet (well over 44 pt tall) */
+  .doc-hit {
     all: unset;
     cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 44px;
+    margin: -12px -14px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 150ms;
+  }
+  .doc-hit:active {
+    background: var(--fill-2);
+  }
+  .doc-hit:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .doc-again {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--warn);
+  }
+  .doc-more {
     align-self: flex-start;
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    min-height: 32px;
-    margin: -8px 0 -2px;
+    min-height: 22px;
+    margin-top: -4px;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     color: var(--accent);
   }
-  .doc-ok {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
+  .doc.ok {
+    background: color-mix(in oklch, var(--good) 12%, var(--surface));
+  }
+  .doc.ok .doc-k {
     color: var(--good);
   }
   .doc-sheet {
@@ -1506,31 +1711,67 @@
     color: var(--label-2);
     line-height: 1.35;
   }
-  /* pill in the banner's own tint (not the neutral grey fill) */
+  /* actions stack under the text when there's a one-tap remedy next to Why? */
+  .bacts {
+    flex: none;
+    display: flex;
+    gap: 8px;
+  }
+  .banner.stacked {
+    flex-wrap: wrap;
+  }
+  .banner.stacked .bt {
+    flex: 1 1 calc(100% - 42px);
+  }
+  .banner.stacked .bacts {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    margin: -4px 0 -6px;
+  }
+  /* pill in the banner's own tint (not the neutral grey fill); the button itself is 44 pt tall and
+     the pill is drawn inside it */
   .bbtn {
     all: unset;
     flex: none;
     cursor: pointer;
     position: relative;
-    padding: 6px 14px;
-    border-radius: 999px;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin: -6px 0;
+    padding: 0 14px;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--b);
-    background: color-mix(in oklch, var(--b) 18%, transparent);
+    white-space: nowrap;
+    -webkit-tap-highlight-color: transparent;
     transition: transform 150ms var(--ease-out);
   }
   .bbtn::before {
     content: '';
     position: absolute;
-    inset: -8px -4px;
+    inset: 7px 0;
+    z-index: -1;
+    border-radius: 999px;
+    background: color-mix(in oklch, var(--b) 18%, transparent);
+  }
+  .bbtn.solid {
+    color: var(--surface);
+  }
+  .bbtn.solid::before {
+    background: var(--b);
+  }
+  .bbtn.solid.armed::before {
+    background: var(--bad);
   }
   .bbtn:active {
     transform: scale(0.95);
   }
   .bbtn:focus-visible {
     outline: 2px solid var(--b);
-    outline-offset: 2px;
+    outline-offset: -4px;
+    border-radius: 999px;
   }
   :global([data-theme='light']) .banner.warn {
     --b: color-mix(in oklch, var(--warn) 80%, black);
@@ -1565,17 +1806,10 @@
     font-size: var(--fs-headline);
     font-weight: var(--w-semibold);
   }
-  .hstats .v.now {
-    color: var(--c);
-    /* a state word, not a number: subhead keeps "Starting" / "Cooling Down" on one line at 390pt */
-    font-size: var(--fs-subhead);
-    padding-top: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .hstats .v.off {
+    color: var(--label-3);
   }
   .chart {
-    margin-right: calc(-1 * var(--card-pad) + 6px);
     transition: opacity 200ms;
   }
   .chart.loading {
@@ -1803,6 +2037,11 @@
     flex-direction: column;
     gap: var(--sp-3);
   }
+  /* Card accessories sit flush with the card edge; inset the badge like header value text */
+  .th-badge {
+    display: inline-flex;
+    margin-right: 6px;
+  }
   /* ----- rules row accessory */
   .rv {
     display: inline-flex;
@@ -1835,13 +2074,12 @@
     outline: 2px solid var(--accent);
     border-radius: 6px;
   }
-  /* ----- log preview: always room for the last 4 lines (both themes) */
+  /* ----- log preview: sized to its lines (max 4) */
   .tail {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    min-height: calc(4 * 24px + 3 * 2px);
-    font-size: 11.5px;
+    font-size: 12.5px;
     line-height: 1.45;
   }
   .tl {
@@ -1852,7 +2090,7 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
-    min-height: 24px;
+    min-height: 28px;
     padding: 2px 6px;
     margin: 0 -6px;
     border-radius: 6px;

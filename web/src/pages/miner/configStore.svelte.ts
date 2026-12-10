@@ -3,7 +3,7 @@
 // immediately: mutate → coalesced PUT → rolled back on error.
 
 import { api } from '$lib/core/api';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { haptic } from '$lib/core/haptics';
 import type { MinerCoinConfig, MinerConfig, MinerConfigSaved, MinerRestartConfig } from '$lib/types/miner';
 
@@ -33,7 +33,28 @@ export type MinerConfigX = Omit<MinerConfig, 'restart' | 'coins'> & {
     notify_diagnosis?: boolean;
   };
   tou_rates?: TouRate[];
+  /** GPU tuning applied live on the Windows host (backend gap: `[miner] gpu_oc`). null = driver default. */
+  gpu_oc?: GpuOc;
 };
+
+/** Backend gap `[miner.gpu_oc]`: nvidia-smi -pl / --lock-gpu-clocks and an NVAPI memory offset, applied
+ *  by the agent on the host (NVML writes fail inside WSL). Live — no miner restart. */
+export interface GpuOc {
+  power_limit_w: number | null;
+  core_lock_mhz: number | null;
+  mem_offset_mhz: number | null;
+}
+
+/** Laptop RTX 5080 limits used by the power-limit controls when the agent doesn't report a range. */
+export const GPU_PL = { min: 60, max: 175, step: 5 } as const;
+
+/** Set the GPU power limit (W, or null for the driver default) through the shared config store. */
+export function setPowerLimit(w: number | null, delay = 500) {
+  minerCfg.save((c) => {
+    c.gpu_oc = { power_limit_w: null, core_lock_mhz: null, mem_offset_mhz: null, ...c.gpu_oc };
+    c.gpu_oc.power_limit_w = w == null || w >= GPU_PL.max ? null : Math.round(w / GPU_PL.step) * GPU_PL.step;
+  }, delay);
+}
 
 const NAMES: Record<string, string> = { prl: 'Pearl', erg: 'Ergo', xmr: 'Monero' };
 

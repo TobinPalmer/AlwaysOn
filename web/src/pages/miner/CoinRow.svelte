@@ -1,6 +1,7 @@
 <!--
   One coin in the home "Coins" list: tap for the coin sheet, swipe left for trailing actions
-  (Mine/Stop + Settings), long-press for a context menu. Only one row is open at a time — the
+  (Mine/Stop + Settings), long-press or the trailing ••• button for the same context menu (the •••
+  is a real button, so VoiceOver/keyboard reach every action). Only one row is open at a time — the
   parent owns `open`. Subtitle: "GPU · $3.43/day" (algorithm only when it differs from the coin).
 -->
 <script lang="ts">
@@ -112,9 +113,16 @@
   const sub = $derived(
     !c.enabled ? `${deviceAlgo(c)} · Off in settings` : !c.wallet_configured ? `${deviceAlgo(c)} · No wallet` : `${deviceAlgo(c)}${daily != null ? ` · ${money(daily)}/day` : ''}`,
   );
+  let cm = $state<ReturnType<typeof ContextMenu>>();
+  function more(e: MouseEvent) {
+    e.stopPropagation();
+    if (open) onopenchange(false);
+    haptic('tick');
+    cm?.show();
+  }
 </script>
 
-<ContextMenu items={menu} title="{c.name} · {c.symbol}">
+<ContextMenu bind:this={cm} items={menu} title="{c.name} · {c.symbol}">
   <div class="swipe" class:busy>
     <div class="act" style="width:{ACT}px" aria-hidden={!open}>
       {#if ready}
@@ -142,36 +150,38 @@
         <span>{ready ? 'Settings' : c.enabled ? 'Add Wallet' : 'Enable'}</span>
       </button>
     </div>
-    <div
-      class="front"
-      class:dragging
-      style="transform:translate3d({x}px,0,0)"
-      role="button"
-      tabindex="0"
-      aria-label="{c.name}, {sub}{c.hashrate_text ? `, ${c.hashrate_text}` : ''}. Swipe left or press arrow left for actions."
-      onpointerdown={down}
-      onpointermove={move}
-      onpointerup={up}
-      onpointercancel={up}
-      onclick={click}
-      onkeydown={key}
-    >
-      <span class="sym-chip" class:off={!ready} style="--c:{coinColor(c.id)}">{c.symbol}</span>
-      <span class="main">
-        <span class="text">
-          <span class="name">{c.name}</span>
-          <span class="sub num">{sub}</span>
+    <div class="slide" class:dragging style="transform:translate3d({x}px,0,0)">
+      <div
+        class="front"
+        role="button"
+        tabindex="0"
+        aria-label="{c.name}, {sub}{c.hashrate_text ? `, ${c.hashrate_text}` : ''}. Swipe left or press arrow left for actions."
+        onpointerdown={down}
+        onpointermove={move}
+        onpointerup={up}
+        onpointercancel={up}
+        onclick={click}
+        onkeydown={key}
+      >
+        <span class="sym-chip" class:off={!ready} style="--c:{coinColor(c.id)}">{c.symbol}</span>
+        <span class="main">
+          <span class="text">
+            <span class="name">{c.name}</span>
+            <span class="sub num">{sub}</span>
+          </span>
+          <span class="val">
+            {#if c.hashrate_text}
+              <span class="hr num">{c.hashrate_text}</span>
+              {#if c.state === 'mining'}<span class="live-dot" aria-hidden="true"></span>{/if}
+            {:else if c.state !== 'stopped'}
+              <Badge tone={stateTone(c.state)} live={c.state === 'starting'}>{STATE_LABEL[c.state]}</Badge>
+            {/if}
+          </span>
         </span>
-        <span class="val">
-          {#if c.hashrate_text}
-            <span class="hr num">{c.hashrate_text}</span>
-            {#if c.state === 'mining'}<span class="live-dot" aria-hidden="true"></span>{/if}
-          {:else if c.state !== 'stopped'}
-            <Badge tone={stateTone(c.state)} live={c.state === 'starting'}>{STATE_LABEL[c.state]}</Badge>
-          {/if}
-          <Icon name="chevron-right" size={16} />
-        </span>
-      </span>
+      </div>
+      <button class="more" aria-label="{c.name} actions" aria-haspopup="menu" onclick={more}>
+        <span class="more-ic"><Icon name="ellipsis" size={17} /></span>
+      </button>
     </div>
   </div>
 </ContextMenu>
@@ -218,8 +228,31 @@
   .a.set {
     background: var(--label-3);
   }
+  .slide {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    background: var(--surface);
+    transition: transform 420ms var(--spring-snappy);
+  }
+  .slide.dragging {
+    transition: none;
+  }
+  /* hairline between rows, inset to the text like a ListRow (spans the ••• too) */
+  :global(.coin-item + .coin-item) .slide::before {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    left: calc(var(--sp-4) + 34px + var(--sp-3));
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
   .front {
     position: relative;
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: var(--sp-3);
@@ -228,23 +261,46 @@
     background: var(--surface);
     touch-action: pan-y;
     cursor: pointer;
-    transition:
-      transform 420ms var(--spring-snappy),
-      background-color 250ms;
+    transition: background-color 250ms;
     -webkit-tap-highlight-color: transparent;
   }
-  .front.dragging {
-    transition: none;
-  }
-  .front:active:not(.dragging) {
+  .slide:not(.dragging) .front:active {
     background: var(--surface-2);
-    transition:
-      transform 420ms var(--spring-snappy),
-      background-color 0ms;
+    transition: background-color 0ms;
   }
   .front:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
+  }
+  .more {
+    all: unset;
+    flex: none;
+    width: 44px;
+    margin-right: 6px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    color: var(--label-3);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .more-ic {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: var(--fill-3, var(--fill-2));
+    transition:
+      transform 150ms var(--ease-out),
+      background-color 150ms;
+  }
+  .more:active .more-ic {
+    transform: scale(0.9);
+    background: var(--fill-2);
+  }
+  .more:focus-visible .more-ic {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .sym-chip {
     flex: none;
@@ -271,16 +327,7 @@
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    padding: 10px var(--sp-3) 10px 0;
-  }
-  :global(.coin-item + .coin-item) .main::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    height: 0.5px;
-    background: var(--separator);
+    padding: 10px 2px 10px 0;
   }
   .text {
     flex: 1;

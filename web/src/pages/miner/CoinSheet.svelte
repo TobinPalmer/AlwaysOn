@@ -7,10 +7,10 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { duration, money, num, temp } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { MinerCoin, MinerStatus } from '$lib/types/miner';
   import { STATE_LABEL, stateTone, coinColor, coinAmt, dailyOf, deviceAlgo, joinMeta } from './shared';
 

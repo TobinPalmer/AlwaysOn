@@ -1,28 +1,62 @@
-// Auto-tune for the Optimize page: a guided benchmark that sweeps BzMiner `gpu_intensity` through the
-// real `PUT /miner/config` (the agent restarts the coin with the new launch args), measures hashrate,
-// GPU temperature, power and fan speed from the live `miner` topic / `GET /miner`, and keeps the
-// result on this device. Plus a "Watching results" check after applying a point, and a compact
-// history digest for the AI.
+// Auto-tune for the Optimize page: a guided benchmark that sweeps BzMiner `gpu_intensity` AND the GPU
+// tuning (`gpu_oc`: power limit, core-clock lock, memory offset — the big MH/W lever on a laptop GPU)
+// through a handful of configurations, measures hashrate, GPU temperature, power and fan speed, and
+// keeps the result on this device. Plus a "Watching results" check after applying a point, and a
+// compact history digest for the AI.
 //
 //   bench.start(cfg, coin, unit)   agent-side sweep (POST /miner/benchmark, polled — the phone can lock);
 //                                  falls back to a sweep driven from this page on older agents
 //   bench.resume()                 re-attach to a sweep the agent is running (page open)
-//   bench.cancel()                 stop and put the original intensity back
-//   recommend(result, goal, econ)  pick the measured point for a goal
+//   bench.cancel()                 stop and put the original settings back
+//   recommend(result, goal, econ)  pick the measured configuration for a goal
+//   applyTune(coin, tune)          apply one through the shared config store (minerCfg)
 //   watch.begin({...})             compare projection vs actual over 10 min (30 s on the mock)
 //
-// The benchmark endpoints and power-limit sweeps need agent support — see the report (backend gaps).
+// The benchmark endpoints and `gpu_oc` need agent support — see the report (backend gaps).
 
 import { api, ApiError } from '$lib/core/api';
-import { on } from '$lib/core/live.svelte';
+import { on } from '$lib/core/live.svelte.js';
 import { transport } from '$lib/core/transport';
 import type { MinerConfig, MinerConfigSaved, MinerHistory, MinerStatus } from '$lib/types/miner';
-import type { Goal } from './prefs.svelte';
+import type { Goal } from './prefs.svelte.js';
+import { GPU_PL, minerCfg, type GpuOc } from './configStore.svelte.js';
 
 // ------------------------------------------------------------------------------------------ types
 
-export interface BenchPoint {
+/** One benchmark configuration: BzMiner intensity plus the GPU tuning (null = driver default). */
+export interface Tune {
   intensity: number; // 0 = BzMiner default
+  /** board power limit, W */
+  pl: number | null;
+  /** locked core clock, MHz */
+  core: number | null;
+  /** memory clock offset, MHz */
+  mem: number | null;
+}
+
+export const STOCK: Tune = { intensity: 0, pl: null, core: null, mem: null };
+/** a power limit at/above the board default is "default" */
+const normPl = (w: number | null | undefined) => (w == null || w >= GPU_PL.max ? null : w);
+export const normTune = (t: Partial<Tune> & { intensity?: number }): Tune => ({ intensity: t.intensity ?? 0, pl: normPl(t.pl), core: t.core || null, mem: t.mem || null });
+export const tuneKey = (t: Tune) => `${t.intensity}|${t.pl ?? ''}|${t.core ?? ''}|${t.mem ?? ''}`;
+export const sameTune = (a: Tune | null | undefined, b: Tune | null | undefined) => !!a && !!b && tuneKey(normTune(a)) === tuneKey(normTune(b));
+/** What the PC runs now for a coin (`coins.<id>.gpu_intensity` + `gpu_oc`). */
+/** The parts of the `[miner]` config a sweep reads (MinerConfig or the store's MinerConfigX). */
+export type TuneCfg = { coins: Record<string, { gpu_intensity: number }>; gpu_oc?: GpuOc | null };
+export function tuneOfCfg(cfg: TuneCfg | null | undefined, coin: string): Tune {
+  const oc = cfg?.gpu_oc;
+  return normTune({ intensity: cfg?.coins[coin]?.gpu_intensity ?? 0, pl: oc?.power_limit_w, core: oc?.core_lock_mhz, mem: oc?.mem_offset_mhz });
+}
+/** "95 W · 1950 MHz · +1000 mem" — compact, for chart labels and step captions */
+export function tuneShort(t: Tune): string {
+  const parts = [t.pl ? `${t.pl} W` : 'Default power'];
+  if (t.core) parts.push(`${t.core} MHz`);
+  if (t.mem) parts.push(`${t.mem > 0 ? '+' : '−'}${Math.abs(t.mem)} mem`);
+  if (t.intensity) parts.push(`intensity ${t.intensity}`);
+  return parts.join(' · ');
+}
+
+export interface BenchPoint extends Tune {
   hash: number; // H/s (mean of samples)
   temp: number; // °C
   power: number; // W (miner + extra watts, as `MinerStatus.power_w`)
@@ -37,6 +71,8 @@ export interface BenchResult {
   unit: string;
   at: number;
   baseline: number; // intensity before the run
+  /** full configuration before the run */
+  base?: Tune;
   perfMode: string | null;
   powerLimit: number | null;
   points: BenchPoint[];
@@ -63,6 +99,8 @@ export interface Econ {
 
 const BENCH_KEY = 'ao.miner.bench';
 const WATCH_KEY = 'ao.miner.watch';
+const AUTO_KEY = 'ao.miner.autobench';
+const AUTO_DONE_KEY = 'ao.miner.autobench.driver';
 
 function read<T>(k: string): T | null {
   try {
@@ -80,8 +118,42 @@ function write(k: string, v: unknown) {
   }
 }
 
+/** Results saved before the sweep covered the GPU tuning: their points ran on driver defaults. */
+function normResult(r: BenchResult | null): BenchResult | null {
+  if (!r?.points) return null;
+  return { ...r, points: r.points.map((p) => ({ ...p, ...normTune(p) })) };
+}
+
 /** Mock agent → short steps so the whole flow can be tried (and screenshotted) in seconds. */
 export const isQuick = () => transport().kind === 'mock';
+
+/**
+ * "Auto re-benchmark after driver updates" (this device; the agent-side version is a backend gap:
+ * `[miner] auto_rebench`). When on, opening Optimize after a driver change starts the sweep once
+ * per driver version.
+ */
+class AutoBench {
+  #on = $state(typeof localStorage !== 'undefined' && localStorage.getItem(AUTO_KEY) === '1');
+  get on() {
+    return this.#on;
+  }
+  set on(v: boolean) {
+    this.#on = v;
+    write(AUTO_KEY, v ? 1 : null);
+  }
+  /** the driver version an automatic run was last started for */
+  get doneFor(): string | null {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(AUTO_DONE_KEY) : null;
+  }
+  markDone(driver: string) {
+    try {
+      localStorage.setItem(AUTO_DONE_KEY, driver);
+    } catch {
+      /* private mode */
+    }
+  }
+}
+export const autoBench = new AutoBench();
 
 // ------------------------------------------------------------------------------------------ helpers
 
@@ -96,24 +168,66 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 
 const mean = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
 
-/** Steps: BzMiner default first, then progressively lighter; always include the current setting. */
-export function sweepFor(baseline: number): number[] {
-  const s = [0, 22, 18, 14, 10];
-  if (!s.includes(baseline)) s.push(baseline);
-  return s.sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : b - a));
+/**
+ * Steps, hottest first: stock, a memory offset, then progressively tighter power caps with a core-clock
+ * lock (on a laptop GPU the cap is what buys MH/W — hashrate falls much slower than watts), and one
+ * lighter-intensity step for the quiet end. The current configuration is always measured too.
+ */
+const SWEEP: Tune[] = [
+  STOCK,
+  { intensity: 0, pl: null, core: null, mem: 1000 },
+  { intensity: 0, pl: 105, core: null, mem: 1000 },
+  { intensity: 0, pl: 95, core: 1950, mem: 1000 },
+  { intensity: 0, pl: 85, core: 1800, mem: 1000 },
+  { intensity: 0, pl: 75, core: 1650, mem: 1000 },
+  { intensity: 18, pl: 70, core: 1500, mem: 1000 },
+];
+export function sweepFor(base: Tune = STOCK): Tune[] {
+  const s = SWEEP.map((t) => ({ ...t }));
+  if (!s.some((t) => sameTune(t, base))) s.push(normTune(base));
+  return s;
 }
+
+/** POST /miner/benchmark `sweep` entries and job points use the config field names. */
+export const tuneWire = (t: Tune) => ({ gpu_intensity: t.intensity, power_limit_w: t.pl, core_lock_mhz: t.core, mem_offset_mhz: t.mem });
+type WireTune = { gpu_intensity?: number; intensity?: number; power_limit_w?: number | null; core_lock_mhz?: number | null; mem_offset_mhz?: number | null };
+const fromWire = (s: number | WireTune): Tune =>
+  typeof s === 'number' ? normTune({ intensity: s }) : normTune({ intensity: s.gpu_intensity ?? s.intensity ?? 0, pl: s.power_limit_w, core: s.core_lock_mhz, mem: s.mem_offset_mhz });
 
 export function stepTiming(quick = isQuick()) {
   return quick ? { settle: 1500, measure: 4000, poll: 1000 } : { settle: 20000, measure: 40000, poll: 3000 };
 }
 
-/** Put one coin's intensity (re-reads the config so concurrent edits elsewhere aren't lost). */
-export async function setIntensity(coin: string, intensity: number): Promise<MinerConfig> {
-  const cfg = await api.get<MinerConfig>('/miner/config');
+const ocOf = (t: Tune): GpuOc => ({ power_limit_w: t.pl, core_lock_mhz: t.core, mem_offset_mhz: t.mem });
+
+/** Benchmark steps (client-driven fallback): put one configuration straight through the API (re-reads
+ *  the config so concurrent edits elsewhere aren't lost). Callers reload `minerCfg` afterwards. */
+async function setTune(coin: string, t: Tune): Promise<MinerConfig> {
+  const cfg = await api.get<MinerConfig & { gpu_oc?: GpuOc }>('/miner/config');
   if (!cfg.coins[coin]) throw new Error(`Unknown coin “${coin}”`);
-  if (cfg.coins[coin].gpu_intensity === intensity) return cfg;
-  cfg.coins[coin].gpu_intensity = intensity;
+  if (sameTune(tuneOfCfg(cfg, coin), t)) return cfg;
+  cfg.coins[coin].gpu_intensity = t.intensity;
+  cfg.gpu_oc = ocOf(t);
   return (await api.put<MinerConfigSaved>('/miner/config', cfg)).config;
+}
+
+/**
+ * Apply a configuration through the shared config store (`minerCfg`), so Miner Settings / Advanced
+ * see it at once. Resolves true once the agent saved it; false if the save failed (the store has
+ * already rolled back and shown the error).
+ */
+export async function applyTune(coin: string, t: Tune): Promise<boolean> {
+  if (!minerCfg.cfg) await minerCfg.load();
+  if (!minerCfg.cfg?.coins[coin]) throw new Error(minerCfg.err ?? `Unknown coin “${coin}”`);
+  if (sameTune(tuneOfCfg(minerCfg.cfg, coin), t)) return true;
+  minerCfg.save((c) => {
+    c.coins[coin].gpu_intensity = t.intensity;
+    c.gpu_oc = ocOf(t);
+  });
+  // the store PUTs on the next tick; wait for it to land
+  await sleep(0);
+  for (let i = 0; i < 400 && (minerCfg.pending || minerCfg.saving); i++) await sleep(50);
+  return sameTune(tuneOfCfg(minerCfg.cfg, coin), t);
 }
 
 interface Sample {
@@ -146,24 +260,25 @@ function sampleOf(d: MinerStatus | undefined | null, coin: string): Sample | nul
 export type BenchPhase = 'idle' | 'running' | 'done' | 'error' | 'cancelled';
 export type BenchStage = 'applying' | 'settling' | 'measuring' | 'restoring';
 
-/** GET /miner/benchmark (backend gap — see the report for the full shape). */
+/** GET /miner/benchmark (backend gap — see the report for the full shape). Older agents send `steps` as
+ *  bare intensities and points without the tuning fields (= driver defaults). */
 interface AgentJob {
   id?: string;
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled';
   coin?: string;
   unit?: string;
-  steps?: number[];
+  steps?: (number | WireTune)[];
   idx?: number;
   stage?: BenchStage;
   stage_started_ms?: number;
   stage_ends_ms?: number;
   started_ms?: number;
   finished_ms?: number | null;
-  baseline?: number;
+  baseline?: number | WireTune;
   perf_mode?: string | null;
   power_limit_w?: number | null;
   driver_version?: string | null;
-  points?: { intensity: number; hashrate: number; temp_c: number; power_w: number; fan_pct: number | null; hotspot_c: number | null; throttled: boolean; samples: number }[];
+  points?: (WireTune & { hashrate: number; temp_c: number; power_w: number; fan_pct: number | null; hotspot_c: number | null; throttled: boolean; samples: number })[];
   error?: string | null;
 }
 
@@ -171,11 +286,11 @@ interface AgentJob {
 const missing = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 501 || e.code === 'not_found' || e.code === 'unsupported');
 
 const toPoints = (j: AgentJob): BenchPoint[] =>
-  (j.points ?? []).map((p) => ({ intensity: p.intensity, hash: p.hashrate, temp: p.temp_c, power: p.power_w, fan: p.fan_pct, hotspot: p.hotspot_c, throttled: p.throttled, samples: p.samples }));
+  (j.points ?? []).map((p) => ({ ...fromWire(p), hash: p.hashrate, temp: p.temp_c, power: p.power_w, fan: p.fan_pct, hotspot: p.hotspot_c, throttled: p.throttled, samples: p.samples }));
 
 class Bench {
   phase = $state<BenchPhase>('idle');
-  steps = $state<number[]>([]);
+  steps = $state<Tune[]>([]);
   idx = $state(0);
   stage = $state<BenchStage>('applying');
   stageStart = $state(0);
@@ -187,7 +302,7 @@ class Bench {
   coin = $state('');
   /** the sweep runs on the PC — safe to lock the phone or leave the page */
   agent = $state(false);
-  result = $state<BenchResult | null>(read<BenchResult>(BENCH_KEY));
+  result = $state<BenchResult | null>(normResult(read<BenchResult>(BENCH_KEY)));
   #ctl: AbortController | null = null;
   #follow: ReturnType<typeof setTimeout> | undefined;
   #unit = '';
@@ -207,7 +322,7 @@ class Bench {
   }
 
   /** Total expected duration (ms) — used for the "≈ 6 min" label and the ETA. */
-  estimate(steps = this.steps.length || 5, quick = isQuick()) {
+  estimate(steps = this.steps.length || SWEEP.length, quick = isQuick()) {
     const t = stepTiming(quick);
     return steps * (t.settle + t.measure + (quick ? 2500 : 15000));
   }
@@ -254,12 +369,13 @@ class Bench {
     }
   }
 
-  async start(cfg: MinerConfig, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[]; goal?: string; demoSkip?: number } = {}) {
+  async start(cfg: TuneCfg, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[]; goal?: string; demoSkip?: number } = {}) {
     if (this.running) return;
     this.#unit = unit;
-    Object.assign(this, { phase: 'running', steps: sweepFor(cfg.coins[coin]?.gpu_intensity ?? 0), idx: 0, points: [], error: null, coin, startedAt: Date.now(), stage: 'applying', stageStart: Date.now(), stageEnd: Date.now() + 2500 });
+    const steps = sweepFor(tuneOfCfg(cfg, coin));
+    Object.assign(this, { phase: 'running', steps, idx: 0, points: [], error: null, coin, startedAt: Date.now(), stage: 'applying', stageStart: Date.now(), stageEnd: Date.now() + 2500 });
     try {
-      await api.post<{ id: string }>('/miner/benchmark', { coin, goal: opts.goal, ...(opts.demoSkip ? { _demo_skip: opts.demoSkip } : {}) }, { retries: 0 });
+      await api.post<{ id: string }>('/miner/benchmark', { coin, goal: opts.goal, sweep: steps.map(tuneWire), ...(opts.demoSkip ? { _demo_skip: opts.demoSkip } : {}) }, { retries: 0 });
       this.agent = true;
       await this.#pollOnce();
       this.#poll();
@@ -278,7 +394,7 @@ class Bench {
   #apply(j: AgentJob) {
     if (j.coin) this.coin = j.coin;
     if (j.unit) this.#unit = j.unit;
-    if (j.steps) this.steps = j.steps;
+    if (j.steps) this.steps = j.steps.map(fromWire);
     this.idx = Math.max(0, j.idx ?? 0);
     if (j.stage) this.stage = j.stage;
     if (j.stage_started_ms) this.stageStart = j.stage_started_ms;
@@ -288,7 +404,8 @@ class Bench {
   }
 
   #store(j: AgentJob) {
-    this.save({ coin: j.coin ?? this.coin, unit: j.unit ?? this.#unit, at: j.finished_ms ?? Date.now(), baseline: j.baseline ?? 0, perfMode: j.perf_mode ?? null, powerLimit: j.power_limit_w ?? null, points: toPoints(j), quick: isQuick(), driver: j.driver_version ?? null, agent: true });
+    const base = fromWire(j.baseline ?? 0);
+    this.save({ coin: j.coin ?? this.coin, unit: j.unit ?? this.#unit, at: j.finished_ms ?? Date.now(), baseline: base.intensity, base, perfMode: j.perf_mode ?? null, powerLimit: j.power_limit_w ?? null, points: toPoints(j), quick: isQuick(), driver: j.driver_version ?? null, agent: true });
   }
 
   #fails = 0;
@@ -343,19 +460,19 @@ class Bench {
   #vis = false;
 
   /** Fallback for agents without POST /miner/benchmark: drive the sweep from this page. */
-  async #client(cfg: MinerConfig, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[] } = {}) {
+  async #client(cfg: TuneCfg, coin: string, unit: string, opts: { perfMode?: string | null; powerLimit?: number | null; seed?: BenchPoint[] } = {}) {
     if (this.running) return;
     const ctl = (this.#ctl = new AbortController());
     const { signal } = ctl;
     const quick = isQuick();
     const t = stepTiming(quick);
-    const baseline = cfg.coins[coin]?.gpu_intensity ?? 0;
-    const steps = sweepFor(baseline);
+    const base = tuneOfCfg(cfg, coin);
+    const steps = sweepFor(base);
     Object.assign(this, { phase: 'running', steps, idx: 0, points: [], error: null, coin, startedAt: Date.now() });
     const seed = opts.seed ?? [];
     this.points = seed.slice(0, steps.length - 1);
 
-    let current = baseline;
+    let current: Tune = base;
     let samples: Sample[] = [];
     let measuring = false;
     const take = (d: MinerStatus | undefined) => {
@@ -385,8 +502,8 @@ class Bench {
         const target = steps[i];
         // 1. apply (the agent restarts the coin with the new --intensity)
         stage('applying', quick ? 2500 : 15000);
-        if (target !== current) {
-          await setIntensity(coin, target);
+        if (!sameTune(target, current)) {
+          await setTune(coin, target);
           current = target;
           await sleep(quick ? 400 : 1500, signal);
         }
@@ -421,7 +538,7 @@ class Bench {
         this.points = [
           ...this.points,
           {
-            intensity: target,
+            ...target,
             hash: pick((s) => s.hash)!,
             temp: Math.round(pick((s) => s.temp)! * 10) / 10,
             power: Math.round(pick((s) => s.power)!),
@@ -432,7 +549,7 @@ class Bench {
           },
         ];
       }
-      this.save({ coin, unit, at: Date.now(), baseline, perfMode: opts.perfMode ?? null, powerLimit: opts.powerLimit ?? null, points: this.points, quick, driver: driverOf(this.live), agent: false });
+      this.save({ coin, unit, at: Date.now(), baseline: base.intensity, base, perfMode: opts.perfMode ?? null, powerLimit: opts.powerLimit ?? null, points: this.points, quick, driver: driverOf(this.live), agent: false });
       this.phase = 'done';
     } catch (e) {
       measuring = false;
@@ -444,15 +561,16 @@ class Bench {
     } finally {
       off();
       lock?.release().catch(() => {});
-      if (current !== baseline) {
+      if (!sameTune(current, base)) {
         this.stage = 'restoring';
         try {
-          await setIntensity(coin, baseline);
+          await setTune(coin, base);
         } catch (e) {
           this.phase = 'error';
-          this.error = `Couldn’t restore your previous setting: ${(e as Error).message}`;
+          this.error = `Couldn’t restore your previous settings: ${(e as Error).message}`;
         }
       }
+      minerCfg.load().catch(() => {});
       if (this.#ctl === ctl) this.#ctl = null;
       if (this.phase !== 'running') this.#finished(this.phase);
     }
@@ -495,15 +613,19 @@ export function recommend(r: BenchResult, goal: Goal, e: Econ): BenchPoint | nul
   return best(pool, (p) => (p.hash - h0) / (h1 - h0) - (p.temp - t0) / (t1 - t0) + p.hash / h1 / 1000);
 }
 
-/** The measured point at a given intensity (falls back to the nearest). */
-export function pointAt(r: BenchResult, intensity: number): BenchPoint | null {
+/** distance between two configurations, each knob scaled to its range */
+const tuneDist = (a: Tune, b: Tune) =>
+  Math.abs((a.intensity || 24) - (b.intensity || 24)) / 24 + Math.abs((a.pl ?? GPU_PL.max) - (b.pl ?? GPU_PL.max)) / GPU_PL.max + Math.abs((a.core ?? 2400) - (b.core ?? 2400)) / 2400 + Math.abs((a.mem ?? 0) - (b.mem ?? 0)) / 1000;
+
+/** The measured point for a configuration (falls back to the nearest). */
+export function pointAt(r: BenchResult, t: Tune): BenchPoint | null {
   if (!r.points.length) return null;
-  return r.points.find((p) => p.intensity === intensity) ?? [...r.points].sort((a, b) => Math.abs((a.intensity || 24) - (intensity || 24)) - Math.abs((b.intensity || 24) - (intensity || 24)))[0];
+  return r.points.find((p) => sameTune(p, t)) ?? [...r.points].sort((a, b) => tuneDist(a, t) - tuneDist(b, t))[0];
 }
 
 /** "GPU load" in outcome terms: hashrate relative to BzMiner's default (100%). */
 export function loadPct(r: BenchResult, p: BenchPoint): number {
-  const ref = r.points.find((x) => x.intensity === 0)?.hash ?? Math.max(...r.points.map((x) => x.hash));
+  const ref = r.points.find((x) => sameTune(x, STOCK))?.hash ?? Math.max(...r.points.map((x) => x.hash));
   return ref ? Math.round((p.hash / ref) * 100) : 100;
 }
 export const roundLoad = (v: number) => (v >= 99 ? 100 : Math.round(v / 5) * 5);
@@ -522,8 +644,9 @@ export interface WatchState {
   at: number;
   until: number;
   settleUntil: number;
-  from: number; // intensity before
-  to: number;
+  /** configuration before / after (older saves stored bare intensities) */
+  from: Tune;
+  to: Tune;
   projected: Reading;
   before: Reading;
   sum: Reading & { n: number };
@@ -532,8 +655,14 @@ export interface WatchState {
 
 const DONE_TOL = { hash: 0.05, temp: 3, power: 0.08 };
 
+function normWatch(w: WatchState | null): WatchState | null {
+  if (!w) return null;
+  const t = (x: Tune | number) => (typeof x === 'number' ? normTune({ intensity: x }) : normTune(x));
+  return { ...w, from: t(w.from as Tune | number), to: t(w.to as Tune | number) };
+}
+
 class Watch {
-  s = $state<WatchState | null>(read<WatchState>(WATCH_KEY));
+  s = $state<WatchState | null>(normWatch(read<WatchState>(WATCH_KEY)));
   now = $state(Date.now());
   #off: (() => void) | null = null;
   #tick: ReturnType<typeof setInterval> | undefined;

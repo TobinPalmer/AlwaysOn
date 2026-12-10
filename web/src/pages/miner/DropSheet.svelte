@@ -196,10 +196,10 @@
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { ask, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ago, duration, timeOfDay } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import HashChart from './HashChart.svelte';
   import MinerChart, { dayWord } from './MinerChart.svelte';
   import { ANOMALY_LABEL, ANOMALY_TONE, hashNum, toneVar } from './shared';

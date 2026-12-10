@@ -18,16 +18,16 @@
   import Icon from '$lib/ui/Icon.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { duration, num } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';
   import type { MinerActionHook, MinerLegacyImport } from '$lib/types/miner';
   import type { AutomationsTopic, ShortcutsTopic, Shortcut, Automation } from '$lib/types/extras';
   import NumStep from './NumStep.svelte';
-  import { minerCfg, type MinerConfigX } from './configStore.svelte';
-  import { legacyResult, saveLegacyResult } from './prefs.svelte';
+  import { minerCfg, type MinerConfigX } from './configStore.svelte.js';
+  import { legacyResult, saveLegacyResult } from './prefs.svelte.js';
 
   let { params }: PageProps = $props();
 

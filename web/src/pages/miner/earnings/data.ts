@@ -22,6 +22,19 @@ export type EarningsCoinExt = MinerEarningsCoin & {
   immature?: number | null;
 };
 
+/**
+ * Payout with the value recorded when the agent first saw it (backend gap: `usd` / `price_usd` on each
+ * `/miner/earnings` payment). Absent on older agents — the UI then labels today's value as "now".
+ */
+export type PaymentExt = MinerPayment & { usd?: number | null; price_usd?: number | null };
+
+/** USD value of a payout at receipt, or null when the agent didn't record one. */
+export function receiptUsd(p: PaymentExt): number | null {
+  if (p.usd != null && Number.isFinite(p.usd)) return p.usd;
+  if (p.price_usd != null && p.price_usd > 0) return p.amount * p.price_usd;
+  return null;
+}
+
 export function explorerOf(c: EarningsCoinExt): { name: string; url: (tx: string) => string } | null {
   const tpl = c.explorer_tx ?? EXPLORER[c.id]?.tx;
   if (!tpl) return null;
@@ -257,9 +270,9 @@ export function priceAt(points: [number, number][] | undefined, ms: number, tolM
 }
 
 /**
- * Tax export: one row per payout with its USD value *at receipt* (payment time × the price then,
- * from `/miner/prices?range=all`). Without history for that moment the current price is used and
- * the row is flagged as an estimate.
+ * Tax export: one row per payout with its USD value *at receipt*: the price the agent recorded with the
+ * payout (`price_usd`), else the daily close from `/miner/prices?range=all` nearest the payment time.
+ * Without either, the current price is used and the row is flagged as an estimate.
  */
 export function payoutsCsv(coins: EarningsCoinExt[], history?: Record<string, PriceSeries> | null): { csv: string; count: number; estimated: number } {
   const rows: unknown[][] = [['Date (UTC)', 'Coin', 'Amount', 'Fee', 'Price USD at receipt', 'Value USD at receipt', 'Price source', 'Transaction ID', 'Explorer']];
@@ -269,17 +282,20 @@ export function payoutsCsv(coins: EarningsCoinExt[], history?: Record<string, Pr
   let estimated = 0;
   for (const { c, p } of all) {
     const ex = explorerOf(c);
-    const then = priceAt(history?.[c.id]?.points, p.ts * 1000);
+    const pe = p as PaymentExt;
+    const recorded = pe.price_usd != null && pe.price_usd > 0 ? pe.price_usd : null;
+    const then = recorded ?? priceAt(history?.[c.id]?.points, p.ts * 1000);
     const price = then ?? c.price_usd;
-    const source = then != null ? 'Historical (at receipt)' : price != null ? 'Estimate (current price)' : 'Unavailable';
+    const source = recorded != null ? 'Recorded at receipt' : then != null ? 'Historical (daily close)' : price != null ? 'Estimate (current price)' : 'Unavailable';
     if (then == null) estimated++;
+    const value = recorded != null && pe.usd != null ? pe.usd : price != null ? p.amount * price : null;
     rows.push([
       new Date(p.ts * 1000).toISOString().replace('.000Z', 'Z'),
       c.symbol,
       p.amount,
       p.fee,
       price ?? '',
-      price != null ? (p.amount * price).toFixed(2) : '',
+      value != null ? value.toFixed(2) : '',
       source,
       p.tx,
       ex ? ex.url(p.tx) : '',

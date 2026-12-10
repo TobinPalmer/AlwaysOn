@@ -6,6 +6,9 @@
     · tappable highlight bands (≥ 44 px hit area, keyboard focusable) → onband(band, i)
     · an external, bindable scrub fraction so stacked charts share one crosshair (Health/Stocks)
     · several series, dashed reference lines (average, thresholds), reveal animation (reduce-motion aware)
+    · y labels drawn inside the plot, right-aligned to the content edge (no gutter past the card inset)
+    · accessible like iOS Health: the canvas is role="img" with a one-line summary; an invisible native
+      range over it is the adjustable slider (arrow keys / VoiceOver swipe up-down) with aria-valuetext
 
     <MinerChart series={[{ values, color: 'var(--good)', label: 'Hashrate' }]} {times} unit="MH/s"
                 format={(v) => `${v.toFixed(1)} MH/s`} paused={regions} bands={drops}
@@ -150,7 +153,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { onFrame } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { easeOut, fillUnder, fitCanvas, lerp, resolveColor, strokeCurve, type Pt } from '$lib/ui/chart';
   import type { XRegion } from './chartdata';
@@ -206,13 +209,14 @@
 
   let canvas = $state<HTMLCanvasElement>();
   let wrap = $state<HTMLDivElement>();
-  let padR = $state(40);
   let wrapW = $state(0);
   let active = $state(false);
-  const PAD_T = 8;
+  // y labels sit inside the plot, right-aligned to the content edge, just above their grid line;
+  // the top padding leaves room for the top one (which carries the unit)
+  const PAD_T = 16;
   const PAD_B = 20;
   const plotH = $derived(height - PAD_T - PAD_B);
-  const plotW = $derived(Math.max(0, wrapW - padR));
+  const plotW = $derived(Math.max(0, wrapW));
 
   const n = $derived(times.length);
   const t0 = $derived(times[0] ?? 0);
@@ -305,16 +309,8 @@
     const lo = loShown;
     const hi = hiShown;
 
-    // gutter sized to the widest final label (stable during animation)
-    ctx.font = font;
-    let lw = 0;
-    for (let v = axis.lo; v <= axis.hi + axis.step / 2; v += axis.step) {
-      const top = Math.abs(v - axis.hi) < axis.step / 2;
-      lw = Math.max(lw, ctx.measureText(top ? withUnit(tickText(v)) : tickText(v)).width);
-    }
-    const pr = Math.max(26, Math.min(80, Math.ceil(lw) + 10));
-    if (pr !== padR) padR = pr;
-    const pw = w - pr;
+    // full-width plot: no label gutter, so nothing spills past the card's content inset
+    const pw = w;
     const ph = h - PAD_T - PAD_B;
     const top = PAD_T;
     const bottom = top + ph;
@@ -362,14 +358,12 @@
       ctx.restore();
     }
 
-    // grid + y labels (one precision, unit on top)
+    // grid (labels are drawn over the series further down)
+    const gridYs: { yy: number; text: string }[] = [];
     ctx.save();
     ctx.strokeStyle = sep;
     ctx.lineWidth = 1;
     ctx.setLineDash([2, 3]);
-    ctx.font = font;
-    ctx.fillStyle = label3;
-    ctx.textBaseline = 'middle';
     for (let v = axis.lo; v <= axis.hi + axis.step / 2; v += axis.step) {
       const yy = Math.round(y(v)) + 0.5;
       if (yy < top - 1 || yy > bottom + 1) continue;
@@ -378,7 +372,7 @@
       ctx.lineTo(pw, yy);
       ctx.stroke();
       const isTop = Math.abs(v - axis.hi) < axis.step / 2;
-      ctx.fillText(isTop ? withUnit(tickText(v)) : tickText(v), pw + 6, yy);
+      gridYs.push({ yy, text: isTop ? withUnit(tickText(v)) : tickText(v) });
     }
     ctx.restore();
 
@@ -493,6 +487,22 @@
     });
     ctx.restore();
 
+    // y labels (one precision, unit on top): inside the plot, right-aligned to the content edge,
+    // sitting on their grid line, with a halo in the surface colour so a line passing under stays legible
+    ctx.save();
+    ctx.font = font;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = haloColor();
+    ctx.fillStyle = label3;
+    for (const g of gridYs) {
+      ctx.strokeText(g.text, pw - 1, g.yy - 2);
+      ctx.fillText(g.text, pw - 1, g.yy - 2);
+    }
+    ctx.restore();
+
     // crosshair + dots
     if (scrub != null && n > 1) {
       const i = idxOf(scrub);
@@ -520,6 +530,23 @@
       }
       ctx.restore();
     }
+  }
+
+  /** the first opaque background behind the chart (card / sheet / page), for the label halo */
+  let halo: { key: string; c: string } | null = null;
+  function haloColor(): string {
+    const key = `${settings.theme}|${settings.current.accent}`;
+    if (halo?.key === key) return halo.c;
+    let c = resolveColor('var(--surface)');
+    for (let el: Element | null = wrap ?? null; el; el = el.parentElement) {
+      const bg = getComputedStyle(el).backgroundColor;
+      if (bg && bg !== 'transparent' && !/rgba\(.*,\s*0\)$/.test(bg)) {
+        c = bg;
+        break;
+      }
+    }
+    halo = { key, c };
+    return c;
   }
 
   // data changes: re-target the axis; a new domain (first data / range switch, i.e. the span
@@ -655,8 +682,10 @@
     const i = scrub == null ? n - 1 : idxOf(scrub);
     const stepBy = e.shiftKey ? Math.max(1, Math.round(n / 12)) : 1;
     let j = i;
-    if (e.key === 'ArrowLeft') j = Math.max(0, i - stepBy);
-    else if (e.key === 'ArrowRight') j = Math.min(n - 1, i + stepBy);
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') j = Math.max(0, i - stepBy);
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') j = Math.min(n - 1, i + stepBy);
+    else if (e.key === 'PageDown') j = Math.max(0, i - Math.max(1, Math.round(n / 12)));
+    else if (e.key === 'PageUp') j = Math.min(n - 1, i + Math.max(1, Math.round(n / 12)));
     else if (e.key === 'Home') j = 0;
     else if (e.key === 'End') j = n - 1;
     else if (e.key === 'Escape') return setScrub(null);
@@ -685,7 +714,42 @@
     const x = f * plotW;
     return { x, flip: x > plotW / 2, rows, when: whenText(times[i], span), region: region?.label ?? (region ? 'Paused' : null), band: band?.label ?? null, tone: band?.tone ?? 'warn' };
   });
-  const valueText = $derived(tip ? `${tip.when}${tip.region ? `, ${tip.region}` : ''}${tip.rows.map((r) => `, ${r.label} ${r.text}`).join('')}` : 'Use arrow keys to inspect values');
+  const valueText = $derived.by(() => {
+    if (n < 2) return 'No data';
+    const i = scrub == null ? n - 1 : idxOf(scrub);
+    const f = fOfIdx(i);
+    const region = paused.find((r) => f >= r.f0 && f <= r.f1);
+    const band = bands.find((b) => f >= b.f0 - 0.004 && f <= b.f1 + 0.004);
+    const vals = series
+      .filter((s) => s.tip !== false && s.values[i] != null)
+      .map((s) => `${s.label} ${fmt(s.values[i] as number)}`);
+    const when = i === n - 1 && isNow ? 'Now' : whenText(times[i], span);
+    return [when, region && (region.label ?? 'Paused'), band?.label, ...vals].filter(Boolean).join(', ');
+  });
+  /** one-sentence summary for the chart image (VoiceOver reads it before the adjustable slider) */
+  const summary = $derived.by(() => {
+    if (n < 2) return `${label}: no data yet`;
+    const parts = [`${label}, ${whenText(t0, span)} to ${isNow ? 'now' : whenText(t1, span)}`];
+    for (const s of series) {
+      if (s.tip === false) continue;
+      let lo = Infinity;
+      let hi = -Infinity;
+      let last: number | null = null;
+      for (const v of s.values)
+        if (v != null && Number.isFinite(v)) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+          last = v;
+        }
+      if (last == null) continue;
+      parts.push(`${s.label} between ${fmt(lo)} and ${fmt(hi)}, latest ${fmt(last)}`);
+    }
+    for (const r of refs) if (r.label) parts.push(`${r.label} ${fmt(r.value)}`);
+    if (bands.length) parts.push(`${bands.length} highlighted ${bands.length === 1 ? 'drop' : 'drops'}`);
+    if (paused.length) parts.push(`paused ${paused.length === 1 ? 'once' : `${paused.length} times`}`);
+    return parts.join('. ') + '.';
+  });
+  const cur = $derived(n < 2 ? 0 : scrub == null ? n - 1 : idxOf(scrub));
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -699,19 +763,24 @@
   onpointercancel={pup}
   onpointerleave={pleave}
 >
-  <canvas
-    bind:this={canvas}
-    data-scrub
-    role="slider"
-    tabindex="0"
-    aria-label={label}
-    aria-valuemin={0}
-    aria-valuemax={Math.max(0, n - 1)}
-    aria-valuenow={scrub == null ? Math.max(0, n - 1) : idxOf(scrub)}
+  <!-- role="img" is valid ARIA for a canvas (Svelte lists canvas as interactive) -->
+  <!-- svelte-ignore a11y_no_interactive_element_to_noninteractive_role -->
+  <canvas bind:this={canvas} data-scrub role="img" aria-label={summary}></canvas>
+  <!-- the adjustable part: a native range (arrow keys; VoiceOver swipe up / down), invisible over the chart -->
+  <input
+    class="ax"
+    type="range"
+    min="0"
+    max={Math.max(0, n - 1)}
+    step="1"
+    value={cur}
+    disabled={n < 2}
+    aria-label="{label} values"
     aria-valuetext={valueText}
     onkeydown={key}
+    oninput={(e) => setScrub(fOfIdx(Number(e.currentTarget.value)))}
     onblur={() => setScrub(null)}
-  ></canvas>
+  />
 
   {#if onband && plotW > 0}
     {#each bands as b, i (i)}
@@ -755,9 +824,20 @@
     height: 100%;
     border-radius: 6px;
   }
-  canvas:focus-visible {
+  .mc:has(.ax:focus-visible) canvas {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+  }
+  .ax {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    appearance: none;
+    /* the canvas wrapper owns touch scrubbing; this is only for keyboard / assistive tech */
+    pointer-events: none !important;
   }
   .hit {
     position: absolute;
