@@ -26,6 +26,9 @@ pub const GPU_FAN_CURVE: u32 = 0x0011_0025;
 pub const BATTERY_LIMIT: u32 = 0x0012_0057;
 pub const GPU_ECO: u32 = 0x0009_0020;
 pub const GPU_MUX: u32 = 0x0009_0016;
+/// Keyboard backlight level (asus-wmi `ASUS_WMI_DEVID_KBD_BACKLIGHT`): DSTS low 7 bits = level 0-3,
+/// DEVS `0x80 | level`.
+pub const KBD_BACKLIGHT: u32 = 0x0005_0021;
 pub const TEMP_CPU: u32 = 0x0012_0094;
 #[allow(dead_code)] // dGPU temp is read via NVML; kept for reference
 pub const TEMP_GPU: u32 = 0x0012_0097;

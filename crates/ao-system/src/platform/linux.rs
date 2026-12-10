@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ao_core::{ApiError, Ctx};
 
-use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use super::{wsl_version_from_osrelease, AgentRuntime, ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
@@ -60,6 +60,28 @@ pub fn os_pretty() -> Option<OsPretty> {
     Some(OsPretty { name, version: get("VERSION_ID"), build: sysinfo::System::kernel_version().ok() })
 }
 
+/// Pid owning the foreground window: not tracked here (no portable query; X11/Wayland/AppKit
+/// differ), so per-app foreground minutes stay 0.
+pub fn foreground_pid() -> Option<u32> {
+    None
+}
+
+pub fn agent_runtime() -> AgentRuntime {
+    let distro = || {
+        std::env::var("WSL_DISTRO_NAME").ok().filter(|s| !s.is_empty()).or_else(|| {
+            os_pretty().map(|o| o.name.trim_end_matches(" (WSL)").to_string())
+        })
+    };
+    if ao_core::os::is_wsl() {
+        let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        return AgentRuntime { kind: "wsl", wsl_version: Some(wsl_version_from_osrelease(&rel)), distro: distro() };
+    }
+    if std::path::Path::new("/.dockerenv").exists() || std::path::Path::new("/run/.containerenv").exists() {
+        return AgentRuntime { kind: "container", wsl_version: None, distro: os_pretty().map(|o| o.name) };
+    }
+    AgentRuntime::native()
+}
+
 // ───────────────────────────── perf ─────────────────────────────
 // asus-wmi exposes `platform_profile` and `charge_control_end_threshold`; custom fan curves via
 // hwmon are not wired up here (needs root and is model specific).
@@ -101,11 +123,58 @@ pub fn hw_set_charge_limit(limit: u8) -> Result<(), ApiError> {
     std::fs::write(&f, limit.to_string())
         .map_err(|e| ApiError::internal(format!("writing {} failed ({e}); needs root", f.display())))
 }
+/// `/sys/class/leds/*::kbd_backlight` (asus-wmi, thinkpad_acpi, dell…).
+fn kbd_led() -> Option<PathBuf> {
+    std::fs::read_dir("/sys/class/leds")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("::kbd_backlight")))
+}
+/// Level scaled to 0-3 from the LED's `max_brightness`.
+pub fn kbd_backlight() -> Option<u8> {
+    let d = kbd_led()?;
+    let max: u32 = read_trim(d.join("max_brightness"))?.parse().ok().filter(|m| *m > 0)?;
+    let cur: u32 = read_trim(d.join("brightness"))?.parse().ok()?;
+    Some(((cur * 3 + max / 2) / max).min(3) as u8)
+}
+pub fn set_kbd_backlight(level: u8) -> Result<(), ApiError> {
+    let d = kbd_led().ok_or_else(|| ApiError::unsupported("keyboard backlight"))?;
+    let max: u32 = read_trim(d.join("max_brightness")).and_then(|m| m.parse().ok()).unwrap_or(3).max(1);
+    let v = (u32::from(level.min(3)) * max + 1) / 3;
+    std::fs::write(d.join("brightness"), v.to_string())
+        .map_err(|e| ApiError::internal(format!("writing the keyboard backlight failed ({e}); needs root or a udev rule")))
+}
 pub fn hw_gpu_mode() -> Option<GpuMode> {
     None
 }
 pub fn hw_set_gpu_eco(_eco: bool) -> Result<(), ApiError> {
     Err(ApiError::unsupported("GPU eco mode"))
+}
+// ASUS power limits / GPU MUX / CPU boost / live CPU sensors: not available here.
+pub fn hw_ppt_supported(_device: u32) -> bool {
+    false
+}
+pub fn hw_set_ppt(_device: u32, _watts: u32) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("power limits"))
+}
+pub fn hw_gpu_mux_supported() -> bool {
+    false
+}
+pub fn hw_set_gpu_mux(_ultimate: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("GPU MUX"))
+}
+pub async fn cpu_boost() -> Option<u32> {
+    None
+}
+pub async fn set_cpu_boost(_v: u32) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("CPU boost mode"))
+}
+pub fn cpu_sensors() -> (Option<u32>, Option<f64>) {
+    (None, None)
+}
+pub async fn crash_event_since(_since_ms: i64) -> Option<(i64, String)> {
+    None
 }
 
 pub fn os_power_mode_supported() -> bool {
@@ -343,6 +412,84 @@ pub async fn event_log(levels: &[crate::eventlog::Level], hours: u32, limit: usi
 
 // ───────────────────────────── files ─────────────────────────────
 
+// ───────────────────────────── wake / restart ─────────────────────────────
+
+/// Wired NIC Wake-on-LAN state from sysfs (+ `ethtool` when installed) and RTC wake support.
+pub async fn wake_sys() -> Option<super::WakeSys> {
+    let mut w = super::WakeSys::default();
+    let rtc = Path::new("/sys/class/rtc/rtc0/wakealarm").exists();
+    w.timers_allowed = (Some(rtc as u32), Some(rtc as u32));
+    let mut nics: Vec<PathBuf> = std::fs::read_dir("/sys/class/net").ok()?.flatten().map(|e| e.path()).collect();
+    nics.sort();
+    let wired = nics.into_iter().find(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        p.join("device").exists()
+            && !p.join("wireless").exists()
+            && std::fs::read_to_string(p.join("type")).map(|t| t.trim() == "1").unwrap_or(false)
+            && !name.starts_with("lo")
+    });
+    if let Some(p) = wired {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let mac = std::fs::read_to_string(p.join("address")).unwrap_or_default().trim().to_ascii_uppercase();
+        let armed = std::fs::read_to_string(p.join("device/power/wakeup")).map(|s| s.trim() == "enabled").unwrap_or(false);
+        let magic = if ao_core::cmd::which("ethtool") {
+            let out = ao_core::cmd::run("ethtool", &[&name], Duration::from_secs(5)).await;
+            out.stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("Wake-on:"))
+                .map(|l| l.trim_start_matches("Wake-on:").contains('g'))
+        } else {
+            None
+        };
+        w.nic = Some(super::NicWake { iface: name, mac, magic, armed });
+    }
+    Some(w)
+}
+
+/// RTC wake alarm (`/sys/class/rtc/rtc0/wakealarm`, root only).
+pub fn set_wake_timer(at_ms: Option<i64>) -> Result<bool, ApiError> {
+    let path = Path::new("/sys/class/rtc/rtc0/wakealarm");
+    if !path.exists() {
+        return Err(ApiError::unsupported("this machine has no RTC wake alarm"));
+    }
+    let write = |s: String| {
+        std::fs::write(path, s).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ApiError::unsupported("setting a wake alarm needs the agent to run as root")
+            } else {
+                ApiError::internal(format!("wakealarm: {e}"))
+            }
+        })
+    };
+    write("0".into())?;
+    if let Some(at) = at_ms {
+        write((at / 1000).to_string())?;
+    }
+    Ok(true)
+}
+
+/// Debian/Ubuntu's `/var/run/reboot-required` (+ `.pkgs`).
+pub async fn reboot_pending() -> Option<super::RebootSys> {
+    let flag = Path::new("/var/run/reboot-required");
+    let Ok(meta) = std::fs::metadata(flag) else {
+        return Some(super::RebootSys::default());
+    };
+    let since_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+    let mut updates: Vec<String> = std::fs::read_to_string("/var/run/reboot-required.pkgs")
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    updates.dedup();
+    Some(super::RebootSys { reasons: vec!["packages"], since_ms, updates })
+}
+
+pub async fn net_block_ip(_ip: std::net::IpAddr, _block: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("blocking a LAN device isn't available on Linux"))
+}
+
 pub async fn open_path(path: &Path) -> Result<(), ApiError> {
     if !ao_core::cmd::which("xdg-open") {
         return Err(ApiError::unsupported("opening files (no xdg-open)"));
@@ -381,6 +528,8 @@ pub fn extra_roots(_ctx: &Ctx) -> Vec<FileRoot> {
 // ───────────────────────────── startup apps / app icons / Wi-Fi ─────────────────────────────
 
 mod wlan;
+mod preview;
+pub use preview::file_poster;
 pub use wlan::{wifi_connect, wifi_prefer_ethernet, wifi_set_enabled, wifi_state};
 
 pub async fn startup_list() -> Result<Vec<crate::startup::StartupItem>, ApiError> {

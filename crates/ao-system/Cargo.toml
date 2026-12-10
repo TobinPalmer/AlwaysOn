@@ -21,6 +21,7 @@ bytes.workspace = true
 once_cell.workspace = true
 regex.workspace = true
 base64.workspace = true
+sha2.workspace = true
 
 sysinfo = "0.40"
 nvml-wrapper = "0.13"
@@ -53,4 +54,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+# COM shell interfaces (IShellItemImageFactory thumbnails for /files/preview); windows-sys has no COM vtables.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }

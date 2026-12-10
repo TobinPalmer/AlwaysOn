@@ -241,6 +241,45 @@ fn current_mode(ctx: &Ctx, hw: &HwCaps) -> (Option<PerfMode>, &'static str) {
     (None, "unknown")
 }
 
+/// The mode in effect right now (blocking: may query the hardware).
+pub(crate) fn current_mode_now(ctx: &Ctx) -> Option<PerfMode> {
+    current_mode(ctx, &HW.read().clone()).0
+}
+
+pub(crate) fn hw_caps() -> HwCaps {
+    HW.read().clone()
+}
+
+/// Serializes hardware writes with this module (held across `apply_mode_locked`).
+pub(crate) async fn lock_writes() -> tokio::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().await
+}
+
+/// `apply_mode` for callers already holding `lock_writes()`.
+pub(crate) async fn apply_mode_locked(ctx: &Ctx, mode: PerfMode) -> Result<(), ApiError> {
+    apply_mode(ctx, mode).await
+}
+
+/// BIOS default curves per mode (they never change, so read them once).
+type CurveCache = BTreeMap<(PerfMode, u8), Vec<CurvePoint>>;
+static DEFAULT_CURVES: Lazy<parking_lot::Mutex<CurveCache>> = Lazy::new(Default::default);
+
+fn default_curve(fan: Fan, mode: PerfMode) -> Option<Vec<CurvePoint>> {
+    let key = (mode, fan as u8);
+    if let Some(c) = DEFAULT_CURVES.lock().get(&key) {
+        return Some(c.clone());
+    }
+    let c = platform::hw_read_curve(fan, mode).and_then(|b| decode_curve(&b))?;
+    DEFAULT_CURVES.lock().insert(key, c.clone());
+    Some(c)
+}
+
+/// Blocking: the (cpu, gpu) curves in effect for `mode` (custom, else the BIOS default).
+pub(crate) fn active_curves(ctx: &Ctx, mode: PerfMode) -> (Option<Vec<CurvePoint>>, Option<Vec<CurvePoint>>) {
+    let mc = cfg(ctx).perf.curves.get(mode.as_str()).cloned().unwrap_or_default();
+    (mc.cpu.or_else(|| default_curve(Fan::Cpu, mode)), mc.gpu.or_else(|| default_curve(Fan::Gpu, mode)))
+}
+
 fn curve_json(custom: Option<&Vec<CurvePoint>>, default: Option<Vec<CurvePoint>>) -> Value {
     json!({
         "points": custom.cloned().or_else(|| default.clone()),
@@ -274,7 +313,7 @@ fn build_state(ctx: &Ctx) -> Value {
         None
     };
     let charge_limit = if hw.charge_limit { c.perf.charge_limit.or_else(platform::hw_charge_limit) } else { None };
-    let gpu_mode = if hw.gpu_mode { platform::hw_gpu_mode() } else { None };
+    let gpu_mode = if hw.gpu_mode { crate::perfx::effective_gpu_mode(platform::hw_gpu_mode()) } else { None };
     let custom_modes: Vec<&String> =
         c.perf.curves.iter().filter(|(_, v)| v.cpu.is_some() || v.gpu.is_some()).map(|(k, _)| k).collect();
     json!({
@@ -289,6 +328,9 @@ fn build_state(ctx: &Ctx) -> Value {
         "charge_once": crate::battery_care::once_state(),
         "gpu_mode": gpu_mode,
         "gpu_mode_supported": hw.gpu_mode,
+        "gpu_mode_pending": crate::perfx::mux_pending().map(|p| p.target),
+        "gpu_mode_deferred": crate::perfx::deferred(),
+        "gpu_mode_deferred_waiting": crate::perfx::deferred_waiting(),
         "fan_curves_supported": hw.fan_curves,
         "curves": curves,
         "custom_curve_modes": custom_modes,
@@ -354,21 +396,54 @@ async fn apply_mode(ctx: &Ctx, mode: PerfMode) -> Result<(), ApiError> {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             apply_custom_curves(ctx, mode).await?;
         }
+        crate::perfx::apply_for_mode(mode).await;
         Ok(())
     } else if hw.os_power_mode {
-        blocking(move || platform::set_os_power_mode(mode)).await
+        blocking(move || platform::set_os_power_mode(mode)).await?;
+        crate::perfx::apply_for_mode(mode).await;
+        Ok(())
     } else {
         Err(ApiError::unsupported("performance modes"))
     }
 }
 
 pub async fn set_mode(ctx: &Ctx, mode: PerfMode) -> Result<Value, ApiError> {
+    // A manual change while a profile is in control pauses profiles for a while.
+    crate::perfprofiles::on_manual_mode(ctx, mode);
     let _g = WRITE_LOCK.lock().await;
     apply_mode(ctx, mode).await?;
     save_cfg(ctx, |c| c.perf.mode = Some(mode))?;
     ctx.timeline().info("perf", format!("Performance mode: {}", mode.as_str()));
     drop(_g);
     Ok(publish(ctx).await)
+}
+
+/// Mode change driven by a performance profile (not a manual change). Always re-applies the
+/// mode, so the BIOS reloads its curves/limits before the profile's own are written.
+pub(crate) async fn set_mode_auto(ctx: &Ctx, mode: PerfMode, why: &str) -> Result<(), ApiError> {
+    let _g = WRITE_LOCK.lock().await;
+    apply_mode(ctx, mode).await?;
+    save_cfg(ctx, |c| c.perf.mode = Some(mode))?;
+    ctx.timeline().info("perf", format!("Performance mode: {} ({why})", mode.as_str()));
+    drop(_g);
+    publish(ctx).await;
+    Ok(())
+}
+
+/// Write fan curves to the hardware without saving them as the mode's own (performance
+/// profiles); the saved curves come back with the next mode switch.
+pub(crate) async fn write_curves_temp(cpu: Option<Vec<CurvePoint>>, gpu: Option<Vec<CurvePoint>>) -> Result<(), ApiError> {
+    if !HW.read().fan_curves {
+        return Ok(());
+    }
+    let _g = WRITE_LOCK.lock().await;
+    for (fan, pts) in [(Fan::Cpu, cpu), (Fan::Gpu, gpu)] {
+        let Some(pts) = pts else { continue };
+        validate_curve(&pts).map_err(ApiError::bad)?;
+        let bytes = encode_curve(&pts);
+        blocking(move || platform::hw_write_curve(fan, &bytes)).await?;
+    }
+    Ok(())
 }
 
 pub async fn set_charge_limit(ctx: &Ctx, limit: i64) -> Result<Value, ApiError> {
@@ -470,36 +545,138 @@ pub async fn reset_fan_curve(ctx: &Ctx, mode: Option<&str>, fan: Option<Fan>) ->
     Ok(publish(ctx).await)
 }
 
-pub async fn set_gpu_mode(ctx: &Ctx, target: GpuMode, force: bool) -> Result<Value, ApiError> {
+/// `POST /perf/gpu-mode` body (also the `perf.set_gpu_mode` action args).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GpuReq {
+    pub mode: Option<GpuMode>,
+    /// Switch to Eco even if apps hold the dGPU (they may crash).
+    pub force: bool,
+    /// Process names (from the 409 `apps`) to close gracefully before switching to Eco.
+    pub close: Vec<String>,
+    /// Queue a MUX (Ultimate) change for the next restart.
+    pub on_restart: bool,
+    /// Switch to Eco once nothing holds the dGPU.
+    pub when_free: bool,
+    /// Cancel a waiting `when_free` switch.
+    pub cancel_deferred: bool,
+}
+
+fn gpu_name(m: GpuMode) -> &'static str {
+    match m {
+        GpuMode::Eco => "Eco (dGPU off)",
+        GpuMode::Standard => "Standard",
+        GpuMode::Ultimate => "Ultimate (MUX)",
+    }
+}
+
+/// Put the MUX back the way it was before a queued change.
+async fn undo_mux(ctx: &Ctx, p: crate::perfx::MuxPending) -> Result<(), ApiError> {
+    let ultimate = p.from == GpuMode::Ultimate;
+    blocking(move || platform::hw_set_gpu_mux(ultimate)).await?;
+    if p.from == GpuMode::Eco {
+        if let Err(e) = blocking(|| platform::hw_set_gpu_eco(true)).await {
+            tracing::warn!("restoring Eco after cancelling the MUX switch: {e}");
+        }
+    }
+    crate::perfx::set_mux_pending(None);
+    ctx.timeline().info("perf", format!("Queued switch to {} cancelled", gpu_name(p.target)));
+    Ok(())
+}
+
+pub async fn set_gpu_mode(ctx: &Ctx, req: GpuReq) -> Result<Value, crate::perfx::GpuErr> {
+    use crate::perfx::{self, GpuErr, MuxPending};
     if !HW.read().gpu_mode {
-        return Err(ApiError::unsupported("GPU mode switching"));
+        return Err(ApiError::unsupported("GPU mode switching").into());
     }
-    let _g = WRITE_LOCK.lock().await;
-    let current = blocking(|| platform::hw_gpu_mode().ok_or_else(|| ApiError::unsupported("GPU mode"))).await?;
-    if target == GpuMode::Ultimate {
-        return Err(ApiError::bad("Ultimate (MUX) mode needs a reboot; change it in Armoury Crate / G-Helper"));
-    }
-    if current == GpuMode::Ultimate {
-        return Err(ApiError::Conflict("GPU is in Ultimate (MUX) mode; switch to Standard in Armoury Crate / G-Helper first".into()));
-    }
-    if current == target {
-        drop(_g);
+    if req.cancel_deferred {
+        if perfx::cancel_deferred() {
+            ctx.timeline().info("perf", "Waiting GPU switch cancelled".to_string());
+        }
         return Ok(publish(ctx).await);
     }
-    if target == GpuMode::Eco && !force {
-        let pids = blocking(|| Ok(crate::gpu::gpu_pids())).await?;
-        if !pids.is_empty() {
-            let names = crate::processes::names_for(&pids);
-            return Err(ApiError::Conflict(format!(
-                "apps are using the dGPU ({}); close them or pass force=true (they may crash)",
-                names.join(", ")
-            )));
+    let target = req.mode.ok_or_else(|| ApiError::bad("\"mode\" is required (eco|standard|ultimate)"))?;
+    let g = WRITE_LOCK.lock().await;
+    let raw = blocking(|| platform::hw_gpu_mode().ok_or_else(|| ApiError::unsupported("GPU mode"))).await?;
+    let pending = perfx::mux_pending();
+    let current = pending.map(|p| p.from).unwrap_or(raw);
+    if let Some(p) = pending {
+        if p.target == target {
+            drop(g);
+            let mut v = publish(ctx).await;
+            v["pending_restart"] = json!(true);
+            return Ok(v);
+        }
+        undo_mux(ctx, p).await?;
+    }
+    if target == current {
+        perfx::cancel_deferred();
+        drop(g);
+        return Ok(publish(ctx).await);
+    }
+    if target == GpuMode::Ultimate || current == GpuMode::Ultimate {
+        if req.when_free {
+            return Err(ApiError::bad("Ultimate needs a restart; it can't wait for apps to close").into());
+        }
+        if !req.on_restart {
+            return Err(GpuErr::Conflict(json!({
+                "error": "Switching to or from Ultimate (MUX) needs a restart; pass on_restart=true to queue it",
+                "code": "conflict",
+                "restart_required": true,
+            })));
+        }
+        if !blocking(|| Ok(platform::hw_gpu_mux_supported())).await? {
+            return Err(ApiError::unsupported("GPU MUX (Ultimate) switching").into());
+        }
+        let ultimate = target == GpuMode::Ultimate;
+        if ultimate && current == GpuMode::Eco {
+            // Like G-Helper: the dGPU must be powered before handing it the display.
+            blocking(|| platform::hw_set_gpu_eco(false)).await?;
+        }
+        blocking(move || platform::hw_set_gpu_mux(ultimate)).await?;
+        let boot_ms = blocking(|| Ok(perfx::boot_ms())).await?;
+        perfx::set_mux_pending(Some(MuxPending { target, from: current, boot_ms, ts: ao_core::now_ms() }));
+        perfx::cancel_deferred();
+        ctx.timeline().info("perf", format!("GPU mode {} queued for the next restart", gpu_name(target)));
+        drop(g);
+        let mut v = publish(ctx).await;
+        v["pending_restart"] = json!(true);
+        return Ok(v);
+    }
+    if target == GpuMode::Eco && !req.force {
+        let mut apps = blocking(|| Ok(perfx::dgpu_apps())).await?;
+        // Only close processes that actually hold the dGPU.
+        let close: Vec<String> =
+            req.close.iter().filter(|n| apps.iter().any(|a| a.name.eq_ignore_ascii_case(n))).cloned().collect();
+        if !close.is_empty() {
+            for n in close {
+                if let Err(e) = crate::processes::kill_by_name(ctx, n.clone(), false).await {
+                    tracing::warn!("closing {n} before Eco: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            apps = blocking(|| Ok(perfx::dgpu_apps())).await?;
+        }
+        if !apps.is_empty() {
+            let labels = apps.iter().map(|a| a.label.clone()).collect::<Vec<_>>().join(", ");
+            if req.when_free {
+                perfx::start_deferred(ctx, GpuMode::Eco);
+                ctx.timeline().info("perf", format!("GPU will switch to Eco once {labels} close"));
+                drop(g);
+                return Ok(publish(ctx).await);
+            }
+            return Err(GpuErr::Conflict(json!({
+                "error": format!("apps are using the dGPU ({labels}); close them or pass force=true (they may crash)"),
+                "code": "conflict",
+                "apps": apps,
+            })));
         }
     }
     let eco = target == GpuMode::Eco;
     blocking(move || platform::hw_set_gpu_eco(eco)).await?;
-    ctx.timeline().info("perf", format!("GPU mode: {}", if eco { "Eco (dGPU off)" } else { "Standard" }));
-    drop(_g);
+    perfx::cancel_deferred();
+    ctx.timeline().info("perf", format!("GPU mode: {}", gpu_name(target)));
+    drop(g);
     Ok(publish(ctx).await)
 }
 
@@ -588,12 +765,6 @@ struct ResetBody {
     fan: Option<String>,
 }
 #[derive(Deserialize)]
-struct GpuBody {
-    mode: GpuMode,
-    #[serde(default)]
-    force: bool,
-}
-#[derive(Deserialize)]
 struct CurvesQuery {
     mode: Option<String>,
 }
@@ -640,6 +811,7 @@ async fn get_curves(State(ctx): State<Ctx>, Query(q): Query<CurvesQuery>) -> Api
                 "points": CURVE_POINTS, "min_temp": CURVE_MIN_TEMP, "max_temp": CURVE_MAX_TEMP,
                 "min_last_pct": CURVE_MIN_LAST_PCT, "hot_temp": CURVE_HOT_TEMP, "hot_min_pct": CURVE_HOT_MIN_PCT,
             },
+            "rpm": crate::perfx::rpm_json(),
         }))
     })
     .await?;
@@ -655,8 +827,13 @@ async fn post_reset(State(ctx): State<Ctx>, Json(b): Json<ResetBody>) -> ApiResu
     Ok(Json(reset_fan_curve(&ctx, b.mode.as_deref(), fan).await?))
 }
 
-async fn post_gpu(State(ctx): State<Ctx>, Json(b): Json<GpuBody>) -> ApiResult<Json<Value>> {
-    Ok(Json(set_gpu_mode(&ctx, b.mode, b.force).await?))
+async fn post_gpu(State(ctx): State<Ctx>, Json(b): Json<GpuReq>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match set_gpu_mode(&ctx, b).await {
+        Ok(v) => Json(v).into_response(),
+        Err(crate::perfx::GpuErr::Conflict(v)) => (axum::http::StatusCode::CONFLICT, Json(v)).into_response(),
+        Err(crate::perfx::GpuErr::Api(e)) => e.into_response(),
+    }
 }
 
 pub fn router() -> ModRouter {
@@ -764,12 +941,19 @@ fn register_actions(ctx: &Ctx) {
         },
     );
     a.register(
-        spec("perf.set_gpu_mode", "Switch the dGPU between Eco (off) and Standard")
-            .args(json!({"mode": "eco|standard", "force": "bool (switch even if apps use the dGPU)"}))
+        spec("perf.set_gpu_mode", "Switch the GPU mode: Eco (dGPU off), Standard, or Ultimate (MUX, queued for the next restart)")
+            .args(json!({
+                "mode": "eco|standard|ultimate",
+                "force": "bool (switch to Eco even if apps use the dGPU)",
+                "close": "[process names] to close gracefully before Eco (optional)",
+                "on_restart": "bool (required for Ultimate changes: queue the MUX switch for the next restart)",
+                "when_free": "bool (switch to Eco once no app holds the dGPU)",
+                "cancel_deferred": "bool (cancel a waiting when_free switch)"
+            }))
             .danger(),
         |ctx, v| async move {
-            let a: GpuBody = args(v)?;
-            set_gpu_mode(&ctx, a.mode, a.force).await
+            let a: GpuReq = args(v)?;
+            set_gpu_mode(&ctx, a).await.map_err(|e| e.into_api())
         },
     );
 }

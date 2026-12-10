@@ -321,6 +321,20 @@ pub struct LanDevice {
     pub entry: ArpEntry,
     pub hostname: Option<String>,
     pub vendor: Option<&'static str>,
+    /// `false` when the MAC is randomised/locally administered (private Wi-Fi addresses change, so
+    /// a magic packet can't target them) or multicast; otherwise `null` — whether a NIC answers
+    /// Wake-on-LAN can't be read over the network.
+    pub wakeable: Option<bool>,
+}
+
+/// See [`LanDevice::wakeable`].
+fn mac_wakeable(mac: &str) -> Option<bool> {
+    let first = u8::from_str_radix(mac.get(..2)?, 16).ok()?;
+    if first & 0x03 != 0 {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -595,6 +609,8 @@ pub struct SpeedState {
     pub error: Option<String>,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
+    /// `manual` (Run test / POST) or `scheduled` (run as an action, e.g. the nightly automation).
+    pub trigger: Option<&'static str>,
 }
 
 static SPEED: Lazy<Mutex<SpeedState>> = Lazy::new(|| Mutex::new(SpeedState { phase: "idle".into(), ..Default::default() }));
@@ -706,7 +722,8 @@ async fn run_speedtest(ctx: Ctx) {
     let res: Result<(), ApiError> = async {
         let client = speed_client()?;
         speed_update(&ctx, |s| {
-            *s = SpeedState { running: true, phase: "ping".into(), started_ms: Some(now_ms()), ..Default::default() };
+            let trigger = s.trigger;
+            *s = SpeedState { running: true, phase: "ping".into(), started_ms: Some(now_ms()), trigger, ..Default::default() };
         });
         let (ping, jitter, colo) = speed_ping(&client).await?;
         speed_update(&ctx, |s| {
@@ -784,13 +801,13 @@ async fn run_speedtest(ctx: Ctx) {
     SPEED_RUNNING.store(false, Ordering::SeqCst);
 }
 
-pub fn start_speedtest(ctx: &Ctx) -> Result<Value, ApiError> {
+pub fn start_speedtest(ctx: &Ctx, trigger: &'static str) -> Result<Value, ApiError> {
     if SPEED_RUNNING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::Conflict("a speed test is already running".into()));
     }
     {
         let mut s = SPEED.lock();
-        *s = SpeedState { running: true, phase: "ping".into(), started_ms: Some(now_ms()), ..Default::default() };
+        *s = SpeedState { running: true, phase: "ping".into(), started_ms: Some(now_ms()), trigger: Some(trigger), ..Default::default() };
     }
     SPEED_CANCEL.store(false, Ordering::SeqCst);
     let h = tokio::spawn(run_speedtest(ctx.clone()));
@@ -864,7 +881,8 @@ async fn get_devices() -> Json<Value> {
         .zip(names)
         .map(|(entry, hostname)| {
             let vendor = mac_vendor(&entry.mac);
-            LanDevice { entry, hostname, vendor }
+            let wakeable = mac_wakeable(&entry.mac);
+            LanDevice { entry, hostname, vendor, wakeable }
         })
         .collect();
     Json(json!({ "devices": devices }))
@@ -876,8 +894,22 @@ async fn post_wol(State(ctx): State<Ctx>, Json(b): Json<WolBody>) -> ApiResult<J
     Ok(Json(v))
 }
 
-async fn post_speedtest(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
-    Ok(Json(start_speedtest(&ctx)?))
+#[derive(Deserialize, Default)]
+struct SpeedBody {
+    trigger: Option<String>,
+}
+
+fn speed_trigger(t: Option<&str>, default: &'static str) -> &'static str {
+    match t {
+        Some("scheduled") => "scheduled",
+        Some("manual") => "manual",
+        _ => default,
+    }
+}
+
+async fn post_speedtest(State(ctx): State<Ctx>, body: Option<Json<SpeedBody>>) -> ApiResult<Json<Value>> {
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    Ok(Json(start_speedtest(&ctx, speed_trigger(b.trigger.as_deref(), "manual"))?))
 }
 
 async fn get_speedtest() -> Json<SpeedState> {
@@ -917,7 +949,11 @@ pub fn start(ctx: &Ctx) {
         let b: PingBody = args(v)?;
         Ok(serde_json::to_value(ping(&b.host, b.count.unwrap_or(4)).await?)?)
     });
-    a.register(spec("network.speedtest", "Run an internet speed test (Cloudflare)"), |ctx, _v| async move { start_speedtest(&ctx) });
+    a.register(
+        spec("network.speedtest", "Run an internet speed test (Cloudflare)")
+            .args(json!({ "trigger": "scheduled|manual (optional; default scheduled — actions are usually automations)" })),
+        |ctx, v| async move { start_speedtest(&ctx, speed_trigger(v.get("trigger").and_then(Value::as_str), "scheduled")) },
+    );
     a.register(spec("network.speedtest_cancel", "Cancel a running speed test"), |ctx, _v| async move { Ok(cancel_speedtest(&ctx)) });
 
     let ctx = ctx.clone();
@@ -943,6 +979,14 @@ pub fn app_rates_for_pid(pid: u32) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wakeable_macs() {
+        assert_eq!(super::mac_wakeable("da:a1:19:00:00:01"), Some(false)); // locally administered
+        assert_eq!(super::mac_wakeable("01:00:5e:00:00:fb"), Some(false)); // multicast
+        assert_eq!(super::mac_wakeable("bc:24:11:aa:bb:cc"), None);
+        assert_eq!(super::mac_wakeable(""), None);
+    }
+
     use super::*;
 
     const NETSH: &str = r#"

@@ -110,7 +110,7 @@ fn fresh(s: &mut crate::telemetry::Sys) {
     }
 }
 
-fn snapshot() -> Result<Vec<ProcInfo>, ApiError> {
+pub(crate) fn snapshot() -> Result<Vec<ProcInfo>, ApiError> {
     with_sys(|s| {
         // Two samples are needed for CPU% the very first time.
         if s.last_procs.is_none() {
@@ -154,22 +154,6 @@ fn snapshot() -> Result<Vec<ProcInfo>, ApiError> {
     })
 }
 
-/// Process names for pids (used for "apps using the dGPU" messages).
-pub fn names_for(pids: &[u32]) -> Vec<String> {
-    with_sys(|s| {
-        let mut v: Vec<String> = pids
-            .iter()
-            .filter_map(|p| s.sys.process(Pid::from_u32(*p)).map(|p| p.name().to_string_lossy().to_string()))
-            .collect();
-        v.sort();
-        v.dedup();
-        if v.is_empty() {
-            v = pids.iter().map(|p| format!("pid {p}")).collect();
-        }
-        v
-    })
-    .unwrap_or_default()
-}
 
 fn group_key(name: &str) -> String {
     name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name).to_ascii_lowercase()
@@ -692,6 +676,7 @@ pub fn tick(publish: bool, limit: usize) -> Option<Value> {
     let mut all = snapshot().ok()?;
     let now = ao_core::now_ms();
     procstats::record(now, &all);
+    crate::batteryapps::record(now, &all);
     if !publish {
         return None;
     }

@@ -24,6 +24,9 @@ const HISTORY_MS: i64 = 10 * 60 * 1000;
 /// Per-minute averages kept for the long-range history (battery / temps over a day).
 const LONG_HISTORY_MS: i64 = 24 * 60 * 60 * 1000;
 const LONG_BUCKET_MS: i64 = 60 * 1000;
+/// 10-minute averages kept for a week (battery weekly view, memory trend); persisted.
+const WEEK_HISTORY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const WEEK_BUCKET_MS: i64 = 10 * 60 * 1000;
 /// Max rows in the `processes` topic.
 const PROC_TOPIC_LIMIT: usize = 150;
 const DISK_REFRESH: Duration = Duration::from_secs(30);
@@ -221,7 +224,7 @@ pub struct Sample {
 }
 
 /// Compact history point.
-#[derive(Debug, Clone, Copy, Serialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct HistPoint {
     pub ts: i64,
     pub cpu: f64,
@@ -237,6 +240,19 @@ pub struct HistPoint {
     /// Disk bytes/s (all disks).
     pub disk_read: f64,
     pub disk_write: f64,
+    /// Fan speeds (rpm) when the platform reports them.
+    #[serde(default)]
+    pub cpu_fan_rpm: Option<f64>,
+    #[serde(default)]
+    pub gpu_fan_rpm: Option<f64>,
+}
+
+/// (cpu, gpu) fan rpm from the fan list: by name, else the first fan is the CPU fan.
+fn fan_pair(fans: &[FanReading]) -> (Option<f64>, Option<f64>) {
+    let find = |k: &str| fans.iter().find(|f| f.name.to_ascii_lowercase().contains(k)).map(|f| f.rpm as f64);
+    let gpu = find("gpu");
+    let cpu = find("cpu").or_else(|| if gpu.is_none() { fans.first().map(|f| f.rpm as f64) } else { None });
+    (cpu, gpu)
 }
 
 impl HistPoint {
@@ -256,6 +272,8 @@ impl HistPoint {
             battery_w: s.battery.as_ref().and_then(|b| b.power_w),
             disk_read: s.disk_io.read_bytes_s as f64,
             disk_write: s.disk_io.write_bytes_s as f64,
+            cpu_fan_rpm: fan_pair(&s.fans).0,
+            gpu_fan_rpm: fan_pair(&s.fans).1,
         }
     }
 }
@@ -263,6 +281,37 @@ impl HistPoint {
 static HISTORY: Lazy<Mutex<VecDeque<HistPoint>>> = Lazy::new(|| Mutex::new(VecDeque::with_capacity(400)));
 static LONG_HISTORY: Lazy<Mutex<VecDeque<HistPoint>>> = Lazy::new(|| Mutex::new(VecDeque::with_capacity(1500)));
 static LATEST: Lazy<Mutex<Option<Sample>>> = Lazy::new(|| Mutex::new(None));
+static WEEK_HISTORY: Lazy<Mutex<VecDeque<HistPoint>>> = Lazy::new(|| Mutex::new(VecDeque::with_capacity(1100)));
+static WEEK_PATH: OnceCell<std::path::PathBuf> = OnceCell::new();
+
+/// Week-tier points (10-minute averages) plus the per-minute points newer than the last of them,
+/// oldest first: the longest history the agent has (memory trend).
+pub fn long_points(since_ms: i64) -> Vec<HistPoint> {
+    let mut v: Vec<HistPoint> = WEEK_HISTORY.lock().iter().filter(|p| p.ts >= since_ms).copied().collect();
+    let last = v.last().map(|p| p.ts).unwrap_or(i64::MIN);
+    v.extend(LONG_HISTORY.lock().iter().filter(|p| p.ts > last && p.ts >= since_ms).copied());
+    v
+}
+
+/// Fold the per-minute points of the last 10 minutes into the week ring (and persist it).
+fn roll_week(now: i64) {
+    let mut week = WEEK_HISTORY.lock();
+    let last = week.back().map(|p| p.ts).unwrap_or(now - WEEK_BUCKET_MS);
+    if now - last < WEEK_BUCKET_MS {
+        return;
+    }
+    let recent: Vec<HistPoint> = LONG_HISTORY.lock().iter().filter(|p| p.ts > last).copied().collect();
+    if let Some(p) = downsample(&recent, 1).pop() {
+        week.push_back(p);
+    }
+    let cutoff = now - WEEK_HISTORY_MS;
+    while week.front().map(|p| p.ts < cutoff).unwrap_or(false) {
+        week.pop_front();
+    }
+    if let Some(path) = WEEK_PATH.get() {
+        crate::util::save_json(path, &week.iter().copied().collect::<Vec<_>>());
+    }
+}
 
 /// Average buckets so the client gets at most `points` entries.
 pub fn downsample(src: &[HistPoint], points: usize) -> Vec<HistPoint> {
@@ -292,6 +341,8 @@ pub fn downsample(src: &[HistPoint], points: usize) -> Vec<HistPoint> {
                 battery_w: avg_opt(|p| p.battery_w).map(|x| round(x, 1)),
                 disk_read: avg(|p| p.disk_read).round(),
                 disk_write: avg(|p| p.disk_write).round(),
+                cpu_fan_rpm: avg_opt(|p| p.cpu_fan_rpm).map(f64::round),
+                gpu_fan_rpm: avg_opt(|p| p.gpu_fan_rpm).map(f64::round),
             }
         })
         .collect()
@@ -638,6 +689,9 @@ fn build_static() -> Value {
             "kernel": System::kernel_version().ok(),
             "arch": System::cpu_arch(),
             "wsl": ao_core::os::is_wsl(),
+            "runtime": platform::agent_runtime(),
+            // The Windows host when the agent runs inside WSL isn't readable from the guest cheaply.
+            "host_os": Value::Null,
         },
         "machine": {
             "vendor": sysinfo::Product::vendor_name().ok().filter(|s| !s.trim().is_empty()),
@@ -660,13 +714,14 @@ fn build_static() -> Value {
 
 // ───────────────────────────── HTTP ─────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct HistoryQuery {
     /// Max points returned (default 150).
     points: Option<usize>,
     /// Only points newer than this (ms).
     since: Option<i64>,
-    /// How far back (ms). ≤ 10 min uses the 2 s ring; longer (up to 24 h) uses per-minute averages.
+    /// How far back (ms). ≤ 10 min uses the 2 s ring; up to 24 h uses per-minute averages; longer
+    /// (up to 7 days) uses 10-minute averages.
     window_ms: Option<i64>,
 }
 
@@ -678,7 +733,12 @@ async fn get_system() -> ApiResult<Json<Value>> {
 }
 
 async fn get_history(Query(q): Query<HistoryQuery>) -> Json<Value> {
-    let window = q.window_ms.unwrap_or(HISTORY_MS).clamp(10_000, LONG_HISTORY_MS);
+    Json(history_json(&q))
+}
+
+/// The `GET /system/history` body (also the read-only `system.history` action).
+fn history_json(q: &HistoryQuery) -> Value {
+    let window = q.window_ms.unwrap_or(HISTORY_MS).clamp(10_000, WEEK_HISTORY_MS);
     let cutoff = now_ms() - window;
     let keep = |p: &&HistPoint| p.ts > cutoff && q.since.map(|s| p.ts > s).unwrap_or(true);
     let (pts, base_interval): (Vec<HistPoint>, i64) = if window <= HISTORY_MS {
@@ -686,6 +746,13 @@ async fn get_history(Query(q): Query<HistoryQuery>) -> Json<Value> {
         let v: Vec<HistPoint> = h.iter().filter(keep).copied().collect();
         let i = interval_of(&v, 2000);
         (v, i)
+    } else if window > LONG_HISTORY_MS {
+        let mut v: Vec<HistPoint> = WEEK_HISTORY.lock().iter().filter(keep).copied().collect();
+        // The bucket in progress, so the chart reaches "now".
+        let last = v.last().map(|p| p.ts).unwrap_or(cutoff);
+        let recent: Vec<HistPoint> = LONG_HISTORY.lock().iter().filter(|p| p.ts > last).filter(keep).copied().collect();
+        v.extend(downsample(&recent, 1));
+        (v, WEEK_BUCKET_MS)
     } else {
         let h = LONG_HISTORY.lock();
         (h.iter().filter(keep).copied().collect(), LONG_BUCKET_MS)
@@ -693,7 +760,19 @@ async fn get_history(Query(q): Query<HistoryQuery>) -> Json<Value> {
     let points = q.points.unwrap_or(150).clamp(1, 1500);
     let out = downsample(&pts, points);
     let interval = interval_of(&out, base_interval);
-    Json(json!({ "window_ms": window, "interval_ms": interval, "points": out }))
+    // `fan_cpu` / `fan_gpu` are aliases of `cpu_fan_rpm` / `gpu_fan_rpm` (both names are read by the UI).
+    let out: Vec<Value> = out
+        .iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("fan_cpu".into(), json!(p.cpu_fan_rpm));
+                o.insert("fan_gpu".into(), json!(p.gpu_fan_rpm));
+            }
+            v
+        })
+        .collect();
+    json!({ "window_ms": window, "interval_ms": interval, "points": out })
 }
 
 async fn get_static() -> ApiResult<Json<Value>> {
@@ -716,6 +795,17 @@ pub fn router() -> ModRouter {
 
 pub fn start(ctx: &Ctx) {
     ctx.set_cap("system", SYS.lock().is_some());
+    let week_path = ctx.paths().sub("system").join("history-week.json");
+    if let Some(v) = crate::util::load_json::<Vec<HistPoint>>(&week_path) {
+        let cutoff = now_ms() - WEEK_HISTORY_MS;
+        WEEK_HISTORY.lock().extend(v.into_iter().filter(|p| p.ts >= cutoff));
+    }
+    let _ = WEEK_PATH.set(week_path);
+    ctx.actions().register(
+        ao_core::actions::spec("system.history", "Read system metric history (same body as GET /system/history; read-only)")
+            .args(json!({ "window_ms": "10000-604800000 (default 600000)", "points": "1-1500 (default 150)", "since": "ms (optional)" })),
+        |_ctx, v| async move { Ok(history_json(&crate::util::args::<HistoryQuery>(v)?)) },
+    );
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let mut caps_done = false;
@@ -772,6 +862,8 @@ pub fn start(ctx: &Ctx) {
                         while long.front().map(|p| p.ts < cutoff).unwrap_or(false) {
                             long.pop_front();
                         }
+                        drop(long);
+                        roll_week(s.ts);
                     }
                 }
                 ctx.hub().publish("system", &s);
@@ -821,6 +913,10 @@ mod tests {
         assert_eq!(d[0].ts, 1);
         assert_eq!(d[0].gpu, Some(10.0));
         assert_eq!(downsample(&src, 50).len(), 10);
+        let f = |n: &str, rpm| FanReading { name: n.into(), rpm };
+        assert_eq!(fan_pair(&[f("CPU", 2000), f("GPU", 3000)]), (Some(2000.0), Some(3000.0)));
+        assert_eq!(fan_pair(&[f("Left side", 1200)]), (Some(1200.0), None));
+        assert_eq!(fan_pair(&[]), (None, None));
         assert_eq!(interval_of(&d, 7), 2);
         assert_eq!(interval_of(&d[..1], 7), 7);
     }

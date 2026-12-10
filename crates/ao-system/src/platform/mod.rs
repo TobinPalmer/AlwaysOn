@@ -2,17 +2,21 @@
 //! signatures); this file re-exports the one for the current target and holds the shared types.
 //!
 //! Functions every platform provides:
-//! * telemetry: `fans()`, `cpu_temp_hw()`, `bios_version()`, `os_pretty()`
+//! * telemetry: `fans()`, `cpu_temp_hw()`, `bios_version()`, `os_pretty()`, `agent_runtime()`
 //! * perf (ASUS / OS power modes): `asus_present()`, `hw_set_mode()`, `hw_read_mode_raw()`,
 //!   `hw_read_curve()`, `hw_write_curve()`, `charge_limit_supported()`, `hw_charge_limit()`,
 //!   `hw_set_charge_limit()`, `hw_gpu_mode()`, `hw_set_gpu_eco()`, `os_power_mode()`,
 //!   `set_os_power_mode()`, `os_power_mode_supported()`
 //! * power: `power_supported()`, `power_op()`, `cancel_os_shutdown()`, `keep_awake()`,
 //!   `power_plans()`, `set_power_plan()`
+//! * wake / restart: `wake_sys()`, `set_wake_timer()`, `reboot_pending()`
+//! * power limits / MUX / boost: `hw_ppt_supported()`, `hw_set_ppt()`, `hw_gpu_mux_supported()`,
+//!   `hw_set_gpu_mux()`, `cpu_boost()`, `set_cpu_boost()`, `cpu_sensors()`, `crash_event_since()`
 //! * battery: `battery_report()`
+//! * lighting: `kbd_backlight()`, `set_kbd_backlight()`
 //! * network: `wifi()`, `arp_table()`, `ping_command()`
 //! * files: `open_path()`, `extra_roots()`
-//! * processes: `process_priority()`, `set_process_priority()`, `process_gpu()`,
+//! * processes: `foreground_pid()`, `process_priority()`, `set_process_priority()`, `process_gpu()`,
 //!   `process_extras()`, `process_handles()`, `suspend_process()`, `set_efficiency()`,
 //!   `exe_meta()`, `relaunch()`, `exe_icon_png()`
 //! * startup apps: `startup_list()`, `startup_set()`
@@ -36,6 +40,33 @@ pub use self::macos::*;
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 compile_error!("ao-system supports windows, linux and macos");
+
+/// Where the agent process itself runs (`/system/static` `os.runtime`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AgentRuntime {
+    /// `native` | `wsl` | `container`
+    pub kind: &'static str,
+    pub wsl_version: Option<u8>,
+    pub distro: Option<String>,
+}
+
+impl AgentRuntime {
+    pub fn native() -> Self {
+        Self { kind: "native", wsl_version: None, distro: None }
+    }
+}
+
+/// WSL generation from `/proc/sys/kernel/osrelease`: WSL2 kernels say `microsoft-standard` /
+/// `WSL2`; WSL1 reports a fake `…-Microsoft` release.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wsl_version_from_osrelease(rel: &str) -> u8 {
+    let l = rel.to_ascii_lowercase();
+    if l.contains("wsl2") || l.contains("microsoft-standard") {
+        2
+    } else {
+        1
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FanReading {
@@ -212,6 +243,49 @@ pub struct ExeMeta {
     pub signed_known: bool,
 }
 
+/// Raw wake/sleep facts from the OS (`wake_sys()`); `powerinfo` turns them into `WakeInfo`.
+#[derive(Debug, Clone, Default)]
+pub struct WakeSys {
+    /// `powercfg /lastwake` output (Windows).
+    pub last_wake_text: Option<String>,
+    /// (wake time ms, wake source text) of the last resume event.
+    pub last_wake_event: Option<(i64, String)>,
+    pub last_sleep_ms: Option<i64>,
+    /// The wired adapter that would receive magic packets.
+    pub nic: Option<NicWake>,
+    /// "Allow wake timers" for (AC, DC): 0 = off, 1 = on, 2 = important timers only.
+    pub timers_allowed: (Option<u32>, Option<u32>),
+    /// Windows Fast Startup (hybrid shutdown) is on.
+    pub fast_startup: Option<bool>,
+    /// Pending wake timers set by anyone (including our own).
+    pub timers: Vec<WakeTimerSys>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NicWake {
+    pub iface: String,
+    pub mac: String,
+    /// "Wake on Magic Packet" adapter setting (`None` = unknown / not exposed).
+    pub magic: Option<bool>,
+    /// The OS lets the adapter wake the machine.
+    pub armed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WakeTimerSys {
+    pub at_ms: i64,
+    pub owner: String,
+    pub reason: String,
+}
+
+/// The OS's own "restart required" flags.
+#[derive(Debug, Clone, Default)]
+pub struct RebootSys {
+    pub reasons: Vec<&'static str>,
+    pub since_ms: Option<i64>,
+    pub updates: Vec<String>,
+}
+
 /// Keeps the machine awake while alive. Dropping it releases the request.
 pub struct KeepAwake {
     pub(crate) _inner: Box<dyn Send + Sync>,
@@ -219,6 +293,12 @@ pub struct KeepAwake {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wsl_versions() {
+        assert_eq!(super::wsl_version_from_osrelease("5.15.167.4-microsoft-standard-WSL2"), 2);
+        assert_eq!(super::wsl_version_from_osrelease("4.4.0-19041-Microsoft"), 1);
+    }
+
     use super::*;
 
     #[test]

@@ -5,10 +5,16 @@ mod procmeta;
 mod procs;
 mod startup;
 mod wlan;
+mod preview;
+pub use preview::file_poster;
 pub use procmeta::exe_icon_png;
+mod wake;
+mod sensors;
+pub use sensors::{cpu_boost, cpu_sensors, crash_event_since, hw_gpu_mux_supported, hw_ppt_supported, hw_set_gpu_mux, hw_set_ppt, set_cpu_boost};
 pub use etw::net_app_take;
 pub use startup::{startup_list, startup_set};
 pub use wlan::{wifi_connect, wifi_prefer_ethernet, wifi_set_enabled, wifi_state};
+pub use wake::{reboot_pending, set_wake_timer, wake_sys};
 pub use procs::{exe_meta, process_extras, process_gpu, process_handles, relaunch, set_efficiency, suspend_process};
 
 use std::path::Path;
@@ -31,7 +37,7 @@ use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND};
 
-use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use super::{AgentRuntime, ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
@@ -98,6 +104,25 @@ pub fn bios_version() -> Option<String> {
         Some(d) => format!("{ver} ({d})"),
         None => ver,
     })
+}
+
+/// Pid owning the foreground window (the user's active app).
+pub fn foreground_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain Win32 queries; a null HWND is handled before use.
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
+pub fn agent_runtime() -> AgentRuntime {
+    AgentRuntime::native()
 }
 
 pub fn os_pretty() -> Option<OsPretty> {
@@ -170,6 +195,20 @@ pub fn hw_charge_limit() -> Option<u8> {
 
 pub fn hw_set_charge_limit(limit: u8) -> Result<(), ApiError> {
     atk_result(atk::devs(atk::BATTERY_LIMIT, limit as u32), "charge limit")
+}
+
+/// Keyboard backlight level 0-3 (ASUS ATKACPI), `None` when the device isn't there.
+pub fn kbd_backlight() -> Option<u8> {
+    if !atk::present() {
+        return None;
+    }
+    let raw = atk::dsts_raw(atk::KBD_BACKLIGHT, 0)?;
+    // Presence bit (0x10000) set = device exists.
+    (raw & 0x0001_0000 != 0).then_some((raw & 0x7F).min(3) as u8)
+}
+
+pub fn set_kbd_backlight(level: u8) -> Result<(), ApiError> {
+    atk_result(atk::devs(atk::KBD_BACKLIGHT, 0x80 | u32::from(level.min(3))), "keyboard backlight")
 }
 
 pub fn hw_gpu_mode() -> Option<GpuMode> {
@@ -478,6 +517,33 @@ pub async fn net_block_app(app: &str, exe: &Path, block: bool) -> Result<(), Api
             let msg = format!("{} {}", out.stdout.trim(), out.stderr.trim());
             return Err(if msg.contains("elevation") || msg.contains("Access is denied") {
                 ApiError::unsupported("pausing an app's network needs the agent to run elevated")
+            } else {
+                ApiError::internal(format!("netsh: {}", msg.trim()))
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Block (or unblock) all traffic to/from one LAN address with a Windows Firewall rule pair.
+pub async fn net_block_ip(ip: std::net::IpAddr, block: bool) -> Result<(), ApiError> {
+    let name = format!("name=AlwaysOn block device {ip}");
+    ao_core::cmd::run("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &name], Duration::from_secs(15)).await;
+    if !block {
+        return Ok(());
+    }
+    let remote = format!("remoteip={ip}");
+    for dir in ["dir=out", "dir=in"] {
+        let out = ao_core::cmd::run(
+            "netsh.exe",
+            &["advfirewall", "firewall", "add", "rule", &name, dir, "action=block", &remote, "enable=yes"],
+            Duration::from_secs(15),
+        )
+        .await;
+        if !out.ok() {
+            let msg = format!("{} {}", out.stdout.trim(), out.stderr.trim());
+            return Err(if msg.contains("elevation") || msg.contains("Access is denied") {
+                ApiError::unsupported("blocking a device needs the agent to run elevated")
             } else {
                 ApiError::internal(format!("netsh: {}", msg.trim()))
             });

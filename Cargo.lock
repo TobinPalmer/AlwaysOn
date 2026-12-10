@@ -329,12 +329,14 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "starship-battery",
  "sysinfo",
  "tokio",
  "tokio-util",
  "tracing",
  "trash",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

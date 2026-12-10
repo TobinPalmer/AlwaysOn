@@ -22,6 +22,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use crate::platform::{self, FileRoot};
 use crate::util::{args, blocking};
 
+mod ops;
+mod scan;
+pub use ops::{parse_pdfinfo_pages, parse_seconds, Poster, PosterKind, TempDir};
+
 const THUMB_MAX_FILE: u64 = 64 * 1024 * 1024;
 const THUMB_CACHE_ENTRIES: usize = 300;
 const THUMB_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -834,6 +838,8 @@ pub fn router() -> ModRouter {
         .route("/files/rename", post(rename))
         .route("/files/open", post(post_open))
         .route("/files/thumb", get(thumb))
+        .merge(ops::router())
+        .merge(scan::router())
 }
 
 pub fn start(ctx: &Ctx) {
@@ -851,6 +857,23 @@ pub fn start(ctx: &Ctx) {
             let b: DeleteBody = args(v)?;
             delete(&ctx, b.paths, b.permanent).await
         },
+    );
+    a.register(
+        spec("files.restore", "Put deleted items back from the recycle bin").args(json!({"paths": ["original absolute path"]})),
+        |ctx, v| async move {
+            let b: DeleteBody = args(v)?;
+            ops::restore(&ctx, b.paths).await
+        },
+    );
+    a.register(
+        spec("files.move", "Move files/folders into another folder (name clashes get \" (1)\")")
+            .args(json!({"paths": ["absolute path"], "dest": "absolute folder path"})),
+        |ctx, v| async move { ops::transfer(&ctx, args(v)?, false).await },
+    );
+    a.register(
+        spec("files.copy", "Copy files/folders into another folder (name clashes get \" (1)\")")
+            .args(json!({"paths": ["absolute path"], "dest": "absolute folder path"})),
+        |ctx, v| async move { ops::transfer(&ctx, args(v)?, true).await },
     );
 }
 

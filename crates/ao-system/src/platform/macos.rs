@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ao_core::{ApiError, Ctx};
 
-use super::{ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
+use super::{AgentRuntime, ArpEntry, FanReading, FileRoot, KeepAwake, OsPretty, PowerOp, WifiInfo};
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
@@ -57,6 +57,16 @@ pub fn parse_hardware_firmware(json: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
+/// Pid owning the foreground window: not tracked here (no portable query; X11/Wayland/AppKit
+/// differ), so per-app foreground minutes stay 0.
+pub fn foreground_pid() -> Option<u32> {
+    None
+}
+
+pub fn agent_runtime() -> AgentRuntime {
+    AgentRuntime::native()
+}
+
 pub fn os_pretty() -> Option<OsPretty> {
     Some(OsPretty {
         name: sysinfo::System::long_os_version().ok().unwrap_or_else(|| "macOS".into()),
@@ -89,11 +99,43 @@ pub fn hw_charge_limit() -> Option<u8> {
 pub fn hw_set_charge_limit(_limit: u8) -> Result<(), ApiError> {
     Err(ApiError::unsupported("charge limit"))
 }
+// Keyboard backlight: no public API (the private CoreBrightness KeyboardBrightnessClient isn't used).
+pub fn kbd_backlight() -> Option<u8> {
+    None
+}
+pub fn set_kbd_backlight(_level: u8) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("keyboard backlight"))
+}
 pub fn hw_gpu_mode() -> Option<GpuMode> {
     None
 }
 pub fn hw_set_gpu_eco(_eco: bool) -> Result<(), ApiError> {
     Err(ApiError::unsupported("GPU eco mode"))
+}
+// ASUS power limits / GPU MUX / CPU boost / live CPU sensors: not available here.
+pub fn hw_ppt_supported(_device: u32) -> bool {
+    false
+}
+pub fn hw_set_ppt(_device: u32, _watts: u32) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("power limits"))
+}
+pub fn hw_gpu_mux_supported() -> bool {
+    false
+}
+pub fn hw_set_gpu_mux(_ultimate: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("GPU MUX"))
+}
+pub async fn cpu_boost() -> Option<u32> {
+    None
+}
+pub async fn set_cpu_boost(_v: u32) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("CPU boost mode"))
+}
+pub fn cpu_sensors() -> (Option<u32>, Option<f64>) {
+    (None, None)
+}
+pub async fn crash_event_since(_since_ms: i64) -> Option<(i64, String)> {
+    None
 }
 /// `pmset -g` power-mode keys: `lowpowermode` (0/1, every recent Mac) and `powermode`
 /// (0 = automatic, 1 = low, 2 = high; only on Macs with High Power Mode).
@@ -541,6 +583,27 @@ pub async fn event_log(_levels: &[crate::eventlog::Level], _hours: u32, _limit: 
     Err(ApiError::unsupported("the system event log isn't available on macOS"))
 }
 
+// ───────────────────────────── wake / restart ─────────────────────────────
+
+/// Not offered yet (candidates: `pmset -g log` for wake reasons, `pmset -g sched` for timers).
+pub async fn wake_sys() -> Option<super::WakeSys> {
+    None
+}
+
+/// `pmset schedule wake` needs root, which the agent doesn't have.
+pub fn set_wake_timer(_at_ms: Option<i64>) -> Result<bool, ApiError> {
+    Err(ApiError::unsupported("wake timers need root on macOS (pmset schedule)"))
+}
+
+/// macOS has no "restart required" flag the agent can read.
+pub async fn reboot_pending() -> Option<super::RebootSys> {
+    None
+}
+
+pub async fn net_block_ip(_ip: std::net::IpAddr, _block: bool) -> Result<(), ApiError> {
+    Err(ApiError::unsupported("blocking a LAN device isn't available on macOS"))
+}
+
 pub async fn open_path(path: &Path) -> Result<(), ApiError> {
     let mut c = ao_core::cmd::command("open");
     c.arg(path).kill_on_drop(false);
@@ -569,6 +632,8 @@ pub fn extra_roots(_ctx: &Ctx) -> Vec<FileRoot> {
 // ───────────────────────────── startup apps / app icons / Wi-Fi ─────────────────────────────
 
 mod wlan;
+mod preview;
+pub use preview::file_poster;
 pub use wlan::{wifi_connect, wifi_prefer_ethernet, wifi_set_enabled, wifi_state};
 
 pub async fn startup_list() -> Result<Vec<crate::startup::StartupItem>, ApiError> {

@@ -43,6 +43,13 @@ pub struct SpeedResult {
     pub ping_ms: f64,
     pub jitter_ms: f64,
     pub server: String,
+    /// `scheduled` | `manual` (older entries: manual).
+    #[serde(default = "manual_trigger")]
+    pub trigger: String,
+}
+
+fn manual_trigger() -> String {
+    "manual".into()
 }
 
 static SPEED_HIST: Lazy<Mutex<Option<Vec<SpeedResult>>>> = Lazy::new(|| Mutex::new(None));
@@ -62,6 +69,7 @@ pub fn record_speed(s: &SpeedState) {
         ping_ms: s.ping_ms.unwrap_or(0.0),
         jitter_ms: s.jitter_ms.unwrap_or(0.0),
         server: s.server.clone().unwrap_or_else(|| "Cloudflare".into()),
+        trigger: s.trigger.unwrap_or("manual").into(),
     };
     with_hist(|v| {
         v.push(r);

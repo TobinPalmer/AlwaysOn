@@ -38,6 +38,15 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Local wall-clock time for messages, e.g. "Tue 07:30".
+pub fn fmt_local(ms: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => t.format("%a %H:%M").to_string(),
+        chrono::LocalResult::None => ms.to_string(),
+    }
+}
+
 /// Bytes from a tool's output file → text (UTF-16 LE/BE with BOM, or UTF-8 with/without BOM).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn decode_text(b: &[u8]) -> String {
