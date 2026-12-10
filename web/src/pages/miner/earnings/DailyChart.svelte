@@ -88,8 +88,10 @@
       {:else if bars}
         <span class="k">{joinMeta(range === '7d' ? 'Last 7 days' : 'Last 30 days', 'net')}</span>
         <b class="v num" class:neg={tot.net < 0}>{money(tot.net)}</b>
-        <span class="sub num">{joinMeta(`avg ${money(avg)}/day`, `−${money(tot.power)} power`)}</span>
-        {#if best && best.net > 0 && real.length > 1}<span class="sub sub2 num">{joinMeta(`Best ${md.format(best.day)}`, money(best.net))}</span>{/if}
+        <span class="sub num">{`${range === '7d' ? '7-day' : '30-day'} avg ${money(avg)}/day`}</span>
+        <span class="sub sub2 num"
+          >{joinMeta(`−${money(tot.power)} power`, best && best.net > 0 && real.length > 1 ? `Best ${md.format(best.day)} ${money(best.net)}` : null)}</span
+        >
       {:else}
         <span class="k">{range === '7d' ? 'Last 7 days' : 'Last 30 days'}</span>
         <Skeleton w="120px" h={26} delay={0} />

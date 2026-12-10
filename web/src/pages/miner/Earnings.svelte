@@ -341,14 +341,20 @@
     elecOpen = true;
     void minerCfg.load();
     requestAnimationFrame(() =>
-      document.getElementById('electricity')?.scrollIntoView({ behavior: document.documentElement.dataset.motion === 'reduce' ? 'auto' : 'smooth', block: 'center' }),
+      document.getElementById('electricity')?.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'center' }),
     );
   }
+  function showGoal() {
+    haptic('light');
+    document.getElementById('goal')?.scrollIntoView({ behavior: reduceMotion() ? 'auto' : 'smooth', block: 'center' });
+  }
+  const reduceMotion = () =>
+    document.documentElement.dataset.motion === 'reduce' || (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches);
   const menuItems = $derived<MenuItem[]>([
     { label: 'Export for Taxes (CSV)', icon: 'download', disabled: !rep || exporting, run: exportPayouts },
     { label: 'Export Daily Earnings (CSV)', icon: 'chart', disabled: exporting, run: exportDaily },
     { label: 'Electricity Price', icon: 'bolt', disabled: !E, run: showElectricity },
-    { label: earningsGoal.usd ? 'Monthly Goal' : 'Set Monthly Goal', icon: 'star', run: () => document.getElementById('goal')?.scrollIntoView({ block: 'center' }) },
+    { label: earningsGoal.usd ? 'Monthly Goal' : 'Set Monthly Goal', icon: 'star', run: showGoal },
     { label: 'Refresh Pool Data', icon: 'refresh', run: () => load(true) },
   ]);
 
@@ -428,10 +434,14 @@
               <span class="k">Unpaid <span class="i"><Icon name="info" size={13} /></span></span>
               <b class="num">{money(E.unpaid_usd)}</b>
             </Pressable>
-            <div class="tile"><span class="k">Net / Day</span><b class="num" class:neg={(netDay ?? 0) < 0} class:pos={(netDay ?? 0) > 0}>{money(netDay)}</b></div>
+            <div class="tile" title="Projected net per day at the current hashrate, after electricity">
+              <span class="k">Now</span>
+              <b class="num" class:neg={(netDay ?? 0) < 0} class:pos={(netDay ?? 0) > 0}>{money(netDay)}<small>/day</small></b>
+              <span class="cap">projected, net</span>
+            </div>
             <div class="tile"><span class="k">Lifetime</span><b class="num">{money(E.lifetime_usd)}</b></div>
           {:else}
-            {#each ['Unpaid', 'Net / Day', 'Lifetime'] as k (k)}
+            {#each ['Unpaid', 'Now', 'Lifetime'] as k (k)}
               <div class="tile"><span class="k">{k}</span><Skeleton w="64px" h="20px" delay={0} /></div>
             {/each}
           {/if}
@@ -630,6 +640,7 @@
                 {@const list = showAll[c.id] ? pays : pays.slice(0, 5)}
                 {@const recorded = pays.some((p) => receiptUsd(p) != null)}
                 <ListGroup
+                  class="pays"
                   header="Payouts"
                   footer={joinMeta(`${pays.length} payout${pays.length > 1 ? 's' : ''}`, recorded ? 'USD value when received' : c.price_usd ? 'USD at today\'s price' : null)}
                 >
@@ -651,37 +662,42 @@
                     </ContextMenu>
                   {/each}
                   {#if a.payments.length > 5}
-                    <ListRow title={showAll[c.id] ? 'Show Fewer' : `Show All ${a.payments.length}`} chevron={false} onclick={() => (showAll = { ...showAll, [c.id]: !showAll[c.id] })} />
+                    <ListRow title={showAll[c.id] ? 'Show Fewer' : `Show All ${a.payments.length}`} chevron={false} haptic="select" onclick={() => (showAll = { ...showAll, [c.id]: !showAll[c.id] })}>
+                      {#snippet accessory()}<span class="disc acc" class:open={showAll[c.id]} aria-hidden="true"><Icon name="chevron-down" size={16} stroke={2.4} /></span>{/snippet}
+                    </ListRow>
                   {/if}
                 </ListGroup>
               {/if}
 
               {#if c.network}
                 {@const nw = c.network}
-                <ListGroup header="Network" footer={joinMeta(c.pool, c.fetched_ms ? `updated ${ago(c.fetched_ms)}` : null)}>
+                {#snippet netFoot()}
+                  {joinMeta(c.pool, c.fetched_ms ? `updated ${ago(c.fetched_ms)}` : null)}
+                  {#if idleCoins.length}<br />{@render idleToggle()}{/if}
+                {/snippet}
+                <ListGroup header="Network" footer={netFoot}>
                   <ListRow title="Network Hashrate" value={autoHash(nw.hashps)} icon="network" iconTint="cool" chevron={false} />
                   <ListRow title="Block Reward" value={`${num(nw.reward, 2)} ${c.symbol} / ${Math.round(nw.block_seconds / 60)} min`} icon="coin" iconTint="warn" chevron={false} />
                   <ListRow title="Pool Fee" value={`${num(nw.pool_fee * 100, nw.pool_fee * 100 < 1 ? 1 : 0)}%`} icon="dollar" iconTint="neutral" chevron={false} />
                 </ListGroup>
               {/if}
             {/if}
+            {#if idleCoins.length && (!c.network || c.error || !c.account)}<p class="idlefoot t-footnote">{@render idleToggle()}</p>{/if}
+            {#if idleOpen}{@render idleList()}{/if}
           </section>
         {/each}
-        {#if idleCoins.length}
-          <ListGroup footer={idleOpen ? 'Add a wallet address to start mining a coin and tracking its pool account here.' : undefined}>
-            <ListRow
-              title="Not Mining"
-              subtitle={idleCoins.map((c) => c.name).join(', ')}
-              value={String(idleCoins.length)}
-              icon="sleep"
-              iconTint="neutral"
-              chevron={false}
-              haptic="select"
-              onclick={() => (idleOpen = !idleOpen)}
-            >
-              {#snippet accessory()}<span class="disc" class:open={idleOpen} aria-hidden="true"><Icon name="chevron-down" size={16} stroke={2.4} /></span>{/snippet}
-            </ListRow>
-            {#if idleOpen}
+        {#if idleCoins.length && !shownCoins.length}
+          <p class="idlefoot t-footnote">{@render idleToggle()}</p>
+          {#if idleOpen}{@render idleList()}{/if}
+        {/if}
+        {#snippet idleToggle()}
+          <button class="gf-link idlebtn" aria-expanded={idleOpen} onclick={() => { haptic('select'); idleOpen = !idleOpen; }}>
+            Not mining ({idleCoins.length}) · {idleCoins.map((c) => c.name).join(', ')}
+            <span class="disc" class:open={idleOpen} aria-hidden="true"><Icon name="chevron-down" size={13} stroke={2.6} /></span>
+          </button>
+        {/snippet}
+        {#snippet idleList()}
+          <ListGroup footer="Add a wallet address to start mining a coin and tracking its pool account here.">
               {#each idleCoins as c (c.id)}
                 <ListRow
                   title={c.name}
@@ -693,9 +709,8 @@
                   {#snippet accessory()}<Button size="sm" variant="tinted" onclick={() => nav.push('miner/config', { section: 'coins', coin: c.id })}>Add Wallet</Button>{/snippet}
                 </ListRow>
               {/each}
-            {/if}
           </ListGroup>
-        {/if}
+        {/snippet}
       {/if}
 
       <AllTime st={st.value} {rep} />
@@ -717,7 +732,7 @@
             unpaidParts.length ? `${unpaidText} unpaid` : null,
             rep.price_updated_ms ? `Prices updated ${ago(rep.price_updated_ms)}` : lastKnownMs ? `Last known prices from ${ago(lastKnownMs)}` : 'Prices unavailable',
             rep.market_error,
-          )}. Pull down to refresh pool data.
+          )}.
         </p>
       {/if}
     </div>
@@ -788,6 +803,17 @@
     font-size: var(--fs-headline);
     font-weight: var(--w-semibold);
     color: var(--label);
+  }
+  .row3 b small {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-regular);
+    color: var(--label-3);
+    margin-left: 1px;
+  }
+  .cap {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    line-height: 1.2;
   }
   .explain {
     margin-top: var(--sp-3);
@@ -961,6 +987,35 @@
   }
   .disc.open {
     transform: rotate(180deg);
+  }
+  .disc.acc {
+    color: var(--accent);
+  }
+  /* in-place disclosure ("Show All 24"): accent title, like an iOS text button */
+  :global(.pays > .rows > .lrow .title) {
+    color: var(--accent);
+  }
+  .idlefoot {
+    margin: calc(-1 * var(--gap) + 2px) 0 0;
+    padding: 0 var(--sp-4);
+    color: var(--label-3);
+  }
+  .idlebtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 44px;
+    margin: -12px 0 -14px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+    text-align: left;
+  }
+  .idlebtn .disc {
+    color: inherit;
   }
   @media (prefers-reduced-motion: reduce) {
     .disc,

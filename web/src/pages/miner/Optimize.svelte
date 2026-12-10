@@ -545,7 +545,6 @@
             <span class="kk"><span class="key good"></span>better</span>
             <span class="kk"><span class="key tradeoff"></span>the trade-off you chose</span>
             <span class="kk"><span class="key cost"></span>a cost</span>
-            <span class="when">Measured {relDay(result.at)}{result.quick ? ' (demo)' : ''}</span>
           </div>
         </Card>
 
@@ -555,12 +554,16 @@
               {#each changes as c (c.label)}
                 <li class:same={!c.changed}>
                   <span class="ci"><Icon name={c.icon} size={16} /></span>
-                  <span class="cl">{c.label}{#if c.sub && c.changed}<small>{c.sub}</small>{/if}</span>
-                  {#if c.changed}
-                    <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
-                  {:else}
-                    <span class="cv num" aria-label="{c.from}, unchanged">{c.from}</span>
-                  {/if}
+                  <!-- label and value share a line when they fit; otherwise the value drops under the label -->
+                  <span class="cb">
+                    <span class="cl">{c.label}</span>
+                    {#if c.changed}
+                      <span class="cv num">{c.from}<Icon name="chevron-right" size={13} stroke={2.4} /><b>{c.to}</b></span>
+                    {:else}
+                      <span class="cv num" aria-label="{c.from}, unchanged">{c.from}</span>
+                    {/if}
+                    {#if c.sub && c.changed}<small class="cs">{c.sub}</small>{/if}
+                  </span>
                 </li>
               {/each}
             </ul>
@@ -625,12 +628,13 @@
       <!-- ============================================================ benchmark (re-run) -->
       {#if result && !bench.running}
         <Card title="Benchmark" icon="gauge" tint="neutral" meta={`${result.points.length} configurations`}>
-          <div class="brow">
-            <div class="bmeta">
-              <b>Measured {relDay(result.at)}{result.quick ? ' (demo)' : ''}</b>
-              <span>{joinMeta(modeName(result.perfMode), result.driver && `Driver ${result.driver}`) || 'Mode and driver not recorded'}</span>
-            </div>
-            <Button size="sm" variant="tinted" icon="refresh" disabled={!mining || !!w} onclick={runBench}>Re-run Now</Button>
+          {@const segs = [modeName(result.perfMode), result.driver && `Driver ${result.driver}`].filter(Boolean)}
+          <div class="bmeta">
+            <b>{relDay(result.at)}{result.quick ? ' (demo)' : ''}</b>
+            <!-- each fragment stays whole; lines only break at the dots -->
+            <span>
+              {#each segs as s, i (i)}{#if i}{' · '}{/if}<span class="nw">{s}</span>{:else}Mode and driver not recorded{/each}
+            </span>
           </div>
           {#if staleFlags.length}
             <ul class="flags">
@@ -649,6 +653,9 @@
               {bench.phase === 'error' ? bench.error : 'Benchmark stopped.'} Your previous settings are back.
             </p>
           {/if}
+          <div class="apply">
+            <Button variant="tinted" icon="refresh" full disabled={!mining || !!w} onclick={runBench}>Re-run Benchmark</Button>
+          </div>
         </Card>
       {/if}
     </div>
@@ -673,11 +680,9 @@
     font-size: var(--fs-footnote);
   }
   .k {
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    color: var(--label-3);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    white-space: nowrap;
   }
   small {
     font-size: var(--fs-footnote);
@@ -800,6 +805,17 @@
     padding: 11px 0;
     border-bottom: 0.5px solid var(--separator);
   }
+  /* label + value on one line when both fit; the label never wraps, so a long value wraps under it
+     (left-aligned), and the caption always takes its own full-width line */
+  .cb {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--sp-3);
+    row-gap: 2px;
+  }
   .changes li:last-child {
     border-bottom: 0;
   }
@@ -814,17 +830,17 @@
     flex: none;
   }
   .cl {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
+    flex: 1 0 auto;
     color: var(--label);
     font-size: var(--fs-subhead);
+    white-space: nowrap;
   }
-  .cl small {
-    margin: 1px 0 0;
+  .cs {
+    flex: 1 0 100%;
+    margin: 0;
     font-size: var(--fs-caption1);
     font-weight: var(--w-regular);
+    line-height: 1.35;
   }
   .cv {
     display: inline-flex;
@@ -951,13 +967,8 @@
     font-size: var(--fs-caption1);
     color: var(--label-3);
   }
-  .kk,
-  .when {
+  .kk {
     white-space: nowrap;
-  }
-  .when {
-    margin-left: auto;
-    font-variant-numeric: tabular-nums;
   }
   .agentnote {
     display: flex;
@@ -974,13 +985,7 @@
     gap: var(--sp-2);
     margin-top: var(--sp-1);
   }
-  .brow {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-  }
   .bmeta {
-    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -993,6 +998,9 @@
   .bmeta span {
     font-size: var(--fs-footnote);
     color: var(--label-3);
+  }
+  .bmeta .nw {
+    white-space: nowrap;
   }
 
   /* running */

@@ -264,6 +264,15 @@
       ].filter((x) => x.v != null),
     };
   });
+  /** the pill, spoken: every chart announces / reports this while scrubbed (the pill is aria-hidden) */
+  const readoutText = $derived(readout ? [readout.when, readout.off && 'Paused', ...readout.items.map((it) => it.v)].filter(Boolean).join(', ') : null);
+  // one y-label gutter for the four stacked charts so their x grids and crosshair line up; each chart
+  // raises it to what its ticks need, a fresh load starts over
+  let gutter = $state(0);
+  $effect(() => {
+    void hist;
+    untrack(() => (gutter = 0));
+  });
   // ?scrub=0..1 shows the shared crosshair (screenshots, "look at this moment" links)
   let scrubParamDone = false;
   $effect(() => {
@@ -448,7 +457,7 @@
       <!-- hashrate -->
       <Card title="Hashrate" icon="chart" tint="good" meta={joinMeta(dropCount ? `${dropCount} drop${dropCount > 1 ? 's' : ''}` : 'Steady', range === 'live' ? 'Live' : rangeLabel)}>
         <div class="chart">
-          <HashChart values={hashV} times={tsAll} {unit} {bands} height={190} points={N} paused={regions} onband={(_b, i) => openDrop(anomalies[i])} bind:scrub label="Hashrate" />
+          <HashChart values={hashV} times={tsAll} {unit} {bands} height={190} points={N} paused={regions} onband={(_b, i) => openDrop(anomalies[i])} bind:scrub bind:gutter readout={readoutText} label="Hashrate" />
         </div>
         <div class="legend">
           <span>{@render sw('var(--good)', 'area')}Hashrate</span>
@@ -484,6 +493,8 @@
             pausedCaption={false}
             refs={[{ value: reduceC, color: 'var(--warn)', label: 'Guard', dashed: true }]}
             bind:scrub
+            bind:gutter
+            readout={readoutText}
             label="GPU and CPU temperature"
             series={[{ values: gpuT, color: 'var(--bad)', label: 'GPU', fill: true }, ...(hasCpu ? [{ values: cpuT, color: 'var(--cool)', label: 'CPU', fill: false }] : [])]}
           />
@@ -505,7 +516,7 @@
       <!-- power -->
       <Card title="Power" icon="bolt" tint="warn" meta={`${num(summary.kwh, 2)} kWh`}>
         <div class="chart">
-          <MinerChart height={128} times={ts} unit="W" min={0} format={fmtW} paused={regions} pausedCaption={false} bind:scrub label="Miner power draw" series={[{ values: powerV, color: 'var(--warn)', label: 'Power', fill: true }]} />
+          <MinerChart height={128} times={ts} unit="W" min={0} format={fmtW} paused={regions} pausedCaption={false} bind:scrub bind:gutter readout={readoutText} label="Miner power draw" series={[{ values: powerV, color: 'var(--warn)', label: 'Power', fill: true }]} />
         </div>
         {#if summary.avgW != null}<p class="note">Averaging <b class="num">{Math.round(summary.avgW)} W</b> while mining.</p>{/if}
       </Card>
@@ -521,6 +532,8 @@
             paused={regions}
             pausedCaption={false}
             bind:scrub
+            bind:gutter
+            readout={readoutText}
             label="Projected earnings per day"
             series={[
               { values: netV, color: 'var(--good)', label: 'After power', fill: true },
@@ -535,7 +548,7 @@
       </Card>
 
       <!-- drops -->
-      <ListGroup header="Hashrate Drops" footer="Drops are found by comparing each sample against the median of the healthy minutes before it. Tap one for when, how long, temperatures and the likely cause.">
+      <ListGroup header="Hashrate Drops" footer="Compared with the healthy minutes before each drop.">
         {#if liveDrop}
           <ListRow
             title="Hashrate Low Now"
@@ -543,6 +556,7 @@
             value={`−${Math.round(liveDrop.depth * 100)}%`}
             icon="trending-down"
             iconTint="warn"
+            chevron
             onclick={() => liveDrop && openDrop(liveDrop, true)}
           />
         {/if}
@@ -554,6 +568,7 @@
               value={a.kind === 'outage' ? 'Stopped' : `−${Math.round(a.depth * 100)}%`}
               icon={KIND_ICON[a.kind]}
               iconTint={KIND_TINT[a.kind]}
+              chevron
               onclick={() => openDrop(a)}
             />
           {/each}

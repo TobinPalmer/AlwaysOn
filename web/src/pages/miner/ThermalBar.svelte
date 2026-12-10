@@ -6,7 +6,9 @@
   With `oncap` it's a power-limit slider instead: the fill is the live reading, a round thumb is the
   cap (dragged in `capStep` detents with a selection tick each, arrow keys / Home / End too), the
   region above the cap is shaded, and the caption reads "Limit 140 W" / "Default" with a Reset.
-  The fill grows with transform: scaleX so live updates stay cheap.
+  The fill grows with transform: scaleX so live updates stay cheap. Everything that moves (cap thumb,
+  shaded region, threshold handles, zones) is placed with transform, never left/width, so drags and
+  snaps stay on the compositor: the rail is an inline-size container, so `100cqw` is its width.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
@@ -121,8 +123,9 @@
     commitCap();
   }
   const THUMB_R = 10;
-  /** CSS left for the cap thumb: inset so the knob never overhangs the card's content edge */
-  const thumbX = (w: number) => `calc(${THUMB_R}px + (100% - ${THUMB_R * 2}px) * ${pos(w)})`;
+  /** x offset of the cap thumb's centre: inset so the knob never overhangs the card's content edge.
+   *  `basis` is the rail width: `100cqw` for the thumb, `100%` for the full-width shaded region. */
+  const thumbX = (w: number, basis = '100cqw') => `calc(${THUMB_R}px + (${basis} - ${THUMB_R * 2}px) * ${pos(w)})`;
   function capAt(x: number) {
     const r = rail!.getBoundingClientRect();
     // the thumb travels inside the track (its centre is THUMB_R in from each end)
@@ -228,13 +231,13 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="rail capr" bind:this={rail} onpointerdown={capDown} onpointermove={capMove} onpointerup={capUp} onpointercancel={capUp}>
       <div class="track" aria-hidden="true">
-        <span class="zone over" style="left:{thumbX(effCap)}; right:0"></span>
+        <span class="zone over" style="transform:translateX({thumbX(effCap, '100%')})"></span>
         <span class="fill" style="transform:scaleX({value == null ? 0 : pos(Math.min(value, effCap))})"></span>
       </div>
       <span
         class="thumb-hit"
         class:active={capDrag}
-        style="left:{thumbX(effCap)}"
+        style="transform:translateX({thumbX(effCap)})"
         role="slider"
         tabindex="0"
         aria-label="{label} limit"
@@ -262,8 +265,8 @@
   <div class="rail" bind:this={rail}>
     <div class="track" role="meter" aria-label={label} aria-valuemin={min} aria-valuemax={hi} aria-valuenow={value ?? undefined}>
       {#if has}
-        <span class="zone warn" style="left:{pos(w!) * 100}%; width:{(pos(b!) - pos(w!)) * 100}%"></span>
-        <span class="zone bad" style="left:{pos(b!) * 100}%; right:0"></span>
+        <span class="zone warn" style="transform:translateX({pos(w!) * 100}%) scaleX({pos(b!) - pos(w!)})"></span>
+        <span class="zone bad" style="transform:translateX({pos(b!) * 100}%)"></span>
       {/if}
       <span class="fill" style="transform:scaleX({value == null ? 0 : pos(value)})"></span>
     </div>
@@ -273,7 +276,7 @@
           <button
             class="handle {which}"
             class:active={dragging === which}
-            style="left:{pos(v) * 100}%"
+            style="transform:translateX(calc(100cqw * {pos(v)}))"
             role="slider"
             aria-label="{label} {which === 'warn' ? 'ease-off' : 'stop'} limit"
             aria-valuemin={min}
@@ -290,13 +293,13 @@
             {#if dragging === which}<span class="bubble num">{format(v)}</span>{/if}
           </button>
         {:else}
-          <span class="tick {which}" style="left:{pos(v) * 100}%" aria-hidden="true"></span>
+          <span class="tick {which}" style="transform:translateX(calc(100cqw * {pos(v)}))" aria-hidden="true"></span>
         {/if}
       {/each}
     {/if}
   </div>
   {#if has}
-    <div class="cap num">
+    <div class="cap lim num">
       <i class="sw warn"></i>{warnWord} {format(w!)}<span class="dot">·</span><i class="sw bad"></i>{badWord} {format(b!)}
       {#if onlimits && dragging}<span class="drag-hint">Release to save</span>{:else if onlimits && hint}<span class="drag-hint">Drag the marks to adjust</span>{/if}
     </div>
@@ -356,6 +359,8 @@
   }
   .rail {
     position: relative;
+    /* children translate by fractions of 100cqw (= the rail width) instead of animating left */
+    container-type: inline-size;
   }
   .track {
     position: relative;
@@ -364,10 +369,14 @@
     background: var(--fill-2);
     overflow: hidden;
   }
+  /* full-width layers moved / sized with transform (the track clips the overhang) */
   .zone {
     position: absolute;
     top: 0;
     bottom: 0;
+    left: 0;
+    width: 100%;
+    transform-origin: left center;
   }
   .zone.warn {
     background: color-mix(in srgb, var(--warn) 24%, transparent);
@@ -387,6 +396,7 @@
   }
   .tick {
     position: absolute;
+    left: 0;
     top: -3px;
     height: 14px;
     width: 2px;
@@ -408,6 +418,7 @@
   .handle {
     all: unset;
     position: absolute;
+    left: 0;
     top: 50%;
     width: 44px;
     height: 44px;
@@ -459,10 +470,22 @@
     font-size: var(--fs-caption1);
     color: var(--label-3);
   }
+  /* threshold legend: readable at a glance (15 pt labels, 3 px swatches that hold up in light mode) */
+  .cap.lim {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .cap.lim .drag-hint {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
   .sw {
-    width: 2px;
-    height: 10px;
-    border-radius: 1px;
+    flex: none;
+    width: 3px;
+    height: 13px;
+    border-radius: 1.5px;
   }
   .sw.warn {
     background: var(--warn);
@@ -493,13 +516,14 @@
   }
   .zone.over {
     background: repeating-linear-gradient(-45deg, var(--fill-2) 0 3px, transparent 3px 6px);
-    transition: left 200ms var(--ease-out);
+    transition: transform 200ms var(--ease-out);
   }
   .dragging .zone.over {
     transition: none;
   }
   .thumb-hit {
     position: absolute;
+    left: 0;
     top: 50%;
     width: 44px;
     height: 44px;
@@ -509,7 +533,7 @@
     cursor: ew-resize;
     touch-action: none;
     -webkit-tap-highlight-color: transparent;
-    transition: left 200ms var(--ease-out);
+    transition: transform 200ms var(--ease-out);
   }
   .dragging .thumb-hit {
     transition: none;
@@ -568,5 +592,9 @@
     .zone.over {
       transition: none;
     }
+  }
+  :global([data-motion='reduce']) .thumb-hit,
+  :global([data-motion='reduce']) .zone.over {
+    transition: none;
   }
 </style>

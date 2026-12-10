@@ -34,6 +34,10 @@
     pausedLabel?: string;
     /** bucket the series down to at most this many points */
     points?: number;
+    /** shared y-label gutter (bind the same $state on stacked charts) */
+    gutter?: number;
+    /** spoken value while scrubbed (e.g. a combined readout of stacked charts) */
+    readout?: string | null;
   }
 
   let {
@@ -51,6 +55,8 @@
     paused,
     pausedLabel = 'Paused',
     points = 180,
+    gutter = $bindable(),
+    readout = null,
   }: Props = $props();
 
   const scale = $derived(unitScale(unit));
@@ -118,5 +124,7 @@
   bands={cbands}
   onband={onband ? (_b, i) => onband(bands[i], i) : undefined}
   bind:scrub
+  bind:gutter
+  {readout}
   {label}
 />

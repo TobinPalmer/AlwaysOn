@@ -4,7 +4,8 @@
   labelled points (the selected one springs between them and carries its settings), "Now" as a dashed
   ring (named in the legend), an optional live reading (pulsing) while a benchmark runs, and the
   thermal-guard line. Y ticks are round numbers on a domain rounded outward to whole steps; labels
-  dodge the Now ring, the dots and each other.
+  sit perpendicular to the curve (with a card-coloured halo) and dodge the Now ring, the dots, the
+  line and each other; the Now ring steps aside when it would overlap a goal point.
 
     <FrontierChart points={result.points} unit="MH/s" goals={[{ goal: 'profit', label: 'Profit', p }]} selected="balanced" now={p0} reduceC={85} />
 -->
@@ -102,34 +103,110 @@
 
   type Box = { x0: number; y0: number; x1: number; y1: number };
   const hits = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+
+  /**
+   * Where the Now ring is drawn. When it sits within NOW_GAP px of a goal point (but not on it) the
+   * two would overlap, so the ring is pushed out to NOW_GAP along the goal → Now direction.
+   */
+  const NOW_GAP = 16;
+  function nowAt(p: BenchPoint) {
+    let nx = x(p.temp);
+    let ny = y(p.hash);
+    for (const mk of markers) {
+      const gx = x(mk.p.temp);
+      const gy = y(mk.p.hash);
+      const d = Math.hypot(nx - gx, ny - gy);
+      if (d > 0.5 && d < NOW_GAP) {
+        nx = gx + ((nx - gx) / d) * NOW_GAP;
+        ny = gy + ((ny - gy) / d) * NOW_GAP;
+      }
+    }
+    return { x: nx, y: ny };
+  }
+  const nowXY = $derived(now ? nowAt(now) : null);
+
+  /** the frontier in screen space, for keeping labels off the line */
+  const frontXY = $derived(front.map((p) => ({ x: x(p.temp), y: y(p.hash) })));
+  function crossesCurve(b: Box) {
+    const pad = 1.5;
+    for (let i = 1; i < frontXY.length; i++) {
+      const a = frontXY[i - 1];
+      const c = frontXY[i];
+      const n = Math.max(1, Math.ceil(Math.hypot(c.x - a.x, c.y - a.y) / 2));
+      for (let k = 0; k <= n; k++) {
+        const sx = a.x + ((c.x - a.x) * k) / n;
+        const sy = a.y + ((c.y - a.y) * k) / n;
+        if (sx > b.x0 - pad && sx < b.x1 + pad && sy > b.y0 - pad && sy < b.y1 + pad) return true;
+      }
+    }
+    return false;
+  }
+  /** unit normal to the frontier at a point, pointing up the screen (above-left on a rising curve) */
+  function normalAt(px: number, py: number) {
+    if (frontXY.length < 2) return { nx: 0, ny: -1 };
+    let i = 0;
+    for (let k = 1; k < frontXY.length; k++) if (Math.hypot(frontXY[k].x - px, frontXY[k].y - py) < Math.hypot(frontXY[i].x - px, frontXY[i].y - py)) i = k;
+    const a = frontXY[Math.max(0, i - 1)];
+    const c = frontXY[Math.min(frontXY.length - 1, i + 1)];
+    const tx = c.x - a.x;
+    const ty = c.y - a.y;
+    const len = Math.hypot(tx, ty) || 1;
+    let nx = ty / len;
+    let ny = -tx / len;
+    if (ny > 0) [nx, ny] = [-nx, -ny];
+    return { nx, ny };
+  }
+
+  type Spot = { px: number; py: number; anchor: 'start' | 'middle' | 'end' };
   /**
    * Label placement with collision avoidance: the selected label is placed first, then the rest.
-   * Each tries above the dot, below it, then to either side, and takes the first spot that is inside
-   * the plot and clear of the Now ring, every dot and the labels already placed.
+   * Each tries the side perpendicular to the curve (above-left on a rising stretch), the opposite
+   * side, then above / below / beside the dot, and takes the first spot that is inside the plot,
+   * clear of the Now ring, every dot, the labels already placed and the curve itself.
    */
   const labels = $derived.by(() => {
-    const out = new Map<string, { px: number; py: number; anchor: 'start' | 'middle' | 'end' }>();
+    const out = new Map<string, Spot>();
     const taken: Box[] = [];
     const dot = (cx: number, cy: number, r: number): Box => ({ x0: cx - r, y0: cy - r, x1: cx + r, y1: cy + r });
-    if (now) taken.push(dot(x(now.temp), y(now.hash), 10));
+    if (nowXY) taken.push(dot(nowXY.x, nowXY.y, 10));
     if (reduceC != null && reduceC >= dom.t0 && reduceC <= dom.t1) taken.push({ x0: x(reduceC) - 66, y0: PAD.t - 22, x1: x(reduceC) + 2, y1: PAD.t - 8 });
     for (const p of points) taken.push(dot(x(p.temp), y(p.hash), 4.5));
-    for (const mk of markers) taken.push(dot(x(mk.p.temp), y(mk.p.hash), 6.5));
+    for (const mk of markers) taken.push(dot(x(mk.p.temp), y(mk.p.hash), selected != null && mk.goals.includes(selected) ? 10 : 6.5));
     const order = [...markers].sort((a, b) => Number(selected != null && b.goals.includes(selected)) - Number(selected != null && a.goals.includes(selected)));
     for (const mk of order) {
       const px = x(mk.p.temp);
       const py = y(mk.p.hash);
       const tw = labelText(mk).length * 6.3;
       // centred over the dot, unless that would run off an edge (then it hangs inward from the dot)
-      const over = (ly: number) =>
-        px - tw / 2 < 2 ? { px: px - 6, py: ly, anchor: 'start' as const } : px + tw / 2 > w - 2 ? { px: px + 6, py: ly, anchor: 'end' as const } : { px, py: ly, anchor: 'middle' as const };
-      const cands = [over(py - 12), over(py - 21), over(py + 20), { px: px - 10, py: py + 4, anchor: 'end' as const }, { px: px + 10, py: py + 4, anchor: 'start' as const }];
-      const boxOf = (c: (typeof cands)[number]): Box => {
+      const over = (ly: number): Spot =>
+        px - tw / 2 < 2 ? { px: px - 6, py: ly, anchor: 'start' } : px + tw / 2 > w - 2 ? { px: px + 6, py: ly, anchor: 'end' } : { px, py: ly, anchor: 'middle' };
+      // a spot off the dot along (nx, ny): the box's near corner / edge sits `d` px out
+      const along = (nx: number, ny: number, d = 9): Spot => {
+        const cx = px + nx * d;
+        const cy = py + ny * d;
+        const anchor = nx < -0.3 ? 'end' : nx > 0.3 ? 'start' : 'middle';
+        return { px: cx, py: ny < -0.3 ? cy - 2.5 : ny > 0.3 ? cy + 9 : cy + 3.25, anchor };
+      };
+      const { nx, ny } = normalAt(px, py);
+      const cands: Spot[] = [
+        along(nx, ny),
+        along(-nx, -ny),
+        over(py - 12),
+        over(py - 21),
+        over(py + 20),
+        { px: px - 10, py: py + 4, anchor: 'end' },
+        { px: px + 10, py: py + 4, anchor: 'start' },
+        along(nx, ny, 18),
+        along(-nx, -ny, 18),
+      ];
+      const boxOf = (c: Spot): Box => {
         const lx = c.anchor === 'start' ? c.px : c.anchor === 'end' ? c.px - tw : c.px - tw / 2;
         return { x0: lx, y0: c.py - 9, x1: lx + tw, y1: c.py + 2.5 };
       };
-      const inside = (b: Box) => b.y0 >= 0 && b.y1 <= height - PAD.b + 2 && b.x0 >= -2 && b.x1 <= w + 2;
-      const pick = cands.find((c) => inside(boxOf(c)) && !taken.some((t) => hits(t, boxOf(c)))) ?? cands[0];
+      // inside the plot horizontally too, so a label never sits on the y-axis tick numbers
+      const inside = (b: Box) => b.y0 >= 0 && b.y1 <= height - PAD.b + 2 && b.x0 >= PAD.l - 4 && b.x1 <= w + 2;
+      const free = (c: Spot) => inside(boxOf(c)) && !taken.some((t) => hits(t, boxOf(c)));
+      const pick = cands.find((c) => free(c) && !crossesCurve(boxOf(c))) ?? cands.find(free) ?? cands[0];
       taken.push(boxOf(pick));
       out.set(tuneKey(mk.p), pick);
     }
@@ -146,7 +223,11 @@
     prevNow = n;
     if (!n || !p || sameTune(p, n)) return;
     const k = ++trailK;
-    untrack(() => (trail = { x1: x(p.temp), y1: y(p.hash), x2: x(n.temp), y2: y(n.hash), k }));
+    untrack(() => {
+      const a = nowAt(p);
+      const b = nowAt(n);
+      trail = { x1: a.x, y1: a.y, x2: b.x, y2: b.y, k };
+    });
     setTimeout(() => {
       if (trailK === k) trail = null;
     }, 1500);
@@ -196,8 +277,8 @@
         </g>
       {/key}
     {/if}
-    {#if now}
-      <g class="nowg" style="transform:translate({x(now.temp)}px,{y(now.hash)}px)">
+    {#if nowXY}
+      <g class="nowg" style="transform:translate({nowXY.x}px,{nowXY.y}px)">
         <circle class="now" r="7.5" />
       </g>
     {/if}
@@ -353,10 +434,15 @@
     stroke: var(--label-3);
     stroke-width: 2;
   }
+  /* card-coloured halo so a label stays legible where it brushes the curve or a grid line */
   .gl {
     font-size: 11px;
     font-weight: 600;
     fill: var(--label-2);
+    paint-order: stroke;
+    stroke: var(--surface);
+    stroke-width: 3.5px;
+    stroke-linejoin: round;
     transition: fill 0.2s;
   }
   .mk.on .gl {

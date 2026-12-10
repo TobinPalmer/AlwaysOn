@@ -54,9 +54,9 @@
   import ChooseCoins from './miner/ChooseCoins.svelte';
   import DropSheet, { dropFromInfo, dropCause, type Cause } from './miner/DropSheet.svelte';
   import ExplainMiner from './miner/ExplainMiner.svelte';
-  import { runLogDoctor, doctorHeadline } from './miner/doctor';
+  import { runLogDoctor, doctorHeadline, doctorLine, localDiagnosis } from './miner/doctor';
   import { prefs, CHART_RANGES, type ChartRange } from './miner/prefs.svelte.js';
-  import { classify, KIND_COLOR } from './miner/log';
+  import { classify, KIND_COLOR, logTime } from './miner/log';
   import { loadInstalled, appName, appIcon } from './miner/apps.svelte.js';
   import { minerCfg, setPowerLimit, GPU_PL } from './miner/configStore.svelte.js';
   import {
@@ -416,6 +416,26 @@
       busy = null;
     }
   }
+  // An external BzMiner (started outside AlwaysOn) is only driven through its API — no log, no crash
+  // recovery. Take Over stops it through that API and relaunches the coin under the supervisor.
+  // Backend gap: POST /miner/coin/{id}/takeover would do this atomically (and keep the same flags).
+  async function takeOver() {
+    if (!coin || busy) return;
+    const id = coin.id;
+    busy = 'takeover';
+    haptic('medium');
+    try {
+      await api.post<MinerStatus>(`/miner/coin/${id}/stop`, {});
+      apply(await api.post<MinerStatus>(`/miner/coin/${id}/start`, {}));
+      haptic('success');
+      toast.success(`AlwaysOn is running ${coin?.name ?? id.toUpperCase()} now`);
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      busy = null;
+    }
+  }
   async function coinVerb(id: string, verb: 'start' | 'stop') {
     const name = m?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
     try {
@@ -597,49 +617,68 @@
   });
   const elapsed = $derived(starting && startAt != null ? Math.max(0, Math.round((now - startAt) / 1000)) : null);
 
-  // ----- failed: Log Doctor runs automatically and its diagnosis lands in the hero
+  // ----- failed: a deterministic read of the log lands in the hero at once (works with AI off or
+  // offline), then the AI Log Doctor refines it and proposes the fix
   const failKey = $derived(m?.state === 'failed' ? (coin?.error ?? 'failed') : null);
-  let doc = $state<{ key: string; text: string; actions: ProposedAction[]; busy: boolean; err: string | null } | null>(null);
+  let doc = $state<{ key: string; text: string; actions: ProposedAction[]; busy: boolean; err: string | null; local: string | null } | null>(null);
   let docStatus = $state({});
   let showRaw = $state(false);
   $effect(() => {
     const key = failKey;
-    if (!key || !aiOn) return;
+    const ai = aiOn;
+    if (!key) return;
     if (untrack(() => doc?.key) === key) return;
     const ac = new AbortController();
-    const d = { key, text: '', actions: [] as ProposedAction[], busy: true, err: null as string | null };
+    const err0 = untrack(() => coin?.error);
+    const cid = untrack(() => coin?.id);
+    const restarts = untrack(() => coin?.restarts);
+    const d = { key, text: '', actions: [] as ProposedAction[], busy: ai, err: null as string | null, local: localDiagnosis(err0) };
     doc = d;
     docStatus = {};
     tried = [];
     const cur = () => (doc?.key === key ? doc : null);
-    runLogDoctor(
-      ac.signal,
-      {
-        onText: (c) => {
-          const x = cur();
-          if (x) x.text += c;
-        },
-        onActions: (a) => {
-          const x = cur();
-          if (x) x.actions = a;
-        },
-      },
-      { coin: untrack(() => coin?.id), tail: 150, restarts: untrack(() => coin?.restarts) },
-    )
-      .then(() => {
+    (async () => {
+      let lines: string[] | undefined;
+      try {
+        const r = await api.get<{ lines: MinerLogLine[] }>('/miner/log', { query: { lines: 150, ...(cid ? { coin: cid } : {}) }, signal: ac.signal });
+        lines = r.lines.map(doctorLine);
+        const x = cur();
+        if (x) x.local = localDiagnosis(err0, lines) ?? x.local;
+      } catch {
+        /* offline: keep the error-only read; the Doctor fetches the log itself */
+      }
+      if (!ai || ac.signal.aborted) return;
+      try {
+        await runLogDoctor(
+          ac.signal,
+          {
+            onText: (c) => {
+              const x = cur();
+              if (x) x.text += c;
+            },
+            onActions: (a) => {
+              const x = cur();
+              if (x) x.actions = a;
+            },
+          },
+          { coin: cid, tail: 150, restarts, lines },
+        );
         const x = cur();
         if (x) x.busy = false;
-      })
-      .catch((e: Error) => {
+      } catch (e) {
         const x = cur();
         if (x) {
           x.busy = false;
-          x.err = e.message;
+          x.err = (e as Error).message;
         }
-      });
+      }
+    })();
     return () => ac.abort();
   });
-  const docHead = $derived(doc ? doctorHeadline(doc.text) : '');
+  // the AI headline replaces the local read only once it has a whole sentence (never a fragment)
+  const docHead = $derived(doc ? doctorHeadline(doc.text, !doc.busy) : '');
+  const docShown = $derived(docHead || doc?.local || '');
+  const docFull = $derived(!!doc && !doc.busy && !!doc.text.trim());
   let docOpen = $state(false);
   // The Doctor's primary fix becomes the single main button: it applies the fix and restarts, then
   // watches the miner topic — "Fixed, first share accepted 12 s after restart" once the coin mines
@@ -711,7 +750,7 @@
     if (!m || !coin) return '';
     if (m.state === 'mining') return joinMeta(coin.pool, latency != null ? `${latency} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null);
     // held: the rule's end condition ("Resumes when ELDEN RING closes"); the orb already says On Hold
-    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Resumes when ${holdApp} closes` : holdLine;
+    if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Paused for ${holdApp} · resumes when it closes` : holdLine;
     if (m.state === 'stopped') return coin.wallet_configured ? `Ready to mine ${coin.name} on ${coin.device === 'gpu' ? (m.gpu.name ?? 'the GPU') : 'the CPU'}` : `Add a wallet to start mining`;
     if (m.state === 'paused') return 'Process kept alive — resumes instantly';
     if (m.state === 'starting' || m.state === 'failed') return '';
@@ -786,12 +825,8 @@
     if (cs.length === 1) return coinAmt(cs[0].earnings!.lifetime!, cs[0].symbol);
     return cs.length ? cs.map((c) => c.symbol).join(' + ') : null;
   });
-  const legacyNote = $derived.by(() => {
-    const s = m?.legacy?.imported ? m.legacy.mining_seconds : null;
-    if (!s) return null;
-    const d = Math.floor(s / 86400);
-    return `Includes ${d >= 1 ? `${d} day${d === 1 ? '' : 's'}` : duration(s)} from your previous Pearl setup`;
-  });
+  // the provenance of imported legacy time lives in Earnings › All Time; the card says one plain line
+  const freshRun = $derived(m?.state === 'starting' || m?.state === 'failed');
 
   const TH_LABEL = { normal: 'Normal', reducing: 'Easing Off', cooling: 'Cooling', stopped: 'Stopped' } as const;
   const TH_TONE = { normal: 'good', reducing: 'warn', cooling: 'cool', stopped: 'bad' } as const;
@@ -866,7 +901,7 @@
           {#if fail}
             <div class="fail" role="alert">
               <b>{fail.title}</b>
-              <span>{fail.hint}</span>
+              {#if !docShown}<span>{fail.hint}</span>{/if}
               {#if coin.error}
                 <button class="disc" aria-expanded={showRaw} aria-controls="fail-raw" onclick={() => (showRaw = !showRaw)}>
                   Details<Icon name="chevron-down" size={13} class={showRaw ? 'up' : ''} />
@@ -878,7 +913,11 @@
               {/if}
             </div>
           {:else if subline}
-            <p class="subline" class:held-line={held && m.state !== 'mining'}>{subline}</p>
+            <p class="subline" class:held-line={held && m.state !== 'mining'}>
+              {subline}{#if held && !overriding && m.state !== 'mining'}<span class="nw"
+                  >{' · '}<button class="link" onclick={() => nav.push('miner/config', { section: 'rules' })}>Rules<Icon name="chevron-right" size={12} /></button></span
+                >{/if}
+            </p>
           {/if}
           {#if m.state === 'starting'}
             <div class="stepper-wrap"><Stepper {step} pool={coin.pool} {elapsed} onlog={() => nav.push('miner/log')} /></div>
@@ -893,23 +932,33 @@
             </div>
           {/if}
 
-          <!-- failed: the Log Doctor's diagnosis (tap anywhere on it for the full write-up); its primary
-               fix is the main button below -->
-          {#if fail && aiOn && doc}
-            <div class="doc" aria-live="polite">
-              {#if doc.err}
+          <!-- failed: the diagnosis — the local read of the log first, the AI Doctor's headline once it has
+               a whole sentence (tap it for the full write-up); its primary fix is the main button below -->
+          {#if fail && doc}
+            <div class="doc" aria-live="polite" aria-busy={doc.busy}>
+              {#if docShown}
+                {#if docFull}
+                  <button class="doc-hit" onclick={() => (docOpen = true)} aria-label="Log Doctor: {docShown}. Read the full diagnosis">
+                    <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
+                    {#if watch?.phase === 'failed'}
+                      <span class="doc-again">Still crashing after “{watch.title}”.{docFix ? ' Try the next fix:' : ''}</span>
+                    {/if}
+                    <span class="doc-t clamp">{docShown}</span>
+                    <span class="doc-more">More<Icon name="chevron-right" size={12} /></span>
+                  </button>
+                {:else}
+                  <div class="doc-hit static">
+                    <span class="doc-k"><Icon name={docHead ? 'sparkle' : 'terminal'} size={13} />{docHead ? 'Log Doctor' : 'From the Log'}</span>
+                    {#if watch?.phase === 'failed'}<span class="doc-again">Still crashing after “{watch.title}”.</span>{/if}
+                    <span class="doc-t clamp">{docShown}</span>
+                    {#if doc.busy}<span class="doc-t muted reading small">Asking the Log Doctor for a fix…</span>
+                    {:else if doc.err}<span class="doc-t muted small">Couldn't reach the Log Doctor: {doc.err}</span>{/if}
+                  </div>
+                {/if}
+              {:else if doc.err}
                 <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
                 <p class="doc-t muted">Couldn't diagnose: {doc.err}</p>
-              {:else if docHead}
-                <button class="doc-hit" onclick={() => (docOpen = true)} aria-label="Log Doctor: {docHead}. Read the full diagnosis">
-                  <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
-                  {#if watch?.phase === 'failed'}
-                    <span class="doc-again">Still crashing after “{watch.title}”.{docFix ? ' Try the next fix:' : ''}</span>
-                  {/if}
-                  <span class="doc-t clamp">{docHead}</span>
-                  {#if !doc.busy}<span class="doc-more">More<Icon name="chevron-right" size={12} /></span>{/if}
-                </button>
-              {:else}
+              {:else if doc.busy}
                 <span class="doc-k"><Icon name="sparkle" size={13} />Log Doctor</span>
                 <p class="doc-t muted reading">Reading the last 150 log lines…</p>
               {/if}
@@ -938,8 +987,12 @@
             {:else if m.state === 'cooling' || m.state === 'retrying'}
               <Button variant="gray" size="lg" icon="stop" full loading={busy === 'stop'} onclick={stopMining}>Stop Mining</Button>
             {:else if m.state === 'failed'}
+              <!-- the main button never changes identity under the thumb: "Diagnosing…" (disabled) until the
+                   Doctor finishes, then its fix (or Restart). Restart stays reachable below the whole time. -->
               {#if docFix}
                 <Button size="lg" icon="wand" full loading={fixBusy} onclick={() => applyFix(docFix!)}>{docFix.title}</Button>
+              {:else if doc?.busy}
+                <Button size="lg" icon="sparkle" full loading disabled>Diagnosing…</Button>
               {:else}
                 <Button size="lg" icon="restart" full loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Miner</Button>
               {/if}
@@ -953,7 +1006,7 @@
             </ContextMenu>
           </div>
 
-          {#if m.state === 'failed' && docFix}
+          {#if m.state === 'failed' && (docFix || doc?.busy)}
             <div class="secondary">
               <Button variant="plain" icon="restart" loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Restart Without Changes</Button>
             </div>
@@ -963,12 +1016,6 @@
             <p class="hint">
               <span class="ovr">{overrideApp ? `Mining anyway until ${appName(overrideApp)} closes` : `Mining anyway · ${overrideLeft} left`}</span><span class="nw"
                 >{' · '}<button class="link" onclick={() => mineAnyway(0)}>Follow Rules</button></span
-              >
-            </p>
-          {:else if held && m.state !== 'mining'}
-            <p class="hint">
-              {holdApp ? `Paused by your ${holdApp} rule` : 'Resumes once your rules allow it'}<span class="nw"
-                >{' · '}<button class="link" onclick={() => nav.push('miner/config', { section: 'rules' })}>Rules<Icon name="chevron-right" size={12} /></button></span
               >
             </p>
           {:else if m.state === 'cooling' || m.state === 'retrying'}
@@ -996,7 +1043,8 @@
         {#if coin?.external}
           <div class="banner cool">
             <span class="bi"><Icon name="link" size={17} /></span>
-            <div class="bt"><b>Adopted external session</b><span>A BzMiner AlwaysOn didn't launch (like the old pearl script). It's controlled through its API — logs and restarts aren't available.</span></div>
+            <div class="bt"><b>Using a miner started outside AlwaysOn</b></div>
+            <button class="bbtn" disabled={busy != null} onclick={takeOver}>Take Over</button>
           </div>
         {/if}
         {#if bannerDrop}
@@ -1022,15 +1070,17 @@
       {/if}
 
       <!-- ===================================================== hashrate chart (the one way into History) -->
-      <Card title="Hashrate" icon="chart" tint="good" to="miner/history" stale={t.stale} meta={dropMeta}>
+      <Card title="Hashrate" icon="chart" tint="good" to="miner/history" stale={t.stale} meta={freshRun ? undefined : dropMeta}>
         <div class="seg"><Segmented options={CHART_RANGES} value={prefs.range} onchange={(v) => (prefs.range = v)} size="sm" label="Chart range" /></div>
-        {#if stats}
+        {#if m?.state === 'starting'}
+          <p class="wait-share"><span class="wdot" aria-hidden="true"></span>Waiting for first share…</p>
+        {:else if stats}
           {@const live = prefs.range === 'live'}
           <div class="hstats num">
             <div class:dim={notMining}><span class="k">Average</span><span class="v">{live && notMining ? '—' : fmtH(stats.avg)}</span></div>
             <div class:dim={notMining}><span class="k">Peak</span><span class="v">{live && notMining ? '—' : fmtH(stats.peak)}</span></div>
             <div class:dim={notMining}><span class="k">Low</span><span class="v">{live && notMining ? '—' : fmtH(stats.low)}</span></div>
-            {#if m && notMining}
+            {#if m && notMining && m.state !== 'failed'}
               <div><span class="k">Now</span><span class="v off" aria-label="No live hashrate">—</span></div>
             {:else}
               <div><span class="k">Mining</span><span class="v">{Math.round(stats.up * 100)}%</span></div>
@@ -1039,9 +1089,9 @@
         {/if}
         {#if chart && chart.values.length > 2}
           <div class="chart" class:loading={histLoading} class:dim={notMining && prefs.range === 'live'}>
-            <HashChart values={chart.values} times={chart.times} {unit} {bands} height={172} onband={(_, i) => openDrop(chart!.anomalies[i], chart!.points, chart!.stepS)} />
+            <HashChart values={chart.values} times={chart.times} {unit} bands={freshRun ? [] : bands} height={172} onband={(_, i) => openDrop(chart!.anomalies[i], chart!.points, chart!.stepS)} />
           </div>
-          {#if chart.anomalies.length}
+          {#if chart.anomalies.length && !freshRun}
             <div class="legend">
               {#each [...new Set(chart.anomalies.map((a) => a.kind))] as k}
                 <span><i style="background:var(--{ANOMALY_TONE[k]})"></i>{ANOMALY_LABEL[k]}</span>
@@ -1158,16 +1208,15 @@
           {#if payout}
             <div class="payout">
               <div class="pl num">
-                <span>{payout.name} Unpaid <b>{coinAmt(payout.unpaid, payout.symbol)}</b>{' · '}{money(payout.usd)}</span>
-                <span class="pr">{Math.round(payout.f * 100)}% of {coinAmt(payout.min, payout.symbol)}</span>
+                <span class="pk">{payout.name} Unpaid</span>
+                <b class="pv">{coinAmt(payout.unpaid, payout.symbol)}</b>
               </div>
+              <span class="ps num">{joinMeta(payout.usd != null ? money(payout.usd) : null, `${Math.round(payout.f * 100)}% of ${coinAmt(payout.min, payout.symbol)} payout`)}</span>
               <div class="pbar"><span style="transform:scaleX({payout.f})"></span></div>
               {#if payout.days != null}<span class="peta">{payout.f >= 1 ? 'Payout pending' : `Next payout in about ${payout.days < 1 ? `${Math.max(1, Math.round(payout.days * 24))} h` : `${payout.days.toFixed(1)} days`}`}</span>{/if}
             </div>
           {/if}
-          <p class="peta at-foot">
-            {joinMeta(`${duration(m.total_mining_seconds, 2)} mining in total`, legacyNote)}
-          </p>
+          <p class="peta at-foot">Mining {duration(m.total_mining_seconds, 2)} in total</p>
           {#if E.error}<p class="err-line"><Icon name="warning" size={14} />{E.error}</p>{/if}
         </Card>
       {/if}
@@ -1289,7 +1338,7 @@
               {#each tail as l (l.k)}
                 {@const kind = classify(l)}
                 <button class="tl" class:bad={kind === 'bad'} class:warn={kind === 'warn'} style="--k:{KIND_COLOR[kind]}" onclick={() => openLogAt(l)} aria-label="Open the log at {timeOfDay(l.ts)}: {l.line}">
-                  <span class="tc">{l.coin}</span><span class="tx">{l.line}</span>
+                  <span class="tt">{logTime(l.ts)}</span><span class="tc">{l.coin}</span><span class="tx">{l.line}</span>
                 </button>
               {/each}
             </div>
@@ -1331,6 +1380,40 @@
     display: flex;
     flex-direction: column;
     gap: var(--gap);
+  }
+  /* every section uses the one stack gap (ListGroup brings its own bottom margin) */
+  .stack > :global(.group) {
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+  .wait-share {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 var(--sp-3);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .wdot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: wdot 1.4s var(--ease-in-out) infinite;
+  }
+  @keyframes wdot {
+    50% {
+      opacity: 0.3;
+      transform: scale(0.8);
+    }
+  }
+  :global([data-motion='reduce']) .wdot {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .wdot {
+      animation: none;
+    }
   }
   /* ----- hero */
   .hero-top {
@@ -1401,8 +1484,9 @@
     align-items: center;
     gap: 3px;
     min-height: 44px;
-    margin: -6px 0 -10px;
-    padding: 0 10px;
+    margin: 0;
+    padding: 0;
+    align-self: flex-start;
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);
     color: var(--accent);
@@ -1483,8 +1567,15 @@
     color: var(--label-3);
     text-wrap: balance;
   }
-  .hint .nw {
+  .hint .nw,
+  .subline .nw {
     white-space: nowrap;
+  }
+  .subline .link {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    vertical-align: baseline;
   }
   .hint .ovr {
     color: var(--label-2);
@@ -1506,20 +1597,23 @@
   /* split button: the two halves read as one pill with a hairline gap */
   .split {
     display: flex;
-    gap: 2px;
+    gap: 0;
   }
   .split > :global(.btn:first-child) {
     flex: 1 1 0;
     min-width: 0;
-    border-start-end-radius: 6px;
-    border-end-end-radius: 6px;
+    border-start-end-radius: 0;
+    border-end-end-radius: 0;
   }
+  /* the menu segment: a hairline divider plus a slightly deeper tint so it reads as its own target */
   .split > :global(.split-chev) {
     flex: none;
     width: 52px;
     padding-inline: 0;
-    border-start-start-radius: 6px;
-    border-end-start-radius: 6px;
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+    box-shadow: inset 1px 0 0 color-mix(in srgb, var(--on-accent, #fff) 45%, transparent);
+    filter: brightness(0.9);
   }
   .secondary {
     display: flex;
@@ -1580,6 +1674,15 @@
   }
   .doc-hit:active {
     background: var(--fill-2);
+  }
+  .doc-hit.static {
+    cursor: default;
+  }
+  .doc-hit.static:active {
+    background: none;
+  }
+  .doc-t.small {
+    font-size: var(--fs-footnote);
   }
   .doc-hit:focus-visible {
     outline: 2px solid var(--accent);
@@ -1665,7 +1768,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 12px 14px;
+    padding: var(--sp-3) var(--card-pad, var(--sp-4));
     border-radius: var(--r-card);
     background: color-mix(in srgb, var(--b) 12%, var(--surface));
     color: var(--b);
@@ -1983,15 +2086,19 @@
   .pl {
     display: flex;
     justify-content: space-between;
-    gap: 8px;
-    font-size: var(--fs-footnote);
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    font-size: var(--fs-subhead);
     color: var(--label-2);
   }
   .pl b {
     color: var(--label);
     font-weight: var(--w-semibold);
   }
-  .pr {
+  .ps {
+    margin-top: -4px;
+    font-size: var(--fs-footnote);
     color: var(--label-3);
   }
   .pbar {
@@ -2122,11 +2229,20 @@
     color: var(--label-3);
     text-transform: uppercase;
   }
+  .tt {
+    flex: none;
+    color: var(--label-3);
+    font-variant-numeric: tabular-nums;
+  }
+  /* long lines fade out at the right edge instead of a hard cut */
   .tx {
+    flex: 1;
+    min-width: 0;
     color: var(--k);
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
   .empty-log {
     margin: 0;

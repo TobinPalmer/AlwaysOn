@@ -129,6 +129,29 @@
     return () => s.removeEventListener('scroll', onScroll);
   });
 
+  // ----- search + filters live under the large title and scroll away with it (the log opens scrolled
+  // to its newest line); while they're off screen a nav-bar search button scrolls back and focuses
+  let barEl = $state<HTMLDivElement>();
+  let barAway = $state(false);
+  $effect(() => {
+    const el = barEl;
+    const s = el?.closest<HTMLElement>('[data-page-scroller]');
+    if (!el || !s) return;
+    const nav = s.querySelector<HTMLElement>(':scope > .nav');
+    const io = new IntersectionObserver(([e]) => (barAway = !e.isIntersecting), {
+      root: s,
+      rootMargin: `-${Math.round(nav?.getBoundingClientRect().height ?? 0)}px 0px 0px 0px`,
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  });
+  function revealBar() {
+    haptic('tick');
+    atBottom = false;
+    barEl?.closest<HTMLElement>('[data-page-scroller]')?.scrollTo({ top: 0, behavior: smooth() ? 'smooth' : 'auto' });
+    barEl?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+  }
+
   function togglePause() {
     paused = !paused;
     haptic(paused ? 'select' : 'light');
@@ -431,8 +454,11 @@
   });
 </script>
 
-<Page title="Miner Log" large={false} class="logpage">
+<Page title="Miner Log" class="logpage">
   {#snippet actions()}
+    {#if barAway && !unsupported}
+      <Button round variant="plain" icon="search" label="Search and filter" onclick={revealBar} />
+    {/if}
     {#if caps.has('ai') || !caps.known}
       <Button round variant="plain" icon="sparkle" label="Diagnose with AI" disabled={!rows.length} onclick={diagnose} />
     {/if}
@@ -440,24 +466,30 @@
       <Button round variant="plain" icon="ellipsis" label="Share, wrap and pause options" onclick={() => menu?.show()} />
     </ContextMenu>
   {/snippet}
+  {#snippet header()}
+    {#if !unsupported}
+      <!-- search + filters scroll with the large title (not sticky); once they're off screen a search
+           button in the nav bar brings them back -->
+      <div class="bar" bind:this={barEl}>
+        <SearchField bind:value={q} placeholder="Search output" cancel={false} />
+        <div class="filters">
+          {#if coinOptions.length > 2}
+            <div class="seg">
+              <Segmented size="sm" label="Coin" options={coinOptions} value={coinFilter} onchange={(v) => (prefs.logCoin = v)} />
+            </div>
+          {/if}
+          <button class="chip press" class:on={prefs.logErrorsOnly} aria-pressed={prefs.logErrorsOnly} onclick={toggleProblems}>
+            <Icon name="warning" size={14} stroke={2.2} />
+            Problems{#if problemCount}<span class="count num">{problemCount}</span>{/if}
+          </button>
+        </div>
+      </div>
+    {/if}
+  {/snippet}
 
   {#if unsupported}
     <EmptyState icon="miner" title="No Miner on This PC" body="The agent on this PC doesn't include the miner module." />
   {:else}
-    <div class="bar">
-      <SearchField bind:value={q} placeholder="Search output" cancel={false} />
-      <div class="filters">
-        {#if coinOptions.length > 2}
-          <div class="seg">
-            <Segmented size="sm" label="Coin" options={coinOptions} value={coinFilter} onchange={(v) => (prefs.logCoin = v)} />
-          </div>
-        {/if}
-        <button class="chip press" class:on={prefs.logErrorsOnly} aria-pressed={prefs.logErrorsOnly} onclick={toggleProblems}>
-          <Icon name="warning" size={14} stroke={2.2} />
-          Problems{#if problemCount}<span class="count num">{problemCount}</span>{/if}
-        </button>
-      </div>
-    </div>
     <div class="sr-only" aria-live="polite" aria-atomic="true">{announce}</div>
 
     <div class="meta">
@@ -609,19 +641,22 @@
   :global(.page.logpage > .nav .nav-bg) {
     background: var(--material-solid);
   }
+  /* the log card fills the screen below the title + filters and its lines sit at the bottom, so a
+     short log doesn't leave a hole under the last line and new lines always arrive in one place */
+  :global(.page.logpage > .content) {
+    display: flex;
+    flex-direction: column;
+    min-height: calc(100% - var(--safe-top) - var(--nav-h));
+  }
+  :global(.page.logpage > .content > .body) {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
   .bar {
-    position: sticky;
-    top: calc(var(--safe-top) + var(--nav-h));
-    z-index: 2;
-    margin: 0 calc(-1 * var(--margin-r, var(--margin))) 0 calc(-1 * var(--margin));
-    padding: var(--sp-2) var(--margin) var(--sp-3);
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
-    border-bottom: 0.5px solid var(--separator);
-    background: var(--material-solid);
-    -webkit-backdrop-filter: blur(24px) saturate(1.8);
-    backdrop-filter: blur(24px) saturate(1.8);
   }
   .filters {
     display: flex;
@@ -671,12 +706,16 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    padding: var(--sp-3) 2px var(--sp-2);
+    padding: 0 2px var(--sp-2);
     color: var(--label-3);
     font-size: var(--fs-footnote);
   }
 
   .log {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
     background: var(--surface);
     border-radius: var(--r-card);
     padding: 6px 0 12px;
@@ -689,39 +728,35 @@
     /* breathing room under the card, never closer than the home indicator */
     margin-bottom: max(var(--sp-6), calc(var(--safe-bottom) + var(--sp-4)));
   }
+  /* lines (and their skeleton) pin to the bottom of the card; empty states stay centred */
+  .hs,
+  .sk {
+    margin-top: auto;
+  }
   .nowrap .hs {
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
   }
-  /* edge fades (cheap overlays rather than a mask over the whole, very tall scroller) */
-  .log.nowrap {
-    position: relative;
+  /* no-wrap: every line runs on past the right edge and fades out there the same way (folded runs
+     included, no ellipses), with a little clear space at the very edge; a left fade appears once
+     scrolled. Only masked while there's something to fade. */
+  .log.nowrap.fl .hs,
+  .log.nowrap.fr .hs {
+    --fl: 0px;
+    --fr: 0px;
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent calc(100% - 6px));
+    mask-image: linear-gradient(to right, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent calc(100% - 6px));
   }
-  .log.nowrap::before,
-  .log.nowrap::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 36px;
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 0.2s var(--ease-out);
-    z-index: 1;
+  .log.nowrap.fl .hs {
+    --fl: 24px;
   }
-  .log.nowrap::before {
-    left: 0;
-    width: 24px;
-    background: linear-gradient(to right, var(--surface), transparent);
+  .log.nowrap.fr .hs {
+    --fr: 44px;
   }
-  .log.nowrap::after {
-    right: 0;
-    background: linear-gradient(to left, var(--surface), transparent);
-  }
-  .log.nowrap.fl::before,
-  .log.nowrap.fr::after {
-    opacity: 1;
+  .log.nowrap.fl:not(.fr) .hs {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 var(--fl));
+    mask-image: linear-gradient(to right, transparent 0, #000 var(--fl));
   }
   .nowrap .hs::-webkit-scrollbar {
     display: none;
@@ -852,7 +887,8 @@
   .nowrap .txt {
     white-space: pre;
     overflow-wrap: normal;
-    padding-right: 12px;
+    /* clear space at the end of the scroll, past the edge fade */
+    padding-right: 32px;
   }
   .k-info .txt {
     color: var(--label-2);
@@ -864,24 +900,24 @@
     padding: 0 1px;
   }
 
-  .runbtn {
-    position: sticky;
-    left: 0;
-    width: auto;
-    max-width: calc(100vw - 2 * var(--margin));
-  }
-  /* folded run: same mono column as the lines, secondary colour */
+  /* folded run: same mono column as the lines, secondary colour; wraps like a line in wrap mode and
+     runs on (faded at the edge, scrolling with the lines) in no-wrap mode */
   .runlbl {
-    display: inline-flex;
-    align-items: center;
+    flex: 1;
+    display: flex;
+    align-items: flex-start;
     gap: 6px;
     min-width: 0;
     color: var(--label-2);
-    white-space: nowrap;
   }
   .runtxt {
-    overflow: hidden;
-    text-overflow: ellipsis;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .nowrap .runtxt {
+    white-space: pre;
+    overflow-wrap: normal;
+    padding-right: 32px;
   }
   .chev {
     display: inline-grid;
@@ -889,6 +925,8 @@
     flex: none;
     width: 14px;
     height: 14px;
+    /* centred on the first text line (12.5px × 1.4) */
+    margin-top: 1.75px;
     border-radius: 7px;
     background: var(--fill-2);
     color: var(--label-2);

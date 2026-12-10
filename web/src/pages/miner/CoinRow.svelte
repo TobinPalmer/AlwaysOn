@@ -2,7 +2,8 @@
   One coin in the home "Coins" list: tap for the coin sheet, swipe left for trailing actions
   (Mine/Stop + Settings), long-press or the trailing ••• button for the same context menu (the •••
   is a real button, so VoiceOver/keyboard reach every action). Only one row is open at a time — the
-  parent owns `open`. Subtitle: "GPU · $3.43/day" (algorithm only when it differs from the coin).
+  parent owns `open`. Subtitle: "GPU · $3.43/day" while hashing, "CPU · Could earn ~$0.21/day" when
+  idle (algorithm only when it differs from the coin).
 -->
 <script lang="ts">
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
@@ -110,8 +111,17 @@
   const ready = $derived(c.enabled && c.wallet_configured);
   const active = $derived(c.running || c.desired || c.state === 'starting');
   const daily = $derived(dailyOf(c));
+  // only a coin that's actually hashing "earns" — an idle one shows what it could make, dimmer
+  const earning = $derived(c.state === 'mining' || (c.running && (c.hashrate ?? 0) > 0));
   const sub = $derived(
-    !c.enabled ? `${deviceAlgo(c)} · Off in settings` : !c.wallet_configured ? `${deviceAlgo(c)} · No wallet` : `${deviceAlgo(c)}${daily != null ? ` · ${money(daily)}/day` : ''}`,
+    !c.enabled
+      ? `${deviceAlgo(c)} · Off in settings`
+      : !c.wallet_configured
+        ? `${deviceAlgo(c)} · No wallet`
+        : earning || daily == null
+          ? `${deviceAlgo(c)}${daily != null ? ` · ${money(daily)}/day` : ''}`
+          : // idle: the device alone, so the whole "could earn" estimate fits on one line
+            `${c.device.toUpperCase()} · Could earn ~${money(daily)}/day`,
   );
   let cm = $state<ReturnType<typeof ContextMenu>>();
   function more(e: MouseEvent) {
@@ -167,7 +177,7 @@
         <span class="main">
           <span class="text">
             <span class="name">{c.name}</span>
-            <span class="sub num">{sub}</span>
+            <span class="sub num" class:earn={earning && daily != null}>{sub}</span>
           </span>
           <span class="val">
             {#if c.hashrate_text}
@@ -180,7 +190,7 @@
         </span>
       </div>
       <button class="more" aria-label="{c.name} actions" aria-haspopup="menu" onclick={more}>
-        <span class="more-ic"><Icon name="ellipsis" size={17} /></span>
+        <span class="more-ic"><Icon name="ellipsis" size={20} /></span>
       </button>
     </div>
   </div>
@@ -283,20 +293,20 @@
     color: var(--label-3);
     -webkit-tap-highlight-color: transparent;
   }
+  /* a borderless glyph (no filled circle): light enough to sit on every row, still a 44pt target */
   .more-ic {
     width: 30px;
     height: 30px;
     border-radius: 50%;
     display: grid;
     place-items: center;
-    background: var(--fill-3, var(--fill-2));
     transition:
       transform 150ms var(--ease-out),
-      background-color 150ms;
+      opacity 150ms;
   }
   .more:active .more-ic {
     transform: scale(0.9);
-    background: var(--fill-2);
+    opacity: 0.55;
   }
   .more:focus-visible .more-ic {
     outline: 2px solid var(--accent);
@@ -309,9 +319,9 @@
     border-radius: 10px;
     display: grid;
     place-items: center;
-    font-size: 11px;
+    font-size: 0.75rem;
     font-weight: var(--w-bold);
-    letter-spacing: 0.02em;
+    letter-spacing: -0.01em;
     color: var(--c);
     background: color-mix(in srgb, var(--c) 16%, transparent);
   }
@@ -348,6 +358,9 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  .sub.earn {
+    color: var(--label-2);
   }
   .val {
     flex: none;

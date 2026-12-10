@@ -6,9 +6,13 @@
     · tappable highlight bands (≥ 44 px hit area, keyboard focusable) → onband(band, i)
     · an external, bindable scrub fraction so stacked charts share one crosshair (Health/Stocks)
     · several series, dashed reference lines (average, thresholds), reveal animation (reduce-motion aware)
-    · y labels drawn inside the plot, right-aligned to the content edge (no gutter past the card inset)
+    · y labels in a right gutter (sized to the widest tick, unit-bearing top tick above its line), so
+      they never sit on the data; the gutter is inside the card's content inset. Stacked charts can
+      share one gutter (bind:gutter to the same $state) so their x grids and crosshair line up
     · accessible like iOS Health: the canvas is role="img" with a one-line summary; an invisible native
-      range over it is the adjustable slider (arrow keys / VoiceOver swipe up-down) with aria-valuetext
+      range over it is the adjustable slider (arrow keys / VoiceOver swipe up-down) with aria-valuetext;
+      while the chart is scrubbed by touch / mouse, a visually hidden polite live region reads the
+      value under the finger (throttled). `readout` overrides both (e.g. History's combined values)
 
     <MinerChart series={[{ values, color: 'var(--good)', label: 'Hashrate' }]} {times} unit="MH/s"
                 format={(v) => `${v.toFixed(1)} MH/s`} paused={regions} bands={drops}
@@ -186,6 +190,10 @@
     yTicks?: number;
     /** prepended to every y tick ("$") */
     prefix?: string;
+    /** bindable y-label gutter in px: charts bound to one $state all use the widest one (aligned x grids) */
+    gutter?: number;
+    /** spoken value while scrubbed (aria-valuetext + live region); default: this chart's own values */
+    readout?: string | null;
   }
 
   let {
@@ -205,18 +213,22 @@
     label = 'Chart',
     yTicks,
     prefix = '',
+    gutter = $bindable(),
+    readout = null,
   }: Props = $props();
 
   let canvas = $state<HTMLCanvasElement>();
   let wrap = $state<HTMLDivElement>();
   let wrapW = $state(0);
   let active = $state(false);
-  // y labels sit inside the plot, right-aligned to the content edge, just above their grid line;
-  // the top padding leaves room for the top one (which carries the unit)
+  // y labels sit in a right gutter, just above their grid line; the top padding leaves room for the
+  // top one (which carries the unit and may reach left over the plot's top padding, never the data)
   const PAD_T = 16;
   const PAD_B = 20;
+  const GAP = 6;
+  /** default gutter floor: wide enough for "100" / "$2.5", so stacked charts line up even unbound */
+  const MIN_GUTTER = 30;
   const plotH = $derived(height - PAD_T - PAD_B);
-  const plotW = $derived(Math.max(0, wrapW));
 
   const n = $derived(times.length);
   const t0 = $derived(times[0] ?? 0);
@@ -246,6 +258,23 @@
   const tickText = (v: number) => prefix + (Math.abs(v) < 1e-9 ? 0 : v).toFixed(axis.dec);
   const withUnit = (s: string) => (!unit ? s : /^[°/%]/.test(unit) ? `${s}${unit}` : `${s} ${unit}`);
   const fmt = $derived(format ?? ((v: number) => withUnit(v.toFixed(Math.max(axis.dec, Math.abs(v) < 10 ? 1 : 0)))));
+
+  // ----- y-label gutter: the widest tick below the top one (+ a gap to the data) -----
+  let measureCtx: CanvasRenderingContext2D | null = null;
+  const need = $derived.by(() => {
+    measureCtx ??= document.createElement('canvas').getContext('2d');
+    if (!measureCtx) return 28;
+    measureCtx.font = `500 11px ${getComputedStyle(document.body).fontFamily}`;
+    let wMax = 0;
+    for (let v = axis.lo; v < axis.hi - axis.step / 2; v += axis.step) wMax = Math.max(wMax, measureCtx.measureText(tickText(v)).width);
+    return Math.ceil(wMax) + GAP;
+  });
+  const gut = $derived(Math.max(need, MIN_GUTTER, gutter ?? 0));
+  // shared gutter: raise the bound value to this chart's need (the owner resets it on new data)
+  $effect(() => {
+    if (gutter !== undefined && need > gutter) gutter = need;
+  });
+  const plotW = $derived(Math.max(0, wrapW - gut));
 
   // ----- animation state (not reactive: driven by the frame loop) -----
   let loShown = 0;
@@ -309,8 +338,8 @@
     const lo = loShown;
     const hi = hiShown;
 
-    // full-width plot: no label gutter, so nothing spills past the card's content inset
-    const pw = w;
+    // plot stops at the label gutter; the grid runs on under the labels to the content edge
+    const pw = Math.max(0, w - gut);
     const ph = h - PAD_T - PAD_B;
     const top = PAD_T;
     const bottom = top + ph;
@@ -369,7 +398,7 @@
       if (yy < top - 1 || yy > bottom + 1) continue;
       ctx.beginPath();
       ctx.moveTo(0, yy);
-      ctx.lineTo(pw, yy);
+      ctx.lineTo(w, yy);
       ctx.stroke();
       const isTop = Math.abs(v - axis.hi) < axis.step / 2;
       gridYs.push({ yy, text: isTop ? withUnit(tickText(v)) : tickText(v) });
@@ -487,19 +516,20 @@
     });
     ctx.restore();
 
-    // y labels (one precision, unit on top): inside the plot, right-aligned to the content edge,
-    // sitting on their grid line, with a halo in the surface colour so a line passing under stays legible
+    // y labels (one precision, unit on top): in the gutter, right-aligned to the content edge, sitting
+    // on their grid line; the halo in the background colour keeps them crisp over the grid / a
+    // series that reaches the top
     ctx.save();
     ctx.font = font;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 3.5;
     ctx.strokeStyle = haloColor();
     ctx.fillStyle = label3;
     for (const g of gridYs) {
-      ctx.strokeText(g.text, pw - 1, g.yy - 2);
-      ctx.fillText(g.text, pw - 1, g.yy - 2);
+      ctx.strokeText(g.text, w - 1, g.yy - 2);
+      ctx.fillText(g.text, w - 1, g.yy - 2);
     }
     ctx.restore();
 
@@ -583,9 +613,10 @@
     });
   });
 
-  // scrub moved (possibly by a sibling chart) / theme changed → repaint
+  // scrub moved (possibly by a sibling chart) / theme / gutter changed → repaint
   $effect(() => {
     void scrub;
+    void gut;
     void settings.theme;
     void settings.current.accent;
     const r = requestAnimationFrame(() => draw());
@@ -648,6 +679,7 @@
   }
   function pmove(e: PointerEvent) {
     if (n < 2) return;
+    byPointer = true;
     if (e.pointerType === 'mouse') {
       if (e.clientX - wrap!.getBoundingClientRect().left > plotW) return setScrub(null);
       return setScrub(fracAt(e.clientX), false);
@@ -691,6 +723,7 @@
     else if (e.key === 'Escape') return setScrub(null);
     else return;
     e.preventDefault();
+    byPointer = false;
     setScrub(fOfIdx(j));
   }
   function bandClick(b: ChartBand, i: number) {
@@ -750,6 +783,25 @@
     return parts.join('. ') + '.';
   });
   const cur = $derived(n < 2 ? 0 : scrub == null ? n - 1 : idxOf(scrub));
+
+  // ----- spoken value: the slider's aria-valuetext (keyboard / VoiceOver adjust) and, while scrubbed
+  // by touch or mouse (no focus on the slider), a polite live region updated at most every 750 ms
+  const spoken = $derived(readout && scrub != null ? readout : valueText);
+  let byPointer = $state(false);
+  let liveText = $state('');
+  let liveAt = 0;
+  $effect(() => {
+    const t = spoken;
+    if (!active || !byPointer) return;
+    const timer = setTimeout(
+      () => {
+        liveText = t;
+        liveAt = performance.now();
+      },
+      Math.max(0, liveAt + 750 - performance.now()),
+    );
+    return () => clearTimeout(timer);
+  });
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -776,11 +828,15 @@
     value={cur}
     disabled={n < 2}
     aria-label="{label} values"
-    aria-valuetext={valueText}
+    aria-valuetext={spoken}
     onkeydown={key}
-    oninput={(e) => setScrub(fOfIdx(Number(e.currentTarget.value)))}
+    oninput={(e) => {
+      byPointer = false;
+      setScrub(fOfIdx(Number(e.currentTarget.value)));
+    }}
     onblur={() => setScrub(null)}
   />
+  <div class="sr-only" aria-live="polite" aria-atomic="true">{liveText}</div>
 
   {#if onband && plotW > 0}
     {#each bands as b, i (i)}

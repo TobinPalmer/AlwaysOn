@@ -22,7 +22,7 @@
   import { minerCfg } from '../configStore.svelte.js';
   import type { DayBar } from './data';
   import { earningsGoal } from './goal.svelte.js';
-  import { hoursText, planExtension, scheduledDay, type Economics, type Extension } from './plan';
+  import { addsText, hoursText, planExtension, scheduledDay, type Economics, type Extension } from './plan';
 
   interface Props {
     /** last-30-days bars (null while loading) */
@@ -97,6 +97,7 @@
   const planEnd = $derived(plan ? (pace ?? 0) + plan.perDay * Math.floor(month.remaining) : null);
   const planWhen = $derived(plan ? (plan.offPeak ? (plan.overnight ? 'overnight, off-peak' : 'at the off-peak rate') : plan.overnight ? 'overnight' : 'a day') : '');
   const planMoved = $derived(plan ? (plan.after.end !== plan.before.end ? { k: 'until', v: plan.after.end } : { k: 'from', v: plan.after.start }) : null);
+  const planAdds = $derived(plan ? addsText(plan, hmText) : '');
   let confirmOpen = $state(false);
   function applyPlan() {
     const p = plan;
@@ -184,6 +185,7 @@
           <span class="pi"><Icon name="clock" size={16} stroke={2.2} /></span>
           <div class="pt">
             <b>Mine {hoursText(plan.hours)} more {planWhen}</b>
+            <span class="adds num">{planAdds}</span>
             <span class="num">{plan.enough ? `to hit ${money(goal)}` : `to reach about ${money(planEnd)}`} · +{money(plan.perDay)}/day</span>
           </div>
           <Button size="sm" variant="tinted" onclick={() => (confirmOpen = true)}>Extend</Button>
@@ -200,7 +202,7 @@
       <ListGroup footer="Your other rules (plugged in, paused apps, thermal guard) still apply. Undo from the notice, or edit it in Miner Settings.">
         <ListRow title="Now" value="{hmText(plan.before.start)} – {hmText(plan.before.end)}" icon="clock" iconTint="neutral" chevron={false} />
         <ListRow title="After" value="{hmText(plan.after.start)} – {hmText(plan.after.end)}" icon="clock" iconTint="accent" chevron={false} />
-        <ListRow title="Adds" value="{hoursText(plan.hours)} a day · +{money(plan.perDay)}" icon="trending-up" iconTint="good" chevron={false} />
+        <ListRow title="Adds" subtitle={planAdds.replace(/^Adds /, '')} value="{hoursText(plan.hours)} a day · +{money(plan.perDay)}" icon="trending-up" iconTint="good" chevron={false} />
         <ListRow title="By {month.last}" value={money(planEnd)} icon="star" iconTint="accent" chevron={false} />
       </ListGroup>
       <Button variant="filled" size="lg" full onclick={applyPlan}>Mine {planMoved.k === 'until' ? 'Until' : 'From'} {hmText(planMoved.v)}</Button>
@@ -377,6 +379,10 @@
   .pt span {
     font-size: var(--fs-footnote);
     color: var(--label-2);
+  }
+  .pt .adds {
+    color: var(--accent);
+    font-weight: var(--w-semibold);
   }
   .body {
     display: flex;

@@ -49,9 +49,9 @@
     minerCfg.load();
   });
 
-  const COIN_META: Record<string, { name: string; device: 'gpu' | 'cpu' }> = { prl: { name: 'Pearl', device: 'gpu' }, erg: { name: 'Ergo', device: 'gpu' }, xmr: { name: 'Monero', device: 'cpu' } };
-  const coinName = (id: string) => st.value?.coins.find((c) => c.id === id)?.name ?? COIN_META[id]?.name ?? id.toUpperCase();
-  const deviceOf = (id: string) => st.value?.coins.find((c) => c.id === id)?.device ?? COIN_META[id]?.device ?? 'gpu';
+  // names and devices come from the agent's coin list (status topic), so a new coin needs no UI change
+  const coinName = (id: string) => st.value?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
+  const deviceOf = (id: string) => st.value?.coins.find((c) => c.id === id)?.device ?? 'gpu';
   const hostOf = (pool: string) => pool.replace(/^stratum\+?\w*:\/\//, '');
 
   // ----- deep links
@@ -64,6 +64,8 @@
     el.classList.add('flash');
     setTimeout(() => el.classList.remove('flash'), 2000);
   }
+  const reduceMotion = () =>
+    document.documentElement.dataset.motion === 'reduce' || (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches);
   $effect(() => {
     const sec = params.section;
     if (sec && ADVANCED.includes(sec)) {
@@ -101,13 +103,30 @@
     return hmText(minToHm(d.getHours() * 60 + d.getMinutes()));
   };
   let overriding = $state(false);
-  async function mineAnyway(minutes: number) {
+  let anywayMenu = $state<ContextMenu>();
+  const durText = (min: number) => (min < 60 ? `${min} min` : `${Math.round((min / 60) * 10) / 10} h`);
+  /** minutes from now until 8 AM tomorrow (for "Until Morning") */
+  const untilMorning = () => {
+    const d = new Date();
+    const t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (d.getHours() >= 8 ? 1 : 0), 8, 0, 0, 0);
+    return Math.max(30, Math.round((t.getTime() - d.getTime()) / 60e3));
+  };
+  const anywayItems = $derived([
+    { label: 'For 30 Minutes', icon: 'clock' as const, run: () => mineAnyway(30) },
+    { label: 'For 1 Hour', icon: 'clock' as const, run: () => mineAnyway(60) },
+    { label: 'For 3 Hours', icon: 'clock' as const, run: () => mineAnyway(180) },
+    { label: `Until ${hmText('08:00')}`, icon: 'moon' as const, run: () => mineAnyway(untilMorning(), true) },
+  ]);
+  async function mineAnyway(minutes: number, morning = false) {
     overriding = true;
     try {
       await api.post('/miner/override', { minutes });
       haptic(minutes ? 'success' : 'light');
       now = Date.now();
-      if (minutes) toast.show(`Mining for the next hour — rules resume at ${clockOf(Date.now() + minutes * 60e3)}`, { icon: 'bolt' });
+      if (minutes)
+        toast.show(`Mining anyway ${morning ? `until ${clockOf(Date.now() + minutes * 60e3)}` : `for ${durText(minutes)} — rules resume at ${clockOf(Date.now() + minutes * 60e3)}`}`, {
+          icon: 'bolt',
+        });
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -182,6 +201,15 @@
     save((c) => {
       c.rules.enabled = true;
       c.rules.windows = structuredClone(s.windows);
+    });
+    // show the result in place: highlight the window rows the change created (or reshaped)
+    const key = (w: MinerScheduleWindow) => `${w.start}-${w.end}-${w.days.join(',')}`;
+    const before = new Set(prev.enabled ? prev.windows.map(key) : []);
+    const changed = s.windows.map((w, i) => (before.has(key(w)) ? -1 : i)).filter((i) => i >= 0);
+    tick().then(() => {
+      const rows = changed.map((i) => document.querySelector(`[data-win="${i}"]`)?.closest('.lrow')).filter((el): el is Element => !!el);
+      rows[0]?.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
+      rows.forEach(flash);
     });
     toast.undo(`Mining now skips ${spanText(s.from, s.to)}`, () =>
       save((c) => {
@@ -380,7 +408,13 @@
 
       <!-- ============================================================ rules -->
       <section id="sec-rules">
-        <ListGroup header="When to Mine" footer={cfg.rules.enabled ? 'Mining pauses on its own when any rule says no, and resumes after the delay once they all say yes.' : 'Turn on to mine only on a schedule, when idle, on AC power or when no game is running.'}>
+        {#snippet rulesFoot()}
+          {#if cfg!.rules.enabled && rules && rules.allowed && !overrideUntil}
+            <span class="rstat"><Icon name="check-circle" size={14} stroke={2.4} />Mining allowed now — every rule says yes.</span>
+          {/if}
+          {cfg!.rules.enabled ? 'Mining pauses on its own when any rule says no, and resumes after the delay once they all say yes.' : 'Turn on to mine only on a schedule, when idle, on AC power or when no game is running.'}
+        {/snippet}
+        <ListGroup header="When to Mine" footer={rulesFoot}>
           <ListRow title="Use Rules" icon="calendar" iconTint="accent" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.rules.enabled} label="Use rules" onchange={(v) => save((c) => (c.rules.enabled = v))} />{/snippet}
           </ListRow>
@@ -391,10 +425,12 @@
               </ListRow>
             {:else if rules && !rules.allowed}
               <ListRow title={holdText(rules.hold_reason)} subtitle="Your rules are holding the miner" icon={holdIcon(rules.hold_reason)} iconTint="neutral" chevron={false}>
-                {#snippet accessory()}<Button size="sm" variant="tinted" loading={overriding} onclick={() => mineAnyway(60)}>Mine 1 h</Button>{/snippet}
+                {#snippet accessory()}
+                  <ContextMenu bind:this={anywayMenu} title="Mine Anyway" items={anywayItems}>
+                    <Button size="sm" variant="tinted" loading={overriding} onclick={() => anywayMenu?.show()}>Mine Anyway…</Button>
+                  </ContextMenu>
+                {/snippet}
               </ListRow>
-            {:else if rules}
-              <ListRow title="Mining Allowed Now" subtitle="Every rule says yes" icon="check-circle" iconTint="good" chevron={false} />
             {/if}
             {#each cfg.rules.windows as w, i (i)}
               <ContextMenu
@@ -403,7 +439,9 @@
                   { label: 'Delete', icon: 'trash', destructive: true, run: () => removeWindow(i) },
                 ]}
               >
-                <ListRow title={`${hmText(w.start)} – ${hmText(w.end)}`} subtitle={daysText(w.days)} icon="clock" iconTint="cool" chevron onclick={() => editWindow(i)} />
+                <ListRow title={`${hmText(w.start)} – ${hmText(w.end)}`} subtitle={daysText(w.days)} icon="clock" iconTint="cool" chevron onclick={() => editWindow(i)}>
+                  <span hidden data-win={i}></span>
+                </ListRow>
               </ContextMenu>
             {/each}
             <ListRow title={cfg.rules.windows.length ? 'Add Time Window' : 'Any Time — Add a Schedule'} icon="plus" iconTint="good" chevron={false} onclick={() => editWindow(null)} />
@@ -575,7 +613,7 @@
                 subtitle={joinMeta(hostOf(c.pool), deviceOf(id).toUpperCase())}
                 value={!c.wallet ? 'No Wallet' : c.enabled ? 'On' : 'Off'}
                 icon="coin"
-                iconTint={id === 'prl' ? 'warn' : id === 'erg' ? 'good' : 'cool'}
+                iconColor={coinColor(id)}
                 chevron
                 onclick={() => openCoin(id)}
               >
@@ -686,7 +724,7 @@
             {#snippet accessory()}<NumStep label="Reserve threads" value={cc.cpu_reserve_threads} min={0} max={32} format={(v) => `${v} thr`} onchange={(v) => save((c) => (c.coins[coinId].cpu_reserve_threads = v), 800)} />{/snippet}
           </ListRow>
         {/if}
-        <ListRow title="API Port" value={String(cc.api_port)} icon="network" iconTint="neutral" chevron={false} />
+        <ListRow title="API Port" subtitle="Set on the PC agent" value={String(cc.api_port)} icon="network" iconTint="neutral" chevron={false} />
         {#if cc.extra_args.length}<ListRow title="Extra Arguments" value={cc.extra_args.join(' ')} mono icon="terminal" iconTint="neutral" chevron={false} />{/if}
       </ListGroup>
     </div>
@@ -803,6 +841,17 @@
   .preview {
     padding: var(--sp-3) var(--card-pad) var(--sp-2);
     border-bottom: 0.5px solid var(--separator);
+  }
+  .rstat {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-bottom: 3px;
+    color: var(--good);
+    font-weight: var(--w-semibold);
+  }
+  .rstat :global(svg) {
+    flex: none;
   }
 
   /* schedule suggestion */

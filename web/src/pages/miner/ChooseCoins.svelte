@@ -24,6 +24,7 @@
   import { coinColor, dailyOf, deviceAlgo, joinMeta, STATE_LABEL } from './shared';
   import { minerCfg, type MinerConfigX } from './configStore.svelte.js';
   import { relDay } from './when';
+  import NumStep from './NumStep.svelte';
 
   interface Props {
     open: boolean;
@@ -41,14 +42,19 @@
   const isOn = (c: MinerCoin) => c.desired || (c.running && c.state !== 'stopping');
   const current = $derived(m ? m.coins.filter(isOn).map((c) => c.id) : []);
 
-  // ---- auto (profit switching): proposed config field `auto_switch`
-  type CfgAuto = MinerConfigX & { auto_switch?: boolean };
+  // ---- auto (profit switching): proposed config fields `auto_switch` and `auto_switch_min_gain_usd`
+  // (hysteresis: only move to another coin when it pays at least this much more per day)
+  type CfgAuto = MinerConfigX & { auto_switch?: boolean; auto_switch_min_gain_usd?: number };
+  const DEFAULT_GAIN = 0.1;
   const supportsAuto = $derived(!!minerCfg.cfg && 'auto_switch' in minerCfg.cfg);
   const savedAuto = $derived(!!(minerCfg.cfg as CfgAuto | null)?.auto_switch);
+  const savedGain = $derived((minerCfg.cfg as CfgAuto | null)?.auto_switch_min_gain_usd ?? DEFAULT_GAIN);
 
   /** device → coin id | null (off) */
   let pick = $state<Record<Dev, string | null>>({ gpu: null, cpu: null });
   let auto = $state(false);
+  let minGain = $state(DEFAULT_GAIN);
+  let histOpen = $state(false);
   let applying = $state(false);
   let seeded = false;
   let autoSeeded = false;
@@ -71,6 +77,8 @@
     if (!open || autoSeeded || !minerCfg.cfg) return;
     autoSeeded = true;
     auto = savedAuto;
+    minGain = savedGain;
+    histOpen = false;
   });
 
   const byDev = (d: Dev) => (m?.coins ?? []).filter((c) => c.device === d);
@@ -85,12 +93,14 @@
   const name = (id: string) => m?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
   const sameCoins = $derived(resolved.length === current.length && resolved.every((id) => current.includes(id)));
   const autoChanged = $derived(!!minerCfg.cfg && auto !== savedAuto);
-  const same = $derived(sameCoins && !autoChanged);
+  const gainChanged = $derived(!!minerCfg.cfg && supportsAuto && auto && Math.abs(minGain - savedGain) > 1e-9);
+  const same = $derived(sameCoins && !autoChanged && !gainChanged);
   const added = $derived(resolved.filter((id) => !current.includes(id)));
   const removed = $derived(current.filter((id) => !resolved.includes(id)));
   const cta = $derived.by(() => {
     if (same) return 'No Changes';
     if (autoChanged) return auto ? 'Turn On Auto' : sameCoins ? 'Turn Off Auto' : `Mine ${resolved.map(name).join(' + ') || 'Nothing'}`;
+    if (gainChanged && sameCoins) return `Switch for +${money(minGain)}/day or More`;
     if (!resolved.length) return 'Stop Mining';
     if (!removed.length) return `Mine ${resolved.map(name).join(' + ')}`;
     if (!added.length) return `Stop ${removed.map(name).join(' + ')}`;
@@ -177,10 +187,15 @@
     applying = true;
     const before = [...current];
     const wasAuto = savedAuto;
+    const wasGain = savedGain;
     try {
       let fallback = false;
-      if (autoChanged) {
-        if (supportsAuto) minerCfg.save((c) => ((c as CfgAuto).auto_switch = auto));
+      if (autoChanged || gainChanged) {
+        if (supportsAuto)
+          minerCfg.save((c) => {
+            (c as CfgAuto).auto_switch = auto;
+            if (auto) (c as CfgAuto).auto_switch_min_gain_usd = minGain;
+          });
         else fallback = auto;
       }
       if (!sameCoins) await runAction('miner.set_coins', { coins: resolved }, { silent: true });
@@ -194,11 +209,17 @@
         ? auto
           ? joinMeta('Auto on', resolved.map(name).join(' + '))
           : 'Auto off'
-        : resolved.length
-          ? `Mining ${resolved.map(name).join(' + ')}`
-          : 'Mining stopped';
+        : !sameCoins
+          ? resolved.length
+            ? `Mining ${resolved.map(name).join(' + ')}`
+            : 'Mining stopped'
+          : `Auto switches for +${money(minGain)}/day or more`;
       toast.undo(msg, () => {
-        if (autoChanged && supportsAuto) minerCfg.save((c) => ((c as CfgAuto).auto_switch = wasAuto));
+        if ((autoChanged || gainChanged) && supportsAuto)
+          minerCfg.save((c) => {
+            (c as CfgAuto).auto_switch = wasAuto;
+            (c as CfgAuto).auto_switch_min_gain_usd = wasGain;
+          });
         if (!sameCoins)
           runAction('miner.set_coins', { coins: before }, { silent: true }).then(
             () => haptic('success'),
@@ -250,14 +271,55 @@
             </span>
             <Switch checked={auto} label="Auto — mine the most profitable coin" disabled={!minerCfg.cfg && !minerCfg.err} onchange={setAuto} />
           </div>
-          {#if switches && (switches.length || auto)}
-            <div class="hist" role="list" aria-label="Recent automatic switches">
+          {#if auto && supportsAuto}
+            <div class="row">
+              <span class="opt static">
+                <span class="sym gainic"><Icon name="trending-up" size={16} /></span>
+                <span class="txt">
+                  <span class="t">Minimum Gain</span>
+                  <span class="s">Per day, before switching</span>
+                </span>
+              </span>
+              <NumStep
+                label="Minimum gain per day before switching"
+                value={minGain}
+                min={0}
+                max={2}
+                step={0.05}
+                format={(v) => (v > 0 ? `+${money(v)}` : 'Any')}
+                onchange={(v) => (minGain = v)}
+              />
+            </div>
+          {/if}
+        </div>
+        {#if minerCfg.cfg && !supportsAuto}
+          <p class="gf">This PC's agent can't switch on its own yet — Auto picks the best payers when you apply.</p>
+        {:else if auto}
+          <p class="gf num">
+            {minGain > 0 ? `Only switches for +${money(minGain)}/day or more, so small price moves don't cause restarts.` : 'Switches whenever another coin pays more, even by a little.'}
+          </p>
+        {/if}
+      </section>
+
+      {#if switches && (switches.length || auto)}
+        {@const collapsed = !auto && !histOpen}
+        <section class="grp" class:dim={!auto}>
+          <div class="t-eyebrow gh">
+            <h3 class="ghh" id="grp-switches">Recent Switches</h3>
+            {#if !auto}
+              <button class="gdisc" aria-expanded={!collapsed} aria-controls="switch-list" onclick={() => { haptic('select'); histOpen = !histOpen; }}>
+                {collapsed ? 'Show' : 'Hide'}<span class="chev" class:open={!collapsed}><Icon name="chevron-down" size={13} stroke={2.6} /></span>
+              </button>
+            {/if}
+          </div>
+          {#if !collapsed}
+            <div class="rows surface hist" id="switch-list" role="list" aria-labelledby="grp-switches">
               {#each switches as s (s.ts_ms)}
                 <div class="hrow" role="listitem">
-                  <span class="hsym"><Icon name={s.device} size={13} /></span>
+                  <span class="hsym"><Icon name={s.device} size={15} /></span>
                   <span class="txt">
                     <span class="ht">{switchTitle(s)}</span>
-                    <span class="s">{joinMeta(relDay(s.ts_ms), s.reason)}</span>
+                    <span class="hs">{joinMeta(relDay(s.ts_ms), s.reason)}</span>
                   </span>
                   {#if s.gain_usd_day > 0}<span class="gain num">+{money(s.gain_usd_day)}<small>/day</small></span>{/if}
                 </div>
@@ -266,11 +328,9 @@
               {/each}
             </div>
           {/if}
-        </div>
-        {#if minerCfg.cfg && !supportsAuto}
-          <p class="gf">This PC's agent can't switch on its own yet — Auto picks the best payers when you apply.</p>
-        {/if}
-      </section>
+          {#if !auto}<p class="gf">Auto is off — these are from when it was on.</p>{/if}
+        </section>
+      {/if}
 
       {#each DEVS as d (d.id)}
         {@const coins = byDev(d.id)}
@@ -434,7 +494,7 @@
     border-radius: 10px;
     display: grid;
     place-items: center;
-    font-size: 11px;
+    font-size: 0.8125rem;
     font-weight: var(--w-bold);
     letter-spacing: 0.02em;
     color: var(--c);
@@ -443,6 +503,10 @@
   .sym.auto {
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .sym.gainic {
+    color: var(--good);
+    background: color-mix(in srgb, var(--good) 14%, transparent);
   }
   .sym.none {
     color: var(--label-3);
@@ -527,31 +591,74 @@
   .radio.dis {
     box-shadow: inset 0 0 0 1.5px var(--fill);
   }
-  /* recent auto switches, inset under the Auto row */
-  .hist {
-    position: relative;
-    padding: 2px var(--sp-3) 6px 62px;
+  /* recent auto switches: their own section (dimmed + collapsed behind a disclosure while Auto is off) */
+  .grp.dim .hist,
+  .grp.dim .ghh {
+    opacity: 0.6;
   }
-  .hist::before {
+  .ghh {
+    margin: 0;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+  }
+  .gdisc {
+    margin: -12px -8px -12px auto;
+    min-height: 44px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: 0;
+    background: none;
+    font: inherit;
+    text-transform: none;
+    letter-spacing: 0;
+    font-size: var(--fs-footnote);
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .chev {
+    display: grid;
+    place-items: center;
+    transition: transform 220ms var(--ease-out);
+  }
+  .chev.open {
+    transform: rotate(180deg);
+  }
+  :global([data-motion='reduce']) .chev {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chev {
+      transition: none;
+    }
+  }
+  .hist {
+    padding: 0 var(--sp-3) 0 var(--sp-4);
+  }
+  .hrow {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 56px;
+    padding: 8px 0;
+  }
+  .hrow + .hrow::before {
     content: '';
     position: absolute;
     top: 0;
-    right: 0;
-    left: 62px;
+    right: calc(-1 * var(--sp-3));
+    left: 40px;
     height: 0.5px;
     background: var(--separator);
   }
-  .hrow {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    min-height: 40px;
-  }
   .hsym {
     flex: none;
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
     display: grid;
     place-items: center;
     color: var(--label-2);
@@ -561,6 +668,16 @@
     font-size: var(--fs-subhead);
     line-height: 1.25;
     color: var(--label);
+  }
+  .hs {
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+    color: var(--label-3);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
   }
   .gain {
     flex: none;
@@ -575,7 +692,9 @@
   }
   .hempty {
     margin: 0;
-    padding: 10px 0 6px;
+    padding: 12px 0;
+    min-height: 44px;
+    box-sizing: border-box;
     font-size: var(--fs-footnote);
     line-height: 1.3;
     color: var(--label-3);
