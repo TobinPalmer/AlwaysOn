@@ -200,7 +200,11 @@ function saveLayout(b: Body) {
   layouts = [...layouts, l];
   return l;
 }
-const layoutOut = (l: Layout) => ({ id: l.id, name: l.name, icon: l.icon, summary: l.summary, apps: [...new Set(l.windows.map((w) => w.app))], focus: l.focus });
+/** `windows` carries the saved position per monitor; `close` what the layout shuts (backend gap: richer /layouts) */
+const layoutOut = (l: Layout) => ({
+  id: l.id, name: l.name, icon: l.icon, summary: l.summary, apps: [...new Set(l.windows.map((w) => w.app))], focus: l.focus,
+  windows: l.windows.map((w) => ({ ...w, monitor: WS_MON[w.workspace] ?? 0 })), close: l.close,
+});
 
 // ------------------------------------------------------------------ usage
 
@@ -314,19 +318,24 @@ function windowAnswer(b: Body): { text: string; actions: Proposal[] } {
   return { text, actions };
 }
 
+/**
+ * Streams like the real agent with a warm Flash session: a short time-to-first-token, a few words
+ * per delta, then the proposals as a bare `Proposal[]` on `actions` (lib/core/ai.ts `proposalsFrom`
+ * also accepts `{actions}`, which `done` carries). The whole answer lands in well under 1.5 s.
+ */
 function askApps(b: Body, init: RequestInit): Response {
   const topic = String(b.topic ?? '');
   const { text, actions } = topic === 'apps.tidy' ? tidyPlan() : topic === 'apps.window' ? windowAnswer(b) : planFor(String(b.question ?? ''));
   return X.sse(async function* (sig) {
     yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3-flash', feature: 'ask', topic }];
-    await X.sleep(650, sig);
+    await X.sleep(220, sig);
     const words = text.match(/\S+\s*/g) ?? [text];
-    for (let i = 0; i < words.length; i += 2) {
-      yield ['delta', { text: words.slice(i, i + 2).join('') }];
-      await X.sleep(22 + Math.random() * 30, sig);
+    for (let i = 0; i < words.length; i += 4) {
+      yield ['delta', { text: words.slice(i, i + 4).join('') }];
+      await X.sleep(14 + Math.random() * 14, sig);
     }
     if (actions.length) yield ['actions', actions];
-    yield ['done', { text, model: 'gemini-3-flash', latency_ms: 1700, warm: true, actions }];
+    yield ['done', { text, model: 'gemini-3-flash', latency_ms: 760, warm: true, actions }];
   }, init.signal);
 }
 

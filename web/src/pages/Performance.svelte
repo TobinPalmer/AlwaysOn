@@ -1,12 +1,15 @@
 <!--
-  Performance: ASUS modes (with AC/battery + game/miner automation rules underneath), live fans with
-  package power and clocks, a draggable fan-curve editor per fan (ghost of the saved curve, RPM in
-  the drag tooltip, two-finger shift) with presets and a streamed AI designer whose proposal morphs
-  into the editor with notes and a steady-state prediction, a 10-minute post-apply watch that can
-  nudge the curve (Keep / Revert), CPU boost + power limits, GPU mode (Eco conflict flow, Ultimate
-  restart flow), and the Windows power plan picker.
+  Performance: ASUS modes; "Switch Automatically" (On Charger / On Battery → mode, backed by their
+  own automations, plus per-app & scheduled profiles on performance/profiles); live fans with
+  package power and clocks; a draggable fan-curve editor per fan (ghost of the saved curve, RPM in
+  the drag tooltip, two-finger shift) with presets and a streamed AI designer (before/after overlay,
+  noise in the context of your real sessions, Save as Profile); a 10-minute post-apply thermal watch
+  that auto-reverts and notifies (live-activity pill); CPU boost + a Power Limits disclosure
+  (presets, undervolt / clock offsets, Stability Guard); GPU mode (Eco conflict flow with real app
+  icons and "Switch When These Close", Ultimate restart flow); and the Windows power plan.
 
   Deep links: ?sheet=design[&goal=…] · ?sheet=gpu&mode=eco|standard|ultimate · ?sheet=plan
+              · ?sheet=profile[&from=design] (new profile)
 -->
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
@@ -28,15 +31,17 @@
   import LimitsCard from './control/perf/LimitsCard.svelte';
   import CurveDesigner from './control/perf/CurveDesigner.svelte';
   import GpuSheet from './control/perf/GpuSheet.svelte';
-  import PlanSheet from './control/perf/PlanSheet.svelte';
-  import { PerfWatch } from './control/perf/watch.svelte';
+  import PlanSheet from './control/PlanSheet.svelte';
+  import AutoSwitch from './control/perf/AutoSwitch.svelte';
+  import ProfileSheet from './control/perf/ProfileSheet.svelte';
+  import { PerfWatch, systemNotify } from './control/perf/watch.svelte';
+  import type { ProfileInput } from './control/perf/profiles.svelte';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { runProposed } from '$lib/core/ai';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
   import { DEFAULT_LIMITS, FALLBACK_RPM, FAN_LABEL, MODE_META, PRESETS, fromPairs, same, toPairs, validate, type Preset, type RpmTable } from './control/curve';
   import type { CurveLimits, CurvePoint, FanId, GpuMode, PerfCurves, PerfMode, PowerPlans, SystemSample } from '$lib/types/system';
   import type { Automation, AutomationsTopic } from '$lib/types/extras';
@@ -81,56 +86,10 @@
   }
 
   // ------------------------------------------------------------------ automatic switching (Automations)
-  type Rule = { id: string; title: string; sub: string; icon: IconName; tint: 'accent' | 'good' | 'warn' | 'cool' | 'bad'; auto: Automation | null; go: Record<string, string | undefined> };
-  const perfAutos = $derived((autos.value?.automations ?? []).filter((a) => a.actions.some((s) => s.action === 'perf.set_mode')));
-  const modeOf = (a: Automation) => {
-    const m = a.actions.find((s) => s.action === 'perf.set_mode')?.args?.mode as PerfMode | undefined;
-    return m && MODE_META[m] ? MODE_META[m].label : null;
-  };
-  const isPower = (a: Automation) => a.trigger.type === 'power' || !!a.conditions?.some((c) => c.type === 'power');
-  const isGame = (a: Automation) => a.trigger.type === 'metric' && a.trigger.path === 'windows';
-  const isMiner = (a: Automation) => a.actions.some((s) => s.action.startsWith('miner.')) || (a.trigger.type === 'schedule' && modeOf(a) === 'Silent');
-  const rules = $derived.by<Rule[]>(() => {
-    const power = perfAutos.find(isPower) ?? null;
-    const game = perfAutos.find((a) => a !== power && isGame(a)) ?? null;
-    const miner = perfAutos.find((a) => a !== power && a !== game && isMiner(a)) ?? null;
-    const on = (a: Automation) => {
-      const m = modeOf(a);
-      return `${a.name}${m ? ` → ${m}` : ''}`;
-    };
-    return [
-      {
-        id: 'power',
-        title: 'On Battery & Charger',
-        sub: power ? on(power) : 'Silent when unplugged, Balanced on the charger',
-        icon: 'battery-charging',
-        tint: 'good',
-        auto: power,
-        go: power ? { edit: power.id } : { ai: 'Switch to Silent mode when I unplug the laptop, and back to Balanced when it’s plugged in' },
-      },
-      {
-        id: 'game',
-        title: 'While Gaming',
-        sub: game ? on(game) : 'Turbo and pause the miner when a game starts',
-        icon: 'gamepad',
-        tint: 'bad',
-        auto: game,
-        go: game ? { edit: game.id } : { template: 'pause-mining-gaming' },
-      },
-      {
-        id: 'miner',
-        title: 'While Mining',
-        sub: miner ? on(miner) : 'Quiet fans overnight while the miner runs',
-        icon: 'pickaxe',
-        tint: 'warn',
-        auto: miner,
-        go: miner ? { edit: miner.id } : { template: 'quiet-night' },
-      },
-    ];
-  });
-  function openRule(r: Rule) {
-    haptic('light');
-    nav.push('automations', r.go);
+  /** our writes land before the automations topic catches up: upsert locally */
+  function upsertAuto(a: Automation) {
+    if (!autos.value) return;
+    autos.patch((v) => ({ ...v, automations: v.automations.some((x) => x.id === a.id) ? v.automations.map((x) => (x.id === a.id ? a : x)) : [...v.automations, a] }));
   }
 
   // ------------------------------------------------------------------ curves
@@ -216,7 +175,8 @@
       if (err) return toast.warning(`${FAN_LABEL[k]}: ${err}`);
     }
     const m = mode;
-    if (await save(c)) watch.start(m, c, {});
+    const before = { cpu: server.cpu, gpu: server.gpu };
+    if (await save(c)) watch.start(m, c, before, {});
   }
   async function resetFan() {
     if (!mode) return;
@@ -235,8 +195,12 @@
 
   // ------------------------------------------------------------------ post-apply watch
   const watch = new PerfWatch(
-    (f, pts) => save({ [f]: pts }, null),
-    () => limits,
+    (curves) => save(curves, null),
+    (title, body) => {
+      haptic('warning');
+      toast.warning(title, { detail: body, icon: 'restart', duration: 8000, action: { label: 'Apply Again', run: () => void watch.reapply() } });
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') void systemNotify(title, body);
+    },
   );
   onDestroy(() => watch.destroy());
   let fedTs = 0;
@@ -260,6 +224,7 @@
   async function applyDesign(r: DesignResult): Promise<boolean> {
     if (!mode) return false;
     const m = mode;
+    const before = { cpu: server.cpu, gpu: server.gpu };
     let ok: boolean;
     if (r.proposal?.proposal_id) {
       try {
@@ -276,9 +241,18 @@
         ok = false;
       }
     } else ok = await save(r.curves, 'AI fan curves applied');
-    if (ok) watch.start(m, r.curves, r.predicted);
+    if (ok) watch.start(m, r.curves, before, r.predicted);
     return ok;
   }
+  // ------------------------------------------------------------------ profiles (Save as Profile from the designer)
+  let profileOpen = $state(false);
+  let profileSeed = $state<Partial<ProfileInput> | null>(null);
+  function saveDesignAsProfile(curves: Record<FanId, CurvePoint[]>, goal: string) {
+    profileSeed = { name: goal ? goal.replace(/^./, (c) => c.toUpperCase()).slice(0, 32) : 'AI Curve', mode: mode ?? 'balanced', curve: 'custom', curves: { cpu: toPairs(curves.cpu), gpu: toPairs(curves.gpu) } };
+    designOpen = false;
+    profileOpen = true;
+  }
+
   function editDesign(curves: Record<FanId, CurvePoint[]>, f: FanId) {
     draft = { cpu: curves.cpu, gpu: curves.gpu };
     fan = f;
@@ -301,27 +275,38 @@
     gpuOpen = true;
   }
 
-  // ------------------------------------------------------------------ Windows power plan
+  // ------------------------------------------------------------------ Windows power plan (shared sheet loads it)
   let plans = $state<PowerPlans | null>(null);
   let plansErr = $state<string | null>(null);
   let planOpen = $state(false);
   const plansCap = $derived(has('power_plans'));
-  async function loadPlans() {
-    plansErr = null;
-    try {
-      plans = await api.get<PowerPlans>('/power/plans');
-    } catch (e) {
-      plansErr = e instanceof Error ? e.message : 'Couldn’t read the power plans';
-    }
-  }
-  $effect(() => {
-    if (plansCap) untrack(() => void loadPlans());
-  });
   const activePlan = $derived(plans?.plans.find((x) => x.id === plans?.active) ?? plans?.plans.find((x) => x.active) ?? null);
   function openPlans() {
-    if (!plans) void loadPlans();
+    haptic('light');
     planOpen = true;
   }
+
+  let cancelling = $state(false);
+  async function cancelDeferred() {
+    if (!p) return;
+    cancelling = true;
+    try {
+      const r = await api.post<PerfStateX>('/perf/gpu-mode', { mode: p.gpu_mode, cancel_deferred: true });
+      if (r?.modes) perf.patch(() => r);
+      haptic('light');
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      cancelling = false;
+    }
+  }
+
+  const powerFoot = $derived.by(() => {
+    if (!p?.sync_windows_power_mode) return undefined;
+    const WIN: Record<PerfMode, string> = { silent: 'Best Power Efficiency', balanced: 'Balanced', turbo: 'Best Performance' };
+    const os = p.os_power_mode ? WIN[p.os_power_mode] : null;
+    return `Windows’ own power mode follows the performance mode${os ? ` (now ${os})` : ''}. The power plan is separate and stays as you set it.`;
+  });
 
   // ------------------------------------------------------------------ deep links
   let linked = '';
@@ -340,7 +325,11 @@
           gpuTarget = m;
           gpuOpen = true;
         }
-      } else if (sheet === 'plan') openPlans();
+      } else if (sheet === 'plan') planOpen = true;
+      else if (sheet === 'profile') {
+        profileSeed = null;
+        profileOpen = true;
+      }
     });
   });
 
@@ -348,7 +337,6 @@
     try {
       const r = await api.get<PerfStateX>('/perf');
       if (r) perf.patch(() => r);
-      if (plansCap) void loadPlans();
     } catch (e) {
       if (!quiet) toast.error(e);
     }
@@ -377,6 +365,7 @@
             <span class="m-ic">
               {#if pendingMode === m}<Spinner size={18} />{:else}<Icon name={meta.icon} size={20} stroke={2.1} />{/if}
             </span>
+            <span class="m-chk" aria-hidden="true"><Icon name="check-circle" size={20} stroke={2.2} /></span>
             <span class="m-l">{meta.label}</span>
             <span class="m-s">{p?.custom_curve_modes.includes(m) ? 'Custom curve' : meta.blurb}</span>
           </Pressable>
@@ -384,42 +373,34 @@
       </div>
 
       {#if has('automations')}
-        <ListGroup header="Switch Automatically" class="rules">
-          {#each rules as r (r.id)}
-            <ListRow title={r.title} subtitle={r.sub} icon={r.icon} iconTint={r.tint} chevron haptic={false} onclick={() => openRule(r)}>
-              {#snippet accessory()}
-                {#if r.auto}
-                  <Badge tone={r.auto.enabled ? 'good' : 'neutral'} dot>{r.auto.enabled ? 'On' : 'Off'}</Badge>
-                {:else}
-                  <span class="add">Set Up</span>
-                {/if}
-              {/snippet}
-            </ListRow>
-          {/each}
-        </ListGroup>
+        <AutoSwitch automations={autos.value?.automations ?? null} modes={modeList} onlocal={upsertAuto} />
       {/if}
 
       <!-- live fans -->
-      <FansCard sys={sys.value ?? null} sensors={sensors.value ?? null} stale={sys.stale} gpuMode={p?.gpu_mode ?? null} {rpm} />
+      <FansCard sys={sys.value ?? null} sensors={sensors.value ?? null} stale={sys.stale} gpuMode={p?.gpu_mode ?? null} {rpm} ondesign={p?.fan_curves_supported !== false ? openDesign : undefined} designDisabled={!p} />
 
       <WatchBanner {watch} />
 
       <!-- fan curve -->
       {#if p?.fan_curves_supported !== false}
         <Card title="Fan Curve" icon="sliders" stale={perf.stale}>
-          {#snippet accessory()}
-            <Button size="sm" variant="tinted" icon="sparkle" onclick={openDesign} disabled={!p}>Design</Button>
-          {/snippet}
           <div class="curve">
-            <Segmented
-              bind:value={fan}
-              size="sm"
-              label="Fan"
-              options={[
-                { value: 'cpu', label: dirty.cpu ? 'CPU •' : 'CPU', icon: 'cpu' },
-                { value: 'gpu', label: dirty.gpu ? 'GPU •' : 'GPU', icon: 'gpu' },
-              ]}
-            />
+            <div class="fanseg">
+              <Segmented
+                bind:value={fan}
+                size="sm"
+                label="Fan"
+                options={[
+                  { value: 'cpu', label: 'CPU', icon: 'cpu' },
+                  { value: 'gpu', label: 'GPU', icon: 'gpu' },
+                ]}
+              />
+              {#each ['cpu', 'gpu'] as const as f, i (f)}
+                {#if dirty[f]}
+                  <span class="dirty" style="--i:{i}" title="{FAN_LABEL[f]} has unsaved edits"><Badge tone="accent" dot /><span class="sr-only">{FAN_LABEL[f]} edited</span></span>
+                {/if}
+              {/each}
+            </div>
             {#if shownPts}
               <div class="editor">
                 <FanCurveEditor
@@ -488,6 +469,18 @@
             ? `${GPU.find((g) => g.id === p.gpu_mode_pending)?.label} turns on the next time this PC restarts.`
             : 'Eco powers the discrete GPU down completely. Ultimate wires the display to it directly and needs a restart.'}
         >
+          {#if p.gpu_mode_deferred && p.gpu_mode_deferred !== p.gpu_mode}
+            <ListRow
+              title="Switching to {GPU.find((g) => g.id === p.gpu_mode_deferred)?.label} Soon"
+              subtitle={p.gpu_mode_deferred_waiting?.length ? `Waiting for ${p.gpu_mode_deferred_waiting.join(', ')} to close` : 'When the apps using the GPU close'}
+              icon="clock"
+              iconTint="cool"
+            >
+              {#snippet accessory()}
+                <Button size="sm" variant="plain" onclick={cancelDeferred} loading={cancelling}>Cancel</Button>
+              {/snippet}
+            </ListRow>
+          {/if}
           {#each GPU as g (g.id)}
             {@const queued = p.gpu_mode_pending === g.id}
             <ListRow
@@ -513,28 +506,20 @@
 
       <!-- power -->
       {#if p}
-        <ListGroup header="Power">
+        <ListGroup header="Power" class="wrap2" footer={powerFoot}>
           {#if p.charge_limit_supported}
             <ListRow title="Charge Limit" icon="battery-charging" iconTint="good" value={p.charge_limit != null ? `${p.charge_limit}%` : 'Off'} to="battery" />
           {/if}
           {#if plansCap}
-            <ListRow
-              title="Windows Power Mode"
-              icon="bolt"
-              iconTint="warn"
-              value={activePlan?.name ?? (plansErr ? 'Unavailable' : '')}
-              subtitle={p.sync_windows_power_mode ? 'Follows the performance mode' : undefined}
-              chevron
-              onclick={openPlans}
-            >
+            <ListRow title="Power Plan" icon="bolt" iconTint="warn" value={activePlan?.name ?? (plansErr ? 'Unavailable' : '')} chevron haptic={false} onclick={openPlans}>
               {#snippet accessory()}
                 {#if !plans && !plansErr}<Skeleton w="88px" h={14} />{/if}
               {/snippet}
             </ListRow>
           {:else if p.os_power_mode}
-            <ListRow title="Windows Power Mode" icon="bolt" iconTint="warn" value={MODE_META[p.os_power_mode].label} subtitle={p.sync_windows_power_mode ? 'Follows the performance mode' : undefined} />
+            <ListRow title="Windows Power Mode" icon="bolt" iconTint="warn" value={({ silent: 'Efficiency', balanced: 'Balanced', turbo: 'Performance' } as const)[p.os_power_mode]} />
           {/if}
-          <ListRow title="Power Options" icon="power" iconTint="neutral" to="power" />
+          <ListRow title="Power Options" subtitle="Sleep, lid and battery settings" icon="power" iconTint="neutral" to="power" />
         </ListGroup>
       {/if}
     </div>
@@ -551,11 +536,16 @@
   initialFan={fan}
   onapply={applyDesign}
   onedit={editDesign}
+  onsave={saveDesignAsProfile}
 />
 
 <GpuSheet bind:open={gpuOpen} target={gpuTarget} state={p} onstate={(s) => perf.patch(() => s)} />
 
-<PlanSheet bind:open={planOpen} {plans} error={plansErr} syncs={!!p?.sync_windows_power_mode} onplans={(x) => (plans = x)} onreload={loadPlans} />
+{#if plansCap}
+  <PlanSheet bind:open={planOpen} bind:plans bind:error={plansErr} syncs={!!p?.sync_windows_power_mode} />
+{/if}
+
+<ProfileSheet bind:open={profileOpen} seed={profileSeed} modes={modeList} gpuModes={p?.gpu_mode_supported ? ['eco', 'standard', 'ultimate'] : []} />
 
 <style>
   .stack {
@@ -575,6 +565,13 @@
     font-size: var(--fs-subhead);
     color: var(--label-3);
   }
+  .stack :global(.group.wrap2 .lrow .sub) {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
 
   /* modes */
   .modes {
@@ -592,8 +589,24 @@
     border-radius: var(--r-card);
     text-align: left;
     position: relative;
-    box-shadow: var(--shadow-card), inset 0 0 0 0 var(--c);
-    transition: box-shadow var(--dur-ui) var(--ease-out);
+  }
+  /* selection ring: a pseudo-element that fades/scales in (no box-shadow animation) */
+  .modes :global(.mode)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 2px var(--c);
+    opacity: 0;
+    transform: scale(0.97);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-snappy, var(--dur-ui)) var(--spring-snappy, var(--ease-out));
+    pointer-events: none;
+  }
+  .modes :global(.mode.on)::after {
+    opacity: 1;
+    transform: none;
   }
   .modes :global(.mode.tint-cool) {
     --c: var(--cool);
@@ -601,8 +614,24 @@
   .modes :global(.mode.tint-bad) {
     --c: var(--bad);
   }
-  .modes :global(.mode.on) {
-    box-shadow: var(--shadow-card), inset 0 0 0 2px var(--c);
+  .m-chk {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    color: var(--c);
+    opacity: 0;
+    transform: scale(0.6);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  .modes :global(.mode.on .m-chk) {
+    opacity: 1;
+    transform: none;
+  }
+  :global([data-motion='reduce']) .m-chk,
+  :global([data-motion='reduce']) .modes :global(.mode)::after {
+    transition: none;
   }
   .m-ic {
     width: 38px;
@@ -634,7 +663,6 @@
   }
   .modes :global(.mode.on .m-s) {
     color: var(--c);
-    font-weight: var(--w-semibold);
   }
 
   /* curve */
@@ -642,6 +670,24 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .fanseg {
+    position: relative;
+  }
+  .dirty {
+    position: absolute;
+    top: 50%;
+    left: calc((var(--i) * 50%) + 25% + 34px);
+    translate: 0 -50%;
+    display: flex;
+    pointer-events: none;
+    animation: dot-in 260ms var(--spring-bouncy, var(--ease-out)) both;
+  }
+  @keyframes dot-in {
+    from {
+      opacity: 0;
+      transform: scale(0.3);
+    }
   }
   .editor {
     margin: var(--sp-1) -4px 0;

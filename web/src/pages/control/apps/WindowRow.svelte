@@ -36,8 +36,10 @@
     onclose: () => void;
     /** start a drag session (thumbnail held, then moved); omit when there's nowhere to drop */
     ondrag?: (e: PointerEvent, from: DOMRect) => void;
+    /** this app has a mixer session on the PC (speaker glyph; muted = slashed) */
+    audio?: { muted: boolean } | null;
   }
-  let { w, sub, open, menu, lifted = false, busy = false, onopenchange, onfocus, onpreview, onminimize, onclose, ondrag }: Props = $props();
+  let { w, sub, open, menu, lifted = false, busy = false, onopenchange, onfocus, onpreview, onminimize, onclose, ondrag, audio = null }: Props = $props();
 
   const ACT = 148;
   const HALF = ACT / 2;
@@ -233,7 +235,7 @@
       style="transform:translate3d({x}px,0,0)"
       role="button"
       tabindex="0"
-      aria-label="{title}, {sub}{w.focused ? ', active' : ''}{dirty ? ', unsaved changes' : ''}"
+      aria-label="{title}, {sub}{w.focused ? ', active' : w.minimized ? ', minimized' : ''}{dirty ? ', unsaved changes' : ''}{audio ? (audio.muted ? ', sound muted' : ', playing sound') : ''}"
       onpointerdown={down}
       onpointermove={move}
       onpointerup={up}
@@ -256,8 +258,13 @@
         onkeydown={() => {}}
         oncontextmenu={(e) => ondrag && e.preventDefault()}
       >
-        <Thumb id={w.id} icon={iconSrc(w.icon_url, 96)} minimized={w.minimized} w={200} r="7px" />
+        <Thumb id={w.id} icon={iconSrc(w.icon_url, 96)} minimized={w.minimized} w={200} r="7px" class={w.focused ? 'is-active' : ''} />
         <img class="badge" src={iconSrc(w.icon_url, 48)} alt="" draggable="false" />
+        {#if w.focused}
+          <span class="flag on" aria-hidden="true">Active</span>
+        {:else if w.minimized}
+          <span class="flag" aria-hidden="true"><Icon name="minimize" size={10} stroke={3} /></span>
+        {/if}
       </span>
       <span class="main">
         <span class="text">
@@ -265,13 +272,9 @@
           <span class="s">
             {#if dirty}<span class="edited">Edited</span><span class="sep" aria-hidden="true">·</span>{/if}
             <span class="sub">{sub}</span>
+            {#if audio}<span class="snd" class:muted={audio.muted} aria-hidden="true"><Icon name={audio.muted ? 'volume-mute' : 'speaker-wave'} size={13} stroke={2.2} /></span>{/if}
           </span>
         </span>
-        {#if w.focused}
-          <span class="state on">Active</span>
-        {:else if w.minimized}
-          <span class="state" aria-hidden="true"><Icon name="minimize" size={15} stroke={2} /></span>
-        {/if}
       </span>
     </div>
   </div>
@@ -426,13 +429,18 @@
   }
   .t {
     font-size: var(--fs-body);
+    line-height: 1.25;
     color: var(--label);
     overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow-wrap: anywhere;
   }
   .s {
     display: flex;
+    align-items: center;
     gap: 4px;
     min-width: 0;
     font-size: var(--fs-footnote);
@@ -443,6 +451,15 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+  .snd {
+    flex: none;
+    display: inline-grid;
+    margin-left: 2px;
+    color: var(--accent);
+  }
+  .snd.muted {
+    color: var(--label-3);
+  }
   .edited {
     flex: none;
     color: var(--warn);
@@ -451,15 +468,37 @@
   .sep {
     flex: none;
   }
-  .state {
-    flex: none;
-    display: inline-grid;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    white-space: nowrap;
+  /* the focused window: accent ring + a small flag on its thumbnail (no trailing column, so the
+     title gets the full width and two lines) */
+  .tw :global(.thumb.is-active) {
+    box-shadow:
+      0 0 0 2px var(--surface),
+      0 0 0 3.5px var(--accent);
   }
-  .state.on {
-    color: var(--accent);
-    font-weight: var(--w-semibold);
+  .flag {
+    position: absolute;
+    left: 4px;
+    top: 6px;
+    height: 15px;
+    min-width: 15px;
+    padding: 0 5px;
+    display: inline-grid;
+    place-items: center;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.62);
+    color: #fff;
+    font-size: 9.5px;
+    font-weight: var(--w-bold);
+    letter-spacing: 0.02em;
+    line-height: 1;
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+  }
+  .flag:not(.on) {
+    padding: 0;
+  }
+  .flag.on {
+    background: var(--accent);
+    color: var(--on-accent);
   }
 </style>

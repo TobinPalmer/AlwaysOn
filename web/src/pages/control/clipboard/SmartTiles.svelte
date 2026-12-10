@@ -1,6 +1,8 @@
 <!--
-  Content-aware actions for the PC clipboard: the 2–3 that fit this clip as tiles (an odd first
-  tile spans the row so there is never an empty cell), then the generic AI helpers as pills.
+  Content-aware actions for the PC clipboard, as an inset list so every action says what it will do
+  to the text ("Clean Up — fixes spelling, spacing & punctuation"). AI actions carry a sparkle,
+  side effects (open a link, Maps) an arrow; the running one shows a spinner, the shown one a tint.
+  Generic AI helpers that only sometimes fit follow as pills.
     <SmartTiles primary={…} more={…} active={res?.act.id} onrun={(a) => …} />
 -->
 <script lang="ts">
@@ -14,7 +16,7 @@
     more: SmartAction[];
     /** action whose result is showing (highlighted) */
     active?: ActId | null;
-    /** action still running (spinner in its tile) */
+    /** action still running (spinner) */
     busy?: ActId | null;
     label?: string;
     onrun: (a: SmartAction) => void;
@@ -26,18 +28,27 @@
 
 {#if primary.length || more.length}
   <section class="smart" aria-label={label}>
+    <h3 class="t-eyebrow eh">{label}</h3>
     {#if primary.length}
-      <div class="tiles" class:odd={primary.length % 2 === 1}>
+      <div class="list surface">
         {#each primary as a (a.id)}
-          <Pressable class="tile tone-{tone(a)} {active === a.id ? 'on' : ''}" label="{a.label} — {a.sub}" haptic="light" onclick={() => onrun(a)}>
-            <span class="ic">
-              {#if busy === a.id}<Spinner size={16} />{:else}<Icon name={a.icon} size={19} stroke={2} />{/if}
-            </span>
+          <Pressable class="act tone-{tone(a)} {active === a.id ? 'on' : ''}" label="{a.label}: {a.sub}" haptic="light" onclick={() => onrun(a)}>
+            <span class="ic"><Icon name={a.icon} size={17} stroke={2} /></span>
             <span class="tx">
               <span class="l">{a.label}</span>
               <span class="s">{a.sub}</span>
             </span>
-            {#if a.mode === 'ai' || a.mode === 'vision'}<span class="badge" aria-hidden="true"><Icon name="sparkle" size={11} /></span>{/if}
+            <span class="tr" aria-hidden="true">
+              {#if busy === a.id}
+                <Spinner size={16} />
+              {:else if a.mode === 'ai' || a.mode === 'vision'}
+                <Icon name="sparkle" size={15} />
+              {:else if a.mode === 'effect'}
+                <Icon name="external" size={15} />
+              {:else}
+                <Icon name="chevron-right" size={15} stroke={2.25} />
+              {/if}
+            </span>
           </Pressable>
         {/each}
       </div>
@@ -45,7 +56,7 @@
     {#if more.length}
       <div class="more" role="group" aria-label="More AI tools">
         {#each more as a (a.id)}
-          <Pressable class="pill {active === a.id ? 'on' : ''}" label="{a.label} — {a.sub}" haptic="light" onclick={() => onrun(a)}>
+          <Pressable class="pill {active === a.id ? 'on' : ''}" label="{a.label}: {a.sub}" haptic="light" onclick={() => onrun(a)}>
             {#if busy === a.id}<Spinner size={13} />{:else}<Icon name={a.icon} size={15} />{/if}
             <span>{a.label}</span>
           </Pressable>
@@ -59,81 +70,87 @@
   .smart {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
   }
-  .tiles {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--sp-2);
+  .eh {
+    margin: 0;
+    padding: 0 var(--sp-4) 7px;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
   }
-  /* odd count: the first (most relevant) tile takes the whole row — no empty cell */
-  .tiles.odd > :global(.tile:first-child) {
-    grid-column: 1 / -1;
+  .list {
+    border-radius: var(--r-card);
+    overflow: hidden;
   }
-  .tiles :global(.tile) {
+  .list :global(.act) {
     position: relative;
     display: flex !important;
     align-items: center;
-    gap: 10px;
-    min-height: 64px;
-    padding: 10px 12px;
-    border-radius: var(--r-card);
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
+    gap: 12px;
+    width: 100%;
+    min-height: 60px;
+    padding: 9px var(--sp-4);
     text-align: left;
-    transition: box-shadow var(--dur-ui) var(--ease-out);
+    transition: background var(--dur-ui) var(--ease-out);
   }
-  .tiles :global(.tile.on) {
-    box-shadow:
-      var(--shadow-card),
-      inset 0 0 0 2px var(--tile-c);
+  /* inset hairline (starts after the icon, like iOS) */
+  .list :global(.act + .act)::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: calc(var(--sp-4) + 42px);
+    height: 0.5px;
+    background: var(--separator);
   }
-  .tiles :global(.tone-cool) {
+  .list :global(.act.on) {
+    background: color-mix(in oklch, var(--tile-c) 9%, transparent);
+  }
+  .list :global(.tone-cool) {
     --tile-c: var(--cool);
   }
-  .tiles :global(.tone-accent) {
+  .list :global(.tone-accent) {
     --tile-c: var(--accent);
   }
-  .tiles :global(.tone-good) {
+  .list :global(.tone-good) {
     --tile-c: var(--good);
   }
   .ic {
     flex: none;
     display: grid;
     place-items: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background: color-mix(in oklch, var(--tile-c) 15%, transparent);
-    color: var(--tile-c);
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--tile-c);
+    color: var(--on-accent);
   }
   .tx {
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 1px;
   }
   .l {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
+    font-size: var(--fs-body);
     color: var(--label);
-    line-height: 1.2;
+    line-height: 1.25;
   }
   .s {
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-    line-height: 1.25;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.3;
+    text-wrap: pretty;
   }
-  .badge {
-    position: absolute;
-    top: 8px;
-    right: 9px;
+  .tr {
+    flex: none;
     display: inline-grid;
+    place-items: center;
+    width: 20px;
+    color: var(--label-3);
+  }
+  .list :global(.tone-cool .tr) {
     color: var(--cool);
-    opacity: 0.7;
   }
 
   .more {
@@ -141,7 +158,7 @@
     gap: var(--sp-2);
     overflow-x: auto;
     scrollbar-width: none;
-    margin: 0 calc(-1 * var(--margin));
+    margin: var(--sp-2) calc(-1 * var(--margin)) 0;
     padding: 2px var(--margin);
   }
   .more::-webkit-scrollbar {

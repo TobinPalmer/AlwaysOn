@@ -68,7 +68,7 @@
 
   const T0 = 20;
   const T1 = 100;
-  const PAD = { l: 34, r: 14, t: 30, b: 26 };
+  const PAD = { l: 42, r: 14, t: 30, b: 26 };
   const uid = Math.random().toString(36).slice(2, 8);
 
   let W = $state(320);
@@ -344,7 +344,7 @@
       <text class="ax" x={x(t)} y={H - 8} text-anchor={t === 20 ? 'start' : t === 100 ? 'end' : 'middle'}>{t}°</text>
     {/each}
     {#each [0, 50, 100] as p (p)}
-      <text class="ax" x={PAD.l - 8} y={y(p) + 4} text-anchor="end">{p}%</text>
+      <text class="ax" x={PAD.l - 7} y={y(p) + 4} text-anchor="end">{p}%</text>
     {/each}
 
     <!-- safety zone: fans must be ≥ hot_min_pct from hot_temp -->

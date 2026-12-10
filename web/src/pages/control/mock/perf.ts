@@ -6,10 +6,15 @@
 // structured 409 `apps[]` + `on_restart` / `gpu_mode_pending` on /perf/gpu-mode, GET
 // /perf/dgpu-apps (who holds the dGPU, for the Eco preflight), GET/POST
 // /perf/limits, POST /perf/cpu-boost, topic `perf.sensors`, and SSE on /ai/fan-curve.
+// Round 2: `icon_url` on dGPU apps, deferred Eco (`when_free` / `cancel_deferred` →
+// `gpu_mode_deferred(_waiting)`), undervolt/clock `tuning[]` + `presets[]` + `guard` on
+// /perf/limits and POST /perf/guard, /perf/profiles CRUD (+ topic `perf.profiles`), and
+// GET /perf/sessions (typical activities with their temperatures, for noise-in-context).
 import type { CurvePoint, FanCurve, FanId, GpuMode, PerfMode, PerfState } from '$lib/types/system';
 import { publish, rememberProposals, sleep, sse, type Body, type MockAction, type MockRaw, type MockRoute } from '$lib/mock/ext';
 import * as sim from '$lib/mock/sim';
 import { S } from '$lib/mock/sim';
+import { appIcon } from '../apps/mockart';
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 const later = (fn: () => void, ms = 60) => setTimeout(fn, ms);
@@ -64,10 +69,11 @@ interface DgpuApp {
   label: string;
   kind: 'miner' | 'game' | 'app';
   hint: string;
+  icon_url?: string;
 }
 const APPS: DgpuApp[] = [
-  { name: 'Discord.exe', pid: 3301, label: 'Discord', kind: 'app', hint: 'You’ll drop out of voice' },
-  { name: 'chrome.exe', pid: 7724, label: 'Google Chrome', kind: 'app', hint: 'Tabs reopen when you relaunch it' },
+  { name: 'Discord.exe', pid: 3301, label: 'Discord', kind: 'app', hint: 'You’ll drop out of voice', icon_url: appIcon('Discord') },
+  { name: 'chrome.exe', pid: 7724, label: 'Google Chrome', kind: 'app', hint: 'Tabs reopen when you relaunch it', icon_url: appIcon('Google Chrome') },
 ];
 const closed = new Set<string>();
 const dgpuUsers = (): DgpuApp[] => [
@@ -82,12 +88,40 @@ function closeApp(name: string) {
   } else closed.add(n);
 }
 
-function perf(): PerfState & { gpu_mode_pending: GpuMode | null } {
+// deferred Eco: the agent watches the processes and switches when the last one exits
+let deferred: { mode: GpuMode; timer: ReturnType<typeof setTimeout> | null } | null = null;
+function startDeferred(mode: GpuMode) {
+  if (deferred?.timer) clearTimeout(deferred.timer);
+  deferred = { mode, timer: null };
+  // the mock "user" closes one app every ~12 s; switch once nothing holds the dGPU
+  const step = () => {
+    if (!deferred) return;
+    const left = dgpuUsers();
+    if (!left.length) {
+      S.gpuMode = deferred.mode;
+      deferred = null;
+      later(() => publish('perf'));
+      return;
+    }
+    closeApp(left[left.length - 1].name);
+    publish('perf');
+    deferred.timer = setTimeout(step, 12_000);
+  };
+  deferred.timer = setTimeout(step, 12_000);
+}
+function cancelDeferred() {
+  if (deferred?.timer) clearTimeout(deferred.timer);
+  deferred = null;
+}
+
+function perf(): PerfState & { gpu_mode_pending: GpuMode | null; gpu_mode_deferred: GpuMode | null; gpu_mode_deferred_waiting: string[] } {
   return {
     ...sim.perf(),
     curves: { mode: S.perfMode, cpu: fanCurve(S.perfMode, 'cpu'), gpu: fanCurve(S.perfMode, 'gpu') },
     custom_curve_modes: customModes(),
     gpu_mode_pending: pending,
+    gpu_mode_deferred: deferred?.mode ?? null,
+    gpu_mode_deferred_waiting: deferred ? dgpuUsers().map((u) => u.label) : [],
   };
 }
 
@@ -177,6 +211,24 @@ const RANGE: Record<keyof Limits, { min: number; max: number; label: string; sho
   fppt: { min: 15, max: 100, label: 'Fast Boost', short: 'fPPT', hint: 'Short bursts, a few seconds' },
   gpu_boost: { min: 5, max: 25, label: 'GPU Dynamic Boost', short: 'GPU', hint: 'Extra watts shifted from the CPU to the GPU' },
 };
+// undervolt / clock offsets (per mode), presets and the stability guard
+type Knob = 'cpu_uv' | 'gpu_core' | 'gpu_mem';
+const KNOBS: Record<Knob, { label: string; hint: string; min: number; max: number; step: number; unit: string; risky: number }> = {
+  cpu_uv: { label: 'CPU Undervolt', hint: 'Less heat at the same speed; too far can crash', min: -100, max: 0, step: 5, unit: 'mV', risky: -50 },
+  gpu_core: { label: 'GPU Core Clock', hint: 'Offset on top of boost clocks', min: 0, max: 250, step: 25, unit: 'MHz', risky: 150 },
+  gpu_mem: { label: 'GPU Memory Clock', hint: 'Helps mining and high resolutions', min: 0, max: 1000, step: 50, unit: 'MHz', risky: 600 },
+};
+const tune: Partial<Record<PerfMode, Partial<Record<Knob, number>>>> = { balanced: { cpu_uv: -30 } };
+const guard = { enabled: true, last_revert: { ts: Date.now() - 26 * 3600e3, reason: 'WHEA error after +200 MHz GPU core' } as { ts: number; reason: string } | null };
+function presetsFor(mode: PerfMode) {
+  const d = LIMIT_DEFAULTS[mode];
+  const clamp = (k: keyof Limits, v: number) => Math.max(RANGE[k].min, Math.min(RANGE[k].max, Math.round(v)));
+  return [
+    { id: 'quiet', label: 'Quiet', hint: 'Cooler and quieter, a little slower', limits: { spl: clamp('spl', d.spl * 0.75), sppt: clamp('sppt', d.sppt * 0.75), fppt: clamp('fppt', d.fppt * 0.75), gpu_boost: 5 }, tuning: { cpu_uv: -30, gpu_core: 0, gpu_mem: 0 } },
+    { id: 'stock', label: 'Stock', hint: 'ASUS defaults for this mode', limits: { spl: d.spl, sppt: d.sppt, fppt: d.fppt, gpu_boost: d.gpu_boost }, tuning: { cpu_uv: 0, gpu_core: 0, gpu_mem: 0 } },
+    { id: 'max', label: 'Max', hint: 'Every watt; louder and hotter', limits: { spl: 80, sppt: 90, fppt: 100, gpu_boost: 25 }, tuning: { cpu_uv: -40, gpu_core: 150, gpu_mem: 600 } },
+  ];
+}
 function limits(mode: PerfMode = S.perfMode) {
   const cur = limitsOf(mode);
   const def = LIMIT_DEFAULTS[mode];
@@ -186,10 +238,20 @@ function limits(mode: PerfMode = S.perfMode) {
     cpu_boost_default: def.boost,
     cpu_boost_modes: ['disabled', 'efficient', 'aggressive'] as Boost[],
     limits: (Object.keys(RANGE) as (keyof Limits)[]).map((id) => ({ id, ...RANGE[id], value: cur[id], default: def[id], step: 1, unit: 'W' })),
+    tuning: (Object.keys(KNOBS) as Knob[]).map((id) => ({ id, ...KNOBS[id], value: tune[mode]?.[id] ?? 0, default: 0 })),
+    presets: presetsFor(mode),
+    guard: { ...guard },
   };
 }
 function setLimits(b: Body) {
   const mode = (b.mode as PerfMode) ?? S.perfMode;
+  const t = (tune[mode] ??= {});
+  for (const k of Object.keys(KNOBS) as Knob[]) {
+    if (b[k] == null) continue;
+    const v = Math.round(Number(b[k]));
+    if (!Number.isFinite(v) || v < KNOBS[k].min || v > KNOBS[k].max) throw new Error(`${KNOBS[k].label} must be ${KNOBS[k].min}…${KNOBS[k].max} ${KNOBS[k].unit}`);
+    t[k] = v;
+  }
   const o = (limitOverride[mode] ??= {});
   for (const k of Object.keys(RANGE) as (keyof Limits)[]) {
     if (b[k] == null) continue;
@@ -257,7 +319,65 @@ async function* words(text: string, sig?: AbortSignal | null): AsyncGenerator<[s
   }
 }
 
-export const topics = { perf, 'perf.sensors': sensors };
+// ------------------------------------------------------------------ profiles (per-game + scheduled)
+type ProfileM = {
+  id: string;
+  name: string;
+  icon: string;
+  mode: PerfMode;
+  curve: string | null;
+  curves?: unknown;
+  gpu_mode: GpuMode | null;
+  limits: string | null;
+  apps: { exe: string; name: string; icon_url?: string | null }[];
+  schedule: { id: string; start: number; end: number; days?: number[] }[];
+  when_mining?: boolean;
+  enabled: boolean;
+};
+let profSeq = 4;
+let profs: ProfileM[] = [
+  { id: 'p1', name: 'Gaming', icon: 'gamepad', mode: 'turbo', curve: 'cool', gpu_mode: 'standard', limits: 'max', apps: [{ exe: 'eldenring.exe', name: 'ELDEN RING' }, { exe: 'Cyberpunk2077.exe', name: 'Cyberpunk 2077' }, { exe: 'cs2.exe', name: 'Counter-Strike 2' }], schedule: [], enabled: true },
+  { id: 'p2', name: 'Night', icon: 'moon', mode: 'silent', curve: 'quiet', gpu_mode: null, limits: 'quiet', apps: [], schedule: [{ id: 'b1', start: 23 * 60, end: 7 * 60, days: [] }], enabled: true },
+  { id: 'p3', name: 'Mining', icon: 'pickaxe', mode: 'turbo', curve: 'balanced', gpu_mode: null, limits: null, apps: [], schedule: [{ id: 'b2', start: 9 * 60 + 30, end: 17 * 60, days: [1, 2, 3, 4, 5] }], when_mining: true, enabled: true },
+];
+function inBlock(b: ProfileM['schedule'][number], d: Date) {
+  const m = d.getHours() * 60 + d.getMinutes();
+  const day = d.getDay();
+  const on = (x: number) => !b.days?.length || b.days.includes(x);
+  return b.end > b.start ? on(day) && m >= b.start && m < b.end : (on(day) && m >= b.start) || (on((day + 6) % 7) && m < b.end);
+}
+function profilesState() {
+  const now = new Date();
+  // games first (the mock pretends nothing is running), then the first matching schedule
+  const hit = profs.find((p) => p.enabled && p.schedule.some((b) => inBlock(b, now)) && (!p.when_mining || S.minerOn));
+  const b = hit?.schedule.find((x) => inBlock(x, now));
+  const fmt = (m: number) => new Date(2000, 0, 1, Math.floor(m / 60), m % 60).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return {
+    profiles: profs,
+    active: hit ? { profile_id: hit.id, source: 'schedule', reason: `Until ${fmt(b!.end)}${hit.when_mining ? ' · mining' : ''}` } : { profile_id: null, source: null, reason: null },
+    base_mode: S.perfMode,
+  };
+}
+function profileBody(b: Body, base?: ProfileM): ProfileM {
+  const p = { ...(base ?? {}), ...(b as Partial<ProfileM>) } as ProfileM;
+  if (!String(p.name ?? '').trim()) throw new Error('Give the profile a name');
+  if (!['silent', 'balanced', 'turbo'].includes(p.mode)) throw new Error('Unknown mode');
+  for (const x of p.schedule ?? []) if (x.start === x.end) throw new Error('A time block can’t start and end at the same time');
+  return { ...p, apps: p.apps ?? [], schedule: p.schedule ?? [], enabled: p.enabled ?? true };
+}
+const pubProfiles = () => later(() => publish('perf.profiles'));
+
+// typical sessions over the last week (for "quieter than now during YouTube")
+const sessions = () => ({
+  sessions: [
+    { id: 's1', label: 'YouTube', app: 'chrome.exe', icon_url: appIcon('Google Chrome'), kind: 'video', hours: 2.4, cpu_temp: 58, gpu_temp: 49 },
+    { id: 's2', label: 'Mining', kind: 'mining', hours: 9.5, cpu_temp: 62, gpu_temp: Math.round(S.gpuTemp) || 71 },
+    { id: 's3', label: 'ELDEN RING', app: 'eldenring.exe', kind: 'game', hours: 1.3, cpu_temp: 86, gpu_temp: 79 },
+    { id: 's4', label: 'VS Code', app: 'Code.exe', icon_url: appIcon('Visual Studio Code'), kind: 'work', hours: 4.1, cpu_temp: 64, gpu_temp: 46 },
+  ],
+});
+
+export const topics = { perf, 'perf.sensors': sensors, 'perf.profiles': profilesState };
 export const cadence = { 'perf.sensors': 2000 };
 export const routes: MockRoute[] = [
   ['GET', /^\/perf$/, () => perf()],
@@ -279,6 +399,31 @@ export const routes: MockRoute[] = [
     boostOverride[mode] = v;
     return limits(mode);
   }],
+  ['POST', /^\/perf\/guard$/, async (b) => (await sleep(250), (guard.enabled = !!b.enabled), { ...guard })],
+  ['GET', /^\/perf\/sessions$/, async () => (await sleep(400), sessions())],
+  ['GET', /^\/perf\/profiles$/, async () => (await sleep(300), profilesState())],
+  ['POST', /^\/perf\/profiles$/, async (b) => {
+    await sleep(350);
+    const p = { ...profileBody(b), id: `p${profSeq++}` };
+    profs = [...profs, p];
+    pubProfiles();
+    return p;
+  }],
+  ['PUT', /^\/perf\/profiles\/([^/]+)$/, async (b, m) => {
+    await sleep(300);
+    const cur = profs.find((p) => p.id === m[1]);
+    if (!cur) throw new Error('Profile not found');
+    const p = { ...profileBody(b, cur), id: cur.id };
+    profs = profs.map((x) => (x.id === cur.id ? p : x));
+    pubProfiles();
+    return p;
+  }],
+  ['DELETE', /^\/perf\/profiles\/([^/]+)$/, async (_b, m) => {
+    await sleep(250);
+    profs = profs.filter((p) => p.id !== m[1]);
+    pubProfiles();
+    return { ok: true };
+  }],
 ];
 export const raw: MockRaw[] = [
   [
@@ -287,6 +432,18 @@ export const raw: MockRaw[] = [
     async (b) => {
       await sleep(800);
       const mode = String(b.mode) as GpuMode;
+      if (b.cancel_deferred) {
+        cancelDeferred();
+        later(() => publish('perf'));
+        return json(perf());
+      }
+      if (b.when_free && mode !== S.gpuMode) {
+        if (mode === 'ultimate' || S.gpuMode === 'ultimate') return json({ error: 'Ultimate needs a restart; it can’t wait for apps to close', code: 'bad_request' }, 400);
+        if (!dgpuUsers().length) S.gpuMode = mode;
+        else startDeferred(mode);
+        later(() => publish('perf'));
+        return json(perf());
+      }
       if (mode === S.gpuMode) {
         // re-selecting the current mode cancels a switch queued for the next restart
         pending = null;
@@ -310,6 +467,7 @@ export const raw: MockRaw[] = [
           return json({ error: `apps are using the dGPU (${users.map((u) => u.name).join(', ')}); close them or pass force=true (they may crash)`, code: 'conflict', apps: users }, 409);
       }
       if (mode !== 'eco') later(() => closed.clear(), 90_000); // apps grab the dGPU again over time
+      cancelDeferred();
       S.gpuMode = mode;
       pending = null;
       later(() => publish('perf'));

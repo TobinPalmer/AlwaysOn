@@ -1,20 +1,24 @@
 <!--
-  Gemini command mode for the Input page: "press win+shift+s", "type my email address", "select all and copy"
-  → a key plan (POST /ai/ask, topic input.command) previewed as key caps and quoted text. Nothing reaches
-  the PC until "Send" — then the steps run in order with the current one highlighted.
+  Gemini command mode for the Input page: "press win+shift+s", "select all and copy", "open task manager"
+  → a key plan previewed as a plain-English sentence plus the resolved key chords (Ctrl + A → Ctrl + C).
+  Nothing reaches the PC until "Send" — then the chords light up in order as they're pressed.
 
-  <CommandSheet bind:open request={q} {link} canAi={has('ai')} />
+  Plain "press …" / "type …" requests are resolved on the phone without asking Gemini. A planned request can
+  be saved as a one-tap shortcut chip (stored locally; replaying it never calls Gemini) — pass its steps back
+  in as `preset` to skip planning.
+
+  <CommandSheet bind:open request={q} {link} canAi={has('ai')} preset={saved?.steps} />
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
   import Chord from './Chord.svelte';
-  import { describe, localPlan, planKeys, runSteps, type Plan } from './plan';
+  import { describe, localPlan, planKeys, runSteps, type Plan, type Step } from './plan';
+  import { savedShortcuts } from './saved.svelte';
   import type { InputLink } from '../inputLink.svelte';
 
   interface Props {
@@ -22,19 +26,30 @@
     request: string;
     link: InputLink | null;
     canAi?: boolean;
+    /** steps of a saved shortcut: shown straight away, no planning */
+    preset?: Step[] | null;
     /** "Edit" — hand the request back to the text field */
     onedit?: (request: string) => void;
   }
-  let { open = $bindable(), request, link, canAi = true, onedit }: Props = $props();
+  let { open = $bindable(), request, link, canAi = true, preset = null, onedit }: Props = $props();
 
   type Phase = 'thinking' | 'ready' | 'error' | 'sending';
   let phase = $state<Phase>('thinking');
   let thought = $state('');
   let plan = $state<Plan | null>(null);
   let error = $state('');
-  let local = $state(false);
+  /** where the plan came from: Gemini, the on-phone parser, or a saved shortcut */
+  let source = $state<'ai' | 'local' | 'saved'>('ai');
   let current = $state(-1);
   let ctl: AbortController | null = null;
+
+  /** "Presses Ctrl + A, then Ctrl + C." for plans that came without a summary */
+  function sentence(steps: Step[]): string {
+    const parts = steps.filter((s) => s.kind !== 'wait').map((s) => describe(s));
+    if (!parts.length) return '';
+    const txt = parts.map((p, i) => (i ? p.charAt(0).toLowerCase() + p.slice(1) : p)).join(', then ');
+    return txt.replace(/^Press /, 'Presses ').replace(/^Type /, 'Types ') + '.';
+  }
 
   async function run(q: string) {
     ctl?.abort();
@@ -44,15 +59,22 @@
     plan = null;
     error = '';
     current = -1;
-    local = false;
     try {
       let p: Plan | null;
-      if (!canAi) {
-        p = localPlan(q);
-        local = true;
-        if (!p) throw new Error('Gemini isn’t set up on this PC, so only plain commands work — like “press ctrl+shift+t” or “type hello”.');
+      const lp = localPlan(q);
+      if (preset?.length) {
+        p = { summary: sentence(preset), steps: preset };
+        source = 'saved';
+      } else if (lp) {
+        // obvious "press …" / "type …" — no need to send it anywhere
+        p = { summary: sentence(lp.steps), steps: lp.steps };
+        source = 'local';
+      } else if (!canAi) {
+        throw new Error('Gemini isn’t set up on this PC, so only plain commands work — like “press ctrl+shift+t” or “type hello”.');
       } else {
+        source = 'ai';
         p = await planKeys(q, c.signal, (t) => (thought = t));
+        if (!p.summary) p = { ...p, summary: sentence(p.steps) };
       }
       if (c.signal.aborted) return;
       plan = p;
@@ -81,53 +103,90 @@
     if (c.signal.aborted) return;
     current = plan.steps.length;
     haptic('success');
-    toast.success(plan.steps.length === 1 ? 'Sent to PC' : `Sent ${plan.steps.length} steps to PC`, { duration: 1800 });
+    toast.success(count === 1 ? 'Sent to PC' : `Sent ${count} steps to PC`, { duration: 1800 });
     open = false;
   }
 
   const count = $derived(plan?.steps.filter((s) => s.kind !== 'wait').length ?? 0);
+  /** the steps shown as chips (waits are implied by the arrows) */
+  const shown = $derived((plan?.steps ?? []).map((s, i) => ({ s, i })).filter(({ s }) => s.kind !== 'wait'));
+
+  // ------------------------------------------------------------------ save as a shortcut chip
+  const saved = $derived(savedShortcuts.find(request));
+  function toggleSave() {
+    if (saved) {
+      savedShortcuts.remove(saved.id);
+      haptic('light');
+      toast.show('Removed from your shortcuts', { icon: 'star', duration: 1600 });
+    } else if (plan) {
+      savedShortcuts.add(request, plan.steps);
+      haptic('success');
+      toast.success('Saved — it’s now a chip under the text field', { duration: 2200 });
+    }
+  }
 </script>
 
-<Sheet bind:open title="Send to PC" subtitle={request ? `“${request}”` : undefined}>
+<Sheet bind:open title="Send to PC" subtitle={request ? `“${request}”` : undefined} detents={['auto']}>
   {#snippet leading()}
-    <span class="badge" aria-hidden="true"><Icon name="sparkle" size={16} /></span>
+    <span class="badge" aria-hidden="true"><Icon name={source === 'saved' ? 'star' : 'sparkle'} size={16} /></span>
   {/snippet}
 
   <div class="body">
-    {#if phase === 'thinking'}
-      <div class="thinking" role="status">
-        <Spinner size={18} />
-        <p>{thought || 'Working out the keys…'}</p>
-      </div>
-    {:else if phase === 'error'}
-      <div class="err" role="alert">
+    {#if phase === 'error'}
+      <div class="card err" role="alert">
         <Icon name="warning" size={22} />
         <p>{error}</p>
       </div>
-    {:else if plan}
-      {#if plan.summary}<p class="summary">{plan.summary}</p>{/if}
-      <ol class="steps" aria-label="Steps to send">
-        {#each plan.steps as s, i (i)}
-          <li class:now={phase === 'sending' && current === i} class:done={phase === 'sending' && current > i} class:wait={s.kind === 'wait'}>
-            <span class="n" aria-hidden="true">
-              {#if phase === 'sending' && current > i}<Icon name="check" size={12} />{:else}{i + 1}{/if}
-            </span>
-            <span class="what">
-              {#if s.kind === 'key'}
-                <Chord key={s.key} modifiers={s.modifiers} />
-              {:else if s.kind === 'text'}
-                <span class="verb">Type</span>
-                <q class="text">{s.text}</q>
-              {:else}
-                <span class="verb">{describe(s)}</span>
-              {/if}
-            </span>
-          </li>
-        {/each}
-      </ol>
-      <p class="foot">
-        {#if local}Planned on this phone — Gemini isn’t set up on the PC.{:else}Sent to whatever window has focus on the PC. Check before sending.{/if}
-      </p>
+    {:else}
+      <div class="card preview" aria-busy={phase === 'thinking'}>
+        <p class="summary" class:pending={phase === 'thinking'} role={phase === 'thinking' ? 'status' : undefined}>
+          {#if phase === 'thinking'}
+            {thought || 'Reading your request…'}
+          {:else}
+            {plan?.summary}
+          {/if}
+        </p>
+
+        <div class="keys" aria-label="Keys to send">
+          {#if phase === 'thinking' || !plan}
+            <!-- placeholder caps keep the sheet the same size while Gemini works -->
+            <span class="ph" aria-hidden="true"><i></i><b>+</b><i class="w"></i></span>
+            <span class="then" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+            <span class="ph" aria-hidden="true"><i></i><b>+</b><i class="w"></i></span>
+          {:else}
+            {#each shown as { s, i }, n (i)}
+              {#if n > 0}<span class="then" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>{/if}
+              <span class="step" class:now={phase === 'sending' && current === i} class:done={phase === 'sending' && current > i}>
+                {#if s.kind === 'key'}
+                  <Chord key={s.key} modifiers={s.modifiers} />
+                {:else if s.kind === 'text'}
+                  <span class="typed"><Icon name="keyboard" size={14} /><q>{s.text}</q></span>
+                {:else}
+                  <span class="typed">{describe(s)}</span>
+                {/if}
+                {#if phase === 'sending' && current > i}<span class="tick" aria-label="sent"><Icon name="check" size={11} /></span>{/if}
+              </span>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+      <div class="meta">
+        <p class="foot">
+          {#if source === 'saved'}
+            Saved shortcut — replayed from this phone, Gemini isn’t asked.
+          {:else if source === 'local'}
+            Recognised on this phone — nothing was sent to Gemini.
+          {:else}
+            Goes to whichever window has focus on the PC.
+          {/if}
+        </p>
+        {#if phase === 'ready' && plan}
+          <Button variant={saved ? 'tinted' : 'gray'} size="sm" icon={saved ? 'check' : 'star'} label={saved ? 'Saved as shortcut. Remove' : 'Save as shortcut'} onclick={toggleSave}>
+            {saved ? 'Saved' : 'Save'}
+          </Button>
+        {/if}
+      </div>
     {/if}
   </div>
 
@@ -138,8 +197,16 @@
         <Button variant="filled" full icon="refresh" label="Try again" onclick={() => run(request)}>Try again</Button>
       {:else}
         <Button variant="gray" full label="Cancel" onclick={() => (open = false)}>Cancel</Button>
-        <Button variant="filled" full icon="send" label="Send" loading={phase === 'sending'} disabled={phase !== 'ready' || !link} onclick={send}>
-          {count > 1 ? `Send ${count} steps` : 'Send'}
+        <Button
+          variant="filled"
+          full
+          icon="send"
+          label={phase === 'thinking' ? 'Working out keys' : 'Send'}
+          loading={phase === 'thinking' || phase === 'sending'}
+          disabled={phase !== 'ready' || !link}
+          onclick={send}
+        >
+          {phase === 'thinking' ? 'Working out keys…' : phase === 'sending' ? 'Sending…' : count > 1 ? `Send ${count} steps` : 'Send'}
         </Button>
       {/if}
     </div>
@@ -159,111 +226,152 @@
   .body {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-3);
+    gap: var(--sp-2);
     padding-bottom: var(--sp-2);
-    min-height: 120px;
   }
-  .thinking,
-  .err {
+  .card {
     display: flex;
-    align-items: flex-start;
+    flex-direction: column;
     gap: var(--sp-3);
     padding: var(--sp-4);
     border-radius: var(--r-card);
     background: var(--surface);
-    color: var(--label-2);
   }
-  .thinking p,
+  .err {
+    flex-direction: row;
+    align-items: flex-start;
+    color: var(--label);
+  }
   .err p {
     margin: 0;
     font-size: var(--fs-subhead);
     line-height: 1.45;
-  }
-  .err {
-    color: var(--label);
   }
   .err :global(svg) {
     color: var(--warn);
     flex: none;
   }
   .summary {
-    margin: 0 var(--sp-1);
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-    line-height: 1.45;
-  }
-  .steps {
-    list-style: none;
     margin: 0;
-    padding: 0;
-    border-radius: var(--r-card);
-    background: var(--surface);
-    overflow: hidden;
+    font-size: var(--fs-body);
+    line-height: 1.4;
+    color: var(--label);
+    text-wrap: pretty;
   }
-  .steps li {
+  .summary.pending {
+    color: var(--label-2);
+  }
+  .keys {
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
-    min-height: 52px;
-    padding: var(--sp-2) var(--sp-4);
-    transition: background var(--dur-ui) var(--ease-out);
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    min-height: 34px;
   }
-  .steps li + li {
-    box-shadow: inset 0 0.5px 0 var(--separator);
+  .step {
+    position: relative;
+    display: inline-flex;
+    border-radius: 10px;
+    padding: 2px;
+    transition:
+      background var(--dur-ui) var(--ease-out),
+      opacity var(--dur-ui) var(--ease-out);
   }
-  .steps li.now {
+  /* key caps sit on the card, so give them the grouped background to stand out */
+  .step :global(kbd) {
+    background: var(--bg-grouped);
+  }
+  .step.now {
     background: var(--accent-soft);
   }
-  .steps li.wait {
-    min-height: 36px;
+  .step.done {
+    opacity: 0.55;
   }
-  .n {
+  .tick {
+    position: absolute;
+    top: -5px;
+    right: -5px;
     display: grid;
     place-items: center;
-    width: 22px;
-    height: 22px;
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
-    background: var(--fill-3);
-    color: var(--label-2);
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    font-variant-numeric: tabular-nums;
-    flex: none;
-  }
-  .steps li.done .n,
-  .steps li.now .n {
     background: var(--accent);
     color: var(--on-accent);
   }
-  .what {
-    display: flex;
+  .typed {
+    display: inline-flex;
     align-items: center;
-    gap: var(--sp-2);
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-  .verb {
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-  }
-  .wait .verb {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .text {
-    font-size: var(--fs-body);
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: var(--bg-grouped);
     color: var(--label);
-    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: var(--fs-subhead);
     overflow-wrap: anywhere;
   }
-  .foot {
-    margin: 0 var(--sp-1);
+  .typed q {
+    font-family: var(--font-mono, ui-monospace, monospace);
     font-size: var(--fs-footnote);
+  }
+  .then {
+    display: inline-grid;
     color: var(--label-3);
+  }
+  .ph {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .ph i {
+    width: 40px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--fill-3);
+    animation: breathe 1.2s var(--ease-in-out) infinite alternate;
+  }
+  .ph i.w {
+    width: 30px;
+    animation-delay: 0.2s;
+  }
+  .ph b {
+    color: var(--label-4);
+    font-size: var(--fs-footnote);
+  }
+  @keyframes breathe {
+    to {
+      opacity: 0.45;
+    }
+  }
+  .meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-height: 44px;
+    padding-left: var(--sp-1);
+  }
+  .foot {
+    margin: 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-3);
+  }
+  .meta :global(.btn) {
+    flex: none;
   }
   .actions {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1.4fr;
     gap: var(--sp-2);
+  }
+  :global([data-motion='reduce']) .ph i {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ph i {
+      animation: none;
+    }
   }
 </style>

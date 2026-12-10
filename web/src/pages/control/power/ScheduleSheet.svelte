@@ -2,7 +2,8 @@
   Schedule sheet: pick an action, then when it should happen —
     Timer   relative ("in 1 hour")                       → POST /power/{op} {delay_s}
     At      absolute time on a wheel ("at 1:00 AM")       → POST /power/{op} {delay_s}
-    When…   idle / GPU quiet / a job finishes             → one-shot automation (POST /automations)
+    When…   download / render finishes, GPU idle N min,       → one-shot automation (POST /automations)
+            miner stops, away N min (system.idle_s)
     Repeat  "every day at 4:00 AM"                         → recurring automation (POST /automations)
   Sleep/hibernate can arm a wake timer; restart/shutdown can wait until the user is idle
   (both backend gaps, sent as extra body fields).
@@ -26,7 +27,7 @@
   import { duration, timeOfDay } from '$lib/core/format';
   import { ticker } from './clock.svelte';
   import {
-    OPS, DELAYS, WEEKDAYS, nextAt, hm, dayWord, daysLabel, whenText, whenAutomation, everyAutomation, selfDisarm,
+    OPS, DELAYS, WEEKDAYS, nextAt, hm, dayWord, daysLabel, whenText, whenAt, whenAutomation, everyAutomation, selfDisarm,
     type PowerX, type WhenSpec, type WhenKind, type PowerJob, type Mode, type Extra,
   } from '../power';
   import type { PowerOp, SystemSample } from '$lib/types/system';
@@ -78,6 +79,7 @@
       .catch(() => ((jobs = []), (jobsErr = true)));
   });
   let idleMin = $state(30);
+  let gpuMin = $state(10);
   let jobId = $state<string | null>(null);
 
   interface Opt {
@@ -93,18 +95,18 @@
   const whenOpts = $derived.by<Opt[]>(() => {
     if (!open || mode !== 'when') return [];
     const out: Opt[] = [];
-    for (const j of jobs ?? []) out.push({ kind: 'job', id: j.id, icon: j.kind === 'download' ? 'download' : j.kind === 'render' ? 'film' : 'activity', tint: 'var(--accent)', title: `${j.title} finishes`, sub: j.detail, progress: j.progress, job: j });
+    for (const j of jobs ?? []) out.push({ kind: 'job', id: j.id, icon: j.kind === 'download' ? 'download' : j.kind === 'render' ? 'film' : 'activity', tint: 'var(--accent)', title: `The ${j.title} finishes`, sub: j.eta_s != null ? `${j.detail.split(' · ')[0]} · ≈ ${whenAt(now + j.eta_s * 1000, now)}` : j.detail, progress: j.progress, job: j });
     const mn = miner.value;
     if (mn?.state === 'mining') {
       const c = mn.coins?.find((x) => x.running);
-      out.push({ kind: 'miner', id: 'miner', icon: 'pickaxe', tint: 'var(--warn)', title: 'Mining stops', sub: c ? `${c.symbol ?? c.id} is mining now` : 'The miner is running now' });
+      out.push({ kind: 'miner', id: 'miner', icon: 'pickaxe', tint: 'var(--warn)', title: 'The miner stops', sub: c ? `${c.symbol ?? c.id} is mining now · also when it crashes` : 'The miner is running now' });
     }
     if ((shell.value?.running ?? 0) > 0) out.push({ kind: 'shell', id: 'shell', icon: 'terminal', tint: 'var(--label-2)', title: 'Shell jobs finish', sub: `${shell.value!.running} running` });
     if (pkgs.value?.upgrade_all_running) out.push({ kind: 'packages', id: 'packages', icon: 'package', tint: 'var(--good)', title: 'Updates finish installing', sub: 'Upgrade all is running' });
     const idle = system.value?.idle_s;
     out.push({ kind: 'idle', id: 'idle', icon: 'hand', tint: 'var(--cool)', title: `I’m away for ${idleMin} min`, sub: idle != null ? (idle > 90 ? `No input for ${duration(idle, 1)} so far` : 'Someone is using the PC now') : 'No keyboard or mouse input' });
     const g = system.value?.gpu?.[0]?.usage;
-    out.push({ kind: 'gpu', id: 'gpu', icon: 'gpu', tint: 'var(--good)', title: 'GPU is quiet', sub: `Under 10% for 10 min${g != null ? ` · ${Math.round(g)}% now` : ''}` });
+    out.push({ kind: 'gpu', id: 'gpu', icon: 'gpu', tint: 'var(--good)', title: `The GPU is idle for ${gpuMin} min`, sub: `Under 10% load${g != null ? ` · ${Math.round(g)}% now` : ''} · good after a game or a render` });
     return out;
   });
   const selOpt = $derived(whenOpts.find((o) => (o.kind === 'job' ? o.id === jobId : o.kind === when)) ?? null);
@@ -116,7 +118,23 @@
     when = o.kind;
     jobId = o.kind === 'job' ? o.id : null;
   }
-  const whenSpec = $derived<WhenSpec>(selOpt?.job ? { kind: 'job', app: selOpt.job.app, title: selOpt.job.title } : { kind: when === 'job' ? 'idle' : when, minutes: idleMin });
+  const whenSpec = $derived<WhenSpec>(
+    selOpt?.job
+      ? { kind: 'job', job_id: selOpt.job.id, job_kind: selOpt.job.kind, app: selOpt.job.app, title: selOpt.job.title }
+      : { kind: when === 'job' ? 'idle' : when, minutes: when === 'gpu' ? gpuMin : idleMin },
+  );
+  /** "Expected around tomorrow 1:40 AM" for the selected condition */
+  const whenEta = $derived.by(() => {
+    if (!selOpt) return null;
+    if (selOpt.job?.eta_s != null) return `Expected around ${whenAt(now + selOpt.job.eta_s * 1000, now)}, when it finishes.`;
+    if (selOpt.kind === 'idle') {
+      const idle = system.value?.idle_s ?? 0;
+      return idle > 90 ? `Earliest ${whenAt(now + Math.max(0, idleMin * 60 - idle) * 1000, now)} if no one touches it.` : `Fires ${idleMin} min after the last keyboard or mouse input.`;
+    }
+    if (selOpt.kind === 'gpu') return `Fires once GPU load stays under 10% for ${gpuMin} min straight.`;
+    if (selOpt.kind === 'miner') return 'Fires a minute after mining stops for any reason.';
+    return null;
+  });
 
   // ---------------------------------------------------------------- repeat
   let days = $state<Weekday[]>([]);
@@ -144,7 +162,7 @@
       : mode === 'at'
         ? `${meta.short} at ${hm(atMin)}`
         : mode === 'when'
-          ? `${meta.short} When ${selOpt?.kind === 'job' ? 'Done' : selOpt?.kind === 'idle' ? 'Away' : selOpt?.kind === 'gpu' ? 'Quiet' : 'Done'}`
+          ? `${meta.short} When ${selOpt?.kind === 'idle' ? 'Away' : selOpt?.kind === 'gpu' ? 'GPU Idles' : selOpt?.kind === 'miner' ? 'Miner Stops' : 'Done'}`
           : `${meta.short} ${daysLabel(days)}`,
   );
 
@@ -181,7 +199,7 @@
   }
 </script>
 
-<Sheet bind:open title="Schedule" subtitle={sched ? `Replaces ${OPS[sched.action].label.toLowerCase()} at ${timeOfDay(sched.at_ms)}` : undefined} detents={['large']}>
+<Sheet bind:open title="Schedule" subtitle={sched ? `Replaces ${OPS[sched.action].label.toLowerCase()} at ${timeOfDay(sched.at_ms)}` : undefined} detents={['auto']}>
   <div class="sch">
     <Segmented options={ops.map((o) => ({ value: o, label: OPS[o].short }))} bind:value={op} label="Action" size="sm" />
     <Segmented options={MODES} bind:value={mode} label="When" size="sm" />
@@ -204,7 +222,7 @@
       <div class="wheel"><TimeWheel bind:value={atMin} label="{meta.label} at" /></div>
       <p class="cap">{meta.label} {dayWord(targetMs!, now)} at <b>{hm(atMin)}</b> · in {duration(delayS, 2)}</p>
     {:else if mode === 'when'}
-      <div class="list" role="radiogroup" aria-label="Condition">
+      <div class="list" role="listbox" aria-label="Condition">
         {#if jobs === null}
           <div class="loading"><Spinner size={18} /> Looking for running jobs…</div>
         {/if}
@@ -226,7 +244,13 @@
           <span class="rl">Away for</span>
           <Segmented options={[15, 30, 60].map((v) => ({ value: String(v), label: `${v} min` }))} value={String(idleMin)} onchange={(v) => (idleMin = Number(v))} label="Idle minutes" size="sm" />
         </div>
+      {:else if selOpt?.kind === 'gpu'}
+        <div class="row">
+          <span class="rl">Idle for</span>
+          <Segmented options={[5, 10, 30].map((v) => ({ value: String(v), label: `${v} min` }))} value={String(gpuMin)} onchange={(v) => (gpuMin = Number(v))} label="GPU idle minutes" size="sm" />
+        </div>
       {/if}
+      {#if whenEta}<p class="cap">{whenEta}</p>{/if}
       {#if jobsErr}<p class="cap">Job detection isn’t available on this PC yet.</p>{/if}
     {:else}
       <div class="wheel"><TimeWheel bind:value={atMin} label="{meta.label} every day at" /></div>
@@ -442,9 +466,7 @@
   .o-t span {
     font-size: var(--fs-footnote);
     color: var(--label-3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.3;
   }
   .bar {
     display: block;

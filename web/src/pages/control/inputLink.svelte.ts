@@ -16,6 +16,8 @@ export class InputLink {
   status = $state<LinkStatus>('connecting');
   /** Round-trip time of the last ping, ms. */
   rtt = $state<number | null>(null);
+  /** The last 24 round-trip times, oldest first (connection popover chart). */
+  history = $state<number[]>([]);
   /** Messages sent since the page opened (shown as a tiny activity blip). */
   sent = $state(0);
 
@@ -70,7 +72,11 @@ export class InputLink {
       if (this.#ws !== ws) return;
       try {
         const m = JSON.parse(String(ev.data)) as { type?: string };
-        if (m.type === 'pong' && this.#pingAt) this.rtt = Math.round(performance.now() - this.#pingAt);
+        if (m.type === 'pong' && this.#pingAt) {
+          const r = Math.round(performance.now() - this.#pingAt);
+          this.rtt = r;
+          this.history = [...this.history.slice(-23), r];
+        }
       } catch {
         /* binary / junk */
       }
@@ -192,6 +198,11 @@ export class InputLink {
   reconnect() {
     this.#attempt = 0;
     this.connect();
+  }
+
+  /** Measure now (the connection popover opens → fresh number instead of one up to 8 s old). */
+  probe() {
+    if (this.status === 'live') this.#sendPing();
   }
 
   destroy() {
@@ -332,12 +343,16 @@ export interface InputPrefs {
   mode: 'trackpad' | 'direct';
   /** three/four-finger swipes and taps send Windows shortcuts */
   gestures: boolean;
+  /** trackpad mode: the PC's screen as a dimmed backdrop behind the pad */
+  backdrop: boolean;
+  /** dictation: let Gemini add punctuation and drop filler words before typing (with a preview) */
+  cleanup: boolean;
 }
 
 const PREFS_KEY = 'ao.input.prefs';
 
 export function loadPrefs(): InputPrefs {
-  const d: InputPrefs = { speed: 0.5, natural: true, tapToClick: true, mode: 'trackpad', gestures: true };
+  const d: InputPrefs = { speed: 0.5, natural: true, tapToClick: true, mode: 'trackpad', gestures: true, backdrop: false, cleanup: true };
   try {
     return { ...d, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<InputPrefs>) };
   } catch {

@@ -4,14 +4,23 @@
 // Backend gaps mocked here (see the Terminal report):
 //   POST   /shell/jobs/{id}/stdin {line, secret?}  → {ok}; echoes non-secret input as a `stdin` line
 //   DELETE /shell/jobs/{id}                         → {ok}
-//   job summaries carry `preview` (first output line), `tail` (last line) and `waiting` (blocked on stdin)
+//   job summaries carry `preview` (first output line), `tail` (last line), `waiting` (blocked on stdin) and `session`
+//   Persistent sessions (tabs), each with its own cwd that `cd` updates:
+//   GET    /shell/sessions                          → {sessions: Session[]}
+//   POST   /shell/sessions {shell, cwd?, name?}     → Session
+//   PUT    /shell/sessions/{id} {cwd?, name?}       → Session
+//   DELETE /shell/sessions/{id}                     → {ok}
+//   POST   /shell/sessions/{id}/run {command, confirm: true, cwd?, timeout_s?} → {job, cwd}
+//   topic `shell` also carries `sessions`
 import type { ShellJob, ShellJobStatus, ShellKind, ShellTopic } from '$lib/types/extras';
 import { EXT, fail, publish, sseText, type Body, type MockAction, type MockRaw, type MockRoute } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 
 type Stream = 'stdout' | 'stderr' | 'stdin';
 type Line = { stream: Stream; line: string };
+type Session = { id: string; name: string; shell: ShellKind; cwd: string | null; created_ms: number; last_used_ms: number | null };
 type Job = ShellJob & {
+  session: string | null;
   preview: string | null;
   tail: string | null;
   lines: Line[];
@@ -93,8 +102,82 @@ function finish(job: Job, status: ShellJobStatus, code: number | null) {
   publish('shell');
 }
 
-function newJob(shell: ShellKind, command: string, cwd: string | null, started = Date.now()): Job {
-  return { id: 'j' + jobSeq++, shell, command, cwd, status: 'running', code: null, started_ms: started, ended_ms: null, line_count: 0, preview: null, tail: null, lines: [] };
+function newJob(shell: ShellKind, command: string, cwd: string | null, started = Date.now(), session: string | null = null): Job {
+  return { id: 'j' + jobSeq++, shell, command, cwd, session: session ?? sessionFor(shell), status: 'running', code: null, started_ms: started, ended_ms: null, line_count: 0, preview: null, tail: null, lines: [] };
+}
+
+// ------------------------------------------------------------------ sessions
+let sessSeq = 3;
+const sessions: Session[] = [
+  { id: 's1', name: 'PowerShell', shell: 'powershell', cwd: 'C:\\Users\\tobin\\dev\\alwayson', created_ms: T0 - 2 * 86400e3, last_used_ms: T0 - 20 * 60e3 },
+  { id: 's2', name: 'Ubuntu', shell: 'wsl', cwd: '/home/tobin/dev/alwayson', created_ms: T0 - 86400e3, last_used_ms: T0 - 70e3 },
+];
+function sessionFor(shell: ShellKind): string | null {
+  const fam = (s: ShellKind) => (s === 'pwsh' ? 'powershell' : s === 'bash' ? 'wsl' : s);
+  return sessions.find((x) => fam(x.shell) === fam(shell))?.id ?? null;
+}
+const findSession = (id: string) => sessions.find((x) => x.id === id) ?? fail(404, 'That session was closed');
+const SHELL_NAMES: Record<string, string> = { powershell: 'PowerShell', pwsh: 'PowerShell 7', cmd: 'Command Prompt', wsl: 'Ubuntu', bash: 'Bash' };
+function newSession(b: Body): Session {
+  const shell = (b.shell as ShellKind) || 'powershell';
+  if (!SHELL_NAMES[shell]) fail(400, 'Unknown shell');
+  const base = String(b.name ?? '').trim() || SHELL_NAMES[shell];
+  const taken = new Set(sessions.map((x) => x.name));
+  let name = base;
+  for (let n = 2; taken.has(name); n++) name = `${base} ${n}`;
+  const linux = shell === 'wsl' || shell === 'bash';
+  const sess: Session = { id: 's' + sessSeq++, name, shell, cwd: (b.cwd as string) || (linux ? '/home/tobin' : 'C:\\Users\\tobin'), created_ms: Date.now(), last_used_ms: null };
+  sessions.push(sess);
+  setTimeout(() => publish('shell'), 30);
+  return sess;
+}
+function editSession(id: string, b: Body): Session {
+  const sess = findSession(id);
+  if (typeof b.name === 'string' && b.name.trim()) sess.name = b.name.trim().slice(0, 32);
+  if ('cwd' in b) sess.cwd = (b.cwd as string) || null;
+  setTimeout(() => publish('shell'), 30);
+  return sess;
+}
+function closeSession(id: string) {
+  const i = sessions.findIndex((x) => x.id === id);
+  if (i < 0) fail(404, 'That session was closed');
+  if (jobs.some((j) => j.session === id && j.status === 'running')) fail(409, 'A command is still running in this tab');
+  sessions.splice(i, 1);
+  setTimeout(() => publish('shell'), 30);
+  return { ok: true };
+}
+/** `cd x` / `Set-Location x` inside a session: resolve against its cwd. */
+function resolveDir(sess: Session, arg: string): string {
+  const linux = sess.shell === 'wsl' || sess.shell === 'bash';
+  const a = arg.trim().replace(/^["']|["']$/g, '');
+  const home = linux ? '/home/tobin' : 'C:\\Users\\tobin';
+  const sep = linux ? '/' : '\\';
+  if (!a || a === '~') return home;
+  if (linux ? a.startsWith('/') : /^[A-Z]:/i.test(a)) return a.replace(/[\\/]$/, '') || a;
+  const parts = (sess.cwd ?? home).split(/[\\/]+/).filter(Boolean);
+  for (const seg of a.replace(/^~[\\/]?/, '').split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.length > 1 && parts.pop();
+    else parts.push(seg);
+  }
+  return (linux ? '/' : '') + parts.join(sep);
+}
+function runInSession(id: string, b: Body) {
+  const sess = findSession(id);
+  if (b.confirm !== true) fail(400, 'confirm: true is required');
+  const command = String(b.command ?? '').trim();
+  if (!command) fail(400, 'Type a command first');
+  const cwd = (b.cwd as string) || sess.cwd;
+  sess.last_used_ms = Date.now();
+  const cd = /^\s*(?:cd|chdir|Set-Location|sl|pushd)(?:\s+(.+))?$/i.exec(command);
+  const job = newJob(sess.shell, command, cwd, Date.now(), sess.id);
+  if (cd) {
+    const dir = resolveDir({ ...sess, cwd }, cd[1] ?? '');
+    sess.cwd = dir;
+    start(job, async (x) => (await x.sleep(120), 0));
+  } else start(job, async (x) => (await x.sleep(320), scriptFor(command)(x)));
+  setTimeout(() => publish('shell'), 60);
+  return { job: job.id, cwd: sess.cwd };
 }
 
 // ------------------------------------------------------------------ scripts
@@ -319,6 +402,20 @@ function scriptFor(cmd: string): Script {
       ['stdout', 'explorer      6180    74.02    301'],
       ['stdout', 'MsMpEng       3920    61.88    288'],
     ]);
+  if (/^get-service/.test(c0)) return lines([['stdout', ''], ['stdout', c('32;1', ' Status StartType')], ['stdout', c('32;1', ' ------ ---------')], ['stdout', 'Running Automatic']]);
+  if (/start-process .*runas/.test(c0)) return lines([['stdout', 'Opened an elevated PowerShell window on the PC. Approve the UAC prompt there to continue.']]);
+  if (/(re)?start-service|stop-service/.test(c0))
+    return lines(
+      [
+        ['stderr', "Restart-Service : Service 'Print Spooler (Spooler)' cannot be stopped due to the following error: Cannot open Spooler service on computer '.'."],
+        ['stderr', 'At line:1 char:1'],
+        ['stderr', '+ Restart-Service Spooler'],
+        ['stderr', '+ ~~~~~~~~~~~~~~~~~~~~~~~'],
+        ['stderr', '    + CategoryInfo          : CloseError: (System.ServiceProcess.ServiceController:ServiceController) [Restart-Service], ServiceCommandException'],
+        ['stderr', '    + FullyQualifiedErrorId : CouldNotStopService,Microsoft.PowerShell.Commands.RestartServiceCommand'],
+      ],
+      1,
+    );
   if (/^get-date/.test(c0)) return lines([['stdout', new Date().toLocaleString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }).replace(' at ', ' ')]]);
   if (/ping/.test(c0)) {
     const host = cmd.split(/\s+/).find((w, i) => i > 0 && !w.startsWith('-') && !/^\d+$/.test(w)) ?? '1.1.1.1';
@@ -347,15 +444,20 @@ seed('wsl', 'pytest -q --color=yes', '/home/tobin/dev/alwayson/tools/sensors', 2
 seed('wsl', 'git status', '/home/tobin/dev/alwayson', 12 * 60e3, 120);
 // answered its sudo prompt already; now waits at "Do you want to continue? [Y/n]"
 seed('wsl', 'sudo apt upgrade', null, 70e3, 0, ['hunter2']);
+seed('powershell', 'Get-PSDrive -PSProvider FileSystem', 'C:\\Users\\tobin', 5 * 3600e3, 380);
+seed('powershell', 'Restart-Service Spooler', 'C:\\Users\\tobin\\dev\\alwayson', 34 * 60e3, 1200);
+seed('powershell', 'Get-Process | Sort-Object WS -Descending | Select-Object -First 8 Name, Id, CPU', 'C:\\Users\\tobin\\dev\\alwayson', 18 * 60e3, 610);
 
 const summary = ({ lines: _l, pending, cancelled: _c, instant: _i, auto: _a, dur: _d, ...j }: Job): ShellJob & { preview: string | null; tail: string | null; waiting: boolean } => ({ ...j, waiting: !!pending });
-const shellTopic = (): ShellTopic => ({ jobs: jobs.map(summary), running: jobs.filter((j) => j.status === 'running').length });
+const newest = () => [...jobs].sort((a, b) => b.started_ms - a.started_ms).map(summary);
+const shellTopic = (): ShellTopic & { sessions: Session[] } => ({ jobs: newest(), running: jobs.filter((j) => j.status === 'running').length, sessions: sessions.map((x) => ({ ...x })) });
 
 function runShell(b: Body) {
   if (b.confirm !== true) fail(400, 'confirm: true is required');
   const command = String(b.command ?? '').trim();
   if (!command) fail(400, 'Type a command first');
-  const job = newJob((b.shell as ShellKind) ?? 'powershell', command, (b.cwd as string) || null);
+  const job = newJob((b.shell as ShellKind) ?? 'powershell', command, (b.cwd as string) || null, Date.now(), null);
+  job.session = null;
   start(job, async (x) => (await x.sleep(320), scriptFor(command)(x)));
   setTimeout(() => publish('shell'), 60);
   return { job: job.id };
@@ -393,20 +495,32 @@ function removeJob(id: string) {
 }
 
 // ------------------------------------------------------------------ AI
-const NL: [RegExp, ShellKind, string, string][] = [
-  [/gpu|nvidia|graphics/, 'powershell', 'nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,power.draw --format=csv', 'Prints the GPU’s name, temperature, load and power draw as one CSV line.'],
-  [/process|memory|ram|using|hog/, 'powershell', 'Get-Process | Sort-Object WS -Descending | Select-Object -First 8 Name, Id, CPU, @{n="MB";e={[int]($_.WS/1MB)}}', 'Lists the 8 processes using the most memory, with their CPU time and size in MB. Nothing is changed.'],
-  [/disk|space|storage|drive/, 'powershell', 'Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n="Used (GB)";e={[math]::Round($_.Used/1GB,2)}}, @{n="Free (GB)";e={[math]::Round($_.Free/1GB,2)}}', 'Shows used and free space on every drive in GB.'],
-  [/update|upgrade|outdated/, 'powershell', 'winget upgrade', 'Lists apps that have updates available through winget (nothing is installed).'],
-  [/recycle|trash|bin/, 'powershell', 'Clear-RecycleBin -DriveLetter C', 'Empties the Recycle Bin on drive C. PowerShell asks you to confirm first.'],
-  [/folder|directory|mkdir/, 'powershell', '$name = Read-Host "Name of the new folder"; New-Item -ItemType Directory -Path $HOME -Name $name', 'Asks you for a name, then creates that folder in your user folder.'],
-  [/ip|network|address|wifi/, 'powershell', 'ipconfig | Select-String "IPv4|Gateway"', 'Shows this PC’s local IP address and default gateway.'],
-  [/ping|internet|latency|online/, 'powershell', 'ping -n 4 1.1.1.1', 'Sends 4 pings to Cloudflare to check that the internet connection is up and how fast it responds.'],
+const NL: [RegExp, ShellKind, string, string, string][] = [
+  [/gpu|nvidia|graphics/, 'powershell', 'nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,power.draw --format=csv', 'Prints the GPU’s name, temperature, load and power draw as one CSV line.', 'nvidia'],
+  [/process|memory|ram|using|hog/, 'powershell', 'Get-Process | Sort-Object WS -Descending | Select-Object -First 8 Name, Id, CPU, @{n="MB";e={[int]($_.WS/1MB)}}', 'Lists the 8 processes using the most memory, with their CPU time and size in MB. Nothing is changed.', 'process'],
+  [/disk|space|storage|drive/, 'powershell', 'Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n="Used (GB)";e={[math]::Round($_.Used/1GB,2)}}, @{n="Free (GB)";e={[math]::Round($_.Free/1GB,2)}}', 'Shows used and free space on every drive in GB.', 'disk'],
+  [/update|upgrade|outdated/, 'powershell', 'winget upgrade', 'Lists apps that have updates available through winget (nothing is installed).', 'update'],
+  [/recycle|trash|bin/, 'powershell', 'Clear-RecycleBin -DriveLetter C', 'Empties the Recycle Bin on drive C. PowerShell asks you to confirm first.', 'recycle'],
+  [/folder|directory|mkdir/, 'powershell', '$name = Read-Host "Name of the new folder"; New-Item -ItemType Directory -Path $HOME -Name $name', 'Asks you for a name, then creates that folder in your user folder.', 'folder'],
+  [/ip|network|address|wifi/, 'powershell', 'ipconfig | Select-String "IPv4|Gateway"', 'Shows this PC’s local IP address and default gateway.', 'ip'],
+  [/ping|internet|latency|online/, 'powershell', 'ping -n 4 1.1.1.1', 'Sends 4 pings to Cloudflare to check that the internet connection is up and how fast it responds.', 'ping'],
 ];
+/** The assistant's own "what each part does" list for the parts the app's dictionary doesn't know. */
+const NL_PARTS: Record<string, Record<string, string>> = {
+  nvidia: { 'utilization.gpu': 'How busy the GPU is, in %', 'power.draw': 'Watts it is drawing now' },
+  process: { '@{n="MB";e={[int]($_.WS/1MB)}}': 'Adds an MB column: memory ÷ 1 MB' },
+  disk: { 'Name,': 'The drive letter' },
+  recycle: { C: 'Only drive C:' },
+  folder: { '$name': 'Remembers what you typed', 'Directory': 'A folder, not a file' },
+  ip: { '"IPv4|Gateway"': 'Lines with your address or router' },
+  ping: { '1.1.1.1': 'Cloudflare’s DNS: always up, nearby' },
+  downloads: { '$HOME\\Downloads': 'Your Downloads folder', '-First': 'Only the 10 newest' },
+};
 function nlCommand(q: string): string {
   const s = q.toLowerCase();
-  const hit = NL.find(([re]) => re.test(s)) ?? [null, 'powershell', `Get-ChildItem -Path $HOME\\Downloads | Sort-Object LastWriteTime -Descending | Select-Object -First 10 Name, Length, LastWriteTime`, 'Lists the 10 most recently changed files in your Downloads folder.'];
-  return `\`\`\`${hit[1]}\n${hit[2]}\n\`\`\`\n${hit[3]}`;
+  const hit = NL.find(([re]) => re.test(s)) ?? [/downloads/, 'powershell', `Get-ChildItem -Path $HOME\\Downloads | Sort-Object LastWriteTime -Descending | Select-Object -First 10 Name, Length, LastWriteTime`, 'Lists the 10 most recently changed files in your Downloads folder.', 'downloads'];
+  const parts = Object.entries(NL_PARTS[hit[4]] ?? {}).map(([k, v]) => `- \`${k}\`: ${v}`).join('\n');
+  return `\`\`\`${hit[1]}\n${hit[2]}\n\`\`\`\n${hit[3]}${parts ? `\n\n${parts}` : ''}`;
 }
 
 type Step = { command: string; code: number | null; tail: string[]; skipped?: boolean };
@@ -428,6 +542,11 @@ function planStep(b: Body): string {
     if (n === 2) return 'The key is installed (`docker.gpg` was created). Last step — retry the update to confirm apt trusts the repository again:\n\n```wsl\nsudo apt update\n```';
     return '**Fixed.** `apt update` now reads the Docker repository without errors, and 3 packages are ready to upgrade.\n\nDONE';
   }
+  if (/restart-service/i.test(failed.command)) {
+    if (!h.length) return 'Windows refused to stop the **Print Spooler** because this PowerShell isn’t running as administrator.\n\nFirst, a read-only check of the service’s current state:\n\n```powershell\nGet-Service Spooler | Select-Object Status, StartType\n```';
+    if (h.length === 1) return 'The Spooler is **running** and starts automatically, so only the permission is missing. Restart it from an elevated window — approve the UAC prompt on the PC:\n\n```powershell\nStart-Process powershell -Verb RunAs -ArgumentList \'-Command Restart-Service Spooler -Force\'\n```';
+    return 'The elevated window restarts the Spooler as soon as you approve the prompt on the PC. Nothing else to do here.\n\nDONE';
+  }
   if (/pytest/.test(failed.command)) {
     if (!h.length) return '**One test failed:** `test_fan_curve_clamp` expects the fan curve to cap at 100 %, but `FanCurve.at(95)` extrapolates to **104 %**.\n\nLet’s look at how `at()` handles values past the last point:\n\n```wsl\ngrep -n "def at" -A6 src/sensors/curve.py\n```';
     return 'Line 37 extrapolates past the last point and never clamps. Wrap it in `min(100.0, …)` and re-run the tests — that’s a code change, so I’ll stop here.\n\nDONE';
@@ -439,13 +558,19 @@ function planStep(b: Body): string {
 
 const DOCTOR = `**The Docker apt repository is missing its signing key**, so \`apt update\` refuses to trust it and exits with code 100. Everything else updated fine.\n\n**Fix:** re-import Docker’s GPG key into \`/etc/apt/keyrings/docker.gpg\`, then update again. Tap **Fix It** and I’ll walk you through it one confirmed command at a time.`;
 const DOCTOR_PY = `**1 of 42 tests failed.** \`test_fan_curve_clamp\` expects the curve to top out at 100 %, but \`FanCurve.at(95)\` returns **104.0** — the curve keeps rising past its last point instead of clamping.\n\nThe fix is a one-liner in \`curve.py\`: clamp the result with \`min(100, …)\`.`;
+const DOCTOR_SVC = `**Access denied.** \`Restart-Service\` has to stop the Print Spooler first, and Windows only lets an **administrator** do that — this PowerShell runs as you, without elevation.\n\n**Fix:** run it from an elevated PowerShell (Run as administrator). Tap **Fix It** and I’ll check the service, then open an elevated window for you.`;
 const DOCTOR_OK = `**Nothing is wrong here** — the command finished with exit code 0 and there are no errors or warnings in the output.\n\nIf something still looks off, run it again with more detail (for PowerShell add \`-Verbose\`) and ask me about that output.`;
 
 export const topics = { shell: shellTopic };
 export const cadence = { shell: 0 };
 export const routes: MockRoute[] = [
   ['POST', /^\/shell\/run$/, (b) => runShell(b)],
-  ['GET', /^\/shell\/jobs$/, () => ({ jobs: jobs.map(summary) })],
+  ['GET', /^\/shell\/jobs$/, () => ({ jobs: newest() })],
+  ['GET', /^\/shell\/sessions$/, () => ({ sessions })],
+  ['POST', /^\/shell\/sessions$/, (b) => newSession(b)],
+  ['PUT', /^\/shell\/sessions\/([^/]+)$/, (b, m) => editSession(m[1], b)],
+  ['DELETE', /^\/shell\/sessions\/([^/]+)$/, (_b, m) => closeSession(m[1])],
+  ['POST', /^\/shell\/sessions\/([^/]+)\/run$/, (b, m) => runInSession(m[1], b)],
   [
     'GET',
     /^\/shell\/jobs\/([^/]+)$/,
@@ -469,7 +594,7 @@ export const raw: MockRaw[] = [
         if (next) return next[2](b, init, m, q);
       }
       const text = Array.isArray(b.lines) ? b.lines.join('\n') : String(b.lines ?? '');
-      const reply = /pytest|FAILED tests/i.test(text) ? DOCTOR_PY : /E:|error|err:|fail|denied|not found|exception/i.test(text) ? DOCTOR : DOCTOR_OK;
+      const reply = /pytest|FAILED tests/i.test(text) ? DOCTOR_PY : /Spooler|Restart-Service/i.test(text) ? DOCTOR_SVC : /E:|error|err:|fail|denied|not found|exception/i.test(text) ? DOCTOR : DOCTOR_OK;
       return sseText(reply, init.signal, { feature: 'log-doctor', source: b.source });
     },
   ],

@@ -12,6 +12,21 @@ export function iconSrc(u: string | null | undefined, size = 64): string {
 export const shortApp = (name: string) =>
   name.replace('Visual Studio Code', 'VS Code').replace('Google Chrome', 'Chrome').replace('Microsoft Edge', 'Edge').replace('File Explorer', 'Explorer');
 
+/** Launcher label: the name people actually say ("Microsoft Edge" → "Edge"), wraps to two lines at most */
+const TILE: Record<string, string> = {
+  'visual studio code': 'VS Code',
+  'google chrome': 'Chrome',
+  'microsoft edge': 'Edge',
+  'microsoft teams': 'Teams',
+  'microsoft store': 'Store',
+  'windows terminal': 'Terminal',
+  'file explorer': 'Explorer',
+  'epic games launcher': 'Epic Games',
+  'nvidia app': 'NVIDIA',
+  'task manager': 'Task Manager',
+};
+export const tileName = (name: string) => TILE[name.toLowerCase()] ?? name.replace(/^Microsoft /, '');
+
 export const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 
 /** "Workspace 2 · web" */

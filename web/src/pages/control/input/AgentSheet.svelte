@@ -2,7 +2,9 @@
   "Do it on screen" — a small computer-use agent for the Input page. Takes a screenshot of the selected
   monitor, asks the vision model (POST /ai/vision) for a plan of clicks / keys / text, then walks through it
   one step at a time: each step is drawn on the screenshot ('Click at (1361, 756) on “Pause”') and only runs
-  when you tap "Run step". After every step it takes a fresh screenshot so you can see what happened.
+  when you tap "Do step N" — a pulsing ring marks exactly where each click will land. After every step it
+  takes a fresh screenshot so you can see what happened. The sheet sizes to its content; Stop and the next
+  action share a full-width bottom bar.
 
   <AgentSheet bind:open {link} {monitor} goal="Pause the music" autostart />
 -->
@@ -44,6 +46,8 @@
   let status = $state<('todo' | 'done' | 'skipped')[]>([]);
   let error = $state('');
   let refreshing = $state(false);
+  /** the user stopped part-way through a plan */
+  let stopped = $state(false);
   let ctl: AbortController | null = null;
   let field = $state<HTMLInputElement>();
 
@@ -63,6 +67,15 @@
     error = '';
     index = 0;
     status = [];
+    stopped = false;
+  }
+  /** Stop: cancel planning, or end a plan part-way (keeping what was done visible) */
+  function stop() {
+    if (!plan || phase === 'looking') return reset();
+    ctl?.abort();
+    stopped = true;
+    phase = 'done';
+    haptic('light');
   }
 
   async function start(q = goal) {
@@ -77,6 +90,7 @@
     thought = '';
     error = '';
     index = 0;
+    stopped = false;
     haptic('light');
     field?.blur();
     try {
@@ -152,7 +166,7 @@
   const done = $derived(status.filter((s) => s === 'done').length);
 </script>
 
-<Sheet bind:open title="Do it on screen" subtitle={monitor ? monitor.name : undefined} detents={['large']} footer={ready && phase !== 'idle' ? foot : undefined}>
+<Sheet bind:open title="Do it on screen" subtitle={monitor ? monitor.name : undefined} detents={['auto']} footer={ready && phase !== 'idle' ? foot : undefined}>
   {#snippet leading()}
     <span class="badge" aria-hidden="true"><Icon name="wand" size={16} /></span>
   {/snippet}
@@ -208,6 +222,8 @@
           {/if}
           {#if step?.kind === 'click' && (phase === 'confirm' || phase === 'running')}
             <div class="mark" style:left="{step.x * 100}%" style:top="{step.y * 100}%" aria-hidden="true">
+              <b class="ripple"></b>
+              <b class="ripple late"></b>
               <i></i>
               {#if step.target}<span class:below={step.y < 0.18} class:left={step.x > 0.8} class:right={step.x < 0.2}>{step.target}</span>{/if}
             </div>
@@ -257,7 +273,10 @@
             </div>
           {/if}
           {#if phase === 'done' && plan.steps.length}
-            <p class="fine" role="status">{done === plan.steps.length ? 'All steps sent.' : `${done} of ${plan.steps.length} steps sent.`} The screenshot above is fresh — check it worked.</p>
+            <p class="fine" role="status">
+              {stopped ? `Stopped — ${done} of ${plan.steps.length} steps sent.` : done === plan.steps.length ? 'All steps sent.' : `${done} of ${plan.steps.length} steps sent.`}
+              {done ? 'The screenshot above is fresh — check it worked.' : ''}
+            </p>
           {/if}
         {/if}
       {/if}
@@ -267,14 +286,23 @@
 </Sheet>
 
 {#snippet foot()}
-  <div class="actions">
+  {#if step && (phase === 'confirm' || phase === 'running')}
+    <div class="next">
+      <p aria-live="polite">
+        <span>Step {index + 1} of {plan?.steps.length ?? 1}</span>
+        {phase === 'running' ? ' · doing it now…' : ' · nothing happens on the PC until you tap'}
+      </p>
+      <Button variant="plain" size="sm" label="Skip this step" disabled={phase === 'running'} onclick={() => advance(false)}>Skip</Button>
+    </div>
+  {/if}
+  <div class="actions" class:one={phase === 'looking'}>
     {#if phase === 'confirm' || phase === 'running'}
-      <Button variant="gray" full label="Skip step" disabled={phase === 'running'} onclick={() => advance(false)}>Skip</Button>
-      <Button variant="filled" full icon={step?.kind === 'click' ? 'cursor' : 'keyboard'} label={step ? describe(step, real) : 'Run step'} loading={phase === 'running'} disabled={!link} onclick={() => advance(true)}>
-        Run step {index + 1}
+      <Button variant="gray" full icon="stop" label="Stop" onclick={stop}>Stop</Button>
+      <Button variant="filled" full icon={step?.kind === 'click' ? 'cursor' : 'keyboard'} label="Do step {index + 1}: {step ? describe(step, real) : ''}" loading={phase === 'running'} disabled={!link} onclick={() => advance(true)}>
+        Do step {index + 1}{plan && plan.steps.length > 1 ? ` of ${plan.steps.length}` : ''}
       </Button>
     {:else if phase === 'looking'}
-      <Button variant="gray" full label="Stop" onclick={reset}>Stop</Button>
+      <Button variant="gray" full icon="stop" label="Stop" onclick={stop}>Stop</Button>
     {:else}
       <Button variant="gray" full label="New task" onclick={() => (reset(), (goal = ''), tick().then(() => field?.focus()))}>New task</Button>
       {#if phase === 'error'}
@@ -284,9 +312,6 @@
       {/if}
     {/if}
   </div>
-  {#if step && (phase === 'confirm' || phase === 'running')}
-    <p class="next" aria-live="polite">{describe(step, real)}</p>
-  {/if}
 {/snippet}
 
 <style>
@@ -303,7 +328,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
-    padding-bottom: var(--sp-4);
+    padding-bottom: var(--sp-2);
   }
   .ask {
     display: flex;
@@ -430,6 +455,31 @@
       transform: scale(0.85);
     }
   }
+  /* expanding ripples so the target reads at a glance on a busy screenshot */
+  .ripple {
+    position: absolute;
+    left: -16px;
+    top: -16px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 2px solid var(--accent);
+    opacity: 0;
+    animation: ripple 1.8s var(--ease-out) infinite;
+  }
+  .ripple.late {
+    animation-delay: 0.9s;
+  }
+  @keyframes ripple {
+    0% {
+      opacity: 0.9;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(2.6);
+    }
+  }
   .mark span {
     position: absolute;
     bottom: 22px;
@@ -546,20 +596,49 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
+  /* full-width bottom bar: [Stop][Do step N] — or a single full-width button */
   .actions {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 1.6fr;
     gap: var(--sp-2);
+    width: 100%;
+  }
+  .actions.one {
+    grid-template-columns: 1fr;
   }
   .next {
-    margin: var(--sp-2) 0 0;
-    text-align: center;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    margin: -6px 0 var(--sp-1);
+  }
+  .next p {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
     font-size: var(--fs-footnote);
     color: var(--label-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .next p span {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+    margin-right: 2px;
   }
   :global([data-motion='reduce']) .scan,
-  :global([data-motion='reduce']) .mark i {
+  :global([data-motion='reduce']) .mark i,
+  :global([data-motion='reduce']) .ripple {
     animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .scan,
+    .mark i,
+    .ripple {
+      animation: none;
+    }
   }
   :global([data-motion='reduce']) .scan {
     opacity: 0.12;

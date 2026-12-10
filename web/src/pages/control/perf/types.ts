@@ -6,7 +6,13 @@ import type { Proposal } from '$lib/types/ai';
 import type { RpmTable } from '../curve';
 
 /** PerfState + the pending-on-restart GPU switch (Ultimate/MUX). */
-export type PerfStateX = PerfState & { gpu_mode_pending?: GpuMode | null; pending_restart?: boolean };
+export type PerfStateX = PerfState & {
+  gpu_mode_pending?: GpuMode | null;
+  pending_restart?: boolean;
+  /** Eco queued until the apps holding the dGPU close (POST /perf/gpu-mode `when_free`) */
+  gpu_mode_deferred?: GpuMode | null;
+  gpu_mode_deferred_waiting?: string[];
+};
 
 /** GET /perf/curves → also `rpm` (BIOS duty→RPM table per fan). */
 export type RpmTables = Partial<Record<FanId, RpmTable>>;
@@ -28,6 +34,8 @@ export interface DgpuApp {
   label?: string;
   kind?: 'miner' | 'game' | 'app';
   hint?: string;
+  /** app icon (agent icon cache, e.g. /windows/icon?pid=) */
+  icon_url?: string | null;
 }
 
 export type CpuBoost = 'disabled' | 'efficient' | 'aggressive';
@@ -43,6 +51,33 @@ export interface PowerLimit {
   step: number;
   unit: string;
 }
+/** Undervolt / clock-offset knob (GET /perf/limits → `tuning[]`; POST /perf/limits takes `{[id]: value}`). */
+export interface TuneKnob {
+  id: 'cpu_uv' | 'gpu_core' | 'gpu_mem';
+  label: string;
+  hint: string;
+  value: number;
+  default: number;
+  min: number;
+  max: number;
+  step: number;
+  unit: string;
+  /** beyond this magnitude (signed toward the risky end) the change needs a hold */
+  risky: number;
+}
+export type LimitPresetId = 'quiet' | 'stock' | 'max';
+export interface LimitPreset {
+  id: LimitPresetId;
+  label: string;
+  hint: string;
+  limits: Partial<Record<PowerLimit['id'], number>>;
+  tuning: Partial<Record<TuneKnob['id'], number>>;
+}
+/** Stability guard: reverts limits + tuning to stock after a crash, TDR or WHEA error. */
+export interface StabilityGuard {
+  enabled: boolean;
+  last_revert?: { ts: number; reason: string } | null;
+}
 /** GET /perf/limits?mode= */
 export interface PerfLimits {
   mode: string;
@@ -50,6 +85,9 @@ export interface PerfLimits {
   cpu_boost_default: CpuBoost;
   cpu_boost_modes: CpuBoost[];
   limits: PowerLimit[];
+  tuning?: TuneKnob[];
+  presets?: LimitPreset[];
+  guard?: StabilityGuard;
 }
 
 /** What the AI designer hands back to the page on Apply. */

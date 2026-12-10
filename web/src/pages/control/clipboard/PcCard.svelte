@@ -56,6 +56,13 @@
   {/snippet}
 
   <div class="stage">
+    {#if !hidden && !clip && !err}
+      <!-- first paint: synchronous, no fade-in delay -->
+      <div class="slot" aria-busy="true" aria-label="Loading the PC clipboard">
+        <div class="sk"><Skeleton lines={3} delay={0} /></div>
+        <div class="row"><Skeleton h={44} r="var(--r-pill)" delay={0} /></div>
+      </div>
+    {:else}
     {#key key}
       <div class="slot" in:enter out:fade={{ duration: dur() * 0.6 }}>
         {#if hidden}
@@ -70,7 +77,7 @@
             <Button variant="gray" size="sm" icon="eye" onclick={onreveal}>Show Once</Button>
           </div>
         {:else if !clip && !err}
-          <div class="sk"><Skeleton lines={3} /></div>
+          <div class="sk"><Skeleton lines={3} delay={0} /></div>
         {:else if !clip && err}
           <EmptyState compact tone="bad" icon="warning" title="Couldn’t read the clipboard" body={err} action={{ label: 'Try Again', onclick: onrefresh }} />
         {:else if clip?.kind === 'empty'}
@@ -131,6 +138,7 @@
         {/if}
       </div>
     {/key}
+    {/if}
   </div>
 </Card>
 

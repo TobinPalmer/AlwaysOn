@@ -17,10 +17,11 @@
   import { rubber } from '$lib/core/motion';
   import { ago } from '$lib/core/format';
   import type { ShellJob } from '$lib/types/extras';
-  import { STATUS, dirLabel, isDangerous, shellMeta, statusText } from '../term';
+  import { STATUS, dirLabel, isDangerous, joinMeta, shellMeta, statusText } from '../term';
   import { stripAnsi } from './ansi';
   import { FixPlan, type Runner } from './plan.svelte';
   import type { Job } from './model';
+  import DangerNote from './DangerNote.svelte';
 
   interface Props {
     job: Job;
@@ -248,8 +249,7 @@
             <span class="st tone-{tone} num">{running && job.waiting ? 'Needs Input' : statusText(job)}</span>
           </span>
           <span class="l2 num">
-            {shellMeta(job.shell).label} · {ago(job.started_ms, now)} · {job.line_count} line{job.line_count === 1 ? '' : 's'}{#if job.cwd}
-              · <span class="cwd"><Icon name="folder" size={11} /> {dirLabel(job.cwd)}</span>{/if}
+            <span>{joinMeta(shellMeta(job.shell).label, ago(job.started_ms, now), `${job.line_count} line${job.line_count === 1 ? '' : 's'}`)}</span>{#if job.cwd}<span class="sep" aria-hidden="true">{' · '}</span><span class="cwd"><Icon name="folder" size={11} /><span class="sr">in </span>{dirLabel(job.cwd)}</span>{/if}
           </span>
           {#if job.preview}<span class="l3">{job.preview}</span>{/if}
           {#if failed && aiOn}
@@ -295,6 +295,7 @@
           <div class="code mono selectable" class:typing={step.state === 'thinking'}><span class="p">{shellMeta(step.shell).prompt}</span> {step.preview}</div>
         {/if}
         {#if step.state === 'proposed'}
+          {#if danger && step.command}<DangerNote command={step.command} showCommand={false} />{/if}
           <div class="row-acts">
             {#if danger}
               <HoldButton label="Hold to Run" icon="play" tone="bad" onconfirm={runStep} />
@@ -468,11 +469,21 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .sep {
+    white-space: pre;
+  }
   .cwd {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
     vertical-align: -1px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .l3 {
     font-family: var(--font-mono);

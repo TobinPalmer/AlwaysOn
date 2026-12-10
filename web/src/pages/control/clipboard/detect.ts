@@ -36,7 +36,9 @@ const CODE_LANGS: [string, RegExp[]][] = [
   ['Shell', [/^\s*\$\s+\w+/m, /\bsudo\s+\w+/, /\|\s*(grep|awk|sed|xargs)\b/, /\s&&\s/, /^\s*(cd|ls|export|echo)\s/m]],
   ['PowerShell', [/\$\w+\s*=/, /\b(Get|Set|New|Remove)-[A-Z]\w+/, /-ErrorAction\b/]],
   ['SQL', [/\bSELECT\b[\s\S]+\bFROM\b/i, /\bINSERT\s+INTO\b/i, /\bWHERE\b/i, /\bJOIN\b/i]],
-  ['CSS', [/^[.#]?[\w-]+(\s*[.#:]?[\w-]+)*\s*\{/m, /^\s*[\w-]+\s*:\s*[^;]+;\s*$/m]],
+  // selector words must be separated by whitespace or a combinator/punctuation, so the engine can't
+  // split one long word run 2^n ways (the old `([\w-]+)*` form froze the page on ordinary prose)
+  ['CSS', [/^[.#]?[\w-]+(?:(?:\s+|\s*[.#:>+~,]\s*)[\w-]+)*\s*\{/m, /^\s*[\w-]+\s*:[^;\n]+;\s*$/m]],
   ['HTML', [/<\/?(div|span|a|p|section|head|body|script|ul|li)\b[^>]*>/i]],
 ];
 
@@ -132,9 +134,9 @@ export interface SmartAction {
 const A = (id: ActId, label: string, sub: string, icon: IconName, mode: ActMode, mono = false): SmartAction => ({ id, label, sub, icon, mode, mono });
 
 export const GENERIC = (lang: string): SmartAction[] => [
-  A('cleanup', 'Clean Up', 'Fix spelling & punctuation', 'wand', 'ai'),
-  A('translate', 'Translate', `Into ${lang}`, 'translate', 'ai'),
-  A('summarize', 'Summarize', 'The key points', 'sparkle', 'ai'),
+  A('cleanup', 'Clean Up', 'Fixes spelling, spacing & punctuation — keeps your words', 'wand', 'ai'),
+  A('translate', 'Translate', `Rewrites it in ${lang}, line breaks kept`, 'translate', 'ai'),
+  A('summarize', 'Summarize', 'Boils it down to a few key points', 'sparkle', 'ai'),
 ];
 
 /**
@@ -220,6 +222,22 @@ export function prettyJson(v: unknown): string {
 export function minifyJson(v: unknown): string {
   return JSON.stringify(v);
 }
+
+// ------------------------------------------------------------------ sensitive clips
+
+const PASSWORD_HINT = /\b(password|passwd|pwd|passphrase|passcode|clave|contraseña|kennwort|mot de passe|wi-?fi key)\b\s*(?:is|:|=|—|-)?\s*\S{4,}/i;
+const SECRET_TOKEN = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^\w\s])\S{12,64}$/;
+const API_KEY = /^(sk|pk|ghp|gho|xox[abp]|AKIA)[-_A-Za-z0-9]{16,}$/;
+
+/** One-time codes and passwords: hidden in Recent by default and dropped after `SENSITIVE_TTL`. */
+export function sensitive(text: string): 'otp' | 'password' | null {
+  const t = text.trim();
+  if (!t || t.length > 400) return null;
+  if (findOtp(t)) return 'otp';
+  if (PASSWORD_HINT.test(t) || SECRET_TOKEN.test(t) || API_KEY.test(t)) return 'password';
+  return null;
+}
+export const SENSITIVE_TTL = 120_000;
 
 /** "482913" → "482 913" */
 export const spaced = (otp: string) => otp.replace(/^(\d{3})(\d{3})$/, '$1 $2');

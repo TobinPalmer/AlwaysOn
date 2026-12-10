@@ -7,8 +7,9 @@ import * as apps from '$pages/control/mock/apps';
 import * as input from '$pages/control/mock/input';
 import * as clipboard from '$pages/control/mock/clipboard';
 import * as shell from '$pages/control/mock/shell';
+import * as extras from '$pages/control/mock/extras';
 
-const mods: MockExt[] = [perf, power, apps, input, clipboard, shell];
+const mods: MockExt[] = [perf, power, apps, input, clipboard, shell, extras];
 const merge = <K extends keyof MockExt>(k: K) => Object.assign({}, ...mods.map((m) => m[k] ?? {}));
 
 export const routes = mods.flatMap((m) => m.routes ?? []);

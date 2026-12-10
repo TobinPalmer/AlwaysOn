@@ -1,10 +1,8 @@
 <script lang="ts">
   import { onMount, untrack, tick } from 'svelte';
-  import { fly } from 'svelte/transition';
+  import { fly, slide } from 'svelte/transition';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
-  import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
@@ -18,14 +16,16 @@
   import { caps } from '$lib/core/session.svelte';
   import { settings } from '$lib/core/settings.svelte';
   import { ago } from '$lib/core/format';
-  import { dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, saveHidden, saveHistory, saveLang, type ClipEntry, type Row, type Source } from './control/clip';
-  import { GENERIC, IMAGE_ACTIONS, PROMPTS, actionsFor, cleanLink, detect, mapsUrl, minifyJson, prettyJson, type ActId, type SmartAction } from './control/clipboard/detect';
+  import { bytes, dataUrl, firstLine, loadHidden, loadHistory, loadLang, merge, remember, rememberItem, saveHidden, saveHistory, saveLang, thumbnail, type ClipEntry, type Row, type Source } from './control/clip';
+  import { GENERIC, IMAGE_ACTIONS, PROMPTS, SENSITIVE_TTL, actionsFor, cleanLink, detect, mapsUrl, minifyJson, prettyJson, sensitive, type ActId, type SmartAction } from './control/clipboard/detect';
+  import { postWithProgress } from './control/clipboard/upload';
   import PcCard from './control/clipboard/PcCard.svelte';
   import SmartTiles from './control/clipboard/SmartTiles.svelte';
   import ResultCard from './control/clipboard/ResultCard.svelte';
   import RecentList from './control/clipboard/RecentList.svelte';
   import ShortcutSheet from './control/clipboard/ShortcutSheet.svelte';
   import type { ClipboardContent, ClipboardHistory, ClipboardHistoryEntry, ClipboardTopic } from '$lib/types/desktop';
+  import type { FileRoots } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
   let { params }: PageProps = $props();
@@ -35,6 +35,7 @@
   const aiOn = $derived(has('ai'));
   const canPaste = $derived(has('input'));
   const synced = $derived(has('clipboard_history'));
+  const filesOn = $derived(has('files'));
 
   // ------------------------------------------------------------------ PC clipboard (live)
   const live = topic<ClipboardTopic>('clipboard');
@@ -61,8 +62,10 @@
   }
   const meta = $derived(changedMs ? `Updated ${rel(changedMs)}` : fetchedAt ? `Checked ${rel(fetchedAt)}` : undefined);
 
+  let loadBusy = false;
   async function load(quiet = false) {
-    if (!enabled) return;
+    if (!enabled || loadBusy) return;
+    loadBusy = true;
     if (!quiet) refreshing = true;
     try {
       const c = await api.get<ClipboardContent>('/clipboard', { timeoutMs: 8000 });
@@ -74,12 +77,17 @@
     } catch (e) {
       err = e instanceof ApiError ? e.message : 'Couldn’t read the PC clipboard';
     } finally {
+      loadBusy = false;
       refreshing = false;
     }
   }
 
   // The `clipboard` topic only says *that* the clipboard changed; fetch the content on each change.
+  // History is refetched only when the topic's change stamp or entry count moves (compared with the
+  // last *topic* value, never with our merged list, whose length legitimately differs), debounced
+  // and single-flight, so nothing is ever left polling.
   let lastMs: number | null | undefined;
+  let lastCount: number | undefined;
   let selfUntil = 0; // our own sends also publish a change — no haptic for those
   $effect(() => {
     const v = live.value;
@@ -93,24 +101,36 @@
         if (Date.now() > selfUntil) haptic('select');
         if (!v.private) load(true);
       }
-      if (first || changed || v.count !== pcHist.length) loadHist();
+      if (first || changed || v.count !== lastCount) {
+        lastCount = v.count;
+        scheduleHist(first ? 0 : 300);
+      }
     });
   });
 
   onMount(() => {
     load(true);
-    const t = setInterval(() => !document.hidden && (now = Date.now()), 1000);
+    // no live hub (yet)? still fill Recent once
+    const fallback = setTimeout(() => !histLoaded && !histBusy && loadHist(), 1500);
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      now = Date.now();
+      pruneSensitive();
+    }, 1000);
     const vis = () => {
       if (document.hidden) return;
       now = Date.now();
       load(true);
-      loadHist();
+      scheduleHist(0);
     };
     document.addEventListener('visibilitychange', vis);
     return () => {
+      clearTimeout(fallback);
+      clearTimeout(histTimer);
       clearInterval(t);
       document.removeEventListener('visibilitychange', vis);
       ctrl?.abort();
+      for (const c of uploads.values()) c.abort();
     };
   });
 
@@ -153,23 +173,54 @@
   let hiddenKeys = $state<string[]>(loadHidden());
   $effect(() => saveHidden($state.snapshot(hiddenKeys)));
   let pcHist = $state<ClipboardHistoryEntry[]>([]);
-  let pcMax = $state(25);
+  let histLoaded = $state(false);
+  let histBusy = false;
+  let histAgain = false;
+  let histTimer: ReturnType<typeof setTimeout> | undefined;
   let clearTimer: ReturnType<typeof setTimeout> | undefined;
 
+  function scheduleHist(ms = 300) {
+    clearTimeout(histTimer);
+    histTimer = setTimeout(loadHist, ms);
+  }
+
   async function loadHist() {
-    if (!enabled || !synced || clearTimer) return;
+    if (!enabled || !synced || clearTimer) {
+      histLoaded = true;
+      return;
+    }
+    if (histBusy) {
+      histAgain = true;
+      return;
+    }
+    histBusy = true;
     try {
       const h = await api.get<ClipboardHistory>('/clipboard/history', { timeoutMs: 8000 });
       pcHist = h.entries ?? [];
-      pcMax = h.max || 25;
     } catch {
       /* keep what we have; the PC card shows connection problems */
+    } finally {
+      histBusy = false;
+      histLoaded = true;
+      if (histAgain) {
+        histAgain = false;
+        scheduleHist();
+      }
     }
   }
 
+  /** one-time codes and passwords leave Recent two minutes after they were copied (unless pinned) */
+  const expired = (kind: string | undefined, text: string, at: number, pinned?: boolean) => (kind ?? 'text') === 'text' && !pinned && now - at > SENSITIVE_TTL && !!sensitive(text);
+
+  function pruneSensitive() {
+    if (history.some((e) => expired(e.kind, e.text, e.at, e.pinned))) history = history.filter((e) => !expired(e.kind, e.text, e.at, e.pinned));
+  }
+
   const hiddenSet = $derived(new Set(hiddenKeys));
-  const rows = $derived(merge(history, pcHist, hiddenSet));
+  const merged = $derived(merge(history, pcHist, hiddenSet));
+  const rows = $derived(merged.filter((r) => !expired(r.kind, r.text, r.at, r.pinned)));
   const latestId = $derived(live.value?.latest?.id != null ? String(live.value.latest.id) : null);
+  const histLoading = $derived(enabled && synced && !histLoaded);
 
   function togglePin(r: Row) {
     if (r.local) {
@@ -207,7 +258,7 @@
         hiddenKeys = [];
       } catch (e) {
         toast.error(e instanceof ApiError ? e.message : 'Couldn’t clear the PC’s history');
-        loadHist();
+        scheduleHist(0);
       }
     }, 5200);
     toast.undo('Recent cleared', () => {
@@ -220,20 +271,21 @@
   }
 
   async function restore(r: Row) {
-    if (r.kind !== 'text') return;
+    if (r.kind === 'file') return openFile(r);
     if (r.pcId && synced) {
       try {
         selfUntil = Date.now() + 2500;
         await api.post(`/clipboard/history/${encodeURIComponent(r.pcId)}/copy`);
         haptic('success');
-        toast.success('Back on the PC clipboard', { icon: 'laptop' });
+        toast.success(r.kind === 'image' ? 'Image back on the PC clipboard' : 'Back on the PC clipboard', { icon: 'laptop' });
         load(true);
         return;
-      } catch {
-        /* fall back to sending the text */
+      } catch (e) {
+        if (r.kind === 'image') return void toast.error(e instanceof ApiError ? e.message : 'Couldn’t put the image back');
+        /* text: fall back to sending it */
       }
     }
-    sendText(r.text, { source: r.source });
+    if (r.kind === 'text') sendText(r.text, { source: r.source });
   }
 
   function editRow(r: Row) {
@@ -247,14 +299,28 @@
 
   function copyRow(r: Row) {
     if (r.kind === 'text') return copyToPhone(r.text);
-    if (clip?.kind === 'image' && r.pcId === latestId) return copyImageToPhone(clip.image);
+    if (r.kind === 'file') return openFile(r);
+    if (clip?.kind === 'image' && r.pcId && r.pcId === latestId) return copyImageToPhone(clip.image);
+    if (r.thumb) return copyImageToPhone(r.thumb);
     toast.show('Only the image on the PC right now can be copied', { icon: 'image' });
+  }
+
+  async function openFile(r: { path?: string; name?: string }) {
+    if (!r.path) return toast.show('The PC didn’t say where it saved that file', { icon: 'file' });
+    try {
+      await api.post('/files/open', { path: r.path });
+      haptic('success');
+      toast.success(`Opened ${r.name ?? 'the file'} on your PC`, { icon: 'laptop' });
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Couldn’t open it on the PC');
+    }
   }
 
   // ------------------------------------------------------------------ send to PC
   let draft = $state('');
-  let sending = $state<'send' | 'paste' | 'image' | null>(null);
+  let sending = $state<'send' | 'paste' | null>(null);
   let photoInput = $state<HTMLInputElement>();
+  let fileInput = $state<HTMLInputElement>();
   let ta = $state<HTMLTextAreaElement>();
   let sendEl = $state<HTMLDivElement>();
   let fromShare = $state(false);
@@ -289,23 +355,193 @@
     }
   }
 
-  async function sendImage(data: string, quiet = false): Promise<boolean> {
-    sending = 'image';
-    selfUntil = Date.now() + 2500;
+  // ---- photos & files, with progress
+  interface Transfer {
+    id: string;
+    kind: 'image' | 'file';
+    name: string;
+    thumb?: string;
+    sent: number;
+    total: number;
+    state: 'up' | 'done' | 'err';
+    path?: string;
+    err?: string;
+  }
+  let transfers = $state<Transfer[]>([]);
+  const uploads = new Map<string, AbortController>();
+  const tid = () => Math.random().toString(36).slice(2, 10);
+  const patch = (id: string, p: Partial<Transfer>) => {
+    const t = transfers.find((x) => x.id === id);
+    if (t) Object.assign(t, p);
+  };
+  const dropTransfer = (id: string) => (transfers = transfers.filter((t) => t.id !== id));
+  function finishTransfer(id: string) {
+    // finished rows fade out on their own; failed ones wait for the user
+    setTimeout(() => transfers.find((t) => t.id === id && t.state === 'done') && dropTransfer(id), 9000);
+  }
+  function cancelTransfer(id: string) {
+    uploads.get(id)?.abort();
+    uploads.delete(id);
+    dropTransfer(id);
+    toast.show('Cancelled', { icon: 'close' });
+  }
+
+  function imageSize(src: string): Promise<{ width?: number; height?: number }> {
+    return new Promise((res) => {
+      const img = new Image();
+      img.onload = () => res({ width: img.naturalWidth, height: img.naturalHeight });
+      img.onerror = () => res({});
+      img.src = src;
+    });
+  }
+
+  /** puts an image on the PC clipboard; `onprogress` drives a bar for big photos */
+  async function sendImage(data: string, opts: { onprogress?: (f: number, sent: number, total: number) => void; signal?: AbortSignal } = {}): Promise<boolean> {
+    selfUntil = Date.now() + 4000;
     try {
-      await api.post('/clipboard', { image: data }, { timeoutMs: 30000 });
-      haptic('success');
-      if (!quiet) toast.success('Image on your PC’s clipboard', { icon: 'image' });
+      await postWithProgress('/clipboard', { image: data }, opts);
       load(true);
       return true;
     } catch (e) {
+      if ((e as Error).name === 'AbortError') return false;
       haptic('error');
       toast.error(e instanceof ApiError ? e.message : 'Couldn’t send the image');
       return false;
-    } finally {
-      sending = null;
     }
   }
+
+  async function sendPhotoFile(file: File) {
+    if (file.size > 12 * 1024 * 1024) return toast.error('That image is too large for the clipboard (12 MB max) — send it as a file instead');
+    const data = await dataUrl(file);
+    const [thumb, dims] = await Promise.all([thumbnail(data), imageSize(data)]);
+    const id = tid();
+    const c = new AbortController();
+    uploads.set(id, c);
+    transfers = [...transfers, { id, kind: 'image', name: file.name || 'Photo', thumb: thumb || undefined, sent: 0, total: file.size, state: 'up' }];
+    const ok = await sendImage(data, { signal: c.signal, onprogress: (_f, sent, total) => patch(id, { sent, total }) });
+    uploads.delete(id);
+    if (!ok) return c.signal.aborted ? undefined : patch(id, { state: 'err', err: 'Didn’t go through' });
+    patch(id, { state: 'done' });
+    haptic('success');
+    history = rememberItem(history, { kind: 'image', source: 'phone', thumb: thumb || undefined, ...dims });
+    finishTransfer(id);
+  }
+
+  async function sendPhoto(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (file) sendPhotoFile(file);
+  }
+
+  let dlDir: string | null | undefined;
+  async function downloadsDir(): Promise<string | undefined> {
+    if (dlDir === undefined) {
+      try {
+        const r = await api.get<FileRoots>('/files/roots', { timeoutMs: 6000 });
+        dlDir = r.quick.find((q) => q.id === 'downloads')?.path ?? null;
+      } catch {
+        dlDir = null;
+      }
+    }
+    return dlDir ?? undefined;
+  }
+
+  /** files go to the PC's Downloads folder (POST /files/upload) */
+  async function uploadFile(file: File, onprogress?: (f: number) => void): Promise<{ path?: string } | null> {
+    const id = tid();
+    const c = new AbortController();
+    uploads.set(id, c);
+    transfers = [...transfers, { id, kind: 'file', name: file.name, sent: 0, total: file.size, state: 'up' }];
+    try {
+      const dir = await downloadsDir();
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const r = await postWithProgress<{ uploaded: { name: string | null; path: string; size: number }[] }>('/files/upload', fd, {
+        query: dir ? { dir } : undefined,
+        signal: c.signal,
+        onprogress: (f) => {
+          // report the file's own size, not the multipart envelope's
+          patch(id, { sent: Math.round(f * file.size), total: file.size });
+          onprogress?.(f);
+        },
+      });
+      const path = r.uploaded?.[0]?.path;
+      patch(id, { state: 'done', path, sent: file.size });
+      history = rememberItem(history, { kind: 'file', source: 'phone', name: file.name, size: file.size, path });
+      finishTransfer(id);
+      return { path };
+    } catch (e) {
+      if (c.signal.aborted) return null;
+      patch(id, { state: 'err', err: e instanceof ApiError ? e.message : 'Didn’t go through' });
+      haptic('error');
+      return null;
+    } finally {
+      uploads.delete(id);
+    }
+  }
+
+  async function sendFiles(list: File[]) {
+    if (!list.length) return;
+    if (!filesOn) return toast.error('This PC’s agent can’t receive files');
+    let ok = 0;
+    for (const f of list) if (await uploadFile(f)) ok++;
+    if (ok) {
+      haptic('success');
+      toast.success(ok === 1 ? 'Saved to Downloads on your PC' : `${ok} files saved to Downloads`, { icon: 'download' });
+    }
+  }
+
+  function pickFiles(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const list = [...(input.files ?? [])];
+    input.value = '';
+    sendFiles(list);
+  }
+
+  // drag & drop onto the Send card (iPad, desktop browsers)
+  let dragging = $state(false);
+  $effect(() => {
+    const el = sendEl;
+    if (!el) return;
+    let depth = 0;
+    const isFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+    const enter = (e: DragEvent) => {
+      if (!isFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      dragging = true;
+    };
+    const over = (e: DragEvent) => {
+      if (!isFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const leave = () => {
+      depth = Math.max(0, depth - 1);
+      if (!depth) dragging = false;
+    };
+    const drop = (e: DragEvent) => {
+      if (!isFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      dragging = false;
+      const files = [...(e.dataTransfer?.files ?? [])];
+      // a single image goes to the clipboard; anything else is saved as a file
+      if (files.length === 1 && files[0].type.startsWith('image/') && files[0].size <= 12 * 1024 * 1024) sendPhotoFile(files[0]);
+      else sendFiles(files);
+    };
+    el.addEventListener('dragenter', enter);
+    el.addEventListener('dragover', over);
+    el.addEventListener('dragleave', leave);
+    el.addEventListener('drop', drop);
+    return () => {
+      el.removeEventListener('dragenter', enter);
+      el.removeEventListener('dragover', over);
+      el.removeEventListener('dragleave', leave);
+      el.removeEventListener('drop', drop);
+    };
+  });
 
   async function pasteFromPhone() {
     try {
@@ -318,15 +554,6 @@
       toast.show('Touch and hold in the box, then tap Paste', { icon: 'clipboard' });
       ta?.focus();
     }
-  }
-
-  async function sendPhoto(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = '';
-    if (!file) return;
-    if (file.size > 12 * 1024 * 1024) return toast.error('That image is too large (12 MB max)');
-    sendImage(await dataUrl(file));
   }
 
   function grow() {
@@ -501,28 +728,48 @@
     await sendText(text, { paste, source: 'ai' });
   }
 
-  // ------------------------------------------------------------------ Share Sheet / Shortcuts: ?text= &send=1 &paste=1 &image=
+  // ------------------------------------------------------------------ Share Sheet / Shortcuts
+  // ?text= [&send=1 | &paste=1]   ·   ?image=<data URL>&send=1   ·   ?file=<data URL>&name=<file name>
   interface Banner {
-    mode: 'send' | 'paste' | 'image';
+    mode: 'send' | 'paste' | 'image' | 'file';
     text: string;
     prev: ClipboardContent | null;
+    /** 0…1 while the item is still on its way */
+    progress?: number;
+    name?: string;
+    path?: string;
   }
   let banner = $state<Banner | null>(null);
   let shortcutOpen = $state(false);
   const SIG_KEY = 'ao.clipboard.share';
 
   $effect(() => {
-    const p = { text: params.text, send: params.send, paste: params.paste, image: params.image };
-    if (!p.text && !p.image) return;
+    const p = { text: params.text, send: params.send, paste: params.paste, image: params.image, file: params.file, name: params.name };
+    if (!p.text && !p.image && !p.file) return;
     untrack(() => handleShare(p));
   });
 
-  async function handleShare(p: { text?: string; send?: string; paste?: string; image?: string }) {
+  function fileFromDataUrl(data: string, name: string): File | null {
+    const m = /^data:([\w.+/-]*)(;[^,]*)?,(.*)$/s.exec(data);
+    if (!m) return null;
+    try {
+      const b64 = /;base64/.test(m[2] ?? '');
+      const raw = b64 ? atob(m[3]) : decodeURIComponent(m[3]);
+      const buf = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) buf[i] = raw.charCodeAt(i) & 0xff;
+      return new File([buf], name, { type: m[1] || 'application/octet-stream' });
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleShare(p: { text?: string; send?: string; paste?: string; image?: string; file?: string; name?: string }) {
     const text = p.text ?? '';
     const image = p.image && /^data:image\/[\w.+-]+;base64,/.test(p.image) ? p.image : '';
-    const go = p.send === '1' || p.paste === '1';
+    const file = p.file ? fileFromDataUrl(p.file, p.name?.trim() || 'Shared file') : null;
+    const go = p.send === '1' || p.paste === '1' || !!file;
     // a reload of the same share link must not send it twice
-    const sig = `${go}|${p.paste}|${text.length}:${text.slice(0, 64)}|${image.length}`;
+    const sig = `${go}|${p.paste}|${text.length}:${text.slice(0, 64)}|${image.length}|${p.file?.length ?? 0}:${p.name ?? ''}`;
     let dup = false;
     try {
       const last = JSON.parse(sessionStorage.getItem(SIG_KEY) ?? 'null') as { sig: string; at: number } | null;
@@ -544,9 +791,30 @@
       }
       return;
     }
+    if (p.file && !file) return toast.error('That shared file couldn’t be read');
+    if (file) {
+      if (!filesOn) return toast.error('This PC’s agent can’t receive files');
+      banner = { mode: 'file', text: '', prev: null, progress: 0, name: file.name };
+      const r = await uploadFile(file, (f) => banner?.mode === 'file' && (banner.progress = f));
+      if (!r) banner = null;
+      else if (banner) {
+        banner.progress = undefined;
+        banner.path = r.path;
+        haptic('success');
+      }
+      return;
+    }
     const prev = clip ?? (await api.get<ClipboardContent>('/clipboard').catch(() => null));
     if (image) {
-      if (await sendImage(image, true)) banner = { mode: 'image', text: '', prev };
+      banner = { mode: 'image', text: '', prev, progress: 0 };
+      const ok = await sendImage(image, { onprogress: (f) => banner?.mode === 'image' && (banner.progress = f) });
+      if (!ok) banner = null;
+      else if (banner) {
+        banner.progress = undefined;
+        haptic('success');
+        const [thumb, dims] = await Promise.all([thumbnail(image), imageSize(image)]);
+        history = rememberItem(history, { kind: 'image', source: 'phone', thumb: thumb || undefined, ...dims });
+      }
     } else if (text && (await sendText(text, { paste: p.paste === '1', source: 'phone', quiet: true }))) {
       banner = { mode: p.paste === '1' ? 'paste' : 'send', text, prev };
     }
@@ -556,11 +824,24 @@
     const b = banner;
     banner = null;
     if (b?.prev?.kind === 'text') await sendText(b.prev.text, { quiet: true });
-    else if (b?.prev?.kind === 'image') await sendImage(b.prev.image, true);
+    else if (b?.prev?.kind === 'image') await sendImage(b.prev.image);
     toast.show('Put back what was on the PC', { icon: 'arrow-up-circle' });
   }
 
-  const bannerTitle = $derived(banner?.mode === 'paste' ? 'Pasted on your PC' : banner?.mode === 'image' ? 'Image sent to your PC' : 'Sent to your PC clipboard');
+  const bannerTitle = $derived.by(() => {
+    if (!banner) return '';
+    const busy = banner.progress !== undefined;
+    if (banner.mode === 'file') return busy ? 'Sending to your PC…' : 'Saved to Downloads on your PC';
+    if (banner.mode === 'image') return busy ? 'Sending image…' : 'Image on your PC’s clipboard';
+    return banner.mode === 'paste' ? 'Pasted on your PC' : 'Sent to your PC clipboard';
+  });
+  const bannerSub = $derived.by(() => {
+    if (!banner) return '';
+    if (banner.progress !== undefined) return `${banner.name ?? 'From the Share Sheet'} · ${Math.round(banner.progress * 100)}%`;
+    if (banner.mode === 'file') return banner.name ?? 'From the Share Sheet';
+    if (banner.mode === 'image') return 'From the Share Sheet';
+    return `“${firstLine(banner.text, 60)}”`;
+  });
 </script>
 
 <Page
@@ -570,7 +851,7 @@
   }}
 >
   {#snippet actions()}
-    <Button variant="plain" icon="shortcut" round label="Share Sheet shortcut" onclick={() => (shortcutOpen = true)} />
+    <Button variant="plain" icon="shortcut" round label="Share Sheet Shortcut" onclick={() => (shortcutOpen = true)} />
   {/snippet}
 
   {#if !enabled}
@@ -578,16 +859,31 @@
   {:else}
     <div class="stack">
       {#if banner}
-        <div class="banner" role="status" transition:fly={{ y: -8, duration: settings.reducedMotion ? 0 : 240 }}>
-          <span class="b-ic"><Icon name="check-circle" size={22} /></span>
+        <div class="banner" class:busy={banner.progress !== undefined} role="status" transition:fly={{ y: -8, duration: settings.reducedMotion ? 0 : 240 }}>
+          <span class="b-ic">
+            {#if banner.progress !== undefined}
+              <Icon name="upload" size={22} />
+            {:else}
+              <Icon name="check-circle" size={22} />
+            {/if}
+          </span>
           <span class="b-t">
             <strong>{bannerTitle}</strong>
-            <span>{banner.mode === 'image' ? 'From the Share Sheet' : `“${firstLine(banner.text, 60)}”`}</span>
+            <span class="metric">{bannerSub}</span>
+            {#if banner.progress !== undefined}
+              <span class="bar" role="progressbar" aria-label="Sending" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(banner.progress * 100)}>
+                <span style="transform: scaleX({banner.progress})"></span>
+              </span>
+            {/if}
           </span>
-          {#if banner.prev && banner.prev.kind !== 'empty'}
-            <Button variant="tinted" size="sm" onclick={undoShare}>Undo</Button>
+          {#if banner.progress === undefined}
+            {#if banner.mode === 'file' && banner.path}
+              <Button variant="tinted" size="sm" onclick={() => openFile({ path: banner?.path, name: banner?.name })}>Open</Button>
+            {:else if banner.prev && banner.prev.kind !== 'empty'}
+              <Button variant="tinted" size="sm" onclick={undoShare}>Undo</Button>
+            {/if}
+            <Button variant="plain" size="sm" icon="close" round label="Dismiss" onclick={() => (banner = null)} />
           {/if}
-          <Button variant="plain" size="sm" icon="close" round label="Dismiss" onclick={() => (banner = null)} />
         </div>
       {/if}
 
@@ -604,7 +900,7 @@
             format={res.format}
             origin={res.origin}
             {lang}
-            sending={sending === 'send' || sending === 'paste' ? sending : null}
+            {sending}
             {canPaste}
             {chain}
             onlang={pickLang}
@@ -617,8 +913,8 @@
         </div>
       {/if}
 
-      <!-- send -->
-      <div bind:this={sendEl}>
+      <!-- send: text, photos (to the clipboard) and files (to Downloads); drop files anywhere on the card -->
+      <div bind:this={sendEl} class="send" class:dragging>
         <Card title="Send to PC" icon="phone" tint="good" meta={fromShare && draft ? 'From Share Sheet' : undefined}>
           <textarea
             bind:this={ta}
@@ -630,49 +926,101 @@
           ></textarea>
           <div class="send-row">
             <Button variant="gray" size="sm" icon="clipboard" onclick={pasteFromPhone}>Paste</Button>
-            <Button variant="gray" size="sm" icon="image" loading={sending === 'image'} disabled={!!sending && sending !== 'image'} onclick={() => photoInput?.click()}>Photo</Button>
+            <Button variant="gray" size="sm" icon="image" onclick={() => photoInput?.click()}>Photo</Button>
+            {#if filesOn}
+              <Button variant="gray" size="sm" icon="upload" onclick={() => fileInput?.click()}>File</Button>
+            {/if}
             <span class="spacer"></span>
             {#if draft}
               <span class="count metric">{draft.length.toLocaleString()}</span>
               <Button variant="plain" size="sm" icon="close" round label="Clear text" onclick={() => ((draft = ''), (fromShare = false), tick().then(grow))} />
             {/if}
           </div>
-          <!-- both buttons share the same disabled look; once there's text, Send & Paste is the filled primary -->
+          <!-- Send & Paste is the primary (filled); Copy to PC is the quieter secondary -->
           <div class="row two">
-            <Button variant={draft.trim() && canPaste ? 'gray' : 'filled'} icon="clipboard" full disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
+            <Button variant={canPaste ? 'gray' : 'filled'} icon="clipboard" full disabled={!draft.trim() || !!sending} loading={sending === 'send'} onclick={() => sendText(draft, { clearDraft: true })}>Copy to PC</Button>
             {#if canPaste}
               <Button variant="filled" icon="keyboard" full disabled={!draft.trim() || !!sending} loading={sending === 'paste'} onclick={() => sendText(draft, { paste: true, clearDraft: true })}>Send &amp; Paste</Button>
             {/if}
           </div>
+
+          {#if transfers.length}
+            <ul class="xfers" aria-label="Transfers">
+              {#each transfers as t (t.id)}
+                {@const pct = t.total ? Math.min(1, t.sent / t.total) : 0}
+                <li class="xf" class:err={t.state === 'err'} transition:slide={{ duration: settings.reducedMotion ? 0 : 200 }}>
+                  <span class="xf-lead">
+                    {#if t.thumb}
+                      <img src={t.thumb} alt="" />
+                    {:else}
+                      <Icon name={t.kind === 'image' ? 'image' : 'file'} size={18} />
+                    {/if}
+                  </span>
+                  <span class="xf-b">
+                    <span class="xf-n">{t.name}</span>
+                    <span class="xf-s metric">
+                      {#if t.state === 'up'}
+                        {bytes(t.sent)} of {bytes(t.total)}
+                      {:else if t.state === 'err'}
+                        {t.err}
+                      {:else if t.kind === 'image'}
+                        <Icon name="check-circle" size={12} /> On your PC’s clipboard
+                      {:else}
+                        <Icon name="check-circle" size={12} /> Saved to Downloads · {bytes(t.total)}
+                      {/if}
+                    </span>
+                    {#if t.state === 'up'}
+                      <span class="bar" role="progressbar" aria-label="Sending {t.name}" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct * 100)}>
+                        <span style="transform: scaleX({pct})"></span>
+                      </span>
+                    {/if}
+                  </span>
+                  {#if t.state === 'up'}
+                    <Button variant="plain" size="sm" icon="close" round label="Cancel sending {t.name}" onclick={() => cancelTransfer(t.id)} />
+                  {:else}
+                    {#if t.state === 'done' && t.kind === 'file' && t.path}
+                      <Button variant="tinted" size="sm" onclick={() => openFile(t)}>Open</Button>
+                    {/if}
+                    <Button variant="plain" size="sm" icon="close" round label="Dismiss" onclick={() => dropTransfer(t.id)} />
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
           <input bind:this={photoInput} type="file" accept="image/*" hidden onchange={sendPhoto} />
+          <input bind:this={fileInput} type="file" multiple hidden onchange={pickFiles} />
         </Card>
+        {#if dragging}
+          <div class="drop" aria-hidden="true">
+            <Icon name="download" size={28} />
+            <span>Drop to send to your PC</span>
+          </div>
+        {/if}
       </div>
 
       <!-- recent -->
-      {#if rows.length}
+      {#if rows.length || histLoading}
         <RecentList
           {rows}
           {pcText}
           {latestId}
+          currentImage={clip?.kind === 'image' ? clip.image : undefined}
           {now}
           {canPaste}
-          {synced}
-          max={pcMax}
+          loading={histLoading}
           oncopy={copyRow}
           onrestore={restore}
           onpaste={(r) => sendText(r.text, { paste: true, source: r.source })}
           onedit={editRow}
           onpin={togglePin}
           ondelete={removeRow}
+          onopen={openFile}
           onclear={clearAll}
         />
       {:else if clip}
         <p class="empty-h">Things you copy on either device show up here.</p>
       {/if}
-
-      <ListGroup footer="Send text, links or photos from any app’s Share button straight to your PC.">
-        <ListRow title="Share Sheet Shortcut" subtitle="Add “Send to PC” to Shortcuts" icon="shortcut" iconTint="cool" chevron onclick={() => (shortcutOpen = true)} />
-      </ListGroup>
     </div>
   {/if}
 </Page>
@@ -701,10 +1049,17 @@
     background: color-mix(in oklch, var(--good) 13%, var(--surface));
     box-shadow: var(--shadow-card);
   }
+  .banner.busy {
+    background: color-mix(in oklch, var(--accent) 10%, var(--surface));
+    padding-right: 14px;
+  }
   .b-ic {
     flex: none;
     display: inline-grid;
     color: var(--good);
+  }
+  .banner.busy .b-ic {
+    color: var(--accent);
   }
   .b-t {
     flex: 1;
@@ -718,12 +1073,29 @@
     font-weight: var(--w-semibold);
     color: var(--label);
   }
-  .b-t span {
+  .b-t > span:not(.bar) {
     font-size: var(--fs-footnote);
     color: var(--label-2);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* thin determinate progress bar (scaleX, so it animates on the compositor) */
+  .bar {
+    display: block;
+    height: 4px;
+    margin-top: 6px;
+    border-radius: 2px;
+    background: var(--fill-2);
+    overflow: hidden;
+  }
+  .bar > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 120ms linear;
   }
 
   textarea {
@@ -748,6 +1120,26 @@
   textarea::placeholder {
     color: var(--label-3);
   }
+  .send {
+    position: relative;
+  }
+  .drop {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    border-radius: var(--r-card);
+    border: 2px dashed var(--accent);
+    background: color-mix(in oklch, var(--accent) 14%, color-mix(in oklch, var(--surface) 88%, transparent));
+    backdrop-filter: blur(6px);
+    color: var(--accent);
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    pointer-events: none;
+  }
   .send-row {
     display: flex;
     align-items: center;
@@ -768,6 +1160,65 @@
   }
   .row.two > :global(*) {
     flex: 1;
+  }
+
+  .xfers {
+    list-style: none;
+    margin: var(--sp-3) 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .xf {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: 6px 0;
+    border-top: 0.5px solid var(--separator);
+  }
+  .xf-lead {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--fill-2);
+    color: var(--label-2);
+  }
+  .xf-lead img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .xf-b {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .xf-n {
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .xf-s {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .xf:not(.err) .xf-s :global(svg) {
+    color: var(--good);
+  }
+  .xf.err .xf-s {
+    color: var(--bad);
   }
   .empty-h {
     margin: 0 var(--sp-4);

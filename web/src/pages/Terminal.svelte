@@ -10,6 +10,7 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
+  import Spinner from '$lib/ui/Spinner.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api, ApiError } from '$lib/core/api';
@@ -21,16 +22,20 @@
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { hrefFor, nav } from '$lib/router/router.svelte';
+  import { ago } from '$lib/core/format';
   import {
-    SHELLS,
     STATUS,
+    dangerInfo,
     dirLabel,
+    duration,
     isDangerous,
+    isLinuxShell,
     isProcessRelated,
     isReadOnly,
     loadHistory,
     loadSaved,
+    paramsOf,
     parseAiCommand,
     pushDir,
     pushHistory,
@@ -38,19 +43,26 @@
     shellMeta,
     statusText,
     storeSaved,
-    duration,
     type Saved,
   } from './control/term';
   import { freshState, stripAnsi } from './control/terminal/ansi';
   import { toRow, toRows, type Job, type Row } from './control/terminal/model';
   import { FixPlan } from './control/terminal/plan.svelte';
+  import { Sessions, type Session } from './control/terminal/sessions.svelte';
+  import { JobWatcher } from './control/terminal/notify';
   import Output from './control/terminal/Output.svelte';
   import HistoryRow from './control/terminal/HistoryRow.svelte';
   import CwdSheet from './control/terminal/CwdSheet.svelte';
   import PlanCard from './control/terminal/PlanCard.svelte';
+  import SessionTabs from './control/terminal/SessionTabs.svelte';
+  import DangerNote from './control/terminal/DangerNote.svelte';
+  import Parts from './control/terminal/Parts.svelte';
+  import Tip from './control/terminal/Tip.svelte';
+  import ParamSheet from './control/terminal/ParamSheet.svelte';
+  import SavedSheet from './control/terminal/SavedSheet.svelte';
+  import RunPill from './control/terminal/RunPill.svelte';
   import type { ShellJob, ShellKind, ShellOutput, ShellTopic } from '$lib/types/extras';
   import type { PageProps } from '$lib/router/routes';
-  import { ago } from '$lib/core/format';
 
   let { params }: PageProps = $props();
 
@@ -60,16 +72,126 @@
   const filesOn = $derived(has('files'));
   const reduce = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
   const into = (el: HTMLElement | undefined) => el?.scrollIntoView({ behavior: reduce() ? 'auto' : 'smooth', block: 'start' });
+  const uid = () => Math.random().toString(36).slice(2, 9);
 
-  // ------------------------------------------------------------------ jobs (live topic + fetch fallback)
-  const live = topic<ShellTopic>('shell');
+  // ================================================================== state (all declared before any effect)
+  // jobs: live topic + fetch fallback
+  const live = topic<ShellTopic & { sessions?: Session[] }>('shell');
   let fetched = $state<ShellJob[] | null>(null);
   let listErr = $state<string | null>(null);
   let hidden = $state<string[]>([]);
+  let now = $state(Date.now());
+  let visible = $state(document.visibilityState === 'visible');
+
+  // sessions (tabs): each has its shell and working folder
+  const sessions = new Sessions();
+
+  // composer
+  let mode = $state<'command' | 'describe'>('command');
+  let command = $state('');
+  let saved = $state<Saved[]>(loadSaved());
+  let ta = $state<HTMLTextAreaElement>();
+  let composerEl = $state<HTMLElement>();
+  let cwdOpen = $state(false);
+  let histIdx = $state(-1);
+  let draft = '';
+  let starting = $state(false);
+
+  // saved command sheets
+  let paramOpen = $state(false);
+  let paramFor = $state<{ shell: ShellKind; command: string; title?: string; cwd: string | null }>({ shell: 'powershell', command: '', cwd: null });
+  let savedOpen = $state(false);
+  let savedItem = $state<Saved | null>(null);
+
+  // upload to cwd
+  let fileEl = $state<HTMLInputElement>();
+  let uploading = $state(false);
+
+  // confirm sheet
+  let confirmOpen = $state(false);
+  let pending = $state<{ shell: ShellKind; command: string; cwd: string | null; source?: string } | null>(null);
+
+  // active job output
+  let active = $state<Job | null>(null);
+  let rows = $state.raw<Row[]>([]);
+  let sgr = freshState();
+  let buf: Row[] = [];
+  let raf = 0;
+  let loadingFor = $state<string | null>(null);
+  let outCardEl = $state<HTMLElement>();
+  let outVisible = $state(false);
+  let cancelling = $state(false);
+  /** a ?job= that the PC no longer has */
+  let missing = $state<{ id: string; shell: ShellKind; command: string | null; cwd: string | null } | null>(null);
+  let missingEl = $state<HTMLElement>();
+
+  // AI: describe → command (inline in the composer)
+  let aiQ = $state('');
+  let aiAsked = $state('');
+  let aiErr = $state<string | null>(null);
+  const aiTw = new Typewriter();
+  let aiCtl: AbortController | null = null;
+
+  // AI: log doctor
+  let docFor = $state<string | null>(null);
+  let docErr = $state<string | null>(null);
+  const docTw = new Typewriter();
+  let docCtl: AbortController | null = null;
+
+  // AI: Fix It plan
+  let plan = $state<FixPlan | null>(null);
+  let planEl = $state<HTMLElement>();
+
+  // recent list
+  let openRow = $state<string | null>(null);
+  let allTabs = $state(false);
+
+  // ================================================================== derived
   const jobs = $derived((live.value?.jobs ?? fetched) as Job[] | null);
   const shown = $derived(jobs?.filter((j) => !hidden.includes(j.id)) ?? null);
-  let now = $state(Date.now());
+  const sess = $derived(sessions.active);
+  const shell = $derived<ShellKind>(sess?.shell ?? 'powershell');
+  const cwd = $derived(sess?.cwd ?? null);
+  const meta = $derived(shellMeta(shell));
+  const trimmed = $derived(command.trim());
+  const isSaved = $derived(saved.some((s) => s.command === trimmed && s.shell === shell));
+  const dInfo = $derived(trimmed ? dangerInfo(trimmed) : null);
+  const danger = $derived(!!dInfo);
+  const readOnly = $derived(!!trimmed && isReadOnly(trimmed));
+  const history = $derived(enabled ? (void jobs, loadHistory(shell)) : []);
+  const pDanger = $derived(!!pending && isDangerous(pending.command));
+  const elapsed = $derived(active ? (active.ended_ms ?? now) - active.started_ms : 0);
+  const isRunning = $derived(active?.status === 'running');
+  const anyRunning = $derived(isRunning || !!jobs?.some((j) => j.status === 'running' && !j.waiting));
+  const aiParsed = $derived(aiTw.done ? parseAiCommand(aiTw.target) : null);
+  const aiBusy = $derived(!!aiAsked && !aiErr && !aiTw.done);
+  const aiPreview = $derived.by(() => {
+    const m = aiTw.shown.match(/```[a-z0-9]*\s*\n?([\s\S]*?)(```|$)/i);
+    return m ? m[1].trim() : '';
+  });
+  const docBusy = $derived(!!docFor && !docErr && !docTw.done);
+  const inTab = $derived(shown?.filter((j) => sessions.of(j) === sess?.id) ?? null);
+  const listed = $derived(allTabs ? shown : inTab);
+  const elsewhere = $derived((shown?.length ?? 0) - (inTab?.length ?? 0));
+  const runningBy = $derived.by(() => {
+    const m: Record<string, number> = {};
+    for (const j of jobs ?? []) {
+      if (j.status !== 'running') continue;
+      const k = sessions.of(j);
+      if (k) m[k] = (m[k] ?? 0) + 1;
+    }
+    return m;
+  });
+  /** runs in progress for the floating pill (the one on screen in the output card doesn't count) */
+  const pill = $derived.by(() => {
+    const list = (jobs ?? []).filter((j) => j.status === 'running').map((j) => (active?.id === j.id ? { ...j, ...active } : j));
+    if (active?.status === 'running' && !list.some((j) => j.id === active!.id)) list.unshift(active);
+    const off = list.filter((j) => !(active?.id === j.id && outVisible));
+    return off.length ? { job: off[0], more: off.length - 1 } : null;
+  });
+  const suggestions = ['What’s using all my RAM?', 'Free space on each drive', 'Which app is using port 8080?'];
 
+  // ================================================================== jobs
   async function loadJobs() {
     try {
       const r = await api.get<{ jobs: ShellJob[] }>('/shell/jobs', { timeoutMs: 8000 });
@@ -80,52 +202,48 @@
     }
   }
 
-  // ------------------------------------------------------------------ composer
-  let shell = $state<ShellKind>((localStorage.getItem('ao.terminal.shell') as ShellKind) || 'powershell');
-  let command = $state('');
-  let saved = $state<Saved[]>(loadSaved());
-  let ta = $state<HTMLTextAreaElement>();
-  let composerEl = $state<HTMLElement>();
-  const cwdKey = (s: ShellKind) => `ao.terminal.cwd.${s}`;
-  let cwd = $state<string | null>(null);
-  let cwdOpen = $state(false);
-  $effect(() => {
-    localStorage.setItem('ao.terminal.shell', shell);
-    cwd = localStorage.getItem(cwdKey(shell)) || null;
-    histIdx = -1;
-  });
-  $effect(() => storeSaved($state.snapshot(saved)));
-
-  const shellOpts = SHELLS.map((s) => ({ value: s.value, label: s.label }));
-  const meta = $derived(shellMeta(shell));
-  const trimmed = $derived(command.trim());
-  const isSaved = $derived(saved.some((s) => s.command === trimmed && s.shell === shell));
-  const danger = $derived(!!trimmed && isDangerous(trimmed));
-  const readOnly = $derived(!!trimmed && isReadOnly(trimmed));
-
-  function setCwd(d: string | null) {
-    cwd = d;
-    if (d) {
-      localStorage.setItem(cwdKey(shell), d);
-      pushDir(shell, d);
-    } else localStorage.removeItem(cwdKey(shell));
+  /** this phone remembers what each run was, so a link to a run the PC forgot can still offer Run Again */
+  const JKEY = 'ao.terminal.jobcmd';
+  type Known = { shell: ShellKind; command: string; cwd: string | null };
+  function knownJobs(): Record<string, Known> {
+    try {
+      return JSON.parse(localStorage.getItem(JKEY) ?? '{}') ?? {};
+    } catch {
+      return {};
+    }
+  }
+  function rememberJob(id: string, k: Known) {
+    const m = { ...knownJobs(), [id]: k };
+    const keys = Object.keys(m);
+    for (const x of keys.slice(0, Math.max(0, keys.length - 150))) delete m[x];
+    localStorage.setItem(JKEY, JSON.stringify(m));
   }
 
+  // ================================================================== composer
+  function setCwd(d: string | null) {
+    if (!sess) return;
+    if (d) pushDir(shell, d);
+    sessions.setCwd(sess.id, d).catch((e) => toast.error(e instanceof ApiError ? e.message : 'Couldn’t change the folder'));
+  }
   function grow() {
     if (!ta) return;
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
   }
+  /** put a command in the field (switching to a tab with its shell when needed) */
   function setCommand(c: string, s?: ShellKind | null) {
-    if (s && s !== shell) shell = s;
+    if (s && s !== shell) void sessions.target(s);
+    mode = 'command';
     command = c;
     tick().then(grow);
   }
+  function editIn(c: string, s?: ShellKind | null, dir?: string | null) {
+    setCommand(c, s);
+    if (dir) tick().then(() => setCwd(dir));
+    haptic('select');
+    tick().then(() => (into(composerEl), ta?.focus()));
+  }
 
-  // per-shell history recall (↑/↓ chips, arrow keys, vertical swipe on the field)
-  let histIdx = $state(-1);
-  let draft = '';
-  const history = $derived(enabled ? (void jobs, loadHistory(shell)) : []);
   function recall(dir: 1 | -1) {
     const list = loadHistory(shell);
     if (!list.length) {
@@ -148,15 +266,16 @@
     if (!ta) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
+      if (mode === 'describe') return void suggest();
       if (!trimmed) return;
       if (danger) {
         haptic('warning');
-        toast.warning('This one changes things — hold Run to confirm');
+        toast.warning('This one changes things. Hold Run to confirm.');
       } else runComposer();
-    } else if (e.key === 'ArrowUp' && !ta.value.slice(0, ta.selectionStart).includes('\n')) {
+    } else if (mode === 'command' && e.key === 'ArrowUp' && !ta.value.slice(0, ta.selectionStart).includes('\n')) {
       e.preventDefault();
       recall(1);
-    } else if (e.key === 'ArrowDown' && histIdx >= 0 && !ta.value.slice(ta.selectionEnd).includes('\n')) {
+    } else if (mode === 'command' && e.key === 'ArrowDown' && histIdx >= 0 && !ta.value.slice(ta.selectionEnd).includes('\n')) {
       e.preventDefault();
       recall(-1);
     }
@@ -170,11 +289,22 @@
     swT = performance.now();
   }
   function edUp(e: PointerEvent) {
+    if (mode !== 'command') return;
     const dy = e.clientY - swY;
     const dx = e.clientX - swX;
     if (performance.now() - swT < 500 && Math.abs(dy) > 24 && Math.abs(dy) > Math.abs(dx) * 1.5) recall(dy < 0 ? 1 : -1);
   }
 
+  function clearField() {
+    histIdx = -1;
+    if (mode === 'describe') {
+      aiQ = '';
+      discardAi();
+    } else command = '';
+    tick().then(() => (grow(), ta?.focus()));
+  }
+
+  // ------------------------------------------------------------------ saved commands
   function toggleSave() {
     if (!trimmed) return;
     haptic('select');
@@ -183,44 +313,103 @@
       saved = saved.filter((s) => !(s.command === trimmed && s.shell === shell));
       toast.undo('Removed from saved', () => (saved = before));
     } else {
-      saved = [{ id: Math.random().toString(36).slice(2, 9), shell, command: trimmed }, ...saved].slice(0, 24);
-      toast.success('Saved command', { icon: 'star' });
+      const s: Saved = { id: uid(), shell, command: trimmed, cwd: cwd ?? undefined };
+      saved = [s, ...saved].slice(0, 24);
+      toast.success(paramsOf(trimmed).length ? 'Saved. It asks for the values each run.' : 'Saved command', { icon: 'star', action: { label: 'Edit', run: () => openSaved(s) } });
     }
   }
+  function useSaved(s: Saved) {
+    if (paramsOf(s.command).length) {
+      paramFor = { shell: s.shell, command: s.command, title: savedLabel(s), cwd: s.cwd ?? null };
+      paramOpen = true;
+    } else setCommand(s.command, s.shell);
+  }
+  function runSaved(s: Saved) {
+    if (paramsOf(s.command).length) useSaved(s);
+    else runOrConfirm(s.shell, s.command, s.cwd ?? null, `Saved: ${savedLabel(s)}`);
+  }
+  function openSaved(s: Saved) {
+    savedItem = s;
+    savedOpen = true;
+  }
+  function removeSaved(s: Saved) {
+    const before = saved;
+    saved = saved.filter((x) => x.id !== s.id);
+    toast.undo('Removed from saved', () => (saved = before));
+  }
+  function savedLink(s: Saved) {
+    return location.origin + location.pathname + hrefFor('terminal', { command: s.command, shell: s.shell, cwd: s.cwd ?? undefined, from: 'shortcuts' });
+  }
   function savedMenu(s: Saved): MenuItem[] {
+    const asks = paramsOf(s.command).length > 0;
     const items: MenuItem[] = [
-      { label: isDangerous(s.command) ? 'Run…' : 'Run', icon: 'play', run: () => runOrConfirm(s.shell, s.command, null, `Saved: ${savedLabel(s)}`) },
-      { label: 'Edit Before Running', icon: 'edit', run: () => (setCommand(s.command, s.shell), ta?.focus()) },
-      { label: 'Copy Command', icon: 'copy', run: () => copy(s.command, 'Command copied') },
+      { label: asks || isDangerous(s.command) ? 'Run…' : 'Run', icon: 'play', run: () => runSaved(s) },
+      { label: 'Edit Before Running', icon: 'edit', run: () => editIn(s.command, s.shell, s.cwd) },
+      { label: 'Schedule, Shortcut & Settings…', icon: 'calendar', run: () => openSaved(s) },
+      { label: 'Copy Link', icon: 'link', run: () => copy(savedLink(s), 'Link copied') },
     ];
     if (isProcessRelated(s.command)) items.push({ label: 'Open Processes', icon: 'activity', run: () => nav.push('processes') });
-    items.push({
-      label: 'Remove',
-      icon: 'trash',
-      destructive: true,
-      run: () => {
-        const before = saved;
-        saved = saved.filter((x) => x.id !== s.id);
-        toast.undo('Removed from saved', () => (saved = before));
-      },
-    });
+    items.push({ label: 'Remove', icon: 'trash', destructive: true, run: () => removeSaved(s) });
     return items;
   }
 
-  // ------------------------------------------------------------------ run
-  let starting = $state(false);
+  // ------------------------------------------------------------------ upload to the working folder (POST /files/upload)
+  type Roots = { home?: string; other?: { kind?: string; path: string | null }[] };
+  let roots: Roots | null = null;
+  async function filesDir(): Promise<string | null> {
+    const d = cwd;
+    if (d && !d.startsWith('/') && !d.startsWith('~')) return d;
+    roots ??= await api.get<Roots>('/files/roots', { timeoutMs: 8000 }).catch(() => ({}) as Roots);
+    const wslHome = roots.other?.find((r) => r.kind === 'wsl' && r.path)?.path ?? null;
+    if (!d || d === '~') return isLinuxShell(shell) ? wslHome : (roots.home ?? null);
+    const mnt = /^\/mnt\/([a-z])(\/.*)?$/i.exec(d);
+    if (mnt) return `${mnt[1].toUpperCase()}:\\${(mnt[2] ?? '').slice(1).replace(/\//g, '\\')}`;
+    const distro = wslHome ? /^(\\\\wsl(?:\.localhost|\$)\\[^\\]+)/i.exec(wslHome)?.[1] : null;
+    return (distro ?? '\\\\wsl.localhost\\Ubuntu') + d.replace(/^~/, '/home/' + (wslHome?.split('\\').pop() ?? 'tobin')).replace(/\//g, '\\');
+  }
+  async function upload(files: FileList | null | undefined) {
+    if (!files?.length) return;
+    const list = [...files];
+    uploading = true;
+    haptic('light');
+    try {
+      const dir = await filesDir();
+      if (!dir) throw new Error('Couldn’t find that folder on the PC');
+      const fd = new FormData();
+      for (const f of list) fd.append('file', f, f.name);
+      const r = await api.post<{ uploaded: { name: string | null; path: string; size: number }[] }>('/files/upload', fd, { query: { dir }, timeoutMs: 0 });
+      const n = r.uploaded?.length ?? list.length;
+      haptic('success');
+      const lsCmd = shell === 'cmd' ? 'dir /o-d' : isLinuxShell(shell) ? 'ls -lt | head -n 12' : 'Get-ChildItem | Sort-Object LastWriteTime -Descending | Select-Object -First 10';
+      toast.success(n === 1 ? `Uploaded “${r.uploaded?.[0]?.name ?? list[0].name}” to ${dirLabel(cwd)}` : `Uploaded ${n} files to ${dirLabel(cwd)}`, {
+        icon: 'upload',
+        action: { label: 'List', run: () => start(shell, lsCmd, null) },
+      });
+    } catch (e) {
+      haptic('error');
+      toast.error(e instanceof ApiError || e instanceof Error ? e.message : 'Couldn’t upload', { detail: `To ${cwd ?? 'your home folder'}` });
+    } finally {
+      uploading = false;
+      if (fileEl) fileEl.value = '';
+    }
+  }
 
-  /** POST /shell/run (the app's confirmation is the tap / hold that got us here) → open the output. */
+  // ================================================================== run
+  /** Start in the right session (the active tab, or one with that shell), then open the output. */
   async function start(s: ShellKind, c: string, dir: string | null): Promise<string | null> {
     starting = true;
     try {
-      const r = await api.post<{ job: string }>('/shell/run', { shell: s, command: c, cwd: dir ?? undefined, confirm: true });
+      const target = await sessions.target(s);
+      const id = await sessions.run(target, c, dir);
       haptic('success');
-      pushHistory(s, c);
-      if (dir) pushDir(s, dir);
-      openJob({ id: r.job, shell: s, command: c, cwd: dir, status: 'running', code: null, started_ms: Date.now(), ended_ms: null, line_count: 0 }, false);
+      pushHistory(target.shell, c);
+      const where = dir ?? target.cwd ?? null;
+      if (dir) pushDir(target.shell, dir);
+      rememberJob(id, { shell: target.shell, command: c, cwd: where });
+      missing = null;
+      openJob({ id, shell: target.shell, command: c, cwd: where, status: 'running', code: null, started_ms: Date.now(), ended_ms: null, line_count: 0 }, false);
       loadJobs();
-      return r.job;
+      return id;
     } catch (e) {
       haptic('error');
       toast.error(e instanceof ApiError ? e.message : 'Couldn’t start the command');
@@ -233,7 +422,7 @@
     if (!trimmed || starting) return;
     const c = trimmed;
     haptic('medium');
-    const id = await start(shell, c, cwd);
+    const id = await start(shell, c, null);
     if (id && command.trim() === c) {
       command = '';
       histIdx = -1;
@@ -250,10 +439,6 @@
   }
 
   // ------------------------------------------------------------------ confirm sheet (hand-offs, dangerous re-runs)
-  let confirmOpen = $state(false);
-  let pending = $state<{ shell: ShellKind; command: string; cwd: string | null; source?: string } | null>(null);
-  const pDanger = $derived(!!pending && isDangerous(pending.command));
-
   function openConfirm(s: ShellKind, c: string, dir: string | null = null, source?: string) {
     if (!c.trim()) return;
     pending = { shell: s, command: c.trim(), cwd: dir, source };
@@ -269,22 +454,11 @@
   function confirmEdit() {
     const p = pending;
     if (!p) return;
-    setCommand(p.command, p.shell);
-    if (p.cwd) setCwd(p.cwd);
     confirmOpen = false;
-    tick().then(() => (into(composerEl), ta?.focus()));
+    editIn(p.command, p.shell, p.cwd);
   }
 
-  // ------------------------------------------------------------------ active job output
-  let active = $state<Job | null>(null);
-  let rows = $state.raw<Row[]>([]);
-  let sgr = freshState();
-  let buf: Row[] = [];
-  let raf = 0;
-  let loadingFor = $state<string | null>(null);
-  let outCardEl = $state<HTMLElement>();
-  let cancelling = $state(false);
-
+  // ================================================================== active job output
   function flush() {
     raf = 0;
     if (!buf.length) return;
@@ -298,11 +472,12 @@
     if (!raf) raf = requestAnimationFrame(flush);
   }
 
-  async function openJob(j: Pick<ShellJob, 'id'> & Partial<Job>, fetchLines = true) {
+  async function openJob(j: Pick<ShellJob, 'id'> & Partial<Job>, fetchLines = true, known?: Partial<Known>) {
     doctorClose();
     buf = [];
     sgr = freshState();
     rows = [];
+    missing = null;
     active = { shell: 'powershell', command: '', cwd: null, status: 'running', code: null, started_ms: Date.now(), ended_ms: null, line_count: 0, ...j } as Job;
     await tick();
     into(outCardEl);
@@ -317,8 +492,18 @@
       sgr = parsed.state;
       buf = [];
       rows = parsed.rows.slice(-2000);
+      const tab = sessions.of(rest);
+      if (tab && tab !== sess?.id) sessions.select(tab);
     } catch (e) {
-      if (active?.id === j.id) toast.error(e instanceof ApiError ? e.message : 'Couldn’t load the output');
+      if (active?.id !== j.id) return;
+      if (e instanceof ApiError && e.status === 404) {
+        const k = knownJobs()[j.id];
+        const cmd = known?.command || k?.command || null;
+        missing = { id: j.id, shell: known?.shell ?? k?.shell ?? shell, command: cmd, cwd: known?.cwd ?? k?.cwd ?? null };
+        active = null;
+        await tick();
+        into(missingEl);
+      } else toast.error(e instanceof ApiError ? e.message : 'Couldn’t load the output');
     } finally {
       if (loadingFor === j.id) loadingFor = null;
     }
@@ -347,44 +532,16 @@
     }
   }
 
-  const elapsed = $derived(active ? (active.ended_ms ?? now) - active.started_ms : 0);
-  const isRunning = $derived(active?.status === 'running');
   const tone = (j: Pick<ShellJob, 'status'>) => STATUS[j.status].tone;
   const failedTone = (j: Pick<ShellJob, 'status'>) => tone(j) === 'bad' || tone(j) === 'warn';
 
-  // keep the active job in sync with the live list (status/code/waiting when the done event was missed)
-  $effect(() => {
-    const a = active;
-    if (!a || !jobs) return;
-    const j = jobs.find((x) => x.id === a.id);
-    if (j && (j.status !== a.status || j.ended_ms !== a.ended_ms || j.waiting !== a.waiting)) untrack(() => (active = { ...a, status: j.status, code: j.code, ended_ms: j.ended_ms, waiting: j.waiting }));
-  });
+  // long runs: notify when they end while you're away or looking elsewhere
+  const watcher = new JobWatcher(
+    (id) => (active?.id === id ? into(outCardEl) : openJob({ id })),
+    (id) => active?.id === id && outVisible && visible,
+  );
 
-  // ------------------------------------------------------------------ ticker: only while a job runs and the page is visible
-  let visible = $state(document.visibilityState === 'visible');
-  const anyRunning = $derived(isRunning || !!jobs?.some((j) => j.status === 'running' && !j.waiting));
-  $effect(() => {
-    if (!visible || !anyRunning) return;
-    now = Date.now();
-    const t = setInterval(() => (now = Date.now()), 250);
-    return () => clearInterval(t);
-  });
-  // refresh relative times when the list changes even if nothing is running
-  $effect(() => {
-    void jobs;
-    untrack(() => (now = Date.now()));
-  });
-
-  // ------------------------------------------------------------------ AI: describe → command
-  let aiQ = $state('');
-  let aiAsked = $state('');
-  let aiErr = $state<string | null>(null);
-  let aiCardEl = $state<HTMLElement>();
-  const aiTw = new Typewriter();
-  let aiCtl: AbortController | null = null;
-  const aiParsed = $derived(aiTw.done ? parseAiCommand(aiTw.target) : null);
-  const aiBusy = $derived(!!aiAsked && !aiErr && !aiTw.done);
-
+  // ================================================================== AI: describe → command
   async function suggest() {
     const q = aiQ.trim();
     if (!q) return;
@@ -395,7 +552,10 @@
     aiTw.reset();
     haptic('light');
     try {
-      const prompt = `Write one ${shellMeta(shell).name} command for this request on my Windows PC: "${q}". Reply with the command in a fenced code block tagged with the shell (powershell, cmd or wsl), then one plain sentence explaining what it does. Prefer read-only commands.`;
+      const prompt =
+        `Write one ${shellMeta(shell).name} command for this request on my Windows PC: "${q}". ` +
+        'Reply with the command in a fenced code block tagged with the shell (powershell, cmd or wsl), then one plain sentence explaining what it does, ' +
+        'then one line per flag or part, exactly like "- `part`: what it does" (at most 6). Prefer read-only commands.';
       for await (const d of ask(prompt, { topic: 'shell.command', title: 'Terminal', data: { shell, cwd, request: q } }, my.signal)) {
         if (my !== aiCtl) return;
         aiTw.push(d);
@@ -419,25 +579,11 @@
   function useAi(runIt: boolean) {
     const p = aiParsed;
     if (!p) return;
-    if (runIt) runOrConfirm(p.shell ?? shell, p.command, cwd, 'Suggested by AI');
-    else {
-      setCommand(p.command, p.shell);
-      haptic('select');
-      tick().then(() => (into(composerEl), ta?.focus()));
-    }
+    if (runIt) runOrConfirm(p.shell ?? shell, p.command, null, 'Suggested by AI');
+    else editIn(p.command, p.shell);
   }
-  const aiPreview = $derived.by(() => {
-    const m = aiTw.shown.match(/```[a-z0-9]*\s*\n?([\s\S]*?)(```|$)/i);
-    return m ? m[1].trim() : '';
-  });
 
-  // ------------------------------------------------------------------ AI: log doctor (job detail)
-  let docFor = $state<string | null>(null);
-  let docErr = $state<string | null>(null);
-  const docTw = new Typewriter();
-  let docCtl: AbortController | null = null;
-  const docBusy = $derived(!!docFor && !docErr && !docTw.done);
-
+  // ================================================================== AI: log doctor (job detail)
   async function diagnose() {
     if (!active) return;
     docCtl?.abort();
@@ -477,9 +623,7 @@
     docTw.reset();
   }
 
-  // ------------------------------------------------------------------ AI: Fix It plan
-  let plan = $state<FixPlan | null>(null);
-  let planEl = $state<HTMLElement>();
+  // ================================================================== AI: Fix It plan
   const runner = (s: ShellKind, c: string, dir: string | null) => start(s, c, dir);
   function adopt(p: FixPlan) {
     plan?.stop();
@@ -495,14 +639,8 @@
     adopt(p);
     p.next();
   }
-  $effect(() => {
-    const p = plan;
-    const js = jobs;
-    if (p) untrack(() => p.sync(js));
-  });
 
-  // ------------------------------------------------------------------ history rows
-  let openRow = $state<string | null>(null);
+  // ================================================================== history rows
   async function jobText(id: string) {
     const full = await api.get<ShellJob>(`/shell/jobs/${encodeURIComponent(id)}`, { timeoutMs: 8000 });
     return (full.lines ?? []).map((l) => ((l.stream as string) === 'stdin' ? `› ${l.line}` : stripAnsi(l.line))).join('\n');
@@ -539,48 +677,55 @@
   function jobMenu(j: Job): MenuItem[] {
     const items: MenuItem[] = [
       { label: isDangerous(j.command) ? 'Run Again…' : 'Run Again', icon: 'restart', run: () => runOrConfirm(j.shell, j.command, j.cwd) },
-      { label: 'Edit Before Running', icon: 'edit', run: () => (setCommand(j.command, j.shell), j.cwd && setCwd(j.cwd), tick().then(() => into(composerEl))) },
+      { label: 'Edit Before Running', icon: 'edit', run: () => editIn(j.command, j.shell, j.cwd) },
       { label: 'Copy Command', icon: 'copy', run: () => copy(j.command, 'Command copied') },
       { label: 'Copy Output', icon: 'copy', run: () => copyOutput(j) },
-      { label: 'Save Command', icon: 'star', run: () => ((saved = [{ id: Math.random().toString(36).slice(2, 9), shell: j.shell, command: j.command }, ...saved.filter((s) => s.command !== j.command)]), toast.success('Saved command', { icon: 'star' })) },
+      {
+        label: 'Save Command',
+        icon: 'star',
+        run: () => ((saved = [{ id: uid(), shell: j.shell, command: j.command, cwd: j.cwd ?? undefined }, ...saved.filter((s) => s.command !== j.command)]), toast.success('Saved command', { icon: 'star' })),
+      },
     ];
     if (aiOn && failedTone(j)) items.push({ label: 'Fix It Step by Step', icon: 'wand', run: () => startPlan(j) });
     if (j.status !== 'running') items.push({ label: 'Delete', icon: 'trash', destructive: true, run: () => remove(j) });
     return items;
   }
 
-  // ------------------------------------------------------------------ deep links: ?run= ?ai= ?cmd=&shell=&cwd= ?job=
+  // ================================================================== deep links
+  // ?command=&shell=&cwd=&from= (confirm first; `cmd` is the global command bar's), ?run=<saved id|label>,
+  // ?ai=<request>, ?job=<id>[&command=][&fix=1]
   let handled = '';
   const SHELL_IDS = new Set(['powershell', 'pwsh', 'cmd', 'wsl', 'bash']);
-  $effect(() => {
-    const p = params ?? {};
-    const key = JSON.stringify(p);
-    if (!enabled || key === handled) return;
-    handled = key;
-    untrack(() => handoff(p));
-  });
   function handoff(p: Record<string, string>) {
     const sh = p.shell && SHELL_IDS.has(p.shell) ? (p.shell as ShellKind) : null;
     const from = p.from ? `From ${p.from.charAt(0).toUpperCase()}${p.from.slice(1)}` : undefined;
-    if (p.run) {
+    if (p.job) {
+      openJob({ id: p.job }, true, { command: p.command, shell: sh ?? undefined, cwd: p.cwd || null }).then(() => {
+        const a = active;
+        if (p.fix && aiOn && a?.id === p.job && failedTone(a)) startPlan(a);
+      });
+    } else if (p.run) {
       const s = saved.find((x) => x.id === p.run) ?? saved.find((x) => (x.label ?? '').toLowerCase() === p.run.toLowerCase());
-      if (s) openConfirm(s.shell, s.command, p.cwd || null, from ?? `Saved: ${savedLabel(s)}`);
+      if (s) runSaved(s);
       else toast.error('That saved command isn’t on this phone');
-    } else if (p.cmd) {
-      setCommand(p.cmd, sh);
-      if (p.cwd) setCwd(p.cwd);
-      openConfirm(sh ?? shell, p.cmd, p.cwd || null, from ?? 'Prepared for you');
+    } else if (p.command) {
+      if (paramsOf(p.command).length) {
+        paramFor = { shell: sh ?? shell, command: p.command, title: from ?? 'Fill In and Run', cwd: p.cwd || null };
+        paramOpen = true;
+      } else openConfirm(sh ?? shell, p.command, p.cwd || null, from ?? 'Prepared for you');
     } else if (p.ai && aiOn) {
-      if (sh) shell = sh;
+      if (sh) void sessions.target(sh);
+      mode = 'describe';
       aiQ = p.ai;
       suggest();
-      tick().then(() => into(aiCardEl));
-    } else if (p.job) openJob({ id: p.job });
+      tick().then(() => into(composerEl));
+    }
   }
 
-  // ------------------------------------------------------------------ lifecycle
+  // ================================================================== lifecycle
   onMount(() => {
     if (!enabled) return;
+    sessions.load();
     loadJobs();
     const off = on<ShellOutput>('shell.output', (d) => {
       if (!active || d.job !== active.id || loadingFor === d.job) return;
@@ -593,7 +738,10 @@
     const vis = () => {
       visible = document.visibilityState === 'visible';
       now = Date.now();
-      if (visible) flush();
+      if (visible) {
+        flush();
+        watcher.flush();
+      }
     };
     document.addEventListener('visibilitychange', vis);
     return () => {
@@ -607,87 +755,261 @@
   });
 
   async function refresh() {
-    await loadJobs();
+    await Promise.all([loadJobs(), sessions.load()]);
     if (active) await openJob(active);
   }
+
+  // ================================================================== effects (after every declaration they read)
+  $effect(() => storeSaved($state.snapshot(saved)));
+  // sessions from the live topic (agents with the session API)
+  $effect(() => {
+    const l = live.value?.sessions;
+    if (l) untrack(() => sessions.sync(l));
+  });
+  // switching tabs resets history recall
+  $effect(() => {
+    void sessions.activeId;
+    untrack(() => (histIdx = -1));
+  });
+  // keep the active job in sync with the live list (status/code/waiting when the done event was missed)
+  $effect(() => {
+    const a = active;
+    if (!a || !jobs) return;
+    const j = jobs.find((x) => x.id === a.id);
+    if (j && (j.status !== a.status || j.ended_ms !== a.ended_ms || j.waiting !== a.waiting)) untrack(() => (active = { ...a, status: j.status, code: j.code, ended_ms: j.ended_ms, waiting: j.waiting }));
+  });
+  // long-run notices
+  $effect(() => {
+    const js = jobs;
+    untrack(() => watcher.update(js));
+  });
+  // ticker: only while a job runs and the page is visible
+  $effect(() => {
+    if (!visible || !(anyRunning || pill)) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 250);
+    return () => clearInterval(t);
+  });
+  // refresh relative times when the list changes even if nothing is running
+  $effect(() => {
+    void jobs;
+    untrack(() => (now = Date.now()));
+  });
+  // is the output card on screen? (else the running pill floats above the tab bar)
+  $effect(() => {
+    const el = outCardEl;
+    if (!el) {
+      outVisible = false;
+      return;
+    }
+    const io = new IntersectionObserver(([e]) => (outVisible = e.isIntersecting), { threshold: 0.08 });
+    io.observe(el);
+    return () => io.disconnect();
+  });
+  $effect(() => {
+    const p = plan;
+    const js = jobs;
+    if (p) untrack(() => p.sync(js));
+  });
+  // deep links, once the tabs are loaded (so a run lands in the right session)
+  $effect(() => {
+    const p = params ?? {};
+    const key = JSON.stringify(p);
+    if (!enabled || sessions.remote === null || key === handled) return;
+    handled = key;
+    untrack(() => handoff(p));
+  });
+  // re-measure the field when switching modes
+  $effect(() => {
+    void mode;
+    untrack(() => tick().then(grow));
+  });
 </script>
 
 <Page title="Terminal" onrefresh={refresh}>
   {#if !enabled}
     <EmptyState icon="terminal" title="Terminal unavailable" body="Shell access is turned off in the agent on this PC." />
   {:else}
-    <div class="stack">
-      <!-- composer -->
+    <div class="stack" class:pilled={!!pill}>
+      {#if sessions.list.length}
+        <SessionTabs {sessions} running={runningBy} />
+      {/if}
+
+      <!-- composer: one field, two modes (type a command, or describe it and let AI write it) -->
       <div bind:this={composerEl} class="anchor">
-        <Card title="Command" icon="terminal" tint="accent">
-          {#snippet accessory()}
-            <Button variant="plain" size="sm" icon="star" round label={isSaved ? 'Remove from saved' : 'Save command'} disabled={!trimmed} onclick={toggleSave} />
-          {/snippet}
-          <Segmented options={shellOpts} bind:value={shell} label="Shell" size="sm" />
+        <Card>
+          <div class="c-top">
+            {#if aiOn}
+              <div class="modes">
+                <Segmented
+                  options={[
+                    { value: 'command', label: 'Command', icon: 'terminal' },
+                    { value: 'describe', label: 'Describe', icon: 'sparkle' },
+                  ]}
+                  bind:value={mode}
+                  label="Type a command or describe it"
+                  size="sm"
+                />
+              </div>
+            {:else}
+              <span class="c-t"><Icon name="terminal" size={15} /> {meta.name}</span>
+            {/if}
+            <span class="sp"></span>
+            {#if mode === 'command'}
+              <button type="button" class="star" class:on={isSaved} aria-label={isSaved ? 'Remove from saved' : 'Save command'} aria-pressed={isSaved} disabled={!trimmed} onclick={toggleSave}>
+                <Icon name="star" size={18} />
+              </button>
+            {/if}
+          </div>
+
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <label class="editor" class:saved={isSaved} class:danger onpointerdown={edDown} onpointerup={edUp}>
-            <span class="prompt mono" aria-hidden="true">{meta.prompt}</span>
+          <label class="editor" class:ai={mode === 'describe'} class:danger={mode === 'command' && danger} onpointerdown={edDown} onpointerup={edUp}>
+            {#if mode === 'command'}
+              <span class="prompt mono" aria-hidden="true">{meta.prompt}</span>
+            {:else}
+              <span class="prompt ai-p" aria-hidden="true"><Icon name="sparkle" size={16} /></span>
+            {/if}
             <textarea
               bind:this={ta}
-              bind:value={command}
+              bind:value={() => (mode === 'command' ? command : aiQ), (v) => (mode === 'command' ? (command = v) : (aiQ = v))}
               oninput={() => ((histIdx = -1), grow())}
               onkeydown={onKey}
               rows="1"
-              class="mono"
-              placeholder={shell === 'wsl' ? 'uname -a' : shell === 'cmd' ? 'dir %USERPROFILE%' : 'Get-Date'}
-              aria-label="Command for {meta.name}"
+              class:mono={mode === 'command'}
+              placeholder={mode === 'describe' ? 'Describe what you want to do' : shell === 'wsl' || shell === 'bash' ? 'uname -a' : shell === 'cmd' ? 'dir %USERPROFILE%' : 'Get-Date'}
+              aria-label={mode === 'describe' ? 'Describe what you want to do' : `Command for ${meta.name}`}
               autocapitalize="off"
               autocomplete="off"
-              spellcheck="false"
-              enterkeyhint="go"
+              spellcheck={mode === 'describe'}
+              enterkeyhint={mode === 'describe' ? 'send' : 'go'}
             ></textarea>
-            {#if command}
-              <button type="button" class="clr" aria-label="Clear command" onclick={() => ((histIdx = -1), setCommand(''))}><Icon name="close" size={12} stroke={2.8} /></button>
+            {#if mode === 'command' ? command : aiQ}
+              <button type="button" class="clr" aria-label="Clear" onclick={clearField}><Icon name="close" size={11} stroke={2.8} /></button>
+            {/if}
+            {#if mode === 'command' && trimmed && !danger}
+              <button type="button" class="go" aria-label="Run" disabled={starting} onclick={runComposer}>
+                {#if starting}<Spinner size={14} />{:else}<Icon name="play" size={15} />{/if}
+              </button>
+            {:else if mode === 'describe' && aiQ.trim()}
+              <button type="button" class="go ai" aria-label="Suggest a command" disabled={aiBusy} onclick={suggest}>
+                {#if aiBusy}<Spinner size={14} />{:else}<Icon name="arrow-up" size={16} stroke={2.6} />{/if}
+              </button>
             {/if}
           </label>
-          <div class="tools">
-            <button type="button" class="tool cwd" aria-label="Working folder: {cwd ?? 'default'}. Change" onclick={() => ((cwdOpen = true), haptic('select'))}>
-              <Icon name="folder" size={14} />
-              <span class="cwd-t mono">{cwd ? dirLabel(cwd) : '~'}</span>
-              <Icon name="chevron-down" size={11} stroke={2.6} />
-            </button>
-            <button type="button" class="tool" aria-label="Previous command from history" disabled={!history.length || histIdx >= history.length - 1} onclick={() => recall(1)}>
-              <Icon name="arrow-up" size={14} stroke={2.4} />
-              {#if histIdx < 0}<span>History</span>{/if}
-            </button>
-            {#if histIdx >= 0}
-              <button type="button" class="tool" aria-label="Next command from history" onclick={() => recall(-1)}><Icon name="arrow-down" size={14} stroke={2.4} /></button>
-              <span class="h-pos num">{histIdx + 1} of {history.length}</span>
-            {/if}
-            <span class="sp"></span>
+
+          {#if mode === 'command'}
             {#if danger}
-              <span class="tag bad"><Icon name="warning" size={12} /> Changes things</span>
-            {:else if readOnly}
-              <span class="tag good"><Icon name="eye" size={12} /> Read-only</span>
+              <div class="d-row">
+                <DangerNote command={trimmed} showCommand={false} />
+                <HoldButton label="Hold to Run" holdingLabel="Keep holding…" icon="play" tone="bad" full busy={starting} onconfirm={runComposer} />
+              </div>
             {/if}
-          </div>
-          {#if saved.length}
-            <div class="chips" role="list" aria-label="Saved commands">
-              {#each saved as s (s.id)}
-                <ContextMenu items={savedMenu(s)} title={s.command}>
-                  <Pressable class="chip {s.command === trimmed && s.shell === shell ? 'on' : ''}" haptic="select" label="{savedLabel(s)}: {s.command}" onclick={() => setCommand(s.command, s.shell)}>
-                    <span class="c-sh">{shellMeta(s.shell).short}</span>{savedLabel(s)}
-                  </Pressable>
-                </ContextMenu>
+            <div class="tools">
+              <button type="button" class="tool cwd" aria-label="Working folder: {cwd ?? 'home'}. Change" onclick={() => ((cwdOpen = true), haptic('select'))}>
+                <Icon name="folder" size={14} />
+                <span class="cwd-t mono">{dirLabel(cwd)}</span>
+                <Icon name="chevron-down" size={11} stroke={2.6} />
+              </button>
+              <button type="button" class="tool" aria-label="Previous command from history" disabled={!history.length || histIdx >= history.length - 1} onclick={() => recall(1)}>
+                <Icon name="arrow-up" size={14} stroke={2.4} />
+                {#if histIdx < 0}<span>History</span>{/if}
+              </button>
+              {#if histIdx >= 0}
+                <button type="button" class="tool" aria-label="Next command from history" onclick={() => recall(-1)}><Icon name="arrow-down" size={14} stroke={2.4} /></button>
+                <span class="h-pos num">{histIdx + 1} of {history.length}</span>
+              {/if}
+              {#if filesOn}
+                <button type="button" class="tool" aria-label="Upload files to {dirLabel(cwd)}" disabled={uploading} onclick={() => fileEl?.click()}>
+                  {#if uploading}<Spinner size={13} />{:else}<Icon name="upload" size={14} stroke={2.2} />{/if}
+                </button>
+                <input bind:this={fileEl} type="file" multiple hidden onchange={(e) => upload((e.currentTarget as HTMLInputElement).files)} />
+              {/if}
+              <span class="sp"></span>
+              {#if danger}
+                <span class="tag bad"><Icon name="warning" size={12} /> Changes things</span>
+              {:else if readOnly}
+                <span class="tag good"><Icon name="eye" size={12} /> Read-only</span>
+              {/if}
+            </div>
+            {#if saved.length}
+              <div class="chips" role="list" aria-label="Saved commands">
+                {#each saved as s (s.id)}
+                  {@const asks = paramsOf(s.command).length > 0}
+                  <ContextMenu items={savedMenu(s)} title={s.command}>
+                    <Pressable class="chip {s.command === trimmed && s.shell === shell ? 'on' : ''}" haptic="select" label="{savedLabel(s)}{asks ? ', asks for values' : ''}: {s.command}" onclick={() => useSaved(s)}>
+                      {#if s.shell !== shell}<span class="c-sh">{shellMeta(s.shell).short}</span>{/if}{savedLabel(s)}{asks ? '…' : ''}
+                    </Pressable>
+                  </ContextMenu>
+                {/each}
+              </div>
+            {/if}
+          {:else if aiAsked}
+            <!-- describe → command, right under the field -->
+            <div class="sugg" aria-live="polite">
+              {#if aiErr}
+                <EmptyState compact tone="bad" icon="warning" title="No command" body={aiErr}>
+                  {#snippet action()}
+                    <Button variant="tinted" size="sm" onclick={suggest}>Try Again</Button>
+                  {/snippet}
+                </EmptyState>
+              {:else if !aiPreview && !aiParsed}
+                <Skeleton lines={2} />
+              {:else}
+                {@const sh = aiParsed?.shell ?? shell}
+                {@const cmd = aiParsed?.command ?? aiPreview}
+                <div class="s-code mono selectable" class:typing={!aiTw.done}><span class="p">{shellMeta(sh).prompt}</span> {cmd}</div>
+                {#if aiParsed}
+                  {#if aiParsed.note}<p class="s-note">{aiParsed.note}</p>{/if}
+                  <Parts command={aiParsed.command} shell={sh} ai={aiParsed.parts} />
+                  {#if isDangerous(aiParsed.command)}
+                    <div class="s-danger"><DangerNote command={aiParsed.command} showCommand={false} /></div>
+                  {:else if isReadOnly(aiParsed.command) || /Nothing is changed|read-only/i.test(aiParsed.note)}
+                    <p class="s-ok"><Icon name="eye" size={14} /> Read-only: it only looks.</p>
+                  {/if}
+                  <div class="acts two">
+                    <Button variant="gray" icon="edit" full onclick={() => useAi(false)}>Edit</Button>
+                    <Button variant="filled" icon="play" full haptic={false} loading={starting} onclick={() => useAi(true)}>{isDangerous(aiParsed.command) ? 'Review…' : 'Run'}</Button>
+                  </div>
+                  <div class="s-foot">
+                    {#if isProcessRelated(aiParsed.command)}
+                      <Button variant="plain" size="sm" icon="activity" onclick={() => nav.push('processes', { sort: 'mem' })}>Open Processes</Button>
+                    {/if}
+                    <button type="button" class="link" onclick={discardAi}>Discard</button>
+                  </div>
+                {/if}
+              {/if}
+            </div>
+          {:else}
+            <div class="ideas" role="list" aria-label="Ideas">
+              {#each suggestions as s (s)}
+                <Pressable class="idea" haptic="select" label={s} onclick={() => ((aiQ = s), suggest())}>{s}</Pressable>
               {/each}
             </div>
+            <p class="hint">AI writes a {meta.name} command and explains each part. Nothing runs until you tap Run.</p>
           {/if}
-          <div class="run-row">
-            {#if danger}
-              <p class="d-warn"><Icon name="warning" size={15} /> This can delete files, change system settings or turn off the PC.</p>
-              <HoldButton label="Hold to Run" holdingLabel="Keep holding…" icon="play" tone="bad" full busy={starting} onconfirm={runComposer} />
-            {:else}
-              <Button variant="filled" size="lg" icon="play" full haptic={false} loading={starting} disabled={!trimmed} onclick={runComposer}>Run</Button>
-            {/if}
-          </div>
-          <p class="hint">Runs on your PC as you{cwd ? ` in ${dirLabel(cwd)}` : ''}.{#if history.length} Swipe up on the command for history.{/if}</p>
         </Card>
       </div>
+
+      <!-- a link to a run the PC no longer has -->
+      {#if missing && !active}
+        {@const m = missing}
+        <div bind:this={missingEl} class="anchor missing">
+          <EmptyState
+            icon="history"
+            title="This run is no longer available"
+            body={m.command ? `The PC no longer has the output of “${m.command}”. It may have been cleared, or the agent restarted.` : 'The PC no longer has this run. Its output may have been cleared, or the agent restarted.'}
+          >
+            {#snippet action()}
+              <div class="m-acts">
+                {#if m.command}
+                  <Button variant="filled" icon="restart" loading={starting} onclick={() => runOrConfirm(m.shell, m.command!, m.cwd)}>{isDangerous(m.command) ? 'Run Again…' : 'Run Again'}</Button>
+                {/if}
+                <Button variant="gray" onclick={() => ((missing = null), haptic('light'))}>Dismiss</Button>
+              </div>
+            {/snippet}
+          </EmptyState>
+        </div>
+      {/if}
 
       <!-- output -->
       {#if active}
@@ -705,7 +1027,7 @@
             {#if !isRunning}
               <div class="acts">
                 <Button variant="gray" size="sm" icon="restart" onclick={() => runOrConfirm(a.shell, a.command, a.cwd)}>{isDangerous(a.command) ? 'Run Again…' : 'Run Again'}</Button>
-                <Button variant="gray" size="sm" icon="edit" onclick={() => (setCommand(a.command, a.shell), tick().then(() => (into(composerEl), ta?.focus())))}>Edit</Button>
+                <Button variant="gray" size="sm" icon="edit" onclick={() => editIn(a.command, a.shell)}>Edit</Button>
                 {#if aiOn && docFor !== a.id}
                   <Button variant={failedTone(a) ? 'tinted' : 'gray'} size="sm" icon="sparkle" onclick={diagnose}>{failedTone(a) ? 'Ask AI Why' : 'Explain'}</Button>
                 {/if}
@@ -751,59 +1073,7 @@
         </div>
       {/if}
 
-      <!-- AI: describe it -->
-      {#if aiOn}
-        <div bind:this={aiCardEl} class="anchor">
-          <Card title="Describe It" icon="sparkle" tint="cool">
-            <form
-              class="ask"
-              onsubmit={(e) => {
-                e.preventDefault();
-                suggest();
-              }}
-            >
-              <input bind:value={aiQ} placeholder="e.g. what’s using all my RAM?" aria-label="Describe what you want to do" enterkeyhint="send" autocomplete="off" />
-              <Button variant="filled" size="sm" icon="arrow-up" round label="Suggest a command" disabled={!aiQ.trim()} loading={aiBusy} onclick={suggest} />
-            </form>
-            {#if aiAsked}
-              <div class="sugg">
-                {#if aiErr}
-                  <EmptyState compact tone="bad" icon="warning" title="No command" body={aiErr}>
-                    {#snippet action()}
-                      <Button variant="tinted" size="sm" onclick={suggest}>Try Again</Button>
-                    {/snippet}
-                  </EmptyState>
-                {:else if !aiPreview && !aiParsed}
-                  <Skeleton lines={2} />
-                {:else}
-                  {@const sh = aiParsed?.shell ?? shell}
-                  <div class="s-code mono selectable" class:typing={!aiTw.done}><span class="p">{shellMeta(sh).prompt}</span> {aiParsed?.command ?? aiPreview}</div>
-                  {#if aiParsed}
-                    {#if aiParsed.note}<p class="s-note">{aiParsed.note}</p>{/if}
-                    {#if isDangerous(aiParsed.command)}
-                      <p class="s-warn"><Icon name="warning" size={14} /> This command can change or delete things. You’ll hold to confirm.</p>
-                    {:else if isReadOnly(aiParsed.command) || /Nothing is changed|read-only/i.test(aiParsed.note)}
-                      <p class="s-ok"><Icon name="eye" size={14} /> Read-only — it only looks.</p>
-                    {/if}
-                    <div class="acts two">
-                      <Button variant="gray" icon="edit" full onclick={() => useAi(false)}>Edit</Button>
-                      <Button variant="filled" icon="play" full haptic={false} loading={starting} onclick={() => useAi(true)}>{isDangerous(aiParsed.command) ? 'Run…' : 'Run'}</Button>
-                    </div>
-                    <div class="s-foot">
-                      {#if isProcessRelated(aiParsed.command)}
-                        <Button variant="plain" size="sm" icon="activity" onclick={() => nav.push('processes', { sort: 'mem' })}>Open Processes</Button>
-                      {/if}
-                      <button type="button" class="link" onclick={discardAi}>Discard</button>
-                    </div>
-                  {/if}
-                {/if}
-              </div>
-            {/if}
-          </Card>
-        </div>
-      {/if}
-
-      <!-- history -->
+      <!-- history (this tab's runs) -->
       {#if shown === null && !listErr}
         <div class="sk-list" aria-hidden="true">
           {#each [0, 1, 2] as i (i)}
@@ -816,9 +1086,15 @@
             <Button variant="tinted" size="sm" onclick={loadJobs}>Try Again</Button>
           {/snippet}
         </EmptyState>
-      {:else if shown && shown.length}
-        <ListGroup header="Recent" footer="Swipe left to run again, copy or delete. Touch and hold for more.">
-          {#each shown as j (j.id)}
+      {:else if listed && listed.length}
+        <Tip id="terminal-swipe" icon="hand" text="Swipe left on a run to run it again, copy or delete it. Touch and hold for more. Swipe up on the command field to bring back earlier commands." />
+        <ListGroup header={allTabs ? 'Recent in All Tabs' : `Recent in ${sess?.name ?? meta.label}`}>
+          {#snippet action()}
+            {#if elsewhere > 0 || allTabs}
+              <button type="button" class="hdr-btn" onclick={() => ((allTabs = !allTabs), haptic('select'))}>{allTabs ? 'This Tab' : `All Tabs (${shown?.length ?? 0})`}</button>
+            {/if}
+          {/snippet}
+          {#each listed as j (j.id)}
             <HistoryRow
               job={j}
               {now}
@@ -837,23 +1113,61 @@
           {/each}
         </ListGroup>
       {:else}
-        <EmptyState compact icon="terminal" title="No commands yet" body="Commands you run show up here with their output." />
+        <EmptyState compact icon="terminal" title="No commands in this tab yet" body={elsewhere > 0 ? `Runs here show up with their output. ${elsewhere} earlier run${elsewhere === 1 ? ' is' : 's are'} in other tabs.` : 'Commands you run show up here with their output.'}>
+          {#snippet action()}
+            {#if elsewhere > 0}<Button variant="tinted" size="sm" onclick={() => (allTabs = true)}>Show All Tabs</Button>{/if}
+          {/snippet}
+        </EmptyState>
       {/if}
     </div>
   {/if}
 </Page>
 
+{#if pill}
+  {@const pj = pill.job}
+  <RunPill job={pj} more={pill.more} {now} onopen={() => (active?.id === pj.id ? into(outCardEl) : openJob(pj))} />
+{/if}
+
 <CwdSheet bind:open={cwdOpen} {shell} value={cwd} canBrowse={filesOn} onpick={setCwd} />
 
-<!-- confirm: hand-offs (?cmd= / ?run=), saved & AI commands that change things -->
+<ParamSheet
+  bind:open={paramOpen}
+  shell={paramFor.shell}
+  command={paramFor.command}
+  title={paramFor.title}
+  busy={starting}
+  onrun={async (c) => {
+    const id = await start(paramFor.shell, c, paramFor.cwd);
+    if (id) paramOpen = false;
+  }}
+  oninsert={(c) => {
+    paramOpen = false;
+    editIn(c, paramFor.shell, paramFor.cwd);
+  }}
+/>
+
+<SavedSheet
+  bind:open={savedOpen}
+  item={savedItem}
+  canSchedule={has('automations')}
+  canShortcut={has('shortcuts')}
+  onsave={(s) => (saved = saved.map((x) => (x.id === s.id ? s : x)))}
+  ondelete={removeSaved}
+/>
+
+<!-- confirm: hand-offs (?command= / ?run=), saved & AI commands that change things -->
 <Sheet bind:open={confirmOpen} title="Run This Command?" subtitle={pending ? shellMeta(pending.shell).name : undefined}>
   {#if pending}
     <div class="confirm">
       {#if pending.source}<p class="c-src"><Icon name="sparkle" size={13} /> {pending.source}</p>{/if}
-      <div class="c-code mono selectable"><span class="p">{shellMeta(pending.shell).prompt}</span> {pending.command}</div>
-      {#if pending.cwd}<p class="c-cwd"><Icon name="folder" size={13} /> <span class="mono">{pending.cwd}</span></p>{/if}
       {#if pDanger}
-        <p class="c-warn bad"><Icon name="warning" size={16} /> This looks like it can delete files, change system settings or turn off the PC. Only run it if you know what it does.</p>
+        <DangerNote command={pending.command} shell={pending.shell} />
+      {:else}
+        <div class="c-code mono selectable"><span class="p">{shellMeta(pending.shell).prompt}</span> {pending.command}</div>
+      {/if}
+      {#if pending.cwd}<p class="c-cwd"><Icon name="folder" size={13} /> <span class="mono">{pending.cwd}</span></p>{/if}
+      <Parts command={pending.command} shell={pending.shell} max={4} />
+      {#if pDanger}
         <HoldButton label="Hold to Run" holdingLabel="Keep holding…" icon="play" tone="bad" full busy={starting} onconfirm={confirmRun} />
       {:else}
         <p class="c-warn">{isReadOnly(pending.command) ? 'Read-only: it shows information and changes nothing.' : 'It runs on your PC with your account’s permissions.'}</p>
@@ -873,6 +1187,9 @@
     flex-direction: column;
     gap: var(--gap);
   }
+  .stack.pilled {
+    padding-bottom: 60px;
+  }
   .stack :global(.group) {
     margin: 0;
   }
@@ -882,15 +1199,70 @@
   .mono {
     font-family: var(--font-mono);
   }
+  .sp {
+    flex: 1;
+  }
 
   /* composer */
+  .c-top {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 36px;
+  }
+  .modes {
+    flex: 0 1 252px;
+    min-width: 0;
+  }
+  .c-t {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .star {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    margin-right: -6px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--label-3);
+    transition:
+      color var(--dur-ui) var(--ease-out),
+      scale var(--dur-ui) var(--ease-out);
+  }
+  .star::before {
+    content: '';
+    position: absolute;
+    inset: -4px;
+  }
+  .star:active:not(:disabled) {
+    scale: 0.9;
+  }
+  .star:disabled {
+    opacity: 0.35;
+  }
+  .star.on {
+    color: var(--warn);
+  }
+  .star.on :global(svg) {
+    fill: currentColor;
+  }
   .editor {
     position: relative;
     display: flex;
     align-items: flex-start;
     gap: 8px;
+    min-height: 48px;
     margin-top: var(--sp-3);
-    padding: 11px 12px;
+    padding: 6px 6px 6px 12px;
     border-radius: var(--r-inner);
     background: var(--fill-3);
     transition: box-shadow var(--dur-ui) var(--ease-out);
@@ -901,16 +1273,29 @@
   .editor:focus-within {
     box-shadow: inset 0 0 0 2px var(--accent);
   }
+  .editor.ai {
+    touch-action: auto;
+  }
+  .editor.ai:focus-within {
+    box-shadow: inset 0 0 0 2px var(--cool);
+  }
   .editor.danger:focus-within {
     box-shadow: inset 0 0 0 2px var(--bad);
   }
   .prompt {
     flex: none;
+    margin-top: 7px;
     font-size: max(16px, var(--fs-body));
     line-height: 1.4;
     font-weight: var(--w-semibold);
     color: var(--accent);
     user-select: none;
+  }
+  .ai-p {
+    display: grid;
+    place-items: center;
+    height: 1.4em;
+    color: var(--cool);
   }
   .editor.danger .prompt {
     color: var(--bad);
@@ -918,31 +1303,33 @@
   textarea {
     flex: 1;
     min-width: 0;
-    min-height: 1.4em;
-    padding: 0;
-    padding-right: 24px;
+    min-height: calc(1.4em + 14px);
+    padding: 7px 0;
     border: 0;
     resize: none;
     background: none;
     color: var(--label);
+    font: inherit;
     /* ≥16px so iOS doesn't zoom on focus */
     font-size: max(16px, var(--fs-body));
     line-height: 1.4;
     outline: none;
     overflow-wrap: anywhere;
   }
+  textarea.mono {
+    font-family: var(--font-mono);
+  }
   textarea::placeholder {
     color: var(--label-4);
   }
   .clr {
-    position: absolute;
-    top: 50%;
-    right: 10px;
-    translate: 0 -50%;
+    position: relative;
+    flex: none;
     display: grid;
     place-items: center;
     width: 20px;
     height: 20px;
+    margin: 8px 4px 0 0;
     padding: 0;
     border: 0;
     border-radius: 50%;
@@ -954,6 +1341,40 @@
     content: '';
     position: absolute;
     inset: -12px;
+  }
+  .go {
+    flex: none;
+    align-self: flex-end;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+    animation: pop var(--dur-ui) var(--ease-out);
+    transition: scale var(--dur-ui) var(--ease-out);
+  }
+  .go:active:not(:disabled) {
+    scale: 0.9;
+  }
+  .go.ai {
+    background: var(--cool);
+  }
+  @keyframes pop {
+    from {
+      scale: 0.6;
+      opacity: 0;
+    }
+  }
+  .d-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    margin-top: var(--sp-3);
   }
   .tools {
     display: flex;
@@ -998,7 +1419,7 @@
     opacity: 0.4;
   }
   .tool.cwd {
-    max-width: 46%;
+    max-width: 42%;
     color: var(--accent);
     background: var(--accent-soft);
   }
@@ -1011,9 +1432,6 @@
   .h-pos {
     font-size: var(--fs-caption1);
     color: var(--label-3);
-  }
-  .sp {
-    flex: 1;
   }
   .tag {
     display: inline-flex;
@@ -1029,7 +1447,8 @@
   .tag.bad {
     color: var(--bad);
   }
-  .chips {
+  .chips,
+  .ideas {
     display: flex;
     gap: 6px;
     overflow-x: auto;
@@ -1038,16 +1457,18 @@
     padding: 2px var(--card-pad);
     scroll-padding-inline: var(--card-pad);
   }
-  .chips::-webkit-scrollbar {
+  .chips::-webkit-scrollbar,
+  .ideas::-webkit-scrollbar {
     display: none;
   }
-  .chips :global(.chip) {
+  .chips :global(.chip),
+  .ideas :global(.idea) {
     flex: none;
     display: inline-flex !important;
     align-items: center;
     gap: 6px;
     min-height: 36px;
-    padding: 0 12px 0 6px;
+    padding: 0 12px;
     border-radius: var(--r-pill);
     background: var(--fill-3);
     font-size: var(--fs-footnote);
@@ -1058,11 +1479,19 @@
       background var(--dur-ui) var(--ease-out),
       color var(--dur-ui) var(--ease-out);
   }
+  .ideas {
+    margin-top: var(--sp-3);
+  }
+  .ideas :global(.idea) {
+    color: var(--cool);
+    background: color-mix(in srgb, var(--cool) 12%, transparent);
+  }
   .chips :global(.chip.on) {
     background: var(--accent-soft);
     color: var(--accent);
   }
   .c-sh {
+    margin-left: -6px;
     padding: 2px 6px;
     border-radius: var(--r-pill);
     background: var(--surface);
@@ -1070,31 +1499,79 @@
     font-weight: var(--w-semibold);
     color: var(--label-2);
   }
-  .run-row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    margin-top: var(--sp-4);
-  }
-  .d-warn {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin: 0;
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    line-height: 1.4;
-    color: var(--bad);
-  }
-  .d-warn :global(svg) {
-    flex: none;
-    margin-top: 1px;
-  }
   .hint {
     margin: var(--sp-2) 0 0;
     font-size: var(--fs-caption1);
+    line-height: 1.4;
     color: var(--label-3);
-    text-align: center;
+  }
+
+  /* describe result */
+  .sugg {
+    margin-top: var(--sp-3);
+  }
+  .s-code,
+  .c-code {
+    padding: 12px;
+    border-radius: var(--r-inner);
+    background: var(--fill-3);
+    font-size: var(--fs-footnote);
+    line-height: 1.5;
+    color: var(--label);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .p {
+    color: var(--accent);
+    font-weight: var(--w-semibold);
+  }
+  .s-note {
+    margin: var(--sp-2) 0 0;
+    font-size: var(--fs-subhead);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .s-danger {
+    margin-top: var(--sp-3);
+  }
+  .s-ok,
+  .c-warn {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: var(--sp-3) 0 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--good);
+  }
+  .s-ok :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+  .s-foot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    margin-top: var(--sp-2);
+  }
+  .link {
+    position: relative;
+    padding: 6px 12px;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .link::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 44px;
+    translate: 0 -50%;
   }
 
   /* output extras */
@@ -1183,102 +1660,49 @@
     color: var(--label-3);
   }
 
-  /* AI describe */
-  .ask {
+  /* missing run */
+  .missing {
+    border-radius: var(--r-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+  .m-acts {
     display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    padding: 0 4px 0 14px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    transition: box-shadow var(--dur-ui) var(--ease-out);
-  }
-  .ask:focus-within {
-    box-shadow: inset 0 0 0 2px var(--cool);
-  }
-  .ask input {
-    flex: 1;
-    min-width: 0;
-    height: 44px;
-    border: 0;
-    background: none;
-    color: var(--label);
-    font: inherit;
-    /* ≥16px so iOS doesn't zoom on focus */
-    font-size: max(16px, var(--fs-body));
-    outline: none;
-  }
-  .ask input::placeholder {
-    color: var(--label-3);
-  }
-  .sugg {
-    margin-top: var(--sp-3);
-  }
-  .s-code,
-  .c-code {
-    padding: 12px;
-    border-radius: var(--r-inner);
-    background: var(--fill-3);
-    font-size: var(--fs-footnote);
-    line-height: 1.5;
-    color: var(--label);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .p {
-    color: var(--accent);
-    font-weight: var(--w-semibold);
-  }
-  .s-note {
-    margin: var(--sp-2) 0 0;
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label-2);
-  }
-  .s-warn,
-  .s-ok,
-  .c-warn {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin: var(--sp-2) 0 0;
-    font-size: var(--fs-footnote);
-    line-height: 1.4;
-    color: var(--warn);
-  }
-  .s-ok {
-    color: var(--good);
-  }
-  .s-warn :global(svg),
-  .s-ok :global(svg),
-  .c-warn :global(svg) {
-    flex: none;
-    margin-top: 1px;
-  }
-  .s-foot {
-    display: flex;
-    align-items: center;
+    flex-wrap: wrap;
     justify-content: center;
     gap: var(--sp-2);
-    margin-top: var(--sp-2);
   }
-  .link {
+
+  /* recent */
+  .hdr-btn {
     position: relative;
-    padding: 6px 12px;
+    padding: 4px 0;
     border: 0;
     background: none;
     font: inherit;
     font-size: var(--fs-footnote);
-    color: var(--label-3);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
   }
-  .link::before {
+  .hdr-btn::before {
     content: '';
     position: absolute;
-    left: 0;
-    right: 0;
-    top: 50%;
-    height: 44px;
-    translate: 0 -50%;
+    inset: -10px -8px;
+  }
+  .sk-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    border-radius: var(--r-card);
+    overflow: hidden;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+  .sk-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px var(--card-pad);
   }
 
   /* confirm */
@@ -1287,6 +1711,9 @@
     flex-direction: column;
     gap: var(--sp-3);
     padding-bottom: var(--sp-2);
+  }
+  .confirm :global(.parts) {
+    margin-top: 0;
   }
   .c-src,
   .c-cwd {
@@ -1311,33 +1738,13 @@
     margin: 0;
     color: var(--label-2);
   }
-  .c-warn.bad {
-    color: var(--bad);
-    font-weight: var(--w-semibold);
-  }
   .c-row {
     display: flex;
     gap: var(--sp-2);
   }
 
-  /* history */
-  .sk-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    border-radius: var(--r-card);
-    overflow: hidden;
-    background: var(--surface);
-    box-shadow: var(--shadow-card);
-  }
-  .sk-row {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 14px var(--card-pad);
-  }
-
-  :global([data-motion='reduce']) .typing::after {
+  :global([data-motion='reduce']) .typing::after,
+  :global([data-motion='reduce']) .go {
     animation: none;
   }
 </style>

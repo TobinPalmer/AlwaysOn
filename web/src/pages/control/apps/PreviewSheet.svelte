@@ -1,7 +1,8 @@
 <!--
   Large live preview of one window (16:10, refreshing every 2 s while open) with the things you'd
-  do to it: bring to front, minimise, maximise, close, move to another workspace / monitor, and
-  "What's using my GPU?" (opens the Assistant). `section="move"` opens straight on the move list.
+  do to it: bring to front, minimise, maximise, close, Live View of its display, the app's volume
+  (mixer session), move to another workspace / display, and "What's using my GPU?" (opens the
+  Assistant). `section="move"` opens straight on the move list.
 -->
 <script lang="ts">
   import type { GlazeWorkspace, WindowInfo } from '$lib/types/desktop';
@@ -12,8 +13,10 @@
   import Icon from '$lib/ui/Icon.svelte';
   import type { IconName } from '$lib/ui/icons';
   import Thumb from './Thumb.svelte';
+  import AppVolume from './AppVolume.svelte';
+  import type { Display } from './displays.svelte';
   import { cleanTitle, unsaved } from './WindowRow.svelte';
-  import { iconSrc, monitors, plural } from './util';
+  import { iconSrc, plural } from './util';
 
   interface Props {
     w: WindowInfo | null;
@@ -28,8 +31,12 @@
     onclosewin: (w: WindowInfo) => void;
     onmove: (w: WindowInfo, to: { workspace?: string; monitor?: number }) => void;
     onask: (w: WindowInfo) => void;
+    /** the PC's displays (with the workspace each shows) */
+    displays?: Display[];
+    /** open Live View of the display this window is on */
+    onlive?: (w: WindowInfo) => void;
   }
-  let { w, spaces, windows, section = 'preview', onclose, onfocus, onminimize, onmaximize, onclosewin, onmove, onask }: Props = $props();
+  let { w, spaces, windows, section = 'preview', onclose, onfocus, onminimize, onmaximize, onclosewin, onmove, onask, displays = [], onlive }: Props = $props();
 
   // keep the last window around while the sheet animates out
   let last = $state<WindowInfo | null>(null);
@@ -37,8 +44,7 @@
     if (w) last = w;
   });
   const cur = $derived(w ? (windows.find((x) => x.id === w.id) ?? w) : last);
-  const mons = $derived(monitors(spaces));
-  const onMon = $derived(cur?.workspace ? mons.find((m) => m.workspace === cur.workspace)?.index : undefined);
+  const onMon = $derived(cur?.workspace ? displays.find((m) => m.workspace === cur.workspace)?.index : undefined);
   const appsOn = (name: string) => [...new Set(windows.filter((x) => x.workspace === name).map((x) => x.app))];
 
   type Act = { icon: IconName; label: string; run: () => void; tone?: 'bad' };
@@ -61,6 +67,11 @@
         <div class="shot">
           <Thumb id={cur.id} icon={iconSrc(cur.icon_url, 128)} minimized={cur.minimized} w={720} every={2000} r="12px" />
           {#if cur.minimized}<span class="minbadge"><Icon name="minimize" size={13} stroke={2.4} /> Minimized</span>{/if}
+          {#if onlive}
+            <Pressable class="livebtn" label="Live View of {onMon != null ? `Display ${onMon + 1}` : 'the screen'}" haptic="tick" onclick={() => onlive(cur)}>
+              <i aria-hidden="true"></i> Live View
+            </Pressable>
+          {/if}
         </div>
         <p class="ttl">
           {#if unsaved(cur.title)}<span class="ed">Edited</span>{/if}
@@ -74,6 +85,10 @@
             </Pressable>
           {/each}
         </div>
+      {/if}
+
+      {#if section === 'preview'}
+        <AppVolume w={cur} />
       {/if}
 
       {#if spaces?.length}
@@ -91,12 +106,12 @@
           {/each}
         </ListGroup>
       {/if}
-      {#if mons.length > 1}
-        <ListGroup header="Move to Monitor" footer="Moves it onto the workspace that monitor is showing.">
-          {#each mons as m (m.index)}
+      {#if displays.length > 1}
+        <ListGroup header="Move to Display" footer="Moves it onto the workspace that display is showing.">
+          {#each displays as m (m.index)}
             <ListRow
-              title="Monitor {m.index + 1}"
-              subtitle="Showing workspace {m.workspace} · {plural(windows.filter((x) => x.workspace === m.workspace).length, 'window')}"
+              title="Display {m.index + 1} · {m.name}"
+              subtitle={m.workspace ? `Showing workspace ${m.workspace} · ${plural(windows.filter((x) => x.workspace === m.workspace).length, 'window')}` : 'No workspace'}
               icon="screen"
               iconTint="neutral"
               checked={onMon === m.index}
@@ -142,6 +157,35 @@
     font-weight: var(--w-semibold);
     -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
+  }
+  .shot :global(.livebtn) {
+    position: absolute !important;
+    right: 10px;
+    top: 10px;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.6);
+    color: #fff;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+  }
+  /* 44px hit area */
+  .shot :global(.livebtn)::after {
+    content: '';
+    position: absolute;
+    inset: -6px -4px;
+  }
+  .shot :global(.livebtn i) {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ff453a;
   }
   .ttl {
     margin: var(--sp-3) var(--sp-1) 0;

@@ -1,6 +1,11 @@
 // Mock for Clipboard: PC clipboard, the `clipboard` change topic, the PC's clipboard history and
 // the AI tools (Clean Up / Translate / Summarize, code + JSON helpers, OCR/describe via /ai/vision).
 //
+// The history holds two images (a receipt photo and a desktop screenshot) with thumbnails served by
+// GET /clipboard/history/{id}/thumb, and recent sensitive clips (a one-time code 35 s old, a Wi-Fi
+// password 80 s old) so the masking + two-minute expiry countdown are visible on first load. The
+// `clipboard` topic is published only on change (cadence 0); nothing here polls.
+//
 // Debug: `#/clipboard?demo=url|otp|code|json|address|email|image|private` puts that kind of clip on
 // the fake PC (once per value) so every content-aware state can be screenshotted.
 import type { ClipboardContent, ClipboardHistoryEntry, ClipboardTopic } from '$lib/types/desktop';
@@ -168,6 +173,71 @@ function drawReceipt(): string {
   return (receipt = c.toDataURL('image/jpeg', 0.84));
 }
 
+// ------------------------------------------------------------------ fake desktop screenshot (canvas)
+
+const SW = 1920;
+const SH = 1080;
+let shot: string | null = null;
+
+function drawScreenshot(): string {
+  if (shot) return shot;
+  const c = document.createElement('canvas');
+  c.width = SW;
+  c.height = SH;
+  const g = c.getContext('2d');
+  if (!g) return (shot = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=');
+  const bg = g.createLinearGradient(0, 0, SW, SH);
+  bg.addColorStop(0, '#1d3b6e');
+  bg.addColorStop(1, '#4b2a6b');
+  g.fillStyle = bg;
+  g.fillRect(0, 0, SW, SH);
+  // window
+  g.fillStyle = '#16181d';
+  g.shadowColor = 'rgba(0,0,0,0.5)';
+  g.shadowBlur = 50;
+  g.fillRect(220, 120, 1480, 820);
+  g.shadowColor = 'transparent';
+  g.fillStyle = '#23262d';
+  g.fillRect(220, 120, 1480, 56);
+  ['#ff5f57', '#febc2e', '#28c840'].forEach((col, i) => {
+    g.fillStyle = col;
+    g.beginPath();
+    g.arc(256 + i * 34, 148, 10, 0, Math.PI * 2);
+    g.fill();
+  });
+  g.fillStyle = '#e8eaf0';
+  g.font = '600 34px system-ui, sans-serif';
+  g.fillText('GPU temperature — last 24 h', 290, 250);
+  // bar chart
+  const vals = [52, 55, 61, 58, 64, 72, 78, 74, 69, 81, 84, 79, 66, 62, 70, 76, 83, 86, 80, 71, 63, 58, 54, 51];
+  vals.forEach((v, i) => {
+    const h = (v - 40) * 11;
+    g.fillStyle = v > 80 ? '#ff7a59' : '#5aa9ff';
+    g.fillRect(300 + i * 54, 880 - h, 36, h);
+  });
+  g.fillStyle = '#3a3f4a';
+  g.fillRect(290, 882, 1320, 2);
+  return (shot = c.toDataURL('image/jpeg', 0.84));
+}
+
+/** images that were sent to the fake PC (data URLs), by history id */
+const sent = new Map<string, string>();
+const imageOf = (e: H): string | null => sent.get(e.id) ?? (e.width === RW && e.height === RH ? drawReceipt() : e.width === SW && e.height === SH ? drawScreenshot() : null);
+
+/** JPEG thumbnail (longest side `size`) of a history image, as a real image/jpeg response */
+async function thumbOf(src: string, size: number): Promise<Response> {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  const s = Math.min(1, size / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(img.naturalWidth * s));
+  c.height = Math.max(1, Math.round(img.naturalHeight * s));
+  c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
+  const blob = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/jpeg', 0.75));
+  return new Response(blob, { headers: { 'content-type': 'image/jpeg', 'cache-control': 'max-age=3600' } });
+}
+
 // ------------------------------------------------------------------ state
 
 type H = ClipboardHistoryEntry & { id: string };
@@ -176,29 +246,32 @@ let seq = 140;
 const tx = (text: string, ago: number): H => ({ id: String(seq--), ts: t0 - ago, kind: 'text', text, chars: text.length });
 
 let hist: H[] = [
-  tx(SAMPLE, 40 * SEC),
-  tx(OTP_CLIP, 3 * MIN),
+  tx(SAMPLE, 20 * SEC),
+  tx(OTP_CLIP, 35 * SEC),
+  tx(WIFI_CLIP, 80 * SEC),
   tx(URL_CLIP, 9 * MIN),
   tx(CODE_CLIP, 14 * MIN),
   { id: String(seq--), ts: t0 - 21 * MIN, kind: 'image', width: RW, height: RH },
   tx(JSON_CLIP, 33 * MIN),
+  { id: String(seq--), ts: t0 - 45 * MIN, kind: 'image', width: SW, height: SH },
   tx(ADDRESS_CLIP, 52 * MIN),
   tx(EMAIL_CLIP, 80 * MIN),
   tx(PS_CLIP, 2 * HOUR + 10 * MIN),
   tx(FLIGHT_CLIP, 3 * HOUR + 25 * MIN),
-  tx(WIFI_CLIP, 5 * HOUR),
   tx(REPLY_CLIP, 7 * HOUR + 40 * MIN),
 ];
 let nextId = 141;
 let clip: ClipboardContent = { kind: 'text', text: SAMPLE, truncated: false };
-let changedMs = t0 - 40 * SEC;
+let changedMs = t0 - 20 * SEC;
 let isPrivate = false;
 
 function pushText(text: string) {
   hist = [{ id: String(nextId++), ts: Date.now(), kind: 'text' as const, text: text.slice(0, 4000), chars: text.length }, ...hist.filter((h) => h.kind !== 'text' || h.text !== text)].slice(0, 25);
 }
-function pushImage(w: number, h: number) {
-  hist = [{ id: String(nextId++), ts: Date.now(), kind: 'image' as const, width: w, height: h }, ...hist].slice(0, 25);
+function pushImage(w: number, h: number, data?: string) {
+  const id = String(nextId++);
+  if (data) sent.set(id, data);
+  hist = [{ id, ts: Date.now(), kind: 'image' as const, width: w, height: h }, ...hist].slice(0, 25);
 }
 function changed() {
   changedMs = Date.now();
@@ -321,7 +394,19 @@ const visionHandler: MockRaw[2] = (b, init, m, q) => {
   }, init.signal);
 };
 
-export const raw: MockRaw[] = [['POST', /^\/ai\/vision$/, visionHandler]];
+export const raw: MockRaw[] = [
+  ['POST', /^\/ai\/vision$/, visionHandler],
+  [
+    'GET',
+    /^\/clipboard\/history\/([^/]+)\/thumb$/,
+    async (_b, _init, m, q) => {
+      const e = hist.find((h) => h.id === m[1]);
+      const src = e?.kind === 'image' ? imageOf(e) : null;
+      if (!src) return new Response(JSON.stringify({ error: 'no such image', code: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+      return thumbOf(src, Math.min(1024, Math.max(32, Number(q.get('size')) || 160)));
+    },
+  ],
+];
 
 // ------------------------------------------------------------------ REST + topic
 
@@ -336,7 +421,7 @@ export const routes: MockRoute[] = [
       pushText(b.text);
     } else if (typeof b.image === 'string') {
       clip = { kind: 'image', image: b.image, width: 1170, height: 2532 };
-      pushImage(1170, 2532);
+      pushImage(1170, 2532, b.image);
     } else fail(400, 'text or image required');
     changed();
     return { ok: true };
@@ -353,7 +438,15 @@ export const routes: MockRoute[] = [
   ['POST', /^\/clipboard\/history\/([^/]+)\/copy$/, (_b, m) => {
     const e = hist.find((h) => h.id === m[1]);
     if (!e) return fail(404, `clip ${m[1]}`);
-    if (e.kind !== 'text' || !e.text) return fail(400, 'only text clips can be copied back');
+    if (e.kind === 'image') {
+      const img = imageOf(e);
+      if (!img) return fail(410, 'that image is no longer available');
+      clip = { kind: 'image', image: img, width: e.width ?? 0, height: e.height ?? 0 };
+      hist = [{ ...e, ts: Date.now() }, ...hist.filter((h) => h !== e)];
+      changed();
+      return { ok: true };
+    }
+    if (!e.text) return fail(400, 'empty clip');
     clip = { kind: 'text', text: e.text, truncated: false };
     pushText(e.text);
     changed();

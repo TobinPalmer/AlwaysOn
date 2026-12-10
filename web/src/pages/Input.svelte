@@ -5,12 +5,21 @@
   Left/Right buttons that press on touch-down (hold Left + drag on the pad), sticky modifiers (tap = next
   key, double-tap = lock), live typing with dictation, a Gemini command mode ("select all and copy" →
   previewed keys) and an on-screen agent ("pause the music" → confirmed clicks). Shortcut keys live in a
-  swipeable pager: F-row + navigation, numpad, edit, Windows, media with a volume slider.
+  swipeable pager: F-row + navigation, numpad, edit, Windows, media with a volume slider. The nav bar has a
+  Sound sheet (volume, mute, now playing, link to the mixer) and Trackpad settings with an animated gesture
+  guide. The connection pill shows signal bars + latency; tap it for what the number means.
+
+  Dictation can be tidied by Gemini first (punctuation, no "um"s) — you pick cleaned or as-spoken before
+  it's typed. Gemini key plans can be saved as one-tap shortcut chips (stored on this phone).
+
+  The page shell (pad, buttons, field) renders immediately; the pad says "Connecting to your PC…" until the
+  input socket is up. Sheets are code-split and load the first time they open.
 
   While the keyboard is up the pad collapses to a strip and the whole control cluster is kept above the
   keyboard (visualViewport), so you can type and point at the same time.
 
-  Deep links: ?mode=direct|trackpad  ?sheet=settings|agent[&goal=…]|command&q=…  ?ai=1  ?keys=num|edit|win|media
+  Deep links: ?mode=direct|trackpad  ?backdrop=1  ?ai=1  ?keys=num|edit|win|media
+              ?sheet=settings | sound | agent[&goal=…] | command&q=… | dictate&text=…
 -->
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
@@ -18,18 +27,14 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
-  import Slider from '$lib/ui/Slider.svelte';
-  import Switch from '$lib/ui/Switch.svelte';
-  import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
   import Button from '$lib/ui/Button.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Surface from './control/input/Surface.svelte';
   import KeyPager from './control/input/KeyPager.svelte';
-  import CommandSheet from './control/input/CommandSheet.svelte';
-  import AgentSheet from './control/input/AgentSheet.svelte';
+  import ConnPill from './control/input/ConnPill.svelte';
   import { Dictation } from './control/input/dictation.svelte';
+  import { savedShortcuts, type SavedShortcut } from './control/input/saved.svelte';
+  import type { Step } from './control/input/plan';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte';
@@ -45,6 +50,17 @@
   const canAi = $derived(has('ai'));
   const canShot = $derived(has('screen'));
   const canStream = $derived(has('screen_stream'));
+  const canAudio = $derived(has('audio'));
+  const canMedia = $derived(has('media'));
+
+  // sheets are code-split: each loads the first time it opens (keeps the page's first paint light)
+  const load = {
+    settings: () => import('./control/input/SettingsSheet.svelte'),
+    command: () => import('./control/input/CommandSheet.svelte'),
+    agent: () => import('./control/input/AgentSheet.svelte'),
+    sound: () => import('./control/input/SoundSheet.svelte'),
+    dictate: () => import('./control/input/DictationSheet.svelte'),
+  };
 
   // ------------------------------------------------------------------ link + prefs
   let link = $state<InputLink | null>(null);
@@ -78,11 +94,10 @@
     if (feedback) haptic('select');
   }
 
-  // ------------------------------------------------------------------ status + live readout
+  // ------------------------------------------------------------------ status (the pill is <ConnPill>)
   const status = $derived(link?.status ?? 'connecting');
   const rtt = $derived(link?.status === 'live' ? link.rtt : null);
   const band = $derived(rtt == null ? null : rtt < 60 ? 'good' : rtt < 150 ? 'fair' : 'poor');
-  const statusText = $derived(status === 'live' ? 'Connected' : status === 'connecting' ? 'Connecting…' : 'Not connected');
   // announced politely, and only when the state or latency band changes (not on every ping)
   const announce = $derived(
     status === 'live'
@@ -237,6 +252,19 @@
   // ------------------------------------------------------------------ dictation
   const dict = new Dictation();
   let heard = $state('');
+  let dictOpen = $state(false);
+  let dictRaw = $state('');
+  function typeHeard(text: string) {
+    if (canAi && prefs.cleanup) {
+      // let Gemini tidy it first; nothing is typed until you pick a version
+      dictRaw = text;
+      dictOpen = true;
+      field?.blur();
+      return;
+    }
+    link?.send({ type: 'text', text: text + ' ' });
+    toast.show(`Typed “${text.length > 40 ? text.slice(0, 39) + '…' : text}”`, { icon: 'keyboard', duration: 1600 });
+  }
   function mic() {
     if (dict.listening) {
       dict.stop();
@@ -259,10 +287,7 @@
         if (aiMode) {
           aiText = text;
           submitCommand();
-        } else {
-          link?.send({ type: 'text', text: text + ' ' });
-          toast.show(`Typed “${text.length > 40 ? text.slice(0, 39) + '…' : text}”`, { icon: 'keyboard', duration: 1600 });
-        }
+        } else typeHeard(text);
       },
       onfail: (why) => {
         heard = '';
@@ -274,14 +299,27 @@
   // ------------------------------------------------------------------ Gemini command mode + on-screen agent
   let commandOpen = $state(false);
   let request = $state('');
-  function submitCommand(q = aiText) {
+  let preset = $state<Step[] | null>(null);
+  function submitCommand(q = aiText, steps: Step[] | null = null) {
     q = q.trim();
     if (!q) return;
     request = q;
+    preset = steps;
     commandOpen = true;
     field?.blur();
   }
-  const CMD_CHIPS = ['Press Win+Shift+S', 'Type my email address', 'Select all and copy', 'Open Task Manager'];
+  // examples only — nothing personal (Gemini never sees your details); plain "press …" resolves on the phone
+  const CMD_CHIPS = ['Select all and copy', 'Open Task Manager', 'Paste as plain text', 'Press Win+Shift+S'];
+  const chips = $derived(CMD_CHIPS.filter((c) => !savedShortcuts.find(c)));
+  function runSaved(s: SavedShortcut) {
+    aiText = s.label;
+    submitCommand(s.label, s.steps);
+  }
+  function forget(s: SavedShortcut) {
+    haptic('medium');
+    savedShortcuts.remove(s.id);
+    toast.show(`Removed “${s.label}”`, { icon: 'star', duration: 3200, action: { label: 'Undo', run: () => savedShortcuts.add(s.label, s.steps) } });
+  }
 
   let agentOpen = $state(false);
   let agentGoal = $state('');
@@ -296,16 +334,32 @@
   // ------------------------------------------------------------------ shortcuts + settings
   let group = $state<GroupId>('keys');
   let settingsOpen = $state(false);
+  let soundOpen = $state(false);
+
+  // remember which sheets have been opened so they stay mounted (close animation, kept state)
+  const seen = $state({ settings: false, sound: false, command: false, agent: false, dictate: false });
+  $effect(() => {
+    if (settingsOpen) seen.settings = true;
+    if (soundOpen) seen.sound = true;
+    if (commandOpen) seen.command = true;
+    if (agentOpen) seen.agent = true;
+    if (dictOpen) seen.dictate = true;
+  });
 
   // ------------------------------------------------------------------ deep links
   $effect(() => {
-    const { sheet, mode, ai, goal, q, keys } = params;
+    const { sheet, mode, ai, goal, q, keys, text, backdrop } = params;
     untrack(() => {
       if (mode === 'direct' || mode === 'trackpad') prefs.mode = mode;
+      if (backdrop === '1' || backdrop === '0') prefs.backdrop = backdrop === '1';
       if (keys === 'keys' || keys === 'num' || keys === 'edit' || keys === 'win' || keys === 'media') group = keys;
       if (ai === '1') aiMode = true;
       if (sheet === 'settings') settingsOpen = true;
-      else if (sheet === 'agent') openAgent(goal ?? '', !!goal);
+      else if (sheet === 'sound') soundOpen = true;
+      else if (sheet === 'dictate' && text) {
+        dictRaw = text;
+        dictOpen = true;
+      } else if (sheet === 'agent') openAgent(goal ?? '', !!goal);
       else if (sheet === 'command' && q) {
         aiMode = true;
         aiText = q;
@@ -318,6 +372,9 @@
 <Page title="Trackpad & Keyboard" large={false}>
   {#snippet actions()}
     {#if enabled}
+      {#if canAudio || canMedia}
+        <Button variant="plain" icon="volume" round label="Sound" onclick={() => (soundOpen = true)} />
+      {/if}
       <Button variant="plain" icon="sliders" round label="Trackpad settings" onclick={() => (settingsOpen = true)} />
     {/if}
   {/snippet}
@@ -328,22 +385,7 @@
     <div class="stack" class:typing>
       <!-- status + mode -->
       <div class="bar">
-        <Pressable
-          class="status {status}"
-          label={status === 'offline' ? 'Not connected. Reconnect' : rtt != null ? `${statusText}, ${rtt} milliseconds` : statusText}
-          haptic="light"
-          onclick={() => status !== 'live' && link?.reconnect()}
-        >
-          <span class="pill">
-            <span class="led" aria-hidden="true"></span>
-            <span>{statusText}</span>
-            {#if rtt != null}
-              <span class="rtt metric {band}">{rtt} ms</span>
-            {:else if status === 'offline'}
-              <span class="retry">Retry</span>
-            {/if}
-          </span>
-        </Pressable>
+        <ConnPill {link} />
         <Segmented
           size="sm"
           label="Pointer mode"
@@ -473,7 +515,13 @@
                 <span>Do it on screen…</span>
               </Pressable>
             {/if}
-            {#each CMD_CHIPS as c (c)}
+            {#each savedShortcuts.list as s (s.id)}
+              <Pressable class="chip saved" haptic="select" label="{s.label}. Saved shortcut — touch and hold to remove" onclick={() => runSaved(s)} onlongpress={() => forget(s)}>
+                <Icon name="star" size={14} />
+                <span>{s.label}</span>
+              </Pressable>
+            {/each}
+            {#each chips as c (c)}
               <Pressable class="chip" haptic="select" onclick={() => ((aiText = c), submitCommand(c))}>{c}</Pressable>
             {/each}
           </div>
@@ -483,75 +531,53 @@
       {#if !typing}
         <p class="note">
           {#if aiMode}
-            Gemini turns requests into keystrokes you can check before they’re sent.
+            Gemini turns requests into keystrokes you can check before they’re sent. Save the ones you reuse as shortcuts.
           {:else}
             Letters are typed live. Tap a modifier for the next key, double-tap to lock it.
           {/if}
         </p>
-        <KeyPager bind:group onkey={shortcut} canAudio={has('audio')} canMedia={has('media')} />
+        <KeyPager bind:group onkey={shortcut} {canAudio} {canMedia} />
       {/if}
     </div>
   {/if}
 </Page>
 
-<Sheet bind:open={settingsOpen} title="Trackpad">
-  <div class="sheet">
-    <div class="speed">
-      <div class="speed-h">
-        <span>Pointer speed</span>
-        <span class="metric">{Math.round(prefs.speed * 100)}%</span>
-      </div>
-      <Slider variant="line" label="Pointer speed" bind:value={prefs.speed} icon="cursor" />
-    </div>
-    <ListGroup>
-      <ListRow title="Natural scrolling" subtitle="Content follows your fingers" icon="arrow-up" iconTint="accent">
-        {#snippet accessory()}
-          <Switch label="Natural scrolling" checked={prefs.natural} onchange={(c) => (prefs.natural = c)} />
-        {/snippet}
-      </ListRow>
-      <ListRow title="Tap to click" icon="hand" iconTint="good">
-        {#snippet accessory()}
-          <Switch label="Tap to click" checked={prefs.tapToClick} onchange={(c) => (prefs.tapToClick = c)} />
-        {/snippet}
-      </ListRow>
-      <ListRow title="Windows gestures" subtitle="Three- and four-finger swipes and taps" icon="apps" iconTint="neutral">
-        {#snippet accessory()}
-          <Switch label="Windows gestures" checked={prefs.gestures} onchange={(c) => (prefs.gestures = c)} />
-        {/snippet}
-      </ListRow>
-    </ListGroup>
-    <ListGroup header="Gestures">
-      <ListRow title="Right-click" value="Two-finger tap" icon="ellipsis" iconTint="neutral" />
-      <ListRow title="Middle-click" value="Three-finger tap" icon="mouse" iconTint="neutral" />
-      <ListRow title="Scroll" value="Two-finger drag" icon="arrow-down" iconTint="neutral" />
-      <ListRow title="Zoom" value="Pinch (Ctrl + wheel)" icon="search" iconTint="neutral" />
-      <ListRow title="Drag" value="Hold, then move" icon="drag-handle" iconTint="neutral" />
-    </ListGroup>
-    <ListGroup header="Windows gestures" footer={prefs.gestures ? undefined : 'Turned off — three- and four-finger touches do nothing.'}>
-      <ListRow title="Task View" value="Three fingers up" icon="apps" iconTint="neutral" />
-      <ListRow title="Show desktop" value="Three fingers down" icon="screen" iconTint="neutral" />
-      <ListRow title="Switch desktop" value="Three fingers left / right" icon="window" iconTint="neutral" />
-      <ListRow title="Quick Settings" value="Four-finger tap" icon="sliders" iconTint="neutral" />
-    </ListGroup>
-    <ListGroup header="Direct mode">
-      <ListRow title="Click" value="Tap the screen" icon="cursor" iconTint="neutral" />
-      <ListRow title="Right-click" value="Touch and hold" icon="hand" iconTint="neutral" />
-      <ListRow title="Zoom the picture" value="Pinch · two fingers to pan" icon="maximize" iconTint="neutral" />
-    </ListGroup>
-  </div>
-</Sheet>
-
-<CommandSheet
-  bind:open={commandOpen}
-  {request}
-  {link}
-  {canAi}
-  onedit={(q) => {
-    aiText = q;
-    tick().then(() => field?.focus());
-  }}
-/>
-<AgentSheet bind:open={agentOpen} {link} {monitor} goal={agentGoal} autostart={agentAuto} {canAi} {canShot} />
+<!-- sheets: mounted the first time they open, then kept (so they animate closed and keep their state) -->
+{#if settingsOpen || seen.settings}
+  {#await load.settings() then { default: SettingsSheet }}
+    <SettingsSheet bind:open={settingsOpen} bind:prefs canBackdrop={canStream || canShot} {canAi} />
+  {/await}
+{/if}
+{#if soundOpen || seen.sound}
+  {#await load.sound() then { default: SoundSheet }}
+    <SoundSheet bind:open={soundOpen} onkey={shortcut} {canAudio} {canMedia} />
+  {/await}
+{/if}
+{#if commandOpen || seen.command}
+  {#await load.command() then { default: CommandSheet }}
+    <CommandSheet
+      bind:open={commandOpen}
+      {request}
+      {preset}
+      {link}
+      {canAi}
+      onedit={(q) => {
+        aiText = q;
+        tick().then(() => field?.focus());
+      }}
+    />
+  {/await}
+{/if}
+{#if agentOpen || seen.agent}
+  {#await load.agent() then { default: AgentSheet }}
+    <AgentSheet bind:open={agentOpen} {link} {monitor} goal={agentGoal} autostart={agentAuto} {canAi} {canShot} />
+  {/await}
+{/if}
+{#if dictOpen || seen.dictate}
+  {#await load.dictate() then { default: DictationSheet }}
+    <DictationSheet bind:open={dictOpen} raw={dictRaw} {link} {canAi} />
+  {/await}
+{/if}
 
 <style>
   .stack {
@@ -573,69 +599,11 @@
     white-space: nowrap;
   }
 
-  /* status: 44 pt hit area around a 32 pt pill */
   .bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-3);
-  }
-  .bar :global(.status) {
-    display: inline-flex !important;
-    align-items: center;
-    min-height: 44px;
-    margin: -6px 0;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-    white-space: nowrap;
-  }
-  .led {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--label-3);
-  }
-  .bar :global(.status.live .led) {
-    background: var(--good);
-    box-shadow: 0 0 0 3px var(--good-bg);
-  }
-  .bar :global(.status.connecting .led) {
-    background: var(--warn);
-    animation: blink 1s var(--ease-in-out) infinite alternate;
-  }
-  .bar :global(.status.offline .pill) {
-    color: var(--bad);
-  }
-  .bar :global(.status.offline .led) {
-    background: var(--bad);
-  }
-  .rtt {
-    color: var(--label-2);
-    font-weight: var(--w-regular);
-  }
-  .rtt.fair {
-    color: var(--warn);
-  }
-  .rtt.poor {
-    color: var(--bad);
-  }
-  .retry {
-    color: var(--accent);
-  }
-  @keyframes blink {
-    to {
-      opacity: 0.3;
-    }
   }
 
   /* monitors */
@@ -840,6 +808,13 @@
     font-weight: var(--w-medium);
     white-space: nowrap;
   }
+  .chips :global(.chip.saved) {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--separator);
+  }
+  .chips :global(.chip.saved svg) {
+    color: var(--warn);
+  }
   .chips :global(.chip.agent) {
     background: var(--accent-soft);
     color: var(--accent);
@@ -853,35 +828,7 @@
     line-height: 1.4;
   }
 
-  /* settings */
-  .sheet {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-4);
-    padding-bottom: var(--sp-4);
-  }
-  .sheet :global(.group) {
-    margin: 0;
-  }
-  .speed {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    padding: var(--sp-4);
-    border-radius: var(--r-card);
-    background: var(--surface);
-  }
-  .speed-h {
-    display: flex;
-    justify-content: space-between;
-    font-size: var(--fs-body);
-  }
-  .speed-h .metric {
-    color: var(--label-2);
-  }
-
-  :global([data-motion='reduce']) .cb,
-  :global([data-motion='reduce']) .led {
+  :global([data-motion='reduce']) .cb {
     transition: none;
     animation: none;
   }

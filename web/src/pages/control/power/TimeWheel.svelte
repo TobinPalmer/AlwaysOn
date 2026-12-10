@@ -1,5 +1,5 @@
 <!--
-  iOS-style time picker wheel (hour · minute · AM/PM, or 24-hour by locale).
+  iOS-style time picker wheel (hour · minute · AM/PM, or 24-hour by locale). Hour and minute spin endlessly.
 
     <TimeWheel bind:value={min} label="Shut down at" />     value = minutes after midnight
 -->
@@ -39,8 +39,8 @@
 
 <div class="tw" role="group" aria-label={label}>
   <div class="band" aria-hidden="true"></div>
-  <WheelColumn items={hours} index={h12 ? h % 12 : h} label="Hour" align="end" onpick={(i) => set(h12 ? i + (isPm ? 12 : 0) : i, mi)} />
-  <WheelColumn items={mins} index={mi} label="Minute" align={h12 ? 'center' : 'start'} onpick={(i) => set(h, i)} />
+  <WheelColumn items={hours} index={h12 ? h % 12 : h} label="Hour" align="end" cyclic onpick={(i) => set(h12 ? i + (isPm ? 12 : 0) : i, mi)} />
+  <WheelColumn items={mins} index={mi} label="Minute" align={h12 ? 'center' : 'start'} cyclic onpick={(i) => set(h, i)} />
   {#if h12}
     <WheelColumn items={[am, pm]} index={isPm ? 1 : 0} label="AM or PM" align="start" width="58px" onpick={(i) => set((h % 12) + (i ? 12 : 0), mi)} />
   {/if}

@@ -13,7 +13,7 @@
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import { iconSrc } from './util';
+  import { iconSrc, tileName } from './util';
 
   interface Props {
     app: App;
@@ -54,7 +54,7 @@
       {/if}
       {#if pinned}<span class="pin" aria-hidden="true"><Icon name="pin" size={10} stroke={2.6} /></span>{/if}
     </span>
-    <span class="nm">{app.name}</span>
+    <span class="nm">{tileName(app.name)}</span>
     {#if note}<span class="note">{note}</span>{/if}
     <i class="run" class:on={running} role={running ? 'img' : 'presentation'} aria-label={running ? 'running' : undefined}></i>
   </Pressable>
@@ -182,8 +182,12 @@
     text-align: center;
     line-height: 1.2;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow-wrap: anywhere;
+    hyphens: auto;
     padding: 0 2px;
   }
   .note {

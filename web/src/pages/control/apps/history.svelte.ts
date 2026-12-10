@@ -8,7 +8,7 @@ const PKEY = 'ao.apps.pins';
 const KEEP = 20;
 /** a launch loses half its weight every 3 days */
 const HALF_LIFE = 3 * 86_400_000;
-const DEFAULTS = ['google chrome', 'visual studio code', 'spotify', 'discord', 'terminal', 'file explorer'];
+const DEFAULTS = ['google chrome', 'visual studio code', 'spotify', 'discord', 'terminal', 'file explorer', 'obs studio', 'slack', 'notion', 'outlook', 'settings', 'task manager'];
 
 function read<T>(key: string, fallback: T): T {
   try {
@@ -52,12 +52,13 @@ class History {
     return on;
   }
 
-  /** `n` apps for the Suggested row with a short reason each. */
+  /** `n` apps for the Suggested row with a short reason each. Apps that already have a window open
+   *  are left out (they're one row up, in Open Windows). */
   suggested(apps: App[], running: Set<string>, n = 4): { app: App; why: string }[] {
     const out: { app: App; why: string }[] = [];
     const seen = new Set<string>();
     const add = (a: App | undefined, why: string) => {
-      if (!a || seen.has(a.id) || out.length >= n) return;
+      if (!a || seen.has(a.id) || out.length >= n || running.has(a.name.toLowerCase())) return;
       seen.add(a.id);
       out.push({ app: a, why });
     };
@@ -69,7 +70,6 @@ class History {
       .filter((x) => x.s > 0.05)
       .sort((x, y) => y.s - x.s);
     for (const { a } of scored) add(a, 'Frequent');
-    for (const a of apps) if (running.has(a.name.toLowerCase())) add(a, 'Running');
     for (const d of DEFAULTS) add(apps.find((a) => a.name.toLowerCase() === d), '');
     for (const a of apps) add(a, '');
     return out;

@@ -5,7 +5,7 @@ import type { PowerOp, PowerPlans } from '$lib/types/system';
 import { fail, publish, type Body, type MockAction, type MockRoute } from '$lib/mock/ext';
 import * as sim from '$lib/mock/sim';
 import { S } from '$lib/mock/sim';
-import type { PowerX, WakeInfo } from '$pages/control/power';
+import type { PowerX, WakeInfo, RebootInfo, MemTrend, KeepUntil, WolTest } from '$pages/control/power';
 
 const later = (fn: () => void, ms = 60) => setTimeout(fn, ms);
 const changed = () => later(() => publish('power', power()));
@@ -35,6 +35,23 @@ function wake(): WakeInfo {
   };
 }
 
+// ---------------------------------------------------------------- restart signals (gaps: power.reboot, power.mem_trend)
+const reboot: RebootInfo = {
+  pending: true,
+  reasons: ['windows_update', 'cbs'],
+  since_ms: Date.now() - (2 * 86400 + 5 * 3600) * 1000,
+  updates: ['2026-12 Cumulative Update for Windows 11 (KB5048685)', 'Security Intelligence Update for Defender (KB2267602)', 'NVIDIA – Display – 566.36'],
+};
+const memTrend = (): MemTrend => ({
+  pct_per_day: 4.1,
+  since_ms: Date.now() - 3 * 86400e3,
+  now_pct: 71,
+  top: [{ name: 'chrome.exe', grew_mb: 2380 }, { name: 'Discord.exe', grew_mb: 910 }],
+});
+
+// ---------------------------------------------------------------- keep awake until (gap: `until` on POST /power/keep-awake)
+let awakeUntil: KeepUntil | null = null;
+
 function power(): PowerX {
   const base = sim.power();
   if (S.scheduled && S.scheduled.at_ms <= Date.now()) {
@@ -47,8 +64,10 @@ function power(): PowerX {
       S.scheduled && schedExtra
         ? { ...S.scheduled, in_s: Math.max(0, Math.round((S.scheduled.at_ms - Date.now()) / 1000)), delay_s: schedExtra.delay_s, scheduled_ms: schedExtra.scheduled_ms, require_idle_s: schedExtra.require_idle_s, wake_at_ms: schedExtra.wake_at_ms }
         : null,
-    keep_awake: { ...base.keep_awake, display: S.keepAwake && awakeDisplay },
+    keep_awake: { ...base.keep_awake, display: S.keepAwake && awakeDisplay, until: S.keepAwake ? awakeUntil : null },
     wake: wake(),
+    reboot,
+    mem_trend: memTrend(),
   };
 }
 
@@ -107,7 +126,23 @@ function jobs() {
     ],
   };
 }
+// gap: POST /power/wol/test — checks the setup, sends a real magic packet (via the relay) and listens for it
+async function wolTest(): Promise<WolTest> {
+  await new Promise((r) => setTimeout(r, 1600));
+  const w = wake().wol;
+  const checks: WolTest['checks'] = [
+    { id: 'nic', label: 'Adapter listens for magic packets', ok: true, detail: `${w.iface} · “Wake on Magic Packet” is on` },
+    { id: 'armed', label: 'Windows lets it wake the PC', ok: true, detail: 'Armed in Device Manager (powercfg /devicequery wake_armed)' },
+    { id: 'fast_startup', label: 'Fast Startup', ok: null, detail: 'On — some boards ignore magic packets after Shut Down with it on. Turn it off if waking from off fails.' },
+    { id: 'from_off', label: 'Wakes from Shut Down', ok: true, detail: 'BIOS “Power On by PCI-E” reported on (S5 wake supported)' },
+    { id: 'relay', label: 'Relay reachable', ok: true, detail: `${w.relay} answered in 12 ms` },
+    { id: 'packet', label: 'Test packet arrived', ok: true, detail: 'Sent from the relay to 3C:7C:3F:A1:5E:09, received on UDP 9 in 38 ms' },
+  ];
+  return { ok: true, checks, packet: { sent_via: w.relay ?? 'this phone', received: true, ms: 38 }, ts: Date.now() };
+}
+
 export const routes: MockRoute[] = [
+  ['POST', /^\/power\/wol\/test$/, () => wolTest()],
   ['GET', /^\/power$/, () => power()],
   ['GET', /^\/power\/plans$/, () => plans()],
   ['POST', /^\/power\/plan$/, (b) => setPlan(b)],
@@ -121,6 +156,9 @@ export const routes: MockRoute[] = [
     S.keepAwakeSince = S.keepAwake ? Date.now() : null;
     S.keepAwakeUntil = S.keepAwake && b.minutes ? Date.now() + Number(b.minutes) * 60e3 : null;
     awakeDisplay = S.keepAwake && !!b.display;
+    const u = b.until as KeepUntil | null | undefined;
+    awakeUntil = S.keepAwake && u && (u.kind === 'process' || u.kind === 'job') ? u : null;
+    if (awakeUntil) S.keepAwakeUntil = null;
     changed();
     return power();
   }],
@@ -134,10 +172,15 @@ export const actions: MockAction[] = [
 // ---------------------------------------------------------------- AI (explain the restart suggestion / power state)
 export const ask = {
   power: (b: Body) => {
-    const d = (b.data ?? {}) as { uptime_s?: number; updates?: number; winupdates?: number; idle_s?: number };
+    const d = (b.data ?? {}) as { uptime_s?: number; updates?: number; winupdates?: number; idle_s?: number; signals?: { id: string; applies: boolean; title: string }[] };
     const days = Math.floor((d.uptime_s ?? 0) / 86400);
+    const on = (d.signals ?? []).filter((s) => s.applies).map((s) => s.id);
     return [
-      `**Why restart now:** the PC has been up ${days} days and ${d.winupdates ?? 1} Windows update is staged — it only finishes installing on a restart, and until then Windows Update keeps a reboot pending and may restart on its own schedule.`,
+      on.includes('reboot')
+        ? `**Why restart now:** Windows has had a restart pending for two days — the cumulative update and the NVIDIA driver are staged but only finish installing on a restart. Until then Windows Update may restart on its own schedule.`
+        : `**Why restart now:** the PC has been up ${days} days.`,
+      '',
+      on.includes('memory') ? `**Memory:** usage has crept up about 4% a day since boot, mostly Chrome and Discord. A restart clears it; closing those two apps would too.` : `**Memory:** steady — no sign of a leak.`,
       '',
       `**Why 4:00 AM:** you haven’t used the PC between 1 and 7 AM on any night this week, and mining is the only load then. AlwaysOn waits until you’ve been idle 15 minutes, so a late session is never interrupted — it retries every 15 minutes instead.`,
       '',

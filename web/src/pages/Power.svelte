@@ -1,16 +1,18 @@
 <!--
-  Power: uptime / boot / last-wake line; a Gemini restart suggestion; a Live-Activity countdown for
-  a scheduled action (and a compact nav-bar pill once it scrolls away); Control-Center tiles for
-  lock / display off / sleep / hibernate / restart / shut down (hold-to-confirm sheet with "or
-  later"); schedules (timer, time of day, "when…" and recurring — the last two via automations);
-  keep awake; wake & startup (Wake-on-LAN, wake timer); power mode (performance, Windows power
-  plan, battery link) and sign out.
+  Power: uptime / boot / last-wake line; a restart suggestion (local heuristic over real signals:
+  pending reboot, memory trend, uptime); a Live-Activity countdown for a scheduled action (and a
+  compact nav-bar pill once it scrolls away, plus a keep-awake pill); Control-Center tiles for
+  lock / display off / sleep / hibernate / restart / shut down (hold-to-confirm sheet with "now or
+  in 15 min / 30 min / 1 hour"); schedules (timer, time of day, "when…" and recurring — the last two
+  via automations); keep awake (for a time or until a job/app is done); wake & startup (Wake-on-LAN
+  with a test, wake timer, recurring "wake, do X, sleep"); power mode; Siri/Shortcuts links; sign out.
 
-  Deep links (Siri Shortcuts / Assistant hand-off):
+  Deep links (Siri Shortcuts / Assistant hand-off — see ShortcutsSheet):
     ?op=shutdown|restart|sleep|hibernate|logout|lock|display_off   confirm sheet
-    ?op=shutdown&in=30                                            schedule sheet, 30 min timer
+    ?op=restart&in=30                                             confirm sheet, "30 min" preselected
     ?op=restart&at=04:00 | &mode=repeat | &when=idle|gpu|miner|job schedule sheet preset
-    ?sheet=schedule | plan | wake
+    ?awake=60 | ?awake=until                                      keep awake 60 min / until the download finishes
+    ?sheet=schedule | plan | wake | wol | shortcuts               open that sheet (&task=updates&repeat=daily for wake)
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -29,25 +31,29 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Banner from './control/power/Banner.svelte';
   import ScheduledPill from './control/power/ScheduledPill.svelte';
+  import AwakePill from './control/power/AwakePill.svelte';
   import ScheduleSheet from './control/power/ScheduleSheet.svelte';
   import KeepAwake from './control/power/KeepAwake.svelte';
   import Suggestion from './control/power/Suggestion.svelte';
   import Schedules from './control/power/Schedules.svelte';
   import WakeGroup from './control/power/WakeGroup.svelte';
   import PowerMode from './control/power/PowerMode.svelte';
+  import ShortcutsSheet from './control/power/ShortcutsSheet.svelte';
+  import type { WakePreset, Repeat } from './control/power/WakeSheet.svelte';
   import { ticker } from './control/power/clock.svelte';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
-  import { duration, timeOfDay } from '$lib/core/format';
+  import { timeOfDay } from '$lib/core/format';
   import {
-    OPS, DELAYS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, dayWord, upFor, bigClock, parseHhmm, automationOp, TEMPLATE_EVERY,
-    type OpMeta, type PowerX, type Mode, type Extra, type WhenKind,
+    OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, TEMPLATE_EVERY,
+    type OpMeta, type PowerX, type Mode, type Extra, type WhenKind, type PowerJob, type KeepUntil, type WakeTask,
   } from './control/power';
-  import type { PerfState, PowerOp, SystemSample, SystemStatic } from '$lib/types/system';
+  import type { HistPoint, PerfState, PowerOp, SystemSample, SystemStatic } from '$lib/types/system';
   import type { PackagesTopic } from '$lib/types/packages';
+  import type { MinerStatus } from '$lib/types/miner';
   import type { Automation, AutomationsTopic } from '$lib/types/extras';
   import type { PageProps } from '$lib/router/routes';
 
@@ -59,6 +65,7 @@
   const system = topic<SystemSample>('system');
   const pkgs = topic<PackagesTopic>('packages');
   const autoT = topic<AutomationsTopic>('automations');
+  const miner = topic<MinerStatus>('miner');
 
   // ------------------------------------------------------------------ state
   let fetched = $state<PowerX | null>(null);
@@ -73,6 +80,7 @@
     } catch (e) {
       if (!power.value) loadErr = e instanceof Error ? e.message : String(e);
     }
+    loadJobs();
   }
   $effect(() => {
     if (!power.value && !fetched) untrack(load);
@@ -81,6 +89,20 @@
   let stat = $state<SystemStatic | null>(null);
   $effect(() => {
     api.get<SystemStatic>('/system/static').then((s) => (stat = s), () => {});
+  });
+
+  // long-running jobs (gap: GET /power/jobs) — for "when the download finishes" estimates and keep-awake "until"
+  let jobs = $state<PowerJob[] | null>(null);
+  function loadJobs() {
+    api.get<{ jobs: PowerJob[] }>('/power/jobs').then((r) => (jobs = r.jobs ?? []), () => (jobs = []));
+  }
+  $effect(() => {
+    if (has('power')) untrack(loadJobs);
+  });
+  // a day of memory samples (real GET /system/history) — fallback for the memory-trend signal
+  let hist = $state<HistPoint[] | null>(null);
+  $effect(() => {
+    api.get<{ points: HistPoint[] }>('/system/history?window_ms=86400000&points=48').then((r) => (hist = r.points ?? []), () => (hist = []));
   });
 
   function adopt(r: unknown) {
@@ -115,24 +137,33 @@
     io.observe(el);
     return () => io.disconnect();
   });
+  const reduce = () => document.documentElement.dataset.motion === 'reduce';
   function toBanner() {
-    const reduce = document.documentElement.dataset.motion === 'reduce';
-    bannerEl?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+    bannerEl?.scrollIntoView({ behavior: reduce() ? 'auto' : 'smooth', block: 'start' });
+  }
+  let kaEl = $state<HTMLElement | null>(null);
+  function toAwake() {
+    kaEl?.scrollIntoView({ behavior: reduce() ? 'auto' : 'smooth', block: 'center' });
   }
 
   // ------------------------------------------------------------------ actions
   let busy = $state<PowerOp | null>(null);
   let confirmOp = $state<OpMeta | null>(null);
   let confirmOpen = $state(false);
+  /** minutes from now for the confirm sheet (0 = now) */
+  let confirmDelay = $state(0);
   let wakeOn = $state(false);
   let wakeMin = $state(7 * 60);
+  const CHIPS = [0, 15, 30, 60];
+  const chipLabel = (m: number) => (m === 0 ? 'Now' : m % 60 === 0 ? `${m / 60} hour${m === 60 ? '' : 's'}` : m > 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
+  const confirmChips = $derived(CHIPS.includes(confirmDelay) ? CHIPS : [...CHIPS, confirmDelay].sort((a, b) => a - b));
 
   async function run(op: PowerOp, extra: Extra = {}) {
     busy = op;
     try {
       adopt(await api.post('/power/' + op, extra));
       const m = OPS[op];
-      haptic(m.danger ? 'heavy' : 'medium');
+      haptic('success');
       toast.show(extra.wake_at_ms ? `${m.done} Wakes at ${timeOfDay(extra.wake_at_ms)}.` : m.done, { icon: m.icon });
       confirmOpen = false;
     } catch (e) {
@@ -142,18 +173,30 @@
       busy = null;
     }
   }
+  /** Tile press: the Pressable already gave a light tap; completion buzzes success / error. */
   function tap(m: OpMeta) {
     if (busy) return;
     if (m.instant) return run(m.op);
     openConfirm(m.op);
   }
-  function openConfirm(op: PowerOp) {
+  /** the usual wake time for "wake up at": the timer, else last wake rounded to 5 min, else 7:00 */
+  function likelyWake(): number {
+    if (wake?.timer) return Math.round(new Date(wake.timer.at_ms).getHours() * 60 + new Date(wake.timer.at_ms).getMinutes());
+    const lw = wake?.last_wake?.ts;
+    if (lw) {
+      const d = new Date(lw);
+      const m = Math.round((d.getHours() * 60 + d.getMinutes()) / 15) * 15;
+      if (m >= 240 && m <= 660) return m;
+    }
+    return 7 * 60;
+  }
+  function openConfirm(op: PowerOp, minutes = 0) {
     confirmOp = OPS[op];
+    confirmDelay = OPS[op].schedulable ? Math.max(0, Math.min(7 * 1440, Math.round(minutes))) : 0;
     wakeOn = false;
-    wakeMin = 7 * 60;
+    wakeMin = likelyWake();
     schedOpen = false;
     confirmOpen = true;
-    haptic('light');
   }
   const wakeAllowed = $derived(!!wake?.timers_allowed);
 
@@ -175,6 +218,12 @@
     } finally {
       busy = null;
     }
+  }
+  function confirmGo(m: OpMeta) {
+    const sleepy = m.op === 'sleep' || m.op === 'hibernate';
+    const at = Date.now() + confirmDelay * 60e3;
+    const extra: Extra = sleepy && wakeOn ? { wake_at_ms: nextAt(wakeMin, at) } : {};
+    return confirmDelay ? schedule(m.op, confirmDelay * 60, extra) : run(m.op, extra);
   }
 
   let cancelling = $state(false);
@@ -221,14 +270,37 @@
     if (o.when) schedWhen = o.when;
     confirmOpen = false;
     schedOpen = true;
-    haptic('light');
+  }
+
+  // ------------------------------------------------------------------ keep awake (deep link ?awake=)
+  async function keepAwake(minutes: number | 'until') {
+    let until: KeepUntil | null = null;
+    if (minutes === 'until') {
+      const list = jobs ?? (await api.get<{ jobs: PowerJob[] }>('/power/jobs').then((r) => r.jobs ?? [], () => []));
+      const j = list.find((x) => x.kind === 'download') ?? list[0];
+      if (!j) return toast.show('Nothing is downloading right now', { icon: 'sun' });
+      until = { kind: 'job', job_id: j.id, app: j.app, title: j.title };
+    }
+    try {
+      adopt(await api.post('/power/keep-awake', { enabled: true, minutes: until ? undefined : minutes, until: until ?? undefined }));
+      haptic('success');
+      toast.success(until ? `Keeping the PC awake until ${jobPhrase(until.title)} finishes` : `Keeping the PC awake for ${chipLabel(minutes as number)}`, { icon: 'sun' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
   }
 
   // ------------------------------------------------------------------ deep links
   let planOpen = $state(false);
   let wakeTimerOpen = $state(false);
+  let wolOpen = $state(false);
+  let shortcutsOpen = $state(false);
+  let wakePreset = $state<WakePreset | null>(null);
   const MODES: Mode[] = ['timer', 'at', 'when', 'repeat'];
   const WHENS: WhenKind[] = ['idle', 'gpu', 'miner', 'shell', 'packages', 'job'];
+  const TASKS: WakeTask[] = ['none', 'updates', 'mine', 'shortcut'];
+  const REPEATS: Repeat[] = ['once', 'weekdays', 'daily', 'weekends'];
   $effect(() => {
     const p = params; // a fresh object per navigation, so repeated links re-open
     untrack(() => {
@@ -238,31 +310,43 @@
       const when = WHENS.includes(p.when as WhenKind) ? (p.when as WhenKind) : undefined;
       const mode = MODES.includes(p.mode as Mode) ? (p.mode as Mode) : at != null ? 'at' : when ? 'when' : undefined;
       if (p.sheet === 'plan') planOpen = true;
-      else if (p.sheet === 'wake') wakeTimerOpen = true;
-      else if (p.sheet === 'schedule' || (op && SCHEDULABLE.includes(op) && (minutes || mode))) openSchedule({ op, mode: mode ?? 'timer', minutes, at, when });
-      else if (op) openConfirm(op);
+      else if (p.sheet === 'wake') {
+        wakePreset = { task: TASKS.includes(p.task as WakeTask) ? (p.task as WakeTask) : undefined, repeat: REPEATS.includes(p.repeat as Repeat) ? (p.repeat as Repeat) : undefined, at };
+        wakeTimerOpen = true;
+      } else if (p.sheet === 'wol') wolOpen = true;
+      else if (p.sheet === 'shortcuts') shortcutsOpen = true;
+      else if (p.sheet === 'schedule' || (op && SCHEDULABLE.includes(op) && mode)) openSchedule({ op, mode: mode ?? 'timer', minutes, at, when });
+      else if (op) openConfirm(op, minutes);
+      if (p.awake) keepAwake(p.awake === 'until' ? 'until' : Math.max(5, Math.min(1440, Number(p.awake) || 60)));
     });
   });
 
-  // ------------------------------------------------------------------ automations (power schedules)
+  // ------------------------------------------------------------------ automations (power schedules + wakes)
   let overrides = $state<Record<string, Automation>>({});
   let autoFetched = $state<Automation[] | null>(null);
   $effect(() => {
     if (has('automations') && !autoT.value && !autoFetched)
       untrack(() => api.get<AutomationsTopic>('/automations').then((r) => (autoFetched = r.automations), () => (autoFetched = [])));
   });
-  const automations = $derived(
-    (autoT.value?.automations ?? autoFetched ?? []).map((a) => (overrides[a.id] && overrides[a.id].updated_ms >= a.updated_ms ? overrides[a.id] : a)),
-  );
-  const powerAutos = $derived(automations.filter((a) => automationOp(a)));
+  const automations = $derived.by(() => {
+    const list = (autoT.value?.automations ?? autoFetched ?? []).map((a) => (overrides[a.id] && overrides[a.id].updated_ms >= a.updated_ms ? overrides[a.id] : a));
+    // automations created here but not yet in the topic
+    for (const o of Object.values(overrides)) if (!list.some((a) => a.id === o.id)) list.push(o);
+    return list;
+  });
+  const powerAutos = $derived(automations.filter((a) => automationOp(a) && !isWakeAutomation(a)));
+  const wakeAutos = $derived(automations.filter(isWakeAutomation));
   const nightly = $derived(powerAutos.find((a) => a.enabled && a.template === TEMPLATE_EVERY && automationOp(a) === 'restart'));
+  const onAuto = (a: Automation) => (overrides = { ...overrides, [a.id]: a });
 
-  // ------------------------------------------------------------------ suggestion
+  // ------------------------------------------------------------------ suggestion (local heuristic over real signals)
   const winup = $derived(pkgs.value?.managers.find((m) => m.id === 'winupdate')?.updates.length ?? 0);
-  const otherUpdates = $derived(Math.max(0, (pkgs.value?.total_updates ?? 0) - winup));
+  const signals = $derived(
+    restartSignals({ reboot: st?.reboot ?? null, winupdates: winup, uptime_s: uptime, mem: st?.mem_trend ?? memSlope(hist ?? []), memPct: system.value?.mem?.percent ?? null }),
+  );
   const SNOOZE = 'ao.power.restart-snooze';
   let snoozed = $state(Number(globalThis.localStorage?.getItem(SNOOZE) ?? 0) > Date.now());
-  const showSugg = $derived(can('restart') && !!st && !sched && !nightly && !snoozed && uptime != null && uptime >= 2 * 86400 && (winup > 0 || uptime >= 7 * 86400));
+  const showSugg = $derived(can('restart') && !!st && !sched && !nightly && !snoozed && signals.some((s) => s.applies));
   function snooze() {
     haptic('light');
     snoozed = true;
@@ -280,15 +364,17 @@
     if (sched?.action === m.op) return `In ${bigClock(remain)}`;
     if (m.op === 'sleep' && wake?.timer) return `Wakes ${dayWord(wake.timer.at_ms)} ${timeOfDay(wake.timer.at_ms)}`;
     if (m.op === 'shutdown' && wake?.wol.armed) return 'Wake-on-LAN ready';
-    if (m.op === 'restart' && winup) return `Installs ${winup} update${winup === 1 ? '' : 's'}`;
+    if (m.op === 'restart' && (st?.reboot?.pending || winup)) return 'Finishes updates';
     return m.blurb;
   }
   const tiles = $derived((['lock', 'display_off', 'sleep', 'hibernate', 'restart', 'shutdown'] as PowerOp[]).filter(can).map((o) => OPS[o]));
   const toneOf = (m: OpMeta) => (m.tone === 'bad' ? 'bad' : m.tone === 'warn' ? 'warn' : 'accent');
+  const pending = $derived(st?.reboot?.pending ? st.reboot.updates.length : winup);
 </script>
 
 <Page title="Power" onrefresh={load}>
   {#snippet actions()}
+    <AwakePill ka={st?.keep_awake ?? null} onclick={toAwake} />
     <ScheduledPill onPower show={!bannerVisible} onclick={toBanner} />
   {/snippet}
   {#snippet header()}
@@ -298,6 +384,8 @@
         {#if bootMs}<span>Booted {dayWord(bootMs)} {timeOfDay(bootMs)}</span>{/if}
         {#if woke}<span><Icon name="sunrise" size={13} stroke={2.2} />Woke by {WAKE_LABEL[woke.source]}</span>{/if}
       </p>
+    {:else if !loadErr}
+      <p class="meta" aria-hidden="true"><Skeleton w={220} h={13} delay={0} /></p>
     {/if}
   {/snippet}
 
@@ -305,67 +393,74 @@
     <EmptyState icon="power" title="Power Controls Unavailable" body="The agent on this PC can’t lock, sleep or shut it down." />
   {:else if !st && loadErr}
     <EmptyState icon="power" tone="bad" title="Can’t Reach the PC" body={loadErr} action={{ label: 'Try Again', icon: 'refresh', onclick: load }} />
+  {:else if !st}
+    <!-- page shell while the first payload loads: never a blank body -->
+    <div class="stack" aria-busy="true" aria-label="Loading power controls">
+      <div class="tiles">{#each Array(6) as _, i (i)}<Skeleton h={68} r="var(--r-card)" delay={0} />{/each}</div>
+      <div class="sk-group"><Skeleton w={90} h={12} delay={0} /><Skeleton h={132} r="var(--r-card)" delay={0} /></div>
+      <Skeleton h={168} r="var(--r-card)" delay={0} />
+      <div class="sk-group"><Skeleton w={120} h={12} delay={0} /><Skeleton h={104} r="var(--r-card)" delay={0} /></div>
+    </div>
   {:else}
     <div class="stack">
       {#if sched}
         <Banner {sched} now={clock.now} {wake} {cancelling} {extending} onextend={extend} oncancel={cancel} bind:el={bannerEl} />
       {/if}
 
-      {#if showSugg && uptime != null}
-        <Suggestion uptime_s={uptime} winupdates={winup} updates={otherUpdates} idle_s={system.value?.idle_s ?? null} busy={busy === 'restart'} onaccept={(d) => schedule('restart', d, { require_idle_s: 900 })} ondismiss={snooze} />
+      {#if showSugg}
+        <Suggestion {signals} uptime_s={uptime} idle_s={system.value?.idle_s ?? null} busy={busy === 'restart'} onaccept={(d) => schedule('restart', d, { require_idle_s: 900 })} ondismiss={snooze} />
       {/if}
 
-      {#if !st}
-        <div class="tiles">{#each Array(6) as _, i (i)}<Skeleton h={68} r="var(--r-card)" />{/each}</div>
-      {:else}
-        <div class="tiles" role="group" aria-label="Power actions">
-          {#each tiles as m (m.op)}
-            {@const on = sched?.action === m.op}
-            <Pressable
-              class="tile surface tone-{m.tone} {on ? 'on' : ''}"
-              label="{m.label}. {subFor(m)}"
-              haptic={false}
-              disabled={!!busy}
-              onclick={() => tap(m)}
-              onlongpress={m.schedulable ? () => openSchedule({ op: m.op }) : undefined}
-            >
-              <span class="t-ic">{#if busy === m.op}<Spinner size={18} />{:else}<Icon name={m.icon} size={20} stroke={2.1} />{/if}</span>
-              <span class="t-tx">
-                <b>{m.label}</b>
-                <span class:metric={on}>{subFor(m)}</span>
-              </span>
-            </Pressable>
-          {/each}
-        </div>
-      {/if}
+      <div class="tiles" role="group" aria-label="Power actions">
+        {#each tiles as m (m.op)}
+          {@const on = sched?.action === m.op}
+          <Pressable
+            class="tile surface tone-{m.tone} {on ? 'on' : ''}"
+            label="{m.label}. {subFor(m)}"
+            haptic="light"
+            disabled={!!busy}
+            onclick={() => tap(m)}
+            onlongpress={m.schedulable ? () => openSchedule({ op: m.op }) : undefined}
+          >
+            <span class="t-ic">{#if busy === m.op}<Spinner size={18} />{:else}<Icon name={m.icon} size={20} stroke={2.1} />{/if}</span>
+            <span class="t-tx">
+              <b>{m.label}</b>
+              <span class:metric={on}>{subFor(m)}</span>
+            </span>
+          </Pressable>
+        {/each}
+      </div>
 
-      {#if st && schedOps.length}
+      {#if schedOps.length}
         <Schedules
           automations={powerAutos}
           title={sched ? 'Change Schedule…' : 'Schedule…'}
-          sub={has('automations') ? 'Later, at a time, when idle, or every night' : 'Shut down, restart or sleep later'}
+          sub={has('automations') ? 'Later, at a time, when a download or the GPU is done, or every night' : 'Shut down, restart or sleep later'}
+          {jobs}
+          idle_s={system.value?.idle_s ?? null}
+          gpu={system.value?.gpu?.[0]?.usage ?? null}
+          mining={miner.value ? miner.value.state === 'mining' : null}
           onopen={() => openSchedule()}
-          onchange={(a) => (overrides = { ...overrides, [a.id]: a })}
+          onchange={onAuto}
         />
       {/if}
 
-      {#if st}
-        <KeepAwake {st} stale={power.stale} onstate={adopt} />
-      {/if}
+      <div bind:this={kaEl}>
+        <KeepAwake {st} {jobs} stale={power.stale} onstate={adopt} />
+      </div>
 
       {#if wake}
-        <WakeGroup {wake} onstate={adopt} bind:timerOpen={wakeTimerOpen} />
+        <WakeGroup {wake} automations={wakeAutos} onstate={adopt} onchange={onAuto} bind:timerOpen={wakeTimerOpen} bind:wolOpen bind:preset={wakePreset} />
       {/if}
 
-      {#if st}
-        <PowerMode perf={p ?? null} bind:planOpen />
-      {/if}
+      <PowerMode perf={p ?? null} bind:planOpen />
 
-      {#if st && can('logout')}
-        <ListGroup>
+      <ListGroup>
+        <ListRow title="Add to Siri & Shortcuts" subtitle="Lock, restart in 30 min or keep awake by voice" icon="shortcut" iconTint="accent" chevron onclick={() => (shortcutsOpen = true)} />
+        {#if can('logout')}
           <ListRow title="Sign Out…" subtitle="End the Windows session" icon="sign-out" iconTint="warn" chevron onclick={() => openConfirm('logout')} />
-        </ListGroup>
-      {/if}
+        {/if}
+      </ListGroup>
     </div>
   {/if}
 </Page>
@@ -387,8 +482,20 @@
             <Icon name={wake.wol.armed ? 'check-circle' : 'warning'} size={15} stroke={2.2} />
             {wake.wol.armed ? `Wake-on-LAN is ready — turn it back on from AlwaysOn${wake.wol.relay ? ', even away from home' : ''}.` : 'Wake-on-LAN is off — someone will need to press the power button.'}
           </p>
-        {:else if m.op === 'restart' && winup}
-          <p class="note ok"><Icon name="package" size={15} stroke={2.2} />Installs {winup} pending Windows update{winup === 1 ? '' : 's'}.</p>
+        {:else if m.op === 'restart' && pending}
+          <p class="note ok"><Icon name="package" size={15} stroke={2.2} />Finishes installing {pending} pending update{pending === 1 ? '' : 's'}.</p>
+        {/if}
+        {#if m.schedulable}
+          <div class="later" role="listbox" aria-label="When">
+            {#each confirmChips as d (d)}
+              <Pressable class="chip {confirmDelay === d ? 'on' : ''}" role="option" selected={confirmDelay === d} haptic="select" onclick={() => (confirmDelay = d)}>{chipLabel(d)}</Pressable>
+            {/each}
+            <Pressable class="chip" haptic="select" onclick={() => openSchedule({ op: m.op, minutes: confirmDelay || 60 })}>More…</Pressable>
+          </div>
+          {#if confirmDelay}
+            {@const at = Date.now() + confirmDelay * 60e3}
+            <p class="when">{m.label} {dayWord(at)} at <b>{timeOfDay(at)}</b> — you can cancel until then.</p>
+          {/if}
         {/if}
         {#if sleepy && wake}
           <div class="wrow" class:dim={!wakeAllowed}>
@@ -398,23 +505,14 @@
           </div>
         {/if}
         <HoldButton
-          label="Hold to {m.label}"
+          label={confirmDelay ? `Hold to ${m.label} in ${chipLabel(confirmDelay)}` : `Hold to ${m.label}`}
           holdingLabel="Keep holding…"
-          icon={m.icon}
+          icon={confirmDelay ? 'clock' : m.icon}
           tone={toneOf(m)}
           full
           busy={busy === m.op}
-          onconfirm={() => run(m.op, sleepy && wakeOn ? { wake_at_ms: nextAt(wakeMin) } : {})}
+          onconfirm={() => confirmGo(m)}
         />
-        {#if m.schedulable}
-          <div class="later">
-            <span>Or later</span>
-            {#each DELAYS.slice(0, 3) as d (d.min)}
-              <Pressable class="chip" haptic="select" onclick={() => schedule(m.op, d.min * 60, sleepy && wakeOn ? { wake_at_ms: nextAt(wakeMin, Date.now() + d.min * 60e3) } : {})}>{d.label}</Pressable>
-            {/each}
-            <Pressable class="chip" haptic="select" onclick={() => openSchedule({ op: m.op })}>More…</Pressable>
-          </div>
-        {/if}
       {/if}
     </div>
   {/if}
@@ -432,12 +530,14 @@
   onschedule={(op, d, extra) => schedule(op, d, extra)}
 />
 
+<ShortcutsSheet bind:open={shortcutsOpen} />
+
 <style>
   .meta {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 2px var(--sp-3);
+    gap: 2px var(--sp-2);
     margin: calc(var(--sp-1) * -1) 0 0;
     font-size: var(--fs-footnote);
     color: var(--label-2);
@@ -448,9 +548,9 @@
     gap: 4px;
     white-space: nowrap;
   }
-  .meta span + span::before {
+  .meta span:not(:last-child)::after {
     content: '·';
-    margin-right: var(--sp-2);
+    margin-left: var(--sp-1);
     color: var(--label-3);
   }
   .meta :global(svg) {
@@ -470,12 +570,12 @@
   /* Control Center tiles: icon left, title + live subtitle right */
   .tiles {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--gap);
   }
   @media (min-width: 600px) {
     .tiles {
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
   .tiles :global(.tile) {
@@ -483,6 +583,8 @@
     display: flex !important;
     align-items: center;
     gap: 10px;
+    min-width: 0;
+    overflow: hidden;
     min-height: 68px;
     padding: 0 12px;
     border-radius: var(--r-card);
@@ -512,6 +614,7 @@
     color: var(--on-accent, #fff);
   }
   .t-tx {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -629,4 +732,24 @@
     font-weight: var(--w-semibold);
     font-size: var(--fs-footnote);
   }
+  .later :global(.chip.on) {
+    background: var(--accent);
+    color: var(--on-accent, #fff);
+  }
+  .when {
+    margin: 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .when b {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .sk-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    margin-top: var(--sp-2);
+  }
 </style>
+

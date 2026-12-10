@@ -1,9 +1,12 @@
 <!--
   "Using the Most": the three busiest processes from the live `system` topic (`top.cpu`), each with
-  its CPU and memory. "End" reveals a hold-to-confirm End Task (POST /processes/kill-by-name, i.e.
-  the whole app like Task Manager's End task). "See All" opens the Processes page.
+  its CPU and memory as text plus a small load bar. No destructive button on the row: swipe left
+  (or long-press) for End Task. Ending hides the row at once and shows an undo toast; the actual
+  POST /processes/kill-by-name (the whole app, like Task Manager's End task) is only sent after
+  the 5 s undo window (or when leaving the page). Tap a row for its details on the Processes page.
 -->
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { topic } from '$lib/core/live.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
@@ -11,22 +14,26 @@
   import { nav } from '$lib/router/router.svelte';
   import type { SystemSample, TopProc } from '$lib/types/system';
   import type { WindowInfo } from '$lib/types/desktop';
+  import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import SwipeRow from './SwipeRow.svelte';
   import { iconSrc } from './util';
 
   interface Props {
     windows: WindowInfo[];
+    /** bring a window to the front (context menu) */
+    onfocus?: (w: WindowInfo) => void;
   }
-  let { windows }: Props = $props();
+  let { windows, onfocus }: Props = $props();
 
   const sys = topic<SystemSample>('system');
+  /** ended rows are hidden right away (kill still pending in `pending`, or already sent) */
   let ended = $state<Record<string, true>>({});
   let open = $state<string | null>(null);
-  let busy = $state<string | null>(null);
+  const pending = new Map<string, { p: TopProc; timer: ReturnType<typeof setTimeout> }>();
 
   const key = (n: string) => n.toLowerCase().replace(/\.exe$/, '');
   const procs = $derived((sys.value?.top?.cpu ?? []).filter((p) => !ended[key(p.name)] && p.cpu > 0.05).slice(0, 3));
@@ -37,21 +44,54 @@
   const pct = (v: number) => (v >= 10 ? Math.round(v).toString() : v.toFixed(1));
   const heat = (v: number) => (v >= 25 ? 'bad' : v >= 10 ? 'warn' : '');
 
-  async function end(p: TopProc) {
-    const k = key(p.name);
-    busy = k;
+  async function commit(k: string) {
+    const it = pending.get(k);
+    if (!it) return;
+    clearTimeout(it.timer);
+    pending.delete(k);
     try {
-      const r = await api.post<{ killed: number }>('/processes/kill-by-name', { name: p.name });
-      ended = { ...ended, [k]: true };
-      open = null;
-      toast.success(`Ended ${label(p)}`, { detail: r?.killed > 1 ? `${r.killed} processes` : undefined, icon: 'check-circle' });
+      const r = await api.post<{ killed: number }>('/processes/kill-by-name', { name: it.p.name });
+      if (r?.killed > 1) toast.show(`Ended ${label(it.p)}`, { detail: `${r.killed} processes`, icon: 'check-circle' });
     } catch (e) {
+      const { [k]: _, ...rest } = ended;
+      ended = rest;
       haptic('error');
       toast.error(e);
-    } finally {
-      busy = null;
     }
   }
+  function end(p: TopProc) {
+    const k = key(p.name);
+    if (pending.has(k)) return;
+    haptic('medium');
+    open = null;
+    ended = { ...ended, [k]: true };
+    pending.set(k, { p, timer: setTimeout(() => commit(k), 5000) });
+    toast.undo(
+      `Ending ${label(p)}`,
+      () => {
+        const it = pending.get(k);
+        if (it) clearTimeout(it.timer);
+        pending.delete(k);
+        const { [k]: _, ...rest } = ended;
+        ended = rest;
+        haptic('light');
+      },
+      { icon: 'close', detail: 'Unsaved work will be lost.' },
+    );
+  }
+  onDestroy(() => {
+    for (const k of [...pending.keys()]) void commit(k);
+  });
+
+  const details = (p: TopProc) => nav.push('processes', { name: p.name });
+  const menu = (p: TopProc): MenuItem[] => {
+    const w = winFor(p);
+    return [
+      { label: 'Show in Processes', icon: 'cpu', run: () => details(p) },
+      ...(w && onfocus ? [{ label: 'Bring to Front', icon: 'window', run: () => onfocus(w) } satisfies MenuItem] : []),
+      { label: 'End Task', icon: 'close', destructive: true, run: () => end(p) },
+    ];
+  };
 </script>
 
 <ListGroup header="Using the Most" class="top-use">
@@ -70,28 +110,26 @@
     {#each procs as p (key(p.name))}
       {@const w = winFor(p)}
       {@const k = key(p.name)}
-      <div class="item" class:open={open === k}>
-        <div class="row">
-          {#if w}<img class="ic" src={iconSrc(w.icon_url, 48)} alt="" />{:else}<span class="ic glyph"><Icon name={k === 'bzminer' ? 'pickaxe' : k === 'vmmem' ? 'terminal' : 'cpu'} size={16} stroke={2} /></span>{/if}
-          <span class="grow">
-            <span class="nm">{label(p)}</span>
-            <span class="meta num"><b class={heat(p.cpu)}>{pct(p.cpu)}%</b> CPU · {gb(p.mem)}</span>
-          </span>
-          <Pressable
-            class="end {open === k ? 'on' : ''}"
-            label={open === k ? 'Cancel' : `End ${label(p)}`}
-            haptic="tick"
-            onclick={() => (open = open === k ? null : k)}
-          >
-            {open === k ? 'Cancel' : 'End'}
-          </Pressable>
-        </div>
-        {#if open === k}
-          <div class="confirm">
-            <HoldButton label="Hold to End {label(p)}" holdingLabel="Ending…" icon="close" busy={busy === k} onconfirm={() => end(p)} />
-            <p class="hint">Unsaved work in {label(p)} will be lost.</p>
+      <div class="item">
+        <SwipeRow
+          actions={[{ label: 'End Task', icon: 'close', tone: 'bad', run: () => end(p) }]}
+          menu={menu(p)}
+          title={label(p)}
+          label="{label(p)}, {pct(p.cpu)}% CPU, {gb(p.mem)}. Swipe left or long-press to end."
+          open={open === k}
+          onopenchange={(o) => (open = o ? k : open === k ? null : open)}
+          onclick={() => details(p)}
+        >
+          <div class="row">
+            {#if w}<img class="ic" src={iconSrc(w.icon_url, 48)} alt="" />{:else}<span class="ic glyph"><Icon name={k === 'bzminer' ? 'pickaxe' : k === 'vmmem' ? 'terminal' : 'cpu'} size={16} stroke={2} /></span>{/if}
+            <span class="grow">
+              <span class="nm">{label(p)}</span>
+              <span class="meta num"><b class={heat(p.cpu)}>{pct(p.cpu)}%</b> CPU · {gb(p.mem)}</span>
+            </span>
+            <span class="bar {heat(p.cpu)}" aria-hidden="true"><i style="transform:scaleX({Math.min(1, p.cpu / 50)})"></i></span>
+            <Icon name="chevron-right" size={14} stroke={2.4} class="chev" />
           </div>
-        {/if}
+        </SwipeRow>
       </div>
     {/each}
   {/if}
@@ -116,6 +154,7 @@
   .sk + .sk::before {
     content: '';
     position: absolute;
+    z-index: 1;
     left: calc(var(--sp-4) + 30px + var(--sp-3));
     right: 0;
     top: 0;
@@ -177,38 +216,30 @@
   .meta b.bad {
     color: var(--bad);
   }
-  .row :global(.end) {
+  .bar {
     flex: none;
-    min-width: 64px;
-    height: 30px;
-    padding: 0 12px;
-    display: grid !important;
-    place-items: center;
-    border-radius: var(--r-pill);
-    background: color-mix(in srgb, var(--bad) 13%, transparent);
-    color: var(--bad);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    position: relative;
-  }
-  /* 44px hit area */
-  .row :global(.end)::after {
-    content: '';
-    position: absolute;
-    inset: -7px -4px;
-  }
-  .row :global(.end.on) {
+    width: 44px;
+    height: 5px;
+    border-radius: 3px;
     background: var(--fill-3);
-    color: var(--label-2);
+    overflow: hidden;
   }
-  .confirm {
-    padding: 0 var(--sp-4) var(--sp-3);
-    animation: ao-rise-in 260ms var(--ease-out) both;
+  .bar i {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 600ms var(--ease-out);
   }
-  .hint {
-    margin: 6px 0 0;
-    text-align: center;
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
+  .bar.warn i {
+    background: var(--warn);
+  }
+  .bar.bad i {
+    background: var(--bad);
+  }
+  .row :global(.chev) {
+    flex: none;
+    color: var(--label-4, var(--label-3));
+    margin-right: -4px;
   }
 </style>

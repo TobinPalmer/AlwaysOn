@@ -5,6 +5,7 @@
               middle click; hold-then-move drags; two fingers scroll; pinch = Ctrl + wheel (zoom in the PC
               app); three-finger swipes and a four-finger tap send Windows gestures (Task View, Show
               desktop, switch desktop, Quick Settings) with a HUD label + haptic.
+    Backdrop  (trackpad, optional) the same live picture, dimmed behind the pad.
     Direct    the PC's screen streamed live inside the pad at the monitor's aspect ratio (letterboxed), with a
               local pinch-zoom / two-finger-pan viewport; touches map through the zoom transform to absolute
               0..1 coordinates on the monitor. Long-press = right-click. Falls back to 1 fps snapshots when
@@ -39,6 +40,10 @@
   let { link, prefs, monitor, compact = false, canStream = true, canShot = true, describedby }: Props = $props();
 
   const direct = $derived(prefs.mode === 'direct');
+  /** trackpad mode can show the PC's screen as a dimmed backdrop (pref), hidden while typing */
+  const backdrop = $derived(!direct && prefs.backdrop && !compact && (canStream || canShot));
+  const showPicture = $derived(direct || backdrop);
+  const linkState = $derived(link?.status ?? 'connecting');
 
   // ------------------------------------------------------------------ geometry
   let pad = $state<HTMLDivElement>();
@@ -117,7 +122,7 @@
   });
   const vis = usePageVisible();
   const cfg = $derived({ fps: 5, max_width: 1280, quality: 60, monitor: monitor?.index ?? 0 });
-  const wantStream = $derived(direct && canStream && vis.value);
+  const wantStream = $derived(showPicture && canStream && vis.value);
   $effect(() => {
     if (wantStream) untrack(() => !stream.wanted && stream.open(cfg));
     else stream.close();
@@ -132,7 +137,7 @@
 
   // 1 fps snapshot fallback when streaming isn't available (older agents) or keeps failing
   let shot = $state<string | null>(null);
-  const wantShots = $derived(direct && vis.value && canShot && (!canStream || stream.status === 'error'));
+  const wantShots = $derived(showPicture && vis.value && canShot && (!canStream || stream.status === 'error'));
   $effect(() => {
     if (!wantShots) return;
     const mon = cfg.monitor;
@@ -462,6 +467,10 @@
 
   // double-tap the pad-corner zoom chip to fit
   const zoomLabel = $derived(`${z.toFixed(1)}×`);
+
+  // direct mode: size the pad to the monitor's shape so there's no dead letterbox above/below the picture
+  // (capped by the normal pad height; ultra-wide monitors keep a usable minimum)
+  const fitH = $derived(direct && !compact && W > 0 ? Math.round(Math.max(190, W / aspect)) : null);
 </script>
 
 <!-- role=application is the correct ARIA for a trackpad surface; Svelte's a11y map treats it as non-interactive -->
@@ -471,6 +480,8 @@
   class:direct
   class:compact
   class:dragging
+  class:backdrop
+  style:--fit-h={fitH ? `${fitH}px` : undefined}
   bind:this={pad}
   bind:clientWidth={W}
   bind:clientHeight={H}
@@ -487,6 +498,10 @@
   ontouchstart={(e) => e.stopPropagation()}
   oncontextmenu={(e) => e.preventDefault()}
 >
+  {#if backdrop && picture}
+    <div class="bd" aria-hidden="true"><img src={picture} alt="" draggable="false" /></div>
+  {/if}
+
   {#if direct}
     <div class="stage" class:easing style:transform="translate3d({tx}px, {ty}px, 0) scale({z})">
       <div class="screen" style:left="{rect.x}px" style:top="{rect.y}px" style:width="{rect.w}px" style:height="{rect.h}px">
@@ -543,6 +558,17 @@
 
   {#if dragging}
     <span class="badge">Dragging</span>
+  {:else if linkState !== 'live'}
+    <!-- the shell is usable straight away; this says what the link is doing -->
+    <span class="link-chip {linkState}" aria-hidden="true">
+      {#if linkState === 'connecting'}
+        <Spinner size={13} />
+        <span>Connecting to your PC…</span>
+      {:else}
+        <Icon name="warning" size={13} />
+        <span>Live link down · taps still sent</span>
+      {/if}
+    </span>
   {/if}
 
   <div class="hud-wrap" role="status" aria-live="polite">
@@ -587,6 +613,64 @@
   }
   .pad.compact {
     height: 132px;
+  }
+  .pad.direct:not(.compact) {
+    height: min(clamp(260px, 46dvh, 520px), var(--fit-h, 100vh));
+  }
+  /* trackpad over a dimmed live view of the PC */
+  .bd {
+    position: absolute;
+    inset: 0;
+  }
+  .bd img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0.5;
+    pointer-events: none;
+  }
+  .bd::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: color-mix(in oklab, var(--surface) 70%, transparent);
+  }
+  .pad.backdrop .hint {
+    color: var(--label);
+    text-shadow:
+      0 0 2px var(--surface),
+      0 1px 10px var(--surface),
+      0 0 18px var(--surface);
+  }
+  .link-chip {
+    position: absolute;
+    top: var(--sp-3);
+    left: 50%;
+    translate: -50% 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: pop var(--dur-spring-snappy) var(--spring-snappy);
+  }
+  .pad.direct .link-chip {
+    background: rgb(0 0 0 / 0.55);
+    color: rgb(255 255 255 / 0.9);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  .link-chip.offline {
+    color: var(--warn);
+  }
+  .pad.compact .link-chip {
+    top: var(--sp-2);
   }
   .pad.dragging {
     box-shadow:
@@ -788,6 +872,7 @@
   :global([data-motion='reduce']) .hint,
   :global([data-motion='reduce']) .dot,
   :global([data-motion='reduce']) .badge,
+  :global([data-motion='reduce']) .link-chip,
   :global([data-motion='reduce']) .zoom,
   :global([data-motion='reduce']) .stage {
     transition: none;

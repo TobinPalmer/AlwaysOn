@@ -61,6 +61,8 @@ const ALIAS: Record<string, string> = {
 const NAMED = new Set([
   'enter', 'tab', 'esc', 'backspace', 'delete', 'space', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
   'insert', 'printscreen', 'capslock', 'volumeup', 'volumedown', 'volumemute', 'playpause', 'next', 'prev', 'win',
+  // modifiers must normalise too, or "ctrl" in a plan's modifiers list is silently dropped (Ctrl+A → A)
+  'ctrl', 'alt', 'shift',
 ]);
 
 export function normKey(k: string): string | null {

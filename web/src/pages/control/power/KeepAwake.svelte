@@ -2,6 +2,9 @@
   Keep Awake card. The duration chips double as the start button: while it's off none is
   selected and tapping one starts keep-awake for that long; while it's on the chosen one is
   highlighted and tapping another changes it. The switch toggles with the last duration.
+  "Until…" keeps it awake until a job finishes or an app quits (gap: `until` on
+  POST /power/keep-awake). Starting a timed keep-awake asks once for notification permission so
+  the page can say when it ends (AwakePill).
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
@@ -15,14 +18,15 @@
   import { haptic } from '$lib/core/haptics';
   import { duration, timeOfDay } from '$lib/core/format';
   import { ticker } from './clock.svelte';
-  import type { PowerX } from '../power';
+  import { jobPhrase, upFor, whenAt, type PowerX, type PowerJob, type KeepUntil } from '../power';
 
   interface Props {
     st: PowerX;
     stale?: boolean;
+    jobs?: PowerJob[] | null;
     onstate: (s: unknown) => void;
   }
-  let { st, stale = false, onstate }: Props = $props();
+  let { st, stale = false, jobs = null, onstate }: Props = $props();
 
   const power = topic<PowerX>('power');
   const ka = $derived(st.keep_awake);
@@ -35,22 +39,35 @@
   ];
   const span = $derived(ka.active && ka.until_ms && ka.since_ms ? ka.until_ms - ka.since_ms : null);
   // which chip is lit: derived from the server state so it's right after a reload too
-  const lit = $derived(!ka.active ? null : span == null ? 0 : (OPTS.find((o) => o.value && Math.abs(o.value * 60e3 - span) < 90e3)?.value ?? -1));
+  const lit = $derived(!ka.active ? null : ka.until ? -2 : span == null ? 0 : (OPTS.find((o) => o.value && Math.abs(o.value * 60e3 - span) < 90e3)?.value ?? -1));
   let lastMin = $state(60);
   let busy = $state(false);
+  let untilOpen = $state(false);
+
+  /** "until" targets: each running job finishing, or its app quitting */
+  const UNTILS = $derived<KeepUntil[]>(
+    (jobs ?? []).flatMap((j) => [
+      { kind: 'job', job_id: j.id, app: j.app, title: j.title } as KeepUntil,
+      { kind: 'process', app: j.app, title: j.app.replace(/\.exe$/i, '').replace(/^\w/, (c) => c.toUpperCase()) } as KeepUntil,
+    ]),
+  );
+  const untilText = (u: KeepUntil) => (u.kind === 'job' ? `${jobPhrase(u.title)} finishes` : `${u.title} quits`);
+  const untilJob = $derived(ka.until?.kind === 'job' ? (jobs?.find((j) => j.id === (ka.until as { job_id: string }).job_id) ?? null) : null);
 
   const clock = ticker(() => !!(ka.active && ka.until_ms));
   const left = $derived(ka.active && ka.until_ms ? Math.max(0, Math.round((ka.until_ms - clock.now) / 1000)) : null);
   const frac = $derived(ka.active && ka.until_ms && span ? Math.min(1, (ka.until_ms - clock.now) / span) : ka.active ? 1 : 0);
 
-  async function set(enabled: boolean, minutes = lastMin, display = ka.display) {
+  async function set(enabled: boolean, minutes = lastMin, display = ka.display, until: KeepUntil | null = null) {
     busy = true;
     const before = st;
-    const optimistic = { active: enabled, since_ms: enabled ? Date.now() : null, until_ms: enabled && minutes ? Date.now() + minutes * 60e3 : null, display: enabled && display };
+    const optimistic = { active: enabled, since_ms: enabled ? Date.now() : null, until_ms: enabled && minutes && !until ? Date.now() + minutes * 60e3 : null, display: enabled && display, until: enabled ? until : null };
     power.patch((v) => ({ ...v, keep_awake: optimistic }));
     onstate({ ...st, keep_awake: optimistic });
+    // ask once, so the page can notify when a timed keep-awake ends
+    if (enabled && (minutes || until) && typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
     try {
-      onstate(await api.post('/power/keep-awake', { enabled, minutes: enabled && minutes ? minutes : undefined, display: enabled ? display : undefined }));
+      onstate(await api.post('/power/keep-awake', { enabled, minutes: enabled && minutes && !until ? minutes : undefined, display: enabled ? display : undefined, until: enabled && until ? until : undefined }));
       haptic(enabled ? 'success' : 'light');
     } catch (e) {
       power.patch(() => before);
@@ -63,7 +80,12 @@
   }
   function pick(min: number) {
     lastMin = min;
+    untilOpen = false;
     set(true, min);
+  }
+  function pickUntil(u: KeepUntil) {
+    untilOpen = false;
+    set(true, 0, ka.display, u);
   }
 </script>
 
@@ -77,7 +99,10 @@
         <span class="r-ic" class:on={ka.active}><Icon name={ka.active ? 'sun' : 'moon'} size={17} stroke={2.1} /></span>
       </Ring>
       <div class="t">
-        {#if ka.active}
+        {#if ka.active && ka.until}
+          <b>Until {untilText(ka.until)}</b>
+          <span>{untilJob?.eta_s != null ? `About ${upFor(untilJob.eta_s)} left · ≈ ${whenAt(Date.now() + untilJob.eta_s * 1000)}` : ka.until.kind === 'process' ? 'Then the PC can sleep again' : 'Then the PC can sleep again'}</span>
+        {:else if ka.active}
           <b class="metric">{left != null ? `${duration(left, 2)} left` : 'Until you turn it off'}</b>
           <span>{left != null && ka.until_ms ? `Can sleep again at ${timeOfDay(ka.until_ms)}` : ka.display ? 'PC and display stay on' : 'The display may still turn off'}</span>
         {:else}
@@ -91,9 +116,27 @@
         <Pressable class="chip {lit === o.value ? 'on' : ''}" pressed={lit === o.value} haptic="select" disabled={busy} label={o.value ? `Keep awake for ${o.label}` : 'Keep awake until turned off'} onclick={() => pick(o.value)}>{o.label}</Pressable>
       {/each}
     </div>
+    {#if UNTILS.length}
+      <Pressable class="until {lit === -2 ? 'on' : ''}" haptic="select" disabled={busy} pressed={untilOpen} label="Keep awake until a job finishes or an app quits" onclick={() => (untilOpen = !untilOpen)}>
+        <Icon name="download" size={15} stroke={2.1} />
+        <span>{ka.until ? `Until ${untilText(ka.until)}` : 'Until a download, render or app is done…'}</span>
+        <Icon name={untilOpen ? 'chevron-up' : 'chevron-down'} size={14} stroke={2.4} />
+      </Pressable>
+      {#if untilOpen}
+        <div class="ulist" role="listbox" aria-label="Keep awake until">
+          {#each UNTILS as u (u.kind + u.app)}
+            {@const on = !!ka.until && ka.until.kind === u.kind && ka.until.app === u.app}
+            <Pressable class="uopt {on ? 'on' : ''}" role="option" selected={on} haptic="select" feedback="highlight" onclick={() => pickUntil(u)}>
+              <span>Until {untilText(u)}</span>
+              {#if on}<Icon name="check" size={16} stroke={2.6} />{/if}
+            </Pressable>
+          {/each}
+        </div>
+      {/if}
+    {/if}
     <div class="row">
       <span><Icon name="screen" size={16} stroke={2} />Keep display on</span>
-      <Switch checked={ka.active && ka.display} tint="accent" disabled={busy || !ka.active} label="Keep display on" onchange={(on) => set(true, lit && lit > 0 ? lit : lit === 0 ? 0 : lastMin, on)} />
+      <Switch checked={ka.active && ka.display} tint="accent" disabled={busy || !ka.active} label="Keep display on" onchange={(on) => set(true, lit && lit > 0 ? lit : lit === 0 ? 0 : lastMin, on, ka.until ?? null)} />
     </div>
   </div>
 </Card>
@@ -157,6 +200,52 @@
   .chips :global(.chip.on) {
     background: var(--warn);
     color: #1a1200;
+  }
+  .ka :global(.until) {
+    display: flex !important;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 40px;
+    margin-top: calc(var(--sp-2) * -1);
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    text-align: left;
+  }
+  .ka :global(.until span) {
+    flex: 1;
+    min-width: 0;
+  }
+  .ka :global(.until.on) {
+    background: var(--warn);
+    color: #1a1200;
+  }
+  .ulist {
+    display: flex;
+    flex-direction: column;
+    margin-top: calc(var(--sp-2) * -1);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    overflow: hidden;
+  }
+  .ulist :global(.uopt) {
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    text-align: left;
+  }
+  .ulist :global(.uopt + .uopt) {
+    border-top: 0.5px solid var(--separator);
+  }
+  .ulist :global(.uopt.on) {
+    color: var(--accent);
   }
   .row {
     display: flex;

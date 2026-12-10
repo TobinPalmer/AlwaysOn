@@ -113,7 +113,7 @@
     margin: 0 calc(-1 * var(--sp-4));
     padding: 4px var(--sp-4) 8px;
     scroll-snap-type: x mandatory;
-    scroll-padding-inline: var(--sp-4);
+    scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + var(--fade));
     overscroll-behavior-x: contain;
     --l: 0px;
     --r: 0px;
@@ -128,6 +128,12 @@
   }
   .spaces::-webkit-scrollbar {
     display: none;
+  }
+  /* trailing spacer: the last chip scrolls fully clear of the edge fade */
+  .spaces::after {
+    content: '';
+    flex: none;
+    width: calc(var(--fade) - var(--sp-2));
   }
   .spaces > :global(.cm-host) {
     flex: none;
@@ -166,8 +172,14 @@
       inset 0 0 0 2px var(--accent);
   }
   .slot :global(.space.on) {
-    background: var(--accent);
-    color: var(--on-accent);
+    background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+    color: var(--accent);
+    box-shadow:
+      var(--shadow-card),
+      inset 0 0 0 1.5px var(--accent);
+  }
+  .slot :global(.space.on .l) {
+    opacity: 1;
   }
   .top {
     display: flex;
@@ -207,7 +219,7 @@
     border-radius: 4.5px;
   }
   :global(.space.on) .ics img {
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--on-accent) 40%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
   }
   .more {
     font-size: var(--fs-caption2);

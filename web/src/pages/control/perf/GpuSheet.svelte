@@ -1,7 +1,8 @@
 <!--
   GPU mode switch sheet. Three flows:
    • Eco / Standard: hold to confirm. If Eco is blocked (409 lists the processes holding the dGPU),
-     each app gets a one-tap "Close" (and "Close All and Switch"); forcing stays a secondary hold.
+     each app gets a one-tap "Close" (and "Close All and Switch"), "Switch When These Close" queues
+     a deferred switch the agent performs when the last one exits; forcing stays a secondary hold.
    • Ultimate (or leaving it): the MUX flip needs a restart — "Switch Now and Restart" (hold; queues
      the switch then POST /power/restart {delay_s}) / "Switch at Next Restart" / "Cancel".
    • A switch already queued for the next restart: Restart Now / Cancel Switch.
@@ -19,6 +20,7 @@
   import type { GpuMode } from '$lib/types/system';
   import type { IconName } from '$lib/ui/icons';
   import type { DgpuApp, PerfStateX } from './types';
+  import AppIcon from './AppIcon.svelte';
 
   interface Props {
     open?: boolean;
@@ -139,6 +141,37 @@
     busy = null;
   }
 
+  /** Deferred switch: the agent watches the listed processes and switches when the last exits. */
+  async function defer() {
+    if (!target || !apps?.length) return;
+    busy = 'defer';
+    haptic('medium');
+    const names = apps.map((a) => a.name);
+    try {
+      const r = await post({ mode: target, when_free: true, wait_for: names });
+      if (r?.modes) onstate(r);
+      haptic('success');
+      const what = apps.length === 1 ? appLabel(apps[0]) : `these ${apps.length} apps`;
+      toast.undo(`${GPU_LABEL[target]} turns on when ${what} close${apps.length === 1 ? 's' : ''}`, () => void cancelDeferred(), { icon: 'clock', duration: 6000 });
+      open = false;
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      busy = null;
+    }
+  }
+  async function cancelDeferred() {
+    if (!current) return;
+    try {
+      const r = await post({ mode: current, cancel_deferred: true });
+      if (r?.modes) onstate(r);
+      toast.show('Waiting switch cancelled', { icon: 'check' });
+    } catch (e) {
+      toast.error(e);
+    }
+  }
+
   async function queue(now: boolean) {
     if (!target || !current) return;
     const from = current;
@@ -247,7 +280,11 @@
           <ul class="apps" aria-label="Apps using the discrete GPU">
             {#each apps as a (a.name)}
               <li class="app" class:leaving={closing.has(a.name)}>
-                <span class="a-ic {a.kind === 'miner' || /miner/i.test(a.name) ? 'miner' : ''}"><Icon name={kindIcon(a)} size={18} stroke={2} /></span>
+                {#if a.icon_url}
+                  <AppIcon src={a.icon_url} name={appLabel(a)} size={32} fallback={kindIcon(a)} />
+                {:else}
+                  <span class="a-ic {a.kind === 'miner' || /miner/i.test(a.name) ? 'miner' : ''}"><Icon name={kindIcon(a)} size={18} stroke={2} /></span>
+                {/if}
                 <span class="a-t">
                   <b>{appLabel(a)}</b>
                   <small>{a.hint ?? a.name}{a.pid ? ` · PID ${a.pid}` : ''}</small>
@@ -267,8 +304,13 @@
           {:else if !apps.length}
             <Button variant="filled" size="lg" full icon="refresh" loading={busy === 'switch'} onclick={confirm}>Try Again</Button>
           {/if}
+          {#if apps.length}
+            <Button variant="gray" size="lg" full icon="clock" loading={busy === 'defer'} disabled={!!busy && busy !== 'defer'} onclick={defer}>
+              Switch When {apps.length === 1 ? 'It Closes' : 'These Close'}
+            </Button>
+          {/if}
           <HoldButton label="Force Switch" holdingLabel="Apps may crash…" icon="bolt" tone="bad" full busy={busy === 'force'} disabled={!!busy && busy !== 'force'} onconfirm={force} />
-          <p class="fine">Closing asks each app to quit. Forcing leaves them running — they may crash and lose unsaved work.</p>
+          <p class="fine">Closing asks each app to quit. Waiting switches the moment the last one exits. Forcing leaves them running — they may crash and lose unsaved work.</p>
         </div>
         {#if busy && busy !== 'force'}
           <p class="status" role="status"><Spinner size={14} />Closing and switching…</p>
@@ -416,9 +458,12 @@
   .a-t small {
     font-size: var(--fs-caption1);
     color: var(--label-3);
-    white-space: nowrap;
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
   .fine {
     margin: 2px var(--sp-2) 0;

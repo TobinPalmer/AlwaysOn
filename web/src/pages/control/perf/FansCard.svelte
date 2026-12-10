@@ -1,10 +1,12 @@
 <!--
-  Live fans: per fan a spinning glyph (speed ∝ RPM, paused offscreen / reduced motion), RPM, a
-  sparkline that starts on the first sample (history is padded), and under it the matching chip's
-  package power and clock (topic `perf.sensors`, falling back to the system sample).
+  Live fans: per fan a spinning glyph (speed ∝ RPM, paused offscreen / reduced motion), the current
+  RPM as a large tabular numeral over one sparkline of recent RPM (history is padded so the line is
+  there from the first sample), then the matching chip's package power and clock (topic
+  `perf.sensors`, falling back to the system sample). The header button opens the AI curve designer.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
+  import Button from '$lib/ui/Button.svelte';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
@@ -19,8 +21,11 @@
     stale?: boolean;
     gpuMode?: GpuMode | null;
     rpm: Record<FanId, RpmTable>;
+    /** opens the AI fan-curve designer (header button hidden when absent) */
+    ondesign?: () => void;
+    designDisabled?: boolean;
   }
-  let { sys, sensors, stale = false, gpuMode = null, rpm }: Props = $props();
+  let { sys, sensors, stale = false, gpuMode = null, rpm, ondesign, designDisabled = false }: Props = $props();
 
   const MIN_POINTS = 16;
   const fanRpm = (id: FanId) => sys?.fans.find((f) => f.name.toLowerCase().includes(id))?.rpm ?? null;
@@ -47,15 +52,14 @@
   const mhz = (id: FanId) => (id === 'cpu' ? (sensors?.cpu_mhz ?? sys?.cpu.freq_mhz ?? null) : (sensors?.gpu_mhz ?? sys?.gpu?.[0]?.clock_mhz ?? null));
   const gpuOff = $derived(gpuMode === 'eco');
   const ghz = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(2)}` : `${Math.round(n)}`);
-  const aiCtx = $derived({
-    topic: 'fans',
-    title: 'Fans',
-    data: { gpu_mode: gpuMode, ...Object.fromEntries((['cpu', 'gpu'] as const).map((id) => [id, { rpm: fanRpm(id), temp_c: temp(id), package_w: watts(id), clock_mhz: mhz(id) }])) },
-    followups: ['Why are the fans this loud?', 'Is this temperature safe?', 'How can I make it quieter?'],
-  });
 </script>
 
-<Card title="Fans" icon="fan" tint="cool" {stale} ai={aiCtx}>
+<Card title="Fans" icon="fan" tint="cool" {stale}>
+  {#snippet accessory()}
+    {#if ondesign}
+      <Button size="sm" variant="tinted" icon="fan" onclick={ondesign} disabled={designDisabled}>Design Curve</Button>
+    {/if}
+  {/snippet}
   <div class="fans">
     {#each ['cpu', 'gpu'] as const as id (id)}
       {@const r = fanRpm(id)}
@@ -73,9 +77,8 @@
             <NumberRoll value={r} format={(n) => Math.round(n).toLocaleString()} placeholder="—" /><small>RPM</small>
           </div>
           <div class="spark" aria-hidden="true">
-            <Sparkline data={padded(hist[id])} color={id === 'cpu' ? 'var(--accent)' : 'var(--cool)'} height={30} min={0} max={maxRpm(id)} fill />
+            <Sparkline data={padded(hist[id])} color={id === 'cpu' ? 'var(--accent)' : 'var(--cool)'} height={36} min={0} max={maxRpm(id)} fill />
           </div>
-          <div class="lvl {id}" aria-hidden="true"><i style="transform:scaleX({Math.min(1, (r ?? 0) / maxRpm(id))})"></i></div>
           <dl class="chip">
             {#if id === 'gpu' && gpuOff}
               <div class="off"><dt>Discrete GPU</dt><dd>Off in Eco</dd></div>
@@ -91,8 +94,8 @@
             {/if}
           </dl>
         {:else}
-          <Skeleton w="70%" h={30} r="8px" />
-          <Skeleton h={30} r="6px" />
+          <Skeleton w="70%" h={38} r="8px" />
+          <Skeleton h={34} r="6px" />
           <Skeleton h={36} r="8px" />
         {/if}
       </div>
@@ -132,8 +135,9 @@
     font-weight: var(--w-regular);
   }
   .f-rpm {
-    font-size: var(--fs-title1);
-    line-height: 1.1;
+    font-size: var(--fs-large);
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
     display: flex;
     align-items: baseline;
     gap: 5px;
@@ -148,23 +152,6 @@
   }
   .spark {
     margin: 2px 0 0;
-  }
-  .lvl {
-    height: 4px;
-    border-radius: var(--r-pill);
-    background: var(--fill-2);
-    overflow: hidden;
-  }
-  .lvl i {
-    display: block;
-    height: 100%;
-    border-radius: inherit;
-    background: var(--accent);
-    transform-origin: left;
-    transition: transform 900ms var(--ease-out);
-  }
-  .lvl.gpu i {
-    background: var(--cool);
   }
   .chip {
     display: grid;

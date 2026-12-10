@@ -12,6 +12,7 @@
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { md } from '$lib/core/md';
   import { isDangerous, shellMeta, statusText } from '../term';
+  import DangerNote from './DangerNote.svelte';
   import type { FixPlan, Step } from './plan.svelte';
   import type { Job } from './model';
 
@@ -65,7 +66,7 @@
               <div class="code mono selectable" class:typing={s.state === 'thinking'} class:muted={s.state === 'skipped'}><span class="p">{shellMeta(s.shell).prompt}</span> {s.preview}</div>
             {/if}
             {#if s.state === 'proposed'}
-              {#if danger}<p class="warn"><Icon name="warning" size={14} /> This step changes or deletes things. Hold to confirm.</p>{/if}
+              {#if danger && s.command}<DangerNote command={s.command} showCommand={false} />{/if}
               <div class="acts">
                 {#if danger}
                   <HoldButton label="Hold to Run" holdingLabel="Keep holding…" icon="play" tone="bad" full onconfirm={() => plan.run(s)} />
@@ -222,15 +223,6 @@
   }
   .acts > :global(:first-child) {
     flex: 1;
-  }
-  .warn {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    color: var(--bad);
   }
   .st {
     margin: 0;

@@ -5,23 +5,40 @@
 import type { ClipboardHistoryEntry } from '$lib/types/desktop';
 
 export type Source = 'pc' | 'phone' | 'ai';
+export type EntryKind = 'text' | 'image' | 'file';
 
 export interface ClipEntry {
   id: string;
+  /** text clips: the text; images/files: '' */
   text: string;
   source: Source;
   at: number;
   pinned?: boolean;
+  /** default 'text' (entries saved before images/files existed have no kind) */
+  kind?: EntryKind;
+  /** small JPEG data URL (images sent from this phone) */
+  thumb?: string;
+  width?: number;
+  height?: number;
+  /** files sent to the PC */
+  name?: string;
+  size?: number;
+  /** where the PC saved it */
+  path?: string;
 }
 
 /** One row of the merged Recent list. */
 export interface Row {
   key: string;
-  kind: 'text' | 'image';
+  kind: EntryKind;
   text: string;
   source: Source;
   at: number;
   pinned: boolean;
+  thumb?: string;
+  name?: string;
+  size?: number;
+  path?: string;
   /** id in the PC's history (restorable with POST /clipboard/history/{id}/copy) */
   pcId?: string;
   /** PC-history key used to hide it locally */
@@ -89,6 +106,11 @@ export const saveLang = (l: string) => {
 const norm = (t: string) => t.trim().replace(/\s+/g, ' ');
 const uid = () => Math.random().toString(36).slice(2, 10);
 
+/** Adds an image or file entry (sent from this phone) at the top. */
+export function rememberItem(list: ClipEntry[], e: Omit<ClipEntry, 'id' | 'at' | 'text'>): ClipEntry[] {
+  return [{ ...e, id: uid(), text: '', at: Date.now() }, ...list];
+}
+
 /** Adds (or bumps) an entry; identical text moves to the top instead of duplicating. */
 export function remember(list: ClipEntry[], text: string, source: Source): ClipEntry[] {
   const t = norm(text);
@@ -106,6 +128,11 @@ export function merge(local: ClipEntry[], pc: ClipboardHistoryEntry[], hidden: S
   const rows: Row[] = [];
   const byText = new Map<string, Row>();
   for (const e of local) {
+    const kind = e.kind ?? 'text';
+    if (kind !== 'text') {
+      rows.push({ key: `l:${e.id}`, kind, text: '', source: e.source, at: e.at, pinned: !!e.pinned, local: e, thumb: e.thumb, width: e.width, height: e.height, name: e.name, size: e.size, path: e.path });
+      continue;
+    }
     const r: Row = { key: `l:${e.id}`, kind: 'text', text: e.text, source: e.source, at: e.at, pinned: !!e.pinned, local: e, chars: e.text.length };
     rows.push(r);
     byText.set(norm(e.text), r);
@@ -148,6 +175,33 @@ export function stats(text: string, total?: number): string {
 }
 
 export const LANGS = ['English', 'Spanish', 'French', 'German', 'Italian', 'Portuguese', 'Japanese', 'Chinese', 'Korean'];
+
+/** "2.4 MB" */
+export function bytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(n < 10 * 1024 ** 2 ? 1 : 0)} MB`;
+  return `${(n / 1024 ** 3).toFixed(1)} GB`;
+}
+
+/** A small JPEG thumbnail (longest side `max` px) of an image data URL / object URL, for history rows. */
+export function thumbnail(src: string, max = 160): Promise<string> {
+  return new Promise((res) => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.naturalWidth * s));
+      c.height = Math.max(1, Math.round(img.naturalHeight * s));
+      const g = c.getContext('2d');
+      if (!g) return res('');
+      g.drawImage(img, 0, 0, c.width, c.height);
+      res(c.toDataURL('image/jpeg', 0.72));
+    };
+    img.onerror = () => res('');
+    img.src = src;
+  });
+}
 
 /** Read a File / Blob as a data URL. */
 export const dataUrl = (b: Blob) =>

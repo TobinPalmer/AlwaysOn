@@ -1,5 +1,6 @@
 <!--
-  How to wire AlwaysOn's clipboard URL scheme into an iOS Shortcut that appears in the Share Sheet.
+  How to wire AlwaysOn's clipboard URL scheme into an iOS Shortcut that appears in the Share Sheet
+  (and Siri), plus the deep links the page understands.
     <ShortcutSheet bind:open />
 -->
 <script lang="ts">
@@ -18,7 +19,7 @@
 
   const STEPS = [
     ['Open Shortcuts and tap ＋', 'Name the shortcut “Send to PC”.'],
-    ['Turn on “Show in Share Sheet”', 'In the shortcut’s ⓘ details. Receive Text, URLs and Images.'],
+    ['Turn on “Show in Share Sheet”', 'In the shortcut’s ⓘ details. Receive Text, URLs, Images and Files.'],
     ['Add “URL Encode”', 'Encode the Shortcut Input.'],
     ['Add “Open URLs”', 'Paste the link below, then insert the URL Encoded Text at the end.'],
   ];
@@ -27,7 +28,17 @@
     ['text=…', 'Fills the Send to PC box (nothing is sent yet)'],
     ['send=1', 'Copies it to the PC clipboard right away'],
     ['paste=1', 'Copies it and presses Ctrl+V on the PC'],
-    ['image=data:…', 'Sends a picture (Base64 Encode the image; keep it under ~2 MB)'],
+    ['image=data:…', 'Puts a picture on the PC clipboard (Base64 Encode the image; keep it under ~2 MB)'],
+    ['file=data:…&name=…', 'Saves any file to the PC’s Downloads folder, with progress (Base64 Encode the file)'],
+  ];
+
+  /** ready-made deep links: open one in Safari, a Shortcut, or a Home Screen bookmark */
+  const LINKS: { label: string; q: string }[] = [
+    { label: 'Fill the box, review, then send', q: 'text=hello%20world' },
+    { label: 'Copy straight to the PC', q: 'send=1&text=hello%20world' },
+    { label: 'Copy and paste on the PC', q: 'paste=1&text=hello%20world' },
+    { label: 'Send a picture', q: 'send=1&image=data:image/png;base64,…' },
+    { label: 'Save a file to Downloads', q: 'file=data:application/pdf;base64,…&name=Report.pdf' },
   ];
 
   async function copy(s: string) {
@@ -72,7 +83,30 @@
         <div><dt><code>{k}</code></dt><dd>{v}</dd></div>
       {/each}
     </dl>
-    <p class="fine">AlwaysOn opens to confirm what it sent and offers Undo. Links only work on a phone that’s paired with this PC.</p>
+
+    <h3 class="t-eyebrow eh">Deep links</h3>
+    <ul class="links surface">
+      {#each LINKS as l (l.q)}
+        <li>
+          <span class="lt">
+            <span>{l.label}</span>
+            <code>#/clipboard?{l.q}</code>
+          </span>
+          {#if !l.q.includes('…')}
+            <Button variant="plain" size="sm" icon="copy" round label="Copy link: {l.label}" onclick={() => copy(tpl(l.q))} />
+          {/if}
+        </li>
+      {/each}
+    </ul>
+
+    <div class="siri surface">
+      <span class="sic"><Icon name="mic" size={16} /></span>
+      <span class="st">
+        <strong>Works with Siri</strong>
+        <span>Say “Send to PC” — a shortcut’s name is its Siri phrase. Add “Get Clipboard” before “URL Encode” to send whatever this iPhone has copied, hands-free.</span>
+      </span>
+    </div>
+    <p class="fine">AlwaysOn opens to confirm what it sent and offers Undo (or Open, for files). Links only work on a phone that’s paired with this PC.</p>
   </div>
 </Sheet>
 
@@ -184,6 +218,50 @@
     margin: 0;
     font-size: var(--fs-footnote);
     color: var(--label-2);
+  }
+  .links {
+    list-style: none;
+    margin: 0;
+    padding: var(--sp-1) 0;
+  }
+  .links li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 52px;
+    padding: 6px 8px 6px var(--card-pad);
+  }
+  .links li + li {
+    border-top: 0.5px solid var(--separator);
+  }
+  .lt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+  }
+  .lt code {
+    color: var(--label-2);
+  }
+  .siri {
+    display: flex;
+    gap: var(--sp-3);
+    align-items: flex-start;
+    margin-top: var(--sp-4);
+    padding: 12px var(--card-pad);
+  }
+  .sic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, oklch(0.62 0.2 300), oklch(0.65 0.18 250));
+    color: #fff;
   }
   .fine {
     margin: var(--sp-3) var(--sp-4) 0;

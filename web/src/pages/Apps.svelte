@@ -1,15 +1,21 @@
 <!--
   Apps & Windows: everything about what's open on the PC.
-    · search field (also asks Gemini: "set up for streaming", "close everything except Discord")
-    · GlazeWM workspace chips (+ saved layouts), drop a window on a chip to move it
-    · Open Windows: live 16:10 thumbnails, swipe for Minimize / Close, long-press for more,
-      Tidy Up (Gemini picks idle heavy windows), closes are undoable
-    · Using the Most: busiest processes with hold-to-confirm End Task
-    · Suggested (frequency × recency on this device) and All Apps, with launch progress until the
-      app's window actually appears in the `windows` topic
+    · search field (also asks Gemini: "set up for streaming", "close everything except Discord");
+      the plan card ends in a reviewable step list, a before → after preview, one Do It (hold when
+      it closes anything) and Undo All
+    · GlazeWM workspace chips, a to-scale display mini-map (tap = Live View, drop a window = move it
+      to that display) and saved layouts (restore preview: "Will open / move / close")
+    · Open Windows: live 16:10 thumbnails (Active flag on the thumbnail, two-line titles, a speaker
+      glyph when the app has a mixer session), swipe for Minimize / Close, long-press for more,
+      Tidy Up (Gemini picks idle heavy windows), closes are undoable; one-time gesture tip
+    · Preview sheet: Live View of the window's display, the app's volume, move to workspace/display
+    · Using the Most: busiest processes; swipe or long-press for End Task with an undo window
+    · Suggested (frequency × recency on this device, never what's already open) and All Apps, with
+      launch progress until the app's window actually appears in the `windows` topic
+  Deep links: ?ask=<question> · ?tidy=1 · ?layout=<id> · ?preview=<app> · ?live=<app | display index>
 -->
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -26,7 +32,7 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
   import { nav } from '$lib/router/router.svelte';
-  import type { App, AppsResponse, WindowAction, WindowInfo, WindowsState } from '$lib/types/desktop';
+  import type { App, AppsResponse, AudioState, WindowAction, WindowInfo, WindowsState } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
   import WindowRow, { cleanTitle, unsaved } from './control/apps/WindowRow.svelte';
   import AppTile, { type LaunchState } from './control/apps/AppTile.svelte';
@@ -38,14 +44,23 @@
   import PreviewSheet from './control/apps/PreviewSheet.svelte';
   import LaunchSheet, { type LaunchOpts } from './control/apps/LaunchSheet.svelte';
   import SaveSheet from './control/apps/SaveSheet.svelte';
+  import MonitorMap from './control/apps/MonitorMap.svelte';
+  import LiveView from './control/apps/LiveView.svelte';
+  import Tip from './control/apps/Tip.svelte';
+  import { sessionFor } from './control/apps/AppVolume.svelte';
+  import { markCoach } from '$lib/ui/CoachMark.svelte';
   import { WinDrag } from './control/apps/drag.svelte';
   import { history } from './control/apps/history.svelte';
-  import { iconSrc, monitors, plural, sameApp, shortApp } from './control/apps/util';
+  import { displaysFor, loadDisplays } from './control/apps/displays.svelte';
+  import { edgeFade } from './control/apps/scroller';
+  import { iconSrc, plural, sameApp, shortApp } from './control/apps/util';
 
   let { params }: PageProps = $props();
 
   const has = (c: string) => !caps.known || caps.has(c);
   const win = topic<WindowsState>('windows');
+  const audio = topic<AudioState>('audio');
+  const TIP = 'apps-swipe-drag';
 
   // ------------------------------------------------------------------ data
   let fetchedWin = $state<WindowsState | null>(null);
@@ -79,6 +94,7 @@
     started = true;
     if (has('apps')) loadApps();
     if (has('windows') && !win.value) loadWindows();
+    if (has('windows')) loadDisplays();
   });
   async function refresh() {
     await Promise.all([has('apps') ? loadApps(true) : null, has('windows') ? loadWindows() : null]);
@@ -93,7 +109,8 @@
   const shownApps = $derived((apps ?? []).filter((a) => !needle || a.name.toLowerCase().includes(needle)));
   const running = $derived(new Set(allWins.map((w) => w.app.toLowerCase())));
   const spaces = $derived(ws?.glazewm && ws.workspaces?.length ? ws.workspaces : null);
-  const mons = $derived(monitors(spaces));
+  const displays = $derived(displaysFor(spaces));
+  const monOf = (w: WindowInfo) => displays.find((d) => d.workspace && d.workspace === w.workspace)?.index;
   const suggested = $derived(apps ? history.suggested(apps, running, 4) : []);
   const subtitle = $derived.by(() => {
     if (!ws) return undefined;
@@ -192,14 +209,14 @@
 
   // move
   async function move(w: WindowInfo, to: { workspace?: string; monitor?: number }, undoable = true) {
-    const target = to.workspace ?? mons.find((m) => m.index === to.monitor)?.workspace;
+    const target = to.workspace ?? displays.find((m) => m.index === to.monitor)?.workspace ?? undefined;
     if (!target || target === w.workspace) return;
     const from = w.workspace ?? null;
     haptic('success');
     patchWin((list) => list.map((x) => (x.id === w.id ? { ...x, workspace: target } : x)));
     try {
       await api.post(`/windows/${w.id}/move`, to.workspace ? { workspace: target } : { monitor: to.monitor });
-      const where = to.monitor != null ? `Monitor ${to.monitor + 1}` : `Workspace ${target}`;
+      const where = to.monitor != null ? `Display ${to.monitor + 1}` : `Workspace ${target}`;
       if (undoable && from) toast.undo(`Moved ${shortApp(w.app)} to ${where}`, () => move({ ...w, workspace: target }, { workspace: from }, false), { icon: 'sidebar' });
     } catch (e) {
       patchWin((list) => list.map((x) => (x.id === w.id ? { ...x, workspace: from } : x)));
@@ -224,20 +241,39 @@
   // swipe rows (one open at a time), preview sheet, drag to a workspace
   let openRow = $state<number | null>(null);
   let preview = $state<{ w: WindowInfo; section: 'preview' | 'move' } | null>(null);
-  const drag = new WinDrag((w, to) => move(w, { workspace: to }));
+  const drag = new WinDrag(
+    (w, to) => move(w, { workspace: to }),
+    (w, m) => move(w, { monitor: m }),
+  );
+  let live = $state<{ monitor: number; w?: WindowInfo | null } | null>(null);
+  const openLive = (w: WindowInfo) => {
+    preview = null;
+    haptic('tick');
+    live = { monitor: monOf(w) ?? 0, w };
+  };
+  /** windows a Gemini plan is closing (grace window) are hidden like swipe closes */
+  function hideWins(ids: number[], h: boolean) {
+    const next = { ...hidden };
+    for (const id of ids) {
+      if (h) next[id] = true;
+      else delete next[id];
+    }
+    hidden = next;
+  }
   const askGpu = (w: WindowInfo) => {
     preview = null;
     nav.push('assistant', { ask: `What’s using my GPU? I’m looking at ${w.app} (“${cleanTitle(w.title)}”).` });
   };
 
   const winMenu = (w: WindowInfo): MenuItem[] => {
-    const other = mons.length > 1 ? mons.find((m) => m.workspace !== w.workspace) : undefined;
+    const others = displays.length > 1 ? displays.filter((m) => m.workspace && m.workspace !== w.workspace) : [];
     return [
       { label: w.minimized ? 'Restore' : w.focused ? 'In Front' : 'Bring to Front', icon: 'window', disabled: w.focused && !w.minimized, run: () => act(w, w.minimized ? 'restore' : 'focus') },
       { label: 'Preview', icon: 'eye', run: () => (preview = { w, section: 'preview' }) },
+      { label: 'Live View', icon: 'video', run: () => openLive(w) },
       { label: w.minimized ? 'Restore' : 'Minimize', icon: w.minimized ? 'maximize' : 'minimize', run: () => act(w, w.minimized ? 'restore' : 'minimize') },
       ...(spaces ? [{ label: 'Move to Workspace…', icon: 'sidebar', run: () => (preview = { w, section: 'move' }) } satisfies MenuItem] : []),
-      ...(other ? [{ label: `Move to Monitor ${other.index + 1}`, icon: 'screen', run: () => move(w, { monitor: other.index }) } satisfies MenuItem] : []),
+      ...others.map((m) => ({ label: `Move to Display ${m.index + 1}`, icon: 'screen', run: () => move(w, { monitor: m.index }) }) satisfies MenuItem),
       { label: 'What’s Using My GPU?', icon: 'sparkle', run: () => askGpu(w) },
       { label: 'Close Window', icon: 'close', destructive: true, run: () => requestClose(w) },
     ];
@@ -302,7 +338,7 @@
   const appMenu = (a: App): MenuItem[] => {
     const open = allWins.filter((w) => sameApp(w, a.name));
     const pinned = history.pinned(a.id);
-    const m2 = mons[1];
+    const m2 = displays[1];
     return [
       { label: open.length ? 'Switch To' : 'Open', icon: open.length ? 'window' : 'external', run: () => launch(a) },
       { label: 'Open with Arguments…', icon: 'terminal', run: () => (launchOpen = { app: a }) },
@@ -315,7 +351,7 @@
           toast.show(on ? `Pinned ${a.name}` : `Unpinned ${a.name}`, { icon: on ? 'pin' : 'pin-off', detail: on ? 'It stays first in Suggested.' : undefined });
         },
       },
-      { label: 'Open on Monitor 2', icon: 'screen', disabled: !m2, run: () => launch(a, { monitor: 1 }) },
+      ...(m2 ? [{ label: `Open on Display 2`, icon: 'screen', run: () => launch(a, { monitor: 1 }) } satisfies MenuItem] : []),
       { label: 'Run as Administrator', icon: 'shield', run: () => launch(a, { admin: true }) },
       ...(open.length ? [{ label: open.length > 1 ? `Quit (${open.length} windows)` : 'Quit', icon: 'close', destructive: true, run: () => closeMany(open, `Quit ${a.name}`) } satisfies MenuItem] : []),
     ];
@@ -323,7 +359,7 @@
   const tileNote = (why: string, a: App) => {
     if (why === 'Pinned') return 'Pinned';
     const t = history.last(a.id);
-    if (!t) return why === 'Running' ? 'Open now' : '';
+    if (!t) return '';
     const m = Math.round((Date.now() - t) / 60_000);
     return m < 1 ? 'Just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
   };
@@ -350,6 +386,26 @@
     if (params?.ask) askPlan(String(params.ask));
     else if (params?.tidy) tidy();
   });
+  // ?preview=<app> / ?live=<app | display index>, once the windows are in
+  let linked = false;
+  $effect(() => {
+    if (linked || !ws?.windows.length) return;
+    linked = true;
+    untrack(() => {
+      const find = (v: string) => allWins.find((w) => String(w.id) === v || w.app.toLowerCase().includes(v.toLowerCase()) || w.exe.toLowerCase().startsWith(v.toLowerCase()));
+      if (params?.preview) {
+        const w = find(String(params.preview));
+        if (w) preview = { w, section: 'preview' };
+      } else if (params?.live != null) {
+        const v = String(params.live);
+        if (/^\d$/.test(v)) live = { monitor: Number(v) };
+        else {
+          const w = find(v);
+          if (w) live = { monitor: monOf(w) ?? 0, w };
+        }
+      }
+    });
+  });
 </script>
 
 <Page title="Apps &amp; Windows" {subtitle} onrefresh={refresh}>
@@ -358,7 +414,7 @@
       <SearchField bind:value={q} placeholder="Search apps or ask Gemini" onsubmit={(v) => v.trim() && !shownWins.length && !shownApps.length && askPlan(v.trim())} />
     </div>
     {#if !needle && !plan && has('windows')}
-      <div class="ideas" role="list" aria-label="Ask Gemini">
+      <div class="ideas" role="list" aria-label="Ask Gemini" use:edgeFade>
         {#each IDEAS as idea (idea)}
           <div role="listitem">
             <Pressable class="idea" label="Ask Gemini: {idea}" onclick={() => askPlan(idea)}>
@@ -382,7 +438,7 @@
       {/if}
       {#if plan}
         {#key plan.nonce}
-          <Plan question={plan.question} topic={plan.topic} title={plan.title} mode={plan.mode} nonce={plan.nonce} data={aiData()} windows={allWins} onclose={() => (plan = null)} />
+          <Plan question={plan.question} topic={plan.topic} title={plan.title} mode={plan.mode} nonce={plan.nonce} data={aiData()} windows={allWins} {spaces} {apps} onhide={hideWins} onclose={() => (plan = null)} />
         {/key}
       {/if}
 
@@ -390,7 +446,16 @@
       {#if spaces && !needle}
         <ListGroup header="Workspaces" class="bare">
           <SpaceChips {spaces} windows={allWins} over={drag.over} dragging={!!drag.w} onfocus={focusSpace} onmovehere={(w, name) => move(w, { workspace: name })} />
-          <Layouts current="{plural(allWins.length, 'window')} on {plural(new Set(allWins.map((w) => w.workspace).filter(Boolean)).size, 'workspace')}" />
+          {#if displays.length > 1}
+            <MonitorMap {displays} windows={allWins} over={drag.overMon} dragging={!!drag.w} from={drag.w?.workspace ?? null} onlive={(d) => (live = { monitor: d.index })} />
+          {/if}
+          <Layouts
+            current="{plural(allWins.length, 'window')} on {plural(new Set(allWins.map((w) => w.workspace).filter(Boolean)).size, 'workspace')}"
+            windows={allWins}
+            {apps}
+            {displays}
+            openId={params?.layout ? String(params.layout) : null}
+          />
         </ListGroup>
       {/if}
 
@@ -407,7 +472,7 @@
             </ListGroup>
           {/if}
         {:else if shownWins.length}
-          <ListGroup header={needle ? 'Windows' : 'Open Windows'} footer={needle ? undefined : 'Swipe left to minimize or close. Hold a thumbnail and drag it onto a workspace.'}>
+          <ListGroup header={needle ? 'Windows' : 'Open Windows'}>
             {#snippet action()}
               {#if !needle && allWins.length > 2}
                 <Pressable class="hdr-btn" label="Tidy up with Gemini" onclick={tidy}><Icon name="sparkle" size={14} stroke={2.2} /> Tidy Up</Pressable>
@@ -421,23 +486,30 @@
                   open={openRow === w.id}
                   menu={winMenu(w)}
                   lifted={drag.w?.id === w.id}
-                  onopenchange={(o) => (openRow = o ? w.id : openRow === w.id ? null : openRow)}
+                  audio={sessionFor(audio.value, w)}
+                  onopenchange={(o) => {
+                    openRow = o ? w.id : openRow === w.id ? null : openRow;
+                    if (o) markCoach(TIP);
+                  }}
                   onfocus={() => act(w, w.minimized ? 'restore' : 'focus')}
                   onpreview={() => (preview = { w, section: 'preview' })}
                   onminimize={() => act(w, w.minimized ? 'restore' : 'minimize')}
                   onclose={() => requestClose(w)}
-                  ondrag={spaces ? (e, from) => ((openRow = null), drag.start(w, e, from)) : undefined}
+                  ondrag={spaces ? (e, from) => ((openRow = null), markCoach(TIP), drag.start(w, e, from)) : undefined}
                 />
               </div>
             {/each}
           </ListGroup>
+          {#if !needle}
+            <Tip id={TIP} icon="hand" title="Swipe and drag windows" body={spaces ? 'Swipe a window left to minimize or close it. Hold its thumbnail, then drag it onto a workspace or display.' : 'Swipe a window left to minimize or close it. Touch and hold for more.'} />
+          {/if}
         {:else if !needle}
           <EmptyState compact icon="window" title="No open windows" body="Open an app below and it’ll show up here." />
         {/if}
       {/if}
 
       {#if !needle && has('processes')}
-        <TopUsage windows={allWins} />
+        <TopUsage windows={allWins} onfocus={(w) => act(w, w.minimized ? 'restore' : 'focus')} />
       {/if}
 
       <!-- launcher -->
@@ -497,6 +569,15 @@
           </div>
         {/each}
       </div>
+      {#if displays.length > 1}
+        <div class="tray-row mons">
+          {#each displays as m (m.index)}
+            <div class="drop mon" data-drop-mon={m.index} class:over={drag.overMon === m.index} class:cur={!!m.workspace && d.workspace === m.workspace} role="option" aria-selected={drag.overMon === m.index}>
+              <Icon name="screen" size={15} stroke={2.2} /><span>Display {m.index + 1}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 {/if}
@@ -513,7 +594,10 @@
   onclosewin={(w) => ((preview = null), requestClose(w))}
   onmove={(w, to) => ((preview = null), move(w, to))}
   onask={askGpu}
+  {displays}
+  onlive={openLive}
 />
+<LiveView target={live} {displays} onclose={() => (live = null)} onbring={(w) => act(w, w.minimized ? 'restore' : 'focus')} />
 <LaunchSheet app={launchOpen?.app ?? null} preset={launchOpen?.preset} {spaces} onclose={() => (launchOpen = null)} onlaunch={(a, o) => launch(a, o)} />
 <SaveSheet w={saveFor} onclose={() => (saveFor = null)} onsave={saveAndClose} ondiscard={discardAndClose} />
 
@@ -529,9 +613,23 @@
     margin: 0 calc(-1 * var(--sp-4));
     padding: 2px var(--sp-4) var(--sp-2);
     scroll-snap-type: x proximity;
-    scroll-padding-inline: var(--sp-4);
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+    /* the last chip can scroll fully clear of the trailing fade */
+    scroll-padding-inline: var(--sp-4) calc(var(--sp-4) + 36px);
+    --l: 0px;
+    --r: 0px;
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent);
+  }
+  .ideas:global(.fade-l) {
+    --l: 24px;
+  }
+  .ideas:global(.fade-r) {
+    --r: 40px;
+  }
+  .ideas::after {
+    content: '';
+    flex: none;
+    width: 24px;
   }
   .ideas::-webkit-scrollbar {
     display: none;
@@ -677,6 +775,18 @@
   }
   .drop.cur {
     opacity: 0.4;
+  }
+  .tray-row.mons {
+    margin-top: 8px;
+  }
+  .drop.mon {
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
   }
   .drop.over:not(.cur) {
     background: var(--accent);

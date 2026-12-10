@@ -4,6 +4,8 @@
 //                   clicks/typing) and delays `pong` by a realistic LAN round-trip, so the RTT readout isn't "1 ms".
 //   /screen/*       monitors, frames and shots come from the media mock (one fake desktop for every page).
 //   /ai/ask         topic `input.command`: natural language → a ```json {summary, steps}``` key plan.
+//                   topic `input.dictation`: a raw voice transcript → the cleaned-up text (punctuation,
+//                   capitals, fillers and stutters removed), nothing else.
 //   /ai/vision      prompts tagged with AGENT_MARK get a computer-use plan grounded in the fake desktop's
 //                   layout (monitor 0); every other vision prompt falls through to the media mock.
 import type { SocketLike } from '$lib/core/transport';
@@ -86,7 +88,7 @@ interface PStep {
 const key = (k: string, ...modifiers: string[]): PStep => (modifiers.length ? { kind: 'key', key: k, modifiers } : { kind: 'key', key: k });
 const text = (t: string): PStep => ({ kind: 'text', text: t });
 const wait = (ms: number): PStep => ({ kind: 'wait', ms });
-const reply = (say: string, summary: string, steps: PStep[]) => `${say}\n\n\`\`\`json\n${JSON.stringify({ summary, steps }, null, 2)}\n\`\`\``;
+const reply = (say: string, summary: string, steps: PStep[]) => `${say}\n\n\`\`\`json\n${JSON.stringify({ summary, steps })}\n\`\`\``;
 
 const CHORD = /^(?:press|hit|tap|push)?\s*((?:(?:ctrl|control|alt|shift|win|windows|cmd)\s*\+\s*)*[a-z0-9]+)$/i;
 
@@ -97,9 +99,9 @@ function commandAnswer(b: Body): string {
     .replace(/[.!?]+$/, '');
   const l = q.toLowerCase();
 
-  if (/e-?mail/.test(l) && /type|write|enter|fill/.test(l)) return reply('I’ll type your email address from your profile.', 'Type your email address', [text('tobin@alwayson.dev')]);
-  if (/phone number/.test(l)) return reply('I’ll type the phone number saved in your profile.', 'Type your phone number', [text('+1 (415) 555-0136')]);
-  if (/address/.test(l) && /type|write|enter|fill/.test(l)) return reply('I’ll type your home address on one line.', 'Type your home address', [text('1450 Larkin St, San Francisco, CA 94109')]);
+  // personal details are never known to (or sent to) the model — say so instead of inventing them
+  if (/(e-?mail|phone number|home address|password|card number)/.test(l) && /\b(my|our)\b/.test(l))
+    return 'I don’t have your personal details, and AlwaysOn never sends them to Gemini. Type it once yourself — or type it with “type …” and save that as a shortcut on this phone.';
   if (/select all/.test(l) && /copy/.test(l)) return reply('Select everything, then copy it.', 'Select all and copy', [key('a', 'ctrl'), key('c', 'ctrl')]);
   if (/select all/.test(l) && /cut/.test(l)) return reply('Select everything, then cut it to the clipboard.', 'Select all and cut', [key('a', 'ctrl'), key('x', 'ctrl')]);
   if (/screenshot|snip|screen clip|win\s*\+\s*shift\s*\+\s*s/.test(l)) return reply('Opens Snipping Tool’s screen-clip overlay.', 'Take a screen clip', [key('s', 'win', 'shift')]);
@@ -132,10 +134,34 @@ function commandAnswer(b: Body): string {
     const k = parts.pop()!;
     return reply('Here’s that shortcut.', `Press ${[...parts, k].join(' + ')}`, [key(k, ...parts)]);
   }
-  return `I’m not sure which keys that means on Windows. Try something like “press ctrl+shift+t”, “type my email address” or “select all and copy”.`;
+  return `I’m not sure which keys that means on Windows. Try something like “press ctrl+shift+t”, “open task manager” or “select all and copy”.`;
 }
 
-export const ask: Record<string, (body: Body) => string> = { 'input.command': commandAnswer };
+// ------------------------------------------------------------------------------------------ /ai/ask: dictation clean-up
+
+const FILLERS = /\b(?:um+|uh+|erm*|ah+|hmm+|you know|i mean|like,|sort of like|basically)\b[,]?\s*/gi;
+
+function dictationAnswer(b: Body): string {
+  const data = (b.data ?? {}) as Body;
+  let t = String(data.text ?? b.question ?? '').trim();
+  t = t
+    .replace(/^(?:so|okay so|ok so|well)\s+/i, '') // leading "so …"
+    .replace(FILLERS, '')
+    .replace(/\b(\w+)\s+\1\b/gi, '$1') // stutters: "the the"
+    .replace(/\s+([,.!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\bi\b/g, 'I')
+    .replace(/\b(i)'(m|ll|ve|d)\b/gi, (_m, _i: string, r: string) => `I’${r}`)
+    .replace(/\s+(but|so)\s+/gi, (_m, w: string) => `, ${w.toLowerCase()} `)
+    .trim();
+  if (!t) return '';
+  // sentence case: first letter and after . ! ?
+  t = t.replace(/(^|[.!?]\s+)([a-z])/g, (_m, p: string, c: string) => p + c.toUpperCase());
+  if (!/[.!?…]$/.test(t)) t += /^(what|why|how|when|where|who|can|could|should|would|is|are|do|does|did)\b/i.test(t) ? '?' : '.';
+  return t;
+}
+
+export const ask: Record<string, (body: Body) => string> = { 'input.command': commandAnswer, 'input.dictation': dictationAnswer };
 
 // ------------------------------------------------------------------------------------------ /ai/vision: computer use
 
@@ -180,7 +206,7 @@ const agentVision: RawHandler = (b, init, m, q) => {
   const text = agentAnswer(prompt);
   return sse(async function* (sig) {
     yield ['meta', { request_id: 'v' + Date.now(), model: 'gemini-3-pro', feature: 'computer-use' }];
-    await sleep(1100, sig);
+    await sleep(600, sig);
     const words = text.match(/\S+\s*/g) ?? [text];
     for (let i = 0; i < words.length; i += 3) {
       yield ['delta', { text: words.slice(i, i + 3).join('') }];

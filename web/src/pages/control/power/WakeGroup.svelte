@@ -1,185 +1,117 @@
 <!--
-  Wake & Startup: is this PC reachable after Shut Down (Wake-on-LAN armed, via which NIC / relay),
-  the AlwaysOn wake timer (set / change / clear on a time wheel) and other apps' wake timers.
-  Data is `power.wake` + POST /power/wake-timer — backend gaps, mocked.
+  Wake & Startup: is this PC reachable after Shut Down (Wake-on-LAN armed, via which NIC / relay,
+  with a reachability test), the one-off AlwaysOn wake timer, and recurring wakes — "Weekdays 7:00
+  AM" or "3:00 AM, install updates, then sleep" — which are real automations with the gap field
+  `trigger.wake`. Data is `power.wake` + POST /power/wake-timer + POST /power/wol/test (gaps, mocked).
 -->
 <script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
-  import Button from '$lib/ui/Button.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
-  import TimeWheel from './TimeWheel.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
+  import WakeSheet, { type WakePreset } from './WakeSheet.svelte';
+  import WolSheet from './WolSheet.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { nav } from '$lib/router/router.svelte';
   import { timeOfDay } from '$lib/core/format';
-  import { WAKE_LABEL, nextAt, minOfDay, hm, dayWord, type WakeInfo } from '../power';
+  import { WAKE_LABEL, minOfDay, hm, dayWord, triggerMin, nextFire, whenAt, automationDays, wakeSummary, type WakeInfo, type ScheduleTriggerX } from '../power';
+  import type { Automation } from '$lib/types/extras';
 
   interface Props {
     wake: WakeInfo;
+    /** recurring / one-off wake automations (`trigger.wake` set) */
+    automations: Automation[];
     onstate: (s: unknown) => void;
-    /** open the timer sheet (deep link `?sheet=wake`) */
+    onchange: (a: Automation) => void;
+    /** open the wake sheet (deep link `?sheet=wake`) */
     timerOpen?: boolean;
+    /** open the Wake-on-LAN sheet (deep link `?sheet=wol`) */
+    wolOpen?: boolean;
+    preset?: WakePreset | null;
   }
-  let { wake, onstate, timerOpen = $bindable(false) }: Props = $props();
-
-  let wolOpen = $state(false);
-  let at = $state(7 * 60);
-  let busy = $state<'set' | 'clear' | null>(null);
+  let { wake, automations, onstate, onchange, timerOpen = $bindable(false), wolOpen = $bindable(false), preset = $bindable(null) }: Props = $props();
 
   const wol = $derived(wake.wol);
   const wolValue = $derived(!wol.supported ? 'Not Supported' : wol.armed ? 'Ready' : 'Off');
-  const wolSub = $derived(!wol.supported ? 'This network adapter can’t wake the PC' : wol.armed ? [wol.iface, wol.relay ? `via ${wol.relay.replace(/\s*\(.*\)/, '')}` : null].filter(Boolean).join(' · ') : 'Turn on “Wake on magic packet” for the adapter');
+  const wolSub = $derived(!wol.supported ? 'This network adapter can’t wake the PC' : wol.armed ? [wol.iface?.replace(/\s*\(.*\)/, ''), wol.relay ? `via ${wol.relay.replace(/\s*\(.*\)/, '')}` : null].filter(Boolean).join(' · ') : 'Turn on “Wake on magic packet” for the adapter');
   const timer = $derived(wake.timer);
-  const next = $derived(nextAt(at));
 
-  function openTimer() {
-    at = timer ? minOfDay(timer.at_ms) : 7 * 60;
-    timerOpen = true;
-    haptic('light');
-  }
-  async function set(at_ms: number | null) {
-    busy = at_ms ? 'set' : 'clear';
+  const rows = $derived(
+    automations
+      .filter((a) => a.enabled || !a.last_run_ms || Date.now() - a.last_run_ms < 86400e3)
+      .map((a) => {
+        const min = triggerMin(a.trigger);
+        const next = a.enabled ? nextFire(a.trigger as { time?: string }) : null;
+        const t = a.trigger as ScheduleTriggerX;
+        return {
+          a,
+          title: min != null ? `Wake at ${hm(min)}` : a.name,
+          sub: [automationDays(a), wakeSummary(a), t.wake === 'wol' ? 'Wake-on-LAN' : null, next ? `Next ${whenAt(next)}` : a.enabled ? null : 'Off'].filter(Boolean).join(' · '),
+        };
+      }),
+  );
+
+  let busy = $state<string | null>(null);
+  async function toggle(a: Automation, enabled: boolean) {
+    busy = a.id;
+    onchange({ ...a, enabled });
     try {
-      onstate(await api.post('/power/wake-timer', { at_ms }));
-      haptic('success');
-      if (at_ms) toast.success(`Wakes ${dayWord(at_ms)} at ${timeOfDay(at_ms)}`, { icon: 'sunrise' });
-      else toast.show('Wake timer off', { icon: 'sunrise' });
-      timerOpen = false;
+      onchange(await api.put<Automation>(`/automations/${a.id}`, { enabled }));
+      haptic(enabled ? 'success' : 'light');
     } catch (e) {
+      onchange(a);
       haptic('error');
       toast.error(e);
     } finally {
       busy = null;
     }
   }
-  async function copyMac() {
-    if (!wol.mac) return;
-    try {
-      await navigator.clipboard.writeText(wol.mac);
-      haptic('success');
-      toast.success('MAC address copied', { icon: 'copy' });
-    } catch (e) {
-      toast.error(e);
-    }
+  function open(p: WakePreset | null = null) {
+    preset = p;
+    timerOpen = true;
+    haptic('light');
   }
 </script>
 
-<ListGroup header="Wake & Startup" footer={wake.last_wake ? `Last woke ${dayWord(wake.last_wake.ts)} at ${timeOfDay(wake.last_wake.ts)} by ${WAKE_LABEL[wake.last_wake.source]}${wake.last_wake.detail && wake.last_wake.source !== 'wake_timer' ? ` (${wake.last_wake.detail})` : ''}.` : undefined}>
-  <ListRow title="Wake-on-LAN" subtitle={wolSub} icon="ethernet" iconTint={wol.armed ? 'good' : 'neutral'} value={wolValue} chevron onclick={() => ((wolOpen = true), haptic('light'))} />
-  <ListRow
-    title="Wake Timer"
-    subtitle={!wake.timers_allowed ? 'Wake timers are off in this power plan' : timer ? `Wakes from sleep or hibernate` : 'Wake from sleep or hibernate at a set time'}
-    icon="sunrise"
-    iconTint="warn"
-    value={timer ? `${hm(minOfDay(timer.at_ms))} ${dayWord(timer.at_ms)}` : 'Off'}
-    disabled={!wake.timers_allowed}
-    chevron
-    onclick={openTimer}
-  />
-</ListGroup>
+<div class="wrap">
+  <ListGroup
+    header="Wake & Startup"
+    footer={wake.last_wake ? `Last woke ${dayWord(wake.last_wake.ts)} at ${timeOfDay(wake.last_wake.ts)} by ${WAKE_LABEL[wake.last_wake.source]}${wake.last_wake.detail && wake.last_wake.source !== 'wake_timer' ? ` (${wake.last_wake.detail})` : ''}.` : undefined}
+  >
+    <ListRow title="Wake-on-LAN" subtitle={wolSub} icon="ethernet" iconTint={wol.armed ? 'good' : 'neutral'} value={wolValue} chevron onclick={() => ((wolOpen = true), haptic('light'))} />
+    <ListRow
+      title="Wake Timer"
+      subtitle={!wake.timers_allowed ? 'Wake timers are off in this power plan' : timer ? 'Wakes from sleep or hibernate' : 'Wake from sleep or hibernate at a set time'}
+      icon="sunrise"
+      iconTint="warn"
+      value={timer ? `${dayWord(timer.at_ms)} ${hm(minOfDay(timer.at_ms))}` : 'Off'}
+      disabled={!wake.timers_allowed && !wol.armed}
+      chevron
+      onclick={() => open()}
+    />
+    {#each rows as r (r.a.id)}
+      <ListRow title={r.title} subtitle={r.sub} icon="calendar" iconTint={r.a.enabled ? 'warn' : 'neutral'} onclick={() => nav.push('automations', { edit: r.a.id })}>
+        {#snippet accessory()}
+          <Switch checked={r.a.enabled} disabled={busy === r.a.id} label="{r.title} enabled" onchange={(v) => toggle(r.a, v)} />
+        {/snippet}
+      </ListRow>
+    {/each}
+    <ListRow title="Wake, Do Something, Sleep…" subtitle="e.g. 3:00 AM: install updates, then sleep" icon="automation" iconTint="accent" chevron onclick={() => open({ task: 'updates', repeat: 'daily', at: 180 })} />
+  </ListGroup>
+</div>
 
-<Sheet bind:open={timerOpen} title="Wake Timer" subtitle="Wakes the PC from sleep or hibernate">
-  <div class="sh">
-    <div class="wheel"><TimeWheel bind:value={at} label="Wake at" /></div>
-    <p class="cap">Wakes {dayWord(next)} at <b>{hm(at)}</b>. AlwaysOn reconnects in about 10 seconds.</p>
-    <Button variant="filled" size="lg" full icon="sunrise" loading={busy === 'set'} onclick={() => set(next)}>{timer ? 'Change' : 'Set'} Wake Timer</Button>
-    {#if timer}
-      <Button variant="plain" full loading={busy === 'clear'} onclick={() => set(null)}>Turn Off Wake Timer</Button>
-    {/if}
-    {#if wake.others.length}
-      <ListGroup header="Other Wake Timers" footer="Set by Windows or other apps. They can also wake the PC.">
-        {#each wake.others as o (o.label + o.at_ms)}
-          <ListRow title={o.label} icon="clock" iconTint="neutral" value="{hm(minOfDay(o.at_ms))} {dayWord(o.at_ms)}" />
-        {/each}
-      </ListGroup>
-    {/if}
-  </div>
-</Sheet>
-
-<Sheet bind:open={wolOpen} title="Wake-on-LAN">
-  <div class="sh">
-    <div class="hero" class:on={wol.armed}>
-      <span class="h-ic"><Icon name={wol.armed ? 'ethernet' : 'network'} size={30} stroke={1.9} /></span>
-      <b>{wol.armed ? 'This PC can be woken remotely' : wol.supported ? 'Wake-on-LAN is off' : 'Not supported'}</b>
-      <span>
-        {#if wol.armed}
-          {wol.from_off ? 'Works after Shut Down, Sleep and Hibernate.' : 'Works from Sleep and Hibernate, not after Shut Down.'}
-          {#if wol.relay}AlwaysOn sends the magic packet through {wol.relay}, so it works away from home too.{/if}
-        {:else if wol.supported}
-          Turn on “Wake on Magic Packet” in the adapter’s Power Management settings, and Wake-on-LAN in the BIOS.
-        {:else}
-          Use a wake timer to bring the PC back from sleep instead.
-        {/if}
-      </span>
-    </div>
-    {#if wol.supported}
-      <ListGroup>
-        {#if wol.iface}<ListRow title="Adapter" value={wol.iface} />{/if}
-        {#if wol.mac}<ListRow title="MAC Address" value={wol.mac} mono onclick={copyMac} haptic="tick" />{/if}
-        <ListRow title="Wakes After Shut Down" value={wol.from_off ? 'Yes' : 'No'} />
-        {#if wol.relay}<ListRow title="Relay" value={wol.relay} />{/if}
-      </ListGroup>
-    {/if}
-  </div>
-</Sheet>
+<WakeSheet bind:open={timerOpen} {wake} {preset} {onstate} oncreated={onchange} />
+<WolSheet bind:open={wolOpen} {wake} />
 
 <style>
-  .sh {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-4);
-    padding-bottom: var(--sp-5);
+  .wrap {
+    margin-top: var(--sp-2);
   }
-  .sh :global(.group) {
+  .wrap :global(.group) {
     margin: 0;
   }
-  .wheel {
-    padding: var(--sp-2) 0;
-    border-radius: var(--r-card);
-    background: var(--surface);
-  }
-  .cap {
-    margin: calc(var(--sp-2) * -1) var(--sp-2) 0;
-    text-align: center;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .cap b {
-    color: var(--label);
-    font-weight: var(--w-semibold);
-  }
-  .hero {
-    --c: var(--label-3);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: var(--sp-2);
-    padding: var(--sp-2) var(--sp-3) 0;
-  }
-  .hero.on {
-    --c: var(--good);
-  }
-  .h-ic {
-    width: 64px;
-    height: 64px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    color: var(--c);
-    background: color-mix(in srgb, var(--c) 15%, transparent);
-    margin-bottom: var(--sp-1);
-  }
-  .hero b {
-    font-size: var(--fs-headline);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-  }
-  .hero span {
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label-2);
+  .wrap :global(.lrow .sub) {
+    white-space: normal;
   }
 </style>

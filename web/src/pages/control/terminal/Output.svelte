@@ -28,6 +28,19 @@
   const tone = $derived(STATUS[job.status].tone);
   const meta = $derived(shellMeta(job.shell));
 
+  // State first: the effects below (and $effect.pre, which runs during init) read these, so they
+  // must be declared before any effect is created (otherwise: "Cannot access … before initialization").
+  let searchOpen = $state(false);
+  let q = $state('');
+  let cur = $state(0);
+  let qEl = $state<HTMLInputElement>();
+  let input = $state('');
+  let reveal_ = $state(false);
+  let sending = $state(false);
+  /** rows.length when we last answered — a secret reply isn't echoed, so the prompt line stays last */
+  let answered = $state(-1);
+  let wrap = $state(localStorage.getItem('ao.terminal.wrap') === '1');
+
   // ------------------------------------------------------------------ scrolling
   let termEl = $state<HTMLElement>();
   let stick = true;
@@ -55,7 +68,6 @@
   });
 
   // ------------------------------------------------------------------ wrap
-  let wrap = $state(localStorage.getItem('ao.terminal.wrap') === '1');
   function toggleWrap() {
     wrap = !wrap;
     haptic('select');
@@ -63,10 +75,6 @@
   }
 
   // ------------------------------------------------------------------ search
-  let searchOpen = $state(false);
-  let q = $state('');
-  let cur = $state(0);
-  let qEl = $state<HTMLInputElement>();
   const ql = $derived(searchOpen ? q.trim().toLowerCase() : '');
   const view = $derived.by(() => {
     if (!ql) return { lines: rows.map((r) => r.toks), count: 0 };
@@ -143,11 +151,6 @@
   }
 
   // ------------------------------------------------------------------ stdin
-  let input = $state('');
-  let reveal_ = $state(false);
-  let sending = $state(false);
-  /** rows.length when we last answered — a secret reply isn't echoed, so the prompt line stays last */
-  let answered = $state(-1);
   const prompt = $derived.by(() => {
     if (!running || rows.length === answered) return null;
     const last = rows[rows.length - 1];

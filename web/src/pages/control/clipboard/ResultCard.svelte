@@ -1,7 +1,7 @@
 <!--
   The result of a clipboard action (AI text, OCR, a local transform), streamed in, with the
-  translate language chips, follow-up actions (e.g. Translate the extracted text) and the send row:
-  Send & Paste is the primary button, one tap away.
+  translate language chips, follow-up actions (e.g. Translate the extracted text) and the send
+  row: Paste Result on PC is the primary, one tap away; Copy to PC / Copy to iPhone are secondary.
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -90,13 +90,17 @@
       </div>
     {/if}
     <div class="send">
-      <Button variant="gray" icon="copy" round label="Copy to this phone" onclick={() => oncopy(out)} />
       {#if canPaste}
-        <Button variant="gray" icon="laptop" full loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy to PC</Button>
-        <Button variant="filled" icon="keyboard" full loading={sending === 'paste'} disabled={!!sending} onclick={() => onsend(out, true)}>Send &amp; Paste</Button>
+        <Button variant="filled" icon="keyboard" full size="lg" loading={sending === 'paste'} disabled={!!sending} onclick={() => onsend(out, true)}>Paste Result on PC</Button>
       {:else}
-        <Button variant="filled" icon="laptop" full loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy to PC</Button>
+        <Button variant="filled" icon="laptop" full size="lg" loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy Result to PC</Button>
       {/if}
+      <div class="two">
+        {#if canPaste}
+          <Button variant="gray" icon="laptop" full loading={sending === 'send'} disabled={!!sending} onclick={() => onsend(out, false)}>Copy to PC</Button>
+        {/if}
+        <Button variant="gray" icon="copy" full onclick={() => oncopy(out)}>Copy to iPhone</Button>
+      </div>
     </div>
     {#if act.mode !== 'local'}<p class="fine">AI can make mistakes — check it before you paste.</p>{/if}
   {/if}
@@ -216,11 +220,15 @@
   }
   .send {
     display: flex;
+    flex-direction: column;
     gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
-  .send > :global(.full),
-  .send > :global(*:not(:first-child)) {
+  .two {
+    display: flex;
+    gap: var(--sp-2);
+  }
+  .two > :global(*) {
     flex: 1;
     min-width: 0;
   }

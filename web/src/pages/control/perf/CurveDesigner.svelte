@@ -22,7 +22,10 @@
   import type { CurveLimits, CurvePoint, FanId } from '$lib/types/system';
   import type { Proposal } from '$lib/types/ai';
   import { AI_IDEAS, FAN_LABEL, fromPairs, validate, type CurveNote, type Pair, type RpmTable } from '../curve';
-  import { predict, type FanPrediction, type Prediction } from './predict';
+  import { predict, sessionNoise, sessions, type FanPrediction, type PerfSession, type Prediction } from './predict';
+  import AppIcon from './AppIcon.svelte';
+  import { appIcon as gameIcon, loadInstalled } from '../../miner/apps.svelte';
+  import type { IconName } from '$lib/ui/icons';
   import type { DesignResult } from './types';
 
   interface Props {
@@ -36,8 +39,27 @@
     initialFan?: FanId;
     onapply: (r: DesignResult) => Promise<boolean>;
     onedit: (curves: Record<FanId, CurvePoint[]>, fan: FanId) => void;
+    /** save the proposal as a named profile (tied to an app or schedule) instead of applying it now */
+    onsave?: (curves: Record<FanId, CurvePoint[]>, goal: string) => void;
   }
-  let { open = $bindable(false), modeLabel, current, limits, rpm, seed = '', initialFan = 'cpu', onapply, onedit }: Props = $props();
+  let { open = $bindable(false), modeLabel, current, limits, rpm, seed = '', initialFan = 'cpu', onapply, onedit, onsave }: Props = $props();
+
+  // the user's real sessions ("during YouTube") — noise context for the proposal
+  let sess = $state<PerfSession[]>([]);
+  const KIND_ICON: Record<PerfSession['kind'], IconName> = { video: 'film', game: 'gamepad', mining: 'pickaxe', work: 'terminal', idle: 'moon', other: 'apps' };
+  let curves = $state<Record<FanId, CurvePoint[]> | null>(null);
+  const noise = $derived(curves ? sessionNoise(sess, current, curves, rpm).slice(0, 4) : []);
+  const headline = $derived.by(() => {
+    const top = noise[0];
+    if (!top) return '';
+    const quieter = noise.filter((n) => n.db <= -1);
+    const louder = noise.filter((n) => n.db >= 1);
+    const names = (l: typeof noise) => l.slice(0, 2).map((n) => n.session.label).join(' and ');
+    if (quieter.length && !louder.length) return `Quieter than now during ${names(quieter)}`;
+    if (louder.length && !quieter.length) return `Louder than now during ${names(louder)}`;
+    if (quieter.length) return `Quieter during ${names(quieter)}, louder during ${names(louder)}`;
+    return 'Sounds about the same as now during your usual sessions';
+  });
 
   type Phase = 'idle' | 'stream' | 'ready' | 'error';
   let phase = $state<Phase>('idle');
@@ -45,7 +67,6 @@
   let asked = $state('');
   let status = $state('');
   let text = $state('');
-  let curves = $state<Record<FanId, CurvePoint[]> | null>(null);
   let notes = $state<CurveNote[]>([]);
   let proposal = $state<Proposal | null>(null);
   let model = $state('');
@@ -168,6 +189,10 @@
 
   function onCurves(c: Record<FanId, CurvePoint[]>) {
     haptic('tick');
+    if (!sess.length) {
+      void loadInstalled();
+      sessions().then((l) => (sess = l)).catch(() => {});
+    }
     predBusy = true;
     predict(current, c, rpm)
       .then((p) => (pred = p))
@@ -197,11 +222,16 @@
     onedit(curves, fan);
     open = false;
   }
+  function save() {
+    if (!curves || !onsave) return;
+    onsave(curves, asked);
+    open = false;
+  }
 
   const signed = (n: number, unit = '') => `${n > 0 ? '+' : n < 0 ? '−' : '±'}${Math.abs(n)}${unit}`;
 </script>
 
-<Sheet bind:open title="Design a Fan Curve" subtitle="For {modeLabel} mode" detents={['large']}>
+<Sheet bind:open title="Design a Fan Curve" subtitle="For {modeLabel} mode" detents={['auto']}>
   <div class="ai">
     {#if phase === 'idle' || phase === 'error'}
       <label class="field">
@@ -224,7 +254,10 @@
       <Button variant="filled" size="lg" full icon="sparkle" disabled={!goal.trim()} onclick={() => design()}>Design Curve</Button>
       <p class="fine">Uses the last 24 hours of temperatures from this PC. Nothing changes until you apply it.</p>
     {:else}
-      <div class="goal"><Icon name="sparkle" size={14} stroke={2.2} /><span>“{asked}”</span></div>
+      <div class="goal">
+        <Icon name="sparkle" size={14} stroke={2.2} /><span>“{asked}”</span>
+        {#if phase === 'ready'}<button type="button" class="chg" onclick={() => (haptic('light'), reset())}>Change</button>{/if}
+      </div>
 
       <Segmented bind:value={fan} size="sm" label="Fan" options={[{ value: 'cpu', label: 'CPU', icon: 'cpu' }, { value: 'gpu', label: 'GPU', icon: 'gpu' }]} />
 
@@ -248,8 +281,8 @@
         {/if}
       </div>
       <div class="legend">
+        <span class="lg"><i class="sw now"></i>Now</span>
         <span class="lg"><i class="sw {fan}"></i>Proposed</span>
-        <span class="lg"><i class="sw now"></i>Current</span>
         {#if problem}<span class="lg bad">{problem}</span>{/if}
       </div>
 
@@ -291,6 +324,25 @@
             <p class="fine">Not enough history yet to predict temperatures — the watch after applying will keep an eye on it.</p>
           {/if}
         </div>
+        {#if noise.length}
+          <section class="sess" aria-label="Noise during your usual sessions">
+            <h3>{headline}</h3>
+            <ul>
+              {#each noise as n, i (n.session.id)}
+                {@const src = n.session.icon_url ?? (n.session.app ? gameIcon(n.session.app) : null)}
+                <li style="--i:{i}">
+                  {#if src}
+                    <AppIcon {src} name={n.session.label} size={26} fallback={KIND_ICON[n.session.kind]} />
+                  {:else}
+                    <span class="k"><Icon name={KIND_ICON[n.session.kind]} size={15} stroke={2} /></span>
+                  {/if}
+                  <span class="s-l">{n.session.label}<small>{n.session.hours < 1 ? `${Math.round(n.session.hours * 60)} min` : `${n.session.hours.toFixed(1)} h`} a day</small></span>
+                  <b class="num" class:down={n.db <= -1} class:up={n.db >= 1}>{Math.abs(n.db) < 1 ? 'Same' : `${signed(Math.round(n.db))} dB`}</b>
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
       {/if}
 
       <div class="explain" class:streaming>
@@ -305,7 +357,7 @@
         <Button variant="filled" size="lg" full icon="check" loading={applying} disabled={!!problem} onclick={apply}>Apply Curves</Button>
         <div class="acts">
           <Button variant="gray" full icon="edit" onclick={edit}>Edit First</Button>
-          <Button variant="gray" full icon="refresh" onclick={() => (haptic('light'), reset())}>Try Again</Button>
+          {#if onsave}<Button variant="gray" full icon="star" onclick={save}>Save as Profile</Button>{/if}
         </div>
       {:else}
         <Button variant="gray" full onclick={() => (haptic('light'), reset())}>Stop</Button>
@@ -369,6 +421,82 @@
     color: var(--accent);
     flex: none;
     align-self: center;
+  }
+  .goal span {
+    flex: 1;
+    min-width: 0;
+  }
+  .chg {
+    flex: none;
+    border: 0;
+    background: none;
+    padding: 4px 2px;
+    min-height: 32px;
+    color: var(--accent);
+    font: inherit;
+    font-style: normal;
+    font-size: var(--fs-subhead);
+    cursor: pointer;
+  }
+  .sess {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    animation: ao-rise-in 360ms var(--ease-out) both;
+  }
+  .sess h3 {
+    margin: 0;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .sess ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sess li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    animation: ao-fade-in 300ms var(--ease-out) both;
+    animation-delay: calc(var(--i) * 60ms);
+  }
+  .k {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    background: var(--fill-2);
+    color: var(--label-2);
+  }
+  .s-l {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+  }
+  .s-l small {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .sess b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .sess b.down {
+    color: var(--good);
+  }
+  .sess b.up {
+    color: var(--warn);
   }
   .chart {
     position: relative;

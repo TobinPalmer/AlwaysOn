@@ -70,6 +70,65 @@ export async function dayHistory(): Promise<HistPoint[]> {
   return cache.points;
 }
 
+/** A typical activity from the last week of telemetry (GET /perf/sessions). */
+export interface PerfSession {
+  id: string;
+  /** "YouTube", "ELDEN RING", "Mining" */
+  label: string;
+  /** exe, when it's an app */
+  app?: string;
+  icon_url?: string;
+  kind: 'video' | 'game' | 'mining' | 'work' | 'idle' | 'other';
+  /** average hours per day */
+  hours: number;
+  /** sustained temperatures during it (p90), °C */
+  cpu_temp: number;
+  gpu_temp: number;
+}
+
+export interface SessionNoise {
+  session: PerfSession;
+  /** louder fan's RPM now / proposed */
+  rpmNow: number;
+  rpm: number;
+  /** ΔdB (negative = quieter) */
+  db: number;
+}
+
+let sessCache: { at: number; list: PerfSession[] } | null = null;
+export async function sessions(): Promise<PerfSession[]> {
+  if (sessCache && Date.now() - sessCache.at < 300_000) return sessCache.list;
+  const r = await api.get<{ sessions: PerfSession[] }>('/perf/sessions');
+  sessCache = { at: Date.now(), list: (r?.sessions ?? []).filter((s) => s.hours > 0) };
+  return sessCache.list;
+}
+
+/** Noise change during each of the user's real sessions (louder fan dominates what you hear). */
+export function sessionNoise(
+  list: PerfSession[],
+  now: Record<FanId, CurvePoint[] | null>,
+  next: Record<FanId, CurvePoint[] | null>,
+  tables: Record<FanId, RpmTable>,
+): SessionNoise[] {
+  const FLOOR = 800; // below this a laptop fan is effectively inaudible
+  return list
+    .map((s) => {
+      let a = 0;
+      let b = 0;
+      for (const fan of ['cpu', 'gpu'] as FanId[]) {
+        const n = now[fan];
+        const x = next[fan];
+        if (!n || !x) continue;
+        const t = fan === 'cpu' ? s.cpu_temp : s.gpu_temp;
+        a = Math.max(a, rpmAt(tables[fan], curveAt(n, t)));
+        b = Math.max(b, rpmAt(tables[fan], curveAt(x, t)));
+      }
+      const db = 50 * Math.log10(Math.max(FLOOR, b) / Math.max(FLOOR, a));
+      return { session: s, rpmNow: a, rpm: b, db: Math.max(-20, Math.min(20, Math.round(db * 10) / 10)) };
+    })
+    .sort((x, y) => y.session.hours - x.session.hours);
+}
+
 export async function predict(
   now: Record<FanId, CurvePoint[] | null>,
   next: Record<FanId, CurvePoint[] | null>,

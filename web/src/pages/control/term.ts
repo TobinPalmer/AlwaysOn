@@ -14,16 +14,41 @@ export interface Saved {
   shell: ShellKind;
   command: string;
   label?: string;
+  cwd?: string | null;
+}
+
+/** Join meta fragments with a spaced middle dot, skipping empty ones. */
+export const joinMeta = (...parts: (string | number | null | undefined | false)[]) => parts.filter((p) => p !== null && p !== undefined && p !== false && p !== '').join(' · ');
+
+// ------------------------------------------------------------------ parameters: `{name}` placeholders in saved commands
+// Only `{word}` (letters, digits, - and _) counts, so PowerShell script blocks like `{ $_.WS }` or `@{n="MB"}` don't.
+const PARAM_RE = /\{([A-Za-z][\w-]{0,23})\}/g;
+export function paramsOf(cmd: string): string[] {
+  return [...new Set([...cmd.matchAll(PARAM_RE)].map((m) => m[1]))];
+}
+export const fillParams = (cmd: string, vals: Record<string, string>) => cmd.replace(PARAM_RE, (all, k: string) => (vals[k]?.trim() ? vals[k].trim() : all));
+const PKEY = 'ao.terminal.params';
+export function loadParamValues(): Record<string, string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(PKEY) ?? '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+export function storeParamValues(vals: Record<string, string>) {
+  localStorage.setItem(PKEY, JSON.stringify({ ...loadParamValues(), ...vals }));
 }
 
 const KEY = 'ao.terminal.saved';
 const DEFAULTS: Saved[] = [
   { id: 'd1', shell: 'powershell', command: 'nvidia-smi', label: 'GPU status' },
   { id: 'd2', shell: 'powershell', command: 'Get-Process | Sort-Object WS -Descending | Select-Object -First 8 Name, Id, CPU', label: 'Top memory' },
-  { id: 'd3', shell: 'powershell', command: 'ping -n 4 1.1.1.1', label: 'Ping' },
+  { id: 'd3', shell: 'powershell', command: 'ping -n 4 {host}', label: 'Ping a host' },
   { id: 'd4', shell: 'cmd', command: 'ipconfig', label: 'IP config' },
   { id: 'd5', shell: 'powershell', command: 'winget upgrade', label: 'App updates' },
   { id: 'd6', shell: 'powershell', command: 'Get-PSDrive -PSProvider FileSystem', label: 'Disk space' },
+  { id: 'd7', shell: 'wsl', command: 'du -sh {folder}/* | sort -rh | head -n 10', label: 'Biggest folders' },
 ];
 
 export function loadSaved(): Saved[] {
@@ -44,9 +69,48 @@ export function savedLabel(s: Saved): string {
   return c.length > 22 ? c.slice(0, 21).trimEnd() + '…' : c;
 }
 
-const DANGER =
-  /Clear-RecycleBin|\bwsl\s+--unregister|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|Remove-Item\b|\bformat(\.com)?\s+[a-z]:|\bdel\s|\berase\s|\brd\s+\/s|\brmdir\s+\/s|shutdown\b|Stop-Computer|Restart-Computer|reg\s+delete|Remove-ItemProperty|diskpart|\bmkfs|\bdd\s+if=|Clear-Disk|Format-Volume|Set-ExecutionPolicy|bcdedit|cipher\s+\/w|Stop-Process\b.*-Force|taskkill\b.*\/f/i;
-export const isDangerous = (cmd: string) => DANGER.test(cmd);
+/** What makes a command dangerous: the token to highlight (capture group 1 when present) and why, in one line. */
+const DANGER: [RegExp, string][] = [
+  [/Clear-RecycleBin/i, 'Permanently empties the Recycle Bin.'],
+  [/\bwsl\s+--unregister\b/i, 'Deletes a Linux distro and every file in it.'],
+  [/\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*/i, 'Deletes files and folders recursively, without asking.'],
+  [/Remove-ItemProperty\b/i, 'Deletes values from the Windows registry.'],
+  [/Remove-Item\b/i, 'Deletes files or folders. They skip the Recycle Bin.'],
+  [/\bformat(?:\.com)?\s+[a-z]:/i, 'Erases an entire drive.'],
+  [/\b(?:del|erase)\s/i, 'Deletes files. They skip the Recycle Bin.'],
+  [/\b(?:rd|rmdir)\s+\/s/i, 'Deletes a folder and everything inside it.'],
+  [/\bshutdown\b|Stop-Computer/i, 'Turns off or restarts the PC. Unsaved work is lost.'],
+  [/Restart-Computer/i, 'Restarts the PC. Unsaved work is lost.'],
+  [/\breg\s+delete/i, 'Deletes keys from the Windows registry.'],
+  [/\bdiskpart\b/i, 'Edits disk partitions; mistakes can wipe a drive.'],
+  [/\bmkfs\S*/i, 'Formats a drive, erasing what is on it.'],
+  [/\bdd\s+if=/i, 'Writes raw data straight onto a disk.'],
+  [/Clear-Disk|Format-Volume/i, 'Erases a disk or volume.'],
+  [/Set-ExecutionPolicy/i, 'Changes which scripts Windows lets run.'],
+  [/\bbcdedit\b/i, 'Changes how Windows boots.'],
+  [/\bcipher\s+\/w/i, 'Overwrites all free space on a drive.'],
+  [/(Stop-Process)\b.*-Force/i, 'Force-quits processes. Their unsaved work is lost.'],
+  [/(taskkill)\b.*\/f/i, 'Force-quits processes. Their unsaved work is lost.'],
+];
+export interface Danger {
+  start: number;
+  end: number;
+  token: string;
+  why: string;
+}
+/** The first dangerous part of a command, or null when it looks safe. */
+export function dangerInfo(cmd: string): Danger | null {
+  let best: Danger | null = null;
+  for (const [re, why] of DANGER) {
+    const m = re.exec(cmd);
+    if (!m) continue;
+    const tok = (m[1] ?? m[0]).trimEnd();
+    const start = m.index + (m[1] ? m[0].indexOf(m[1]) : 0);
+    if (!best || start < best.start) best = { start, end: start + tok.length, token: tok, why };
+  }
+  return best;
+}
+export const isDangerous = (cmd: string) => !!dangerInfo(cmd);
 
 /** Read-only commands we can name with confidence (for the "Read-only" hint next to Run). */
 const SAFE =
@@ -106,15 +170,22 @@ export function toShellPath(p: string, s: ShellKind): string {
   return p;
 }
 
-/** Parse an AI reply of the form "```lang\ncommand\n```\nexplanation". */
-export function parseAiCommand(text: string): { shell: ShellKind | null; command: string; note: string } | null {
+/** Parse an AI reply: "```lang\ncommand\n```", a sentence, then optional "- `part`: meaning" lines (one per flag). */
+export function parseAiCommand(text: string): { shell: ShellKind | null; command: string; note: string; parts: Record<string, string> } | null {
   const m = text.match(/```([a-z0-9]*)\s*\n([\s\S]*?)```/i);
   if (!m) return null;
   const lang = m[1].toLowerCase();
   const shell: ShellKind | null =
     lang === 'powershell' || lang === 'ps' || lang === 'ps1' ? 'powershell' : lang === 'pwsh' ? 'pwsh' : lang === 'cmd' || lang === 'bat' || lang === 'batch' ? 'cmd' : lang === 'wsl' || lang === 'bash' || lang === 'sh' || lang === 'shell' ? 'wsl' : null;
-  const note = (text.slice(0, m.index ?? 0) + text.slice((m.index ?? 0) + m[0].length)).trim();
-  return { shell, command: m[2].trim(), note };
+  const rest = text.slice(0, m.index ?? 0) + text.slice((m.index ?? 0) + m[0].length);
+  const parts: Record<string, string> = {};
+  const keep: string[] = [];
+  for (const line of rest.split('\n')) {
+    const p = /^\s*[-*•]\s*`([^`]+)`\s*[:—–-]\s*(.+?)\s*$/.exec(line);
+    if (p) parts[p[1].trim()] = p[2];
+    else if (!/^\s*(flags|parts|what each part does)\s*:?\s*$/i.test(line)) keep.push(line);
+  }
+  return { shell, command: m[2].trim(), note: keep.join('\n').trim(), parts };
 }
 
 export const STATUS: Record<ShellJobStatus, { label: string; tone: 'good' | 'bad' | 'warn' | 'accent' | 'neutral' }> = {

@@ -1,14 +1,17 @@
-// Post-apply watch ("close the loop"): after a new fan curve is applied, keep an eye on the
+// Post-apply thermal watch ("close the loop"): after a new fan curve is applied, keep an eye on the
 // temperatures for 10 minutes while Performance is open. If a sensor runs hotter than the
-// prediction allowed for (3 samples in a row), nudge the band around that temperature up 8 % and
-// ask to keep it. The session survives reloads (sessionStorage) but not closing the tab.
+// prediction allowed for (3 samples in a row), put the curves that were active before the change
+// back automatically and say so: a warning toast with "Apply Again", plus a system notification
+// when the page is hidden and notifications are permitted. The session survives reloads
+// (sessionStorage) but not closing the tab.
+//
+// Backend gap: a watch that keeps running with the app closed (and an iOS Live Activity for it)
+// needs the agent to own the watch and push updates; see the Performance report.
 import type { CurvePoint, FanId } from '$lib/types/system';
-import { FAN_LABEL, nudgeRange, type Pair, toPairs, fromPairs } from '../curve';
-import type { CurveLimits } from '$lib/types/system';
+import { FAN_LABEL, type Pair, toPairs, fromPairs } from '../curve';
 
 const KEY = 'ao.perf.watch';
 export const WATCH_MS = 10 * 60_000;
-const NUDGE = 8;
 
 export interface WatchSample {
   cpu: number | null;
@@ -16,20 +19,25 @@ export interface WatchSample {
   hotspot: number | null;
 }
 
-interface Stored {
+export interface Stored {
   start: number;
   mode: string;
   /** the curves that were applied */
   curves: Partial<Record<FanId, Pair[]>>;
+  /** the curves active before the change (what an auto-revert puts back) */
+  before: Partial<Record<FanId, Pair[]>>;
   /** predicted steady-state peak °C per fan (null = no prediction) */
   predicted: Partial<Record<FanId, number | null>>;
   max: Record<FanId, number>;
   hotspotMax: number;
-  nudge?: { fan: FanId; temp: number; sensor: string; t0: number; t1: number; before: Pair[]; after: Pair[]; decided?: boolean };
+  last?: WatchSample;
+  reverted?: { sensor: string; temp: number; limit: number; at: number };
   finished?: boolean;
 }
 
-export type WatchApply = (fan: FanId, pts: CurvePoint[]) => Promise<boolean>;
+/** Writes curves for the watched mode; resolves false on failure. */
+export type WatchApply = (curves: Partial<Record<FanId, CurvePoint[]>>) => Promise<boolean>;
+export type WatchNotify = (title: string, body: string) => void;
 
 export class PerfWatch {
   s = $state<Stored | null>(null);
@@ -37,17 +45,17 @@ export class PerfWatch {
   busy = $state(false);
   #streak: Record<string, number> = {};
   #apply: WatchApply;
-  #limits: () => CurveLimits;
+  #notify: WatchNotify;
   #timer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(apply: WatchApply, limits: () => CurveLimits) {
+  constructor(apply: WatchApply, notify: WatchNotify) {
     this.#apply = apply;
-    this.#limits = limits;
+    this.#notify = notify;
     try {
       const raw = sessionStorage.getItem(KEY);
       const v = raw ? (JSON.parse(raw) as Stored) : null;
       // drop finished sessions that nobody looked at for a while
-      if (v && Date.now() - v.start < WATCH_MS + 30 * 60_000) this.s = v;
+      if (v && v.before && Date.now() - v.start < WATCH_MS + 30 * 60_000) this.s = v;
     } catch {
       /* private mode */
     }
@@ -60,20 +68,19 @@ export class PerfWatch {
   get left() {
     return this.s ? Math.max(0, WATCH_MS - (this.now - this.s.start)) : 0;
   }
-  /** the nudge waiting for Keep / Revert */
-  get ask() {
-    const n = this.s?.nudge;
-    return n && !n.decided ? n : null;
-  }
-  get message() {
-    const n = this.ask;
-    return n ? `${n.sensor} reached ${n.temp}°, so I nudged ${n.t0}–${n.t1}° up ${NUDGE}%. Keep?` : '';
+  get progress() {
+    return this.s ? Math.min(1, (this.now - this.s.start) / WATCH_MS) : 0;
   }
 
-  start(mode: string, curves: Partial<Record<FanId, CurvePoint[]>>, predicted: Partial<Record<FanId, number | null>>) {
+  start(mode: string, curves: Partial<Record<FanId, CurvePoint[]>>, before: Partial<Record<FanId, CurvePoint[] | null>>, predicted: Partial<Record<FanId, number | null>>) {
     const c: Partial<Record<FanId, Pair[]>> = {};
-    for (const k of Object.keys(curves) as FanId[]) if (curves[k]) c[k] = toPairs(curves[k]!);
-    this.s = { start: Date.now(), mode, curves: c, predicted, max: { cpu: 0, gpu: 0 }, hotspotMax: 0 };
+    const b: Partial<Record<FanId, Pair[]>> = {};
+    for (const k of Object.keys(curves) as FanId[]) {
+      if (!curves[k]) continue;
+      c[k] = toPairs(curves[k]!);
+      if (before[k]) b[k] = toPairs(before[k]!);
+    }
+    this.s = { start: Date.now(), mode, curves: c, before: b, predicted, max: { cpu: 0, gpu: 0 }, hotspotMax: 0 };
     this.#streak = {};
     this.#save();
     this.#tick();
@@ -95,6 +102,7 @@ export class PerfWatch {
     if (!s || s.finished || this.busy) return;
     if (mode && mode !== s.mode) return this.stop(); // mode changed → the watched curve isn't active
     this.now = Date.now();
+    s.last = x;
     if (x.cpu != null) s.max.cpu = Math.max(s.max.cpu, Math.round(x.cpu));
     if (x.gpu != null) s.max.gpu = Math.max(s.max.gpu, Math.round(x.gpu));
     if (x.hotspot != null) s.hotspotMax = Math.max(s.hotspotMax, Math.round(x.hotspot));
@@ -104,11 +112,15 @@ export class PerfWatch {
       this.#clear();
       return;
     }
-    if (!s.nudge) {
-      const hot = this.#check(x, s);
-      if (hot) await this.#nudge(hot.fan, hot.temp, hot.sensor, hot.curveTemp);
-    }
+    const hot = this.#check(x, s);
+    if (hot) await this.#revert(hot.sensor, hot.temp, hot.limit);
     this.#save();
+  }
+
+  /** the temperature a sensor may reach before the watch steps in */
+  limitFor(fan: FanId): number {
+    const pred = this.s?.predicted[fan] ?? null;
+    return Math.min(fan === 'cpu' ? 92 : 86, Math.max(pred != null ? pred + 4 : 0, fan === 'cpu' ? 88 : 82));
   }
 
   #check(x: WatchSample, s: Stored) {
@@ -117,51 +129,48 @@ export class PerfWatch {
       if (!s.curves[fan]) continue;
       const t = x[fan];
       if (t == null) continue;
-      const pred = s.predicted[fan] ?? null;
-      const limit = Math.min(fan === 'cpu' ? 92 : 86, Math.max(pred != null ? pred + 4 : 0, fan === 'cpu' ? 88 : 82));
-      if (fan === 'gpu' && x.hotspot != null && over('hotspot', x.hotspot >= 92)) return { fan, temp: Math.round(x.hotspot), sensor: 'Hotspot', curveTemp: t };
-      if (over(fan, t >= limit)) return { fan, temp: Math.round(t), sensor: `${FAN_LABEL[fan]}`, curveTemp: t };
+      if (fan === 'gpu' && x.hotspot != null && over('hotspot', x.hotspot >= 92)) return { temp: Math.round(x.hotspot), sensor: 'GPU hotspot', limit: 92 };
+      const limit = this.limitFor(fan);
+      if (over(fan, t >= limit)) return { temp: Math.round(t), sensor: FAN_LABEL[fan], limit };
     }
     return null;
   }
 
-  async #nudge(fan: FanId, temp: number, sensor: string, curveTemp: number) {
+  async #revert(sensor: string, temp: number, limit: number) {
     const s = this.s!;
-    const before = fromPairs(s.curves[fan]!);
-    // the 10° band just below where it's running hot (e.g. 81° → 70–80°)
-    const t1 = Math.max(50, Math.min(100, Math.floor(curveTemp / 10) * 10));
-    const t0 = t1 - 10;
-    let after = nudgeRange(before, t0, t1, NUDGE, this.#limits());
-    if (toPairs(after).every(([, p], i) => p === before[i].pct)) after = nudgeRange(before, t0 - 5, t1 + 5, NUDGE, this.#limits());
+    const back: Partial<Record<FanId, CurvePoint[]>> = {};
+    for (const k of Object.keys(s.before) as FanId[]) if (s.before[k]) back[k] = fromPairs(s.before[k]!);
     this.busy = true;
     try {
-      if (!(await this.#apply(fan, after))) return;
-      s.nudge = { fan, temp, sensor, t0, t1, before: toPairs(before), after: toPairs(after) };
-      s.curves[fan] = toPairs(after);
+      if (Object.keys(back).length && !(await this.#apply(back))) return;
+      s.reverted = { sensor, temp, limit, at: Date.now() };
+      s.finished = true;
+      this.#clear();
+      this.#save();
+      this.#notify('Fan curve reverted', `${sensor} reached ${temp}°, above the ${limit}° the new curve was predicted to hold. Your previous curve is back.`);
     } finally {
       this.busy = false;
     }
   }
 
-  keep() {
-    if (!this.s?.nudge) return;
-    this.s.nudge.decided = true;
-    this.#save();
-  }
-
-  async revert() {
-    const n = this.s?.nudge;
-    if (!n || this.busy) return;
+  /** Re-apply the curve the watch reverted (user override) and watch again. */
+  async reapply() {
+    const s = this.s;
+    if (!s?.reverted || this.busy) return false;
+    const c: Partial<Record<FanId, CurvePoint[]>> = {};
+    for (const k of Object.keys(s.curves) as FanId[]) if (s.curves[k]) c[k] = fromPairs(s.curves[k]!);
     this.busy = true;
     try {
-      if (await this.#apply(n.fan, fromPairs(n.before))) {
-        n.decided = true;
-        this.s!.curves[n.fan] = n.before;
-        this.#save();
-      }
+      if (!(await this.#apply(c))) return false;
     } finally {
       this.busy = false;
     }
+    const before: Partial<Record<FanId, CurvePoint[]>> = {};
+    for (const k of Object.keys(s.before) as FanId[]) if (s.before[k]) before[k] = fromPairs(s.before[k]!);
+    // allow 4° more this time: the user chose to keep it
+    const pred = Object.fromEntries(Object.entries(s.predicted).map(([k, v]) => [k, v != null ? v + 4 : v]));
+    this.start(s.mode, c, before, pred);
+    return true;
   }
 
   #tick() {
@@ -182,5 +191,17 @@ export class PerfWatch {
     } catch {
       /* ignore */
     }
+  }
+}
+
+/** Toast-independent system notification (only when permitted; never prompts here). */
+export async function systemNotify(title: string, body: string) {
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    const reg = await navigator.serviceWorker?.getRegistration?.();
+    if (reg) await reg.showNotification(title, { body, tag: 'ao-perf-watch', icon: '/icons/icon-192.png' });
+    else new Notification(title, { body, tag: 'ao-perf-watch' });
+  } catch {
+    /* not supported */
   }
 }

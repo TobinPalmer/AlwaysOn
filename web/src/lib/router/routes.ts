@@ -75,6 +75,9 @@ export const ROUTES: RouteDef[] = [
 
   // ----- control -----
   { path: 'performance', title: 'Performance', icon: 'gauge', group: 'control', cap: 'perf', tint: 'warn', summary: 'Modes, fan curves and GPU mode', load: () => import('$pages/Performance.svelte') },
+  { path: 'performance/profiles', title: 'Profiles', icon: 'gauge', cap: 'perf', summary: 'Per-game and scheduled performance', load: () => import('$pages/control/perf/Profiles.svelte') },
+  { path: 'performance/display', title: 'Display', icon: 'screen', summary: 'Brightness, refresh rate, HDR and graphics', load: () => import('$pages/control/extras/Display.svelte') },
+  { path: 'performance/lighting', title: 'Lighting', icon: 'keyboard', summary: 'Keyboard backlight and lid lighting', load: () => import('$pages/control/extras/Lighting.svelte') },
   { path: 'power', title: 'Power', icon: 'power', group: 'control', cap: 'power', tint: 'bad', summary: 'Sleep, restart, shut down, schedules', load: () => import('$pages/Power.svelte') },
   { path: 'apps', title: 'Apps & Windows', icon: 'window', group: 'control', cap: 'windows', tint: 'accent', summary: 'Launch, focus and close windows', load: () => import('$pages/Apps.svelte') },
   { path: 'input', title: 'Trackpad & Keyboard', icon: 'keyboard', group: 'control', cap: 'input', tint: 'neutral', summary: 'Use your phone as a remote', load: () => import('$pages/Input.svelte') },
