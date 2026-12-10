@@ -1,6 +1,7 @@
 <!--
   Small status pill / count.
     <Badge tone="good">Running</Badge>   <Badge tone="bad" count={3} />   <Badge dot tone="warn" />
+    <Badge dot tone="good">Mining</Badge>   (dot + plain status text, no pill)
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
@@ -15,7 +16,9 @@
   let { tone = 'neutral', count, dot = false, live = false, children }: Props = $props();
 </script>
 
-{#if dot}
+{#if dot && children}
+  <span class="dotted tone-{tone}"><span class="dot tone-{tone}" class:live aria-hidden="true"></span>{@render children()}</span>
+{:else if dot}
   <span class="dot tone-{tone}" class:live aria-hidden="true"></span>
 {:else}
   <span class="badge tone-{tone}" class:count={count !== undefined}>
@@ -51,6 +54,15 @@
   .tone-warn { --c: var(--warn); --b: var(--warn-bg); }
   .tone-bad { --c: var(--bad); --b: var(--bad-bg); }
   .tone-cool { --c: var(--cool); --b: color-mix(in oklab, var(--cool) 16%, transparent); }
+  .dotted {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-medium);
+    color: var(--label-2);
+    white-space: nowrap;
+  }
   .dot {
     --c: var(--label-3);
     display: inline-block;

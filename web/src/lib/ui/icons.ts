@@ -251,6 +251,75 @@ export const icons = {
     '<circle cx="5" cy="12" r="1.75" ' + F + '/><circle cx="12" cy="12" r="1.75" ' + F + '/><circle cx="19" cy="12" r="1.75" ' + F + '/>',
   cursor: '<path d="M4.5 4.5 11 20l2.3-6.7L20 11Z"/>',
   star: '<path d="M12 3.1L14.7 8.88L21.04 9.66L16.37 14.02L17.58 20.29L12 17.2L6.42 20.29L7.63 14.02L2.96 9.66L9.3 8.88Z"/>',
+
+  // ── Added set (window, media, places, feedback) ─────────────────────
+  // Aliases (same glyph, both names work): pencil = edit, globe = network, pickaxe = miner.
+  // The sound glyph is `volume`; `speaker` below is the speaker *device*.
+  maximize: '<path d="M14.5 3.5h6v6M20.5 3.5 14 10M9.5 20.5h-6v-6M3.5 20.5 10 14"/>',
+  minimize: '<path d="M14 4.5V10h5.5M20.5 3.5 14 10M10 19.5V14H4.5M3.5 20.5 10 14"/>',
+  record: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5" ' + F + '/>',
+  stop: '<rect x="5.5" y="5.5" width="13" height="13" rx="2.5" ' + F + '/>',
+  speaker:
+    '<rect x="5.5" y="2.5" width="13" height="19" rx="2.5"/><circle cx="12" cy="14.5" r="3.5"/><circle cx="12" cy="7" r="1.1" ' +
+    F +
+    '/>',
+  airplay: '<path d="M6.5 17.5H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1.5"/><path d="M12 15l4.5 5.5h-9Z"/>',
+  film: '<rect x="3" y="3.5" width="18" height="17" rx="2.5"/><path d="M7.5 3.5v17M16.5 3.5v17M3 8h4.5M3 12h4.5M3 16h4.5M16.5 8H21M16.5 12H21M16.5 16H21"/>',
+  gamepad:
+    '<path d="M7 6.5h10a5 5 0 0 1 4.9 6l-.9 4.4a2.5 2.5 0 0 1-4.3 1.2l-2.2-2.6h-5l-2.2 2.6A2.5 2.5 0 0 1 3 16.9l-.9-4.4A5 5 0 0 1 7 6.5Z"/><path d="M7.5 9.5v4M5.5 11.5h4"/><circle cx="15.5" cy="10.25" r="1.05" ' +
+    F +
+    '/><circle cx="17.75" cy="12.75" r="1.05" ' +
+    F +
+    '/>',
+  waveform: '<path d="M3.5 10.5v3M7 7.5v9M10.5 4v16M14 7v10M17.5 9.5v5M21 11v2"/>',
+  'display-off': '<path d="M7 3.5h12.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1"/><path d="M14.5 16.5h-10a2 2 0 0 1-2-2V7.5"/><path d="M12 16.5v4M8 20.5h8"/>' + SLASH,
+  sidebar: '<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M9 4v16M5.25 8h1.5M5.25 11h1.5"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M12 3c-2.5 2.5-3.75 5.5-3.75 9s1.25 6.5 3.75 9c2.5-2.5 3.75-5.5 3.75-9S14.5 5.5 12 3ZM3 12h18"/>',
+  router:
+    '<rect x="2.5" y="13" width="19" height="7.5" rx="2"/><path d="M6.5 16.75h.01M9.5 16.75h.01M17 13V9"/><path d="M14.5 6.75a3.5 3.5 0 0 1 5 0M12.5 4.25a6.4 6.4 0 0 1 9 0"/>',
+  'wifi-off':
+    '<path d="M8.82 15.32a4.5 4.5 0 0 1 6.36 0M5.64 12.14A9 9 0 0 1 8 10.44M11.66 9.51a9 9 0 0 1 6.7 2.63M2.45 8.95A13.5 13.5 0 0 1 4.62 7.2M8.05 5.59a13.5 13.5 0 0 1 13.5 3.36"/><circle cx="12" cy="18.5" r="1.5" ' +
+    F +
+    '/>' +
+    SLASH,
+  briefcase: '<rect x="2.5" y="7" width="19" height="13" rx="2.5"/><path d="M8.5 7V5a1.5 1.5 0 0 1 1.5-1.5h4A1.5 1.5 0 0 1 15.5 5v2M2.5 12.5h19"/>',
+  door: '<path d="M5.5 21V4.5A1.5 1.5 0 0 1 7 3h10a1.5 1.5 0 0 1 1.5 1.5V21M3 21h18"/><circle cx="15" cy="12.5" r="1.05" ' + F + '/>',
+  coffee:
+    '<path d="M4.5 9.5h12v6a4.5 4.5 0 0 1-4.5 4.5H9a4.5 4.5 0 0 1-4.5-4.5Z"/><path d="M16.5 11h1.25a2.5 2.5 0 0 1 0 5H16.3"/><path d="M8.5 3c-.75 1 .75 2 0 3.5M12.5 3c-.75 1 .75 2 0 3.5"/>',
+  bed: '<path d="M2.5 19V5.5M2.5 15.5h19V19M21.5 15.5V12a3 3 0 0 0-3-3H11v6.5"/><circle cx="6.75" cy="11.25" r="2"/>',
+  snowflake:
+    '<path d="M12 2.5v19M3.77 7.25l16.46 9.5M3.77 16.75l16.46-9.5"/><path d="M9.5 4 12 6.5 14.5 4M9.5 20 12 17.5 14.5 20"/><path d="M9.5 4 12 6.5 14.5 4M9.5 20 12 17.5 14.5 20" transform="rotate(60 12 12)"/><path d="M9.5 4 12 6.5 14.5 4M9.5 20 12 17.5 14.5 20" transform="rotate(120 12 12)"/>',
+  leaf: '<path d="M5 19C4 11 9 4.5 20 4c.5 11-6 16-15 15Z"/><path d="M5 19c3-5 6.5-8 10-10"/>',
+  pencil: '<path d="M15.5 4.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/><path d="M13.5 6.5l3 3"/>',
+  'thumbs-up':
+    '<path d="M7.5 10.5v10h-3a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z"/><path d="M7.5 10.5 11 3.5a2.5 2.5 0 0 1 2.5 2.5v3.5h5.2a2 2 0 0 1 2 2.4l-1.4 7a2 2 0 0 1-2 1.6H7.5"/>',
+  'thumbs-down':
+    '<g transform="matrix(1 0 0 -1 0 24)"><path d="M7.5 10.5v10h-3a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z"/><path d="M7.5 10.5 11 3.5a2.5 2.5 0 0 1 2.5 2.5v3.5h5.2a2 2 0 0 1 2 2.4l-1.4 7a2 2 0 0 1-2 1.6H7.5"/></g>',
+  'sign-out': '<path d="M9.5 20.5H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h3.5"/><path d="M15.5 16.5 20 12l-4.5-4.5M20 12H9"/>',
+  translate:
+    '<path d="M3 5.5h9M7.5 3v2.5M10 5.5c-.8 3.8-3.2 6.7-6.5 8.5M5.5 8.5c1.2 2.4 3 4.3 5.3 5.5"/><path d="M12 20.5l4-9.5 4 9.5M13.4 17.25h5.2"/>',
+  backspace:
+    '<path d="M8.6 5h10.9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8.6a1.5 1.5 0 0 1-1.15-.54L2.5 12l4.95-6.46A1.5 1.5 0 0 1 8.6 5Z"/><path d="M11.5 9.5l5 5M16.5 9.5l-5 5"/>',
+  'trending-down': '<path d="M3 6.5l6 6 4-4 8 8M15 16.5h6v-6"/>',
+  pickaxe: '<path d="M10 4Q19.75 4.25 20 14Q15.75 8.25 10 4Z"/><path d="M4 20 14.75 9.25"/>',
+  'speaker-wave': `<path d="${SPEAKER}"/><path d="M16 9a4.5 4.5 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>`,
+  droplet: '<path d="M12 3c3.5 4.2 6 7.6 6 11a6 6 0 0 1-12 0c0-3.4 2.5-6.8 6-11Z"/>',
+  wind: '<path d="M3 8.5h10.5A2.5 2.5 0 1 0 11 6M3 12h15.5a2.75 2.75 0 1 1-2.75 2.75M3 15.5h6"/>',
+  sunrise:
+    '<path d="M7 17a5 5 0 0 1 10 0M2.5 17h19M6 20.5h12"/><path d="M12 3.5v6M9.5 6 12 3.5 14.5 6"/><path d="M4.2 11.2l1.4 1.1M19.8 11.2l-1.4 1.1"/>',
+  sunset:
+    '<path d="M7 17a5 5 0 0 1 10 0M2.5 17h19M6 20.5h12"/><path d="M12 9.5v-6M9.5 7 12 9.5 14.5 7"/><path d="M4.2 11.2l1.4 1.1M19.8 11.2l-1.4 1.1"/>',
+  location: '<path d="M12 21.5s-7-6.2-7-12a7 7 0 0 1 14 0c0 5.8-7 12-7 12Z"/><circle cx="12" cy="9.5" r="2.5"/>',
+  'bell-ring': BELL + '<path d="M2.75 8.5A9.5 9.5 0 0 1 5.5 3.25M21.25 8.5A9.5 9.5 0 0 0 18.5 3.25"/>',
+  video: '<rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l5-3v9l-5-3Z"/>',
+  // Tailscale mark: 3×3 dots, the "T" solid and the rest faint
+  tailscale: [
+    [5, 5, 0.35], [12, 5, 0.35], [19, 5, 0.35],
+    [5, 12, 1], [12, 12, 1], [19, 12, 1],
+    [5, 19, 0.35], [12, 19, 1], [19, 19, 0.35],
+  ]
+    .map(([x, y, o]) => `<circle cx="${x}" cy="${y}" r="2.4" ${F}${o < 1 ? ` opacity="${o}"` : ''}/>`)
+    .join(''),
 } as const satisfies Record<string, string>;
 
 export type IconName = keyof typeof icons;

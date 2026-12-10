@@ -56,7 +56,7 @@
 </script>
 
 <Pressable
-  class="tile {shape} tint-{tint} {cls}"
+  class="ao-tile tile {shape} tint-{tint} {cls}"
   {onclick}
   {onlongpress}
   {to}
@@ -82,7 +82,7 @@
 {/if}
 
 <style>
-  :global(.tile) {
+  :global(.ao-tile) {
     --chip-on: var(--accent);
     --chip-on-fg: var(--on-accent);
     background: var(--surface);
@@ -96,11 +96,11 @@
     color: var(--label);
     overflow: hidden;
   }
-  :global(.tile.tint-good) { --chip-on: var(--good); --chip-on-fg: oklch(0.2 0.03 150); }
-  :global(.tile.tint-warn) { --chip-on: var(--warn); --chip-on-fg: oklch(0.22 0.04 70); }
-  :global(.tile.tint-bad) { --chip-on: var(--bad); --chip-on-fg: oklch(0.99 0 0); }
-  :global(.tile.tint-cool) { --chip-on: var(--cool); --chip-on-fg: oklch(0.2 0.03 230); }
-  :global(.tile.square) {
+  :global(.ao-tile.tint-good) { --chip-on: var(--good); --chip-on-fg: oklch(0.2 0.03 150); }
+  :global(.ao-tile.tint-warn) { --chip-on: var(--warn); --chip-on-fg: oklch(0.22 0.04 70); }
+  :global(.ao-tile.tint-bad) { --chip-on: var(--bad); --chip-on-fg: oklch(0.99 0 0); }
+  :global(.ao-tile.tint-cool) { --chip-on: var(--cool); --chip-on-fg: oklch(0.2 0.03 230); }
+  :global(.ao-tile.square) {
     flex-direction: column;
     align-items: flex-start !important;
     justify-content: space-between;
@@ -108,7 +108,7 @@
     min-height: 0;
     padding: 14px;
   }
-  :global(.tile.circle) {
+  :global(.ao-tile.circle) {
     width: var(--tile-h);
     height: var(--tile-h);
     min-height: 0;
@@ -136,15 +136,15 @@
     background: var(--chip-on);
     color: var(--chip-on-fg);
   }
-  :global(.tile.circle) .chip {
+  :global(.ao-tile.circle) .chip {
     width: 100%;
     height: 100%;
     background: transparent;
   }
-  :global(.tile.circle) .chip.on {
+  :global(.ao-tile.circle) .chip.on {
     background: var(--chip-on);
   }
-  :global(.tile[data-pressed]) .chip {
+  :global(.ao-tile[data-pressed]) .chip {
     transform: scale(0.94);
   }
   .text {

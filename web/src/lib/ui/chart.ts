@@ -118,11 +118,13 @@ export function strokeCurve(ctx: CanvasRenderingContext2D, pts: Pt[], color: str
 export const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
 export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
-/** Nice rounded max for axes: 0..100 stays 100; others round up to 1/2/2.5/5 × 10^n. */
+/** Nice rounded max for axes: rounds up to 1/1.5/2/2.5/3/4/5/6/8 × 10^n (so 100 stays 100, 210 → 250, 520 → 600). */
+const NICE_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
 export function niceMax(v: number): number {
-  if (v <= 0) return 1;
+  if (!(v > 0) || !Number.isFinite(v)) return 1;
   const p = Math.pow(10, Math.floor(Math.log10(v)));
   const n = v / p;
-  const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+  // tiny epsilon so float noise (e.g. 3.0000000004) doesn't jump a whole step
+  const step = NICE_STEPS.find((s) => n <= s + 1e-9) ?? 10;
   return step * p;
 }

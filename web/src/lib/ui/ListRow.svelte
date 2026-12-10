@@ -119,7 +119,9 @@
   }
   /* inset hairline separator between rows, starting at the text */
   :global(.lrow + .lrow) .main::before,
-  :global(.lrow + .lrow) .main::before {
+  /* rows wrapped in a <ContextMenu> (each host holds one row) still get separators */
+  :global(:is(.lrow, .cm-host) + .cm-host > .lrow) .main::before,
+  :global(.cm-host + .lrow) .main::before {
     content: '';
     position: absolute;
     left: 0;

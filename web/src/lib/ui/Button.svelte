@@ -1,3 +1,10 @@
+<!--
+  Pill button. Text comes from children, or from `label` when there are no children
+  (round icon-only buttons keep `label` as the accessible name only).
+    <Button onclick={save}>Save</Button>        <Button label="Retry" icon="refresh" variant="gray" />
+    <Button round icon="plus" label="New" />    <Button to="process" params={{ pid }}>Open</Button>
+  `loading` swaps the icon for a spinner and keeps the text (round: spinner replaces the icon).
+-->
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { HapticKind } from '$lib/core/haptics';
@@ -18,6 +25,8 @@
     label?: string;
     haptic?: HapticKind | false;
     to?: string;
+    /** route params for `to` */
+    params?: Record<string, string | number | undefined>;
     onclick?: (e: MouseEvent | KeyboardEvent) => void;
     class?: string;
     children?: Snippet;
@@ -33,6 +42,7 @@
     label,
     haptic = 'tick',
     to,
+    params,
     onclick,
     class: cls = '',
     children,
@@ -42,19 +52,26 @@
 </script>
 
 <Pressable
-  class="btn {variant} {size} {cls}"
+  class="btn {variant} {size} {disabled ? 'off' : ''} {cls}"
   disabled={disabled || loading}
   {label}
   {haptic}
   {to}
+  {params}
   {onclick}
   style={full ? 'width:100%' : ''}
 >
-  <span class="inner" class:round class:loading>
-    {#if icon}<Icon name={icon} size={iconSize} />{/if}
-    {#if children && !round}<span class="text">{@render children()}</span>{/if}
+  <span class="inner" class:round class:loading={loading && round}>
+    {#if loading && !round}
+      <span class="spin-inline"><Spinner size={iconSize - 2} /></span>
+    {:else if icon}
+      <Icon name={icon} size={iconSize} />
+    {/if}
+    {#if !round}
+      {#if children}<span class="text">{@render children()}</span>{:else if label}<span class="text">{label}</span>{/if}
+    {/if}
   </span>
-  {#if loading}<span class="spin"><Spinner size={iconSize} /></span>{/if}
+  {#if loading && round}<span class="spin"><Spinner size={iconSize} /></span>{/if}
 </Pressable>
 
 <style>
@@ -87,8 +104,12 @@
     place-items: center;
     color: currentColor;
   }
-  .spin :global(.spinner) {
+  .spin :global(.spinner),
+  .spin-inline :global(.spinner) {
     color: currentColor;
+  }
+  .spin-inline {
+    display: inline-flex;
   }
   :global(.btn.sm) { height: 32px; padding: 0 14px; font-size: var(--fs-subhead); }
   :global(.btn.md) { height: 44px; padding: 0 20px; font-size: var(--fs-body); }
@@ -99,4 +120,6 @@
   :global(.btn.gray) { background: var(--fill-2); color: var(--label); }
   :global(.btn.plain) { color: var(--accent); padding-inline: 8px; }
   :global(.btn.destructive) { background: var(--bad-bg); color: var(--bad); }
+  /* disabled filled: iOS greys the fill instead of fading white-on-accent (unreadable in light mode) */
+  :global(.btn.filled.off.disabled) { background: var(--fill-2); color: var(--label-3); opacity: 1; }
 </style>

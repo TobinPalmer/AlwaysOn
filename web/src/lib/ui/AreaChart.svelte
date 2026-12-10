@@ -3,6 +3,11 @@
     <AreaChart series={[{ values: cpuHist, color: 'var(--accent)', label: 'CPU' }]} max={100}
                format={(v) => `${Math.round(v)}%`} height={140} xLabel={(i, n) => ...} />
   Live data that shifts by one point glides in like the Sparkline. Drag across it to scrub.
+  Annotation bands shade a value range (axis 'y', e.g. a "hot" zone) or a point-index range
+  (axis 'x', e.g. "mining paused"):
+    <AreaChart ... bands={[{ from: 85, to: 100, color: 'var(--bad)', label: 'Hot' },
+                          { axis: 'x', from: 40, to: 52, label: 'Paused' }]} />
+  The right-hand axis gutter sizes itself to the widest label.
 -->
 <script lang="ts" module>
   export interface Series {
@@ -12,6 +17,16 @@
     /** draw the gradient fill (default true for the first series) */
     fill?: boolean;
     dashed?: boolean;
+  }
+  export interface Band {
+    /** 'y' (default): value range; 'x': point-index range (0..n-1, counted on the longest series) */
+    axis?: 'x' | 'y';
+    from: number;
+    to: number;
+    /** CSS colour, default var(--label-3) */
+    color?: string;
+    /** small caption drawn in the band's top-left corner */
+    label?: string;
   }
 </script>
 
@@ -33,9 +48,11 @@
     xLabel?: (i: number, n: number) => string;
     grid?: boolean;
     label?: string;
+    /** shaded annotation ranges drawn behind the series */
+    bands?: Band[];
   }
 
-  let { series, height = 140, max, min = 0, format = (v: number) => String(Math.round(v)), xLabel, grid = true, label = 'Chart' }: Props = $props();
+  let { series, height = 140, max, min = 0, format = (v: number) => String(Math.round(v)), xLabel, grid = true, label = 'Chart', bands = [] }: Props = $props();
 
   let canvas = $state<HTMLCanvasElement>();
   let wrap = $state<HTMLDivElement>();
@@ -50,7 +67,8 @@
   let prevLast: number | undefined;
 
   const n = $derived(Math.max(0, ...series.map((s) => s.values.length)));
-  const PAD_R = 34;
+  // right gutter for the y labels: measured each draw from the widest label (min 24, max 72)
+  let padR = 34;
   const PAD_B = $derived(xLabel ? 18 : 4);
 
   function targetMax() {
@@ -65,20 +83,63 @@
     const f = fitCanvas(canvas);
     if (!f) return;
     const { ctx, w, h } = f;
-    const plotW = w - PAD_R;
-    const plotH = h - PAD_B - 6;
-    const top = 6;
     const lo = min;
     const hi = hiShown;
+    const font = `500 11px ${getComputedStyle(document.body).fontFamily}`;
+    if (grid) {
+      // size the gutter to the widest of the (nice-target) labels so it doesn't wobble mid-animation
+      ctx.save();
+      ctx.font = font;
+      let lw = 0;
+      for (const v of [lo, (lo + hiTarget) / 2, hiTarget, hi]) lw = Math.max(lw, ctx.measureText(format(v)).width);
+      ctx.restore();
+      padR = Math.max(24, Math.min(72, Math.ceil(lw) + 10));
+    }
+    const plotW = w - padR;
+    const plotH = h - PAD_B - 6;
+    const top = 6;
     const y = (v: number) => top + plotH - ((v - lo) / (hi - lo || 1)) * plotH;
     const labelColor = resolveColor('var(--label-3)');
+
+    if (bands.length) {
+      const step = n > 1 ? plotW / (n - 1) : plotW;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, top, plotW, plotH);
+      ctx.clip();
+      ctx.font = `600 10px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.textBaseline = 'top';
+      for (const b of bands) {
+        const c = resolveColor(b.color ?? 'var(--label-3)');
+        let x0 = 0, x1 = plotW, y0 = top, y1 = top + plotH;
+        if (b.axis === 'x') {
+          x0 = Math.min(b.from, b.to) * step;
+          x1 = Math.max(b.from, b.to) * step;
+        } else {
+          y0 = y(Math.max(b.from, b.to));
+          y1 = y(Math.min(b.from, b.to));
+        }
+        if (x1 - x0 < 1 || y1 - y0 < 0.5) continue;
+        ctx.fillStyle = c;
+        ctx.globalAlpha = 0.12;
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        // a crisp edge on the inner boundary
+        ctx.globalAlpha = 0.45;
+        ctx.fillRect(x0, b.axis === 'x' ? y0 : Math.round(y0), b.axis === 'x' ? 1 : x1 - x0, b.axis === 'x' ? y1 - y0 : 1);
+        if (b.label) {
+          ctx.globalAlpha = 0.9;
+          ctx.fillText(b.label, x0 + 4, Math.max(top, y0) + 3);
+        }
+      }
+      ctx.restore();
+    }
 
     if (grid) {
       ctx.save();
       ctx.strokeStyle = resolveColor('var(--separator)');
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 3]);
-      ctx.font = `500 11px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.font = font;
       ctx.fillStyle = labelColor;
       ctx.textBaseline = 'middle';
       for (let i = 0; i <= 2; i++) {
@@ -94,7 +155,7 @@
     }
     if (xLabel && n > 1) {
       ctx.save();
-      ctx.font = `500 11px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.font = font;
       ctx.fillStyle = labelColor;
       ctx.textBaseline = 'bottom';
       ctx.textAlign = 'left';
@@ -220,7 +281,7 @@
   let decided = false;
   function idxAt(clientX: number) {
     const r = canvas!.getBoundingClientRect();
-    const plotW = r.width - PAD_R;
+    const plotW = r.width - padR;
     const i = Math.round(((clientX - r.left) / plotW) * (n - 1));
     return Math.max(0, Math.min(n - 1, i));
   }
@@ -270,7 +331,7 @@
         return i >= 0 && i < s.values.length ? { label: s.label, color: s.color, v: format(s.values[i]) } : null;
       })
       .filter((r) => r !== null);
-    const w = wrap.clientWidth - PAD_R;
+    const w = wrap.clientWidth - padR;
     const x = (scrub / Math.max(1, n - 1)) * w;
     return { rows, x, left: x > w / 2, when: xLabel?.(scrub, n) };
   });

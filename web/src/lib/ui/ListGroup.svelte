@@ -46,7 +46,14 @@
     letter-spacing: 0.02em;
   }
   .ga {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-shrink: 0;
     margin: -10px -8px -6px 0;
+  }
+  .gh h3 {
+    min-width: 0;
   }
   .rows {
     overflow: hidden;

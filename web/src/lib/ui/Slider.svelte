@@ -3,6 +3,8 @@
   rubber-band stretch past the ends, haptic ticks every 10% and at the limits, arrow keys.
     <Slider bind:value={vol} icon="volume" orientation="vertical" onchange={(v) => setVolume(v)} />
     <Slider bind:value variant="line" />               // thin media-scrubber style
+    <Slider bind:value variant="line" icon="volume-mute" iconEnd="volume" />   // line with end glyphs
+    <Slider bind:value showLabel showValue label="Brightness" icon="sun" />    // visible label + value
   value is 0..1. `oninput` fires while dragging (coalesce network calls), `onchange` on release.
 -->
 <script lang="ts">
@@ -17,9 +19,13 @@
     /** block = big filled Control-Center slab; line = thin track that thickens while dragging */
     variant?: 'block' | 'line';
     icon?: IconName | ((v: number) => IconName);
+    /** line variant: glyph after the track (e.g. loud speaker) */
+    iconEnd?: IconName;
     label: string;
     /** show the value as text (block horizontal: right side) */
     showValue?: boolean;
+    /** show `label` as visible text after the icon (block horizontal). Truncates before it can hit the value. */
+    showLabel?: boolean;
     format?: (v: number) => string;
     step?: number;
     disabled?: boolean;
@@ -34,8 +40,10 @@
     orientation = 'horizontal',
     variant = 'block',
     icon,
+    iconEnd,
     label,
     showValue = false,
+    showLabel = false,
     format = (v: number) => `${Math.round(v * 100)}%`,
     step = 0.01,
     disabled = false,
@@ -131,6 +139,8 @@
 <div
   bind:this={el}
   class="slider {orientation} {variant} {cls}"
+  class:has-icon={thin && !vert && !!iconName}
+  class:has-end={thin && !vert && !!iconEnd}
   class:dragging
   class:disabled
   style="--v:{v};--s:{scale};{style}"
@@ -153,11 +163,23 @@
     <div class="track">
       <div class="fill"></div>
     </div>
+    {#if thin && !vert && iconName}
+      <span class="lic start"><Icon name={iconName} size={17} stroke={2} /></span>
+    {/if}
+    {#if thin && !vert && iconEnd}
+      <span class="lic end"><Icon name={iconEnd} size={17} stroke={2} /></span>
+    {/if}
     {#if !thin && iconName}
       <span class="icon" class:on={iconOnFill}><Icon name={iconName} size={vert ? 26 : 20} stroke={2} /></span>
     {/if}
-    {#if !thin && showValue && !vert}
-      <span class="val num" class:on={v > 0.86}>{format(v)}</span>
+    {#if !thin && (showValue || showLabel) && !vert}
+      <!-- text is drawn twice: plain, and in the "on fill" colour clipped to the fill, so it always reads -->
+      {#each [false, true] as over (over)}
+        <span class="text" class:over class:has-icon={!!iconName} aria-hidden="true">
+          {#if showLabel}<span class="lbl">{label}</span>{/if}
+          {#if showValue}<span class="val num">{format(v)}</span>{/if}
+        </span>
+      {/each}
     {/if}
   </div>
 </div>
@@ -254,18 +276,45 @@
     bottom: 18px;
     translate: -50% 0;
   }
-  .val {
+  .text {
     position: absolute;
-    right: 16px;
-    top: 50%;
-    translate: 0 -50%;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--label-2);
+    inset: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
     pointer-events: none;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
   }
-  .val.on {
+  .text.has-icon {
+    padding-left: 48px;
+  }
+  .text.over {
     color: var(--tile-on-fg);
+    clip-path: inset(0 calc((1 - var(--v)) * 100%) 0 0);
+    transition: clip-path 320ms var(--ease-out);
+  }
+  .dragging .text.over {
+    transition: none;
+  }
+  .lbl {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: var(--w-medium);
+    color: var(--label);
+  }
+  .over .lbl {
+    color: inherit;
+  }
+  .val {
+    flex: none;
+    margin-left: auto;
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
   }
 
   /* ----- line (thin scrubber) ----- */
@@ -284,6 +333,27 @@
   .line .fill {
     background: var(--label);
     opacity: 0.9;
+  }
+  .line.has-icon .track {
+    left: 30px;
+  }
+  .line.has-end .track {
+    right: 30px;
+  }
+  .lic {
+    position: absolute;
+    top: 50%;
+    translate: 0 -50%;
+    display: grid;
+    place-items: center;
+    color: var(--label-3);
+    pointer-events: none;
+  }
+  .lic.start {
+    left: 2px;
+  }
+  .lic.end {
+    right: 2px;
   }
   .line.dragging .track {
     transform: scaleY(2);

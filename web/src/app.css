@@ -12,6 +12,7 @@
   /* ---------- typography ---------- */
   --font-ui: system-ui, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
   --font-rounded: ui-rounded, 'SF Pro Rounded', system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-ui); /* alias */
   --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace;
 
   /* iOS Dynamic Type scale (rem relative to a 17px root = Body) */
@@ -26,7 +27,9 @@
   --fs-footnote: 0.765rem;/* 13/18 */
   --fs-caption1: 0.706rem;/* 12/16 */
   --fs-caption2: 0.647rem;/* 11/13 */
+  --fs-caption: var(--fs-caption1); /* alias */
   --w-regular: 400;
+  --w-medium: 500;
   --w-semibold: 600;
   --w-bold: 700;
 
@@ -67,6 +70,7 @@
   --spring-bouncy: linear(0, 0.0356, 0.1238, 0.2415, 0.371, 0.4998, 0.6196, 0.7253, 0.8145, 0.8867, 0.9426, 0.984, 1.0128, 1.0313, 1.0415, 1.0457, 1.0454, 1.0422, 1.0372, 1.0314, 1.0254, 1.0197, 1.0145, 1.0101, 1.0065, 1.0036, 1.0014, 0.9999, 0.9989, 0.9982, 0.9979, 0.9979, 0.998, 0.9982, 0.9984, 0.9987, 1);
   --spring-press: linear(0, 0.0244, 0.086, 0.1703, 0.2662, 0.3658, 0.4632, 0.5548, 0.638, 0.7118, 0.7757, 0.8298, 0.8748, 0.9114, 0.9406, 0.9633, 0.9806, 0.9934, 1.0025, 1.0086, 1.0124, 1.0144, 1.0151, 1.0149, 1.0141, 1.0129, 1.0115, 1.01, 1.0085, 1.0071, 1.0058, 1.0046, 1.0036, 1.0028, 1.0021, 1.0015, 1);
   --dur-spring-smooth: 600ms;
+  --dur-spring: 600ms; /* alias of smooth, pairs with --spring-smooth */
   --dur-spring-snappy: 560ms;
   --dur-spring-bouncy: 700ms;
   --dur-spring-press: 420ms;
@@ -132,6 +136,7 @@
   --shadow-card: inset 0 0.5px 0 oklch(1 0 0 / 0.05);
   --shadow-pop: 0 0 0 0.5px oklch(1 0 0 / 0.08), 0 12px 40px oklch(0 0 0 / 0.5), 0 2px 8px oklch(0 0 0 / 0.3);
   --shadow-float: 0 0 0 0.5px oklch(1 0 0 / 0.09), 0 8px 28px oklch(0 0 0 / 0.45);
+  --shadow-2: var(--shadow-float); /* alias */
   --good: oklch(0.78 0.17 150);
   --warn: oklch(0.83 0.15 82);
   --bad: oklch(0.69 0.19 24);
@@ -177,6 +182,7 @@
   --shadow-card: 0 0.5px 0 oklch(0.3 0.01 var(--hue) / 0.04), 0 1px 3px oklch(0.3 0.01 var(--hue) / 0.04), 0 6px 20px oklch(0.3 0.01 var(--hue) / 0.04);
   --shadow-pop: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 12px 40px oklch(0.3 0.01 var(--hue) / 0.18), 0 2px 8px oklch(0.3 0.01 var(--hue) / 0.08);
   --shadow-float: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 8px 28px oklch(0.3 0.01 var(--hue) / 0.14);
+  --shadow-2: var(--shadow-float); /* alias */
   --good: oklch(0.6 0.16 150);
   --warn: oklch(0.68 0.15 70);
   --bad: oklch(0.58 0.2 25);
@@ -361,9 +367,11 @@ nav,
 .t-eyebrow { font-size: var(--fs-footnote); line-height: 1.385; font-weight: var(--w-semibold); letter-spacing: 0.04em; text-transform: uppercase; color: var(--label-3); }
 .t-secondary { color: var(--label-2); }
 .t-tertiary { color: var(--label-3); }
-.num { font-variant-numeric: tabular-nums; }
+/* :where() keeps these utilities at zero specificity, so a component's own font-size / family always wins */
+:where(.num) { font-variant-numeric: tabular-nums; }
 .rounded { font-family: var(--font-rounded); }
-.mono { font-family: var(--font-mono); font-size: 0.94em; letter-spacing: 0; }
+:where(.mono) { font-family: var(--font-mono); font-size: 0.94em; letter-spacing: 0; }
+:where(.mono) :where(.mono) { font-size: 1em; } /* don't compound when nested */
 .metric { font-family: var(--font-rounded); font-variant-numeric: tabular-nums; font-weight: var(--w-semibold); letter-spacing: -0.03em; }
 
 .sr-only {

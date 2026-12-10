@@ -1,6 +1,7 @@
 <!--
   Card: the one surface. Never put a Card inside a Card — use ListGroup rows, dividers or spacing.
   <Card title="CPU" icon="cpu" to="system" ai={{ topic: 'system', data }}> ... </Card>
+  <Card title="Battery" ai> ... </Card>   (ai={true}: the title is the topic)
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
@@ -21,8 +22,8 @@
     params?: Record<string, string | number | undefined>;
     onclick?: (e: MouseEvent | KeyboardEvent) => void;
     onlongpress?: (e: PointerEvent) => void;
-    /** shows the sparkle button that explains this card */
-    ai?: AskContext;
+    /** shows the sparkle button that explains this card; `true` = use the title as the topic */
+    ai?: AskContext | boolean;
     /** header accessory (buttons) */
     accessory?: Snippet;
     padding?: 'normal' | 'none' | 'tight';
@@ -53,6 +54,7 @@
   }: Props = $props();
 
   const interactive = $derived(!!(to || onclick));
+  const aiCtx = $derived<AskContext | null>(ai === true ? { title, topic: title?.toLowerCase() } : ai ? { title, ...ai } : null);
 </script>
 
 <section class="card surface pad-{padding} {cls}" class:interactive class:stale {style} aria-label={label ?? title}>
@@ -61,15 +63,15 @@
       <span class="sr-only">{label ?? title}</span>
     </Pressable>
   {/if}
-  {#if title || accessory || ai}
+  {#if title || accessory || aiCtx}
     <header class="head">
       {#if icon}<span class="hicon tint-{tint}"><Icon name={icon} size={16} stroke={2} /></span>{/if}
       {#if title}<h3 class="htitle">{title}</h3>{/if}
       <span class="spacer"></span>
       {#if meta}<span class="meta num">{meta}</span>{/if}
       {#if accessory}<span class="acc">{@render accessory()}</span>{/if}
-      {#if ai}<span class="acc"><AIButton context={{ title, ...ai }} /></span>{/if}
-      {#if interactive && !accessory && !ai}<span class="chev"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
+      {#if aiCtx}<span class="acc"><AIButton context={aiCtx} /></span>{/if}
+      {#if interactive && !accessory && !aiCtx}<span class="chev"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
     </header>
   {/if}
   {#if children}

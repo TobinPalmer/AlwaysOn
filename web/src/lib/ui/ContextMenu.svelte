@@ -13,6 +13,8 @@
     icon?: IconName;
     destructive?: boolean;
     disabled?: boolean;
+    /** checkmark state for option menus (sort order, view mode); `undefined` = not a checkable item */
+    checked?: boolean;
     run: () => void;
   }
 </script>
@@ -31,6 +33,7 @@
     children: Snippet;
   }
   let { items, title, disabled = false, children }: Props = $props();
+  const hasChecks = $derived(items.some((i) => i.checked !== undefined));
 
   let host = $state<HTMLDivElement>();
   let menuEl = $state<HTMLDivElement>();
@@ -133,8 +136,17 @@
     <div class="menu material" class:up={pos.up} bind:this={menuEl} style="top:{pos.top}px;left:{pos.left}px" role="menu" aria-label={title}>
       {#if title}<div class="mtitle">{title}</div>{/if}
       {#each items as it}
-        <button class="item" class:destructive={it.destructive} disabled={it.disabled} role="menuitem" onclick={() => pick(it)}>
-          <span>{it.label}</span>
+        <button
+          class="item"
+          class:destructive={it.destructive}
+          class:checkable={hasChecks}
+          disabled={it.disabled}
+          role={it.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+          aria-checked={it.checked}
+          onclick={() => pick(it)}
+        >
+          {#if hasChecks}<span class="ck">{#if it.checked}<Icon name="check" size={16} stroke={2.4} />{/if}</span>{/if}
+          <span class="il">{it.label}</span>
           {#if it.icon}<Icon name={it.icon} size={18} stroke={1.9} />{/if}
         </button>
       {/each}
@@ -235,6 +247,20 @@
   .item:focus-visible {
     background: var(--fill);
     outline: none;
+  }
+  .item.checkable {
+    padding-left: 10px;
+  }
+  .ck {
+    flex: none;
+    width: 18px;
+    margin-right: -4px;
+    display: grid;
+    place-items: center;
+    color: var(--label);
+  }
+  .il {
+    flex: 1;
   }
   .item.destructive {
     color: var(--bad);

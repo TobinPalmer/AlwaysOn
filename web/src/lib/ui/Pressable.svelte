@@ -32,6 +32,10 @@
     class?: string;
     style?: string;
     id?: string;
+    /** raw pointer callbacks (hold-to-talk etc.); fire even when the press is cancelled by movement */
+    onpointerdown?: (e: PointerEvent) => void;
+    onpointerup?: (e: PointerEvent) => void;
+    onpointercancel?: (e: PointerEvent) => void;
     children: Snippet;
   }
 
@@ -50,8 +54,16 @@
     class: cls = '',
     style = '',
     id,
+    onpointerdown,
+    onpointerup,
+    onpointercancel,
     children,
   }: Props = $props();
+
+  function onDown(e: PointerEvent) {
+    if (to) preload(to);
+    if (!disabled) onpointerdown?.(e);
+  }
 
   const inputId = hapticId();
 
@@ -94,7 +106,9 @@
   {style}
   onclick={onClick}
   onkeydown={onKey}
-  onpointerdown={to ? () => preload(to) : undefined}
+  onpointerdown={to || onpointerdown ? onDown : undefined}
+  {onpointerup}
+  {onpointercancel}
   use:pressable={{ disabled: disabled || feedback === 'none' }}
   use:longpress={onlongpress}
 >

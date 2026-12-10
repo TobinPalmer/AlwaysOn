@@ -3,18 +3,26 @@
     <EmptyState icon="package" title="Everything's up to date" body="Checked 2 min ago">
       {#snippet action()}<Button variant="tinted" onclick={check}>Check Again</Button>{/snippet}
     </EmptyState>
+    <EmptyState icon="wifi" title="Offline" action={{ label: 'Retry', onclick: retry }} />
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Icon from './Icon.svelte';
+  import Button from './Button.svelte';
   import type { IconName } from './icons';
+  interface ActionObj {
+    label: string;
+    onclick: () => void;
+    icon?: IconName;
+    variant?: 'filled' | 'tinted' | 'gray';
+  }
   interface Props {
     icon?: IconName;
     title: string;
     body?: string;
     tone?: 'neutral' | 'good' | 'warn' | 'bad' | 'accent';
     compact?: boolean;
-    action?: Snippet;
+    action?: Snippet | ActionObj;
   }
   let { icon, title, body, tone = 'neutral', compact = false, action }: Props = $props();
 </script>
@@ -23,7 +31,11 @@
   {#if icon}<span class="ic"><Icon name={icon} size={compact ? 28 : 40} stroke={1.6} /></span>{/if}
   <h3 class="t">{title}</h3>
   {#if body}<p class="b">{body}</p>{/if}
-  {#if action}<div class="a">{@render action()}</div>{/if}
+  {#if typeof action === 'function'}
+    <div class="a">{@render action()}</div>
+  {:else if action}
+    <div class="a"><Button variant={action.variant ?? 'tinted'} icon={action.icon} onclick={action.onclick}>{action.label}</Button></div>
+  {/if}
 </div>
 
 <style>
