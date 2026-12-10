@@ -8,6 +8,13 @@
 //   nav.current                          { route, params, key }
 //
 // URL: `#/<path>?<params>`. Pushes add a history entry; tab switches replace it.
+//
+// Tab roots take params too: `nav.push('miner', { sheet: 'coins' })` or a `#/miner?sheet=coins` link
+// switches to the tab and hands `{ sheet: 'coins' }` to the root page's `params` prop (a fresh object
+// each time, so `$effect`s re-run even for repeated values). Root params are one-shot: they're in the
+// URL only right after that navigation (pages that read `location.hash` / listen for `hashchange`
+// still see them), and returning to the tab later writes the plain root URL so a reload won't
+// re-trigger them.
 
 import { findRoute, ROUTES, TABS, type RouteDef, type TabId } from './routes';
 
@@ -27,6 +34,11 @@ let keySeq = 1;
 const root = (tab: TabId): Entry => ({ key: keySeq++, route: findRoute(tab)!, params: {} });
 
 const NOT_FOUND: RouteDef = { path: '404', title: 'Not Found', icon: 'warning' };
+
+const clean = (params: Record<string, string | number | undefined>): Record<string, string> =>
+  Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
+const same = (a: Record<string, string>, b: Record<string, string>) => JSON.stringify(a) === JSON.stringify(b);
+const has = (p: Record<string, string>) => Object.keys(p).length > 0;
 
 function parseHash(hash = location.hash): { path: string; params: Record<string, string> } {
   const h = hash.replace(/^#\/?/, '');
@@ -60,6 +72,8 @@ class Router {
   event = $state.raw<NavEvent | null>(null);
 
   #listening = false;
+  /** set while we dispatch our own `hashchange` (so pages reading the hash notice root params) */
+  #synthetic = false;
 
   get stack(): Entry[] {
     return this.stacks[this.activeTab];
@@ -78,16 +92,42 @@ class Router {
     this.#listening = true;
     this.#fromUrl(true);
     addEventListener('popstate', () => this.#fromUrl(false));
-    addEventListener('hashchange', () => this.#fromUrl(false));
+    addEventListener('hashchange', () => {
+      if (!this.#synthetic) this.#fromUrl(false);
+    });
+  }
+
+  /** URL for an entry: tab roots never carry their (one-shot) params. */
+  #href(e: Entry) {
+    return e.route.tab ? hrefFor(e.route.path) : hrefFor(e.route.path, e.params);
+  }
+
+  /** Hand params to a tab's root page (fresh object → the page's effects re-run). */
+  #setRootParams(tab: TabId, p: Record<string, string>) {
+    this.stacks[tab][0].params = { ...p };
   }
 
   push(path: string, params: Record<string, string | number | undefined> = {}) {
     const route = findRoute(path) ?? NOT_FOUND;
-    if (route.tab) return this.tab(route.tab);
-    const p = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
+    const p = clean(params);
+    if (route.tab) {
+      if (has(p)) this.#setRootParams(route.tab, p);
+      this.tab(route.tab);
+      if (has(p)) {
+        // expose them in the URL for pages that read location.hash, and tell mounted ones
+        history.replaceState(history.state, '', hrefFor(route.path, p));
+        this.#synthetic = true;
+        try {
+          dispatchEvent(new HashChangeEvent('hashchange'));
+        } finally {
+          this.#synthetic = false;
+        }
+      }
+      return;
+    }
     const tab = this.activeTab;
     const from = this.current;
-    if (from.route.path === route.path && JSON.stringify(from.params) === JSON.stringify(p)) return;
+    if (from.route.path === route.path && same(from.params, p)) return;
     const to: Entry = { key: keySeq++, route, params: p };
     this.stacks[tab] = [...this.stacks[tab], to];
     history.pushState({ ao: this.stacks[tab].length - 1 }, '', hrefFor(route.path, p));
@@ -102,7 +142,7 @@ class Router {
       history.back();
     } else {
       this.#pop(gesture);
-      history.replaceState({ ao: this.depth }, '', hrefFor(this.current.route.path, this.current.params));
+      history.replaceState({ ao: this.depth }, '', this.#href(this.current));
     }
   }
 
@@ -130,9 +170,10 @@ class Router {
     const from = s[s.length - 1];
     this.stacks[tab] = [s[0], from];
     this.#pop(false);
-    history.replaceState({ ao: 0 }, '', hrefFor(this.current.route.path, this.current.params));
+    history.replaceState({ ao: 0 }, '', this.#href(this.current));
   }
 
+  /** Switch tab; switching to the active tab pops to its root. */
   tab(id: TabId) {
     if (id === this.activeTab) {
       this.popToRoot();
@@ -142,8 +183,7 @@ class Router {
     this.activeTab = id;
     this.visited[id] = true;
     this.leaving = null;
-    const top = this.current;
-    history.replaceState({ ao: this.depth }, '', hrefFor(top.route.path, top.params));
+    history.replaceState({ ao: this.depth }, '', this.#href(this.current));
     this.event = { type: 'tab', from, to: id };
   }
 
@@ -167,19 +207,28 @@ class Router {
     }
     const route = findRoute(path) ?? NOT_FOUND;
     const s = this.stack;
-    // back to the previous entry → pop
+    // back to the previous entry → pop (tab roots match by path: their params are one-shot)
     if (s.length > 1) {
       const prev = s[s.length - 2];
-      if (prev.route.path === route.path && JSON.stringify(prev.params) === JSON.stringify(params)) {
+      if (prev.route.path === route.path && (prev.route.tab || same(prev.params, params))) {
         this.#pop(gesture);
+        // the root's history entry may still carry its one-shot params: don't replay them on reload
+        if (prev.route.tab && has(params)) history.replaceState(history.state, '', this.#href(prev));
         return;
       }
     }
     // already showing it
     const cur = this.current;
-    if (cur.route.path === route.path && JSON.stringify(cur.params) === JSON.stringify(params)) return;
+    if (cur.route.path === route.path) {
+      if (cur.route.tab) {
+        if (has(params)) this.#setRootParams(cur.route.tab, params);
+        return;
+      }
+      if (same(cur.params, params)) return;
+    }
 
     if (route.tab) {
+      if (has(params)) this.#setRootParams(route.tab, params);
       if (route.tab !== this.activeTab) {
         const from = this.activeTab;
         this.activeTab = route.tab;
