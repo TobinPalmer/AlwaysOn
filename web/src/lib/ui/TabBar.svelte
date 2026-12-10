@@ -3,7 +3,10 @@
   root, or scrolls to the top when already there. Long-press anywhere on the bar → a sparkle pops
   out of the finger and the command bar opens (ask / search / jump anywhere); a one-time coach mark
   teaches the gesture. Selected tabs swap to a filled glyph with identical geometry (no weight jump).
-  Live badges: More shows the pending update count, Miner a dot when it's stopped or overheating.
+  Live badges: More shows a quiet dot for routine updates (a red count only for security/critical
+  ones; hidden entirely with Settings › Notifications › Tab Badge off), Miner a dot when it's
+  stopped or overheating. A long-press swallows the click that follows so the tab under the
+  finger doesn't also activate.
 -->
 <script lang="ts">
   import { nav, TABS } from '$lib/router/router.svelte';
@@ -17,7 +20,8 @@
   import { overlays } from '$lib/core/overlays.svelte';
   import { topic } from '$lib/core/live.svelte';
   import { caps } from '$lib/core/session.svelte';
-  import type { PackagesTopic } from '$lib/types/packages';
+  import { settings } from '$lib/core/settings.svelte';
+  import type { PackagesTopic, PackageUpdate } from '$lib/types/packages';
   import type { MinerStatus } from '$lib/types/miner';
 
   const COACH = 'tabbar-longpress';
@@ -27,6 +31,13 @@
   const pkgT = topic<PackagesTopic>('packages');
   const minerT = topic<MinerStatus>('miner');
   const updates = $derived(caps.known && !caps.has('packages') ? 0 : (pkgT.value?.total_updates ?? 0));
+  const SECURITY = /secur|critical|cve-|\bsecurity\b/i;
+  const isSecurity = (u: PackageUpdate) => SECURITY.test(`${u.source ?? ''} ${u.detail ?? ''} ${u.name}`);
+  /** security/critical updates get a counted red badge; routine ones only a dot */
+  const security = $derived(
+    updates ? (pkgT.value?.managers ?? []).reduce((n, m) => n + (m.updates ?? []).filter(isSecurity).length, 0) : 0,
+  );
+  const badgeOn = $derived(settings.notifications.tabBadge !== false);
   const minerAlert = $derived.by((): { level: 'bad' | 'warn'; label: string } | null => {
     if (caps.known && !caps.has('miner')) return null;
     const m = minerT.value;
@@ -48,12 +59,28 @@
   };
 
   function ariaLabel(id: TabId, title: string) {
-    if (id === 'more' && updates) return `${title}, ${updates} update${updates === 1 ? '' : 's'}`;
-    if (id === 'miner' && minerAlert) return `${title}, ${minerAlert.label}`;
+    if (id === 'more' && updates && badgeOn) {
+      const base = `${title}, ${updates} update${updates === 1 ? '' : 's'}`;
+      return security ? `${base}, ${security} security` : base;
+    }
+    if (id === 'miner' && minerAlert && badgeOn) return `${title}, ${minerAlert.label}`;
     return title;
   }
 
+  // A long-press opens the command bar; the pointerup that ends it must not also select the tab.
+  let suppressClick = false;
+  function swallow(e: MouseEvent) {
+    if (!suppressClick) return;
+    suppressClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
   function select(id: TabId) {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
     if (id === nav.activeTab && nav.depth === 0) {
       document
         .querySelector<HTMLElement>(`.tab[data-tab="${id}"] .layer:last-of-type [data-page-scroller]`)
@@ -68,6 +95,9 @@
   function summon(e: PointerEvent) {
     const r = bar?.getBoundingClientRect();
     spark = { x: r ? e.clientX - r.left : 0, k: (spark?.k ?? 0) + 1 };
+    suppressClick = true;
+    // if no click follows (touch long-press often fires none), clear on the next press
+    addEventListener('pointerdown', () => (suppressClick = false), { once: true, capture: true });
     haptic('medium');
     markCoach(COACH);
     setTimeout(() => overlays.openCommand(''), 140);
@@ -75,7 +105,7 @@
   }
 </script>
 
-<nav class="tabbar material" aria-label="Tabs" style="--i:{index};--n:{TABS.length}" bind:this={bar} use:longpress={summon}>
+<nav class="tabbar material" aria-label="Tabs" style="--i:{index};--n:{TABS.length}" bind:this={bar} use:longpress={summon} onclickcapture={swallow}>
   <span class="pill" aria-hidden="true"></span>
   {#if spark}
     {#key spark.k}
@@ -88,9 +118,13 @@
       <Pressable class="tabitem {sel ? 'sel' : ''}" role="tab" selected={sel} haptic="select" label={ariaLabel(t.id, t.title)} onclick={() => select(t.id)}>
         <span class="ic">
           <Icon name={sel ? filled[t.id] : t.icon} size={23} stroke={1.85} />
-          {#if t.id === 'more' && updates}
-            <span class="badge" aria-hidden="true">{updates > 99 ? '99+' : updates}</span>
-          {:else if t.id === 'miner' && minerAlert}
+          {#if t.id === 'more' && updates && badgeOn}
+            {#if security}
+              <span class="badge" aria-hidden="true">{security > 99 ? '99+' : security}</span>
+            {:else}
+              <span class="dot info" aria-hidden="true"></span>
+            {/if}
+          {:else if t.id === 'miner' && minerAlert && badgeOn}
             <span class="dot {minerAlert.level}" aria-hidden="true"></span>
           {/if}
         </span>
@@ -202,6 +236,12 @@
   }
   .dot.warn {
     background: var(--warn);
+  }
+  .dot.info {
+    width: 8px;
+    height: 8px;
+    top: 1px;
+    background: var(--accent);
   }
   @keyframes badge-in {
     from {

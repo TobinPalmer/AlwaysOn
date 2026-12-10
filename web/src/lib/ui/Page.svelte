@@ -26,6 +26,8 @@
 
   interface Props {
     title: string;
+    /** text for the collapsed (compact) nav bar title; defaults to `title` (e.g. Home: greeting → 'Home') */
+    compactTitle?: string;
     /** small grey line under the large title */
     subtitle?: string;
     large?: boolean;
@@ -50,6 +52,7 @@
 
   let {
     title,
+    compactTitle,
     subtitle,
     large = true,
     back,
@@ -181,7 +184,7 @@
   data-page-scroller
 >
   <header class="nav" class:collapsed class:solid={collapsed}>
-    <div class="nav-bg material" aria-hidden="true"></div>
+    <div class="nav-bg chrome-material" aria-hidden="true"></div>
     <div class="nav-row">
       <div class="lead">
         {#if showBack}
@@ -193,7 +196,7 @@
         {#if leading}{@render leading()}{/if}
       </div>
       <!-- svelte-ignore a11y_hidden -->
-      <h2 class="ntitle" class:show={!large || collapsed} aria-hidden={large ? 'true' : undefined}>{title}</h2>
+      <h2 class="ntitle" class:show={!large || collapsed} aria-hidden={large ? 'true' : undefined}>{compactTitle || title}</h2>
       <div class="trail">
         {#if actions}{@render actions()}{/if}
       </div>
@@ -241,6 +244,9 @@
     overscroll-behavior-y: contain;
     background: var(--bg-grouped);
     scrollbar-width: none;
+    /* keep focused / scrolled-into-view content clear of the sticky nav and the floating tab bar */
+    scroll-padding-top: calc(var(--safe-top) + var(--nav-h) + 8px);
+    scroll-padding-bottom: calc(var(--tabbar-inset) + 16px);
   }
   .page::-webkit-scrollbar {
     display: none;
@@ -344,7 +350,7 @@
     padding: 0 var(--margin-r) 12px var(--margin);
   }
   .body {
-    padding: 4px var(--margin-r) var(--tabbar-space) var(--margin);
+    padding: 4px var(--margin-r) calc(var(--tabbar-inset) + 16px) var(--margin);
   }
   .body.bleed {
     padding-left: 0;

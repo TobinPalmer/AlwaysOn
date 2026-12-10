@@ -3,7 +3,8 @@
 // Ext routes are matched before lib/mock/index.ts's own, so these replace the basic GET/DELETE
 // /devices and GET /health there with richer data, and add the endpoints the agent doesn't have yet
 // (backend gaps): PATCH /devices/{id} {name} → Device, POST /pair/invite → {code, expires_in, url},
-// and `name`/`hostname`/`addr` on GET /health.
+// `name`/`hostname`/`addr` on GET /health, `last_ip`/`last_network`/`last_location` per device and
+// `security: {rotation_days, stale_days}` on GET /devices.
 import { fail, sleep, type MockRoute } from '$lib/mock/ext';
 import type { PairedDevice, Invite } from '$pages/core/pair/devices';
 
@@ -26,7 +27,8 @@ let devices: PairedDevice[] = [
   { id: 'd_ipad', name: 'iPad Pro', created: now() - 21 * DAY, last_seen: now() - 2 * MIN, user_agent: UA.ipad, current: false, last_ip: '100.101.4.22', last_network: 'tailscale' },
   { id: 'd_mac', name: 'MacBook Air', created: now() - 9 * DAY, last_seen: now() - 5 * HOUR, user_agent: UA.mac, current: false, last_ip: '192.168.1.57', last_network: 'lan' },
   { id: 'd_pixel', name: 'Pixel 9', created: now() - 62 * DAY, last_seen: now() - 3 * DAY, user_agent: UA.pixel, current: false, last_ip: '100.88.17.140', last_network: 'tailscale' },
-  { id: 'd_work', name: 'Work Laptop', created: now() - 140 * DAY, last_seen: now() - 47 * DAY, user_agent: UA.work, current: false, last_ip: '203.0.113.18', last_network: 'remote' },
+  { id: 'd_work', name: 'Work Laptop', created: now() - 140 * DAY, last_seen: now() - 47 * DAY, user_agent: UA.work, current: false, last_ip: '203.0.113.18', last_network: 'remote', last_location: 'Seattle, WA' },
+  { id: 'd_old', name: 'iPhone 12', created: now() - 410 * DAY, last_seen: now() - 96 * DAY, user_agent: UA.iphone, current: false, last_ip: '192.168.1.31', last_network: 'lan' },
 ];
 
 let invite: (Invite & { at: number }) | null = null;
@@ -42,7 +44,7 @@ export const routes: MockRoute[] = [
         devices = [...devices, { id: `d_${invite.code}`, name: 'Galaxy Tab S10', created: now(), last_seen: now(), user_agent: UA.tab, current: false, last_ip: '192.168.1.66', last_network: 'lan' }];
         invite = null;
       }
-      return { devices: devices.map((d) => (d.current ? { ...d, last_seen: now() } : d)) };
+      return { devices: devices.map((d) => (d.current ? { ...d, last_seen: now() } : d)), security: { rotation_days: 30, stale_days: 30 } };
     },
   ],
   [

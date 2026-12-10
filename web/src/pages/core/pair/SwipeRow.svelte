@@ -17,12 +17,17 @@
   interface Props {
     title: string;
     subtitle?: string;
-    /** small glyph before the subtitle (network) */
+    /** optional third line (e.g. "Local network · 192.168.1.42"); takes `subIcon` when present */
+    detail?: string;
+    /** small glyph before the detail line (or the subtitle when there is no detail) */
     subIcon?: IconName | null;
     icon: IconName;
-    tint?: 'accent' | 'neutral' | 'warn';
+    /** accent = active recently · soft = active, not today · neutral = stale */
+    tint?: 'accent' | 'soft' | 'neutral' | 'warn';
     open: boolean;
     actionLabel?: string;
+    /** small tinted capsule beside the title ("This Phone") */
+    badge?: string;
     /** a swipe can't reveal the action (e.g. nothing to do) */
     locked?: boolean;
     onopenchange: (open: boolean) => void;
@@ -33,11 +38,13 @@
   let {
     title,
     subtitle,
+    detail,
     subIcon = null,
     icon,
     tint = 'neutral',
     open,
     actionLabel = 'Revoke',
+    badge,
     locked = false,
     onopenchange,
     onselect,
@@ -157,9 +164,11 @@
 
   /** the action grows with the drag, and fills the row once armed (iOS full-swipe) */
   const reveal = $derived(Math.max(0, -x));
+  const hintId = `swh-${Math.random().toString(36).slice(2, 8)}`;
 </script>
 
 <div class="srow" bind:this={host}>
+  {#if !locked}<span id={hintId} class="vh">Press Delete to show {actionLabel}.</span>{/if}
   <div class="act" class:armed class:shown={reveal > 0} style="width:{Math.max(ACT, reveal)}px" aria-hidden={!open}>
     <button class="del" tabindex={open ? 0 : -1} onclick={act} aria-label="{actionLabel} {title}">
       <span class="dlabel" style="opacity:{Math.min(1, reveal / (ACT * 0.7))}">
@@ -175,7 +184,8 @@
     style="transform:translate3d({x}px,0,0)"
     role="button"
     tabindex="0"
-    aria-label="{title}{subtitle ? `, ${subtitle}` : ''}"
+    aria-label="{title}{subtitle ? `, ${subtitle}` : ''}{detail ? `, ${detail}` : ''}"
+    aria-describedby={locked ? undefined : hintId}
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
@@ -186,11 +196,17 @@
     <span class="chip tint-{tint}"><Icon name={icon} size={18} stroke={2} /></span>
     <span class="main">
       <span class="text">
-        <span class="title">{title}</span>
+        <span class="tline"><span class="title">{title}</span>{#if badge}<span class="badge">{badge}</span>{/if}</span>
         {#if subtitle}
           <span class="sub">
-            {#if subIcon}<Icon name={subIcon} size={12} stroke={2.2} />{/if}
+            {#if subIcon && !detail}<Icon name={subIcon} size={12} stroke={2.2} />{/if}
             <span>{subtitle}</span>
+          </span>
+        {/if}
+        {#if detail}
+          <span class="sub detail">
+            {#if subIcon}<Icon name={subIcon} size={12} stroke={2.2} />{/if}
+            <span>{detail}</span>
           </span>
         {/if}
       </span>
@@ -287,8 +303,20 @@
     background: var(--accent);
     color: var(--on-accent);
   }
+  .tint-soft {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
   .tint-neutral {
     background: oklch(0.56 0.012 var(--hue));
+  }
+  .vh {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
   .tint-warn {
     background: oklch(0.74 0.15 70);
@@ -320,7 +348,25 @@
     flex-direction: column;
     gap: 2px;
   }
+  .tline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .badge {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-caption2, 11px);
+    font-weight: var(--w-semibold);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
   .title {
+    min-width: 0;
     font-size: var(--fs-body);
     color: var(--label);
     overflow: hidden;
@@ -333,6 +379,10 @@
     gap: 4px;
     min-width: 0;
     font-size: var(--fs-footnote);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .sub.detail {
     color: var(--label-3);
   }
   .sub > span {

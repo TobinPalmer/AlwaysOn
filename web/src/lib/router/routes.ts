@@ -109,6 +109,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'settings/ai', title: 'Assistant & Privacy', icon: 'sparkle', homeTab: 'more', load: () => import('$pages/core/settings/AiPrivacy.svelte') },
   { path: 'settings/security', title: 'Face ID & Security', icon: 'lock', homeTab: 'more', load: () => import('$pages/core/settings/Security.svelte') },
   { path: 'settings/connection', title: 'Connection', icon: 'network', homeTab: 'more', load: () => import('$pages/core/settings/Connection.svelte') },
+  { path: 'inbox', title: 'Alerts', icon: 'bell', homeTab: 'more', summary: 'What your PC flagged while you were away', load: () => import('$pages/core/settings/Inbox.svelte') },
 
   // ----- public -----
   { path: 'pair', title: 'Pair', icon: 'qr', public: true, load: () => import('$pages/Pair.svelte') },

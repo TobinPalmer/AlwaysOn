@@ -1,6 +1,7 @@
 <!--
   Control-Center slider. Relative drag (grab anywhere, the value follows the finger's movement),
-  rubber-band stretch past the ends, haptic ticks every 10% and at the limits, arrow keys.
+  rubber-band stretch past the ends, a value bubble above the fill edge while dragging, light
+  haptic ticks crossing 25/50/75 % and a firmer one at the limits, arrow keys.
     <Slider bind:value={vol} icon="volume" orientation="vertical" onchange={(v) => setVolume(v)} />
     <Slider bind:value variant="line" />               // thin media-scrubber style
     <Slider bind:value variant="line" icon="volume-mute" iconEnd="volume" />   // line with end glyphs
@@ -9,6 +10,8 @@
   In dark mode the block fill is a translucent ~0.86 white (iOS Control Center), not a glaring slab.
   Hitting 0 % / 100 % gives a firmer haptic once (drag and keyboard).
   value is 0..1. `oninput` fires while dragging (coalesce network calls), `onchange` on release.
+  VoiceOver reads `label, valueText(v)` (default "45 percent", or `format(v)` when given).
+  `bubble={false}` hides the drag bubble (e.g. when the value is already shown inline).
 -->
 <script lang="ts">
   import Icon from './Icon.svelte';
@@ -30,6 +33,10 @@
     /** show `label` as visible text after the icon (block horizontal). Truncates before it can hit the value. */
     showLabel?: boolean;
     format?: (v: number) => string;
+    /** spoken value (aria-valuetext); default `format(v)` if given, else "45 percent" */
+    valueText?: (v: number) => string;
+    /** show the value bubble while dragging (default true) */
+    bubble?: boolean;
     /** fill colour: neutral (CC white / dark label) or the accent */
     tone?: 'neutral' | 'accent';
     step?: number;
@@ -49,7 +56,9 @@
     label,
     showValue = false,
     showLabel = false,
-    format = (v: number) => `${Math.round(v * 100)}%`,
+    format: formatProp,
+    valueText,
+    bubble = true,
     tone = 'neutral',
     step = 0.01,
     disabled = false,
@@ -66,9 +75,19 @@
   let startP = 0;
   let len = 1;
   let pid = -1;
-  let lastBucket = -1;
   let moved = false;
   let anim: { cancel: () => unknown } | null = null;
+
+  const format = $derived(formatProp ?? ((x: number) => `${Math.round(x * 100)}%`));
+  const spoken = $derived(valueText ?? (formatProp ? formatProp : (x: number) => `${Math.round(x * 100)} percent`));
+
+  /** haptic for a value change: firm at the ends, light when crossing a quarter mark */
+  function tickFor(prev: number, next: number) {
+    if ((next === 0 || next === 1) && prev !== next) return haptic('medium');
+    for (const q of [0.25, 0.5, 0.75]) {
+      if (prev < q !== next < q || (next === q && prev !== q)) return haptic('light');
+    }
+  }
 
   const vert = $derived(orientation === 'vertical');
   const v = $derived(Math.max(0, Math.min(1, value ?? 0)));
@@ -92,7 +111,6 @@
     startP = pos(e);
     pid = e.pointerId;
     moved = false;
-    lastBucket = Math.round(v * 10);
     el!.setPointerCapture(pid);
     dragging = true;
   }
@@ -105,13 +123,10 @@
     const over = raw < 0 ? raw * len : raw > 1 ? (raw - 1) * len : 0;
     stretch = over ? rubber(over, len * 0.6, 0.4) * 0.25 : 0;
     if (next !== value) {
-      const prev = value;
+      const prev = value ?? 0;
       value = next;
       oninput?.(next);
-      const bucket = Math.round(next * 10);
-      if ((next === 0 || next === 1) && prev !== next) haptic('medium');
-      else if (bucket !== lastBucket) haptic('tick');
-      lastBucket = bucket;
+      tickFor(prev, next);
     }
   }
 
@@ -136,8 +151,7 @@
     const prev = value;
     value = Math.round(next / step) * step;
     if (value === prev) return;
-    if (value === 0 || value === 1) haptic('medium');
-    else if (Math.round(value * 10) !== Math.round((prev ?? 0) * 10)) haptic('tick');
+    tickFor(prev ?? 0, value);
     oninput?.(value);
     onchange?.(value);
   }
@@ -162,7 +176,7 @@
   aria-valuemin={0}
   aria-valuemax={100}
   aria-valuenow={Math.round(v * 100)}
-  aria-valuetext={format(v)}
+  aria-valuetext={spoken(v)}
   aria-disabled={disabled || undefined}
   onpointerdown={down}
   onpointermove={move}
@@ -193,6 +207,9 @@
       {/each}
     {/if}
   </div>
+  {#if bubble && dragging && !disabled}
+    <span class="bubble num" aria-hidden="true">{format(v)}</span>
+  {/if}
 </div>
 
 <style>
@@ -380,5 +397,50 @@
   }
   .line.dragging .track {
     transform: scaleY(2);
+  }
+
+  /* ----- value bubble (while dragging) ----- */
+  .bubble {
+    position: absolute;
+    z-index: 5;
+    bottom: calc(100% + 8px);
+    min-width: 44px;
+    padding: 4px 10px;
+    border-radius: var(--r-pill);
+    background: var(--label);
+    color: var(--bg);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.25;
+    text-align: center;
+    white-space: nowrap;
+    box-shadow: var(--shadow-float);
+    pointer-events: none;
+    transform-origin: 50% 100%;
+    animation: bubble-in var(--dur-spring-bouncy, 380ms) var(--spring-bouncy, var(--ease-out)) both;
+  }
+  /* horizontal: rides the fill edge, clamped so it never leaves the track */
+  .horizontal .bubble {
+    left: clamp(22px, calc(var(--v) * 100%), calc(100% - 22px));
+    translate: -50% 0;
+  }
+  .vertical .bubble {
+    left: 50%;
+    translate: -50% 0;
+  }
+  @keyframes bubble-in {
+    from {
+      opacity: 0;
+      transform: translateY(calc(6px * var(--dur-move))) scale(calc(1 - 0.3 * var(--dur-move)));
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bubble {
+      animation: ao-fade-in 120ms linear both;
+    }
+  }
+  :global([data-motion='reduce']) .bubble {
+    animation: ao-fade-in 120ms linear both;
   }
 </style>

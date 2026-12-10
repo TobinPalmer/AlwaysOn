@@ -29,7 +29,7 @@
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import PowerSheet, { type SheetOp } from './core/control/PowerSheet.svelte';
   import PrivacySheet, { type Kind } from './core/control/PrivacySheet.svelte';
-  import ScheduleBanner from './core/control/ScheduleBanner.svelte';
+  import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
   import FanTile from './core/control/FanTile.svelte';
   import CameraTile from './core/control/CameraTile.svelte';
   import { TILE, DEFAULT_ORDER, isTile, type TileId } from './core/control/tiles';
@@ -543,25 +543,8 @@
     }
   }
 
+  // pending schedule: the Live-Activity pill (PowerSchedulePill) owns countdown + cancel/undo
   const sched = $derived(power.value?.scheduled ?? null);
-  let cancelBusy = $state(false);
-  async function cancelSched() {
-    if (cancelBusy) return;
-    cancelBusy = true;
-    const prev = sched;
-    power.patch((p) => ({ ...p, scheduled: null }));
-    try {
-      await api.post('/power/cancel');
-      haptic('success');
-      toast.show(`${prev ? NAME[prev.action] ?? 'Scheduled action' : 'Schedule'} cancelled`, { icon: 'check-circle', duration: 1800 });
-    } catch (e) {
-      power.patch((p) => ({ ...p, scheduled: prev }));
-      haptic('error');
-      toast.error(e);
-    } finally {
-      cancelBusy = false;
-    }
-  }
 
   // ------------------------------------------------------------------ privacy (who's using camera / mic / screen)
   const viewerStates = $derived<Record<Kind, ViewerState | undefined>>({ camera: camera.value, mic: mic.value, screen: screen.value });
@@ -740,7 +723,7 @@
 
     {#if sched && !editing}
       <div class="sched" transition:fade={{ duration: 160 }}>
-        <ScheduleBanner {sched} busy={cancelBusy} oncancel={cancelSched} />
+        <PowerSchedulePill />
       </div>
     {/if}
 

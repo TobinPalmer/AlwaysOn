@@ -16,8 +16,11 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import { duration, timeOfDay } from '$lib/core/format';
   import { haptic } from '$lib/core/haptics';
+  import { api } from '$lib/core/api';
+  import { topic } from '$lib/core/live.svelte';
   import type { IconName } from '$lib/ui/icons';
   import type { PowerScheduled } from '$lib/types/system';
+  import type { PackagesTopic } from '$lib/types/packages';
 
   interface Props {
     open?: boolean;
@@ -63,7 +66,6 @@
       case 'sleep':
         return [
           { icon: 'wifi-off', text: 'You’ll lose remote access until the PC wakes.', tone: 'warn' },
-          ...(mining ? [{ icon: 'pickaxe' as IconName, text: 'Mining and downloads pause while it sleeps.' }] : []),
           wol
             ? { icon: 'bolt', text: 'Wake-on-LAN is set up — tap Wake PC in AlwaysOn to bring it back.', tone: 'good' as const }
             : { icon: 'hand', text: 'No Wake-on-LAN: someone will need to press a key on the PC to wake it.' },
@@ -127,6 +129,58 @@
   const holdLabel = $derived(delay ? `Hold to Schedule ${meta.title === 'Turn Display Off' ? 'Display Off' : meta.title}` : `Hold to ${meta.verb}`);
   const opNames: Record<string, string> = { sleep: 'sleep', restart: 'restart', shutdown: 'shut down', hibernate: 'hibernate', display_off: 'display off', lock: 'lock', logout: 'sign out' };
 
+  // ------------------------------------------------------------------ what's still running (inline warning)
+  // Real: miner state (prop) + the packages topic's running jobs. Gap: GET /power/jobs (long-running
+  // apps such as renders/downloads) — fetched when the sheet opens, silently ignored if unsupported.
+  const pkgs = topic<PackagesTopic>('packages');
+  interface PcJob {
+    id: string;
+    title: string;
+    detail?: string;
+    eta_s?: number | null;
+  }
+  let pcJobs = $state<PcJob[]>([]);
+  $effect(() => {
+    if (!open || op === 'display_off') return;
+    let live = true;
+    api
+      .get<{ jobs: PcJob[] }>('/power/jobs', { retries: 0 })
+      .then((r) => live && (pcJobs = r?.jobs ?? []))
+      .catch(() => live && (pcJobs = []));
+    return () => {
+      live = false;
+    };
+  });
+  const updating = $derived.by(() => {
+    const p = pkgs.value;
+    if (!p) return 0;
+    const run = p.jobs.filter((j) => j.status === 'running');
+    const n = run.reduce((a, j) => a + Math.max(1, j.steps_total - j.steps_done), 0);
+    return n || (p.upgrade_all_running || p.job?.status === 'running' ? Math.max(1, (p.job?.steps_total ?? 1) - (p.job?.steps_done ?? 0)) : 0);
+  });
+  const cuts = $derived(op === 'restart' || op === 'shutdown');
+  const running = $derived.by(() => {
+    if (op === 'display_off') return { head: '', rows: [] as { icon: IconName; text: string }[] };
+    const parts: string[] = [];
+    const rows: { icon: IconName; text: string }[] = [];
+    if (mining) {
+      parts.push(cuts ? 'Miner will stop' : 'Miner will pause');
+      rows.push({ icon: 'pickaxe', text: op === 'restart' ? 'Mining stops for the restart. Unpaid earnings are safe on the pool.' : op === 'shutdown' ? 'Mining stops until the PC is turned back on.' : 'Mining pauses until the PC wakes.' });
+    }
+    if (updating) {
+      parts.push(`${updating} ${updating === 1 ? 'update' : 'updates'} in progress`);
+      rows.push({ icon: 'download', text: cuts ? 'Installing updates will be interrupted and may need to start over.' : 'Updates pause while it sleeps.' });
+    }
+    for (const j of pcJobs.slice(0, 2)) rows.push({ icon: 'activity', text: `${j.title}${j.eta_s ? ` · about ${duration(j.eta_s)} left` : j.detail ? ` · ${j.detail}` : ''}` });
+    if (pcJobs.length) parts.push(`${pcJobs.length} ${pcJobs.length === 1 ? 'task' : 'tasks'} running`);
+    return { head: parts.join(' · '), rows };
+  });
+  function laterInstead() {
+    haptic('select');
+    when = 'later';
+    preset = 'night';
+  }
+
   async function confirm() {
     await onrun(op, delay);
     open = false;
@@ -143,6 +197,25 @@
       <span class="badge"><Icon name={meta.icon} size={30} stroke={2} /></span>
       <p class="lead">{meta.lead}</p>
     </div>
+
+    {#if running.head}
+      <div class="busy" role="alert">
+        <div class="bh">
+          <span class="bi"><Icon name="warning" size={16} stroke={2.3} /></span>
+          <b>{running.head}</b>
+        </div>
+        <ul class="brows">
+          {#each running.rows as r (r.text)}
+            <li><Icon name={r.icon} size={14} stroke={2.1} /><span>{r.text}</span></li>
+          {/each}
+        </ul>
+        {#if meta.schedulable && when === 'now'}
+          <Pressable class="instead" haptic={false} onclick={laterInstead}>
+            <Icon name="clock" size={14} stroke={2.3} />Do it at 3:00 AM instead
+          </Pressable>
+        {/if}
+      </div>
+    {/if}
 
     <ul class="points surface" aria-label="What happens">
       {#each points as p (p.text)}
@@ -245,6 +318,65 @@
     margin: 0;
     padding: 4px 0;
     border-radius: var(--r-card);
+  }
+  .busy {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border-radius: var(--r-card);
+    background: var(--warn-bg);
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--warn) 28%, transparent);
+  }
+  .bh {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .bh b {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .bi {
+    display: grid;
+    place-items: center;
+    color: var(--warn);
+    flex: none;
+  }
+  .brows {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .brows li {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+  }
+  .brows li :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .busy :global(.instead) {
+    align-self: flex-start;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    margin: 2px 0 -2px 18px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    color: var(--label);
+    background: color-mix(in oklch, var(--warn) 22%, transparent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
   }
   .pt {
     display: flex;

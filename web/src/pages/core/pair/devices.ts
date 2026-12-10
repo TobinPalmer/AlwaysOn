@@ -12,6 +12,38 @@ export type Network = 'lan' | 'tailscale' | 'remote';
 export interface PairedDevice extends Device {
   last_ip?: string | null;
   last_network?: Network | null;
+  /** coarse place for internet connections ("Seattle, WA"), from a GeoIP lookup on the PC (backend gap) */
+  last_location?: string | null;
+}
+
+/** GET /devices. `security` is a proposed addition (backend gap): how the PC protects device keys. */
+export interface DevicesResponse {
+  devices: PairedDevice[];
+  security?: { rotation_days?: number | null; stale_days?: number | null } | null;
+}
+
+const DAY_MS = 86400e3;
+/** Seen in the last 24 h (the row's icon tile is filled accent). */
+export const isRecent = (d: Device, now = Date.now()) => d.current || now - d.last_seen < DAY_MS;
+
+/**
+ * Row subtitle without repeating the name: "iPhone" on an iPhone → "Safari", "Work Laptop" on
+ * Windows → "Windows · Edge". The model is dropped whenever the device's name already says it.
+ */
+export function shortKind(d: Pick<Device, 'name' | 'user_agent'>): string {
+  const k = kind(d);
+  const parts = k.label.split(' · ');
+  const n = d.name.toLowerCase();
+  const model = parts[0]?.toLowerCase() ?? '';
+  const sameAsName = parts.length > 1 && (n.includes(model) || model.includes(n) || (model === 'mac' && /mac/.test(n)));
+  return sameAsName ? parts.slice(1).join(' · ') : k.label;
+}
+
+/** "Local network · 192.168.1.42" / "Internet · Seattle, WA · 203.0.113.18" */
+export function whereLine(d: PairedDevice): string | null {
+  const n = network(d);
+  const bits = [n ? NETWORK_LABEL[n] : null, d.last_location ?? null, d.last_ip ?? null].filter(Boolean);
+  return bits.length ? bits.join(' · ') : null;
 }
 
 export interface Invite {

@@ -14,6 +14,7 @@
   import { hub, topic } from '$lib/core/live.svelte';
   import { session } from '$lib/core/session.svelte';
   import { bytes, duration } from '$lib/core/format';
+  import { features, shortCpu, shortGpu } from './core/pair/capabilities';
   import type { SystemSample, SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
@@ -108,25 +109,9 @@
         ? { tone: 'bad' as const, label: 'Offline' }
         : { tone: 'warn' as const, label: 'Connecting' },
   );
-  const caps = $derived(
-    Object.entries(info?.caps ?? {})
-      .filter(([, on]) => on)
-      .map(([k]) => k)
-      .sort(),
-  );
-  const LABELS: Record<string, string> = {
-    ai: 'AI',
-    gpu_mode: 'GPU mode',
-    fan_curves: 'Fan curves',
-    charge_limit: 'Charge limit',
-    screen_stream: 'Screen stream',
-    tts: 'Speech',
-    usage: 'AI usage',
-    vpn: 'VPN',
-    airpods: 'AirPods',
-    glazewm: 'GlazeWM',
-  };
-  const capLabel = (k: string) => LABELS[k] ?? k.charAt(0).toUpperCase() + k.slice(1).replace(/_/g, ' ');
+  const caps = $derived(features(info?.caps ?? {}));
+  const hw = $derived([shortCpu(st?.cpu.name), shortGpu(st?.gpus[0]?.name)].filter(Boolean).join(' · '));
+  let showMissing = $state(false);
 </script>
 
 <Page title="Your PC" large={false}>
@@ -134,6 +119,7 @@
     <span class="chip"><Icon name="laptop" size={40} stroke={1.5} /></span>
     <h2>{info?.name ?? 'Your PC'}</h2>
     <p>{[st?.machine.vendor, st?.machine.model].filter(Boolean).join(' ') || osName}</p>
+    {#if hw}<p class="hw">{hw}</p>{/if}
     <Badge tone={status.tone} live={status.tone === 'good'}>{status.label}</Badge>
   </div>
 
@@ -169,11 +155,26 @@
     <ListRow icon="terminal" iconTint="neutral" title="Agent Logs" to="settings/logs" chevron />
   </ListGroup>
 
-  {#if caps.length}
-    <ListGroup header="Capabilities" footer="What this PC can do from your phone. Missing features are hidden from the app.">
-      <div class="caps">
-        {#each caps as c (c)}<span class="cap">{capLabel(c)}</span>{/each}
-      </div>
+  {#if caps.count}<h3 class="gh">What It Can Do <span class="num">· {caps.count} features</span></h3>{/if}
+  {#each caps.groups as g, gi (g.group)}
+    <ListGroup header={g.group} footer={gi === caps.groups.length - 1 ? 'Features this PC reports. Missing ones are hidden from the app.' : undefined}>
+      {#each g.items as f (f.cap)}
+        <ListRow icon={f.icon} iconTint={f.tint} title={f.label} subtitle={f.extras.length ? f.extras.join(', ') : undefined} to={f.to} chevron={!!f.to} />
+      {/each}
+    </ListGroup>
+  {/each}
+  {#if caps.other.length || caps.missing.length}
+    <ListGroup footer={caps.other.length ? `Also reported: ${caps.other.join(', ')}.` : undefined}>
+      {#if caps.missing.length}
+        <ListRow icon="info" iconTint="neutral" title="Not Available on This PC" value={String(caps.missing.length)} onclick={() => (showMissing = !showMissing)} chevron={false}>
+          {#snippet accessory()}<span class="tw" class:open={showMissing}><Icon name="chevron-right" size={14} stroke={2.4} /></span>{/snippet}
+        </ListRow>
+        {#if showMissing}
+          {#each caps.missing as f (f.cap)}
+            <ListRow icon={f.icon} iconTint="neutral" title={f.label} subtitle="Not supported or turned off in the agent" />
+          {/each}
+        {/if}
+      {/if}
     </ListGroup>
   {/if}
 
@@ -231,17 +232,29 @@
     font-size: var(--fs-footnote);
     color: var(--label-2);
   }
-  .caps {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: var(--sp-4);
-  }
-  .cap {
-    padding: 4px 10px;
-    border-radius: var(--r-pill);
-    background: var(--fill);
+  .hw {
     font-size: var(--fs-footnote);
+    color: var(--label-3);
+    margin-top: -2px;
+  }
+  .gh {
+    margin: var(--sp-6) 0 var(--sp-1);
+    padding: 0 var(--sp-1);
+    font-size: var(--fs-title3);
+    font-weight: var(--w-bold);
+    letter-spacing: -0.01em;
+  }
+  .gh .num {
+    font-weight: var(--w-regular, 400);
     color: var(--label-2);
+    font-size: var(--fs-subhead);
+  }
+  .tw {
+    display: inline-grid;
+    color: var(--label-3);
+    transition: transform var(--dur-fast, 0.2s) var(--ease-out, ease);
+  }
+  .tw.open {
+    transform: rotate(90deg);
   }
 </style>

@@ -19,6 +19,7 @@
   import { enablePush, disablePush, permission, sendTest, support, syncPush, type PushPermission } from './push';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';
+  import { inbox } from './inbox.svelte';
 
   let { params: _params }: PageProps = $props();
 
@@ -123,6 +124,10 @@
   ];
   const onCount = $derived(CATS.filter((c) => n.categories[c.key]).length);
   const pc = $derived(session.info?.name ?? 'your PC');
+  $effect(() => {
+    void inbox.refresh();
+    return inbox.watch();
+  });
 </script>
 
 <Page title="Notifications" large={false}>
@@ -163,6 +168,14 @@
     </ListRow>
   </ListGroup>
 
+  <ListGroup footer="Warnings and errors your PC raised, kept here even when notifications are off.">
+    <ListRow title="Alerts" icon="warning" iconTint="warn" to="inbox" chevron>
+      {#snippet accessory()}
+        {#if inbox.unread}<Badge tone={inbox.urgent ? 'bad' : 'warn'} count={inbox.unread} />{/if}
+      {/snippet}
+    </ListRow>
+  </ListGroup>
+
   <div class="dim" class:off={!on} aria-disabled={!on}>
     <ListGroup header="Alert Me About" footer={on ? `${onCount} of ${CATS.length} on.` : 'Turn on notifications to choose alerts.'}>
       {#each CATS as c (c.key)}
@@ -192,10 +205,31 @@
       {/if}
     </ListGroup>
 
+    <ListGroup header="Daily Recap" footer="A short summary written by Gemini: what happened overnight, and what’s planned for tonight.">
+      <ListRow title="Morning Recap" subtitle="Around 8 AM" icon="sun" iconTint="warn">
+        {#snippet accessory()}
+          <Switch checked={!!n.recap?.morning} disabled={!on} label="Morning recap" onchange={(v) => edit({ recap: { morning: v, evening: !!n.recap?.evening } })} />
+        {/snippet}
+      </ListRow>
+      <ListRow title="Evening Recap" subtitle="Around 9 PM" icon="moon" iconTint="accent">
+        {#snippet accessory()}
+          <Switch checked={!!n.recap?.evening} disabled={!on} label="Evening recap" onchange={(v) => edit({ recap: { morning: !!n.recap?.morning, evening: v } })} />
+        {/snippet}
+      </ListRow>
+    </ListGroup>
+
     <div class="test">
       <Button variant="gray" icon="bell-ring" full loading={testing} disabled={!on} onclick={test}>Send Test Notification</Button>
     </div>
   </div>
+
+  <ListGroup header="In the App" footer="A dot on the More tab for routine updates; a red count only for security updates.">
+    <ListRow title="Tab Badge" icon="bell" iconTint="neutral">
+      {#snippet accessory()}
+        <Switch checked={n.tabBadge !== false} label="Tab badge" onchange={(v) => settings.patch('notifications', { tabBadge: v })} />
+      {/snippet}
+    </ListRow>
+  </ListGroup>
 </Page>
 
 <style>

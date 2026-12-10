@@ -53,6 +53,10 @@ export interface NotificationPrefs {
   enabled: boolean;
   categories: Record<'temps' | 'miner' | 'updates' | 'camera' | 'offline' | string, boolean>;
   quiet?: { enabled: boolean; from: string; to: string };
+  /** Show the More tab badge (pending updates / alerts). Default true. */
+  tabBadge?: boolean;
+  /** AI recap notifications (local pref; no push backend yet). */
+  recap?: { morning: boolean; evening: boolean };
 }
 
 export interface AiPrefs {
@@ -77,6 +81,8 @@ export const NOTIFICATION_DEFAULTS: NotificationPrefs = {
   enabled: false,
   categories: { temps: true, miner: true, updates: false, camera: true, offline: true },
   quiet: { enabled: false, from: '22:00', to: '07:00' },
+  tabBadge: true,
+  recap: { morning: false, evening: false },
 };
 export const AI_DEFAULTS: AiPrefs = {
   share: { screenshots: true, files: false, camera: false },
@@ -148,6 +154,8 @@ class SettingsStore {
       ...n,
       categories: { ...NOTIFICATION_DEFAULTS.categories, ...n?.categories },
       quiet: { ...NOTIFICATION_DEFAULTS.quiet!, ...n?.quiet },
+      tabBadge: n?.tabBadge ?? true,
+      recap: { ...NOTIFICATION_DEFAULTS.recap!, ...n?.recap },
     };
   }
 

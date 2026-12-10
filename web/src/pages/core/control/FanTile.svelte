@@ -9,6 +9,7 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { num } from '$lib/core/format';
+  import { level } from '$lib/ui/levels';
   import type { SystemSample, PerfState } from '$lib/types/system';
   import { boost } from './boost.svelte';
 
@@ -39,7 +40,11 @@
   const left = $derived(boost.state.until_ms ? Math.max(0, boost.state.until_ms - now) : 0);
   const leftText = $derived(`${Math.floor(left / 60000)}:${String(Math.floor((left % 60000) / 1000)).padStart(2, '0')}`);
   const progress = $derived(boost.state.minutes && boost.state.until_ms ? 1 - left / (boost.state.minutes * 60_000) : 0);
-  const hot = (t: number | null) => (t == null ? '' : t >= 85 ? 'bad' : t >= 75 ? 'warn' : '');
+  // shared colour scale (levels.ts): calm temps stay label-2, only warm/hot ones get colour
+  const hot = (t: number | null, m: 'cpu_temp' | 'gpu_temp') => {
+    const lv = level(m, t);
+    return lv === 'warn' || lv === 'bad' ? lv : '';
+  };
 </script>
 
 <div class="fans" class:boosting={boost.state.active}>
@@ -47,16 +52,16 @@
   <div class="head">
     <span class="glyph" class:spinning={spin > 0} style="--spin:{spin || 1}s"><Icon name="fan" size={18} stroke={2} /></span>
     <span class="ht">Fans</span>
+    {#if perf?.mode}<span class="hm">{perf.mode[0].toUpperCase() + perf.mode.slice(1)}</span>{/if}
   </div>
   <div class="rows">
-    {#each [{ l: 'CPU', f: cpuFan, t: cpuT }, { l: 'GPU', f: gpuFan, t: gpuT }] as r (r.l)}
-      <div class="row">
-        <span class="rl">{r.l}</span>
-        <span class="rpm num">{#if r.f}<NumberRoll value={r.f.rpm} format={(n) => num(n)} />{:else}–{/if}</span>
-        <span class="rt num {hot(r.t)}">{r.t == null ? '' : `${Math.round(r.t)}°`}</span>
+    {#each [{ l: 'CPU', f: cpuFan, t: cpuT, m: 'cpu_temp' as const }, { l: 'GPU', f: gpuFan, t: gpuT, m: 'gpu_temp' as const }] as r (r.l)}
+      <div class="row" role="group" aria-label="{r.l} fan {r.f ? `${num(r.f.rpm)} rpm` : 'unavailable'}{r.t == null ? '' : `, ${Math.round(r.t)} degrees`}">
+        <span class="rl" aria-hidden="true">{r.l}</span>
+        <span class="rpm num" aria-hidden="true">{#if r.f}<NumberRoll value={r.f.rpm} format={(n) => num(n)} /><span class="unit">rpm</span>{:else}–{/if}</span>
+        <span class="rt num {hot(r.t, r.m)}" aria-hidden="true">{r.t == null ? '' : `${Math.round(r.t)}°`}</span>
       </div>
     {/each}
-    <span class="unit">rpm</span>
   </div>
   <Pressable
     class="boost {boost.state.active ? 'on' : ''}"
@@ -130,6 +135,11 @@
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
   }
+  .hm {
+    margin-left: auto;
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+  }
   .rows {
     position: relative;
     margin-top: auto;
@@ -138,25 +148,45 @@
     gap: 1px;
     pointer-events: none;
   }
+  /* NumberRoll's clipped digit columns have no usable text baseline, so every cell is bottom-aligned
+     with the same 1.1 line-height: the label, the rpm digits, the unit and the temperature then share
+     one optical baseline (≤1px apart). */
   .row {
     display: grid;
     grid-template-columns: 30px 1fr auto;
-    align-items: baseline;
+    align-items: end;
     gap: 4px;
+    line-height: 1.1;
+  }
+  .row + .row {
+    margin-top: 3px;
   }
   .rl {
     font-size: var(--fs-caption2);
     font-weight: var(--w-semibold);
-    color: var(--label-3);
+    color: var(--label-2);
     letter-spacing: 0.02em;
+    padding-bottom: 1px;
   }
   .rpm {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 3px;
+    min-width: 0;
     font-size: var(--fs-headline);
     font-weight: var(--w-semibold);
     letter-spacing: -0.01em;
   }
+  .unit {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-medium);
+    color: var(--label-2);
+    letter-spacing: 0;
+    padding-bottom: 1px;
+  }
   .rt {
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium);
     color: var(--label-2);
   }
   .rt.warn {
@@ -164,13 +194,6 @@
   }
   .rt.bad {
     color: var(--bad);
-  }
-  .unit {
-    position: absolute;
-    top: -15px;
-    left: 34px;
-    font-size: var(--fs-caption2);
-    color: var(--label-3);
   }
   .fans :global(.boost) {
     position: relative;

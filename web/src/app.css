@@ -95,6 +95,8 @@
   --tabbar-h: 64px;
   --tabbar-bottom: max(10px, calc(env(safe-area-inset-bottom) - 10px));
   --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-bottom) + 16px);
+  /* full bottom inset the floating tab bar occupies (bar + its gap/safe area); pad scrollers by this + 16px */
+  --tabbar-inset: calc(var(--tabbar-h) + var(--tabbar-bottom));
   --nav-h: 44px;
   --safe-top: env(safe-area-inset-top);
   --safe-bottom: env(safe-area-inset-bottom);
@@ -134,6 +136,8 @@
   --material: oklch(0.24 calc(var(--tint) * 1.5) var(--hue) / 0.72);
   --material-solid: oklch(0.22 calc(var(--tint) * 1.5) var(--hue) / 0.96);
   --material-thick: oklch(0.2 calc(var(--tint) * 1.5) var(--hue) / 0.84);
+  /* systemChromeMaterial (nav bars): opaque enough that scrolled content never reads through */
+  --material-chrome: oklch(0.19 calc(var(--tint) * 1.5) var(--hue) / 0.8);
   --scrim: oklch(0.05 0.005 var(--hue) / 0.55);
   --shadow-card: inset 0 0.5px 0 oklch(1 0 0 / 0.05);
   --shadow-pop: 0 0 0 0.5px oklch(1 0 0 / 0.08), 0 12px 40px oklch(0 0 0 / 0.5), 0 2px 8px oklch(0 0 0 / 0.3);
@@ -182,6 +186,7 @@
   --material: oklch(0.985 0.003 var(--hue) / 0.72);
   --material-solid: oklch(0.985 0.003 var(--hue) / 0.96);
   --material-thick: oklch(0.975 0.003 var(--hue) / 0.86);
+  --material-chrome: oklch(0.975 0.003 var(--hue) / 0.78);
   --scrim: oklch(0.2 0.01 var(--hue) / 0.3);
   --shadow-card: 0 0.5px 0 oklch(0.3 0.01 var(--hue) / 0.04), 0 1px 3px oklch(0.3 0.01 var(--hue) / 0.04), 0 6px 20px oklch(0.3 0.01 var(--hue) / 0.04);
   --shadow-pop: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 12px 40px oklch(0.3 0.01 var(--hue) / 0.18), 0 2px 8px oklch(0.3 0.01 var(--hue) / 0.08);
@@ -405,6 +410,18 @@ nav,
     background: var(--material);
     -webkit-backdrop-filter: blur(20px) saturate(1.8);
     backdrop-filter: blur(20px) saturate(1.8);
+  }
+}
+
+/* Chrome material for sticky bars: heavier blur over a 78–80% opaque fill (both themes). */
+.chrome-material {
+  background: var(--material-solid);
+}
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .chrome-material {
+    background: var(--material-chrome);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
   }
 }
 

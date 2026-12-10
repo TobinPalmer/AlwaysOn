@@ -53,6 +53,8 @@ function body(sub: PushSubscriptionJSON, prefs: NotificationPrefs) {
       .filter(([, on]) => on)
       .map(([k]) => k),
     quiet: prefs.quiet?.enabled ? { from: prefs.quiet.from, to: prefs.quiet.to, tz: Intl.DateTimeFormat().resolvedOptions().timeZone } : null,
+    // Daily AI recap pushes (backend gap: the agent doesn't schedule these yet; the mock accepts them).
+    recap: { morning: !!prefs.recap?.morning, evening: !!prefs.recap?.evening, tz: Intl.DateTimeFormat().resolvedOptions().timeZone },
   };
 }
 

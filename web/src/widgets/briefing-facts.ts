@@ -15,7 +15,8 @@ import type { TimelineEntry } from '$lib/types/core';
 import type { IconName } from '$lib/ui/icons';
 
 export type BriefKind = 'miner' | 'updates' | 'calendar' | 'system' | 'alerts' | 'battery';
-export type BriefMode = 'overnight' | 'exceptions';
+/** overnight = morning recap (5 am–noon) · exceptions = daytime · evening = tonight's plan (6 pm–5 am) */
+export type BriefMode = 'overnight' | 'exceptions' | 'evening';
 
 export interface BriefEvent {
   id: string;
@@ -29,7 +30,7 @@ export interface BriefFacts {
   now_ms: number;
   /** local hour 0-23 the snapshot was taken */
   hour: number;
-  /** morning (5–11) = overnight summary; otherwise only exceptions */
+  /** morning (5–12) = overnight recap; evening (18–5) = tonight's plan; otherwise only exceptions */
   mode: BriefMode;
   pc: {
     name: string;
@@ -41,6 +42,8 @@ export interface BriefFacts {
     gpu_temp_c: number | null;
     mem_pct: number | null;
     hot: boolean;
+    /** GPU load ≥ 95 % (normal while mining, but worth a "why?") */
+    gpu_maxed: boolean;
   } | null;
   miner: {
     state: string;
@@ -52,8 +55,17 @@ export interface BriefFacts {
     today_usd: number | null;
     hold_reason: string | null;
     drop_pct: number | null;
+    uptime_s: number | null;
   } | null;
-  updates: { total: number; by_source: { name: string; count: number }[]; running: boolean } | null;
+  updates: {
+    total: number;
+    by_source: { name: string; count: number }[];
+    running: boolean;
+    /** one-shot install already scheduled (epoch ms) */
+    scheduled_ms: number | null;
+    /** updates installed in the last 12 h (morning recap) */
+    installed_recent: number | null;
+  } | null;
   calendar: { current: BriefEvent | null; next: BriefEvent | null; remaining_today: number } | null;
   alerts: { count: number; titles: string[] } | null;
   /** anything worth interrupting for (drives the one-line "all quiet" collapse) */
@@ -67,6 +79,10 @@ export interface FactSources {
   packages?: PackagesTopic;
   calendar?: CalendarTopic;
   alerts?: TimelineEntry[] | null;
+  /** one-shot update install already scheduled (from the automations topic) */
+  updatesScheduledMs?: number | null;
+  /** updates installed recently (timeline, packages source) */
+  installedRecent?: number | null;
   now?: number;
 }
 
@@ -74,7 +90,7 @@ const r1 = (n: number | null | undefined) => (n == null ? null : Math.round(n * 
 const ev = (e: CalendarEvent): BriefEvent => ({ id: e.id, title: e.title, start_ms: e.start_ms, end_ms: e.end_ms, location: e.location || undefined });
 
 export function modeFor(hour: number): BriefMode {
-  return hour >= 5 && hour < 11 ? 'overnight' : 'exceptions';
+  return hour >= 5 && hour < 12 ? 'overnight' : hour >= 18 || hour < 5 ? 'evening' : 'exceptions';
 }
 
 export function buildFacts(src: FactSources): BriefFacts {
@@ -93,6 +109,7 @@ export function buildFacts(src: FactSources): BriefFacts {
         gpu_temp_c: r1(g?.temp_c),
         mem_pct: r1(s.mem.percent),
         hot: (s.cpu.temp_c ?? 0) >= 90 || (g?.temp_c ?? 0) >= 85 || s.mem.percent >= 92,
+        gpu_maxed: (g?.usage ?? 0) >= 95,
       }
     : null;
 
@@ -109,6 +126,7 @@ export function buildFacts(src: FactSources): BriefFacts {
         today_usd: m.earnings?.today_usd != null ? Math.round(m.earnings.today_usd * 100) / 100 : null,
         hold_reason: m.rules?.hold_reason ?? (m.state === 'paused' ? m.message : null) ?? null,
         drop_pct: drop ? Math.round(drop.pct) : null,
+        uptime_s: m.uptime_s ?? null,
       }
     : null;
 
@@ -121,6 +139,8 @@ export function buildFacts(src: FactSources): BriefFacts {
           .sort((a, b) => b.updates.length - a.updates.length)
           .map((x) => ({ name: x.name, count: x.updates.length })),
         running: p.upgrade_all_running,
+        scheduled_ms: src.updatesScheduledMs ?? null,
+        installed_recent: src.installedRecent ?? null,
       }
     : null;
 
@@ -144,7 +164,7 @@ export function buildFacts(src: FactSources): BriefFacts {
 
   const soon = calendar?.next && calendar.next.start_ms - now < 60 * 60e3;
   const minerBad = !!miner && (['failed', 'retrying'].includes(miner.state) || miner.drop_pct != null);
-  const noteworthy = !!(pc?.hot || minerBad || (alerts && alerts.count) || calendar?.current || soon || (updates && updates.total >= 10));
+  const noteworthy = !!(pc?.hot || minerBad || (alerts && alerts.count) || calendar?.current || soon || (updates && updates.total >= 10 && !updates.scheduled_ms));
 
   return { now_ms: now, hour, mode: modeFor(hour), pc, miner, updates, calendar, alerts, noteworthy };
 }
@@ -154,6 +174,7 @@ export function significantChange(a: BriefFacts | null, b: BriefFacts | null): s
   if (!a || !b) return a === b ? null : 'data arrived';
   if (a.mode !== b.mode) return 'time of day';
   if ((a.updates?.total ?? -1) !== (b.updates?.total ?? -1)) return 'updates changed';
+  if ((a.updates?.scheduled_ms ?? 0) !== (b.updates?.scheduled_ms ?? 0)) return 'updates scheduled';
   if (a.miner?.state !== b.miner?.state) return 'miner state';
   if (Math.abs((a.miner?.daily_usd ?? 0) - (b.miner?.daily_usd ?? 0)) >= 0.25) return 'earnings moved';
   if ((a.miner?.drop_pct == null) !== (b.miner?.drop_pct == null)) return 'hashrate';
@@ -168,8 +189,10 @@ export function significantChange(a: BriefFacts | null, b: BriefFacts | null): s
 export function briefingPrompt(f: BriefFacts): string {
   const mode =
     f.mode === 'overnight'
-      ? 'It is morning: summarise what happened overnight (miner earnings, updates, alerts) and what is coming up.'
-      : 'It is during the day: mention ONLY exceptions (hot hardware, miner problems, alerts, an event within the hour, a large update backlog). If nothing is noteworthy reply with one short reassuring sentence and no bullets.';
+      ? 'It is morning: open with a recap of the night (miner uptime and earnings, updates installed, alerts), then what is coming up.'
+      : f.mode === 'evening'
+        ? "It is evening: open with tonight's plan (miner overnight pace, scheduled updates, anything that will run), then the first event tomorrow."
+        : 'It is during the day: lead with 2–3 calm facts (miner earnings, temperatures, the next event), then ONLY exceptions (hot hardware, miner problems, alerts, an event within the hour). Never alarmist. If nothing is noteworthy reply with one short reassuring sentence and no bullets.';
   return [
     `Write my PC briefing. ${mode}`,
     'Use ONLY the numbers in the JSON data (they match my widgets exactly; $ per day = miner.daily_usd). Use clock times, never "in N minutes".',

@@ -26,7 +26,7 @@
   import { haptic } from '$lib/core/haptics';
   import { timeOfDay } from '$lib/core/format';
   import { buildFacts, significantChange, briefingPrompt, parseBriefing, KIND_LINK, type BriefFacts } from './briefing-facts';
-  import { homeRunner, TONIGHT_AT } from './home-actions';
+  import { homeRunner, tonightLabel } from './home-actions';
   import type { AiBriefing } from '$lib/types/ai';
   import type { SystemSample } from '$lib/types/system';
   import type { MinerStatus } from '$lib/types/miner';
@@ -177,7 +177,7 @@
   let chipStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
 
   function ran(a: ProposedAction) {
-    if (a.id === 'updates-tonight') toast.success(`Updates scheduled for ${TONIGHT_AT}`, { action: { label: 'View', run: () => nav.push('automations') } });
+    if (a.id === 'updates-tonight') toast.success(`Updates scheduled for ${tonightLabel()}`, { action: { label: 'View', run: () => nav.push('automations') } });
     else if (a.id === 'pause-miner') miner.patch((m) => (m ? { ...m, state: 'paused' } : m));
   }
 

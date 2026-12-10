@@ -17,9 +17,12 @@
 //
 // Demo hook (mock only): `#/control?demo=privacy` makes a second device appear to be watching the
 // camera and listening to the mic, so the privacy sheet has something to show.
+// `demo=sched` (any route) schedules a restart ~4½ min out through the control area's own
+// POST /power/restart mock (pages/control/mock/power.ts) so the scheduled-power pill shows.
 import type { MockRoute, Body } from '../ext';
 import { fail, publish, sleep } from '../ext';
 import type { ViewerState } from '$lib/types/desktop';
+import { routes as powerRoutes } from '$pages/control/mock/power';
 
 const C = {
   boost: { active: false, until_ms: null as number | null, minutes: null as number | null },
@@ -59,6 +62,15 @@ if (typeof location !== 'undefined' && /[?&]demo=privacy/.test(location.hash)) {
     for (const k of ['camera', 'mic'] as Kind[]) if (C.demo[k].length) publish(k, demoState(k));
     if (++n > 8) clearInterval(id);
   }, 700);
+}
+
+if (typeof location !== 'undefined' && /[?&]demo=sched/.test(location.hash)) {
+  // reuse the control area's scheduling mock (no duplicate /power routes here)
+  setTimeout(() => {
+    const path = '/power/restart';
+    const r = powerRoutes.find(([m, re]) => m === 'POST' && re.test(path));
+    if (r) void Promise.resolve(r[2]({ delay_s: 272 }, path.match(r[1])!, new URLSearchParams())).catch(() => {});
+  }, 400);
 }
 
 // ------------------------------------------------------------------ "Why is the fan loud?"

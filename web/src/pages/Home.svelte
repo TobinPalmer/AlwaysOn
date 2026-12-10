@@ -28,6 +28,8 @@
   import { duration } from '$lib/core/format';
   import { defaultFollowups } from '$lib/core/ai';
   import type { PageProps } from '$lib/router/routes';
+  import { nav } from '$lib/router/router.svelte';
+  import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
   import type { SystemSample } from '$lib/types/system';
   import type { CalendarTopic } from '$lib/types/extras';
   import type { MediaState } from '$lib/types/desktop';
@@ -459,7 +461,7 @@
   const addable = $derived(hiddenList.map((id) => widgetById.get(id)!));
 </script>
 
-<Page title={greeting} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
+<Page title={greeting} compactTitle="Home" onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
   {#snippet leading()}
     {#if editing}
       <Button round variant="gray" size="sm" icon="plus" label="Add widget" onclick={() => (addOpen = true)} />
@@ -484,6 +486,10 @@
   {/snippet}
 
   <OfflineBanner force={params.offline === '1'} bind:offline />
+
+  {#if !editing}
+    <PowerSchedulePill compact class="home-sched" onopen={() => nav.tab('control')} />
+  {/if}
 
   <div class="sr-only" aria-live="assertive" role="status">{liveMsg}</div>
 
@@ -661,6 +667,10 @@
   }
   :global(.home-page .pheader) {
     padding-bottom: 10px !important;
+  }
+  /* scheduled restart/shutdown Live Activity sits above the widgets */
+  :global(.pill.home-sched) {
+    margin: 0 0 12px;
   }
   .status {
     display: flex;

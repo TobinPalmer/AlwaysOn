@@ -33,6 +33,7 @@
   import { toast } from '$lib/core/toast.svelte';
   import { runAction } from '$lib/core/actions';
   import { search, loadActions, cachedActions, routeColor, allowed, type Hit } from '$lib/core/search';
+  import { inbox } from './core/settings/inbox.svelte';
   import type { ActionSpec } from '$lib/types/core';
   import type { SystemSample, PerfState, NetworkStatus } from '$lib/types/system';
   import type { MediaState, ViewerState } from '$lib/types/desktop';
@@ -169,6 +170,11 @@
   });
 
   // ------------------------------------------------------------------ PC header card
+  // Alerts inbox: unread warning/error count (refresh on open, live bumps while here)
+  $effect(() => {
+    void inbox.refresh(true);
+    return inbox.watch();
+  });
   const info = $derived(session.info);
   const uptime = $derived.by(() => {
     const s = read(sysT, 'system')?.uptime_s;
@@ -296,13 +302,18 @@
           <span class="pc-name">{info?.name ?? 'Your PC'}</span>
           <span class="pc-sub">
             <span class="pc-dot {conn.tone}" aria-hidden="true"></span>
-            {[conn.label, info?.os, uptime].filter(Boolean).join(' · ')}
+            {[conn.label, info?.os === 'windows' ? 'Windows' : info?.os === 'macos' ? 'macOS' : info?.os === 'linux' ? 'Linux' : info?.os, uptime].filter(Boolean).join(' · ')}
           </span>
         </span>
         <span class="pc-chev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
       </Pressable>
     </ListGroup>
     <ListGroup>
+      <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={inbox.unread ? undefined : 'Nothing new from your PC'} to="inbox">
+        {#snippet accessory()}
+          {#if inbox.unread}<Badge tone={inbox.urgent ? 'bad' : 'warn'} count={inbox.unread} />{/if}
+        {/snippet}
+      </ListRow>
       <ListRow icon="settings" iconColor={routeColor('settings')} title="Settings" to="settings" />
     </ListGroup>
 
