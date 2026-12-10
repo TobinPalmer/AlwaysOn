@@ -52,7 +52,7 @@
     type SortKey,
   } from './monitor/processes/model';
   import { copyText, poll, pref } from './monitor/util';
-  import { topic } from '$lib/core/live.svelte';
+  import { on, topic } from '$lib/core/live.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
@@ -119,9 +119,14 @@
     .then((r) => (baselines = r?.baselines ?? {}))
     .catch(() => {});
 
+  /** when the live `processes` topic last delivered / when the full list was last fetched */
+  let topicAt = 0;
+  let fullAt = 0;
+
   async function fetchList() {
     if (inflight) return;
     inflight = true;
+    fullAt = Date.now();
     try {
       const [r] = await Promise.all([api.get<ProcListX>('/processes', { query: { sort: 'cpu', order: 'desc', limit: 500 } }), baselinesReady]);
       const list = Array.isArray(r.processes) ? r.processes : [];
@@ -147,9 +152,39 @@
       .then((s) => (agentPid = s.agent_pid))
       .catch(() => {});
   });
+  /** The `processes` topic streams the top 150 by CPU with each system sample: merge it in place so
+   *  the busy rows tick live; quieter processes keep their last values until the next full fetch. */
+  function mergeLive(d: Pick<ProcListX, 'total' | 'processes'>) {
+    if (!loaded || inflight || !Array.isArray(d?.processes)) return;
+    topicAt = Date.now();
+    const fresh = new Map(d.processes.map((p) => [p.pid, p]));
+    const row = (p: (typeof d.processes)[number]) => applyOver(toRow(p, protectedWhy(p.pid, p.name)));
+    const known = new Set<number>();
+    const next = procs.map((r) => {
+      known.add(r.pids[0]);
+      const p = fresh.get(r.pids[0]);
+      return p ? row(p) : r;
+    });
+    for (const p of d.processes) if (!known.has(p.pid)) next.push(row(p));
+    procs = next;
+    if (typeof d.total === 'number') total = d.total;
+    updateAnomalies(groupRows(procs));
+    error = null;
+  }
+
   $effect(() => {
     fetchList();
-    return poll(fetchList, 3000);
+    const off = on<Pick<ProcListX, 'total' | 'processes'>>('processes', (d) => mergeLive(d));
+    // full list every 3 s without the topic (older agents); every 15 s with it to pick up
+    // exits and processes outside the streamed top 150
+    const stop = poll(() => {
+      const now = Date.now();
+      if (now - topicAt > 6000 || now - fullAt > 15000) fetchList();
+    }, 3000);
+    return () => {
+      off();
+      stop();
+    };
   });
 
   // ------------------------------------------------------------------ anomalies (with hysteresis)

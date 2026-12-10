@@ -161,6 +161,15 @@
     ];
   });
 
+  /** seconds since the last keyboard/mouse input (null on Linux → row hidden) */
+  const idleText = $derived.by(() => {
+    const i = s?.idle_s;
+    if (i == null) return '';
+    if (i < 60) return 'In use now';
+    // minute granularity so the row doesn't tick every sample
+    return `${duration(Math.floor(i / 60) * 60, i < 3600 ? 1 : 2)} ago`;
+  });
+
   async function copy(label: string, v: string) {
     if (!v || v === '–') return;
     if (await copyText(v)) {
@@ -179,6 +188,7 @@
           mem_pct: snap.mem,
           top_cpu: s.top.cpu.slice(0, 3).map((p) => `${p.name} ${p.cpu.toFixed(0)}%`),
           uptime_h: Math.round(s.uptime_s / 3600),
+          idle_min: s.idle_s != null ? Math.round(s.idle_s / 60) : null,
         }
       : null,
   );
@@ -250,6 +260,7 @@
         {#each about as r (r.title)}
           <ListRow title={r.title} value={r.value} onclick={() => copy(r.title, r.value)} chevron={false} />
         {/each}
+        {#if idleText}<ListRow title="Last input" value={idleText} />{/if}
         {#if s}<ListRow title="Up since" value={info.boot_time_ms ? new Date(info.boot_time_ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : duration(s.uptime_s)} />{/if}
       {:else if infoFailed}
         <ListRow title="Couldn't load PC details" subtitle="Pull down to try again" icon="warning" iconTint="warn" />

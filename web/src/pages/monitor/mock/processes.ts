@@ -599,6 +599,15 @@ export const raw: MockRaw[] = [
   ],
 ];
 
+/** topic `processes`: the top 150 by CPU with each system sample (same entry shape as GET /processes) */
+export const topics = {
+  processes: () => {
+    const list = liveProcs().sort((a, b) => b.cpu - a.cpu || b.mem - a.mem);
+    return { ts: now(), total: list.length, processes: list.slice(0, 150) };
+  },
+};
+export const cadence = { processes: 2000 };
+
 export const actions: MockAction[] = [
   { id: 'process.kill', title: 'End process', args: { pid: 'number', force: 'boolean?' }, dangerous: true, run: (a) => killPid(Number(a.pid)) },
   { id: 'process.kill_by_name', title: 'End all processes by name', args: { name: 'string', force: 'boolean?' }, dangerous: true, run: (a) => killName(String(a.name)) },
