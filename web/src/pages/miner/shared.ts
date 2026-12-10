@@ -1,0 +1,303 @@
+// Shared helpers for the Miner area: labels/tones, hashrate units, downsampling and the
+// client-side hashrate-drop detector used by the tab root and History.
+
+import type { MinerCoin, MinerHistoryPoint, MinerState, MinerStatus } from '$lib/types/miner';
+import { timeOfDay, dayDate } from '$lib/core/format';
+
+export type Tone = 'good' | 'warn' | 'bad' | 'cool' | 'accent' | 'neutral';
+
+export const STATE_LABEL: Record<MinerState, string> = {
+  mining: 'Mining',
+  stopped: 'Stopped',
+  paused: 'Paused',
+  starting: 'Starting',
+  stopping: 'Stopping',
+  retrying: 'Retrying',
+  cooling: 'Cooling Down',
+  failed: 'Failed',
+  unavailable: 'Unavailable',
+  offline: 'Offline',
+};
+
+export function stateTone(s: MinerState | undefined): Tone {
+  switch (s) {
+    case 'mining':
+      return 'good';
+    case 'starting':
+    case 'stopping':
+      return 'accent';
+    case 'paused':
+    case 'retrying':
+      return 'warn';
+    case 'cooling':
+      return 'cool';
+    case 'failed':
+      return 'bad';
+    default:
+      return 'neutral';
+  }
+}
+
+/** A highlighted x-range on a chart (0..1 positions). */
+export interface Band {
+  f0: number;
+  f1: number;
+  tone: Tone;
+  label?: string;
+}
+
+export const toneVar = (t: Tone) => (t === 'neutral' ? 'var(--label-3)' : `var(--${t})`);
+
+/** Transitional states poll faster and animate. */
+export const isBusy = (s: MinerState | undefined) => s === 'starting' || s === 'stopping';
+export const isActive = (s: MinerState | undefined) => s === 'mining' || s === 'starting' || s === 'cooling' || s === 'retrying' || s === 'paused';
+
+export const COIN_COLOR: Record<string, string> = { prl: 'var(--warn)', erg: 'var(--good)', xmr: 'var(--cool)' };
+export const coinColor = (id: string) => COIN_COLOR[id] ?? 'var(--accent)';
+
+export function unitScale(unit: string | undefined): number {
+  const u = (unit ?? 'H/s').trim();
+  if (u.startsWith('T')) return 1e12;
+  if (u.startsWith('G')) return 1e9;
+  if (u.startsWith('M')) return 1e6;
+  if (u.startsWith('k') || u.startsWith('K')) return 1e3;
+  return 1;
+}
+
+/** "28.4" for 28.4e6 H/s in MH/s; adaptive decimals. */
+export function hashNum(hs: number | null | undefined, unit: string): string {
+  if (hs == null) return '–';
+  const v = hs / unitScale(unit);
+  return v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+}
+export const hashText = (hs: number | null | undefined, unit: string) => (hs == null ? '–' : `${hashNum(hs, unit)} ${unit}`);
+
+/** Pick a nice unit for an arbitrary H/s value (pool-side numbers). */
+export function autoHash(hs: number | null | undefined): string {
+  if (hs == null) return '–';
+  const units: [number, string][] = [
+    [1e12, 'TH/s'],
+    [1e9, 'GH/s'],
+    [1e6, 'MH/s'],
+    [1e3, 'kH/s'],
+  ];
+  for (const [s, u] of units) if (hs >= s) return `${(hs / s).toFixed(hs / s >= 100 ? 0 : 1)} ${u}`;
+  return `${Math.round(hs)} H/s`;
+}
+
+/** Coin amounts: more decimals for small values. */
+export function coinAmt(v: number | null | undefined, symbol = ''): string {
+  if (v == null) return '–';
+  const a = Math.abs(v);
+  const d = a === 0 ? 0 : a < 0.01 ? 5 : a < 1 ? 3 : a < 100 ? 2 : 1;
+  return `${v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d })}${symbol ? ` ${symbol}` : ''}`;
+}
+
+/** The coin the hero shows: running GPU coin first, then any running, then desired/enabled. */
+export function primaryCoin(m: MinerStatus | undefined): MinerCoin | undefined {
+  if (!m) return undefined;
+  const cs = m.coins;
+  return (
+    cs.find((c) => c.running && c.device === 'gpu') ??
+    cs.find((c) => c.running) ??
+    cs.find((c) => c.state === 'failed' || c.state === 'retrying' || c.state === 'cooling') ??
+    cs.find((c) => c.desired) ??
+    cs.find((c) => c.enabled && c.wallet_configured) ??
+    cs[0]
+  );
+}
+
+/** Launch stepper: 0 launching, 1 connecting, 2 waiting for first share, 3 mining. */
+export function startStep(c: MinerCoin | undefined): number {
+  if (!c) return 0;
+  if (c.state === 'mining') return 3;
+  if (c.pid == null && !c.external) return 0;
+  if (c.connected !== true) return 1;
+  if ((c.accepted ?? 0) === 0) return 2;
+  return 3;
+}
+
+export const totalHash = (p: MinerHistoryPoint, coin?: string) =>
+  coin ? (p.hashrate?.[coin] ?? 0) : Object.values(p.hashrate ?? {}).reduce((s, v) => s + (v ?? 0), 0);
+
+/** Bucket-average down to at most `n` points (keeps zero runs as zeros). */
+export function downsample<T>(items: T[], n: number, pick: (t: T) => number): { v: number; i: number }[] {
+  if (items.length <= n) return items.map((t, i) => ({ v: pick(t), i }));
+  const out: { v: number; i: number }[] = [];
+  const size = items.length / n;
+  for (let b = 0; b < n; b++) {
+    const a = Math.floor(b * size);
+    const z = Math.max(a + 1, Math.floor((b + 1) * size));
+    let s = 0;
+    for (let i = a; i < z; i++) s += pick(items[i]);
+    out.push({ v: s / (z - a), i: Math.floor((a + z - 1) / 2) });
+  }
+  return out;
+}
+
+export function median(xs: number[]): number {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+export type AnomalyKind = 'thermal' | 'dip' | 'outage';
+export interface Anomaly {
+  /** index range into the points array (inclusive) */
+  i0: number;
+  i1: number;
+  start: number;
+  end: number;
+  /** 0..1 — how far below the baseline at the worst point */
+  depth: number;
+  baseline: number;
+  low: number;
+  kind: AnomalyKind;
+  gpuPeak: number | null;
+  minutes: number;
+}
+
+/**
+ * Hashrate-drop detector. A point is anomalous when it's below `threshold` × the median of the
+ * previous healthy points (window ≈ 10 min for 30 s data, 1 h for 5-min data). Short zero runs
+ * inside a mining session count as outages; long ones are just "stopped" and ignored.
+ * Thermal attribution: the GPU peaked within 2 °C of the reduce threshold during the event.
+ */
+export function detectAnomalies(points: MinerHistoryPoint[], stepS: number, reduceC = 85, threshold = 0.82, coin?: string): Anomaly[] {
+  const win = stepS <= 60 ? 20 : 12;
+  const maxOutagePts = Math.max(2, Math.round(900 / stepS)); // ≤ 15 min of zeros = outage
+  const healthy: number[] = [];
+  const flagged: { i: number; depth: number; base: number; zero: boolean }[] = [];
+  const hs = points.map((p) => totalHash(p, coin));
+  for (let i = 0; i < hs.length; i++) {
+    const v = hs[i];
+    if (v <= 0) {
+      // zero run: only an outage if short and mining resumes right after
+      let j = i;
+      while (j < hs.length && hs[j] <= 0) j++;
+      const len = j - i;
+      if (healthy.length >= 3 && len <= maxOutagePts && j < hs.length) {
+        const base = median(healthy.slice(-win));
+        for (let k = i; k < j; k++) flagged.push({ i: k, depth: 1, base, zero: true });
+      } else healthy.length = 0; // a real stop: reset the baseline
+      i = j - 1;
+      continue;
+    }
+    if (healthy.length < 3) {
+      healthy.push(v);
+      continue;
+    }
+    const base = median(healthy.slice(-win));
+    if (v < base * threshold) flagged.push({ i, depth: 1 - v / base, base, zero: false });
+    else {
+      healthy.push(v);
+      if (healthy.length > 60) healthy.shift();
+    }
+  }
+  // group with one-point tolerance
+  const out: Anomaly[] = [];
+  let cur: typeof flagged = [];
+  const flush = () => {
+    if (!cur.length) return;
+    const i0 = cur[0].i;
+    const i1 = cur[cur.length - 1].i;
+    const depth = Math.max(...cur.map((f) => f.depth));
+    const zero = cur.every((f) => f.zero);
+    if (cur.length === 1 && depth < 0.3 && !zero) {
+      cur = [];
+      return;
+    }
+    let gpuPeak: number | null = null;
+    for (let k = Math.max(0, i0 - 1); k <= Math.min(points.length - 1, i1 + 1); k++) {
+      const g = points[k].gpu_temp_c;
+      if (g != null && (gpuPeak == null || g > gpuPeak)) gpuPeak = g;
+    }
+    const base = cur[0].base;
+    const kind: AnomalyKind = zero ? 'outage' : gpuPeak != null && gpuPeak >= reduceC - 2 ? 'thermal' : 'dip';
+    const start = points[i0].ts;
+    const end = points[i1].ts + stepS * 1000;
+    out.push({ i0, i1, start, end, depth, baseline: base, low: base * (1 - depth), kind, gpuPeak, minutes: Math.max(1, Math.round((end - start) / 60000)) });
+    cur = [];
+  };
+  for (const f of flagged) {
+    if (cur.length && f.i - cur[cur.length - 1].i > 2) flush();
+    cur.push(f);
+  }
+  flush();
+  return out;
+}
+
+export const ANOMALY_LABEL: Record<AnomalyKind, string> = { thermal: 'Thermal Dip', dip: 'Hashrate Dip', outage: 'Brief Outage' };
+export const ANOMALY_TONE: Record<AnomalyKind, Tone> = { thermal: 'warn', dip: 'accent', outage: 'bad' };
+
+/** x-axis labels by span */
+export function xLabeler(from: number, to: number) {
+  const span = to - from;
+  return (ts: number) => (span > 36 * 3600e3 ? dayDate(ts) : timeOfDay(ts));
+}
+
+/** Compact digest for AI context (keeps payloads small). */
+export function digest(m: MinerStatus) {
+  return {
+    state: m.state,
+    message: m.message,
+    coins: m.coins.map((c) => ({
+      id: c.id,
+      state: c.state,
+      hashrate: c.hashrate_text,
+      accepted: c.accepted,
+      rejected: c.rejected,
+      pool: c.pool,
+      latency_ms: c.latency_ms,
+      power_w: c.power_w,
+      efficiency: c.efficiency_text,
+      uptime_s: c.uptime_s,
+      restarts: c.restarts,
+      error: c.error,
+      external: c.external,
+      est_daily_usd: c.est_daily_usd,
+    })),
+    gpu: m.gpu,
+    cpu: m.cpu,
+    thermal_gpu: m.thermal_gpu,
+    thermal_cpu: m.thermal_cpu,
+    rules: m.rules,
+    earnings: {
+      today_usd: m.earnings.today_usd,
+      daily_usd: m.earnings.daily_usd_estimate,
+      net_daily_usd: m.earnings.net_daily_usd,
+      electricity_daily_usd: m.earnings.electricity_daily_usd,
+      unpaid: m.earnings.unpaid,
+      unpaid_usd: m.earnings.unpaid_usd,
+    },
+    total_mining_seconds: m.total_mining_seconds,
+  };
+}
+
+/** "07:30" → minutes; and the inverse. */
+export const hmToMin = (s: string) => {
+  const [h, m] = s.split(':').map(Number);
+  return (h || 0) * 60 + (m || 0);
+};
+export const minToHm = (n: number) => `${String(Math.floor((((n % 1440) + 1440) % 1440) / 60)).padStart(2, '0')}:${String(((n % 60) + 60) % 60).padStart(2, '0')}`;
+
+const DAY_NAMES: Record<string, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
+export const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+export function daysText(days: string[]): string {
+  if (!days.length || days.length === 7) return 'Every day';
+  const set = new Set(days);
+  if (set.size === 5 && ['mon', 'tue', 'wed', 'thu', 'fri'].every((d) => set.has(d))) return 'Weekdays';
+  if (set.size === 2 && set.has('sat') && set.has('sun')) return 'Weekends';
+  return DAYS.filter((d) => set.has(d))
+    .map((d) => DAY_NAMES[d])
+    .join(', ');
+}
+
+/** 12/24h-aware display of "HH:MM". */
+export function hmText(s: string): string {
+  const d = new Date();
+  const [h, m] = s.split(':').map(Number);
+  d.setHours(h || 0, m || 0, 0, 0);
+  return timeOfDay(d.getTime());
+}

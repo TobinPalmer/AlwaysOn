@@ -1,0 +1,259 @@
+<!--
+  The miner's state machine as one object: a ring whose motion tells you what the miner is doing.
+    stopped  → grey track, "Ready"           starting → spinning arc + step progress
+    mining   → full green ring, orbiting glint, breathing glow, live hashrate inside
+    stopping → ring drains                    paused   → amber, dimmed
+    cooling / retrying → countdown ring       failed   → red, static
+-->
+<script lang="ts">
+  import { scale, fade } from 'svelte/transition';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
+  import type { IconName } from '$lib/ui/icons';
+  import type { MinerState } from '$lib/types/miner';
+  import { clock } from '$lib/core/format';
+  import { settings } from '$lib/core/settings.svelte';
+  import { stateTone, toneVar, STATE_LABEL } from './shared';
+
+  interface Props {
+    state: MinerState;
+    /** hashrate already scaled to `unit` */
+    value: number | null;
+    unit: string;
+    /** 0..3 while starting */
+    step?: number;
+    /** countdown end (cooling / retrying) */
+    until?: number | null;
+    /** countdown total length in ms (for the ring fraction) */
+    total?: number;
+    held?: boolean;
+    size?: number;
+  }
+  let { state: st, value, unit, step = 0, until = null, total = 60000, held = false, size = 184 }: Props = $props();
+
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!until) return;
+    const t = setInterval(() => (now = Date.now()), 500);
+    return () => clearInterval(t);
+  });
+
+  const R = 45;
+  const C = 2 * Math.PI * R;
+  const color = $derived(toneVar(stateTone(st)));
+  const left = $derived(until ? Math.max(0, until - now) : 0);
+  const frac = $derived.by(() => {
+    switch (st) {
+      case 'mining':
+      case 'failed':
+      case 'paused':
+        return 1;
+      case 'starting':
+        return Math.min(1, (step + 1) / 4);
+      case 'cooling':
+      case 'retrying':
+        return until ? Math.max(0.02, Math.min(1, left / total)) : 1;
+      default:
+        return 0;
+    }
+  });
+  const STEP_LABEL = ['Launching', 'Connecting', 'First Share', 'Mining'];
+  const mode = $derived(
+    st === 'mining' ? 'hash' : st === 'cooling' || st === 'retrying' ? (until ? 'count' : 'icon') : 'icon',
+  );
+  const icon = $derived<IconName>(
+    (
+      {
+        stopped: held ? 'clock' : 'miner',
+        starting: 'bolt',
+        stopping: 'pause',
+        paused: 'pause',
+        retrying: 'refresh',
+        cooling: 'thermometer',
+        failed: 'error',
+        unavailable: 'warning',
+        offline: 'warning',
+        mining: 'miner',
+      } as Record<MinerState, IconName>
+    )[st],
+  );
+  const caption = $derived(
+    st === 'starting' ? STEP_LABEL[Math.min(3, step)] : st === 'stopped' ? (held ? 'On Hold' : 'Ready') : STATE_LABEL[st],
+  );
+  const animate = $derived(!settings.reducedMotion);
+</script>
+
+<div
+  class="orb"
+  class:mining={st === 'mining'}
+  class:starting={st === 'starting'}
+  class:stopping={st === 'stopping'}
+  class:paused={st === 'paused'}
+  class:still={!animate}
+  style="--c:{color}; --size:{size}px"
+  role="img"
+  aria-label="Miner {STATE_LABEL[st]}{st === 'mining' && value != null ? `, ${value.toFixed(1)} ${unit}` : ''}"
+>
+  <div class="glow" aria-hidden="true"></div>
+  <svg viewBox="0 0 100 100" aria-hidden="true">
+    <circle class="track" cx="50" cy="50" r={R} />
+    <circle class="arc" cx="50" cy="50" r={R} stroke-dasharray={C} stroke-dashoffset={C * (1 - frac)} />
+    {#if st === 'mining'}
+      <g class="spin slow"><circle class="glint" cx="50" cy="50" r={R} stroke-dasharray="10 {C}" /></g>
+    {:else if st === 'starting' || st === 'stopping'}
+      <g class="spin"><circle class="seek" cx="50" cy="50" r={R} stroke-dasharray="{C * 0.18} {C}" /></g>
+    {/if}
+  </svg>
+
+  <div class="center">
+    {#key mode + (mode === 'icon' ? st + caption : '')}
+      <div class="face" in:scale={{ start: 0.86, duration: animate ? 320 : 0, opacity: 0 }} out:fade={{ duration: animate ? 140 : 0 }}>
+        {#if mode === 'hash'}
+          <NumberRoll {value} format={(n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1))} class="metric big" label="Hashrate" />
+          <span class="unit">{unit}</span>
+        {:else if mode === 'count'}
+          <span class="metric big count">{clock(left / 1000)}</span>
+          <span class="unit">{st === 'cooling' ? 'Cooling' : 'Retry In'}</span>
+        {:else}
+          <span class="ic"><Icon name={icon} size={30} /></span>
+          <span class="cap">{caption}</span>
+        {/if}
+      </div>
+    {/key}
+  </div>
+</div>
+
+<style>
+  .orb {
+    position: relative;
+    width: var(--size);
+    height: var(--size);
+    flex: none;
+    display: grid;
+    place-items: center;
+  }
+  .glow {
+    position: absolute;
+    inset: 10%;
+    border-radius: 50%;
+    background: radial-gradient(circle, color-mix(in srgb, var(--c) 26%, transparent) 0%, transparent 70%);
+    opacity: 0;
+    transform: scale(0.9);
+    transition:
+      opacity 600ms var(--ease-out),
+      transform 600ms var(--ease-out);
+  }
+  .mining .glow {
+    opacity: 1;
+    transform: scale(1.12);
+    animation: breathe 3.6s ease-in-out infinite;
+  }
+  .still .glow {
+    animation: none;
+  }
+  svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    transform: rotate(-90deg);
+    overflow: visible;
+  }
+  circle {
+    fill: none;
+    stroke-width: 6;
+    stroke-linecap: round;
+  }
+  .track {
+    stroke: var(--fill-2);
+  }
+  .arc {
+    stroke: var(--c);
+    transition:
+      stroke-dashoffset 900ms var(--ease-out),
+      stroke 400ms var(--ease-out),
+      opacity 400ms;
+  }
+  .stopping .arc {
+    transition-duration: 1800ms;
+  }
+  .paused .arc {
+    opacity: 0.55;
+  }
+  .glint {
+    stroke: #fff;
+    stroke-width: 3;
+    opacity: 0.7;
+    mix-blend-mode: overlay;
+  }
+  .seek {
+    stroke: var(--c);
+    opacity: 0.45;
+  }
+  .spin {
+    transform-origin: 50px 50px;
+    animation: spin 1.1s linear infinite;
+  }
+  .spin.slow {
+    animation-duration: 4.8s;
+  }
+  .still .spin {
+    animation: none;
+  }
+  .center {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 76%;
+    height: 76%;
+  }
+  .face {
+    grid-area: 1 / 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    text-align: center;
+  }
+  .face :global(.big) {
+    font-size: calc(var(--size) * 0.24);
+    line-height: 1;
+    letter-spacing: -0.03em;
+    font-weight: var(--w-bold);
+  }
+  .count {
+    color: var(--c);
+  }
+  .unit {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .ic {
+    color: var(--c);
+    display: grid;
+    place-items: center;
+    margin-bottom: 4px;
+  }
+  .cap {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes breathe {
+    0%,
+    100% {
+      opacity: 0.75;
+      transform: scale(1.06);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.16);
+    }
+  }
+</style>
