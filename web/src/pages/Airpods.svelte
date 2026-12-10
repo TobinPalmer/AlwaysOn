@@ -2,7 +2,8 @@
   Bluetooth: AirPods hero (L / R / case battery rings, ear detection, noise control), "Use for PC
   audio" with undo, 24 h battery history + drain forecast + AI forecast, low-battery alerts, and the
   PC's other Bluetooth devices (connect / disconnect, auto-connect, forget, pair new).
-  Params: ?sheet=pair opens the pairing sheet, ?device=<address|airpods> opens a device's details.
+  Params: ?sheet=pair opens the pairing sheet, ?device=<address|airpods> opens a device's details
+  (add &sound=left|right|both to start Play Sound on the AirPods).
   Caps: `airpods` (hero), `bluetooth` (device list), `bluetooth_connect` (connect, pair, forget).
 -->
 <script lang="ts">
@@ -34,6 +35,7 @@
   import BatteryHistory from './media/airpods/BatteryHistory.svelte';
   import DeviceSheet from './media/airpods/DeviceSheet.svelte';
   import PairSheet from './media/airpods/PairSheet.svelte';
+  import BatteryLevel from './media/airpods/BatteryLevel.svelte';
   import { iconFor, isPods, kindLabel } from './media/airpods/device';
   import type { Alerts, Anc, BtTopic, Device, Pods } from './media/airpods/types';
 
@@ -321,7 +323,7 @@
     if (b === 'forget') return 'Forgetting…';
     if (!d.connected) return d.auto_connect ? 'Not connected · Connects automatically' : 'Not connected';
     if (d.battery == null) return 'Connected';
-    return d.battery < threshold ? `Connected · ${d.battery}% battery — charge soon` : `Connected · ${d.battery}% battery`;
+    return d.battery < threshold ? 'Connected · Charge soon' : 'Connected';
   }
   function menuFor(d: Device): MenuItem[] {
     const items: MenuItem[] = [];
@@ -355,6 +357,8 @@
       {#snippet accessory()}
         {#if b}
           <Spinner size={18} />
+        {:else if d.connected && d.battery != null}
+          <BatteryLevel percent={d.battery} {threshold} label="{d.name} battery {d.battery}%" />
         {:else if !d.connected && canConnect}
           <span class="connect">Connect</span>
         {/if}
@@ -458,11 +462,13 @@
 
     <!-- ------------------------------------------------------------ battery history -->
     {#if pods?.connected && podsDevice && !historyUnsupported}
+      <div class="battery-card">
       <Card title="Battery" icon="battery" tint="good" meta="Last 24 hours" ai={{ topic: 'bluetooth.battery', title: 'AirPods battery', data: aiData }} stale={stale}>
         {#key historyKey}
           <BatteryHistory address={podsDevice.address} mode="pods" name={pods.name ?? 'AirPods'} live={podsLive} threshold={alerts?.low_battery.enabled ? alerts.low_battery.threshold : null} ai onunsupported={() => (historyUnsupported = true)} />
         {/key}
       </Card>
+      </div>
     {/if}
 
     <!-- ------------------------------------------------------------ alerts -->
@@ -477,7 +483,7 @@
         {#if lb.enabled}
           <ListRow title="Alert Below" icon="battery" iconTint="warn">
             {#snippet accessory()}
-              <Stepper label="Alert threshold" value={lb.threshold} min={10} max={30} step={10} unit="%" onchange={setThreshold} />
+              <Stepper label="Alert threshold" value={lb.threshold} min={5} max={50} step={5} unit="%" onchange={setThreshold} />
             {/snippet}
           </ListRow>
         {/if}
@@ -506,6 +512,8 @@
 <DeviceSheet
   bind:open={detailOpen}
   device={detail}
+  {pods}
+  autoplay={params.sound === 'left' || params.sound === 'right' || params.sound === 'both' ? params.sound : null}
   busy={detail ? (busy[detail.address] ?? null) : null}
   {canConnect}
   {canManage}
@@ -651,6 +659,10 @@
     margin: 0 var(--sp-1) var(--sp-3);
     font-size: var(--fs-footnote);
     color: var(--warn);
+  }
+  /* iOS grouped spacing: ~35px from the card to the next section's header text */
+  .battery-card {
+    margin-bottom: 27px; /* + header's own padding ≈ 35px iOS grouped gap */
   }
   .skel {
     padding: var(--sp-4);

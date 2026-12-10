@@ -1,6 +1,7 @@
 <!--
   "Pair New Device" sheet: scans while open (POST /bluetooth/scan streams `device` events), lists
   nearby accessories with signal strength, and pairs on tap (POST /bluetooth/pair {address}).
+  Opens at roughly the medium detent and grows upward as devices are found (auto detent + min-height).
     <PairSheet bind:open onpaired={(d) => reload()} />
 -->
 <script lang="ts">
@@ -98,7 +99,8 @@
   }
 </script>
 
-<Sheet bind:open title="Pair New Device" subtitle={scanning ? 'Searching…' : found.length ? `${found.length} nearby` : undefined} detents={['large']} closeButton>
+<!-- opens at about half height (the body's min-height), then grows with the list as devices turn up -->
+<Sheet bind:open title="Pair New Device" subtitle={scanning ? 'Searching…' : found.length ? `${found.length} nearby` : undefined} detents={['auto']} closeButton>
   {#snippet trailing()}
     {#if !scanning && !unsupported}
       <Button size="sm" variant="gray" icon="refresh" label="Scan Again" onclick={scan} />
@@ -161,6 +163,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+    /* medium detent: ~half the screen while searching; rows past that grow the sheet upward */
+    min-height: calc(52dvh - 72px);
     padding-bottom: var(--sp-6);
   }
   .radar {

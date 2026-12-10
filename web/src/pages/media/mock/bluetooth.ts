@@ -203,6 +203,27 @@ async function setAlerts(b: Body) {
   return BT.alerts;
 }
 
+// ------------------------------------------------------------------ Find My-style play sound
+// POST /bluetooth/devices/{address}/play-sound {side: 'left'|'right'|'both'} → {ok, side, until_ms}
+// POST /bluetooth/devices/{address}/stop-sound → {ok}   (backend gap: AAP/Find My chime over the link)
+const sounding = new Map<string, { side: string; until: number }>();
+async function playSound(address: string, b: Body) {
+  const d = btDevices.find((x) => x.address === address);
+  if (!d) return fail(404, 'Device not found');
+  if (!d.connected) return fail(409, `${d.name} isn’t connected`);
+  const side = String(b.side ?? 'both');
+  if (!['left', 'right', 'both'].includes(side)) return fail(400, 'side must be left, right or both');
+  await sleep(450);
+  const until = Date.now() + 2 * MIN;
+  sounding.set(address, { side, until });
+  return { ok: true, side, until_ms: until };
+}
+async function stopSound(address: string) {
+  await sleep(200);
+  sounding.delete(address);
+  return { ok: true };
+}
+
 export const btRoutes: MockRoute[] = [
   ['GET', /^\/airpods$/, () => pods()],
   ['POST', /^\/airpods\/anc$/, (b) => setAnc(b)],
@@ -224,6 +245,8 @@ export const btRoutes: MockRoute[] = [
   ['GET', /^\/bluetooth\/alerts$/, () => BT.alerts],
   ['PUT', /^\/bluetooth\/alerts$/, (b) => setAlerts(b)],
   ['PUT', /^\/bluetooth\/devices\/([^/]+)$/, (b, m) => setDevice(decodeURIComponent(m[1]), b)],
+  ['POST', /^\/bluetooth\/devices\/([^/]+)\/play-sound$/, (b, m) => playSound(decodeURIComponent(m[1]), b)],
+  ['POST', /^\/bluetooth\/devices\/([^/]+)\/stop-sound$/, (_b, m) => stopSound(decodeURIComponent(m[1]))],
   ['POST', /^\/bluetooth\/pair$/, (b) => pair(b)],
   ['POST', /^\/bluetooth\/forget$/, (b) => forget(b)],
 ];
@@ -255,8 +278,8 @@ const clockAt = (h: number) => new Intl.DateTimeFormat(undefined, { hour: 'numer
 export const btAsk = {
   'bluetooth.battery': (b: Body) => {
     const d = (b.data ?? {}) as { bud?: string; hours?: number; case?: number | null; in_ear_min?: number };
-    if (!d.hours || !d.bud) return 'Battery looks steady — not enough recent drain to forecast yet. Check back after a bit of listening.';
-    const casePart = d.case != null ? ` The case is at ${d.case}%, good for about ${Math.max(1, Math.floor(d.case / 45))} more full top-ups.` : '';
-    return `At this pace your **${d.bud} bud** runs out around **${clockAt(d.hours)}**. A 15-minute rest in the case buys roughly another 1½ hours.${casePart}`;
+    if (!d.hours || !d.bud) return 'Battery looks steady — not enough recent drain to forecast yet.';
+    const top = d.case != null && d.case >= 40 ? ' — the case has plenty left for a 15-minute top-up' : ' — a 15-minute rest in the case buys about 1½ hours';
+    return `Your **${d.bud} bud** runs out around **${clockAt(d.hours)}**${top}.`;
   },
 };

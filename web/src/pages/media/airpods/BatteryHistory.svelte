@@ -1,7 +1,9 @@
 <!--
   24-hour battery history + drain forecast for one Bluetooth device.
-  Pods mode charts Left / Right / Case and adds a streamed one-line AI forecast; device mode charts
-  the single `percent` series. Fetches GET /bluetooth/battery/history?address= itself.
+  Pods mode charts Left (accent, filled) / Right (contrasting hue) / Case (dashed) with a legend and
+  streams the AI forecast inline as a single footnote line under the chart; device mode charts the
+  single `percent` series. A chart-shaped skeleton holds the space while loading.
+  Fetches GET /bluetooth/battery/history?address= itself.
     <BatteryHistory address={a} mode="pods" live={{ left: 64, right: 61, case: 52 }} threshold={20} ai />
 -->
 <script lang="ts" module>
@@ -16,7 +18,7 @@
   import Button from '$lib/ui/Button.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
-  import { timeOfDay } from '$lib/core/format';
+  import { settings } from '$lib/core/settings.svelte';
   import { drainRate, remaining, type Side } from './device';
   import type { BatteryHistory, HistoryPoint } from './types';
 
@@ -61,6 +63,10 @@
     return () => clearInterval(id);
   });
 
+  // Left is the accent; Right takes a clearly different hue (amber), or sky blue when the accent is
+  // itself warm, so the two buds never read as one line.
+  const rightColor = $derived(['amber', 'orange', 'red', 'pink'].includes(settings.current.accent) ? 'var(--cool)' : 'var(--warn)');
+
   // carry values forward over gaps (pods) / drop empty points (devices)
   const series = $derived.by(() => {
     if (!points) return null;
@@ -74,7 +80,7 @@
         ts: points.map((p) => p.ts),
         lines: [
           { values: pick('left'), color: 'var(--accent)', label: 'Left' },
-          { values: pick('right'), color: 'var(--cool)', label: 'Right', fill: false },
+          { values: pick('right'), color: rightColor, label: 'Right', fill: false },
           { values: pick('case'), color: 'var(--label-3)', label: 'Case', fill: false, dashed: true },
         ],
       };
@@ -106,7 +112,6 @@
   // ------------------------------------------------------------------ AI line
   let aiText = $state('');
   let aiBusy = $state(false);
-  let aiError = $state(false);
   const aiKey = $derived(forecast && 'hours' in forecast ? `${address}:${forecast.side}:${Math.round(forecast.hours * 4)}` : '');
   $effect(() => {
     if (!ai || !aiKey || !forecast || !('hours' in forecast)) return;
@@ -120,11 +125,10 @@
     const ctl = new AbortController();
     (async () => {
       aiBusy = true;
-      aiError = false;
       aiText = '';
       let out = '';
       try {
-        const q = 'In one or two short sentences, when will my AirPods run out and what should I do? No preamble.';
+        const q = 'In one short sentence, when will my AirPods run out and what should I do? No preamble.';
         const data = { bud: f.side, hours: Math.round(f.hours * 100) / 100, left: live.left, right: live.right, case: live.case, threshold };
         for await (const piece of ask(q, { topic: 'bluetooth.battery', title: 'AirPods battery', data }, ctl.signal)) {
           out += piece;
@@ -132,7 +136,7 @@
         }
         aiCache.set(key, { text: out.trim(), at: Date.now() });
       } catch {
-        if (!ctl.signal.aborted) aiError = true;
+        /* the AI line is optional — the deterministic forecast above already covers it */
       } finally {
         if (!ctl.signal.aborted) aiBusy = false;
       }
@@ -142,6 +146,26 @@
 
   /** "**bold** text" → segments (no HTML injection) */
   const segs = (s: string) => s.split('**').map((t, i) => ({ t, b: i % 2 === 1 }));
+
+  // ------------------------------------------------------------------ axis labels
+  const hourFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric' });
+  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
+  const midnight = (t: number) => new Date(t).setHours(0, 0, 0, 0);
+  /** "Now" · "Yesterday 9 PM" · "2:15 PM" — the axis start rounds to the hour, scrubbing keeps minutes */
+  function whenLabel(i: number, n: number, ts: number[]): string {
+    if (i >= n - 1) return 'Now';
+    const t = ts[Math.min(i, ts.length - 1)];
+    const at = i === 0 ? Math.round(t / 3_600_000) * 3_600_000 : t;
+    const days = Math.round((midnight(Date.now()) - midnight(at)) / 86_400_000);
+    const time = i === 0 || new Date(at).getMinutes() === 0 ? hourFmt.format(at) : timeFmt.format(at);
+    return days <= 0 ? time : `${days === 1 ? 'Yesterday' : dayFmt.format(at)} ${time}`;
+  }
+
+  // the alert band's caption, drawn as HTML so it can use --label-2 (AreaChart paints labels in the band colour)
+  const PAD_TOP = 6;
+  const PAD_BOTTOM = 18; // AreaChart's x-label gutter
+  const bandTop = $derived(threshold ? PAD_TOP + (height - PAD_TOP - PAD_BOTTOM) * (1 - threshold / 100) : 0);
 </script>
 
 <div class="hist">
@@ -152,9 +176,18 @@
       <Button size="sm" variant="gray" label="Retry" onclick={load} />
     </div>
   {:else if !points}
-    <div class="skel" aria-busy="true">
-      <Skeleton w="70%" h="20px" />
-      <Skeleton h="{height}px" r="12px" />
+    <div class="skel" aria-busy="true" aria-label="Loading battery history">
+      <Skeleton w="72%" h="18px" />
+      <div class="skel-chart" style="height:{height}px">
+        <svg viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true">
+          <path class="sk-area" d="M0 18 L60 18 L80 58 L95 22 L130 62 L150 20 L205 20 L300 70 L300 100 L0 100 Z" />
+          <path class="sk-line" d="M0 18 L60 18 L80 58 L95 22 L130 62 L150 20 L205 20 L300 70" />
+        </svg>
+        <span class="grid g1"></span><span class="grid g2"></span><span class="grid g3"></span>
+      </div>
+      {#if mode === 'pods'}
+        <div class="legend"><Skeleton w="44px" h="10px" /><Skeleton w="48px" h="10px" /><Skeleton w="44px" h="10px" /></div>
+      {/if}
     </div>
   {:else}
     {#if forecast}
@@ -170,32 +203,35 @@
     {/if}
     {#if series}
       {@const ts = series.ts}
-      <AreaChart
-        series={series.lines}
-        {height}
-        max={100}
-        min={0}
-        format={(v) => `${Math.round(v)}%`}
-        xLabel={(i, n) => (i >= n - 1 ? 'Now' : timeOfDay(ts[Math.min(i, ts.length - 1)]))}
-        bands={threshold ? [{ from: 0, to: threshold, color: 'var(--bad)', label: `Alert · ${threshold}%` }] : []}
-        label="{name} battery, last 24 hours"
-      />
+      <div class="chart">
+        <AreaChart
+          series={series.lines}
+          {height}
+          max={100}
+          min={0}
+          format={(v) => `${Math.round(v)}%`}
+          xLabel={(i, n) => whenLabel(i, n, ts)}
+          bands={threshold ? [{ from: 0, to: threshold, color: 'var(--bad)' }] : []}
+          label="{name} battery, last 24 hours"
+        />
+        {#if threshold}
+          <span class="band-cap" style="top:{bandTop + 3}px" aria-hidden="true">Alert · {threshold}%</span>
+        {/if}
+      </div>
       {#if mode === 'pods'}
         <div class="legend" aria-hidden="true">
           <span><i style="background:var(--accent)"></i>Left</span>
-          <span><i style="background:var(--cool)"></i>Right</span>
+          <span><i style="background:{rightColor}"></i>Right</span>
           <span><i class="dash"></i>Case</span>
         </div>
       {/if}
     {:else}
       <p class="none">No battery readings in the last 24 hours.</p>
     {/if}
-    {#if ai && (aiText || aiBusy || aiError)}
-      <p class="ai" class:busy={aiBusy && !aiText}>
-        <span class="spark"><Icon name="sparkle" size={14} stroke={2} /></span>
-        <span>
-          {#if aiError}Couldn’t get an AI forecast right now.{:else if !aiText}Thinking…{:else}{#each segs(aiText) as s, i (i)}{#if s.b}<strong>{s.t}</strong>{:else}{s.t}{/if}{/each}{/if}
-        </span>
+    {#if ai && aiText}
+      <!-- streamed straight into one footnote line; nothing shows until the first words arrive -->
+      <p class="ai" aria-live="polite">
+        <span class="spark"><Icon name="sparkle" size={12} stroke={2.2} /></span>{#each segs(aiText.trim()) as s, i (i)}{#if s.b}<strong>{s.t}</strong>{:else}{s.t}{/if}{/each}{#if aiBusy}<span class="caret" aria-hidden="true"></span>{/if}
       </p>
     {/if}
   {/if}
@@ -249,31 +285,102 @@
   .legend i.dash {
     background: repeating-linear-gradient(90deg, var(--label-3) 0 3px, transparent 3px 5px);
   }
+  .chart {
+    position: relative;
+  }
+  .band-cap {
+    position: absolute;
+    left: 4px;
+    font-size: 10px;
+    font-weight: var(--w-semibold);
+    line-height: 12px;
+    color: var(--label-2);
+    pointer-events: none;
+  }
+  .skel-chart {
+    position: relative;
+    overflow: hidden;
+    margin-right: 32px; /* the y-axis gutter */
+  }
+  .skel-chart svg {
+    position: absolute;
+    inset: 6px 0 18px;
+    width: 100%;
+    height: calc(100% - 24px);
+    animation: sk-pulse 1.4s ease-in-out infinite alternate;
+  }
+  .sk-area {
+    fill: var(--skeleton);
+    opacity: 0.55;
+  }
+  .sk-line {
+    fill: none;
+    stroke: var(--skeleton-hi);
+    stroke-width: 2.5;
+    vector-effect: non-scaling-stroke;
+    stroke-linejoin: round;
+  }
+  .grid {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 1px dashed var(--separator);
+  }
+  .g1 {
+    top: 6px;
+  }
+  .g2 {
+    top: calc(6px + (100% - 24px) / 2);
+  }
+  .g3 {
+    bottom: 18px;
+  }
+  @keyframes sk-pulse {
+    from {
+      opacity: 0.55;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  :global([data-motion='reduce']) .skel-chart svg {
+    animation: none;
+  }
   .ai {
     margin: 0;
-    display: flex;
-    gap: var(--sp-2);
-    padding-top: var(--sp-3);
-    border-top: 0.5px solid var(--separator);
-    font-size: var(--fs-subhead);
-    line-height: 1.4;
-    color: var(--label);
-  }
-  .ai.busy {
-    color: var(--label-3);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label-2);
+    animation: ai-in var(--dur-ui) var(--ease-out) both;
   }
   .ai strong {
     font-weight: var(--w-semibold);
+    color: var(--label);
   }
   .spark {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    background: var(--accent-soft);
+    display: inline-flex;
+    vertical-align: -1px;
+    margin-right: 5px;
     color: var(--accent);
+  }
+  .caret {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-left: 3px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: 1px;
+    animation: sk-pulse 0.6s ease-in-out infinite alternate;
+  }
+  @keyframes ai-in {
+    from {
+      opacity: 0;
+    }
+  }
+  :global([data-motion='reduce']) .ai,
+  :global([data-motion='reduce']) .caret {
+    animation: none;
   }
   .none,
   .err {
