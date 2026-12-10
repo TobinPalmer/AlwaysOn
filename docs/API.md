@@ -147,3 +147,108 @@ and `screen` list the current viewers.
 `media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `notify`, `tts`,
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists).
+
+## Miner (`ao-miner`)
+
+Supervises BzMiner (Pearl `prl` on GPU, Ergo `erg` on GPU, Monero `xmr` on CPU via HeroMiners pools).
+On Windows BzMiner runs inside WSL (`ao_core::cmd::linux_command`), on Linux natively; macOS reports
+`unavailable`. Each coin is its own BzMiner process with its HTTP API on `api_port` (4014/4015/4016),
+polled on `api_host` (localhost — WSL mirrored networking). A BzMiner already running on a coin's port
+that AlwaysOn did not start is shown with `external: true` and controlled only through its API (never
+killed). Behaviour and migration: `docs/MINER.md`. TS types: `web/src/lib/types/miner.ts`.
+
+### Topics
+
+| Topic | Payload | Cadence |
+|---|---|---|
+| `miner` | `MinerStatus` (below; superset of the summary in "Hub topics") | 3 s; 1 s while starting/stopping/cooling |
+| `miner.log` | `{ts, coin, stream: "stdout"\|"stderr", line}` (emit; ANSI stripped, wallets redacted) | per line |
+| `alert` | `{level, title, body, source:"miner"}` on failures, thermal stops, payouts | event |
+
+`MinerStatus`:
+
+```jsonc
+{
+  "state": "mining",            // mining|stopped|paused|starting|stopping|retrying|cooling|failed|unavailable|offline
+  "message": "GPU warm — running a reduced duty cycle (level 1)",   // or null
+  "coins": [{
+    "id": "prl", "symbol": "PRL", "name": "Pearl", "algo": "pearl", "device": "gpu",
+    "state": "mining", "running": true, "external": false, "pid": 1234,
+    "desired": true, "paused": false, "enabled": true, "wallet_configured": true,
+    "hashrate": 28400000.0, "hashrate_unit": "H/s", "hashrate_text": "28.40 MH/s", "display_unit": "MH/s",
+    "accepted": 120, "rejected": 0, "stale": 1,
+    "pool": "us.pearl.herominers.com", "pool_url": "stratum+tcp://us.pearl.herominers.com:1200",
+    "connected": true, "latency_ms": 41, "worker": "alwayson", "api_port": 4014,
+    "power_w": 96.0, "temp_c": 71.0, "efficiency": 295833.3, "efficiency_text": "295.8 kH/W",
+    "uptime_s": 5400, "restarts": 0, "next_retry_ms": null, "error": null, "hashrate_drop": false,
+    "price_usd": 0.31, "est_daily_usd": 0.84,
+    "earnings": {"session": 1.2, "today": 2.6, "unpaid": 4.1, "lifetime": 52.0,
+                 "session_usd": 0.37, "today_usd": 0.81, "unpaid_usd": 1.27}
+  }],
+  "gpu": {"name": "NVIDIA GeForce RTX 4070 Laptop GPU", "temp_c": 71, "hotspot_c": null, "power_w": 96,
+          "power_limit_w": 115, "fan_pct": 62, "usage": 100, "core_mhz": 2100, "mem_mhz": 8000,
+          "vram_used_mib": 3100, "vram_total_mib": 8188, "temp_limit_c": 89},
+  "cpu": {"temp_c": 64, "temp_limit_c": 95},
+  "power_w": 96.0,              // miner power + extra_watts (null if unknown)
+  "earnings": {
+    "session": {"prl": 1.2}, "session_usd": 0.37, "today": {"prl": 2.6}, "today_usd": 0.81,
+    "unpaid": {"prl": 4.1}, "unpaid_usd": 1.27, "lifetime_usd": 16.1, "price_usd": {"prl": 0.31},
+    "daily_usd_estimate": 0.84, "electricity_daily_usd": 0.35, "net_daily_usd": 0.49,
+    "electricity_usd_per_kwh": 0.15, "by_coin": {"prl": {"…": "per-coin detail incl. paid, min_payout"}},
+    "pool_updated_ms": 1765000000000, "price_updated_ms": 1765000000000, "error": null
+  },
+  "uptime_s": 5400, "session_started_ms": 1765000000000, "total_mining_seconds": 334082,
+  "can_start": false, "can_stop": true,
+  "thermal": {"state": "normal", "sensor": "gpu", "level": 0, "temp_c": 71, "reduce_c": 85, "stop_c": 89,
+              "until_ms": null, "message": null},   // worst of thermal_gpu / thermal_cpu
+  "thermal_gpu": {"…": "same shape"}, "thermal_cpu": {"…": "same shape"},
+  "rules": {"enabled": false, "allowed": true, "hold_reason": null, "idle_s": 12, "on_ac": true, "schedule_active": true},
+  "binary_ok": true, "updated_ms": 1765000000000
+}
+```
+
+Earnings: `session`/`today` are deltas of the pool's balance+paid since the session/local day started;
+`daily_usd_estimate` = hashrate share of network × block reward × blocks/day × price × (1 − pool fee − dev fee);
+`net_daily_usd` subtracts `power_w × 24 h × electricity_usd_per_kwh`. Thermal `state`: `normal` |
+`reducing` (pause/run duty cycle, level 1–3) | `cooling` (in the paused half of the duty cycle) | `stopped`
+(processes killed after `gpu_stop_c` was exceeded for `sustain_seconds`; resumes after `cooldown_seconds`
+below `reduce_c − resume_margin_c`).
+
+### Endpoints
+
+| Method | Path | Body / query → response |
+|---|---|---|
+| GET | `/miner` | → `MinerStatus` |
+| POST | `/miner/start` | `{coins?: ["prl", …]}` (omit = `default_coins`) → `MinerStatus` |
+| POST | `/miner/stop` | `{coins?}` (omit = all) → `MinerStatus` |
+| POST | `/miner/pause` | `{coins?}` → `MinerStatus` (keeps processes, pauses via BzMiner API) |
+| POST | `/miner/resume` | `{coins?}` → `MinerStatus` |
+| POST | `/miner/coin/{id}/{start\|stop\|pause\|resume}` | → `MinerStatus` |
+| GET | `/miner/history?range=1h\|6h\|24h\|7d\|30d` | → `{range, from_ms, to_ms, step_s, points:[{ts, hashrate:{coin:H/s}, accepted:{coin:n}, gpu_temp_c, cpu_temp_c, power_w, est_daily_usd, net_daily_usd, unpaid_usd, earned:{coin:coins}}]}` (fields omitted when unknown; 30 s points ≤ 24 h, 5 min points beyond; 40 days kept) |
+| GET | `/miner/earnings?refresh=1` | → `{coins:[{id, symbol, name, wallet_configured, pool, pool_api, price_usd, network:{hashps, block_seconds, reward, pool_fee, min_payout}, account:{balance, paid, total, hashrate, last_share, shares_good, workers:[{name, hashrate, last_share}], payments:[{ts, tx, amount, fee}]}, balance_usd, paid_usd, total_usd, fetched_ms, error}], price_updated_ms, market_error}` (`refresh=1` re-fetches CoinGecko/HeroMiners now) |
+| GET | `/miner/config` | → `MinerConfig` (contains wallet addresses — authenticated clients only) |
+| PUT | `/miner/config` | full `MinerConfig` → `{ok, config, restarted:[coin]}` (validated; running coins whose launch args changed are restarted) |
+| GET | `/miner/log?lines=200&coin=prl` | → `{lines:[{ts, coin, stream, line}]}` (ring buffer, max 2000) |
+| POST | `/miner/import-legacy` | `{force?: bool}` → `{found, coins, fields, mining_seconds, history_points}` — re-run the Python-project import |
+| GET | `/miner/compat/status` | → old Python dashboard `/api/status` shape (`state, message, uptime_s, total_mining_seconds, earnings{session,lifetime,unpaid:{prl,usd},…}, gpu{gpu,gpu_c,gpu_w,…}, coins[{ticker,state,hashrate,accepted,rejected,connected}], can_start, can_stop`) for the Zebar widget |
+| POST | `/miner/compat/{start\|stop}` | → `{ok, message?}` (never an HTTP error, like the old dashboard) |
+
+Errors: `400` unknown coin / invalid config / miner disabled / no wallet; `409` still booting;
+`501 unsupported` on macOS.
+
+### Actions
+
+`miner.start {coins?}` (danger), `miner.stop {coins?}`, `miner.pause {coins?}`, `miner.resume {coins?}` (danger),
+`miner.set_coins {coins}` (danger — changes which coins mine; starts/stops accordingly).
+
+### Caps
+
+`miner` — true on Windows (WSL) and Linux.
+
+### Config (`[miner]` in config.toml)
+
+See `MinerConfig` in `web/src/lib/types/miner.ts` and `docs/MINER.md`. Key fields: `enabled`, `bzminer_path`,
+`auto_start`, `resume_after_restart`, `default_coins`, `[miner.coins.<id>] wallet/pool/api_port/worker/gpu_intensity/cpu_threads`,
+`[miner.thermal]`, `[miner.restart]`, `[miner.rules]` (schedule `windows`, `require_idle`, `require_ac_power`,
+`pause_processes`, `gpu_busy_pct`), `electricity_usd_per_kwh`, `extra_watts`, `notify_desktop`,
+`on_start_action`/`on_stop_action` (`{id, args}` — run any registered action, e.g. a fan profile).

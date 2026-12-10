@@ -1,0 +1,43 @@
+{
+ "version": "v100.90",
+ "algorithms": [
+  {
+   "name": "ergo",
+   "dev_fee": 1.0,
+   "backends": [
+    "cuda",
+    "opencl"
+   ],
+   "multi_device": false
+  },
+  {
+   "name": "kawpow",
+   "dev_fee": 1.0,
+   "backends": [
+    "cuda",
+    "opencl"
+   ],
+   "multi_device": false
+  },
+  {
+   "name": "pearl",
+   "dev_fee": 2.0,
+   "backends": [
+    "cpu",
+    "cuda",
+    "opencl"
+   ],
+   "multi_device": false
+  },
+  {
+   "name": "randomx",
+   "dev_fee": 1.0,
+   "backends": [
+    "cpu",
+    "cuda",
+    "opencl"
+   ],
+   "multi_device": false
+  }
+ ]
+}
