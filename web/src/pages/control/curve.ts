@@ -57,7 +57,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'balanced',
     label: 'Balanced',
-    icon: 'gauge',
+    icon: 'activity',
     hint: 'Everyday, steady climb',
     cpu: [[30, 0], [45, 10], [55, 22], [62, 33], [70, 45], [78, 58], [86, 72], [95, 90]],
     gpu: [[30, 0], [44, 12], [54, 24], [61, 35], [68, 47], [76, 60], [84, 75], [93, 92]],
@@ -82,8 +82,8 @@ export const PRESETS: Preset[] = [
 
 export const MODE_META: Record<PerfMode, { label: string; icon: IconName; tint: 'cool' | 'accent' | 'bad'; blurb: string }> = {
   silent: { label: 'Silent', icon: 'moon', tint: 'cool', blurb: 'Quiet & cool' },
-  balanced: { label: 'Balanced', icon: 'gauge', tint: 'accent', blurb: 'Everyday' },
-  turbo: { label: 'Turbo', icon: 'bolt', tint: 'bad', blurb: 'Full power' },
+  balanced: { label: 'Balanced', icon: 'activity', tint: 'accent', blurb: 'Everyday' },
+  turbo: { label: 'Turbo', icon: 'trending-up', tint: 'bad', blurb: 'Full power' },
 };
 
 export const FAN_LABEL: Record<FanId, string> = { cpu: 'CPU', gpu: 'GPU' };

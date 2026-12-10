@@ -15,8 +15,8 @@
   type Tint = 'good' | 'accent' | 'warn' | 'bad' | 'neutral';
   const META: { re: RegExp; icon: IconName; tint: Tint; sub: string }[] = [
     { re: /saver|efficien|eco/i, icon: 'leaf', tint: 'good', sub: 'Slower and cooler, with a dimmer screen. Best on battery.' },
-    { re: /ultimate/i, icon: 'bolt', tint: 'bad', sub: 'Never slows down to save power. For gaming, rendering and mining; uses the most energy.' },
-    { re: /high|performance|best/i, icon: 'gauge', tint: 'warn', sub: 'Keeps the processor at higher speeds. Uses more energy.' },
+    { re: /ultimate/i, icon: 'star', tint: 'bad', sub: 'Never slows down to save power. For gaming, rendering and mining; uses the most energy.' },
+    { re: /high|performance|best/i, icon: 'speedtest', tint: 'warn', sub: 'Keeps the processor at higher speeds. Uses more energy.' },
     { re: /balanc|recommend/i, icon: 'sliders', tint: 'accent', sub: 'Full speed when you need it, saves energy when idle. Recommended.' },
   ];
   /** Icon, tint and a plain-language description for a Windows power plan name. */
@@ -78,7 +78,7 @@
       const r = await api.post<PowerPlans>('/power/plan', { id });
       if (r?.plans) plans = r;
       haptic('success');
-      toast.success(`${prev.plans.find((p) => p.id === id)?.name ?? 'Power plan'} is on`, { icon: 'bolt' });
+      toast.success(`${prev.plans.find((p) => p.id === id)?.name ?? 'Power plan'} is on`, { icon: 'battery' });
     } catch (e) {
       plans = prev;
       haptic('error');

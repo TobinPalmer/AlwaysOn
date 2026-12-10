@@ -31,7 +31,7 @@ export interface ScheduleBlock {
 export interface PerfProfile {
   id: string;
   name: string;
-  icon: 'gamepad' | 'moon' | 'pickaxe' | 'film' | 'coffee' | 'bolt' | 'gauge';
+  icon: 'gamepad' | 'moon' | 'pickaxe' | 'film' | 'coffee' | 'trending-up' | 'bolt' | 'gauge';
   mode: PerfMode;
   /** fan-curve preset id from curve.ts PRESETS, `custom` (see `curves`) or null = the mode's own curve */
   curve: string | null;
@@ -54,7 +54,7 @@ export interface ProfilesState {
   override?: { until: number; profile_id: string | null; mode: PerfMode } | null;
 }
 
-export const PROFILE_ICONS: PerfProfile['icon'][] = ['gamepad', 'moon', 'pickaxe', 'film', 'coffee', 'bolt'];
+export const PROFILE_ICONS: PerfProfile['icon'][] = ['gamepad', 'moon', 'pickaxe', 'film', 'coffee', 'trending-up'];
 export const DAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 export const DAY_NAME = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 

@@ -41,7 +41,7 @@
   type KnobId = TuneKnob['id'];
   const BOOST: Record<CpuBoost, string> = { disabled: 'Disabled', efficient: 'Efficient', aggressive: 'Aggressive' };
   const ORDER: LimitId[] = ['spl', 'sppt', 'fppt'];
-  const PRESET_ICON: Record<LimitPresetId, IconName> = { quiet: 'moon', stock: 'gauge', max: 'bolt' };
+  const PRESET_ICON: Record<LimitPresetId, IconName> = { quiet: 'moon', stock: 'check-circle', max: 'arrow-up-circle' };
 
   let data = $state<PerfLimits | null>(null);
   let unsupported = $state(false);
@@ -187,7 +187,7 @@
       tdraft = {};
       haptic('success');
       toast.success(`Power limits applied${modeLabel ? ` to ${modeLabel}` : ''}`, {
-        icon: 'bolt',
+        icon: 'gauge',
         detail: data?.guard?.enabled && aggressiveApplied() ? 'Stability Guard goes back to Stock if Windows crashes' : undefined,
       });
     } catch (e) {
@@ -252,7 +252,7 @@
       <ContextMenu bind:this={boostMenu} title="CPU Boost" items={data.cpu_boost_modes.map((b) => ({ label: b === data!.cpu_boost_default ? `${BOOST[b]} (Default)` : BOOST[b], checked: b === data!.cpu_boost, run: () => void setBoost(b) }))}>
         <ListRow title="CPU Boost" icon="cpu" iconTint="accent" value={BOOST[data.cpu_boost]} chevron haptic="light" onclick={() => boostMenu?.show()} />
       </ContextMenu>
-      <ListRow title="Power Limits" subtitle={summary} icon="bolt" iconTint="warn" haptic={false} onclick={toggle}>
+      <ListRow title="Power Limits" subtitle={summary} icon="gauge" iconTint="warn" haptic={false} onclick={toggle}>
         {#snippet accessory()}
           {#if appliedAbove}<Badge tone="warn">Above Stock</Badge>{:else if tunedApplied}<Badge tone="accent">Tuned</Badge>{/if}
           <span class="disc" class:open aria-hidden="true"><Icon name="chevron-down" size={15} stroke={2.4} /></span>
@@ -326,7 +326,7 @@
             <div class="acts">
               <Button variant="gray" full onclick={revert} disabled={busy}>Revert</Button>
               {#if aggressive}
-                <HoldButton label="Hold to Apply" holdingLabel="Keep holding…" icon="bolt" tone="warn" full {busy} onconfirm={() => apply()} />
+                <HoldButton label="Hold to Apply" holdingLabel="Keep holding…" icon="gauge" tone="warn" full {busy} onconfirm={() => apply()} />
               {:else}
                 <Button variant="filled" full loading={busy} onclick={() => apply()}>Apply</Button>
               {/if}

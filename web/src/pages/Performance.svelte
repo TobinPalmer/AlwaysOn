@@ -341,7 +341,7 @@
   const GPU: { id: GpuMode; label: string; sub: string; icon: IconName; tint: 'good' | 'accent' | 'bad' }[] = [
     { id: 'eco', label: 'Eco', sub: 'Integrated GPU only · best battery', icon: 'leaf', tint: 'good' },
     { id: 'standard', label: 'Standard', sub: 'Optimus · discrete GPU on demand', icon: 'gpu', tint: 'accent' },
-    { id: 'ultimate', label: 'Ultimate', sub: 'Discrete GPU direct · restarts the PC', icon: 'bolt', tint: 'bad' },
+    { id: 'ultimate', label: 'Ultimate', sub: 'Discrete GPU direct · restarts the PC', icon: 'cpu', tint: 'bad' },
   ];
   let gpuTarget = $state<GpuMode | null>(null);
   let gpuOpen = $state(false);
@@ -611,13 +611,13 @@
             <ListRow title="Charge Limit" icon="battery-charging" iconTint="good" value={p.charge_limit != null ? `${p.charge_limit}%` : 'Off'} to="battery" />
           {/if}
           {#if plansCap}
-            <ListRow title="Power Plan" icon="bolt" iconTint="warn" value={activePlan?.name ?? (plansErr ? 'Unavailable' : '')} chevron haptic={false} onclick={openPlans}>
+            <ListRow title="Power Plan" icon="battery" iconTint="warn" value={activePlan?.name ?? (plansErr ? 'Unavailable' : '')} chevron haptic={false} onclick={openPlans}>
               {#snippet accessory()}
                 {#if !plans && !plansErr}<Skeleton w="88px" h={14} />{/if}
               {/snippet}
             </ListRow>
           {:else if p.os_power_mode}
-            <ListRow title="Windows Power Mode" icon="bolt" iconTint="warn" value={({ silent: 'Efficiency', balanced: 'Balanced', turbo: 'Performance' } as const)[p.os_power_mode]} />
+            <ListRow title="Windows Power Mode" icon="sliders" iconTint="warn" value={({ silent: 'Efficiency', balanced: 'Balanced', turbo: 'Performance' } as const)[p.os_power_mode]} />
           {/if}
           <ListRow title="Sleep & Wake" subtitle="Scheduled shut down, keep awake and wake timers" icon="power" iconTint="neutral" to="power" />
         </ListGroup>
