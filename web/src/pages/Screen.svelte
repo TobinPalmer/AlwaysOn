@@ -32,14 +32,23 @@
   import { nav } from '$lib/router/router.svelte';
   import type { PageProps } from '$lib/router/routes';
   import type { InputMsg, Monitor, ScreenServerMsg, ViewerState } from '$lib/types/desktop';
-  import { StreamClient, shareImage, stamp } from './media/stream.svelte';
+  import { StreamClient, shareImage } from './media/stream.svelte';
   import { usePageVisible } from './media/visible.svelte';
   import VisionSheet from './media/VisionSheet.svelte';
   import Viewer from './media/screen/Viewer.svelte';
   import KeyStrip from './media/screen/KeyStrip.svelte';
   import Immersive from './media/screen/Immersive.svelte';
+  import CaptureStrip from './media/screen/CaptureStrip.svelte';
+  import ClipHistory from './media/screen/ClipHistory.svelte';
+  import TrackpadSheet from './media/screen/TrackpadSheet.svelte';
+  import MonitorSheet from './media/screen/MonitorSheet.svelte';
+  import ThumbToast from './media/screen/ThumbToast.svelte';
+  import { captures, type Capture } from './media/screen/captures.svelte';
+  import { ClipRecorder, canRecord } from './media/screen/recorder.svelte';
   import { copyFromPc, pasteFromPhone } from './media/screen/clip';
   import { Dictation } from './control/input/dictation.svelte';
+  import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import { transport } from '$lib/core/transport';
   import type { SuggestResponse, VisionSuggestion, WinRect } from './media/screen/types';
 
   let { params }: PageProps = $props();
@@ -48,6 +57,7 @@
   const canStream = $derived(has('screen_stream') || has('screen'));
   const canControl = $derived(has('input'));
   const canAi = $derived(has('ai'));
+  const canClipHistory = $derived(caps.known ? caps.has('clipboard_history') : true);
 
   // ---------------------------------------------------------------- preferences
   type Quality = 'saver' | 'balanced' | 'sharp';
@@ -177,9 +187,11 @@
   // ---------------------------------------------------------------- remote control
   let control = $state(untrack(() => params.control) === '1');
   let kbOpen = $state(untrack(() => params.sheet) === 'keyboard');
+  let tpOpen = $state(untrack(() => params.sheet) === 'trackpad');
+  let monOpen = $state(untrack(() => params.sheet) === 'display');
   let full = $state(untrack(() => params.full) === '1');
   const input = new StreamClient<{ type?: string }>({ path: '/stream/input', kind: 'none' });
-  const wantInput = $derived(vis.value && canControl && (control || kbOpen));
+  const wantInput = $derived(vis.value && canControl && (control || kbOpen || tpOpen));
   $effect(() => {
     if (wantInput) untrack(() => !input.wanted && input.open({ monitor }));
     else input.close();
@@ -325,38 +337,133 @@
     full = true;
   }
 
-  // ---------------------------------------------------------------- screenshot
-  let shot = $state<{ url: string; blob: Blob; name: string } | null>(null);
-  let shotOpen = $state(false);
+  // ---------------------------------------------------------------- captures: screenshots + clips (kept on this phone)
+  let view = $state<Capture | null>(null);
+  let viewOpen = $state(false);
   let shooting = $state(false);
   let flash = $state(0);
+  /** id of the capture that just landed (pops into the strip) */
+  let fresh = $state<string | null>(null);
+  /** the thumbnail toast after a capture */
+  let thumb = $state<Capture | null>(null);
+  let thumbT: ReturnType<typeof setTimeout> | undefined;
+  const curMon = $derived(monitors.find((m) => m.index === monitor) ?? null);
+
+  function popThumb(c: Capture) {
+    clearTimeout(thumbT);
+    thumb = c;
+    fresh = c.id;
+    thumbT = setTimeout(() => (thumb = null), 5000);
+    setTimeout(() => fresh === c.id && (fresh = null), 1600);
+  }
+  async function grabShot(m: number, maxWidth = 3840): Promise<Blob | null> {
+    try {
+      const r = await api.get<Response>('/screen/shot', { query: { monitor: m, quality: 92, max_width: maxWidth }, raw: true, retries: 0 });
+      return await r.blob();
+    } catch {
+      return null;
+    }
+  }
   async function screenshot() {
     if (shooting) return;
     shooting = true;
-    haptic('medium');
+    haptic('light');
     flash++;
-    let b: Blob | null = null;
-    try {
-      const r = await api.get<Response>('/screen/shot', { query: { monitor, quality: 92, max_width: 3840 }, raw: true, retries: 0 });
-      b = await r.blob();
-    } catch {
-      b = stream.lastBlob;
-    }
+    const b = (await grabShot(monitor)) ?? stream.lastBlob;
     shooting = false;
     if (!b) {
+      haptic('error');
       toast.error("Couldn't take a screenshot");
       return;
     }
-    if (shot) URL.revokeObjectURL(shot.url);
-    shot = { url: URL.createObjectURL(b), blob: b, name: `Screenshot ${stamp()}.jpg` };
-    shotOpen = true;
+    haptic('success');
+    popThumb(await captures.add(b, { kind: 'shot', width: curMon?.width, height: curMon?.height }));
   }
-  async function shareShot() {
-    if (!shot) return;
-    const r = await shareImage(shot.blob, shot.name);
-    if (r === 'downloaded') toast.success('Screenshot saved', { icon: 'download' });
-    if (r !== 'cancelled') shotOpen = false;
+  function openCapture(c: Capture) {
+    haptic('light');
+    clearTimeout(thumbT);
+    thumb = null;
+    view = c;
+    viewOpen = true;
   }
+  async function shareCapture(c: Capture) {
+    const r = await shareImage(c.blob, c.name);
+    if (r === 'downloaded') toast.success(c.kind === 'clip' ? 'Clip saved' : 'Screenshot saved', { icon: 'download' });
+    return r;
+  }
+  function deleteCapture(c: Capture) {
+    const gone = captures.remove(c.id);
+    if (!gone) return;
+    haptic('medium');
+    if (view?.id === c.id) viewOpen = false;
+    if (thumb?.id === c.id) thumb = null;
+    toast.undo(c.kind === 'clip' ? 'Clip deleted' : 'Screenshot deleted', () => captures.restore(gone));
+  }
+  const captureMenu = (c: Capture): MenuItem[] => [
+    { label: 'Save or share', icon: 'share', run: () => void shareCapture(c) },
+    ...(canAi && c.kind === 'shot' ? [{ label: 'Ask AI about it', icon: 'sparkle' as IconName, run: () => ask('Summarize this', c.blob) }] : []),
+    { label: 'Delete', icon: 'trash', destructive: true, run: () => deleteCapture(c) },
+  ];
+  const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  function capSub(c: Capture) {
+    const d = new Date(c.ts);
+    const today = d.toDateString() === new Date().toDateString();
+    const when = today ? `Today, ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const extra = c.kind === 'clip' ? mmss(c.duration ?? 0) : c.width && c.height ? `${c.width}×${c.height}` : null;
+    return extra ? `${when} · ${extra}` : when;
+  }
+
+  // clip recording (client-side: stream frames → canvas → MediaRecorder)
+  const rec = new ClipRecorder();
+  const recOk = canRecord();
+  rec.onlimit = () => void stopRec();
+  function toggleRec() {
+    if (rec.recording) return void stopRec();
+    if (!stream.frame) {
+      toast.show('Wait for the picture to start, then record', { icon: 'record' });
+      return;
+    }
+    if (!rec.start(info?.width ?? 1280, info?.height ?? 720, stream.frame)) {
+      haptic('error');
+      toast.error("This browser can't record clips");
+      return;
+    }
+    haptic('medium');
+  }
+  async function stopRec() {
+    if (!rec.recording) return;
+    haptic('light');
+    const r = await rec.stop();
+    if (!r) {
+      toast.error('The clip came out empty — try a longer one');
+      return;
+    }
+    haptic('success');
+    popThumb(await captures.add(r.blob, { kind: 'clip', width: r.width, height: r.height, duration: r.duration, poster: r.poster ?? undefined }));
+  }
+  $effect(() => {
+    const f = stream.frame;
+    if (rec.recording) untrack(() => rec.frame(f));
+  });
+  $effect(() => {
+    if (!want) untrack(() => void stopRec());
+  });
+
+  // load the strip; the demo starts with a couple of earlier screenshots so it isn't empty
+  $effect(() => {
+    void captures.load().then(async () => {
+      if (transport().kind !== 'mock' || captures.list.length || sessionStorage.getItem('ao.screen.seeded')) return;
+      sessionStorage.setItem('ao.screen.seeded', '1');
+      for (const [m, ago] of [
+        [0, 3 * 3600_000],
+        [1, 26 * 60_000],
+      ]) {
+        const b = await grabShot(m, 1600);
+        const mon = monitors[m];
+        if (b) await captures.add(b, { kind: 'shot', ts: Date.now() - ago, width: mon?.width, height: mon?.height });
+      }
+    });
+  });
 
   // ---------------------------------------------------------------- AI: prompt + contextual chips
   const FALLBACK: VisionSuggestion[] = [
@@ -387,6 +494,27 @@
   });
   const chips = $derived<VisionSuggestion[]>(sugg?.suggestions?.length ? sugg.suggestions : FALLBACK);
   const dialog = $derived(sugg?.context?.dialog ?? null);
+  /** with a dialog up, its "Fix this" lives on the alert row instead of the chip row */
+  const fixPrompt = $derived(dialog ? (chips.find((c) => c.tone === 'warn')?.prompt ?? `${dialog.app} says “${dialog.title}”. Fix this.`) : null);
+  const rowChips = $derived(dialog ? chips.filter((c) => c.tone !== 'warn') : chips);
+
+  // chip row edge fades (only on the side that has more)
+  let chipRow = $state<HTMLDivElement>();
+  let chipL = $state(false);
+  let chipR = $state(false);
+  function chipEdges() {
+    if (!chipRow) return;
+    chipL = chipRow.scrollLeft > 4;
+    chipR = chipRow.scrollLeft + chipRow.clientWidth < chipRow.scrollWidth - 4;
+  }
+  $effect(() => {
+    void rowChips.length;
+    if (!chipRow) return;
+    requestAnimationFrame(chipEdges);
+    const ro = new ResizeObserver(chipEdges);
+    ro.observe(chipRow);
+    return () => ro.disconnect();
+  });
   const iconOf = (n?: string): IconName => (n && n in icons ? (n as IconName) : 'sparkle');
 
   let aiOpen = $state(false);
@@ -398,7 +526,7 @@
     haptic('select');
     aiPrompt = q.trim();
     aiBlob = blob;
-    shotOpen = false;
+    viewOpen = false;
     aiField = '';
     aiOpen = true;
   }
@@ -417,7 +545,8 @@
     stream.dispose();
     input.dispose();
     dict.stop();
-    if (shot) URL.revokeObjectURL(shot.url);
+    rec.dispose();
+    clearTimeout(thumbT);
   });
 
   // ---------------------------------------------------------------- derived view state
@@ -437,7 +566,19 @@
   const watchers = $derived(viewers.value?.viewers ?? []);
   const otherWatchers = $derived(others(watchers, stream.status === 'live'));
   const otherControllers = $derived(others(viewers.value?.controllers ?? [], control && input.status === 'live'));
-  const stats = $derived(live ? [rate(stream.bps), info ? `${info.width}×${info.height}` : null, `${stream.fps} fps`].filter(Boolean).join(' · ') : null);
+  // stats stay hidden until the first real sample (no "0 fps" while the first second is measured)
+  const fpsTxt = $derived(live && stream.fps > 0 ? `${stream.fps} fps` : null);
+  const bpsTxt = $derived(live && stream.bps > 0 ? rate(stream.bps) : null);
+
+  // toolbar under the stream: display picker + window zoom
+  const activeWin = $derived(winRects.find((w) => w.focused) ?? winRects[0] ?? null);
+  const zoomed = $derived(zoom > 1.01);
+  const canFit = $derived(!!activeWin && activeWin.rect.w <= 0.9 && !!stream.frame);
+  function zoomToggle() {
+    haptic('select');
+    if (zoomed) viewer?.reset();
+    else viewer?.fitActive();
+  }
 </script>
 
 <Page title="Screen" large={false} bleed>
@@ -463,19 +604,22 @@
   {:else}
     <div class="vwrap" style="--ar:{aspect}">
       <div class="box" class:controlling={control} class:paused={userPaused}>
-        <Viewer bind:this={viewer} bind:zoom src={stream.frame} {control} windows={winRects} send={sendInput} onfullscreen={enterFull}>
+        <Viewer bind:this={viewer} bind:zoom src={stream.frame} {control} windows={winRects} send={sendInput} onfullscreen={enterFull} pill={false}>
           {#key flash}{#if flash}<span class="flash" aria-hidden="true"></span>{/if}{/key}
 
           <div class="chrome top">
             {#if userPaused}
               <span class="pill paused"><Icon name="pause" size={11} stroke={2.6} />Paused</span>
             {:else if live && !hiddenMsg}
-              <span class="pill live"><span class="dot"></span>LIVE<span class="sep"></span><span class="num">{stream.fps} fps</span></span>
+              <span class="pill live"><span class="dot"></span>LIVE{#if fpsTxt}<span class="sep"></span><span class="num">{fpsTxt}</span>{/if}</span>
             {:else if stream.status === 'connecting'}
               <span class="pill"><Spinner size={12} />Connecting</span>
             {/if}
             {#if control && input.status === 'live'}
               <span class="pill ctl"><Icon name="cursor" size={12} stroke={2.4} />Control</span>
+            {/if}
+            {#if rec.recording}
+              <span class="pill recp"><span class="rdot"></span><span class="num">{mmss(rec.elapsed)}</span></span>
             {/if}
             <span class="grow"></span>
             {#if otherWatchers.length}
@@ -521,8 +665,25 @@
     </div>
 
     <div class="col">
-      {#if monitors.length > 1}
-        <Segmented label="Display" size="sm" options={monitors.map((m) => ({ value: String(m.index), label: monLabel(m) }))} value={String(monitor)} onchange={(v) => pickMonitor(Number(v))} />
+      {#if monitors.length > 1 || rectsOk || fpsTxt}
+        <div class="vbar">
+          {#if monitors.length > 1}
+            <Pressable class="vb-btn vb-mon" label={`Display: ${curMon ? monLabel(curMon) : 'choose'}. Change display`} onclick={() => (monOpen = true)}>
+              <Icon name="desktop" size={15} stroke={2.1} /><span class="vb-l">{curMon ? monLabel(curMon) : 'Display'}</span><Icon name="chevron-down" size={12} stroke={2.6} />
+            </Pressable>
+          {/if}
+          <span class="vb-stats num">{#if fpsTxt}{fpsTxt}{#if bpsTxt}{' · '}{bpsTxt}{/if}{/if}</span>
+          {#if zoomed || canFit}
+            <Pressable
+              class="vb-btn vb-zoom {zoomed ? 'on' : ''}"
+              label={zoomed ? `Zoomed ${zoom.toFixed(1)} times — show the whole screen` : `Zoom to ${activeWin?.app ?? 'the active window'}`}
+              haptic={false}
+              onclick={zoomToggle}
+            >
+              {#if zoomed}<Icon name="minimize" size={14} stroke={2.3} /><span class="num">{zoom.toFixed(1)}×</span><span class="vb-sub">Fit</span>{:else}<Icon name="maximize" size={14} stroke={2.3} /><span>Window</span>{/if}
+            </Pressable>
+          {/if}
+        </div>
       {/if}
 
       <div class="tiles">
@@ -535,10 +696,10 @@
           <span class="tile-ic">{#if shooting}<Spinner size={20} />{:else}<Icon name="image" size={21} />{/if}</span><span class="tile-l">Screenshot</span>
         </Pressable>
         {#if canControl}
-          <Pressable class="tile" label="Keyboard, dictation and clipboard" onclick={() => (kbOpen = true)}>
+          <Pressable class="tile {kbOpen ? 'act' : ''}" label="Keyboard, dictation and clipboard" pressed={kbOpen} onclick={() => (kbOpen = true)}>
             <span class="tile-ic"><Icon name="keyboard" size={21} /></span><span class="tile-l">Keyboard</span>
           </Pressable>
-          <Pressable class="tile" label="Trackpad" onclick={() => nav.push('input')}>
+          <Pressable class="tile {tpOpen ? 'act' : ''}" label="Trackpad" pressed={tpOpen} onclick={() => (tpOpen = true)}>
             <span class="tile-ic"><Icon name="mouse" size={21} /></span><span class="tile-l">Trackpad</span>
           </Pressable>
         {/if}
@@ -546,7 +707,7 @@
 
       {#if control}
         <div class="ctl-panel">
-          <KeyStrip onkey={key} />
+          <KeyStrip onkey={key} bleed="var(--margin)" />
           <p class="hint">Tap to click · hold to right-click · hold and move to drag · two fingers to scroll</p>
         </div>
       {/if}
@@ -554,9 +715,12 @@
       {#if canAi}
         <section class="ai" aria-label="Ask AI about your screen">
           {#if dialog}
-            <div class="alert" role="status">
-              <span class="alert-ic"><Icon name="warning" size={16} stroke={2.2} /></span>
-              <span class="alert-t"><strong>{dialog.app}</strong><span>{dialog.title}</span></span>
+            <div class="arow" role="status">
+              <span class="arow-ic"><Icon name="warning" size={17} stroke={2.2} /></span>
+              <span class="arow-t"><span class="arow-title">{dialog.title}</span><span class="arow-sub">{dialog.app}</span></span>
+              <Pressable class="fix" label="Fix this with AI" haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>
+                <Icon name="wand" size={14} stroke={2.2} /><span>Fix this</span>
+              </Pressable>
             </div>
           {/if}
           <form
@@ -570,8 +734,8 @@
             <input bind:value={aiField} placeholder="Ask about your screen…" enterkeyhint="send" autocomplete="off" aria-label="Ask AI about your screen" />
             <button type="submit" class="send" disabled={!aiField.trim()} aria-label="Ask"><Icon name="arrow-up" size={17} stroke={2.5} /></button>
           </form>
-          <div class="chips" role="list" aria-label="Suggestions">
-            {#each chips as c (c.label)}
+          <div class="chips" role="list" aria-label="Suggestions" bind:this={chipRow} onscroll={chipEdges} style:--fl={chipL ? '28px' : '0px'} style:--fr={chipR ? '32px' : '0px'}>
+            {#each rowChips as c (c.label)}
               <Pressable class="chip {c.tone ?? ''}" label={c.label} haptic={false} onclick={() => ask(c.prompt)}>
                 <Icon name={iconOf(c.icon)} size={14} stroke={2.2} /><span>{c.label}</span>
               </Pressable>
@@ -580,9 +744,28 @@
         </section>
       {/if}
 
-      {#if stats || otherWatchers.length || otherControllers.length}
+      {#if canStream}
+        <CaptureStrip
+          list={captures.list}
+          loaded={captures.loaded}
+          recording={rec.recording}
+          elapsed={rec.elapsed}
+          canRecord={recOk}
+          {live}
+          {fresh}
+          onopen={openCapture}
+          onshot={screenshot}
+          onrecord={toggleRec}
+          menu={captureMenu}
+        />
+      {/if}
+
+      {#if canClipHistory}
+        <ClipHistory onkey={key} phone={phoneName} />
+      {/if}
+
+      {#if otherWatchers.length || otherControllers.length}
         <div class="foot">
-          {#if stats}<span class="num">{stats}</span>{/if}
           {#if otherWatchers.length}<span class="also"><Icon name="eye" size={12} stroke={2.2} />Also watching: {otherWatchers.join(', ')}</span>{/if}
           {#if otherControllers.length}<span class="also"><Icon name="cursor" size={12} stroke={2.2} />{otherControllers.join(', ')} can control too</span>{/if}
         </div>
@@ -647,7 +830,7 @@
       </ListRow>
     </ListGroup>
     <ListGroup header="Right now" footer="The stream only runs while this page is open and stops when AlwaysOn goes to the background.">
-      <ListRow title="Data" value={live ? rate(stream.bps) : '—'} icon="activity" iconTint="accent" />
+      <ListRow title="Data" value={bpsTxt ?? '—'} icon="activity" iconTint="accent" />
       <ListRow title="Resolution" value={info ? `${info.width}×${info.height}` : '—'} icon="screen" iconTint="neutral" />
       <ListRow title="Watching" value={watchers.length ? watchers.join(', ') : 'Nobody'} icon="eye" iconTint="good" />
       {#if (viewers.value?.controllers ?? []).length}
@@ -676,9 +859,9 @@
     <Button variant="filled" full icon="send" loading={sending} disabled={!text} onclick={sendText}>Send to PC</Button>
 
     <div class="kb-acts">
-      <Pressable class="kb-act" label={text.trim() ? 'Paste this text on the PC' : `Paste from ${phoneName}`} onclick={paste} disabled={clipBusy !== null}>
+      <Pressable class="kb-act" label={text.trim() ? 'Paste this text on the PC' : `Paste ${phoneName}'s clipboard on the PC`} onclick={paste} disabled={clipBusy !== null}>
         <span class="kb-act-ic">{#if clipBusy === 'paste'}<Spinner size={18} />{:else}<Icon name="clipboard" size={20} />{/if}</span>
-        <span class="kb-act-l">{text.trim() ? 'Paste text' : `Paste from ${phoneName}`}</span>
+        <span class="kb-act-l">Paste</span>
       </Pressable>
       <Pressable class="kb-act" label="Copy the PC's selection to this phone" onclick={copyPc} disabled={clipBusy !== null}>
         <span class="kb-act-ic">{#if clipBusy === 'copy'}<Spinner size={18} />{:else}<Icon name="copy" size={20} />{/if}</span>
@@ -692,21 +875,39 @@
       {/if}
     </div>
 
-    <KeyStrip onkey={key} />
+    <KeyStrip onkey={key} bleed="var(--sp-4)" />
   </div>
 </Sheet>
 
-<Sheet bind:open={shotOpen} title="Screenshot" subtitle={shot?.name.replace('.jpg', '')}>
-  {#if shot}
+{#if canControl}
+  <TrackpadSheet bind:open={tpOpen} send={sendInput} />
+{/if}
+
+{#if monitors.length > 1}
+  <MonitorSheet bind:open={monOpen} {monitors} current={monitor} frame={stream.frame} label={monLabel} onpick={pickMonitor} />
+{/if}
+
+<Sheet bind:open={viewOpen} title={view?.kind === 'clip' ? 'Screen clip' : 'Screenshot'} subtitle={view ? capSub(view) : undefined}>
+  {#snippet trailing()}
+    {#if view}<Button round variant="gray" icon="trash" label="Delete" haptic={false} onclick={() => view && deleteCapture(view)} />{/if}
+  {/snippet}
+  {#if view}
     <div class="shot">
-      <img src={shot.url} alt="Screenshot of your PC" />
+      {#if view.kind === 'clip'}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video src={view.url} poster={view.poster} controls playsinline autoplay muted loop></video>
+      {:else}
+        <img src={view.url} alt="Screenshot of your PC" />
+      {/if}
       <div class="shot-actions">
-        <Button variant="filled" full icon="share" onclick={shareShot}>Save or share</Button>
-        {#if canAi}<Button variant="tinted" full icon="sparkle" onclick={() => ask('Summarize this', shot?.blob ?? null)}>Ask AI about it</Button>{/if}
+        <Button variant="filled" full icon="share" onclick={() => view && shareCapture(view)}>Save or share</Button>
+        {#if canAi && view.kind === 'shot'}<Button variant="tinted" full icon="sparkle" onclick={() => ask('Summarize this', view?.blob ?? null)}>Ask AI about it</Button>{/if}
       </div>
     </div>
   {/if}
 </Sheet>
+
+<ThumbToast cap={thumb} onopen={openCapture} onshare={(c) => void shareCapture(c)} ondismiss={() => (thumb = null)} />
 
 {#if canAi}
   <VisionSheet
@@ -812,6 +1013,16 @@
   .pill.ctl {
     background: var(--accent);
     color: var(--on-accent);
+  }
+  .pill.recp {
+    background: var(--bad);
+  }
+  .pill.recp .rdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #fff;
+    animation: ao-pulse 1.2s ease-in-out infinite;
   }
   .expand {
     position: absolute;
@@ -924,6 +1135,71 @@
     background: var(--accent);
     color: var(--on-accent);
   }
+  /* the tile whose sheet is open */
+  .tiles :global(.tile.act) {
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .vbar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 36px;
+    margin-top: calc(-1 * var(--sp-1));
+  }
+  .vbar :global(.vb-btn) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    position: relative;
+  }
+  /* 44px hit area around the 36px pill */
+  .vbar :global(.vb-btn)::after {
+    content: '';
+    position: absolute;
+    inset: -4px 0;
+  }
+  .vbar :global(.vb-mon) {
+    min-width: 0;
+    max-width: 55%;
+  }
+  .vb-l {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .vbar :global(.vb-zoom) {
+    color: var(--accent);
+    background: var(--accent-soft);
+    animation: ao-fade-in 200ms var(--ease-out) both;
+  }
+  .vbar :global(.vb-zoom.on) {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .vb-sub {
+    opacity: 0.85;
+  }
+  .vb-stats {
+    flex: 1;
+    min-width: 0;
+    padding: 0 var(--sp-1);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .tile-ic {
     display: grid;
     place-items: center;
@@ -956,36 +1232,64 @@
     background: var(--surface);
     box-shadow: var(--shadow-card);
   }
-  .alert {
+  /* the on-screen dialog: an inset row of the AI section (not a card in a card) */
+  .arow {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 12px;
-    background: var(--warn-bg);
+    gap: 12px;
+    min-height: 52px;
+    margin: -2px 0 0;
+    padding: 0 0 10px;
+    border-bottom: 0.5px solid var(--hairline);
     animation: ao-fade-in 240ms var(--ease-out) both;
   }
-  .alert-ic {
+  .arow-ic {
+    flex: none;
     display: grid;
     place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
     color: var(--warn);
   }
-  .alert-t {
+  .arow-t {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-width: 0;
-    font-size: var(--fs-footnote);
     line-height: 1.25;
   }
-  .alert-t strong {
+  .arow-title {
+    font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
-  .alert-t span {
+  .arow-sub {
+    font-size: var(--fs-footnote);
     color: var(--label-2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .arow :global(.fix) {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+    color: var(--warn);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
   }
   .askf {
     display: flex;
@@ -1033,8 +1337,12 @@
       transform var(--dur-spring-press) var(--spring-press);
   }
   .send:disabled {
-    opacity: 0.3;
+    background: var(--fill-3);
+    color: var(--label-3);
     cursor: default;
+  }
+  .send:disabled:active {
+    transform: none;
   }
   .send:active {
     transform: scale(0.9);
@@ -1044,10 +1352,13 @@
     gap: 6px;
     overflow-x: auto;
     scrollbar-width: none;
-    margin: 0 -12px;
+    margin: -4px -12px;
     padding: 0 12px;
-    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
-    mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
+    scroll-padding-inline: 12px;
+    --fl: 0px;
+    --fr: 0px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl), #000 calc(100% - var(--fr)), transparent 100%);
   }
   .chips::-webkit-scrollbar {
     display: none;
@@ -1057,8 +1368,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    min-height: 36px;
-    padding: 0 12px;
+    min-height: 44px;
+    padding: 0 14px;
     border-radius: var(--r-pill);
     background: var(--accent-soft);
     color: var(--accent);
@@ -1067,8 +1378,8 @@
     white-space: nowrap;
   }
   .chips :global(.chip.warn) {
-    background: var(--warn);
-    color: #1a1200;
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+    color: var(--warn);
   }
 
   .foot {
@@ -1199,6 +1510,13 @@
     gap: var(--sp-4);
     padding: 0 var(--sp-4) var(--sp-4);
   }
+  .shot video {
+    width: 100%;
+    max-height: 60dvh;
+    border-radius: var(--r-inner);
+    background: #000;
+    display: block;
+  }
   .shot img {
     width: 100%;
     border-radius: var(--r-inner);
@@ -1214,10 +1532,11 @@
   @media (prefers-reduced-motion: reduce) {
     .flash,
     .veil,
-    .alert,
+    .arow,
     .ctl-panel,
     .rec,
-    .pill.live .dot {
+    .pill.live .dot,
+    .pill.recp .rdot {
       transition: none;
       animation: none;
     }

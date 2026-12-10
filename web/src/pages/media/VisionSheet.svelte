@@ -37,6 +37,8 @@
     tw: Typewriter;
     error?: string;
     actions: (ProposedAction & { state?: 'running' | 'done' | 'failed' })[];
+    /** "Not now": the proposals were set aside without running anything */
+    dismissed?: boolean;
   }
 
   let turns = $state<Turn[]>([]);
@@ -129,8 +131,7 @@
     try {
       await runProposed(a);
       a.state = 'done';
-      haptic('success');
-      toast.success(a.title);
+      haptic('success'); // the turn now shows a "Done" row with Check again
       onran?.(a);
     } catch (e) {
       a.state = 'failed';
@@ -139,6 +140,22 @@
   }
 
   const busy = $derived(turns.length > 0 && !turns[turns.length - 1].tw.done && !turns[turns.length - 1].error);
+
+  /** after a fix ran: grab a fresh frame and ask whether it worked */
+  async function recheck() {
+    haptic('select');
+    const blob = await capture();
+    if (blob) {
+      if (thumb) URL.revokeObjectURL(thumb);
+      thumb = URL.createObjectURL(blob);
+      b64 = await blobToBase64(blob);
+    }
+    void run('Did that work? Look at my screen again.');
+  }
+  function dismiss(t: Turn) {
+    haptic('light');
+    t.dismissed = true;
+  }
 
   // ---------------------------------------------------------------- action previews
   type Act = Turn['actions'][number];
@@ -222,7 +239,20 @@
         <div class="answer" class:typing={!t.tw.done}>{@html md(t.tw.shown)}</div>
       {/if}
       {#if t.actions.length && t.tw.done}
+        {@const ran = t.actions.find((a) => a.state === 'done')}
+        {#if ran}
+          <div class="result" role="status">
+            <span class="result-ic"><Icon name="check-circle" size={18} stroke={2.2} /></span>
+            <span class="prop-t"><strong>Done</strong><span>{ran.title}</span></span>
+            {#if i === turns.length - 1 && thumb}
+              <Pressable class="chip run" disabled={busy} onclick={recheck} label="Check the screen again">Check again</Pressable>
+            {/if}
+          </div>
+        {:else if t.dismissed}
+          <p class="skipped"><Icon name="close" size={13} stroke={2.4} /> Skipped — nothing was changed</p>
+        {:else}
         <div class="acts" aria-label="Suggested actions">
+          <h4 class="acts-h t-eyebrow">{t.actions.length > 1 ? 'Pick one' : 'Proposed step'}</h4>
           {#each t.actions as a (a.id)}
             {@const p = thumb ? target(a) : null}
             {@const d = detail(a)}
@@ -251,7 +281,11 @@
               {/if}
             </div>
           {/each}
+          {#if !t.actions.some((a) => a.state === 'running')}
+            <Pressable class="chip notnow" onclick={() => dismiss(t)} label="Not now — don't change anything">Not now</Pressable>
+          {/if}
         </div>
+        {/if}
       {/if}
     {/each}
     {#if suggestions.length && !busy && turns.length}
@@ -596,7 +630,51 @@
       transform var(--dur-spring-press) var(--spring-press);
   }
   .send:disabled {
-    opacity: 0.3;
+    background: var(--fill-3);
+    color: var(--label-3);
+  }
+  .send:disabled:active {
+    transform: none;
+  }
+  .acts-h {
+    margin: 0 2px;
+  }
+  .convo :global(.chip.notnow) {
+    align-self: center;
+    min-height: 44px;
+    background: none;
+    color: var(--label-2);
+    font-weight: var(--w-medium, 500);
+  }
+  .result {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 56px;
+    margin-top: 14px;
+    padding: 6px 6px 6px 12px;
+    border-radius: var(--r-control);
+    background: color-mix(in srgb, var(--good) 12%, transparent);
+    animation: ao-fade-in 240ms var(--ease-out) both;
+  }
+  .result-ic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    color: var(--good);
+  }
+  .skipped {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 12px 2px 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .result {
+      animation: none;
+    }
   }
   .send:active {
     transform: scale(0.9);

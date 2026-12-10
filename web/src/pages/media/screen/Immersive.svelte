@@ -73,12 +73,35 @@
   const pw = $derived(Math.min(sw, sh * aspect));
   const ph = $derived(pw / aspect);
 
-  function poke() {
+  function poke(ms = 3000) {
     bar = true;
+    hint = false;
     clearTimeout(hideT);
-    hideT = setTimeout(() => {
-      if (!keys) bar = false;
-    }, 3200);
+    hideT = setTimeout(hideBar, ms);
+  }
+  // first time in full screen: controls stay a little longer, then a one-time "Tap to show controls"
+  const HINT_KEY = 'ao.screen.immHint';
+  let hint = $state(false);
+  let hintT: ReturnType<typeof setTimeout> | undefined;
+  function hintSeen() {
+    try {
+      return localStorage.getItem(HINT_KEY) === '1';
+    } catch {
+      return true;
+    }
+  }
+  function hideBar() {
+    if (keys) return;
+    bar = false;
+    if (hintSeen()) return;
+    try {
+      localStorage.setItem(HINT_KEY, '1');
+    } catch {
+      /* private mode */
+    }
+    hint = true;
+    clearTimeout(hintT);
+    hintT = setTimeout(() => (hint = false), 3500);
   }
 
   // enter / leave: real fullscreen + orientation lock where the browser allows it
@@ -90,7 +113,7 @@
       vh = window.innerHeight;
     };
     resize();
-    poke();
+    poke(hintSeen() ? 3000 : 6000);
     window.addEventListener('resize', resize);
     const key = (e: KeyboardEvent) => e.key === 'Escape' && close();
     window.addEventListener('keydown', key);
@@ -117,6 +140,8 @@
     return () => {
       clearTimeout(t);
       clearTimeout(hideT);
+      clearTimeout(hintT);
+      hint = false;
       window.removeEventListener('resize', resize);
       window.removeEventListener('keydown', key);
       document.removeEventListener('fullscreenchange', fs);
@@ -232,7 +257,7 @@
 
       <div class="top" class:hide={!bar}>
         {#if live && !paused}
-          <span class="pill"><span class="dot"></span>LIVE<span class="sep"></span><span class="num">{fps} fps</span></span>
+          <span class="pill"><span class="dot"></span>LIVE{#if fps > 0}<span class="sep"></span><span class="num">{fps} fps</span>{/if}</span>
         {:else if paused}
           <span class="pill paused"><Icon name="pause" size={11} stroke={2.6} />Paused</span>
         {:else if connecting}
@@ -247,7 +272,7 @@
         </div>
       {/if}
 
-      <div class="bar" class:hide={!bar} role="toolbar" tabindex="-1" aria-label="Viewer controls" onpointerdown={poke}>
+      <div class="bar" class:hide={!bar} role="toolbar" tabindex="-1" aria-label="Viewer controls" onpointerdown={() => poke()}>
         {#each tools as t (t.id)}
           <button class="tool" class:on={t.on} aria-pressed={t.on ?? undefined} aria-label={t.label} onclick={() => (t.run(), poke())}>
             <Icon name={t.icon} size={19} stroke={2.1} />
@@ -262,7 +287,10 @@
       </div>
 
       {#if !bar}
-        <button class="handle" aria-label="Show controls" onclick={poke}><span></span></button>
+        <button class="handle" aria-label="Show controls" onclick={() => poke()}><span></span></button>
+      {/if}
+      {#if hint && !bar}
+        <div class="hint" role="status"><Icon name="hand" size={16} stroke={2.1} />Tap to show controls</div>
       {/if}
     </div>
   </div>
@@ -464,6 +492,40 @@
     background: rgb(255 255 255 / 0.4);
   }
 
+  .hint {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 16px;
+    border-radius: var(--r-pill);
+    background: rgb(20 20 22 / 0.72);
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
+    color: #fff;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: imm-hint 3500ms var(--ease-out) both;
+  }
+  @keyframes imm-hint {
+    0% {
+      opacity: 0;
+    }
+    10%,
+    80% {
+      opacity: 1;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+
   .veil {
     position: absolute;
     inset: 0;
@@ -508,6 +570,7 @@
     .top,
     .keys,
     .tool,
+    .hint,
     .pill .dot {
       animation: none;
       transition: none;

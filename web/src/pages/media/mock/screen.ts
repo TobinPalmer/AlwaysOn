@@ -149,11 +149,14 @@ Want me to click **Update**? Or I can just close the dialog for now.`;
 
 const DOCKER_UPDATING = `Docker Desktop is **installing the update** right now — the progress bar in the dialog is moving. It'll restart the engine on its own; nothing for you to do.`;
 
+const DOCKER_GONE = `**The Docker dialog is gone.** Your main monitor shows VS Code and Chrome again with nothing asking for attention. If the engine is still stopped, Docker will show the prompt again the next time it starts.`;
+
 /** Dialog-aware answers for the main monitor; null → ext/media's regular screen answers. */
 export function screenVision(prompt: string, idx: number): { text: string; actions: unknown[] } | null {
   if (idx !== 0) return null;
   const p = prompt.toLowerCase();
-  if (desk.dialog.state === 'updating' && /fix|error|docker|dialog|wrong|problem|update/.test(p)) return { text: DOCKER_UPDATING, actions: [] };
+  if (desk.dialog.state === 'updating' && /fix|error|docker|dialog|wrong|problem|update|work|again/.test(p)) return { text: DOCKER_UPDATING, actions: [] };
+  if (desk.dialog.state === 'hidden' && /did (that|it) work|again/.test(p)) return { text: DOCKER_GONE, actions: [] };
   if (!dialogOpen()) return null;
   if (/fix|error|wrong|problem|warning|dialog|docker|crash|mean|what('|’)?s on|what is on|anything/.test(p)) {
     return {

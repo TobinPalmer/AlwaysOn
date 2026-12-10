@@ -14,8 +14,11 @@
     onkey: (key: string, modifiers: string[]) => void;
     /** glass styling for the full-screen viewer */
     dark?: boolean;
+    /** run the row to the container's edges (pass the container's side padding, e.g. 'var(--sp-4)'),
+     *  so keys scroll off the edge instead of stopping short of it */
+    bleed?: string;
   }
-  let { onkey, dark = false }: Props = $props();
+  let { onkey, dark = false, bleed }: Props = $props();
 
   interface K {
     label: string;
@@ -150,7 +153,7 @@
   }
 </script>
 
-<div class="strip" class:dark role="toolbar" aria-label="PC keys">
+<div class="strip" class:dark class:bleed={!!bleed} style:--bleed={bleed} role="toolbar" aria-label="PC keys">
   <button
     class="key fn"
     class:on={fn}
@@ -212,6 +215,14 @@
   }
   .row.fr {
     --fr: 28px;
+  }
+  .strip.bleed {
+    margin-inline: calc(-1 * var(--bleed));
+    padding-left: var(--bleed);
+  }
+  .strip.bleed .row {
+    padding-right: var(--bleed);
+    scroll-padding-inline: 0 var(--bleed);
   }
   .row::-webkit-scrollbar {
     display: none;
