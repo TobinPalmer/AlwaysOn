@@ -67,14 +67,7 @@ export interface Extra {
 export const SCHEDULABLE: PowerOp[] = ['shutdown', 'restart', 'sleep', 'hibernate'];
 export const isOp = (v: unknown): v is PowerOp => typeof v === 'string' && v in OPS;
 
-export const DELAYS = [
-  { min: 15, label: '15 min' },
-  { min: 30, label: '30 min' },
-  { min: 60, label: '1 hour' },
-  { min: 120, label: '2 hours' },
-  { min: 180, label: '3 hours' },
-  { min: 480, label: '8 hours' },
-];
+export const DELAYS = [15, 30, 60, 120, 180, 480].map((min) => ({ min, label: fmtDur(min * 60) }));
 
 // ------------------------------------------------------------------ wake / uptime (backend gap)
 
@@ -92,7 +85,7 @@ export const WAKE_LABEL: Record<WakeSource, string> = {
   unknown: 'Unknown',
 };
 
-/** `power.wake` — not in the agent yet (backend gap; see the Power page report). */
+/** `power.wake` (also GET /power/wake; cap `power_wake`). */
 export interface WakeInfo {
   /** `powercfg /lastwake` + event log 1 (Power-Troubleshooter) */
   last_wake: { ts: number; source: WakeSource; detail?: string | null } | null;
@@ -108,8 +101,8 @@ export interface WakeInfo {
 }
 
 /**
- * gap: POST /power/wol/test — checks the magic-packet setup and sends a real packet to this PC's MAC
- * (from the relay if there is one) while the agent listens on UDP 9/7 for it to arrive.
+ * POST /power/wol/test — checks the magic-packet setup and sends a real packet to this PC's MAC
+ * while the agent listens on UDP 9 for it to arrive.
  */
 export interface WolTest {
   ok: boolean;
@@ -119,22 +112,22 @@ export interface WolTest {
 }
 
 export type PowerScheduledX = PowerScheduled & {
-  /** gap: postpone (15 min at a time) until the user has been idle this long */
+  /** postponed (15 min at a time) until the user has been idle this long */
   require_idle_s?: number | null;
-  /** gap: wake timer armed alongside a scheduled sleep/hibernate */
+  /** wake timer armed alongside a scheduled sleep/hibernate */
   wake_at_ms?: number | null;
 };
 export type PowerX = Omit<PowerState, 'scheduled' | 'keep_awake'> & {
   scheduled: PowerScheduledX | null;
   keep_awake: KeepAwakeX;
-  wake?: WakeInfo;
-  /** gap: see RebootInfo */
-  reboot?: RebootInfo;
-  /** gap: see MemTrend */
-  mem_trend?: MemTrend;
+  wake?: WakeInfo | null;
+  /** see RebootInfo */
+  reboot?: RebootInfo | null;
+  /** see MemTrend */
+  mem_trend?: MemTrend | null;
 };
 
-/** gap: keep awake "until" a process quits or a job finishes (`until` on POST /power/keep-awake). */
+/** keep awake "until" a process quits or a job finishes (`until` on POST /power/keep-awake). */
 export type KeepUntil = { kind: 'process'; app: string; title: string } | { kind: 'job'; job_id: string; app: string; title: string };
 export type KeepAwakeX = PowerState['keep_awake'] & { until?: KeepUntil | null };
 
@@ -173,14 +166,30 @@ export function dayWord(ms: number, now = Date.now()): string {
   if (diff === 1) return 'tomorrow';
   return b.toLocaleDateString(undefined, { weekday: 'short' });
 }
-/** "30 min" / "1 h" / "1 h 30 min" (rounded to the minute, at least 1 min). Number and unit are glued
- *  with no-break spaces so a line never ends on a bare "1". */
-export function relDur(ms: number): string {
-  const t = Math.max(1, Math.round(ms / 60e3));
-  const h = Math.floor(t / 60);
+/**
+ * THE duration formatter for the Power area (seconds in):
+ *   45 → "45 s", 900 → "15 min", 3600 → "1 hr", 5400 → "1 hr 30 min", 172800 → "2 days", 3 d 7 h → "3 days 7 hr".
+ * Under a minute shows seconds; otherwise rounded to the minute. `parts` caps the units (largest first).
+ * Number and unit are glued with a no-break space so a line never ends on a bare "1".
+ * (Candidate for lib/core/format — reported as a shared issue.)
+ */
+export function fmtDur(seconds: number, parts = 2): string {
+  const NB = '\u00a0';
+  if (!Number.isFinite(seconds)) return '–';
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}${NB}s`;
+  const t = Math.round(s / 60);
+  const d = Math.floor(t / 1440);
+  const h = Math.floor((t % 1440) / 60);
   const mm = t % 60;
-  return h ? `${h}\u00a0h${mm ? ` ${mm}\u00a0min` : ''}` : `${mm}\u00a0min`;
+  const out: string[] = [];
+  if (d) out.push(`${d}${NB}${d === 1 ? 'day' : 'days'}`);
+  if (h) out.push(`${h}${NB}hr`);
+  if (mm) out.push(`${mm}${NB}min`);
+  return out.slice(0, Math.max(1, parts)).join(' ');
 }
+/** fmtDur for a span in ms, at least 1 min ("in 30 min", "in 1 hr 30 min"). */
+export const relDur = (ms: number) => fmtDur(Math.max(60, ms / 1000));
 /**
  * Relative-first "when" for a moment in the near future:
  *   ≤ 6 h away  → "in 30 min · 12:22 AM" (adds "tomorrow" only once it crosses a night — i.e. lands on
@@ -204,15 +213,8 @@ export const relWhen = (ms: number, now = Date.now()) => {
   const p = relParts(ms, now);
   return `${p.lead}${p.sep}${p.time}`;
 };
-/** uptime "3 d 7 h" / "5 h 12 m" / "14 m" */
-export function upFor(s: number): string {
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const mm = Math.floor((s % 3600) / 60);
-  if (d) return `${d} d ${h} h`;
-  if (h) return `${h} h ${mm} m`;
-  return `${Math.max(1, mm)} m`;
-}
+/** uptime "3 days 7 hr" / "5 hr 12 min" / "14 min" (fmtDur, at least 1 min) */
+export const upFor = (s: number) => fmtDur(Math.max(60, s));
 /** countdown "1:04:09" / "29:41" */
 export function bigClock(s: number): string {
   const h = Math.floor(s / 3600);
@@ -309,7 +311,7 @@ export interface JobTrigger {
 export type WakeMethod = 'timer' | 'wol';
 export type ScheduleTriggerX = { type: 'schedule'; cron?: string; time?: string; weekdays?: Weekday[]; wake?: WakeMethod | null };
 
-/** gap: GET /power/jobs — long-running work the agent can see (render, download…) */
+/** GET /power/jobs — long-running work the agent can see (render, download…). No progress/ETA on real agents. */
 export interface PowerJob {
   id: string;
   kind: 'render' | 'download' | 'encode' | 'build' | 'other';
@@ -329,9 +331,9 @@ export const jobPhrase = (title: string | undefined, app?: string) => `the ${tit
 export function whenText(w: WhenSpec): string {
   switch (w.kind) {
     case 'idle':
-      return `I’m away for ${w.minutes ?? 30} min`;
+      return `I’m away for ${fmtDur((w.minutes ?? 30) * 60)}`;
     case 'gpu':
-      return `the GPU is idle for ${w.minutes ?? 10} min`;
+      return `the GPU is idle for ${fmtDur((w.minutes ?? 10) * 60)}`;
     case 'miner':
       return 'the miner stops';
     case 'shell':
@@ -449,8 +451,8 @@ export function automationTitle(a: Automation): string {
 export function whenOf(a: Automation): string | null {
   const t = a.trigger as AutomationInput['trigger'] & Record<string, unknown>;
   if (t.type === 'metric') {
-    if (t.path === 'system.idle_s') return `you’re away for ${Math.round(Number(t.value) / 60)} min`;
-    if (String(t.path).startsWith('system.gpu')) return `the GPU is idle for ${Math.max(1, Math.round(Number(t.for_s ?? 600) / 60))} min`;
+    if (t.path === 'system.idle_s') return `you’re away for ${fmtDur(Math.max(60, Number(t.value)))}`;
+    if (String(t.path).startsWith('system.gpu')) return `the GPU is idle for ${fmtDur(Math.max(60, Number(t.for_s ?? 600)))}`;
     if (t.path === 'miner.state') return 'the miner stops';
     if (t.path === 'shell.running') return 'shell jobs finish';
     if (String(t.path).startsWith('packages')) return 'updates finish installing';
@@ -498,7 +500,7 @@ export function wakeTaskText(p: Pick<WakePlan, 'task' | 'shortcut' | 'mineHours'
     case 'updates':
       return 'install updates';
     case 'mine':
-      return `mine for ${p.mineHours ?? 3} h`;
+      return `mine for ${fmtDur((p.mineHours ?? 3) * 3600)}`;
     case 'shortcut':
       return `run “${p.shortcut?.name ?? 'a shortcut'}”`;
     default:
@@ -546,12 +548,12 @@ export function wakeSummary(a: Automation): string {
 
 // ------------------------------------------------------------------ restart signals
 
-/** gap: `power.reboot` — Windows' own "restart required" flags (registry), plus when it started. */
+/** `power.reboot` — Windows' own "restart required" flags (registry), plus when it started. */
 export interface RebootInfo {
   pending: boolean;
   /** windows_update = WindowsUpdate\Auto Update\RebootRequired; cbs = Component Based Servicing\RebootPending;
-   *  file_rename = Session Manager PendingFileRenameOperations; driver = PnP reboot required */
-  reasons: ('windows_update' | 'cbs' | 'file_rename' | 'driver')[];
+   *  file_rename = Session Manager PendingFileRenameOperations; packages = a package manager asked for one */
+  reasons: ('windows_update' | 'cbs' | 'file_rename' | 'packages')[];
   since_ms: number | null;
   /** titles of the updates waiting for the reboot */
   updates: string[];
@@ -564,12 +566,13 @@ export interface Signal {
   icon: IconName;
   title: string;
   detail: string;
+  /** the conclusion when this is the strongest signal ("Restart to finish 3 updates") */
+  headline: string;
 }
 
 /**
- * gap: `power.mem_trend` — the agent's own fit of committed memory since boot (it keeps a day of
- * samples; GET /system/history only holds the last few minutes on a fresh agent). Fallback: the slope
- * of GET /system/history?window_ms=86400000 when that covers 6 h or more.
+ * `power.mem_trend` — the agent's own fit of memory % since boot (null until ≥ 6 h of samples).
+ * Fallback: the slope of GET /system/history?window_ms=86400000 when that covers 6 h or more.
  */
 export interface MemTrend {
   /** least-squares slope of memory %, per day */
@@ -599,12 +602,12 @@ const REASON: Record<RebootInfo['reasons'][number], string> = {
   windows_update: 'Windows Update',
   cbs: 'Windows servicing',
   file_rename: 'A pending file replace',
-  driver: 'A driver install',
+  packages: 'A package update',
 };
 
 /**
  * Local heuristic (no AI): which real signals say a restart would help, strongest first.
- *   reboot  — Windows itself has a restart pending (`power.reboot`, gap) or Windows updates are staged (packages)
+ *   reboot  — Windows itself has a restart pending (`power.reboot`) or Windows updates are staged (packages)
  *   uptime  — up 7+ days
  *   memory  — memory climbing ≥ 3 %/day and above 65 % now (a leak a restart clears)
  */
@@ -617,19 +620,21 @@ export function restartSignals(o: { reboot?: RebootInfo | null; winupdates: numb
     id: 'reboot',
     applies: pending,
     icon: 'package',
+    headline: n ? `Restart to finish ${n} update${n === 1 ? '' : 's'}` : 'Restart to finish installing updates',
     title: pending ? `${who} is waiting for a restart` : 'No restart pending',
     detail: pending
       ? `${n ? `${n} update${n === 1 ? '' : 's'} finish${n === 1 ? 'es' : ''} installing on restart` : 'Changes finish on restart'}${r?.since_ms ? ` · pending since ${dayWord(r.since_ms)}` : ''}`
       : 'Windows hasn’t asked for one',
   };
   const up = o.uptime_s ?? 0;
-  const uptime: Signal = { id: 'uptime', applies: up >= 7 * 86400, icon: 'clock', title: `Up ${upFor(up)}`, detail: up >= 7 * 86400 ? 'A week or more without a fresh start' : 'Less than a week — fine' };
+  const uptime: Signal = { id: 'uptime', applies: up >= 7 * 86400, icon: 'clock', headline: 'Restart for a fresh start', title: `Up ${upFor(up)}`, detail: up >= 7 * 86400 ? 'A week or more without a fresh start' : 'Less than a week — fine' };
   const m = o.mem;
   const leak = !!m && m.pct_per_day >= 3 && m.now_pct >= 65;
   const memory: Signal = {
     id: 'memory',
     applies: leak,
     icon: 'memory',
+    headline: 'Restart to free up memory',
     title: m ? (leak ? `Memory creeping up ${m.pct_per_day.toFixed(1)}% a day` : 'Memory steady') : `Memory ${o.memPct != null ? `${Math.round(o.memPct)}%` : 'unknown'}`,
     detail: m
       ? `${Math.round(m.now_pct)}% used now${'top' in m && m.top.length ? ` · mostly ${m.top.map((t) => t.name.replace(/\.exe$/i, '')).join(' and ')}` : ''}`
@@ -637,3 +642,58 @@ export function restartSignals(o: { reboot?: RebootInfo | null; winupdates: numb
   };
   return [reboot, memory, uptime].sort((a, b) => Number(b.applies) - Number(a.applies));
 }
+
+// ------------------------------------------------------------------ keep awake "until … finishes"
+
+export interface UntilOption {
+  until: KeepUntil;
+  icon: IconName;
+  /** "Steam download" / "BzMiner" */
+  label: string;
+  /** "finishes" / "quits" */
+  verb: string;
+  detail: string;
+}
+const JOB_ICON: Record<PowerJob['kind'], IconName> = { download: 'download', render: 'film', encode: 'film', build: 'terminal', other: 'activity' };
+/**
+ * What Keep Awake can wait for, from live data: every job GET /power/jobs sees (a download, render,
+ * build… → `until:{kind:'job'}`), plus the miner process while it's mining (→ `until:{kind:'process'}`,
+ * ends ~20 s after the process is gone).
+ */
+export function untilOptions(jobs: PowerJob[] | null, miner: { mining: boolean; proc: string | null } | null): UntilOption[] {
+  const out: UntilOption[] = (jobs ?? []).map((j) => ({
+    until: { kind: 'job', job_id: j.id, app: j.app, title: j.title },
+    icon: JOB_ICON[j.kind] ?? 'activity',
+    label: j.title,
+    verb: 'finishes',
+    detail: j.detail,
+  }));
+  if (miner?.mining) {
+    const app = miner.proc ?? 'bzminer.exe';
+    const name = /bzminer/i.test(app) ? 'BzMiner' : app.replace(/\.exe$/i, '');
+    out.push({ until: { kind: 'process', app, title: name }, icon: 'pickaxe', label: name, verb: 'quits', detail: 'Mining now · sleeps again once the miner quits' });
+  }
+  return out;
+}
+/** "the Steam download finishes" / "BzMiner quits" */
+export const untilText = (u: KeepUntil) => (u.kind === 'job' ? `${jobPhrase(u.title)} finishes` : `${u.title} quits`);
+
+// ------------------------------------------------------------------ Siri / Shortcuts
+
+/**
+ * iCloud "Get Shortcut" links per deep link (key = the link's query). A PWA can't install a
+ * shortcut itself, so these are shortcuts published once from the Shortcuts app (Share → Copy
+ * iCloud Link), each a single "Open URLs" action with `https://<your AlwaysOn host>/#/power?<query>`.
+ * `null` = not published yet: the row falls back to "Add" (copies the URL and opens a new shortcut).
+ */
+export const ICLOUD_SHORTCUTS: Record<string, string | null> = {
+  'op=lock': null,
+  'op=display_off': null,
+  'op=sleep&run=1': null,
+  'op=restart&in=30': null,
+  'op=shutdown&in=60': null,
+  'op=shutdown&when=job': null,
+  'awake=60': null,
+  'awake=until': null,
+  'wake=07:00': null,
+};

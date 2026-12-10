@@ -5,14 +5,16 @@
   lock / display off / sleep / hibernate / restart / shut down (hold-to-confirm sheet with "now or
   in 15 min / 30 min / 1 hour"); schedules (timer, time of day, "when…" and recurring — the last two
   via automations); keep awake (for a time or until a job/app is done); wake & startup (Wake-on-LAN
-  with a test, wake timer, recurring "wake, do X, sleep"); power mode; Siri/Shortcuts links; sign out.
+  with a test, wake timer, recurring "wake, do X, sleep"); power mode + a Power Plan row that opens
+  the plan picker on Performance (it lives there); Siri/Shortcuts links; sign out.
 
   Deep links (Siri Shortcuts / Assistant hand-off — see ShortcutsSheet):
     ?op=shutdown|restart|sleep|hibernate|logout|lock|display_off   confirm sheet
     ?op=restart&in=30                                             confirm sheet, "30 min" preselected
     ?op=restart&at=04:00 | &mode=repeat | &when=idle|gpu|miner|job schedule sheet preset
     ?awake=60 | ?awake=until                                      keep awake 60 min / until the download finishes
-    ?sheet=schedule | plan | wake | wol | shortcuts               open that sheet (&task=updates&repeat=daily for wake)
+    ?sheet=schedule | wake | wol | shortcuts                      open that sheet (&task=updates&repeat=daily for wake)
+    ?sheet=plan                                                   forwards to performance?plan=1
 -->
 <script lang="ts" module>
   /** params objects whose action links already ran (a remount of the same stack entry must not repeat them) */
@@ -29,8 +31,6 @@
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
-  import Switch from '$lib/ui/Switch.svelte';
-  import Stepper from '$lib/ui/Stepper.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
@@ -44,6 +44,7 @@
   import WakeGroup from './control/power/WakeGroup.svelte';
   import PowerMode from './control/power/PowerMode.svelte';
   import ShortcutsSheet from './control/power/ShortcutsSheet.svelte';
+  import WakeAtRow from './control/power/WakeAtRow.svelte';
   import type { WakePreset, Repeat } from './control/power/WakeSheet.svelte';
   import { ticker } from './control/power/clock.svelte.js';
   import { topic } from '$lib/core/live.svelte.js';
@@ -52,9 +53,9 @@
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte.js';
   import { timeOfDay } from '$lib/core/format';
-  import { hrefFor } from '$lib/router/router.svelte.js';
+  import { hrefFor, nav } from '$lib/router/router.svelte.js';
   import {
-    OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, minOfDay, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, relDur, relParts, relWhen, TEMPLATE_EVERY,
+    OPS, SCHEDULABLE, WAKE_LABEL, isOp, nextAt, hm, minOfDay, dayWord, upFor, bigClock, parseHhmm, automationOp, isWakeAutomation, memSlope, restartSignals, jobPhrase, fmtDur, relParts, relWhen, TEMPLATE_EVERY,
     type OpMeta, type PowerX, type Mode, type Extra, type WhenKind, type PowerJob, type KeepUntil, type WakeTask,
   } from './control/power';
   import type { HistPoint, PerfState, PowerOp, SystemSample, SystemStatic } from '$lib/types/system';
@@ -97,7 +98,7 @@
     api.get<SystemStatic>('/system/static').then((s) => (stat = s), () => {});
   });
 
-  // long-running jobs (gap: GET /power/jobs) — for "when the download finishes" estimates and keep-awake "until"
+  // long-running jobs (GET /power/jobs) — for "when the download finishes" estimates and keep-awake "until"
   let jobs = $state<PowerJob[] | null>(null);
   function loadJobs() {
     api.get<{ jobs: PowerJob[] }>('/power/jobs').then((r) => (jobs = r.jobs ?? []), () => (jobs = []));
@@ -161,8 +162,8 @@
   let wakeOn = $state(false);
   let wakeMin = $state(7 * 60);
   const CHIPS = [0, 15, 30, 60];
-  /** compact chip label so Now / 15 m / 30 m / 1 h / More… always fit one row */
-  const chipLabel = (m: number) => (m === 0 ? 'Now' : m < 60 ? `${m} m` : m % 60 === 0 ? `${m / 60} h` : `${Math.floor(m / 60)} h ${m % 60} m`);
+  /** chip label: Now / 15 min / 30 min / 1 hr (the one Power formatter; a custom delay shows its largest unit to fit) */
+  const chipLabel = (m: number, parts = 2) => (m === 0 ? 'Now' : fmtDur(m * 60, parts));
   const customDelay = $derived(!CHIPS.includes(confirmDelay));
 
   async function run(op: PowerOp, extra: Extra = {}) {
@@ -232,10 +233,11 @@
     const extra: Extra = sleepy && wakeOn ? { wake_at_ms: nextAt(wakeMin, at) } : {};
     return confirmDelay ? schedule(m.op, confirmDelay * 60, extra) : run(m.op, extra);
   }
-  /** the restart suggestion: next 4:00 AM, postponed until the user has been away 15 min (same as the Suggestion card) */
-  const SUGGEST_AT = 240;
+  /** the restart suggestion: tonight at 3:00 AM (POST /power/restart {delay_s}), held until the user has been away 15 min (require_idle_s) */
+  const SUGGEST_AT = 180;
+  const SUGGEST_IDLE_S = 900;
   function acceptSuggestion() {
-    return schedule('restart', (nextAt(SUGGEST_AT) - Date.now()) / 1000, { require_idle_s: 900 });
+    return schedule('restart', (nextAt(SUGGEST_AT) - Date.now()) / 1000, { require_idle_s: SUGGEST_IDLE_S });
   }
 
   let cancelling = $state(false);
@@ -296,7 +298,7 @@
     try {
       adopt(await api.post('/power/keep-awake', { enabled: true, minutes: until ? undefined : minutes, until: until ?? undefined }));
       haptic('success');
-      toast.success(until ? `Keeping the PC awake until ${jobPhrase(until.title)} finishes` : `Keeping the PC awake for ${relDur((minutes as number) * 60e3)}`, { icon: 'sun' });
+      toast.success(until ? `Keeping the PC awake until ${jobPhrase(until.title)} finishes` : `Keeping the PC awake for ${fmtDur((minutes as number) * 60)}`, { icon: 'sun' });
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -304,7 +306,6 @@
   }
 
   // ------------------------------------------------------------------ deep links
-  let planOpen = $state(false);
   let wakeTimerOpen = $state(false);
   let wolOpen = $state(false);
   let shortcutsOpen = $state(false);
@@ -325,8 +326,12 @@
       const fresh = !doneLinks.has(p);
       doneLinks.add(p);
       const ran: string[] = [];
-      if (p.sheet === 'plan') planOpen = true;
-      else if (p.sheet === 'wake') {
+      // Power Plan lives on Performance: old `power?sheet=plan` links (Siri, bookmarks) forward to its plan sheet
+      if (p.sheet === 'plan') {
+        if (fresh) nav.replace('performance', { plan: '1' });
+        return;
+      }
+      if (p.sheet === 'wake') {
         wakePreset = { task: TASKS.includes(p.task as WakeTask) ? (p.task as WakeTask) : undefined, repeat: REPEATS.includes(p.repeat as Repeat) ? (p.repeat as Repeat) : undefined, at };
         wakeTimerOpen = true;
       } else if (p.sheet === 'wol') wolOpen = true;
@@ -353,7 +358,7 @@
     });
   });
 
-  /** ?wake=07:00 — arm the wake timer for the next 7:00 (POST /power/wake-timer, gap) and confirm with a toast */
+  /** ?wake=07:00 — arm the wake timer for the next 7:00 (POST /power/wake-timer) and confirm with a toast */
   async function wakeAtLink(min: number) {
     const at_ms = nextAt(min);
     if (wake && !wake.timers_allowed) {
@@ -459,7 +464,7 @@
       {/if}
 
       {#if showSugg}
-        <Suggestion {signals} uptime_s={uptime} idle_s={system.value?.idle_s ?? null} at={SUGGEST_AT} busy={busy === 'restart'} onaccept={acceptSuggestion} ondismiss={snooze} />
+        <Suggestion {signals} at={SUGGEST_AT} idleS={SUGGEST_IDLE_S} busy={busy === 'restart'} onaccept={acceptSuggestion} ondismiss={snooze} />
       {/if}
 
       <div class="tiles" role="group" aria-label="Power actions">
@@ -504,7 +509,7 @@
         <WakeGroup {wake} automations={wakeAutos} onstate={adopt} onchange={onAuto} bind:timerOpen={wakeTimerOpen} bind:wolOpen bind:preset={wakePreset} />
       {/if}
 
-      <PowerMode perf={p ?? null} bind:planOpen />
+      <PowerMode perf={p ?? null} />
 
       <ListGroup>
         <ListRow title="Add to Siri & Shortcuts" subtitle="Lock, restart or sleep by voice" icon="shortcut" iconTint="accent" chevron onclick={() => (shortcutsOpen = true)} />
@@ -546,9 +551,9 @@
           {/if}
           <div class="later" role="listbox" aria-label="When">
             {#each CHIPS as d (d)}
-              <Pressable class="chip {confirmDelay === d ? 'on' : ''}" role="option" selected={confirmDelay === d} label={d ? `In ${relDur(d * 60e3)}` : 'Now'} haptic="select" onclick={() => (confirmDelay = d)}>{chipLabel(d)}</Pressable>
+              <Pressable class="chip {confirmDelay === d ? 'on' : ''}" role="option" selected={confirmDelay === d} label={d ? `In ${fmtDur(d * 60)}` : 'Now'} haptic="select" onclick={() => (confirmDelay = d)}>{chipLabel(d)}</Pressable>
             {/each}
-            <Pressable class="chip {customDelay ? 'on' : ''}" role="option" selected={customDelay} label={customDelay ? `In ${relDur(confirmDelay * 60e3)}. More times` : 'More times'} haptic="select" onclick={() => openSchedule({ op: m.op, minutes: confirmDelay || 60 })}>{customDelay ? chipLabel(confirmDelay) : 'More…'}</Pressable>
+            <Pressable class="chip {customDelay ? 'on' : ''}" role="option" selected={customDelay} label={customDelay ? `In ${fmtDur(confirmDelay * 60)}. More times` : 'More times'} haptic="select" onclick={() => openSchedule({ op: m.op, minutes: confirmDelay || 60 })}>{customDelay ? chipLabel(confirmDelay, 1) : 'More…'}</Pressable>
           </div>
           {#if confirmDelay}
             {@const w = relParts(Date.now() + confirmDelay * 60e3)}
@@ -556,14 +561,10 @@
           {/if}
         {/if}
         {#if sleepy && wake}
-          <div class="wrow" class:dim={!wakeAllowed}>
-            <span><Icon name="sunrise" size={16} stroke={2} />Wake up at</span>
-            {#if wakeOn}<Stepper bind:value={wakeMin} min={0} max={1425} step={15} label="wake time" format={hm} size="sm" />{/if}
-            <Switch checked={wakeOn} disabled={!wakeAllowed} label="Wake up automatically" onchange={(v) => (wakeOn = v)} />
-          </div>
+          <WakeAtRow bind:on={wakeOn} bind:min={wakeMin} allowed={wakeAllowed} />
         {/if}
         <HoldButton
-          label={confirmDelay ? `Hold to ${m.label} in ${relDur(confirmDelay * 60e3)}` : `Hold to ${m.label}`}
+          label={confirmDelay ? `Hold to ${m.label} in ${fmtDur(confirmDelay * 60)}` : `Hold to ${m.label}`}
           holdingLabel="Keep holding…"
           icon={confirmDelay ? 'clock' : m.icon}
           tone={toneOf(m)}
@@ -763,30 +764,6 @@
   }
   .confirm p.note.ok :global(svg) {
     color: var(--good);
-  }
-  .wrow {
-    align-self: stretch;
-    display: flex;
-    align-items: center;
-    gap: var(--sp-3);
-    min-height: 52px;
-    padding: 4px var(--sp-4);
-    border-radius: var(--r-card);
-    background: var(--surface);
-  }
-  .wrow.dim {
-    opacity: 0.5;
-  }
-  .wrow > span {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-2);
-    text-align: left;
-    color: var(--label);
-  }
-  .wrow > span :global(svg) {
-    color: var(--label-3);
   }
   .later {
     align-self: stretch;
