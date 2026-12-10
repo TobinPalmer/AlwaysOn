@@ -218,7 +218,7 @@ Codex: newest `rate_limits` entry in the user's local `~/.codex/sessions/**/*.js
 on WSL also `/mnt/c/Users/*/.codex/sessions`). Antigravity: `agy usage --json` (host `agy`, else `~/.local/bin/agy` in WSL).
 No credentials are read.
 `GET /usage/ai`, `POST /usage/ai/refresh`. Payload: `{codex:{available, hourly:{used_percent,window_minutes,resets_at_ms}, weekly:{…}, plan, limit_reached, as_of, credits?},
-antigravity:{available, error?, groups:[{name,description,buckets:[{id,name,remaining_pct,used_pct,reset}]}], pools:{gemini_pro|gemini_flash|claude_gpt:{remaining_pct,used_pct,models,reset}}},
+antigravity:{available, error?, groups:[{name,description,buckets:[{id,name,remaining_pct,used_pct,reset,reset_ms}]}], pools:{gemini_pro|gemini_flash|claude_gpt:{remaining_pct,used_pct,models,reset,reset_ms}}} (`reset` is agy's raw text; `reset_ms` is epoch ms when parseable, else null),
 gemini, gemini_flash, claude (= the pools, or null), updated_ms}`. Timeline + `alert` when a quota passes 90 %.
 Action `usage.refresh`. Config `[usage]`: `interval_min = 10`, `codex_dirs = []`, `agy_path`.
 
@@ -447,7 +447,7 @@ normal JSON errors.
 
 | Method | Path | Body / query → response |
 |---|---|---|
-| GET | `/ai/status?quota=1&warm=0` | → `{ready, enabled, agy_path, defaults:{chat,fast,vision,features:{<feature>:model}}, effort, warm_sessions, runner:{sessions[],busy,spawning,queued,max_processes,warm_keys[],stats:{<model>:{calls,errors,cold_starts,input_tokens,output_tokens,avg_latency_ms,avg_first_delta_ms}},recent[]}, quota:[{group,model,remaining_pct,reset}]\|null, briefing_generated_ms, anomalies_enabled, uptime_s}`. Calling it pre-warms the default models (unless `warm=0`); `quota=1` forces a fresh `agy usage`. |
+| GET | `/ai/status?quota=1&warm=0` | → `{ready, enabled, agy_path, defaults:{chat,fast,vision,features:{<feature>:model}}, effort, warm_sessions, runner:{sessions[],busy,spawning,queued,max_processes,warm_keys[],stats:{<model>:{calls,errors,cold_starts,input_tokens,output_tokens,avg_latency_ms,avg_first_delta_ms}},recent[]}, quota:[{group,model,remaining_pct,reset,reset_ms}]\|null, briefing_generated_ms, anomalies_enabled, uptime_s}`. Calling it pre-warms the default models (unless `warm=0`); `quota=1` forces a fresh `agy usage`. |
 | GET | `/ai/models?refresh=1` | → `{models:[{id,name,family,effort,quota_remaining}], defaults:{chat,fast,vision}, effort}` (cached 1 h) |
 | GET | `/ai/settings` | → full `[ai]` config |
 | PUT | `/ai/settings` | any of `{chat_model, fast_model, vision_model, effort, warm_per_model, warm_keepalive_min, briefing_interval_min, briefing_morning, anomalies_enabled, anomaly_max_per_hour, agy_path}` (`""` clears `vision_model`/`effort`/`agy_path`) → full config |

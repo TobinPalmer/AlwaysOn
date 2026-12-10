@@ -38,6 +38,8 @@ pub struct QuotaEntry {
     pub model: String,
     pub remaining_pct: Option<f64>,
     pub reset: Option<String>,
+    /// `reset` converted to epoch ms when parseable ("in 3h 12m", RFC 3339, epoch).
+    pub reset_ms: Option<i64>,
 }
 
 struct Cached<T> {
@@ -267,6 +269,7 @@ pub fn parse_usage(text: &str) -> Vec<QuotaEntry> {
                 model: parts[1].into(),
                 remaining_pct: pct,
                 reset: parts.get(3).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                reset_ms: parts.get(3).and_then(|s| ao_core::reltime::parse_reset_ms(s, ao_core::now_ms())),
             })
         })
         .collect()

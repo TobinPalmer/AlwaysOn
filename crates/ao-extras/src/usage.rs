@@ -173,6 +173,14 @@ pub fn parse_agy(v: &Value) -> Option<Value> {
     let data = &v["command"]["data"];
     let groups = data["groups"].as_array()?;
     let mut pools: std::collections::BTreeMap<&str, (f64, Vec<String>, Option<Value>)> = Default::default();
+    let now = now_ms();
+    let reset_ms = |r: &Option<Value>| -> Option<i64> {
+        match r.as_ref()? {
+            Value::String(t) => ao_core::reltime::parse_reset_ms(t, now),
+            Value::Number(n) => ao_core::reltime::parse_reset_ms(&n.to_string(), now),
+            _ => None,
+        }
+    };
     let groups: Vec<Value> = groups
         .iter()
         .map(|g| {
@@ -192,7 +200,7 @@ pub fn parse_agy(v: &Value) -> Option<Value> {
                         e.2 = reset.clone().or(e.2.take());
                     }
                     e.1.push(name.to_string());
-                    json!({"id": id, "name": name, "remaining_pct": (rem * 1000.0).round() / 10.0, "used_pct": ((1.0 - rem) * 1000.0).round() / 10.0, "reset": reset})
+                    json!({"id": id, "name": name, "remaining_pct": (rem * 1000.0).round() / 10.0, "used_pct": ((1.0 - rem) * 1000.0).round() / 10.0, "reset_ms": reset_ms(&reset), "reset": reset})
                 })
                 .collect();
             json!({"name": g["name"], "description": g["description"], "buckets": buckets})
@@ -201,7 +209,7 @@ pub fn parse_agy(v: &Value) -> Option<Value> {
     let pools: serde_json::Map<String, Value> = pools
         .into_iter()
         .map(|(k, (rem, models, reset))| {
-            (k.to_string(), json!({"remaining_pct": (rem * 1000.0).round() / 10.0, "used_pct": ((1.0 - rem) * 1000.0).round() / 10.0, "models": models.len(), "reset": reset}))
+            (k.to_string(), json!({"remaining_pct": (rem * 1000.0).round() / 10.0, "used_pct": ((1.0 - rem) * 1000.0).round() / 10.0, "models": models.len(), "reset_ms": reset_ms(&reset), "reset": reset}))
         })
         .collect();
     Some(json!({"available": true, "description": data["description"], "groups": groups, "pools": pools}))
@@ -398,5 +406,8 @@ mod tests {
         assert_eq!(p["pools"]["claude_gpt"]["remaining_pct"], 20.0);
         assert_eq!(p["groups"][0]["buckets"][0]["id"], "gemini-4-carbon-medium");
         assert_eq!(p["groups"][0]["buckets"][2]["reset"], "in 3h");
+        let ms = p["groups"][0]["buckets"][2]["reset_ms"].as_i64().unwrap();
+        assert!((ms - now_ms() - 3 * 3_600_000).abs() < 60_000);
+        assert!(p["groups"][0]["buckets"][0]["reset_ms"].is_null());
     }
 }
