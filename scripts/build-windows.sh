@@ -21,7 +21,10 @@ if [[ "$MODE" == "release" && "${SKIP_WEB:-0}" != "1" ]]; then
 fi
 
 mkdir -p "$DEST"
-rsync -a --delete \
+# Compare by checksum and DON'T preserve mtimes (-rlpc, not -a): different source trees
+# (main checkout vs a clean worktree) sync into the same dir, and a preserved older
+# mtime would make cargo consider a changed file fresh. Changed files get mtime=now.
+rsync -rlpc --delete \
   --exclude target --exclude node_modules --exclude .git --exclude 'web/src' \
   "$ROOT/" "$DEST/src/"
 
