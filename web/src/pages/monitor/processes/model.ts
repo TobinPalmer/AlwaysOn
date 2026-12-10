@@ -9,14 +9,31 @@ export type SortKey = 'cpu' | 'mem' | 'gpu' | 'disk' | 'name';
 export const SORTS: SortKey[] = ['cpu', 'mem', 'gpu', 'disk', 'name'];
 export const SORT_LABEL: Record<SortKey, string> = { cpu: 'CPU', mem: 'Memory', gpu: 'GPU', disk: 'Disk', name: 'Name' };
 
-export type Priority = 'idle' | 'below_normal' | 'normal' | 'above_normal' | 'high';
+export type Priority = 'idle' | 'below_normal' | 'normal' | 'above_normal' | 'high' | 'realtime';
+/** full names (pickers, detail rows, toasts) */
 export const PRIORITY_LABEL: Record<Priority, string> = {
   idle: 'Idle',
   below_normal: 'Below normal',
   normal: 'Normal',
   above_normal: 'Above normal',
   high: 'High',
+  realtime: 'Realtime',
 };
+/** one-word names for tight spots (the detail sheet's action tile) */
+export const PRIORITY_SHORT: Record<Priority, string> = {
+  idle: 'Low',
+  below_normal: 'Below',
+  normal: 'Normal',
+  above_normal: 'Above',
+  high: 'High',
+  realtime: 'Realtime',
+};
+/** one step down for "Lower priority" (null = already as low as it goes) */
+export function lowerPriority(p: Priority | null): Priority | null {
+  if (p === 'idle') return null;
+  if (p === 'below_normal') return 'idle';
+  return 'below_normal';
+}
 
 /** /processes entry plus the optional per-process GPU / disk / priority fields (gap). */
 export interface ProcInfoX extends ProcInfo {
@@ -154,14 +171,14 @@ const APP: [RegExp, IconName, string][] = [
   [/^(chrome|msedge|firefox|brave|opera|arc|vivaldi)/, 'window', 'accent'],
   [/^(code|devenv|idea|rider|pycharm|webstorm|windowsterminal|openconsole|wt|powershell|pwsh|cmd|conhost|node|python|cargo|rustc|git|rust-analyzer)/, 'terminal', 'neutral'],
   [/^(spotify|vlc|musicbee|itunes|foobar)/, 'music', 'good'],
-  [/^(discord|slack|teams|ms-teams|telegram|whatsapp|signal|zoom)/, 'send', 'cool'],
+  [/^(discord|slack|teams|ms-teams|msteams|telegram|whatsapp|signal|zoom)/, 'send', 'cool'],
   [/^(bzminer|nicehash|t-rex|lolminer|xmrig|gminer|nbminer)/, 'pickaxe', 'warn'],
   [/^(steam|epicgames|battle\.net|eadesktop|gog)/, 'gamepad', 'cool'],
   [/^explorer/, 'folder', 'accent'],
   [/^(nvcontainer|nvidia|nvdisplay)/, 'gpu', 'good'],
   [/^(msmpeng|nissrv|securityhealth|mpdefender)/, 'shield', 'good'],
   [/^(alwayson|ao-agent)/, 'server', 'accent'],
-  [/^(obs64|obs)/, 'camera', 'bad'],
+  [/^obs(64)?(\.exe)?$/, 'camera', 'bad'],
   [/^(onedrive|dropbox|googledrive)/, 'cloud', 'cool'],
   [/^(vmmem|wsl|docker|com\.docker|vmcompute)/, 'server', 'neutral'],
   [/^(audiodg|voicemeeter)/, 'volume', 'neutral'],

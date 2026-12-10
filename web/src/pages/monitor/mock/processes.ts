@@ -386,7 +386,7 @@ function killName(name: string) {
   return { name: hits[0].name, killed: results.length, results };
 }
 
-const PRIOS: Priority[] = ['idle', 'below_normal', 'normal', 'above_normal', 'high'];
+const PRIOS: Priority[] = ['idle', 'below_normal', 'normal', 'above_normal', 'high', 'realtime'];
 
 function setPriority(pid: number, priority: unknown) {
   const p = find(pid);
@@ -516,6 +516,8 @@ function seedStartup(): StartupItem[] {
     { id: 'glazewm', name: 'GlazeWM', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\GlazeWM\\glazewm.exe"`, location: 'folder', enabled: true, impact: 'low', delay_ms: 310 },
     { id: 'nvidia', name: 'NVIDIA Broadcast', publisher: 'NVIDIA Corporation', command: `"${PF}NVIDIA Corporation\\NVIDIA Broadcast\\NVIDIA Broadcast.exe" --process-start-args "--startup"`, location: 'registry', enabled: false, impact: 'medium', delay_ms: null },
     { id: 'securityhealth', name: 'Windows Security notification icon', publisher: MSW, command: '%windir%\\system32\\SecurityHealthSystray.exe', location: 'registry', enabled: true, impact: 'low', delay_ms: 90 },
+    { id: 'slack', name: 'Slack', publisher: 'Slack Technologies, LLC', command: `"${LA}slack\\slack.exe" --process-start-args --startup`, location: 'registry', enabled: false, impact: 'medium', delay_ms: null },
+    { id: 'zoom', name: 'Zoom Workplace', publisher: 'Zoom Video Communications, Inc.', command: `"${RO}Zoom\\bin\\Zoom.exe" --background`, location: 'registry', enabled: false, impact: 'low', delay_ms: null },
     { id: 'edge', name: 'Microsoft Edge', publisher: MSC, command: '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --no-startup-window --win-session-start', location: 'registry', enabled: false, impact: 'low', delay_ms: null },
     { id: 'alwayson', name: 'AlwaysOn Agent', publisher: 'AlwaysOn', command: `"${LA}AlwaysOn\\alwayson-agent.exe" --service`, location: 'task', enabled: true, impact: 'none', delay_ms: null },
     { id: 'zebar', name: 'Zebar', publisher: 'Glzr Software Pte. Ltd.', command: `"${PF}glzr.io\\Zebar\\zebar.exe"`, location: 'folder', enabled: true, impact: 'none', delay_ms: null },
@@ -809,5 +811,25 @@ export const askActions: Record<string, (body: Body) => Proposal[]> = {
     return ra && ra.prio !== 'idle'
       ? [X.registerProposal({ proposal_id: '', action: 'process.set_priority', title: 'Lower rust-analyzer to Idle priority', args: { pid: ra.pid, priority: 'idle' }, reason: 'It keeps indexing without competing with your editor.', dangerous: false, status: 'proposed', source: 'ask', created_ms: now() })]
       : [];
+  },
+  // one proposal per app the answer recommends; the Startup page turns them into "Turn off X" chips
+  startup: () => {
+    const on = allStartup().filter((x) => x.enabled);
+    return ['steam', 'discord', 'spotify', 'ollama']
+      .map((id) => on.find((x) => x.id === id))
+      .filter((x): x is StartupItem => !!x)
+      .map((x) =>
+        X.registerProposal({
+          proposal_id: '',
+          action: 'startup.set_enabled',
+          title: `Turn off ${x.name}`,
+          args: { id: x.id, enabled: false },
+          reason: x.delay_ms != null ? `Adds ${(x.delay_ms / 1000).toFixed(1)} s to sign-in` : 'Not needed at sign-in',
+          dangerous: false,
+          status: 'proposed',
+          source: 'ask',
+          created_ms: now(),
+        }),
+      );
   },
 };

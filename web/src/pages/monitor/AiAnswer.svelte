@@ -7,7 +7,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
-  import { md } from '$lib/core/md';
+  import { mdStream } from './streammd';
   import { runProposed } from '$lib/core/ai';
   import { runAction } from '$lib/core/actions';
   import { ApiError } from '$lib/core/api';
@@ -22,8 +22,14 @@
     /** called after a proposal ran successfully */
     onexecuted?: (p: Proposal) => void;
     lines?: number;
+    /**
+     * 'full' (default): each proposal is a titled row with a full-width button.
+     * 'secondary': proposals are demoted to compact text buttons in one wrapping row, for callers
+     * that show their own primary action after the answer (dangerous ones still need a hold).
+     */
+    proposalStyle?: 'full' | 'secondary';
   }
-  let { stream, onretry, onexecuted, lines = 4 }: Props = $props();
+  let { stream, onretry, onexecuted, lines = 4, proposalStyle = 'full' }: Props = $props();
 
   let state = $state<Record<string, 'running' | 'done' | 'failed'>>({});
 
@@ -62,8 +68,20 @@
     {#each widths.slice(0, lines) as w, i (i)}<span style="width:{i === lines - 1 ? 46 : w}%"></span>{/each}
   </div>
 {:else}
-  <div class="answer" class:typing={!stream.tw.done} aria-live="polite">{@html md(stream.tw.shown)}</div>
-  {#if stream.tw.done && stream.proposals.length}
+  <div class="answer" class:typing={!stream.tw.done} aria-live="polite">{@html mdStream(stream.tw.shown, stream.tw.done)}</div>
+  {#if stream.tw.done && stream.proposals.length && proposalStyle === 'secondary'}
+    <div class="props2">
+      {#each stream.proposals as p (p.proposal_id)}
+        {#if state[p.proposal_id] === 'done'}
+          <span class="ok sm"><Icon name="check-circle" size={15} stroke={2.2} /> {p.title}</span>
+        {:else if p.dangerous}
+          <HoldButton label={p.title} holdingLabel="Keep holding…" icon="close" tone="bad" full={false} busy={state[p.proposal_id] === 'running'} onconfirm={() => run(p)} />
+        {:else}
+          <Button variant="plain" size="sm" loading={state[p.proposal_id] === 'running'} label={p.reason ? `${p.title}. ${p.reason}` : undefined} onclick={() => run(p)}>{p.title}</Button>
+        {/if}
+      {/each}
+    </div>
+  {:else if stream.tw.done && stream.proposals.length}
     <div class="props">
       {#each stream.proposals as p (p.proposal_id)}
         <div class="prop">
@@ -187,6 +205,18 @@
   .ptr {
     color: var(--label-2);
     font-size: var(--fs-footnote);
+  }
+  .props2 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1) var(--sp-2);
+    margin: var(--sp-3) 0 0 calc(-1 * var(--sp-3));
+  }
+  .ok.sm {
+    font-weight: 500;
+    padding: 0 var(--sp-3);
+    min-height: 44px;
   }
   .ok {
     display: inline-flex;

@@ -338,20 +338,22 @@
       {#if !unsupported.has('dns')}
         <div class="dns">
           <span class="tl"><Icon name="globe" size={14} stroke={2.2} /> DNS lookup<span class="th">{dns?.host ?? ''}</span></span>
-          <span class="dv num">
-            {#if dnsBusy && !dns}
-              <Spinner size={12} />
-            {:else if dnsErr}
-              <span class="bad">{dnsErr}</span>
-            {:else if dns}
+          {#if dnsBusy && !dns}
+            <div class="dv num" aria-busy="true">
+              {#each [0, 1, 2] as k (k)}<span class="dchip sk"><span class="dl">&nbsp;</span><b>&nbsp;</b></span>{/each}
+            </div>
+          {:else if dnsErr}
+            <span class="bad">{dnsErr}</span>
+          {:else if dns}
+            <div class="dv num">
               {#each dns.results as r (r.server)}
                 <span class="dchip" class:best={r.ms === dnsBest} title={r.server}>
-                  {r.label ?? r.server}
-                  <b style="color:{r.ms == null ? 'var(--bad)' : r.ms === dnsBest ? 'var(--good)' : ''}">{r.ms == null ? 'failed' : `${Math.round(r.ms)} ms`}</b>
+                  <span class="dl">{r.label ?? r.server}</span>
+                  <b style="color:{r.ms == null ? 'var(--bad)' : r.ms === dnsBest ? 'var(--good)' : ''}">{r.ms == null ? 'Failed' : `${Math.round(r.ms)} ms`}</b>
                 </span>
               {/each}
-            {/if}
-          </span>
+            </div>
+          {/if}
         </div>
       {/if}
       {#if !unsupported.has('traceroute')}
@@ -590,10 +592,8 @@
   }
   .dns {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px var(--sp-3);
+    flex-direction: column;
+    gap: var(--sp-2);
     min-height: 44px;
     padding: var(--sp-2) 0;
     border-bottom: 0.5px solid var(--separator);
@@ -618,20 +618,36 @@
     max-width: 140px;
   }
   .dv {
-    display: inline-flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
     gap: 6px;
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
   .dchip {
-    display: inline-flex;
-    gap: 4px;
-    padding: 3px 8px;
-    border-radius: var(--r-pill);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 10px;
     background: var(--fill);
     animation: ao-fade-in 240ms both;
+  }
+  .dchip.sk {
+    animation: ao-pulse 1.4s var(--ease-in-out) infinite;
+  }
+  .dl {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dchip.sk {
+      animation: none;
+    }
   }
   .dchip b {
     color: var(--label);

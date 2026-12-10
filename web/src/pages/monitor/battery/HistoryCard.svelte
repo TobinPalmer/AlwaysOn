@@ -132,7 +132,7 @@
       </div>
       <div>
         <dt><i style="background:var(--warn)"></i>On battery</dt>
-        <dd class="num">{hm(t.battery)}{#if t.unplugs > 0}<span class="sub">·&nbsp;{t.unplugs}×</span>{/if}</dd>
+        <dd class="num">{#if t.unplugs > 0}<span class="sub">{t.unplugs} {t.unplugs === 1 ? 'session' : 'sessions'}&nbsp;·</span>{/if}{hm(t.battery)}</dd>
       </div>
       <div>
         <dt><i style="background:var(--label-3);opacity:.5"></i>On AC</dt>
@@ -141,7 +141,7 @@
     </dl>
     {#if short}
       <p class="note">Your PC keeps about {Math.max(1, Math.round(span / 3600e3))} hours of battery history, so earlier days are empty.</p>
-    {:else if t.longest > 10 * 60e3}
+    {:else if t.unplugs > 1 && t.longest > 10 * 60e3}
       <p class="note">Longest stretch on battery: {hm(t.longest)}.</p>
     {/if}
   {/if}
@@ -167,7 +167,7 @@
   }
   .stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.4fr) minmax(0, 0.8fr);
     gap: var(--sp-2);
     margin: var(--sp-3) 0 0;
     padding-top: var(--sp-3);
@@ -199,8 +199,9 @@
     white-space: nowrap;
   }
   .sub {
-    margin-left: 0.3em;
-    color: var(--label-3);
+    margin-right: 0.3em;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
     font-weight: 500;
   }
   .note {

@@ -3,7 +3,9 @@
   time sits once, in the header meta),
   a 20-result trend and a "vs usual" verdict, plus Run test. Running (and for a while after): the
   gauge springs in with live ping/down/up and a Cancel button. History sheet lists every result
-  and holds the nightly-test switch.
+  and holds the nightly-test switch. Nightly (scheduled) runs are drawn as dimmer bars with a moon
+  under them in the sheet, manual runs solid, so a dip at 3 AM reads differently from one you saw.
+  Past times are clamped to now, so a clock skew never reads "in 3 hr.".
   Data: `speed` (topic network.speedtest), GET /network/speedtest/history, POST /network/speedtest,
   POST /network/speedtest/cancel.
 -->
@@ -81,6 +83,10 @@
   });
   const barMax = $derived(Math.max(1, ...results.map((r) => r.down_mbps)));
   const dip = (r: SpeedResult) => usual != null && r.down_mbps < usual * 0.8;
+  const nightly = (r: SpeedResult) => r.trigger === 'scheduled';
+  const anyNightly = $derived(results.some(nightly));
+  /** relative time for a past result, never "in 3 hr." */
+  const past = (ts: number) => ago(Math.min(ts, Date.now()));
   let sel = $state<number | null>(null);
   const selR = $derived(sel != null ? (results[sel] ?? null) : null);
 
@@ -187,10 +193,11 @@
   const doneVerdict = $derived(speed?.phase === 'done' && last && speed.finished_ms && Math.abs(last.ts - speed.finished_ms) < 5000 ? vs : null);
 
   let histOpen = $state(false);
-  const fmtWhen = (ts: number) => `${dayDate(ts)} · ${timeOfDay(ts)}`;
+  const fmtWhen = (ts: number) => `${dayDate(Math.min(ts, Date.now()))} · ${timeOfDay(ts)}`;
+  const kind = (r: SpeedResult) => (nightly(r) ? 'Nightly' : 'Manual');
 </script>
 
-<Card title="Speed test" icon="speedtest" meta={!expanded && last ? ago(last.ts) : undefined}>
+<Card title="Speed test" icon="speedtest" meta={!expanded && last ? past(last.ts) : undefined}>
   {#if expanded}
     <div class="exp" aria-live="polite" bind:this={expEl}>
       <div class="gaugewrap">
@@ -267,6 +274,7 @@
               class="bar"
               role="presentation"
               class:dip={dip(r)}
+              class:sched={nightly(r)}
               class:latest={i === results.length - 1}
               class:sel={sel === i}
               style="--h:{Math.max(0.08, r.down_mbps / barMax)}; animation-delay:{i * 18}ms"
@@ -276,7 +284,7 @@
         </div>
         <span class="tline">
           {#if selR}
-            <span class="num">{fmtWhen(selR.ts)} · {mb(selR.down_mbps)} ↓ · {mb(selR.up_mbps)} ↑ · {Math.round(selR.ping_ms)} ms</span>
+            <span class="num">{anyNightly ? `${kind(selR)} · ` : ''}{fmtWhen(selR.ts)} · {mb(selR.down_mbps)} ↓ · {mb(selR.up_mbps)} ↑ · {Math.round(selR.ping_ms)} ms</span>
           {:else if vs}
             <span class="vs {vs.tone}"><Icon name={vs.icon} size={14} stroke={2.2} /> {vs.text}</span>
           {:else}
@@ -300,9 +308,19 @@
           <span class="usual" style="--u:{usual / barMax}"><span>usual</span></span>
         {/if}
         {#each results as r, i (r.ts)}
-          <span class="bb" class:dip={dip(r)} class:latest={i === results.length - 1} style="--h:{Math.max(0.05, r.down_mbps / barMax)}; animation-delay:{i * 22}ms"></span>
+          <span class="bb" class:dip={dip(r)} class:sched={nightly(r)} class:latest={i === results.length - 1} style="--h:{Math.max(0.05, r.down_mbps / barMax)}; animation-delay:{i * 22}ms"></span>
         {/each}
       </div>
+      {#if anyNightly}
+        <div class="marks" aria-hidden="true">
+          {#each results as r (r.ts)}<span>{#if nightly(r)}<Icon name="moon" size={10} stroke={2.4} />{/if}</span>{/each}
+        </div>
+        <div class="legend">
+          <span><i class="sw"></i>Manual</span>
+          <span><i class="sw sched"></i><Icon name="moon" size={11} stroke={2.4} /> Nightly at 3 AM</span>
+          {#if usual}<span><i class="sw warnsw"></i>Below usual</span>{/if}
+        </div>
+      {/if}
     {/if}
     {#if scheduled != null}
       <ListGroup footer="Creates an automation that runs a speed test every night at 3 AM, so slowdowns from your ISP show up here. Manage it in Automations.">
@@ -316,7 +334,7 @@
     {#if results.length}
       <ListGroup header="Results">
         {#each results.slice().reverse() as r (r.ts)}
-          <ListRow title="{mb(r.down_mbps)} ↓  ·  {mb(r.up_mbps)} ↑ Mbps" subtitle="{fmtWhen(r.ts)}{r.server ? ` · ${r.server}` : ''}" value="{Math.round(r.ping_ms)} ms" icon={dip(r) ? 'trending-down' : 'speedtest'} iconTint={dip(r) ? 'warn' : 'neutral'} />
+          <ListRow title="{mb(r.down_mbps)} ↓  ·  {mb(r.up_mbps)} ↑ Mbps" subtitle="{anyNightly ? `${kind(r)} · ` : ''}{fmtWhen(r.ts)}{r.server ? ` · ${r.server}` : ''}" value="{Math.round(r.ping_ms)} ms" icon={dip(r) ? 'trending-down' : nightly(r) ? 'moon' : 'speedtest'} iconTint={dip(r) ? 'warn' : 'neutral'} />
         {/each}
       </ListGroup>
     {/if}
@@ -413,8 +431,14 @@
     animation: grow 520ms var(--spring-smooth) both;
     transition: background-color 150ms;
   }
+  .bar.sched {
+    background: color-mix(in oklch, var(--accent) 20%, transparent);
+  }
   .bar.dip {
     background: var(--warn);
+  }
+  .bar.dip.sched {
+    background: color-mix(in oklch, var(--warn) 50%, transparent);
   }
   .bar.latest {
     background: var(--accent);
@@ -598,7 +622,52 @@
     transform-origin: bottom;
     animation: grow 600ms var(--spring-smooth) both;
   }
+  .bb.sched {
+    background: color-mix(in oklch, var(--accent) 20%, transparent);
+  }
   .bb.dip {
+    background: var(--warn);
+  }
+  .bb.dip.sched {
+    background: color-mix(in oklch, var(--warn) 50%, transparent);
+  }
+  .marks {
+    display: flex;
+    gap: 4px;
+    padding: 0 var(--sp-1);
+    margin-top: calc(-1 * var(--sp-4) + 4px);
+    color: var(--label-3);
+  }
+  .marks span {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    min-width: 0;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px var(--sp-4);
+    padding: 0 var(--sp-1);
+    margin-top: calc(-1 * var(--sp-4) + 8px);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+  .legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sw {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: color-mix(in oklch, var(--accent) 40%, transparent);
+  }
+  .sw.sched {
+    background: color-mix(in oklch, var(--accent) 20%, transparent);
+  }
+  .sw.warnsw {
     background: var(--warn);
   }
   .bb.latest {

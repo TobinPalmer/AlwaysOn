@@ -6,7 +6,8 @@
   bandwidth and data totals, Wi-Fi + Internet details, every interface and Wake on LAN (with LAN scan).
   Params: `speedtest=run` starts a test; `diagnose=slow|broken|drop|offline|site|1` opens the diagnosis
   (1 = symptom picker; broken maps to drop/offline), `site=<host>` for the site symptom; `wifi=1` opens
-  the Wi-Fi sheet; `wake=<mac>` wakes a device.
+  the Wi-Fi sheet; `wake=<mac>` wakes a device. The last diagnosis stays on the Connection card as a
+  dismissible "Last check" row (localStorage) that reopens the stored result.
   Data: topics `network`, `network.speedtest`, `system`; GET /system/history, /network/speedtest,
   /network/wifi, /automations; the cards below fetch their own endpoints.
 -->
@@ -29,7 +30,7 @@
   import SpeedCard from './monitor/network/SpeedCard.svelte';
   import PingCard from './monitor/network/PingCard.svelte';
   import AppsCard from './monitor/network/AppsCard.svelte';
-  import Diagnose, { type Symptom } from './monitor/network/Diagnose.svelte';
+  import Diagnose, { type LastCheck, type Symptom } from './monitor/network/Diagnose.svelte';
   import WifiSheet from './monitor/network/WifiSheet.svelte';
   import WifiGlyph from './monitor/network/WifiGlyph.svelte';
   import { wifi as wifiStore, loadWifi } from './monitor/network/wifi.svelte.js';
@@ -39,6 +40,7 @@
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
+  import { ago } from '$lib/core/format';
   import { caps } from '$lib/core/session.svelte.js';
   import type { Iface, IfaceKind, NetworkStatus, SpeedState, SystemSample } from '$lib/types/system';
   import type { Automation } from '$lib/types/extras';
@@ -150,10 +152,38 @@
   let diagOpen = $state(!!sym0 || diag0 === '1');
   let diagSymptom = $state<Symptom | null>(sym0);
   function diagnose(s: Symptom | null) {
+    diagRestore = null;
     diagSymptom = s;
     haptic('medium');
     diagOpen = true;
   }
+  // the last finished diagnosis, kept across closes and visits
+  const lastPref = pref<LastCheck | null>('network.lastcheck', null);
+  let lastCheck = $state<LastCheck | null>(lastPref.get());
+  let diagRestore = $state<LastCheck | null>(null);
+  function saveCheck(r: LastCheck) {
+    lastCheck = r;
+    lastPref.set(r);
+  }
+  function reopenCheck() {
+    if (!lastCheck) return;
+    haptic('light');
+    diagRestore = lastCheck;
+    diagSymptom = null;
+    diagOpen = true;
+  }
+  function dismissCheck() {
+    haptic('light');
+    lastCheck = null;
+    lastPref.set(null);
+  }
+  /** re-render "2 h ago" once a minute */
+  let clock = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (clock = Date.now()), 60e3);
+    return () => clearInterval(t);
+  });
+  const LAST_SYM: Record<Symptom, string> = { slow: 'Slow', drop: 'Dropping', offline: 'No internet', site: 'Site' };
 
   // ------------------------------------------------------------------ Wi-Fi switching
   let wifiOpen = $state(untrack(() => params.wifi) === '1');
@@ -175,6 +205,27 @@
   };
   const ifaceIcon = (i: Iface): IconName => (/tailscale/i.test(`${i.name} ${i.description ?? ''}`) ? 'tailscale' : (KIND[i.kind]?.icon ?? 'network'));
   const ifaceStatus = (i: Iface) => (!i.up ? 'Not connected' : i.default || i.name === n?.default_interface ? 'In use' : 'Connected');
+  /** "802.11be" → "Wi-Fi 7"; falls back to the adapter name ("Intel(R) Wi-Fi 7 BE200") */
+  const STD: Record<string, string> = { be: 'Wi-Fi 7', ax: 'Wi-Fi 6', ac: 'Wi-Fi 5', n: 'Wi-Fi 4' };
+  function wifiStd(radio: string | null | undefined, desc: string | null | undefined) {
+    const r = /802\.11([a-z]+)/i.exec(radio ?? '')?.[1]?.toLowerCase();
+    if (r && STD[r]) return r === 'ax' && /6 ?GHz/i.test(wifi?.band ?? '') ? 'Wi-Fi 6E' : STD[r];
+    if (radio && /wi-?fi \d/i.test(radio)) return radio;
+    return /wi-?fi \d+e?/i.exec(desc ?? '')?.[0] ?? null;
+  }
+  /** "1201" → "1.2 Gbps", "866" → "866 Mbps" */
+  const link = (m: number | null | undefined) => (m == null ? null : m >= 1000 ? `${+(m / 1000).toFixed(1)} Gbps` : `${Math.round(m)} Mbps`);
+  /** one short line per adapter: Wi-Fi 6 · 5 GHz · 1.2 Gbps; the adapter name and MAC live in the detail sheet */
+  function ifaceSub(i: Iface): string | undefined {
+    if (i.kind === 'wifi') {
+      const live = i.up && (i.default || i.name === n?.default_interface || !!wifi?.ssid);
+      const parts = [wifiStd(live ? wifi?.radio : null, i.description), live ? wifi?.band : null, i.up ? link(i.speed_mbps) : null];
+      return parts.filter(Boolean).join(' \u00b7 ') || (i.up ? undefined : 'Wi-Fi');
+    }
+    const word = i.kind === 'ethernet' ? 'Wired' : i.kind === 'vpn' ? 'VPN' : i.kind === 'virtual' ? 'Virtual' : i.kind === 'cellular' ? 'Cellular' : null;
+    if (!i.up) return word ?? undefined;
+    return [word, i.kind === 'ethernet' ? link(i.speed_mbps) : null, i.ipv4[0] ? ip4(i.ipv4[0]) : null].filter(Boolean).join(' \u00b7 ') || undefined;
+  }
   const ifaces = $derived(
     (n?.interfaces ?? []).filter((i) => i.kind !== 'loopback').slice().sort((a, b) => Number(b.default) - Number(a.default) || Number(b.up) - Number(a.up)),
   );
@@ -269,6 +320,20 @@
             </button>
           {/if}
         </div>
+        {#if lastCheck}
+          {@const lc = lastCheck}
+          <div class="lastc tone-{lc.tone}">
+            <button class="lcm interactive-child" onclick={reopenCheck} aria-label="Last check: {lc.headline}, {ago(Math.min(lc.ts, clock))}. Open the result">
+              <span class="lci"><Icon name={lc.tone === 'ok' ? 'check-circle' : lc.tone === 'warn' ? 'warning' : 'error'} size={16} stroke={2.2} /></span>
+              <span class="lct">
+                <span class="lcc num">Last check \u00b7 {LAST_SYM[lc.sym]} \u00b7 {ago(Math.min(lc.ts, clock))}</span>
+                <span class="lch">{lc.headline}</span>
+              </span>
+              <Icon name="chevron-right" size={14} stroke={2.4} />
+            </button>
+            <button class="lcx interactive-child" onclick={dismissCheck} aria-label="Dismiss last check"><Icon name="close" size={14} stroke={2.4} /></button>
+          </div>
+        {/if}
       {:else}
         <div class="status"><Skeleton w="56px" h="56px" r="50%" /><div class="stext"><Skeleton w="60%" h="20px" /><Skeleton w="40%" h="14px" /></div></div>
         <div class="strip"><Skeleton h="36px" /></div>
@@ -301,7 +366,6 @@
       </div>
       <p class="hintline">
         <span>{peak ? `Peak ${bitrate(peak)}` : RANGES[range].title}</span>
-        <span>Drag to read values</span>
       </p>
     </Card>
 
@@ -362,7 +426,7 @@
 
     <!-- internet -->
     {#if n}
-      <ListGroup header="Internet" footer="Tap an address to copy it.">
+      <ListGroup header="Internet">
         <ListRow title="Public IP" value={publicIp ?? 'Unknown'} onclick={() => copy(publicIp, 'Public IP')} chevron={false} />
         {#if n.public?.country || n.public?.colo}<ListRow title="Location" value={[n.public.country, n.public.colo ? `via ${n.public.colo}` : null].filter(Boolean).join(' · ')} />{/if}
         {#if n.gateway}<ListRow title="Router" value={n.gateway} onclick={() => copy(n.gateway, 'Router address')} chevron={false} />{/if}
@@ -385,7 +449,7 @@
           {#each ifaces as i (i.name)}
             <ListRow
               title={i.name}
-              subtitle={[i.description, i.up && i.ipv4[0] ? ip4(i.ipv4[0]) : null].filter(Boolean).join(' · ') || undefined}
+              subtitle={ifaceSub(i)}
               value={ifaceStatus(i)}
               icon={ifaceIcon(i)}
               iconTint={i.up ? (KIND[i.kind]?.tint ?? 'neutral') : 'neutral'}
@@ -411,17 +475,21 @@
   {speed}
   canSpeedtest={has('speedtest')}
   onwifi={() => setTimeout(() => (wifiOpen = true), 320)}
+  restore={diagRestore}
+  onresult={saveCheck}
 />
 
 <WifiSheet bind:open={wifiOpen} net={n ?? null} />
 
 <!-- interface detail -->
-<Sheet bind:open={ifaceOpen} title={ifaceSel?.name ?? ''} subtitle={ifaceSel?.description ?? undefined} closeButton detents={['medium', 'large']}>
+<Sheet bind:open={ifaceOpen} title={ifaceSel?.name ?? ''} subtitle={ifaceSel ? ifaceSub(ifaceSel) : undefined} closeButton detents={['medium', 'large']}>
   {#if ifaceSel}
     {@const i = ifaceSel}
     <div class="sheet">
       <ListGroup>
         <ListRow title="Status" value={ifaceStatus(i)} />
+        {#if i.description}<ListRow title="Adapter" subtitle={i.description} />{/if}
+        {#if i.kind === 'wifi' && i.up && wifi?.radio}<ListRow title="Standard" value="{wifiStd(wifi.radio, i.description) ?? wifi.radio} ({wifi.radio})" />{/if}
         {#if i.up && i.speed_mbps}<ListRow title="Link speed" value={mbps(i.speed_mbps)} />{/if}
         {#if i.kind === 'virtual' || i.kind === 'vpn'}<ListRow title="Type" value={i.kind === 'vpn' ? 'VPN tunnel' : 'Virtual adapter'} />{/if}
         {#if i.mac}<ListRow title="MAC address" value={i.mac} onclick={() => copy(i.mac, 'MAC address')} chevron={false} />{/if}
@@ -430,7 +498,7 @@
         <p class="note">Virtual adapters report a nominal link speed; your real speed is set by the physical connection.</p>
       {/if}
       {#if i.ipv4.length || i.ipv6.length}
-        <ListGroup header="Addresses" footer="Tap to copy.">
+        <ListGroup header="Addresses">
           {#each i.ipv4 as a (a)}<ListRow title="IPv4" value={a} onclick={() => copy(ip4(a), 'IPv4 address')} chevron={false} />{/each}
           {#each i.ipv6 as a (a)}<ListRow title="IPv6" subtitle={a} onclick={() => copy(a.split('/')[0], 'IPv6 address')} chevron={false} />{/each}
           {#if i.gateway}<ListRow title="Gateway" value={i.gateway} onclick={() => copy(i.gateway, 'Gateway')} chevron={false} />{/if}
@@ -584,10 +652,15 @@
   .dbtn.alt :global(svg) {
     color: var(--accent);
   }
+  /* header action: 44 px tall hit area, text bottom-aligned with the WI-FI eyebrow (ListGroup's
+     .ga sits 6 px below the header's content box; see the shared-issue note) */
   .gbtn {
+    display: inline-flex;
+    align-items: flex-end;
     min-height: 44px;
-    margin: -12px 0;
-    padding: 0 2px;
+    margin: -24px 0 -2px;
+    padding: 0 8px 8px;
+    line-height: 1.333;
     border: 0;
     background: none;
     color: var(--accent);
@@ -598,14 +671,94 @@
   .gbtn:active {
     opacity: 0.5;
   }
-  /* adapter names are long ("Realtek Gaming 2.5GbE Family Controller"): let the subtitle wrap */
+  /* subtitles are one short line (Wi-Fi 6 · 5 GHz · 1.2 Gbps); the long adapter name is in the sheet */
   .ifaces > :global(.group) {
     margin: var(--sp-3) 0 0;
   }
-  .ifaces :global(.sub) {
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
+
+  /* last diagnosis */
+  .lastc {
+    display: flex;
+    align-items: center;
+    margin-top: var(--sp-3);
+    border-radius: 12px;
+    background: var(--fill);
+    --lc: var(--good);
+  }
+  .lastc.tone-warn {
+    --lc: var(--warn);
+  }
+  .lastc.tone-bad {
+    --lc: var(--bad);
+  }
+  .lcm {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: 6px 0 6px var(--sp-3);
+    border: 0;
+    background: none;
+    color: var(--label-3);
+    font: inherit;
+    text-align: left;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .lcm:active {
+    opacity: 0.55;
+  }
+  .lci {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: color-mix(in oklch, var(--lc) 16%, transparent);
+    color: var(--lc);
+  }
+  .lct {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .lcc {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lch {
+    font-size: var(--fs-subhead);
+    color: var(--label);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lcx {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    border: 0;
+    background: none;
+    color: var(--label-3);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .lcx:active {
+    opacity: 0.5;
+  }
+  .lcm:focus-visible,
+  .lcx:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: 12px;
   }
   .dbtn:focus-visible {
     outline: 2px solid var(--accent);

@@ -9,9 +9,16 @@
 //   DELETE /perf/charge-limit/once            → PerfState & { charge_once: ChargeOnce }   (revert now)
 //   topic  perf.charge_once                    → ChargeOnce (published on change)
 //   GET    /battery/health-history            → { points:[{ts, full_wh, design_wh, cycles}], last_calibrated_ms, report_ms, stats, pack:{chemistry, serial} }
+//   topic  battery.adapter                     → Adapter | null (2 s; null when unplugged). Ideally `system.battery.adapter`.
+//   GET    /battery/apps                       → BatteryApps (energy share per app over the last / current on-battery session)
+//
+// Scenario switches for screenshots (hash query, e.g. #/battery?adapter=pd):
+//   adapter=pd   a 100 W USB-C PD charger instead of the 240 W ASUS barrel adapter
+//   batt=held    battery already at the charge limit (charge on hold)
+//   batt=off     unplugged, on battery
+//   apps=none    no on-battery session yet
 
 import type { Body, MockRoute } from '$lib/mock/ext';
-import type { Proposal } from '$lib/types/ai';
 import { S, perf } from '$lib/mock/sim';
 import * as X from '$lib/mock/ext';
 import { addTimeline } from './timeline';
@@ -89,11 +96,125 @@ function healthHistory() {
   };
 }
 
+// ------------------------------------------------------------------ scenarios (hash query)
+
+const hashQ = () => new URLSearchParams((typeof location !== 'undefined' ? location.hash : '').split('?')[1] ?? '');
+let scenarioApplied = false;
+function scenario() {
+  if (scenarioApplied) return;
+  scenarioApplied = true;
+  const q = hashQ();
+  if (q.get('batt') === 'held') S.battery = S.chargeLimit;
+  if (q.get('batt') === 'off') {
+    S.plugged = false;
+    S.battery = 64;
+  }
+}
+// after every module has evaluated (sim is part of the mock's import cycle)
+queueMicrotask(() => {
+  try {
+    scenario();
+  } catch {
+    /* mock not active */
+  }
+});
+
+// ------------------------------------------------------------------ adapter
+
+interface Adapter {
+  watts: number;
+  name: string;
+  kind: 'barrel' | 'usb-c-pd';
+  /** what the adapter is supplying right now (W), capped at `watts` */
+  drawing_w: number;
+  /** what the PC would pull with an unlimited supply (W) */
+  demand_w: number;
+}
+
+function adapter(): Adapter | null {
+  scenario();
+  if (!S.plugged) return null;
+  const pd = hashQ().get('adapter') === 'pd';
+  const charging = S.battery < S.chargeLimit - 0.5;
+  // screen, board, RAM and SSD + CPU package + GPU + charging current
+  const t = Date.now() / 1000;
+  const demand = 21 + S.cpu * 0.9 + (S.minerOn ? 68 : 9) + (charging ? 34 : 0) + Math.sin(t / 7) * 1.5;
+  const watts = pd ? 100 : 240;
+  return {
+    watts,
+    name: pd ? 'USB-C charger' : 'ASUS',
+    kind: pd ? 'usb-c-pd' : 'barrel',
+    drawing_w: Math.round(Math.min(watts, demand) * 10) / 10,
+    demand_w: Math.round(demand * 10) / 10,
+  };
+}
+
+// ------------------------------------------------------------------ apps on battery
+
+interface AppDrain {
+  exe: string;
+  name: string;
+  share_pct: number;
+  wh: number;
+  /** minutes in the foreground during the session */
+  fg_min: number;
+}
+
+/** The latest on-battery stretch: matches the system history mock (unplugged 19:15–20:36 each evening). */
+function lastSession() {
+  const now = new Date();
+  const at = (d: Date, h: number, m: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m).getTime();
+  let from = at(now, 19, 15);
+  let to = at(now, 20, 36);
+  if (now.getTime() < to) {
+    const y = new Date(now.getTime() - DAY);
+    from = at(y, 19, 15);
+    to = at(y, 20, 36);
+  }
+  return { from, to };
+}
+
+const APPS: Omit<AppDrain, 'wh'>[] = [
+  { exe: 'chrome.exe', name: 'Google Chrome', share_pct: 31, fg_min: 46 },
+  { exe: 'Discord.exe', name: 'Discord', share_pct: 17, fg_min: 22 },
+  { exe: 'Code.exe', name: 'Visual Studio Code', share_pct: 14, fg_min: 13 },
+  { exe: 'dwm.exe', name: 'Desktop Window Manager', share_pct: 9, fg_min: 0 },
+  { exe: 'Spotify.exe', name: 'Spotify', share_pct: 7, fg_min: 2 },
+  { exe: 'alwayson-agent.exe', name: 'AlwaysOn', share_pct: 2, fg_min: 0 },
+];
+
+function batteryApps() {
+  scenario();
+  if (hashQ().get('apps') === 'none') return { session: null, apps: [] };
+  const live = !S.plugged;
+  const s = live ? { from: Date.now() - 38 * 60e3, to: Date.now() } : lastSession();
+  const startPct = live ? Math.min(100, Math.round(S.battery) + 15) : 80;
+  const endPct = live ? Math.round(S.battery) : 40;
+  const drainedPct = startPct - endPct;
+  const wh = Math.round(((84.6 * drainedPct) / 100) * 10) / 10;
+  const listed = APPS.reduce((a, x) => a + x.share_pct, 0);
+  const apps: AppDrain[] = APPS.map((a) => ({ ...a, wh: Math.round(((wh * a.share_pct) / 100) * 10) / 10 }));
+  return {
+    session: {
+      from_ms: s.from,
+      to_ms: s.to,
+      live,
+      start_pct: startPct,
+      end_pct: endPct,
+      drained_wh: wh,
+      avg_w: Math.round((wh / ((s.to - s.from) / 3600e3)) * 10) / 10,
+    },
+    apps,
+    /** screen, Wi-Fi and the OS when no app was responsible */
+    other_pct: 100 - listed,
+  };
+}
+
 // ------------------------------------------------------------------ routes
 
-export const topics = { 'perf.charge_once': () => onceState() };
+export const topics = { 'perf.charge_once': () => onceState(), 'battery.adapter': () => adapter() };
 // re-evaluated every few seconds so an unplug or the 12 h timer reverts on its own
-export const cadence = { 'perf.charge_once': 5000 };
+export const cadence = { 'perf.charge_once': 5000, 'battery.adapter': 2000 };
 
 export const routes: MockRoute[] = [
   [
@@ -140,6 +261,8 @@ export const routes: MockRoute[] = [
     },
   ],
   ['GET', /^\/battery\/health-history$/, () => healthHistory()],
+  ['GET', /^\/battery\/adapter$/, () => adapter()],
+  ['GET', /^\/battery\/apps$/, () => batteryApps()],
 ];
 
 // ------------------------------------------------------------------ AI
@@ -168,24 +291,12 @@ export const ask: Record<string, (body: Body) => string> = {
     const third = `\n\nTime at 100% is low (${atFull}%) and it averages **${Math.round(tempC)}°C**, ${tempC >= 40 ? 'which is warm — heat ages cells faster than cycles do.' : 'which is comfortable for the cells.'}`;
     return first + second + third;
   },
-};
-
-/** Proposals for /ai/ask by topic prefix (merged by lib/mock/ext/monitor.ts; consumed once ext.ts/index.ts support it). */
-export const askActions: Record<string, (body: Body) => Proposal[]> = {
-  'battery.care': () =>
-    S.chargeLimit > 60
-      ? [
-          X.registerProposal({
-            proposal_id: '',
-            action: 'perf.set_charge_limit',
-            title: 'Use 60%',
-            args: { limit: 60 },
-            reason: 'Keeps the cells at a low-stress level while the PC is docked.',
-            dangerous: false,
-            status: 'proposed',
-            source: 'ask',
-            created_ms: Date.now(),
-          } as Proposal),
-        ]
-      : [],
+  'battery.apps': (body) => {
+    const d = (body.data ?? {}) as { apps?: { name: string; share_pct: number; fg_min?: number | null }[]; other_pct?: number };
+    const apps = d.apps ?? [];
+    const top = apps[0];
+    const bg = apps.find((a) => a.fg_min === 0 && a.share_pct >= 5);
+    if (!top) return 'There is no on-battery session to look at yet.';
+    return `**${top.name}** used the most battery (${Math.round(top.share_pct)}%), mostly while it was on screen — video and many open tabs keep the GPU and Wi-Fi busy.${bg ? ` **${bg.name}** took ${Math.round(bg.share_pct)}% without being on screen; that's normal for Windows' compositor, but it grows with a high refresh rate.` : ''}\n\nOn battery, switching to **Silent** mode and closing Discord's overlay would add roughly 20 minutes.`;
+  },
 };

@@ -44,16 +44,15 @@
 
 <Card title="Processor" icon="cpu" stale={snap.stale}>
   {#if s}
-    <p class="model">{name || 'CPU'}</p>
+    <p class="model">
+      <span class="mname">{name || 'CPU'}</span>
+      {#if s.cpu.power_w != null}<span class="mpow"><span class="t-tertiary">Power</span> <span class="num">{Math.round(s.cpu.power_w)} W</span></span>{/if}
+    </p>
+    <!-- three stats: four squeezed "2.74 GHz" against "50°" on a phone; package power sits on the model line -->
     <div class="stats">
       <Stat label="Usage" value="{snap.cpu}%" color={toneColor(tone(snap.cpu, 75, 90), COLOR.cpu)} />
       <Stat label="Clock" value={ghz(s.cpu.freq_mhz)} />
       <Stat label="Temp" value={deg(snap.cpuTemp)} color={toneColor(tone(snap.cpuTemp))} />
-      {#if s.cpu.power_w != null}
-        <Stat label="Power" value="{Math.round(s.cpu.power_w)} W" />
-      {:else}
-        <Stat label="Threads" value={String(s.cpu.threads)} />
-      {/if}
     </div>
 
     {#each groups as g (g.name)}
@@ -75,7 +74,7 @@
     {/each}
     {#if busiest}
       <p class="caption">
-        Busiest: thread <span class="num">{busiest.i + 1}</span> at <span class="num">{Math.round(busiest.v)}%</span> · tap a bar for its clock and history
+        Busiest: thread <span class="num">{busiest.i + 1}</span> at <span class="num">{Math.round(busiest.v)}%</span>
       </p>
     {/if}
 
@@ -98,17 +97,28 @@
 
 <style>
   .model {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-3);
     margin: 0 0 var(--sp-3);
     font-size: var(--fs-subhead);
     color: var(--label-2);
-    overflow: hidden;
-    text-overflow: ellipsis;
+  }
+  .mname {
+    min-width: 0;
+    text-wrap: pretty;
+  }
+  .mpow {
+    flex-shrink: 0;
     white-space: nowrap;
+    color: var(--label-2);
   }
   .stats {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: var(--sp-2);
+    grid-template-columns: repeat(3, minmax(4.75rem, 1fr));
+    gap: var(--sp-3);
+    font-variant-numeric: tabular-nums;
   }
   .group {
     margin-top: var(--sp-4);

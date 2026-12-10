@@ -40,7 +40,7 @@
   import Insight from './Insight.svelte';
   import AppIcon from './AppIcon.svelte';
   import { signatureFor } from './signatures';
-  import { times, memParts, pctShort, PRIORITY_LABEL, rateLong, type Anomaly, type Baseline, type HistPoint, type ProcDetails, type ProcHistory, type Row } from './model';
+  import { times, memParts, pctShort, PRIORITY_LABEL, PRIORITY_SHORT, rateLong, type Anomaly, type Baseline, type HistPoint, type Priority, type ProcDetails, type ProcHistory, type Row } from './model';
 
   interface Props {
     open?: boolean;
@@ -51,17 +51,19 @@
     forceAi: boolean;
     busy: boolean;
     caps: Caps;
-    onkill: (row: Row, all: boolean) => void;
+    onkill: (row: Row, all: boolean) => unknown;
     onsuspend: (row: Row, on: boolean) => void;
     onrestart: (row: Row) => void;
     onreveal: (row: Row) => void;
     onpriority: (row: Row) => void;
-    onefficiency: (row: Row, on: boolean) => void;
+    onefficiency: (row: Row, on: boolean) => unknown;
+    /** set a priority directly (the AI answer's "Lower priority" chip) */
+    onsetpriority?: (row: Row, p: Priority) => unknown;
     /** open another process (parent / child PID) */
     onopenpid: (pid: number) => void;
     onexecuted: (p: Proposal) => void;
   }
-  let { open = $bindable(false), row, anomaly, baseline, forceAi, busy, caps, onkill, onsuspend, onrestart, onreveal, onpriority, onefficiency, onopenpid, onexecuted }: Props = $props();
+  let { open = $bindable(false), row, anomaly, baseline, forceAi, busy, caps, onkill, onsuspend, onrestart, onreveal, onpriority, onefficiency, onsetpriority, onopenpid, onexecuted }: Props = $props();
 
   const key = $derived(row?.key ?? null);
   const mainPid = $derived(row?.pids[0] ?? null);
@@ -202,6 +204,13 @@
   const dir = $derived(row?.exe ? row.exe.replace(/[\\/][^\\/]*$/, '') : null);
   const parentPid = $derived(details?.parent ?? row?.parent ?? null);
   const memNow = $derived(row ? memParts(row.mem) : null);
+  /** signer / publisher line, skipped when it only repeats the name ("BzMiner / BzMiner") */
+  const publisher = $derived.by(() => {
+    const p = details?.signer || sig?.publisher || null;
+    if (!p || !row) return p;
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return norm(p) === norm(row.title) ? null : p;
+  });
 
   interface QA {
     id: string;
@@ -220,7 +229,7 @@
     if (caps.efficiency) out.push({ id: 'eco', label: 'Efficiency', sub: r.eco ? 'On' : 'Off', icon: 'leaf', run: () => onefficiency(r, !r.eco), disabled: locked });
     if (caps.restart) out.push({ id: 'restart', label: 'Restart', icon: 'restart', run: () => onrestart(r), disabled: locked || !r.exe });
     if (r.exe) out.push({ id: 'reveal', label: 'Location', icon: 'folder', run: () => onreveal(r) });
-    if (caps.priority) out.push({ id: 'prio', label: 'Priority', sub: priority ? PRIORITY_LABEL[priority] : undefined, icon: 'sliders', run: () => onpriority(r), disabled: locked });
+    if (caps.priority) out.push({ id: 'prio', label: 'Priority', sub: priority ? PRIORITY_SHORT[priority] : undefined, icon: 'sliders', run: () => onpriority(r), disabled: locked });
     return out;
   });
 </script>
@@ -237,10 +246,10 @@
         <AppIcon name={row.name} title={row.title} inline={row.icon} size={56} />
         <div class="who">
           <span class="nm">{row.title}</span>
-          {#if details?.signer || sig || (details && details.signer === null)}
-            <span class="pub">
-              {#if details?.signer}{details.signer}{:else if sig}{sig.publisher}{:else}<span class="unsigned">Unsigned</span>{/if}
-            </span>
+          {#if publisher}
+            <span class="pub">{publisher}</span>
+          {:else if details && details.signer === null && !sig}
+            <span class="pub"><span class="unsigned">Unsigned</span></span>
           {/if}
           <span class="pub">
             {row.name} · {#if row.count > 1}{row.count} processes{:else}PID <span class="mono pidv">{row.pids[0]}</span>{/if}
@@ -308,7 +317,20 @@
       {/if}
 
       {#key row.key}
-        <Insight {row} {details} ready={detailsReady} {anomaly} {baseline} force={forceAi} {onexecuted} />
+        <Insight
+          {row}
+          {details}
+          ready={detailsReady}
+          {anomaly}
+          {baseline}
+          force={forceAi}
+          {caps}
+          {priority}
+          {onexecuted}
+          {onefficiency}
+          {onsetpriority}
+          {onkill}
+        />
       {/key}
 
       <ListGroup header="Details">
@@ -399,7 +421,9 @@
             label={row.count > 1 && killAll ? `Hold to end all ${row.count}` : `Hold to end ${row.title}`}
             holdingLabel="Keep holding…"
             {busy}
-            onconfirm={() => onkill(row, killAll && row.count > 1)}
+            onconfirm={async () => {
+              await onkill(row, killAll && row.count > 1);
+            }}
           />
           <p class="killnote">Unsaved work in {row.title} will be lost.</p>
         </div>

@@ -54,7 +54,9 @@ export function sensorsOf(s: SysX | undefined): Sensor[] {
       unit: 'rpm',
       tone: 'normal',
       icon: 'fan',
-      spin: f.rpm > 0 ? Math.max(0.25, Math.min(3, 2400 / f.rpm)) : 0,
+      // one turn takes 2400/rpm s (∝ 1/rpm), clamped to 0.25–3 s and quantised to 0.05 s so the
+      // CSS duration (which restarts the turn when it changes) only moves on a real speed change
+      spin: f.rpm > 0 ? Math.round(Math.max(0.25, Math.min(3, 2400 / f.rpm)) * 20) / 20 : 0,
       hist: key === 'cpu' ? 'fan_cpu' : key === 'gpu' ? 'fan_gpu' : undefined,
     });
   });

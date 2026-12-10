@@ -82,7 +82,7 @@
                 {#each r.devices as d (d.name)}
                   <span class="dev" class:unknown={d.kind === 'unknown'}><Icon name={deviceIcon(d.kind)} size={11} stroke={2.4} />{d.kind === 'unknown' ? 'Unknown' : d.name}</span>
                 {/each}
-                {#if r.last}<span class="when">last {ago(r.last.ts, now)}</span>{/if}
+                {#if r.last}<span class="when">last {ago(Math.min(r.last.ts, now), now)}</span>{/if}
               </span>
             </span>
           </button>

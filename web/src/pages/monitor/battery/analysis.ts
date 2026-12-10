@@ -175,3 +175,65 @@ export interface ChargeOnce {
   started_ms?: number | null;
   revert?: string;
 }
+
+// ------------------------------------------------------------------ power adapter (proposed topic battery.adapter / system.battery.adapter)
+
+export interface Adapter {
+  /** rated output (W) */
+  watts: number;
+  /** maker or kind as reported ("ASUS", "USB-C charger") */
+  name: string;
+  kind: 'barrel' | 'usb-c-pd' | string;
+  /** what it's supplying right now (W) */
+  drawing_w: number | null;
+  /** what the PC would pull with an unlimited supply (W); above `watts` means the battery covers the gap */
+  demand_w?: number | null;
+}
+
+/** "240 W ASUS adapter", "100 W USB-C charger" */
+export function adapterLabel(a: Adapter): string {
+  const n = a.name.trim();
+  const usb = a.kind === 'usb-c-pd';
+  if (/charger|adapter/i.test(n)) return `${Math.round(a.watts)} W ${n}`;
+  return `${Math.round(a.watts)} W ${n} ${usb ? 'USB-C charger' : 'adapter'}`;
+}
+
+/**
+ * Can this adapter run the PC flat out (GPU at its power limit + a busy CPU)? Returns the shortfall
+ * in watts when it can't, else null.
+ */
+export function adapterShortfall(a: Adapter, gpuLimitW: number | null | undefined): number | null {
+  const need = (gpuLimitW && gpuLimitW > 20 ? gpuLimitW : 0) + 65 + 20; // GPU + CPU package + the rest
+  if (need <= 85) return null; // no dGPU we know of: nearly any charger keeps up
+  return a.watts < need * 0.85 ? Math.round(need - a.watts) : null;
+}
+
+// ------------------------------------------------------------------ apps on battery (proposed GET /battery/apps)
+
+export interface AppDrain {
+  exe: string;
+  name: string;
+  share_pct: number;
+  wh: number | null;
+  fg_min?: number | null;
+}
+export interface BatteryApps {
+  session: { from_ms: number; to_ms: number; live?: boolean; start_pct?: number | null; end_pct?: number | null; drained_wh?: number | null; avg_w?: number | null } | null;
+  apps: AppDrain[];
+  other_pct?: number | null;
+}
+
+/** "Today 7:15 PM", "Yesterday 9:12 PM", "Mon 6:00 AM", "12 Mar" */
+export function whenLabel(ms: number, now = Date.now()): string {
+  const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(ms);
+  const day = (t: number) => {
+    const d = new Date(t);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  };
+  const days = Math.round((day(now) - day(ms)) / 86400e3);
+  if (days <= 0) return `today ${clock}`;
+  if (days === 1) return `yesterday ${clock}`;
+  if (days < 7) return `${new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(ms)} ${clock}`;
+  return new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' }).format(ms);
+}

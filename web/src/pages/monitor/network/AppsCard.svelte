@@ -1,7 +1,9 @@
 <!--
   Bandwidth: today / this-month data totals (+ 30-day bars) and the apps using the network right
-  now: apps moving data right now float to the top with a live rate pill (↓ 18 Mb/s); idle apps
-  sit below, dimmed, with today's total. Each opens Pause / Limit controls in a sheet. Hidden when
+  now: apps moving data right now float to the top with plain tabular rates (↓ 4.2 M/s ↑ 120 K/s,
+  only the top consumer tinted); idle apps sit below, dimmed, with today's total. Rows only swap
+  when one beats the other by > 20 % for two polls in a row, and the order is frozen while a
+  finger is on the list (+ 2 s after), so rows never jump under a tap. Each opens Pause / Limit controls in a sheet. Hidden when
   the agent has neither endpoint. Skeleton only while the first load is pending; a failed first
   load shows an error with Retry.
   Data: GET /network/usage, GET /network/apps (polled 3 s), actions network.app_pause /
@@ -9,19 +11,21 @@
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Segmented from '$lib/ui/Segmented.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import { flip } from 'svelte/animate';
+  import { cubicOut } from 'svelte/easing';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { api } from '$lib/core/api';
   import { runAction } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { bytes } from '$lib/core/format';
-  import { glyph } from '../ProcRow.svelte';
+  import AppIcon from '../processes/AppIcon.svelte';
   import { poll, procLabel } from '../util';
   import { bitrate, errText, isUnsupported, unsupported, type AppUsage, type UsageTotals } from './net';
 
@@ -40,11 +44,76 @@
   const order = (a: AppUsage, b: AppUsage) =>
     Number(isActive(b)) - Number(isActive(a)) || (isActive(a) ? rate(b) - rate(a) : (b.today_bytes ?? 0) - (a.today_bytes ?? 0));
 
+  // ---------------------------------------------------------------- stable ordering (hysteresis)
+  /** y clearly out-ranks x: it became active while x isn't, or leads it by more than 20 %. */
+  function beats(y: AppUsage, x: AppUsage) {
+    const ay = isActive(y);
+    const ax = isActive(x);
+    if (ay !== ax) return ay;
+    const vy = ay ? rate(y) : (y.today_bytes ?? 0);
+    const vx = ax ? rate(x) : (x.today_bytes ?? 0);
+    return vy > vx * 1.2 && vy > 0;
+  }
+  /** consecutive polls each "x above y, but y beats x" pair has held for */
+  let streak = new Map<string, number>();
+  let touching = false;
+  let holdUntil = 0;
+  const frozen = () => touching || Date.now() < holdUntil;
+  function touchStart() {
+    touching = true;
+  }
+  $effect(() => {
+    const up = () => {
+      if (!touching) return;
+      touching = false;
+      holdUntil = Date.now() + 2000;
+    };
+    window.addEventListener('pointerup', up, true);
+    window.addEventListener('pointercancel', up, true);
+    return () => {
+      window.removeEventListener('pointerup', up, true);
+      window.removeEventListener('pointercancel', up, true);
+    };
+  });
+  /** Lay out a fresh poll against the current row order. */
+  function arrange(fresh: AppUsage[]): AppUsage[] {
+    const prev = apps ?? [];
+    if (!prev.length) {
+      streak = new Map();
+      return fresh.slice().sort(order);
+    }
+    const by = new Map(fresh.map((a) => [a.name, a]));
+    const kept = prev.map((a) => by.get(a.name)).filter((a): a is AppUsage => !!a);
+    const seen = new Set(kept.map((a) => a.name));
+    const next = [...kept, ...fresh.filter((a) => !seen.has(a.name)).sort(order)];
+    if (frozen()) return next; // hold every row; values still update in place
+    const s = new Map<string, number>();
+    for (let i = 0; i < next.length; i++)
+      for (let j = i + 1; j < next.length; j++) {
+        if (!beats(next[j], next[i])) continue;
+        const k = `${next[i].name}|${next[j].name}`;
+        s.set(k, (streak.get(k) ?? 0) + 1);
+      }
+    streak = s;
+    // bubble only the pairs that have out-ranked for two polls in a row
+    for (let pass = 0; pass < next.length; pass++) {
+      let moved = false;
+      for (let i = 0; i + 1 < next.length; i++) {
+        if ((s.get(`${next[i].name}|${next[i + 1].name}`) ?? 0) >= 2) {
+          [next[i], next[i + 1]] = [next[i + 1], next[i]];
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    return next;
+  }
+
   async function loadApps() {
     if (appsGone) return;
     try {
       const r = await api.get<{ apps: AppUsage[] } | AppUsage[]>('/network/apps');
-      apps = (Array.isArray(r) ? r : (r?.apps ?? [])).slice().sort(order);
+      apps = arrange(Array.isArray(r) ? r : (r?.apps ?? []));
       failed = false;
     } catch (e) {
       if (isUnsupported(e)) {
@@ -100,8 +169,16 @@
 
   let all = $state(false);
   const activeCount = $derived((apps ?? []).filter(isActive).length);
-  // always show every active app; idle ones fill up to 5 rows unless expanded
-  const shown = $derived((apps ?? []).slice(0, all ? 12 : Math.max(5, activeCount)));
+  // always show every active app (even one still waiting to climb); idle ones fill up to 5 rows
+  const lastActive = $derived((apps ?? []).findLastIndex(isActive));
+  const shown = $derived((apps ?? []).slice(0, all ? 12 : Math.max(5, lastActive + 1)));
+  /** the single app moving the most data right now: the only row whose rate is tinted */
+  const top = $derived.by(() => {
+    let best: AppUsage | null = null;
+    for (const a of apps ?? []) if (isActive(a) && (!best || rate(a) > rate(best))) best = a;
+    return best?.name ?? null;
+  });
+  const anim = $derived(settings.reducedMotion ? 0 : 1);
   const days = $derived(usage?.days?.slice(-30) ?? []);
   const dayMax = $derived(Math.max(1, ...days.map((d) => d.rx_bytes + d.tx_bytes)));
 
@@ -210,40 +287,41 @@
           <p class="empty">No app has used the network today.</p>
         {:else}
           {#if !activeCount}<p class="quiet">Nothing is using the network right now.</p>{/if}
-          {#each shown as a (a.name)}
-            {@const g = glyph(a.name)}
-            {@const on = isActive(a)}
-            {@const up = (a.tx_bps ?? 0) > (a.rx_bps ?? 0)}
-            <ContextMenu items={menu(a)} title={nice(a.name)}>
-              <button
-                class="arow interactive-child"
-                class:paused={a.paused}
-                class:idle={!on && !a.paused}
-                onclick={() => open(a)}
-                aria-label="{nice(a.name)}, {on ? `${up ? 'uploading' : 'downloading'} ${bitrate(up ? a.tx_bps : a.rx_bps)}` : a.paused ? 'paused' : 'idle'}, {bytes(a.today_bytes)} today"
-              >
-                <span class="chip tint-{g.tint}">
-                  {#if g.icon}<Icon name={g.icon} size={18} stroke={2} />{:else}<span class="initial">{nice(a.name).charAt(0).toUpperCase()}</span>{/if}
-                </span>
-                <span class="am">
-                  <span class="an">
-                    <span class="nm">{nice(a.name)}</span>
-                    {#if a.limit_bps && !a.paused}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
-                  </span>
-                  <span class="ar num">
-                    {bytes(a.today_bytes)} today{#if on}&nbsp;<span class="dim">·</span> {#if up}<span class="dn">↓</span> {bitrate(a.rx_bps)}{:else}<span class="upc">↑</span> {bitrate(a.tx_bps)}{/if}{/if}
-                  </span>
-                </span>
-                {#if a.paused}
-                  <span class="pill paused-pill">Paused</span>
-                {:else if on}
-                  <span class="pill live" class:upl={up}><span class="ldot" aria-hidden="true"></span><span class="num">{up ? '↑' : '↓'} {bitrate(up ? a.tx_bps : a.rx_bps)}</span></span>
-                {:else}
-                  <span class="idle-l">Idle</span>
-                {/if}
-              </button>
-            </ContextMenu>
-          {/each}
+          <div class="alist" role="list" onpointerdown={touchStart}>
+            {#each shown as a (a.name)}
+              {@const on = isActive(a)}
+              <div class="ai" role="listitem" animate:flip={{ duration: 300 * anim, easing: cubicOut }}>
+                <ContextMenu items={menu(a)} title={nice(a.name)}>
+                  <button
+                    class="arow interactive-child"
+                    class:paused={a.paused}
+                    class:idle={!on && !a.paused}
+                    onclick={() => open(a)}
+                    aria-label="{nice(a.name)}, {on ? `down ${bitrate(a.rx_bps)}, up ${bitrate(a.tx_bps)}` : a.paused ? 'paused' : 'idle'}, {bytes(a.today_bytes)} today"
+                  >
+                    <span class="ic"><AppIcon name={a.name} title={nice(a.name)} size={34} /></span>
+                    <span class="am">
+                      <span class="an">
+                        <span class="nm">{nice(a.name)}</span>
+                        {#if a.limit_bps && !a.paused}<span class="badge lim">≤ {bitrate(a.limit_bps)}</span>{/if}
+                      </span>
+                      <span class="ar num">{bytes(a.today_bytes)} today</span>
+                    </span>
+                    {#if a.paused}
+                      <span class="pill paused-pill">Paused</span>
+                    {:else if on}
+                      <span class="rates num" class:top={a.name === top}>
+                        <span><span class="arr">↓</span> {bitrate(a.rx_bps)}</span>
+                        <span><span class="arr">↑</span> {bitrate(a.tx_bps)}</span>
+                      </span>
+                    {:else}
+                      <span class="idle-l">Idle</span>
+                    {/if}
+                  </button>
+                </ContextMenu>
+              </div>
+            {/each}
+          </div>
           {#if apps.length > 5}
             <button class="more interactive-child" onclick={() => (all = !all)}>{all ? 'Show less' : `Show all ${apps.length}`}</button>
           {/if}
@@ -396,15 +474,19 @@
   .arow:active {
     opacity: 0.55;
   }
-  :global(* + *) > .arow {
+  .ai + .ai {
     border-top: 0.5px solid var(--separator);
   }
-  .arow.paused .chip,
+  .arow.paused .ic,
   .arow.paused .am {
     opacity: 0.55;
   }
-  .arow.idle .chip {
+  .arow.idle .ic {
     opacity: 0.6;
+  }
+  .ic {
+    display: flex;
+    flex-shrink: 0;
   }
   .arow.idle .nm {
     color: var(--label-2);
@@ -425,20 +507,28 @@
     font-weight: var(--w-semibold);
     white-space: nowrap;
   }
-  .pill.live {
-    background: var(--accent-soft);
-    color: var(--accent);
+  .rates {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 1px;
+    font-size: var(--fs-footnote);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
+    text-align: right;
+    white-space: nowrap;
   }
-  .pill.live.upl {
-    background: var(--good-bg, color-mix(in oklch, var(--good) 16%, transparent));
-    color: var(--good);
+  .rates .arr {
+    color: var(--label-3);
   }
-  .ldot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
-    animation: ao-pulse 2s var(--ease-in-out) infinite;
+  .rates.top {
+    color: var(--cool);
+    font-weight: var(--w-semibold);
+  }
+  .rates.top .arr {
+    color: inherit;
+    opacity: 0.7;
   }
   .paused-pill {
     background: color-mix(in oklch, var(--warn) 18%, transparent);
@@ -472,48 +562,6 @@
   }
   .err {
     padding: var(--sp-2) 0 var(--sp-1);
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .ldot {
-      animation: none;
-    }
-  }
-  .chip {
-    width: 34px;
-    height: 34px;
-    flex-shrink: 0;
-    border-radius: 9px;
-    display: grid;
-    place-items: center;
-  }
-  .initial {
-    font-family: var(--font-rounded);
-    font-weight: var(--w-bold);
-    font-size: var(--fs-callout);
-  }
-  .tint-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .tint-good {
-    background: color-mix(in oklch, var(--good) 18%, transparent);
-    color: var(--good);
-  }
-  .tint-warn {
-    background: color-mix(in oklch, var(--warn) 18%, transparent);
-    color: var(--warn);
-  }
-  .tint-bad {
-    background: color-mix(in oklch, var(--bad) 18%, transparent);
-    color: var(--bad);
-  }
-  .tint-cool {
-    background: color-mix(in oklch, var(--cool) 18%, transparent);
-    color: var(--cool);
-  }
-  .tint-neutral {
-    background: var(--fill);
-    color: var(--label-2);
   }
   .am {
     flex: 1;
@@ -549,22 +597,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .dn {
-    color: var(--accent);
-    font-weight: var(--w-semibold);
-  }
-  .upc {
-    color: var(--good);
-    font-weight: var(--w-semibold);
-  }
-  .dim {
-    color: var(--label-3);
-  }
-  .at {
-    flex-shrink: 0;
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
   }
   .more {
     width: 100%;

@@ -300,6 +300,8 @@ interface SpeedResult {
   ping_ms: number;
   jitter_ms: number;
   server: string;
+  /** BACKEND_GAP: not in docs/API.md; the nightly automation vs a person pressing Run test */
+  trigger: 'scheduled' | 'manual';
 }
 
 const MIN = 60e3;
@@ -309,11 +311,14 @@ const LAST = now() - 31 * MIN;
 // 20 results over ~3 weeks: nightly 03:00 runs plus a few manual ones, one bad evening ~6 days ago.
 const history: SpeedResult[] = (() => {
   const out: SpeedResult[] = [];
-  const at3 = (daysAgo: number) => {
+  const raw3 = (daysAgo: number) => {
     const d = new Date(now() - daysAgo * DAY);
     d.setHours(3, 0, 0, 0);
     return d.getTime();
   };
+  // before ~3:30 AM today's nightly run hasn't happened yet: the newest one is yesterday's
+  const shift = raw3(0) >= LAST ? 1 : 0;
+  const at3 = (daysAgo: number) => raw3(daysAgo + shift);
   const plan: [number, number, number][] = [
     // [ts, down, up]
     [at3(19), 921, 41.6],
@@ -337,7 +342,11 @@ const history: SpeedResult[] = (() => {
     [at3(0), 906, 40.3],
     [LAST, 912, 41.2],
   ];
-  for (const [ts, d, u] of plan) out.push({ ts, down_mbps: d, up_mbps: u, ping_ms: round(d < 600 ? 31 : rnd(10.5, 13.5), 1), jitter_ms: round(d < 600 ? 9.4 : rnd(0.9, 2.4), 1), server: 'Cloudflare SJC' });
+  for (const [ts, d, u] of plan) {
+    // nightly runs land exactly on 03:00; anything else (and the latest) was started by hand
+    const trigger = ts !== LAST && new Date(ts).getHours() === 3 && new Date(ts).getMinutes() === 0 ? 'scheduled' : 'manual';
+    out.push({ ts, down_mbps: d, up_mbps: u, ping_ms: round(d < 600 ? 31 : rnd(10.5, 13.5), 1), jitter_ms: round(d < 600 ? 9.4 : rnd(0.9, 2.4), 1), server: 'Cloudflare SJC', trigger });
+  }
   out[out.length - 1].ping_ms = 12;
   out[out.length - 1].jitter_ms = 1.8;
   return out;
@@ -378,7 +387,7 @@ async function runSpeed(short: boolean) {
       put({ progress: 0.6 + (i / nu) * 0.4, up_mbps: round(upTarget * ramp * rnd(0.92, 1.05), 1) });
     }
     put({ running: false, phase: 'done', up_mbps: round(upTarget, 1), progress: 1, finished_ms: now() });
-    history.push({ ts: now(), down_mbps: speed.down_mbps ?? 0, up_mbps: speed.up_mbps ?? 0, ping_ms: speed.ping_ms ?? 0, jitter_ms: speed.jitter_ms ?? 0, server: speed.server ?? 'Cloudflare' });
+    history.push({ ts: now(), down_mbps: speed.down_mbps ?? 0, up_mbps: speed.up_mbps ?? 0, ping_ms: speed.ping_ms ?? 0, jitter_ms: speed.jitter_ms ?? 0, server: speed.server ?? 'Cloudflare', trigger: 'manual' });
     if (history.length > 20) history.splice(0, history.length - 20);
     addTimeline('network', 'success', 'Speed test finished', `${Math.round(speed.down_mbps ?? 0)} Mbps down · ${Math.round(speed.up_mbps ?? 0)} Mbps up · ${Math.round(speed.ping_ms ?? 0)} ms`);
   } catch {

@@ -1,8 +1,9 @@
 <!--
   Timeline: everything the agent noticed, newest first, grouped by day — camera / mic / screen,
   sign-ins, crashes, miner runs, updates, power, network, apps and the assistant.
-  Every count on the page (subtitle, chip badge, digest stats, AI prompt) comes from one `stats()`
-  over the last 24 h; the digest's Attention / Privacy / Sign-ins stats are tappable filters.
+  Counts come from one `stats()` over the last 24 h and appear once each: the Needs-attention chip
+  badge and the digest's Attention / Privacy / Sign-ins stats (tappable filters); the subtitle only
+  names the window.
   Problems get deterministic quick fixes (monitor/timeline/fixes.ts — no AI needed): in the sheet,
   in the long-press menu and as the row's trailing swipe ([Reviewed] [Fix]; a full swipe runs the
   fix, or opens the sheet for hold-to-confirm ones). Rows: tap → detail sheet, swipe right → Mark
@@ -251,17 +252,38 @@
     const today = startOfDay(now);
     const out: { key: number; label: string; items: Ev[] }[] = [];
     for (const e of visible) {
-      const k = startOfDay(e.ts);
+      const k = startOfDay(Math.min(e.ts, now));
       let g = out[out.length - 1];
       if (!g || g.key !== k) {
         const diff = Math.round((today - k) / DAY);
-        g = { key: k, label: diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : dayDate(k), items: [] };
+        g = { key: k, label: diff <= 0 ? 'Today' : diff === 1 ? 'Yesterday' : dayDate(k), items: [] };
         out.push(g);
       }
       g.items.push(e);
     }
-    return out;
+    return anchor == null ? splitTonight(out, now) : out;
   });
+
+  /**
+   * Just after midnight a "Yesterday" header would sit above rows reading "2 min ago". Before 6 AM,
+   * yesterday's evening (from 6 PM) gets its own section when its newest event is under 3 h old:
+   * "Earlier tonight" when it heads the list, "Last night" under a Today section. The rest of
+   * yesterday keeps its header. Pure function of the list and `now`, so it's stable between renders.
+   */
+  function splitTonight(out: { key: number; label: string; items: Ev[] }[], t: number) {
+    if (new Date(t).getHours() >= 6) return out;
+    const yKey = startOfDay(startOfDay(t) - 1);
+    const i = out.findIndex((g) => g.key === yKey);
+    if (i < 0 || i > 1 || (i === 1 && out[0].label !== 'Today')) return out;
+    const y = out[i];
+    if (t - Math.min(y.items[0].ts, t) >= 3 * 3_600_000) return out;
+    const eve = new Date(yKey).setHours(18, 0, 0, 0);
+    const night = y.items.filter((e) => e.ts >= eve);
+    const rest = y.items.filter((e) => e.ts < eve);
+    if (!night.length) return out;
+    const parts = [{ key: eve, label: i === 0 ? 'Earlier tonight' : 'Last night', items: night }, ...(rest.length ? [{ ...y, items: rest }] : [])];
+    return [...out.slice(0, i), ...parts, ...out.slice(i + 1)];
+  }
 
   // infinite scroll
   let sentinel = $state<HTMLElement>();
@@ -453,9 +475,8 @@
     anchor = d;
   }
 
-  const subtitle = $derived(
-    !dayLoaded || dayError ? undefined : `${st.window} · ${pl(st.events, 'event')}${st.attention ? ` · ${st.attention} ${needWord(st.attention)} attention` : ''}`,
-  );
+  // counts live in the chip badge and the digest's stat tiles; the subtitle only names the window
+  const subtitle = $derived(!dayLoaded || dayError ? undefined : st.window);
   const searchLabel = $derived(q ? `${visible.length}${more && filter !== 'attention' ? '+' : ''} result${visible.length === 1 ? '' : 's'} for “${q}”` : '');
 </script>
 

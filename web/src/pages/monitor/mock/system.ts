@@ -1,9 +1,10 @@
 // Mock: System page extras.
+//  - GET /system/static: the base PC plus where the agent runs (`os.runtime`, backend gap).
 //  - GET /system/history: downsampled long-range history (the base mock only has the 2 s ring), with
 //    disk and fan fields on every point.
 //  - topic `system`: the base sample plus the fields the System page wants but the agent doesn't send
 //    yet (backend gaps, see the report): NPU, per-core clocks + core clusters, NVENC/NVDEC load,
-//    displays, SMART health, a removable drive, per-process GPU use. Spread over the base sample, so
+//    displays, SMART health (one drive needing attention), a removable drive, per-process GPU use. Spread over the base sample, so
 //    every other page keeps working.
 //  - `/ai/ask` text for `system` and `system.thermal` (the Sensors "Why is it hot?" action), plus
 //    `askActions` proposals for it (merged by lib/mock/ext/monitor.ts).
@@ -14,7 +15,7 @@ import type { Body, MockRoute } from '$lib/mock/ext';
 import * as X from '$lib/mock/ext';
 import type { Proposal } from '$lib/types/ai';
 import type { HistPoint } from '$lib/types/system';
-import type { SysX } from '../system/types';
+import type { StaticX, SysX } from '../system/types';
 import { S, system as baseSystem } from '$lib/mock/sim';
 import { GB, rnd, round } from './shared';
 
@@ -122,7 +123,25 @@ function history(q: URLSearchParams) {
   return { window_ms: windowMs, interval_ms: interval, points: out };
 }
 
-export const routes: MockRoute[] = [['GET', /^\/system\/history$/, (_b, _m, q) => history(q)]];
+/** GET /system/static: the base mock's PC plus `os.runtime` (backend gap): the agent on this Windows
+ *  PC runs inside WSL 2, which the About card shows as its own row instead of "Windows … (WSL)". */
+function systemStatic(): StaticX {
+  return {
+    hostname: 'ZEPHYRUS-G16',
+    os: { family: 'windows', name: 'Windows 11 Pro', version: '24H2', build: '26100.2605', kernel: null, arch: 'x86_64', wsl: true, runtime: { kind: 'wsl', wsl_version: 2, distro: 'Ubuntu 24.04' } },
+    machine: { vendor: 'ASUS', model: 'ROG Zephyrus G16', family: 'GU605MI', bios: 'GU605MI.312' },
+    cpu: { name: 'AMD Ryzen AI 9 HX 370', vendor: 'AuthenticAMD', cores: 12, threads: 24 },
+    memory: { total: 32 * GB, swap_total: 8 * GB },
+    gpus: [{ name: 'NVIDIA GeForce RTX 5080 Laptop GPU', vram: 16 * GB, vendor: 'nvidia', source: 'nvml' }],
+    boot_time_ms: Date.now() - 3 * 86400e3 - 4 * 3600e3,
+    agent_pid: 18244,
+  };
+}
+
+export const routes: MockRoute[] = [
+  ['GET', /^\/system\/history$/, (_b, _m, q) => history(q)],
+  ['GET', /^\/system\/static$/, () => systemStatic()],
+];
 
 // ------------------------------------------------------------------ topic `system` (extended)
 
@@ -176,7 +195,8 @@ export const topics = {
         smart:
           d.mount.startsWith('C')
             ? { status: 'healthy' as const, wear_pct: 3, temp_c: 41, power_on_hours: 2140, model: 'Samsung PM9A1 1TB' }
-            : { status: 'healthy' as const, wear_pct: 1, temp_c: 38, power_on_hours: 1820, model: 'WD_BLACK SN850X 2TB' },
+            : // the games drive: SMART's own verdict still passes, but media errors and wear say otherwise
+              { status: 'healthy' as const, wear_pct: 84, temp_c: 44, power_on_hours: 19820, model: 'Samsung 970 EVO Plus 2TB', reallocated: 12 },
       })),
       { name: 'T7 Shield', mount: 'E:\\', used: 388 * GB, total: 931 * GB, fs: 'exFAT', removable: true, read_bytes_s: Math.round(sy.disk_read * rd.E), write_bytes_s: 0, smart: null },
     ];

@@ -21,6 +21,7 @@
   import { haptic } from '$lib/core/haptics';
   import { ago } from '$lib/core/format';
   import { pref } from '../util';
+  import { holdBack } from '../streammd';
   import { digestSource } from './ai.svelte.js';
   import { compact, dayKey, isAttention, pl, type Ev, type Stats } from './model';
 
@@ -124,23 +125,27 @@
       .replace(/\s+$/, (m) => (m.length ? ' ' : ''));
     const out: Tok[] = [];
     const re = /\*\*(.+?)(\*\*|$)/g;
+    // single `*` / `_` emphasis isn't styled here: drop the markers rather than show them
+    const plain = (t: string) => t.replace(/\*/g, '');
     let i = 0;
     for (const m of clean.matchAll(re)) {
-      if (m.index! > i) out.push({ t: clean.slice(i, m.index), b: false });
-      out.push({ t: m[1], b: true });
+      if (m.index! > i) out.push({ t: plain(clean.slice(i, m.index)), b: false });
+      out.push({ t: plain(m[1]), b: true });
       i = m.index! + m[0].length;
     }
-    if (i < clean.length) out.push({ t: clean.slice(i), b: false });
-    return out;
+    if (i < clean.length) out.push({ t: plain(clean.slice(i)), b: false });
+    return out.filter((k) => k.t);
   }
   const parsed = $derived.by(() => {
-    const text = ai.tw.shown;
+    // while typing, hold back half-typed tokens (`**Camera*`, a bare `-`, `[[m17`) so no raw markdown flashes
+    const text = ai.typing ? holdBack(ai.tw.shown) : ai.tw.shown;
     const summary: Tok[] = [];
     const bullets: Line[] = [];
     const extra: Line[] = [];
     for (const raw of text.split('\n')) {
       const l = raw.trim();
-      if (!l) continue;
+      // empty, or a list marker with nothing after it yet
+      if (!l || /^([-*•]|\d+[.)])$/.test(l)) continue;
       const bullet = /^([-*•]|\d+[.)])\s+/.exec(l);
       const ref = /\[\[([\w.:-]+)\]\]/.exec(l)?.[1] ?? null;
       if (bullet) bullets.push({ toks: inline(l.slice(bullet[0].length)), ref });
@@ -254,7 +259,7 @@
               {#if overflow || more}
                 <button class="more" onclick={toggleMore} aria-expanded={more}>{more ? 'Show less' : 'Show more'}</button>
               {/if}
-              <span class="fmeta t-tertiary">{ai.finishedAt ? `Updated ${ago(ai.finishedAt, now)}` : ''}</span>
+              <span class="fmeta t-tertiary">{ai.finishedAt ? `Updated ${ago(Math.min(ai.finishedAt, now), now)}` : ''}</span>
               {#if more && morning !== null}
                 <button class="more" onclick={onalerts}>
                   <Icon name={morning ? 'bell-ring' : 'bell'} size={14} stroke={2.2} />

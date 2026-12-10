@@ -24,6 +24,7 @@
   import { load } from './util';
   import AppIcon from './processes/AppIcon.svelte';
   import { memShort, pctShort, rateShort, type Anomaly, type Row, type SortKey } from './processes/model';
+  import { friendlyName, shortPublisher, signatureFor } from './processes/signatures';
 
   interface Props {
     row: Row;
@@ -48,7 +49,8 @@
   let { row, cols, sort, open, busy = false, peek = false, anomaly = null, expanded = false, menu, onopenchange, onselect, onkill, onaskend, onexpand, onanomaly }: Props = $props();
 
   const ACT = 104;
-  const HOLD_MS = 900;
+  /** matches the app-wide hold-to-confirm duration (HoldButton) */
+  const HOLD_MS = 1300;
 
   let x = $state(0);
   let dragging = $state(false);
@@ -185,8 +187,16 @@
   }
 
   const child = $derived(row.depth === 1);
-  /** the exe name, shown under a friendly title (omitted when the title already is the exe name) */
-  const exe = $derived(row.title.toLowerCase() === row.label.toLowerCase() ? null : row.name.toLowerCase().endsWith('.exe') ? row.name : row.label);
+  /** single-line display name: the curated short form ("VS Code") when there is one; the full
+      title stays in the aria label, context menu and detail sheet */
+  const shown = $derived(friendlyName(row.name, { description: row.desc, short: true }) || row.title);
+  /** one consistent subtitle for a single process: its publisher, else its exe name (PIDs live in
+      the detail sheet only). Groups show "N processes" instead. */
+  const exe = $derived.by(() => {
+    const pub = shortPublisher(signatureFor(row.name)?.publisher);
+    if (pub) return pub;
+    return row.name.toLowerCase().endsWith('.exe') ? row.name : row.label;
+  });
   const val = (c: ValueCol) => (c === 'cpu' ? row.cpu : c === 'mem' ? row.mem : c === 'gpu' ? row.gpu : row.disk);
   const fmt = (c: ValueCol) => (c === 'cpu' || c === 'gpu' ? pctShort : c === 'mem' ? memShort : rateShort);
   /** idle values read as a quiet dash instead of a column of "0.0%" */
@@ -205,8 +215,8 @@
   const NAMES: Record<ValueCol, string> = { cpu: 'CPU', mem: 'memory', gpu: 'GPU', disk: 'disk' };
   const aria = $derived(
     [
-      child ? `${row.title}, PID ${row.pids[0]}${row.main ? ', main process' : ''}` : row.title,
-      exe && !child ? exe : null,
+      child ? `${row.title}, ${row.main ? 'main process' : 'helper process'}` : row.title,
+      exe && !child && !row.children ? exe : null,
       row.count > 1 && !child ? `${row.count} processes` : null,
       ...cols.map((c) => (idle(c) ? null : `${fmt(c)(val(c)!)} ${NAMES[c]}`)),
       row.eco ? 'efficiency mode' : null,
@@ -219,7 +229,7 @@
   );
 </script>
 
-<ContextMenu items={menu} title={row.count > 1 ? `${row.title} · ${row.count} processes` : `${row.title} · PID ${row.pids[0]}`}>
+<ContextMenu items={menu} title={row.count > 1 ? `${row.title} · ${row.count} processes` : child ? `${row.title} · ${row.main ? 'main process' : 'helper process'}` : row.title}>
   <div class="swipe" class:busy class:child>
     {#if showAct}
       <div class="act" style="width:{ACT}px" aria-hidden={!open}>
@@ -273,10 +283,9 @@
         <span class="text">
           <span class="name">
             {#if child}
-              <span class="nm">PID <span class="pid">{row.pids[0]}</span></span>
-              {#if row.main}<span class="mainlbl">Main process</span>{/if}
+              <span class="nm">{row.main ? 'Main process' : 'Helper process'}</span>
             {:else}
-              <span class="nm title">{row.title}</span>
+              <span class="nm title">{shown}</span>
             {/if}
             {#if row.eco}<span class="eco" title="Efficiency mode"><Icon name="leaf" size={12} stroke={2.4} /></span>{/if}
             {#if row.prot}<span class="lock" title="Protected"><Icon name="lock" size={12} stroke={2.4} /></span>{/if}
@@ -288,8 +297,6 @@
                   <span class="num">{row.count} processes</span>
                   <Icon name="chevron-down" size={13} stroke={2.6} />
                 </button>
-              {:else if !child && !anomaly && !row.suspended && !exe}
-                <span class="subt">PID <span class="pid">{row.pids[0]}</span></span>
               {/if}
               {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
               {#if anomaly}
@@ -297,7 +304,7 @@
                   <span class="adot" aria-hidden="true"></span>{#if !row.children}Unusual{/if}
                 </button>
               {/if}
-              {#if exe && !child}<span class="subt exe">{#if row.children || anomaly || row.suspended}<span class="sep" aria-hidden="true">·</span>{/if}{exe}</span>{/if}
+              {#if !child && !row.children}<span class="subt exe">{#if anomaly || row.suspended}<span class="sep" aria-hidden="true">·</span>{/if}{exe}</span>{/if}
             </span>
           {/if}
         </span>
@@ -474,21 +481,12 @@
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  /* friendly names can be long ("Microsoft Edge WebView2"): wrap to two balanced lines, never "msedgeweb…" */
+  /* one line, always: long names use their curated short form ("WebView2") and anything unknown
+     ellipsizes, so every row keeps the same rhythm */
   .title {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    white-space: normal;
-    text-wrap: balance;
-    overflow-wrap: anywhere;
-    line-height: 1.22;
-  }
-  .mainlbl {
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-    flex-shrink: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .lock,
   .eco {
@@ -517,10 +515,6 @@
   }
   .sep {
     margin-right: 5px;
-  }
-  .pid {
-    font-family: var(--font-mono);
-    font-size: 0.94em;
   }
   .disc {
     display: inline-flex;
@@ -587,15 +581,16 @@
     color: var(--label-3);
     font-weight: var(--w-regular);
   }
+  /* fixed tabular widths, mirrored by the column header in Processes.svelte */
   .c-cpu,
   .c-gpu {
-    width: 42px;
+    width: 38px;
   }
   .c-mem {
-    width: 58px;
+    width: 52px;
   }
   .c-disk {
-    width: 56px;
+    width: 54px;
   }
   .child .cell {
     font-size: var(--fs-footnote);

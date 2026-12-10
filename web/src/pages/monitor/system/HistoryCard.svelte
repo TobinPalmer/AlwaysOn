@@ -2,9 +2,10 @@
   History chart: range (5 min / 1 h / 24 h, downsampled by the agent) × metric (CPU / GPU / Memory /
   Temp / Disk). CPU and GPU get dashed average + peak reference lines; Temp gets warm/hot bands that
   match the sensor tiles. Colours follow the app-wide metric palette (metrics.ts).
-  Scrubbing the chart drives one shared readout of every metric at that moment (CPU, GPU, memory,
-  both temps and the loudest fan) in place of the legend, so a GPU spike can be lined up with the
-  temperature and fan it caused without switching tabs.
+  Scrubbing the chart drives one shared readout of six metrics at that moment in place of the legend:
+  the charted metric's own cells (always, highlighted), then CPU, GPU, memory, temps, fan, disk by
+  priority, so a GPU spike can be lined up with the temperature and fan it caused without switching
+  tabs. No instructional copy: the hairline cursor and a selection tick per sample make it obvious.
 -->
 <script lang="ts" module>
   export type ChartMetric = 'cpu' | 'gpu' | 'mem' | 'temp' | 'disk';
@@ -168,7 +169,7 @@
     sx = e.clientX;
     sy = e.clientY;
     decided = e.pointerType === 'mouse';
-    if (decided) scrubI = idxAt(e.clientX);
+    if (decided) scrub(e.clientX);
   }
   function smove(e: PointerEvent) {
     if (e.pointerId !== pid) return;
@@ -182,13 +183,37 @@
       if (dx > 6) decided = true;
       else return;
     }
-    scrubI = idxAt(e.clientX);
+    scrub(e.clientX);
   }
   function sup(e: PointerEvent) {
     if (e.pointerId !== pid) return;
     pid = -1;
     scrubI = null;
   }
+  /** Move the readout; a selection tick each time the scrub crosses into another sample (throttled
+   *  so a fast swipe over 150 points doesn't buzz continuously). The first tick doubles as the
+   *  "you're scrubbing" cue in place of any instructional copy. */
+  let lastTick = 0;
+  function scrub(x: number) {
+    const i = idxAt(x);
+    if (i === scrubI) return;
+    const first = scrubI == null;
+    scrubI = i;
+    const now = performance.now();
+    if (i != null && (first || now - lastTick > 45)) {
+      lastTick = now;
+      haptic('select');
+    }
+  }
+
+  type Cell = { id: string; k: string; v: string; c: string; on: boolean };
+  /** Display order of readout cells (stable, so cells don't jump around between metrics). */
+  const ORDER = ['cpu', 'gpu', 'mem', 'cpu_temp', 'gpu_temp', 'disk_r', 'disk_w', 'fan'];
+  /** Which cells belong to each chart metric: always shown, highlighted. */
+  const PIN: Record<ChartMetric, string[]> = { cpu: ['cpu'], gpu: ['gpu'], mem: ['mem'], temp: ['cpu_temp', 'gpu_temp'], disk: ['disk_r', 'disk_w'] };
+  /** Fill priority for the remaining slots. */
+  const FILL = ['cpu', 'gpu', 'mem', 'cpu_temp', 'gpu_temp', 'fan', 'disk_r', 'disk_w'];
+  const SLOTS = 6;
 
   const readout = $derived.by(() => {
     if (scrubI == null) return null;
@@ -196,14 +221,28 @@
     if (!p) return null;
     const fan = Math.max(p.fan_cpu ?? -1, p.fan_gpu ?? -1);
     const n = (v: number | null | undefined, f: (v: number) => string) => (v == null || !Number.isFinite(v) ? '–' : f(v));
-    const rows: { k: string; v: string; c: string; on: boolean }[] = [
-      { k: 'CPU', v: n(p.cpu, percent), c: COLOR.cpu, on: metric === 'cpu' },
-      ...(hasGpu ? [{ k: 'GPU', v: n(p.gpu, percent), c: COLOR.gpu, on: metric === 'gpu' }] : []),
-      { k: 'Memory', v: n(p.mem, percent), c: COLOR.mem, on: metric === 'mem' },
-      { k: 'CPU temp', v: n(p.cpu_temp, deg), c: 'var(--label-3)', on: metric === 'temp' },
-      ...(hasGpu ? [{ k: 'GPU temp', v: n(p.gpu_temp, deg), c: 'var(--label-3)', on: metric === 'temp' }] : []),
-      ...(fan >= 0 ? [{ k: 'Fan', v: fan > 0 ? `${(fan / 1000).toFixed(1)}k rpm` : 'Off', c: 'var(--label-3)', on: false }] : hasDisk ? [{ k: 'Disk', v: n(p.disk_read, bps), c: COLOR.disk, on: metric === 'disk' }] : []),
-    ];
+    const pin = PIN[metric];
+    const all: Cell[] = [
+      { id: 'cpu', k: 'CPU', v: n(p.cpu, percent), c: COLOR.cpu, on: false },
+      ...(hasGpu ? [{ id: 'gpu', k: 'GPU', v: n(p.gpu, percent), c: COLOR.gpu, on: false }] : []),
+      { id: 'mem', k: 'Memory', v: n(p.mem, percent), c: COLOR.mem, on: false },
+      { id: 'cpu_temp', k: 'CPU temp', v: n(p.cpu_temp, deg), c: metric === 'temp' ? COLOR.cpu : 'var(--label-3)', on: false },
+      ...(hasGpu ? [{ id: 'gpu_temp', k: 'GPU temp', v: n(p.gpu_temp, deg), c: metric === 'temp' ? COLOR.gpu : 'var(--label-3)', on: false }] : []),
+      ...(hasDisk
+        ? [
+            { id: 'disk_r', k: 'Read', v: n(p.disk_read, bps), c: COLOR.disk, on: false },
+            { id: 'disk_w', k: 'Write', v: n(p.disk_write, bps), c: COLOR.diskw, on: false },
+          ]
+        : []),
+      ...(fan >= 0 ? [{ id: 'fan', k: 'Fan', v: fan > 0 ? `${(fan / 1000).toFixed(1)}k rpm` : 'Off', c: 'var(--label-3)', on: false }] : []),
+    ].map((c) => ({ ...c, on: pin.includes(c.id) }));
+    // the selected metric's cells first, then fill the free slots by priority, then show in display order
+    const pick = new Set(all.filter((c) => c.on).map((c) => c.id));
+    for (const id of FILL) {
+      if (pick.size >= SLOTS) break;
+      if (all.some((c) => c.id === id)) pick.add(id);
+    }
+    const rows = all.filter((c) => pick.has(c.id)).sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
     return { when: hist.label(scrubI, pts.length), at: new Date(p.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }), rows };
   });
 
@@ -247,7 +286,7 @@
     <div class="readout" aria-live="polite">
       <div class="rwhen"><span class="num">{readout.at}</span><span class="t-tertiary num">{readout.when}</span></div>
       <div class="rgrid">
-        {#each readout.rows as r (r.k)}
+        {#each readout.rows as r (r.id)}
           <div class="rcell" class:on={r.on}><span class="dot" style="background:{r.c}"></span><span class="rk">{r.k}</span><span class="rv num">{r.v}</span></div>
         {/each}
       </div>
@@ -275,7 +314,6 @@
         </div>
       {/if}
     </div>
-    <p class="hint">Drag across the chart to line up every metric at one moment.</p>
   {/if}
 </Card>
 
@@ -330,11 +368,6 @@
   .rcell.on .rk {
     color: var(--label);
     font-weight: var(--w-semibold);
-  }
-  .hint {
-    margin: var(--sp-2) 0 0;
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
   }
   .legend {
     display: flex;

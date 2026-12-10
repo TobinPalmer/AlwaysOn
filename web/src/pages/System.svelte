@@ -17,7 +17,7 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import Pressable from '$lib/ui/Pressable.svelte';
+  import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import Meter from './monitor/Meter.svelte';
   import { copyText, pref } from './monitor/util';
   import { RANGES, type RangeKey } from './monitor/history.svelte.js';
@@ -26,8 +26,8 @@
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte.js';
   import { bytes, bytesParts, duration, pct, rate } from '$lib/core/format';
-  import type { SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
+  import type { StaticX } from './monitor/system/types';
   import { snap } from './monitor/system/snapshot.svelte.js';
   import { friendlyName } from './monitor/processes/signatures';
   import { COLOR, tone, toneColor, type Res } from './monitor/system/metrics';
@@ -46,11 +46,11 @@
 
   $effect(() => snap.attach());
 
-  let info = $state<SystemStatic | null>(null);
+  let info = $state<StaticX | null>(null);
   let infoFailed = $state(false);
   async function loadStatic() {
     try {
-      info = await api.get<SystemStatic>('/system/static');
+      info = await api.get<StaticX>('/system/static');
       infoFailed = false;
     } catch {
       infoFailed = true;
@@ -146,17 +146,32 @@
 
   // ------------------------------------------------------------------ about
   const cpuName = $derived((s?.cpu.name ?? info?.cpu.name ?? '').replace(/\s+/g, ' ').replace(/\(R\)|\(TM\)/g, '').trim());
-  /** Long values (model, OS, chips) stack a caption over the full value instead of truncating. */
-  const LONG = 18;
+  const join = (...p: (string | null | undefined)[]) => p.filter(Boolean).join(' ');
+  /** The PC's OS and, separately, where the agent runs. "Windows 11 Pro 24H2 (WSL)" read as if the
+   *  PC ran Linux; the agent's environment is its own row. */
+  const osRows = $derived.by(() => {
+    if (!info) return { os: '', runsIn: '' };
+    const os = info.os;
+    const rt = os.runtime ?? (os.wsl ? { kind: 'wsl' as const } : null);
+    // agent inside WSL reports the Linux guest as `os`; the PC itself is the Windows host
+    const guest = os.family === 'linux' && rt?.kind === 'wsl';
+    const pcOs = guest ? (os.host_os ? join(os.host_os.name, os.host_os.version) : 'Windows') : join(os.name, os.version) || os.family;
+    let runsIn = '';
+    if (rt?.kind === 'wsl') {
+      const distro = rt.distro ?? (guest ? join(os.name, os.version).replace(/\s+LTS$/, '') : null);
+      runsIn = join('WSL', rt.wsl_version ? String(rt.wsl_version) : null) + (distro ? ` (${distro})` : '');
+    } else if (rt?.kind === 'container') runsIn = 'Container' + (rt.distro ? ` (${rt.distro})` : '');
+    return { os: pcOs, runsIn };
+  });
   const about = $derived.by(() => {
     if (!info) return [] as { title: string; value: string; copy?: boolean }[];
     const os = info.os;
-    const osName = [os.name, os.version].filter(Boolean).join(' ') || os.family;
     return [
       { title: 'Name', value: info.hostname },
       { title: 'Model', value: [info.machine.vendor, info.machine.model].filter(Boolean).join(' ') || '–' },
-      { title: 'OS', value: osName + (os.wsl ? ' (WSL)' : '') },
-      ...(os.build ? [{ title: 'Build', value: os.build }] : []),
+      { title: 'OS', value: osRows.os },
+      ...(os.build && os.family === 'windows' ? [{ title: 'Build', value: os.build }] : []),
+      ...(osRows.runsIn ? [{ title: 'Agent runs in', value: osRows.runsIn }] : []),
       ...(os.kernel && os.family !== 'windows' ? [{ title: 'Kernel', value: os.kernel }] : []),
       { title: 'Architecture', value: os.arch },
       { title: 'Processor', value: cpuName || info.cpu.name },
@@ -169,6 +184,7 @@
       ...(s ? [{ title: 'Up since', value: info.boot_time_ms ? new Date(info.boot_time_ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : duration(s.uptime_s), copy: false }] : []),
     ];
   });
+  const aboutText = $derived(about.filter((r) => r.copy !== false).map((r) => `${r.title}: ${r.value}`).join('\n'));
 
   /** seconds since the last keyboard/mouse input (null on Linux → row hidden) */
   const idleText = $derived.by(() => {
@@ -261,17 +277,23 @@
 
     <SensorsList onopen={openSensor} onwhy={openThermal} />
 
-    <!-- about -->
-    <ListGroup header="About this PC" footer={info ? 'Tap a row to copy it.' : undefined}>
+    <!-- about: every row is label / value inline (long values wrap, never ellipsize); copy is in the
+         long-press (right-click) menu, like Settings › General › About -->
+    <ListGroup header="About this PC" class="about">
       {#if info}
         {#each about as r (r.title)}
-          {@const long = r.value.length > LONG}
           {#if r.copy === false}
-            <div class="arow"><span class="ar" class:long><span class="ak">{r.title}</span><span class="av num">{r.value}</span></span></div>
+            <div class="cm-row"><div class="ar"><span class="ak">{r.title}</span><span class="av num">{r.value}</span></div></div>
           {:else}
-            <Pressable class="arow" feedback="highlight" haptic="tick" label="{r.title}: {r.value}. Tap to copy" onclick={() => copy(r.title, r.value)}>
-              <span class="ar" class:long><span class="ak">{r.title}</span><span class="av num">{r.value}</span></span>
-            </Pressable>
+            <ContextMenu
+              title="{r.title}: {r.value}"
+              items={[
+                { label: `Copy ${r.title}`, icon: 'copy', run: () => copy(r.title, r.value) },
+                { label: 'Copy All Details', icon: 'clipboard', run: () => copy('PC details', aboutText) },
+              ]}
+            >
+              <div class="ar" role="group" aria-label="{r.title}: {r.value}"><span class="ak">{r.title}</span><span class="av num">{r.value}</span></div>
+            </ContextMenu>
           {/if}
         {/each}
       {:else if infoFailed}
@@ -295,11 +317,14 @@
     --sys-gpu: oklch(0.78 0.12 190);
     --sys-npu: oklch(0.74 0.15 330);
     --sys-disk: oklch(0.72 0.13 290);
+    /* disk write: orange, its own hue next to violet Read (grey read as "disabled") */
+    --sys-diskw: oklch(0.76 0.15 52);
   }
   :global(:root[data-theme='light']) {
     --sys-gpu: oklch(0.6 0.11 195);
     --sys-npu: oklch(0.58 0.17 335);
     --sys-disk: oklch(0.55 0.15 290);
+    --sys-diskw: oklch(0.64 0.17 48);
   }
   .stack {
     display: flex;
@@ -311,23 +336,27 @@
     margin-bottom: 0;
     margin-top: var(--sp-1);
   }
-  /* About rows: short values sit right-aligned like a ListRow; long ones (model, OS, chips) stack a
-     caption over the full value so hardware names are never ellipsized. */
-  .stack :global(label.arow.pressable),
-  .arow {
-    display: block;
-  }
+  /* About rows: one style for all, label left / value right like Settings › About. Long hardware
+     names wrap onto a second line instead of being ellipsized. */
   .ar {
     position: relative;
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: var(--sp-3);
+    gap: var(--sp-4);
     min-height: var(--row-h);
+    padding: 11px var(--sp-4) 11px 0;
     margin-left: var(--sp-4);
-    padding: 10px var(--sp-4) 10px 0;
+    box-sizing: border-box;
   }
-  :global(.arow + .arow) .ar::before {
+  /* the lifted copy in the long-press menu needs the row's own surface */
+  :global(.lift-inner) .ar {
+    margin-left: 0;
+    padding-left: var(--sp-4);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  :global(.about) :global(:is(.cm-host, .cm-row) + :is(.cm-host, .cm-row)) .ar::before {
     content: '';
     position: absolute;
     inset: 0 0 auto 0;
@@ -337,29 +366,17 @@
   .ak {
     flex-shrink: 0;
     font-size: var(--fs-body);
+    line-height: 22px;
     color: var(--label);
   }
   .av {
     min-width: 0;
     font-size: var(--fs-body);
+    line-height: 22px;
     color: var(--label-3);
     text-align: right;
-    overflow-wrap: anywhere;
-  }
-  .ar.long {
-    flex-direction: column;
-    align-items: flex-start;
-    justify-content: center;
-    gap: 2px;
-  }
-  .ar.long .ak {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
-  .ar.long .av {
-    color: var(--label);
-    text-align: left;
     text-wrap: pretty;
+    overflow-wrap: break-word;
   }
   .anchor {
     scroll-margin-top: calc(env(safe-area-inset-top) + 64px);

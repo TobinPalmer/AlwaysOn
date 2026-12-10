@@ -1,7 +1,7 @@
 // Shapes the System page reads beyond lib/types/system.ts. Every extra field is optional: the agent
 // doesn't send them yet (backend gaps, see the report); the mock does, and the UI hides what's absent.
 
-import type { DiskSample, GpuInfo, SystemSample, TopProc } from '$lib/types/system';
+import type { DiskSample, GpuInfo, SystemSample, SystemStatic, TopProc } from '$lib/types/system';
 import type { HistPointX } from '../history.svelte.js';
 
 export interface CoreCluster {
@@ -37,8 +37,11 @@ export interface DisplayInfo {
 
 export interface SmartInfo {
   status: 'healthy' | 'warning' | 'failing';
+  /** % of rated life used (NVMe "Percentage Used") */
   wear_pct: number | null;
   temp_c: number | null;
+  /** reallocated sectors / NVMe media errors; anything above 0 is worth a look */
+  reallocated?: number | null;
   power_on_hours: number | null;
   model: string | null;
 }
@@ -63,3 +66,19 @@ export type SysX = Omit<SystemSample, 'cpu' | 'gpu' | 'disks' | 'top'> & {
 
 /** History point plus the per-fan fields the System page asks the agent for (backend gap). */
 export type HistP = HistPointX & { fan_cpu?: number | null; fan_gpu?: number | null };
+
+/** Where the agent process itself runs, separate from the PC's OS (backend gap: `/system/static`
+ *  `os.runtime`). A Windows PC can run the agent natively or inside a WSL distro. */
+export interface AgentRuntime {
+  kind: 'native' | 'wsl' | 'container';
+  /** WSL generation (1 | 2) */
+  wsl_version?: number | null;
+  /** distro / image, e.g. "Ubuntu 24.04" */
+  distro?: string | null;
+}
+
+/** GET /system/static plus the optional fields the About card reads. When the agent runs inside WSL
+ *  the base `os` describes the Linux guest; `host_os` then names the Windows host. */
+export type StaticX = SystemStatic & {
+  os: SystemStatic['os'] & { runtime?: AgentRuntime | null; host_os?: { name: string | null; version: string | null; build: string | null } | null };
+};

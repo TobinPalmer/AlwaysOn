@@ -1,8 +1,8 @@
 <!--
   Battery history chart (SVG). Level (0–100 %) or power (W) over a fixed time window, with:
     - charging / on-battery periods shaded behind the line and a colour ribbon under the plot,
-    - the charge limit drawn as the lower edge of a shaded "above limit" band, labelled
-      ("Limit 80%") above the edge so it never collides with a level line held at the limit,
+    - the charge limit drawn as the lower edge of a shaded "above limit" band, marked with a
+      pill in the right-hand gutter (outside the plot, so it never covers the line or the shading),
     - clock / weekday ticks and touch scrubbing (time, value, state).
   <BatteryChart {pts} {states} {segs} metric="level" limit={80} from={t0} to={now} range="24h" />
 -->
@@ -77,7 +77,9 @@
   });
 
   const limitShown = $derived(metric === 'level' && limit != null && limit < 100);
-  const labelAbove = $derived(limit != null && limit <= 90);
+  /** axis labels that would sit under the limit pill are dropped */
+  const gridLabel = (g: number) => !(limitShown && limit != null && Math.abs(y(g) - y(limit)) < 17);
+  const PILL_W = PAD_R - 4;
 
   // ------------------------------------------------------------------ scrubbing
   let scrub = $state<number | null>(null);
@@ -163,7 +165,7 @@
         <!-- grid -->
         {#each grid as g (g)}
           <line x1="0" x2={plotW} y1={Math.round(y(g)) + 0.5} y2={Math.round(y(g)) + 0.5} class="grid" />
-          <text x={plotW + 6} y={y(g)} class="ylab" dominant-baseline="middle">{fmt(g)}</text>
+          {#if gridLabel(g)}<text x={plotW + 6} y={y(g)} class="ylab" dominant-baseline="middle">{fmt(g)}</text>{/if}
         {/each}
 
         <!-- series -->
@@ -174,9 +176,13 @@
           <circle cx={x(last.ts)} cy={y(val(last))} r="3.5" class="dot" style="fill:{color}" />
         {/if}
 
-        <!-- limit label, above the edge (below it when the band is too thin) -->
+        <!-- limit marker: a pill in the gutter, level with the edge -->
         {#if limitShown && limit != null}
-          <text x={plotW - 6} y={labelAbove ? y(limit) - 6 : y(limit) + 13} class="llab" text-anchor="end">Limit {limit}%</text>
+          <g class="lmark" transform="translate({plotW + 4},{Math.round(y(limit)) + 0.5})">
+            <title>Charge limit {limit}%</title>
+            <rect x="0" y="-9" width={PILL_W} height="18" rx="9" class="lpill" />
+            <text x={PILL_W / 2} y="0.5" class="llab" text-anchor="middle" dominant-baseline="middle">{limit}%</text>
+          </g>
         {/if}
 
         <!-- state ribbon -->
@@ -245,11 +251,14 @@
     stroke-width: 1;
     opacity: 0.55;
   }
-  .llab {
+  .lpill {
     fill: var(--label-2);
+  }
+  .llab {
+    fill: var(--surface);
     font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.01em;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
   }
   .line {
     fill: none;

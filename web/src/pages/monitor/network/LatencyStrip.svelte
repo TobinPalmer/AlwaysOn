@@ -1,8 +1,9 @@
 <!--
-  Live latency strip: one fixed slot per second for `slots` seconds, filled from the right (newest
-  sample at the right edge, older ones slide left), so it looks alive from the first reply. Empty
-  slots show a faint baseline tick. Bars are reply times (coloured by latency), lost packets show a
-  red tick, the dashed line is jitter (change from the previous reply).
+  Live latency strip: one bar per reply, newest at the right edge. While it warms up the strip
+  only holds the samples collected so far (at least 10 slots; bars narrow as replies arrive instead
+  of sitting on a mostly blank 30-slot track), then settles at `slots` bars and slides left as new replies arrive.
+  Bars are reply times (coloured by latency), lost packets show a red tick, the dashed line is
+  jitter (change from the previous reply).
     <LatencyStrip samples={[{ ms: 12 }, { ms: null }]} slots={30} />
 -->
 <script lang="ts">
@@ -18,8 +19,10 @@
 
   const reduce = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   const vals = $derived(samples.slice(-slots));
-  /** slots still waiting for a sample, on the left */
-  const pad = $derived(slots - vals.length);
+  /** bars on screen: the samples so far, but at least 10 slots so the first replies are bars, not slabs */
+  const n = $derived(Math.min(slots, Math.max(Math.min(10, slots), vals.length)));
+  /** blank lead-in for the first couple of replies only */
+  const pad = $derived(n - vals.length);
   /** absolute index of vals[0], so a bar keeps its element (and slides) as newer samples arrive */
   const base = $derived(samples.length - vals.length);
   const cells = $derived([
@@ -38,7 +41,7 @@
       if (s.ms == null) return;
       if (prev != null) {
         const j = Math.abs(s.ms - prev);
-        pts.push(`${((pad + i + 0.5) / slots) * 100},${100 - Math.min(1, j / top) * 100}`);
+        pts.push(`${((pad + i + 0.5) / n) * 100},${100 - Math.min(1, j / top) * 100}`);
       }
       prev = s.ms;
     });
@@ -55,8 +58,6 @@
           <span class="bar" style="transform:scaleY({Math.max(0.04, Math.min(1, c.s.ms / top))});background:{latencyColor(c.s.ms)}"></span>
         {:else if c.s}
           <span class="lost"></span>
-        {:else}
-          <span class="tick"></span>
         {/if}
       </span>
     {/each}
@@ -105,15 +106,6 @@
     transform-origin: bottom;
     transition: transform 360ms var(--spring-snappy);
     animation: in 360ms var(--spring-snappy) both;
-  }
-  .tick {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 3px;
-    border-radius: 1.5px 1.5px 0 0;
-    background: var(--fill);
   }
   .lost {
     position: absolute;

@@ -1,11 +1,14 @@
 <!--
-  Battery: level + charging state, the ASUS charge limit (60 / 80 / 100, optimistic) with
-  "Charge to 100% once" (travel mode), 24 h / 7 d history with charging / on-battery shading,
-  health with wear trend, cycle history and an AI "Battery care" insight, copyable pack details,
-  and battery alerts / a morning full-charge schedule stored as Automations.
-  Data: topics `system` (battery), `perf` (charge limit), `perf.charge_once`*, `automations`;
-  GET /system/history, POST /perf/charge-limit, GET/POST/DELETE /perf/charge-limit/once*,
-  GET /battery/health-history*, /automations.   (* proposed — hidden when the agent lacks them)
+  Battery: level + charging state with the power adapter (wattage, live draw, and a warning when a
+  low-wattage USB-C charger can't sustain the GPU), the ASUS charge limit (60 / 80 / 100,
+  optimistic) with "Charge to 100% once" (travel mode), 24 h / 7 d history with charging /
+  on-battery shading, what used the battery while unplugged, health with wear trend, cycle history
+  and an AI "Battery care" insight with a one-tap limit action, pack details, and battery alerts / a
+  morning full-charge schedule stored as Automations.
+  Data: topics `system` (battery), `perf` (charge limit), `perf.charge_once`*, `battery.adapter`*
+  (or `system.battery.adapter`*), `automations`; GET /system/history, POST /perf/charge-limit,
+  GET/POST/DELETE /perf/charge-limit/once*, GET /battery/health-history, GET /battery/apps*,
+  /automations.   (* proposed — hidden when the agent lacks them)
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -26,7 +29,8 @@
   import HealthTrend from './monitor/battery/HealthTrend.svelte';
   import CareInsight from './monitor/battery/CareInsight.svelte';
   import AlertsGroup from './monitor/battery/AlertsGroup.svelte';
-  import { ago, hm, wearPerMonth, type ChargeOnce, type HealthHistory } from './monitor/battery/analysis';
+  import AppsCard from './monitor/battery/AppsCard.svelte';
+  import { adapterLabel, adapterShortfall, ago, hm, wearPerMonth, type Adapter, type ChargeOnce, type HealthHistory } from './monitor/battery/analysis';
   import { copyText } from './monitor/util';
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
@@ -41,8 +45,10 @@
   const sys = topic<SystemSample>('system');
   const perf = topic<PerfState & { charge_once?: ChargeOnce | null }>('perf');
   const onceTopic = topic<ChargeOnce>('perf.charge_once');
+  const adapterTopic = topic<Adapter | null>('battery.adapter');
   const has = (c: string) => !caps.known || caps.has(c);
   let historyCard = $state<{ reload: () => void }>();
+  let appsCard = $state<{ reload: () => void }>();
 
   const b = $derived<BatteryInfo | null | undefined>(sys.value ? sys.value.battery : undefined);
   const limit = $derived(perf.value?.charge_limit ?? null);
@@ -132,9 +138,8 @@
   const detail = $derived.by(() => {
     if (!b) return '';
     if (b.state === 'charging') {
-      const to = target < 100 ? `${target}%` : 'full';
-      if (onceActive && b.time_to_full_s) return `${hm(b.time_to_full_s * 1000)} until full, then back to ${once?.previous}%`;
-      return b.time_to_full_s ? `${hm(b.time_to_full_s * 1000)} until ${to}` : `Charging to ${to}`;
+      if (onceActive) return `To 100% this once, then back to ${once?.previous}%`;
+      return target < 100 ? `Stops at ${target}% to protect the battery` : 'Charging to full';
     }
     if (held) return `Held at ${limit}% to protect the battery`;
     if (onceActive && b.plugged) return `Ready to go — back to ${once?.previous}% when you unplug`;
@@ -145,6 +150,42 @@
   const glyphLabel = $derived(glyph === 'charging' ? 'Charging' : glyph === 'hold' ? 'Plugged in, charging paused at the limit' : glyph === 'plug' ? 'Plugged in' : undefined);
   const tempC = (t: number) => `${Math.round(t)}°C`;
   const tempLevel = $derived(b?.temp_c == null ? null : b.temp_c >= 50 ? 'hot' : b.temp_c > 40 ? 'warm' : null);
+  const toFull = $derived(b?.state === 'charging' && b.time_to_full_s ? `${target < 100 ? `${target}%` : 'Full'} in ${hm(b.time_to_full_s * 1000)}` : null);
+
+  // ------------------------------------------------------------------ power adapter
+  const adapter = $derived.by((): Adapter | null => {
+    if (!b?.plugged) return null;
+    const own = (b as BatteryInfo & { adapter?: Adapter | null }).adapter;
+    return own ?? adapterTopic.value ?? null;
+  });
+  const adapterLine = $derived.by(() => {
+    if (!adapter) return null;
+    const draw = adapter.drawing_w != null && adapter.drawing_w > 0 ? ` · drawing ${Math.round(adapter.drawing_w)} W` : '';
+    return adapterLabel(adapter) + draw;
+  });
+  const gpu = $derived(sys.value?.gpu?.[0]);
+  const gpuShort = $derived(gpu?.name ? gpu.name.replace(/^(NVIDIA|AMD|Intel)\s+/i, '').replace(/^(GeForce|Radeon|Arc)\s+/i, '').replace(/\s+(Laptop GPU|Laptop|GPU)$/i, '') : 'GPU');
+  /** a charger too small for the GPU: "can't keep up" (and "right now" when it's already maxed out) */
+  const power = $derived.by(() => {
+    if (!adapter) return null;
+    const short = adapterShortfall(adapter, gpu?.power_limit_w);
+    const demand = adapter.demand_w ?? null;
+    const now = demand != null && demand > adapter.watts + 1;
+    if (short == null && !now) return null;
+    const kind = adapter.kind === 'usb-c-pd' ? 'USB-C charger' : 'charger';
+    const w = Math.round(adapter.watts);
+    if (now)
+      return {
+        level: 'bad' as const,
+        title: `This ${w} W ${kind} can't keep up right now`,
+        body: `The PC wants about ${Math.round(demand!)} W, so the battery is covering the other ${Math.round(demand! - adapter.watts)} W and will keep draining. Use the barrel charger that came with it.`,
+      };
+    return {
+      level: 'warn' as const,
+      title: `This ${w} W ${kind} can't keep up while gaming`,
+      body: `The ${gpuShort} alone can pull ${Math.round(gpu?.power_limit_w ?? 150)} W, so under load the battery will drain. Fine for everyday work; use the barrel charger for games and mining.`,
+    };
+  });
 
   // ------------------------------------------------------------------ charge limit
   const PRESETS = [
@@ -167,22 +208,31 @@
 
   async function setLimit(v: string) {
     const n = Number(v);
-    const prev = limit;
-    if (!Number.isFinite(n) || (n === prev && !onceActive)) return;
-    saving = true;
+    if (!Number.isFinite(n) || (n === limit && !onceActive)) return;
     haptic('medium');
+    try {
+      await applyLimit(n);
+      haptic('success');
+      toast.show(`Charging will stop at ${n}%`, { icon: 'battery-charging' });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  /** Optimistic limit change; rolls back and rethrows on failure (no toast or haptic). */
+  async function applyLimit(n: number) {
+    const prev = limit;
+    saving = true;
     perf.patch((p) => ({ ...p, charge_limit: n }));
+    limitDraft = String(n);
     try {
       const r = await api.post<PerfState & { charge_once?: ChargeOnce }>('/perf/charge-limit', { limit: n });
       if (r && 'charge_limit' in r) applyOnce(r);
       if (onceActive) loadOnce();
-      haptic('success');
-      toast.show(`Charging will stop at ${n}%`, { icon: 'battery-charging' });
     } catch (e) {
       perf.patch((p) => ({ ...p, charge_limit: prev }));
       limitDraft = baseLimit == null ? limitDraft : String(baseLimit);
-      haptic('error');
-      toast.error(e);
+      throw e;
     } finally {
       saving = false;
     }
@@ -265,7 +315,7 @@
     const x = b as BatteryInfo & { chemistry?: string | null; serial?: string | null };
     const rows: { title: string; value: string; mono?: boolean }[] = [];
     if (b.voltage_v != null) rows.push({ title: 'Voltage', value: `${b.voltage_v.toFixed(2)} V` });
-    rows.push({ title: 'Power source', value: b.plugged ? 'AC adapter' : 'Battery' });
+    rows.push({ title: 'Power source', value: adapter ? adapterLabel(adapter) : b.plugged ? 'AC adapter' : 'Battery' });
     if (b.vendor) rows.push({ title: 'Manufacturer', value: b.vendor });
     if (b.model) rows.push({ title: 'Model', value: b.model });
     const chem = x.chemistry ?? hh?.pack?.chemistry;
@@ -325,12 +375,14 @@
           charge_once: onceActive ? { previous: once?.previous, until_ms: once?.until_ms } : null,
           power_w: b.power_w,
           temp_c: b.temp_c,
+          adapter: adapter ? { watts: adapter.watts, name: adapter.name, kind: adapter.kind, drawing_w: adapter.drawing_w, demand_w: adapter.demand_w ?? null } : null,
         }
       : null,
   );
 
   function refresh() {
     historyCard?.reload();
+    appsCard?.reload();
     loadHealth();
     if (onceSupported) loadOnce();
   }
@@ -360,14 +412,20 @@
             <div class="herotext">
               <h2 class="t-title3">{headline}</h2>
               <p class="t-subhead t-secondary">{detail}</p>
+              {#if adapterLine}
+                <p class="adapter num" class:short={!!power}><Icon name="power" size={13} stroke={2.4} /><span>{adapterLine}</span></p>
+              {/if}
             </div>
           </div>
           <div class="chipwrap" class:fl={fadeL} class:fr={fadeR}>
             <div class="chips" bind:this={chipsEl} onscroll={edges}>
                 {#if onceActive}
-                  <span class="chip once num" title="Returns to {once?.previous}% when you unplug{untilLabel ? ` or at ${untilLabel}` : ''}">
-                    <Icon name="briefcase" size={13} stroke={2.2} />100% once{#if untilLabel}<span class="sep">·</span>until {untilLabel}{/if}
+                  <span class="chip once num" title="Or at {untilLabel ?? 'the 12-hour mark'}, whichever comes first">
+                    <Icon name="briefcase" size={13} stroke={2.2} />Back to {once?.previous}% after it unplugs
                   </span>
+                {/if}
+                {#if toFull}
+                  <span class="chip num"><Icon name="clock" size={13} stroke={2.4} />{toFull}</span>
                 {/if}
                 {#if b.power_w != null && b.power_w > 0}
                   <span class="chip num"><Icon name="bolt" size={13} stroke={2.4} />{b.power_w.toFixed(1)} W {b.state === 'charging' ? 'in' : 'out'}</span>
@@ -382,6 +440,15 @@
                 {/if}
             </div>
           </div>
+          {#if power}
+            <div class="pwarn {power.level}" role="note">
+              <span class="wicon"><Icon name="warning" size={16} stroke={2.2} /></span>
+              <div class="wtext">
+                <span class="wt">{power.title}</span>
+                <span class="wb">{power.body}</span>
+              </div>
+            </div>
+          {/if}
         {:else}
           <div class="hero">
             <Skeleton w="148px" h="148px" r="50%" />
@@ -422,6 +489,11 @@
 
       <!-- history -->
       <HistoryCard bind:this={historyCard} {b} sample={sys.value} {limit} {target} />
+
+      <!-- what used the battery while unplugged -->
+      {#if b}
+        <AppsCard bind:this={appsCard} plugged={b.plugged} />
+      {/if}
 
       <!-- health -->
       <Card title="Health" icon="battery" tint={health != null && health < 80 ? 'warn' : 'good'}>
@@ -486,7 +558,7 @@
           </p>
 
           {#if aiOn && health != null}
-            <CareInsight data={careData} limit={baseLimit} onapplied={() => loadOnce()} />
+            <CareInsight data={careData} limit={baseLimit} setlimit={applyLimit} />
           {/if}
         {:else}
           <Skeleton lines={3} />
@@ -495,7 +567,7 @@
 
       <!-- details -->
       {#if b}
-        <ListGroup header="Details" footer="Tap a row to copy it.">
+        <ListGroup header="Details">
           {#each details as r (r.title)}
             <ListRow title={r.title} value={r.value} mono={r.mono} onclick={() => copy(r.title, r.value)} chevron={false} />
           {/each}
@@ -577,6 +649,62 @@
   .herotext p {
     margin: 0;
   }
+  .adapter {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 2px !important;
+    font-size: var(--fs-footnote);
+    font-weight: 500;
+    color: var(--label-2);
+    line-height: 1.3;
+  }
+  .adapter :global(svg) {
+    flex-shrink: 0;
+    color: var(--label-3);
+  }
+  .adapter.short :global(svg) {
+    color: var(--warn);
+  }
+  .pwarn {
+    display: flex;
+    gap: var(--sp-3);
+    margin-top: var(--sp-3);
+    padding: var(--sp-3);
+    border-radius: var(--r-md, 12px);
+    background: var(--warn-bg);
+  }
+  .pwarn.bad {
+    background: var(--bad-bg);
+  }
+  .wicon {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    color: var(--warn);
+  }
+  .pwarn.bad .wicon {
+    color: var(--bad);
+  }
+  .wtext {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .wt {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+    line-height: 1.3;
+  }
+  .wb {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
   .chipwrap {
     position: relative;
     margin: var(--sp-3) calc(-1 * var(--card-pad, var(--sp-4))) 0;
@@ -634,10 +762,6 @@
   .chip.once {
     background: var(--accent-soft);
     color: var(--accent);
-  }
-  .chip .sep {
-    opacity: 0.6;
-    margin: 0 1px;
   }
   .chip.warm {
     background: var(--warn-bg);

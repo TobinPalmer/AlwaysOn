@@ -2,13 +2,15 @@
   Processes: what's running on the PC, live (3 s poll while visible).
   - Rows hold still while you touch or scroll the list (until 2 s after idle), while a row is swiped
     open, and while a sheet or menu is up; otherwise a row only moves when it beats its neighbour by
-    more than 15 %. Values roll in place.
+    more than 15 %, and any order that has stayed out of strict sort for 2 s snaps (with FLIP) to the
+    strict order, so the list at rest is always sorted. Values roll in place.
   - Header pull-down (…): sort by CPU / Memory / GPU / Disk / Name, group by app, show system processes.
   - Header pull-down also links Startup apps (processes/startup).
   - Top consumers card: the 3 busiest apps as a stacked bar, then a verdict against each app's own
     baseline ("Chrome is using 4× its usual CPU…" with Ask why / End, or "Everything looks normal").
-  - Rows: friendly product name (FileDescription) over the exe name, real app icon when the agent has
-    one. Swipe left and hold to end, long-press for a menu (details, what is this, suspend,
+  - Rows: one-line short product name ("VS Code") over the publisher (or exe), real app icon when the
+    agent has one; groups show "N processes"; PIDs only in the detail sheet. Swipe left and hold to
+    end (first visit peeks the action once), long-press for a menu (details, what is this, suspend,
     efficiency mode, change priority, open file location, end → confirmation sheet), app groups
     expand in place, amber "Unusual" when an app runs above its own baseline, leaf = efficiency mode.
   - Detail sheet (processes?pid=… / ?name=… / &ai=1): sparklines, actions, AI explanation, details.
@@ -286,6 +288,15 @@
     if (!openKey && !detailOpen && !sheetOpen && !menuOpen) idle(700);
   });
 
+  // Hysteresis is only a short-term damper: once the visible order has disagreed with a strict sort
+  // for SETTLE_MS (and nothing is being touched), snap to the strict order so the list at rest is
+  // always truly sorted. `animate:flip` on the rows makes that final re-sort glide.
+  const SETTLE_MS = 2000;
+  let dirtySince = 0;
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  const sameOrder = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((k, i) => k === b[i]);
+  $effect(() => () => clearTimeout(settleTimer));
+
   $effect(() => {
     const m = rowMap;
     void thaw;
@@ -294,19 +305,36 @@
     if (cfg !== lastCfg) {
       // the user changed what's listed: plain sort, no hysteresis, no freeze
       lastCfg = cfg;
+      dirtySince = 0;
       current = reorder([], m, sort, false);
       return;
     }
+    const strict = reorder([], m, sort, false);
+    const now = Date.now();
     if (frozen()) {
       // hold every row where it is; drop the ones that exited, append newcomers
       const keep = order.filter((k) => m.has(k));
       const seen = new Set(keep);
       const fresh = reorder([], new Map([...m].filter(([k]) => !seen.has(k))), sort, false);
       if (fresh.length || keep.length !== order.length) current = [...keep, ...fresh];
+      if (!dirtySince && !sameOrder(current, strict)) dirtySince = now;
       return;
     }
     const next = reorder(order, m, sort, true);
-    if (next.length !== order.length || next.some((k, i) => k !== order[i])) current = next;
+    if (sameOrder(next, strict)) {
+      dirtySince = 0;
+    } else {
+      if (!dirtySince) dirtySince = now;
+      if (now - dirtySince >= SETTLE_MS) {
+        dirtySince = 0;
+        if (!sameOrder(order, strict)) current = strict;
+        return;
+      }
+      // re-check when the 2 s are up even if no new sample arrives in between
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => thaw++, dirtySince + SETTLE_MS - now + 30);
+    }
+    if (!sameOrder(next, order)) current = next;
   });
 
   let showAll = $state(false);
@@ -384,7 +412,7 @@
     haptic('warning');
     const group = r.count > 1;
     ask({
-      title: group ? `End ${r.title}?` : `End ${r.title} (PID ${r.pids[0]})?`,
+      title: group ? `End ${r.title}?` : r.depth === 1 ? `End this ${r.title} process?` : `End ${r.title}?`,
       message: group ? `This closes all ${r.count} of its processes. Unsaved work will be lost.` : 'Unsaved work in it will be lost.',
       choices: group
         ? [
@@ -737,10 +765,7 @@
       {#if error}
         <p class="stalenote" transition:fade={{ duration: 160 * anim }}><Icon name="wifi-off" size={14} stroke={2.2} /> Couldn't refresh — showing the last list.</p>
       {/if}
-      <ListGroup
-        header={q ? `${shown.length} match${shown.length === 1 ? '' : 'es'}` : grouped ? 'Apps' : 'All processes'}
-        footer="Swipe left and hold to end. Long-press for more."
-      >
+      <ListGroup header={q ? `${shown.length} match${shown.length === 1 ? '' : 'es'}` : grouped ? 'Apps' : 'All processes'}>
         <div class="colhead" role="table" aria-label="Sort by column"><div class="chrow" role="row">
           <span class="ch-name" role="columnheader" aria-sort={sort === 'name' ? 'ascending' : 'none'}>
             <button class:on={sort === 'name'} onclick={() => { haptic('select'); setSort('name'); }} aria-label="Name{sort === 'name' ? ', sorted A to Z' : '. Sort by name'}">Name{#if sort === 'name'}<Icon name="chevron-down" size={11} stroke={2.8} />{/if}</button>
@@ -814,6 +839,7 @@
   onreveal={reveal}
   onpriority={askPriority}
   onefficiency={setEfficiency}
+  onsetpriority={setPriority}
   onopenpid={openPid}
   onexecuted={() => {
     detailOpen = false;
@@ -897,15 +923,16 @@
   .ch button {
     justify-content: flex-end;
   }
+  /* keep in sync with the cell widths in ProcRow.svelte */
   .c-cpu,
   .c-gpu {
-    width: 42px;
+    width: 38px;
   }
   .c-mem {
-    width: 58px;
+    width: 52px;
   }
   .c-disk {
-    width: 56px;
+    width: 54px;
   }
   .colhead :global(svg) {
     margin-right: -3px;

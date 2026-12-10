@@ -63,7 +63,10 @@
 
   const s = $derived(src(e.source));
   const showDevice = $derived(!!e.device && !e.title.startsWith(e.device.name));
-  const when = $derived(now - e.ts < 60_000 ? 'Now' : now - e.ts < 3_600_000 ? ago(e.ts, now) : timeOfDay(e.ts));
+  const when = $derived.by(() => {
+    const age = now - Math.min(e.ts, now);
+    return age < 60_000 ? 'Now' : age < 3_600_000 ? ago(now - age, now) : timeOfDay(Math.min(e.ts, now));
+  });
   const lvl = $derived(e.level === 'error' ? 'Problem' : e.level === 'warning' ? 'Needs attention' : '');
 
   // ------------------------------------------------------------------ swipe
@@ -273,7 +276,7 @@
               <span class="dev" class:unknown={e.device.kind === 'unknown'}>
                 <Icon name={deviceIcon(e.device.kind)} size={12} stroke={2.2} />
                 <span class="dd">{e.device.dir === 'to' ? 'to' : e.device.dir === 'on' ? 'on' : 'from'}</span>
-                {e.device.kind === 'unknown' ? `Unknown · ${e.device.name}` : e.device.name}
+                <span class="dn">{e.device.kind === 'unknown' ? `Unknown · ${e.device.name}` : e.device.name}</span>
               </span>
             {/if}
             {#if e.detail}<span class="detail">{e.detail}</span>{/if}
@@ -578,13 +581,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* device attribution token */
+  /* device attribution token: never shrinks below its content (the detail text gives way first);
+     only an extremely long name is capped, and then the name itself ellipsizes */
   .dev {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 70%;
+    flex: 0 0 auto;
+    max-width: 72%;
     overflow: hidden;
-    text-overflow: ellipsis;
     align-self: center;
     display: inline-flex;
     align-items: center;
@@ -599,11 +601,19 @@
     white-space: nowrap;
   }
   .dev :global(svg) {
+    flex: none;
     color: var(--label-2);
   }
   .dd {
+    flex: none;
     font-weight: 400;
     color: var(--label-2);
+  }
+  .dn {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .dev.unknown {
     background: color-mix(in oklch, var(--warn) 16%, transparent);

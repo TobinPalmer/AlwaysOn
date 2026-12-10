@@ -167,7 +167,7 @@ function query(q: URLSearchParams): Raw[] {
     if (levels.length && !levels.includes(lvl(e.level))) continue;
     if (acked === 'false' && e.acked) continue;
     if (needle && ![e.title, e.detail, e.source, e.device].some((s) => s?.toLowerCase().includes(needle))) continue;
-    out.push(e);
+    out.push(e.ts > now() ? { ...e, ts: now() } : e);
     if (out.length >= limit) break;
   }
   return out;

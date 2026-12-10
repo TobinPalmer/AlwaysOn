@@ -1,5 +1,5 @@
 // One colour, threshold and unit vocabulary for the System page (and anything that wants to match it).
-//   CPU = accent · GPU = teal · Memory = green · NPU = magenta · disk = violet (write = neutral)
+//   CPU = accent · GPU = teal · Memory = green · NPU = magenta · disk read = violet · disk write = orange
 // The teal/magenta/violet tokens are defined on :root by System.svelte (shared tokens requested in the
 // report); each falls back to an existing token so nothing renders colourless elsewhere.
 
@@ -11,7 +11,8 @@ export const COLOR: Record<Res | 'disk' | 'diskw', string> = {
   mem: 'var(--good)',
   npu: 'var(--sys-npu, var(--warn))',
   disk: 'var(--sys-disk, var(--accent))',
-  diskw: 'var(--label-3)',
+  // write needs its own hue: the old neutral grey read as "disabled" next to violet Read
+  diskw: 'var(--sys-diskw, var(--warn))',
 };
 
 export const RES_LABEL: Record<Res, string> = { cpu: 'CPU', gpu: 'GPU', mem: 'Memory', npu: 'NPU' };

@@ -11,7 +11,7 @@
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
-  import { md } from '$lib/core/md';
+  import { mdStream } from '../streammd';
   import { api } from '$lib/core/api';
   import { getTimeline } from '$lib/core/timeline';
   import { haptic } from '$lib/core/haptics';
@@ -54,6 +54,9 @@
   const rest = $derived(fixes.filter((f) => f !== primary));
   /** "It's mine" stands in for Mark reviewed */
   const hasReviewFix = $derived(fixes.some((f) => f.run.kind === 'review'));
+  /** secondary fix labels: two per row only while every label fits half a row (~14 chars), else stacked */
+  const gridLabels = $derived([...rest.map((f) => f.label), ...(attention && !hasReviewFix ? ['Mark reviewed'] : [])]);
+  const stacked = $derived(gridLabels.some((l) => l.length > 14));
   const holdLabel = (f: Fix) => `Hold to ${f.label.charAt(0).toLowerCase()}${f.label.slice(1)}`;
 
   const WINDOW = 10 * 60_000;
@@ -130,9 +133,12 @@
 
   const whenFull = $derived.by(() => {
     if (!e) return '';
-    const d = Math.round((startOfDay(now) - startOfDay(e.ts)) / 86_400_000);
-    const day = d === 0 ? 'Today' : d === 1 ? 'Yesterday' : dayDate(e.ts);
-    return `${day} at ${timeOfDay(e.ts)} · ${ago(e.ts, now)}`;
+    // never in the future (clock skew between PC and phone)
+    const ts = Math.min(e.ts, now, Date.now());
+    const d = Math.round((startOfDay(now) - startOfDay(ts)) / 86_400_000);
+    const day = d === 0 ? 'Today' : d === 1 ? 'Yesterday' : dayDate(ts);
+    // the relative time only adds something within the hour ("Today at 9:41 AM · 12 min ago")
+    return `${day} at ${timeOfDay(ts)}${now - ts < 3_600_000 ? ` · ${ago(ts, now)}` : ''}`;
   });
   const offset = (a: Ev) => {
     const m = Math.round((a.ts - (e?.ts ?? 0)) / 60_000);
@@ -172,12 +178,12 @@
             {/if}
             {#if primary.note}<p class="fnote">{primary.note}</p>{/if}
             {#if rest.length || (attention && !hasReviewFix)}
-              <div class="fgrid" class:odd={(rest.length + (attention && !hasReviewFix ? 1 : 0)) % 2 === 1}>
+              <div class="fgrid" class:stacked class:odd={!stacked && gridLabels.length % 2 === 1}>
                 {#each rest as f (f.id)}
-                  <Button variant={f.run.kind === 'review' ? 'gray' : 'tinted'} icon={f.icon} full loading={busy === f.id} disabled={!!busy && busy !== f.id} onclick={() => onfix(f)}>{f.label}</Button>
+                  <Button variant={f.run.kind === 'review' ? 'gray' : 'tinted'} icon={f.icon} full loading={busy === f.id} disabled={!!busy && busy !== f.id} onclick={() => onfix(f)}><span class="fl" title={f.label}>{f.label}</span></Button>
                 {/each}
                 {#if attention && !hasReviewFix}
-                  <Button variant="gray" icon="check-circle" full onclick={onreview}>Mark reviewed</Button>
+                  <Button variant="gray" icon="check-circle" full onclick={onreview}><span class="fl">Mark reviewed</span></Button>
                 {/if}
               </div>
             {/if}
@@ -212,7 +218,7 @@
               <Button variant="plain" size="sm" onclick={explain}>Try again</Button>
             </div>
           {:else if ai.tw.shown}
-            <div class="answer" class:typing aria-live="polite">{@html md(ai.tw.shown)}</div>
+            <div class="answer" class:typing aria-live="polite">{@html mdStream(ai.tw.shown, !typing)}</div>
             {#if !typing && ai.actions.length}
               <ProposalChips actions={ai.actions} onran={(a) => toast.success(a.title)} onerror={(_a, m) => toast.error(m)} class="chips" />
             {/if}
@@ -344,8 +350,34 @@
     gap: var(--sp-2);
     margin-top: var(--sp-1, 4px);
   }
+  .fgrid.stacked {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .fgrid.odd > :global(:last-child) {
     grid-column: 1 / -1;
+  }
+  /* a label never spills out of its button: the button and its text box may shrink, the label ellipsizes */
+  .fgrid :global(.btn) {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .fgrid :global(.btn .inner) {
+    min-width: 0;
+  }
+  .fgrid :global(.btn .inner svg) {
+    flex: none;
+  }
+  .fgrid :global(.btn .text) {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .fl {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .dev {
     margin-top: 4px;

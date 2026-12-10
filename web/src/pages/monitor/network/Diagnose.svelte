@@ -11,9 +11,28 @@
   Data: POST /network/ping, POST /network/dns, GET /network/apps, POST /network/speedtest
   {duration_s:5} + topic network.speedtest, GET /network/speedtest/history, GET /network/wifi,
   POST /ai/ask {topic:'network.diagnose', data.complaint}.
+  Sizing: fits its content (detent 'auto'), so the checklist opens compact and the sheet grows to
+  full height as the verdict streams in. Every finished run is handed to `onresult` (the page keeps
+  it as a "Last check" row); passing it back as `restore` reopens that result without re-running.
 -->
 <script lang="ts" module>
+  import type { IconName as _IconName } from '$lib/ui/icons';
+  import type { ProposedAction as _ProposedAction } from '$lib/core/ai';
   export type Symptom = 'slow' | 'drop' | 'offline' | 'site';
+  /** A finished diagnosis, small enough to keep in localStorage. */
+  export interface LastCheck {
+    sym: Symptom;
+    host: string;
+    steps: { id: string; title: string; icon: _IconName; st: 'wait' | 'run' | 'ok' | 'warn' | 'bad' | 'skip'; detail: string }[];
+    text: string;
+    err: string | null;
+    /** first bold sentence of the verdict (or the worst check), for the page row */
+    headline: string;
+    tone: 'ok' | 'warn' | 'bad';
+    proposals: _ProposedAction[];
+    data: Record<string, unknown>;
+    ts: number;
+  }
 </script>
 
 <script lang="ts">
@@ -27,7 +46,8 @@
   import { ask, type ProposedAction } from '$lib/core/ai';
   import { listActions } from '$lib/core/actions';
   import { Typewriter } from '$lib/core/typewriter.svelte.js';
-  import { md } from '$lib/core/md';
+  import { ago } from '$lib/core/format';
+  import { mdStream } from '../streammd';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
@@ -48,8 +68,12 @@
     canSpeedtest?: boolean;
     /** open the Wi-Fi networks sheet (this sheet closes first) */
     onwifi?: () => void;
+    /** a stored result to show when opened without a symptom (the page's "Last check" row) */
+    restore?: LastCheck | null;
+    /** every finished run, for the page to keep */
+    onresult?: (r: LastCheck) => void;
   }
-  let { open = $bindable(false), symptom = null, site = null, net, speed, canSpeedtest = true, onwifi }: Props = $props();
+  let { open = $bindable(false), symptom = null, site = null, net, speed, canSpeedtest = true, onwifi, restore = null, onresult }: Props = $props();
 
   const SYMPTOMS: { id: Symptom; title: string; sub: string; icon: IconName; tint: string }[] = [
     { id: 'slow', title: 'Slow', sub: 'Pages crawl, video buffers, downloads drag', icon: 'speedtest', tint: 'accent' },
@@ -87,6 +111,10 @@
   const tw = new Typewriter();
   let ctl: AbortController | null = null;
   let lastData: Record<string, unknown> = {};
+  /** full verdict text as it arrived (the typewriter only holds what's shown) */
+  let full = '';
+  /** when showing a stored result: when it ran */
+  let restoredTs = $state<number | null>(null);
 
   const set = (id: string, st: St, detail = '') => {
     const s = steps.find((x) => x.id === id);
@@ -169,6 +197,8 @@
     ctl = c;
     steps = blank(s, host);
     tw.reset();
+    full = '';
+    restoredTs = null;
     aiErr = null;
     proposals = [];
     status = {};
@@ -343,6 +373,7 @@
     try {
       for await (const t of ask(Q[s], { topic: 'network.diagnose', title: 'Network diagnosis', data }, c.signal, { onActions: (a) => (got = a) })) {
         if (c.signal.aborted) return;
+        full += t;
         tw.push(t);
       }
       tw.end();
@@ -355,6 +386,50 @@
       proposals = await fallback(s, data);
       phase = 'done';
     }
+    emit(s, data);
+  }
+
+  /** hand the finished run to the page so it survives closing the sheet */
+  function emit(s: Symptom, data: Record<string, unknown>) {
+    const tone = steps.some((x) => x.st === 'bad') ? 'bad' : steps.some((x) => x.st === 'warn') ? 'warn' : 'ok';
+    const worst = steps.find((x) => x.st === 'bad') ?? steps.find((x) => x.st === 'warn');
+    const bold = /\*\*(.+?)\*\*/.exec(full)?.[1];
+    const first = full.replace(/[*_`#>]/g, '').split(/(?<=[.!?])\s/)[0];
+    const headline = (bold ?? (first || (worst ? `${worst.title}: ${worst.detail}` : 'Everything checked out'))).trim().replace(/[.!]$/, '');
+    onresult?.({
+      sym: s,
+      host,
+      steps: steps.map((x) => ({ ...x })),
+      text: full,
+      err: aiErr,
+      headline,
+      tone,
+      proposals: $state.snapshot(proposals) as ProposedAction[],
+      data,
+      ts: Date.now(),
+    });
+  }
+
+  /** show a stored result as if it had just finished (no re-run) */
+  function showStored(r: LastCheck) {
+    ctl?.abort();
+    ctl = null;
+    sym = r.sym;
+    host = r.host;
+    steps = r.steps.map((x) => ({ ...x }));
+    tw.reset();
+    full = r.text;
+    if (r.text) {
+      tw.push(r.text);
+      tw.end();
+      tw.flush();
+    }
+    aiErr = r.err;
+    proposals = r.proposals ?? [];
+    status = {};
+    lastData = r.data ?? {};
+    restoredTs = r.ts;
+    phase = 'done';
   }
 
   /** client-side suggestions when the model returns none (only actions this PC actually has) */
@@ -409,7 +484,8 @@
       wasOpen = true;
       const want = symptom ?? null;
       if (want === 'site' && site) host = cleanHost(site);
-      if (!want || (want === 'site' && !host)) {
+      if (!want && restore) showStored(restore);
+      else if (!want || (want === 'site' && !host)) {
         phase = 'pick';
         siteOpen = want === 'site';
         if (!net || !wifi.data) loadWifi();
@@ -439,9 +515,9 @@
 <Sheet
   bind:open
   title={phase === 'pick' || !sym ? 'Diagnose' : sym === 'site' ? `Can't reach ${host}` : TITLE[sym]}
-  subtitle={phase === 'pick' ? (connLine ?? undefined) : phase === 'checks' ? `Checking ${Math.min(done + 1, steps.length)} of ${steps.length}\u2026` : phase === 'ai' ? 'Gemini is reading the results\u2026' : phase === 'done' ? 'Diagnosis' : undefined}
+  subtitle={phase === 'pick' ? (connLine ?? undefined) : phase === 'checks' ? `Checking ${Math.min(done + 1, steps.length)} of ${steps.length}\u2026` : phase === 'ai' ? 'Gemini is reading the results\u2026' : phase === 'done' ? (restoredTs ? `Checked ${ago(Math.min(restoredTs, Date.now()))}` : 'Diagnosis') : undefined}
   closeButton
-  detents={['large']}
+  detents={['auto']}
 >
   <div class="sheet">
     {#if phase === 'pick'}
@@ -516,7 +592,7 @@
           {:else if !tw.shown}
             <div class="shimmer" aria-label="Thinking" aria-busy="true"><span style="width:92%"></span><span style="width:80%"></span><span style="width:54%"></span></div>
           {:else}
-            <div class="answer" class:typing={!tw.done}>{@html md(tw.shown)}</div>
+            <div class="answer" class:typing={!tw.done}>{@html mdStream(tw.shown, tw.done)}</div>
           {/if}
           {#if phase === 'done' && proposals.length}
             <div class="props">

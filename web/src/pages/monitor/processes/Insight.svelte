@@ -6,18 +6,22 @@
     current usage in the body so the answer can say "usually 1%, now 11%".
   - Finished answers are cached per executable (localStorage) and shown with "Answered 2 h ago".
   - Proposals (end, set priority…) render through AiAnswer: dangerous ones need a hold.
+  - Every finished answer ends in deterministic next steps (Efficiency mode / Lower priority / End),
+    skipping any the AI already proposed; End needs a hold (ProposalChips).
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import ProposalChips from '$lib/ui/ProposalChips.svelte';
+  import type { ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
   import { haptic } from '$lib/core/haptics';
   import { ago } from '$lib/core/format';
   import type { Proposal } from '$lib/types/ai';
   import AiAnswer from '../AiAnswer.svelte';
   import { AiStream } from '../stream.svelte.js';
-  import { signatureFor } from './signatures';
-  import type { Anomaly, Baseline, ProcDetails, Row } from './model';
+  import { friendlyName, signatureFor } from './signatures';
+  import { lowerPriority, PRIORITY_LABEL, type Anomaly, type Baseline, type Priority, type ProcDetails, type Row } from './model';
 
   interface Props {
     row: Row;
@@ -29,8 +33,14 @@
     /** opened via "What is this?" / ai=1 / the Unusual badge: always stream */
     force?: boolean;
     onexecuted?: (p: Proposal) => void;
+    /** what the agent supports, for the follow-up chips */
+    caps?: { efficiency: boolean; priority: boolean };
+    priority?: Priority | null;
+    onefficiency?: (row: Row, on: boolean) => unknown;
+    onsetpriority?: (row: Row, p: Priority) => unknown;
+    onkill?: (row: Row, all: boolean) => unknown;
   }
-  let { row, details, ready, anomaly, baseline, force = false, onexecuted }: Props = $props();
+  let { row, details, ready, anomaly, baseline, force = false, onexecuted, caps, priority = null, onefficiency, onsetpriority, onkill }: Props = $props();
 
   const KEY = 'ao.monitor.processes.insights';
   const MAX = 40;
@@ -118,6 +128,39 @@
   $effect(() => () => stream.cancel());
 
   const showCached = $derived(!stream.started && cached != null);
+
+  // ------------------------------------------------------------------ follow-up chips
+  // The answer should end in something you can do. These are computed locally (not by the model) so
+  // they're always correct for this process and what the agent supports.
+  const answered = $derived((stream.started && !!stream.finishedAt && !stream.error && stream.tw.done) || showCached);
+  const next = $derived.by<ProposedAction[]>(() => {
+    if (row.prot) return [];
+    const proposed = stream.proposals.map((p) => p.action).join(' ');
+    const short = friendlyName(row.name, { description: row.desc, short: true });
+    const out: ProposedAction[] = [];
+    if (caps?.efficiency && onefficiency && row.eco === false && !/efficien/.test(proposed))
+      out.push({ id: 'eco', action: 'process.set_efficiency', title: 'Efficiency mode', reason: 'Runs it at low power, last in line when the PC is busy.' });
+    const lower = lowerPriority(priority);
+    if (caps?.priority && onsetpriority && lower && !/priority/.test(proposed))
+      out.push({ id: 'prio', action: 'process.set_priority', title: 'Lower priority', reason: `${PRIORITY_LABEL[priority ?? 'normal']} to ${PRIORITY_LABEL[lower]}` });
+    if (onkill && !/kill|end|terminate/.test(proposed))
+      out.push({
+        id: 'end',
+        action: 'process.kill',
+        title: row.count > 1 ? `End all ${row.count}` : `End ${short}`,
+        dangerous: true,
+        reason: `Closes ${short} now. Anything unsaved in it is lost.`,
+      });
+    return out;
+  });
+  let chipStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
+  async function runNext(a: ProposedAction) {
+    if (a.id === 'eco') await onefficiency?.(row, true);
+    else if (a.id === 'prio') {
+      const lower = lowerPriority(priority);
+      if (lower) await onsetpriority?.(row, lower);
+    } else if (a.id === 'end') await onkill?.(row, row.count > 1);
+  }
   const NOTE: Record<string, string> = {
     unusual: 'Running well above its usual level — here’s why that might be.',
     unsigned: 'This program isn’t digitally signed, so it’s worth knowing what it is.',
@@ -136,7 +179,7 @@
   {#if sig}
     <div class="sig">
       <span class="sigt">{row.title}</span>
-      <span class="sigp">{sig.publisher}</span>
+      {#if sig.publisher.toLowerCase() !== row.title.toLowerCase()}<span class="sigp">{sig.publisher}</span>{/if}
     </div>
     <p class="blurb">{sig.blurb}</p>
   {:else if unsigned}
@@ -155,6 +198,10 @@
     <p class="hint">Find out what {row.title} does, whether this much use is normal for it, and if it’s safe to end.</p>
     <Button variant="tinted" icon="sparkle" onclick={ask}>Ask AI</Button>
   {/if}
+
+  {#if answered && next.length}
+    <ProposalChips class="next" actions={next} bind:status={chipStatus} runner={runNext} />
+  {/if}
 </section>
 
 <style>
@@ -168,6 +215,10 @@
   }
   .ins > :global(.btn) {
     align-self: flex-start;
+  }
+  /* the section's gap already spaces the chips from the answer */
+  .ins > :global(.pc.next) {
+    margin-top: 0;
   }
   .head {
     display: flex;

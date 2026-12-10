@@ -57,6 +57,18 @@
     warning: { label: 'Needs attention', color: 'var(--warn)', icon: 'warning' },
     failing: { label: 'Failing — back up now', color: 'var(--bad)', icon: 'error' },
   } as const;
+  /** Health shown on the drive row. The drive's own SMART verdict often still says "OK" while
+   *  reallocated sectors or a worn-out NAND already deserve a look, so those raise it too. */
+  function health(d: DiskX) {
+    const m = d.smart;
+    if (!m) return null;
+    const why: string[] = [];
+    if (m.reallocated != null && m.reallocated > 0) why.push(`${m.reallocated.toLocaleString()} reallocated sector${m.reallocated === 1 ? '' : 's'}`);
+    if (m.wear_pct != null && m.wear_pct > 80) why.push(`${m.wear_pct}% of rated life used`);
+    const level = m.status === 'failing' ? 'failing' : m.status === 'warning' || why.length ? 'warning' : 'healthy';
+    const detail = level === 'healthy' ? [...(m.wear_pct != null ? [`${m.wear_pct}% wear`] : []), ...(m.temp_c != null ? [`${Math.round(m.temp_c)}°`] : [])] : why.length ? why : m.status === 'warning' ? ['SMART reports a problem'] : [];
+    return { ...SMART[level], level, detail: detail.join(' · ') };
+  }
 </script>
 
 {#if disks.length}
@@ -94,28 +106,33 @@
     <div class="disks">
       {#each disks as d (d.mount)}
         {@const used = d.total ? d.used / d.total : 0}
-        {@const sm = d.smart ? SMART[d.smart.status] : null}
-        <div class="disk">
+        {@const sm = health(d)}
+        {@const alert = sm != null && sm.level !== 'healthy'}
+        <div class="disk" class:alert style={alert ? `--c:${sm.color}` : undefined}>
           <span class="dchip" class:removable={d.removable}>
-            {#if d.removable}<DriveGlyph />{:else}<Icon name="disk" size={17} stroke={2} />{/if}
+            {#if alert}<Icon name={sm.icon} size={17} stroke={2.2} />{:else if d.removable}<DriveGlyph />{:else}<Icon name="disk" size={17} stroke={2} />{/if}
           </span>
           <div class="dmain">
             <div class="dhead">
               <span class="dname">{title(d)}</span>
-              <span class="dfree num">{bytes(Math.max(0, d.total - d.used))} free</span>
+              {#if alert}
+                <span class="dflag">{sm.level === 'failing' ? 'Back up now' : 'Needs attention'}</span>
+              {:else}
+                <span class="dfree num">{bytes(Math.max(0, d.total - d.used))} free</span>
+              {/if}
             </div>
             <Meter value={used} color={used > 0.9 ? 'var(--bad)' : used > 0.8 ? 'var(--warn)' : COLOR.disk} label="{title(d)} used" />
-            <span class="dsub num">{bytes(d.used)} of {bytes(d.total, 0)} · {d.fs}{d.removable ? ' · USB' : ''}</span>
+            <span class="dsub num">{#if alert}{bytes(Math.max(0, d.total - d.used))} free · {/if}{bytes(d.used)} of {bytes(d.total, 0)} · {d.fs}{d.removable ? ' · USB' : ''}</span>
             {#if d.read_bytes_s != null || d.write_bytes_s != null}
               <span class="dio num" class:idle={!d.read_bytes_s && !d.write_bytes_s}>
                 <Icon name="arrow-down" size={11} stroke={2.6} />{bps(d.read_bytes_s ?? 0)}
                 <Icon name="arrow-up" size={11} stroke={2.6} />{bps(d.write_bytes_s ?? 0)}
               </span>
             {/if}
-            {#if sm && d.smart}
-              <span class="smart" style="--c:{sm.color}">
+            {#if sm}
+              <span class="smart" class:warnline={alert} style="--c:{sm.color}">
                 <Icon name={sm.icon} size={12} stroke={2.4} />
-                <span>{sm.label}{#if d.smart.wear_pct != null}{` · ${d.smart.wear_pct}% wear`}{/if}{#if d.smart.temp_c != null}{` · ${Math.round(d.smart.temp_c)}°`}{/if}</span>
+                <span>{alert ? (sm.detail || sm.label) : sm.label}{#if !alert && sm.detail}{` · ${sm.detail}`}{/if}{#if alert && d.smart?.model}<span class="t-tertiary">{` · ${d.smart.model}`}</span>{/if}</span>
               </span>
             {:else if d.removable}
               <span class="smart muted">Health isn't reported over USB</span>
@@ -269,5 +286,22 @@
   }
   .smart.muted {
     color: var(--label-3);
+  }
+  /* a drive that needs attention says so on its own row: tinted chip, flag in place of free space */
+  .disk.alert .dchip {
+    color: var(--c);
+    background: color-mix(in oklch, var(--c) 18%, transparent);
+  }
+  .dflag {
+    flex-shrink: 0;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--c);
+    background: color-mix(in oklch, var(--c) 16%, transparent);
+  }
+  .smart.warnline {
+    color: var(--label);
   }
 </style>

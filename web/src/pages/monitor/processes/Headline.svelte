@@ -2,7 +2,8 @@
   The Top-consumers card's one-line verdict, judged against each app's own baseline
   (GET /processes/baselines), not against the other apps:
   - something unusual: "Chrome is using 4× its usual CPU (usually 3%). 3 tabs are busy." with
-    inline "Ask why" (opens the detail sheet's AI explanation) and "End…" (confirmation sheet)
+    inline "Ask why" (filled primary; opens the detail sheet's AI explanation, which ends in action
+    chips) and a plain red "End…" (confirmation sheet)
   - nothing unusual: a calm "Everything looks normal" line
   - no baselines from the agent: nothing (a "busiest app" line would only restate the bar)
 -->
@@ -70,9 +71,9 @@
         </p>
       {/if}
       <div class="acts">
-        <Button variant="tinted" size="md" icon="sparkle" onclick={() => onwhy(lead.row)}>Ask why</Button>
+        <Button variant="filled" size="md" icon="sparkle" onclick={() => onwhy(lead.row)}>Ask why</Button>
         {#if !lead.row.prot}
-          <Button variant="destructive" size="md" icon="trash" onclick={() => onend(lead.row)}>{lead.row.count > 1 ? `End ${lead.row.count}…` : 'End…'}</Button>
+          <Button variant="plain" size="md" class="endbtn" onclick={() => onend(lead.row)}>{lead.row.count > 1 ? `End ${lead.row.count}…` : 'End…'}</Button>
         {/if}
       </div>
     </div>
@@ -163,12 +164,18 @@
     font-weight: var(--w-medium);
     color: var(--label-2);
   }
+  /* one clear primary (Ask why); ending is a quiet red text button that opens a confirmation */
   .acts {
     display: flex;
+    align-items: center;
     gap: var(--sp-2);
     margin-top: var(--sp-3);
   }
-  .acts > :global(.btn) {
+  .acts > :global(.btn.filled) {
     flex: 1;
+  }
+  .acts > :global(.btn.endbtn) {
+    color: var(--bad);
+    padding-inline: var(--sp-4);
   }
 </style>

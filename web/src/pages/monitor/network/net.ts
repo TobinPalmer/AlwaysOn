@@ -15,6 +15,8 @@ export interface SpeedResult {
   ping_ms: number;
   jitter_ms: number;
   server: string | null;
+  /** who started it: the nightly automation or a person (BACKEND_GAP: not in docs/API.md yet; absent = manual) */
+  trigger?: 'scheduled' | 'manual';
 }
 
 /** /network/apps row — rates in bits/s like system.net */

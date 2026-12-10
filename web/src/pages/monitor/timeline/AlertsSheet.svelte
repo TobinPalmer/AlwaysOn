@@ -117,7 +117,7 @@
   <ListGroup header="Muted" footer={mutes.rules.length ? 'Muted kinds of event are hidden and left out of the counts.' : 'Long-press an event and choose Mute to hide that kind of event.'}>
     {#if mutes.rules.length}
       {#each mutes.rules as r (r.id)}
-        <ListRow icon={src(r.source).icon} iconTint="neutral" title={r.label} subtitle="{src(r.source).label}{r.created_ms ? ` · muted ${ago(r.created_ms, now)}` : ''}">
+        <ListRow icon={src(r.source).icon} iconTint="neutral" title={r.label} subtitle="{src(r.source).label}{r.created_ms ? ` · muted ${ago(Math.min(r.created_ms, now), now)}` : ''}">
           {#snippet accessory()}
             <Button variant="gray" size="sm" onclick={() => unmute(r)}>Unmute</Button>
           {/snippet}

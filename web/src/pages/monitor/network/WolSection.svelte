@@ -66,13 +66,24 @@
     const first = parseInt(m.slice(0, 2), 16);
     return m === 'FF:FF:FF:FF:FF:FF' || m === '00:00:00:00:00:00' || (first & 1) === 1 || /\.255$/.test(d.ip) || /^2(2[4-9]|3\d)\./.test(d.ip);
   };
-  // virtual adapters (Hyper-V / WSL switches) sink to the bottom — rarely what you want to wake
-  const virt = (d: Device) => (/microsoft|hyper-v/i.test(vendorOf(d) ?? '') || /vethernet|wsl|hyper-v|virtual/i.test(d.iface ?? '') ? 1 : 0);
+  // virtual adapters (Hyper-V / WSL switches): the PC's own vEthernet subnet, never a wake target
+  const virt = (d: Device) => /microsoft|hyper-v|vmware/i.test(vendorOf(d) ?? '') || /vethernet|wsl|hyper-v|virtual/i.test(d.iface ?? '');
+  /** Only machines with a NIC that answers magic packets: PCs, Macs, NAS boxes, or anything wired.
+   *  Phones, speakers, consoles and smart plugs sleep their radios and ignore WoL. */
+  function canWake(d: Device) {
+    if (/ethernet|\blan\b|eth\d/i.test(d.iface ?? '') && !virt(d)) return true;
+    const hint = [d.hostname, vendorOf(d)].filter(Boolean).join(' ');
+    if (/raspberry|pihole|iphone|ipad|pixel|galaxy|android|watch/i.test(hint)) return false;
+    const g = deviceGlyph(d.hostname, vendorOf(d), d.iface).icon;
+    return g === 'laptop' || g === 'server' || g === 'desktop';
+  }
+  const byIp = (a: Device, b: Device) => a.ip.localeCompare(b.ip, undefined, { numeric: true });
   const discovered = $derived(
-    devices
-      .filter((d) => !special(d) && !saved.some((s) => normMac(s.mac) === normMac(d.mac)))
-      .sort((a, b) => Number(b.ip === gateway) - Number(a.ip === gateway) || virt(a) - virt(b) || a.ip.localeCompare(b.ip, undefined, { numeric: true })),
+    devices.filter((d) => !special(d) && !virt(d) && d.ip !== gateway && !saved.some((s) => normMac(s.mac) === normMac(d.mac))),
   );
+  const wakeable = $derived(discovered.filter(canWake).sort(byIp));
+  const asleepOnly = $derived(discovered.filter((d) => !canWake(d)).sort(byIp));
+  let showAll = $state(false);
   function devTitle(d: Device) {
     const h = prettyHost(d.hostname);
     if (h) return h;
@@ -83,7 +94,6 @@
   }
   const NEW_MS = 24 * 3600e3;
   const isNew = (d: Device) => d.first_seen_ms != null && Date.now() - d.first_seen_ms < NEW_MS && d.ip !== gateway;
-  const newCount = $derived(discovered.filter(isNew).length);
   // one tap: save it straight away (name from hostname/vendor), Undo in the toast, edit from the saved row
   function quickAdd(d: Device) {
     const mac = normMac(d.mac);
@@ -96,7 +106,7 @@
   function devSub(d: Device) {
     const v = vendorOf(d);
     const vs = v === 'Private' ? 'Private address' : shortVendor(v);
-    return [d.ip === gateway ? 'Router' : null, vs, d.ip].filter(Boolean).join(' · ');
+    return [vs, d.ip].filter(Boolean).join(' · ');
   }
 
   export async function load() {
@@ -305,7 +315,7 @@
   const glyphOf = (s: Saved) => deviceGlyph(s.name, s.vendor);
 </script>
 
-<ListGroup header="Wake on LAN" footer={saved.length ? 'Swipe left to delete · long-press for a Shortcut link that wakes it from Siri.' : 'Sends a magic packet so a sleeping PC, NAS or console on this network turns on.'}>
+<ListGroup header="Wake on LAN" footer={saved.length ? undefined : 'Sends a magic packet so a sleeping PC or NAS on this network turns on.'}>
   {#snippet action()}
     {#if saved.length}
       <Button variant="plain" size="sm" onclick={toggleEdit}>{editing ? 'Done' : 'Edit'}</Button>
@@ -354,12 +364,7 @@
   {/each}
 </ListGroup>
 
-<ListGroup
-  header="On this network"
-  footer={discovered.length
-    ? `Tap a device to add it to Wake on LAN.${newCount ? ' New devices are also posted to Timeline.' : ''}`
-    : undefined}
->
+<ListGroup header="On this network">
   {#snippet action()}
     <Button variant="plain" size="sm" icon="refresh" loading={scanning && devLoaded} onclick={() => load()}>Rescan</Button>
   {/snippet}
@@ -370,17 +375,41 @@
   {:else if !discovered.length}
     <ListRow title="No other devices seen yet" subtitle="Devices appear after they talk on the network" icon="devices" iconTint="neutral" />
   {:else}
-    {#each discovered as d (d.mac)}
-      {@const g = d.ip === gateway ? { icon: 'router' as const, tint: 'accent' as const } : deviceGlyph(d.hostname, vendorOf(d), d.iface)}
+    {#each wakeable as d (d.mac)}
+      {@const g = deviceGlyph(d.hostname, vendorOf(d), d.iface)}
       <ListRow title={devTitle(d)} subtitle={devSub(d)} icon={g.icon} iconTint={g.tint} onclick={() => quickAdd(d)}>
         {#snippet accessory()}
           <span class="devacc">
-            {#if isNew(d)}<Badge tone="accent">New</Badge>{/if}
-            <span class="plus" aria-hidden="true"><Icon name="plus" size={15} stroke={2.6} /></span>
+            {#if isNew(d)}<Badge tone="accent">New</Badge>{:else}<Badge dot tone="good">Can wake</Badge>{/if}
+            <span class="plus" aria-label="Add to Wake on LAN"><Icon name="plus" size={15} stroke={2.6} /></span>
           </span>
         {/snippet}
       </ListRow>
     {/each}
+    {#if !wakeable.length && !showAll}
+      <ListRow title="Nothing here can be woken" subtitle="Wake on LAN needs a PC, Mac or NAS" icon="power" iconTint="neutral" />
+    {/if}
+    {#if showAll}
+      {#each asleepOnly as d (d.mac)}
+        {@const g = deviceGlyph(d.hostname, vendorOf(d), d.iface)}
+        <div class="nowake">
+          <ListRow title={devTitle(d)} subtitle="Can't be woken · {devSub(d)}" icon={g.icon} iconTint="neutral">
+            {#snippet accessory()}{#if isNew(d)}<Badge tone="accent">New</Badge>{/if}{/snippet}
+          </ListRow>
+        </div>
+      {/each}
+    {/if}
+    {#if asleepOnly.length}
+      <ListRow
+        title={showAll ? 'Show only wakeable devices' : `Show all devices · ${asleepOnly.length} more`}
+        icon={showAll ? 'chevron-up' : 'chevron-down'}
+        iconTint="none"
+        haptic="select"
+        onclick={() => (showAll = !showAll)}
+      >
+        {#snippet accessory()}{#if !showAll && asleepOnly.some(isNew)}<Badge tone="accent">New</Badge>{/if}{/snippet}
+      </ListRow>
+    {/if}
   {/if}
 </ListGroup>
 
@@ -473,6 +502,10 @@
     display: inline-flex;
     align-items: center;
     gap: var(--sp-2);
+  }
+  .nowake :global(.title),
+  .nowake :global(.chip) {
+    opacity: 0.55;
   }
   .plus {
     display: grid;

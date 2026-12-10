@@ -164,7 +164,8 @@ export function norm(r: In, fresh = false): Ev {
   const detail = r.detail ?? r.body ?? undefined;
   return {
     id: String(r.id ?? `${r.ts}-${r.title}`),
-    ts: Number(r.ts) || Date.now(),
+    // a PC clock ahead of the phone's must not put events in the future ("in 2 min", a "tomorrow" group)
+    ts: Math.min(Number(r.ts) || Date.now(), Date.now()),
     source,
     level,
     title: stripDevice(r.title, device) ?? r.title ?? '',

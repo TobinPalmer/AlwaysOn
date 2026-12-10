@@ -87,7 +87,7 @@
         </ListGroup>
       {/if}
     {:else}
-      <ListGroup header="Using the most {RES_LABEL[res].toLowerCase()}" footer={rows.length ? 'Tap an app to see it in Processes.' : undefined}>
+      <ListGroup header="Using the most {RES_LABEL[res].toLowerCase()}">
         {#each rows as r (r.pid)}
           <ListRow title={r.title} subtitle={r.sub || undefined} value={r.value} onclick={() => go({ sort: SORT[res]!, pid: r.pid })} haptic="light" />
         {:else}

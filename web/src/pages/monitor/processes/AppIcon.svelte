@@ -3,11 +3,14 @@
   recognisable glyph or the initial on a tinted square. The chip box never changes size, so an icon
   arriving later fades in over the fallback without moving anything. Rows only ask for their icon
   once they scroll near the screen.
+  Well-known apps (Steam, Discord, Spotify, Chrome, VS Code, Teams, Slack, Zoom, OneDrive) fall back
+  to a built-in brand mark (brands.ts) instead of a generic glyph, matched on the exe or the title.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import { glyph } from './model';
   import { appIcon } from './icons.svelte.js';
+  import { brandIcon } from './brands';
 
   interface Props {
     /** exe name ("chrome.exe") */
@@ -45,11 +48,12 @@
   const loaded = $derived(!!src && loadedSrc === src);
   const radius = $derived(Math.round(size * 0.265));
   const showImg = $derived(!!src && failedSrc !== src);
+  const brand = $derived(brandIcon(name) ?? brandIcon(title));
 </script>
 
-<span bind:this={el} class="chip tint-{showImg && loaded ? 'none' : g.tint}" style="width:{size}px;height:{size}px;border-radius:{radius}px" aria-hidden="true">
+<span bind:this={el} class="chip tint-{(showImg && loaded) || brand ? 'none' : g.tint}" style="width:{size}px;height:{size}px;border-radius:{radius}px" aria-hidden="true">
   {#if !(showImg && loaded)}
-    {#if g.icon}<Icon name={g.icon} size={Math.round(size * 0.53)} stroke={size > 40 ? 1.9 : 2} />{:else}<span class="initial" style="font-size:{Math.round(size * 0.47)}px">{title.charAt(0).toUpperCase()}</span>{/if}
+    {#if brand}<img class="img on" src={brand} alt="" width={size} height={size} />{:else if g.icon}<Icon name={g.icon} size={Math.round(size * 0.53)} stroke={size > 40 ? 1.9 : 2} />{:else}<span class="initial" style="font-size:{Math.round(size * 0.47)}px">{title.charAt(0).toUpperCase()}</span>{/if}
   {/if}
   {#if showImg}
     <img class="img" class:on={loaded} {src} alt="" width={size} height={size} decoding="async" onload={() => (loadedSrc = src)} onerror={() => (failedSrc = src)} />

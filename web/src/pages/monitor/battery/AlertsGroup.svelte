@@ -1,10 +1,12 @@
 <!--
   Alerts & automations for the battery: low-battery and power-cut alerts and the morning
   full-charge schedule, each backed by an ordinary Automation (created on first enable, then
-  enabled/disabled and retuned with PUT). Every threshold is tunable right on the row: tapping a
-  row opens a pop-up menu (low-battery %, power-cut minutes) or the schedule sheet (morning
-  times); the switch stays on/off only. Reflects automations made elsewhere ("Alert at 15% battery").
-  Deep links: ?alert=low | ?alert=cut opens that row's menu, ?sheet=morning the schedule.
+  enabled/disabled and retuned with PUT). Every value row is an iOS pop-up button (⌃⌄): tapping it
+  opens an inline menu (low-battery %, power-cut minutes, morning start time + "Times & days…" for
+  the schedule sheet); only "All automations" pushes a screen (›). The switch stays on/off only.
+  Alert subtitles say when each one last fired (the automation's `last_run_ms`), so the owner can
+  trust it works. Reflects automations made elsewhere ("Alert at 15% battery").
+  Deep links: ?alert=low | ?alert=cut | ?alert=morning-time opens that row's menu, ?sheet=morning the schedule.
 -->
 <script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -12,13 +14,14 @@
   import Switch from '$lib/ui/Switch.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import ContextMenu, { type MenuEntry, type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import ScheduleSheet from './ScheduleSheet.svelte';
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { CUT_CHOICES, LOW_CHOICES, RULES, choices, clockLabel, cutMinutes, findMorning, findRule, lowThreshold, morningInputs, planOf, retune, type MorningPlan, type RuleKey } from './automations';
+  import { whenLabel } from './analysis';
   import type { Automation, AutomationsTopic } from '$lib/types/extras';
 
   interface Props {
@@ -104,6 +107,7 @@
   const cutItems = $derived<MenuItem[]>(choices(CUT_CHOICES, cutMin).map((v) => ({ label: `After ${v} minutes`, checked: v === cutMin, run: () => tune('powercut', v) })));
   let lowMenu = $state<ContextMenu>();
   let cutMenu = $state<ContextMenu>();
+  let morningMenu = $state<ContextMenu>();
 
   let sheet = $state(false);
   async function saveMorning(p: MorningPlan) {
@@ -167,6 +171,36 @@
   const days = $derived(plan.days === 'weekdays' ? 'Weekdays' : 'Every day');
   const morningSub = $derived(`${days}, back to ${plan.back}% at ${clockLabel(plan.until)}`);
 
+  /** start time picked inline; the end time slides along when it would come first */
+  const MORNING_TIMES = ['05:00', '06:00', '06:30', '07:00', '08:00'];
+  const toMin = (hhmm: string) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    return (h || 0) * 60 + (m || 0);
+  };
+  const fromMin = (n: number) => `${String(Math.floor(n / 60) % 24).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+  function pickMorning(from: string) {
+    if (from === plan.from && morningOn) return;
+    const until = toMin(plan.until) > toMin(from) ? plan.until : fromMin(Math.min(23 * 60 + 30, toMin(from) + 3 * 60));
+    saveMorning({ ...plan, from, until });
+  }
+  const morningItems = $derived<MenuEntry[]>([
+    ...(MORNING_TIMES.includes(plan.from) ? MORNING_TIMES : [...MORNING_TIMES, plan.from].sort((a, b) => toMin(a) - toMin(b))).map(
+      (t): MenuItem => ({ label: `From ${clockLabel(t)}`, checked: morningOn && t === plan.from, run: () => pickMorning(t) }),
+    ),
+    { separator: true },
+    { label: 'Times & days…', icon: 'calendar', run: () => (sheet = true) },
+  ]);
+
+  /** "Last fired yesterday 9:12 PM" / "Hasn't fired yet": proof the alert actually works */
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 60e3);
+    return () => clearInterval(t);
+  });
+  const fired = (a: Automation | null) => (a?.last_run_ms ? `Last fired ${whenLabel(a.last_run_ms, now)}` : "Hasn't fired yet");
+  const lowSub = $derived(fired(low));
+  const cutSub = $derived(fired(cut));
+
   /**
    * Keeps a switch's own taps, presses and keys from reaching the tappable row around it (which
    * opens the row's picker). Native listeners, so they also stop the row's press feedback.
@@ -187,6 +221,7 @@
       if (openParam === 'low') lowMenu?.show();
       else if (openParam === 'cut') cutMenu?.show();
       else if (openParam === 'morning' && scheduleSupported) sheet = true;
+      else if (openParam === 'morning-time' && scheduleSupported) morningMenu?.show();
     }, 450);
   });
 </script>
@@ -195,20 +230,20 @@
   <span class="ud" aria-hidden="true"><Icon name="chevron-up" size={10} stroke={2.6} /><Icon name="chevron-down" size={10} stroke={2.6} /></span>
 {/snippet}
 
-<ListGroup header="Alerts & automations" footer="Tap a row to change when it fires. Saved as automations on your PC, so they run even when this app is closed." class="balerts">
+<ListGroup header="Alerts & automations" class="balerts">
   {#if !autos.value}
     <div class="sk"><Skeleton lines={3} /></div>
   {:else}
     <ContextMenu bind:this={lowMenu} items={lowItems} title="Alert when the battery drops">
-      <ListRow title="Low battery" subtitle="While it's running on battery" icon="bell" iconTint="warn" onclick={() => lowMenu?.show()} chevron={false} haptic={false}>
+      <ListRow title="Low battery" subtitle={lowSub} icon="bell" iconTint="warn" onclick={() => lowMenu?.show()} chevron={false} haptic={false}>
         {#snippet accessory()}
           <span class="pop num" class:off={!lowOn}>{lowPct}%{@render updown()}</span>
           <span class="sw" use:isolate><Switch checked={lowOn} disabled={busy.low} label="Alert me when the battery drops below {lowPct}%" onchange={(v) => toggle('low', v)} /></span>
         {/snippet}
       </ListRow>
     </ContextMenu>
-    <ContextMenu bind:this={cutMenu} items={cutItems} title="Alert when it's been unplugged">
-      <ListRow title="Power cut" subtitle="If it stays unplugged, it may be an outage" icon="warning" iconTint="bad" onclick={() => cutMenu?.show()} chevron={false} haptic={false}>
+    <ContextMenu bind:this={cutMenu} items={cutItems} title="Alert if it stays unplugged (a likely power cut)">
+      <ListRow title="Power cut" subtitle={cutSub} icon="warning" iconTint="bad" onclick={() => cutMenu?.show()} chevron={false} haptic={false}>
         {#snippet accessory()}
           <span class="pop num" class:off={!cutOn}>{cutMin} min{@render updown()}</span>
           <span class="sw" use:isolate><Switch checked={cutOn} disabled={busy.powercut} label="Alert if it's on battery for over {cutMin} minutes" onchange={(v) => toggle('powercut', v)} /></span>
@@ -216,12 +251,14 @@
       </ListRow>
     </ContextMenu>
     {#if scheduleSupported}
-      <ListRow title="Morning charge" subtitle={morningSub} icon="sunrise" iconTint="accent" onclick={() => (sheet = true)} chevron={false} haptic="light">
-        {#snippet accessory()}
-          <span class="pop num" class:off={!morningOn} aria-label="100% from {clockLabel(plan.from)}, change times">{clockLabel(plan.from)}<span class="chev"><Icon name="chevron-right" size={13} stroke={2.6} /></span></span>
-          <span class="sw" use:isolate><Switch checked={morningOn} disabled={busy.morning} label="Charge to 100% in the morning" onchange={setMorning} /></span>
-        {/snippet}
-      </ListRow>
+      <ContextMenu bind:this={morningMenu} items={morningItems} title="Charge to 100% in the morning">
+        <ListRow title="Morning charge" subtitle={morningSub} icon="sunrise" iconTint="accent" onclick={() => morningMenu?.show()} chevron={false} haptic={false}>
+          {#snippet accessory()}
+            <span class="pop num" class:off={!morningOn} aria-label="100% from {clockLabel(plan.from)}, change time">{clockLabel(plan.from)}{@render updown()}</span>
+            <span class="sw" use:isolate><Switch checked={morningOn} disabled={busy.morning} label="Charge to 100% in the morning" onchange={setMorning} /></span>
+          {/snippet}
+        </ListRow>
+      </ContextMenu>
     {/if}
     <ListRow title="All automations" icon="automation" iconTint="neutral" to="automations" />
   {/if}
@@ -263,10 +300,6 @@
   }
   .ud :global(svg) {
     margin: -2px 0;
-  }
-  .chev {
-    display: inline-flex;
-    opacity: 0.8;
   }
   .sw {
     display: inline-flex;
