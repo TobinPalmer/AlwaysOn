@@ -7,12 +7,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import { MAX_PHRASE, phrases, type PhraseKind } from './phrases.svelte';
+  import { MAX_PHRASE, phrases, type PhraseKind } from './phrases.svelte.js';
 
   interface Props {
     kind: PhraseKind;

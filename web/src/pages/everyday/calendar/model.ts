@@ -4,7 +4,7 @@ import type { CalendarEvent, Automation } from '$lib/types/extras';
 import type { FileEntry, FileSearchResult } from '$lib/types/system';
 import { api } from '$lib/core/api';
 import { sse } from '$lib/core/sse';
-import { caps } from '$lib/core/session.svelte';
+import { caps } from '$lib/core/session.svelte.js';
 import { runAction } from '$lib/core/actions';
 import { addDays, dayStart, meetingOf, t12 } from '../cal';
 

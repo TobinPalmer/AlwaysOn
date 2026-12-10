@@ -24,12 +24,12 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { api } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
-  import { on, topic } from '$lib/core/live.svelte';
-  import { caps, session } from '$lib/core/session.svelte';
+  import { on, topic } from '$lib/core/live.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import Page from '$lib/ui/Page.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';

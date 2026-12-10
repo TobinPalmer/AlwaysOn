@@ -8,7 +8,7 @@
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
   import { buildPlan, clock, isSecurity, midTrunc, type Maintenance, type MgrX, type PlanItem } from './model';

@@ -11,7 +11,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { addDays, dayStart, meetingOf, t12 } from '../cal';
   import EventForm from './EventForm.svelte';
   import { createEvent, deleteEvent, dur, inputOf, streamDraft, updateEvent, type DraftField, type DraftResult, type EventInput, type Seed, type Slot } from './model';

@@ -2,10 +2,10 @@
      for failed / partial runs. --><script lang="ts">
   import type { PackageJob, PackagesLogLine, PackagesTopic } from '$lib/types/packages';
   import { api } from '$lib/core/api';
-  import { on, topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { on, topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import { took } from './cal';
   import Sheet from '$lib/ui/Sheet.svelte';

@@ -11,11 +11,11 @@
   import type { VpnActionResponse, VpnProfile } from '$lib/types/extras';
   import type { NetworkStatus, SystemSample } from '$lib/types/system';
   import { onMount, tick, untrack } from 'svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, bytes } from '$lib/core/format';
   import Page from '$lib/ui/Page.svelte';
   import Icon from '$lib/ui/Icon.svelte';

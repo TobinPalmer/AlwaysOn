@@ -21,7 +21,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
-  import { swipe } from './swipe.svelte';
+  import { swipe } from './swipe.svelte.js';
 
   interface Props {
     id: string;

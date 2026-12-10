@@ -19,7 +19,7 @@
   import AiAnswer from '../AiAnswer.svelte';
   import FileIcon from '../FileIcon.svelte';
   import { previewUrl, thumbUrl } from '../FileThumb.svelte';
-  import { isFav, toggleFav } from '../prefs.svelte';
+  import { isFav, toggleFav } from '../prefs.svelte.js';
   import { KIND_LABEL, baseName, kindOf, parentPath, previewKind, textual, when } from '../files';
   import { BLOB_MAX, copyText, openOnPc, saveLabel, saveToPhone, shareFiles } from './ops';
 

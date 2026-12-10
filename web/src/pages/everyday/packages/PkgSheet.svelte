@@ -9,7 +9,7 @@
   import HoldButton from '$lib/ui/HoldButton.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
   import { hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, type MgrX, type PkgX } from './model';

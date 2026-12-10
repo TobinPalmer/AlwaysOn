@@ -9,7 +9,7 @@
   import Button from '$lib/ui/Button.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import FileIcon from '../FileIcon.svelte';
   import { age, kindOf } from '../files';
   import { t12 } from '../cal';

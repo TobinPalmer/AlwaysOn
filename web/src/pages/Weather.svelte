@@ -6,11 +6,11 @@
   import type { WeatherDay } from '$lib/types/extras';
   import type { PerfState } from '$lib/types/system';
   import type { MinerConfig, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, clamp } from '$lib/core/format';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';
@@ -33,7 +33,7 @@
   import LocationSheet from './everyday/weather/LocationSheet.svelte';
   import AutomationSheet from './everyday/weather/AutomationSheet.svelte';
   import { afternoonPlan, heatwavePlan, type PcState, type Plan } from './everyday/weather/pcplan';
-  import { saveWxPrefs, wxPrefs } from './everyday/weather/places.svelte';
+  import { saveWxPrefs, wxPrefs } from './everyday/weather/places.svelte.js';
   import { aqiTone, compass, dayKey, deviceName, fromWall, hourLabel, monthDay, shortTime, toWall, tzDiffers, uvLabel, wallHour, wallMs, weekday, type WeatherX } from './everyday/wx';
 
   let { params }: PageProps = $props();

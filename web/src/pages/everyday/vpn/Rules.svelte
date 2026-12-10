@@ -4,11 +4,11 @@
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '$lib/core/api';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
-  import { toast } from '$lib/core/toast.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Switch from '$lib/ui/Switch.svelte';

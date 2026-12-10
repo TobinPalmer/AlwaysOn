@@ -7,9 +7,9 @@
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
   import { untrack, type Snippet } from 'svelte';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { overlays } from '$lib/core/overlays.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';

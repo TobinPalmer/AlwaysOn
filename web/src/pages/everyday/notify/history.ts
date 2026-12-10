@@ -2,7 +2,7 @@
 // Server-side on agents that have the `/notify/*` endpoints (so they survive reinstalls and show on
 // every phone), with a localStorage copy as an instant-paint cache and the fallback for older agents.
 import { api, ApiError } from '$lib/core/api';
-import { caps } from '$lib/core/session.svelte';
+import { caps } from '$lib/core/session.svelte.js';
 import { MAX_SENDS, isMode, type Mode, type Reply, type Sent, type SendMode } from '../send';
 import type { Repeat } from './when';
 

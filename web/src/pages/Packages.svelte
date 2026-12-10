@@ -5,11 +5,11 @@
   import type { PowerState } from '$lib/types/system';
   import type { MinerStatus } from '$lib/types/miner';
   import type { AskContext } from '$lib/core/ai';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import { took } from './everyday/cal';
   import Page from '$lib/ui/Page.svelte';

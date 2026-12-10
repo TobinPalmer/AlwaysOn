@@ -29,7 +29,7 @@
 <script lang="ts">
   import type { TtsVoice, TtsVoices } from '$lib/types/desktop';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import Icon from '$lib/ui/Icon.svelte';

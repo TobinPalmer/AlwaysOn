@@ -11,10 +11,10 @@
   import type { AskContext } from '$lib/core/ai';
   import { tick, untrack } from 'svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { bytes } from '$lib/core/format';
   import { md } from '$lib/core/md';
   import Page from '$lib/ui/Page.svelte';
@@ -40,7 +40,7 @@
   import StorageSheet from './everyday/files/StorageSheet.svelte';
   import SwipeRow, { type SwipeAction } from './everyday/files/SwipeRow.svelte';
   import { BLOB_MAX, copyText, openOnPc, saveLabel, saveToPhone, shareFiles, transfer, trash } from './everyday/files/ops';
-  import { filePrefs, isFav, moveFav, saveFilePrefs, toggleFav, type FileFav } from './everyday/prefs.svelte';
+  import { filePrefs, isFav, moveFav, saveFilePrefs, toggleFav, type FileFav } from './everyday/prefs.svelte.js';
   import {
     CLEANUP_DAYS, KIND_LABEL, SORT_DESC_DEFAULT, SORT_LABEL, badName, baseName, cleanupCandidates, crumbs, kindOf, parentPath, posterable,
     sortEntries, textual, thumbable, when,

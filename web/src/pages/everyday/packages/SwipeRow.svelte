@@ -8,7 +8,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import type { SwipeAction } from './model';
   import { haptic } from '$lib/core/haptics';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     leading?: SwipeAction | null;

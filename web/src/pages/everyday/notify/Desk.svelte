@@ -26,7 +26,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Glyph from '../Glyph.svelte';
   import WeatherGlyph from '../WeatherGlyph.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import type { WeatherTopic } from '$lib/types/extras';
 
   interface Props {

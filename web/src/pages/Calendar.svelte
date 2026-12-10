@@ -2,11 +2,11 @@
   import { tick, untrack } from 'svelte';
   import type { PageProps } from '$lib/router/routes';
   import type { AutomationsTopic, CalendarEvent, CalendarTopic } from '$lib/types/extras';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import Page from '$lib/ui/Page.svelte';
   import Card from '$lib/ui/Card.svelte';

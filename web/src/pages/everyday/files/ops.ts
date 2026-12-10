@@ -3,7 +3,7 @@
 import type { DeleteResult, FileEntry } from '$lib/types/system';
 import { api, authedUrl } from '$lib/core/api';
 import { haptic } from '$lib/core/haptics';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { bytes } from '$lib/core/format';
 import { baseName, photoLike } from '../files';
 

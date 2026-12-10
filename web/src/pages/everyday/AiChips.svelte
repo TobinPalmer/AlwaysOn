@@ -1,6 +1,6 @@
 <!-- Row of one-tap AI prompt pills ("What should I wear?"). Hidden when the agent has no AI. -->
 <script lang="ts">
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
 

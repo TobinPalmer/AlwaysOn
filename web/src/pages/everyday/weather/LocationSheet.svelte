@@ -10,10 +10,10 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import { deviceName, type GeoResult } from '../wx';
-  import { addPlace, locate, removePlace, saveWxPrefs, wxPrefs, type Source } from './places.svelte';
+  import { addPlace, locate, removePlace, saveWxPrefs, wxPrefs, type Source } from './places.svelte.js';
 
   interface Props {
     open?: boolean;

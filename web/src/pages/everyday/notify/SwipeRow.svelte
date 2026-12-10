@@ -9,7 +9,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import { rubber, VelocityTracker } from '$lib/core/motion';
-  import { swipeOpen, type SwipeAction } from './swipe.svelte';
+  import { swipeOpen, type SwipeAction } from './swipe.svelte.js';
 
   interface Props {
     id: string;

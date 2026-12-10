@@ -2,7 +2,7 @@
      an AI verdict grounded in the failed checks, and confirmable fixes tailored to what actually failed. --><script lang="ts">
   import { api } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
-  import { caps } from '$lib/core/session.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { ago } from '$lib/core/format';
   import { md } from '$lib/core/md';
