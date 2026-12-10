@@ -126,7 +126,7 @@
       const r = await api.post<{ launched: string[]; moved: number; closed: string[] }>(`/layouts/${encodeURIComponent(l.id)}/restore`, {}, { timeoutMs: 30000 });
       const bits = [r.launched.length && `Opening ${r.launched.map(shortApp).join(', ')}`, r.moved && `${r.moved} moved`, r.closed.length && `${r.closed.length} closed`].filter(Boolean);
       haptic('success');
-      toast.success(`${l.name} layout restored`, { detail: bits.length ? bits.join(' · ') : 'Everything was already in place', icon: iconOf(l.icon) });
+      toast.success(`${l.name} layout applied`, { detail: bits.length ? bits.join(' · ') : 'Everything was already in place', icon: iconOf(l.icon) });
       confirm = null;
     } catch (e) {
       haptic('error');
@@ -175,7 +175,7 @@
           <ContextMenu
             title={l.summary}
             items={[
-              { label: `Restore ${l.name} Now`, icon: iconOf(l.icon), run: () => restore(l) },
+              { label: `Apply ${l.name} Now`, icon: iconOf(l.icon), run: () => restore(l) },
               { label: 'Preview Layout', icon: 'eye', run: () => (confirm = l) },
               { label: 'Delete Layout', icon: 'trash', destructive: true, run: () => remove(l) },
             ]}
@@ -244,10 +244,10 @@
       </ul>
 
       {#if d.close.length}
-        <HoldButton label="Hold to Restore {l.name}" holdingLabel="Keep holding…" icon={iconOf(l.icon)} tone="accent" busy={busy === l.id} onconfirm={() => restore(l)} />
+        <HoldButton label="Hold to Apply Layout" holdingLabel="Keep holding…" icon={iconOf(l.icon)} tone="accent" busy={busy === l.id} onconfirm={() => restore(l)} />
         <p class="fine">{d.close.map(shortApp).join(' and ')} will close. Apps with unsaved work ask first.</p>
       {:else}
-        <Button variant="filled" size="lg" full icon={iconOf(l.icon)} loading={busy === l.id} onclick={() => restore(l)}>Restore {l.name}</Button>
+        <Button variant="filled" size="lg" full icon={iconOf(l.icon)} loading={busy === l.id} onclick={() => restore(l)}>Apply Layout</Button>
       {/if}
     </div>
   {/if}
@@ -365,19 +365,23 @@
     aspect-ratio: 16 / 10;
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    padding: 8px;
+    gap: 4px;
+    padding: 5px;
     border-radius: 10px;
     background: var(--surface);
     box-shadow:
       var(--shadow-card),
       inset 0 0 0 1px var(--separator);
   }
+  /* each saved workspace is a band that fills its share of the screen; its windows are tiles that
+     fill the band (GlazeWM-style), icons scaled to the tile */
   .ws {
+    flex: 1 1 0;
+    min-height: 0;
     display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 6px;
+    align-items: stretch;
+    gap: 5px;
+    padding: 4px;
     border-radius: 7px;
     background: var(--fill-3);
   }
@@ -386,7 +390,10 @@
     box-shadow: inset 0 0 0 1px var(--accent);
   }
   .ws-n {
-    min-width: 12px;
+    flex: none;
+    align-self: center;
+    min-width: 14px;
+    text-align: center;
     font-size: var(--fs-caption1);
     font-weight: var(--w-bold);
     color: var(--label-2);
@@ -395,33 +402,38 @@
     color: var(--accent);
   }
   .ws-ics {
+    flex: 1;
+    min-width: 0;
     display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
+    gap: 3px;
   }
   .ws-ic {
     position: relative;
-    width: 20px;
-    height: 20px;
+    flex: 1 1 0;
+    min-width: 0;
     display: grid;
     place-items: center;
     border-radius: 5px;
+    background: var(--surface);
+    box-shadow: inset 0 0 0 0.5px var(--separator);
+    container-type: size;
   }
   .ws-ic img {
-    width: 20px;
-    height: 20px;
-    border-radius: 5px;
+    width: clamp(14px, min(52cqw, 62cqh), 36px);
+    height: auto;
+    aspect-ratio: 1;
+    border-radius: 22%;
   }
   .ws-ic.new img {
     opacity: 0.55;
   }
   .ws-ic.new {
-    box-shadow: 0 0 0 1.5px var(--accent);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
   }
   .ws-ic i {
     position: absolute;
-    right: -5px;
-    top: -5px;
+    right: 2px;
+    top: 2px;
     width: 12px;
     height: 12px;
     display: grid;

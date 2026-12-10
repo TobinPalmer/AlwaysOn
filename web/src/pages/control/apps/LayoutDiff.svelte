@@ -129,6 +129,7 @@
       {#each down as t (t.key)}
         <span class="mini {t.mark ?? ''}" in:tileIn out:tileOut animate:flip={{ duration: flipMs(260) }}><img src={iconSrc(t.icon, 32)} alt="" /></span>
       {/each}
+      {#if down.length}<span class="cap">Minimized: {down.map((t) => shortApp(t.app)).join(', ')}</span>{/if}
     </span>
   </span>
 {/snippet}
@@ -137,10 +138,11 @@
   <div class="legend" aria-hidden="true"><span>Now</span><span></span><span>After</span></div>
   {#each rows as r (r.ws)}
     {@const desc = `Workspace ${r.ws}: ${r.before.filter((t) => !t.minimized).map((t) => shortApp(t.app)).join(', ') || 'empty'} becomes ${r.after.filter((t) => !t.minimized).map((t) => shortApp(t.app)).join(', ') || 'empty'}`}
+    {@const nm = spaces?.find((s) => s.name === r.ws)?.display_name}
     <div class="row" role="img" aria-label={desc}>
       <span class="ws">
-        <b class="num">{r.ws}</b>
-        <span class="nm">{spaces?.find((s) => s.name === r.ws)?.display_name ?? ''}</span>
+        <b class="num">Workspace {r.ws}</b>
+        {#if nm}<span class="nm">{nm}</span>{/if}
         {#if dispOf(r.ws) != null}<span class="dp">Display {dispOf(r.ws)! + 1}</span>{/if}
       </span>
       {@render screen(r.before, r.focusBefore, 'before')}
@@ -160,12 +162,18 @@
     border-radius: 14px;
     background: var(--fill-4, var(--fill-3));
   }
+  /* workspace label sits on its own line above the pair, so it never truncates ("Displa…") */
   .legend,
   .row {
     display: grid;
-    grid-template-columns: 38px minmax(0, 1fr) 18px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr);
     align-items: start;
-    gap: 6px;
+    column-gap: 6px;
+    row-gap: 5px;
+  }
+  .row + .row {
+    padding-top: 8px;
+    border-top: 0.5px solid var(--separator);
   }
   .legend {
     font-size: var(--fs-caption2, 11px);
@@ -175,37 +183,41 @@
     letter-spacing: 0.04em;
   }
   .legend span:first-child {
-    grid-column: 2;
+    grid-column: 1;
   }
   .legend span:last-child {
-    grid-column: 4;
+    grid-column: 3;
   }
   .legend span:nth-child(2) {
     display: none;
   }
   .ws {
+    grid-column: 1 / -1;
     display: flex;
-    flex-direction: column;
-    gap: 1px;
-    padding-top: 4px;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
     min-width: 0;
   }
   .ws b {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-bold);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
     color: var(--label);
   }
   .ws .nm,
   .ws .dp {
-    font-size: 10px;
+    font-size: var(--fs-caption1);
     color: var(--label-3);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .ws .dp {
     color: var(--label-2);
     font-weight: var(--w-medium);
+  }
+  .ws .dp::before,
+  .ws .nm::before {
+    content: '·';
+    margin-right: 8px;
+    color: var(--label-4, var(--label-3));
   }
   .col {
     display: flex;
@@ -241,8 +253,12 @@
     background: var(--fill-2);
     color: var(--label-2);
   }
+  /* icons scale with their tile (a 1-up tile is the whole screen, not a strip with a dot) */
+  .tile {
+    container-type: size;
+  }
   .tile img {
-    width: min(18px, 70%);
+    width: clamp(12px, min(46cqw, 46cqh), 34px);
     height: auto;
     aspect-ratio: 1;
     border-radius: 4px;
@@ -282,9 +298,21 @@
   .shelf {
     position: relative;
     display: flex;
+    align-items: center;
     gap: 3px;
-    min-height: 12px;
+    min-height: 14px;
     padding-left: 2px;
+    min-width: 0;
+  }
+  .cap {
+    flex: 1;
+    min-width: 0;
+    margin-left: 2px;
+    font-size: 10px;
+    color: var(--label-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .mini img {
     width: 12px;
@@ -299,7 +327,7 @@
   }
   .arrow {
     align-self: center;
-    margin-top: -12px;
+    margin-top: -14px;
     display: grid;
     place-items: center;
     color: var(--label-3);

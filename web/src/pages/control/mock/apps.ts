@@ -314,7 +314,7 @@ function planFor(q: string): { text: string; actions: Proposal[] } {
     // a minimized window would land in workspace 4's tray: bring it up so chat is actually readable
     if (d?.minimized) actions.push(prop('windows.focus', 'Restore Discord', { id: d.id }, `Shows chat on ${chatMon}, off-camera`));
     const heavy = wins.filter((w) => ['Figma', 'Steam'].includes(w.app));
-    for (const w of heavy) actions.push(prop('windows.close', `Close ${short(w)}`, { id: w.id }, `Idle ${idleTxt(w)} · ${gb(w.mem)}${w.gpu ? ` · ${w.gpu}% GPU` : ''}`, true));
+    for (const w of heavy) actions.push(prop('windows.close', `Close ${short(w)}`, { id: w.id }, `Untouched ${idleTxt(w)} · ${gb(w.mem)}${w.gpu ? ` · ${w.gpu}% GPU` : ''}`, true));
     const miner = S.minerOn ? gpuProcs().processes.find((p) => p.name === 'bzminer.exe') : undefined;
     if (miner) actions.push(prop('miner.pause', 'Pause Miner while streaming', {}, `BzMiner is using ~${miner.gpu}% of the GPU · frees the encoder · Undo All resumes it`));
     actions.push(prop('glazewm.focus_workspace', 'Switch to workspace 3', { name: '3' }, 'Your streaming desk'));
@@ -335,18 +335,20 @@ function planFor(q: string): { text: string; actions: Proposal[] } {
 
 function tidyPlan(): { text: string; actions: Proposal[] } {
   const cands = wins
-    .filter((w) => !w.focused && idleMin(w) >= 60 && (w.mem >= 300 * MB || w.gpu >= 3))
+    .filter((w) => !w.focused && idleMin(w) >= 60 && (w.mem >= 300 * MB || w.gpu >= 3 || isUnsaved(w.title)))
     .sort((a, b) => b.mem - a.mem);
   const actions = cands.map((w) => {
     const dirty = isUnsaved(w.title);
-    const close = !dirty && idleMin(w) >= 150;
+    const close = idleMin(w) >= (dirty ? 120 : 150);
+    const why = `Untouched ${idleTxt(w)} · ${gb(w.mem)}${w.gpu >= 3 ? ` · ${w.gpu}% GPU` : ''}`;
     return close
-      ? prop('windows.close', `Close ${short(w)}`, { id: w.id }, `Idle ${idleTxt(w)} · ${gb(w.mem)}${w.gpu ? ` · ${w.gpu}% GPU` : ''}`, true)
-      : prop('windows.minimize', `Minimize ${short(w)}`, { id: w.id }, `${dirty ? 'Unsaved changes' : `Idle ${idleTxt(w)}`} · ${gb(w.mem)}`);
+      ? prop('windows.close', `Close ${short(w)}`, { id: w.id }, dirty ? `Unsaved changes · Untouched ${idleTxt(w)}` : why, true)
+      : prop('windows.minimize', `Minimize ${short(w)}`, { id: w.id }, why);
   });
-  const freed = cands.filter((_, i) => actions[i].action === 'windows.close').reduce((n, w) => n + w.mem, 0);
+  const dirty = cands.filter((w) => isUnsaved(w.title));
+  const freed = cands.filter((w, i) => actions[i].action === 'windows.close' && !isUnsaved(w.title)).reduce((n, w) => n + w.mem, 0);
   const text = cands.length
-    ? `${cands.length} windows haven't been touched in over an hour. Closing the idle ones frees about **${gb(freed)}** of RAM${cands.some((w) => w.gpu >= 4) ? ' and takes a little load off the GPU' : ''}; anything with unsaved work just gets minimized.`
+    ? `${cands.length} windows haven't been touched in over an hour. Closing the idle ones frees about **${gb(freed)}** of RAM${cands.some((w) => w.gpu >= 4) ? ' and takes a little load off the GPU' : ''}.${dirty.length ? ` ${list(dirty.map(short))} ${dirty.length === 1 ? 'has' : 'have'} unsaved changes, so ${dirty.length === 1 ? 'it stays' : 'they stay'} unchecked unless you tick ${dirty.length === 1 ? 'it' : 'them'}.` : ''}`
     : 'Everything open has been used recently — nothing worth tidying right now.';
   return { text, actions };
 }

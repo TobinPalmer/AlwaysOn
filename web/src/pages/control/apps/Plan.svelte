@@ -28,6 +28,7 @@
   import { fadeIn } from './transitions';
   import type { Display } from './displays.svelte.js';
   import { iconSrc, plural, sameApp, shortApp } from './util';
+  import { unsaved } from './WindowRow.svelte';
 
   interface Props {
     question: string;
@@ -74,7 +75,15 @@
     skip = {};
     phase = 'review';
     try {
-      for await (const piece of ask(q, { topic: t, data: d }, my.signal, { onActions: (a) => !my.signal.aborted && (actions = a) })) w.push(piece);
+      for await (const piece of ask(q, { topic: t, data: d }, my.signal, {
+        onActions: (a) => {
+          if (my.signal.aborted) return;
+          actions = a;
+          // closing a window with unsaved work is opt-in: start those rows unchecked
+          for (const x of a) if (dirtyClose(x) && !(x.id in skip)) skip[x.id] = true;
+        },
+      }))
+        w.push(piece);
       if (!my.signal.aborted) haptic('light');
     } catch (e) {
       if (!my.signal.aborted) error = (e as Error).message || 'Gemini is unavailable right now.';
@@ -133,9 +142,45 @@
   };
   const selected = $derived(actions.filter((a) => !skip[a.id]));
   const closes = $derived(selected.filter((a) => verb(a) === 'close'));
-  const showDiff = $derived(!!spaces && (mode === 'list' || actions.some((a) => verb(a) === 'move' || verb(a) === 'open' || verb(a) === 'show')));
-  const diff = $derived(showDiff && phase === 'review' ? planDiff(windows, spaces, selected, apps) : []);
+  /** a close aimed at a window whose title carries an unsaved marker ("*todo.txt - Notepad") */
+  function dirtyClose(a: ProposedAction) {
+    if (verb(a) !== 'close') return false;
+    const w = winOf(a);
+    return !!w && unsaved(w.title);
+  }
+  const dirtyCloses = $derived(closes.filter(dirtyClose));
+  // every plan gets a before → after map; a plan that changes no workspace (pause the miner)
+  // shows the current desk unchanged
+  const showDiff = $derived(!!spaces?.length);
+  const diff = $derived.by(() => {
+    if (!showDiff || phase !== 'review') return [];
+    const rows = planDiff(windows, spaces, selected, apps);
+    if (rows.length) return rows;
+    const cur = spaces?.find((s) => s.focused)?.name;
+    return cur ? planDiff(windows, spaces, [{ id: '_', action: 'glazewm.focus_workspace', title: '', args: { name: cur } } as unknown as ProposedAction], apps) : [];
+  });
   const ready = $derived(ended && !error);
+
+  /** row title: the app (Tidy says what happens once, in the subtitle) */
+  const named = (a: ProposedAction) => {
+    const v = verb(a);
+    return v !== 'pause' && v !== 'switch' && v !== 'other';
+  };
+  function phrase(a: ProposedAction): string {
+    const v = verb(a);
+    if (v === 'move') return `Move to workspace ${targetWs(a)}`;
+    if (v === 'open') return targetWs(a) ? `Open on workspace ${targetWs(a)}` : 'Open';
+    if (v === 'show') return 'Restore';
+    return VERB[v].label;
+  }
+  /** the step's reason minus what the title / verb already say */
+  function why(a: ProposedAction): string {
+    let r = (a.reason ?? '').trim();
+    if (dirtyClose(a)) r = r.replace(/^unsaved changes\s*·?\s*/i, '');
+    if (verb(a) === 'open' && /^(opens )?on workspace/i.test(r)) r = '';
+    if (named(a) && r === winOf(a)?.title) r = '';
+    return r;
+  }
 
   // ------------------------------------------------------------------ narrative ↔ steps
   // Gemini's prose and its steps come from the same answer but can still disagree ("Discord on the
@@ -430,6 +475,18 @@
     <div class="answer selectable" class:typing={!tw.done} aria-live="polite">{@html md(tw.shown)}</div>
   {/if}
 
+  {#if !ended && !error}
+    <!-- placeholder for the map + steps while Gemini is still writing: no half-built rows -->
+    <div class="skel" aria-hidden="true">
+      {#if spaces?.length}
+        <div class="skel-map"><span></span><i></i><span></span></div>
+      {/if}
+      {#each [0, 1, 2] as i (i)}
+        <div class="skel-row" style="--d:{i * 120}ms"><span class="sq"></span><span class="ln"><b style="width:{44 - i * 6}%"></b><b style="width:{68 - i * 9}%"></b></span><span class="dot"></span></div>
+      {/each}
+    </div>
+  {/if}
+
   {#if ready && actions.length}
     {#if diff.length}
       <LayoutDiff rows={diff} {spaces} {displays} />
@@ -440,16 +497,19 @@
         {@const v = verb(a)}
         {@const ic = appIcon(a)}
         {@const proc = procOf(a)}
+        {@const dirty = dirtyClose(a)}
+        {@const r = why(a)}
         <li style="animation-delay:{i * 40}ms">
           <button class="item" class:off={skip[a.id]} role="checkbox" aria-checked={!skip[a.id]} aria-disabled={phase !== 'review'} onclick={() => toggle(a)}>
             <span class="ico">
               {#if proc}<ProcTile name={proc} />{:else if ic}<img src={ic} alt="" />{:else}<span class="ph"><Icon name={VERB[v].icon} size={15} stroke={2} /></span>{/if}
             </span>
             <span class="tx">
-              <span class="t">{a.title}</span>
-              {#if a.reason}<span class="r">{a.reason}</span>{/if}
+              <span class="t">{named(a) ? shortApp(nameOf(a)) : a.title}</span>
+              <span class="r">
+                {#if named(a)}<b class="vb {v}">{phrase(a)}</b>{/if}{#if dirty}<span class="dirty"><Icon name="warning" size={11} stroke={2.4} />Unsaved changes</span>{/if}{#if r}<span class="why">{r}</span>{/if}
+              </span>
             </span>
-            <span class="tag {v}">{VERB[v].label}</span>
             <span class="ck" class:on={!skip[a.id]} class:ok={st === 'ok'} class:fail={st === 'err'} class:spin={st === 'run'} aria-hidden="true">
               <Icon name={st === 'err' ? 'warning' : 'check'} size={13} stroke={3} />
             </span>
@@ -460,6 +520,12 @@
 
     <div class="go">
       {#if phase === 'review' || phase === 'applying'}
+        {#if dirtyCloses.length}
+          <p class="warnbox" role="alert">
+            <Icon name="warning" size={15} stroke={2.2} />
+            <span><b>{list(dirtyCloses.map((a) => shortApp(nameOf(a))))}, unsaved changes.</b> Closing asks to save on the PC — if nobody answers, the changes may be lost.</span>
+          </p>
+        {/if}
         {#if closes.length}
           <HoldButton label={doLabel} holdingLabel="Keep holding…" icon="sparkle" tone="accent" full busy={phase === 'applying'} disabled={!selected.length} onconfirm={applyAll} />
           <p class="note">{closeNote}</p>
@@ -621,31 +687,111 @@
     -webkit-line-clamp: 2;
     line-clamp: 2;
   }
-  .tag {
-    flex: none;
-    padding: 2px 7px;
-    border-radius: var(--r-pill);
-    background: var(--fill-3);
-    font-size: var(--fs-caption2, 11px);
+  .r > * + *::before {
+    content: ' · ';
+    color: var(--label-3);
+    font-weight: var(--w-regular);
+  }
+  .vb {
     font-weight: var(--w-semibold);
     color: var(--label-2);
   }
-  .tag.close {
-    background: color-mix(in srgb, var(--bad) 14%, transparent);
+  .vb.close {
     color: var(--bad);
   }
-  .tag.open,
-  .tag.move,
-  .tag.show {
-    background: var(--accent-soft);
+  .vb.open,
+  .vb.move,
+  .vb.show {
     color: var(--accent);
   }
-  .tag.pause {
-    background: color-mix(in srgb, var(--warn) 16%, transparent);
+  .dirty {
+    font-weight: var(--w-semibold);
     color: var(--warn);
   }
-  :global([data-theme='light']) .tag.pause {
+  :global([data-theme='light']) .dirty {
     color: color-mix(in srgb, var(--warn) 70%, #000);
+  }
+  .dirty :global(svg) {
+    display: inline-block;
+    vertical-align: -1px;
+    margin-right: 3px;
+  }
+  /* generating: map + step placeholders */
+  .skel {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+  .skel-map {
+    display: grid;
+    grid-template-columns: 1fr 16px 1fr;
+    gap: 6px;
+    padding: 10px;
+    margin-bottom: 6px;
+    border-radius: 14px;
+    background: var(--fill-4, var(--fill-3));
+  }
+  .skel-map span {
+    aspect-ratio: 16 / 9;
+    border-radius: 6px;
+    background: var(--fill-3);
+    animation: ao-pulse 1.4s ease-in-out infinite;
+  }
+  .skel-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 56px;
+    animation: ao-pulse 1.4s ease-in-out var(--d) infinite;
+  }
+  .skel-row + .skel-row {
+    box-shadow: inset 0 0.5px 0 var(--separator);
+  }
+  .skel-row .sq {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    background: var(--fill-3);
+    flex: none;
+  }
+  .skel-row .ln {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .skel-row b {
+    display: block;
+    height: 10px;
+    border-radius: 5px;
+    background: var(--fill-3);
+  }
+  .skel-row .dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 1.5px var(--fill-2);
+    flex: none;
+  }
+  .warnbox {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin: 0 0 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+    font-size: var(--fs-footnote);
+    line-height: 1.35;
+    color: var(--label);
+  }
+  .warnbox > :global(svg) {
+    flex: none;
+    margin-top: 1px;
+    color: var(--warn);
+  }
+  .warnbox b {
+    font-weight: var(--w-semibold);
   }
   .src {
     display: flex;
@@ -688,8 +834,18 @@
   .ck.spin {
     animation: ao-pulse 1s ease-in-out infinite;
   }
+  /* action footer pinned above the floating tab bar (which already includes the safe area) */
   .go {
-    margin-top: var(--sp-4);
+    position: sticky;
+    bottom: calc(var(--tabbar-inset) + 8px);
+    z-index: 2;
+    margin: 0 calc(-1 * var(--sp-4)) calc(-1 * var(--sp-4));
+    padding: 12px var(--sp-4) var(--sp-4);
+    border-radius: 0 0 var(--r-card) var(--r-card);
+    background: var(--material-thick);
+    -webkit-backdrop-filter: blur(20px) saturate(1.6);
+    backdrop-filter: blur(20px) saturate(1.6);
+    box-shadow: inset 0 0.5px 0 var(--separator);
   }
   .note {
     margin: 8px 0 0;
