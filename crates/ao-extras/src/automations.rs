@@ -448,6 +448,28 @@ struct St {
     rt: Mutex<HashMap<String, Runtime>>,
     last_plugged: Mutex<Option<bool>>,
     file: PathBuf,
+    /// Recent run results per automation id, newest last (persisted to `automation_runs.json`).
+    runs: Mutex<HashMap<String, Vec<RunResult>>>,
+    runs_file: PathBuf,
+}
+
+/// Runs kept per automation.
+const RUNS_KEEP: usize = 50;
+
+fn push_run(runs: &mut HashMap<String, Vec<RunResult>>, id: &str, r: RunResult) {
+    let v = runs.entry(id.to_string()).or_default();
+    v.push(r);
+    if v.len() > RUNS_KEEP {
+        let extra = v.len() - RUNS_KEEP;
+        v.drain(..extra);
+    }
+}
+
+fn save_runs(s: &St) {
+    let runs = s.runs.lock().clone();
+    if let Err(e) = steps::save_json(&s.runs_file, &runs) {
+        tracing::warn!("automations: saving run history failed: {e}");
+    }
 }
 
 static STATE: OnceLock<Arc<St>> = OnceLock::new();
@@ -578,6 +600,8 @@ fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
             x.run_count += 1;
             x.last_result = Some(r.clone());
         }
+        push_run(&mut s.runs.lock(), &a.id, r.clone());
+        save_runs(s);
         let (lvl, title) = if r.ok { (Level::Success, format!("Automation \"{}\" ran", a.name)) } else { (Level::Error, format!("Automation \"{}\" failed", a.name)) };
         let detail = failure_detail(&r).map(|f| format!("{} — {f}", r.reason)).unwrap_or(r.reason.clone());
         if a.notify {
@@ -712,6 +736,7 @@ pub fn router() -> ModRouter {
         .route("/automations/templates", get(h_templates))
         .route("/automations/{id}", get(h_get).put(h_update).delete(h_delete))
         .route("/automations/{id}/run", post(h_run))
+        .route("/automations/{id}/runs", get(h_runs))
 }
 
 async fn h_list(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
@@ -851,8 +876,27 @@ async fn h_delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<J
         return Err(ApiError::NotFound(format!("automation {id}")));
     }
     s.rt.lock().remove(&id);
+    if s.runs.lock().remove(&id).is_some() {
+        save_runs(s);
+    }
     save_and_publish(&ctx, s);
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /automations/{id}/runs?limit=` → `{runs: RunResult[]}` newest first.
+async fn h_runs(Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<RunsQuery>) -> ApiResult<Json<Value>> {
+    let s = st()?;
+    if !s.list.lock().iter().any(|a| a.id == id) {
+        return Err(ApiError::NotFound(format!("automation {id}")));
+    }
+    let limit = q.limit.unwrap_or(RUNS_KEEP).clamp(1, RUNS_KEEP);
+    let runs: Vec<RunResult> = s.runs.lock().get(&id).map(|v| v.iter().rev().take(limit).cloned().collect()).unwrap_or_default();
+    Ok(Json(json!({ "runs": runs })))
 }
 
 async fn h_run(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -884,7 +928,15 @@ pub fn start(ctx: &Ctx) {
                 .collect()
         }
     };
-    let s = Arc::new(St { list: Mutex::new(list), rt: Default::default(), last_plugged: Mutex::new(None), file });
+    let runs_file = file.with_file_name("automation_runs.json");
+    let mut runs: HashMap<String, Vec<RunResult>> = std::fs::read_to_string(&runs_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // seed from last_result so history isn't empty after upgrading
+    for a in &list {
+        if let (Some(r), false) = (&a.last_result, runs.contains_key(&a.id)) {
+            push_run(&mut runs, &a.id, r.clone());
+        }
+    }
+    let s = Arc::new(St { list: Mutex::new(list), rt: Default::default(), last_plugged: Mutex::new(None), file, runs: Mutex::new(runs), runs_file });
     if STATE.set(s.clone()).is_err() {
         return;
     }
@@ -994,6 +1046,18 @@ mod tests {
 
     fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> chrono::NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn run_ring() {
+        let mut m = HashMap::new();
+        for i in 0..(RUNS_KEEP as i64 + 5) {
+            push_run(&mut m, "a", RunResult { ok: true, ts: i, duration_ms: 1, reason: "t".into(), steps: vec![] });
+        }
+        let v = &m["a"];
+        assert_eq!(v.len(), RUNS_KEEP);
+        assert_eq!(v[0].ts, 5);
+        assert_eq!(v.last().unwrap().ts, RUNS_KEEP as i64 + 4);
     }
 
     #[test]

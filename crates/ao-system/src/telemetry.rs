@@ -1,5 +1,5 @@
 //! Live telemetry: the `system` topic, its 10-minute history and the static hardware inventory.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
@@ -351,6 +351,31 @@ fn pick_cpu_temp(comps: &Components) -> Option<f32> {
     best.map(|(_, t)| t)
 }
 
+/// Running executables keyed by lower-case name → (display name, one pid).
+fn process_names(sys: &System) -> HashMap<String, (String, u32)> {
+    let mut m = HashMap::new();
+    for (pid, p) in sys.processes() {
+        if p.thread_kind().is_some() {
+            continue; // Linux threads
+        }
+        let name = p.name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        m.entry(name.to_lowercase()).or_insert((name, pid.as_u32()));
+    }
+    m
+}
+
+/// `(event, name, pid)` for executables that appeared (`start`) or disappeared (`exit`).
+fn diff_names(prev: &HashMap<String, (String, u32)>, cur: &HashMap<String, (String, u32)>) -> Vec<(&'static str, String, u32)> {
+    let mut out: Vec<(&'static str, String, u32)> =
+        cur.iter().filter(|(k, _)| !prev.contains_key(*k)).map(|(_, (n, p))| ("start", n.clone(), *p)).collect();
+    out.extend(prev.iter().filter(|(k, _)| !cur.contains_key(*k)).map(|(_, (n, p))| ("exit", n.clone(), *p)));
+    out.sort_by(|a, b| a.0.cmp(b.0).reverse().then_with(|| a.1.cmp(&b.1)));
+    out
+}
+
 fn sample(cfg: &SystemConfig, active: bool) -> Option<Sample> {
     let mut g = SYS.lock();
     let s = g.as_mut()?;
@@ -689,6 +714,7 @@ pub fn start(ctx: &Ctx) {
         })
         .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut prev_names: Option<HashMap<String, (String, u32)>> = None;
         loop {
             let cfg: SystemConfig = ctx.module_config(crate::config::SECTION);
             let active = ctx.hub().receiver_count() > 0;
@@ -736,6 +762,16 @@ pub fn start(ctx: &Ctx) {
                 }
                 ctx.hub().publish("system", &s);
                 *LATEST.lock() = Some(s);
+                // App start/exit events (by executable name) for automations / the timeline.
+                if let Ok(Ok(names)) = tokio::task::spawn_blocking(|| with_sys(|s| process_names(&s.sys))).await {
+                    if let Some(prev) = &prev_names {
+                        for (event, name, pid) in diff_names(prev, &names).into_iter().take(20) {
+                            let verb = if event == "start" { "started" } else { "exited" };
+                            ctx.hub().emit("process", json!({ "event": event, "name": name, "pid": pid, "title": format!("{name} {verb}") }));
+                        }
+                    }
+                    prev_names = Some(names);
+                }
                 // Live process list, only while someone is connected (it's ~150 rows).
                 if active {
                     if let Ok(Some(v)) = tokio::task::spawn_blocking(|| crate::processes::topic_snapshot(PROC_TOPIC_LIMIT)).await {
@@ -752,6 +788,15 @@ pub fn start(ctx: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_diff() {
+        let m = |v: &[(&str, u32)]| v.iter().map(|(n, p)| (n.to_lowercase(), (n.to_string(), *p))).collect::<HashMap<_, _>>();
+        let prev = m(&[("explorer.exe", 1), ("Steam.exe", 2)]);
+        let cur = m(&[("explorer.exe", 1), ("chrome.exe", 3)]);
+        let d = diff_names(&prev, &cur);
+        assert_eq!(d, vec![("start", "chrome.exe".to_string(), 3), ("exit", "Steam.exe".to_string(), 2)]);
+    }
 
     #[test]
     fn downsample_averages() {
