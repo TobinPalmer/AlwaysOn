@@ -30,7 +30,7 @@
 
   const sys = topic<SystemSample>('system');
   const perf = topic<PerfState>('perf');
-  const hist = new LiveHistory(180);
+  const hist = new LiveHistory();
   const has = (c: string) => !caps.known || caps.has(c);
 
   $effect(() => {

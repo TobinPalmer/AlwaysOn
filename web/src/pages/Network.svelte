@@ -35,7 +35,7 @@
   const net = topic<NetworkStatus>('network');
   const speedT = topic<SpeedState>('network.speedtest');
   const sys = topic<SystemSample>('system');
-  const hist = new LiveHistory(120);
+  const hist = new LiveHistory();
   const has = (c: string) => !caps.known || caps.has(c);
 
   $effect(() => {

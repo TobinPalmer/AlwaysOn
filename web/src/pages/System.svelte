@@ -31,7 +31,7 @@
   let { params: _params }: PageProps = $props();
 
   const sys = topic<SystemSample>('system');
-  const hist = new LiveHistory(180);
+  const hist = new LiveHistory();
   let info = $state<SystemStatic | null>(null);
   let infoFailed = $state(false);
 
