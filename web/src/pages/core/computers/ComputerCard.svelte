@@ -8,12 +8,15 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
+  import ContextMenu, { type MenuEntry } from '$lib/ui/ContextMenu.svelte';
   import ComputerGlyph from './ComputerGlyph.svelte';
   import { computers, type Computer } from '$lib/core/computers.svelte.js';
   import { pct, temp, money, duration } from '$lib/core/format';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
-  import { presence, kindLine } from './status';
+  import { presence, kindLine, activity } from './status';
+  import { findComputer, powerComputer } from './remote';
 
   interface Props {
     computer: Computer;
@@ -27,24 +30,26 @@
   const p = $derived(presence(c, now));
   const current = $derived(c.id === computers.activeId);
   const relay = $derived(p.online ? undefined : computers.wakeRelay(c));
+  const act = $derived(p.online ? activity(s) : null);
+  const unpaired = $derived(p.label === 'Needs pairing');
   let waking = $state(false);
 
   interface Metric {
     label: string;
-    value: string;
+    value: number | null;
     sub: string | null;
     warn?: boolean;
   }
   const metrics = $derived.by((): Metric[] => {
     if (!s) return [];
-    const out: Metric[] = [{ label: 'CPU', value: pct(s.cpu.usage), sub: s.cpu.temp_c != null ? temp(s.cpu.temp_c) : null, warn: (s.cpu.temp_c ?? 0) >= 90 }];
-    if (s.gpu && s.gpu.usage != null) out.push({ label: 'GPU', value: pct(s.gpu.usage), sub: s.gpu.temp_c != null ? temp(s.gpu.temp_c) : null, warn: (s.gpu.temp_c ?? 0) >= 85 });
+    const out: Metric[] = [{ label: 'CPU', value: s.cpu.usage, sub: s.cpu.temp_c != null ? temp(s.cpu.temp_c) : null, warn: (s.cpu.temp_c ?? 0) >= 90 }];
+    if (s.gpu && s.gpu.usage != null) out.push({ label: 'GPU', value: s.gpu.usage, sub: s.gpu.temp_c != null ? temp(s.gpu.temp_c) : null, warn: (s.gpu.temp_c ?? 0) >= 85 });
     if (s.battery) {
       const b = s.battery;
       const sub = b.state === 'charging' ? 'Charging' : b.plugged ? 'Plugged in' : b.time_to_empty_s ? `${duration(b.time_to_empty_s, 1)} left` : 'On battery';
-      out.push({ label: 'Battery', value: pct(b.percent), sub, warn: !b.plugged && b.percent <= 20 });
+      out.push({ label: 'Battery', value: b.percent, sub, warn: !b.plugged && b.percent <= 20 });
     }
-    if (out.length < 3) out.push({ label: 'Memory', value: pct(s.mem.percent), sub: null });
+    if (out.length < 3) out.push({ label: 'Memory', value: s.mem.percent, sub: null });
     return out.slice(0, 3);
   });
 
@@ -82,16 +87,35 @@
     haptic('medium');
     try {
       const via = await computers.wake(c.id);
+      haptic('success');
       toast.success(`Waking ${c.name}`, { detail: `Magic packet sent from ${via}. It can take a minute to come online.` });
     } catch (e) {
+      haptic('error');
       toast.error(`Couldn't wake ${c.name}`, { detail: (e as Error).message });
     } finally {
       waking = false;
     }
   }
+
+  /** Long-press: everything you can do to this computer without opening it. */
+  const menu = $derived.by((): MenuEntry[] => {
+    const out: MenuEntry[] = [{ label: `Open ${c.name}`, icon: 'chevron-right', run: open }];
+    if (unpaired) out.push({ label: 'Pair Again', icon: 'key', run: () => (computers.adding = { url: c.url }) });
+    else if (p.online) {
+      out.push(
+        { separator: true },
+        { label: 'Play Sound', icon: 'speaker-wave', run: () => void findComputer(c) },
+        { label: 'Lock', icon: 'lock', run: () => void powerComputer(c, 'lock') },
+      );
+      if (!current) out.push({ label: 'Sleep', icon: 'moon', run: () => void powerComputer(c, 'sleep') });
+    } else if (relay) out.push({ separator: true }, { label: 'Wake', icon: 'power', run: wake });
+    out.push({ separator: true }, { label: 'Computer Info', icon: 'info', run: () => (computers.managing = c.id) });
+    return out;
+  });
 </script>
 
-<article class="card" class:off={!p.online} style="--i:{index}" aria-label="{c.name}, {p.label}">
+<ContextMenu items={menu} title={c.name}>
+<article class="card" class:off={!p.online} style="--i:{index}" aria-label="{c.name}, {p.label}{act ? `, ${act.label}` : ''}">
   <Pressable class="main" onclick={open} haptic="select" label="Open {c.name}">
     <div class="head">
       <ComputerGlyph platform={c.platform} form={c.form} size={52} dim={!p.online} />
@@ -99,9 +123,12 @@
         <h2 class="name">{c.name}</h2>
         <p class="kind">{kindLine(c)}{#if current}<span class="cur">{'\u00a0· Current'}</span>{/if}</p>
       </div>
-      <span class="presence tone-{p.tone}">
-        <span class="dot" aria-hidden="true"></span>{p.label}
-      </span>
+      <div class="state">
+        <span class="presence tone-{p.tone}">
+          <span class="dot" aria-hidden="true"></span>{p.label}
+        </span>
+        {#if act}<span class="act" class:inuse={act.inUse}>{act.label}</span>{/if}
+      </div>
     </div>
 
     {#if metrics.length}
@@ -109,7 +136,7 @@
         {#each metrics as m (m.label)}
           <div class="metric">
             <span class="ml">{m.label}</span>
-            <span class="mv" class:warn={m.warn}>{m.value}</span>
+            <span class="mv" class:warn={m.warn}><NumberRoll value={m.value} format={(n) => pct(n)} label="{m.label} {pct(m.value)}" /></span>
             <span class="ms">{m.sub ?? ' '}</span>
           </div>
         {/each}
@@ -132,12 +159,12 @@
     {#if !p.online && p.seen}
       <p class="seen"><Icon name="clock" size={14} stroke={2} /> {p.seen}{#if st?.summary}<span> · showing its last reading</span>{/if}</p>
     {/if}
-    {#if p.label === 'Needs pairing'}
+    {#if unpaired}
       <p class="seen warnline"><Icon name="key" size={14} stroke={2} /> {c.name} no longer accepts this phone.</p>
     {/if}
   </Pressable>
 
-  {#if p.label === 'Needs pairing'}
+  {#if unpaired}
     <div class="actions">
       <Button variant="tinted" size="sm" icon="key" onclick={() => (computers.adding = { url: c.url })}>Pair Again</Button>
     </div>
@@ -148,6 +175,7 @@
     </div>
   {/if}
 </article>
+</ContextMenu>
 
 <style>
   .card {
@@ -216,15 +244,30 @@
     font-weight: var(--w-medium);
   }
   .presence {
-    flex: none;
-    align-self: flex-start;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    margin-top: 4px;
     font-size: var(--fs-footnote);
     font-weight: var(--w-medium);
     color: var(--label-2);
+  }
+  .state {
+    flex: none;
+    align-self: flex-start;
+    margin-top: 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+  }
+  .act {
+    font-size: var(--fs-caption1);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .act.inuse {
+    color: var(--label);
+    font-weight: var(--w-medium);
   }
   .dot {
     width: 8px;

@@ -18,7 +18,7 @@
   import { spring, SPRINGS, VelocityTracker, rubber } from '$lib/core/motion';
   import { haptic, isIOS } from '$lib/core/haptics';
   import { pct } from '$lib/core/format';
-  import { presence } from './status';
+  import { presence, activity } from './status';
 
   let panel = $state<HTMLElement>();
   let width = $state(320);
@@ -26,7 +26,6 @@
   let p = $state(0);
   let dragging = $state(false);
   let anim: { cancel: () => { value: number; velocity: number } } | null = null;
-  let manageId = $state<string | null>(null);
 
   const visible = $derived(p > 0.001 || dragging || computers.drawer);
 
@@ -65,7 +64,7 @@
   $effect(() => {
     if (!computers.drawer) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !manageId) close();
+      if (e.key === 'Escape' && !computers.managing) close();
     };
     addEventListener('keydown', onKey);
     queueMicrotask(() => panel?.focus({ preventScroll: true }));
@@ -180,6 +179,8 @@
       const bits = [`CPU ${pct(s.cpu.usage)}`];
       if (s.miner?.state === 'mining') bits.push('Mining');
       else if (s.battery) bits.push(`${pct(s.battery.percent)} battery`);
+      const act = activity(s);
+      if (act) bits.push(act.label);
       return bits.join(' · ');
     }
     return pr.seen && !pr.online && pr.label === 'Offline' ? pr.seen : pr.label;
@@ -222,7 +223,7 @@
                 </span>
                 {#if current}<span class="check" aria-hidden="true"><Icon name="check" size={18} stroke={2.6} /></span>{/if}
               </Pressable>
-              <Pressable class="info" haptic="tick" label="Manage {c.name}" onclick={() => (manageId = c.id)}>
+              <Pressable class="info" haptic="tick" label="Manage {c.name}" onclick={() => (computers.managing = c.id)}>
                 <Icon name="info" size={20} stroke={1.9} />
               </Pressable>
             </div>
@@ -249,7 +250,7 @@
   </div>
 {/if}
 
-<ManageComputerSheet id={manageId} onclose={() => (manageId = null)} />
+<ManageComputerSheet />
 
 <style>
   .drawer {

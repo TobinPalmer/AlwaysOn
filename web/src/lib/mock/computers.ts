@@ -9,6 +9,9 @@
 //
 // `?offline=mac` (or `zephyrus`, `air`, `homelab`) makes that computer unreachable, for screenshots of
 // the honest offline state. Persisted for the tab session; `?offline=` clears it.
+// Putting a sibling to sleep (POST /power/sleep) takes it offline until it's woken: POST /network/wol
+// from another computer with its MAC brings it back a few seconds later (or it wakes after 5 min).
+// POST /vpn/tailscale/ping on any computer answers for the siblings' tailnet names.
 
 import type { SocketLike, Transport } from '$lib/core/transport';
 import type { SystemSample } from '$lib/types/system';
@@ -100,7 +103,8 @@ function macSystem(s: SystemSample, air = false): SystemSample {
     uptime_s: Math.round((air ? 11 : 3.2) * 86400 + (Date.now() - T0) / 1000),
     process_count: air ? 402 : 588,
     load: { one: round1(usage / 12 + 1.1), five: round1(usage / 12 + 1.4), fifteen: 1.6 },
-    idle_s: 0,
+    // the Pro is being typed on; the Air on the sofa was last touched a while ago
+    idle_s: air ? 2460 + Math.round((Date.now() - T0) / 1000) : Math.round(((Date.now() - T0) / 1000) % 45),
     top: {
       cpu: [
         { pid: 812, name: 'Xcode', cpu: round1(usage * 0.32), mem: 2.4 * GiB },
@@ -200,6 +204,49 @@ class ProfileSocket implements SocketLike {
 
 export function withMockComputers(base: Transport): Transport {
   const offline = offlineSet();
+  /** Siblings put to sleep from the phone: unreachable until this time (or a magic packet). */
+  const asleep = new Map<Profile, number>();
+  const down = (p: Profile) => offline.has(p) || (asleep.get(p) ?? 0) > Date.now();
+  const MACS: Partial<Record<Profile, string>> = { zephyrus: '3c:7c:3f:1a:92:e4', mac: 'f4:d4:88:6a:10:3b' };
+  const PEERS: Record<string, Profile> = { 'macbook-pro': 'mac', 'macbook-air': 'air', homelab: 'homelab', zephyrus: 'zephyrus' };
+
+  /** `tailscale ping` from `from` to a sibling: direct on the LAN, one relayed. */
+  async function tsPing(from: Profile, to: Profile) {
+    const id = ID[to];
+    const ip = `100.101.${to === 'mac' ? 9 : to === 'air' ? 12 : to === 'homelab' ? 3 : 1}.40`;
+    if (down(to)) {
+      await sleep(2600);
+      return { id: to, ip, latency_ms: null, path: 'timeout', relay: null, endpoint: null };
+    }
+    await sleep(700 + Math.random() * 400);
+    const relayed = to === 'homelab' || from === 'homelab';
+    const base_ = relayed ? 38 : to === 'mac' || from === 'mac' ? 4 : 7;
+    return { id: to, ip, latency_ms: Math.max(1, Math.round(base_ + Math.random() * base_ * 0.3)), path: relayed ? 'relay' : 'direct', relay: relayed ? 'sea' : null, endpoint: relayed ? null : `${id.addr}:41641` };
+  }
+
+  /** Shared by every profile: answers for siblings before falling through to the base mock. */
+  async function common(p: Profile, method: string, path: string, init: RequestInit): Promise<Response | null> {
+    if (method === 'POST' && path === '/vpn/tailscale/ping') {
+      const b = JSON.parse(String(init.body ?? '{}'));
+      const to = PEERS[String(b.id ?? '').toLowerCase()];
+      if (to && to !== p) return json(await tsPing(p, to));
+    }
+    if (method === 'POST' && path === '/network/wol') {
+      const b = JSON.parse(String(init.body ?? '{}'));
+      const target = (Object.keys(MACS) as Profile[]).find((k) => MACS[k] === String(b.mac ?? '').toLowerCase());
+      if (target && asleep.has(target)) setTimeout(() => asleep.delete(target), 6000);
+    }
+    if (method === 'POST' && path === '/find-pc' && p !== 'zephyrus') {
+      // macOS / Linux agents speak and notify but can't flash windows (FlashWindowEx is Windows-only)
+      await sleep(900);
+      return json({ ok: true, spoke: true, notified: true, flashed: false, restore: { volume: 0.35, muted: p === 'air' } });
+    }
+    if (method === 'POST' && path === '/power/sleep' && p !== 'zephyrus') {
+      setTimeout(() => asleep.set(p, Date.now() + 5 * 60_000), 600);
+      return json({ ok: true, action: 'sleep', scheduled: false });
+    }
+    return null;
+  }
 
   const profileOf = (input: string): Profile | null => {
     const u = new URL(input, location.origin);
@@ -236,6 +283,7 @@ export function withMockComputers(base: Transport): Transport {
             net_daily_usd: miner.earnings?.net_daily_usd ?? null,
           }
         : null,
+      mac: MACS[p] ?? null,
       wake: { macs: p === 'mac' ? [{ mac: 'f4:d4:88:6a:10:3b', kind: 'wifi', name: 'Wi-Fi' }] : p === 'zephyrus' ? [{ mac: '3c:7c:3f:1a:92:e4', kind: 'ethernet', name: 'Ethernet' }] : [], lan_ip: id.addr },
       caps: { miner: p === 'zephyrus', battery: !!s.battery, gpu: s.gpu.length > 0, wol: p !== 'air' },
       ts: Date.now(),
@@ -252,7 +300,7 @@ export function withMockComputers(base: Transport): Transport {
         await sleep(600);
         throw new TypeError('Failed to fetch');
       }
-      if (offline.has(p)) {
+      if (down(p)) {
         await sleep(1200);
         throw new TypeError('Failed to fetch');
       }
@@ -262,6 +310,8 @@ export function withMockComputers(base: Transport): Transport {
         await sleep(p === 'zephyrus' ? 60 : 140 + Math.random() * 120);
         return json({ ok: true, app: 'alwayson', version: '0.9.0', name: id.name, hostname: id.hostname, addr: id.addr, machine_id: id.machine_id, platform: id.platform });
       }
+      const shared = await common(p, method, path, init);
+      if (shared) return shared;
       if (p === 'zephyrus') {
         if (method === 'GET' && path === '/summary') return json(await summary(p));
         if (method === 'GET' && path === '/info') {
@@ -273,7 +323,7 @@ export function withMockComputers(base: Transport): Transport {
           const res = await base.fetch(input, init);
           if (!res.ok) return res;
           const ts = await res.json();
-          const mac = { id: 'n9', name: 'macbook-pro', os: 'macOS', ip: '100.101.9.40', online: !offline.has('mac'), last_seen_ms: Date.now(), relay: null, exit_node_option: false, is_exit_node: false, rx_bytes: 4.2e9, tx_bytes: 1.1e9, dns: `macbook-pro.${TAILNET}` };
+          const mac = { id: 'n9', name: 'macbook-pro', os: 'macOS', ip: '100.101.9.40', online: !down('mac'), last_seen_ms: Date.now(), relay: null, exit_node_option: false, is_exit_node: false, rx_bytes: 4.2e9, tx_bytes: 1.1e9, dns: `macbook-pro.${TAILNET}` };
           return json({ ...ts, peers: [mac, ...(ts.peers ?? [])] });
         }
         return base.fetch(input, init);
@@ -321,7 +371,7 @@ export function withMockComputers(base: Transport): Transport {
     },
     socket(url: string) {
       const p = profileOf(url.replace(/^ws/, 'http'));
-      if (!p || offline.has(p)) return new ProfileSocket(null, p ?? 'mac');
+      if (!p || down(p)) return new ProfileSocket(null, p ?? 'mac');
       if (p === 'zephyrus') return base.socket(url);
       const u = new URL(url.replace(/^ws/, 'http'));
       const local = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${u.pathname}${u.search}`;

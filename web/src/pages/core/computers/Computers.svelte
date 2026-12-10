@@ -81,7 +81,7 @@
       {/each}
     </div>
     <p class="foot" in:fade={{ delay: 300, duration: 200 }}>
-      Tap a computer to control it. Switch any time from the sidebar — tap the computer’s name at the top of a tab, or swipe in from the left edge.
+      Tap a computer to control it, or touch and hold it to play a sound, lock it or put it to sleep. Switch any time from the sidebar — tap the computer’s name at the top of a tab, or swipe in from the left edge.
     </p>
   </div>
 </div>
