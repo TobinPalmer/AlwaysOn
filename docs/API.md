@@ -559,6 +559,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | GET | `/files/recent?limit=60` | → `{entries:[Entry]}` (newest files in Desktop/Documents/Downloads/…) |
 | GET | `/files/list?path=&hidden=false` | → `{path, parent, entries:[{name,path,kind:"dir\|file\|symlink",size,modified_ms,hidden,ext,mime}]}` (dirs first) |
 | GET | `/files/stat?path=` | → `Entry` |
+| GET | `/files/search?path=&q=&hidden=false&limit=100&depth=12` | Recursive name search under `path` (all whitespace-separated terms must appear, case-insensitive; `q` ≥ 2 chars). Skips symlinks/junctions, hidden entries (unless `hidden`), and `node_modules`/`.git`/`target`/etc. Capped at 8 s / 200k entries; `limit` ≤ 500, `depth` ≤ 32. → `{path, query, results: Entry[], scanned, truncated, elapsed_ms}`, best matches first (exact name > prefix > contains, then newest) |
 | GET | `/files/download?path=&inline=false` | streams the file. Supports `Range` (206/416), `ETag`, and `Content-Disposition` (attachment unless `inline`) |
 | POST | `/files/upload?dir=&overwrite=false` | multipart (any number of file fields, no size limit) → `{uploaded:[{name,path,size}]}`. Writes `.name.partial` first, then renames; picks `name (1).ext` on conflicts unless `overwrite` |
 | POST | `/files/mkdir` | `{parent, name}` → `Entry` |

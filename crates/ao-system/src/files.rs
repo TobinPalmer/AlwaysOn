@@ -719,12 +719,114 @@ async fn stat_route(Query(q): Query<PathBody>) -> ApiResult<Json<Entry>> {
     Ok(Json(blocking(move || Ok(stat(&p))).await?))
 }
 
+// ───────────────────────────── search ─────────────────────────────
+
+const SEARCH_SKIP: &[&str] = &["node_modules", ".git", "target", "__pycache__", "$recycle.bin", "system volume information", ".cache", ".venv"];
+
+/// Match score of a file name against lowercase query terms (all must appear); higher is better.
+pub fn search_score(name: &str, terms: &[String]) -> Option<u8> {
+    let n = name.to_lowercase();
+    if terms.is_empty() || !terms.iter().all(|t| n.contains(t.as_str())) {
+        return None;
+    }
+    let q = terms.join(" ");
+    let stem = n.rsplit_once('.').map(|(a, _)| a).unwrap_or(&n);
+    Some(if n == q || stem == q {
+        3
+    } else if n.starts_with(&terms[0]) {
+        2
+    } else {
+        1
+    })
+}
+
+fn search_walk(root: &Path, terms: &[String], hidden: bool, limit: usize, max_depth: usize) -> Value {
+    let started = std::time::Instant::now();
+    let deadline = Duration::from_secs(8);
+    let max_scan = 200_000usize;
+    let mut found: Vec<(u8, Entry)> = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    'outer: while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            scanned += 1;
+            if scanned > max_scan || started.elapsed() > deadline {
+                truncated = true;
+                break 'outer;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            if !hidden && name.starts_with('.') {
+                continue;
+            }
+            let path = e.path();
+            if let Some(score) = search_score(&name, terms) {
+                let md = std::fs::metadata(&path).ok();
+                let ent = entry_for(&path, md.as_ref(), ft.is_symlink());
+                if hidden || !ent.hidden {
+                    found.push((score, ent));
+                    if found.len() >= limit * 4 {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+            }
+            // Don't follow links/junctions (loops) or descend into bulky tool folders.
+            if ft.is_dir() && !ft.is_symlink() && depth < max_depth && !SEARCH_SKIP.contains(&name.to_lowercase().as_str()) {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.modified_ms.cmp(&a.1.modified_ms)));
+    if found.len() > limit {
+        truncated = true;
+        found.truncate(limit);
+    }
+    json!({
+        "path": path_str(root),
+        "results": found.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
+        "scanned": scanned,
+        "truncated": truncated,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    })
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    path: String,
+    q: String,
+    #[serde(default)]
+    hidden: bool,
+    limit: Option<usize>,
+    depth: Option<usize>,
+}
+
+async fn search(Query(q): Query<SearchQuery>) -> ApiResult<Json<Value>> {
+    let dir = resolve(&q.path)?;
+    if !dir.is_dir() {
+        return Err(ApiError::bad("not a folder"));
+    }
+    let terms: Vec<String> = q.q.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() || q.q.trim().chars().count() < 2 {
+        return Err(ApiError::bad("search needs at least 2 characters"));
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let depth = q.depth.unwrap_or(12).clamp(1, 32);
+    let hidden = q.hidden;
+    let mut v = blocking(move || Ok(search_walk(&dir, &terms, hidden, limit, depth))).await?;
+    v["query"] = json!(q.q.trim());
+    Ok(Json(v))
+}
+
 pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/files/roots", get(roots))
         .route("/files/recent", get(recent))
         .route("/files/list", get(list))
         .route("/files/stat", get(stat_route))
+        .route("/files/search", get(search))
         .route("/files/download", get(download))
         .route("/files/upload", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/files/mkdir", post(mkdir))
@@ -755,6 +857,17 @@ pub fn start(ctx: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_scores() {
+        let t = |s: &str| s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        assert_eq!(search_score("Budget 2026.xlsx", &t("budget")), Some(2));
+        assert_eq!(search_score("budget.xlsx", &t("Budget")), Some(3));
+        assert_eq!(search_score("Old budget 2026.xlsx", &t("budget 2026")), Some(1));
+        assert_eq!(search_score("notes.txt", &t("budget")), None);
+        assert_eq!(search_score("Budget.xlsx", &t("budget 2027")), None);
+        assert_eq!(search_score("anything", &[]), None);
+    }
 
     #[test]
     fn names() {
