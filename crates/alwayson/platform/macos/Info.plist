@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Embedded into the macOS binary's __TEXT,__info_plist section by build.rs. TCC needs the usage
+     strings to prompt (and otherwise kills the process) once the agent runs under launchd instead
+     of inside a terminal. @VERSION@ is replaced at build time. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.alwayson.agent</string>
+  <key>CFBundleName</key><string>AlwaysOn</string>
+  <key>CFBundleDisplayName</key><string>AlwaysOn</string>
+  <key>CFBundleExecutable</key><string>alwayson</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>LSUIElement</key><true/>
+  <key>NSCameraUsageDescription</key><string>AlwaysOn streams this Mac's camera to your phone while you are viewing it.</string>
+  <key>NSMicrophoneUsageDescription</key><string>AlwaysOn streams this Mac's microphone to your phone while you are listening.</string>
+  <key>NSAppleEventsUsageDescription</key><string>AlwaysOn reads and controls what Spotify or Music is playing.</string>
+  <key>NSLocationUsageDescription</key><string>macOS only reveals the Wi-Fi network name to apps with Location access.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>macOS only reveals the Wi-Fi network name to apps with Location access.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>AlwaysOn shows the battery of connected Bluetooth devices.</string>
+</dict>
+</plist>
