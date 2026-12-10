@@ -1,0 +1,1075 @@
+//! Automations engine: triggers (schedule, metric threshold, hub event, power source) + optional
+//! conditions → a list of actions. Persisted in `<data>/automations.json`; topic `automations`.
+use crate::steps::{self, failure_detail, run_steps, step, RunResult, Step};
+use ao_core::actions::spec;
+use ao_core::hub::Hub;
+use ao_core::timeline::Level;
+use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
+use axum::extract::{Path, State};
+use axum::routing::{get, post};
+use axum::Json;
+use chrono::{Datelike, Local, Timelike};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+// ---------------------------------------------------------------- model
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Op {
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = "==")]
+    Eq,
+    #[serde(rename = "!=")]
+    Ne,
+    /// Case-insensitive substring (strings) or membership (arrays).
+    #[serde(rename = "contains")]
+    Contains,
+}
+
+impl Op {
+    fn sym(self) -> &'static str {
+        match self {
+            Op::Gt => ">",
+            Op::Ge => ">=",
+            Op::Lt => "<",
+            Op::Le => "<=",
+            Op::Eq => "==",
+            Op::Ne => "!=",
+            Op::Contains => "contains",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PowerOn {
+    /// Switched to battery.
+    Battery,
+    /// Plugged in.
+    Plugged,
+    /// Either transition.
+    Change,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Trigger {
+    /// `cron` (5 fields, local time) or `time` "HH:MM" with optional `weekdays` ["mon",…].
+    Schedule {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cron: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        weekdays: Vec<String>,
+    },
+    /// Hub topic path (e.g. `system.gpu.0.temp_c`) compared to `value`, held for `for_s` seconds.
+    /// Fires once per crossing.
+    Metric {
+        path: String,
+        op: Op,
+        value: Value,
+        #[serde(default)]
+        for_s: u64,
+    },
+    /// Any message on `topic` (`*` suffix wildcard). For `timeline`/`alert`, filter by `level`/`source`;
+    /// `contains` matches the JSON payload text (case-insensitive).
+    Event {
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contains: Option<String>,
+    },
+    /// Power source change (from the `system.battery.state` metric).
+    Power { on: PowerOn },
+    /// Only run manually / from other automations' actions.
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Condition {
+    Metric { path: String, op: Op, value: Value },
+    /// Local time window "HH:MM"–"HH:MM" (may wrap midnight) and optional weekdays.
+    Time {
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        weekdays: Vec<String>,
+    },
+    Power { on: PowerOn },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Automation {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    pub trigger: Trigger,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub actions: Vec<Step>,
+    /// Minimum seconds between automatic runs.
+    #[serde(default = "default_cooldown")]
+    pub cooldown_s: u64,
+    /// Allow actions marked dangerous (lock, upgrade all…).
+    #[serde(default)]
+    pub allow_dangerous: bool,
+    /// Also send an `alert` to the phone when it runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
+    /// Template id this was created from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub created_ms: i64,
+    #[serde(default)]
+    pub updated_ms: i64,
+    #[serde(default)]
+    pub last_run_ms: Option<i64>,
+    #[serde(default)]
+    pub last_result: Option<RunResult>,
+    #[serde(default)]
+    pub run_count: u64,
+}
+
+fn default_cooldown() -> u64 {
+    60
+}
+
+// ---------------------------------------------------------------- templates
+
+fn tpl(id: &str, name: &str, desc: &str, trigger: Trigger, actions: Vec<Step>, cooldown_s: u64, allow_dangerous: bool) -> Automation {
+    Automation {
+        id: String::new(),
+        name: name.into(),
+        description: Some(desc.into()),
+        enabled: false,
+        trigger,
+        conditions: vec![],
+        actions,
+        cooldown_s,
+        allow_dangerous,
+        notify: false,
+        template: Some(id.into()),
+        created_ms: 0,
+        updated_ms: 0,
+        last_run_ms: None,
+        last_result: None,
+        run_count: 0,
+    }
+}
+
+pub fn templates() -> Vec<Automation> {
+    let mut low_batt = tpl(
+        "low-battery",
+        "Alert at 15% battery",
+        "Sends an alert when the battery drops to 15% while unplugged.",
+        Trigger::Metric { path: "system.battery.percent".into(), op: Op::Le, value: json!(15), for_s: 0 },
+        vec![step("alert.send", json!({"title": "Battery low", "body": "The PC battery is at 15% or less.", "level": "warning"}))],
+        1800,
+        false,
+    );
+    low_batt.conditions.push(Condition::Power { on: PowerOn::Battery });
+    vec![
+        low_batt,
+        tpl(
+            "pause-mining-on-battery",
+            "Pause mining when on battery",
+            "Stops the miner as soon as the laptop is unplugged.",
+            Trigger::Power { on: PowerOn::Battery },
+            vec![step("miner.stop", json!({}))],
+            30,
+            false,
+        ),
+        tpl(
+            "silent-on-battery",
+            "Silent mode on battery",
+            "Switches to the silent performance profile when the laptop is unplugged.",
+            Trigger::Power { on: PowerOn::Battery },
+            vec![step("perf.set_mode", json!({"mode": "silent"}))],
+            30,
+            false,
+        ),
+        tpl(
+            "gpu-hot",
+            "Notify me when GPU > 85°C",
+            "Sends an alert when the GPU stays above 85 °C for a minute.",
+            Trigger::Metric { path: "system.gpu.0.temp_c".into(), op: Op::Gt, value: json!(85), for_s: 60 },
+            vec![step("alert.send", json!({"title": "GPU is running hot", "body": "GPU temperature has been above 85 °C for a minute.", "level": "warning"}))],
+            900,
+            false,
+        ),
+        tpl(
+            "lock-1am",
+            "Lock PC at 1am",
+            "Locks the computer every night at 1:00.",
+            Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec![] },
+            vec![step("power.lock", json!({}))],
+            60,
+            true,
+        ),
+        tpl(
+            "upgrade-sunday",
+            "Upgrade packages Sunday 3am",
+            "Runs every package manager upgrade (winget, apt, cargo, npm…) on Sunday at 3:00.",
+            Trigger::Schedule { cron: Some("0 3 * * sun".into()), time: None, weekdays: vec![] },
+            vec![step("packages.upgrade_all", json!({}))],
+            3600,
+            true,
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- cron
+
+/// Parsed 5-field cron expression (minute hour day-of-month month day-of-week), local time.
+#[derive(Debug, Clone)]
+pub struct Cron {
+    min: u64,
+    hour: u32,
+    dom: u32,
+    mon: u16,
+    dow: u8,
+    dom_any: bool,
+    dow_any: bool,
+}
+
+fn name_num(s: &str, names: &[&str], base: u32) -> Option<u32> {
+    let l = s.to_ascii_lowercase();
+    names.iter().position(|n| l.starts_with(n)).map(|i| i as u32 + base).or_else(|| s.parse().ok())
+}
+
+const DOW: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const MON: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+fn field(s: &str, lo: u32, hi: u32, names: &[&str], name_base: u32) -> Result<(u64, bool), String> {
+    let mut bits = 0u64;
+    let any = s == "*" || s == "?";
+    for part in s.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((r, st)) => (r, st.parse::<u32>().map_err(|_| format!("bad step in {part}"))?.max(1)),
+            None => (part, 1),
+        };
+        let (a, b) = if range == "*" || range == "?" {
+            (lo, hi)
+        } else if let Some((x, y)) = range.split_once('-') {
+            (name_num(x, names, name_base).ok_or(format!("bad value {x}"))?, name_num(y, names, name_base).ok_or(format!("bad value {y}"))?)
+        } else {
+            let v = name_num(range, names, name_base).ok_or(format!("bad value {range}"))?;
+            (v, if part.contains('/') { hi } else { v })
+        };
+        if a < lo || b > hi || a > b {
+            return Err(format!("{part} out of range {lo}-{hi}"));
+        }
+        let mut v = a;
+        while v <= b {
+            bits |= 1 << v;
+            v += step;
+        }
+    }
+    Ok((bits, any))
+}
+
+impl Cron {
+    pub fn parse(s: &str) -> Result<Cron, String> {
+        let f: Vec<&str> = s.split_whitespace().collect();
+        if f.len() != 5 {
+            return Err("cron needs 5 fields: minute hour day-of-month month day-of-week".into());
+        }
+        let (min, _) = field(f[0], 0, 59, &[], 0)?;
+        let (hour, _) = field(f[1], 0, 23, &[], 0)?;
+        let (dom, dom_any) = field(f[2], 1, 31, &[], 0)?;
+        let (mon, _) = field(f[3], 1, 12, &MON, 1)?;
+        let (mut dow, dow_any) = field(f[4], 0, 7, &DOW, 0)?;
+        if dow & (1 << 7) != 0 {
+            dow |= 1;
+        }
+        Ok(Cron { min, hour: hour as u32, dom: dom as u32, mon: mon as u16, dow: dow as u8, dom_any, dow_any })
+    }
+
+    pub fn matches<T: Datelike + Timelike>(&self, t: &T) -> bool {
+        let day_ok = {
+            let d = self.dom & (1 << t.day()) != 0;
+            let w = self.dow & (1 << t.weekday().num_days_from_sunday()) != 0;
+            match (self.dom_any, self.dow_any) {
+                (true, true) => true,
+                (false, true) => d,
+                (true, false) => w,
+                (false, false) => d || w,
+            }
+        };
+        self.min & (1 << t.minute()) != 0 && self.hour & (1 << t.hour()) != 0 && self.mon & (1 << t.month()) != 0 && day_ok
+    }
+}
+
+fn parse_hm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+fn weekday_ok<T: Datelike>(days: &[String], t: &T) -> bool {
+    days.is_empty() || {
+        let today = DOW[t.weekday().num_days_from_sunday() as usize];
+        days.iter().any(|d| d.to_ascii_lowercase().starts_with(today) || d.parse::<u32>().ok() == Some(t.weekday().num_days_from_sunday()))
+    }
+}
+
+fn schedule_matches<T: Datelike + Timelike>(trig: &Trigger, t: &T) -> bool {
+    match trig {
+        Trigger::Schedule { cron: Some(c), .. } => Cron::parse(c).map(|c| c.matches(t)).unwrap_or(false),
+        Trigger::Schedule { time: Some(tm), weekdays, .. } => {
+            parse_hm(tm) == Some(t.hour() * 60 + t.minute()) && weekday_ok(weekdays, t)
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- metric paths
+
+fn navigate<'a>(mut v: &'a Value, parts: &[&str]) -> Option<&'a Value> {
+    for p in parts {
+        v = match v {
+            Value::Object(m) => m.get(*p)?,
+            Value::Array(a) => a.get(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+/// Resolve `topic.path.to.value` against the hub cache, longest topic prefix first
+/// (topics may contain dots, e.g. `usage.ai`).
+pub fn resolve(hub: &Hub, path: &str) -> Option<Value> {
+    let parts: Vec<&str> = path.split('.').collect();
+    for i in (1..=parts.len()).rev() {
+        if let Some(v) = hub.latest(&parts[..i].join(".")) {
+            return navigate(&v, &parts[i..]).cloned();
+        }
+    }
+    None
+}
+
+/// Resolve `path` against a specific topic's payload (when that topic just changed).
+fn resolve_in(topic: &str, data: &Value, path: &str) -> Option<Option<Value>> {
+    let rest = path.strip_prefix(topic)?;
+    if rest.is_empty() {
+        return Some(Some(data.clone()));
+    }
+    let rest = rest.strip_prefix('.')?;
+    let parts: Vec<&str> = rest.split('.').collect();
+    Some(navigate(data, &parts).cloned())
+}
+
+fn as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+pub fn compare(actual: &Value, op: Op, target: &Value) -> bool {
+    if op == Op::Contains {
+        let s = |v: &Value| v.as_str().map(|s| s.to_lowercase()).unwrap_or_else(|| v.to_string().to_lowercase());
+        return match actual {
+            Value::Array(a) => a.iter().any(|x| x == target || s(x) == s(target)),
+            Value::Null => false,
+            _ => s(actual).contains(&s(target)),
+        };
+    }
+    if let (Some(a), Some(b)) = (as_f64(actual), as_f64(target)) {
+        return match op {
+            Op::Gt => a > b,
+            Op::Ge => a >= b,
+            Op::Lt => a < b,
+            Op::Le => a <= b,
+            Op::Eq => (a - b).abs() < 1e-9,
+            Op::Ne => (a - b).abs() >= 1e-9,
+            Op::Contains => unreachable!(),
+        };
+    }
+    let s = |v: &Value| v.as_str().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| v.to_string());
+    match op {
+        Op::Eq => s(actual) == s(target),
+        Op::Ne => s(actual) != s(target),
+        _ => false,
+    }
+}
+
+/// On AC power? `None` when the machine has no battery info.
+fn plugged(system: &Value) -> Option<bool> {
+    let st = system["battery"]["state"].as_str()?;
+    Some(st != "discharging" && st != "empty")
+}
+
+fn short(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.as_f64().map(|f| if f.fract() == 0.0 { format!("{f:.0}") } else { format!("{f:.1}") }).unwrap_or_default(),
+        Value::String(s) => s.clone(),
+        o => o.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+#[derive(Default)]
+struct Runtime {
+    metric_since: Option<i64>,
+    metric_fired: bool,
+    last_minute: i64,
+    running: bool,
+}
+
+struct St {
+    list: Mutex<Vec<Automation>>,
+    rt: Mutex<HashMap<String, Runtime>>,
+    last_plugged: Mutex<Option<bool>>,
+    file: PathBuf,
+}
+
+static STATE: OnceLock<Arc<St>> = OnceLock::new();
+
+fn st() -> ApiResult<&'static Arc<St>> {
+    STATE.get().ok_or_else(|| ApiError::unsupported("automations not started"))
+}
+
+fn save_and_publish(ctx: &Ctx, s: &St) {
+    let list = s.list.lock().clone();
+    if let Err(e) = steps::save_json(&s.file, &list) {
+        tracing::warn!("automations: save failed: {e}");
+    }
+    ctx.hub().publish("automations", json!({"automations": list, "updated_ms": now_ms()}));
+}
+
+fn validate(ctx: &Ctx, a: &Automation) -> ApiResult<()> {
+    if a.name.trim().is_empty() {
+        return Err(ApiError::bad("name is required"));
+    }
+    match &a.trigger {
+        Trigger::Schedule { cron: Some(c), .. } => {
+            Cron::parse(c).map_err(ApiError::bad)?;
+        }
+        Trigger::Schedule { time: Some(t), .. } => {
+            parse_hm(t).ok_or_else(|| ApiError::bad("time must be HH:MM"))?;
+        }
+        Trigger::Schedule { .. } => return Err(ApiError::bad("schedule needs cron or time")),
+        Trigger::Metric { path, .. } if path.trim().is_empty() => return Err(ApiError::bad("metric path is required")),
+        Trigger::Event { topic, .. } if topic.trim().is_empty() => return Err(ApiError::bad("event topic is required")),
+        _ => {}
+    }
+    for c in &a.conditions {
+        if let Condition::Time { from, to, .. } = c {
+            if parse_hm(from).is_none() || parse_hm(to).is_none() {
+                return Err(ApiError::bad("time condition needs from/to as HH:MM"));
+            }
+        }
+    }
+    if a.actions.is_empty() {
+        return Err(ApiError::bad("at least one action is required"));
+    }
+    let unknown = steps::unknown_steps(ctx, &a.actions);
+    if !unknown.is_empty() {
+        return Err(ApiError::bad(format!("unknown action(s): {}", unknown.join(", "))));
+    }
+    if a.actions.iter().any(|s| s.action == "automation.run") {
+        return Err(ApiError::bad("automations cannot run other automations"));
+    }
+    let danger = steps::dangerous_steps(ctx, &a.actions);
+    if !danger.is_empty() && !a.allow_dangerous {
+        return Err(ApiError::bad(format!("{} {} dangerous; set allow_dangerous: true to confirm", danger.join(", "), if danger.len() > 1 { "are" } else { "is" })));
+    }
+    Ok(())
+}
+
+fn conditions_ok(ctx: &Ctx, a: &Automation) -> Result<(), String> {
+    let now = Local::now();
+    for c in &a.conditions {
+        match c {
+            Condition::Metric { path, op, value } => {
+                let actual = resolve(ctx.hub(), path).ok_or_else(|| format!("{path} unavailable"))?;
+                if !compare(&actual, *op, value) {
+                    return Err(format!("{path} = {} (needs {} {})", short(&actual), op.sym(), short(value)));
+                }
+            }
+            Condition::Time { from, to, weekdays } => {
+                let (f, t) = (parse_hm(from).unwrap_or(0), parse_hm(to).unwrap_or(0));
+                let m = now.hour() * 60 + now.minute();
+                let inside = if f <= t { m >= f && m < t } else { m >= f || m < t };
+                if !inside || !weekday_ok(weekdays, &now) {
+                    return Err(format!("outside {from}–{to}"));
+                }
+            }
+            Condition::Power { on } => {
+                let p = ctx.hub().latest("system").and_then(|s| plugged(&s));
+                let ok = match on {
+                    PowerOn::Battery => p == Some(false),
+                    PowerOn::Plugged => p != Some(false),
+                    PowerOn::Change => true,
+                };
+                if !ok {
+                    return Err("power condition not met".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Try to fire an automation. `manual` skips enabled/cooldown/conditions.
+fn fire(ctx: &Ctx, id: &str, reason: String, manual: bool) -> ApiResult<()> {
+    let s = st()?;
+    let a = s.list.lock().iter().find(|a| a.id == id).cloned().ok_or_else(|| ApiError::NotFound(format!("automation {id}")))?;
+    if !manual {
+        if !a.enabled {
+            return Ok(());
+        }
+        if let Some(l) = a.last_run_ms {
+            if now_ms() - l < a.cooldown_s as i64 * 1000 {
+                return Ok(());
+            }
+        }
+        if let Err(why) = conditions_ok(ctx, &a) {
+            tracing::debug!("automation {} skipped: {why}", a.name);
+            return Ok(());
+        }
+    }
+    {
+        let mut rt = s.rt.lock();
+        let r = rt.entry(a.id.clone()).or_default();
+        if r.running {
+            return Err(ApiError::Conflict(format!("{} is already running", a.name)));
+        }
+        r.running = true;
+    }
+    // stamp now so cooldown applies even while the run is in progress
+    if let Some(x) = s.list.lock().iter_mut().find(|x| x.id == a.id) {
+        x.last_run_ms = Some(now_ms());
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let r = run_steps(&ctx, &a.actions, a.allow_dangerous, &reason, &["automation.run"]).await;
+        let s = STATE.get().expect("state");
+        s.rt.lock().entry(a.id.clone()).or_default().running = false;
+        if let Some(x) = s.list.lock().iter_mut().find(|x| x.id == a.id) {
+            x.last_run_ms = Some(r.ts);
+            x.run_count += 1;
+            x.last_result = Some(r.clone());
+        }
+        let (lvl, title) = if r.ok { (Level::Success, format!("Automation \"{}\" ran", a.name)) } else { (Level::Error, format!("Automation \"{}\" failed", a.name)) };
+        let detail = failure_detail(&r).map(|f| format!("{} — {f}", r.reason)).unwrap_or(r.reason.clone());
+        if a.notify {
+            let level = if r.ok { "info" } else { "error" };
+            ctx.hub().emit("alert", json!({"level": level, "title": title.clone(), "body": detail.clone(), "source": "automations"}));
+        }
+        ctx.timeline().push("automations", lvl, title, Some(detail));
+        save_and_publish(&ctx, s);
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------- engine
+
+fn topic_matches(pattern: &str, topic: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(p) => topic.starts_with(p),
+        None => pattern == topic,
+    }
+}
+
+fn on_event(ctx: &Ctx, topic: &str, data: &Value) {
+    let Ok(s) = st() else { return };
+    // our own timeline entries / topic must not re-trigger automations
+    if topic == "automations" || (topic == "timeline" && data["source"] == "automations") {
+        return;
+    }
+    let power_change = if topic == "system" {
+        let p = plugged(data);
+        let mut last = s.last_plugged.lock();
+        let prev = *last;
+        *last = p;
+        match (prev, p) {
+            (Some(a), Some(b)) if a != b => Some(b),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let list: Vec<Automation> = s.list.lock().iter().filter(|a| a.enabled).cloned().collect();
+    let now = now_ms();
+    for a in list {
+        match &a.trigger {
+            Trigger::Metric { path, op, value, for_s } => {
+                let Some(actual) = resolve_in(topic, data, path) else { continue };
+                let hit = actual.as_ref().is_some_and(|v| compare(v, *op, value));
+                let mut fire_now = None;
+                {
+                    let mut rt = s.rt.lock();
+                    let r = rt.entry(a.id.clone()).or_default();
+                    if hit {
+                        let since = *r.metric_since.get_or_insert(now);
+                        if !r.metric_fired && now - since >= *for_s as i64 * 1000 {
+                            r.metric_fired = true;
+                            fire_now = actual.clone();
+                        }
+                    } else {
+                        r.metric_since = None;
+                        r.metric_fired = false;
+                    }
+                }
+                if let Some(v) = fire_now {
+                    let held = if *for_s > 0 { format!(" for {for_s}s") } else { String::new() };
+                    let _ = fire(ctx, &a.id, format!("{path} = {} {} {}{held}", short(&v), op.sym(), short(value)), false);
+                }
+            }
+            Trigger::Event { topic: pat, level, source, contains } => {
+                if !topic_matches(pat, topic) {
+                    continue;
+                }
+                if level.as_ref().is_some_and(|l| data["level"].as_str().map(|x| !x.eq_ignore_ascii_case(l)).unwrap_or(true)) {
+                    continue;
+                }
+                if source.as_ref().is_some_and(|l| data["source"].as_str() != Some(l.as_str())) {
+                    continue;
+                }
+                if let Some(c) = contains {
+                    if !data.to_string().to_lowercase().contains(&c.to_lowercase()) {
+                        continue;
+                    }
+                }
+                let what = data["title"].as_str().map(|t| format!(": {t}")).unwrap_or_default();
+                let _ = fire(ctx, &a.id, format!("{topic} event{what}"), false);
+            }
+            Trigger::Power { on } => {
+                let Some(p) = power_change else { continue };
+                let ok = match on {
+                    PowerOn::Battery => !p,
+                    PowerOn::Plugged => p,
+                    PowerOn::Change => true,
+                };
+                if ok {
+                    let _ = fire(ctx, &a.id, if p { "plugged in".into() } else { "switched to battery".into() }, false);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn tick(ctx: &Ctx) {
+    let Ok(s) = st() else { return };
+    let now = Local::now();
+    let minute = now.timestamp() / 60;
+    let list: Vec<Automation> = s.list.lock().iter().filter(|a| a.enabled && matches!(a.trigger, Trigger::Schedule { .. })).cloned().collect();
+    for a in list {
+        if !schedule_matches(&a.trigger, &now) {
+            continue;
+        }
+        {
+            let mut rt = s.rt.lock();
+            let r = rt.entry(a.id.clone()).or_default();
+            if r.last_minute == minute {
+                continue;
+            }
+            r.last_minute = minute;
+        }
+        let label = match &a.trigger {
+            Trigger::Schedule { cron: Some(c), .. } => format!("schedule ({c})"),
+            Trigger::Schedule { time: Some(t), .. } => format!("schedule ({t})"),
+            _ => "schedule".into(),
+        };
+        let _ = fire(ctx, &a.id, label, false);
+    }
+}
+
+// ---------------------------------------------------------------- http
+
+pub fn router() -> ModRouter {
+    axum::Router::new()
+        .route("/automations", get(h_list).post(h_create))
+        .route("/automations/templates", get(h_templates))
+        .route("/automations/{id}", get(h_get).put(h_update).delete(h_delete))
+        .route("/automations/{id}/run", post(h_run))
+}
+
+async fn h_list(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    let s = st()?;
+    Ok(Json(json!({"automations": *s.list.lock()})))
+}
+
+async fn h_templates() -> Json<Value> {
+    Json(json!({"templates": templates()}))
+}
+
+async fn h_get(State(_ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Automation>> {
+    let s = st()?;
+    s.list.lock().iter().find(|a| a.id == id).cloned().map(Json).ok_or_else(|| ApiError::NotFound(format!("automation {id}")))
+}
+
+async fn h_create(State(ctx): State<Ctx>, Json(body): Json<Value>) -> ApiResult<Json<Automation>> {
+    let a: Automation = serde_json::from_value(normalize_draft(body)).map_err(|e| ApiError::bad(format!("invalid automation: {e}")))?;
+    validate(&ctx, &a)?;
+    insert(&ctx, a).map(Json)
+}
+
+/// Assign id/timestamps, store, publish.
+fn insert(ctx: &Ctx, mut a: Automation) -> ApiResult<Automation> {
+    let s = st()?;
+    a.id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    a.created_ms = now_ms();
+    a.updated_ms = a.created_ms;
+    a.last_run_ms = None;
+    a.last_result = None;
+    a.run_count = 0;
+    s.list.lock().push(a.clone());
+    ctx.timeline().info("automations", format!("Automation \"{}\" created", a.name));
+    save_and_publish(ctx, s);
+    Ok(a)
+}
+
+/// Accept the AI draft schema (docs/AI.md) as well as the native one:
+/// `trigger.kind` schedule|topic|event (topic: `{topic, condition:{path,op,value,for_s}}`),
+/// conditions `{topic, path, op, value}` without `type`. Native input passes through unchanged.
+pub fn normalize_draft(mut v: Value) -> Value {
+    let join = |topic: &Value, path: &Value| -> String {
+        let t = topic.as_str().unwrap_or_default().trim_matches('.');
+        let p = path.as_str().unwrap_or_default().trim_matches('.');
+        match (t.is_empty(), p.is_empty()) {
+            (true, _) => p.to_string(),
+            (_, true) => t.to_string(),
+            _ if p.starts_with(&format!("{t}.")) => p.to_string(),
+            _ => format!("{t}.{p}"),
+        }
+    };
+    if let Some(t) = v.get("trigger").cloned() {
+        if t.get("type").is_none() {
+            let kind = t["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+            let nt = match kind.as_str() {
+                "schedule" | "cron" | "time" => {
+                    let mut o = json!({"type": "schedule"});
+                    for k in ["cron", "time", "weekdays"] {
+                        if !t[k].is_null() {
+                            o[k] = t[k].clone();
+                        }
+                    }
+                    o
+                }
+                "topic" | "metric" | "threshold" => {
+                    let c = &t["condition"];
+                    json!({
+                        "type": "metric",
+                        "path": join(&t["topic"], if c.is_null() { &t["path"] } else { &c["path"] }),
+                        "op": if c.is_null() { t["op"].clone() } else { c["op"].clone() },
+                        "value": if c.is_null() { t["value"].clone() } else { c["value"].clone() },
+                        "for_s": c["for_s"].as_u64().or(t["for_s"].as_u64()).unwrap_or(0),
+                    })
+                }
+                "event" => {
+                    let mut o = json!({"type": "event", "topic": t["topic"].clone()});
+                    for k in ["level", "source", "contains"] {
+                        if !t[k].is_null() {
+                            o[k] = t[k].clone();
+                        }
+                    }
+                    o
+                }
+                "power" | "battery" => json!({"type": "power", "on": t["on"].as_str().unwrap_or("change")}),
+                "manual" => json!({"type": "manual"}),
+                _ => t.clone(),
+            };
+            v["trigger"] = nt;
+        }
+    }
+    if let Some(Value::Array(cs)) = v.get_mut("conditions") {
+        for c in cs.iter_mut() {
+            if c.get("type").is_none() && c.get("path").is_some() {
+                *c = json!({"type": "metric", "path": join(&c["topic"], &c["path"]), "op": c["op"].clone(), "value": c["value"].clone()});
+            }
+        }
+    }
+    v
+}
+
+async fn h_update(State(ctx): State<Ctx>, Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult<Json<Automation>> {
+    let s = st()?;
+    let cur = s.list.lock().iter().find(|a| a.id == id).cloned().ok_or_else(|| ApiError::NotFound(format!("automation {id}")))?;
+    let mut v = serde_json::to_value(&cur).map_err(ApiError::internal)?;
+    steps::merge(&mut v, &patch);
+    let mut a: Automation = serde_json::from_value(v).map_err(|e| ApiError::bad(format!("invalid automation: {e}")))?;
+    // immutable / engine-owned fields
+    a.id = cur.id.clone();
+    a.created_ms = cur.created_ms;
+    a.last_run_ms = cur.last_run_ms;
+    a.last_result = cur.last_result.clone();
+    a.run_count = cur.run_count;
+    a.updated_ms = now_ms();
+    validate(&ctx, &a)?;
+    if a.trigger != cur.trigger {
+        s.rt.lock().remove(&a.id);
+    }
+    if a.enabled != cur.enabled {
+        ctx.timeline().info("automations", format!("Automation \"{}\" {}", a.name, if a.enabled { "enabled" } else { "disabled" }));
+    }
+    if let Some(x) = s.list.lock().iter_mut().find(|x| x.id == id) {
+        *x = a.clone();
+    }
+    save_and_publish(&ctx, s);
+    Ok(Json(a))
+}
+
+async fn h_delete(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let s = st()?;
+    let removed = {
+        let mut l = s.list.lock();
+        let n = l.len();
+        l.retain(|a| a.id != id);
+        n != l.len()
+    };
+    if !removed {
+        return Err(ApiError::NotFound(format!("automation {id}")));
+    }
+    s.rt.lock().remove(&id);
+    save_and_publish(&ctx, s);
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn h_run(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    fire(&ctx, &id, "run manually".into(), true)?;
+    Ok(Json(json!({"ok": true, "started": true})))
+}
+
+// ---------------------------------------------------------------- start
+
+pub fn start(ctx: &Ctx) {
+    let file = ctx.paths().sub("extras").join("automations.json");
+    let list: Vec<Automation> = match std::fs::read_to_string(&file) {
+        Ok(t) => serde_json::from_str(&t).unwrap_or_else(|e| {
+            tracing::warn!("automations.json unreadable ({e}); starting empty");
+            let _ = std::fs::copy(&file, file.with_extension("json.bad"));
+            vec![]
+        }),
+        Err(_) => {
+            // first run: seed the disabled templates so the user can just flip them on
+            let now = now_ms();
+            templates()
+                .into_iter()
+                .map(|mut t| {
+                    t.id = t.template.clone().unwrap_or_default();
+                    t.created_ms = now;
+                    t.updated_ms = now;
+                    t
+                })
+                .collect()
+        }
+    };
+    let s = Arc::new(St { list: Mutex::new(list), rt: Default::default(), last_plugged: Mutex::new(None), file });
+    if STATE.set(s.clone()).is_err() {
+        return;
+    }
+    ctx.set_cap("automations", true);
+    save_and_publish(ctx, &s);
+
+    let a = ctx.actions();
+    a.register(spec("automation.run", "Run an automation now").args(json!({"id": "automation id"})), |ctx, a: Value| async move {
+        let id = a["id"].as_str().ok_or_else(|| ApiError::bad("id is required"))?;
+        fire(&ctx, id, "run by action".into(), true)?;
+        Ok(json!({"ok": true}))
+    });
+    a.register(
+        spec("automations.create", "Create an automation (native or AI draft schema, see docs/AI.md); disabled unless enabled:true")
+            .args(json!({"name": "string", "enabled": "bool (default false)", "trigger": "object", "conditions": "array", "actions": "[{action, args}]", "cooldown_s": "number", "notify": "bool"})),
+        |ctx, body: Value| async move {
+            let mut a: Automation = serde_json::from_value(normalize_draft(body)).map_err(|e| ApiError::bad(format!("invalid automation: {e}")))?;
+            let mut warnings = vec![];
+            let unknown = steps::unknown_steps(&ctx, &a.actions);
+            if !unknown.is_empty() {
+                a.actions.retain(|s| !unknown.contains(&s.action));
+                warnings.push(format!("removed unknown action(s): {}", unknown.join(", ")));
+            }
+            // this action may be run by AI proposals without confirmation: never arm dangerous steps from here
+            a.allow_dangerous = false;
+            let danger = steps::dangerous_steps(&ctx, &a.actions);
+            if !danger.is_empty() {
+                // keep the draft but never arm it: the user reviews it and sets allow_dangerous in the editor
+                a.enabled = false;
+                a.allow_dangerous = true;
+                validate(&ctx, &a)?;
+                a.allow_dangerous = false;
+                warnings.push(format!("dangerous action(s) {} — created disabled; review it and set allow_dangerous in the editor", danger.join(", ")));
+            } else {
+                validate(&ctx, &a)?;
+            }
+            let a = insert(&ctx, a)?;
+            Ok(json!({"ok": true, "automation": a, "warnings": warnings}))
+        },
+    );
+    a.register(
+        spec("automation.set_enabled", "Enable or disable an automation").args(json!({"id": "automation id", "enabled": "bool"})),
+        |ctx, a: Value| async move {
+            let id = a["id"].as_str().ok_or_else(|| ApiError::bad("id is required"))?.to_string();
+            let en = a["enabled"].as_bool().ok_or_else(|| ApiError::bad("enabled is required"))?;
+            let s = st()?;
+            let name = {
+                let mut l = s.list.lock();
+                let x = l.iter_mut().find(|x| x.id == id).ok_or_else(|| ApiError::NotFound(format!("automation {id}")))?;
+                x.enabled = en;
+                x.updated_ms = now_ms();
+                x.name.clone()
+            };
+            ctx.timeline().info("automations", format!("Automation \"{name}\" {}", if en { "enabled" } else { "disabled" }));
+            save_and_publish(&ctx, s);
+            Ok(json!({"ok": true, "enabled": en}))
+        },
+    );
+    a.register(
+        spec("alert.send", "Send an alert to the phone app").args(json!({"title": "string", "body": "string (optional)", "level": "info|warning|error (optional)", "desktop": "bool: also show a desktop notification"})),
+        |ctx, a: Value| async move {
+            let title = a["title"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad("title is required"))?.to_string();
+            let body = a["body"].as_str().unwrap_or_default().to_string();
+            let level = a["level"].as_str().unwrap_or("info").to_string();
+            ctx.hub().emit("alert", json!({"level": level, "title": title, "body": body, "source": "automations"}));
+            let tl = match level.as_str() {
+                "error" => Level::Error,
+                "warning" | "warn" => Level::Warning,
+                _ => Level::Info,
+            };
+            ctx.timeline().push("alerts", tl, title.clone(), (!body.is_empty()).then(|| body.clone()));
+            if a["desktop"].as_bool() == Some(true) {
+                ctx.notify_desktop(&title, &body);
+            }
+            Ok(json!({"ok": true}))
+        },
+    );
+
+    // event-driven triggers
+    let c2 = ctx.clone();
+    tokio::spawn(async move {
+        let mut rx = c2.hub().subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(ev) => on_event(&c2, &ev.topic, &ev.data),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    // schedules
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        loop {
+            tick(&ctx);
+            // wake a little after each minute boundary
+            let secs = 60 - Local::now().second() as u64;
+            tokio::time::sleep(Duration::from_secs(secs.clamp(1, 60)) + Duration::from_millis(500)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> chrono::NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn cron_basic() {
+        let c = Cron::parse("0 3 * * sun").unwrap();
+        assert!(c.matches(&at(2026, 12, 13, 3, 0))); // Sunday
+        assert!(!c.matches(&at(2026, 12, 14, 3, 0)));
+        assert!(!c.matches(&at(2026, 12, 13, 3, 1)));
+        let c = Cron::parse("*/15 9-17 * * 1-5").unwrap();
+        assert!(c.matches(&at(2026, 12, 9, 9, 45)));
+        assert!(!c.matches(&at(2026, 12, 9, 18, 0)));
+        assert!(!c.matches(&at(2026, 12, 12, 10, 0))); // Saturday
+        let c = Cron::parse("30 1 1,15 * *").unwrap();
+        assert!(c.matches(&at(2026, 1, 15, 1, 30)));
+        assert!(!c.matches(&at(2026, 1, 16, 1, 30)));
+        // dom + dow restricted → OR
+        let c = Cron::parse("0 0 1 * 7").unwrap();
+        assert!(c.matches(&at(2026, 12, 13, 0, 0)));
+        assert!(c.matches(&at(2026, 12, 1, 0, 0)));
+        assert!(Cron::parse("61 * * * *").is_err());
+        assert!(Cron::parse("* * *").is_err());
+    }
+
+    #[test]
+    fn time_schedule() {
+        let t = Trigger::Schedule { cron: None, time: Some("01:00".into()), weekdays: vec!["mon".into(), "wed".into()] };
+        assert!(schedule_matches(&t, &at(2026, 12, 9, 1, 0))); // Wednesday
+        assert!(!schedule_matches(&t, &at(2026, 12, 10, 1, 0)));
+    }
+
+    #[test]
+    fn paths_and_compare() {
+        let hub = Hub::new();
+        hub.publish("system", json!({"gpu": [{"temp_c": 87.0}], "battery": {"state": "discharging"}}));
+        hub.publish("usage.ai", json!({"codex": {"weekly": {"used_percent": 94}}}));
+        assert_eq!(resolve(&hub, "system.gpu.0.temp_c"), Some(json!(87.0)));
+        assert_eq!(resolve(&hub, "usage.ai.codex.weekly.used_percent"), Some(json!(94)));
+        assert_eq!(resolve(&hub, "system.gpu.1.temp_c"), None);
+        assert!(compare(&json!(87.0), Op::Gt, &json!(85)));
+        assert!(compare(&json!("discharging"), Op::Eq, &json!("Discharging")));
+        assert!(!compare(&json!("x"), Op::Gt, &json!(1)));
+        assert_eq!(plugged(&json!({"battery": {"state": "discharging"}})), Some(false));
+        assert_eq!(plugged(&json!({"battery": {"state": "full"}})), Some(true));
+        assert_eq!(resolve_in("system", &json!({"a": {"b": 2}}), "system.a.b"), Some(Some(json!(2))));
+        assert_eq!(resolve_in("system", &json!({}), "systemx.a"), None);
+    }
+
+    #[test]
+    fn templates_roundtrip() {
+        for t in templates() {
+            let v = serde_json::to_value(&t).unwrap();
+            let back: Automation = serde_json::from_value(v).unwrap();
+            assert!(!back.enabled);
+            assert_eq!(back.trigger, t.trigger);
+        }
+    }
+
+    #[test]
+    fn ai_draft_schema() {
+        let d = json!({"name": "Hot GPU", "enabled": false,
+            "trigger": {"kind": "topic", "topic": "system", "condition": {"path": "gpu.0.temp_c", "op": ">", "value": 85, "for_s": 60}},
+            "conditions": [{"topic": "miner", "path": "state", "op": "==", "value": "running"}],
+            "actions": [{"action": "perf.set_mode", "args": {"mode": "silent"}, "reason": "quieter"}],
+            "cooldown_s": 300, "notify": true});
+        let a: Automation = serde_json::from_value(normalize_draft(d)).unwrap();
+        assert_eq!(a.trigger, Trigger::Metric { path: "system.gpu.0.temp_c".into(), op: Op::Gt, value: json!(85), for_s: 60 });
+        assert_eq!(a.conditions, vec![Condition::Metric { path: "miner.state".into(), op: Op::Eq, value: json!("running") }]);
+        assert!(a.notify && !a.enabled && a.cooldown_s == 300);
+        let s: Automation = serde_json::from_value(normalize_draft(json!({"name": "x", "trigger": {"kind": "schedule", "cron": "0 1 * * *"}, "actions": []}))).unwrap();
+        assert_eq!(s.trigger, Trigger::Schedule { cron: Some("0 1 * * *".into()), time: None, weekdays: vec![] });
+        let e: Automation = serde_json::from_value(normalize_draft(json!({"name": "x", "trigger": {"kind": "event", "topic": "packages"}}))).unwrap();
+        assert!(matches!(e.trigger, Trigger::Event { ref topic, .. } if topic == "packages"));
+        // native passes through
+        let n = json!({"name": "x", "trigger": {"type": "power", "on": "battery"}});
+        assert_eq!(normalize_draft(n.clone()), n);
+        assert!(compare(&json!("Mining ETH"), Op::Contains, &json!("eth")));
+        assert!(compare(&json!(["a", "b"]), Op::Contains, &json!("b")));
+    }
+}

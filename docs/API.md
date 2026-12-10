@@ -148,6 +148,164 @@ and `screen` list the current viewers.
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists).
 
+## Packages (`ao-packages`)
+
+Cap `packages`. Managers (ids): `winget`, `winupdate` (Windows Update via the COM API), `rustup`, `cargo`, `npm`,
+`pnpm`, `agy` (upgrade only — `agy update`; no check), `apt` (WSL/Linux, as root), `brew` (macOS). On a Windows
+host the Linux-side tools are added as `rustup-wsl`, `cargo-wsl`, `npm-wsl`, `pnpm-wsl`, `agy-wsl` (run through
+`wsl.exe`). Managers whose binary is missing report `available: false`. Microsoft Store apps appear in `winget` with
+`source: "msstore"`.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| GET | `/packages` | | `PackagesTopic` (same as topic) |
+| POST | `/packages/check` | `{manager?, wait?}` | `{ok, started}` or the snapshot when `wait` |
+| POST | `/packages/upgrade` | `{manager, ids?: []}` (all of that manager's updates when omitted) | `{job}` |
+| POST | `/packages/upgrade_all` | | `{ok, managers: []}` (queued, run one after another) |
+| GET | `/packages/jobs` | | `PackageJob[]` (recent, this session) |
+| GET | `/packages/jobs/{id}` | `?tail=400` | `PackageJob` with `log_tail` (falls back to history) |
+| POST | `/packages/jobs/{id}/cancel` | | `{ok}` (409 if not running) |
+| GET | `/packages/history` | `?limit=50` | `PackageJob[]` newest first (persisted, max 200) |
+| GET | `/packages/search` | `?manager=&q=` | `[{id, name, version, source?, description?}]` |
+| POST | `/packages/install` | `{manager, id, source?}` | `{job}` |
+| POST | `/packages/uninstall` | `{manager, id, confirm: true}` — **dangerous** | `{job}` |
+
+Only one job per manager at a time (409 otherwise). Winget upgrades run per package with `--exact --silent
+--accept-package-agreements --accept-source-agreements --disable-interactivity` (elevated agent ⇒ no UAC);
+ids truncated by winget (`…`) are flagged `truncated` and skipped. Packages in winget's "explicit targeting"
+table are flagged `explicit` and still upgraded individually. Exit codes "no applicable update"/"reboot
+required" count as success. A re-check runs after each job.
+
+Topics:
+- `packages` — `{managers:[{id,name,side:"host"|"linux",available,checking,updates:[{id,name,current,latest,source?,explicit?,truncated?,detail?}],error?,version?,last_check_ms,features:{check,upgrade_selected,search,install,uninstall},busy_job?}], total_updates, last_check_ms, checking, job:{id,manager,kind,status,started_ms,finished_ms,steps_total,steps_done,current}|null, jobs:[…], upgrade_all_running}`.
+  Job `status`: `running|success|partial|failed|cancelled`.
+- `packages.log` (emit) — `{job, line, stream: "stdout"|"stderr"|"meta"}`.
+- `alert` when new updates are found and when jobs finish/fail; timeline source `packages`.
+
+Actions: `packages.check {manager?}`, `packages.upgrade {manager, ids?}`, `packages.upgrade_all` (danger).
+
+Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`, `disabled = []` (manager ids),
+`winget_include_unknown = false`, `upgrade_all_includes_windows_update = false`, `job_timeout_min = 60`.
+
+## Extras (`ao-extras`)
+
+Caps: `weather`, `calendar`, `usage`, `vpn`, `bluetooth`, `airpods`, `automations`, `shortcuts`, `shell`.
+TS types: `web/src/lib/types/extras.ts`.
+
+### Weather — topic `weather` (15 min)
+`GET /weather` (cached, fetches if empty), `POST /weather/refresh` (also re-does IP geolocation).
+Open-Meteo forecast + air quality. Payload: `{location:{latitude,longitude,name,source,fetched_ms}, units:{temp,wind,precip,system},
+timezone, current:{time,temp,feels_like,humidity,precip,code,condition,icon,cloud_cover,wind,wind_dir,gust,pressure,visibility,uv,is_day},
+today: Day, hourly:[24 × {time,temp,feels_like,precip_prob,precip,code,condition,icon,wind,humidity,uv}],
+daily:[7 × Day{date,code,condition,icon,max,min,sunrise,sunset,precip_prob,precip_sum,uv_max,wind_max}],
+aqi:{us_aqi,category,pm2_5,pm10,ozone,no2}|null, updated_ms}`. Action `weather.refresh`.
+Config `[weather]`: `enabled`, `latitude`/`longitude`/`location_name` (else IP location via ipwho.is → ip-api, cached 24 h),
+`units = "imperial"|"metric"`, `interval_min = 15`.
+
+### Calendar — topic `calendar` (10 min + on file change)
+Sources: Zebar's `calendar-events.json` (auto-discovered under `~/.glzr/zebar/sketchybar-windows/`) and ICS URLs
+(RRULE daily/weekly/monthly/yearly, EXDATE, RECURRENCE-ID, TZID incl. Windows zone names). Duplicates
+(same title+start+end) are merged.
+`GET /calendar?from=&to=` (RFC 3339 or unix ms; default today → +days_ahead) → `{events, range}`; `POST /calendar/refresh`.
+Topic: `{events:[{id,title,start,end,all_day,location?,url?,calendar,color?,start_ms,end_ms}], next, sources:[{name,kind,ok,count,error?}], range:{from_ms,to_ms}, updated_ms}`.
+Action `calendar.refresh`. Config `[calendar]`: `zebar_events_file`, `ics = [{url,name,color}]`, `days_ahead = 14`, `interval_min = 10`.
+
+### AI usage — topic `usage.ai` (10 min)
+Codex: newest `rate_limits` entry in the user's local `~/.codex/sessions/**/*.jsonl` (like Zebar's codex-usage.ps1;
+on WSL also `/mnt/c/Users/*/.codex/sessions`). Antigravity: `agy usage --json` (host `agy`, else `~/.local/bin/agy` in WSL).
+No credentials are read.
+`GET /usage/ai`, `POST /usage/ai/refresh`. Payload: `{codex:{available, hourly:{used_percent,window_minutes,resets_at_ms}, weekly:{…}, plan, limit_reached, as_of, credits?},
+antigravity:{available, error?, groups:[{name,description,buckets:[{id,name,remaining_pct,used_pct,reset}]}], pools:{gemini_pro|gemini_flash|claude_gpt:{remaining_pct,used_pct,models,reset}}},
+gemini, gemini_flash, claude (= the pools, or null), updated_ms}`. Timeline + `alert` when a quota passes 90 %.
+Action `usage.refresh`. Config `[usage]`: `interval_min = 10`, `codex_dirs = []`, `agy_path`.
+
+### VPN — topic `vpn` (15 s watched / 120 s idle)
+IPVanish status ported from Zebar's ipvanish-status.ps1 (app settings + `Get-VpnConnection` + IPVanish TAP/DCO/WireGuard
+adapters) plus all Windows RAS VPN profiles (NetworkManager `vpn`/`wireguard` connections on Linux).
+Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,country_code,server,flag_png_base64,requires_windows_dialog,can_reconnect,can_disconnect}, profiles:[{name,server,tunnel,status,remember_credential}], updated_ms}`.
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/vpn` | | |
+| POST | `/vpn/refresh` | | |
+| POST | `/vpn/connect` | `{name?}` (default `IPVanish`) | `rasdial` when credentials are saved, else opens the Windows dial dialog on the PC; opens the IPVanish app if there is no RAS profile |
+| POST | `/vpn/disconnect` | `{name?}` (default: connected one) | `rasdial /disconnect` — IKEv2 only; 409 for OpenVPN/WireGuard (use the app) |
+| POST | `/vpn/open` | | launches the IPVanish app |
+Actions `vpn.connect {name?}`, `vpn.disconnect {name?}`, `vpn.refresh`. Timeline on connect/disconnect.
+Config `[vpn]`: `interval_s = 15`, `idle_interval_s = 120`.
+
+### Bluetooth & AirPods — topics `bluetooth` (60 s watched) and `airpods` (10 s watched)
+Devices from PnP (`BTHENUM`/`BTHLE` nodes grouped by address; connected = DEVPKEY `{83DA6326…} 15`, battery = `{104EA319…} 2`)
+or `bluetoothctl` on Linux. AirPods from the Zebar AirPods helper's `%LOCALAPPDATA%\ZebarAirPods\status.json`
+(the helper is started hidden if not running and `start_airpods_helper = true`).
+`GET /bluetooth` → `{devices:[{address,name,connected,battery,kind:"classic"|"le"}], airpods, updated_ms}`,
+`POST /bluetooth/refresh`, `GET /airpods` → `{connected, name?, left?:{percent,charging}, right?, case?, min_percent?, stale?}`.
+Action `bluetooth.refresh`. Low-battery timeline/alert below `low_battery_pct` (15).
+Config `[bluetooth]`: `interval_s`, `airpods_interval_s`, `start_airpods_helper = true`, `airpods_helper` (path), `low_battery_pct`.
+
+### Action steps (shared by automations and shortcuts)
+`{action: "<id from GET /actions>", args: {}, delay_s?: number, continue_on_error?: bool}`. A run produces
+`RunResult {ok, ts, duration_ms, reason, steps:[{action, ok, result?, error?}]}`.
+
+### Automations — topic `automations` (on change)
+Persisted in `<data>/extras/automations.json`. First run seeds disabled templates: *Pause mining when on battery*,
+*Silent mode on battery*, *Notify me when GPU > 85°C*, *Alert at 15% battery*, *Lock PC at 1am*, *Upgrade packages Sunday 3am*.
+
+```jsonc
+{
+  "name": "Notify me when GPU > 85°C", "enabled": true, "cooldown_s": 900, "allow_dangerous": false,
+  "trigger": {"type": "metric", "path": "system.gpu.0.temp_c", "op": ">", "value": 85, "for_s": 60},
+  "conditions": [{"type": "time", "from": "08:00", "to": "23:00", "weekdays": ["mon","tue"]}],
+  "actions": [{"action": "alert.send", "args": {"title": "GPU hot", "level": "warning"}}]
+}
+```
+Triggers (`type`): `schedule {cron? (5 fields, local, names ok) | time "HH:MM" + weekdays?}`;
+`metric {path, op: > >= < <= == != contains, value, for_s}` — path = hub topic + JSON path (array indices numeric;
+topics with dots like `usage.ai.codex.weekly.used_percent` work), fires once per crossing after being true for `for_s`;
+`event {topic ("*" suffix wildcard), level?, source?, contains?}`; `power {on: battery|plugged|change}` (from
+`system.battery.state`); `manual`. Conditions: `metric {path,op,value}`, `time {from,to,weekdays?}` (wraps midnight), `power {on}`.
+Dangerous actions require `allow_dangerous: true` (validated on save). Unknown action ids are rejected (400).
+`notify: true` also emits an `alert` after each run. `POST /automations` and `automations.create` also accept the
+AI draft schema from docs/AI.md (`trigger.kind` schedule|topic|event with `topic` + `condition{path,op,value,for_s}`,
+conditions `{topic,path,op,value}`); it is converted to the native form above.
+Engine-owned fields: `id, created_ms, updated_ms, last_run_ms, last_result, run_count`.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/automations` | | `{automations: Automation[]}` |
+| GET | `/automations/templates` | | `{templates: Automation[]}` |
+| POST | `/automations` | Automation (no id) | Automation |
+| GET / PUT / DELETE | `/automations/{id}` | PUT = partial merge | Automation / `{ok}` |
+| POST | `/automations/{id}/run` | | `{ok, started}` (skips enabled/cooldown/conditions) |
+
+Actions: `automation.run {id}`, `automation.set_enabled {id, enabled}`, `automations.create {<automation or AI draft>}`
+→ `{ok, automation, warnings}` (unknown actions dropped with a warning; drafts containing dangerous actions are created
+disabled with `allow_dangerous: false`, so the user must review them in the editor), `alert.send {title, body?, level?, desktop?}`
+(emits `alert` + timeline; `desktop: true` also shows a desktop toast). Timeline source `automations` per run.
+
+### Shortcuts — topic `shortcuts` (on change)
+`{id, name, icon (lucide name), color, actions: Step[], order, created_ms, updated_ms, last_run_ms, last_result, dangerous}`,
+persisted in `<data>/extras/shortcuts.json`. Defaults: *Movie mode* (volume 40 %, brightness 30 %, silent perf),
+*Leaving* (pause media, lock), *Work* (balanced perf, open Notion Calendar), *Gaming* (stop miner, turbo).
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/shortcuts` | | `{shortcuts}` |
+| POST | `/shortcuts` | `{name, actions, icon?, color?, order?}` | Shortcut |
+| PUT | `/shortcuts/order` | `{ids: []}` | `{ok}` |
+| GET / PUT / DELETE | `/shortcuts/{id}` | PUT = partial merge | Shortcut / `{ok}` |
+| POST | `/shortcuts/{id}/run` | `{confirm?}` — required `true` when `dangerous` | RunResult (waits) |
+Action `shortcut.run {id, confirm?}`. Timeline source `shortcuts`.
+
+### Shell — topics `shell` and `shell.output` — **dangerous**
+`POST /shell/run {shell: "powershell"|"pwsh"|"cmd"|"wsl"|"bash", command, cwd?, timeout_s? (300, max 3600), confirm: true, wait?}`
+→ `{job}`, or with `wait: true` → `{job, status, code, output, truncated}`. Without `confirm: true` → 400.
+PowerShell runs `-NoProfile -NonInteractive`; `cmd` gets the command line verbatim (`cmd /D /S /C "…"`); `wsl` runs `bash -lc`
+in the configured distro (cwd is a Linux path there).
+`GET /shell/jobs` → `{jobs}`, `GET /shell/jobs/{id}` → job incl. `lines` (last 2000), `POST /shell/jobs/{id}/cancel`.
+Topic `shell`: `{jobs:[{id,shell,command,cwd,status:"running|success|failed|cancelled|timeout|error",code,started_ms,ended_ms,line_count}], running}`.
+`shell.output` (emit): `{job, line, stream}` per line, then `{job, done: true, status, code}`.
+Action `shell.run {shell, command, cwd?, timeout_s?}` (danger; waits and returns the output). Every run is logged to the timeline.
+Config `[shell]`: `enabled = true`, `default_timeout_s = 300`, `max_timeout_s = 3600`.
+
 ## Miner (`ao-miner`)
 
 Supervises BzMiner (Pearl `prl` on GPU, Ergo `erg` on GPU, Monero `xmr` on CPU via HeroMiners pools).

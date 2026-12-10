@@ -1,10 +1,39 @@
-//! Extras ported from Zebar: weather, calendar, AI usage quotas, VPN, AirPods, GlazeWM workspaces, automations engine, shortcuts.
+//! Extras ported from Zebar: weather, calendar, AI usage quotas, VPN, Bluetooth/AirPods, plus the
+//! automations engine, shortcuts and the remote shell.
 use ao_core::{Ctx, ModRouter};
+
+pub mod automations;
+pub mod bluetooth;
+pub mod calendar;
+pub mod platform;
+pub mod shell;
+pub mod shortcuts;
+pub mod steps;
+pub mod usage;
+pub mod vpn;
+pub mod weather;
 
 /// HTTP routes, mounted under `/api/v1` (behind auth).
 pub fn router() -> ModRouter {
     axum::Router::new()
+        .merge(weather::router())
+        .merge(calendar::router())
+        .merge(usage::router())
+        .merge(vpn::router())
+        .merge(bluetooth::router())
+        .merge(automations::router())
+        .merge(shortcuts::router())
+        .merge(shell::router())
 }
 
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
-pub async fn start(_ctx: Ctx) {}
+pub async fn start(ctx: Ctx) {
+    weather::start(&ctx);
+    calendar::start(&ctx);
+    usage::start(&ctx);
+    vpn::start(&ctx);
+    bluetooth::start(&ctx);
+    shortcuts::start(&ctx);
+    shell::start(&ctx);
+    automations::start(&ctx);
+}

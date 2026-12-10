@@ -15,3 +15,7 @@ reqwest.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 futures.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+regex.workspace = true
+chrono-tz = "0.10"
