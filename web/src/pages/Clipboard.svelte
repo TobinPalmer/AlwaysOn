@@ -1137,7 +1137,7 @@
       </div>
 
       <!-- recent (the History button scrolls here) -->
-      <div bind:this={recentEl} class="recent" tabindex="-1" aria-label="History">
+      <div bind:this={recentEl} class="recent" role="region" tabindex="-1" aria-label="History">
       {#if rows.length || histLoading}
         <RecentList
           {rows}
