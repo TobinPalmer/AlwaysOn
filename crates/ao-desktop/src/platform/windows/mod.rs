@@ -2,6 +2,7 @@
 
 mod audio;
 mod camera;
+mod clip;
 mod media;
 mod screen;
 mod shell;
@@ -9,6 +10,7 @@ mod win;
 
 pub use audio::*;
 pub use camera::*;
+pub use clip::*;
 pub use media::*;
 pub use screen::*;
 pub use shell::*;

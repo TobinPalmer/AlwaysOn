@@ -308,6 +308,7 @@ pub fn start(ctx: &Ctx) {
         || std::env::var_os("DISPLAY").is_some()
         || std::env::var_os("WAYLAND_DISPLAY").is_some();
     ctx.set_cap("clipboard", has_display);
+    crate::cliphist::start(ctx, has_display);
     ctx.set_cap("notify", true);
     ctx.set_cap("tts", cfg!(any(windows, target_os = "macos")));
 

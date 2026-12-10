@@ -69,3 +69,11 @@ pub fn camera_devices() -> ApiResult<Vec<CameraDevice>> {
 pub fn camera_open(_device: Option<&str>, _w: u32, _h: u32, _fps: u32) -> ApiResult<Box<dyn CameraSource>> {
     nope("camera")
 }
+
+/// No cheap change counter here: the clipboard watcher compares content instead.
+pub fn clipboard_seq() -> Option<u32> {
+    None
+}
+pub fn clipboard_private() -> bool {
+    false
+}

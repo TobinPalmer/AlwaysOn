@@ -11,6 +11,7 @@ use ao_core::{Ctx, ModRouter};
 mod apps;
 mod audio;
 mod camera;
+mod cliphist;
 mod display;
 mod input;
 mod media;
@@ -28,6 +29,7 @@ pub fn router() -> ModRouter {
         .merge(audio::routes())
         .merge(display::routes())
         .merge(misc::routes())
+        .merge(cliphist::routes())
         .merge(apps::routes())
         .merge(screen::routes())
         .merge(camera::routes())

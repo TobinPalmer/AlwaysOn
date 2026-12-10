@@ -83,6 +83,9 @@ clipboard where a display exists). TS types: `web/src/lib/types/desktop.ts`.
 | GET | `/clipboard` | → `{kind:"text",text,truncated} \| {kind:"image",image:dataURL,width,height} \| {kind:"empty"}` |
 | GET | `/clipboard/image` | → PNG |
 | POST | `/clipboard` | `{text}` or `{image: base64/data URL (png/jpeg)}` |
+| GET | `/clipboard/history` | → `{entries:[{id, ts, kind:"text"\|"image", text?, chars?, width?, height?}], max:25}`, newest first. In memory only (cleared on restart); text cut to 4000 chars (`chars` = full length); images record size only; identical clips move to the top. Clips that password managers mark private (Windows `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` / `CanIncludeInClipboardHistory`) are never recorded. Cap `clipboard_history` |
+| DELETE | `/clipboard/history` | clear → `{ok}` |
+| POST | `/clipboard/history/{id}/copy` | put a text clip back on the clipboard → `{ok}`; 404 unknown id |
 | POST | `/notify` | `{title, body}` → desktop toast |
 | POST | `/speak` | `{text, rate?: -10..10, voice?}` → TTS (System.Speech; `say` on macOS), returns immediately |
 | GET | `/tts/voices` | → `{voices:[{name, lang, gender: "female"\|"male"\|null}], default: name\|null}` (installed SAPI voices on Windows, `say -v ?` on macOS; 501 elsewhere). Pass a `name` as `voice` to `/speak` |
@@ -134,6 +137,7 @@ and `screen` list the current viewers.
 | `media` | `{active, title, artist, album, app, app_id, playing, status, position_s, duration_s, position_ts, artwork_url, can_play, can_pause, can_next, can_previous, can_seek}` | on change (1 s poll while clients are connected) |
 | `audio` | `{volume, muted, mic_muted, mic_volume, devices:[{id,name,default}], inputs:[…], can_switch, sessions:[{id,name,app,pid,volume,muted}]}` (`sessions` = per-app mixer entries on the default output; `app` is the exe file name or `system`) | on change (1 s poll) |
 | `display` | `{brightness: 0..1 \| null}` | on change (20 s poll) |
+| `clipboard` | `{changed_ms, private, latest:{id,kind,preview (≤200 chars),chars,width,height}\|null, count}` (`private` = last change was skipped as password-manager content) | on change (Windows: clipboard sequence number every 1.5 s, the clipboard isn't opened unless it changed; macOS/Linux: content poll) |
 | `camera` / `mic` / `screen` | `{active, viewers:[name], since_ms, controllers?:[name] (screen), talkback?:[name] (mic)}` | on change |
 | `windows` | `{windows:[{id,title,app,exe,pid,focused,minimized,maximized,icon_url}], workspaces:[{name,display_name,focused,displayed,window_count}] \| null, glazewm}` | 3 s while clients are connected (30 s otherwise), on change only |
 
@@ -149,7 +153,7 @@ and `screen` list the current viewers.
 
 ### Caps
 
-`media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `notify`, `tts`,
+`media`, `audio`, `brightness` (true only after a successful WMI read), `clipboard`, `clipboard_history`, `notify`, `tts`,
 `apps`, `windows`, `glazewm` (live: GlazeWM IPC reachable), `screen`, `screen_stream`, `input`,
 `camera` (≥1 camera found), `mic` / `talkback` (default input / output device exists).
 
