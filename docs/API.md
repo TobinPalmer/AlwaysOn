@@ -272,6 +272,11 @@ host the Linux-side tools are added as `rustup-wsl`, `cargo-wsl`, `npm-wsl`, `pn
 | POST | `/packages/restore_point` | `{description?}` (optional body, ≤ 200 chars) | `{ok, ts}` — `Checkpoint-Computer`; needs an **elevated** agent (409 with a plain message if not elevated, System Restore is off, or Windows' one-per-24 h limit hits; never elevates). 501 off Windows (cap `restore_point`) |
 | GET | `/packages/versions` | `?module=nvlddmkm.sys` and/or `?vendor=nvidia\|amd\|intel` (`manager=` is an alias for vendor) | `[{version, installed_ms, current, inf}]` — the device's packages in the Windows driver store (`pnputil /enum-devices /drivers`), newest first. 404 no device, 501 off Windows (cap `driver_rollback`) |
 | POST | `/packages/rollback` | `{module?, vendor?\|manager?, version?, confirm: true}` — **dangerous** | `{job, device, from, to}` — removes the current package (`pnputil /delete-driver oemNN.inf /uninstall`, exit 3010 = ok + restart) so Windows falls back to the next-best package of the same provider, like Device Manager's Roll Back. 409 when there's no older package of that provider in the store, `version` isn't that package, or the agent isn't elevated. The job runs under the pseudo-manager `drivers` |
+| POST | `/packages/upgrade_all/cancel` | | `{ok, cancelled_job}` — stops the running Update all after the current manager's job (that job is cancelled too); timeline "Update all cancelled". 409 when Update all isn't running |
+| POST | `/packages/ignore` | `{manager, id, version?}` | `{ok, ignored: Ignored}` — skip this update (only `version`, when given; any version otherwise). Ignored updates disappear from `updates`, alerts, Update all and maintenance; persisted in `packages/ignored.json` (cap `packages_ignore`) |
+| DELETE | `/packages/ignore/{manager}/{id}` (or `/packages/ignore` with body `{manager, id}`) | | `{ok, removed}` |
+| GET | `/packages/installed` | `?manager=` (default: first available of `winget`, `brew`, `apt`) | `[{id, name, version, source?}]` sorted by name — `winget list`, `dpkg-query -W`, `cargo install --list`, `npm`/`pnpm ls -g`, `brew list --versions` (cap `packages_installed`). 409 manager unavailable, 501 for managers without a list (`winupdate`, `rustup`, `agy`) |
+| POST | `/packages/winupdate/pause` | `{days}` (0–35 whole days; 0 = resume) | `{ok, paused_until_ms\|null}` — writes the same `HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings` Pause*Time values as Settings → Windows Update → Pause; needs an **elevated** agent (409 otherwise, never elevates). 501 off Windows (cap `winupdate_pause`) |
 
 Only one job per manager at a time (409 otherwise). Winget upgrades run per package with `--exact --silent
 --accept-package-agreements --accept-source-agreements --disable-interactivity` (elevated agent ⇒ no UAC);
@@ -297,7 +302,7 @@ if_needed` and an update needs it, else resumes the miner; it writes `last_run`,
 never installed; a manager that can't target single packages only runs when all of its updates qualify.
 
 Topics:
-- `packages` — `{managers:[{id,name,side:"host"|"linux",available,checking,updates:[{id,name,current,latest,source?,explicit?,truncated?,detail?, …extras}],error?,version?,last_check_ms,features:{check,upgrade_selected,search,install,uninstall},busy_job?}], total_updates, last_check_ms, checking, job:{id,manager,kind,status,started_ms,finished_ms,steps_total,steps_done,current}|null, jobs:[…], upgrade_all_running, policy, maintenance: Maintenance, restore_point:{supported, last_ms|null}, disk:{drive, free_bytes}|null, winupdate_paused_until_ms|null}` (restore point / disk / Windows Update pause refresh every 10 min).
+- `packages` — `{managers:[{id,name,side:"host"|"linux",available,checking,updates:[{id,name,current,latest,source?,explicit?,truncated?,detail?, …extras}],error?,version?,last_check_ms,features:{check,upgrade_selected,search,install,uninstall},busy_job?}], total_updates, last_check_ms, checking, job:{id,manager,kind,status,started_ms,finished_ms,steps_total,steps_done,current}|null, jobs:[…], upgrade_all_running, policy, maintenance: Maintenance, restore_point:{supported, last_ms|null}, disk:{drive, free_bytes}|null, winupdate_paused_until_ms|null, ignored: Ignored[]}` (`Ignored` = `{manager, id, name, version|null, latest?, since_ms}`) (restore point / disk / Windows Update pause refresh every 10 min).
   Job `status`: `running|success|partial|failed|cancelled`.
 - `packages.log` (emit) — `{job, line, stream: "stdout"|"stderr"|"meta"}`.
 - `alert` when new updates are found and when jobs finish/fail; timeline source `packages`.
@@ -306,14 +311,16 @@ Actions: `packages.check {manager?}`, `packages.upgrade {manager, ids?}`, `packa
 `packages.restore_point {description?}`, `driver.rollback {module, vendor?}` (danger; waits for the job →
 `{ok, from, to, device, job}`; the timeline's crash fix).
 
-Caps: `packages_maintenance` (true), `restore_point`, `driver_rollback` (Windows).
+Caps: `packages_maintenance`, `packages_ignore`, `packages_installed` (true), `restore_point`, `driver_rollback`, `winupdate_pause` (Windows).
 
 Config `[packages]`: `check_interval_hours = 6` (0 = off), `boot_delay_s = 120`, `disabled = []` (manager ids),
 `winget_include_unknown = false`, `upgrade_all_includes_windows_update = false`, `job_timeout_min = 60`.
 
 ## Extras (`ao-extras`)
 
-Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `automation_suggestions`, `shortcuts`, `shell`, `vpn_leak_test`, `vpn_history`, `vpn_ping`, `vpn_kill_switch`, `vpn_dns_protection`, `taildrop`.
+Caps: `weather`, `calendar`, `usage`, `vpn`, `tailscale`, `bluetooth`, `bluetooth_connect`, `airpods`, `automations`, `automation_suggestions`, `shortcuts`, `shell`, `vpn_leak_test`, `vpn_history`, `vpn_ping`, `vpn_kill_switch`, `vpn_dns_protection`, `taildrop`, `calendar_sources`, `calendar_push`, `calendar_trigger`, `automation_once`, `automation_events`, `automation_estimate`,
+`vpn_revert`, `weather_history`, `weather_notify`;
+always false: `calendar_write`, `calendar_draft`, `wol_relay`.
 TS types: `web/src/lib/types/extras.ts`.
 
 ### Weather — topic `weather` (15 min)
@@ -331,6 +338,16 @@ api.weather.gov for US coordinates — `[]` elsewhere, BoM/other agencies aren't
 `GET /weather?lat=&lon=&name=&source=&units=` → the same payload for another place (not published; cached 10 min per
 point; 400 for out-of-range coordinates). `GET /weather/geocode?q=` → `{results:[{name, admin?, country?, latitude,
 longitude}]}` (Open-Meteo geocoding, ≤ 6; `q` shorter than 2 chars → `[]`).
+`hourly` items also carry `pressure` (surface, hPa); `past_hourly` items are `{time, temp, pressure}`; `later_hourly` = hours
+24–47 (same shape as `hourly`, so tomorrow can be graphed in full).
+`GET /weather/history?hours=24&lat=&lon=&name=` (hours 1–2208; PC location without lat/lon) → `{location, units, timezone, hours,
+points:[{time, temp, feels_like, humidity, precip, wind, pressure, code, condition, icon}] (oldest first, ending at the current
+hour), summary:{min, max, precip_sum}}` — Open-Meteo `past_days` (modelled/observed reanalysis, ≤ 92 days; cap `weather_history`).
+`GET /weather/notify` / `PUT /weather/notify` (partial) → `{alerts: bool (true), min_severity: minor|moderate|severe|extreme
+(moderate), rain_soon: bool (false)}` (persisted in `extras/weather_notify.json`; 400 on a bad value; cap `weather_notify`). After
+each refresh of the PC's weather the agent emits `alert` `{title: headline, body: event, source: "weather"}` once per new official
+alert at/above `min_severity` (alerts already active when the agent starts aren't pushed), and with `rain_soon` `"Rain in <place>
+in about N min"` when it's dry now and `minutely` turns wet within the hour (at most every 3 h).
 Config `[weather]`: `enabled`, `latitude`/`longitude`/`location_name` (else IP location via ipwho.is → ip-api, cached 24 h),
 `units = "imperial"|"metric"`, `interval_min = 15`.
 
@@ -339,8 +356,22 @@ Sources: Zebar's `calendar-events.json` (auto-discovered under `~/.glzr/zebar/sk
 (RRULE daily/weekly/monthly/yearly, EXDATE, RECURRENCE-ID, TZID incl. Windows zone names). Duplicates
 (same title+start+end) are merged.
 `GET /calendar?from=&to=` (RFC 3339 or unix ms; default today → +days_ahead) → `{events, range}`; `POST /calendar/refresh`.
-Topic: `{events:[{id,title,start,end,all_day,location?,url?,calendar,color?,start_ms,end_ms}], next: Event|null (next timed event that hasn't ended), upcoming: Event[] (up to 5), sources:[{name,kind,ok,count,error?}], range:{from_ms,to_ms}, updated_ms}`.
+Topic: `{events:[{id,title,start,end,all_day,location?,url?,calendar,color?,start_ms,end_ms,editable}], next: Event|null (next timed event that hasn't ended), upcoming: Event[] (up to 5), sources:[{id,name,kind,ok,count,error?,color?,provider?,host?,calendars,updated_ms,removable}], range:{from_ms,to_ms}, updated_ms}`.
 Action `calendar.refresh`. Config `[calendar]`: `zebar_events_file`, `ics = [{url,name,color}]`, `days_ahead = 14`, `interval_min = 10`.
+Source `id`: `zebar`, the slug of a config.toml feed's name, or the id of a phone-added feed; `provider` (ICS only) =
+`google|outlook|icloud|ics` from the feed host; `removable` = added from the phone.
+Phone-added feeds and recolours persist in `<data>/calendar/sources.json` (merged after the config.toml feeds).
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/calendar/sources` | `{name, url, color: "#rrggbb", provider?}` | `{source}`. `webcal(s)://` → `https://`. Test-fetches the feed (20 s) before saving: 400 `Give the calendar a name` / `color must be #rrggbb` / `That isn’t a valid address` / `Couldn’t download that calendar (404 Not Found)…` / `That address isn’t a calendar feed — it returned a web page, not iCal data.` (the mock's 422s are 400 here); 409 duplicate name |
+| PATCH | `/calendar/sources/{id}` (id or name) | `{color?, name?}` | `{source}`. Any source can be recoloured (Zebar: each of its calendars); only phone-added feeds can be renamed (409 otherwise) |
+| DELETE | `/calendar/sources/{id}` | | `{ok}`; 409 for config.toml / Zebar sources |
+| POST | `/calendar/sources/{id}/refresh` | | `{source}` (re-reads every source) |
+| GET / PUT | `/calendar/settings` | `{join_push: bool}` | `{join_push}`. When on, an `alert` `{level:"info", title:"<event> in 2 min", body:"Join on PC?", source:"calendar"}` (→ web push) is emitted 1–3 min before each timed event with a video link (first http(s) URL in url/location; `tel:` doesn't count), once per event |
+| POST / PATCH / DELETE | `/calendar/events`, `/calendar/events/{id}`, `/calendar/events/{id}/restore`, `/calendar/events/{id}/rsvp` | | **501**: every source is a read-only subscription (ICS / Zebar export); cap `calendar_write` false, events have `editable: false` |
+| POST | `/calendar/draft` | | **501** (cap `calendar_draft` false): AI drafting isn't wired into the calendar module |
+| POST | `/relay/wol` | | **501** (cap `wol_relay` false): waking the PC needs a separate always-on relay device, not the PC's own agent |
 
 ### AI usage — topic `usage.ai` (10 min)
 Codex: newest `rate_limits` entry in the user's local `~/.codex/sessions/**/*.jsonl` (like Zebar's codex-usage.ps1;
@@ -360,7 +391,7 @@ Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,count
 |---|---|---|---|
 | GET | `/vpn` | | |
 | POST | `/vpn/refresh` | | |
-| POST | `/vpn/connect` | `{name?}` (default `IPVanish`) | `rasdial` when credentials are saved, else opens the Windows dial dialog on the PC; opens the IPVanish app if there is no RAS profile |
+| POST | `/vpn/connect` | `{name?, revert_after_s?}` (default `IPVanish`) | `rasdial` when credentials are saved, else opens the Windows dial dialog on the PC; opens the IPVanish app if there is no RAS profile. With `revert_after_s` (and the VPN wasn't already up) the response adds `{revert_token, revert_at_ms}` — see lockout guard below |
 | POST | `/vpn/disconnect` | `{name?}` (default: connected one) | `rasdial /disconnect` — IKEv2 only; 409 for OpenVPN/WireGuard (use the app) |
 | POST | `/vpn/open` | | launches the IPVanish app |
 | GET | `/vpn/public-ip` | `?refresh=1` | `{ip, city, region, country, country_code, isp, vpn, fetched_ms}` (ip-api.com, ipwho.is fallback; cached 60 s). `vpn` = the address belongs to a VPN/hosting network (or differs from the remembered home IP while tunnelled). The home IP is remembered whenever the PC is online without a tunnel |
@@ -373,6 +404,14 @@ Extra payload fields: `ipvanish.city`, `ipvanish.kill_switch`, `ipvanish.dns_pro
 `%LOCALAPPDATA%\IPVanish\VPN\Settings\appsettings*.json`; the password there is never read out), protocol
 `openvpn_udp`/`openvpn_tcp` (refined from the app's OpenVPN setting), and top-level `traffic:{rx_bytes, tx_bytes}` (the
 tunnel adapter's counters since it came up; Windows only, null elsewhere).
+**Lockout guard** (cap `vpn_revert`): `revert_after_s` (capped at 600) on `/vpn/connect`, `/vpn/tailscale/down` and
+`/vpn/tailscale/exit-node` arms an automatic undo when the change actually happened (connect: the VPN wasn't up; down:
+Tailscale was running; exit-node: a new non-null exit node). The response adds `{revert_token, revert_at_ms}`; unless the phone
+keeps it in time the PC undoes it (disconnect / `tailscale up` + the previous exit node / the previous exit node) and writes a
+timeline warning. Tickets persist in `extras/vpn_revert.json`, so an agent restart still undoes (≥ 10 s after start).
+`GET /vpn/revert` → `{pending:[{token, kind: "connect"|"ts-off"|"exit", label, revert_at_ms}]}` (soonest first);
+`POST /vpn/revert/{token}/keep|undo` → `{ok}` (undo runs now and returns its error if it fails); 404 "That change was already
+undone" for unknown/expired tokens, 400 for another verb. The kill switch is read-only (501), so there's no `kill` guard.
 Caps `vpn_leak_test`, `vpn_history` (true), `vpn_ping` (IPVanish installed), `vpn_kill_switch`, `vpn_dns_protection` (false).
 Actions `vpn.connect {name?}`, `vpn.disconnect {name?}`, `vpn.refresh`. Timeline on connect/disconnect.
 Config `[vpn]`: `interval_s = 15`, `idle_interval_s = 120`.
@@ -386,8 +425,8 @@ exit_node_option, is_exit_node, rx_bytes, tx_bytes}]}`. `name` = first label of 
 |---|---|---|---|
 | GET | `/vpn/tailscale` | | `TailscaleStatus`; `{installed:false, backend_state:"NoState", peers:[], …}` when the CLI isn't there |
 | POST | `/vpn/tailscale/up` | | `tailscale up` (no flags, so saved prefs are kept) → `TailscaleStatus`. 409 when signed out ("Sign in to Tailscale on the PC first") or when the CLI refuses (message = its first output line, e.g. Linux operator permissions) |
-| POST | `/vpn/tailscale/down` | | `tailscale down` → `TailscaleStatus`. Devices that reach this PC over the tailnet lose access |
-| POST | `/vpn/tailscale/exit-node` | `{id: peer id\|name\|ip \| null}` | `tailscale set --exit-node=<ip>` (null clears it) → `TailscaleStatus`. 409 "Turn Tailscale on first" / "That device can’t be used as an exit node right now" (not offered or offline); 404 unknown peer |
+| POST | `/vpn/tailscale/down` | `{revert_after_s?}` | `tailscale down` → `TailscaleStatus` (+ `{revert_token, revert_at_ms}` when guarded). Devices that reach this PC over the tailnet lose access |
+| POST | `/vpn/tailscale/exit-node` | `{id: peer id\|name\|ip \| null, revert_after_s?}` | `tailscale set --exit-node=<ip>` (null clears it) → `TailscaleStatus` (+ `{revert_token, revert_at_ms}` when guarded). 409 "Turn Tailscale on first" / "That device can’t be used as an exit node right now" (not offered or offline); 404 unknown peer |
 | POST | `/vpn/tailscale/ping` | `{id: peer id\|name\|ip}` | `{id, ip, latency_ms\|null, path:"direct"\|"relay"\|"timeout", relay\|null, endpoint\|null}` (`tailscale ping -c 5 --timeout 3s`, stops early once direct); 404 unknown peer, 409 when Tailscale is off |
 | POST | `/vpn/tailscale/login` | | `{auth_url}` — runs `tailscale login` and returns the login URL it prints (open it on the phone); `{auth_url:null, done:true}` when already signed in |
 | POST | `/vpn/tailscale/taildrop` | `?peer=<id\|name\|ip>`, multipart files | `{ok, peer, files:[{name, size}]}` — `tailscale file cp` to that device (cap `taildrop`); 404 unknown peer, 409 offline / CLI error |
@@ -411,7 +450,8 @@ Actions `bluetooth.refresh`, `bluetooth.connect {address|name, connected?=true}`
 Config `[bluetooth]`: `interval_s`, `airpods_interval_s`, `start_airpods_helper = true`, `airpods_helper` (path), `low_battery_pct`.
 
 ### Action steps (shared by automations and shortcuts)
-`{action: "<id from GET /actions>", args: {}, delay_s?: number, continue_on_error?: bool}`. A run produces
+`{action: "<id from GET /actions>", args: {}, delay_s?: number, continue_on_error?: bool, ask?: [arg names]}` (`ask` =
+arguments a shortcut asks for at run time, filled by `inputs`). A run produces
 `RunResult {ok, ts, duration_ms, reason, steps:[{action, ok, result?, error?, ms?}], summary?, trigger_context?}`.
 `ms` = how long the step took (excluding `delay_s`); `summary` (failed runs only) = plain-English sentence, e.g.
 "Step 2 of 3 (Set the performance mode) failed: Armoury Crate service not responding."; `trigger_context`
@@ -429,7 +469,13 @@ Persisted in `<data>/extras/automations.json`. First run seeds disabled template
   "actions": [{"action": "alert.send", "args": {"title": "GPU hot", "level": "warning"}}]
 }
 ```
-Triggers (`type`): `schedule {cron? (5 fields, local, names ok) | time "HH:MM" + weekdays?}`;
+Triggers (`type`): `schedule {cron? (5 fields, local, names ok) | time "HH:MM" + weekdays?, date? "YYYY-MM-DD", once?}` —
+`date` pins it to one local day and `once` (implied by `date`) disables the automation after its first automatic run
+(cap `automation_once`; a run missed while the agent was off doesn't happen later);
+`calendar {edge: start|end (default start), offset_min (−1440…1440, negative = before), video_only?, skip_ids?}` — fires
+once per event+edge for timed events in topic `calendar` (all-day excluded) when `edge + offset` is reached, up to 5 min
+late; `video_only` = events with an http(s) meeting link in url/location; reason `calendar: “Standup” starts in 5 min`
+(cap `calendar_trigger`);
 `metric {path, op: > >= < <= == != contains, value, for_s}` — path = hub topic + JSON path (array indices numeric;
 topics with dots like `usage.ai.codex.weekly.used_percent` work), fires once per crossing after being true for `for_s`;
 `event {topic ("*" suffix wildcard), level?, source?, contains?}`; `power {on: battery|plugged|change}` (from
@@ -453,6 +499,8 @@ Engine-owned fields: `id, created_ms, updated_ms, last_run_ms, last_result, run_
 | DELETE | `/automations/pause` | | `Pause` (resumed) |
 | GET | `/automations/suggestions` | | `{suggestions:[{id, title, why, evidence:{count, days, label}, icon, color, input: AutomationInput}]}` (cap `automation_suggestions`) |
 | POST | `/automations/suggestions/{id}/dismiss` | | `{ok}`; persisted in `extras/suggestions_dismissed.json` |
+| POST | `/automations/estimate` | `{trigger, cooldown_s?, days? (≤ 7, default 7)}` | `{window_ms, fires, peak\|null, unit\|null, samples, interval_ms}` — replays a `metric` trigger (`op`, `value`, `for_s`, cooldown) over the recorded system history (action `system.history`, ≤ 1500 points): how often it would have fired in `window_ms` (the span actually recorded; < 6 days = short history). Metric paths: `system.cpu.usage`, `system.cpu.temp_c`, `system.gpu.0.usage`, `system.gpu.0.temp_c`, `system.gpu.0.power_w`, `system.mem.percent`, `system.battery.percent`. 400 "only numeric metric triggers can be estimated" / "no recorded history for <path>"; 501 when `system.history` isn't registered (cap `automation_estimate`) |
+| GET | `/automations/events` | `?since=&until=` (ms) `&kind=app,focus,…&limit=` (≤ 5000, default 1000) | `{events:[{ts, kind, event, name, detail?}] (oldest first, the newest `limit`), kinds, oldest_ms\|null}` — event log for backtests (cap `automation_events`). Kinds: `app` start/exit (`process` event), `focus` (foreground window; `detail` = title), `idle` idle/active (no input 5 min / input again), `network` / `vpn` / `bluetooth` connected/disconnected, `power` plugged/unplugged. Persisted ring in `extras/event_log.json` (30 days / 20 000 events); 400 unknown kind |
 
 **Global pause.** While paused the engine fires nothing automatically (schedules, metrics, events, power); manual runs
 (`POST …/run`, `automation.run`) still work. Persisted in `extras/automation_pause.json` (survives restarts); the
@@ -498,8 +546,9 @@ persisted in `<data>/extras/shortcuts.json`. Defaults: *Movie mode* (volume 40 %
 | POST | `/shortcuts` | `{name, actions, icon?, color?, order?}` | Shortcut |
 | PUT | `/shortcuts/order` | `{ids: []}` | `{ok}` |
 | GET / PUT / DELETE | `/shortcuts/{id}` | PUT = partial merge | Shortcut / `{ok}` |
-| POST | `/shortcuts/{id}/run` | `{confirm?}` — required `true` when `dangerous` | RunResult (waits) |
-Actions `shortcut.run {id, confirm?}`, `shortcuts.create {name, actions, icon?, color?}` (→ Shortcut). Timeline source `shortcuts`.
+| POST | `/shortcuts/{id}/run` | `{confirm?, inputs?}` — `confirm` required `true` when `dangerous`; `inputs` = `{"<step index>": {arg: value}}` for the steps' `ask` args (400 for args a step doesn't ask for) | RunResult (waits) |
+| GET | `/shortcuts/{id}/runs?limit=` | | `{runs: RunResult[]}` newest first (default 10, ≤ 50); last 50 runs per shortcut, persisted in `extras/shortcut_runs.json` |
+Actions `shortcut.run {id, confirm?, inputs?}`, `shortcuts.create {name, actions, icon?, color?}` (→ Shortcut). Timeline source `shortcuts`.
 
 ### Shell — topics `shell` and `shell.output` — **dangerous**
 `POST /shell/run {shell: "powershell"|"pwsh"|"cmd"|"wsl"|"bash", command, cwd?, timeout_s? (300, max 3600), confirm: true, wait?}`
