@@ -88,6 +88,71 @@ export const MODE_META: Record<PerfMode, { label: string; icon: IconName; tint: 
 
 export const FAN_LABEL: Record<FanId, string> = { cpu: 'CPU', gpu: 'GPU' };
 
+// ------------------------------------------------------------------ pct → RPM (BIOS fan table)
+
+/** `[pct, rpm]` pairs, ascending. `GET /perf/curves` → `rpm.{cpu,gpu}` (backend gap; see report). */
+export type RpmTable = [number, number][];
+/** Fallback when the agent doesn't report a table: a typical ROG laptop blower (≈ 6 400 RPM max). */
+export const FALLBACK_RPM: Record<FanId, RpmTable> = {
+  cpu: [[0, 0], [10, 1700], [20, 2200], [40, 3100], [60, 4100], [80, 5200], [100, 6400]],
+  gpu: [[0, 0], [10, 1800], [20, 2300], [40, 3300], [60, 4300], [80, 5500], [100, 6800]],
+};
+/** RPM the fan spins at for a duty %, by linear interpolation of the BIOS table. */
+export function rpmAt(table: RpmTable | null | undefined, pct: number): number {
+  const t = table?.length ? table : FALLBACK_RPM.cpu;
+  if (pct <= 0) return 0;
+  if (pct <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) {
+    const [p0, r0] = t[i - 1];
+    const [p1, r1] = t[i];
+    if (pct <= p1) return Math.round(r0 + ((r1 - r0) * (pct - p0)) / Math.max(1, p1 - p0));
+  }
+  return t[t.length - 1][1];
+}
+
+// ------------------------------------------------------------------ curve transforms
+
+/** Shift every point by `d` % (clamped 0-100), keeping the curve monotonic and safe. */
+export function shiftCurve(pts: CurvePoint[], d: number, l: CurveLimits = DEFAULT_LIMITS): CurvePoint[] {
+  const out = pts.map((p) => ({ temp: p.temp, pct: Math.max(0, Math.min(100, Math.round(p.pct + d))) }));
+  return enforce(out, l);
+}
+
+/** Raise points in [t0, t1] by `d` % (the post-apply nudge), keeping the curve monotonic. */
+export function nudgeRange(pts: CurvePoint[], t0: number, t1: number, d: number, l: CurveLimits = DEFAULT_LIMITS): CurvePoint[] {
+  return enforce(
+    pts.map((p) => ({ temp: p.temp, pct: p.temp >= t0 && p.temp <= t1 ? Math.min(100, p.pct + d) : p.pct })),
+    l,
+  );
+}
+
+/** Repair a curve to the agent's safety rules (non-decreasing, hot floor, last-point floor). */
+export function enforce(pts: CurvePoint[], l: CurveLimits = DEFAULT_LIMITS): CurvePoint[] {
+  const out = pts.map((p) => ({ ...p }));
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].temp >= l.hot_temp) out[i].pct = Math.max(out[i].pct, l.hot_min_pct);
+    if (i === out.length - 1) out[i].pct = Math.max(out[i].pct, l.min_last_pct);
+    if (i) out[i].pct = Math.max(out[i].pct, out[i - 1].pct);
+  }
+  return out;
+}
+
+/** Interpolate two 8-point curves (same length) — drives the AI ghost morph. */
+export function lerpCurve(a: CurvePoint[], b: CurvePoint[], k: number): CurvePoint[] {
+  return b.map((p, i) => {
+    const q = a[i] ?? p;
+    return { temp: q.temp + (p.temp - q.temp) * k, pct: q.pct + (p.pct - q.pct) * k };
+  });
+}
+
+/** An AI note pinned to one point of a proposed curve. */
+export interface CurveNote {
+  fan: FanId;
+  temp: number;
+  pct: number;
+  text: string;
+}
+
 export const AI_IDEAS = [
   'Silent for video calls, but safe under load',
   'Keep it cool while gaming',

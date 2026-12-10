@@ -1,0 +1,35 @@
+// Small helpers shared by the Apps page pieces.
+import { authedUrl } from '$lib/core/api';
+import type { GlazeWorkspace, WindowInfo } from '$lib/types/desktop';
+
+/** `<img src>` for an agent icon URL (`/api/v1/windows/icon?pid=`, `/apps/icon?id=`): adds the token. */
+export function iconSrc(u: string | null | undefined, size = 64): string {
+  if (!u) return '';
+  return u.startsWith('data:') || u.startsWith('blob:') || u.startsWith('http') ? u : authedUrl(u, { size });
+}
+
+/** "Visual Studio Code" → "VS Code" (subtitles, chips, toasts) */
+export const shortApp = (name: string) =>
+  name.replace('Visual Studio Code', 'VS Code').replace('Google Chrome', 'Chrome').replace('Microsoft Edge', 'Edge').replace('File Explorer', 'Explorer');
+
+export const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+/** "Workspace 2 · web" */
+export function wsLabel(name: string | null | undefined, spaces: GlazeWorkspace[] | null | undefined): string {
+  if (!name) return '';
+  const s = spaces?.find((x) => x.name === name);
+  return s?.display_name ? `${name} · ${s.display_name}` : name;
+}
+
+/**
+ * Monitor index for each displayed workspace (GlazeWM shows one workspace per monitor). The agent
+ * doesn't report monitors yet, so displayed workspaces in name order stand in for monitors 1..n.
+ */
+export function monitors(spaces: GlazeWorkspace[] | null | undefined): { index: number; workspace: string }[] {
+  return (spaces ?? [])
+    .filter((s) => s.displayed)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    .map((s, index) => ({ index, workspace: s.name }));
+}
+
+export const sameApp = (w: WindowInfo, appName: string) => w.app.toLowerCase() === appName.toLowerCase();

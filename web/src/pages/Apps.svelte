@@ -1,8 +1,15 @@
 <!--
-  Apps: GlazeWM workspaces (when running), the PC's open windows (tap to focus, long-press for
-  minimize / maximize / close) and a searchable launcher grid of installed apps.
+  Apps & Windows: everything about what's open on the PC.
+    · search field (also asks Gemini: "set up for streaming", "close everything except Discord")
+    · GlazeWM workspace chips (+ saved layouts), drop a window on a chip to move it
+    · Open Windows: live 16:10 thumbnails, swipe for Minimize / Close, long-press for more,
+      Tidy Up (Gemini picks idle heavy windows), closes are undoable
+    · Using the Most: busiest processes with hold-to-confirm End Task
+    · Suggested (frequency × recency on this device) and All Apps, with launch progress until the
+      app's window actually appears in the `windows` topic
 -->
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -10,31 +17,43 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import SearchField from '$lib/ui/SearchField.svelte';
-  import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
-  import Spinner from '$lib/ui/Spinner.svelte';
+  import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { topic } from '$lib/core/live.svelte';
-  import { api, authedUrl } from '$lib/core/api';
+  import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { caps } from '$lib/core/session.svelte';
+  import { nav } from '$lib/router/router.svelte';
   import type { App, AppsResponse, WindowAction, WindowInfo, WindowsState } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
+  import WindowRow, { cleanTitle, unsaved } from './control/apps/WindowRow.svelte';
+  import AppTile, { type LaunchState } from './control/apps/AppTile.svelte';
+  import SpaceChips from './control/apps/SpaceChips.svelte';
+  import Layouts from './control/apps/Layouts.svelte';
+  import Thumb from './control/apps/Thumb.svelte';
+  import Plan from './control/apps/Plan.svelte';
+  import TopUsage from './control/apps/TopUsage.svelte';
+  import PreviewSheet from './control/apps/PreviewSheet.svelte';
+  import LaunchSheet, { type LaunchOpts } from './control/apps/LaunchSheet.svelte';
+  import SaveSheet from './control/apps/SaveSheet.svelte';
+  import { WinDrag } from './control/apps/drag.svelte';
+  import { history } from './control/apps/history.svelte';
+  import { iconSrc, monitors, plural, sameApp, shortApp } from './control/apps/util';
 
-  let { params: _params }: PageProps = $props();
+  let { params }: PageProps = $props();
 
   const has = (c: string) => !caps.known || caps.has(c);
   const win = topic<WindowsState>('windows');
 
+  // ------------------------------------------------------------------ data
   let fetchedWin = $state<WindowsState | null>(null);
   const ws = $derived(win.value ?? fetchedWin);
   let apps = $state<App[] | null>(null);
   let appsErr = $state<string | null>(null);
+  let winErr = $state<string | null>(null);
   let q = $state('');
-
-  const src = (u: string) => (u.startsWith('data:') || u.startsWith('blob:') ? u : authedUrl(u, { size: 96 }));
-  let broken = $state<Record<string, true>>({});
 
   async function loadApps(refresh = false) {
     appsErr = null;
@@ -46,62 +65,148 @@
     }
   }
   async function loadWindows() {
+    winErr = null;
     try {
       fetchedWin = await api.get<WindowsState>('/windows');
-    } catch {
-      /* the topic will catch up */
+    } catch (e) {
+      if (!win.value) winErr = e instanceof Error ? e.message : 'Couldn’t reach the PC';
     }
   }
+  // first paint never waits on caps: has() is true until /info says otherwise
+  let started = false;
   $effect(() => {
-    if (has('apps') && apps === null) loadApps();
-    if (!win.value && !fetchedWin && has('windows')) loadWindows();
+    if (started) return;
+    started = true;
+    if (has('apps')) loadApps();
+    if (has('windows') && !win.value) loadWindows();
   });
   async function refresh() {
     await Promise.all([has('apps') ? loadApps(true) : null, has('windows') ? loadWindows() : null]);
   }
 
-  // ------------------------------------------------------------------ filtering
+  // ------------------------------------------------------------------ derived
+  /** windows with a pending (undoable) close are hidden right away */
+  let hidden = $state<Record<number, true>>({});
+  const allWins = $derived((ws?.windows ?? []).filter((w) => !hidden[w.id]));
   const needle = $derived(q.trim().toLowerCase());
-  const windows = $derived((ws?.windows ?? []).filter((w) => !needle || `${w.title} ${w.app} ${w.exe}`.toLowerCase().includes(needle)));
+  const shownWins = $derived(allWins.filter((w) => !needle || `${w.title} ${w.app} ${w.exe}`.toLowerCase().includes(needle)));
   const shownApps = $derived((apps ?? []).filter((a) => !needle || a.name.toLowerCase().includes(needle)));
-  const running = $derived(new Set((ws?.windows ?? []).map((w) => w.app.toLowerCase())));
-  const spaces = $derived(ws?.glazewm && ws.workspaces?.length && !needle ? ws.workspaces : null);
+  const running = $derived(new Set(allWins.map((w) => w.app.toLowerCase())));
+  const spaces = $derived(ws?.glazewm && ws.workspaces?.length ? ws.workspaces : null);
+  const mons = $derived(monitors(spaces));
+  const suggested = $derived(apps ? history.suggested(apps, running, 4) : []);
+  const subtitle = $derived.by(() => {
+    if (!ws) return undefined;
+    const n = allWins.length;
+    if (!n) return 'No windows open';
+    return spaces ? `${plural(n, 'window')} on ${plural(new Set(allWins.map((w) => w.workspace).filter(Boolean)).size, 'workspace')}` : `${plural(n, 'window')} open`;
+  });
+  const sub = (w: WindowInfo) => [shortApp(w.app), w.workspace && spaces ? `Workspace ${w.workspace}` : null].filter(Boolean).join(' · ');
 
-  // ------------------------------------------------------------------ windows
+  // ------------------------------------------------------------------ window actions
   function patchWin(fn: (w: WindowInfo[]) => WindowInfo[]) {
     win.patch((v) => ({ ...v, windows: fn(v.windows) }));
     if (fetchedWin) fetchedWin = { ...fetchedWin, windows: fn(fetchedWin.windows) };
   }
   async function act(w: WindowInfo, a: WindowAction) {
     const before = ws?.windows ?? [];
-    haptic(a === 'close' ? 'medium' : 'light');
-    patchWin((list) => {
-      if (a === 'close') return list.filter((x) => x.id !== w.id);
-      return list.map((x) => {
-        if (a === 'focus' || a === 'restore') return { ...x, focused: x.id === w.id, minimized: x.id === w.id ? false : x.minimized };
+    haptic(a === 'minimize' ? 'light' : 'tick');
+    patchWin((list) =>
+      list.map((x) => {
+        if (a === 'focus' || a === 'restore') return x.id === w.id ? { ...x, focused: true, minimized: false, maximized: a === 'restore' ? false : x.maximized } : { ...x, focused: false };
         if (x.id !== w.id) return x;
         if (a === 'minimize') return { ...x, minimized: true, focused: false };
         if (a === 'maximize') return { ...x, maximized: true, minimized: false };
         return x;
-      });
-    });
+      }),
+    );
     try {
       await api.post(`/windows/${w.id}/${a}`);
-      if (a === 'close') toast.show(`Closed ${w.app}`, { icon: 'window' });
     } catch (e) {
       patchWin(() => before);
       haptic('error');
       toast.error(e);
     }
   }
-  const menu = (w: WindowInfo): MenuItem[] => [
-    { label: w.minimized ? 'Restore' : 'Bring to Front', icon: 'window', run: () => act(w, w.minimized ? 'restore' : 'focus') },
-    { label: 'Minimize', icon: 'minus', disabled: w.minimized, run: () => act(w, 'minimize') },
-    { label: w.maximized ? 'Restore Size' : 'Maximize', icon: 'screen', run: () => act(w, w.maximized ? 'restore' : 'maximize') },
-    { label: 'Close Window', icon: 'close', destructive: true, run: () => act(w, 'close') },
-  ];
 
-  // ------------------------------------------------------------------ workspaces
+  // close: hidden at once, sent after the 5 s undo window (or when leaving the page)
+  const pendingClose = new Map<number, ReturnType<typeof setTimeout>>();
+  async function commitClose(w: WindowInfo, body?: Record<string, unknown>) {
+    clearTimeout(pendingClose.get(w.id));
+    pendingClose.delete(w.id);
+    try {
+      await api.post(`/windows/${w.id}/close`, body);
+    } catch (e) {
+      const { [w.id]: _, ...rest } = hidden;
+      hidden = rest;
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  function closeMany(list: WindowInfo[], label?: string) {
+    const dirty = list.find((w) => unsaved(w.title));
+    if (dirty) {
+      saveFor = dirty;
+      list = list.filter((w) => w !== dirty);
+      if (!list.length) return;
+    }
+    haptic('medium');
+    hidden = { ...hidden, ...Object.fromEntries(list.map((w) => [w.id, true as const])) };
+    for (const w of list) pendingClose.set(w.id, setTimeout(() => commitClose(w), 5000));
+    const one = list.length === 1 ? list[0] : null;
+    toast.undo(label ?? (one ? `Closed ${shortApp(one.app)}` : `Closed ${plural(list.length, 'window')}`), () => {
+      for (const w of list) {
+        clearTimeout(pendingClose.get(w.id));
+        pendingClose.delete(w.id);
+      }
+      const next = { ...hidden };
+      for (const w of list) delete next[w.id];
+      hidden = next;
+      haptic('light');
+    }, { icon: 'window', detail: one ? cleanTitle(one.title) || undefined : undefined });
+  }
+  const requestClose = (w: WindowInfo) => closeMany([w]);
+  onDestroy(() => {
+    for (const w of ws?.windows ?? []) if (pendingClose.has(w.id)) void commitClose(w);
+  });
+
+  // unsaved changes
+  let saveFor = $state<WindowInfo | null>(null);
+  async function saveAndClose(w: WindowInfo) {
+    try {
+      await api.post(`/windows/${w.id}/close`, { save: true }, { timeoutMs: 20000 });
+      haptic('success');
+      toast.success(`Saved and closed ${shortApp(w.app)}`);
+      saveFor = null;
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  async function discardAndClose(w: WindowInfo) {
+    hidden = { ...hidden, [w.id]: true };
+    saveFor = null;
+    await commitClose(w, { discard: true });
+    toast.show(`Closed ${shortApp(w.app)} without saving`, { icon: 'trash' });
+  }
+
+  // move
+  async function move(w: WindowInfo, to: { workspace?: string; monitor?: number }, undoable = true) {
+    const target = to.workspace ?? mons.find((m) => m.index === to.monitor)?.workspace;
+    if (!target || target === w.workspace) return;
+    const from = w.workspace ?? null;
+    haptic('success');
+    patchWin((list) => list.map((x) => (x.id === w.id ? { ...x, workspace: target } : x)));
+    try {
+      await api.post(`/windows/${w.id}/move`, to.workspace ? { workspace: target } : { monitor: to.monitor });
+      const where = to.monitor != null ? `Monitor ${to.monitor + 1}` : `Workspace ${target}`;
+      if (undoable && from) toast.undo(`Moved ${shortApp(w.app)} to ${where}`, () => move({ ...w, workspace: target }, { workspace: from }, false), { icon: 'sidebar' });
+    } catch (e) {
+      patchWin((list) => list.map((x) => (x.id === w.id ? { ...x, workspace: from } : x)));
+      haptic('error');
+      toast.error(e);
+    }
+  }
   async function focusSpace(name: string) {
     if (!ws?.workspaces) return;
     const before = ws.workspaces;
@@ -116,144 +221,337 @@
     }
   }
 
-  // ------------------------------------------------------------------ launch
-  let launching = $state<string | null>(null);
-  async function launch(a: App) {
-    if (launching) return;
-    launching = a.id;
-    haptic('medium');
-    try {
-      await api.post('/apps/launch', { id: a.id });
-      toast.success(running.has(a.name.toLowerCase()) ? `Switched to ${a.name}` : `Opening ${a.name}`, { icon: 'apps' });
-    } catch (e) {
-      haptic('error');
-      toast.error(e);
-    } finally {
-      setTimeout(() => (launching = null), 500);
-    }
-  }
-  const appMenu = (a: App): MenuItem[] => {
-    const open = (ws?.windows ?? []).filter((w) => w.app.toLowerCase() === a.name.toLowerCase());
+  // swipe rows (one open at a time), preview sheet, drag to a workspace
+  let openRow = $state<number | null>(null);
+  let preview = $state<{ w: WindowInfo; section: 'preview' | 'move' } | null>(null);
+  const drag = new WinDrag((w, to) => move(w, { workspace: to }));
+  const askGpu = (w: WindowInfo) => {
+    preview = null;
+    nav.push('assistant', { ask: `What’s using my GPU? I’m looking at ${w.app} (“${cleanTitle(w.title)}”).` });
+  };
+
+  const winMenu = (w: WindowInfo): MenuItem[] => {
+    const other = mons.length > 1 ? mons.find((m) => m.workspace !== w.workspace) : undefined;
     return [
-      { label: open.length ? 'Switch To' : 'Open', icon: open.length ? 'window' : 'external', run: () => launch(a) },
-      ...open.slice(0, 1).flatMap((w): MenuItem[] => [
-        { label: 'Minimize', icon: 'minus', run: () => act(w, 'minimize') },
-        { label: open.length > 1 ? `Close ${open.length} Windows` : 'Close Window', icon: 'close', destructive: true, run: () => open.forEach((x) => act(x, 'close')) },
-      ]),
+      { label: w.minimized ? 'Restore' : w.focused ? 'In Front' : 'Bring to Front', icon: 'window', disabled: w.focused && !w.minimized, run: () => act(w, w.minimized ? 'restore' : 'focus') },
+      { label: 'Preview', icon: 'eye', run: () => (preview = { w, section: 'preview' }) },
+      { label: w.minimized ? 'Restore' : 'Minimize', icon: w.minimized ? 'maximize' : 'minimize', run: () => act(w, w.minimized ? 'restore' : 'minimize') },
+      ...(spaces ? [{ label: 'Move to Workspace…', icon: 'sidebar', run: () => (preview = { w, section: 'move' }) } satisfies MenuItem] : []),
+      ...(other ? [{ label: `Move to Monitor ${other.index + 1}`, icon: 'screen', run: () => move(w, { monitor: other.index }) } satisfies MenuItem] : []),
+      { label: 'What’s Using My GPU?', icon: 'sparkle', run: () => askGpu(w) },
+      { label: 'Close Window', icon: 'close', destructive: true, run: () => requestClose(w) },
     ];
   };
-  const nWin = $derived(ws?.windows.length ?? 0);
+
+  // ------------------------------------------------------------------ launch (progress until the window shows up)
+  let launchSt = $state<Record<string, LaunchState>>({});
+  const watching = new Map<string, { app: App; before: Set<number>; timer: ReturnType<typeof setTimeout> }>();
+  function settle(id: string, st: LaunchState) {
+    const w = watching.get(id);
+    if (w) clearTimeout(w.timer);
+    watching.delete(id);
+    launchSt = { ...launchSt, [id]: st };
+    if (st === 'done') {
+      haptic('success');
+      setTimeout(() => {
+        if (launchSt[id] === 'done') {
+          const { [id]: _, ...rest } = launchSt;
+          launchSt = rest;
+        }
+      }, 700);
+    }
+  }
+  $effect(() => {
+    const list = ws?.windows ?? [];
+    for (const [id, p] of watching) if (list.some((w) => sameApp(w, p.app.name) && !p.before.has(w.id))) settle(id, 'done');
+  });
+  async function launch(a: App, o: LaunchOpts = {}) {
+    if (launchSt[a.id] === 'launching') return;
+    launchOpen = null;
+    haptic('medium');
+    history.record(a.id);
+    const before = new Set((ws?.windows ?? []).map((w) => w.id));
+    launchSt = { ...launchSt, [a.id]: 'launching' };
+    try {
+      const r = await api.post<{ ok: boolean; existing?: boolean }>('/apps/launch', { id: a.id, ...o });
+      if (r?.existing) {
+        settle(a.id, 'done');
+        toast.show(`Switched to ${a.name}`, { icon: 'window' });
+        return;
+      }
+      if (o.admin) toast.show(`Approve ${a.name} on the PC`, { icon: 'shield', detail: 'Windows is asking for administrator permission.' });
+      if (watching.has(a.id) || launchSt[a.id] !== 'launching') return;
+      watching.set(a.id, {
+        app: a,
+        before,
+        timer: setTimeout(() => {
+          settle(a.id, 'timeout');
+          haptic('warning');
+          toast.warning(`${a.name} hasn’t opened a window`, { detail: 'It may be starting in the tray or waiting on the PC.', action: { label: 'Retry', run: () => launch(a, o) } });
+        }, 15000),
+      });
+    } catch (e) {
+      const { [a.id]: _, ...rest } = launchSt;
+      launchSt = rest;
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  let launchOpen = $state<{ app: App; preset?: LaunchOpts } | null>(null);
+
+  const appMenu = (a: App): MenuItem[] => {
+    const open = allWins.filter((w) => sameApp(w, a.name));
+    const pinned = history.pinned(a.id);
+    const m2 = mons[1];
+    return [
+      { label: open.length ? 'Switch To' : 'Open', icon: open.length ? 'window' : 'external', run: () => launch(a) },
+      { label: 'Open with Arguments…', icon: 'terminal', run: () => (launchOpen = { app: a }) },
+      {
+        label: pinned ? 'Unpin from Home' : 'Pin to Home',
+        icon: pinned ? 'pin-off' : 'pin',
+        run: () => {
+          const on = history.togglePin(a.id);
+          haptic('success');
+          toast.show(on ? `Pinned ${a.name}` : `Unpinned ${a.name}`, { icon: on ? 'pin' : 'pin-off', detail: on ? 'It stays first in Suggested.' : undefined });
+        },
+      },
+      { label: 'Open on Monitor 2', icon: 'screen', disabled: !m2, run: () => launch(a, { monitor: 1 }) },
+      { label: 'Run as Administrator', icon: 'shield', run: () => launch(a, { admin: true }) },
+      ...(open.length ? [{ label: open.length > 1 ? `Quit (${open.length} windows)` : 'Quit', icon: 'close', destructive: true, run: () => closeMany(open, `Quit ${a.name}`) } satisfies MenuItem] : []),
+    ];
+  };
+  const tileNote = (why: string, a: App) => {
+    if (why === 'Pinned') return 'Pinned';
+    const t = history.last(a.id);
+    if (!t) return why === 'Running' ? 'Open now' : '';
+    const m = Math.round((Date.now() - t) / 60_000);
+    return m < 1 ? 'Just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+  };
+
+  // ------------------------------------------------------------------ Gemini
+  let plan = $state<{ question: string; topic: string; title?: string; mode: 'chips' | 'list'; nonce: number } | null>(null);
+  const aiData = () => ({
+    windows: allWins.map((w) => ({ id: w.id, app: w.app, title: w.title, workspace: w.workspace ?? null, minimized: w.minimized, focused: w.focused })),
+    workspaces: spaces?.map((s) => ({ name: s.name, display_name: s.display_name, displayed: s.displayed })) ?? null,
+  });
+  function askPlan(question: string) {
+    haptic('tick');
+    plan = { question, topic: 'apps.plan', mode: 'chips', nonce: Date.now() };
+    q = '';
+  }
+  function tidy() {
+    haptic('tick');
+    plan = { question: 'Tidy up idle windows', title: 'Tidy Up', topic: 'apps.tidy', mode: 'list', nonce: Date.now() };
+  }
+  const IDEAS = ['Set up for streaming', 'Close everything except Discord', 'Minimize everything'];
+
+  // deep links: #/apps?ask=…  / ?tidy=1
+  $effect(() => {
+    if (params?.ask) askPlan(String(params.ask));
+    else if (params?.tidy) tidy();
+  });
 </script>
 
-{#snippet appIcon(url: string, key: string, name: string, size: number)}
-  {#if url && !broken[key]}
-    <img class="ico" src={src(url)} alt="" width={size} height={size} style="--s:{size}px" loading="lazy" onerror={() => (broken = { ...broken, [key]: true })} />
-  {:else}
-    <span class="ico ph" style="--s:{size}px">{name.slice(0, 1).toUpperCase()}</span>
-  {/if}
-{/snippet}
-
-<Page title="Apps" subtitle={ws ? (nWin ? `${nWin} window${nWin === 1 ? '' : 's'} open` : 'No windows open') : undefined} onrefresh={refresh}>
+<Page title="Apps &amp; Windows" {subtitle} onrefresh={refresh}>
   {#snippet header()}
-    <div class="search"><SearchField bind:value={q} placeholder="Search apps and windows" /></div>
+    <div class="search">
+      <SearchField bind:value={q} placeholder="Search apps or ask Gemini" onsubmit={(v) => v.trim() && !shownWins.length && !shownApps.length && askPlan(v.trim())} />
+    </div>
+    {#if !needle && !plan && has('windows')}
+      <div class="ideas" role="list" aria-label="Ask Gemini">
+        {#each IDEAS as idea (idea)}
+          <div role="listitem">
+            <Pressable class="idea" label="Ask Gemini: {idea}" onclick={() => askPlan(idea)}>
+              <Icon name="sparkle" size={13} stroke={2.2} />{idea}
+            </Pressable>
+          </div>
+        {/each}
+      </div>
+    {/if}
   {/snippet}
 
-  {#if !has('apps') && !has('windows')}
+  {#if caps.known && !has('apps') && !has('windows')}
     <EmptyState icon="apps" title="App control unavailable" body="The agent on this PC can’t list or launch apps." />
   {:else}
     <div class="stack">
-      <!-- GlazeWM -->
-      {#if spaces}
-        <section class="sec">
-          <h2 class="hd">Workspaces <span class="tag">GlazeWM</span></h2>
-          <div class="spaces" role="listbox" aria-label="Workspaces">
-            {#each spaces as s (s.name)}
-              <Pressable class="space surface {s.focused ? 'on' : ''} {s.displayed && !s.focused ? 'shown' : ''}" role="option" selected={s.focused} haptic="select" label="Workspace {s.display_name ?? s.name}" onclick={() => focusSpace(s.name)}>
-                <span class="sp-n num">{s.name}</span>
-                <span class="sp-l">{s.display_name ?? 'Empty'}</span>
-                <span class="dots" aria-hidden="true">
-                  {#each Array(Math.min(4, s.window_count)) as _, i (i)}<i></i>{/each}
-                  {#if s.window_count === 0}<i class="none"></i>{/if}
-                </span>
-              </Pressable>
-            {/each}
-          </div>
-        </section>
+      <!-- Gemini: always the first row while searching -->
+      {#if needle}
+        <ListGroup>
+          <ListRow title="Ask Gemini" subtitle="“{q.trim()}”" icon="sparkle" iconTint="accent" chevron onclick={() => askPlan(q.trim())} />
+        </ListGroup>
+      {/if}
+      {#if plan}
+        {#key plan.nonce}
+          <Plan question={plan.question} topic={plan.topic} title={plan.title} mode={plan.mode} nonce={plan.nonce} data={aiData()} windows={allWins} onclose={() => (plan = null)} />
+        {/key}
       {/if}
 
-      <!-- windows -->
+      <!-- GlazeWM workspaces + saved layouts -->
+      {#if spaces && !needle}
+        <ListGroup header="Workspaces" class="bare">
+          <SpaceChips {spaces} windows={allWins} over={drag.over} dragging={!!drag.w} onfocus={focusSpace} onmovehere={(w, name) => move(w, { workspace: name })} />
+          <Layouts current="{plural(allWins.length, 'window')} on {plural(new Set(allWins.map((w) => w.workspace).filter(Boolean)).size, 'workspace')}" />
+        </ListGroup>
+      {/if}
+
+      <!-- open windows -->
       {#if has('windows')}
         {#if !ws}
-          <ListGroup header="Open Windows">
-            {#each Array(4) as _, i (i)}
-              <div class="sk-row"><Skeleton w={30} h={30} r="8px" /><Skeleton w="62%" h={14} /></div>
-            {/each}
-          </ListGroup>
-        {:else if windows.length}
-          <ListGroup header="Open Windows" footer={needle ? undefined : 'Tap to bring a window to the front. Touch and hold for more.'}>
-            {#each windows as w (w.id)}
-              <ContextMenu items={menu(w)} title={w.app}>
-                <ListRow title={w.title || w.app} subtitle={w.app} onclick={() => act(w, w.minimized ? 'restore' : 'focus')} haptic={false}>
-                  {#snippet leading()}
-                    <span class="lead" class:dim={w.minimized}>{@render appIcon(w.icon_url, 'w' + w.pid, w.app, 30)}</span>
-                  {/snippet}
-                  {#snippet accessory()}
-                    {#if w.focused}
-                      <span class="state on">Active</span>
-                    {:else if w.minimized}
-                      <span class="state">Minimized</span>
-                    {/if}
-                  {/snippet}
-                </ListRow>
-              </ContextMenu>
+          {#if winErr}
+            <EmptyState compact tone="bad" icon="warning" title="Couldn’t load windows" body={winErr} action={{ label: 'Try Again', onclick: () => loadWindows() }} />
+          {:else}
+            <ListGroup header="Open Windows">
+              {#each Array(4) as _, i (i)}
+                <div class="sk-row"><Skeleton w={76} h={48} r="7px" delay={0} /><span class="sk-t"><Skeleton w="70%" h={14} delay={0} /><Skeleton w="38%" h={11} delay={0} /></span></div>
+              {/each}
+            </ListGroup>
+          {/if}
+        {:else if shownWins.length}
+          <ListGroup header={needle ? 'Windows' : 'Open Windows'} footer={needle ? undefined : 'Swipe left to minimize or close. Hold a thumbnail and drag it onto a workspace.'}>
+            {#snippet action()}
+              {#if !needle && allWins.length > 2}
+                <Pressable class="hdr-btn" label="Tidy up with Gemini" onclick={tidy}><Icon name="sparkle" size={14} stroke={2.2} /> Tidy Up</Pressable>
+              {/if}
+            {/snippet}
+            {#each shownWins as w (w.id)}
+              <div class="wrow">
+                <WindowRow
+                  {w}
+                  sub={sub(w)}
+                  open={openRow === w.id}
+                  menu={winMenu(w)}
+                  lifted={drag.w?.id === w.id}
+                  onopenchange={(o) => (openRow = o ? w.id : openRow === w.id ? null : openRow)}
+                  onfocus={() => act(w, w.minimized ? 'restore' : 'focus')}
+                  onpreview={() => (preview = { w, section: 'preview' })}
+                  onminimize={() => act(w, w.minimized ? 'restore' : 'minimize')}
+                  onclose={() => requestClose(w)}
+                  ondrag={spaces ? (e, from) => ((openRow = null), drag.start(w, e, from)) : undefined}
+                />
+              </div>
             {/each}
           </ListGroup>
         {:else if !needle}
-          <EmptyState compact icon="window" title="No open windows" body="Launch an app below and it’ll show up here." />
+          <EmptyState compact icon="window" title="No open windows" body="Open an app below and it’ll show up here." />
         {/if}
+      {/if}
+
+      {#if !needle && has('processes')}
+        <TopUsage windows={allWins} />
       {/if}
 
       <!-- launcher -->
       {#if has('apps')}
-        <section class="sec">
-          <h2 class="hd">{needle ? 'Apps' : 'All Apps'}{#if apps}<span class="count num">{shownApps.length}</span>{/if}</h2>
+        {#if !needle && (apps ? suggested.length : true)}
+          <ListGroup header="Suggested">
+            <div class="grid">
+              {#if !apps}
+                {#each Array(4) as _, i (i)}<div class="lt"><Skeleton w={58} h={58} r="13px" delay={0} /><Skeleton w={46} h={10} delay={0} /></div>{/each}
+              {:else}
+                {#each suggested as s (s.app.id)}
+                  <AppTile app={s.app} running={running.has(s.app.name.toLowerCase())} pinned={history.pinned(s.app.id)} launch={launchSt[s.app.id]} note={tileNote(s.why, s.app)} menu={appMenu(s.app)} onlaunch={() => launch(s.app)} />
+                {/each}
+              {/if}
+            </div>
+          </ListGroup>
+        {/if}
+        <ListGroup header={needle ? 'Apps' : 'All Apps'}>
+          {#snippet action()}{#if apps}<span class="count num">{shownApps.length}</span>{/if}{/snippet}
           {#if appsErr && !apps}
-            <EmptyState compact tone="bad" icon="warning" title="Couldn’t load apps" body={appsErr}>
-              {#snippet action()}<Button variant="tinted" size="sm" icon="refresh" onclick={() => loadApps()}>Try Again</Button>{/snippet}
-            </EmptyState>
+            <EmptyState compact tone="bad" icon="warning" title="Couldn’t load apps" body={appsErr} action={{ label: 'Try Again', onclick: () => loadApps() }} />
           {:else if !apps}
             <div class="grid">
-              {#each Array(12) as _, i (i)}
-                <div class="lt"><Skeleton w={58} h={58} r="14px" /><Skeleton w={48} h={10} /></div>
-              {/each}
+              {#each Array(12) as _, i (i)}<div class="lt"><Skeleton w={58} h={58} r="13px" /><Skeleton w={48} h={10} /></div>{/each}
             </div>
           {:else if shownApps.length}
-            <div class="grid stagger">
+            <div class="grid">
               {#each shownApps as a (a.id)}
-                <ContextMenu items={appMenu(a)} title={a.name}>
-                  <Pressable class="lt" label="Open {a.name}" haptic={false} onclick={() => launch(a)}>
-                    <span class="t-ic" class:busy={launching === a.id}>
-                      {@render appIcon(a.icon_url, a.id, a.name, 58)}
-                      {#if launching === a.id}<span class="t-spin"><Spinner size={22} /></span>{/if}
-                    </span>
-                    <span class="t-l">{a.name}</span>
-                    <i class="run" class:on={running.has(a.name.toLowerCase())} aria-hidden="true"></i>
-                  </Pressable>
-                </ContextMenu>
+                <AppTile app={a} running={running.has(a.name.toLowerCase())} pinned={history.pinned(a.id)} launch={launchSt[a.id]} menu={appMenu(a)} onlaunch={() => launch(a)} />
               {/each}
             </div>
           {:else}
-            <EmptyState compact icon="search" title="No results" body="No apps or windows match “{q.trim()}”." />
+            <div class="none">
+              <p>No apps match “{q.trim()}”.</p>
+              <Button variant="tinted" size="sm" icon="sparkle" onclick={() => askPlan(q.trim())}>Ask Gemini</Button>
+            </div>
           {/if}
-        </section>
+        </ListGroup>
       {/if}
     </div>
   {/if}
 </Page>
 
+<!-- drag a window onto a workspace: ghost + a drop tray that's always reachable -->
+{#if drag.w}
+  {@const d = drag.w}
+  <div class="ghost" style="width:{drag.gw}px;transform:translate3d({drag.x - drag.ox}px,{drag.y - drag.oy}px,0)" aria-hidden="true">
+    <Thumb id={d.id} icon={iconSrc(d.icon_url, 96)} w={200} r="9px" />
+  </div>
+  {#if spaces}
+    <div class="tray material" role="listbox" aria-label="Drop on a workspace">
+      <p class="tray-l">Move {shortApp(d.app)} to</p>
+      <div class="tray-row">
+        {#each spaces as s (s.name)}
+          <div class="drop" data-drop-ws={s.name} class:over={drag.over === s.name} class:cur={d.workspace === s.name} role="option" aria-selected={drag.over === s.name}>
+            <span class="num">{s.name}</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+{/if}
+
+<PreviewSheet
+  w={preview?.w ?? null}
+  section={preview?.section}
+  {spaces}
+  windows={allWins}
+  onclose={() => (preview = null)}
+  onfocus={(w) => (act(w, w.minimized ? 'restore' : 'focus'), (preview = null))}
+  onminimize={(w) => act(w, w.minimized ? 'restore' : 'minimize')}
+  onmaximize={(w) => act(w, w.maximized ? 'restore' : 'maximize')}
+  onclosewin={(w) => ((preview = null), requestClose(w))}
+  onmove={(w, to) => ((preview = null), move(w, to))}
+  onask={askGpu}
+/>
+<LaunchSheet app={launchOpen?.app ?? null} preset={launchOpen?.preset} {spaces} onclose={() => (launchOpen = null)} onlaunch={(a, o) => launch(a, o)} />
+<SaveSheet w={saveFor} onclose={() => (saveFor = null)} onsave={saveAndClose} ondiscard={discardAndClose} />
+
 <style>
   .search {
     padding: 0 0 var(--sp-2);
+  }
+  .ideas {
+    display: flex;
+    gap: var(--sp-2);
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 calc(-1 * var(--sp-4));
+    padding: 2px var(--sp-4) var(--sp-2);
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: var(--sp-4);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  }
+  .ideas::-webkit-scrollbar {
+    display: none;
+  }
+  .ideas > div {
+    flex: none;
+    scroll-snap-align: start;
+  }
+  .ideas :global(.idea) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px 0 10px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
   }
   .stack {
     display: flex;
@@ -264,201 +562,125 @@
   .stack > :global(.group) {
     margin-bottom: 0;
   }
-  .sec {
+  /* section header, no card: the chips are cards themselves */
+  .stack :global(.group.bare > .rows) {
+    background: none;
+    box-shadow: none;
+    border-radius: 0;
+    overflow: visible;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-3);
-  }
-  .hd {
-    display: flex;
-    align-items: center;
     gap: var(--sp-2);
-    margin: 0 var(--sp-4);
-    font-size: var(--fs-title3);
-    font-weight: var(--w-bold);
-    color: var(--label);
   }
-  .tag {
-    font-size: var(--fs-caption2);
+  .stack :global(.hdr-btn) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 5px;
+    min-height: 44px;
+    margin: -6px 0;
+    padding: 0 8px;
+    color: var(--accent);
+    font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
-    color: var(--label-3);
-    background: var(--fill-3);
-    padding: 2px 7px;
-    border-radius: var(--r-pill);
-    letter-spacing: 0.02em;
   }
   .count {
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-regular);
+    font-size: var(--fs-footnote);
     color: var(--label-3);
+    padding: 0 8px;
   }
-
-  /* workspaces */
-  .spaces {
-    display: flex;
-    gap: var(--sp-2);
-    overflow-x: auto;
-    scrollbar-width: none;
-    margin: 0 calc(-1 * var(--sp-4));
-    padding: 2px var(--sp-4) 6px;
-    scroll-snap-type: x proximity;
-    scroll-padding-inline: var(--sp-4);
-  }
-  .spaces::-webkit-scrollbar {
-    display: none;
-  }
-  .spaces :global(.space) {
-    flex: none;
-    width: 76px;
-    height: 84px;
-    display: flex !important;
-    flex-direction: column;
-    align-items: flex-start;
-    padding: 10px 11px;
-    border-radius: var(--r-control);
-    box-shadow: var(--shadow-card);
-    scroll-snap-align: start;
-    transition:
-      background var(--dur-ui) var(--ease-out),
-      color var(--dur-ui) var(--ease-out),
-      box-shadow var(--dur-ui) var(--ease-out);
-  }
-  .spaces :global(.space.on) {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .spaces :global(.space.shown) {
-    box-shadow: var(--shadow-card), inset 0 0 0 1.5px var(--accent);
-  }
-  .sp-n {
-    font-size: var(--fs-title2);
-    font-weight: var(--w-bold);
-    line-height: 1.1;
-  }
-  .sp-l {
-    font-size: var(--fs-caption1);
-    font-weight: var(--w-semibold);
-    opacity: 0.75;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dots {
-    display: flex;
-    gap: 3px;
-    margin-top: auto;
-  }
-  .dots i {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
-    opacity: 0.6;
-  }
-  .dots i.none {
-    background: transparent;
-    box-shadow: inset 0 0 0 1px currentColor;
-    opacity: 0.35;
-  }
-
-  /* windows */
   .sk-row {
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    padding: 12px var(--sp-4);
+    min-height: 70px;
+    padding: 0 var(--sp-4);
   }
-  .sk-row :global(.sk-wrap:last-child) {
+  .sk-t {
     flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
   }
-  .lead {
-    display: inline-grid;
-    transition: opacity var(--dur-ui) var(--ease-out);
-  }
-  .lead.dim {
-    opacity: 0.45;
-  }
-  .state {
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    white-space: nowrap;
-  }
-  .state.on {
-    color: var(--accent);
-    font-weight: var(--w-semibold);
-  }
-
-  /* icons */
-  .ico {
-    width: var(--s);
-    height: var(--s);
-    border-radius: calc(var(--s) * 0.225);
-    object-fit: contain;
-    display: block;
-    flex: none;
-  }
-  .ico.ph {
-    display: grid;
-    place-items: center;
-    background: var(--fill-2);
-    color: var(--label-2);
-    font-weight: var(--w-bold);
-    font-size: calc(var(--s) * 0.42);
-  }
-
-  /* launcher */
   .grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: var(--sp-4) var(--sp-2);
+    gap: var(--sp-3) var(--sp-1);
+    padding: var(--sp-3) var(--sp-2) var(--sp-3);
   }
-  .grid :global(.lt) {
-    display: flex !important;
+  .lt {
+    display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
-    min-width: 0;
-    padding: 4px 0;
-    position: relative;
+    gap: 7px;
+    padding: 6px 0 9px;
   }
-  .t-ic {
-    position: relative;
-    display: grid;
-    border-radius: 14px;
-    box-shadow: var(--shadow-card);
-    transition: transform var(--dur-spring-snappy) var(--spring-snappy);
+  .none {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-5) var(--sp-4);
+    color: var(--label-2);
+    font-size: var(--fs-subhead);
   }
-  .t-ic.busy {
-    transform: scale(0.9);
+  .none p {
+    margin: 0;
   }
-  .t-spin {
-    position: absolute;
-    inset: 0;
+
+  /* drag */
+  .ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    z-index: 60;
+    pointer-events: none;
+    border-radius: 9px;
+    box-shadow:
+      0 18px 40px rgb(0 0 0 / 0.35),
+      0 2px 6px rgb(0 0 0 / 0.2);
+    animation: ao-pop-in 220ms var(--spring-snappy) both;
+  }
+  .tray {
+    position: fixed;
+    left: var(--sp-4);
+    right: var(--sp-4);
+    bottom: calc(var(--tabbar-space) - 8px);
+    z-index: 59;
+    padding: 10px 12px 12px;
+    border-radius: 22px;
+    animation: ao-rise-in 260ms var(--ease-out) both;
+  }
+  .tray-l {
+    margin: 0 4px 8px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .tray-row {
+    display: flex;
+    gap: 8px;
+  }
+  .drop {
+    flex: 1;
+    height: 52px;
     display: grid;
     place-items: center;
-    border-radius: inherit;
-    background: color-mix(in srgb, var(--surface) 55%, transparent);
-    animation: ao-fade-in 200ms var(--ease-out) both;
-  }
-  .t-l {
-    max-width: 100%;
-    font-size: var(--fs-caption1);
+    border-radius: 14px;
+    background: var(--fill-3);
     color: var(--label);
-    text-align: center;
-    line-height: 1.2;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: var(--fs-title3);
+    font-weight: var(--w-bold);
+    transition:
+      transform 220ms var(--spring-snappy),
+      background var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
   }
-  .run {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: transparent;
-    margin-top: -3px;
+  .drop.cur {
+    opacity: 0.4;
   }
-  .run.on {
-    background: var(--label-3);
+  .drop.over:not(.cur) {
+    background: var(--accent);
+    color: var(--on-accent);
+    transform: scale(1.08);
   }
 </style>
