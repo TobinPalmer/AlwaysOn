@@ -29,13 +29,16 @@
   import MonthGrid from './everyday/calendar/MonthGrid.svelte';
   import PrepDocs from './everyday/calendar/PrepDocs.svelte';
   import { pager, slideIn } from './everyday/calendar/pager';
+  import SourceSheet from './everyday/calendar/SourceSheet.svelte';
+  import AddCalendarSheet from './everyday/calendar/AddCalendarSheet.svelte';
+  import { calPrefs, setColor } from './everyday/calendar/prefs.svelte.js';
+  import { calsOf, colorOf, keyOf, providerOf, type CalSource } from './everyday/calendar/sources';
+  import { settings } from '$lib/core/settings.svelte.js';
   import {
-    createEvent,
     deleteEvent,
     dur,
     editable,
     freeSlots,
-    inputOf,
     isVideo,
     anyStep,
     can,
@@ -92,7 +95,7 @@
 
   // ---------------------------------------------------------------- events (live topic + fetched months around the selection)
   let cache = $state<Record<number, CalendarEvent[]>>({});
-  let gone = $state<string[]>([]); // optimistic deletes
+  let gone = $state<string[]>([]); // soft deletes: hidden now, DELETE sent when the undo toast goes away
   let gen = 0;
   const pending = new Set<number>();
   function load(m: number) {
@@ -117,7 +120,30 @@
     pending.clear();
     cache = {};
   }
-  const events = $derived.by(() => {
+  // ---------------------------------------------------------------- calendar sources (hide / colour on this phone)
+  const sources = $derived((d?.sources ?? []) as CalSource[]);
+  /** event calendar names whose source is hidden on this phone */
+  const hiddenCals = $derived(new Set(sources.filter((s) => calPrefs.hidden.includes(keyOf(s))).flatMap(calsOf)));
+  /** event calendar name → colour picked on this phone (until the agent reports it) */
+  const recolor = $derived.by(() => {
+    const m = new Map<string, string>();
+    for (const s of sources) {
+      const c = calPrefs.colors[keyOf(s)];
+      if (c) for (const n of calsOf(s)) m.set(n, c);
+    }
+    return m;
+  });
+  // the agent caught up with a colour picked here: drop the local copy
+  $effect(() => {
+    for (const s of sources) {
+      const k = keyOf(s);
+      const c = calPrefs.colors[k];
+      if (c && s.color?.toLowerCase() === c.toLowerCase()) untrack(() => setColor(k, null));
+    }
+  });
+
+  /** every known event (incl. hidden calendars), recoloured; soft-deleted ones dropped */
+  const allEvents = $derived.by(() => {
     const live = d?.events ?? [];
     const lo = d?.range.from_ms ?? Infinity;
     const hi = d?.range.to_ms ?? -Infinity;
@@ -126,13 +152,18 @@
     // the live topic wins inside its range; fetched months fill the rest
     for (const list of Object.values(cache)) for (const e of list) if (!out.has(e.id) && (e.end_ms <= lo || e.start_ms >= hi)) out.set(e.id, e);
     for (const id of gone) out.delete(id);
-    return [...out.values()].sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms);
+    const list = [...out.values()];
+    return (recolor.size ? list.map((e) => (recolor.has(e.calendar) ? { ...e, color: recolor.get(e.calendar) } : e)) : list).sort(
+      (a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms,
+    );
   });
+  /** what the page shows: hidden calendars filtered out */
+  const events = $derived(hiddenCals.size ? allEvents.filter((e) => !hiddenCals.has(e.calendar)) : allEvents);
   const forDay = (day: number) => events.filter((e) => onDay(e, day));
   /** writable calendars (read-only subscriptions such as holidays excluded) for the new-event sheet */
   const calendars = $derived.by(() => {
     const seen = new Map<string, { name: string; color: string; n: number }>();
-    for (const e of events) {
+    for (const e of allEvents) {
       if (!editable(e)) continue;
       const c = seen.get(e.calendar) ?? { name: e.calendar, color: e.color ?? 'var(--accent)', n: 0 };
       c.n++;
@@ -200,16 +231,76 @@
     return out;
   });
 
-  // ---------------------------------------------------------------- day grid
+  // ---------------------------------------------------------------- day grid (whole day in its own scroller, iOS-style)
   const HOUR = 52;
+  const h0 = 0;
+  const h1 = 24;
   const dayEvs = $derived(forDay(sel));
   const allDay = $derived(dayEvs.filter((e) => e.all_day));
   const timed = $derived(dayEvs.filter((e) => !e.all_day));
-  const h0 = $derived(Math.max(0, Math.min(7, ...timed.map((e) => Math.floor((Math.max(e.start_ms, sel) - sel) / 3600e3)))));
-  const h1 = $derived(Math.min(24, Math.max(22, ...timed.map((e) => Math.ceil((Math.min(e.end_ms, addDays(sel, 1)) - sel) / 3600e3)))));
   const laid = $derived(columns(timed));
   const yOf = (ms: number) => ((ms - sel) / 3600e3 - h0) * HOUR;
   const hourText = (h: number) => (h === 12 ? 'Noon' : new Date(2000, 0, 1, h).toLocaleTimeString([], { hour: 'numeric' }));
+  let tl = $state<HTMLDivElement>();
+  /** which day the timeline was last scrolled for, and whether that day had events by then */
+  let scrolled: { day: number; had: boolean } | null = null;
+  // on open / day change: today → an hour before now; other days → just before the first event (else 8 AM)
+  $effect(() => {
+    if (view !== 'day' || !tl) return;
+    const day = sel;
+    const first = timed[0]?.start_ms;
+    untrack(() => {
+      if (scrolled?.day === day && (scrolled.had || first === undefined)) return;
+      const at = day === today ? now - 3600e3 : first !== undefined ? first - 20 * 60e3 : day + 8 * 3600e3;
+      const smooth = !!scrolled && scrolled.day !== day && !settings.reducedMotion;
+      tl!.scrollTo({ top: Math.max(0, yOf(at)), behavior: smooth ? 'smooth' : 'instant' });
+      scrolled = { day, had: first !== undefined || day === today };
+    });
+  });
+  $effect(() => {
+    if (view !== 'day') scrolled = null;
+  });
+
+  // ---------------------------------------------------------------- agenda: today's finished events fold away
+  let earlierOpen = $state(false);
+  /** today's group split: all-day first, finished timed events folded, then what's still ahead */
+  const split = (g: { day: number; evs: CalendarEvent[] }) => {
+    if (g.day !== today) return { head: g.evs, past: [] as CalendarEvent[], rest: [] as CalendarEvent[] };
+    const head = g.evs.filter((e) => e.all_day);
+    const past = g.evs.filter((e) => !e.all_day && e.end_ms <= now);
+    const rest = g.evs.filter((e) => !e.all_day && e.end_ms > now);
+    return past.length ? { head, past, rest } : { head: g.evs, past, rest: [] as CalendarEvent[] };
+  };
+  // a new day starts folded again
+  $effect(() => {
+    void today;
+    untrack(() => (earlierOpen = false));
+  });
+  function toggleEarlier() {
+    haptic('select');
+    earlierOpen = !earlierOpen;
+  }
+
+  // ---------------------------------------------------------------- calendar sources: tap → sheet, add
+  let srcOpen = $state(false);
+  let srcKey = $state<string | null>(null);
+  const srcObj = $derived(sources.find((s) => keyOf(s) === srcKey) ?? null);
+  const srcColor = (s: CalSource) => colorOf(s, allEvents, calPrefs.colors[keyOf(s)]);
+  const hiddenCount = $derived(sources.filter((s) => calPrefs.hidden.includes(keyOf(s))).length);
+  function openSource(s: CalSource) {
+    srcKey = keyOf(s);
+    srcOpen = true;
+  }
+  let addOpen = $state(false);
+  let addStart = $state<'ics' | 'google' | 'outlook' | null>(null);
+  function openAdd(start: typeof addStart = null) {
+    srcOpen = false;
+    addStart = start;
+    addOpen = true;
+  }
+  function added() {
+    reloadWindow();
+  }
 
   // ---------------------------------------------------------------- actions
   function joinOnPhone(m: Meeting) {
@@ -260,24 +351,65 @@
     reloadWindow();
     if (!e.all_day && dayStart(e.start_ms) !== sel && !onDay(e, sel)) jump(dayStart(e.start_ms));
   }
-  async function remove(e: CalendarEvent) {
+  // Soft delete: the event disappears at once, but the DELETE is only sent once the undo toast has gone
+  // (timed out, swiped away, replaced) or the page is left. Undo just un-hides it, so the event keeps
+  // its id, recurrence, attendees and conferencing; nothing is recreated.
+  type PendingDelete = { e: CalendarEvent; toast: number };
+  const pendingDeletes = new Map<string, PendingDelete>();
+  const unhide = (id: string) => (gone = gone.filter((x) => x !== id));
+  function remove(e: CalendarEvent) {
+    if (pendingDeletes.has(e.id)) return;
+    if (ev?.id === e.id) sheetOpen = false;
     gone = [...gone, e.id];
+    haptic('success');
+    const p: PendingDelete = { e, toast: 0 };
+    pendingDeletes.set(e.id, p);
+    p.toast = toast.undo(
+      `Deleted “${e.title}”`,
+      () => {
+        pendingDeletes.delete(e.id);
+        unhide(e.id);
+        haptic('select');
+      },
+      { icon: 'trash' },
+    );
+  }
+  async function commitDelete(p: PendingDelete) {
+    if (pendingDeletes.get(p.e.id) !== p) return;
+    pendingDeletes.delete(p.e.id);
     try {
-      await deleteEvent(e.id);
-      haptic('success');
-      toast.undo(`Deleted “${e.title}”`, () =>
-        void createEvent(inputOf(e))
-          .then(() => (reloadWindow(), toast.show('Event restored', { icon: 'calendar' })))
-          .catch((err) => toast.error(err)),
-      );
+      await deleteEvent(p.e.id);
       reloadWindow();
     } catch (err) {
+      unhide(p.e.id);
       haptic('error');
-      toast.error(err);
-    } finally {
-      gone = gone.filter((id) => id !== e.id);
+      toast.error(`Couldn’t delete “${p.e.title}”`, { detail: err instanceof Error ? err.message : undefined });
     }
   }
+  /** send every pending delete now (page left / app backgrounded); their undo toasts go too */
+  function flushDeletes() {
+    for (const p of [...pendingDeletes.values()]) {
+      void commitDelete(p);
+      toast.dismiss(p.toast);
+    }
+  }
+  // the undo toast went away without Undo (timeout, dismissed, replaced) → commit that delete
+  $effect(() => {
+    const showing = new Set(toast.items.map((t) => t.id));
+    untrack(() => {
+      for (const p of [...pendingDeletes.values()]) if (!showing.has(p.toast)) void commitDelete(p);
+    });
+  });
+  $effect(() => {
+    const hide = () => document.visibilityState === 'hidden' && flushDeletes();
+    document.addEventListener('visibilitychange', hide);
+    addEventListener('pagehide', flushDeletes);
+    return () => {
+      document.removeEventListener('visibilitychange', hide);
+      removeEventListener('pagehide', flushDeletes);
+      flushDeletes();
+    };
+  });
 
   // ---------------------------------------------------------------- AI
   type PromptId = 'prep' | 'free' | 'tomorrow' | 'event';
@@ -406,6 +538,14 @@
         const e = events.find((x) => editable(x) && !x.all_day && x.end_ms > now);
         if (e) openNew({ kind: 'edit', event: e });
       } else if (s === 'hold' && slots[0]) hold(slots[0]);
+      else if (s === 'source') {
+        const x = (params?.id && sources.find((y) => keyOf(y) === params.id)) || sources[0];
+        if (x) openSource(x);
+      } else if (s === 'add') {
+        const k = params?.kind;
+        openAdd(k === 'google' || k === 'outlook' || k === 'ics' ? k : null);
+      }
+      if (params?.earlier === '1') earlierOpen = true;
       const a = PROMPTS.find((p) => p.id === params?.ai);
       if (a) pick(a);
     });
@@ -436,6 +576,38 @@
     <span class="dd">{#each ds as c (c)}<i style="background:{c}"></i>{/each}</span>
   </Pressable>
 {/snippet}
+{#snippet evRow(e: CalendarEvent, day: number)}
+  {@const m = meetingOf(e)}
+  {@const p = placeOf(e)}
+  {@const done = e.end_ms <= now}
+  {@const isNow = !e.all_day && e.start_ms <= now && !done}
+  <ContextMenu items={menu(e)} title={e.title}>
+    <Pressable class="ev {done ? 'done' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}">
+      <span class="et num">
+        {#if e.all_day}
+          <b>All day</b>
+        {:else}
+          <b>{t12(Math.max(e.start_ms, day))}</b><small>{t12(Math.min(e.end_ms, addDays(day, 1)))}</small>
+        {/if}
+      </span>
+      <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
+      <span class="em">
+        <span class="etl">{e.title}</span>
+        {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
+          <span class="es">
+            {#if isNow}<span class="nowtag">Now</span>{/if}
+            {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
+          </span>
+        {/if}
+      </span>
+      {#if m && !done}
+        <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(x) => (x.stopPropagation(), joinOnPhone(m))}>
+          <Icon name={m.call ? 'phone' : 'video'} size={18} />
+        </Pressable>
+      {/if}
+    </Pressable>
+  </ContextMenu>
+{/snippet}
 
 <Page
   title="Calendar"
@@ -452,7 +624,12 @@
     <div style="height:var(--sp-6)"></div>
     <Skeleton w="100%" h={260} r="var(--r-card)" />
   {:else if !d.sources.length}
-    <EmptyState icon="calendar" title="No calendars connected" body="Add an iCal (ICS) link or a Zebar events file in AlwaysOn settings on your PC, then pull down to refresh." />
+    <EmptyState
+      icon="calendar"
+      title="No Calendars Yet"
+      body="Subscribe to Google, Outlook, iCloud or any iCal link right from here. Your PC keeps it in sync, so events, countdowns and meeting mode show up on this phone."
+      action={{ label: 'Add Calendar…', icon: 'plus', onclick: () => openAdd() }}
+    />
   {:else}
     <!-- up next -->
     {#if nextEv}
@@ -576,77 +753,77 @@
                 {/if}
               </div>
             {/if}
-            {#each g.evs as e (e.id)}
-              {@const m = meetingOf(e)}
-              {@const p = placeOf(e)}
-              {@const done = e.end_ms <= now}
-              {@const isNow = !e.all_day && e.start_ms <= now && !done}
-              <ContextMenu items={menu(e)} title={e.title}>
-                <Pressable class="ev {done ? 'done' : ''}" feedback="highlight" onclick={() => openEvent(e)} label="{e.title}, {range(e)}{p ? `, ${p}` : ''}">
-                  <span class="et num">
-                    {#if e.all_day}
-                      <b>All day</b>
-                    {:else}
-                      <b>{t12(Math.max(e.start_ms, g.day))}</b><small>{t12(Math.min(e.end_ms, addDays(g.day, 1)))}</small>
-                    {/if}
+            {@const parts = split(g)}
+            {#each parts.head as e (e.id)}{@render evRow(e, g.day)}{/each}
+            {#if parts.past.length}
+              <div class="earlier" class:open={earlierOpen}>
+                <button type="button" class="disc" aria-expanded={earlierOpen} aria-controls="cal-earlier" onclick={toggleEarlier}>
+                  <span class="et disc-ic" aria-hidden="true"><Icon name="history" size={17} stroke={2} /></span>
+                  <span class="eb disc-eb" aria-hidden="true">
+                    {#each parts.past.slice(0, 3) as e (e.id)}<i style="background:{e.color ?? 'var(--accent)'}"></i>{/each}
                   </span>
-                  <span class="eb" style="background:{e.color ?? 'var(--accent)'}"></span>
                   <span class="em">
-                    <span class="etl">{e.title}</span>
-                    {#if isNow || p || m || (e.all_day && e.end_ms - e.start_ms > 86_400_000)}
-                      <span class="es">
-                        {#if isNow}<span class="nowtag">Now</span>{/if}
-                        {#if p}{p}{:else if m}{m.call ? 'Phone call' : m.provider}{:else}{length(e)}{/if}
-                      </span>
-                    {/if}
+                    <span class="disc-t">{parts.past.length} earlier event{parts.past.length === 1 ? '' : 's'}</span>
+                    <span class="es disc-s">{earlierOpen ? 'Tap to hide' : parts.past.map((e) => e.title).join(', ')}</span>
                   </span>
-                  {#if m && !done}
-                    <Pressable class="jn" haptic="tick" label="{m.call ? 'Call' : 'Join'} {e.title}" onclick={(x) => (x.stopPropagation(), joinOnPhone(m))}>
-                      <Icon name={m.call ? 'phone' : 'video'} size={18} />
-                    </Pressable>
-                  {/if}
-                </Pressable>
-              </ContextMenu>
-            {/each}
+                  <span class="disc-chev" aria-hidden="true"><Icon name="chevron-down" size={16} stroke={2.4} /></span>
+                </button>
+                <div class="ex" id="cal-earlier" inert={!earlierOpen} aria-hidden={!earlierOpen}>
+                  <div class="ex-in">
+                    {#each parts.past as e (e.id)}{@render evRow(e, g.day)}{/each}
+                  </div>
+                </div>
+              </div>
+            {/if}
+            {#each parts.rest as e (e.id)}{@render evRow(e, g.day)}{/each}
           </ListGroup>
         {/each}
       </div>
     {:else}
       <!-- day grid -->
       <p class="day-title">{dayTitle(sel, now)}</p>
-      {#if allDay.length}
-        <div class="ad">
-          {#each allDay as e (e.id)}
-            <Pressable class="adc" feedback="scale" onclick={() => openEvent(e)} label="{e.title}, all day">
-              <span class="adc-in" style="--ev:{e.color ?? 'var(--accent)'}">{e.title}</span>
-            </Pressable>
-          {/each}
-        </div>
-      {/if}
-      <section class="grid surface" style="height:{(h1 - h0) * HOUR + 20}px" aria-label="Day timeline">
-        {#each Array.from({ length: h1 - h0 + 1 }, (_, i) => h0 + i) as h (h)}
-          <div class="hl" style="top:{(h - h0) * HOUR + 10}px"><span class="num">{h === 24 ? '' : hourText(h)}</span></div>
-        {/each}
-        <div class="lane">
-          {#each laid as { e, col, cols } (e.id)}
-            {@const top = Math.max(0, yOf(e.start_ms))}
-            {@const h = Math.max(24, yOf(Math.min(e.end_ms, addDays(sel, 1))) - top - 2)}
-            <Pressable
-              class="blk {e.end_ms <= now ? 'done' : ''}"
-              feedback="scale"
-              onclick={() => openEvent(e)}
-              label="{e.title}, {range(e)}"
-              style="top:{top + 10}px;height:{h}px;left:calc({col} / {cols} * 100%);width:calc(100% / {cols} - 3px)"
-            >
-              <span class="blk-in" style="--ev:{e.color ?? 'var(--accent)'}">
-                <b>{e.title}</b>
-                {#if h > 34}<small class="num">{range(e)}{placeOf(e) ? ` · ${placeOf(e)}` : ''}</small>{/if}
-              </span>
-            </Pressable>
-          {/each}
-          {#if sel === today && now >= sel + h0 * 3600e3 && now <= sel + h1 * 3600e3}
-            <div class="nowline" style="top:{yOf(now) + 10}px" aria-hidden="true"></div>
-          {/if}
+      <section class="grid surface" aria-label="Day timeline">
+        {#if allDay.length}
+          <div class="adl">
+            <span class="adl-l">all-day</span>
+            <div class="adl-c">
+              {#each allDay as e (e.id)}
+                <Pressable class="adc" feedback="scale" onclick={() => openEvent(e)} label="{e.title}, all day">
+                  <span class="adc-in" style="--ev:{e.color ?? 'var(--accent)'}">{e.title}</span>
+                </Pressable>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        <div class="tl" bind:this={tl}>
+          <div class="tl-in" style="height:{(h1 - h0) * HOUR + 20}px">
+            {#each Array.from({ length: h1 - h0 + 1 }, (_, i) => h0 + i) as h (h)}
+              <div class="hl" style="top:{(h - h0) * HOUR + 10}px"><span class="num">{h === 24 ? '' : hourText(h)}</span></div>
+            {/each}
+            <div class="lane">
+              {#each laid as { e, col, cols } (e.id)}
+                {@const top = Math.max(0, yOf(e.start_ms))}
+                {@const h = Math.max(24, yOf(Math.min(e.end_ms, addDays(sel, 1))) - top - 2)}
+                <Pressable
+                  class="blk {e.end_ms <= now ? 'done' : ''}"
+                  feedback="scale"
+                  onclick={() => openEvent(e)}
+                  label="{e.title}, {range(e)}"
+                  style="top:{top + 10}px;height:{h}px;left:calc({col} / {cols} * 100%);width:calc(100% / {cols} - 3px)"
+                >
+                  <span class="blk-in" style="--ev:{e.color ?? 'var(--accent)'}">
+                    <b>{e.title}</b>
+                    {#if h > 34}<small class="num">{range(e)}{placeOf(e) ? ` · ${placeOf(e)}` : ''}</small>{/if}
+                  </span>
+                </Pressable>
+              {/each}
+              {#if sel === today && now >= sel + h0 * 3600e3 && now <= sel + h1 * 3600e3}
+                <div class="nowline" style="top:{yOf(now) + 10}px" aria-hidden="true">
+                  <span class="now-t num">{t12(now)}</span>
+                </div>
+              {/if}
+            </div>
+          </div>
         </div>
         {#if !timed.length}
           <p class="grid-empty">{allDay.length ? 'No timed events' : 'Nothing scheduled'}</p>
@@ -681,17 +858,21 @@
     {/if}
 
     <!-- sources -->
-    <ListGroup header="Calendars" footer="Synced from your PC · updated {ago(d.updated_ms, now)}">
-      {#each d.sources as s (s.name)}
-        {@const color = (s as typeof s & { color?: string }).color}
+    <ListGroup header="Calendars" footer="Synced from your PC · updated {ago(d.updated_ms, now)}{hiddenCount ? ` · ${hiddenCount} hidden on this phone` : ''}">
+      {#each sources as s (keyOf(s))}
+        {@const off = calPrefs.hidden.includes(keyOf(s))}
         <ListRow
           title={s.name}
-          subtitle={s.ok ? `${s.count} event${s.count === 1 ? '' : 's'} · ${s.kind === 'ics' ? 'iCal link' : 'Zebar'}` : (s.error ?? 'Couldn’t sync')}
-          icon={s.ok ? 'calendar' : 'warning'}
-          iconTint={s.ok ? 'bad' : 'warn'}
-          iconColor={s.ok ? color : undefined}
+          subtitle={s.ok ? `${s.count} event${s.count === 1 ? '' : 's'} · ${providerOf(s)}` : (s.error ?? 'Couldn’t sync')}
+          icon={!s.ok ? 'warning' : off ? 'eye-off' : 'calendar'}
+          iconTint={!s.ok ? 'warn' : off ? 'neutral' : 'accent'}
+          iconColor={s.ok && !off ? srcColor(s) : undefined}
+          value={off ? 'Hidden' : undefined}
+          chevron
+          onclick={() => openSource(s)}
         />
       {/each}
+      <ListRow title="Add Calendar…" icon="plus" iconTint="accent" onclick={() => openAdd()} />
     </ListGroup>
   {/if}
 </Page>
@@ -746,6 +927,16 @@
 
 <NewEventSheet bind:open={newOpen} {seed} {calendars} {events} onsaved={saved} ondelete={remove} />
 <JoinSheet bind:open={joinOpen} event={joinEv} />
+<SourceSheet
+  bind:open={srcOpen}
+  source={srcObj}
+  color={srcObj ? srcColor(srcObj) : undefined}
+  hidden={!!srcObj && calPrefs.hidden.includes(keyOf(srcObj))}
+  updated={d?.updated_ms ?? now}
+  {now}
+  onchanged={reloadWindow}
+/>
+<AddCalendarSheet bind:open={addOpen} {sources} colors={sources.map(srcColor)} start={addStart} onadded={added} />
 
 <style>
   .sk-row {
@@ -1065,9 +1256,104 @@
     bottom: 0;
     border-bottom: 0.5px solid var(--separator);
   }
-  .agenda :global(.rows > :last-child .ev)::after,
-  .agenda :global(.rows > :last-child.ev)::after {
+  .agenda :global(.rows > :last-child:not(.earlier) .ev)::after,
+  .agenda :global(.rows > :last-child.ev)::after,
+  .agenda :global(.rows > .earlier:last-child:not(.open) .disc)::after,
+  .agenda :global(.rows > .earlier:last-child .ex-in > :last-child .ev)::after {
     display: none;
+  }
+  .earlier {
+    position: relative;
+  }
+  .disc {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 52px;
+    padding: 8px var(--card-pad);
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    position: relative;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color var(--dur-press) var(--ease-out);
+  }
+  .disc:active {
+    background: var(--fill-pressed, color-mix(in srgb, var(--label) 8%, transparent));
+  }
+  .disc:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .disc::after {
+    content: '';
+    position: absolute;
+    left: calc(var(--card-pad) + 84px);
+    right: 0;
+    bottom: 0;
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .disc-ic {
+    color: var(--label-3);
+    justify-content: center;
+  }
+  .disc-eb {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: none !important;
+  }
+  .disc-eb i {
+    flex: 1;
+    border-radius: 2px;
+    opacity: 0.5;
+  }
+  .disc-t {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .disc-s {
+    color: var(--label-3);
+  }
+  .disc-chev {
+    flex: none;
+    display: grid;
+    color: var(--label-3);
+    transition: transform var(--dur-ui) var(--ease-out);
+  }
+  .earlier.open .disc-chev {
+    transform: rotate(180deg);
+  }
+  .ex {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--dur-ui) var(--ease-out);
+  }
+  .earlier.open .ex {
+    grid-template-rows: 1fr;
+  }
+  .ex-in {
+    min-height: 0;
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(-6px);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-ui) var(--ease-out);
+  }
+  .earlier.open .ex-in {
+    opacity: 1;
+    transform: none;
+  }
+  :global([data-motion='reduce']) .ex,
+  :global([data-motion='reduce']) .ex-in,
+  :global([data-motion='reduce']) .disc-chev {
+    transition: none;
   }
   .agenda :global(.ev.done .em),
   .agenda :global(.ev.done .et) {
@@ -1154,11 +1440,40 @@
     font-size: var(--fs-headline);
     font-weight: var(--w-semibold);
   }
-  .ad {
+  .adl-c {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    margin-bottom: 10px;
+  }
+  .adl {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 8px 8px 0;
+    border-bottom: 0.5px solid var(--separator);
+    box-shadow: 0 6px 10px -10px rgb(0 0 0 / 0.35);
+    position: relative;
+    z-index: 1;
+  }
+  .adl-l {
+    flex: 0 0 54px;
+    padding-top: 7px;
+    text-align: right;
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+  }
+  .adl-c {
+    flex: 1;
+    min-width: 0;
+  }
+  .adl-c :global(.adc) {
+    max-width: 100%;
+  }
+  .adc-in {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .adc-in,
   .blk-in {
@@ -1177,6 +1492,19 @@
     border-radius: var(--r-card);
     margin-bottom: var(--sp-6);
     overflow: hidden;
+  }
+  .tl {
+    height: clamp(320px, 58dvh, 620px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .tl::-webkit-scrollbar {
+    display: none;
+  }
+  .tl-in {
+    position: relative;
   }
   .hl {
     position: absolute;
@@ -1249,6 +1577,18 @@
     height: 10px;
     border-radius: 50%;
     background: var(--bad);
+  }
+  .now-t {
+    position: absolute;
+    right: calc(100% + 4px);
+    top: -8px;
+    padding: 0 2px 0 4px;
+    background: var(--surface);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-bold);
+    line-height: 16px;
+    color: var(--bad);
+    white-space: nowrap;
   }
   .grid-empty {
     position: absolute;

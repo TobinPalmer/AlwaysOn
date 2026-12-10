@@ -192,12 +192,56 @@
     const other = next.rise ? s0.set : (s1?.rise ?? s0.rise);
     return { frac, up, next, other };
   });
-  const feelsNote = $derived.by(() => {
-    if (!d) return '';
-    const diff = d.current.feels_like - d.current.temp;
-    if (diff <= -2) return 'Wind is making it feel cooler.';
-    if (diff >= 2) return 'Humidity is making it feel warmer.';
-    return 'Similar to the actual temperature.';
+  /** daylight today + whether days are lengthening (sunrise/sunset tile insight) */
+  const daylight = $derived.by(() => {
+    const [a, b] = sunTimes;
+    if (!a?.rise || !a.set) return null;
+    const len = a.set - a.rise;
+    const h = Math.floor(len / 3600e3);
+    const m = Math.round((len % 3600e3) / 60e3);
+    const trend = b?.rise && b.set ? Math.sign(b.set - b.rise - len) : 0;
+    return `${h} h ${m} min of daylight${trend > 0 ? ' — days are getting longer' : trend < 0 ? ' — days are getting shorter' : ''}.`;
+  });
+  /** dew point (Magnus formula) in the topic's units + a comfort insight (thresholds in °C) */
+  const dew = $derived.by(() => {
+    if (!d) return null;
+    const tc = imperial ? (d.current.temp - 32) / 1.8 : d.current.temp;
+    const rh = clamp(d.current.humidity, 1, 100);
+    const g = Math.log(rh / 100) + (17.62 * tc) / (243.12 + tc);
+    const dc = (243.12 * g) / (17.62 - g);
+    const v = imperial ? dc * 1.8 + 32 : dc;
+    const note =
+      dc >= 21 ? 'Oppressive — sweat won’t evaporate, so it feels sticky.' : dc >= 18 ? 'Muggy — most people will find it sticky.' : dc >= 16 ? 'Humid, but bearable.' : dc >= 10 ? 'Comfortable.' : dc >= 0 ? 'Dry and crisp.' : 'Very dry — skin and lips may feel parched.';
+    return { v, note };
+  });
+  const pressureNote = $derived.by(() => {
+    const hpa = d?.current.pressure ?? 1013;
+    if (hpa < 1000) return 'Low pressure — unsettled, stormy weather is likely.';
+    if (hpa < 1010) return 'Below average — clouds and showers are possible.';
+    if (hpa <= 1022) return 'Near average — no big change on the way.';
+    return 'High pressure — settled, mostly clear weather.';
+  });
+  const aqiNote = (aqi: number) =>
+    aqi <= 50 ? 'Ideal for being outside — open the windows.' : aqi <= 100 ? 'Acceptable; very sensitive people may want to limit long exertion.' : aqi <= 150 ? 'Unhealthy for sensitive groups — keep outdoor exercise short.' : 'Unhealthy — stay indoors and keep windows closed.';
+  /** moon phase from a known new moon (2000-01-06 18:14 UTC) and the synodic month; drawn for the right hemisphere */
+  const moon = $derived.by(() => {
+    const SYN = 29.530588853;
+    const age = ((((nowReal - Date.UTC(2000, 0, 6, 18, 14)) / 86400e3) % SYN) + SYN) % SYN;
+    const p = age / SYN;
+    const lit = (1 - Math.cos(2 * Math.PI * p)) / 2;
+    const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
+    const name = names[Math.floor(((p * 8 + 0.5) % 8))];
+    const toFull = (SYN / 2 - age + SYN) % SYN;
+    const toNew = SYN - age;
+    const days = (x: number) => (x < 1 ? 'tonight' : `in ${Math.round(x)} ${Math.round(x) === 1 ? 'day' : 'days'}`);
+    const note = toFull <= toNew ? `Next full moon ${days(toFull)}.` : `Next new moon ${days(toNew)} — darkest skies for stargazing.`;
+    // lit limb: right when waxing in the northern hemisphere, mirrored south of the equator
+    const right = p < 0.5 !== (d?.location.latitude ?? 0) < 0;
+    const r = 26;
+    const rx = Math.abs(Math.cos(2 * Math.PI * p)) * r;
+    const gib = lit > 0.5;
+    const path = right ? `M30 ${30 - r}A${r} ${r} 0 0 1 30 ${30 + r}A${rx.toFixed(2)} ${r} 0 0 ${gib ? 1 : 0} 30 ${30 - r}Z` : `M30 ${30 - r}A${r} ${r} 0 0 0 30 ${30 + r}A${rx.toFixed(2)} ${r} 0 0 ${gib ? 0 : 1} 30 ${30 - r}Z`;
+    return { name, lit, note, path, r };
   });
 
   // ---------------------------------------------------------------- AI
@@ -278,6 +322,9 @@
     miner: caps.has('miner') && !!miner.value && miner.value.state !== 'failed',
     gpuReduceC: miner.value?.thermal_gpu?.reduce_c ?? null,
     minerWindows,
+    // the effect estimate projects the *mining* GPU temperature, so only while it's actually mining
+    gpuC: miner.value?.state === 'mining' ? (miner.value.gpu?.temp_c ?? null) : null,
+    netDailyUsd: miner.value?.earnings?.net_daily_usd ?? null,
   });
   const canSilent = $derived(pc.perfModes.includes('silent'));
   const canAutomate = $derived(has('automations'));
@@ -388,7 +435,7 @@
       <div class="hfoot">
         <span><Icon name="thermometer" size={14} stroke={2} />Feels like {t(d.current.feels_like)}</span>
         <span class="dot" aria-hidden="true"></span>
-        <span><Glyph name="wind" size={14} stroke={2} />{Math.round(d.current.wind)} {d.units.wind} {compass(d.current.wind_dir)}</span>
+        <span><Glyph name="wind" size={14} stroke={2} />{Math.round(d.current.wind)} {d.units.wind} {compass(d.current.wind_dir)}{d.current.gust >= d.current.wind + 10 ? ` · gusts ${Math.round(d.current.gust)}` : ''}</span>
       </div>
     </section>
 
@@ -491,32 +538,11 @@
         <p class="tf">{uvRest < 3 ? 'Low for the rest of the day.' : `Peaks at ${Math.round(uvRest)} — use sun protection.`}</p>
       </Card>
 
-      <Card padding="normal" {stale} class="wxt">
-        <p class="th"><Glyph name="wind" size={14} stroke={2.1} />Wind</p>
-        <div class="wind">
-          <svg viewBox="0 0 100 100" class="dial" aria-hidden="true">
-            {#each Array(60) as _, k (k)}
-              <line x1="50" y1="4" x2="50" y2={k % 15 === 0 ? 11 : 8} class:major={k % 15 === 0} transform="rotate({k * 6} 50 50)" />
-            {/each}
-            {#each [['N', 50, 21], ['E', 82, 53], ['S', 50, 85], ['W', 18, 53]] as const as [l, x, y] (l)}
-              <text {x} {y} text-anchor="middle">{l}</text>
-            {/each}
-            <g transform="rotate({d.current.wind_dir + 180} 50 50)">
-              <line x1="50" y1="16" x2="50" y2="27" class="needle" />
-              <line x1="50" y1="73" x2="50" y2="85" class="needle" />
-              <path d="M50 8 44.5 19h11z" class="tip" />
-              <circle cx="50" cy="88" r="3.2" class="tail" />
-            </g>
-          </svg>
-          <div class="wc"><span class="num">{Math.round(d.current.wind)}</span><small>{d.units.wind}</small></div>
-        </div>
-        <p class="tf">Gusts {Math.round(d.current.gust)} {d.units.wind} · from {compass(d.current.wind_dir)}</p>
-      </Card>
-
       {#if sun}
         <Card padding="normal" {stale} class="wxt">
           <p class="th"><Glyph name={sun.next.rise ? 'sunrise' : 'sunset'} size={14} stroke={2.1} />{sun.next.rise ? 'Sunrise' : 'Sunset'}</p>
           <p class="tv sm num">{shortTime(sun.next.ms)}</p>
+          <p class="tl sub">{sun.next.rise ? 'Sunset' : 'Sunrise'}: {shortTime(sun.other)}</p>
           <svg viewBox="0 0 120 50" class="arc" aria-hidden="true">
             <path d="M6 44 Q60 -14 114 44" class="arc-bg" />
             <line x1="0" y1="44" x2="120" y2="44" class="horizon" />
@@ -524,15 +550,9 @@
               <circle cx={6 + sun.frac * 108} cy={44 - 4 * 29 * sun.frac * (1 - sun.frac)} r="5" class="sunpt" />
             {/if}
           </svg>
-          <p class="tf">{sun.next.rise ? 'Sunset' : 'Sunrise'}: {shortTime(sun.other)}</p>
+          {#if daylight}<p class="tf">{daylight}</p>{/if}
         </Card>
       {/if}
-
-      <Card padding="normal" {stale} class="wxt">
-        <p class="th"><Icon name="thermometer" size={14} stroke={2.1} />Feels like</p>
-        <p class="tv num">{t(d.current.feels_like)}</p>
-        <p class="tf">{feelsNote}</p>
-      </Card>
 
       <Card padding="normal" {stale} class="wxt">
         <p class="th"><Glyph name="droplet" size={14} stroke={2.1} />Precipitation</p>
@@ -547,6 +567,14 @@
         <span class="hbar" aria-hidden="true"><span style="transform:scaleX({d.current.humidity / 100})"></span></span>
         <p class="tf">The air feels {d.current.humidity >= 75 ? 'damp' : d.current.humidity <= 35 ? 'dry' : 'comfortable'} right now.</p>
       </Card>
+
+      {#if dew}
+        <Card padding="normal" {stale} class="wxt">
+          <p class="th"><Icon name="thermometer" size={14} stroke={2.1} />Dew point</p>
+          <p class="tv num">{t(dew.v)}</p>
+          <p class="tf">{dew.note}</p>
+        </Card>
+      {/if}
 
       <Card padding="normal" {stale} class="wxt">
         <p class="th"><Icon name="eye" size={14} stroke={2.1} />Visibility</p>
@@ -565,6 +593,22 @@
           </svg>
         </div>
         <p class="tv sm num center">{pressure.v}<small> {pressure.u}</small></p>
+        <p class="tf">{pressureNote}</p>
+      </Card>
+
+      <Card padding="normal" {stale} class="wxt">
+        <p class="th"><Icon name="moon" size={14} stroke={2.1} />Moon</p>
+        <div class="moon">
+          <svg viewBox="0 0 60 60" aria-hidden="true">
+            <circle cx="30" cy="30" r={moon.r} class="m-dark" />
+            <path d={moon.path} class="m-lit" />
+          </svg>
+          <div>
+            <p class="tl">{moon.name}</p>
+            <p class="tl sub num">{Math.round(moon.lit * 100)}% lit</p>
+          </div>
+        </div>
+        <p class="tf">{moon.note}</p>
       </Card>
 
       {#if d.aqi?.us_aqi != null}
@@ -574,10 +618,11 @@
             <p class="tv num" data-tone={aqiTone(d.aqi.us_aqi)}>{d.aqi.us_aqi}</p>
             <div>
               <p class="tl">{d.aqi.category}</p>
-              <p class="tf">US AQI{d.aqi.pm2_5 != null ? ` · PM2.5 ${d.aqi.pm2_5.toFixed(1)} µg/m³` : ''}{d.aqi.ozone != null ? ` · Ozone ${Math.round(d.aqi.ozone)}` : ''}</p>
+              <p class="tl sub">US AQI{d.aqi.pm2_5 != null ? ` · PM2.5 ${d.aqi.pm2_5.toFixed(1)} µg/m³` : ''}{d.aqi.ozone != null ? ` · Ozone ${Math.round(d.aqi.ozone)}` : ''}</p>
             </div>
           </div>
           <span class="aqbar" aria-hidden="true"><span class="uvdot" style="left:{clamp(d.aqi.us_aqi / 300, 0, 1) * 100}%"></span></span>
+          <p class="tf">{aqiNote(d.aqi.us_aqi)}</p>
         </Card>
       {/if}
     </div>
@@ -610,10 +655,16 @@
     <ListGroup>
       <ListRow title="Chance of rain" icon="umbrella" iconTint="cool" value="{sheetDay.precip_prob}%" />
       <ListRow title="Rain" icon="cloud-rain" iconTint="cool" value={sheetDay.precip_sum > 0 ? `${sheetDay.precip_sum.toFixed(imperial ? 2 : 1)} ${d?.units.precip ?? ''}` : 'None'} />
-      <ListRow title="Max wind" icon="fan" iconTint="neutral" value="{Math.round(sheetDay.wind_max)} {d?.units.wind ?? ''}" />
+      <ListRow title="Max wind" value="{Math.round(sheetDay.wind_max)} {d?.units.wind ?? ''}">
+        {#snippet leading()}<span class="gchip" data-tint="neutral"><Glyph name="wind" size={18} stroke={2} /></span>{/snippet}
+      </ListRow>
       <ListRow title="UV index" icon="sun" iconTint="warn" value="{Math.round(sheetDay.uv_max)} · {uvLabel(sheetDay.uv_max)}" />
-      <ListRow title="Sunrise" icon="sun" iconTint="warn" value={wallMs(sheetDay.sunrise) ? shortTime(wallMs(sheetDay.sunrise)!) : '–'} />
-      <ListRow title="Sunset" icon="moon" iconTint="accent" value={wallMs(sheetDay.sunset) ? shortTime(wallMs(sheetDay.sunset)!) : '–'} />
+      <ListRow title="Sunrise" value={wallMs(sheetDay.sunrise) ? shortTime(wallMs(sheetDay.sunrise)!) : '–'}>
+        {#snippet leading()}<span class="gchip" data-tint="warn"><Glyph name="sunrise" size={18} stroke={2} /></span>{/snippet}
+      </ListRow>
+      <ListRow title="Sunset" value={wallMs(sheetDay.sunset) ? shortTime(wallMs(sheetDay.sunset)!) : '–'}>
+        {#snippet leading()}<span class="gchip" data-tint="sunset"><Glyph name="sunset" size={18} stroke={2} /></span>{/snippet}
+      </ListRow>
     </ListGroup>
     {#if !caps.known || caps.has('ai')}
       <Button
@@ -969,59 +1020,45 @@
     transform-origin: left;
   }
 
-  .wind {
-    position: relative;
-    width: 112px;
-    height: 112px;
-    margin: 0 auto;
-  }
-  .dial {
-    width: 100%;
-    height: 100%;
-  }
-  .dial line {
-    stroke: var(--label-4);
-    stroke-width: 0.8;
-  }
-  .dial line.major {
-    stroke: var(--label-2);
-    stroke-width: 1.4;
-  }
-  .dial text {
-    font-size: 8.5px;
-    font-weight: 700;
-    fill: var(--label-2);
-  }
-  .dial .needle {
-    stroke: var(--label);
-    stroke-width: 2.2;
-    stroke-linecap: round;
-  }
-  .dial .tip {
-    fill: var(--label);
-  }
-  .dial .tail {
-    fill: var(--surface);
-    stroke: var(--label);
-    stroke-width: 1.6;
-  }
-  .wc {
-    position: absolute;
-    inset: 0;
+  .moon {
     display: flex;
-    flex-direction: column;
     align-items: center;
-    justify-content: center;
-    line-height: 1;
+    gap: 12px;
+    margin-top: 6px;
   }
-  .wc .num {
-    font-size: var(--fs-title3);
-    font-weight: var(--w-bold);
+  .moon svg {
+    flex: none;
+    width: 56px;
+    height: 56px;
   }
-  .wc small {
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-semibold);
-    color: var(--label-2);
+  .m-dark {
+    fill: color-mix(in oklch, var(--label) 9%, transparent);
+    stroke: color-mix(in oklch, var(--label) 14%, transparent);
+    stroke-width: 1;
+  }
+  .m-lit {
+    fill: oklch(0.93 0.025 90);
+  }
+  :global([data-theme='light']) .m-lit {
+    fill: oklch(0.86 0.06 85);
+  }
+  .gchip {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .gchip[data-tint='neutral'] {
+    background: oklch(0.56 0.012 var(--hue));
+  }
+  .gchip[data-tint='warn'] {
+    background: oklch(0.74 0.15 70);
+  }
+  .gchip[data-tint='sunset'] {
+    background: oklch(0.66 0.16 45);
   }
   .arc {
     width: 100%;
@@ -1072,9 +1109,6 @@
     display: flex;
     align-items: center;
     gap: 14px;
-  }
-  .aq .tf {
-    padding-top: 2px;
   }
   .src {
     margin: var(--sp-6) 0 var(--sp-4);

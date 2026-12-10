@@ -155,6 +155,11 @@
     padding: 8px 0;
     outline: none;
   }
+  input[type='text']:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
   input::placeholder {
     color: var(--label-3);
   }

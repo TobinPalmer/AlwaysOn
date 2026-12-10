@@ -18,6 +18,8 @@ export interface PkgX extends PackageUpdate {
   risk?: string;
   /** a driver the agent can roll back to the previous version */
   rollback?: boolean;
+  /** how long the miner stays paused while this installs (agent estimate, seconds) */
+  pause_s?: number;
 }
 
 export type MgrKind = 'apps' | 'system' | 'driver' | 'firmware' | 'miner' | 'dev';
@@ -49,14 +51,18 @@ export interface Maintenance {
   at: string;
   /** wait until the PC has been idle this long */
   idle_min: number;
-  scope: 'safe' | 'all';
+  /** safe = low-risk apps only · all = every app update · drivers = all + GPU / chipset drivers (never BIOS) */
+  scope: 'safe' | 'all' | 'drivers';
   pause_miner: boolean;
   restart: 'if_needed' | 'never';
   next_ms: number | null;
   steps: MaintenanceStep[];
   /** how many updates the window would install with this scope */
   count?: number;
-  last_run?: { ts: number; ok: boolean; summary: string } | null;
+  /** how long mining would pause tonight with this scope (agent estimate, minutes) */
+  pause_min?: number;
+  /** last finished window; `job` is its package job (opens the log from the morning notification) */
+  last_run?: { ts: number; ok: boolean; summary: string; job?: string | null; count?: number } | null;
   /** auto-update policy for the window (on top of `scope`) */
   policy?: Policy;
   /** don't start while a game is in the foreground */
@@ -123,6 +129,22 @@ export function verChange(cur: string, lat: string, max = 20): { from: string; t
   if (start === 0) return { from: cur, to: lat, cut: false };
   return { from: '…' + a.slice(start).join(''), to: '…' + b.slice(start).join(''), cut: true };
 }
+/**
+ * Version change for a row: the common leading part once, then only what differs, so a long version never
+ * hides the part that changed. `143.0.7499.41 → 143.0.7499.110` → `{ base: '143.0.7499', from: '41', to: '110' }`.
+ * Short pairs read in full (`base` empty); pairs with no shared head are middle-truncated.
+ */
+export function verDiff(cur: string, lat: string, max = 18): { base: string; from: string; to: string } {
+  if (cur.length + lat.length <= max) return { base: '', from: cur, to: lat };
+  const a = cur.split(SEG);
+  const b = lat.split(SEG);
+  let k = 0;
+  while (k < a.length && k < b.length && a[k] === b[k]) k++;
+  const start = k - (k % 2); // first differing value (values sit at even indexes)
+  const base = a.slice(0, Math.max(0, start - 1)).join('');
+  if (start >= 2 && base.length >= 3) return { base, from: a.slice(start).join('') || '—', to: b.slice(start).join('') || '—' };
+  return { base: '', from: midTrunc(cur, 12), to: midTrunc(lat, 12) };
+}
 /** KB number for a Windows Update entry (from the id or the title). */
 export function kbOf(u: PackageUpdate): string | null {
   const m = /KB\d{6,8}/i.exec(u.id) ?? /KB\d{6,8}/i.exec(u.name) ?? /KB\d{6,8}/i.exec(u.detail ?? '');
@@ -152,6 +174,43 @@ export function isMajor(u: PackageUpdate, m?: { kind?: MgrKind; id?: string }): 
 }
 export const isSecurity = (u: PkgX) => !!u.security || /security/i.test(u.source ?? '') || /security|defender/i.test(u.name);
 export const needsRestart = (m: PackageManagerStatus, u: PkgX) => !!u.reboot || /restart required/i.test(u.detail ?? '') || (m.id === 'winupdate' && /cumulative/i.test(u.name));
+
+/** seconds the miner pauses for one update (agent's `pause_s`, else a conservative guess by source) */
+export function pauseSecs(m: MgrX, u: PkgX): number {
+  if (!u.stops_miner) return 0;
+  if (u.pause_s) return u.pause_s;
+  return m.kind === 'driver' ? 240 : m.kind === 'miner' ? 30 : 90;
+}
+/** "~4 min" / "~30 s" */
+export const approx = (s: number) => (s < 60 ? `~${Math.max(10, Math.round(s / 10) * 10)} s` : `~${Math.round(s / 60)} min`);
+
+/** What a bulk update means for the PC, before it starts: restarts, mining pause, download. */
+export interface Impact {
+  restart: PkgX[];
+  pauseS: number;
+  bytes: number;
+}
+export function impactOf(items: { m: MgrX; u: PkgX }[]): Impact {
+  const restart: PkgX[] = [];
+  let pauseS = 0;
+  let bytes = 0;
+  for (const { m, u } of items) {
+    if (needsRestart(m, u)) restart.push(u);
+    pauseS += pauseSecs(m, u);
+    bytes += u.size_bytes ?? 0;
+  }
+  return { restart, pauseS, bytes };
+}
+export const sizeLabel = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1024 ** 2))} MB`);
+
+/** Why a pinned (winget "explicit targeting") app is held, in plain words. */
+export function pinReason(u: PkgX): string {
+  if (u.firmware) return 'Firmware never installs with Update All. Run it from here while you’re at the PC.';
+  if (u.risk) return u.risk;
+  return 'It’s on winget’s pinned list, so Update All and overnight updates leave it alone. Update it here when it suits you.';
+}
+
+export const SCOPE_LABEL: Record<Maintenance['scope'], string> = { safe: 'Safe only', all: 'All apps', drivers: 'Apps + drivers' };
 
 export function majorLabel(u: PackageUpdate) {
   return `${head(u.current)} → ${head(u.latest)}`;

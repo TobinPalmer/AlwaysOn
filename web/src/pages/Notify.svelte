@@ -14,6 +14,8 @@
     replies: [] as string[],
     attnVol: 1,
     dest: 'desktop' as 'desktop' | 'clipboard',
+    /** quick-reply buttons go on the notification */
+    replyOn: false,
   };
 </script>
 
@@ -21,13 +23,15 @@
   import type { PageProps } from '$lib/router/routes';
   import type { AudioState, TtsVoices } from '$lib/types/desktop';
   import type { FileRoots } from '$lib/types/system';
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import type { IconName } from '$lib/ui/icons';
+  import { flushSync, onDestroy, onMount, tick, untrack, type Snippet } from 'svelte';
   import { api } from '$lib/core/api';
   import { ask } from '$lib/core/ai';
   import { on, topic } from '$lib/core/live.svelte.js';
   import { caps, session } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { ago } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import Page from '$lib/ui/Page.svelte';
@@ -39,6 +43,7 @@
   import Segmented from '$lib/ui/Segmented.svelte';
   import Slider from '$lib/ui/Slider.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
+  import Switch from '$lib/ui/Switch.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Glyph from './everyday/Glyph.svelte';
@@ -80,8 +85,9 @@
   let replies = $state<string[]>(draft.replies);
   let attnVol = $state(draft.attnVol);
   let dest = $state<'desktop' | 'clipboard'>(draft.dest);
+  let replyOn = $state(draft.replyOn);
   $effect(() => {
-    Object.assign(draft, { mode, title, body, speak: speakText, url, clip, attn, rate, voice, replies, attnVol, dest });
+    Object.assign(draft, { mode, title, body, speak: speakText, url, clip, attn, rate, voice, replies, attnVol, dest, replyOn });
   });
 
   const meta = $derived(modeMeta(mode));
@@ -134,7 +140,8 @@
   let awaiting = $state<string | null>(null);
   let replied = $state<string | null>(null);
   let arrival = $state(0);
-  const liveToast = $derived<DeskToast>({ title, body, actions: repliesOn ? replies : [] });
+  const replyActions = $derived(repliesOn && replyOn ? replies : []);
+  const liveToast = $derived<DeskToast>({ title, body, actions: replyActions });
   // typing a new message clears the "delivered" state of the last one
   $effect(() => {
     void title;
@@ -161,7 +168,63 @@
     }
     haptic('success');
     toast.success(`${d.by ?? pcName} replied “${d.reply}”`, { icon: 'check-circle' });
+    void phoneAlert(d);
   });
+
+  // ---------------------------------------------------------------- quick replies switch + phone alerts
+  type Perm = NotificationPermission | 'unsupported';
+  const readPerm = (): Perm => (typeof Notification === 'undefined' ? 'unsupported' : Notification.permission);
+  let alertPerm = $state<Perm>(readPerm());
+
+  function setReplyOn(v: boolean) {
+    replyOn = v;
+    if (!v) return;
+    if (!replies.length) replies = REPLY_PRESETS.slice(0, 2);
+    // the one sensible moment to ask (never on load): they just asked to hear back from the PC.
+    // Called synchronously inside the switch's change event, so it counts as a user gesture.
+    if (alertPerm === 'default') {
+      try {
+        void Notification.requestPermission().then(
+          (p) => (alertPerm = p),
+          () => (alertPerm = readPerm()),
+        );
+      } catch {
+        alertPerm = readPerm();
+      }
+    }
+  }
+
+  /**
+   * A reply landed while the app is in the background: tell the phone. Through the service worker
+   * when one is registered (works from the home-screen app), else the page-level Notification API.
+   * In the foreground the toast above is enough.
+   */
+  async function phoneAlert(d: ReplyEvent) {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden' || readPerm() !== 'granted') return;
+    const s = sends.find((x) => x.id === d.id);
+    const head = `${d.by ?? pcName} replied “${d.reply}”`;
+    const opts: NotificationOptions = {
+      body: s ? `To “${recentLine(s)}” on ${pcName}` : `On ${pcName}`,
+      tag: `notify-reply-${d.id}`,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { url: `${location.pathname}#/notify` },
+    };
+    try {
+      const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : undefined;
+      if (reg) {
+        await (await navigator.serviceWorker.ready).showNotification(head, opts);
+        return;
+      }
+      const n = new Notification(head, opts);
+      n.onclick = () => {
+        window.focus();
+        n.close();
+      };
+    } catch {
+      /* the in-app toast is still there when they come back */
+    }
+  }
 
   function toggleReply(r: string) {
     if (replies.includes(r)) replies = replies.filter((x) => x !== r);
@@ -191,7 +254,7 @@
 
   function compose(): Sent | null {
     const base = { id: newId(), device: myDevice, at: Date.now() };
-    if (mode === 'notify') return { ...base, mode, title: title.trim() || undefined, text: body, actions: repliesOn && replies.length ? [...replies] : undefined };
+    if (mode === 'notify') return { ...base, mode, title: title.trim() || undefined, text: body, actions: replyActions.length ? [...replyActions] : undefined };
     if (mode === 'speak') return { ...base, mode, text: speakText, rate, voice: voice ?? undefined };
     if (mode === 'link') return link?.ok ? { ...base, mode, text: link.url } : null;
     if (mode === 'clip') return { ...base, mode, text: clip };
@@ -216,7 +279,8 @@
   );
 
   async function send() {
-    if (!canSend || busy) return;
+    if (busy) return;
+    if (!canSend) return nudge();
     if (mode === 'drop') return dropFiles();
     if (mode === 'attention') return getAttention();
     const s = compose();
@@ -276,7 +340,11 @@
   async function reuse(s: Sent) {
     stopRewrite();
     mode = s.mode;
-    if (s.mode === 'notify') (title = s.title ?? ''), (body = s.text), (replies = s.actions?.slice(0, MAX_REPLIES) ?? replies);
+    if (s.mode === 'notify') {
+      title = s.title ?? '';
+      body = s.text;
+      if (s.actions?.length) (replies = s.actions.slice(0, MAX_REPLIES)), (replyOn = true);
+    }
     else if (s.mode === 'speak') (speakText = s.text), (rate = s.rate ?? 0), (voice = s.voice ?? voice);
     else if (s.mode === 'link') url = s.text;
     else if (s.mode === 'clip') clip = s.text;
@@ -687,9 +755,176 @@
     }
   }
 
+  // ---------------------------------------------------------------- empty send: say why instead of a dead grey button
+  const emptyHint = $derived(
+    mode === 'link'
+      ? link && !link.ok
+        ? link.title
+        : 'Type a website or tap a shortcut'
+      : mode === 'drop'
+        ? files.length
+          ? 'Only a single image can go to the clipboard'
+          : 'Choose photos or files first'
+        : mode === 'clip'
+          ? 'Type or paste something to copy'
+          : mode === 'speak'
+            ? 'Type something to say or tap a phrase'
+            : 'Type a message or tap a phrase',
+  );
+  let nudgeMsg = $state('');
+  let nudgeOn = $state(false);
+  let nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+  function nudge() {
+    haptic('warning');
+    nudgeMsg = emptyHint;
+    nudgeOn = true;
+    clearTimeout(nudgeTimer);
+    nudgeTimer = setTimeout(() => (nudgeOn = false), 2800);
+    if (settings.reducedMotion) return;
+    goEl?.querySelector<HTMLElement>('.gorow > :first-child')?.animate(
+      [
+        { transform: 'translateX(0)' },
+        { transform: 'translateX(-9px)' },
+        { transform: 'translateX(8px)' },
+        { transform: 'translateX(-5px)' },
+        { transform: 'translateX(3px)' },
+        { transform: 'translateX(0)' },
+      ],
+      { duration: 440, easing: 'cubic-bezier(0.36, 0.07, 0.19, 0.97)' },
+    );
+  }
+  $effect(() => {
+    if (canSend) untrack(() => (nudgeOn = false));
+  });
+
+  // ---------------------------------------------------------------- one-handed: sticky send bar above the tab bar / keyboard
+  // The Send row is `position: sticky` at the bottom of the scroller: it sits in place when it fits,
+  // otherwise it floats on a material plate just above the tab bar — or, while typing, just above the
+  // keyboard (visualViewport tells us how much of the layout viewport the keyboard covers).
+  let goEl = $state<HTMLElement>();
+  let goEnd = $state<HTMLElement>();
+  let stuck = $state(false);
+  let goAbove = $state(false);
+  let kb = $state(0);
+  const goBottom = $derived(kb > 80 ? `${kb + 10}px` : null);
+
+  let measureRaf = 0;
+  function measureGo() {
+    if (measureRaf) return;
+    measureRaf = requestAnimationFrame(() => {
+      measureRaf = 0;
+      if (!goEl || !goEnd || !goEl.isConnected) return void ((stuck = false), (goAbove = false));
+      const g = goEl.getBoundingClientRect();
+      // the sentinel stays where the bar would be in flow; a gap between them means the bar is floating
+      stuck = goEnd.getBoundingClientRect().top - g.bottom > 2;
+      goAbove = g.bottom < (scroller()?.getBoundingClientRect().top ?? 0) + 100;
+    });
+  }
+  $effect(() => {
+    void mode;
+    void kb;
+    void goEl;
+    tick().then(measureGo);
+  });
+
+  // ---------------------------------------------------------------- composing: the preview shrinks to a toast-only crop
+  // While a composer field has focus the Desk collapses to its bottom 160px (toast + taskbar) so the
+  // field, the replies and Send sit closer together above the keyboard. Layout snaps; what you see is a
+  // FLIP: the desk slides up under a clip while everything after it glides up by the same amount.
+  let composing = $state(false);
+  let deskWrap = $state<HTMLElement>();
+  const deskMini = $derived(composing && mode === 'notify');
+  const FLIP_MS = 420;
+  const FLIP_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+  function setComposing(v: boolean) {
+    if (v === composing) return;
+    const wrap = mode === 'notify' ? deskWrap : undefined;
+    const h0 = wrap?.offsetHeight ?? 0;
+    composing = v;
+    if (!wrap?.isConnected || settings.reducedMotion) return void tick().then(measureGo);
+    flushSync();
+    const h1 = wrap.offsetHeight;
+    const d = h0 - h1;
+    if (!d) return;
+    const desk = wrap.querySelector<HTMLElement>('.desk');
+    const r = desk ? getComputedStyle(desk).borderTopLeftRadius : '0px';
+    const opts: KeyframeAnimationOptions = { duration: FLIP_MS, easing: FLIP_EASE };
+    // collapsing (d > 0): desk 0 → −d, clip opens d below the new box → 0; expanding: desk d → 0, clip d above the bottom → 0
+    desk?.animate([{ transform: `translateY(${d > 0 ? 0 : d}px)` }, { transform: `translateY(${d > 0 ? -d : 0}px)` }], opts);
+    wrap.animate([{ clipPath: `inset(0 0 ${-d}px 0 round ${r})` }, { clipPath: `inset(0 0 0 0 round ${r})` }], opts);
+    for (let el = wrap.nextElementSibling; el; el = el.nextElementSibling) {
+      el.animate([{ transform: `translateY(${d}px)` }, { transform: 'translateY(0)' }], opts);
+    }
+    setTimeout(measureGo, FLIP_MS + 20);
+  }
+
+  // blur → expand, but never while a finger is down (tapping Send / a chip must not move under it)
+  let pointerDown = false;
+  let expandTimer: ReturnType<typeof setTimeout> | undefined;
+  const inComposer = () => !!(document.activeElement as HTMLElement | null)?.closest?.('[data-composer]');
+  function maybeExpand() {
+    if (pointerDown || inComposer()) return;
+    setComposing(false);
+  }
+  function compIn() {
+    clearTimeout(expandTimer);
+    setComposing(true);
+  }
+  function compOut() {
+    clearTimeout(expandTimer);
+    expandTimer = setTimeout(maybeExpand, 140);
+  }
+  function onPointerUp() {
+    pointerDown = false;
+    if (!composing) return;
+    clearTimeout(expandTimer);
+    expandTimer = setTimeout(maybeExpand, 160);
+  }
+  $effect(() => {
+    // switching modes ends composing without animation (the old desk is gone)
+    void mode;
+    untrack(() => {
+      if (composing && !inComposer()) composing = false;
+    });
+  });
+
+  const goIcon = $derived<IconName>(
+    sent ? 'check' : mode === 'link' ? 'external' : mode === 'clip' || (mode === 'drop' && dest === 'clipboard') ? 'copy' : mode === 'drop' ? 'upload' : 'send',
+  );
+  /** nav-bar Send: when the bar is scrolled away above, or while typing */
+  const navSend = $derived(ok && mode !== 'attention' && (goAbove || composing));
+
   // ---------------------------------------------------------------- lifecycle
   onMount(() => {
     void loadAll();
+    const vv = window.visualViewport;
+    const onVV = () => {
+      if (!vv) return;
+      kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    };
+    vv?.addEventListener('resize', onVV);
+    vv?.addEventListener('scroll', onVV);
+    onVV();
+    const sc = scroller();
+    sc?.addEventListener('scroll', measureGo, { passive: true });
+    const ro = new ResizeObserver(measureGo);
+    if (root) ro.observe(root);
+    if (sc) ro.observe(sc);
+    const onVis = () => (alertPerm = readPerm());
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      vv?.removeEventListener('resize', onVV);
+      vv?.removeEventListener('scroll', onVV);
+      sc?.removeEventListener('scroll', measureGo);
+      ro.disconnect();
+      document.removeEventListener('visibilitychange', onVis);
+      cancelAnimationFrame(measureRaf);
+      clearTimeout(expandTimer);
+      clearTimeout(nudgeTimer);
+    };
+  });
+  onMount(() => {
     // deep links: ?mode=speak&text=…  ?sheet=voice|schedule
     if (typeof params.text === 'string' && params.text) untrack(() => setText(params.text as string));
     if (params.sheet === 'voice' && mode === 'speak') voiceOpen = true;
@@ -765,26 +1000,60 @@
   </div>
 {/snippet}
 
-{#snippet goRow()}
-  <div class="go" class:split={canSchedule}>
-    <Button
-      full
-      size="lg"
-      icon={sent ? 'check' : mode === 'link' ? 'external' : mode === 'clip' || (mode === 'drop' && dest === 'clipboard') ? 'copy' : mode === 'drop' ? 'upload' : 'send'}
-      loading={busy}
-      disabled={!canSend && !sent}
-      onclick={send}
-    >
-      {goVerb}
-    </Button>
-    {#if canSchedule}
-      <Button size="lg" variant="gray" icon="clock" label="Later" disabled={!canSend} onclick={() => (schedOpen = true)} />
-    {/if}
-  </div>
+{#snippet sendBtn()}
+  <Button full size="lg" icon={goIcon} loading={busy} haptic={canSend ? 'tick' : false} onclick={send}>
+    {goVerb}
+  </Button>
 {/snippet}
 
-<Page title="Send to PC" subtitle={`To ${pcName}`}>
-  <div class="snd" bind:this={root}>
+{#snippet holdBtn()}
+  <HoldButton
+    full
+    tone="warn"
+    icon="volume"
+    label={ringing ? 'Hold to Call Out Again' : 'Hold to Get Attention'}
+    holdingLabel="Keep holding…"
+    busy={busy}
+    onconfirm={getAttention}
+  />
+{/snippet}
+
+<!-- the Send row: in flow when it fits, else floating above the tab bar / keyboard on a material plate -->
+{#snippet goBar(primary: Snippet)}
+  <div class="go" class:stuck bind:this={goEl}>
+    <span class="plate chrome-material" aria-hidden="true"></span>
+    <p class="nudge t-footnote" class:show={nudgeOn} role="status" aria-live="polite">
+      {#if nudgeOn}<Icon name="info" size={15} stroke={2.2} /><span>{nudgeMsg}</span>{/if}
+    </p>
+    <div class="gorow" class:split={canSchedule}>
+      {@render primary()}
+      {#if canSchedule}
+        <Button
+          size="lg"
+          variant="gray"
+          icon="clock"
+          label="Later"
+          haptic={canSend || mode === 'attention' ? 'tick' : false}
+          onclick={() => (canSend || mode === 'attention' ? (schedOpen = true) : nudge())}
+        />
+      {/if}
+    </div>
+  </div>
+  <div class="go-end" bind:this={goEnd} aria-hidden="true"></div>
+{/snippet}
+
+{#snippet navActions()}
+  {#if ok && mode !== 'attention'}
+    <span class="navsend" class:show={navSend} inert={!navSend}>
+      <Button round variant="plain" icon={goIcon} label={goVerb} loading={busy} haptic={canSend ? 'tick' : false} onclick={send} />
+    </span>
+  {/if}
+{/snippet}
+
+<svelte:window onpointerdown={() => (pointerDown = true)} onpointerup={onPointerUp} onpointercancel={onPointerUp} />
+
+<Page title="Send to PC" subtitle={`To ${pcName}`} actions={navActions}>
+  <div class="snd" bind:this={root} style:--go-bottom={goBottom}>
     <ModePicker modes={MODES} value={mode} available={avail} onchange={pickMode} />
 
     {#if !ok}
@@ -794,7 +1063,7 @@
     {:else if mode === 'attention'}
       <!-- ================================================================ get attention -->
       <Desk kind="attention" message={attn} {flashes} {pcName} />
-      <div class="comp surface">
+      <div class="comp surface" data-composer onfocusin={compIn} onfocusout={compOut}>
         <input
           class="fin url"
           data-main
@@ -821,20 +1090,7 @@
       {:else}
         <div class="chips-gap"></div>
       {/if}
-      <div class="go" class:split={canSchedule}>
-        <HoldButton
-          full
-          tone="warn"
-          icon="volume"
-          label={ringing ? 'Hold to Call Out Again' : 'Hold to Get Attention'}
-          holdingLabel="Keep holding…"
-          busy={busy}
-          onconfirm={getAttention}
-        />
-        {#if canSchedule}
-          <Button size="lg" variant="gray" icon="clock" label="Later" onclick={() => (schedOpen = true)} />
-        {/if}
-      </div>
+      {@render goBar(holdBtn)}
       {#if restoreTo}
         <div class="restore">
           <Button full variant="tinted" size="lg" icon="volume" loading={restoring} onclick={restoreVolume}>
@@ -904,7 +1160,7 @@
         </div>
       {/if}
       <div class="chips-gap"></div>
-      {@render goRow()}
+      {@render goBar(sendBtn)}
       <p class="hint t-footnote">
         Need something already on the PC?
         <Pressable class="lnk" haptic="tick" onclick={() => nav.push('files')}>Open Files</Pressable>
@@ -912,10 +1168,12 @@
     {:else}
       <!-- ================================================================ composer -->
       {#if mode === 'notify'}
-        <Desk kind="toast" toast={liveToast} {delivered} {replied} {arrival} {pcName} />
+        <div class="deskwrap" class:mini={deskMini} bind:this={deskWrap}>
+          <Desk kind="toast" toast={liveToast} {delivered} {replied} {arrival} {pcName} />
+        </div>
       {/if}
 
-      <div class="comp surface" class:busy={!!rewriting}>
+      <div class="comp surface" class:busy={!!rewriting} data-composer onfocusin={compIn} onfocusout={compOut}>
         {#if mode === 'notify'}
           <input
             class="fin ttl"
@@ -1020,20 +1278,37 @@
       </div>
 
       {#if mode === 'notify' && repliesOn}
-        <div class="opts surface replies">
-          <div class="rhead">
-            <span class="olb">Quick Replies</span>
-            <span class="rcount t-footnote">{replies.length ? `${replies.length} of ${MAX_REPLIES}` : 'Off'}</span>
+        <div class="opts surface replies" class:on={replyOn}>
+          <div class="orow rhead">
+            <span class="rlab">
+              <span class="olb">Quick Replies</span>
+              <span class="rcount t-footnote">
+                {#if !replyOn}Buttons they can tap on the PC{:else if replies.length}{replies.length} of {MAX_REPLIES} on the notification{:else}None selected{/if}
+              </span>
+            </span>
+            <Switch checked={replyOn} label="Quick replies" onchange={setReplyOn} />
           </div>
-          <div class="rchips" role="group" aria-label="Reply buttons on the notification">
-            {#each REPLY_PRESETS as r (r)}
-              {@const onr = replies.includes(r)}
-              <Pressable class="rchip {onr ? 'on' : ''}" haptic="select" selected={onr} onclick={() => toggleReply(r)} label={`${onr ? 'Remove' : 'Add'} reply “${r}”`}>
-                {#if onr}<Icon name="check" size={13} stroke={2.8} />{/if}<span>{r}</span>
-              </Pressable>
-            {/each}
-          </div>
-          <p class="rnote t-footnote">Buttons on the notification — whoever’s at the PC taps one and you’ll see it here.</p>
+          {#if replyOn}
+            <div class="rbody">
+              <div class="rchips" role="group" aria-label="Reply buttons on the notification">
+                {#each REPLY_PRESETS as r (r)}
+                  {@const onr = replies.includes(r)}
+                  <Pressable class="rchip {onr ? 'on' : ''}" haptic="select" selected={onr} onclick={() => toggleReply(r)} label={`${onr ? 'Remove' : 'Add'} reply “${r}”`}>
+                    {#if onr}<Icon name="check" size={13} stroke={2.8} />{/if}<span>{r}</span>
+                  </Pressable>
+                {/each}
+              </div>
+              <p class="rnote t-footnote">
+                {#if alertPerm === 'granted'}
+                  Whoever’s at the PC taps one — you’ll see it here, with a notification if AlwaysOn is in the background.
+                {:else if alertPerm === 'denied'}
+                  Whoever’s at the PC taps one and you’ll see it here. Notifications are off for AlwaysOn, so keep it open to catch replies.
+                {:else}
+                  Whoever’s at the PC taps one and you’ll see it here.
+                {/if}
+              </p>
+            </div>
+          {/if}
         </div>
       {/if}
 
@@ -1102,7 +1377,7 @@
         <div class="chips-gap"></div>
       {/if}
 
-      {@render goRow()}
+      {@render goBar(sendBtn)}
 
       {#if mode === 'clip'}
         {#if pcClipLatest}
@@ -1200,6 +1475,23 @@
     margin-bottom: var(--sp-3);
   }
 
+  /* ---------------------------------------------------------------- compact preview while composing */
+  .deskwrap {
+    margin-bottom: var(--sp-3);
+    border-radius: var(--r-card);
+  }
+  .deskwrap :global(.desk) {
+    margin-bottom: 0;
+  }
+  .deskwrap.mini {
+    height: 160px;
+    clip-path: inset(0 round var(--r-card));
+  }
+  /* lift the desk so its bottom (toast + taskbar) fills the 160px crop; % = the desk's own height */
+  .deskwrap.mini :global(.desk) {
+    transform: translateY(calc(160px - 100%));
+  }
+
   /* ---------------------------------------------------------------- composer */
   .comp {
     border-radius: var(--r-card);
@@ -1210,7 +1502,6 @@
     display: block;
     width: 100%;
     border: 0;
-    outline: 0;
     background: transparent;
     color: var(--label);
     font: inherit;
@@ -1218,6 +1509,16 @@
     line-height: 1.35;
     padding: 13px var(--card-pad);
     resize: none;
+  }
+  /* keyboard / switch-control focus: an inset ring on the field itself (the card clips anything
+     outside). Text fields match :focus-visible on tap too, which doubles as an "active field" cue. */
+  .fin:focus {
+    outline: 2px solid transparent;
+  }
+  .fin:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -4px;
+    border-radius: calc(var(--r-card) - 2px);
   }
   .fin::placeholder {
     color: var(--label-3);
@@ -1398,23 +1699,38 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .replies {
-    padding-bottom: var(--sp-3);
+  .replies .rhead {
+    min-height: 60px;
   }
-  .rhead {
+  .rlab {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    min-height: 46px;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    padding: 8px 0;
   }
   .rcount {
-    color: var(--label-3);
+    color: var(--label-2);
     font-variant-numeric: tabular-nums;
+  }
+  .rbody {
+    padding-bottom: var(--sp-3);
+    animation: rreveal var(--dur-spring-snappy) var(--spring-snappy) both;
+  }
+  @keyframes rreveal {
+    from {
+      opacity: 0;
+      transform: translateY(-6px);
+    }
+  }
+  :global([data-motion='reduce']) .rbody {
+    animation: none;
   }
   .rchips {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+    padding-top: 2px;
   }
   .rchips :global(.rchip) {
     display: inline-flex !important;
@@ -1585,17 +1901,122 @@
     background: var(--accent-soft);
   }
 
+  /* ---------------------------------------------------------------- send bar */
   .go {
-    margin-top: 0;
+    position: sticky;
+    bottom: var(--go-bottom, calc(var(--tabbar-inset) + 10px));
+    z-index: 5;
+    isolation: isolate;
   }
-  .go.split {
+  .go-end {
+    height: 0;
+  }
+  /* floating: a pill of chrome material behind the buttons so content scrolling under stays legible */
+  .plate {
+    position: absolute;
+    inset: -8px;
+    z-index: -1;
+    border-radius: calc(var(--r-pill));
+    box-shadow:
+      0 8px 28px oklch(0 0 0 / 0.18),
+      0 0 0 0.5px var(--hairline);
+    opacity: 0;
+    transform: scale(0.96);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-snappy) var(--spring-snappy);
+    pointer-events: none;
+  }
+  .go.stuck .plate {
+    opacity: 1;
+    transform: none;
+  }
+  /* full-bleed fade behind the plate, so edge-to-edge rows (phrase chips) don't peek out at its sides */
+  .go::before {
+    content: '';
+    position: absolute;
+    left: -50vw;
+    right: -50vw;
+    top: -28px;
+    bottom: -12px;
+    z-index: -2;
+    background: linear-gradient(to bottom, transparent, var(--bg-grouped) 28px);
+    opacity: 0;
+    transition: opacity var(--dur-ui) var(--ease-out);
+    pointer-events: none;
+  }
+  .go.stuck::before {
+    opacity: 1;
+  }
+  .gorow.split {
     display: flex;
     gap: var(--sp-2);
     align-items: stretch;
   }
-  .go.split > :global(:first-child) {
+  .gorow.split > :global(:first-child) {
     flex: 1;
     min-width: 0;
+  }
+  /* "why can't I send": a bubble above the button, then gone */
+  .nudge {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 14px);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 16px);
+    margin: 0;
+    padding: 8px 14px;
+    border-radius: var(--r-pill);
+    background: var(--label);
+    color: var(--bg-grouped);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    box-shadow: 0 6px 20px oklch(0 0 0 / 0.22);
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.94);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  .nudge span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .nudge.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  :global([data-motion='reduce']) .nudge {
+    transform: translate(-50%, 0);
+    transition: opacity var(--dur-ui) linear;
+  }
+  :global([data-motion='reduce']) .plate {
+    transform: none;
+    transition: opacity var(--dur-ui) linear;
+  }
+  .navsend {
+    display: inline-flex;
+    opacity: 0;
+    visibility: hidden;
+    transform: scale(0.8);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-bouncy) var(--spring-bouncy),
+      visibility 0s linear var(--dur-ui);
+  }
+  .navsend.show {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  :global([data-motion='reduce']) .navsend {
+    transform: none;
   }
   .restore {
     margin-top: var(--sp-3);

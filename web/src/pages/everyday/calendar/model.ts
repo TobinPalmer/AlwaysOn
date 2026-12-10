@@ -113,7 +113,6 @@ export const updateEvent = (id: string, p: Partial<EventInput>, scope: Scope = '
 export const deleteEvent = (id: string, scope: Scope = 'this') => api.del<{ ok: boolean; restorable: boolean }>(`/calendar/events/${enc(id)}`, { query: { scope } });
 export const restoreEvent = (id: string) => api.post<CalEvent>(`/calendar/events/${enc(id)}/restore`);
 export const rsvp = (id: string, status: Rsvp) => api.post<CalEvent>(`/calendar/events/${enc(id)}/rsvp`, { status });
-export const addSource = (b: { name: string; url: string; color: string }) => api.post<{ ok: boolean }>('/calendar/sources', b);
 
 export const inputOf = (e: CalendarEvent): EventInput => {
   const x = ext(e);

@@ -1,7 +1,9 @@
 <!--
   Send to PC mode picker: an ARIA tablist (roving tabindex, arrow keys, Home/End). The selected tile
-  springs up (transform) while its filled colour layer and white glyph crossfade in (opacity). The
-  label only changes colour, never weight, so nothing reflows.
+  springs up (transform) while the accent fill layer and its on-accent glyph crossfade in (opacity).
+  Per-mode colour lives only on the glyphs of unselected tiles, so the selected tile never reads as
+  a status (a solid red Notify tile looked like an error). The label only changes colour, never
+  weight, so nothing reflows.
 -->
 <script lang="ts">
   import type { Mode, ModeMeta } from '../send';
@@ -111,7 +113,7 @@
     position: absolute;
     inset: 0;
     border-radius: inherit;
-    background: var(--tone);
+    background: var(--accent);
     opacity: 0;
     transform: scale(0.6);
     transition:
@@ -133,11 +135,8 @@
     color: var(--tone);
   }
   .ic-on {
-    color: var(--tile-on-bg);
+    color: var(--on-accent);
     opacity: 0;
-  }
-  .slot[data-mode='clip'] .ic-on {
-    color: var(--tile-on-fg);
   }
   .slot.on .ic-off {
     opacity: 0;

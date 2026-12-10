@@ -121,6 +121,9 @@
   {/if}
   {#if showIcon}
     <span class="ic"><FileIcon {kind} ext={entry.ext} size={fill ? Math.round(size * 0.56) : size} /></span>
+  {:else if !loaded && !fill}
+    <!-- list size: the file-type icon stands in until the thumbnail decodes, then the image fades over it -->
+    <span class="pend"><FileIcon {kind} ext={entry.ext} {size} /></span>
   {:else if !loaded}
     <span class="ph"></span>
   {/if}
@@ -175,6 +178,11 @@
   .ic {
     display: grid;
     place-items: center;
+  }
+  .pend {
+    display: grid;
+    place-items: center;
+    opacity: 0.7;
   }
   .vb {
     position: absolute;

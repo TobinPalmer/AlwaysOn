@@ -12,7 +12,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
-  import { hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, type MgrX, type PkgX } from './model';
+  import { hostOf, isMajor, isSecurity, majorLabel, needsRestart, notesUrl, pinReason, type MgrX, type PkgX } from './model';
 
   interface Props {
     open: boolean;
@@ -46,8 +46,22 @@
   // frozen per ask: AiAnswer re-asks whenever its context changes, and `m` is live
   const ctx = $derived.by(() => {
     void aiNonce;
-    return untrack(() => (m && u ? { topic: 'packages', title: u.name, data: { manager: m.name, update: { name: u.name, id: u.id, current: u.current, latest: u.latest, source: u.source, detail: u.detail, notes: notes } } } : { topic: 'packages' }));
+    return untrack(() => (m && u ? { topic: 'packages.item', title: u.name, data: { manager: m.name, update: { name: u.name, id: u.id, current: u.current, latest: u.latest, source: u.source, detail: u.detail, notes: notes, pinned: u.explicit || undefined } } } : { topic: 'packages.item' }));
   });
+  // pinned apps: "Update anyway" arms an in-place confirm first (resets after a few seconds / on close)
+  let pinArm = $state(false);
+  let armTimer: ReturnType<typeof setTimeout> | undefined;
+  function arm() {
+    pinArm = true;
+    clearTimeout(armTimer);
+    armTimer = setTimeout(() => (pinArm = false), 5000);
+  }
+  $effect(() => {
+    void u?.id;
+    if (!open) pinArm = false;
+    return () => clearTimeout(armTimer);
+  });
+  const pinned = $derived(!!u?.explicit && !u.firmware);
   let ignoring = $state<string | false>(false);
   async function ignore(v: string | null) {
     ignoring = v ?? 'always';
@@ -70,10 +84,16 @@
       </div>
     </div>
 
-    {#if pending && (u.firmware || sec || major || restart || u.stops_miner)}
+    {#if pending && (u.firmware || sec || major || restart || u.stops_miner || pinned)}
       <div class="flags">
+        {#if pinned}
+          <div class="flag pin">
+            <span class="pic" aria-hidden="true"><Icon name="lock" size={15} stroke={2.2} /></span>
+            <span class="ptx"><b>Pinned, so Update All skips it</b><span>{pinReason(u)}</span></span>
+          </div>
+        {/if}
         {#if u.firmware}
-          <p class="flag bad"><Icon name="warning" size={16} stroke={2} />Firmware. Keep the PC plugged in and don’t interrupt it. It restarts on its own.</p>
+          <p class="flag bad"><Icon name="warning" size={16} stroke={2} />Firmware never installs with Update All. Keep the PC plugged in and don’t interrupt it; it restarts on its own.</p>
         {/if}
         {#if sec}
           <p class="flag bad"><Icon name="shield" size={16} stroke={2} />Includes security fixes. Install it soon.</p>
@@ -100,11 +120,8 @@
       {#if u.detail}<ListRow title="Details" subtitle={u.detail} />{/if}
     </ListGroup>
 
-    {#if pending && (u.explicit || u.truncated)}
-      <p class="note">
-        {#if u.firmware}BIOS updates never install with Update All.{:else if u.explicit}This app is pinned, so Update All skips it. Update it here when it suits you.{/if}
-        {#if u.truncated}winget shortened this package’s ID, so it can only install as part of updating everything in {m.name}.{/if}
-      </p>
+    {#if pending && u.truncated}
+      <p class="note">winget shortened this package’s ID, so it can only install as part of updating everything in {m.name}.</p>
     {/if}
 
     {#if aiNonce}
@@ -120,6 +137,15 @@
         <Button full size="lg" variant="gray" icon="terminal" onclick={() => onlog(m!.busy_job!)}>Updating {m.name}… View progress</Button>
       {:else if u.firmware}
         <HoldButton full icon="download" tone="warn" label="Hold to install {u.latest}" holdingLabel="Keep holding…" onconfirm={onupdate} />
+      {:else if pinned && single}
+        {#if pinArm}
+          <div class="arm">
+            <Button full size="lg" icon="download" haptic="medium" loading={busy} onclick={() => ((pinArm = false), onupdate())}>Confirm Update to {u.latest}</Button>
+            <p class="armhint">It stays pinned afterwards, so Update All keeps skipping it.</p>
+          </div>
+        {:else}
+          <Button full size="lg" variant="gray" icon="lock" haptic="warning" onclick={arm}>Update Anyway</Button>
+        {/if}
       {:else if single}
         <Button full size="lg" icon="download" loading={busy} onclick={onupdate}>{wu ? 'Install' : 'Update to'} {wu ? 'now' : u.latest}</Button>
       {:else}
@@ -211,6 +237,43 @@
   .flag.warn {
     background: color-mix(in srgb, var(--warn) 14%, transparent);
     color: color-mix(in srgb, var(--warn) 75%, var(--label));
+  }
+  .flag.pin {
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .pic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--fill-2);
+    color: var(--label);
+  }
+  .ptx {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    font-weight: var(--w-regular);
+  }
+  .ptx b {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .arm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    animation: ao-rise-in 260ms var(--ease-out) both;
+  }
+  .armhint {
+    text-align: center;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
   }
   .note {
     margin: -8px 4px 16px;

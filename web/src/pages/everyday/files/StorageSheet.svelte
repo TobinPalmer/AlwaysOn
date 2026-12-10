@@ -15,6 +15,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { FileRoot } from '$lib/types/system';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
@@ -36,8 +37,10 @@
     aiOn: boolean;
     onopen: (path: string) => void;
     oncleanup: () => void;
+    /** start "Explain My Storage" as soon as the scan lands (root AI chip "What's taking space?") */
+    explain?: boolean;
   }
-  let { open = $bindable(false), drive, aiOn, onopen, oncleanup }: Props = $props();
+  let { open = $bindable(false), drive, aiOn, onopen, oncleanup, explain = false }: Props = $props();
 
   let data = $state<Usage | null>(null);
   let err = $state<string | null>(null);
@@ -52,7 +55,9 @@
     nonce = 0;
     try {
       const u = await api.get<Usage>('/files/usage', { query: { path: drive.path }, timeoutMs: 60_000 });
-      if (my === seq) data = u;
+      if (my !== seq) return;
+      data = u;
+      if (aiOn && untrack(() => explain)) nonce = Date.now();
     } catch (x) {
       if (my === seq) err = x instanceof Error ? x.message : 'Couldn’t analyse this drive';
     }

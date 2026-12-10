@@ -310,6 +310,9 @@
     padding: 10px 0;
     outline: none;
   }
+  .ask:has(input:focus-visible) {
+    box-shadow: 0 0 0 2px var(--focus);
+  }
   .ask input::placeholder {
     color: var(--label-3);
   }

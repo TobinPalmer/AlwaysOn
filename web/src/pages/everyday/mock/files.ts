@@ -7,7 +7,10 @@
 //   POST /files/copy    {paths, dest}      → {ok, copied:[Entry]}
 //   POST /files/share   {path, ttl_s}      → {url, expires_ms, path}
 //   GET  /files/preview?path=&size=        → image (HEIC → JPEG, PDF first page, video poster); `x-page-count` for PDFs
-//   GET  /files/semantic?q=&limit=         → {query, answer, results:[{entry, snippet, score}], indexed, elapsed_ms}
+//   GET  /files/semantic?q=&limit=         → {query, answer, results:[{entry, snippet, score, reason, matches}], indexed, elapsed_ms}
+//                                             reason: short "why it matched" line; matches: phrases to highlight in snippet
+//   GET  /files/duplicates?path=&min_size= → {path, groups:[{size, keep, entries:[Entry]}], wasted, scanned, elapsed_ms}
+//                                             path omitted = every fixed drive; keep = the copy we suggest keeping
 //   GET  /files/usage?path=                → {path, total, free, used, categories:[{id,label,size}], folders:[{name,path,size,items}], scanned_ms}
 import { sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { now, MIN, DAY, hash } from './util';
@@ -165,6 +168,8 @@ function seedFiles() {
     ['ubuntu-24.04.3-desktop-amd64.iso', 6.1 * GB, D * 3], ['Invoice_2026-11.pdf', 88 * KB, D * 8], ['budget-2026.csv', 312, D * 9, BUDGET],
     ['agent.log', 18 * KB, D * 2, LOG], ['wallpapers.zip', 412 * MB, D * 12], ['Hard Fork - Ep 112.mp3', 54 * MB, D * 5],
     ['Lease renewal.docx', 46 * KB, D * 20], ['PowerToysSetup-0.96.0-x64.exe', 312 * MB, D * 22], [LEASE_NAME, 1.4 * MB, sinceMarch()],
+    // duplicate copies of files that also live elsewhere (what /files/duplicates finds)
+    ['japan-highlights (1).mp4', 1.4 * GB, D * 54], ['Lo-fi set (live).wav', 412 * MB, D * 31], ['IMG_4702.HEIC', 2.9 * MB, D * 18],
     ...OLD_INSTALLERS,
   ]);
   dir(join(HOME, 'Documents'), [
@@ -179,7 +184,10 @@ function seedFiles() {
     ['sunset-ocean-beach.jpg', 4.8 * MB, D * 2], ['golden-gate-fog.jpg', 5.2 * MB, D * 5], ['twin-peaks-night.jpg', 3.9 * MB, D * 9], ['yosemite-valley.jpg', 6.4 * MB, D * 33],
     ['dolores-park.jpg', 4.1 * MB, D * 40], ['big-sur.jpg', 5.6 * MB, D * 52], ['IMG_4702.HEIC', 2.9 * MB, D * 18], ['tahoe-raw.dng', 24 * MB, D * 70],
   ]);
-  dir(join(HOME, 'Pictures\\Japan 2025'), Array.from({ length: 14 }, (_, i): Spec => [`DSC_${String(1180 + i * 7).padStart(4, '0')}.jpg`, (5 + (i % 4)) * MB, D * 60 + i * 30]));
+  dir(join(HOME, 'Pictures\\Japan 2025'), [
+    ...Array.from({ length: 14 }, (_, i): Spec => [`DSC_${String(1180 + i * 7).padStart(4, '0')}.jpg`, (5 + (i % 4)) * MB, D * 60 + i * 30]),
+    ['Kyoto night walk.mov', 2.1 * GB, D * 57],
+  ]);
   dir(join(HOME, 'Pictures\\Camera Roll'), Array.from({ length: 9 }, (_, i): Spec => [`IMG_${4790 + i * 3}.jpg`, (2.6 + (i % 3) * 0.4) * MB, 30 + i * 400]));
   dir(join(HOME, 'Pictures\\Screenshots'), [['Screenshot 2026-12-09 094112.png', 1.8 * MB, 95], ['Screenshot 2026-12-07 160233.png', 1.1 * MB, 2900]]);
   dir(join(HOME, 'Videos'), [
@@ -414,8 +422,10 @@ function semantic(q: string, limit = 6) {
   const month = MONTHS.findIndex((m) => ql.includes(m) || new RegExp(`\\b${m.slice(0, 3)}\\b`).test(ql));
   const kinds = KIND_WORDS.filter(([re]) => re.test(ql)).map(([, f]) => f);
   const terms = ql.split(/[^a-z0-9]+/).filter((t) => t.length > 1 && !STOP.has(t) && !MONTHS.includes(t) && !KIND_WORDS.some(([re]) => re.test(t)));
-  const out: { entry: FileEntry; snippet: string; score: number }[] = [];
+  const out: { entry: FileEntry; snippet: string; score: number; reason: string; matches: string[] }[] = [];
   const seen = new Set<string>();
+  const quote = (ts: string[]) => ts.map((t) => `“${t}”`).reduce((a, t, i, all) => (i === 0 ? t : i === all.length - 1 ? `${a} and ${t}` : `${a}, ${t}`), '');
+  const kindName = (e: FileEntry) => (e.ext === 'pdf' ? 'PDF' : /^(jpg|jpeg|png|heic|dng|webp)$/.test(e.ext ?? '') ? 'Photo' : /^(mp4|mov|mkv)$/.test(e.ext ?? '') ? 'Video' : /^(xlsx|csv)$/.test(e.ext ?? '') ? 'Spreadsheet' : /^(mp3|m4a|flac|wav)$/.test(e.ext ?? '') ? 'Audio' : 'Installer');
   for (const e of walk(HOME)) {
     if (e.kind === 'dir' || e.hidden || seen.has(e.name)) continue;
     const ab = about(e);
@@ -425,12 +435,28 @@ function semantic(q: string, limit = 6) {
     if (!s && !kinds.length) continue;
     if (kinds.length && !kinds.some((f) => f(e))) continue;
     if (kinds.length) s += 1;
-    if (month >= 0 && e.modified_ms && new Date(e.modified_ms).getMonth() === month) s += 2.5;
-    if (/japan/.test(ql) && /DSC_|japan|kyoto/i.test(e.name)) s += 2;
+    const monthHit = month >= 0 && !!e.modified_ms && new Date(e.modified_ms).getMonth() === month;
+    if (monthHit) s += 2.5;
+    const trip = /japan/.test(ql) && /DSC_|japan|kyoto/i.test(e.name);
+    if (trip) s += 2;
     if (!s) continue;
     if (ab) s += 0.4;
     seen.add(e.name);
-    out.push({ entry: e, snippet: ab ?? `${e.name} in ${baseOf(parentOf(e.path) ?? '')}`, score: s });
+    // why it matched: words found inside the file, words in its name, the month, the kind
+    const nl = e.name.toLowerCase();
+    const inside = terms.filter((t) => (ab ?? '').toLowerCase().includes(t));
+    const inName = terms.filter((t) => nl.includes(t) && !inside.includes(t));
+    const mon = monthHit ? new Date(e.modified_ms!).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }) : null;
+    const reason = [
+      inside.length ? `Mentions ${quote(inside)}` : '',
+      inName.length ? `${quote(inName)} in the name` : '',
+      trip ? 'From your Japan 2025 trip' : '',
+      mon ? `Modified ${mon}` : '',
+      kinds.length && !inside.length && !inName.length ? kindName(e) : '',
+    ].filter(Boolean).join(' · ');
+    const snippet = ab ?? `${e.name} in ${baseOf(parentOf(e.path) ?? '')}`;
+    const matches = [...inside, ...inName, ...(mon && snippet.includes(mon.slice(0, 3)) ? [mon.slice(0, 3)] : [])];
+    out.push({ entry: e, snippet, score: s, reason: reason || 'Similar topic', matches });
   }
   out.sort((a, b) => b.score - a.score || (b.entry.modified_ms ?? 0) - (a.entry.modified_ms ?? 0));
   const top = out.slice(0, limit);
@@ -443,6 +469,40 @@ function semantic(q: string, limit = 6) {
       ? `The lease you signed in March is **${best.entry.name}** in Downloads — 14 pages, rent **$2,450/mo**, term through March 31, ${leaseYear() + 1}.`
       : `Best match: **${best.entry.name}** in ${baseOf(parentOf(best.entry.path) ?? '')}${results.length > 1 ? `, plus ${results.length - 1} more that look related` : ''}.`;
   return { query: q, answer, results, indexed: 48210, elapsed_ms: 640 + (hash(q) % 500) };
+}
+
+// ============================================================================================ duplicates
+
+/** Same size + same name once " (1)" / " - Copy" / "(live)"-style copy suffixes are stripped. */
+const stem = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/\s*(\(\d+\)|- copy|copy)(?=\.[^.]+$|$)/, '')
+    .trim();
+const isCopyName = (name: string) => /\s*(\(\d+\)|- copy)(?=\.[^.]+$|$)/i.test(name);
+
+function duplicates(path: string | null, minSize: number) {
+  const rootsToScan = path ? [norm(path)] : [HOME];
+  const by = new Map<string, FileEntry[]>();
+  let scanned = 0;
+  for (const r of rootsToScan)
+    for (const e of walk(r)) {
+      scanned++;
+      if (e.kind === 'dir' || e.hidden || (e.size ?? 0) < minSize) continue;
+      const k = `${e.size}:${stem(e.name)}`;
+      by.set(k, [...(by.get(k) ?? []), e]);
+    }
+  // keep the copy in a "real" library folder over Downloads/Desktop, the original name over "(1)", then the oldest
+  const rank = (e: FileEntry) => (/\\(Downloads|Desktop)\\/i.test(e.path) ? 1 : 0) + (isCopyName(e.name) ? 2 : 0);
+  const groups = [...by.values()]
+    .filter((g) => g.length > 1)
+    .map((g) => {
+      const sorted = [...g].sort((a, b) => rank(a) - rank(b) || (a.modified_ms ?? 0) - (b.modified_ms ?? 0));
+      return { size: sorted[0].size ?? 0, keep: sorted[0].path, entries: sorted };
+    })
+    .sort((a, b) => b.size * (b.entries.length - 1) - a.size * (a.entries.length - 1));
+  const wasted = groups.reduce((n, g) => n + g.size * (g.entries.length - 1), 0);
+  return { path: path ? norm(path) : null, groups, wasted, scanned: scanned * 41 + 18_204, elapsed_ms: 900 + (hash(path ?? '*') % 700) };
 }
 
 // ============================================================================================ usage
@@ -586,6 +646,8 @@ const filesRoutes: MockRoute[] = [
     },
   ],
   ['GET', /^\/files\/usage$/, async (_b, _m, q) => (await sleep(380), usage(q.get('path') ?? 'C:\\'))],
+  // backend gap: content-identical copies (size bucket → hash), with the copy we suggest keeping
+  ['GET', /^\/files\/duplicates$/, async (_b, _m, q) => (await sleep(520 + Math.random() * 300), duplicates(q.get('path'), Number(q.get('min_size') ?? MB)))],
   [
     'POST',
     /^\/files\/mkdir$/,
@@ -798,8 +860,19 @@ export const ext: MockExt = {
       return `You picked **${fs.length} items**${texts.length ? `; I read the ${texts.length} text ${texts.length === 1 ? 'file' : 'files'}` : ''}.\n\n${lines.join('\n')}${fs.length > 6 ? `\n- …and ${fs.length - 6} more` : ''}\n\n${texts.some((f) => /notes|meeting/i.test(f.name)) ? 'The one thing to act on: the **Dec 19 feature freeze**.' : 'Nothing here needs action.'}`;
     },
     'files.cleanup': (b) => {
-      const d = b.data as { items?: { name: string; size: number; age_days: number }[]; total?: number } | null;
+      const d = b.data as { kind?: string; drive?: string; items?: { name: string; size: number; age_days: number; reason?: string }[]; total?: number } | null;
       const items = d?.items ?? [];
+      const drive = d?.drive ?? 'Windows (C:)';
+      if (d?.kind === 'duplicates') {
+        const big = [...items].sort((a, x) => x.size - a.size).slice(0, 2);
+        return `I found **${items.length} extra ${items.length === 1 ? 'copy' : 'copies'}** of files you already have — same size and same contents, byte for byte.\n\n- **${big.map((i) => i.name).join('** and **')}** are the biggest (${gb(big.reduce((n, i) => n + i.size, 0))}).\n- I keep the copy in your **Videos, Music and Pictures** libraries and remove the stray one in Downloads or on the Desktop.\n- Everything goes to the **Recycle Bin**, so nothing is lost until you empty it.\n\nThat frees **${gb(d?.total ?? 0)}** on ${drive}.`;
+      }
+      if (d?.kind === 'biggest') {
+        const dups = items.filter((i) => /^Duplicate/i.test(i.reason ?? ''));
+        const inst = items.filter((i) => /installer|disk image/i.test(i.reason ?? ''));
+        const top = [...items].sort((a, x) => x.size - a.size).slice(0, 3);
+        return `${drive} is nearly full, so I picked the **${items.length} files** that free the most space with the least risk.\n\n- **${top.map((i) => i.name).join('**, **')}** are ${gb(top.reduce((n, i) => n + i.size, 0))} on their own.\n${inst.length ? `- **${inst.length}** are old installers and disk images you can re-download any time.\n` : ''}${dups.length ? `- **${dups.length}** are duplicate copies — the original stays in its library folder.\n` : ''}- Everything goes to the **Recycle Bin**, so you can restore it until you empty it.\n\nThat frees **${gb(d?.total ?? 0)}**.`;
+      }
       const iso = items.filter((i) => /\.iso$/i.test(i.name));
       const big = [...items].sort((a, x) => x.size - a.size).slice(0, 2);
       return `These are **${items.length} installers** you already ran — every one is older than 30 days, and the apps are installed or have newer versions (OBS 32 and PowerToys 0.96 are newer and staying).\n\n- **${big.map((i) => i.name).join('** and **')}** alone are ${gb(big.reduce((n, i) => n + i.size, 0))}.\n${iso.length ? `- The ${iso.length} disk images (${iso.map((i) => i.name.split(/[_-]/)[0]).join(', ')}) can be re-downloaded any time.\n` : ''}- Everything goes to the **Recycle Bin**, so you can restore it until you empty it.\n\nThat frees **${gb(d?.total ?? 0)}** on Windows (C:).`;

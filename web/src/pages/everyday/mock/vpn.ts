@@ -3,11 +3,14 @@
 // Gap endpoints (see the page's report): /vpn/servers, /vpn/location, /vpn/protocol, /vpn/kill-switch,
 // /vpn/dns-protection, /vpn/public-ip, /vpn/leak-test, /vpn/ping, /vpn/history, /vpn/tailscale/ping,
 // /vpn/tailscale/login, /vpn/tailscale/taildrop, plus `city`/`kill_switch`/`dns_protection`/`traffic` on the
-// topic and `key_expiry_ms`/`addrs`/`serve` on the Tailscale status.
+// topic and `key_expiry_ms`/`addrs`/`serve`/`via_tailscale` on the Tailscale status; lockout protection:
+// `revert_after_s` on /vpn/tailscale/down|exit-node, /vpn/kill-switch, /vpn/connect → `{revert_token, revert_at_ms}`,
+// POST /vpn/revert/{token}/keep|undo, GET /vpn/revert.
+// `?via=lan` (or `#/vpn?via=lan`) pretends the phone is on the PC's Wi-Fi, so nothing needs the safety net.
 import { publish, sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, hash } from './util';
-import type { LeakCheck, LeakTest, PublicIpInfo, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
+import type { GuardKind, LeakCheck, LeakTest, PendingRevert, PublicIpInfo, RevertTicket, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
 
 const DAY = 24 * HOUR;
 
@@ -198,6 +201,33 @@ function tailscale(): TailscaleStatus {
   };
 }
 
+// ============================================================================================= lockout safety net
+
+/** the demo phone reaches the PC over its tailnet name unless `via=lan|local` is in the URL */
+const viaTailscale = () => typeof location === 'undefined' || !/[?&](via)=(lan|local)\b/.test(location.search + location.hash);
+
+interface Ticket {
+  kind: GuardKind;
+  label: string;
+  at: number;
+  timer: ReturnType<typeof setTimeout>;
+  undo: () => void;
+}
+const TICKETS = new Map<string, Ticket>();
+/** schedule the inverse of a change the agent just made; the PC runs `undo` unless the phone keeps it in time */
+function armRevert(b: Record<string, unknown>, kind: GuardKind, label: string, undo: () => void): Partial<RevertTicket> {
+  const s = Number(b.revert_after_s);
+  if (!Number.isFinite(s) || s <= 0) return {};
+  const token = `rv_${(hash(`${kind}:${now()}:${Math.random()}`) >>> 0).toString(36)}`;
+  const at = now() + Math.min(600, s) * 1000;
+  const timer = setTimeout(() => {
+    TICKETS.delete(token);
+    undo();
+  }, at - now());
+  TICKETS.set(token, { kind, label, at, timer, undo });
+  return { revert_token: token, revert_at_ms: at };
+}
+
 // ============================================================================================= routes
 
 let reconnecting = false;
@@ -220,13 +250,23 @@ const vpnRoutes: MockRoute[] = [
     /^\/vpn\/(connect|disconnect)$/,
     async (b, m) => {
       const name = (b.name as string | undefined) ?? 'IPVanish';
-      await sleep(m[1] === 'connect' ? 1100 : 600);
+      const on = m[1] === 'connect';
+      await sleep(on ? 1100 : 600);
+      const was = name === 'IPVanish' ? S.vpn : !!V.ras[name];
       if (name === 'IPVanish') {
-        S.vpn = m[1] === 'connect';
+        S.vpn = on;
         if (S.vpn) V.since = now();
-      } else V.ras[name] = m[1] === 'connect';
+      } else V.ras[name] = on;
       publish('vpn', vpnTopic());
-      return { ok: true, message: `${name} ${m[1] === 'connect' ? 'connected' : 'disconnected'}` };
+      const ticket =
+        on && !was
+          ? armRevert(b, 'connect', `${name} connected`, () => {
+              if (name === 'IPVanish') S.vpn = false;
+              else V.ras[name] = false;
+              publish('vpn', vpnTopic());
+            })
+          : {};
+      return { ok: true, message: `${name} ${on ? 'connected' : 'disconnected'}`, ...ticket };
     },
   ],
   ['POST', /^\/vpn\/open$/, async () => (await sleep(300), { ok: true })],
@@ -271,9 +311,17 @@ const vpnRoutes: MockRoute[] = [
     /^\/vpn\/kill-switch$/,
     async (b) => {
       await sleep(400);
+      const was = V.kill;
       V.kill = !!b.enabled;
       publish('vpn', vpnTopic());
-      return vpnTopic();
+      const ticket =
+        V.kill && !was
+          ? armRevert(b, 'kill', 'Kill switch on', () => {
+              V.kill = was;
+              publish('vpn', vpnTopic());
+            })
+          : {};
+      return { ...vpnTopic(), ...ticket };
     },
   ],
   [
@@ -318,7 +366,27 @@ const vpnRoutes: MockRoute[] = [
   ['GET', /^\/vpn\/history$/, async () => (await sleep(500), history())],
   ['GET', /^\/vpn\/public-ip$/, async () => (await sleep(reconnecting ? 1200 : 450), publicIp())],
   ['POST', /^\/vpn\/leak-test$/, async () => (await sleep(1800), leakTest())],
-  ['GET', /^\/vpn\/tailscale$/, () => tailscale()],
+  ['GET', /^\/vpn\/tailscale$/, () => ({ ...tailscale(), via_tailscale: viaTailscale() })],
+  [
+    'GET',
+    /^\/vpn\/revert$/,
+    () => ({ pending: [...TICKETS].map(([token, t]): PendingRevert => ({ token, kind: t.kind, label: t.label, revert_at_ms: t.at })) }),
+  ],
+  [
+    'POST',
+    /^\/vpn\/revert\/([^/]+)\/(keep|undo)$/,
+    async (_b, m) => {
+      const token = decodeURIComponent(m[1]);
+      const t = TICKETS.get(token) ?? fail(404, 'That change was already undone');
+      clearTimeout(t.timer);
+      TICKETS.delete(token);
+      if (m[2] === 'undo') {
+        await sleep(700);
+        t.undo();
+      } else await sleep(250);
+      return { ok: true };
+    },
+  ],
   [
     'POST',
     /^\/vpn\/tailscale\/login$/,
@@ -333,12 +401,20 @@ const vpnRoutes: MockRoute[] = [
   [
     'POST',
     /^\/vpn\/tailscale\/(up|down)$/,
-    async (_b, m) => {
+    async (b, m) => {
       await sleep(m[1] === 'up' ? 1400 : 600);
       if (!T.loggedIn && m[1] === 'up') fail(409, 'Sign in to Tailscale on the PC first');
+      const was = { running: T.running, exit: T.exit };
       T.running = m[1] === 'up';
       if (!T.running) T.exit = null;
-      return tailscale();
+      const ticket =
+        was.running && !T.running
+          ? armRevert(b, 'ts-off', 'Tailscale off', () => {
+              T.running = true;
+              T.exit = was.exit;
+            })
+          : {};
+      return { ...tailscale(), via_tailscale: viaTailscale(), ...ticket };
     },
   ],
   [
@@ -349,8 +425,11 @@ const vpnRoutes: MockRoute[] = [
       const id = (b.id as string | null | undefined) ?? null;
       if (id && !T.peers.some((p) => p.id === id && p.exit_node_option && p.online)) fail(409, 'That device can’t be used as an exit node right now');
       if (!T.running) fail(409, 'Turn Tailscale on first');
+      const was = T.exit;
       T.exit = id;
-      return tailscale();
+      const name = T.peers.find((p) => p.id === id)?.name;
+      const ticket = id && id !== was ? armRevert(b, 'exit', `Exit node ${name}`, () => (T.exit = was)) : {};
+      return { ...tailscale(), via_tailscale: viaTailscale(), ...ticket };
     },
   ],
   [

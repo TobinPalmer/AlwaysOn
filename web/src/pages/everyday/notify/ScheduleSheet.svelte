@@ -286,15 +286,30 @@
   .msg {
     padding-block: 6px;
   }
+  /* keyboard / switch-control focus: the ring goes around the whole field (the input itself is
+     borderless). Browsers without :has() ring the input instead. */
+  .msg {
+    transition: box-shadow var(--dur-fast) var(--ease-out);
+  }
   .msg:has(.min:focus-visible) {
     box-shadow: 0 0 0 2px var(--focus);
+  }
+  .min:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  /* transparent, not removed: forced-colors (High Contrast) still draws it */
+  @supports selector(:has(*)) {
+    .min:focus-visible {
+      outline-color: transparent;
+    }
   }
   .min {
     flex: 1;
     min-width: 0;
     min-height: 44px;
     border: 0;
-    outline: 0;
     background: none;
     color: var(--label);
     font: inherit;

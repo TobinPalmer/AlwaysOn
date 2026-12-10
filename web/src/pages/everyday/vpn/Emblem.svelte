@@ -8,8 +8,10 @@
     stale?: boolean;
     /** off with nothing else protecting the PC: a warm "exposed" disc instead of a grey one */
     exposed?: boolean;
+    /** idle hero: a 72 px emblem so the checks and settings fit above the fold */
+    compact?: boolean;
   }
-  let { phase, stale = false, exposed = false }: Props = $props();
+  let { phase, stale = false, exposed = false, compact = false }: Props = $props();
 
   let el = $state<HTMLDivElement>();
   let onscreen = $state(true);
@@ -29,7 +31,7 @@
   const busy = $derived(phase === 'connecting' || phase === 'disconnecting');
 </script>
 
-<div class="emb" class:paused={!onscreen || hidden} class:stale class:exposed data-phase={phase} bind:this={el} aria-hidden="true">
+<div class="emb" class:paused={!onscreen || hidden} class:stale class:exposed class:compact data-phase={phase} bind:this={el} aria-hidden="true">
   <span class="halo"></span>
   <span class="spin"></span>
   <span class="discs" class:busy>
@@ -53,6 +55,12 @@
     display: grid;
     place-items: center;
     margin-bottom: var(--sp-3);
+  }
+  /* same artwork, scaled — the box shrinks with it so the hero gets shorter, not just emptier */
+  .compact {
+    width: 72px;
+    height: 72px;
+    margin-bottom: var(--sp-1);
   }
   .halo {
     position: absolute;
@@ -109,6 +117,19 @@
   }
   .discs.busy {
     transform: scale(0.9);
+  }
+  .compact .discs {
+    position: absolute;
+    left: calc(50% - 48px);
+    top: calc(50% - 48px);
+    transform: scale(0.72);
+  }
+  .compact .discs.busy {
+    transform: scale(0.66);
+  }
+  .compact .spin {
+    inset: -2px;
+    border-width: 2.5px;
   }
   .disc {
     position: absolute;

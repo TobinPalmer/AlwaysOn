@@ -2,12 +2,14 @@
 // Scenarios for screenshots: `#/packages?demo=running` starts an update, `#/packages?demo=restart` leaves a
 // Windows Update waiting for a restart, `#/packages?demo=restart_tonight` also schedules that restart for 3 AM
 // through the real power API (POST /power/restart {delay_s}, served by the control power mock).
+// `?demo=morning` puts last night's window 5 h ago (morning summary), `?demo=checkfail` fails the first check.
 import { publish, sleep, fail, EXT, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, DAY } from './util';
 import type { PackageJob, PackagesTopic } from '$lib/types/packages';
+import type { Proposal } from '$lib/types/ai';
 import type { Ignored, InstalledApp, Maintenance, MaintenanceStep, MgrKind, MgrX, PkgX, RestartRequired, TopicX, VersionEntry } from '../packages/model';
-import { buildPlan, hourLabel, secondsUntil } from '../packages/model';
+import { buildPlan, hourLabel, isSecurity, needsRestart, pauseSecs, secondsUntil } from '../packages/model';
 import { iconSvg } from '../packages/mock-icons';
 
 // ======================================================================================== data
@@ -42,18 +44,18 @@ const MGRS: Mgr[] = [
   },
   {
     id: 'nvidia', name: 'NVIDIA App', side: 'host', version: '11.0.5.420', check: true, selected: true, kind: 'driver', blurb: 'Game Ready driver for the RTX 5080 Laptop GPU',
-    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, rollback: true, notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
+    updates: [u('NVIDIA.GameReadyDriver', 'GeForce Game Ready Driver', '581.80', '591.44', { detail: 'Game Ready · 812 MB · screen flickers while installing', stops_miner: true, pause_s: 220, rollback: true, notes_url: 'https://www.nvidia.com/en-us/geforce/news/geforce-game-ready-driver-591-44/', size_bytes: 812 * MB })],
   },
   {
     id: 'asus', name: 'Armoury Crate', side: 'host', version: '6.1.18', check: true, selected: true, kind: 'firmware', blurb: 'ASUS apps and BIOS for this Zephyrus',
     updates: [
-      u('ASUS.ArmouryCrate', 'Armoury Crate', '6.1.18', '6.2.7', { notes_url: 'https://rog.asus.com/armoury-crate/', size_bytes: 412 * MB }),
+      u('ASUS.ArmouryCrate', 'Armoury Crate', '6.1.18', '6.2.7', { reboot: true, detail: 'Service update · restart required', notes_url: 'https://rog.asus.com/armoury-crate/', size_bytes: 412 * MB }),
       u('ASUS.BIOS.GU605MY', 'BIOS for ROG Zephyrus G16', '314', '317', { firmware: true, explicit: true, reboot: true, detail: 'GU605MY · improves fan control, fixes wake from sleep · plug in power', notes_url: 'https://rog.asus.com/laptops/rog-zephyrus/rog-zephyrus-g16-2024-gu605/helpdesk_bios/', size_bytes: 12 * MB, risk: 'BIOS flash: needs AC power and a restart, and must not be interrupted.' }),
     ],
   },
   {
     id: 'bzminer', name: 'BzMiner', side: 'linux', version: '23.0.2', check: true, selected: true, kind: 'miner', blurb: 'The miner binary used for Pearl',
-    updates: [u('bzminer', 'BzMiner', '23.0.2', '23.0.4', { detail: 'Fixes rare share rejects on Pearl · mining pauses ~20 s', stops_miner: true, notes_url: 'https://github.com/bzminer/bzminer/releases/tag/v23.0.4', size_bytes: 54 * MB })],
+    updates: [u('bzminer', 'BzMiner', '23.0.2', '23.0.4', { detail: 'Fixes rare share rejects on Pearl · mining pauses ~20 s', stops_miner: true, pause_s: 20, notes_url: 'https://github.com/bzminer/bzminer/releases/tag/v23.0.4', size_bytes: 54 * MB })],
   },
   {
     id: 'npm', name: 'npm (global)', side: 'host', version: '11.6.2', check: true, selected: true, kind: 'dev',
@@ -81,6 +83,8 @@ const MGRS: Mgr[] = [
 
 const hashQ = () => new URLSearchParams((typeof location !== 'undefined' ? location.hash : '').split('?')[1] ?? '');
 const DEMO = hashQ().get('demo');
+/** last overnight window: this morning for `?demo=morning`, else last week */
+const NIGHT_AGO = DEMO === 'morning' ? 5 * HOUR + 20 * MIN : 6 * DAY + 21 * HOUR;
 
 const P = {
   lastCheck: now() - 47 * MIN,
@@ -96,7 +100,7 @@ const P = {
     { manager: 'winget', id: 'Microsoft.Teams.Classic', name: 'Microsoft Teams (classic)', version: null, latest: '1.8.00.2020', since_ms: now() - 31 * DAY },
   ] as Ignored[],
   restart: null as RestartRequired | null,
-  maint: { enabled: false, at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', policy: 'no_major', skip_gaming: true, skip_mining: false, notify_done: true, last_run: { ts: now() - 6 * DAY - 21 * HOUR, ok: true, summary: '14 updates · restarted once · mining resumed at 3:41 AM' } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count'>,
+  maint: { enabled: DEMO === 'morning', at: '03:00', idle_min: 15, scope: 'safe', pause_miner: true, restart: 'if_needed', policy: 'no_major', skip_gaming: true, skip_mining: false, notify_done: true, last_run: { ts: now() - NIGHT_AGO, ok: true, summary: '9 updated · restarted once · mining paused 11 min', job: 'j-night', count: 9 } } as Omit<Maintenance, 'steps' | 'next_ms' | 'count' | 'pause_min'>,
   restorePoint: now() - 9 * DAY,
   discordQuit: false,
   wuPausedUntil: null as number | null,
@@ -111,6 +115,7 @@ const logs = new Map<string, string[]>();
 const ignoredFor = (mid: string, x: PkgX) => P.ignored.find((g) => g.manager === mid && g.id === x.id && (g.version === null || g.version === x.latest));
 const visible = (m: Mgr) => m.updates.filter((x) => !ignoredFor(m.id, x));
 
+const NIGHT_IDS = ['Spotify.Spotify', 'Mozilla.Firefox', 'Valve.Steam', 'Microsoft.Edge', '7zip.7zip', 'Microsoft.WindowsTerminal', 'Obsidian.Obsidian', 'VideoLAN.VLC', 'Python.Python.3.13'];
 function seedHistory() {
   const h = (id: string, manager: string, ids: string[], status: PackageJob['status'], ago: number, dur: number, log: string[]): PackageJob => {
     logs.set(id, log);
@@ -121,7 +126,17 @@ function seedHistory() {
     h('j-h3', 'apt', [], 'success', 3 * DAY, 2 * MIN + 40e3, ['▶ sudo apt-get upgrade -y', 'Reading package lists...', 'The following packages will be upgraded:', '  libc6 libc-bin locales', '3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.', 'Setting up libc6:amd64 (2.39-0ubuntu8.6) ...', '✓ exit code 0']),
     h('j-h2', 'winget', ['NVIDIA.GeForceExperience', 'Microsoft.Edge'], 'partial', 5 * DAY, 6 * MIN, ['▶ winget upgrade NVIDIA.GeForceExperience', 'Downloading https://us.download.nvidia.com/GFE/GFEClient/3.28.0.417/GeForce_Experience_v3.28.0.417.exe', 'Installer failed with exit code: 1603', '✗ exit code 1603', '▶ winget upgrade Microsoft.Edge', 'Successfully installed', '✓ exit code 0']),
     h('j-h1', 'rustup', ['stable-x86_64-unknown-linux-gnu'], 'success', 9 * DAY, 58e3, ['▶ rustup update stable', "info: syncing channel updates for 'stable-x86_64-unknown-linux-gnu'", 'stable-x86_64-unknown-linux-gnu updated - rustc 1.91.1 (ed61e7d7e 2025-11-07)', '✓ exit code 0']),
-  ];
+    // the overnight window (opened from the morning summary notification / \"Last run\")
+    h('j-night', 'winget', NIGHT_IDS, 'success', NIGHT_AGO, 41 * MIN, [
+      '▶ Overnight updates · Safe only · started 3:00 AM (idle 15 min, on AC power)',
+      '▶ pausing miner (miner.stop) · BzMiner stopped cleanly, GPU 41 °C',
+      ...NIGHT_IDS.flatMap((id) => [`▶ winget upgrade --id ${id} --exact --silent`, 'Successfully installed', '✓ exit code 0']),
+      '▶ restarting to finish (Windows Update asked for it) · 3:24 AM',
+      '▶ agent back online · 3:39 AM',
+      '▶ resuming miner (miner.start) · 3:41 AM · mining paused 11 min',
+      `■ success · ${NIGHT_IDS.length}/${NIGHT_IDS.length} upgraded · restarted once`,
+    ]),
+  ].sort((a, b) => b.started_ms - a.started_ms);
 }
 seedHistory();
 
@@ -152,22 +167,26 @@ function maintenance(): Maintenance {
   const mx = managersX();
   const plan = buildPlan(mx);
   const pol = P.maint.policy ?? 'no_major';
-  const safe = plan.run.length + plan.later.length;
-  const count =
-    pol === 'security'
-      ? [...plan.run, ...plan.later].filter((i) => i.u.security || /security/i.test(i.u.source ?? '')).length
-      : P.maint.scope === 'safe'
-        ? safe
-        : mx.reduce((n, m) => n + m.updates.filter((x) => !x.firmware).length, 0);
-  const restarts = plan.later.filter((i) => i.reason === 'Needs a restart').length;
+  const scope = P.maint.scope;
+  // safe: the plan's low-risk items (now + tonight) · all: every app update · drivers: all + GPU driver. Never BIOS / pinned.
+  const pool =
+    scope === 'safe'
+      ? [...plan.run, ...plan.later].filter((i) => i.m.kind !== 'driver')
+      : mx.flatMap((m) => m.updates.filter((x) => !x.firmware && !x.explicit && (scope === 'drivers' || m.kind !== 'driver')).map((x) => ({ m, u: x })));
+  const items = pol === 'security' ? pool.filter((i) => isSecurity(i.u)) : pool;
+  const count = items.length;
+  const restarts = items.filter((i) => needsRestart(i.m, i.u)).length;
+  // the miner stays off for the whole window: ~25 s per package, plus driver installs, plus a restart
+  const pauseS = count * 25 + items.reduce((n, i) => n + (i.m.kind === 'driver' || i.m.kind === 'miner' ? pauseSecs(i.m, i.u) : 0), 0) + (restarts && P.maint.restart === 'if_needed' ? 150 : 0);
+  const pause_min = P.maint.pause_miner && count ? Math.max(1, Math.round(pauseS / 60)) : 0;
   const steps: MaintenanceStep[] = [
     { id: 'wait', label: `After ${hourLabel(P.maint.at)}, once the PC is idle`, detail: `No keyboard or mouse for ${P.maint.idle_min} min, plugged in${P.maint.skip_gaming ? ', no game running' : ''}${P.maint.skip_mining ? ', miner stopped' : ''}` },
-    ...(P.maint.pause_miner ? [{ id: 'pause' as const, label: 'Pause mining', detail: 'BzMiner stops cleanly and the GPU cools down' }] : []),
-    { id: 'install', label: `Install ${count} ${count === 1 ? 'update' : 'updates'}`, detail: pol === 'security' ? 'Security fixes only. Everything else waits for you' : P.maint.scope === 'safe' ? 'Low-risk only. Major versions, pinned apps and BIOS stay put' : 'Everything except BIOS and ignored versions' },
+    ...(P.maint.pause_miner ? [{ id: 'pause' as const, label: 'Pause mining', detail: `BzMiner stops cleanly for about ${pause_min || 1} min` }] : []),
+    { id: 'install', label: `Install ${count} ${count === 1 ? 'update' : 'updates'}`, detail: pol === 'security' ? 'Security fixes only. Everything else waits for you' : scope === 'safe' ? 'Low-risk only. Major versions, drivers, pinned apps and BIOS stay put' : scope === 'all' ? 'Every app update, majors included. Drivers, pinned apps and BIOS stay put' : 'Every app update plus the GPU driver. Pinned apps and BIOS stay put' },
     ...(P.maint.restart === 'if_needed' ? [{ id: 'restart' as const, label: 'Restart if needed', detail: restarts ? `${restarts} update${restarts === 1 ? '' : 's'} will need it` : 'Only when an update asks for it' }] : []),
-    ...(P.maint.pause_miner ? [{ id: 'resume' as const, label: 'Resume mining', detail: 'Then a summary is waiting for you in the morning' }] : []),
+    ...(P.maint.pause_miner ? [{ id: 'resume' as const, label: 'Resume mining', detail: P.maint.notify_done ? 'Then a summary notification is waiting in the morning' : 'Then the summary is in Recent activity' }] : []),
   ];
-  return { ...P.maint, next_ms: P.maint.enabled ? nextAt(P.maint.at) : null, steps, count };
+  return { ...P.maint, next_ms: P.maint.enabled ? nextAt(P.maint.at) : null, steps, count, pause_min };
 }
 
 function packagesTopic(): TopicX {
@@ -339,9 +358,18 @@ if (DEMO === 'restart_tonight') {
 
 // ======================================================================================== routes
 
+let checkFailed = false;
+
 const packagesRoutes: MockRoute[] = [
   ['GET', /^\/packages$/, () => packagesTopic()],
-  ['POST', /^\/packages\/check$/, (b) => (void check(b.manager as string | undefined), { ok: true, started: true })],
+  ['POST', /^\/packages\/check$/, (b) => {
+    // `?demo=checkfail`: the first check fails (offline source) so the error toast + Retry can be seen
+    if (DEMO === 'checkfail' && !checkFailed) {
+      checkFailed = true;
+      fail(503, 'Couldn’t reach the winget source. Check the PC’s internet connection.');
+    }
+    return (void check(b.manager as string | undefined), { ok: true, started: true });
+  }],
   ['POST', /^\/packages\/upgrade$/, (b) => ({ job: startJob(String(b.manager), (b.ids as string[]) ?? []).id })],
   ['POST', /^\/packages\/upgrade_all$/, () => (void upgradeAll(), { ok: true, managers: allManagers() })],
   [
@@ -647,11 +675,75 @@ function safetyAnswer(p: PlanCtx) {
   return out.join('\n');
 }
 
+// ---- \"What's new?\" / \"Security fixes\" (topic `packages.updates`): an answer that ends in up to 3 picks,
+// returned as `packages.upgrade {manager, ids}` proposals the page renders as an \"Update these now\" card.
+type UpdRow = { manager: string; manager_name?: string; name: string; id: string; from: string; to: string; security?: boolean; safe?: boolean };
+type UpdCtx = { mode?: 'whatsnew' | 'security'; updates?: UpdRow[] };
+const NEWS: Record<string, string> = {
+  'Microsoft.VisualStudioCode': 'agent sessions in the sidebar, a faster terminal and inline diff previews',
+  'Google.Chrome': 'fixes a high-severity V8 type-confusion bug that’s being exploited in the wild',
+  'Microsoft.PowerToys': 'a new Command Palette dock and Light Switch scheduling',
+  'Git.Git': '`git last-modified`, faster `git log -L` and stricter safe.directory checks',
+  '9NKSQGP7F2NH': 'threaded replies in groups and smoother calls',
+  'Discord.Discord': 'stream quality fixes and lower idle GPU use',
+  KB2267602: 'today’s virus definitions for Defender',
+  KB5071542: 'patches a remote-code-execution flaw in ASP.NET Core (CVE-2025-55315)',
+  openssl: 'fixes a timing side-channel in RSA decryption (USN-7891-1)',
+  libssl3t64: 'the shared library half of the same OpenSSL fix',
+  npm: 'faster installs with the new lockfile resolver',
+  pnpm: 'a fix for broken peer dependencies in workspaces',
+};
+const SEC_RANK = ['Google.Chrome', 'openssl', 'KB5071542', 'KB2267602', 'libssl3t64'];
+const NEW_RANK = ['Microsoft.VisualStudioCode', 'Google.Chrome', 'Microsoft.PowerToys', 'Git.Git', '9NKSQGP7F2NH', 'Discord.Discord'];
+function picksFor(c: UpdCtx): UpdRow[] {
+  const safe = (c.updates ?? []).filter((x) => x.safe);
+  const rank = c.mode === 'security' ? SEC_RANK : NEW_RANK;
+  const pool = c.mode === 'security' ? safe.filter((x) => x.security) : safe;
+  const at = (x: UpdRow) => (rank.indexOf(x.id) + 1 || 99);
+  return [...pool].sort((a, b) => at(a) - at(b)).slice(0, 3);
+}
+const nameList = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+function updatesAnswer(c: UpdCtx) {
+  const all = c.updates ?? [];
+  const picks = picksFor(c);
+  const out: string[] = [];
+  if (c.mode === 'security') {
+    const sec = all.filter((x) => x.security);
+    out.push(`**${sec.length} of your ${all.length} updates carry security fixes.** The ones worth doing today:`, '');
+    for (const p of picks) out.push(`- **${p.name}**: ${NEWS[p.id] ?? 'patches a vulnerability reported upstream'}.`);
+    const rest = sec.filter((x) => !picks.some((p) => p.id === x.id));
+    if (rest.length) out.push('', `The rest (${nameList(rest.map((r) => r.name.replace(/ for Windows.*$/, '')))}) need a restart or come with Windows Update, so let tonight’s window take them.`);
+  } else {
+    out.push(`**Most of the ${all.length} are routine fixes.** The interesting ones:`, '');
+    for (const p of picks) out.push(`- **${p.name} ${p.to}**: ${NEWS[p.id] ?? 'bug fixes and small improvements'}.`);
+    out.push('', 'Node.js 24 and vercel 50 are major releases with breaking changes, so they stay on hold until you’ve checked them.');
+  }
+  if (picks.length) out.push('', `**Update ${picks.length === 1 ? 'this' : `these ${picks.length}`} now:** none need a restart or pause mining, and each takes under a minute.`);
+  return out.join('\n');
+}
+function updatesActions(c: UpdCtx): Proposal[] {
+  return picksFor(c).map((p, i) => ({
+    proposal_id: `pk-${Date.now().toString(36)}-${i}`,
+    action: 'packages.upgrade',
+    title: `Update ${p.name}`,
+    args: { manager: p.manager, ids: [p.id] },
+    reason: `${p.from} → ${p.to}`,
+    dangerous: false,
+    status: 'proposed',
+    source: 'ask',
+    created_ms: Date.now(),
+  }));
+}
+
 export const ext: MockExt = {
   routes: packagesRoutes,
   raw: packagesRaw,
   topics: { packages: () => packagesTopic() as PackagesTopic },
+  askActions: {
+    'packages.updates': (b) => updatesActions((b.data as UpdCtx | null) ?? {}),
+  },
   ask: {
+    'packages.updates': (b) => updatesAnswer((b.data as UpdCtx | null) ?? {}),
     packages: (b) => {
       const d = b.data as { manager?: string; update?: { name?: string; current?: string; latest?: string }; groups?: SumCtx } | null;
       if (d?.update?.name)

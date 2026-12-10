@@ -13,7 +13,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { topic } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte.js';
+  import { caps, session as sess } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { ago, bytes } from '$lib/core/format';
@@ -37,7 +37,8 @@
   import LocationSheet from './everyday/vpn/LocationSheet.svelte';
   import ProtectCheck from './everyday/vpn/ProtectCheck.svelte';
   import Rules from './everyday/vpn/Rules.svelte';
-  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, type FixOption, type LeakTest, type TsPeer, type Vpn } from './everyday/vpn';
+  import Guard from './everyday/vpn/Guard.svelte';
+  import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, currentHost, routeOf, riskOf, type FixOption, type GuardAsk, type GuardKind, type LeakTest, type Revertable, type RevertTicket, type Risk, type TsPeer, type Vpn } from './everyday/vpn';
 
   let { params }: PageProps = $props();
 
@@ -157,9 +158,79 @@
 
   let rules = $state<ReturnType<typeof Rules>>();
 
-  async function setConn(name: string, on: boolean) {
-    if (pending) return;
-    if (!on && name === 'IPVanish' && ip?.can_disconnect === false) return openApp('Disconnect from the IPVanish app on your PC.');
+  // ---------------------------------------------------------------- lockout protection
+  // Changes that can cut this phone off from the PC are confirmed with a hold and sent with `revert_after_s`, so the
+  // PC undoes them by itself unless the phone comes back and keeps them (vpn/Guard.svelte).
+  let guard = $state<ReturnType<typeof Guard>>();
+  const host = currentHost();
+  const route = $derived(ts?.via_tailscale ? 'tailscale' : routeOf(host, ts?.self));
+  const pc = $derived(sess.info?.name || sess.info?.hostname || 'this PC');
+  /** bumped to put guarded switches back when a change is cancelled */
+  let swKey = $state(0);
+  type Run = (revertS: number | null) => Promise<Partial<RevertTicket>[] | false>;
+  type Copy = Omit<GuardAsk, 'kind' | 'risk' | 'run'>;
+  const cutLead = (risk: Risk) => (risk === 'cut' ? `You’ll lose this connection to ${pc}.` : `This could end this connection to ${pc}.`);
+
+  /** make a change, through the hold-to-confirm + auto-undo guard when it could end this session */
+  async function guarded(kind: GuardKind, copy: (risk: Exclude<Risk, null>) => Copy, run: Run): Promise<boolean> {
+    const risk = riskOf(kind, route);
+    if (!risk || !guard) return (await run(null)) !== false;
+    const ok = await guard.confirm({ kind, risk, ...copy(risk), run });
+    if (!ok) swKey++;
+    return ok;
+  }
+  const tsCopy = (): Copy => ({
+    icon: 'tailscale',
+    title: 'Turn Off Tailscale?',
+    lead: `You’ll lose this connection to ${pc}.`,
+    body: 'Turn it back on from the PC.',
+    hold: 'Hold to Turn Off',
+    done: 'Tailscale is off',
+    undo: 'turn Tailscale back on',
+    undone: 'Tailscale is back on',
+  });
+  const killCopy = (risk: Exclude<Risk, null>): Copy => ({
+    icon: 'lock',
+    title: 'Turn On Kill Switch?',
+    lead: cutLead(risk),
+    body: `If IPVanish drops or reconnects, the kill switch blocks all of ${pc}’s internet — including the link to this phone. Turn it off from the PC.`,
+    hold: 'Hold to Turn On',
+    done: 'Kill switch is on',
+    undo: 'turn the kill switch off',
+    undone: 'Kill switch is off',
+  });
+  const connCopy = (name: string, risk: Exclude<Risk, null>, alsoKill = false): Copy => ({
+    icon: 'shield',
+    title: alsoKill ? `Kill Switch + ${name}?` : `Connect ${name}?`,
+    lead: cutLead(risk),
+    body:
+      risk === 'cut'
+        ? `${pc} gets a new public address, so this phone can’t find it until you disconnect from the PC.`
+        : `Some VPNs block Tailscale while they’re connected${alsoKill ? ', and the kill switch blocks everything if the tunnel drops' : ''}. If ${pc} stops answering, disconnect from the PC.`,
+    hold: alsoKill ? 'Hold to Protect' : 'Hold to Connect',
+    done: alsoKill ? `Kill switch on, ${name} connected` : `${name} is connected`,
+    undo: alsoKill ? `disconnect ${name} and turn the kill switch off` : `disconnect ${name}`,
+    undone: alsoKill ? `${name} is disconnected and the kill switch is off` : `${name} is disconnected`,
+  });
+  function settled() {
+    swKey++;
+    loadTs();
+    load();
+    refreshIp(400);
+  }
+
+  /** connect/disconnect a VPN; connecting from outside the LAN goes through the guard */
+  function conn(name: string, on: boolean) {
+    if (!on || isOn(name)) return doConn(name, on).then((r) => r !== false);
+    return guarded('connect', (risk) => connCopy(name, risk), (s) => doConn(name, true, s));
+  }
+
+  async function doConn(name: string, on: boolean, revertS: number | null = null): Promise<Partial<RevertTicket>[] | false> {
+    if (pending) return false;
+    if (!on && name === 'IPVanish' && ip?.can_disconnect === false) {
+      openApp('Disconnect from the IPVanish app on your PC.');
+      return false;
+    }
     pending = { name, to: on ? 'on' : 'off' };
     clearTimeout(pendingTimer);
     pendingTimer = setTimeout(() => {
@@ -169,7 +240,7 @@
       }
     }, 30000);
     try {
-      const r = await api.post<VpnActionResponse>(on ? '/vpn/connect' : '/vpn/disconnect', { name }, { timeoutMs: 95000 });
+      const r = await api.post<Revertable<VpnActionResponse>>(on ? '/vpn/connect' : '/vpn/disconnect', { name, ...(revertS ? { revert_after_s: revertS } : {}) }, { timeoutMs: 95000 });
       if (!r.ok) {
         pending = null;
         haptic('warning');
@@ -185,7 +256,7 @@
         else rules?.manualDisconnect();
       }
       if (!live.value) load();
-      return true;
+      return [r];
     } catch (e) {
       pending = null;
       haptic('error');
@@ -262,12 +333,18 @@
     }
   }
 
-  async function setKill(on: boolean) {
+  /** the kill switch can strand a remote phone when the tunnel blips, so turning it on is guarded */
+  function setKill(on: boolean) {
+    if (!on) return doKill(false).then((r) => r !== false);
+    return guarded('kill', killCopy, (s) => doKill(true, s));
+  }
+  async function doKill(on: boolean, revertS: number | null = null): Promise<Partial<RevertTicket>[] | false> {
     killBusy = true;
     try {
-      accept(await api.post<Vpn>('/vpn/kill-switch', { enabled: on }));
+      const r = await api.post<Revertable<Vpn>>('/vpn/kill-switch', { enabled: on, ...(revertS ? { revert_after_s: revertS } : {}) });
+      accept(r);
       haptic(on ? 'success' : 'light');
-      return true;
+      return [r];
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -324,15 +401,23 @@
 
   // ---------------------------------------------------------------- tailscale actions
   let tsBusy = $state(false);
-  async function setTs(on: boolean) {
+  /** turning Tailscale off while this phone talks to the PC through it ends the session: guarded */
+  function setTs(on: boolean) {
+    if (on) return doTs(true);
+    return guarded('ts-off', tsCopy, (s) => doTs(false, s));
+  }
+  async function doTs(on: boolean, revertS: number | null = null): Promise<Partial<RevertTicket>[] | false> {
     tsBusy = true;
     try {
-      ts = tsCache = await api.post<TailscaleStatus>(`/vpn/tailscale/${on ? 'up' : 'down'}`, undefined, { timeoutMs: 30000 });
+      const r = await api.post<Revertable<TailscaleStatus>>(`/vpn/tailscale/${on ? 'up' : 'down'}`, revertS ? { revert_after_s: revertS } : undefined, { timeoutMs: 30000 });
+      ts = tsCache = r;
       haptic(on ? 'success' : 'light');
       if (on) pingAll();
+      return [r];
     } catch (e) {
       haptic('error');
       toast.error(e);
+      return false;
     } finally {
       tsBusy = false;
     }
@@ -340,19 +425,44 @@
 
   let exitOpen = $state(false);
   let exitBusy = $state<string | null>(null);
+  /** a new exit node reroutes all of the PC's traffic — from outside the LAN that can strand the phone: guarded */
   async function setExit(id: string | null) {
     if ((ts?.exit_node_id ?? null) === id) return void (exitOpen = false);
+    if (!id || !riskOf('exit', route)) return void (await doExit(id));
+    const peer = ts?.peers.find((x) => x.id === id)?.name ?? 'that device';
+    const prev = exitPeer?.name ?? null;
+    exitOpen = false;
+    await tick();
+    await guarded(
+      'exit',
+      (risk) => ({
+        icon: 'arrow-up-circle',
+        title: `Use ${peer} as Exit Node?`,
+        lead: cutLead(risk),
+        body: `All of ${pc}’s internet traffic will leave through ${peer}. If it can’t route back to this phone, change it from the PC.`,
+        hold: 'Hold to Switch',
+        done: `Traffic goes through ${peer}`,
+        undo: prev ? `switch back to ${prev}` : 'go back to its own connection',
+        undone: prev ? `Back on ${prev}` : 'Exit node is off again',
+      }),
+      (s) => doExit(id, s),
+    );
+  }
+  async function doExit(id: string | null, revertS: number | null = null): Promise<Partial<RevertTicket>[] | false> {
     exitBusy = id ?? 'none';
     try {
-      ts = tsCache = await api.post<TailscaleStatus>('/vpn/tailscale/exit-node', { id }, { timeoutMs: 30000 });
+      const r = await api.post<Revertable<TailscaleStatus>>('/vpn/tailscale/exit-node', { id, ...(revertS ? { revert_after_s: revertS } : {}) }, { timeoutMs: 30000 });
+      ts = tsCache = r;
       haptic('success');
       exitOpen = false;
-      const p = ts.peers.find((x) => x.id === id);
-      toast.success(p ? `Internet traffic now goes through ${p.name}` : 'Exit node turned off');
+      const p = r.peers.find((x) => x.id === id);
+      if (!r.revert_token) toast.success(p ? `Internet traffic now goes through ${p.name}` : 'Exit node turned off');
       refreshIp(300);
+      return [r];
     } catch (e) {
       haptic('error');
       toast.error(e);
+      return false;
     } finally {
       exitBusy = null;
     }
@@ -504,11 +614,28 @@
     dns_protection: ip?.dns_protection ?? null,
   });
   async function fix(ids: string[]) {
-    let ok = true;
-    if (ids.includes('kill') && !ip?.kill_switch) ok = (await setKill(true)) && ok;
-    if (ids.includes('dns') && !ip?.dns_protection) ok = (await setDns(true)) && ok;
-    if (ids.includes('connect') && heroName && !heroOn) ok = (await setConn(heroName, true)) !== false && ok;
-    return ok;
+    const kill = ids.includes('kill') && !ip?.kill_switch;
+    const dns = ids.includes('dns') && !ip?.dns_protection;
+    const connect = ids.includes('connect') && !!heroName && !heroOn;
+    const run: Run = async (s) => {
+      const out: Partial<RevertTicket>[] = [];
+      let ok = true;
+      for (const [want, step] of [
+        [kill, () => doKill(true, s)],
+        [dns, () => setDns(true).then((x) => (x ? [] : false))],
+        [connect, () => doConn(heroName!, true, s)],
+      ] as const) {
+        if (!want) continue;
+        const r = await step();
+        if (r === false) ok = false;
+        else out.push(...r);
+      }
+      return ok || out.length ? out : false;
+    };
+    // one hold covers everything that could cut this session, so the fixes still apply in order
+    if (connect) return guarded('connect', (risk) => connCopy(heroName!, risk, kill), run);
+    if (kill) return guarded('kill', killCopy, run);
+    return (await run(null)) !== false;
   }
 
   const profSub = (p: VpnProfile) => [p.server, p.tunnel].filter(Boolean).join(' · ');
@@ -522,8 +649,8 @@
     didAction = true;
     untrack(() => {
       const a = params.action;
-      if (a === 'connect' && heroName && !heroOn) setConn(heroName, true);
-      else if (a === 'disconnect' && heroName && heroOn) setConn(heroName, false);
+      if (a === 'connect' && heroName && !heroOn) conn(heroName, true);
+      else if (a === 'disconnect' && heroName && heroOn) conn(heroName, false);
       if (params.sheet === 'location' && ip?.installed) locOpen = true;
       else if (params.sheet === 'protocol' && ip?.installed) protoOpen = true;
       else if (params.sheet === 'exit') exitOpen = true;
@@ -574,8 +701,8 @@
         </EmptyState>
       </div>
     {:else}
-      <div class="hero surface" aria-busy="true">
-        <Skeleton w={104} h={104} r="50%" />
+      <div class="hero surface compact" aria-busy="true">
+        <Skeleton w={72} h={72} r="50%" />
         <Skeleton w={160} h={26} r="8px" />
         <Skeleton w={200} h={16} r="6px" />
         <Skeleton w={230} h={30} r="var(--r-pill)" />
@@ -584,11 +711,15 @@
     {/if}
   {:else}
     <!-- ============================================================ hero -->
-    <section class="hero surface" data-phase={phase} class:stale={live.stale}>
-      <Emblem {phase} stale={live.stale} />
+    {@const idle = phase === 'off' || phase === 'connecting'}
+    <!-- nothing hides this PC: say so in words and a glyph, not just amber -->
+    {@const exposed = phase === 'off' && !connected && !pubShown?.vpn}
+    <section class="hero surface" class:compact={idle} data-phase={phase} class:stale={live.stale}>
+      <Emblem {phase} stale={live.stale} {exposed} compact={idle} />
 
       <h2 class="st" aria-live="polite">
-        {phase === 'on' ? 'Connected' : phase === 'connecting' ? 'Connecting…' : phase === 'disconnecting' ? 'Disconnecting…' : 'Not Connected'}
+        {#if exposed}<span class="st-warn" aria-hidden="true"><Icon name="warning" size={20} stroke={2.3} /></span>{/if}
+        <span>{phase === 'on' ? 'Connected' : phase === 'connecting' ? 'Connecting…' : phase === 'disconnecting' ? 'Disconnecting…' : 'Not Connected'}</span>
       </h2>
       <p class="where">
         {#if phase === 'on' && heroName === 'IPVanish'}
@@ -600,6 +731,8 @@
           <span>{heroName === 'IPVanish' ? `IPVanish · ${locLabel}` : heroName}</span>
         {:else if phase === 'off' && otherOn}
           <span>{otherOn.name} is connected · {heroName} is off</span>
+        {:else if exposed}
+          <span><span class="exp">Exposed</span> — sites see this PC’s real IP</span>
         {:else if phase === 'off'}
           <span>Sites can see this PC’s real IP address</span>
         {:else}
@@ -609,17 +742,17 @@
 
       <!-- what websites actually see -->
       {#if pubShown || pubBusy}
-        {@const exposed = !!pubShown && !pubShown.vpn && !connected}
+        {@const pipExposed = !!pubShown && !pubShown.vpn && !connected}
         <Pressable
-          class="pip {exposed ? 'exposed' : pubShown?.vpn ? 'hidden' : ''} {pubBusy ? 'busy' : ''}"
+          class="pip {pipExposed ? 'exposed' : pubShown?.vpn ? 'hidden' : ''} {pubBusy ? 'busy' : ''}"
           feedback="scale"
           haptic="tick"
           disabled={!pubShown}
-          label={pubShown ? `Public IP ${pubShown.ip}, ${placeLine(pubShown)}. Copy` : 'Checking public IP'}
+          label={pubShown ? `Public IP ${pubShown.ip}, ${placeLine(pubShown)}${pipExposed ? ', visible to every site' : ''}. Copy` : 'Checking public IP'}
           onclick={() => pubShown && copyText(pubShown.ip, 'public IP address')}
         >
           <span class="pip-ic" aria-hidden="true">
-            {#if pubBusy}<Spinner size={13} />{:else}<Icon name={pubShown?.vpn ? 'lock' : 'globe'} size={14} stroke={2.2} />{/if}
+            {#if pubBusy}<Spinner size={13} />{:else}<Icon name={pubShown?.vpn ? 'lock' : pipExposed ? 'eye' : 'globe'} size={14} stroke={2.2} />{/if}
           </span>
           {#if pubShown}
             <span class="pip-ip">{pubShown.ip}</span>
@@ -656,10 +789,10 @@
             {#if heroName === 'IPVanish' && ip?.can_disconnect === false}
               <Button full size="lg" variant="gray" icon="external" onclick={() => openApp('Disconnect from the IPVanish app on your PC.')}>Disconnect in IPVanish</Button>
             {:else}
-              <Button full size="lg" variant="gray" onclick={() => setConn(heroName!, false)}>Disconnect</Button>
+              <Button full size="lg" variant="gray" onclick={() => conn(heroName!, false)}>Disconnect</Button>
             {/if}
           {:else}
-            <Button full size="lg" icon={pending ? undefined : 'shield'} loading={heroBusy} disabled={!!pending} onclick={() => setConn(heroName!, true)}>
+            <Button full size="lg" icon={pending ? undefined : 'shield'} loading={heroBusy} disabled={!!pending} onclick={() => conn(heroName!, true)}>
               {heroBusy ? (pending!.to === 'on' ? 'Connecting…' : 'Disconnecting…') : heroName === 'IPVanish' ? (ip?.city || ip?.country ? `Connect to ${locShort}` : 'Connect IPVanish') : `Connect ${heroName}`}
             </Button>
           {/if}
@@ -702,7 +835,7 @@
         <ListRow title="Protocol" value={ip.protocol ? PROTOCOL[ip.protocol] : 'Automatic'} icon="key" iconTint="neutral" chevron onclick={() => (protoOpen = true)} />
         <ListRow title="Kill Switch" icon="lock" iconTint={ip.kill_switch ? 'good' : 'neutral'}>
           {#snippet accessory()}
-            {#if killBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={!!ip?.kill_switch} label="Kill switch" onchange={setKill} />{/if}
+            {#if killBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}{#key swKey}<Switch checked={!!ip?.kill_switch} label="Kill switch" onchange={setKill} />{/key}{/if}
           {/snippet}
         </ListRow>
         {#if ip.dns_protection != null}
@@ -729,7 +862,7 @@
               {#if busy}
                 <span class="rbusy"><Spinner size={18} /></span>
               {:else}
-                <Switch checked={on} disabled={!!pending} label={`${p.name} VPN`} onchange={(c) => setConn(p.name, c)} />
+                {#key swKey}<Switch checked={on} disabled={!!pending} label={`${p.name} VPN`} onchange={(c) => conn(p.name, c)} />{/key}
               {/if}
             {/snippet}
           </ListRow>
@@ -739,13 +872,18 @@
 
     <!-- ============================================================ tailscale -->
     {#if ts?.installed}
-      <ListGroup header="Tailscale" footer={tsOn ? `${ts.tailnet}${ts.magic_dns ? ' · MagicDNS on' : ''}` : 'Your devices can’t reach this PC while Tailscale is off.'}>
+      <ListGroup
+        header="Tailscale"
+        footer={tsOn
+          ? `${ts.tailnet}${ts.magic_dns ? ' · MagicDNS on' : ''}${route === 'tailscale' ? ` · This phone reaches ${pc} through Tailscale, so turning it off asks first.` : ''}`
+          : 'Your devices can’t reach this PC while Tailscale is off.'}
+      >
         <ListRow title="Tailscale" subtitle={tsOn ? `${ts.self.name} · ${ts.self.ip}` : ts.backend_state === 'NeedsLogin' ? 'Signed out — log in on the PC' : 'Off'}>
           {#snippet leading()}
             <span class="tsi" class:on={tsOn} aria-hidden="true"><Icon name="tailscale" size={18} /></span>
           {/snippet}
           {#snippet accessory()}
-            {#if tsBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}<Switch checked={tsOn} label="Tailscale" disabled={ts?.backend_state === 'NeedsLogin'} onchange={setTs} />{/if}
+            {#if tsBusy}<span class="rbusy"><Spinner size={18} /></span>{:else}{#key swKey}<Switch checked={tsOn} label="Tailscale" disabled={ts?.backend_state === 'NeedsLogin'} onchange={setTs} />{/key}{/if}
           {/snippet}
         </ListRow>
         <ListRow
@@ -798,6 +936,7 @@
 </Page>
 
 <!-- ============================================================ sheets -->
+<Guard bind:this={guard} {pc} {route} {host} onsettled={settled} />
 {#if ip?.installed}
   <LocationSheet bind:open={locOpen} current={{ cc: ip.country_code ?? null, city: ip.city ?? null }} connected={viaIpv} onpick={setLocation} />
 
@@ -858,16 +997,44 @@
     text-align: center;
     margin-bottom: var(--sp-5);
   }
+  /* idle: small emblem, tight rhythm — the checks and the first settings group stay above the fold */
+  .hero.compact {
+    gap: 6px;
+    padding-top: var(--sp-5);
+    padding-bottom: var(--sp-4);
+    margin-bottom: var(--sp-4);
+  }
+  .hero.compact .st {
+    font-size: var(--fs-title2);
+  }
+  .hero.compact .act {
+    margin-top: var(--sp-3);
+  }
+  .hero.compact .sk-btn {
+    margin-top: var(--sp-3);
+  }
   .sk-btn {
     align-self: stretch;
     margin-top: var(--sp-4);
   }
   .st {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     margin: 0;
     font-size: var(--fs-title1);
     font-weight: var(--w-bold);
     letter-spacing: -0.025em;
     color: var(--label);
+  }
+  .st-warn {
+    display: grid;
+    place-items: center;
+    color: var(--warn);
+  }
+  .exp {
+    font-weight: var(--w-semibold);
+    color: var(--warn);
   }
   .where {
     display: inline-flex;

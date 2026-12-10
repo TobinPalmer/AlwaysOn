@@ -2,6 +2,18 @@
   import type { FileRoots } from '$lib/types/system';
   // roots rarely change; keep them across pushed folder pages
   let rootsCache: FileRoots | null = null;
+  // favourites the root page has already shown (so only newly starred ones animate in)
+  let seenFavs: string[] | null = null;
+  // "drive nearly full" cleanup suggestion: hidden for a week after ✕
+  const HINT_KEY = 'ao.everyday.files.cleanupHint';
+  const HINT_SNOOZE = 7 * 86400e3;
+  const hintSnoozed = () => {
+    try {
+      return Date.now() - Number(localStorage.getItem(HINT_KEY) ?? 0) < HINT_SNOOZE;
+    } catch {
+      return false;
+    }
+  };
 </script>
 
 <script lang="ts">
@@ -10,6 +22,7 @@
   import type { IconName } from '$lib/ui/icons';
   import type { AskContext } from '$lib/core/ai';
   import { tick, untrack } from 'svelte';
+  import { getLayer } from '$lib/router/layer';
   import { api, ApiError } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
@@ -36,7 +49,8 @@
   import QuickLook from './everyday/files/QuickLook.svelte';
   import FolderPicker from './everyday/files/FolderPicker.svelte';
   import ShareLinkSheet from './everyday/files/ShareLinkSheet.svelte';
-  import CleanupSheet from './everyday/files/CleanupSheet.svelte';
+  import CleanupSheet, { type CleanupView } from './everyday/files/CleanupSheet.svelte';
+  import AiChips from './everyday/AiChips.svelte';
   import StorageSheet from './everyday/files/StorageSheet.svelte';
   import SwipeRow, { type SwipeAction } from './everyday/files/SwipeRow.svelte';
   import { BLOB_MAX, copyText, openOnPc, saveLabel, saveToPhone, shareFiles, transfer, trash } from './everyday/files/ops';
@@ -88,6 +102,7 @@
         ]);
         if (my !== seq) return;
         recent = r.entries;
+        if (mode === 'root') void loadDownloads();
       }
       err = null;
     } catch (e) {
@@ -145,6 +160,81 @@
   const cleanup = $derived(inDownloads && listing ? cleanupCandidates(listing.entries) : []);
   const cleanupSize = $derived(cleanup.reduce((n, e) => n + (e.size ?? 0), 0));
 
+  // ---------------------------------------------------------------- root: "drive nearly full" cleanup suggestion
+  const FULL_AT = 0.85;
+  const DL_BIG = 10 * 1024 ** 3;
+  let dlList = $state<FileEntry[] | null>(null);
+  let dlDone = $state(false);
+  async function loadDownloads() {
+    const d = downloadsDir;
+    if (!d) return void (dlDone = true);
+    try {
+      dlList = (await api.get<FileList>('/files/list', { query: { path: d } })).entries;
+    } catch {
+      // the suggestion is a nicety; drives still show without it
+    } finally {
+      dlDone = true;
+    }
+  }
+  const usedFrac = (d: FileRoot) => (d.total && d.free != null ? 1 - d.free / d.total : 0);
+  const onDrive = (d: FileRoot | null | undefined, p: string | null) => !!d?.path && !!p && p.toLowerCase().startsWith(d.path.toLowerCase());
+  const fullest = $derived([...(roots?.drives ?? [])].filter((d) => d.path && d.total && d.kind !== 'removable').sort((a, b) => usedFrac(b) - usedFrac(a))[0] ?? null);
+  const dlDrive = $derived((roots?.drives ?? []).find((d) => onDrive(d, downloadsDir)) ?? null);
+  const dlSize = $derived((dlList ?? []).reduce((n, e) => n + (e.kind === 'dir' ? 0 : (e.size ?? 0)), 0));
+  const dlWins = $derived(cleanupCandidates(dlList ?? []).reduce((n, e) => n + (e.size ?? 0), 0));
+  let hintHidden = $state(hintSnoozed());
+  const sug = $derived.by(() => {
+    if (hintHidden || !dlDone || !roots) return null;
+    const full = fullest && usedFrac(fullest) >= FULL_AT ? fullest : null;
+    const drive = full ?? (dlSize >= DL_BIG ? dlDrive : null);
+    if (!drive) return null;
+    // Downloads lives on this drive: old installers + duplicates; otherwise duplicates on that drive
+    const dlHere = drive.id === dlDrive?.id;
+    return {
+      drive,
+      view: (dlHere ? 'biggest' : 'duplicates') as CleanupView,
+      title: full ? `${full.name} is ${Math.round(usedFrac(full) * 100)}% full` : `Downloads is using ${bytes(dlSize, 0)}`,
+      sub: dlHere && dlWins ? `${bytes(dlWins, 0)} in old installers, plus duplicate copies` : 'Duplicate copies and large files you can clear',
+    };
+  });
+  function hideHint() {
+    haptic('light');
+    hintHidden = true;
+    try {
+      localStorage.setItem(HINT_KEY, String(Date.now()));
+    } catch {
+      /* private mode */
+    }
+  }
+
+  // root AI shortcuts under the search field
+  const ROOT_AI = [
+    { label: 'What’s taking space?', question: 'What’s using the most space on my PC, and what can I clear?' },
+    { label: 'Find duplicates', question: 'Find duplicate copies of files I can remove.' },
+  ];
+  function rootAi(p: { label: string }) {
+    if (p.label === ROOT_AI[0].label) openStorage(sug?.drive ?? fullest ?? defaultDrive, true);
+    else openCleanup(downloadsDir, 'duplicates', null);
+  }
+
+  // ---------------------------------------------------------------- favourites: animate a newly starred item into place
+  const layer = getLayer();
+  let freshFav = $state(false);
+  let freshT: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const paths = filePrefs.favs.map((f) => f.path);
+    // only the visible root page diffs; when it is under a pushed folder, it catches up on return
+    if (mode !== 'root' || layer?.active === false) return;
+    const prev = seenFavs;
+    seenFavs = paths;
+    if (!prev || !paths.some((p) => !prev.includes(p))) return;
+    untrack(() => {
+      freshFav = true;
+      clearTimeout(freshT);
+      freshT = setTimeout(() => (freshFav = false), 1200);
+    });
+  });
+
   // ---------------------------------------------------------------- search (server-side, recursive)
   const scope = $derived<'folder' | 'pc'>(mode === 'root' ? 'pc' : filePrefs.scope);
   const remote = $derived(mode !== 'recent' && q.length >= 2);
@@ -199,6 +289,23 @@
     entry: FileEntry;
     snippet: string;
     score: number;
+    /** proposed: short "why it matched" line ("Mentions “lease” · Modified Mar 2026") */
+    reason?: string;
+    /** proposed: phrases to highlight in the snippet */
+    matches?: string[];
+  }
+  const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  /** split a snippet into plain / highlighted runs (no {@html}: snippets are file contents) */
+  function marks(text: string, terms: string[] | undefined) {
+    const words = terms?.length ? terms : q.split(/\s+/).filter((w) => w.length >= 4);
+    const ts = [...new Set(words.map((t) => t.trim()).filter((t) => t.length > 1))].sort((a, b) => b.length - a.length);
+    if (!ts.length) return [{ t: text, m: false }];
+    const re = new RegExp(`(${ts.map(reEsc).join('|')})`, 'gi');
+    const low = new Set(ts.map((t) => t.toLowerCase()));
+    return text
+      .split(re)
+      .filter(Boolean)
+      .map((t) => ({ t, m: low.has(t.toLowerCase()) }));
   }
   interface SemResult {
     query: string;
@@ -453,10 +560,14 @@
 
   let cleanOpen = $state(false);
   let cleanDir = $state<string | null>(null);
-  function openCleanup(dir = downloadsDir) {
+  let cleanView = $state<CleanupView>('installers');
+  let cleanScope = $state<FileRoot | null>(null);
+  function openCleanup(dir = downloadsDir, view: CleanupView = 'installers', scope: FileRoot | null = null) {
     if (!dir) return;
     haptic('light');
     cleanDir = dir;
+    cleanView = view;
+    cleanScope = scope;
     cleanOpen = true;
   }
 
@@ -466,12 +577,20 @@
     const ds = (roots?.drives ?? []).filter((d) => d.path && d.total);
     return ds.find((d) => /^c:/i.test(d.path ?? '')) ?? ds.sort((a, b) => (b.total! - (b.free ?? 0)) / b.total! - (a.total! - (a.free ?? 0)) / a.total!)[0] ?? null;
   });
-  function openStorage(d: FileRoot | null = defaultDrive) {
+  let storeExplain = $state(false);
+  function openStorage(d: FileRoot | null = defaultDrive, explain = false) {
     if (!d) return;
     haptic('light');
     storeDrive = d;
+    storeExplain = explain;
     storeOpen = true;
   }
+  /** Storage › Free Up Space: biggest wins when Downloads is on that drive, else its duplicates */
+  const cleanupFromStorage = () => {
+    const d = storeDrive;
+    after(() => (onDrive(d, downloadsDir) ? openCleanup(downloadsDir, 'biggest', d) : openCleanup(downloadsDir, 'duplicates', d)));
+  };
+  const rootAiActive = $derived(storeOpen && storeExplain ? ROOT_AI[0].label : cleanOpen && cleanView === 'duplicates' ? ROOT_AI[1].label : null);
 
   // ---------------------------------------------------------------- file actions
   function drop(paths: Set<string>) {
@@ -604,7 +723,7 @@
   // ---------------------------------------------------------------- deep links (?sheet=look|share|move|copy|cleanup|storage|summary, ?file=, ?drive=, ?select=, ?q=)
   let applied = '';
   $effect(() => {
-    const key = JSON.stringify([params.sheet, params.file, params.drive, params.select, params.q, params.ai, path, mode]);
+    const key = JSON.stringify([params.sheet, params.file, params.drive, params.select, params.q, params.ai, params.view, params.explain, path, mode]);
     const ready = !!roots && (mode === 'folder' ? !!listing : !!recent);
     if (!enabled || !ready || applied === key) return;
     applied = key;
@@ -631,9 +750,20 @@
       picked = n > 0 ? Object.fromEntries(sortEntries(pool, sortKey, sortDesc, mode === 'folder').filter((e) => e.kind !== 'dir').slice(0, n).map((e) => [e.path, e])) : {};
     }
     const s = params.sheet;
-    if (!s) return;
-    if (s === 'cleanup') return openCleanup(inDownloads ? here : downloadsDir);
-    if (s === 'storage') return openStorage([...(roots?.drives ?? []), ...(roots?.other ?? [])].find((d) => d.name.includes(params.drive ?? '\0') || d.path?.toLowerCase().startsWith((params.drive ?? '\0').toLowerCase())) ?? defaultDrive);
+    if (!s) {
+      // ?q=…&ai=1 on the root: run the AI search right away
+      if (params.q && params.ai && mode !== 'recent') {
+        await tick();
+        void askSemantic();
+      }
+      return;
+    }
+    const drive = [...(roots?.drives ?? []), ...(roots?.other ?? [])].find((d) => d.name.includes(params.drive ?? '\0') || d.path?.toLowerCase().startsWith((params.drive ?? '\0').toLowerCase()));
+    if (s === 'cleanup') {
+      const v = (['biggest', 'installers', 'duplicates'] as const).find((x) => x === params.view) ?? 'installers';
+      return openCleanup(inDownloads ? here : downloadsDir, v, drive ?? (v === 'installers' ? null : (sug?.drive ?? dlDrive)));
+    }
+    if (s === 'storage') return openStorage(drive ?? defaultDrive, !!params.explain);
     if (s === 'summary') return void summarizeSel();
     if (s === 'mkdir' && mode === 'folder') return startMkdir();
     const e = await resolveFile();
@@ -700,16 +830,16 @@
   <span class="fck" class:on aria-hidden="true">{#if on}<Icon name="check" size={13} stroke={3} />{/if}</span>
 {/snippet}
 
-{#snippet fileRow(e: FileEntry, ctx: 'list' | 'found' | 'recent', sub?: string)}
+{#snippet fileRow(e: FileEntry, ctx: 'list' | 'found' | 'recent', sub?: string, hit?: SemHit)}
   {@const on = !!picked[e.path]}
   <SwipeRow id={e.path} leading={leadFor(e)} trailing={trailFor(e)} disabled={selecting}>
     <ContextMenu title={e.name} items={menuFor(e, ctx)}>
       <Pressable
-        class="frow"
+        class="frow{hit ? ' tall' : ''}"
         feedback="highlight"
         onclick={() => tapEntry(e)}
         pressed={selecting ? on : undefined}
-        label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}"
+        label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}{hit?.reason ? `, ${hit.reason}` : ''}"
       >
         {#if selecting}{@render check(on)}{/if}
         <span class="fl">{@render thumbFor(e, 40)}</span>
@@ -719,6 +849,14 @@
             {#if isFav(e.path)}<span class="fstar" aria-label="Favorite"><Icon name="star" size={11} stroke={0} /></span>{/if}
             {sub ?? (ctx === 'list' ? meta(e) : placed(e))}
           </span>
+          {#if hit}
+            <span class="fwhy">
+              <span class="fwr"><Icon name="sparkle" size={11} stroke={2.4} /><span>{hit.reason || 'Matched by what’s inside'}</span></span>
+              {#if hit.snippet}
+                <span class="fwq">{#each marks(hit.snippet, hit.matches) as s, i (i)}{#if s.m}<mark>{s.t}</mark>{:else}{s.t}{/if}{/each}</span>
+              {/if}
+            </span>
+          {/if}
         </span>
         {#if e.kind === 'dir' && !selecting}
           <span class="fc" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
@@ -737,11 +875,11 @@
       pressed={selecting ? on : undefined}
       label="{e.name}, {e.kind === 'dir' ? 'folder' : KIND_LABEL[kindOf(e)]}"
     >
-      <span class="fca" class:picked={on}>
+      <span class="fca" class:picked={on} class:img={cellImg(e)}>
         {#if e.kind === 'dir'}
           <FileIcon kind="folder" size={76} />
         {:else if cellImg(e)}
-          <FileThumb entry={e} size={112} fill radius={12} />
+          {@render tileThumb(e, 112, 12, 52)}
         {:else}
           <FileIcon kind={kindOf(e)} ext={e.ext} size={68} />
         {/if}
@@ -751,6 +889,15 @@
       <span class="fcs">{e.kind === 'dir' ? short(e.modified_ms) : bytes(e.size)}</span>
     </Pressable>
   </ContextMenu>
+{/snippet}
+
+{#snippet tileThumb(e: FileEntry, size: number, radius: number, icon: number)}
+  <!-- shimmer + file-type icon under the thumbnail until it decodes (FileThumb's own placeholder is flat) -->
+  <span class="tph" style="--r:{radius}px" aria-hidden="true">
+    <Skeleton w="100%" h="100%" r="{radius}px" />
+    <span class="tpi"><FileIcon kind={kindOf(e)} ext={e.ext} size={icon} /></span>
+  </span>
+  <FileThumb entry={e} {size} fill {radius} />
 {/snippet}
 
 {#snippet uploadCard()}
@@ -811,7 +958,7 @@
         {#if sem.results.length}
           <div class="flist surface">
             {#each sem.results as h (h.entry.path)}
-              {@render fileRow(h.entry, 'found', h.snippet || placed(h.entry))}
+              {@render fileRow(h.entry, 'found', placed(h.entry), h)}
             {/each}
           </div>
         {/if}
@@ -877,6 +1024,9 @@
       </EmptyState>
     {:else}
       {@render searchBox()}
+      {#if !remote}
+        <div class="rootai"><AiChips prompts={ROOT_AI} active={rootAiActive} onpick={rootAi} /></div>
+      {/if}
       {#if remote}
         {@render results()}
       {:else}
@@ -898,7 +1048,7 @@
                   <Pressable class="rc" onclick={() => openLook(e)} label="{e.name}, {KIND_LABEL[kindOf(e)]}, {when(e.modified_ms)}">
                     <span class="rca" class:img={cellImg(e)}>
                       {#if cellImg(e)}
-                        <FileThumb entry={e} size={104} fill radius={14} />
+                        {@render tileThumb(e, 104, 14, 44)}
                       {:else}
                         <FileIcon kind={kindOf(e)} ext={e.ext} size={56} />
                       {/if}
@@ -912,7 +1062,7 @@
           </div>
         </section>
 
-        {#if filePrefs.favs.length}
+        <div class="favg" class:fresh={freshFav}>
           <ListGroup header="Favorites">
             {#each filePrefs.favs as f (f.path)}
               <ContextMenu
@@ -929,9 +1079,17 @@
                   {/snippet}
                 </ListRow>
               </ContextMenu>
+            {:else}
+              <div class="favnone">
+                <span class="favi" aria-hidden="true"><Icon name="star" size={17} stroke={0} /></span>
+                <span class="favt">
+                  <span class="favtt">Star a folder to pin it here</span>
+                  <span class="favts">Swipe right on any folder or file, or press and hold › Add to Favorites</span>
+                </span>
+              </div>
             {/each}
           </ListGroup>
-        {/if}
+        </div>
 
         <ListGroup header="Locations">
           {#if !roots}
@@ -960,7 +1118,7 @@
                   ]}
                 >
                   <Pressable class="drv" feedback="highlight" onclick={() => r.path && openFolder(r.path)} disabled={!r.path} label="{r.name}{r.free != null ? `, ${bytes(r.free, 0)} free` : ''}">
-                    <span class="dri tone-{r.kind === 'wsl' ? 'good' : r.kind === 'removable' ? 'warn' : 'neutral'}" aria-hidden="true">
+                    <span class="dri tone-{r.kind === 'wsl' ? 'good' : 'neutral'}" aria-hidden="true">
                       <Icon name={r.kind === 'wsl' ? 'terminal' : 'disk'} size={19} stroke={2} />
                     </span>
                     <span class="drm">
@@ -980,6 +1138,17 @@
                   </Pressable>
                 {/if}
               </div>
+              {#if sug && sug.drive.id === r.id}
+                <div class="dsug" role="group" aria-label="Storage suggestion">
+                  <span class="dsi" aria-hidden="true"><Icon name="wand" size={17} stroke={2} /></span>
+                  <span class="dsm">
+                    <span class="dst">{sug.title}</span>
+                    <span class="dss">{sug.sub}</span>
+                  </span>
+                  <Button variant="filled" size="sm" onclick={() => sug && openCleanup(downloadsDir, sug.view, sug.drive)}>Review</Button>
+                  <Pressable class="dsx" onclick={hideHint} label="Hide this suggestion for a week"><Icon name="close" size={12} stroke={2.6} /></Pressable>
+                </div>
+              {/if}
             {/each}
           </ListGroup>
         {/if}
@@ -1125,8 +1294,8 @@
 />
 <ShareLinkSheet bind:open={linkOpen} entry={linkEntry} />
 <FolderPicker bind:open={pickOpen} op={pickOp} items={pickItems} {roots} start={mode === 'folder' ? here : null} onpick={onPick} />
-<CleanupSheet bind:open={cleanOpen} dir={cleanDir} {aiOn} onchange={() => void load(true)} />
-<StorageSheet bind:open={storeOpen} drive={storeDrive} {aiOn} onopen={(p) => ((storeOpen = false), after(() => openFolder(p)))} oncleanup={() => after(() => openCleanup())} />
+<CleanupSheet bind:open={cleanOpen} dir={cleanDir} {aiOn} view={cleanView} scope={cleanScope} onchange={() => void load(true)} />
+<StorageSheet bind:open={storeOpen} drive={storeDrive} {aiOn} explain={storeExplain} onopen={(p) => ((storeOpen = false), after(() => openFolder(p)))} oncleanup={cleanupFromStorage} />
 
 <Sheet bind:open={sumOpen} title="Summary" subtitle="{sumN} {sumN === 1 ? 'item' : 'items'}">
   {#if sumNonce}
@@ -1234,7 +1403,51 @@
     margin-bottom: 4px;
   }
   .rca.img {
+    position: relative;
+  }
+  .rca.img:has(:global(img.on)) {
     background: none;
+  }
+  /* thumbnail placeholder: shimmer + faint file-type icon until the image decodes */
+  .tph {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r);
+    overflow: hidden;
+    pointer-events: none;
+    transition: opacity 260ms var(--ease-out);
+  }
+  .tph :global(.sk-wrap) {
+    position: absolute;
+    inset: 0;
+  }
+  .tpi {
+    position: relative;
+    display: grid;
+    opacity: 0.5;
+  }
+  .rca :global(.fth .ph),
+  .fca :global(.fth .ph) {
+    display: none;
+  }
+  .rca:has(:global(img.on)) .tph,
+  .fca:has(:global(img.on)) .tph {
+    opacity: 0;
+  }
+  .rca:has(:global(.fth .ic)) .tph,
+  .fca:has(:global(.fth .ic)) .tph {
+    display: none;
+  }
+  .fca.img {
+    position: relative;
+  }
+  .fca.img .tph {
+    background: var(--surface);
+  }
+  .rootai {
+    margin-top: calc(-1 * var(--sp-1));
   }
   .rcn {
     width: 100%;
@@ -1475,6 +1688,55 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* AI search: why this file matched */
+  :global(.frow.tall) {
+    align-items: flex-start;
+    padding-top: 11px !important;
+    padding-bottom: 11px !important;
+  }
+  .fwhy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 5px;
+  }
+  .fwr {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+  }
+  .fwr > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fwr :global(svg) {
+    flex: none;
+  }
+  .fwq {
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--label-2);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .fwq mark {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+    background: var(--accent-soft);
+    border-radius: 4px;
+    padding: 0 2px;
+    margin: 0 -1px;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
   .fc {
     flex: none;
     color: var(--label-4);
@@ -1645,6 +1907,9 @@
     font-size: 17px;
     color: var(--label);
   }
+  .nrow:has(.nin:focus-visible) {
+    box-shadow: 0 0 0 2px var(--focus);
+  }
   :global(.nclr) {
     flex: none;
     display: grid !important;
@@ -1693,6 +1958,109 @@
     margin-right: 6px;
     border-radius: 50%;
     color: var(--accent);
+  }
+  .dsug + .drw::before {
+    content: '';
+    position: absolute;
+    left: calc(var(--sp-4) + 44px);
+    right: 0;
+    top: 0;
+    border-top: 0.5px solid var(--separator);
+    z-index: 1;
+  }
+  /* "drive nearly full" suggestion, tucked under the drive it is about */
+  .dsug {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: -4px var(--sp-4) 12px calc(var(--sp-4) + 44px);
+    padding: 10px 4px 10px 12px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    animation: f-rise 320ms var(--ease-out) both;
+  }
+  .dsi {
+    flex: none;
+    display: grid;
+    color: var(--accent);
+  }
+  .dsm {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .dst {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .dss {
+    font-size: var(--fs-caption1);
+    line-height: 1.3;
+    color: var(--label-2);
+  }
+  .dsug :global(.dsx) {
+    flex: none;
+    display: grid !important;
+    place-items: center;
+    width: 32px;
+    height: 44px;
+    margin: -6px 0;
+    color: var(--label-3);
+  }
+
+  /* ------------------------------------------------------------ favourites: empty hint + new star */
+  .favnone {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: var(--row-h);
+    padding: 10px var(--sp-4);
+  }
+  .favi {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    color: var(--warn);
+    background: color-mix(in oklch, var(--warn) 16%, transparent);
+  }
+  .favi :global(svg) {
+    fill: currentColor;
+  }
+  .favt {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .favtt {
+    font-size: var(--fs-body);
+    color: var(--label);
+  }
+  .favts {
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+    color: var(--label-3);
+  }
+  .favg.fresh :global(.cm-host:last-child) {
+    animation: f-fav-in 560ms var(--spring-bouncy) 120ms both;
+    transform-origin: 30% 50%;
+  }
+  @keyframes f-fav-in {
+    from {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   /* ------------------------------------------------------------ search scope + status */
@@ -1931,7 +2299,12 @@
   :global([data-motion='reduce']) .fck {
     transition: none;
   }
-  :global([data-motion='reduce']) .selbar {
+  :global([data-motion='reduce']) .selbar,
+  :global([data-motion='reduce']) .dsug,
+  :global([data-motion='reduce']) .favg.fresh :global(.cm-host:last-child) {
     animation: none;
+  }
+  :global([data-motion='reduce']) .tph {
+    transition: none;
   }
 </style>

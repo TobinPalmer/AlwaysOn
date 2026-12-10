@@ -6,7 +6,11 @@
 //   POST   /calendar/events       EventInput → CalendarEvent
 //   PATCH  /calendar/events/{id}  Partial<EventInput> → CalendarEvent
 //   DELETE /calendar/events/{id}  → {ok}
-//   sources[].color, events[].editable
+//   sources[].{id,color,provider,host,calendars,updated_ms}, events[].editable
+//   POST   /calendar/sources              {name,url,color,provider} → {source}   (validates + test-fetches the feed)
+//   PATCH  /calendar/sources/{id}         {color?, name?}           → {source}
+//   DELETE /calendar/sources/{id}                                    → {ok}
+//   POST   /calendar/sources/{id}/refresh                            → {source}
 //   GET /files/search             fallback only (the Files mock module is merged first and wins if it has one)
 import { publish, sleep, fail, type Body, type MockRoute, type MockExt, type MockAction } from '$lib/mock/ext';
 import { now, MIN, HOUR, DAY, hash } from './util';
@@ -15,8 +19,35 @@ import type { FileEntry } from '$lib/types/system';
 
 // ======================================================================================== calendar
 
-const CAL = { Work: '#0a84ff', Personal: '#ff9f0a', Family: '#30d158', 'US Holidays': '#ff375f' } as const;
-type Cal = keyof typeof CAL;
+type Cal = 'Work' | 'Personal' | 'Family' | 'US Holidays';
+/** calendar → colour (mutable: PATCH /calendar/sources recolours, POST adds) */
+const CAL: Record<string, string> = { Work: '#0a84ff', Personal: '#ff9f0a', Family: '#30d158', 'US Holidays': '#ff375f' };
+/** calendars that accept event writes (CalDAV / Google); subscribed ICS feeds are read-only */
+const WRITABLE = new Set(['Work', 'Personal', 'Family']);
+
+// ---------------------------------------------------------------- sources (the [calendar] ics list)
+interface MockSource {
+  id: string;
+  name: string;
+  provider: 'google' | 'outlook' | 'icloud' | 'ics';
+  host: string;
+  ok: boolean;
+  error?: string;
+  updated_ms: number;
+  /** added from the phone: generates a few events so the new calendar isn't empty */
+  extra?: { pool: string[]; wd: number[]; h: number };
+}
+const SOURCES: MockSource[] = [
+  { id: 'work', name: 'Work', provider: 'google', host: 'calendar.google.com', ok: true, updated_ms: 0 },
+  { id: 'personal', name: 'Personal', provider: 'icloud', host: 'p42-caldav.icloud.com', ok: true, updated_ms: 0 },
+  { id: 'family', name: 'Family', provider: 'icloud', host: 'p42-caldav.icloud.com', ok: true, updated_ms: 0 },
+  { id: 'us-holidays', name: 'US Holidays', provider: 'google', host: 'calendar.google.com', ok: true, updated_ms: 0 },
+];
+const EXTRA_POOLS = [
+  { pool: ['Soccer practice', 'Game day'], wd: [2, 6], h: 17.5 },
+  { pool: ['Office hours', 'Seminar'], wd: [1, 3], h: 15 },
+  { pool: ['Book club', 'Volunteer shift'], wd: [4, 0], h: 18.5 },
+];
 type Ev = [dayOff: number, startH: number, durMin: number, title: string, cal: Cal, location?: string, url?: string];
 
 // One-off events around today (the screenshot window), relative to local midnight.
@@ -91,7 +122,7 @@ const ymd = (ms: number) => {
 };
 
 function make(id: string, s: number, e: number, title: string, cal: string, allDay: boolean, location?: string, url?: string): CalendarEvent {
-  const color = (CAL as Record<string, string>)[cal] ?? '#8e8e93';
+  const color = CAL[cal] ?? '#8e8e93';
   return {
     id,
     title,
@@ -105,7 +136,7 @@ function make(id: string, s: number, e: number, title: string, cal: string, allD
     start_ms: s,
     end_ms: e,
     // backend gap: whether the source calendar accepts writes (CalDAV / Google), ICS feeds are read-only
-    ...({ editable: cal !== 'US Holidays' } as object),
+    ...({ editable: WRITABLE.has(cal) } as object),
   };
 }
 
@@ -138,9 +169,19 @@ function eventsIn(from: number, to: number): CalendarEvent[] {
       out.push(make(`g-${key}-${k}`, day + sh * HOUR, day + sh * HOUR + dur * MIN, title, cal, false, location, url));
     }
   }
+  // calendars added from the phone
+  for (const s of SOURCES) {
+    if (!s.extra) continue;
+    const { pool, wd, h } = s.extra;
+    for (let day = midnight(from); day < to; day = addDays(day, 1)) {
+      const i = wd.indexOf(new Date(day).getDay());
+      if (i >= 0) out.push(make(`x-${s.id}-${ymd(day)}`, day + h * HOUR, day + h * HOUR + 90 * MIN, pool[i], s.name, false));
+    }
+  }
   out.push(...added);
+  const live = new Set(SOURCES.map((s) => s.name));
   return out
-    .filter((e) => !removed.has(e.id))
+    .filter((e) => !removed.has(e.id) && live.has(e.calendar))
     .map((e) => {
       const p = patches.get(e.id);
       const r = rsvps.get(e.id);
@@ -164,14 +205,21 @@ function calendarTopic(): CalendarTopic {
     events,
     next: timed[0] ?? null,
     upcoming: timed.slice(0, 5),
-    sources: [
-      { name: 'Work (Google)', kind: 'ics', ok: true, count: count('Work'), ...({ color: CAL.Work } as object) },
-      { name: 'Personal (iCloud)', kind: 'ics', ok: true, count: count('Personal'), ...({ color: CAL.Personal } as object) },
-      { name: 'Family (iCloud)', kind: 'ics', ok: true, count: count('Family'), ...({ color: CAL.Family } as object) },
-      { name: 'US Holidays', kind: 'ics', ok: true, count: count('US Holidays'), ...({ color: CAL['US Holidays'] } as object) },
-    ],
+    sources: SOURCES.map((s) => sourceOut(s, count(s.name))),
     range,
     updated_ms: t - 4 * MIN,
+  };
+}
+
+function sourceOut(s: MockSource, count?: number) {
+  const n = count ?? eventsIn(midnight() - DAY, midnight() + 15 * DAY).filter((e) => e.calendar === s.name).length;
+  return {
+    name: s.name,
+    kind: 'ics' as const,
+    ok: s.ok,
+    count: s.ok ? n : 0,
+    ...(s.error ? { error: s.error } : {}),
+    ...({ id: s.id, color: CAL[s.name], provider: s.provider, host: s.host, calendars: [s.name], updated_ms: s.updated_ms || now() - 4 * MIN } as object),
   };
 }
 
@@ -337,11 +385,10 @@ function draftFrom(text: string, t0: number) {
 }
 
 // ---------------------------------------------------------------- event CRUD
-const CALS = Object.keys(CAL);
 function validate(b: Body, partial = false) {
   if (!partial || 'title' in b) if (!String(b.title ?? '').trim()) fail(400, 'Add a title');
-  if (!partial || 'calendar' in b) if (!CALS.includes(String(b.calendar))) fail(400, `Unknown calendar “${b.calendar}”`);
-  if (b.calendar === 'US Holidays') fail(409, 'US Holidays is a read-only subscription');
+  if (!partial || 'calendar' in b) if (!(String(b.calendar) in CAL)) fail(400, `Unknown calendar “${b.calendar}”`);
+  if (!WRITABLE.has(String(b.calendar))) fail(409, `${b.calendar} is a read-only subscription`);
   if ('start_ms' in b || 'end_ms' in b || !partial) {
     const s = Number(b.start_ms);
     const e = Number(b.end_ms);
@@ -383,7 +430,78 @@ function searchDocs(root: string, q: string) {
   return { path: root, query: q, results, scanned: 48_210, truncated: false, elapsed_ms: 640 };
 }
 
+// ---------------------------------------------------------------- source management
+const HEX = /^#[0-9a-f]{6}$/i;
+const findSource = (id: string) => SOURCES.find((s) => s.id === decodeURIComponent(id) || s.name === decodeURIComponent(id)) ?? fail(404, 'Calendar not found');
+const slug = (n: string) => n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'calendar';
+
+const sourceRoutes: MockRoute[] = [
+  [
+    'POST',
+    /^\/calendar\/sources$/,
+    async (b) => {
+      const name = String(b.name ?? '').trim();
+      const raw = String(b.url ?? '').trim();
+      const color = String(b.color ?? '');
+      if (!name) fail(400, 'Give the calendar a name');
+      if (SOURCES.some((s) => s.name.toLowerCase() === name.toLowerCase())) fail(409, `You already have a calendar named “${name}”`);
+      if (!HEX.test(color)) fail(400, 'color must be #rrggbb');
+      let u: URL;
+      try {
+        u = new URL(raw.replace(/^webcals?:\/\//i, 'https://'));
+      } catch {
+        return fail(400, 'That isn’t a valid address');
+      }
+      // the agent test-fetches the feed before saving it
+      await sleep(1100 + Math.random() * 500);
+      if (/example\.(com|org)|invalid|\/404/i.test(u.href)) fail(422, 'Couldn’t download that calendar (404 Not Found). Check that you copied the whole address.');
+      if (!/\.ics$|ical|webcal|calendar/i.test(raw)) fail(422, 'That address isn’t a calendar feed — it returned a web page, not iCal data.');
+      const id = `${slug(name)}-${(seq++).toString(36)}`;
+      const s: MockSource = { id, name, provider: (['google', 'outlook', 'icloud'].includes(String(b.provider)) ? b.provider : 'ics') as MockSource['provider'], host: u.hostname, ok: true, updated_ms: now(), extra: EXTRA_POOLS[SOURCES.length % EXTRA_POOLS.length] };
+      SOURCES.push(s);
+      CAL[name] = color;
+      changed();
+      return { source: sourceOut(s) };
+    },
+  ],
+  [
+    'PATCH',
+    /^\/calendar\/sources\/([^/]+)$/,
+    async (b, m) => {
+      const s = findSource(m[1]);
+      if ('color' in b && !HEX.test(String(b.color))) fail(400, 'color must be #rrggbb');
+      await sleep(220);
+      if ('color' in b) CAL[s.name] = String(b.color);
+      changed();
+      return { source: sourceOut(s) };
+    },
+  ],
+  [
+    'DELETE',
+    /^\/calendar\/sources\/([^/]+)$/,
+    async (_b, m) => {
+      const s = findSource(m[1]);
+      await sleep(400);
+      SOURCES.splice(SOURCES.indexOf(s), 1);
+      changed();
+      return { ok: true };
+    },
+  ],
+  [
+    'POST',
+    /^\/calendar\/sources\/([^/]+)\/refresh$/,
+    async (_b, m) => {
+      const s = findSource(m[1]);
+      await sleep(900);
+      s.updated_ms = now();
+      changed();
+      return { source: sourceOut(s) };
+    },
+  ],
+];
+
 const calendarRoutes: MockRoute[] = [
+  ...sourceRoutes,
   ['POST', /^\/calendar\/refresh$/, async () => (await sleep(900), changed(), { ok: true })],
   [
     'GET',
@@ -529,5 +647,5 @@ export const ext: MockExt = {
   actions,
   ask,
   // the mock serves event writes (incl. restore/rsvp), the draft parse and calendar-triggered automations
-  caps: { calendar_write: true, calendar_draft: true, calendar_trigger: true, automation_once: true },
+  caps: { calendar_write: true, calendar_draft: true, calendar_trigger: true, automation_once: true, calendar_sources: true },
 };

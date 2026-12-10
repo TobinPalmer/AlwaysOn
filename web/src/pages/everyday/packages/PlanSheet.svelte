@@ -11,7 +11,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import AiAnswer from '../AiAnswer.svelte';
   import AppIcon from './AppIcon.svelte';
-  import { buildPlan, clock, isSecurity, midTrunc, type Maintenance, type MgrX, type PlanItem } from './model';
+  import { buildPlan, clock, isSecurity, verDiff, type Maintenance, type MgrX, type PlanItem } from './model';
 
   interface Props {
     open: boolean;
@@ -87,7 +87,8 @@
       <span class="pn">{short(it)}</span>
       <span class="ps num">
         {#if mode === 'run'}
-          {midTrunc(it.u.current, 10)} → {midTrunc(it.u.latest, 14)}{#if isSecurity(it.u)}<span class="sec"> · Security</span>{/if}
+          {@const vd = verDiff(it.u.current, it.u.latest)}
+          {#if vd.base}{vd.base}{' · '}{/if}{vd.from} → <b class="vto">{vd.to}</b>{#if isSecurity(it.u)}<span class="sec">&nbsp;· Security</span>{/if}
         {:else}
           <span class="why tone-{it.tone ?? 'neutral'}">{it.reason}</span>
         {/if}
@@ -227,6 +228,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .vto {
+    color: var(--label-2);
+    font-weight: var(--w-semibold);
   }
   .sec {
     color: var(--bad);

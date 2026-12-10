@@ -11,7 +11,7 @@
   import type { IconName } from '$lib/ui/icons';
   import AppIcon from './AppIcon.svelte';
   import SwipeRow from './SwipeRow.svelte';
-  import { isMajor, isSecurity, kbOf, needsRestart, verChange, type MgrX, type PkgX, type SwipeAction } from './model';
+  import { isMajor, isSecurity, kbOf, needsRestart, verDiff, type MgrX, type PkgX, type SwipeAction } from './model';
 
   type MenuItem = { label: string; icon?: IconName; destructive?: boolean; disabled?: boolean; run: () => void };
   interface Props {
@@ -38,7 +38,7 @@
   const wu = $derived(m.id === 'winupdate');
   const single = $derived(m.features.upgrade_selected || m.updates.length === 1);
   const kb = $derived(wu ? kbOf(u) : null);
-  const vc = $derived(verChange(u.current, u.latest));
+  const vc = $derived(verDiff(u.current, u.latest));
   const sizeLabel = $derived(u.size_bytes && wu ? (u.size_bytes >= 1024 ** 3 ? `${(u.size_bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(u.size_bytes / 1024 ** 2)} MB`) : null);
   const shortName = $derived(wu ? u.name.replace(/^\d{4}-\d{2}\s+/, '').replace(/ for Windows 11, version \w+/, '').replace(/^Microsoft Defender Antivirus – /, 'Defender ') : u.name);
   const canUpdate = $derived(state === 'idle' && single && !u.firmware && !u.truncated && !u.explicit && !locked && !stale);
@@ -71,17 +71,17 @@
             <span class="vl">{kb}</span>
             {#if sizeLabel}<span class="sz">· {sizeLabel}</span>{/if}
           {:else}
+            {#if vc.base}<span class="vb">{vc.base}</span><span class="dot" aria-hidden="true">·</span>{/if}
             <span class="vc">{vc.from}</span>
-            <span class="arr" aria-hidden="true"><Icon name="chevron-right" size={10} stroke={2.6} /></span>
+            <span class="arr" aria-hidden="true">→</span>
             <span class="vl">{vc.to}</span>
           {/if}
         </span>
-        {#if state === 'idle' && (sec || major || u.explicit || u.truncated || restart || u.stops_miner || u.source === 'msstore' || u.firmware)}
+        {#if state === 'idle' && (sec || major || u.truncated || restart || u.stops_miner || u.source === 'msstore' || u.firmware)}
           <span class="tags">
             {#if u.firmware}<span class="tag warn">Firmware</span>{/if}
             {#if sec}<span class="tag bad"><Icon name="shield" size={10} stroke={2.4} />Security</span>{/if}
             {#if major}<span class="tag warn"><Icon name="warning" size={10} stroke={2.4} />Major</span>{/if}
-            {#if u.explicit && !u.firmware}<span class="tag"><Icon name="pin" size={10} stroke={2.4} />Pinned</span>{/if}
             {#if restart}<span class="tag"><Icon name="restart" size={10} stroke={2.4} />Restart</span>{/if}
             {#if u.stops_miner}<span class="tag"><Icon name="pause" size={10} stroke={2.6} />Pauses mining</span>{/if}
             {#if u.source === 'msstore'}<span class="tag">Microsoft Store</span>{/if}
@@ -97,15 +97,15 @@
         {:else if state === 'waiting' || state === 'queued'}
           <span class="wait" aria-hidden="true"><Icon name="clock" size={18} stroke={2} /></span>
         {:else if ok}
-          <Button variant="tinted" size="md" class="pk-pill" icon="check" label="{u.name} update started">Started</Button>
+          <Button variant="tinted" size="sm" class="pk-pill" icon="check" label="{u.name} update started">Started</Button>
         {:else if u.firmware}
-          <Button variant="gray" size="md" class="pk-pill" label="{u.name} details" onclick={onopen}>Details</Button>
+          <Button variant="gray" size="sm" class="pk-pill" label="{u.name} details" onclick={onopen}>Details</Button>
         {:else if u.truncated}
-          <Button variant="gray" size="md" round icon="info" label="Why {u.name} only updates with Update All" onclick={onopen} />
+          <Button variant="gray" size="sm" round class="pk-round" icon="info" label="Why {u.name} only updates with Update All" onclick={onopen} />
         {:else if u.explicit}
-          <Button variant="gray" size="md" class="pk-pill" icon="pin" disabled={locked || stale} label="Update pinned app {u.name}" onclick={onopen}>Update</Button>
+          <Button variant="gray" size="sm" class="pk-pill pinned" icon="lock" label="{u.name} is pinned. Details" onclick={onopen}>Pinned</Button>
         {:else if single}
-          <Button variant="tinted" size="md" class="pk-pill" loading={busy} disabled={locked || stale} label="{verb} {u.name}" onclick={onupdate}>{verb}</Button>
+          <Button variant="tinted" size="sm" class="pk-pill" loading={busy} disabled={locked || stale} label="{verb} {u.name}" onclick={onupdate}>{verb}</Button>
         {/if}
       </span>
     </div>
@@ -164,34 +164,53 @@
     flex-direction: column;
     gap: 1px;
   }
+  /* wraps to a second line before it truncates (App Store style) */
   .pn {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
     font-size: var(--fs-body);
     font-weight: var(--w-semibold);
     letter-spacing: -0.01em;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
   }
   .ver {
     display: flex;
     align-items: baseline;
-    flex-wrap: wrap;
-    column-gap: 3px;
+    column-gap: 4px;
     min-width: 0;
+    margin-top: 1px;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
     font-size: var(--fs-footnote);
     line-height: 1.35;
   }
+  /* the shared head may ellipsise; the part that changes never does */
+  .vb {
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--label-3);
+  }
+  .dot {
+    flex: none;
+    color: var(--label-4);
+  }
   .vc {
-    font-size: var(--fs-caption1);
+    flex: none;
     color: var(--label-2);
   }
   .arr {
-    align-self: center;
-    display: inline-flex;
+    flex: none;
     color: var(--label-3);
   }
   .vl {
+    flex: none;
     color: var(--label);
     font-weight: var(--w-semibold);
   }
@@ -250,9 +269,34 @@
     place-items: center;
     min-width: 44px;
   }
+  /* App Store capsule: 30 px tall, ~72 px wide, 44 px hit area */
   .pa :global(.btn.pk-pill) {
-    padding: 0 16px;
+    position: relative;
+    height: 30px;
+    min-width: 72px;
+    padding: 0 12px;
     font-size: var(--fs-subhead);
+    font-weight: var(--w-bold);
+    letter-spacing: -0.01em;
+  }
+  .pa :global(.btn.pk-pill .inner) {
+    gap: 4px;
+  }
+  .pa :global(.btn.pk-pill.pinned) {
+    color: var(--label-2);
+    font-weight: var(--w-semibold);
+  }
+  .pa :global(.btn.pk-round) {
+    position: relative;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+  }
+  .pa :global(.btn.pk-pill)::after,
+  .pa :global(.btn.pk-round)::after {
+    content: '';
+    position: absolute;
+    inset: -7px -4px;
   }
   .wait {
     color: var(--label-3);

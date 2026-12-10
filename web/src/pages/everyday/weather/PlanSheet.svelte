@@ -44,13 +44,40 @@
   const chosen = $derived(plan ? plan.steps.filter((s) => !off[s.id]) : []);
   const name = $derived(plan?.id === 'heatwave' ? 'Heat-wave plan' : 'Keep your PC cool');
   const aiOn = $derived(!caps.known || caps.has('ai'));
-  const why = $derived(
-    plan
-      ? plan.id === 'heatwave'
-        ? `Heat wave coming. Explain briefly why I should ${plan.question.toLowerCase().replace(/\?$/, '')} — in terms of my laptop's GPU/CPU temperatures, fan noise and mining output. Steps proposed: ${plan.steps.map((s) => s.title).join('; ')}.`
-        : `Hot afternoon. Explain briefly why I should ${plan.question.toLowerCase().replace(/\?$/, '')} — in terms of my laptop's temperatures, fan noise and mining output. Steps proposed: ${plan.steps.map((s) => s.title).join('; ')}.`
-      : '',
-  );
+  type Facts = {
+    units?: string;
+    days?: { day: string; max: number; min: number }[];
+    expected?: Record<string, number | null>;
+    mining_hours_before?: number;
+    mining_hours_after?: number;
+    current_window?: string;
+    outside_peak?: string;
+    outside_now?: string;
+  };
+  /** The question pins the AI to the exact days/hours/temps the plan was computed from (pcplan.ts facts),
+   *  so the rationale can't drift to its own reading of the forecast. */
+  const why = $derived.by(() => {
+    if (!plan) return '';
+    const f = plan.facts as Facts;
+    const u = String(f.units ?? '°');
+    const steps = plan.steps.map((s) => s.title.replace(/\u2060/g, '')).join('; ');
+    const e = f.expected ?? {};
+    const rule = 'Use only these days, hours and numbers; do not name any other day.';
+    if (plan.id === 'heatwave') {
+      const days = (f.days ?? []).map((x) => `${x.day} (high ${x.max}${u}, night low ${x.min}${u})`).join(' and ');
+      const est = [
+        e.gpu_afternoon_c != null && e.gpu_night_c != null ? `GPU about ${e.gpu_afternoon_c} °C mining in the afternoon vs ${e.gpu_night_c} °C at 1–7 AM` : '',
+        `mining ${f.mining_hours_before} h → ${f.mining_hours_after} h on those days`,
+        e.usd_lost_per_day != null ? `about $${e.usd_lost_per_day.toFixed(2)} less per hot day` : '',
+      ].filter(Boolean).join('; ');
+      return `Heat wave on ${days}. Explain briefly why I should mine only 1–7 AM on exactly those days, in terms of my laptop's GPU/CPU temperatures, fan noise and mining output. Expected effect: ${est}. Other days: ${f.current_window}. Steps proposed: ${steps}. ${rule}`;
+    }
+    const est = [
+      e.gpu_peak_c != null && e.gpu_after_c != null ? `GPU peak about ${e.gpu_peak_c} °C → ${e.gpu_after_c} °C` : '',
+      e.usd_lost_today != null ? `about $${e.usd_lost_today.toFixed(2)} less mining today` : '',
+    ].filter(Boolean).join('; ');
+    return `Hot afternoon today: ${f.outside_peak}, ${f.outside_now} now. Explain briefly why I should ${plan.question.toLowerCase().replace(/\?$/, '')}, in terms of my laptop's temperatures, fan noise and mining output.${est ? ` Expected effect: ${est}.` : ''} Steps proposed: ${steps}. ${rule}`;
+  });
 
   function toggle(id: string) {
     if (busy || finished) return;
@@ -100,6 +127,19 @@
       <span class="qi" aria-hidden="true"><Icon name={plan.icon} size={20} stroke={2.1} /></span>
       <p>{plan.question}</p>
     </div>
+
+    {#if plan.effect.length}
+      <div class="fx" role="group" aria-label="Expected effect">
+        {#each plan.effect as x (x.id)}
+          <div class="fxi" data-tone={x.tone}>
+            <span class="fxl">{x.label}</span>
+            <span class="fxv num">{x.value}</span>
+            <span class="fxs">{x.sub}</span>
+          </div>
+        {/each}
+      </div>
+      <p class="fxn">Estimated from the forecast and your miner’s live temperature and earnings.</p>
+    {/if}
 
     {#if aiOn}
       <div class="ai">
@@ -180,6 +220,49 @@
   }
   .ai {
     margin-bottom: var(--sp-5);
+  }
+  .fx {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    gap: 8px;
+  }
+  .fxi {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    padding: 10px 12px 11px;
+    border-radius: 14px;
+    background: var(--surface);
+  }
+  .fxl {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .fxv {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-bold);
+    letter-spacing: -0.01em;
+    color: var(--label);
+    white-space: nowrap;
+  }
+  .fxs {
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
+    text-wrap: balance;
+  }
+  .fxi[data-tone='good'] .fxs {
+    color: var(--good);
+  }
+  .fxi[data-tone='cost'] .fxv {
+    color: var(--warn);
+  }
+  .fxn {
+    margin: 6px 4px var(--sp-4);
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
   }
   .gh {
     padding: 0 var(--sp-4) 6px;

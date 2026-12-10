@@ -1,5 +1,6 @@
 // VPN page helpers: shapes for the endpoints the page uses beyond docs/API.md (marked "gap"), labels, flags.
 import type { IconName } from '$lib/ui/icons';
+import { getTarget } from '$lib/core/api';
 import type { IpVanishStatus, TailscalePeer, TailscaleStatus as BaseTailscaleStatus, VpnTopic, AutomationInput } from '$lib/types/extras';
 
 /**
@@ -22,7 +23,86 @@ export type TailscaleStatus = Omit<BaseTailscaleStatus, 'peers' | 'self'> & {
   self: BaseTailscaleStatus['self'] & { key_expiry_ms?: number | null };
   peers: TsPeer[];
   serve?: TsServe[] | null;
+  /**
+   * gap: the agent saw *this request* arrive from a tailnet address (100.64.0.0/10 / fd7a:115c:a1e0::/48) —
+   * catches setups the page's host can't reveal (a custom domain or reverse proxy in front of Tailscale).
+   */
+  via_tailscale?: boolean;
 };
+
+// ------------------------------------------------------------------------------------ lockout protection
+
+/**
+ * gap: changes that can cut the phone off accept `revert_after_s`; the agent schedules the inverse change and
+ * answers with a ticket. Unless the phone keeps it (`POST /vpn/revert/{token}/keep`) before `revert_at_ms`,
+ * the agent undoes it by itself — the "Keep this display setting?" safety net, run on the PC.
+ */
+export interface RevertTicket {
+  revert_token: string;
+  revert_at_ms: number;
+}
+export type Revertable<T> = T & Partial<RevertTicket>;
+/** what a guarded change does */
+export type GuardKind = 'ts-off' | 'exit' | 'kill' | 'connect';
+/** gap: `GET /vpn/revert` → `{pending}` — changes still waiting to be kept (restores the countdown after a reload) */
+export interface PendingRevert {
+  token: string;
+  kind: GuardKind;
+  /** "Tailscale off" */
+  label: string;
+  revert_at_ms: number;
+}
+/** seconds the agent waits for the phone to keep a guarded change */
+export const REVERT_S = 60;
+
+/** one confirm-then-keep flow (vpn/Guard.svelte) */
+export interface GuardAsk {
+  kind: GuardKind;
+  risk: Exclude<Risk, null>;
+  icon: IconName;
+  /** sheet title: "Turn Off Tailscale?" */
+  title: string;
+  /** bold first line: "You'll lose this connection to Zephyrus." */
+  lead: string;
+  /** "Turn it back on from the PC." */
+  body: string;
+  /** hold button: "Hold to Turn Off" */
+  hold: string;
+  /** state after the change, for the countdown: "Tailscale is off" */
+  done: string;
+  /** what the PC does at the deadline, after "Zephyrus will": "turn Tailscale back on" */
+  undo: string;
+  /** state after an undo: "Tailscale is back on" */
+  undone: string;
+  /** performs the change (passing `revertS` when the safety net is on); false = it failed (already reported) */
+  run: (revertS: number | null) => Promise<Partial<RevertTicket>[] | false>;
+}
+
+/** host this session talks to: the active computer's origin, else the page's own host (the PWA is served by the agent) */
+export function currentHost(): string {
+  const o = getTarget()?.origin;
+  if (o) {
+    try {
+      return new URL(o).hostname;
+    } catch {
+      /* fall through */
+    }
+  }
+  return typeof location !== 'undefined' ? location.hostname : '';
+}
+
+/**
+ * Whether a change can end this session: `cut` = it will (Tailscale off while connected through it, a new public
+ * IP while connected over the internet), `may` = it can (kill switch / exit node / tunnel routes can strand the
+ * tailnet), null = safe from here (LAN / same machine).
+ */
+export type Risk = 'cut' | 'may' | null;
+export function riskOf(kind: GuardKind, route: Route): Risk {
+  const remote = route === 'tailscale' || route === 'internet';
+  if (kind === 'ts-off') return route === 'tailscale' ? 'cut' : null;
+  if (kind === 'connect') return route === 'internet' ? 'cut' : route === 'tailscale' ? 'may' : null;
+  return remote ? 'may' : null;
+}
 
 /** gap: `POST /vpn/tailscale/login` → the URL `tailscale login` prints (open it on any device to sign the PC in). */
 export interface TsLogin {

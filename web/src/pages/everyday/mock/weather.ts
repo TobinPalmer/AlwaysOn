@@ -268,16 +268,123 @@ const weatherRoutes: MockRoute[] = [
   }],
 ];
 
-const ANSWERS = {
-  afternoon:
-    'Outside it peaks at **34° around 3 PM**, and your laptop breathes that air straight through its heatsinks. With the GPU already in the high 60s while mining, the fans would spend the afternoon near full speed.\n\n- **Silent profile** caps fan noise and trims a few degrees of boost heat — desktop work won’t notice.\n- **Throttling the miner at 70°** (instead of 85°) makes it duty-cycle rather than cook. You give up roughly **15% of today’s hashrate** (about $0.40) and the GPU stays 10–12° cooler.\n\nThe 4 PM storm cools things off, so switching back to Balanced tonight is fine.',
-  heatwave:
-    '**Thursday reaches 39° and Friday 41°**, and nights only drop to 26–27°. Mining through those afternoons keeps the GPU pinned at its 85° limit, so the thermal limiter would be pausing it anyway.\n\n- **1–7 AM** is the coolest stretch of the day (about 26°), so the GPU runs roughly 12° cooler at the same hashrate.\n- You keep about **a quarter of a normal day’s mining** without fighting throttling all afternoon.\n- On the other days your usual **7:30 AM–1:30 AM** window stays as it is, and Saturday’s cool change brings normal mining back.',
-  rain:
-    'Yes — two wet spells:\n\n1. **This afternoon:** a thunderstorm arrives around **3:40 PM** with heavy bursts up to 7 mm/h and gusty winds, clearing by about 7:30 PM (≈6 mm total).\n2. **Saturday–Sunday:** the southerly change brings storms then showers — **8–12 mm** each day.\n\nThursday and Friday are dry and very hot.',
-  plan:
-    'Get outside **before 11 AM** while it’s still under 30°. Head in by **3:30 PM** — the storm arrives around 3:40 PM with damaging-wind warnings, so it’s a good moment to save your work in case the power flickers.\n\nThursday and Friday are the hottest days of the year so far; plan indoor afternoons and let the PC mine overnight instead.',
+// ---------------------------------------------------------------------------------------- mock AI
+// Every answer is composed from the `data` the page sends with the question (the same numbers it shows),
+// never from hard-coded weekdays, so the rationale always names the days on screen.
+type Num = number | null | undefined;
+interface DayCtx { date: string; day?: string; cond?: string; min: number; max: number; pop?: number; rain?: number }
+interface HourCtx { t: string; temp: number; pop: number; cond: string }
+const dayName = (date: string, long = true) => new Date(`${date}T12:00Z`).toLocaleDateString('en-US', { weekday: long ? 'long' : 'short', timeZone: 'UTC' });
+const deg = (u: unknown) => (String(u ?? '°').startsWith('°') ? '°' : String(u));
+const and = (a: string[]) => (a.length <= 1 ? (a[0] ?? '') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`);
+const span = (a: number, b: number, u: string) => (Math.round(a) === Math.round(b) ? `${Math.round(a)}${u}` : `${Math.round(Math.min(a, b))}–${Math.round(Math.max(a, b))}${u}`);
+/** "15:00" → "3 PM" */
+const hm = (t: string) => {
+  const [h, m] = t.split(':').map(Number);
+  return `${h % 12 || 12}${m ? `:${String(m).padStart(2, '0')}` : ''} ${h < 12 ? 'AM' : 'PM'}`;
 };
+
+function heatwaveAnswer(f: Record<string, unknown>): string {
+  const u = deg(f.units);
+  const days = (f.days ?? []) as DayCtx[];
+  if (!days.length) return 'Mining only in the cool small hours keeps the GPU well below its limit through the heat.';
+  const names = days.map((x) => x.day ?? dayName(x.date));
+  const e = (f.expected ?? {}) as Record<string, Num>;
+  const after = f.after as { day: string; max: number; cond: string } | null;
+  const lows = days.map((x) => x.min);
+  const highs = and(days.map((x, i) => `${names[i]} ${Math.round(x.max)}${u}`));
+  const out: string[] = [];
+  out.push(
+    `**${days.length === 1 ? `${names[0]} reaches ${Math.round(days[0].max)}${u}` : highs.replace(/^(\w+) /, '$1 reaches ')}**, and the night${days.length > 1 ? 's' : ''} only drop${days.length > 1 ? '' : 's'} to ${span(Math.min(...lows), Math.max(...lows), u)}.` +
+      (e.gpu_afternoon_c != null ? ` Mining through ${days.length > 1 ? 'those afternoons' : 'that afternoon'} would push the GPU to about **${e.gpu_afternoon_c} °C**, with the fans near full speed to hold it there.` : ''),
+  );
+  const bullets: string[] = [];
+  bullets.push(`**1–7 AM** is the coolest stretch (around ${Math.round(Math.min(...lows))}${u})${e.gpu_night_c != null && e.gpu_afternoon_c != null ? `, so the GPU runs at about **${e.gpu_night_c} °C** — ${Math.round(e.gpu_afternoon_c - e.gpu_night_c)}° cooler at the same hashrate` : ', so the GPU runs much cooler at the same hashrate'}.`);
+  const before = Number(f.mining_hours_before ?? 24);
+  const afterH = Number(f.mining_hours_after ?? 6);
+  if (before > afterH)
+    bullets.push(`You give up ${before - afterH} of ${before} mining hours on ${and(names)}${e.usd_lost_per_day != null ? ` — about **$${e.usd_lost_per_day.toFixed(2)} a day**` : ''} — for a quiet, cool laptop through the hottest afternoons.`);
+  bullets.push(`On the other days it keeps mining ${String(f.current_window ?? 'any time')}${after ? `, and ${after.day}’s ${after.cond.toLowerCase()} (${Math.round(after.max)}${u}) brings normal mining back` : ''}.`);
+  return `${out.join(' ')}\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+}
+
+function afternoonAnswer(f: Record<string, unknown>): string {
+  const e = (f.expected ?? {}) as Record<string, Num>;
+  const steps = (f.steps ?? []) as string[];
+  const gpuNow = f.gpu_now_c as Num;
+  const lines: string[] = [];
+  lines.push(`Outside it peaks at **${String(f.outside_peak ?? '')}** (${String(f.outside_now ?? '')} now), and your laptop breathes that air straight through its heatsinks.${gpuNow != null ? ` The GPU is at ${gpuNow} °C while mining${e.gpu_peak_c != null ? ` and would climb to about **${e.gpu_peak_c} °C** at the peak` : ''}.` : ''}`);
+  const b: string[] = [];
+  if (steps.includes('perf')) b.push(`**Silent profile** keeps fan noise down through the afternoon — desktop work won’t notice the lower boost clocks.`);
+  if (steps.includes('thermal'))
+    b.push(`**Throttling the miner at ${String(f.throttle_to_c ?? 70)} °C** (instead of ${String(f.gpu_reduce_c ?? 85)} °C) makes it duty-cycle rather than cook${e.gpu_after_c != null && e.gpu_peak_c != null ? `: the GPU stays near ${e.gpu_after_c} °C, ${Math.round(e.gpu_peak_c - e.gpu_after_c)}° cooler` : ''}${e.usd_lost_today != null ? `, for about **$${e.usd_lost_today.toFixed(2)}** of today’s mining` : ''}.`);
+  return `${lines.join(' ')}\n\n${b.map((x) => `- ${x}`).join('\n')}\n\nOnce the heat passes this evening, switching back is one tap (or Undo).`;
+}
+
+function rainAnswer(f: Record<string, unknown>): string {
+  const days = (f.days ?? []) as DayCtx[];
+  const hours = (f.next_hours ?? []) as HourCtx[];
+  const label = (i: number) => (i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : dayName(days[i].date));
+  const wetHours = hours.filter((h) => h.pop >= 50);
+  const wet = days.map((x, i) => ({ x, i })).filter(({ x, i }) => (x.pop ?? 0) >= 50 && (i > 0 || wetHours.length));
+  if (!wet.length) return `No — the next ${days.length} days look dry${days.some((x) => (x.pop ?? 0) >= 30) ? ', with only a slight chance of a shower' : ''}.`;
+  const items = wet.slice(0, 4).map(({ x, i }) => {
+    if (i === 0 && wetHours.length) return `**Today:** ${wetHours[0].cond.toLowerCase()} from about **${hm(wetHours[0].t)}**${wetHours.length > 1 ? ` until around ${hm(wetHours[wetHours.length - 1].t)}` : ''} (≈${(x.rain ?? 0).toFixed(0)} mm).`;
+    return `**${label(i)}:** ${(x.cond ?? 'rain').toLowerCase()}, ${x.pop}% chance — about ${(x.rain ?? 0).toFixed(0)} mm.`;
+  });
+  const dry = days.map((x, i) => ({ x, i })).filter(({ x, i }) => i > 0 && i < 4 && (x.pop ?? 0) < 30).map(({ i }) => label(i));
+  return `Yes — ${wet.length === 1 ? 'one wet spell' : `${wet.length} wet days`}:\n\n${items.map((t, k) => `${k + 1}. ${t}`).join('\n')}${dry.length ? `\n\n${and(dry)} ${dry.length > 1 ? 'look' : 'looks'} dry.` : ''}`;
+}
+
+function dayPlanAnswer(f: Record<string, unknown>, date: string): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const days = (f.days ?? []) as DayCtx[];
+  const x = days.find((d) => d.date === date);
+  if (!x) return 'I don’t have a forecast for that day yet.';
+  const name = dayName(date);
+  const hot = x.max >= 35;
+  const wet = (x.pop ?? 0) >= 50;
+  const parts = [`**${name}:** ${(x.cond ?? '').toLowerCase()}, ${Math.round(x.min)}–${Math.round(x.max)}${u}${wet ? `, ${x.pop}% chance of rain` : ''}.`];
+  if (hot) parts.push(`Do anything outdoors **before 10 AM** while it’s still under 30${u}, keep the afternoon indoors and drink plenty of water. It’s a good night to let the PC mine in the cool small hours.`);
+  else if (wet) parts.push(`Plan indoor time for the afternoon, when showers are most likely, and keep an umbrella handy${(x.rain ?? 0) >= 8 ? ` — around ${Math.round(x.rain ?? 0)} mm could fall` : ''}.`);
+  else parts.push(`A good day to be outside — the late afternoon is the most comfortable stretch.`);
+  return parts.join('\n\n');
+}
+
+function todayPlanAnswer(f: Record<string, unknown>): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const hours = (f.next_hours ?? []) as HourCtx[];
+  const days = (f.days ?? []) as DayCtx[];
+  const now = f.now as { temp: number } | undefined;
+  const rain = hours.find((h) => h.pop >= 50);
+  const warm = hours.find((h) => h.temp >= 30);
+  const out: string[] = [];
+  if (warm && hours.indexOf(warm) > 0) out.push(`Get outside **before ${hm(warm.t)}** while it’s still under 30${u}.`);
+  else if (now) out.push(`It’s ${Math.round(now.temp)}${u} now${now.temp >= 30 ? ' — keep outdoor time short and in the shade' : ''}.`);
+  if (rain) out.push(`Head in by **${hm(rain.t)}** — ${rain.cond.toLowerCase()} arrives then${(f.warnings as unknown[] | undefined)?.length ? ' with warnings out, so it’s a good moment to save your work in case the power flickers' : ''}.`);
+  const hotDays = days.slice(1).filter((x) => x.max >= 35).map((x) => dayName(x.date));
+  if (hotDays.length) out.push(`\n\n${and(hotDays)} ${hotDays.length > 1 ? 'are' : 'is'} very hot (up to ${Math.round(Math.max(...days.slice(1).filter((x) => x.max >= 35).map((x) => x.max)))}${u}); plan indoor afternoons and let the PC mine overnight instead.`);
+  return out.join(' ').replace(/ \n\n/, '\n\n');
+}
+
+function wearAnswer(f: Record<string, unknown>): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const now = f.now as { temp: number; feels: number; uv: number } | undefined;
+  const hours = (f.next_hours ?? []) as HourCtx[];
+  if (!now) return 'Dress for the conditions on the forecast.';
+  const hi = Math.max(now.temp, ...hours.slice(0, 8).map((h) => h.temp));
+  const rain = hours.find((h) => h.pop >= 50);
+  const base = now.feels >= 28 ? 'Light, breathable clothes — linen or cotton, shorts are fine' : now.feels >= 18 ? 'A T-shirt with a light layer you can take off' : now.feels >= 10 ? 'A sweater or light jacket' : 'A warm coat, with a hat and gloves';
+  return `**${base}.** It feels like ${Math.round(now.feels)}${u} now, up to ${Math.round(hi)}${u} later.${rain ? `\n\n- Pack an **umbrella** or rain jacket: ${rain.cond.toLowerCase()} from about ${hm(rain.t)}.` : ''}${now.uv >= 6 ? `\n- UV is ${now.uv >= 8 ? 'very high' : 'high'} — sunscreen, sunglasses and a hat.` : ''}`;
+}
+
+function generalAnswer(f: Record<string, unknown>): string {
+  const u = deg((f.units as { temp?: string } | undefined)?.temp);
+  const now = f.now as { temp: number; condition: string } | undefined;
+  const days = (f.days ?? []) as DayCtx[];
+  const hot = days.slice(1).filter((x) => x.max >= 35);
+  return `${now ? `${now.condition} and ${Math.round(now.temp)}${u} now.` : ''}${hot.length ? ` A heatwave ${and(hot.map((x) => dayName(x.date)))} (up to ${Math.round(Math.max(...hot.map((x) => x.max)))}${u}).` : ''}`.trim() || 'Here’s the forecast.';
+}
 
 export const ext: MockExt = {
   routes: weatherRoutes,
@@ -285,12 +392,16 @@ export const ext: MockExt = {
   cadence: { weather: 0 },
   ask: {
     weather: (b) => {
-      const q = String(b.question ?? '').toLowerCase();
-      if (/heat ?wave|1.7 ?am|overnight/.test(q)) return ANSWERS.heatwave;
-      if (/silent|afternoon|throttle|cool/.test(q)) return ANSWERS.afternoon;
-      if (/rain|week/.test(q)) return ANSWERS.rain;
-      if (/plan|day/.test(q)) return ANSWERS.plan;
-      return 'Hot and humid until a thunderstorm around 3:40 PM, then a severe heatwave Thursday and Friday (39–41°) before a stormy cool change on Saturday.';
+      const q = String(b.question ?? '');
+      const f = (b.data ?? {}) as Record<string, unknown>;
+      if (f.kind === 'heatwave') return heatwaveAnswer(f);
+      if (f.kind === 'afternoon') return afternoonAnswer(f);
+      const day = q.match(/Plan my \w+ \((\d{4}-\d{2}-\d{2})\)/);
+      if (day) return dayPlanAnswer(f, day[1]);
+      if (/wear/i.test(q)) return wearAnswer(f);
+      if (/rain|week/i.test(q)) return rainAnswer(f);
+      if (/plan|day/i.test(q)) return todayPlanAnswer(f);
+      return generalAnswer(f);
     },
   },
 };

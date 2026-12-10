@@ -211,14 +211,30 @@
     padding: 0 var(--card-pad);
     min-height: 52px;
   }
+  /* keyboard / switch-control focus: ring the whole field (the input itself is borderless);
+     browsers without :has() ring the input instead */
+  .pfield {
+    transition: box-shadow var(--dur-fast) var(--ease-out);
+  }
   .pfield:has(input:focus-visible) {
     box-shadow: 0 0 0 2px var(--focus);
+  }
+  .pfield input:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 4px;
+    border-radius: 6px;
+  }
+  /* transparent, not removed: forced-colors (High Contrast) still draws it */
+  @supports selector(:has(*)) {
+    .pfield input:focus-visible {
+      outline-color: transparent;
+    }
   }
   .pfield input {
     flex: 1;
     min-width: 0;
+    min-height: 44px;
     border: 0;
-    outline: 0;
     background: transparent;
     color: var(--label);
     font: inherit;

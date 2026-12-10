@@ -11,9 +11,9 @@
   import Stepper from '$lib/ui/Stepper.svelte';
   import type { IconName } from '$lib/ui/icons';
   import { ago } from '$lib/core/format';
-  import { clock, hourLabel, type Maintenance, type MaintenanceStep } from './model';
+  import { clock, hourLabel, SCOPE_LABEL, type Maintenance, type MaintenanceStep } from './model';
 
-  type Patch = Partial<Pick<Maintenance, 'enabled' | 'at' | 'idle_min' | 'scope' | 'pause_miner' | 'restart'>>;
+  type Patch = Partial<Pick<Maintenance, 'enabled' | 'at' | 'idle_min' | 'scope' | 'pause_miner' | 'restart' | 'notify_done'>>;
   interface Props {
     open: boolean;
     mt: Maintenance;
@@ -21,8 +21,10 @@
     hasMiner?: boolean;
     now: number;
     onsave: (p: Patch) => Promise<unknown>;
+    /** open a package job's log (the last run) */
+    onlog?: (job: string) => void;
   }
-  let { open = $bindable(), mt, hasMiner = true, now, onsave }: Props = $props();
+  let { open = $bindable(), mt, hasMiner = true, now, onsave, onlog }: Props = $props();
 
   // optimistic local edits layered over the live value until the agent confirms
   let draft = $state<Patch>({});
@@ -39,6 +41,18 @@
   }
   const TIMES = ['01:00', '03:00', '05:00'];
   const STEP_ICON: Record<MaintenanceStep['id'], IconName> = { wait: 'moon', pause: 'pause', install: 'download', restart: 'restart', resume: 'play' };
+  const SCOPES: { value: Maintenance['scope']; label: string }[] = [
+    { value: 'safe', label: 'Safe only' },
+    { value: 'all', label: 'All' },
+    { value: 'drivers', label: 'Include drivers' },
+  ];
+  const SCOPE_FOOT: Record<Maintenance['scope'], string> = {
+    safe: 'Patch and minor releases only. Major versions, drivers, pinned apps and BIOS stay put. You choose those yourself.',
+    all: 'Every app update, major versions too. Drivers, pinned apps and BIOS stay put.',
+    drivers: 'Every app update plus the GPU driver. Pinned apps and BIOS stay put.',
+  };
+  const pauseMin = $derived(mt.pause_min ?? 0);
+  const lr = $derived(mt.last_run ?? null);
 </script>
 
 <Sheet bind:open title="Overnight updates" detents={['large']}>
@@ -46,7 +60,7 @@
     <span class="ic" class:on={v.enabled} aria-hidden="true"><Icon name="moon" size={24} stroke={2} /></span>
     <div class="tx">
       <h3>{v.enabled ? (mt.next_ms ? `Next run ${clock(mt.next_ms)}` : 'On') : 'Install updates while you sleep'}</h3>
-      <p>{v.enabled ? `${mt.count ?? 0} ${mt.count === 1 ? 'update' : 'updates'} waiting · after ${hourLabel(v.at)} once you’re away` : 'Low-risk updates go in overnight, so they never interrupt you.'}</p>
+      <p>{v.enabled ? `${SCOPE_LABEL[v.scope]} · ${mt.count ?? 0} ${mt.count === 1 ? 'update' : 'updates'} · after ${hourLabel(v.at)} once you’re away` : 'Updates go in overnight, so they never interrupt you.'}</p>
     </div>
   </div>
 
@@ -64,12 +78,12 @@
       </ListRow>
     </ListGroup>
 
-    <ListGroup header="Install" footer={v.scope === 'safe' ? 'Major versions, pinned apps and BIOS stay put. You choose those yourself.' : 'Everything except BIOS updates and versions you skipped.'}>
+    <ListGroup header="Install" footer={SCOPE_FOOT[v.scope]}>
       <div class="seg">
-        <Segmented options={[{ value: 'safe', label: 'Low-risk only' }, { value: 'all', label: 'Everything' }]} value={v.scope} label="What to install" onchange={(s) => set({ scope: s as Maintenance['scope'] })} />
+        <Segmented options={SCOPES} value={v.scope} label="What to install" onchange={(s) => set({ scope: s as Maintenance['scope'] })} />
       </div>
       {#if hasMiner}
-        <ListRow title="Pause mining" subtitle="Resumes when updates finish" icon="pause" iconTint="warn">
+        <ListRow title="Pause mining" subtitle={v.pause_miner ? (pauseMin ? `About ${pauseMin} min tonight, then it resumes` : 'Resumes when updates finish') : 'Updates that need the GPU wait for you'} icon="pause" iconTint="warn">
           {#snippet accessory()}<Switch checked={v.pause_miner} label="Pause mining" onchange={(c) => set({ pause_miner: c })} />{/snippet}
         </ListRow>
       {/if}
@@ -89,13 +103,27 @@
         {/each}
       </ol>
     </ListGroup>
+
+    <ListGroup footer="Tap the notification to see exactly what was installed.">
+      <ListRow title="Morning summary" subtitle="A notification when it’s done, linked to the log" icon="bell" iconTint="bad">
+        {#snippet accessory()}<Switch checked={v.notify_done ?? true} label="Morning summary" onchange={(c) => set({ notify_done: c })} />{/snippet}
+      </ListRow>
+    </ListGroup>
   </div>
 
-  {#if mt.last_run}
-    <p class="last">
-      <Icon name={mt.last_run.ok ? 'check-circle' : 'warning'} size={14} stroke={2.2} />
-      Last run {ago(mt.last_run.ts, now)}: {mt.last_run.summary}
-    </p>
+  {#if lr}
+    <div class="lastg">
+      <ListGroup header="Last run">
+        <ListRow
+          title={lr.ok ? `Finished ${ago(lr.ts, now)}` : `Stopped early ${ago(lr.ts, now)}`}
+          subtitle={lr.summary}
+          icon={lr.ok ? 'check' : 'warning'}
+          iconTint={lr.ok ? 'good' : 'warn'}
+          chevron={!!(lr.job && onlog)}
+          onclick={lr.job && onlog ? () => onlog(lr.job!) : undefined}
+        />
+      </ListGroup>
+    </div>
   {/if}
 </Sheet>
 
@@ -186,14 +214,7 @@
     font-size: var(--fs-footnote);
     color: var(--label-2);
   }
-  .last {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    margin: 4px 8px 0;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-    text-align: center;
+  .lastg :global(.sub) {
+    white-space: normal;
   }
 </style>

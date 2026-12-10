@@ -1,6 +1,9 @@
 <!-- Auto-connect rules: each toggle is a real automation (POST /automations, tagged by `template`), so it shows
-     up — and can be fine-tuned — in Automations. Toggles flip instantly and roll back if the PC says no. --><script lang="ts">
-  import type { Automation, AutomationsTopic } from '$lib/types/extras';
+     up — and can be fine-tuned — in Automations. Toggles flip instantly and roll back if the PC says no.
+     Every enabled rule says when it last fired on its own (GET /automations/{id}/runs, manual runs skipped), so the
+     owner can tell it actually works. Other automations that connect/disconnect the VPN are listed too. --><script lang="ts">
+  import type { Automation, AutomationsTopic, RunResult } from '$lib/types/extras';
+  import type { IconName } from '$lib/ui/icons';
   import { onMount } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '$lib/core/api';
@@ -11,6 +14,8 @@
   import { nav } from '$lib/router/router.svelte.js';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
+  import Pressable from '$lib/ui/Pressable.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { RULES, type VpnRule } from '../vpn';
 
@@ -19,7 +24,7 @@
   let loadErr = $state(false);
   const list = $derived(live.value?.automations ?? fetched ?? []);
   const rules = $derived(RULES.filter((r) => !r.cap || !caps.known || caps.has(r.cap)));
-  /** templates with a request in flight — a Set so toggling two rules at once can't clobber each other */
+  /** keys with a request in flight — a Set so toggling two rules at once can't clobber each other */
   const busy = new SvelteSet<string>();
   /** optimistic enabled state while a request is in flight */
   let local = $state<Record<string, boolean>>({});
@@ -36,65 +41,129 @@
     if (!live.value) load();
   });
 
-  // "last run 3 min ago" keeps ticking without waiting for the next automations frame
+  // "Last ran 3 min ago" keeps ticking without waiting for the next automations frame
   let now = $state(Date.now());
   onMount(() => {
     const t = setInterval(() => (now = Date.now()), 30000);
     return () => clearInterval(t);
   });
 
-  const find = (r: VpnRule) => list.find((a) => a.template === r.template) ?? null;
-  const isOn = (r: VpnRule) => local[r.template] ?? find(r)?.enabled ?? false;
+  // ---------------------------------------------------------------- rows
+  interface Item {
+    key: string;
+    title: string;
+    sub: string;
+    icon: IconName;
+    tint: VpnRule['tint'] | 'neutral';
+    a: Automation | null;
+    rule: VpnRule | null;
+  }
+  const TEMPLATES = new Set(RULES.map((r) => r.template));
+  const vpnAction = (a: Automation) => a.actions.find((s) => s.action === 'vpn.connect' || s.action === 'vpn.disconnect')?.action ?? null;
+  const items = $derived<Item[]>([
+    ...rules.map((r) => ({ key: r.template, title: r.title, sub: r.sub, icon: r.icon, tint: r.tint, a: list.find((a) => a.template === r.template) ?? null, rule: r })),
+    // the owner's own VPN automations (made in Automations) belong here too, so every rule that touches the VPN is in one place
+    ...list
+      .filter((a) => !(a.template && TEMPLATES.has(a.template)) && vpnAction(a))
+      .map((a) => ({
+        key: a.id,
+        title: a.name,
+        sub: a.description || (vpnAction(a) === 'vpn.connect' ? 'Turns IPVanish on — made in Automations' : 'Turns IPVanish off — made in Automations'),
+        icon: 'automation' as IconName,
+        tint: 'neutral' as const,
+        a,
+        rule: null,
+      })),
+  ]);
+  const isOn = (it: Item) => local[it.key] ?? it.a?.enabled ?? false;
+  const ruleOn = (template: string) => {
+    const it = items.find((x) => x.key === template);
+    return !!it && isOn(it);
+  };
 
-  async function setRule(r: VpnRule, on: boolean, quiet = false) {
-    if (busy.has(r.template)) return false;
-    const a = find(r);
-    busy.add(r.template);
-    local[r.template] = on;
+  async function setItem(it: Item, on: boolean, quiet = false) {
+    if (busy.has(it.key)) return false;
+    const a = it.a;
+    if (!a && !it.rule) return false;
+    busy.add(it.key);
+    local[it.key] = on;
     try {
       let next: Automation;
       if (a) next = await api.put<Automation>(`/automations/${a.id}`, { enabled: on });
-      else next = await api.post<Automation>('/automations', { ...r.build(), enabled: on });
+      else next = await api.post<Automation>('/automations', { ...it.rule!.build(), enabled: on });
       fetched = [...(fetched ?? list).filter((x) => x.id !== next.id), next];
-      if (!quiet && on && !a) toast.success(`${r.title} — added to Automations`, { action: { label: 'Edit', run: () => nav.push('automations', { edit: next.id }) } });
+      if (!quiet && on && !a) toast.success(`${it.title} — added to Automations`, { action: { label: 'Edit', run: () => nav.push('automations', { edit: next.id }) } });
       return true;
     } catch (e) {
-      toast.error(e instanceof Error ? `Couldn’t ${on ? 'turn on' : 'turn off'} “${r.title}”: ${e.message}` : e);
+      toast.error(e instanceof Error ? `Couldn’t ${on ? 'turn on' : 'turn off'} “${it.title}”: ${e.message}` : e);
       return false;
     } finally {
       // dropping the override puts the switch back to the PC's answer (the rollback on failure)
-      delete local[r.template];
-      busy.delete(r.template);
+      delete local[it.key];
+      busy.delete(it.key);
     }
   }
 
   const PAUSED = 'ao.vpn.reconnectPaused';
+  const reconnectItem = () => items.find((x) => x.key === 'vpn.reconnect');
   /** a manual disconnect would immediately trip "Reconnect if it drops": pause it until the next connect */
   export async function manualDisconnect() {
-    const r = RULES.find((x) => x.template === 'vpn.reconnect')!;
-    if (!isOn(r)) return;
-    if (await setRule(r, false, true)) {
+    const it = reconnectItem();
+    if (!it || !isOn(it)) return;
+    if (await setItem(it, false, true)) {
       localStorage.setItem(PAUSED, '1');
       toast.undo('Auto-reconnect paused until you connect again', () => {
         localStorage.removeItem(PAUSED);
-        setRule(r, true, true);
+        const again = reconnectItem();
+        if (again) setItem(again, true, true);
       });
     }
   }
   export async function connected() {
     if (localStorage.getItem(PAUSED) !== '1') return;
     localStorage.removeItem(PAUSED);
-    const r = RULES.find((x) => x.template === 'vpn.reconnect')!;
-    if (!isOn(r)) await setRule(r, true, true);
+    const it = reconnectItem();
+    if (it && !isOn(it)) await setItem(it, true, true);
   }
 
-  function sub(r: VpnRule) {
-    const a = find(r);
-    if (!a || !isOn(r) || !a.last_run_ms) return r.sub;
-    return `Ran ${a.run_count}× · last ${ago(a.last_run_ms, now)}`;
+  // ---------------------------------------------------------------- last triggered
+  /** newest run each enabled rule started *by itself* (a manual "Run now" proves nothing about the trigger) */
+  let fired = $state<Record<string, RunResult | null>>({});
+  const seen = new Map<string, string>();
+  $effect(() => {
+    for (const it of items) {
+      const a = it.a;
+      if (!a || !a.enabled) continue;
+      const sig = `${a.run_count}:${a.last_run_ms ?? 0}`;
+      if (seen.get(a.id) === sig) continue;
+      seen.set(a.id, sig);
+      if (!a.run_count && !a.last_run_ms) {
+        fired[a.id] = null;
+        continue;
+      }
+      api
+        .get<{ runs: RunResult[] }>(`/automations/${a.id}/runs?limit=20`, { timeoutMs: 10000, retries: 0 })
+        .then(({ runs }) => (fired[a.id] = runs.filter((r) => !/manual/i.test(r.reason)).sort((x, y) => y.ts - x.ts)[0] ?? null))
+        .catch(() => {
+          // older agents: fall back to the automation's own last run
+          fired[a.id] = a.last_result ?? (a.last_run_ms ? { ok: true, ts: a.last_run_ms, duration_ms: 0, reason: '', steps: [] } : null);
+        });
+    }
+  });
+
+  type Status = { tone: 'good' | 'warn' | 'idle'; text: string; label: string };
+  function status(it: Item): Status | null {
+    const a = it.a;
+    if (!a || !isOn(it) || busy.has(it.key)) return null;
+    const r = a.id in fired ? fired[a.id] : (a.last_result ?? null);
+    if (!r) return { tone: 'idle', text: 'On · hasn’t run yet', label: 'On, hasn’t run yet' };
+    const when = ago(r.ts, now);
+    if (!r.ok) return { tone: 'warn', text: `Last run failed ${when}`, label: `Last run failed ${when}` };
+    return { tone: 'good', text: `Last ran ${when}`, label: `Last ran ${when}${a.run_count > 1 ? `, ${a.run_count} runs in all` : ''}` };
   }
-  const count = $derived(rules.filter(isOn).length);
-  const clash = $derived(rules.some((r) => r.template === 'vpn.gaming' && isOn(r)) && rules.some((r) => r.template === 'vpn.reconnect' && isOn(r)));
+
+  const count = $derived(items.filter(isOn).length);
+  const clash = $derived(ruleOn('vpn.gaming') && ruleOn('vpn.reconnect'));
   const footer = $derived(
     clash
       ? '“Reconnect if it drops” will turn IPVanish back on 30 s into a game. Turn one of them off.'
@@ -104,19 +173,158 @@
   );
 </script>
 
+{#snippet row(it: Item)}
+  {@const st = status(it)}
+  <span class="rrow-in">
+    <span class="chip t-{it.tint}" aria-hidden="true"><Icon name={it.icon} size={18} stroke={2} /></span>
+    <span class="rmain">
+      <span class="rtx">
+        <span class="rt">{it.title}</span>
+        <span class="rs">{it.sub}</span>
+        {#if st}
+          <span class="rst {st.tone}" aria-label={st.label}>
+            {#if st.tone === 'warn'}<Icon name="warning" size={12} stroke={2.4} />{:else}<span class="rdot" aria-hidden="true"></span>{/if}
+            <span>{st.text}</span>
+          </span>
+        {/if}
+      </span>
+      <span class="racc"><Switch checked={isOn(it)} disabled={busy.has(it.key)} label={it.title} onchange={(c) => setItem(it, c)} /></span>
+      {#if it.a}<span class="rchev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>{/if}
+    </span>
+  </span>
+{/snippet}
+
 {#if !caps.known || caps.has('automations')}
-  <ListGroup header="Auto-Connect" {footer}>
-    {#if loadErr}
-      <ListRow title="Couldn’t load your rules" subtitle="Switches may not match the PC" icon="warning" iconTint="warn" value="Retry" onclick={load} chevron={false} />
-    {/if}
-    {#each rules as r (r.template)}
-      {@const a = find(r)}
-      <ListRow title={r.title} subtitle={sub(r)} icon={r.icon} iconTint={r.tint} onclick={a ? () => nav.push('automations', { edit: a.id }) : undefined} chevron={!!a}>
-        {#snippet accessory()}
-          <Switch checked={isOn(r)} label={r.title} onchange={(c) => setRule(r, c)} />
-        {/snippet}
-      </ListRow>
-    {/each}
-    <ListRow title="Open in Automations" icon="automation" iconTint="accent" to="automations" />
-  </ListGroup>
+  <div class="vrules">
+    <ListGroup header="Auto-Connect" {footer}>
+      {#if loadErr}
+        <ListRow title="Couldn’t load your rules" subtitle="Switches may not match the PC" icon="warning" iconTint="warn" value="Retry" onclick={load} chevron={false} />
+      {/if}
+      {#each items as it (it.key)}
+        {#if it.a}
+          {@const id = it.a.id}
+          <Pressable class="lrow rrow" feedback="highlight" haptic="tick" onclick={() => nav.push('automations', { edit: id })}>{@render row(it)}</Pressable>
+        {:else}
+          <div class="lrow rrow static">{@render row(it)}</div>
+        {/if}
+      {/each}
+      <ListRow title="Open in Automations" icon="automation" iconTint="accent" to="automations" />
+    </ListGroup>
+  </div>
 {/if}
+
+<style>
+  /* mirrors ListRow, with room for a two-line explanation and a status line under the title */
+  .rrow-in {
+    display: flex;
+    align-items: center;
+    min-height: var(--row-h);
+    padding-left: var(--sp-4);
+  }
+  .rmain {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-left: var(--sp-3);
+    padding: 11px var(--sp-4) 11px 0;
+  }
+  .vrules :global(.lrow + .rrow .rmain::before) {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--separator);
+  }
+  .chip {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: #fff;
+  }
+  .t-accent {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .t-good {
+    background: oklch(0.68 0.16 150);
+  }
+  .t-warn {
+    background: oklch(0.74 0.15 70);
+  }
+  .t-bad {
+    background: oklch(0.63 0.2 25);
+  }
+  .t-cool {
+    background: oklch(0.64 0.13 235);
+  }
+  .t-neutral {
+    background: oklch(0.56 0.012 var(--hue));
+  }
+  .rtx {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    text-align: left;
+  }
+  .rt {
+    font-size: var(--fs-body);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* the explanation is the point of the row: wrap to two lines instead of truncating */
+  .rs {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    font-size: var(--fs-footnote);
+    line-height: 1.3;
+    color: var(--label-3);
+    text-wrap: pretty;
+  }
+  .rst {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 3px;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
+  }
+  .rdot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--label-4);
+  }
+  .rst.good .rdot {
+    background: var(--good);
+  }
+  .rst.warn {
+    color: var(--warn);
+  }
+  .racc {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .rchev {
+    display: flex;
+    color: var(--label-4);
+    margin-right: -4px;
+  }
+</style>
