@@ -1,6 +1,6 @@
 <!--
   Draggable 8-point fan-curve editor (SVG). Points snap to 1 °C / 1 % with magnetic 5-step detents
-  (haptic tick on each), stay strictly increasing in temperature, and push their neighbours so the
+  (a selection haptic each time a point lands on or crosses a 5 ° / 5 % grid line), stay strictly increasing in temperature, and push their neighbours so the
   speed never drops as it gets hotter. Enforces the agent's safety rules live (≥ hot_min_pct from
   hot_temp, last point ≥ min_last_pct). Shows the BIOS default as a dashed line, a ghost of the
   saved curve while editing, and a live temperature marker riding the curve.
@@ -172,14 +172,16 @@
     if (T >= limits.hot_temp) P = Math.max(P, limits.hot_min_pct);
     if (i === pts.length - 1) P = Math.max(P, limits.min_last_pct);
     if (T === cur.temp && P === cur.pct) return;
-    const crossed = (T !== cur.temp && T % 5 === 0) || (P !== cur.pct && P % 5 === 0);
+    // detent whenever the point lands on or passes a 5° / 5% grid line (fast drags skip values)
+    const band = (v: number) => Math.floor(v / 5);
+    const crossed = (T !== cur.temp && (T % 5 === 0 || band(T) !== band(cur.temp))) || (P !== cur.pct && (P % 5 === 0 || band(P) !== band(cur.pct)));
     cur.temp = T;
     cur.pct = P;
     // keep the curve non-decreasing by nudging neighbours along
     for (let j = i + 1; j < pts.length; j++) pts[j].pct = Math.max(pts[j].pct, P);
     for (let j = i - 1; j >= 0; j--) pts[j].pct = Math.min(pts[j].pct, P);
     points = pts;
-    if (crossed) haptic('tick');
+    if (crossed) haptic('select');
     oninput?.(pts);
   }
 

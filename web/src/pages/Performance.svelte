@@ -36,7 +36,8 @@
   import ProfileSheet from './control/perf/ProfileSheet.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import { PerfWatch, systemNotify } from './control/perf/watch.svelte.js';
-  import { clockAt, profiles, type ProfileInput, type ProfilesState } from './control/perf/profiles.svelte.js';
+  import { CurveTest } from './control/perf/curveTest.svelte.js';
+  import { clockAt, overrideChoices, profiles, type ProfileInput, type ProfilesState } from './control/perf/profiles.svelte.js';
   import { nav } from '$lib/router/router.svelte.js';
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
@@ -113,7 +114,7 @@
       await reload(true);
       const until = s?.override?.until ?? Date.now() + minutes * 60_000;
       const md = s?.override?.mode ?? m ?? mode;
-      toast.undo(`${name} paused for ${minutes >= 60 ? `${Math.round(minutes / 60)} h` : `${minutes} min`}`, () => void resumeProfiles(), {
+      toast.undo(minutes === 60 ? `${name} paused for 1 hr` : `${name} paused until ${clockAt(until)}`, () => void resumeProfiles(), {
         icon: 'clock',
         detail: `${md ? `${MODE_META[md].label} ` : 'Manual '}until ${clockAt(until)}`,
       });
@@ -210,6 +211,7 @@
     draft = { ...draft, [fan]: pts };
   }
   function usePreset(pr: Preset) {
+    if (test.busy) return;
     haptic('select');
     draft = { cpu: fromPairs(pr.cpu), gpu: fromPairs(pr.gpu) };
   }
@@ -280,6 +282,37 @@
     },
   );
   onDestroy(() => watch.destroy());
+
+  // ------------------------------------------------------------------ 30-second test drive
+  const test = new CurveTest((s) => perf.patch(() => s));
+  onDestroy(() => test.destroy());
+  async function testDraft() {
+    if (!mode || test.busy) return;
+    const fans = (['cpu', 'gpu'] as const).filter((f) => dirty[f] && draft[f]);
+    for (const f of fans) {
+      const err = validate(draft[f]!, limits);
+      if (err) return toast.warning(`${FAN_LABEL[f]}: ${err}`);
+    }
+    haptic('medium');
+    try {
+      await test.start({ mode, fans, draft: { cpu: draft.cpu ?? undefined, gpu: draft.gpu ?? undefined }, saved: { ...server }, custom: { ...isCustom }, rpm: { ...rpm } });
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    }
+  }
+  const testLine = $derived.by(() => {
+    const r = test.result;
+    if (!r) return '';
+    return r.fans
+      .map((f) => {
+        const t = f.peak != null ? `peak ${FAN_LABEL[f.fan]} ${Math.round(f.peak)}°` : `${FAN_LABEL[f.fan]} temp unavailable`;
+        const d = f.db == null ? '' : Math.abs(f.db) < 0.5 ? ' · same noise' : ` · ${f.db < 0 ? '−' : '+'}${Math.abs(f.db).toFixed(1)} dB${f.measured ? '' : ' (est.)'}`;
+        return t + d;
+      })
+      .join(' · ')
+      .replace(/^p/, 'P');
+  });
   let fedTs = 0;
   $effect(() => {
     const s = sys.value;
@@ -288,7 +321,11 @@
     const m = mode;
     const hs = sensors.value?.gpu_hotspot_c ?? null;
     const fanRpm = (k: FanId) => s.fans?.find((f) => f.name.toLowerCase().includes(k))?.rpm ?? null;
-    untrack(() => void watch.feed({ cpu: s.cpu.temp_c ?? null, gpu: s.gpu?.[0]?.temp_c ?? null, hotspot: hs, cpu_rpm: fanRpm('cpu'), gpu_rpm: fanRpm('gpu') }, m));
+    const sample = { cpu: s.cpu.temp_c ?? null, gpu: s.gpu?.[0]?.temp_c ?? null, hotspot: hs, cpu_rpm: fanRpm('cpu'), gpu_rpm: fanRpm('gpu') };
+    untrack(() => {
+      watch.feed(sample, m);
+      test.feed(sample);
+    });
   });
 
   // ------------------------------------------------------------------ AI designer
@@ -403,7 +440,7 @@
           gpuTarget = m;
           gpuOpen = true;
         }
-      } else if (sheet === 'plan') planOpen = true;
+      } else if (sheet === 'plan' || params?.plan === '1') planOpen = true;
       else if (sheet === 'profile') {
         profileSeed = null;
         profileOpen = true;
@@ -457,7 +494,7 @@
               <b>{ctrl.profile.name} profile</b> is in control {ctrl.source === 'app' ? 'while its app is open' : ctrl.until ? `until ${clockAt(ctrl.until)}` : 'for now'}
             </p>
             <ContextMenu bind:this={ctrlMenu} title="{ctrl.profile.name} profile" items={[
-              { label: 'Override for 1 h', icon: 'clock', run: () => void overrideFor(60) },
+              ...overrideChoices(new Date(now)).map((c) => ({ label: c.minutes === 60 ? `Override for 1 Hour · ${c.detail}` : `Override ${c.label.replace(/^For/, 'for')}`, icon: 'clock' as IconName, run: () => void overrideFor(c.minutes) })),
               { label: 'Edit Schedule…', icon: 'timeline', run: () => nav.push('performance/profiles') },
             ]}>
               <Button size="sm" variant="plain" loading={overriding} onclick={() => (haptic('light'), ctrlMenu?.show())}>Override</Button>
@@ -512,7 +549,7 @@
                   liveLabel={FAN_LABEL[fan]}
                   tint={fan === 'cpu' ? 'accent' : 'cool'}
                   label="{FAN_LABEL[fan]} fan curve"
-                  disabled={saving}
+                  disabled={saving || test.busy}
                   oninput={onEdit}
                   oncommit={onEdit}
                 />
@@ -539,10 +576,38 @@
               <p class="warnline"><Icon name="warning" size={14} stroke={2.2} />{problem}</p>
             {/if}
 
+            {#if test.phase !== 'idle'}
+              <div class="trial" role="status" aria-live="polite">
+                {#if test.phase === 'done' && test.result}
+                  <span class="t-ic {test.result.reverted ? 'ok' : 'bad'}"><Icon name={test.result.reverted ? 'check-circle' : 'warning'} size={18} stroke={2.2} /></span>
+                  <div class="t-tx">
+                    <b>{testLine}</b>
+                    <span>{test.result.reverted ? `${test.result.stopped ? 'Stopped early. ' : ''}Back on your saved curve.` : 'Couldn’t put the saved curve back. Apply or reset it now.'}</span>
+                  </div>
+                  <Button size="sm" variant="plain" onclick={() => test.dismiss()}>Done</Button>
+                {:else}
+                  <span class="t-ic"><Spinner size={16} /></span>
+                  <div class="t-tx">
+                    <b>{test.phase === 'applying' ? 'Applying the test curve…' : test.phase === 'reverting' ? 'Reverting to your saved curve…' : `Testing · ${Math.ceil(test.left / 1000)} s left`}</b>
+                    <span>
+                      {#each test.fans as f, i (f)}{i ? ' · ' : ''}{FAN_LABEL[f]} {test.live[f] != null ? `${Math.round(test.live[f]!)}°` : '–'}{/each}
+                    </span>
+                    <i class="t-bar" aria-hidden="true"><i style="transform: scaleX({test.progress})"></i></i>
+                  </div>
+                  {#if test.phase === 'running'}<Button size="sm" variant="plain" onclick={() => test.stop()}>Stop</Button>{/if}
+                {/if}
+              </div>
+            {:else if anyDirty}
+              <div class="trial">
+                <span class="t-ic"><Icon name="play" size={16} stroke={2.2} /></span>
+                <div class="t-tx"><b>Try it before you apply</b><span>Runs for 30 s, reports temps and noise, then reverts</span></div>
+                <Button size="sm" variant="gray" onclick={testDraft} disabled={saving || !!problem || watch.active}>Test 30 s</Button>
+              </div>
+            {/if}
             {#if anyDirty}
               <div class="acts">
-                <Button variant="gray" full onclick={revert} disabled={saving}>Revert</Button>
-                <Button variant="filled" full loading={saving} onclick={applyDraft} disabled={!!problem}>
+                <Button variant="gray" full onclick={revert} disabled={saving || test.busy}>Revert</Button>
+                <Button variant="filled" full loading={saving} onclick={applyDraft} disabled={!!problem || test.busy}>
                   {dirty.cpu && dirty.gpu ? 'Apply Both' : `Apply ${FAN_LABEL[dirty.cpu ? 'cpu' : 'gpu']}`}
                 </Button>
               </div>
@@ -646,7 +711,7 @@
   <PlanSheet bind:open={planOpen} bind:plans bind:error={plansErr} syncs={!!p?.sync_windows_power_mode} />
 {/if}
 
-<ProfileSheet bind:open={profileOpen} seed={profileSeed} modes={modeList} gpuModes={p?.gpu_mode_supported ? ['eco', 'standard', 'ultimate'] : []} />
+<ProfileSheet bind:open={profileOpen} seed={profileSeed} currentMode={mode} modes={modeList} gpuModes={p?.gpu_mode_supported ? ['eco', 'standard', 'ultimate'] : []} />
 
 <style>
   .stack {
@@ -907,6 +972,74 @@
     display: flex;
     gap: var(--sp-3);
     animation: ao-rise-in 360ms var(--ease-out) both;
+  }
+  .trial {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: 8px 8px 8px var(--sp-3);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    animation: ao-rise-in 320ms var(--ease-out) both;
+  }
+  .t-ic {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .t-ic.ok {
+    color: var(--good);
+    background: color-mix(in srgb, var(--good) 14%, transparent);
+  }
+  .t-ic.bad {
+    color: var(--warn);
+    background: color-mix(in srgb, var(--warn) 14%, transparent);
+  }
+  .t-tx {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .t-tx b {
+    font-size: var(--fs-subhead);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .t-tx span {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .t-bar {
+    display: block;
+    height: 3px;
+    margin-top: 4px;
+    border-radius: 2px;
+    background: var(--fill-2);
+    overflow: hidden;
+  }
+  .t-bar > i {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 250ms linear;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .trial {
+      animation: none;
+    }
+    .t-bar > i {
+      transition: none;
+    }
   }
   .foot {
     margin: -4px var(--sp-4) 0;
