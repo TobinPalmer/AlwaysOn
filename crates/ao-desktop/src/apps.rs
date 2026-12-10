@@ -220,6 +220,18 @@ fn parse_action(s: &str) -> ApiResult<WindowAction> {
     })
 }
 
+/// `{id}` or `{query|title|app}` (fuzzy over app + title) → (window id, currently minimized).
+async fn resolve_window(a: &Value) -> ApiResult<(i64, bool)> {
+    if let Some(id) = a.get("id").and_then(|x| x.as_i64()) {
+        // Unknown ids still go through (the platform call reports 404 for dead windows).
+        let list = windows().await.unwrap_or_default();
+        return Ok((id, list.iter().find(|w| w.id == id).is_some_and(|w| w.minimized)));
+    }
+    let list = windows().await?;
+    let q = a.get("query").or(a.get("title")).or(a.get("app")).and_then(|x| x.as_str()).ok_or_else(|| ApiError::bad("id or query required"))?;
+    fuzzy(&list, q, |w| vec![w.app.clone(), w.title.clone()]).map(|w| (w.id, w.minimized)).ok_or_else(|| ApiError::NotFound(format!("no window matching '{q}'")))
+}
+
 async fn window_action(ctx: &Ctx, id: i64, action: WindowAction) -> ApiResult<()> {
     blocking(move || platform::window_action(id, action)).await?;
     if matches!(action, WindowAction::Close) {
@@ -410,16 +422,20 @@ pub fn start(ctx: &Ctx) {
     a.register(
         spec("windows.focus", "Bring a window to the front").args(json!({ "id": "window id (optional)", "query": "title or app, fuzzy" })),
         |c, a: Value| async move {
-            let id = match a.get("id").and_then(|x| x.as_i64()) {
-                Some(id) => id,
-                None => {
-                    let q = a.get("query").or(a.get("title")).or(a.get("app")).and_then(|x| x.as_str()).ok_or_else(|| ApiError::bad("id or query required"))?;
-                    let list = windows().await?;
-                    fuzzy(&list, q, |w| vec![w.app.clone(), w.title.clone()]).map(|w| w.id).ok_or_else(|| ApiError::NotFound(format!("no window matching '{q}'")))?
-                }
-            };
+            let id = resolve_window(&a).await?.0;
             window_action(&c, id, WindowAction::Focus).await?;
             Ok(json!({ "ok": true, "id": id }))
+        },
+    );
+    a.register(
+        spec("windows.restore", "Un-minimize a window and bring it to the front").args(json!({ "id": "window id (optional)", "query": "title or app, fuzzy" })),
+        |c, a: Value| async move {
+            let (id, minimized) = resolve_window(&a).await?;
+            if minimized {
+                window_action(&c, id, WindowAction::Restore).await?;
+            }
+            window_action(&c, id, WindowAction::Focus).await?;
+            Ok(json!({ "ok": true, "id": id, "restored": minimized }))
         },
     );
     a.register(spec("windows.close", "Close a window").args(json!({ "id": "window id" })).danger(), |c, a: Value| async move {

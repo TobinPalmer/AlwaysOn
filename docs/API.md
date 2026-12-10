@@ -220,7 +220,7 @@ and `screen` list the current viewers.
 `display.set_brightness {value}`, `clipboard.set {text}`, `clipboard.get`, `desktop.notify {title, body}`, `desktop.stop_speaking`,
 `notify.scheduled`, `notify.unschedule {id}`,
 `desktop.speak {text, rate?}`, `desktop.find_pc {message?}`, `desktop.open_url {url}`, `apps.launch {id|name}`, `apps.list`, `windows.list`,
-`windows.focus {id|query}`, `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
+`windows.focus {id|query}`, `windows.restore {id|query}` → `{ok, id, restored}` (un-minimizes if minimized, then focuses), `windows.close {id}` (danger), `glazewm.focus_workspace {name}`,
 `layouts.list`, `layouts.restore {id|name}` (danger: may close apps),
 `screen.screenshot {monitor?, max_width?}` → `{image: data URL, width, height}`, `input.text {text}`,
 `input.key {key, modifiers?}`, `input.click {x, y (0..1 of the monitor), monitor? (0), button?, double?, bounds?}` (danger;
