@@ -40,6 +40,10 @@ async fn stop(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
     Ok(Json(miner()?.stop(coins_of(body)?).await?))
 }
 
+async fn restart(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
+    Ok(Json(miner()?.restart(coins_of(body)?).await?))
+}
+
 async fn pause(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
     Ok(Json(miner()?.pause(coins_of(body)?, true).await?))
 }
@@ -54,6 +58,7 @@ async fn coin_action(Path((id, action)): Path<(String, String)>) -> ApiResult<Js
     Ok(Json(match action.as_str() {
         "start" => m.start(coins).await?,
         "stop" => m.stop(coins).await?,
+        "restart" => m.restart(coins).await?,
         "pause" => m.pause(coins, true).await?,
         "resume" => m.pause(coins, false).await?,
         _ => return Err(ApiError::NotFound(format!("action '{action}'"))),
@@ -146,6 +151,7 @@ pub fn router() -> ModRouter {
         .route("/miner", get(status))
         .route("/miner/start", post(start))
         .route("/miner/stop", post(stop))
+        .route("/miner/restart", post(restart))
         .route("/miner/pause", post(pause))
         .route("/miner/resume", post(resume))
         .route("/miner/coin/{id}/{action}", post(coin_action))

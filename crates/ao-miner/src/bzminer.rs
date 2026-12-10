@@ -71,6 +71,8 @@ pub struct DeviceInfo {
     pub rejected: u64,
     pub temp_c: Option<f64>,
     pub hotspot_c: Option<f64>,
+    /// Memory junction temperature, when BzMiner reports one.
+    pub mem_temp_c: Option<f64>,
     pub power_w: Option<f64>,
     pub fan_pct: Option<f64>,
     pub core_mhz: Option<f64>,
@@ -140,6 +142,10 @@ pub fn parse_snapshot(v: &Value) -> Option<Snapshot> {
                     rejected: int(d.get("rejected")).unwrap_or(0),
                     temp_c: num(d.get("temp_c")).filter(|t| *t > 0.0),
                     hotspot_c: num(d.get("hotspot_c")).filter(|t| *t > 0.0),
+                    mem_temp_c: ["mem_temp_c", "memory_temp_c", "vram_temp_c", "mem_junction_c"]
+                        .iter()
+                        .find_map(|k| num(d.get(*k)))
+                        .filter(|t| *t > 0.0),
                     power_w: num(d.get("power_w")),
                     fan_pct: num(d.get("fan_pct")),
                     core_mhz: num(d.get("core_mhz")),

@@ -94,6 +94,10 @@ fn register_actions(ctx: &Ctx) {
         let coins = coins_arg(&v)?;
         miner()?.stop(coins).await
     });
+    a.register(spec("miner.restart", "Restart crypto mining").args(coins_doc.clone()).danger(), |_ctx, v| async move {
+        let coins = coins_arg(&v)?;
+        miner()?.restart(coins).await
+    });
     a.register(spec("miner.pause", "Pause crypto mining (keeps the miner process)").args(coins_doc.clone()), |_ctx, v| async move {
         let coins = coins_arg(&v)?;
         miner()?.pause(coins, true).await

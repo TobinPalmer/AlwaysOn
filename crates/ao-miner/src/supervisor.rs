@@ -61,6 +61,18 @@ pub struct Persisted {
     pub market: Market,
     pub session_started_ms: Option<i64>,
     pub session_baseline: BTreeMap<String, f64>,
+    /// Result of the last legacy (Python pearl) import.
+    pub legacy_import: Option<LegacyImport>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LegacyImport {
+    pub imported_ms: i64,
+    pub mining_seconds: Option<f64>,
+    pub history_points: usize,
+    pub fields: usize,
+    pub coins: Vec<String>,
 }
 
 #[derive(Default)]
@@ -81,6 +93,10 @@ pub struct CoinRt {
     pub recoverable: bool,
     pub hashrates: VecDeque<f64>,
     pub hashrate_drop: bool,
+    /// When the current drop was first detected, its baseline (H/s) and depth (% below baseline).
+    pub drop_since_ms: Option<i64>,
+    pub drop_baseline: f64,
+    pub drop_pct: f64,
     pub stopping: bool,
     pub restart_pending: bool,
     pub state: &'static str,
@@ -92,6 +108,8 @@ pub struct GpuView {
     pub name: Option<String>,
     pub temp_c: Option<f64>,
     pub hotspot_c: Option<f64>,
+    /// Memory junction temperature (BzMiner or nvidia-smi `temperature.memory`; null on most GeForce cards).
+    pub mem_temp_c: Option<f64>,
     pub power_w: Option<f64>,
     pub power_limit_w: Option<f64>,
     pub fan_pct: Option<f64>,
@@ -171,14 +189,16 @@ fn median(v: &[f64]) -> f64 {
 }
 
 /// Hashrate drop: median of the last 3 samples < 70 % of the median before them (8+ samples).
-pub fn hashrate_dropped(h: &VecDeque<f64>) -> bool {
+/// Returns `(baseline, current)` medians when the hashrate has dropped.
+pub fn hashrate_drop_stats(h: &VecDeque<f64>) -> Option<(f64, f64)> {
     if h.len() < 8 {
-        return false;
+        return None;
     }
     let v: Vec<f64> = h.iter().copied().collect();
     let (old, new) = v.split_at(v.len() - 3);
     let base = median(old);
-    base > 0.0 && median(new) < 0.7 * base
+    let cur = median(new);
+    (base > 0.0 && cur < 0.7 * base).then_some((base, cur))
 }
 
 /// Aggregate coin states into one status (same precedence as the Python dashboard).
@@ -403,6 +423,15 @@ impl Miner {
             if let Some(s) = res.mining_seconds {
                 st.p.total_mining_seconds += s;
             }
+            if res.found_any {
+                st.p.legacy_import = Some(LegacyImport {
+                    imported_ms: now_ms(),
+                    mining_seconds: res.mining_seconds,
+                    history_points: n_hist,
+                    fields: res.fields,
+                    coins: res.coins.iter().map(|c| c.to_string()).collect(),
+                });
+            }
         }
         if n_hist > 0 {
             let hist = self.hist.lock();
@@ -539,6 +568,59 @@ impl Miner {
         }
         let names = ids.iter().map(|i| coins::coin(i).unwrap().symbol).collect::<Vec<_>>().join(", ");
         self.ctx.timeline().info("miner", format!("Mining stop requested ({names})"));
+        self.save_state();
+        self.reconcile().await;
+        Ok(self.status())
+    }
+
+    /// Restart the given coins (default: everything running or wanted). Running processes are
+    /// stopped and relaunched by the supervisor; idle ones are started. Clears failure/backoff.
+    pub async fn restart(&self, coins: Option<Vec<String>>) -> ApiResult<Value> {
+        self.check_can_mine()?;
+        let ids: Vec<&'static str> = match coins {
+            Some(c) if !c.is_empty() => self.resolve_coins(Some(c), false)?,
+            _ => {
+                let st = self.st.lock();
+                coins::ids().filter(|id| st.p.desired.contains(*id) || st.coins[id].proc.is_some() || st.coins[id].external).collect()
+            }
+        };
+        if ids.is_empty() {
+            return Err(ApiError::Conflict("nothing is mining; start the miner instead".into()));
+        }
+        let mut cold = Vec::new();
+        let mut external = Vec::new();
+        {
+            let mut st = self.st.lock();
+            for id in &ids {
+                let port = st.cfg.coin(id).api_port;
+                st.p.paused.remove(*id);
+                let rt = st.coins.get_mut(id).unwrap();
+                if rt.external {
+                    external.push(port);
+                    continue;
+                }
+                rt.failed = false;
+                rt.restarts = 0;
+                rt.next_retry_ms = None;
+                rt.error = None;
+                if rt.proc.is_some() {
+                    rt.restart_pending = true;
+                } else {
+                    cold.push(id.to_string());
+                }
+            }
+        }
+        // Sessions started outside AlwaysOn can only be bounced through their API.
+        let client = self.st.lock().client.clone();
+        for port in external {
+            client.action(port, "stop").await;
+            client.action(port, "start").await;
+        }
+        let names = ids.iter().map(|i| coins::coin(i).unwrap().symbol).collect::<Vec<_>>().join(", ");
+        self.ctx.timeline().info("miner", format!("Mining restart requested ({names})"));
+        if !cold.is_empty() {
+            return self.start(Some(cold)).await;
+        }
         self.save_state();
         self.reconcile().await;
         Ok(self.status())
@@ -751,6 +833,7 @@ impl Miner {
             g.usage = s.usage;
             g.vram_used_mib = s.vram_used_mib;
             g.vram_total_mib = s.vram_total_mib;
+            g.mem_temp_c = s.mem_temp_c;
         } else if smi.is_none() && st.gpu.name.is_some() && now_ms() - st.last_smi_ms < 10_000 {
             // keep the previous nvidia-smi reading between polls
             g = st.gpu.clone();
@@ -759,6 +842,7 @@ impl Miner {
             g.name = g.name.or(Some(b.name.trim().to_string()));
             g.temp_c = b.temp_c.or(g.temp_c);
             g.hotspot_c = b.hotspot_c;
+            g.mem_temp_c = b.mem_temp_c.or(g.mem_temp_c);
             g.power_w = b.power_w.or(g.power_w);
             g.fan_pct = b.fan_pct.or(g.fan_pct);
             g.usage = b.util_pct.or(g.usage);
@@ -882,10 +966,24 @@ impl Miner {
                 while rt.hashrates.len() > 40 {
                     rt.hashrates.pop_front();
                 }
-                rt.hashrate_drop = hashrate_dropped(&rt.hashrates);
+                match hashrate_drop_stats(&rt.hashrates) {
+                    Some((base, cur)) => {
+                        rt.hashrate_drop = true;
+                        if rt.drop_since_ms.is_none() {
+                            rt.drop_since_ms = Some(now);
+                            rt.drop_baseline = base;
+                        }
+                        rt.drop_pct = ((1.0 - cur / rt.drop_baseline.max(1e-9)) * 100.0).round().clamp(0.0, 100.0);
+                    }
+                    None => {
+                        rt.hashrate_drop = false;
+                        rt.drop_since_ms = None;
+                    }
+                }
             } else if rt.api.as_ref().is_none_or(|a| a.state != "mining") {
                 rt.hashrates.clear();
                 rt.hashrate_drop = false;
+                rt.drop_since_ms = None;
             }
 
             // Process exited?
@@ -1662,6 +1760,7 @@ pub fn status_json(st: &State) -> Value {
             "next_retry_ms": rt.next_retry_ms,
             "error": rt.error,
             "hashrate_drop": rt.hashrate_drop,
+            "hashrate_drop_info": rt.drop_since_ms.map(|s| json!({ "since_ms": s, "baseline": rt.drop_baseline, "pct": rt.drop_pct })),
             "price_usd": st.p.market.prices.get(def.id),
             "est_daily_usd": ec.and_then(|c| c.get("est_daily_usd").cloned()),
             "earnings": ec.map(|c| json!({
@@ -1742,6 +1841,14 @@ pub fn status_json(st: &State) -> Value {
         "thermal_cpu": cv,
         "rules": st.rules,
         "binary_ok": st.binary_ok,
+        "legacy": {
+            "imported": cfg.legacy.imported,
+            "imported_ms": st.p.legacy_import.as_ref().map(|l| l.imported_ms),
+            "mining_seconds": st.p.legacy_import.as_ref().and_then(|l| l.mining_seconds),
+            "history_points": st.p.legacy_import.as_ref().map(|l| l.history_points),
+            "fields": st.p.legacy_import.as_ref().map(|l| l.fields),
+            "coins": st.p.legacy_import.as_ref().map(|l| l.coins.clone()),
+        },
         "updated_ms": now,
     })
 }
@@ -1758,6 +1865,7 @@ pub struct SmiInfo {
     pub usage: Option<f64>,
     pub vram_used_mib: Option<f64>,
     pub vram_total_mib: Option<f64>,
+    pub mem_temp_c: Option<f64>,
 }
 
 pub fn parse_smi(line: &str) -> Option<SmiInfo> {
@@ -1775,6 +1883,7 @@ pub fn parse_smi(line: &str) -> Option<SmiInfo> {
         usage: n(f[5]),
         vram_used_mib: n(f[6]),
         vram_total_mib: n(f[7]),
+        mem_temp_c: f.get(8).and_then(|s| n(s)).filter(|t| *t > 0.0),
     })
 }
 
@@ -1788,7 +1897,7 @@ async fn nvidia_smi() -> Option<SmiInfo> {
         &[
             "-i",
             "0",
-            "--query-gpu=name,temperature.gpu,power.draw,enforced.power.limit,fan.speed,utilization.gpu,memory.used,memory.total",
+            "--query-gpu=name,temperature.gpu,power.draw,enforced.power.limit,fan.speed,utilization.gpu,memory.used,memory.total,temperature.memory",
             "--format=csv,noheader,nounits",
         ],
         Duration::from_secs(3),
@@ -1818,11 +1927,13 @@ mod tests {
     #[test]
     fn hashrate_drop_detection() {
         let mut h: VecDeque<f64> = [100.0, 101.0, 99.0, 100.0, 102.0, 100.0, 98.0, 99.0].into();
-        assert!(!hashrate_dropped(&h));
+        assert!(hashrate_drop_stats(&h).is_none());
         for _ in 0..3 {
             h.push_back(50.0);
         }
-        assert!(hashrate_dropped(&h));
+        let (base, cur) = hashrate_drop_stats(&h).unwrap();
+        assert_eq!(base, 100.0);
+        assert_eq!(cur, 50.0);
     }
 
     #[test]
@@ -1831,5 +1942,10 @@ mod tests {
         assert_eq!(s.temp_c, Some(78.0));
         assert_eq!(s.fan_pct, None);
         assert_eq!(s.vram_total_mib, Some(16303.0));
+        assert_eq!(s.mem_temp_c, None);
+        let s = parse_smi("NVIDIA A100, 60, 250, 300, 40, 99, 1000, 40000, 72\n").unwrap();
+        assert_eq!(s.mem_temp_c, Some(72.0));
+        let s = parse_smi("NVIDIA GeForce RTX 3080, 60, 250, 300, 40, 99, 1000, 10000, N/A\n").unwrap();
+        assert_eq!(s.mem_temp_c, None);
     }
 }

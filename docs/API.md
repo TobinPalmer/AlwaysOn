@@ -346,11 +346,12 @@ killed). Behaviour and migration: `docs/MINER.md`. TS types: `web/src/lib/types/
     "connected": true, "latency_ms": 41, "worker": "alwayson", "api_port": 4014,
     "power_w": 96.0, "temp_c": 71.0, "efficiency": 295833.3, "efficiency_text": "295.8 kH/W",
     "uptime_s": 5400, "restarts": 0, "next_retry_ms": null, "error": null, "hashrate_drop": false,
+     "hashrate_drop_info": null,   // while hashrate_drop: {since_ms, baseline (H/s at detection), pct (% below baseline)}
     "price_usd": 0.31, "est_daily_usd": 0.84,
     "earnings": {"session": 1.2, "today": 2.6, "unpaid": 4.1, "lifetime": 52.0,
                  "session_usd": 0.37, "today_usd": 0.81, "unpaid_usd": 1.27}
   }],
-  "gpu": {"name": "NVIDIA GeForce RTX 4070 Laptop GPU", "temp_c": 71, "hotspot_c": null, "power_w": 96,
+  "gpu": {"name": "NVIDIA GeForce RTX 4070 Laptop GPU", "temp_c": 71, "hotspot_c": null, "mem_temp_c": null, "power_w": 96,
           "power_limit_w": 115, "fan_pct": 62, "usage": 100, "core_mhz": 2100, "mem_mhz": 8000,
           "vram_used_mib": 3100, "vram_total_mib": 8188, "temp_limit_c": 89},
   "cpu": {"temp_c": 64, "temp_limit_c": 95},
@@ -368,9 +369,15 @@ killed). Behaviour and migration: `docs/MINER.md`. TS types: `web/src/lib/types/
               "until_ms": null, "message": null},   // worst of thermal_gpu / thermal_cpu
   "thermal_gpu": {"…": "same shape"}, "thermal_cpu": {"…": "same shape"},
   "rules": {"enabled": false, "allowed": true, "hold_reason": null, "idle_s": 12, "on_ac": true, "schedule_active": true},
-  "binary_ok": true, "updated_ms": 1765000000000
+  "binary_ok": true,
+  "legacy": {"imported": true, "imported_ms": 1765000000000, "mining_seconds": 1204380, "history_points": 6120,
+             "fields": 7, "coins": ["prl"]},   // all but `imported` are null until an import found something
+  "updated_ms": 1765000000000
 }
 ```
+
+`gpu.mem_temp_c` is the memory-junction temperature from BzMiner's device stats or nvidia-smi
+`temperature.memory`. NVIDIA doesn't expose it on most GeForce cards, so expect `null` there.
 
 Earnings: `session`/`today` are deltas of the pool's balance+paid since the session/local day started;
 `daily_usd_estimate` = hashrate share of network × block reward × blocks/day × price × (1 − pool fee − dev fee);
@@ -386,9 +393,10 @@ below `reduce_c − resume_margin_c`).
 | GET | `/miner` | → `MinerStatus` |
 | POST | `/miner/start` | `{coins?: ["prl", …]}` (omit = `default_coins`) → `MinerStatus` |
 | POST | `/miner/stop` | `{coins?}` (omit = all) → `MinerStatus` |
+| POST | `/miner/restart` | `{coins?}` (omit = every coin running or wanted) → `MinerStatus`. Clears failure/backoff; running processes are stopped and relaunched by the supervisor, idle coins are started, external sessions are bounced through their API. `409` if nothing is mining |
 | POST | `/miner/pause` | `{coins?}` → `MinerStatus` (keeps processes, pauses via BzMiner API) |
 | POST | `/miner/resume` | `{coins?}` → `MinerStatus` |
-| POST | `/miner/coin/{id}/{start\|stop\|pause\|resume}` | → `MinerStatus` |
+| POST | `/miner/coin/{id}/{start\|stop\|restart\|pause\|resume}` | → `MinerStatus` |
 | GET | `/miner/history?range=1h\|6h\|24h\|7d\|30d` | → `{range, from_ms, to_ms, step_s, points:[{ts, hashrate:{coin:H/s}, accepted:{coin:n}, gpu_temp_c, cpu_temp_c, power_w, est_daily_usd, net_daily_usd, unpaid_usd, earned:{coin:coins}}]}` (fields omitted when unknown; 30 s points ≤ 24 h, 5 min points beyond; 40 days kept) |
 | GET | `/miner/earnings?refresh=1` | → `{coins:[{id, symbol, name, wallet_configured, pool, pool_api, price_usd, network:{hashps, block_seconds, reward, pool_fee, min_payout}, account:{balance, paid, total, hashrate, last_share, shares_good, workers:[{name, hashrate, last_share}], payments:[{ts, tx, amount, fee}]}, balance_usd, paid_usd, total_usd, fetched_ms, error}], price_updated_ms, market_error}` (`refresh=1` re-fetches CoinGecko/HeroMiners now) |
 | GET | `/miner/config` | → `MinerConfig` (contains wallet addresses — authenticated clients only) |
@@ -403,7 +411,7 @@ Errors: `400` unknown coin / invalid config / miner disabled / no wallet; `409` 
 
 ### Actions
 
-`miner.start {coins?}` (danger), `miner.stop {coins?}`, `miner.pause {coins?}`, `miner.resume {coins?}` (danger),
+`miner.start {coins?}` (danger), `miner.stop {coins?}`, `miner.restart {coins?}` (danger), `miner.pause {coins?}`, `miner.resume {coins?}` (danger),
 `miner.set_coins {coins}` (danger — changes which coins mine; starts/stops accordingly).
 
 ### Caps
