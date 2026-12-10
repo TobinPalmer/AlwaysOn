@@ -15,10 +15,10 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { money, temp } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { MinerHistoryPoint, MinerState, MinerStatus } from '$lib/types/miner';
   import type { WidgetProps } from './index';

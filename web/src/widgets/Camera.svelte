@@ -16,11 +16,11 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { ago, timeOfDay } from '$lib/core/format';
   import type { ViewerState } from '$lib/types/desktop';
   import type { WidgetProps } from './index';

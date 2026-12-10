@@ -10,11 +10,11 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { rate } from '$lib/core/format';
   import type { NetworkStatus, SystemSample } from '$lib/types/system';
   import type { WidgetProps } from './index';
-  import { trend } from './trend.svelte';
+  import { trend } from './trend.svelte.js';
 
   let { size = 'small' }: WidgetProps = $props();
   const small = $derived(size === 'small');
@@ -72,6 +72,12 @@
 >
   {#if s}
     {#if small}
+      <div class="mini" aria-hidden="true">
+        {#if rx.length > 1}
+          <div class="layer"><Sparkline data={rx} color="var(--cool)" height={38} min={0} max={peak} dot={false} strokeWidth={1.75} /></div>
+          <div class="layer"><Sparkline data={tx} color="var(--good)" height={38} min={0} max={peak} fill={false} strokeWidth={1.5} dot={false} /></div>
+        {/if}
+      </div>
       <div class="big">
         <span class="arrow down"><Icon name="arrow-down" size={18} stroke={2.5} /></span>
         <span class="metric v"><NumberRoll value={down.v} format={(x) => x.toFixed(down.d)} /></span>
@@ -118,8 +124,16 @@
 </Card>
 
 <style>
+  .mini {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 38px;
+    height: 38px;
+    margin: auto 0 var(--sp-2);
+    overflow: hidden;
+  }
   .big {
-    margin-top: auto;
     display: flex;
     align-items: baseline;
     gap: 4px;
@@ -150,7 +164,7 @@
     color: var(--good);
   }
   .upl {
-    margin-top: var(--sp-2);
+    margin-top: 4px;
     display: flex;
     align-items: center;
     gap: 4px;

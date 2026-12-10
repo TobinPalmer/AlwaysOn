@@ -12,9 +12,12 @@
 
 import type { ActionSpec } from '$lib/types/core';
 import type { AiBriefing, AiBriefingResponse, AiCommandResponse, Proposal } from '$lib/types/ai';
+import type { PerfState, SystemSample } from '$lib/types/system';
+import type { MinerStatus } from '$lib/types/miner';
 import { api } from './api';
 import { runAction } from './actions';
 import { sse } from './sse';
+import { topic } from './live.svelte.js';
 
 export interface AskContext {
   /** what the user is looking at, e.g. "system", "miner", "process" (→ `topic` in /ai/ask) */
@@ -41,6 +44,63 @@ export function defaultFollowups(topic: string | undefined): string[] {
   if (t.startsWith('storage') || t.startsWith('disk')) return ['What is filling my disk?', 'What can I safely delete?'];
   if (t.startsWith('alerts') || t.startsWith('timeline')) return ['Do any of these need action?', 'What happened overnight?'];
   return ['What should I do about this?', 'Is anything unusual?'];
+}
+
+/** Sent with free-form questions (command bar) so the model attributes symptoms instead of
+ *  listing stats: "why is my fan loud" → the process driving the load → the fan reading. */
+export const CAUSAL_INSTRUCTIONS =
+  'Answer the question directly in 2-4 short sentences, like a knowledgeable friend. ' +
+  'Use the live facts in `facts` to find the cause: name the specific process or feature responsible ' +
+  '(e.g. a miner or app) and chain cause to effect (process -> CPU/GPU load -> temperature -> fan rpm or battery drain) with the real numbers. ' +
+  'Do not dump a status report, do not repeat the question, and only say everything is normal if no fact explains the symptom. ' +
+  'When an action would fix it (pause the miner, switch performance mode, end a process), propose it.';
+
+export interface LiveFacts {
+  cpu?: { usage: number; temp_c: number | null };
+  gpu?: { name: string; usage: number | null; temp_c: number | null; power_w: number | null; fan_pct: number | null };
+  fans?: { name: string; rpm: number }[];
+  top_cpu?: { name: string; pid: number; cpu: number }[];
+  miner?: { state: string; mining: string[]; power_w: number | null; gpu_usage: number | null };
+  perf_mode?: string | null;
+}
+
+const round = (n: number | null | undefined, d = 0) => (n == null || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
+
+async function current<T>(name: string, path: string): Promise<T | undefined> {
+  const cached = topic<T>(name).value;
+  if (cached !== undefined) return cached;
+  try {
+    return await api.get<T>(path, { timeoutMs: 2500 });
+  } catch {
+    return undefined;
+  }
+}
+
+/** A compact snapshot of what's driving load/heat/noise right now (system + miner + perf). Never throws. */
+export async function liveFacts(): Promise<LiveFacts> {
+  const [sys, miner, perf] = await Promise.all([
+    current<SystemSample>('system', '/system'),
+    current<MinerStatus>('miner', '/miner'),
+    current<PerfState>('perf', '/perf'),
+  ]);
+  const f: LiveFacts = {};
+  if (sys) {
+    f.cpu = { usage: round(sys.cpu?.usage) ?? 0, temp_c: round(sys.cpu?.temp_c) };
+    const g = sys.gpu?.[0];
+    if (g) f.gpu = { name: g.name, usage: round(g.usage), temp_c: round(g.temp_c), power_w: round(g.power_w), fan_pct: round(g.fan_pct) };
+    if (sys.fans?.length) f.fans = sys.fans.map((x) => ({ name: x.name, rpm: Math.round(x.rpm) }));
+    if (sys.top?.cpu?.length) f.top_cpu = sys.top.cpu.slice(0, 5).map((p) => ({ name: p.name, pid: p.pid, cpu: round(p.cpu, 1) ?? 0 }));
+  }
+  if (miner) {
+    f.miner = {
+      state: miner.state,
+      mining: (miner.coins ?? []).filter((c) => c.running).map((c) => `${c.symbol} on ${c.device.toUpperCase()}${c.hashrate_text ? ` at ${c.hashrate_text}` : ''}`),
+      power_w: round(miner.power_w),
+      gpu_usage: round(miner.gpu?.usage),
+    };
+  }
+  if (perf) f.perf_mode = perf.mode;
+  return f;
 }
 
 export interface AskOptions {

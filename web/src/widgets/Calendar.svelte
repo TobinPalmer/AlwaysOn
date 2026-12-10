@@ -1,13 +1,13 @@
 <!--
   Up Next: the next timed event with a live countdown (topic `calendar`).
-  small  — countdown, title, time range.
+  small  — relative time ("in 12 min", "Tomorrow"), title, start time, and a "+2 more" line.
   medium — while an event runs: "Now · 18 min left" with a progress bar; plus the following event.
 -->
 <script lang="ts">
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { timeOfDay } from '$lib/core/format';
   import type { CalendarEvent, CalendarTopic } from '$lib/types/extras';
   import type { WidgetProps } from './index';
@@ -18,7 +18,9 @@
   const t = topic<CalendarTopic>('calendar');
   const c = $derived(t.value);
   const next = $derived(c?.next ?? null);
-  const later = $derived(c ? c.events.filter((e) => !e.all_day && e.start_ms > (next?.start_ms ?? 0)).length : 0);
+  // "+N more" = the rest of that same day, not the whole window
+  const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
+  const later = $derived(c && next ? c.events.filter((e) => !e.all_day && e.start_ms > next.start_ms && sameDay(e.start_ms, next.start_ms)).length : 0);
   const after = $derived.by((): CalendarEvent | null => {
     if (!c || !next) return null;
     const pool = c.upcoming?.length ? c.upcoming : c.events;
@@ -51,8 +53,19 @@
     if (next.start_ms <= now) return small ? 'Now' : `Now · ${mins(next.end_ms - now)} left`;
     const min = Math.round((next.start_ms - now) / 60e3);
     if (min < 60) return `in ${Math.max(1, min)} min`;
-    return dayLabel(next.start_ms);
+    // the day only — the clock time is on the line below in every size, so don't repeat it
+    return dayWord(next.start_ms);
   });
+  /** small: the headline is the day ("Today", "Tomorrow", "Fri"), so the sub line carries only the clock time */
+  const dayWord = (ms: number) => {
+    const d = new Date(ms);
+    // later today: "in 2 h" reads faster than repeating the clock time
+    if (d.toDateString() === new Date(now).toDateString()) return `in ${Math.round((ms - now) / 3600e3)} h`;
+    if (d.toDateString() === new Date(now + 86_400_000).toDateString()) return 'Tomorrow';
+    return d.toLocaleDateString([], { weekday: 'long' });
+  };
+  /** small sub line: start time, or "until 9:15 AM" while it runs */
+  const smallSub = $derived(!next ? '' : running ? `until ${timeOfDay(next.end_ms)}` : timeOfDay(next.start_ms));
   const soon = $derived(!!next && next.start_ms - now < 15 * 60e3);
 </script>
 
@@ -61,8 +74,9 @@
     {#if next}
       {#if small}
         <span class="when num" class:soon>{when}</span>
-        <span class="title" style:--dot={next.color ?? 'var(--bad)'}>{next.title}</span>
-        <span class="sub num">{timeOfDay(next.start_ms)} – {timeOfDay(next.end_ms)}{later ? ` · ${later} more` : ''}</span>
+        <span class="title" class:one={!!later}>{next.title}</span>
+        <span class="sub num">{smallSub}</span>
+        {#if later}<span class="more num">+{later} more</span>{/if}
       {:else}
         <div class="ev" style:--ev={next.color ?? 'var(--bad)'}>
           <span class="when num" class:soon>{when}</span>
@@ -79,7 +93,7 @@
           {#if after}
             <span class="tdot" style:background={after.color ?? 'var(--label-3)'} aria-hidden="true"></span>
             <span class="ttitle">{after.title}</span>
-            <span class="ttime num">{dayLabel(after.start_ms)}</span>
+            <span class="ttime num">{sameDay(after.start_ms, next.start_ms) ? timeOfDay(after.start_ms) : dayLabel(after.start_ms)}</span>
           {:else}
             <span class="ttitle muted">Nothing else scheduled</span>
           {/if}
@@ -121,12 +135,21 @@
     overflow: hidden;
     line-height: 1.25;
   }
+  .title.one {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
   .sub {
     font-size: var(--fs-footnote);
     color: var(--label-2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .more {
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-3);
   }
 
   /* medium */

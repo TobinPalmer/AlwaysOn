@@ -282,12 +282,105 @@ function askAnswer(body: Body): string {
   if (/weather/.test(topic)) return 'Mild and partly cloudy now, with a band of light rain moving in this evening. Grab a jacket if you head out after dark.';
   if (/packages|update/.test(topic)) return 'Most of these are routine. The **Windows cumulative update** is the important one — it patches security issues and needs a restart, so schedule it for tonight. The apt updates are security fixes for OpenSSL.';
   if (/battery/.test(topic)) return `Battery health is **94%** after 87 cycles — excellent. The 80% charge limit is what keeps it that way; leave it on while you're mostly plugged in.`;
-  return `${q ? `About “${q}”: ` : ''}everything looks normal. CPU is at **${Math.round(sys.cpu.usage)}%** and ${sys.cpu.temp_c}°C, memory is ${Math.round(sys.mem.percent)}% used, and the GPU is busy with the miner at ${sys.gpu[0].temp_c}°C.\n\nNothing needs your attention right now.`;
+  const g = sys.gpu[0];
+  if (S.minerOn && (g?.usage ?? 0) > 60)
+    return `The only heavy load is the **miner**: it keeps the GPU at **${Math.round(g.usage ?? 0)}%** and ${Math.round(g.temp_c ?? 0)}°C, which is expected while it mines. CPU is at ${Math.round(sys.cpu.usage)}% (${Math.round(sys.cpu.temp_c ?? 0)}°C) and memory ${Math.round(sys.mem.percent)}% used, so ${q ? 'nothing else stands out' : 'everything else is quiet'}.`;
+  return `Your PC is mostly idle: CPU at **${Math.round(sys.cpu.usage)}%** (${Math.round(sys.cpu.temp_c ?? 0)}°C), memory ${Math.round(sys.mem.percent)}% used, GPU ${Math.round(g?.usage ?? 0)}%. Nothing is working hard right now.`;
+}
+
+// ---- command bar (topic `command`): question-aware, causal answers from the live sim state.
+// The client sends `data.facts` (live system/miner/perf) + `data.instructions` asking for
+// cause → effect; the mock answers from the same sim state so the numbers match the widgets.
+const FAN_Q = /fan|loud|noise|noisy|hot|heat|temp|warm|quiet|whin|hum\b|roar|cool/;
+const LOAD_Q = /slow|lag|sluggish|cpu|using|busy|stutter|freez|battery|drain|power|watt|bill|electric/;
+
+function commandAsk(body: Body): { text: string; actions: Proposal[] } {
+  const q = String(body.question ?? '').toLowerCase();
+  const sys = sim.system();
+  const g = sys.gpu[0];
+  const gpuUse = Math.round(g?.usage ?? 0);
+  const gpuTemp = Math.round(g?.temp_c ?? 0);
+  const gpuW = Math.round(g?.power_w ?? 0);
+  const rpm = (n: number) => `${Math.round(n).toLocaleString('en-US')} rpm`;
+  const gpuFan = sys.fans.find((f) => /gpu/i.test(f.name));
+  const cpuFan = sys.fans.find((f) => /cpu/i.test(f.name));
+  const cpu = Math.round(sys.cpu.usage);
+  const cpuTemp = Math.round(sys.cpu.temp_c ?? 0);
+  const top = [...sys.top.cpu].sort((a, b) => b.cpu - a.cpu);
+  const minerProc = sys.top.cpu.find((p) => /miner/i.test(p.name))?.name ?? 'bzminer';
+  const mining = S.minerOn && gpuUse > 50;
+  const hash = `${(S.prlHash / 1e6).toFixed(1)} MH/s`;
+  const actions: Proposal[] = [];
+  const add = (action: string, title: string, args: Body, reason: string) => {
+    if (!ACTIONS.some((a) => a.id === action)) return;
+    const p = propose(action, title, args, reason);
+    p.source = 'ask';
+    actions.push(p);
+  };
+  const pauseHour = () => add('miner.pause', 'Pause miner for 1 hr', { minutes: 60 }, `Frees the GPU (about ${gpuW} W); the fan spins down within a couple of minutes.`);
+  const silent = () => {
+    if (S.perfMode !== 'silent') add('perf.set_mode', 'Switch to Silent', { mode: 'silent' }, 'Caps fan speed; the miner keeps running at roughly 8% less hashrate.');
+  };
+
+  if (FAN_Q.test(q)) {
+    if (mining) {
+      pauseHour();
+      silent();
+      const fan = gpuFan ? `**${rpm(gpuFan.rpm)}**${g?.fan_pct != null ? ` (${Math.round(g.fan_pct)}%)` : ''}` : 'high speed';
+      const cause = `It's the **miner**. **${minerProc}** is holding your GPU at **${gpuUse}%** load (${gpuW} W) to mine at ${hash}, which keeps it at **${gpuTemp}°C** — so the GPU fan is running at ${fan} to keep up.`;
+      const notCpu = `The CPU isn't the cause: it's at ${cpu}% and ${cpuTemp}°C${cpuFan ? `, with its fan at ${rpm(cpuFan.rpm)}` : ''}.`;
+      const fix = S.perfMode !== 'silent' ? 'Pausing the miner for an hour lets the fan spin down; **Silent** keeps mining with quieter fans.' : "You're already in Silent, so pausing the miner is the way to quiet it.";
+      return { text: `${cause}\n\n${notCpu} ${fix}`, actions };
+    }
+    if (cpu > 40 && top[0]) {
+      silent();
+      const p = top[0];
+      return { text: `**${p.name}** is the cause: it's using **${Math.round(p.cpu)}%** of the CPU, which pushes it to ${cpuTemp}°C${cpuFan ? ` and the CPU fan to ${rpm(cpuFan.rpm)}` : ''}. It should settle once ${p.name} is done.`, actions };
+    }
+    silent();
+    return {
+      text: `Nothing is working hard right now — CPU ${cpu}% (${cpuTemp}°C), GPU ${gpuUse}% (${gpuTemp}°C)${cpuFan ? `, CPU fan at ${rpm(cpuFan.rpm)}` : ''}. If it still sounds loud at this load, the fans may need dusting; **Silent** caps their speed.`,
+      actions,
+    };
+  }
+
+  if (LOAD_Q.test(q)) {
+    const p = top[0];
+    if (/battery|drain|power|watt|bill|electric/.test(q) && mining) {
+      pauseHour();
+      return { text: `Most of the power goes to the **miner**: ${minerProc} keeps the GPU at ${gpuUse}% and about **${gpuW} W**, far more than everything else combined. The CPU is only at ${cpu}%. Pausing the miner is the quickest way to cut the draw.`, actions };
+    }
+    if (p && p.cpu > 15) {
+      if (/miner/i.test(p.name)) pauseHour();
+      return {
+        text: `**${p.name}** is the busiest app at **${Math.round(p.cpu)}%** CPU${top[1] ? `, then ${top[1].name} at ${Math.round(top[1].cpu)}%` : ''}. Overall CPU is ${cpu}% at ${cpuTemp}°C${mining ? `; the GPU is separately busy with the miner (${gpuUse}%)` : ''}.`,
+        actions,
+      };
+    }
+    if (mining) pauseHour();
+    return {
+      text: `Your CPU has plenty of headroom — **${cpu}%** in use, busiest app ${p?.name ?? 'none'} at ${Math.round(p?.cpu ?? 0)}%. ${mining ? `The GPU is the busy part: **${minerProc}** keeps it at ${gpuUse}%, so games and other GPU-heavy apps will feel slower until you pause it.` : 'If something feels slow, the app or the network is the more likely cause.'}`,
+      actions,
+    };
+  }
+
+  // anything else: a short, honest read of what the machine is doing (no status dump)
+  return { text: askAnswer({ ...body, topic: 'general' }), actions };
 }
 
 /** Suggested follow-up actions for an /ai/ask topic (the real agent returns these as `actions`). */
 function askActions(body: Body): Proposal[] {
   const topic = String(body.topic ?? '');
+  // page mock files can contribute per-topic proposals (`export const askActions`, e.g. monitor)
+  const ek = Object.keys(EXT.askActions).filter((p) => topic.startsWith(p)).sort((a, b) => b.length - a.length)[0];
+  if (ek) {
+    const list = EXT.askActions[ek](body) ?? [];
+    for (const p of list) {
+      p.source ??= 'ask';
+      if (p.proposal_id && !proposals.has(p.proposal_id)) proposals.set(p.proposal_id, p);
+    }
+    if (list.length) return list;
+  }
   const has = (id: string) => ACTIONS.some((a) => a.id === id);
   const out: Proposal[] = [];
   const add = (action: string, title: string, args: Body, reason: string) => {
@@ -303,8 +396,11 @@ function askActions(body: Body): Proposal[] {
 }
 
 function aiAskStream(body: Body, signal?: AbortSignal | null): Response {
-  const text = askAnswer(body);
-  const actions = askActions(body);
+  const topic = String(body.topic ?? '');
+  const extAnswer = Object.keys(EXT.ask).some((p) => topic.startsWith(p));
+  const cmd = topic === 'command' && !extAnswer ? commandAsk(body) : null;
+  const text = cmd?.text ?? askAnswer(body);
+  const actions = cmd ? cmd.actions : askActions(body);
   const enc = new TextEncoder();
   const words = text.match(/\S+\s*/g) ?? [text];
   const stream = new ReadableStream<Uint8Array>({

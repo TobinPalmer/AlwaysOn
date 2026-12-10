@@ -8,12 +8,12 @@
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import Sparkline from '$lib/ui/Sparkline.svelte';
   import { duration, rate, temp } from '$lib/core/format';
   import type { SystemSample } from '$lib/types/system';
   import type { WidgetProps } from './index';
-  import { trend } from './trend.svelte';
+  import { trend } from './trend.svelte.js';
 
   let { size = 'medium' }: WidgetProps = $props();
   const large = $derived(size === 'large');

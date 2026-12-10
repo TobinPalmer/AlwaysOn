@@ -8,8 +8,8 @@
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { bytes, num } from '$lib/core/format';
   import type { SystemSample, TopProc } from '$lib/types/system';
   import type { WidgetProps } from './index';

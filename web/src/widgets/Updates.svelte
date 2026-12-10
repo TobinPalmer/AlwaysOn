@@ -9,7 +9,7 @@
   import Spinner from '$lib/ui/Spinner.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Icon from '$lib/ui/Icon.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import type { PackagesTopic } from '$lib/types/packages';
   import type { WidgetProps } from './index';
 
@@ -19,12 +19,10 @@
   const t = topic<PackagesTopic>('packages');
   const p = $derived(t.value);
   const busy = $derived(p ? p.managers.filter((m) => m.updates.length).sort((a, b) => b.updates.length - a.updates.length) : []);
-  const top = $derived(
-    busy
-      .slice(0, 2)
-      .map((m) => `${m.name} ${m.updates.length}`)
-      .join(' · '),
-  );
+  /** Short source labels for tight spots: "apt (Ubuntu 24.04)" → "apt", "Windows Update" → "Windows". */
+  const SHORT: Record<string, string> = { winupdate: 'Windows', windows_update: 'Windows', msstore: 'Store', store: 'Store', winget: 'winget', apt: 'apt', npm: 'npm', brew: 'brew', cargo: 'cargo', pip: 'pip', rustup: 'rustup', scoop: 'scoop', choco: 'choco' };
+  const shortName = (m: { id: string; name: string }) => SHORT[m.id] ?? m.name.replace(/\s*\(.*\)\s*$/, '').replace(/\s+Update$/i, '');
+  const top = $derived(busy.slice(0, 2));
   /** Medium list: managers with updates first, then failing ones; at most 4 rows. */
   const rows = $derived.by(() => {
     if (!p) return [];
@@ -45,7 +43,11 @@
         {#if p.checking || p.upgrade_all_running}<Spinner size={18} />{/if}
       </div>
       <span class="cap">{caption}</span>
-      {#if top}<span class="sub">{top}</span>{/if}
+      {#if top.length}
+        <span class="sub">
+          {#each top as m, i (m.id)}{#if i}<span class="dot" aria-hidden="true">·</span>{/if}<span class="src">{shortName(m)} <b class="num">{m.updates.length}</b></span>{/each}
+        </span>
+      {/if}
     {:else}
       <div class="med">
         <div class="left">
@@ -69,7 +71,7 @@
                 {/if}
               </li>
             {/each}
-            {#if more}<li class="more">and {more} more</li>{/if}
+            {#if more}<li class="more">+{more} more {more === 1 ? 'source' : 'sources'}</li>{/if}
           </ul>
         {:else}
           <div class="calm">
@@ -116,6 +118,14 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .sub b {
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .dot {
+    margin: 0 5px;
+    color: var(--label-3);
   }
 
   /* medium */

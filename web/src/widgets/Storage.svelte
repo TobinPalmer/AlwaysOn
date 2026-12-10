@@ -8,7 +8,7 @@
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { bytes } from '$lib/core/format';
   import type { DiskSample, SystemSample } from '$lib/types/system';
   import type { WidgetProps } from './index';

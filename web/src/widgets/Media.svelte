@@ -5,10 +5,10 @@
   import Card from '$lib/ui/Card.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
-  import { topic } from '$lib/core/live.svelte';
+  import { topic } from '$lib/core/live.svelte.js';
   import { api, authedUrl } from '$lib/core/api';
   import { clock } from '$lib/core/format';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { MediaCommand, MediaState } from '$lib/types/desktop';
   import type { WidgetProps } from './index';
 
@@ -173,6 +173,8 @@
     align-items: center;
     gap: var(--sp-8);
     margin-top: var(--sp-1);
+    /* the 48px hit areas pad the glyphs; pull the row down so the card's bottom inset matches the top */
+    margin-bottom: -8px;
   }
   .ctl :global(.tb) {
     width: 52px;

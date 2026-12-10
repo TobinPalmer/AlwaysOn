@@ -15,16 +15,16 @@
 -->
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { ask, command, type ProposedAction } from '$lib/core/ai';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { ask, command, liveFacts, CAUSAL_INSTRUCTIONS, type ProposedAction } from '$lib/core/ai';
   import { runAction } from '$lib/core/actions';
   import { haptic } from '$lib/core/haptics';
   import { portal } from '$lib/core/motion';
   import { md } from '$lib/core/md';
   import { highlight } from '$lib/core/fuzzy';
   import { search, loadActions, cachedActions, groupTitle, hitKey, type Hit } from '$lib/core/search';
-  import { settings } from '$lib/core/settings.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import type { ActionSpec } from '$lib/types/core';
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
@@ -32,7 +32,7 @@
   import ProposalChips from './ProposalChips.svelte';
 
   const RECENTS_KEY = 'ao.cmd-recents';
-  const SUGGESTIONS = ["What's using my CPU?", 'Lock my PC', 'Pause the miner', 'Turn the volume down', 'Any updates pending?'];
+  const SUGGESTIONS = ['Why is my fan loud?', "What's using my CPU?", 'Lock my PC', 'Pause the miner', 'Turn the volume down', 'Any updates pending?'];
 
   type St = 'ok' | 'err' | 'run';
   type Item = { kind: 'ask' } | { kind: 'chat' } | Hit;
@@ -268,7 +268,14 @@
     follow(true);
     const c = (ctrl = new AbortController());
     try {
-      const ctx = { topic: 'command', title: 'Command bar', data: { page: nav.current.route.title, history } };
+      // live process/miner/GPU/fan facts + a causal brief, so "why is my fan loud" names the cause
+      const facts = await liveFacts();
+      if (c.signal.aborted) return;
+      const ctx = {
+        topic: 'command',
+        title: 'Command bar',
+        data: { page: nav.current.route.title, history, facts, instructions: CAUSAL_INSTRUCTIONS },
+      };
       for await (const piece of ask(t, ctx, c.signal, { onActions: (a) => (turn.actions = a) })) {
         if (c.signal.aborted) return;
         turn.text += piece;
@@ -493,7 +500,7 @@
         <input
           bind:this={input}
           bind:value={q}
-          placeholder={listening ? 'Listening…' : conversing ? 'Ask a follow-up' : 'Ask, search or jump anywhere'}
+          placeholder={listening ? 'Listening…' : conversing ? 'Ask a follow-up' : 'Ask or search'}
           enterkeyhint={conversing ? 'send' : 'go'}
           autocomplete="off"
           autocapitalize="sentences"
@@ -665,9 +672,12 @@
   .panel {
     position: relative;
     display: grid;
-    grid-template-columns: 1fr auto;
+    /* minmax(0,…) so a long answer can't widen the track and push Cancel off-screen */
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 12px;
+    width: 100%;
+    box-sizing: border-box;
     padding: calc(var(--safe-top) + 10px) var(--margin-r) 0 var(--margin);
     max-width: 640px;
     margin: 0 auto;
@@ -700,6 +710,7 @@
     display: flex;
     align-items: center;
     gap: 2px;
+    min-width: 0;
     height: 52px;
     padding: 0 4px 0 14px;
     border-radius: 16px;
@@ -730,6 +741,7 @@
     background: none;
     color: var(--label);
     font-size: 18px;
+    text-overflow: ellipsis;
   }
   .bar input::placeholder {
     color: var(--label-3);
@@ -792,12 +804,15 @@
     animation: ao-pulse 1.2s var(--ease-in-out) infinite;
   }
   .cancel {
+    flex-shrink: 0;
+    white-space: nowrap;
     color: var(--accent);
     font-size: var(--fs-body);
     height: 44px;
   }
   .results {
     grid-column: 1 / -1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -811,6 +826,7 @@
     box-shadow: var(--shadow-float);
     overflow: hidden;
     flex-shrink: 0;
+    min-width: 0;
   }
   :global(.rise) {
     animation: ao-rise-in 300ms var(--ease-out) both;
@@ -840,6 +856,13 @@
     line-height: 1.45;
     color: var(--label);
     min-height: 1.45em;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .reply :global(pre),
+  .reply :global(code) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .reply :global(p + p),
   .reply :global(ul),

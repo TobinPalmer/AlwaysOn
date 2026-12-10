@@ -9,7 +9,7 @@
 
 import { rank, fold, type Ranked } from './fuzzy';
 import { listActions, runAction, type RunOptions } from './actions';
-import { caps } from './session.svelte';
+import { caps } from './session.svelte.js';
 import { ROUTES, GROUPS, type RouteDef } from '$lib/router/routes';
 import type { ActionSpec } from '$lib/types/core';
 import type { IconName } from '$lib/ui/icons';
