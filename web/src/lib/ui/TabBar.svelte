@@ -211,12 +211,12 @@
       opacity var(--dur-ui) var(--ease-out);
   }
   /* Thicker than the shared .material: content scrolling underneath must never stay legible
-     between the labels (~94% fill + 30px blur, saturate 180%). */
+     between the labels (~94% fill + 20px blur — Chromium skips ≥24px on short bars, saturate 180%). */
   @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
     .tabbar.material {
       background: color-mix(in oklch, var(--material-solid) 94%, transparent);
-      -webkit-backdrop-filter: blur(30px) saturate(180%);
-      backdrop-filter: blur(30px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      backdrop-filter: blur(20px) saturate(180%);
     }
   }
   .tabbar[data-mode='hidden'] {
