@@ -103,3 +103,72 @@ pub fn window_rect(_id: i64) -> ApiResult<WindowRect> {
 pub fn set_window_rect(_id: i64, _r: &WindowRect) -> ApiResult<()> {
     nope("windows")
 }
+
+pub fn element_at(_x: i32, _y: i32) -> ApiResult<Option<UiElement>> {
+    nope("UI element lookup")
+}
+
+// ------------------------------------------------------------------ PC sound (parec)
+
+/// PulseAudio / PipeWire (pipewire-pulse) monitor source of the default sink, via `parec`.
+pub fn loopback_supported() -> bool {
+    !cfg!(target_os = "macos") && ao_core::cmd::which("parec")
+}
+
+struct Parec {
+    child: std::process::Child,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Parec {
+    fn drop(&mut self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn loopback_open(mut sink: LoopbackSink, mut on_err: LoopbackError) -> ApiResult<(Box<dyn std::any::Any>, LoopbackFormat)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if !loopback_supported() {
+        return nope("PC sound capture (needs parec from PulseAudio / PipeWire)");
+    }
+    const RATE: u32 = 48_000;
+    let mut c = ao_core::cmd::std_command("parec");
+    c.args(["--device=@DEFAULT_MONITOR@", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=20", "--raw"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = c.spawn().map_err(|e| ApiError::internal(format!("parec: {e}")))?;
+    let mut out = child.stdout.take().ok_or_else(|| ApiError::internal("parec: no stdout"))?;
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stopping.clone();
+    std::thread::Builder::new()
+        .name("ao-parec".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 7680]; // 20 ms of 48 kHz stereo f32
+            let mut have = 0usize;
+            let mut samples = Vec::with_capacity(buf.len() / 4);
+            loop {
+                match out.read(&mut buf[have..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        have += n;
+                        let whole = have / 4 * 4;
+                        samples.clear();
+                        samples.extend(buf[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+                        sink(&samples);
+                        buf.copy_within(whole..have, 0);
+                        have -= whole;
+                    }
+                }
+            }
+            if !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                on_err("parec stopped (no PulseAudio / PipeWire monitor source?)".into());
+            }
+        })
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let fmt = LoopbackFormat { rate: RATE, channels: 2, device: "Default output (monitor)".into() };
+    Ok((Box::new(Parec { child, stopping }), fmt))
+}

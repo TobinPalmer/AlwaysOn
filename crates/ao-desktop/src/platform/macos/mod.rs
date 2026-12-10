@@ -38,6 +38,23 @@ pub fn init_process() {
     let _ = objc2_core_graphics::CGMainDisplayID();
 }
 
+/// PC-sound capture needs ScreenCaptureKit audio (`SCStreamConfiguration.capturesAudio`),
+/// which isn't wired up yet: cap `screen_audio` stays false.
+pub fn loopback_supported() -> bool {
+    false
+}
+
+pub fn loopback_open(_sink: crate::platform::LoopbackSink, _on_err: crate::platform::LoopbackError) -> ao_core::ApiResult<(Box<dyn std::any::Any>, crate::platform::LoopbackFormat)> {
+    Err(ao_core::ApiError::unsupported("PC sound capture on macOS (needs ScreenCaptureKit audio)"))
+}
+
+/// UI element under a screen point. Not implemented (candidate: `AXUIElementCopyElementAtPosition`
+/// on the system-wide AX element + `kAXPositionAttribute` / `kAXSizeAttribute`); vision
+/// click proposals fall back to the model's own `bounds`.
+pub fn element_at(_x: i32, _y: i32) -> ao_core::ApiResult<Option<crate::platform::UiElement>> {
+    Err(ao_core::ApiError::unsupported("UI element lookup on macOS"))
+}
+
 /// Blocking: run `prog args…`, killing it after `timeout`. Returns `(success, stdout, stderr)`.
 pub(crate) fn run_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, Vec<u8>, String)> {
     let mut c = ao_core::cmd::std_command(prog);

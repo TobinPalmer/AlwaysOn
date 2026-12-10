@@ -42,6 +42,31 @@ pub struct MediaState {
     pub can_seek: bool,
     #[serde(skip)]
     pub has_artwork: bool,
+    /// Shuffle state; only present when the player lets us change it (GSMTC `IsShuffleEnabled`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<bool>,
+    /// `off|one|all`; only present when the player lets us change it (GSMTC `IsRepeatEnabled`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<RepeatMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Off,
+    One,
+    All,
+}
+
+impl RepeatMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "one" | "track" => Some(Self::One),
+            "all" | "list" | "context" => Some(Self::All),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +77,34 @@ pub enum MediaCmd {
     Next,
     Previous,
     Seek(f64),
+    Shuffle(bool),
+    Repeat(RepeatMode),
+}
+
+/// Format of a PC-sound (loopback) capture: interleaved f32 frames at the device's own rate.
+#[derive(Debug, Clone)]
+pub struct LoopbackFormat {
+    pub rate: u32,
+    pub channels: u16,
+    /// Output device being captured ("Speakers (Realtek(R) Audio)").
+    pub device: String,
+}
+
+/// Called from the audio thread with interleaved f32 samples (keep it cheap).
+pub type LoopbackSink = Box<dyn FnMut(&[f32]) + Send>;
+/// Called once if the capture fails after it started (device removed, format change).
+pub type LoopbackError = Box<dyn FnMut(String) + Send>;
+
+/// A UI element's screen rectangle (virtual-desktop physical pixels) from UI Automation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UiElement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub name: String,
+    /// UIA control type, e.g. `button`, `edit`, `pane` (lowercase, without the `UIA_..ControlTypeId` noise).
+    pub control: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

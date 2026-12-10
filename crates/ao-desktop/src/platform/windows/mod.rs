@@ -3,19 +3,23 @@
 mod audio;
 mod camera;
 mod clip;
+mod loopback;
 mod media;
 mod screen;
 mod shell;
 mod toast;
+mod uia;
 mod win;
 
 pub use audio::*;
 pub use camera::*;
 pub use clip::*;
+pub use loopback::*;
 pub use media::*;
 pub use screen::*;
 pub use shell::*;
 pub use toast::*;
+pub use uia::*;
 pub use win::*;
 
 use ao_core::{ApiError, ApiResult};

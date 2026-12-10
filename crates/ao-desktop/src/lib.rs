@@ -16,6 +16,7 @@ mod cliphist;
 mod display;
 mod input;
 mod layouts;
+mod loopback;
 mod media;
 mod misc;
 mod notify_store;
@@ -39,6 +40,7 @@ pub fn router() -> ModRouter {
         .merge(screen::routes())
         .merge(camera::routes())
         .merge(sound::routes())
+        .merge(loopback::routes())
 }
 
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
@@ -54,4 +56,5 @@ pub async fn start(ctx: Ctx) {
     screen::start(&ctx);
     camera::start(&ctx);
     sound::start(&ctx);
+    loopback::start(&ctx);
 }
