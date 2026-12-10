@@ -6,6 +6,9 @@ import type { SoundKind } from './types';
 
 const F = 'fill="currentColor" stroke="none"';
 
+/** play.rectangle — "watch that moment" (one glyph whether or not a clip was recorded) */
+export const PLAY_RECT = '<rect x="2.75" y="4.75" width="18.5" height="14.5" rx="3.2"/><path d="M10 9.35v5.3a.5.5 0 0 0 .76.43l4.3-2.65a.5.5 0 0 0 0-.86l-4.3-2.65a.5.5 0 0 0-.76.43z" fill="currentColor" stroke-width="1.4"/>';
+
 export const SOUND_GLYPHS: Partial<Record<SoundKind, string>> = {
   // pawprint.fill — four toes over a heart-ish pad
   dog:

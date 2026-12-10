@@ -162,7 +162,8 @@
 
 <style>
   .art-wrap {
-    width: min(100%, 360px);
+    /* --np-art-max: set by the page so the hero fits above the tab bar on short screens */
+    width: min(100%, 360px, var(--np-art-max, 360px));
     aspect-ratio: 1;
     margin: 0 auto;
     touch-action: pan-y;

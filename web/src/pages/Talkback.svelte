@@ -211,8 +211,19 @@
   const listeners = $derived(mt.value?.viewers ?? []);
   const rewriteMode = $derived(params.rewrite === 'polite' || params.rewrite === 'short' || params.rewrite === 'es' ? params.rewrite : null);
   const subtitle = $derived(
-    mode === 'talking' ? (ptt.locked ? 'Talking hands-free on the PC speakers' : 'Your voice is on the PC speakers') : mode === 'listening' ? 'The PC microphone is open' : 'Hear the room and talk through your PC',
+    mode === 'talking'
+      ? ptt.phase === 'connecting'
+        ? 'Connecting your microphone…'
+        : ptt.locked
+          ? 'Talking hands-free on the PC speakers'
+          : 'Your voice is on the PC speakers'
+      : mode === 'listening'
+        ? 'The PC microphone is open'
+        : 'Hear the room and talk through your PC',
   );
+  /** the one footnote under the page (merged into "Listen For" when that group shows) */
+  const footnote = $derived(`Live audio only flows while this page is open${listeners.length ? ` · Listening now: ${listeners.join(', ')}` : ''}.`);
+  const showAlerts = $derived(alertsOn && canListen);
 </script>
 
 <Page title="Talk & Listen" {subtitle}>
@@ -220,7 +231,9 @@
     <EmptyState icon="mic-off" title="Not available" body="Listening, talkback and speech are turned off in AlwaysOn on your PC." />
   {:else}
     <div class="wrap">
-      <StatusCard bind:el={statusEl} {mode} {mic} {ptt} {canListen} volume={listenVol} {output} ontoggle={toggleListen} onvolume={setListenVol} />
+      <div class="statusbox" role="region" aria-label="Listening and talking">
+        <StatusCard bind:el={statusEl} {mode} {mic} {ptt} {canListen} volume={listenVol} {output} ontoggle={toggleListen} onvolume={setListenVol} />
+      </div>
 
       {#if at.value?.mic_muted && canListen}
         <div class="warnbar" role="status">
@@ -238,7 +251,7 @@
         {#if mic.on && mic.status !== 'error'}
           <CaptionsCard {captions} prefs={cprefs} live={mic.status === 'live'} autoSummary={params.summary === '1'} />
         {:else}
-          <CaptionsIdle {alerts} {alertsOn} onlisten={toggleListen} autoSummary={params.summary === '1' && params.listen !== '1'} />
+          <CaptionsIdle {alerts} {alertsOn} autoSummary={params.summary === '1' && params.listen !== '1'} />
         {/if}
       {/if}
 
@@ -246,13 +259,11 @@
         <SayCard {phrases} {voice} initial={params.say ?? ''} autoRewrite={rewriteMode} editPhrases={params.edit === '1'} onvoice={() => (voiceOpen = true)} onphrase={openPhrase} />
       {/if}
 
-      {#if alertsOn && canListen}
-        <SoundAlertsCard {alerts} {captions} />
+      {#if showAlerts}
+        <SoundAlertsCard {alerts} {captions} {footnote} />
+      {:else}
+        <p class="foot">{footnote}</p>
       {/if}
-
-      <p class="foot">
-        Audio only flows while this page is open{listeners.length ? ` · Listening now: ${listeners.join(', ')}` : ''}.
-      </p>
     </div>
   {/if}
 </Page>
@@ -289,9 +300,9 @@
     color: var(--label);
   }
   .foot {
-    margin: 0 var(--sp-4);
+    margin: calc(-1 * var(--sp-2)) var(--sp-4) 0;
     font-size: var(--fs-footnote);
+    line-height: 1.35;
     color: var(--label-3);
-    text-align: center;
   }
 </style>

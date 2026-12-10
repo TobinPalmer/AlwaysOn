@@ -24,8 +24,18 @@ export interface VisionSuggestion {
   icon?: string;
   tone?: 'warn' | 'accent';
 }
+/** the one-step fix the AI would apply to an on-screen dialog (mock-only for now) — shown before it runs */
+export interface DialogFix {
+  /** action id: input.click | input.key | any /actions id */
+  action: string;
+  /** what it will do, e.g. “Click Update in Docker Desktop” */
+  title: string;
+  args: Record<string, unknown>;
+  /** what happens next, e.g. “Installs Docker 4.37.1 and restarts the engine” */
+  reason?: string;
+}
 export interface SuggestResponse {
   monitor: number;
-  context: { app: string | null; title: string | null; dialog: { app: string; title: string } | null };
+  context: { app: string | null; title: string | null; dialog: { app: string; title: string; fix?: DialogFix | null } | null };
   suggestions: VisionSuggestion[];
 }

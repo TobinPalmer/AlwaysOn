@@ -255,6 +255,7 @@
       flash++;
       const s: Shot = withUrl({ id: `s${Date.now().toString(36)}`, at: Date.now(), device: devName, blob: b, night });
       shots = [s, ...(shots ?? [])];
+      void caption(s, true);
       await store.put(raw(s)).catch(() => toast.warning("Couldn't keep this snapshot after you leave — storage is full", { icon: 'warning' }));
       if (open) openSnap(s);
     } catch (e) {
@@ -287,31 +288,41 @@
     toast.success(isClip(s) ? 'Clip saved to Downloads' : 'Saved to Downloads', { icon: 'download' });
   }
 
-  // AI description of a snapshot (or a clip's first frame), kept with it
-  let describing = $state<string | null>(null);
-  let draftCaption = $state('');
-  let descCtl: AbortController | null = null;
-  async function describeSnap(s: Shot) {
-    if (!canAi || describing === s.id) return;
-    descCtl?.abort();
-    const c = (descCtl = new AbortController());
-    if (viewing?.id !== s.id || !snapOpen) openSnap(s);
-    describing = s.id;
-    draftCaption = '';
-    haptic('light');
+  // AI description of a snapshot (or a clip's poster frame), kept with it. New snapshots and clips get
+  // one automatically (quietly: no toast if it fails); "Describe Again" re-runs it out loud.
+  /** id → streamed text so far, present while that shot is being described */
+  let drafts = $state<Record<string, string>>({});
+  const descCtls = new Map<string, AbortController>();
+  async function caption(s: Shot, quiet: boolean) {
+    if (!canAi || s.id in drafts) return;
+    const c = new AbortController();
+    descCtls.set(s.id, c);
+    drafts = { ...drafts, [s.id]: '' };
     try {
-      const text = await describe(isClip(s) ? (s.poster ?? s.blob) : s.blob, (t) => (draftCaption = t), c.signal);
+      const text = await describe(isClip(s) ? (s.poster ?? s.blob) : s.blob, (t) => s.id in drafts && (drafts = { ...drafts, [s.id]: t }), c.signal);
       if (!text) throw new Error("The assistant didn't describe this one");
-      const upd: Shot = { ...s, caption: text };
+      const cur = (shots ?? []).find((x) => x.id === s.id);
+      if (!cur) return;
+      const upd: Shot = { ...cur, caption: text };
       shots = (shots ?? []).map((x) => (x.id === s.id ? upd : x));
       if (viewing?.id === s.id) viewing = upd;
       void store.put(raw(upd)).catch(() => {});
     } catch (e) {
-      if (!c.signal.aborted) toast.error(e);
+      if (!quiet && !c.signal.aborted) toast.error(e);
     } finally {
-      if (describing === s.id) describing = null;
+      descCtls.delete(s.id);
+      const { [s.id]: _done, ...rest } = drafts;
+      drafts = rest;
     }
   }
+  function describeSnap(s: Shot) {
+    if (!canAi || s.id in drafts) return;
+    if (viewing?.id !== s.id || !snapOpen) openSnap(s);
+    haptic('light');
+    void caption(s, false);
+  }
+  /** the first sentence, for the one-line caption under a thumbnail */
+  const firstLine = (t: string) => t.split(/(?<=[.!?])\s/)[0];
 
   // ---------------------------------------------------------------- record a clip (on this phone)
   const rec = new ClipRecorder();
@@ -322,6 +333,7 @@
     }
     const s = withUrl({ id: `c${Date.now().toString(36)}`, at: Date.now() - c.duration * 1000, device: devName, blob: c.blob, poster: c.poster ?? undefined, kind: 'clip', duration: c.duration, night });
     shots = [s, ...(shots ?? [])];
+    if (s.poster) void caption(s, true);
     haptic('success');
     toast.success(`Clip saved · ${clock(c.duration)}`, { icon: 'film' });
     await store.put(raw(s)).catch(() => toast.warning("Couldn't keep this clip after you leave — storage is full", { icon: 'warning' }));
@@ -344,6 +356,7 @@
     shots = (shots ?? []).filter((x) => x.id !== s.id);
     if (viewing?.id === s.id) snapOpen = false;
     confirmDel = false;
+    descCtls.get(s.id)?.abort();
     void store.remove(s.id);
     let undone = false;
     toast.undo('Snapshot deleted', () => {
@@ -479,7 +492,7 @@
     mic.dispose();
     ev.dispose();
     footage.dispose();
-    descCtl?.abort();
+    for (const c of descCtls.values()) c.abort();
     // leaving mid-recording keeps the clip
     if (rec.recording) void rec.stop().then((c) => c && store.put({ id: `c${Date.now().toString(36)}`, at: Date.now() - c.duration * 1000, device: devName, blob: c.blob, poster: c.poster ?? undefined, kind: 'clip', duration: c.duration, night }));
     for (const s of shots ?? []) revoke(s);
@@ -703,11 +716,18 @@
           <div class="strip">
             {#each shots as s (s.id)}
               <ContextMenu items={shotItems(s)} title={`${dayDate(s.at)} at ${timeOfDay(s.at)}`}>
-                <Pressable class="thumb" label="{s.kind === 'clip' ? 'Clip' : 'Snapshot'} from {dayDate(s.at)} at {timeOfDay(s.at)}" onclick={() => openSnap(s)}>
-                  <img src={s.url} alt="" draggable="false" />
-                  {#if s.kind === 'clip'}<span class="t-clip num"><Icon name="play" size={9} stroke={3} />{clock(s.duration ?? 0)}</span>{/if}
-                  <span class="t-time num">{timeOfDay(s.at)}</span>
-                  {#if s.night}<span class="t-night" aria-label="Night vision"><Icon name="moon" size={10} stroke={2.6} /></span>{/if}
+                <Pressable class="shot-i" label="{s.kind === 'clip' ? 'Clip' : 'Snapshot'} from {dayDate(s.at)} at {timeOfDay(s.at)}{s.caption ? `: ${s.caption}` : ''}" onclick={() => openSnap(s)}>
+                  <span class="thumb">
+                    <img src={s.url} alt="" draggable="false" />
+                    {#if s.kind === 'clip'}<span class="t-clip num"><Icon name="play" size={9} stroke={3} />{clock(s.duration ?? 0)}</span>{/if}
+                    <span class="t-time num">{timeOfDay(s.at)}</span>
+                    {#if s.night}<span class="t-night" aria-label="Night vision"><Icon name="moon" size={10} stroke={2.6} /></span>{/if}
+                  </span>
+                  {#if s.id in drafts}
+                    <span class="t-cap" aria-hidden="true"><span class="t-shim"></span></span>
+                  {:else if s.caption}
+                    <span class="t-cap" aria-hidden="true"><Icon name="sparkle" size={10} stroke={2.4} /><span class="t-cap-t">{firstLine(s.caption)}</span></span>
+                  {/if}
                 </Pressable>
               </ContextMenu>
             {/each}
@@ -730,9 +750,6 @@
         <AlertsWatch {canAi} desk={device === 1} onchange={(n) => (watching = n)} onmatch={openEventId} initial={alertsDeep} />
       </div>
 
-      <p class="foot">
-        {watchers.length > 1 ? `Watching now: ${watchers.join(', ')}. ` : ''}The live view only runs while this page is open and on screen{night ? '. Night vision brightens the picture on this phone only' : ''}.
-      </p>
     </div>
   {/if}
 </Page>
@@ -780,11 +797,11 @@
       <p class="shot-meta">
         {viewing.device}{viewing.kind === 'clip' ? ` · ${clock(viewing.duration ?? 0)}` : ''}{viewing.night ? ' · Night vision' : ''} · Saved on this phone
       </p>
-      {#if describing === viewing.id || viewing.caption}
+      {#if viewing.id in drafts || viewing.caption}
         <div class="caption" aria-live="polite">
           <span class="cap-h"><Icon name="sparkle" size={13} stroke={2.4} />AI Description</span>
-          {#if describing === viewing.id}
-            <p>{draftCaption}{#if !draftCaption}<span class="cap-wait">Looking…</span>{/if}<span class="caret" aria-hidden="true"></span></p>
+          {#if viewing.id in drafts}
+            <p>{drafts[viewing.id]}{#if !drafts[viewing.id]}<span class="cap-wait">Looking…</span>{/if}<span class="caret" aria-hidden="true"></span></p>
           {:else}
             <p>{viewing.caption}</p>
           {/if}
@@ -794,7 +811,7 @@
         <Button variant="filled" full icon="download" onclick={() => saveSnap()}>{viewing.kind === 'clip' ? 'Save Clip' : 'Save to Downloads'}</Button>
         {#if canAi}
           {#if !viewing.caption}
-            <Button variant="tinted" full icon="sparkle" loading={describing === viewing.id} onclick={() => viewing && describeSnap(viewing)}>Describe with AI</Button>
+            <Button variant="tinted" full icon="sparkle" loading={viewing.id in drafts} onclick={() => viewing && describeSnap(viewing)}>Describe with AI</Button>
           {/if}
           <Button variant={viewing.caption ? 'tinted' : 'gray'} full icon="assistant" onclick={() => viewing && ask('What do you see?', viewing.kind === 'clip' ? (viewing.poster ?? null) : viewing.blob)}>Ask AI About This</Button>
         {/if}
@@ -1273,11 +1290,56 @@
     overflow: hidden;
     background: var(--fill-3);
     box-shadow: var(--shadow-card);
-    animation: snap-in 360ms var(--spring-bouncy) both;
   }
   .thumb.ph {
-    animation: none;
     box-shadow: none;
+  }
+  /* a snapshot tile: the thumbnail plus its one-line AI caption */
+  .strip :global(.shot-i) {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 128px;
+    animation: snap-in 360ms var(--spring-bouncy) both;
+  }
+  .t-cap {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    height: 16px;
+    padding-inline: 2px;
+    color: var(--accent);
+  }
+  .t-cap :global(svg) {
+    flex: none;
+  }
+  .t-cap-t {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--label-2);
+    font-size: var(--fs-caption1);
+    line-height: 16px;
+    animation: ao-fade-in 240ms var(--ease-out) both;
+  }
+  .t-shim {
+    width: 82%;
+    height: 9px;
+    border-radius: 5px;
+    background: linear-gradient(90deg, var(--fill-3) 0%, var(--fill-2) 50%, var(--fill-3) 100%);
+    background-size: 200% 100%;
+    animation: t-shim 1.2s linear infinite;
+  }
+  @keyframes t-shim {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: -100% 0;
+    }
   }
   @keyframes snap-in {
     from {
@@ -1362,11 +1424,6 @@
   .settings {
     margin-top: var(--sp-2);
   }
-  .foot {
-    margin: calc(-1 * var(--sp-4)) var(--sp-4) 0;
-    font-size: var(--fs-footnote);
-    color: var(--label-3);
-  }
 
   .shot {
     display: flex;
@@ -1447,8 +1504,13 @@
     .pill.live .dot,
     .veil,
     .confirm,
-    .strip :global(.thumb) {
+    .t-cap-t,
+    .strip :global(.shot-i) {
       animation: none;
+    }
+    .t-shim {
+      animation: none;
+      opacity: 0.7;
     }
   }
 </style>

@@ -1,11 +1,18 @@
 <!--
   The PC's recent clipboard (GET /clipboard/history, refreshed when the `clipboard` topic says it
-  changed). Each row knows what it holds (clipkind.ts): links get Open, code gets Copy, one-time
-  codes get Copy Code. Codes, passwords and keys are masked (tap to reveal for 10 s) and drop out of
-  the list two minutes after they were copied, like iOS "From Messages" codes. Each row says which
-  app copied it (`source_app`, mock-only for now). Long-press → paste on the PC / put back on it.
+  changed). Each row knows what it holds (clipkind.ts) and a tap does the obvious thing: links open,
+  one-time codes and passwords reveal for 10 s and copy, everything else copies to this phone. The
+  trailing glyph is always the same icon-only Copy. Codes, passwords and keys are masked and drop out
+  of the list two minutes after they were copied, like iOS "From Messages" codes. Swipe left to
+  remove an entry (DELETE /clipboard/history/{id}, with Undo). Each row says which app copied it
+  (`source_app`, mock-only for now). Long-press → paste on the PC / put back on it.
     <ClipHistory onkey={key} phone="iPhone" />
 -->
+<script module lang="ts">
+  /** entries removed on this phone this session (kept hidden even if the agent can't delete them) */
+  const goneIds = new Set<string>();
+</script>
+
 <script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -14,6 +21,7 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
+  import SwipeRow from './SwipeRow.svelte';
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -43,6 +51,9 @@
   let now = $state(Date.now());
   /** secrets revealed right now (id → hide-at) */
   let shown = $state<Record<string, number>>({});
+  let gone = $state<string[]>([...goneIds]);
+  /** the row whose Delete is showing */
+  let openId = $state<string | null>(null);
 
   async function load() {
     try {
@@ -60,7 +71,7 @@
     void load();
   });
 
-  const all = $derived<Row[]>((hist ?? []).map((e) => ({ e, c: e.kind === 'text' && e.text ? classify(e.text) : null })));
+  const all = $derived<Row[]>((hist ?? []).filter((e) => !gone.includes(e.id)).map((e) => ({ e, c: e.kind === 'text' && e.text ? classify(e.text) : null })));
   const live = $derived(all.filter((r) => !r.c?.secret || now - r.e.ts < SECRET_TTL));
   const rows = $derived(live.slice(0, limit));
   const hasSecret = $derived(rows.some((r) => r.c?.secret));
@@ -151,6 +162,39 @@
     haptic('light');
     window.open(r.c.url, '_blank', 'noopener');
   }
+  /** the row tap: open a link, reveal + copy a secret, copy anything else, open images in Clipboard */
+  function primary(r: Row) {
+    if (r.c?.kind === 'url') return openUrl(r);
+    if (r.c?.secret) {
+      shown = { ...shown, [r.e.id]: Date.now() + 10_000 };
+      return toPhone(r);
+    }
+    toPhone(r);
+  }
+  function remove(r: Row) {
+    const id = r.e.id;
+    goneIds.add(id);
+    gone = [...goneIds];
+    let undone = false;
+    const what = r.c?.secret ? secretTitle(r) : r.e.kind === 'image' ? 'Image' : r.c?.kind === 'url' ? 'Link' : 'Clip';
+    toast.undo(`${what} removed from the PC’s clipboard history`, () => {
+      undone = true;
+      goneIds.delete(id);
+      gone = [...goneIds];
+      haptic('light');
+    });
+    // after the Undo window; an agent without per-entry delete keeps it hidden on this phone
+    setTimeout(() => {
+      if (!undone) void api.del(`/clipboard/history/${encodeURIComponent(id)}`, { retries: 0 }).catch(() => {});
+    }, 5200);
+  }
+  const rowLabel = (r: Row) => {
+    const c = r.c;
+    if (!c) return `Image ${r.e.width ?? ''}×${r.e.height ?? ''}. Open in Clipboard`;
+    if (c.secret) return `${secretTitle(r)}, hidden. Show and copy`;
+    if (c.kind === 'url') return `${c.url}. ${openLabel}`;
+    return `${one(r.e.text ?? '').slice(0, 80)}. Copy to ${phone}`;
+  };
   async function backOnPc(e: Entry, paste: boolean) {
     busy = e.id;
     try {
@@ -198,10 +242,11 @@
 
   function menu(r: Row): MenuItem[] {
     const e = r.e;
-    if (e.kind !== 'text') return [{ label: 'Open in Clipboard', icon: 'image', run: () => nav.push('clipboard') }];
+    if (e.kind !== 'text') return [{ label: 'Open in Clipboard', icon: 'image', run: () => nav.push('clipboard') }, { label: 'Remove', icon: 'trash', destructive: true, run: () => remove(r) }];
     const pc: MenuItem[] = [
       { label: 'Paste on PC', icon: 'clipboard', run: () => void backOnPc(e, true) },
       { label: 'Put back on PC clipboard', icon: 'refresh', run: () => void backOnPc(e, false) },
+      { label: 'Remove', icon: 'trash', destructive: true, run: () => remove(r) },
     ];
     if (r.c?.kind === 'url') return [{ label: openLabel, icon: 'external', run: () => openUrl(r) }, { label: 'Copy link', icon: 'copy', run: () => toPhone(r) }, ...pc];
     if (r.c?.kind === 'otp') return [{ label: 'Copy Code', icon: 'copy', run: () => toPhone(r) }, { label: shown[e.id] ? 'Hide' : 'Show code', icon: shown[e.id] ? 'eye-off' : 'eye', run: () => reveal(r) }, ...pc];
@@ -212,7 +257,15 @@
   const tint = (c: ClipInfo | null) => (!c ? 'img' : c.secret ? 'secret' : c.kind === 'url' ? 'link' : c.kind === 'code' ? 'code' : 'text');
 </script>
 
-<ListGroup header="PC clipboard" class="cliphist" footer={hasSecret ? 'Codes and passwords stay hidden until you tap them, and leave this list two minutes after they were copied.' : undefined}>
+<ListGroup
+  header="PC clipboard"
+  class="cliphist"
+  footer={hasSecret
+    ? 'Codes and passwords stay hidden until you tap them, and leave this list two minutes after they were copied. Swipe left on a row to remove it.'
+    : rows.length
+      ? 'Swipe left on a row to remove it from your PC’s history.'
+      : undefined}
+>
   {#snippet action()}
     <Button variant="plain" size="sm" haptic="tick" onclick={() => nav.push('clipboard')}>See all</Button>
   {/snippet}
@@ -233,14 +286,19 @@
       {@const e = r.e}
       {@const open = !!shown[e.id]}
       <ContextMenu title={menuTitle(r)} items={menu(r)}>
-        <div class="crow">
-          <Pressable
-            class="crow-main"
-            feedback="highlight"
-            haptic={false}
-            label={c?.secret ? `${secretTitle(r)}, hidden. ${open ? 'Hide' : 'Reveal'}` : undefined}
-            onclick={() => (c?.secret ? reveal(r) : toPhone(r))}
-          >
+        <SwipeRow
+          class="crow"
+          open={openId === e.id}
+          onopenchange={(o) => (openId = o ? e.id : null)}
+          ondelete={() => remove(r)}
+          onselect={() => {
+            if (c) return primary(r);
+            haptic('tick');
+            nav.push('clipboard');
+          }}
+          label={rowLabel(r)}
+        >
+          <span class="crow-main">
             <span class="ic {tint(c)}"><Icon name={c?.icon ?? 'image'} size={17} stroke={2} /></span>
             <span class="txt">
               {#if c?.secret}
@@ -260,23 +318,26 @@
               {/if}
               <span class="sb" class:warn={c?.secret && now - e.ts > SECRET_TTL - 30_000}>{sub(r)}</span>
             </span>
-          </Pressable>
-          <span class="crow-acc">
-            {#if busy === e.id}
-              <span class="acc-i"><Spinner size={16} /></span>
-            {:else if copied === e.id}
-              <span class="acc-i ok"><Icon name="check" size={17} stroke={2.4} /></span>
-            {:else if c?.kind === 'otp'}
-              <Pressable class="pill-btn" haptic={false} label="Copy Code" onclick={() => toPhone(r)}><Icon name="copy" size={13} stroke={2.3} />Copy Code</Pressable>
-            {:else if c?.kind === 'url'}
-              <Pressable class="pill-btn" haptic={false} label={openLabel} onclick={() => openUrl(r)}><Icon name="external" size={13} stroke={2.3} />Open</Pressable>
-            {:else if c}
-              <Pressable class="icon-btn" haptic={false} label={c.secret ? `Copy ${c.label.toLowerCase()}` : `Copy to ${phone}`} onclick={() => toPhone(r)}><Icon name="copy" size={17} stroke={2} /></Pressable>
-            {:else}
-              <Pressable class="icon-btn" haptic="tick" label="Open in Clipboard" onclick={() => nav.push('clipboard')}><Icon name="chevron-right" size={16} stroke={2.2} /></Pressable>
-            {/if}
           </span>
-        </div>
+          {#snippet trailing()}
+            <span class="crow-acc">
+              {#if busy === e.id}
+                <span class="acc-i"><Spinner size={16} /></span>
+              {:else if copied === e.id}
+                <span class="acc-i ok"><Icon name="check" size={17} stroke={2.4} /></span>
+              {:else if c}
+                <Pressable
+                  class="icon-btn"
+                  haptic={false}
+                  label={c.kind === 'otp' ? 'Copy code' : c.kind === 'url' ? 'Copy link' : c.secret ? `Copy ${c.label.toLowerCase()}` : `Copy to ${phone}`}
+                  onclick={() => toPhone(r)}><Icon name="copy" size={17} stroke={2} /></Pressable
+                >
+              {:else}
+                <span class="acc-i" aria-hidden="true"><Icon name="chevron-right" size={16} stroke={2.2} /></span>
+              {/if}
+            </span>
+          {/snippet}
+        </SwipeRow>
       </ContextMenu>
     {/each}
   {/if}
@@ -286,14 +347,11 @@
   :global(.cliphist) {
     margin: 0 !important;
   }
-  .crow {
+  :global(.sw.crow) {
     position: relative;
-    display: flex;
-    align-items: center;
-    background: var(--surface);
   }
   /* separators between rows (each row lives in its own ContextMenu host), inset to the text */
-  :global(:is(.lrow, .cm-host) + .cm-host) .crow::before {
+  :global(:is(.lrow, .cm-host) + .cm-host .sw.crow)::before {
     content: '';
     position: absolute;
     left: 58px;
@@ -303,10 +361,8 @@
     background: var(--separator);
     z-index: 1;
   }
-  .crow :global(.crow-main) {
-    flex: 1;
-    min-width: 0;
-    display: flex !important;
+  .crow-main {
+    display: flex;
     align-items: center;
     gap: 12px;
     min-height: 60px;
@@ -418,26 +474,6 @@
     display: flex;
     align-items: center;
     padding-right: 8px;
-  }
-  .crow-acc :global(.pill-btn) {
-    display: inline-flex !important;
-    align-items: center;
-    gap: 5px;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: var(--r-pill);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    white-space: nowrap;
-    position: relative;
-  }
-  /* 44px hit area */
-  .crow-acc :global(.pill-btn)::after {
-    content: '';
-    position: absolute;
-    inset: -6px -4px;
   }
   .crow-acc :global(.icon-btn) {
     display: grid !important;

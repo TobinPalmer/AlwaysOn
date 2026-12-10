@@ -2,8 +2,10 @@
   "Ask About This Song": a few chips picked for what's playing right now (more like it, the story
   behind it, and one sound fix that fits the moment — no sound, a voice app to keep up, a sleep
   timer late at night) plus a free-text field that also takes requests ("Play lo-fi on Spotify").
-  Answers stream inline. Proposed actions are previewed (what changes and why) above confirmable
-  chips — nothing changes until you tap one.
+  Answers stream inline. Proposed actions are previewed as resolved changes against the current
+  state ("Discord 70% → 40%", "Spotify → AirPods") above confirmable chips — nothing changes until
+  you tap one. Chips track state: once a sleep timer runs, its chip reads "Sleep timer on · 23 min
+  left" with a ✕ that cancels it, instead of offering to set another.
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
@@ -23,8 +25,12 @@
     output?: string | null;
     master?: { volume: number; muted: boolean } | null;
     devices?: AudioDevice[];
+    /** minutes left on a running sleep timer (null = off) */
+    sleepLeft?: number | null;
+    /** cancel (null) or start a sleep timer */
+    onsleep?: (minutes: number | null) => void;
   }
-  let { m, sessions, output = null, master = null, devices = [] }: Props = $props();
+  let { m, sessions, output = null, master = null, devices = [], sleepLeft = null, onsleep }: Props = $props();
 
   const active = $derived(!!m?.active && !!m.title);
   const late = (() => {
@@ -36,10 +42,13 @@
   const voice = $derived(sessions.find((s) => /discord|teams|zoom|slack/i.test(`${s.name} ${s.app ?? ''}`) && !s.muted) ?? null);
   const short = (s: string, n = 14) => (s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s);
 
-  type Chip = { icon: IconName; label: string; q: string };
+  type Chip = { icon: IconName; label: string; q: string; state?: 'sleep' };
   /** two about the song + one sound helper that fits right now */
   const chips = $derived.by<Chip[]>(() => {
-    const sound: Chip = silent
+    const sound: Chip =
+      sleepLeft != null
+        ? { icon: 'moon', label: `Sleep timer on · ${sleepLeft} min left`, q: 'sleep-state', state: 'sleep' }
+        : silent
       ? { icon: 'volume-mute', label: 'Fix no sound', q: "I can't hear anything — fix my sound" }
       : voice
         ? { icon: 'sliders', label: `Keep ${short(voice.name, 12)} up`, q: `Turn down everything except ${voice.name}` }
@@ -115,6 +124,47 @@
     toast.success(msg[a.action] ?? a.title, { icon: iconFor(a.action) });
   }
   const pending = $derived(proposed.filter((a) => status[a.id] !== 'ok').length);
+
+  // ---------------------------------------------------------------- resolved preview
+  // Each proposal resolved against what's true right now: subject, from → to.
+  const pct = (v: unknown) => `${Math.round(Number(v) * 100)}%`;
+  const dev = (id: unknown) => devices.find((d) => d.id === id);
+  const devName = (id: unknown) => {
+    const d = dev(id);
+    return d ? d.name.replace(/\s*\(.*\)$/, '') : 'System default';
+  };
+  type Diff = { subject: string; from?: string; to: string };
+  function diffOf(a: ProposedAction): Diff | null {
+    const g = (a.args ?? {}) as Record<string, unknown>;
+    const s = sessions.find((x) => x.id === g.id);
+    switch (a.action) {
+      case 'audio.set_app_volume': {
+        if (!s) return null;
+        const to = g.muted === true ? 'Muted' : g.volume != null ? pct(g.volume) : s.muted && g.muted === false ? pct(s.volume) : null;
+        return to ? { subject: s.name, from: s.muted ? 'Muted' : pct(s.volume), to } : null;
+      }
+      case 'audio.route_app':
+        return s ? { subject: s.name, from: devName((s as { output?: string | null }).output ?? devices.find((d) => d.default)?.id), to: g.device_id ? devName(g.device_id) : 'System default' } : null;
+      case 'audio.set_device':
+        return { subject: 'Output', from: output ?? undefined, to: devName(g.id) };
+      case 'audio.set_volume':
+        return { subject: 'Volume', from: master ? (master.muted ? 'Muted' : pct(master.volume)) : undefined, to: pct(g.value) };
+      case 'audio.mute':
+        return { subject: 'Volume', from: master ? pct(master.volume) : undefined, to: g.muted === false ? 'On' : 'Muted' };
+      case 'media.sleep_timer':
+        return { subject: 'Sleep timer', from: sleepLeft != null ? `${sleepLeft} min left` : 'Off', to: g.minutes ? `${g.minutes} min` : 'Off' };
+      default:
+        return null;
+    }
+  }
+  const diffs = $derived(proposed.map((a) => ({ a, d: diffOf(a) })));
+  /** "Discord → 40% · Spotify → AirPods": the whole request at a glance */
+  const summary = $derived(
+    diffs
+      .filter((x) => x.d && status[x.a.id] !== 'ok')
+      .map((x) => `${x.d!.subject} → ${x.d!.to}`)
+      .join(' · '),
+  );
 </script>
 
 <section class="assist" bind:this={section} aria-labelledby="np-ask-hd">
@@ -122,10 +172,21 @@
   <div class="chips" role="list">
     {#each chips as c (c.q)}
       <div role="listitem" class="snap">
-        <Pressable class="chip" haptic={false} onclick={() => go(c.q)} label={c.q}>
-          <Icon name={c.icon} size={15} stroke={2.1} />
-          <span>{c.label}</span>
-        </Pressable>
+        {#if c.state === 'sleep'}
+          <!-- live state, not a suggestion: the ✕ turns the running timer off -->
+          <div class="chip state">
+            <Icon name={c.icon} size={15} stroke={2.1} />
+            <span class="num">{c.label}</span>
+            <Pressable class="chip-x" label="Turn off sleep timer" haptic="tick" onclick={() => onsleep?.(null)}>
+              <span class="xd"><Icon name="close" size={10} stroke={2.8} /></span>
+            </Pressable>
+          </div>
+        {:else}
+          <Pressable class="chip" haptic={false} onclick={() => go(c.q)} label={c.q}>
+            <Icon name={c.icon} size={15} stroke={2.1} />
+            <span>{c.label}</span>
+          </Pressable>
+        {/if}
       </div>
     {/each}
   </div>
@@ -143,11 +204,22 @@
           {#if proposed.length}
             <div class="preview" aria-label="Proposed changes">
               <p class="pv-hd">{pending ? `${pending} change${pending === 1 ? '' : 's'} ready · nothing happens until you tap` : 'Done'}</p>
-              {#each proposed as a (a.id)}
+              {#if summary}<p class="pv-sum">{summary}</p>{/if}
+              {#each diffs as { a, d } (a.id)}
                 <div class="pv" class:done={status[a.id] === 'ok'}>
                   <span class="pv-i"><Icon name={status[a.id] === 'ok' ? 'check' : iconFor(a.action)} size={14} stroke={2.3} /></span>
                   <span class="pv-t">
-                    <span class="pv-title">{a.title}</span>
+                    {#if d}
+                      <span class="pv-title">
+                        <span class="pv-sub">{d.subject}</span>
+                        <span class="pv-diff num">
+                          {#if d.from && d.from !== d.to}<span class="pv-from">{d.from}</span><Icon name="chevron-right" size={11} stroke={2.6} />{/if}
+                          <span class="pv-to">{d.to}</span>
+                        </span>
+                      </span>
+                    {:else}
+                      <span class="pv-title">{a.title}</span>
+                    {/if}
                     {#if a.reason}<span class="pv-why">{a.reason}</span>{/if}
                   </span>
                 </div>
@@ -199,6 +271,40 @@
     white-space: nowrap;
   }
   .chips :global(.chip) :global(svg) {
+    color: var(--accent);
+  }
+  /* a running state rather than a suggestion: tinted, with its own ✕ (44pt target, 22pt disc) */
+  .chip.state {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 44px;
+    padding: 0 0 0 14px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium);
+    white-space: nowrap;
+  }
+  .chip.state > :global(svg) {
+    color: var(--accent);
+  }
+  .chip.state :global(.chip-x) {
+    display: grid !important;
+    place-items: center;
+    width: 40px;
+    height: 44px;
+    margin-left: -4px;
+    border-radius: 50%;
+  }
+  .xd {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
     color: var(--accent);
   }
   .field {
@@ -284,10 +390,40 @@
     display: flex;
     flex-direction: column;
   }
-  .pv-title {
+  .pv-sum {
+    margin: 0 0 4px;
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     color: var(--label);
+  }
+  .pv-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .pv-diff {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--label) 8%, transparent);
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .pv-from {
+    color: var(--label-3);
+  }
+  .pv-to {
+    color: var(--label);
+  }
+  .pv.done .pv-from,
+  .pv.done .pv-diff :global(svg) {
+    display: none;
   }
   .pv-why {
     font-size: var(--fs-footnote);

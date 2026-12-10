@@ -1,13 +1,13 @@
 <!--
-  Live captions while nobody is listening: a collapsed placeholder ("Live captions appear here
-  while you listen" + Listen), the sounds the PC's always-on recogniser logged today, and
+  Live captions while nobody is listening: a collapsed placeholder ("Captions appear here while
+  you listen" — the Listen button lives on the status card above), the sounds the PC's always-on
+  recogniser logged today, and
   "What did I miss?" — the assistant summarises that background sound-alert log (GET /mic/alerts
   `recent`, ask() topic `talkback.summary` with `source: 'alerts'`), then offers follow-ups:
   open the moment on the camera, or turn on alerts for a sound it heard that you don't get yet.
 --><script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import Card from '$lib/ui/Card.svelte';
-  import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import ProposalChips from '$lib/ui/ProposalChips.svelte';
@@ -26,11 +26,10 @@
     alerts: SoundAlerts;
     /** the alert log is available (cap + endpoint) */
     alertsOn: boolean;
-    onlisten: () => void;
     /** run "What did I miss?" once the log has loaded (deep link `summary=1`) */
     autoSummary?: boolean;
   }
-  let { alerts, alertsOn, onlisten, autoSummary = false }: Props = $props();
+  let { alerts, alertsOn, autoSummary = false }: Props = $props();
 
   const aiOn = $derived(!caps.known || caps.has('ai'));
   const canCam = $derived(!caps.known || caps.has('camera'));
@@ -59,10 +58,10 @@
     haptic('light');
     sum = { text: '', done: false };
     followups = [];
-    const log = sounds.map((s) => `${timeOfDay(s.ts)} — ${soundMeta(s.kind).label} (${Math.round(s.confidence * 100)}%)${s.alerted ? '' : ', alerts off'}`).join('\n');
+    const log = sounds.map((s) => `${timeOfDay(s.ts)} — ${soundMeta(s.kind).label} (${Math.round(s.confidence * 100)}%)${s.alerted ? '' : ' [alerts off]'}`).join('\n');
     try {
       for await (const piece of ask(
-        `Nobody was listening, but my PC's on-device sound recognition logged these events today. In 2–4 short bullets, tell me what I missed, oldest first, and flag anything that needs attention. Be brief.\n\n${log}`,
+        `Nobody was listening, but my PC's on-device sound recognition logged these events today. In 2–4 short bullets, tell me what I missed, oldest first, and flag anything that needs attention. Be brief. Start each bullet with its time in bold, like **4:12 PM** · …. Use *single asterisks* for emphasis, never underscores. For an event marked [alerts off], end its bullet with exactly *(alerts off)* and nothing after it.\n\n${log}`,
         { topic: 'talkback.summary', data: { source: 'alerts', lines: [], sounds, since: sounds[sounds.length - 1].ts } },
         c.signal,
       )) {
@@ -121,7 +120,7 @@
   {/snippet}
 
   {#if sum}
-    <CatchUp label="While nobody was listening · today" text={sum.text} done={sum.done} onclose={closeSummary}>
+    <CatchUp label="While nobody was listening · today" text={sum.text} done={sum.done} onclose={closeSummary} moments={canCam ? today.map((r) => r.ts) : []} onmoment={openMoment}>
       {#if followups.length}
         <ProposalChips class="tb-fu" actions={followups} runner={runFollowup} />
       {/if}
@@ -130,8 +129,7 @@
 
   <div class="idle">
     <span class="wave" aria-hidden="true">{#each [6, 12, 18, 10, 15, 7] as h, i (i)}<i style="height:{h}px"></i>{/each}</span>
-    <p class="it">Live captions appear here while you listen</p>
-    <Button size="sm" variant="gray" icon="headphones" onclick={onlisten}>Listen</Button>
+    <p class="it">Captions appear here while you listen</p>
   </div>
 
   {#if today.length}
@@ -169,6 +167,9 @@
     align-items: center;
     gap: var(--sp-3);
     margin-top: var(--sp-3);
+  }
+  .idle:first-child {
+    margin-top: 0;
   }
   .wave {
     display: flex;

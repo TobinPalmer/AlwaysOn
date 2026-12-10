@@ -3,7 +3,8 @@
   (POST /speak {text, rate, voice}). An AI step can rewrite the text first (politer / shorter /
   Spanish); the suggestion streams in as an inset quote you can use, speak straight away, or
   dismiss. Saved phrases (PhraseGrid): tap to speak, Edit for drag-to-reorder + delete. The voice
-  is picked inline from the PC's installed voices (GET /tts/voices); under it, a "Chime Before
+  is picked inline from the PC's installed voices (GET /tts/voices) — tapping a chip also plays a
+  ~2 s preview on this phone (preview.ts: closest Web Speech voice, chosen rate); under it, a "Chime Before
   Speaking" switch row and a "Speaking Rate" row (opens the Voice sheet). Before you speak a
   rewrite, the suggestion previews as a word diff: dropped words struck through on the original,
   added words highlighted in the rewrite (translations show the original plainly).
@@ -26,6 +27,7 @@
   import PhraseGrid from './PhraseGrid.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import { wordDiff } from './diff';
+  import { canPreview, previewVoice, stopPreview } from './preview';
 
   type Mode = 'polite' | 'short' | 'es';
   interface Props {
@@ -135,7 +137,11 @@
     });
   });
 
-  onDestroy(() => ctrl?.abort());
+  onDestroy(() => {
+    ctrl?.abort();
+    previewCtl?.abort();
+    stopPreview();
+  });
 
   // ---------------------------------------------------------------- inline voice picker
   /** the voices worth a chip: the current language first (natural before standard), then the
@@ -171,8 +177,21 @@
   const rateText = $derived(rateLabel(voice.rate) === 'Normal' ? 'Normal' : `${voice.rate > 0 ? 'Faster' : 'Slower'} (${rateLabel(voice.rate)})`);
 
   function pick(v: TtsVoice) {
+    void preview(v);
     if (v.name === curName) return;
     voice.setVoice(v.name === voice.systemDefault ? null : v.name);
+  }
+
+  // ---------------------------------------------------------------- voice preview (on this phone)
+  let previewing = $state<string | null>(null);
+  let previewCtl: AbortController | null = null;
+  async function preview(v: TtsVoice) {
+    if (!canPreview) return;
+    previewCtl?.abort();
+    const c = (previewCtl = new AbortController());
+    previewing = v.name;
+    await previewVoice(v, voice.rate, c.signal);
+    if (previewCtl === c) previewing = null;
   }
 
   const sugVoice = $derived(sug?.voice ? voice.voices.find((v) => v.name === sug?.voice) : null);
@@ -270,8 +289,8 @@
       <div class="row voices" role="listbox" aria-label="Voice">
         {#each chips as v (v.name)}
           {@const on = v.name === curName}
-          <Pressable class="tb-voice {on ? 'on' : ''}" role="option" selected={on} label="{voiceName(v.name)}, {langLabel(v.lang)}" haptic="select" onclick={() => pick(v)}>
-            <span class="vn">{voiceName(v.name)}{#if on}<Icon name="check" size={13} stroke={2.8} />{/if}</span>
+          <Pressable class="tb-voice {on ? 'on' : ''}" role="option" selected={on} label="{voiceName(v.name)}, {langLabel(v.lang)}{canPreview ? ' — plays a preview' : ''}" haptic="select" onclick={() => pick(v)}>
+            <span class="vn">{voiceName(v.name)}{#if previewing === v.name}<span class="pv"><Icon name="speaker-wave" size={13} stroke={2.4} /></span>{:else if on}<Icon name="check" size={13} stroke={2.8} />{/if}</span>
             <span class="vs">{chipSub(v)}</span>
           </Pressable>
         {/each}
@@ -282,11 +301,14 @@
           </Pressable>
         {/if}
       </div>
+      {#if canPreview}
+        <p class="hint vhint">Tap a voice to hear a preview on this phone.</p>
+      {/if}
     {/if}
     <div class="opts">
       <div class="opt">
         <span class="ot">Chime Before Speaking</span>
-        <Switch checked={voice.chime} label="Chime before speaking" tint="accent" onchange={(c) => voice.setChime(c)} />
+        <Switch checked={voice.chime} label="Chime before speaking" onchange={(c) => voice.setChime(c)} />
       </div>
       <Pressable class="tb-opt" feedback="highlight" label="Speaking rate: {rateText}" onclick={onvoice}>
         <span class="ot">Speaking Rate</span>
@@ -302,7 +324,7 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    margin-top: var(--sp-3);
+    margin-top: 0;
     padding: 4px 4px 4px var(--sp-4);
     border-radius: var(--r-pill);
     background: var(--fill-3);
@@ -583,14 +605,24 @@
   .verr span {
     flex: 1;
   }
+  .vhint {
+    margin-top: var(--sp-2);
+  }
+  .pv {
+    display: inline-grid;
+    color: var(--accent);
+    animation: ao-pulse 0.9s ease-in-out infinite;
+  }
   @media (prefers-reduced-motion: reduce) {
     .sug,
-    .caret {
+    .caret,
+    .pv {
       animation: none;
     }
   }
   :global([data-motion='reduce']) .sug,
-  :global([data-motion='reduce']) .caret {
+  :global([data-motion='reduce']) .caret,
+  :global([data-motion='reduce']) .pv {
     animation: none;
   }
 </style>

@@ -50,6 +50,8 @@
   import { Dictation } from './control/input/dictation.svelte.js';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { transport } from '$lib/core/transport';
+  import ProposalChips from '$lib/ui/ProposalChips.svelte';
+  import { runProposed, type ProposedAction } from '$lib/core/ai';
   import type { SuggestResponse, VisionSuggestion, WinRect } from './media/screen/types';
 
   let { params }: PageProps = $props();
@@ -577,6 +579,55 @@
   });
   const iconOf = (n?: string): IconName => (n && n in icons ? (n as IconName) : 'sparkle');
 
+  // ---------------------------------------------------------------- dialog "Fix with AI": preview, then confirm
+  /** the fix is shown (what it will click / press, and what happens next) before anything runs */
+  let fixOpen = $state(false);
+  let fixStatus = $state<Record<string, 'run' | 'ok' | 'err'>>({});
+  const fixAction = $derived<ProposedAction | null>(
+    dialog?.fix ? { id: `fix:${dialog.title}`, action: dialog.fix.action, title: dialog.fix.title, args: dialog.fix.args, reason: dialog.fix.reason } : null,
+  );
+  // a different (or no) dialog → start over
+  $effect(() => {
+    void dialog?.title;
+    untrack(() => {
+      fixOpen = false;
+      fixStatus = {};
+    });
+  });
+  // deep link (screenshots / demo): ?fix=1 opens the preview once the dialog's fix is known
+  let fixLinked = untrack(() => params.fix) !== '1';
+  $effect(() => {
+    if (fixLinked || !fixAction) return;
+    fixLinked = true;
+    fixOpen = true;
+  });
+  function fixTap() {
+    // no ready-made fix from the agent → the AI sheet explains and proposes (each step still needs a tap)
+    if (!fixAction) return void (fixPrompt && ask(fixPrompt));
+    haptic('select');
+    fixOpen = true;
+  }
+  /** input proposals go out as real input on this monitor; anything else through the actions API */
+  async function runFix(a: ProposedAction) {
+    const g = a.args ?? {};
+    if (a.action === 'input.click' && typeof g.x === 'number' && typeof g.y === 'number') {
+      sendInput({ type: 'click', x: g.x, y: g.y, button: g.button === 'right' ? 'right' : 'left' } satisfies InputMsg);
+      return { ok: true };
+    }
+    if (a.action === 'input.key' && typeof g.key === 'string') {
+      key(g.key, Array.isArray(g.modifiers) ? (g.modifiers as string[]) : []);
+      return { ok: true };
+    }
+    return runProposed(a);
+  }
+  function fixRan(a: ProposedAction) {
+    toast.success('Done', { icon: 'check', detail: a.title, duration: 2200 });
+    setTimeout(() => {
+      fixOpen = false;
+      void refreshSuggestions();
+    }, 1400);
+  }
+
   let aiOpen = $state(false);
   let aiPrompt = $state("What's on my screen?");
   let aiField = $state('');
@@ -631,7 +682,6 @@
   // stats stay hidden until the first real sample (no "0 fps" while the first second is measured)
   const fpsTxt = $derived(live && stream.fps > 0 ? `${stream.fps} fps` : null);
   const bpsTxt = $derived(live && stream.bps > 0 ? rate(stream.bps) : null);
-
   // toolbar under the stream: display picker + window zoom
   const activeWin = $derived(winRects.find((w) => w.focused) ?? winRects[0] ?? null);
   const zoomed = $derived(zoom > 1.01);
@@ -643,7 +693,7 @@
   }
 </script>
 
-<Page title="Screen" large={false} bleed>
+<Page title="Screen" bleed>
   {#snippet actions()}
     {#if canStream}
       <Button
@@ -732,14 +782,15 @@
     </div>
 
     <div class="col">
-      {#if monitors.length > 1 || rectsOk || fpsTxt || canSound}
+      {#if monitors.length > 1 || rectsOk || bpsTxt || canSound}
         <div class="vbar">
           {#if monitors.length > 1}
             <Pressable class="vb-btn vb-mon" label={`Display: ${curMon ? monLabel(curMon) : 'choose'}. Change display`} onclick={() => (monOpen = true)}>
               <Icon name="desktop" size={15} stroke={2.1} /><span class="vb-l">{curMon ? monLabel(curMon) : 'Display'}</span><Icon name="chevron-down" size={12} stroke={2.6} />
             </Pressable>
           {/if}
-          <span class="vb-stats num">{#if fpsTxt}{fpsTxt}{#if bpsTxt}{' · '}{bpsTxt}{/if}{/if}</span>
+          <!-- data rate only (fps is in the LIVE pill); a container, so it hides itself when squeezed -->
+          <span class="vb-stats" aria-label={bpsTxt ? `Using ${bpsTxt}` : undefined}><span class="vb-stats-t num">{bpsTxt ?? ''}</span></span>
           {#if canSound}
             <Pressable
               class="vb-btn vb-snd {pc.on ? 'on' : ''}"
@@ -806,9 +857,29 @@
                 <span class="arow-ic"><Icon name="warning" size={17} stroke={2.2} /></span>
                 <span class="arow-t"><span class="arow-title" title={dialog.title}>{dialog.title}</span><span class="arow-sub">{dialog.app} · on your screen now</span></span>
               </div>
-              <Pressable class="fix" label={`Fix “${dialog.title}” with AI`} haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>
-                <Icon name="wand" size={15} stroke={2.2} /><span>Fix with AI</span>
-              </Pressable>
+              {#if fixOpen && fixAction}
+                <div class="fixp" aria-label="Proposed fix">
+                  <p class="fixp-hd">
+                    <Icon name="sparkle" size={12} stroke={2.2} /><span>{fixStatus[fixAction.id] === 'ok' ? 'Done' : 'AI will do this · nothing happens until you tap'}</span>
+                  </p>
+                  <div class="pv" class:done={fixStatus[fixAction.id] === 'ok'}>
+                    <span class="pv-i"><Icon name={fixStatus[fixAction.id] === 'ok' ? 'check' : fixAction.action === 'input.key' ? 'keyboard' : 'cursor'} size={14} stroke={2.3} /></span>
+                    <span class="pv-t">
+                      <span class="pv-title">{fixAction.title}</span>
+                      {#if fixAction.reason}<span class="pv-why">{fixAction.reason}</span>{/if}
+                    </span>
+                  </div>
+                  <ProposalChips class="fixp-chips" actions={[fixAction]} bind:status={fixStatus} runner={runFix} onran={fixRan} />
+                  <div class="fixp-alt">
+                    <Button variant="plain" size="sm" haptic="tick" onclick={() => (fixOpen = false)}>Not now</Button>
+                    <Button variant="plain" size="sm" icon="sparkle" haptic={false} onclick={() => fixPrompt && ask(fixPrompt)}>Explain first</Button>
+                  </div>
+                </div>
+              {:else}
+                <Pressable class="fix" label={`Fix “${dialog.title}” with AI`} haptic={false} onclick={fixTap}>
+                  <Icon name="wand" size={15} stroke={2.2} /><span>Fix with AI</span>
+                </Pressable>
+              {/if}
             </div>
           {/if}
           <form
@@ -1022,7 +1093,7 @@
   }
   .box {
     position: relative;
-    width: min(100%, calc((100dvh - 430px) * var(--ar)));
+    width: min(100%, calc((100dvh - 480px) * var(--ar)));
     min-width: min(100%, 280px);
     aspect-ratio: var(--ar);
     border-radius: var(--r-card);
@@ -1319,14 +1390,23 @@
     opacity: 0.85;
   }
   .vb-stats {
-    flex: 1;
+    flex: 1 1 0;
     min-width: 0;
+    container-type: inline-size;
+  }
+  .vb-stats-t {
+    display: block;
     padding: 0 var(--sp-1);
     font-size: var(--fs-caption1);
     color: var(--label-3);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    text-align: center;
+  }
+  /* less than ~64px free: say nothing rather than "1.2…" (the same figure is under ⋯ › Right now) */
+  @container (max-width: 64px) {
+    .vb-stats-t {
+      display: none;
+    }
   }
   .tile-ic {
     display: grid;
@@ -1408,6 +1488,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* standard tinted accent capsule (the warning colour stays on the triangle badge only) */
   .arow :global(.fix) {
     display: flex !important;
     align-items: center;
@@ -1416,12 +1497,76 @@
     width: 100%;
     min-height: 44px;
     padding: 0 16px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--warn) 15%, transparent);
-    color: var(--warn);
+    border-radius: var(--r-pill);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
     font-size: var(--fs-subhead);
     font-weight: var(--w-semibold);
     white-space: nowrap;
+  }
+  /* the fix preview (same anatomy as Audio Assist's "changes ready" list + confirm chips) */
+  .fixp {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    animation: ao-rise-in 280ms var(--ease-out) both;
+  }
+  .fixp-hd {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .fixp-hd :global(svg) {
+    color: var(--accent);
+  }
+  .pv {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--fill-3);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .pv-i {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pv.done .pv-i {
+    background: var(--good-bg);
+    color: var(--good);
+  }
+  .pv-t {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .pv-title {
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .pv-why {
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .fixp :global(.fixp-chips) {
+    margin-top: 2px;
+  }
+  .fixp-alt {
+    display: flex;
+    justify-content: space-between;
+    margin: -2px -8px -6px;
   }
   .askf {
     display: flex;

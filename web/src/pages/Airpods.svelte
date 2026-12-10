@@ -127,8 +127,20 @@
   }
   function usePods(on: boolean) {
     const target = on ? podsOut : fallbackOut;
+    // the switch tap already gave iOS its native tick; this adds the heavier "route changed" thump
+    haptic('medium', true);
     if (target) setOutput(target.id, { undo: '' });
   }
+  /** PC audio row copy: always the current state and what it means */
+  const outName = $derived(currentOut ? shortName(currentOut.name) : 'another output');
+  const pcAudioSub = $derived(podsOut?.default ? 'Calls, games and music play on your AirPods' : `On ${outName} · AirPods are idle`);
+  const pcAudioFoot = $derived(
+    podsOut?.default
+      ? fallbackOut
+        ? `Everything ${pcName} plays goes to your AirPods. Turn off to switch back to ${shortName(fallbackOut.name)}.`
+        : `Everything ${pcName} plays goes to your AirPods.`
+      : `Your AirPods stay connected but silent while ${pcName} plays on ${outName}. Turn on to move all PC sound to them.`,
+  );
 
   // ------------------------------------------------------------------ noise control
   const ancSupported = $derived(pods?.connected === true && pods.anc != null);
@@ -157,7 +169,9 @@
     if (!pods?.connected) return '';
     const e = pods.in_ear;
     const where = !e ? '' : e.left && e.right ? 'In both ears' : e.left ? 'In your left ear' : e.right ? 'In your right ear' : 'Out of your ears';
-    const playing = pods.in_use && podsOut?.default ? 'Playing from PC' : podsOut?.default ? 'PC audio' : 'Connected to your PC';
+    // matches the "Use for PC Audio" switch: idle while the PC plays elsewhere
+    const idle = podsOut != null && !podsOut.default;
+    const playing = !podsOut ? 'Connected to your PC' : idle ? (where ? 'Idle' : 'Connected · Idle') : pods.in_use ? 'Playing from PC' : 'PC audio';
     return where ? `${where} · ${playing}` : playing;
   });
 
@@ -457,14 +471,8 @@
 
     <!-- ------------------------------------------------------------ PC audio -->
     {#if pods?.connected && podsOut}
-      <ListGroup
-        footer={podsOut.default
-          ? fallbackOut
-            ? `Turn off to switch your PC back to ${shortName(fallbackOut.name)}.`
-            : 'Everything your PC plays now goes to your AirPods.'
-          : 'Calls, games and music will all play on your AirPods.'}
-      >
-        <ListRow title="Use for PC Audio" icon="volume" iconTint="accent" subtitle={podsOut.default ? undefined : currentOut ? `Now on ${shortName(currentOut.name)}` : undefined}>
+      <ListGroup footer={pcAudioFoot}>
+        <ListRow title="Use for PC Audio" icon="volume" iconTint={podsOut.default ? 'accent' : 'neutral'} subtitle={pcAudioSub}>
           {#snippet accessory()}
             <Switch checked={podsOut.default} disabled={outBusy || (audio != null && audio.can_switch === false)} label="Use AirPods for PC audio" onchange={(v: boolean) => usePods(v)} />
           {/snippet}
@@ -520,7 +528,7 @@
       {#if others.length || canManage}
         <ListGroup
           header={showHero ? 'Other devices' : 'My devices'}
-          footer={`${updated}${updated ? ' · ' : ''}${canConnect ? 'Touch and hold a device for more. Pull down to refresh.' : 'Connecting from your phone isn’t supported on this PC.'}`}
+          footer={canConnect ? updated : `${updated}${updated ? ' · ' : ''}Connecting from your phone isn’t supported on this PC.`}
         >
           {#each others as d (d.address)}{@render deviceRow(d)}{/each}
           {#if canManage}

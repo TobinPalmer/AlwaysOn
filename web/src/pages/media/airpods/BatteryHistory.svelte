@@ -1,8 +1,9 @@
 <!--
   24-hour battery history + drain forecast for one Bluetooth device.
   Pods mode charts Left (accent, filled) / Right (contrasting hue, dashed) / Case (thin, grey) with a
-  legend; the forecast headline says when the lowest bud runs out ("Right bud runs out around 2:09 AM
-  · 3h 35m left") and the streamed AI footnote only adds advice. Drag across the chart to inspect any
+  legend; the forecast headline says when the lowest bud runs out ("Right bud runs out around 2:09 AM",
+  with "3h 35m left" beneath) and the streamed AI footnote only adds advice. The x-axis reads "24h ago"
+  … "Now" so it never changes width with the time of day. Drag across the chart to inspect any
   point (AreaChart's scrub callout). Device mode charts the single `percent` series. A chart-shaped
   skeleton holds the space while loading. Fetches GET /bluetooth/battery/history?address= itself.
     <BatteryHistory address={a} mode="pods" live={{ left: 64, right: 61, case: 52 }} threshold={20} ai />
@@ -161,13 +162,18 @@
     if (hours < 6 * 24) return `${longDayFmt.format(at)} ${hourFmt.format(Math.round(at / 3_600_000) * 3_600_000)}`;
     return longDayFmt.format(at);
   }
-  /** "Now" · "Yesterday 9 PM" · "2:15 PM" — the axis start rounds to the hour, scrubbing keeps minutes */
+  /** relative window start, stable at any render time: "24h ago" (or "6h ago" for a short history) */
+  function startLabel(ts: number[]): string {
+    const h = Math.max(1, Math.round((Date.now() - ts[0]) / 3_600_000));
+    return `${h}h ago`;
+  }
+  /** axis: "24h ago" … "Now" (right-aligned by AreaChart); scrubbing: "Yesterday 9:45 PM" · "2:15 PM" */
   function whenLabel(i: number, n: number, ts: number[]): string {
     if (i >= n - 1) return 'Now';
-    const t = ts[Math.min(i, ts.length - 1)];
-    const at = i === 0 ? Math.round(t / 3_600_000) * 3_600_000 : t;
+    if (i === 0) return startLabel(ts);
+    const at = ts[Math.min(i, ts.length - 1)];
     const days = Math.round((midnight(Date.now()) - midnight(at)) / 86_400_000);
-    const time = i === 0 || new Date(at).getMinutes() === 0 ? hourFmt.format(at) : timeFmt.format(at);
+    const time = new Date(at).getMinutes() === 0 ? hourFmt.format(at) : timeFmt.format(at);
     return days <= 0 ? time : `${days === 1 ? 'Yesterday' : dayFmt.format(at)} ${time}`;
   }
 
@@ -203,7 +209,10 @@
       <p class="forecast">
         {#if 'hours' in forecast}
           <Icon name="clock" size={18} />
-          <span><strong>{forecast.who}</strong> runs out around <strong>{untilLabel(forecast.hours)}</strong> <span class="nw">· {remaining(forecast.hours)} left</span></span>
+          <span class="fc-text">
+            <span class="fc-head"><strong>{forecast.who}</strong> runs out around <strong class="nw">{untilLabel(forecast.hours)}</strong></span>
+            <span class="fc-sub">{remaining(forecast.hours)} left</span>
+          </span>
         {:else}
           <Icon name="check-circle" size={18} />
           <span>{forecast.idle}</span>
@@ -277,6 +286,17 @@
   .forecast strong {
     color: var(--label);
     font-weight: var(--w-semibold);
+  }
+  .fc-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .fc-sub {
+    font-size: var(--fs-subhead);
+    font-variant-numeric: tabular-nums;
+    color: var(--label-2);
   }
   .nw {
     white-space: nowrap;

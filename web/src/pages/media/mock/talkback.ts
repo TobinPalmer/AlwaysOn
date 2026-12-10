@@ -176,7 +176,7 @@ function alertRecap(sounds: { kind: SoundKind; ts: number; alerted?: boolean }[]
   const old = [...sounds].sort((a, z) => a.ts - z.ts);
   const urgent = old.some((s) => s.kind === 'alarm' || s.kind === 'glass');
   const out = [urgent ? '**Something may need your attention.**' : `${old.length === 1 ? 'One sound' : `${old.length} sounds`} at home today — nothing urgent.`];
-  for (const s of old.slice(-4)) out.push(`- **${at(s.ts)}** · ${SOUND_WORDS[s.kind].replace(/\*\*/g, '')} — ${ALERT_NOTES[s.kind]}${s.alerted === false ? ' _(alerts are off for this)_' : ''}.`);
+  for (const s of old.slice(-4)) out.push(`- **${at(s.ts)}** · ${SOUND_WORDS[s.kind].replace(/\*\*/g, '')} — ${ALERT_NOTES[s.kind]}${s.alerted === false ? '. *(alerts off)*' : '.'}`);
   if (!urgent) out.push('- No smoke alarms or breaking glass.');
   return out.join('\n');
 }

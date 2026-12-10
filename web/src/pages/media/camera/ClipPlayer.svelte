@@ -33,6 +33,9 @@
   let playing = $state(false);
   let speed = $state(1);
   let buffering = $state(false);
+  /** the transport only appears once the clip has been played (Photos / Ring pattern), so the
+   *  poster shows just one play affordance */
+  let started = $state(false);
 
   const fmt = (s: number) => (dur < 600 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : clock(s));
 
@@ -47,7 +50,7 @@
       unavailable = false;
       t = 0;
       playing = false;
-      speed = SPEEDS.find((s) => dur / s <= 45) ?? 16;
+      started = false; SPEEDS.find((s) => dur / s <= 45) ?? 16;
     });
     const at = (i: number) => e.ts + (i / (n - 1)) * e.duration_s * 1000;
     void (async () => {
@@ -116,6 +119,7 @@
     haptic('select');
     if (!playing && t >= dur - 0.05) t = 0;
     playing = !playing;
+    started = true;
   }
   function cycleSpeed() {
     haptic('select');
@@ -148,8 +152,9 @@
     {:else}
       <Skeleton class="fill" w="100%" h="100%" r="0" delay={0} />
     {/if}
-    {#if !playing && !unavailable}
+    {#if !started && !unavailable}
       <span class="big" aria-hidden="true"><Icon name="play" size={26} /></span>
+      <span class="dur num" aria-hidden="true">{fmt(dur)}</span>
     {/if}
     {#if buffering && playing}
       <span class="buf" aria-hidden="true"></span>
@@ -158,8 +163,8 @@
 
   {#if unavailable}
     <div class="bar note"><Icon name="video" size={13} stroke={2.4} /><span>Keyframe only · this clip wasn't recorded on your PC</span><span class="num tot">{fmt(dur)}</span></div>
-  {:else}
-    <div class="bar">
+  {:else if started}
+    <div class="bar over">
       <button class="pp" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'}><Icon name={playing ? 'pause' : 'play'} size={16} stroke={2.4} /></button>
       <span class="num tm">{fmt(t)}</span>
       <span class="track" style="--p:{(t / dur) * 100}%;--l:{(loaded / N) * 100}%">
@@ -238,6 +243,17 @@
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18);
     animation: ao-fade-in 200ms var(--ease-out) both;
   }
+  .dur {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    padding: 2px 7px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.5);
+    color: #fff;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+  }
   .buf {
     position: absolute;
     right: 10px;
@@ -262,6 +278,17 @@
     padding: 0 6px 0 4px;
     background: #16171a;
     color: #fff;
+  }
+  .bar.over {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1;
+    padding-top: 12px;
+    height: 56px;
+    background: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.62));
+    animation: ao-fade-in 220ms var(--ease-out) both;
   }
   .bar.note {
     gap: 6px;
@@ -385,6 +412,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .big,
+    .bar.over,
     .buf {
       animation: none;
     }

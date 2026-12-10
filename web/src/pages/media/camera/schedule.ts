@@ -20,6 +20,13 @@ export function scheduleLabel(s: WatchSchedule | undefined, short = false): stri
   return `${hour12(s?.from, '22:00')} – ${hour12(s?.to, '07:00')}`;
 }
 
+/** one-line summary with the next change: "Custom · arms at 10 PM" / "Custom · disarms at 7 AM" */
+export function armingNext(s: WatchSchedule & { armed_now: boolean }): string {
+  if (s.mode === 'always') return 'Always · day and night';
+  if (s.mode === 'away') return s.armed_now ? 'When away · disarms when you use your PC' : 'When away · arms when your PC locks or sits idle';
+  return s.armed_now ? `Custom · disarms at ${hour12(s.to, '07:00')}` : `Custom · arms at ${hour12(s.from, '22:00')}`;
+}
+
 export const SCHEDULE_HELP: Record<WatchSchedule['mode'], string> = {
   always: 'Active all day, every day.',
   away: 'Active while your PC is locked or nobody has used it for 10 minutes.',

@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
+  import Button from '$lib/ui/Button.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import ContextMenu from '$lib/ui/ContextMenu.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
@@ -63,16 +64,27 @@
 </script>
 
 <section class="caps" aria-label="Recent captures">
-  <div class="hd">
+  <!-- same header metrics as ListGroup's ("PC clipboard · See all" below), so the trailing actions line up -->
+  <div class="gh">
     <h3 class="t-eyebrow">Recent captures</h3>
     {#if canRecord}
-      <Pressable class="rec {recording ? 'on' : ''}" label={recording ? 'Stop recording' : 'Record a clip of the screen'} pressed={recording} disabled={!live && !recording} haptic={false} onclick={onrecord}>
-        {#if recording}
-          <span class="rec-sq" aria-hidden="true"></span><span class="num">{mmss(elapsed)}</span>
-        {:else}
-          <span class="rec-dot" aria-hidden="true"></span>Record clip
-        {/if}
-      </Pressable>
+      <div class="ga">
+        <Button
+          variant="plain"
+          size="sm"
+          class="rec {recording ? 'on' : ''}"
+          label={recording ? `Recording, ${mmss(elapsed)}. Stop` : 'Record a clip of the screen'}
+          disabled={!live && !recording}
+          haptic={false}
+          onclick={onrecord}
+        >
+          {#if recording}
+            <span class="rec-dot live" aria-hidden="true"></span><span class="num rec-t" aria-hidden="true">{mmss(elapsed)}</span><span class="rec-stop" aria-hidden="true">Stop</span>
+          {:else}
+            <span class="rec-dot" aria-hidden="true"></span>Record clip
+          {/if}
+        </Button>
+      </div>
     {/if}
   </div>
   <div class="row" class:fl={fadeL} class:fr={fadeR} bind:this={row} onscroll={edges}>
@@ -103,46 +115,50 @@
   .caps {
     display: flex;
     flex-direction: column;
-    gap: 8px;
   }
-  .hd {
+  /* mirrors ListGroup .gh / .ga */
+  .gh {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    min-height: 20px;
+    padding: 0 var(--sp-4) 7px;
+  }
+  .gh h3 {
+    margin: 0;
+    min-width: 0;
+    font-weight: var(--w-regular);
+    letter-spacing: 0.02em;
+  }
+  .ga {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    min-height: 32px;
-    padding: 0 var(--sp-4);
+    gap: var(--sp-2);
+    flex-shrink: 0;
+    margin: -10px -8px -6px 0;
   }
-  .hd h3 {
-    margin: 0;
-  }
-  .hd :global(.rec) {
-    display: inline-flex !important;
+  .ga :global(.rec .text) {
+    display: inline-flex;
     align-items: center;
-    gap: 7px;
-    min-height: 32px;
-    padding: 0 12px;
-    margin-right: -8px;
-    border-radius: var(--r-pill);
-    color: var(--accent);
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
+    gap: 6px;
   }
-  .hd :global(.rec.on) {
-    background: color-mix(in srgb, var(--bad) 15%, transparent);
+  .ga :global(.rec.on) {
     color: var(--bad);
   }
   .rec-dot {
-    width: 10px;
-    height: 10px;
+    width: 9px;
+    height: 9px;
     border-radius: 50%;
     background: var(--bad);
   }
-  .rec-sq {
-    width: 9px;
-    height: 9px;
-    border-radius: 2px;
-    background: currentColor;
-    animation: ao-pulse 1.4s ease-in-out infinite;
+  .rec-dot.live {
+    animation: ao-pulse 1.2s ease-in-out infinite;
+  }
+  .rec-t {
+    min-width: 3.2ch;
+  }
+  .rec-stop {
+    font-weight: var(--w-semibold);
   }
   .row {
     display: flex;
@@ -247,7 +263,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .row :global(.cap.fresh),
-    .rec-sq {
+    .rec-dot.live {
       animation: none;
     }
   }

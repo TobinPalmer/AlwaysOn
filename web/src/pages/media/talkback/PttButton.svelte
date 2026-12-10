@@ -28,6 +28,9 @@
   }
   let { ptt, blocked = null, busyWith = null, output = null, chime = false, lockable = true }: Props = $props();
 
+  const uid = $props.id();
+  const capId = `${uid}-cap`;
+
   /** px of upward travel that locks */
   const LOCK = 76;
   let holding = false;
@@ -73,10 +76,25 @@
     if (!ptt.locked) ptt.stop();
   }
 
+  const pending = $derived(ptt.talking && ptt.phase === 'connecting');
+  const chiming = $derived(ptt.talking && ptt.phase === 'chime');
   const label = $derived(
-    blocked ? 'Talk unavailable' : ptt.locked ? 'Tap to stop' : ptt.talking ? (ptt.starting ? 'Starting…' : 'Release to stop') : busy ? 'Line busy' : 'Hold to talk',
+    blocked
+      ? 'Talk unavailable'
+      : ptt.locked
+        ? 'Tap to stop'
+        : pending
+          ? 'Connecting…'
+          : chiming
+            ? 'Chime playing…'
+            : ptt.talking
+              ? 'Speak now'
+              : busy
+                ? 'Line busy'
+                : 'Hold to talk',
   );
-  const live = $derived(ptt.status === 'live' ? `Live on ${output ?? 'your PC'}` : 'Connecting to your PC…');
+  const where = $derived(output ?? 'your PC');
+  const live = $derived(pending ? `Connecting to ${where}…` : chiming ? `Start after the tick · on ${where}` : `Live on ${where}`);
   const sub = $derived(
     blocked ??
       (busy
@@ -84,7 +102,7 @@
         : ptt.locked
           ? `Locked · ${live}`
           : ptt.talking
-            ? lockable && ptt.status === 'live'
+            ? lockable && ptt.phase === 'live'
               ? `${live} · slide up to lock`
               : live
             : `Plays on ${output ?? 'your PC speakers'}${chime ? ' after a chime' : ''}`),
@@ -92,10 +110,10 @@
   const aria = $derived(ptt.locked ? 'Stop talking' : busy ? `Talk unavailable, ${busyWith} is talking` : 'Hold to talk through your PC speakers');
 </script>
 
-<div class="talk" class:active={ptt.talking} class:locked={ptt.locked} class:busy>
+<div class="talk" class:active={ptt.talking && !pending} class:pending class:locked={ptt.locked} class:busy>
   <div class="btnwrap">
     {#if lockable}
-      <div class="rail material" class:show={ptt.talking && !ptt.locked && !ptt.starting} style="--p:{progress}" aria-hidden="true">
+      <div class="rail material" class:show={ptt.talking && !ptt.locked && !pending} style="--p:{progress}" aria-hidden="true">
         <span class="lk"><Icon name={progress >= 0.98 ? 'lock' : 'unlock'} size={18} stroke={2.2} /></span>
         <span class="up"><Icon name="chevron-up" size={16} stroke={2.4} /></span>
       </div>
@@ -107,7 +125,7 @@
       aria-disabled={busy || undefined}
       aria-pressed={ptt.talking}
       aria-label={aria}
-      aria-describedby="ptt-sub"
+      aria-describedby={capId}
       onpointerdown={down}
       onpointermove={move}
       onpointerup={up}
@@ -126,7 +144,7 @@
     >
       <span class="lvl" style="transform: scale({1 + Math.min(1, ptt.level * 1.4) * 0.28})" aria-hidden="true"></span>
       <span class="disc" style="--dy:{dy * 0.35}px" aria-hidden="true">
-        {#if ptt.starting}
+        {#if pending}
           <span class="spin"><Spinner size={30} /></span>
         {:else if ptt.locked}
           <Icon name="stop" size={40} stroke={2} />
@@ -136,8 +154,10 @@
       </span>
     </button>
   </div>
-  <span class="l">{#if ptt.locked}<Icon name="lock" size={15} stroke={2.4} />{/if}{label}</span>
-  <span class="s" class:warn={busy} id="ptt-sub">{sub}</span>
+  <div class="cap" id={capId}>
+    <span class="l">{#if ptt.locked}<Icon name="lock" size={15} stroke={2.4} />{/if}{label}</span>
+    <span class="s" class:warn={busy}>{sub}</span>
+  </div>
 </div>
 
 <style>
@@ -243,7 +263,8 @@
       opacity 200ms var(--ease-out),
       box-shadow 200ms var(--ease-out);
   }
-  .active .disc {
+  .active .disc,
+  .pending .disc {
     color: #fff;
     transform: translateY(var(--dy, 0px)) scale(0.94);
     transition:
@@ -312,6 +333,12 @@
   }
   .spin :global(.spinner) {
     color: #fff;
+  }
+  .cap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
   }
   .l {
     display: inline-flex;

@@ -1,7 +1,11 @@
 <!--
-  Key strip for remote control: a horizontally scrolling row of PC keys with edge fades, plus an
-  "Fn" page (F1–F12, Home/End/PgUp/PgDn/Del/PrtSc). Arrows and Backspace auto-repeat while held;
-  Ctrl+Alt+Del must be held for a moment (fill shows progress) so it can't be sent by accident.
+  Key strip for remote control: Ctrl / Alt / Win modifiers pinned on the left, then a horizontally
+  scrolling row of PC keys with edge fades, plus an "Fn" page (F1–F12, Home/End/PgUp/PgDn/Del/PrtSc).
+    Modifiers  tap = latch for the next key (filled), double-tap = lock (filled + underline), tap again
+               = release. Tapping a latched Win again with nothing pressed sends Win alone (Start),
+               like a real Win key pressed and let go.
+  Arrows and Backspace auto-repeat while held; Ctrl+Alt+Del must be held for a moment (fill shows
+  progress) so it can't be sent by accident.
     <KeyStrip onkey={(key, mods) => send({ type: 'key', key, modifiers: mods })} />
 -->
 <script lang="ts">
@@ -33,6 +37,7 @@
   }
 
   const MAIN: K[] = [
+    { label: 'Fn', key: 'fn' },
     { label: 'Esc', key: 'esc' },
     { label: 'Tab', key: 'tab' },
     { label: 'Left', key: 'left', icon: 'chevron-left', repeat: true },
@@ -41,7 +46,6 @@
     { label: 'Right', key: 'right', icon: 'chevron-right', repeat: true },
     { label: 'Enter', key: 'enter' },
     { label: 'Backspace', key: 'backspace', icon: 'backspace', repeat: true },
-    { label: 'Win', key: 'win' },
     { label: 'Alt+Tab', key: 'tab', mods: ['alt'] },
     { label: 'Copy', key: 'c', mods: ['ctrl'] },
     { label: 'Paste', key: 'v', mods: ['ctrl'] },
@@ -49,6 +53,7 @@
     { label: 'Ctrl+Alt+Del', key: 'delete', mods: ['ctrl', 'alt'], hold: true, wide: true },
   ];
   const FN: K[] = [
+    { label: 'Fn', key: 'fn' },
     ...Array.from({ length: 12 }, (_, i) => ({ label: `F${i + 1}`, key: `f${i + 1}` })),
     { label: 'Home', key: 'home' },
     { label: 'End', key: 'end' },
@@ -60,6 +65,59 @@
 
   let fn = $state(false);
   const keys = $derived(fn ? FN : MAIN);
+
+  // ------------------------------------------------------------- modifiers (latch / lock)
+  type Mod = 'ctrl' | 'alt' | 'win';
+  const MODS: { id: Mod; label: string; name: string }[] = [
+    { id: 'ctrl', label: 'Ctrl', name: 'Control' },
+    { id: 'alt', label: 'Alt', name: 'Alt' },
+    { id: 'win', label: 'Win', name: 'Windows' },
+  ];
+  const DOUBLE_MS = 320;
+  /** latched for the next key ('once') or until released ('lock') */
+  let mods = $state<Partial<Record<Mod, 'once' | 'lock'>>>({});
+  const lastTap: Partial<Record<Mod, number>> = {};
+  const latched = $derived(MODS.filter((m) => mods[m.id]));
+
+  function tapMod(m: Mod) {
+    const now = performance.now();
+    const quick = now - (lastTap[m] ?? 0) < DOUBLE_MS;
+    lastTap[m] = now;
+    const st = mods[m];
+    if (!st) {
+      mods = { ...mods, [m]: 'once' };
+      haptic('select');
+    } else if (st === 'once' && quick) {
+      mods = { ...mods, [m]: 'lock' };
+      haptic('medium');
+    } else {
+      const { [m]: _, ...rest } = mods;
+      mods = rest;
+      // a Win key pressed and let go on its own opens Start
+      if (m === 'win' && st === 'once' && !Object.keys(rest).length) {
+        haptic('tick');
+        onkey('win', []);
+        toast.show('Sent Win', { icon: 'command', duration: 1400 });
+      } else haptic('light');
+    }
+  }
+  /** modifiers a key press goes out with; one-shot latches are used up */
+  function withMods(own: string[] = []): string[] {
+    const on = MODS.filter((m) => mods[m.id]).map((m) => m.id as string);
+    if (on.length) {
+      const keep = Object.fromEntries(Object.entries(mods).filter(([, v]) => v === 'lock'));
+      if (Object.keys(keep).length !== Object.keys(mods).length) mods = keep;
+    }
+    return [...new Set([...on, ...own])].sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b));
+  }
+  const ORDER = ['ctrl', 'alt', 'shift', 'win'];
+  const comboHint = $derived(
+    latched.length
+      ? `${latched.map((m) => m.label).join('+')} + next key` +
+          (latched.some((m) => mods[m.id] === 'lock') ? ' · locked, tap to release' : ' · double-tap to lock') +
+          (latched.length === 1 && latched[0].id === 'win' && mods.win === 'once' ? ' · tap Win again for Start' : '')
+      : '',
+  );
 
   // ------------------------------------------------------------- edge fades
   let row = $state<HTMLDivElement>();
@@ -88,13 +146,20 @@
   let sent = false;
   let start = { x: 0, y: 0 };
 
-  function send(k: K) {
-    onkey(k.key, k.mods ?? []);
+  /** modifiers captured at press time, so an auto-repeat keeps using them after the latch is spent */
+  let pressMods: string[] = [];
+  function send(k: K, repeatOf = false) {
+    onkey(k.key, repeatOf ? pressMods : (pressMods = withMods(k.mods)));
+  }
+  function toggleFn() {
+    haptic('select');
+    fn = !fn;
   }
   function down(e: PointerEvent, k: K) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     sent = false;
     start = { x: e.clientX, y: e.clientY };
+    if (k.key === 'fn') return;
     clearTimeout(rep);
     clearTimeout(holdT);
     if (k.hold) {
@@ -108,10 +173,12 @@
         toast.show('Sent Ctrl+Alt+Del', { icon: 'lock', duration: 1800 });
       }, HOLD_MS);
     } else if (k.repeat) {
+      let first = true;
       rep = setTimeout(function again() {
         sent = true;
         haptic('tick');
-        send(k);
+        send(k, !first);
+        first = false;
         rep = setTimeout(again, 90);
       }, 420);
     }
@@ -129,6 +196,10 @@
   function up(k: K) {
     clearTimeout(rep);
     clearTimeout(holdT);
+    if (k.key === 'fn') {
+      if (!sent) toggleFn();
+      return;
+    }
     if (k.hold) {
       if (holding) {
         holding = null;
@@ -144,6 +215,7 @@
   function keydown(e: KeyboardEvent, k: K) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     e.preventDefault();
+    if (k.key === 'fn') return toggleFn();
     if (k.hold) {
       toast.show('Hold Ctrl+Alt+Del to send it', { icon: 'hand', duration: 1800 });
       return;
@@ -153,27 +225,35 @@
   }
 </script>
 
+<div class="wrap" class:dark>
 <div class="strip" class:dark class:bleed={!!bleed} style:--bleed={bleed} role="toolbar" aria-label="PC keys">
-  <button
-    class="key fn"
-    class:on={fn}
-    aria-pressed={fn}
-    aria-label={fn ? 'Show main keys' : 'Show function keys'}
-    onclick={() => {
-      haptic('select');
-      fn = !fn;
-    }}>Fn</button
-  >
+  <div class="mods" role="group" aria-label="Modifier keys">
+    {#each MODS as m (m.id)}
+      <button
+        class="key mod"
+        class:on={!!mods[m.id]}
+        class:lock={mods[m.id] === 'lock'}
+        aria-pressed={!!mods[m.id]}
+        aria-label={`${m.name}${mods[m.id] === 'lock' ? ', locked' : mods[m.id] ? ', on for the next key' : ''}`}
+        onclick={() => tapMod(m.id)}
+        oncontextmenu={(e) => e.preventDefault()}><span class="lbl">{m.label}</span></button
+      >
+    {/each}
+  </div>
   <div class="row" class:fl={fadeL} class:fr={fadeR} bind:this={row} onscroll={edges}>
     {#each keys as k (k.label + (k.mods ?? []).join())}
+      {@const isFn = k.key === 'fn'}
       <button
         class="key"
+        class:fn={isFn}
+        class:on={isFn && fn}
         class:wide={k.wide}
         class:ic={!!k.icon}
         class:holding={holding === k.label}
         class:danger={k.hold}
         style="--hold:{HOLD_MS}ms"
-        aria-label={k.hold ? `${k.label} (hold to send)` : k.label}
+        aria-pressed={isFn ? fn : undefined}
+        aria-label={isFn ? (fn ? 'Show main keys' : 'Show function keys') : k.hold ? `${k.label} (hold to send)` : k.label}
         onpointerdown={(e) => down(e, k)}
         onpointermove={move}
         onpointerup={() => up(k)}
@@ -188,8 +268,60 @@
     {/each}
   </div>
 </div>
+{#if comboHint}
+  <p class="combo" aria-live="polite">{comboHint}</p>
+{/if}
+</div>
 
 <style>
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .combo {
+    margin: 2px 0 0;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+    text-align: center;
+    animation: ao-fade-in 160ms var(--ease-out) both;
+  }
+  .dark .combo {
+    color: #fff;
+  }
+  .mods {
+    flex: none;
+    display: flex;
+    gap: 6px;
+    padding: 2px 0 4px;
+  }
+  .key.mod {
+    min-width: 44px;
+    padding: 0 9px;
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    transition:
+      transform var(--dur-spring-press) var(--spring-press),
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .key.mod.on {
+    background: var(--accent);
+    color: var(--on-accent);
+    box-shadow: none;
+  }
+  /* locked: a bar under the label, like caps lock */
+  .key.mod.lock .lbl::after {
+    content: '';
+    position: absolute;
+    left: 15%;
+    right: 15%;
+    bottom: -5px;
+    height: 2px;
+    border-radius: 1px;
+    background: currentColor;
+  }
   .strip {
     display: flex;
     align-items: center;
@@ -261,15 +393,12 @@
     color: var(--accent);
   }
   .key.fn {
-    flex: none;
-    min-width: 46px;
     color: var(--label-2);
-    background: var(--fill);
-    box-shadow: none;
   }
   .key.fn.on {
     background: var(--accent);
     color: var(--on-accent);
+    box-shadow: none;
   }
   .key.danger {
     color: var(--bad);
@@ -301,11 +430,12 @@
   .dark .key.ic {
     color: #fff;
   }
-  .dark .key.fn {
-    background: rgb(255 255 255 / 0.08);
+  .dark .key.fn,
+  .dark .key.mod {
     color: rgb(255 255 255 / 0.75);
   }
-  .dark .key.fn.on {
+  .dark .key.fn.on,
+  .dark .key.mod.on {
     background: #fff;
     color: #000;
   }

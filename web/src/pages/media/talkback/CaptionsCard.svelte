@@ -21,6 +21,7 @@
   import { soundMeta, TRANSLATE_LANGS, translateLabel } from './types';
   import SoundGlyph from './SoundGlyph.svelte';
   import CatchUp from './CatchUp.svelte';
+  import { openMoment } from './moment';
 
   interface Props {
     captions: LiveCaptions;
@@ -33,6 +34,9 @@
   let { captions, prefs, live, autoSummary = false }: Props = $props();
 
   const aiOn = $derived(!caps.known || caps.has('ai'));
+  const canCam = $derived(!caps.known || caps.has('camera'));
+  /** sounds heard this session: the catch-up's times link to them on the camera */
+  const soundTimes = $derived(canCam ? captions.items.filter((i) => i.kind === 'sound').map((i) => i.ts) : []);
 
   let box = $state<HTMLDivElement>();
   let follow = true;
@@ -174,7 +178,7 @@
   {/snippet}
 
   {#if sum}
-    <CatchUp label="Catch-up · {sumMins <= 1 ? 'last minute' : `last ${sumMins} min`}" text={sum.text} done={sum.done} onclose={closeSummary} />
+    <CatchUp label="Catch-up · {sumMins <= 1 ? 'last minute' : `last ${sumMins} min`}" text={sum.text} done={sum.done} onclose={closeSummary} moments={soundTimes} onmoment={openMoment} />
   {/if}
 
   <div class="box" bind:this={box} {onscroll} role="log" aria-live="polite" aria-label="Live captions">

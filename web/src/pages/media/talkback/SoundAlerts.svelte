@@ -3,28 +3,36 @@
   a notification to this phone (GET/PUT /mic/alerts). This runs on the agent whether or not anyone
   is listening; sounds heard while you listen also show up live (row badge + caption pill).
   Two inset groups: "Sound Alerts" (push to this phone) and "Listen For" (one switch per sound).
-  A sound heard in the last day shows "Heard 27 min ago" as a link that opens that moment on the
-  camera — the motion clip if one was recorded, otherwise the footage scrubber at that time.
+  A sound heard in the last day shows "Heard 27 min ago ▸" under its name; the whole subtitle
+  line (44 pt tall, full width up to the switch) opens that moment on the camera — the motion clip
+  if one was recorded, otherwise the footage scrubber at that time. One play.rectangle glyph either
+  way. `footnote` (the page's "only while this page is open" note) joins the group footer so the
+  page ends with a single, left-aligned footnote.
 --><script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import Switch from '$lib/ui/Switch.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
   import Pressable from '$lib/ui/Pressable.svelte';
   import { ago } from '$lib/core/format';
   import { caps } from '$lib/core/session.svelte.js';
   import type { SoundAlerts, LiveCaptions } from './stores.svelte.js';
   import { SOUNDS, type SoundKind } from './types';
   import SoundGlyph from './SoundGlyph.svelte';
+  import { PLAY_RECT } from './glyphs';
   import { findClip, openMoment } from './moment';
 
   interface Props {
     alerts: SoundAlerts;
     captions: LiveCaptions;
+    /** extra page note appended to the group footer */
+    footnote?: string;
   }
-  let { alerts, captions }: Props = $props();
+  let { alerts, captions, footnote = '' }: Props = $props();
+
+  const privacy = 'Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening.';
+  const foot = $derived(footnote ? `${privacy} ${footnote}` : privacy);
 
   const canCam = $derived(!caps.known || caps.has('camera'));
 
@@ -75,7 +83,7 @@
   }
 </script>
 
-<ListGroup header="Sound Alerts" class="tb-group">
+<ListGroup header="Sound Alerts" class="tb-group" footer={alerts.status === 'error' ? footnote || undefined : undefined}>
   {#if alerts.status === 'loading'}
     <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="46%" h={15} delay={0} /><Skeleton w="34%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
   {:else if alerts.status === 'error'}
@@ -93,7 +101,7 @@
 </ListGroup>
 
 {#if alerts.status !== 'error'}
-  <ListGroup header="Listen For" footer="Recognised on your PC — audio never leaves it and nothing is recorded. Works whether or not anyone is listening." class="tb-group">
+  <ListGroup header="Listen For" footer={foot} class="tb-group">
     {#if alerts.status === 'loading'}
       {#each [0, 1, 2, 3] as i (i)}
         <div class="sk" aria-hidden="true"><Skeleton w={30} h={30} r="8px" delay={0} /><span class="skt"><Skeleton w="42%" h={15} delay={0} /><Skeleton w="30%" h={12} delay={0} /></span><Skeleton w={51} h={31} r="16px" delay={0} /></div>
@@ -110,11 +118,12 @@
               {#if hit && canCam}
                 <Pressable
                   class="tb-heard"
+                  feedback="none"
                   label="Heard {ago(hit.ts, now)} — {clip ? 'watch the camera clip' : 'see that moment on the camera'}"
                   disabled={opening === hit.ts}
                   onclick={() => open(hit.ts)}
                 >
-                  <span>Heard {ago(hit.ts, now)}</span><Icon name={clip ? 'film' : 'video'} size={13} stroke={2.2} /><Icon name="chevron-right" size={11} stroke={2.6} />
+                  <span>Heard {ago(hit.ts, now)}</span><svg class="pr" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{@html PLAY_RECT}</svg>
                 </Pressable>
               {:else}
                 <span class="sub">{hit ? `Heard ${ago(hit.ts, now)}` : s.hint}</span>
@@ -203,6 +212,7 @@
     background: var(--separator);
   }
   .text {
+    position: relative;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -227,6 +237,7 @@
     white-space: nowrap;
   }
   .text :global(.tb-heard) {
+    position: static;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -242,11 +253,22 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* 44 pt tall hit area without growing the row */
+  .pr {
+    flex: none;
+  }
+  /* the whole subtitle line is the target: 44 pt tall (into the row's padding and over the title),
+     the full width of the text column up to the badge / switch */
   .text :global(.tb-heard)::after {
     content: '';
     position: absolute;
-    inset: -14px -10px;
+    left: -6px;
+    right: 0;
+    bottom: -10px;
+    height: 44px;
+    border-radius: 8px;
+  }
+  .text :global(.tb-heard:active)::after {
+    background: var(--fill-4, var(--fill-3));
   }
   .now {
     flex: none;

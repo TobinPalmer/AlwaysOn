@@ -54,9 +54,26 @@ export interface Lyrics {
   lines: { t_s: number; text: string }[];
 }
 
+/** What makes an auto-switch rule fire. The agent today only has 'connect' (one rule per output,
+ *  id = device id); 'call' / 'app' rules are an extension (mocked; see the backend-gap notes). */
+export type SwitchTrigger = 'connect' | 'call' | 'app';
+export interface SwitchRule {
+  /** device id for the agent's per-device 'connect' rules; `${device_id}:${trigger}[:app]` for custom ones */
+  id: string;
+  /** output device name */
+  name: string;
+  enabled: boolean;
+  /** absent = 'connect' */
+  trigger?: SwitchTrigger;
+  /** output device id (absent = `id`, the agent's per-device rules) */
+  device_id?: string;
+  /** trigger 'app': the app whose sound moves the output (session name, e.g. "Discord") */
+  app?: string | null;
+}
+
 /** GET/PUT /audio/auto-switch (extension) */
 export interface AutoSwitch {
-  rules: { id: string; name: string; enabled: boolean }[];
+  rules: SwitchRule[];
   /** ask on the phone instead of switching silently */
   ask: boolean;
 }

@@ -69,18 +69,32 @@
   let zoom = $state<ReturnType<typeof ZoomView>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wentFull = false;
+  /** "Tap for controls" hint: shown for 2 s the first time the controls fade away */
+  let hint = $state(false);
+  let hinted = false;
+  let hintT: ReturnType<typeof setTimeout> | undefined;
+  const reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function hide() {
+    shown = false;
+    if (hinted) return;
+    hinted = true;
+    hint = true;
+    hintT = setTimeout(() => (hint = false), 2000);
+  }
 
   function poke() {
     shown = true;
+    hint = false;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!ptt.talking) shown = false;
+      if (!ptt.talking) hide();
     }, 3500);
   }
   function toggle() {
     if (shown && !ptt.talking) {
       clearTimeout(timer);
-      shown = false;
+      hide();
     } else poke();
   }
   $effect(() => {
@@ -103,6 +117,55 @@
     if (wentFull && !document.fullscreenElement) open = false;
   }
 
+  // swipe down to dismiss (Photos-style): the picture follows the finger, the black fades, and a
+  // release past the threshold — or a quick flick — closes with a haptic; otherwise it springs back
+  const DISMISS = 110;
+  let pull = $state(0);
+  let settling = $state(false);
+  let sw: { id: number; x: number; y: number; t: number; on: boolean; past: boolean } | null = null;
+  function swDown(e: PointerEvent) {
+    // a second finger means pinch-zoom, not a swipe
+    if (!e.isPrimary || scale > 1.02 || (e.pointerType === 'mouse' && e.button !== 0)) {
+      if (sw?.on) settle();
+      sw = null;
+      return;
+    }
+    if ((e.target as HTMLElement).closest('button, .top, .bottom')) return;
+    sw = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), on: false, past: false };
+  }
+  function swMove(e: PointerEvent) {
+    if (!sw || e.pointerId !== sw.id) return;
+    const dx = e.clientX - sw.x;
+    const dy = e.clientY - sw.y;
+    if (!sw.on) {
+      if (dy > 12 && dy > Math.abs(dx) * 1.3) sw.on = true;
+      else if (Math.abs(dx) > 12 || dy < -12) {
+        sw = null;
+        return;
+      } else return;
+    }
+    settling = false;
+    pull = Math.max(0, dy);
+    const past = pull > DISMISS;
+    if (past !== sw.past) {
+      sw.past = past;
+      haptic('select');
+    }
+  }
+  function swUp(e: PointerEvent) {
+    if (!sw || e.pointerId !== sw.id) return;
+    const s = sw;
+    sw = null;
+    if (!s.on) return;
+    const v = pull / Math.max(1, performance.now() - s.t); // px / ms
+    if (e.type !== 'pointercancel' && (pull > DISMISS || (v > 0.6 && pull > 40))) exit();
+    else settle();
+  }
+  function settle() {
+    settling = true;
+    pull = 0;
+  }
+
   onMount(() => {
     poke();
     const el = root;
@@ -122,6 +185,7 @@
   });
   onDestroy(() => {
     clearTimeout(timer);
+    clearTimeout(hintT);
     document.removeEventListener('fullscreenchange', fsChange);
     try {
       screen.orientation?.unlock?.();
@@ -134,8 +198,28 @@
 
 <svelte:window onkeydown={key} />
 
-<div class="imm" class:hide={!shown} bind:this={root} use:portal role="dialog" aria-modal="true" aria-label="Fullscreen camera">
-  <div class="stage" style="--ar:{aspect}">
+<div
+  class="imm"
+  class:hide={!shown}
+  class:pulling={pull > 0}
+  bind:this={root}
+  use:portal
+  role="dialog"
+  tabindex="-1"
+  aria-modal="true"
+  aria-label="Fullscreen camera"
+  style="--bg: {Math.max(0.25, 1 - pull / 500)}"
+  onpointerdowncapture={swDown}
+  onpointermove={swMove}
+  onpointerup={swUp}
+  onpointercancel={swUp}
+>
+  <div
+    class="stage"
+    class:settling
+    style="--ar:{aspect}; transform: {pull ? `translateY(${pull}px) scale(${Math.max(0.82, 1 - pull / 1600)})` : 'none'}"
+    ontransitionend={() => (settling = false)}
+  >
     <ZoomView bind:this={zoom} {src} {alt} bind:scale {filter} dim={!live} fit="contain" capture ontap={toggle} />
     {#key flash}{#if flash}<span class="flash" aria-hidden="true"></span>{/if}{/key}
     {#if !live}
@@ -145,6 +229,23 @@
       </div>
     {/if}
   </div>
+
+  <!-- while the controls are hidden: a quiet way out, and (once) a hint that a tap brings them back -->
+  <button class="mini" class:on={!shown && pull === 0} onclick={exit} aria-label="Exit fullscreen" tabindex={shown ? -1 : 0}>
+    <span><Icon name="close" size={15} stroke={2.6} /></span>
+  </button>
+  {#if hint && !shown && pull === 0}
+    <span class="hint" aria-hidden="true">Tap for controls · Swipe down to close</span>
+  {/if}
+  {#if ptt.talking}
+    <span class="talking" class:conn={ptt.connecting} role="status">
+      {#if ptt.connecting}
+        <Spinner size={12} />Connecting…
+      {:else}
+        <span class="t-dot" style="transform: scale({reduce ? 1 : 1 + ptt.level * 0.9})" aria-hidden="true"></span>Talking{#if ptt.locked}<Icon name="lock" size={11} stroke={2.6} />{/if}
+      {/if}
+    </span>
+  {/if}
 
   <div class="top" role="toolbar" tabindex="-1" aria-label="Camera controls" onpointerdown={poke}>
     <button class="glass round" onclick={exit} aria-label="Exit fullscreen"><Icon name="minimize" size={20} stroke={2.2} /></button>
@@ -188,7 +289,7 @@
     position: fixed;
     inset: 0;
     z-index: 50;
-    background: #000;
+    background: rgb(0 0 0 / var(--bg, 1));
     display: grid;
     place-items: center;
     overflow: hidden;
@@ -201,6 +302,116 @@
     width: min(100vw, calc(100dvh * var(--ar)));
     aspect-ratio: var(--ar);
     overflow: hidden;
+  }
+  .stage.settling {
+    transition: transform 380ms var(--spring-bouncy, var(--ease-out));
+  }
+  .imm.pulling .top,
+  .imm.pulling .bottom {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* small exit button + one-time hint, visible only while the controls are hidden */
+  .mini {
+    position: absolute;
+    z-index: 2;
+    top: max(var(--sp-2), env(safe-area-inset-top));
+    left: max(var(--sp-2), env(safe-area-inset-left));
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: #fff;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 260ms var(--ease-out);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .mini span {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: rgb(0 0 0 / 0.42);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.22);
+  }
+  .mini.on {
+    opacity: 0.8;
+    pointer-events: auto;
+  }
+  .mini:active span {
+    transform: scale(0.9);
+  }
+  .hint {
+    position: absolute;
+    z-index: 2;
+    left: 50%;
+    bottom: max(var(--sp-6), calc(env(safe-area-inset-bottom) + var(--sp-3)));
+    translate: -50% 0;
+    padding: 7px 14px;
+    border-radius: var(--r-pill);
+    background: rgb(0 0 0 / 0.5);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    white-space: nowrap;
+    pointer-events: none;
+    animation: hint 2000ms var(--ease-out) both;
+  }
+  @keyframes hint {
+    0% {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    15%,
+    80% {
+      opacity: 1;
+      transform: none;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  /* push-to-talk state, shown whether or not the controls are up */
+  .talking {
+    position: absolute;
+    z-index: 2;
+    left: 50%;
+    top: calc(max(var(--sp-3), env(safe-area-inset-top)) + 56px);
+    translate: -50% 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 13px 0 11px;
+    border-radius: var(--r-pill);
+    background: var(--bad);
+    box-shadow: 0 4px 16px rgb(0 0 0 / 0.35);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    pointer-events: none;
+    animation: ao-fade-in 180ms var(--ease-out) both;
+  }
+  .talking.conn {
+    background: rgb(0 0 0 / 0.55);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  .t-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 90ms linear;
   }
   .flash {
     position: absolute;
@@ -368,8 +579,13 @@
   @media (prefers-reduced-motion: reduce) {
     .imm,
     .flash,
+    .hint,
+    .talking,
     .pill.live .dot {
       animation: none;
+    }
+    .stage.settling {
+      transition: none;
     }
     .top,
     .bottom {

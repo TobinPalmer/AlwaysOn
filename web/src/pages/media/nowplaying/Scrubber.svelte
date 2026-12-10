@@ -17,7 +17,7 @@
     /** spoken value, e.g. "1:14 of 4:03" */
     valuetext?: string;
     disabled?: boolean;
-    /** greyed but still usable (muted mixer rows keep their remembered level) */
+    /** muted: drawn as an empty track but still usable (dragging restores / sets the level) */
     dim?: boolean;
     /** keyboard step */
     step?: number;
@@ -183,10 +183,12 @@
   .active .fill {
     background: var(--sc-fill-active);
   }
-  /* muted: keep the remembered level visible but clearly inactive */
+  /* muted: an empty, untinted track (plain fill-3); the level is remembered and comes back on drag */
+  .dim .track {
+    background: var(--fill-3);
+  }
   .dim .fill {
-    background: var(--label-4);
-    opacity: 0.4;
+    opacity: 0;
   }
   .dim.active .fill {
     background: var(--sc-fill-active);

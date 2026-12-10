@@ -4,10 +4,12 @@
   the footnote spells out what it does. Hold a profile to save the current mix as it, "+" to make a
   new one (stored on this phone — profiles.svelte.ts). The game in Gaming is the foreground fullscreen
   window's process (windows topic, matched by pid/exe), not a name guess.
-  A muted app keeps its slider at the remembered level,
-  greyed out, so unmuting restores exactly where it was; dragging a muted slider unmutes it.
-  Each row shows the process's real icon (AppIcon). Tap or hold the icon to send that app to a
-  different output (POST /audio/session/output — agent extension; mocked).
+  Row: the process's real icon (tap = mute, AppIcon), name, then the slider with its % at the
+  trailing end of the same line, and a trailing output glyph (speaker / headphones / AirPods) for
+  where that app plays — tap it to send the app to another output (POST /audio/session/output,
+  cap audio_app_output). A muted app's track is drawn empty (plain fill) and the level is kept, so
+  unmuting restores exactly where it was; dragging a muted slider unmutes it.
+  Loading: three skeleton rows. No sessions: an inset "No apps are playing sound" row.
 -->
 <script lang="ts">
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -21,7 +23,10 @@
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { optimistic, coalesce } from '$lib/core/actions';
+  import { caps } from '$lib/core/session.svelte.js';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
   import { shortName } from '../audio';
+  import { devIcon } from './look';
   import Scrubber from './Scrubber.svelte';
   import AppIcon from './AppIcon.svelte';
   import ProfileSheet from './ProfileSheet.svelte';
@@ -29,8 +34,11 @@
   import type { Audio, Session } from './types';
 
   const at = topic<Audio>('audio');
+  const loaded = $derived(!!at.value);
   const sessions = $derived((at.value?.sessions ?? []) as Session[]);
   const devices = $derived(at.value?.devices ?? []);
+  const canRoute = $derived(!caps.known || caps.has('audio_app_output') || sessions.some((s) => 'output' in s));
+  const defDev = $derived(devices.find((d) => d.default) ?? null);
   // real process icons come from the windows topic (icon_url per exe / pid)
   const wt = topic<WindowsState>('windows');
   const windows = $derived(wt.value?.windows ?? []);
@@ -50,13 +58,14 @@
     }).then((ok) => ok && toast.show(dev ? `${s.name} now plays through ${shortName(dev.name)}` : `${s.name} follows the default output`, { icon: 'airplay' }));
   }
   function menuFor(s: Session): MenuItem[] {
-    const def = devices.find((d) => d.default);
+    const def = defDev;
     return [
-      { label: def ? `Default · ${shortName(def.name)}` : 'Default output', icon: 'speaker', checked: !s.output, run: () => route(s, null) },
-      ...devices.filter((d) => !d.default).map((d) => ({ label: shortName(d.name), icon: 'airplay' as IconName, checked: s.output === d.id, run: () => route(s, d.id) })),
-      { label: s.muted ? `Unmute ${s.name}` : `Mute ${s.name}`, icon: (s.muted ? 'volume' : 'volume-mute') as IconName, run: () => toggle(s) },
+      { label: def ? `Same as System · ${shortName(def.name)}` : 'Same as System', icon: def ? devIcon(def.name) : 'speaker', checked: !s.output, run: () => route(s, null) },
+      ...devices.filter((d) => !d.default).map((d) => ({ label: shortName(d.name), icon: devIcon(d.name), checked: s.output === d.id, run: () => route(s, d.id) })),
     ];
   }
+  /** where the app actually plays: its own route, else the system default */
+  const playsOn = (s: Session) => routedTo(s) ?? defDev;
   const menus: Record<string, ReturnType<typeof ContextMenu> | undefined> = $state({});
 
   // ---------------------------------------------------------------- rows
@@ -177,7 +186,33 @@
   }
 </script>
 
-{#if sessions.length}
+{#if !loaded}
+  <div class="profiles" aria-hidden="true">
+    <div class="sk-hd"><Skeleton w={110} h={12} /></div>
+    <div class="presets"><Skeleton w="30%" h={44} r="var(--r-pill)" /><Skeleton w="30%" h={44} r="var(--r-pill)" /><Skeleton w="30%" h={44} r="var(--r-pill)" /></div>
+  </div>
+  <div aria-busy="true" aria-label="Loading apps">
+    <ListGroup header="Apps">
+      {#each [0, 1, 2] as i (i)}
+        <div class="mix sk-row">
+          <Skeleton w={30} h={30} r="8px" delay={200 + i * 80} />
+          <div class="mix-main sk-main">
+            <Skeleton w="{[46, 62, 38][i]}%" h={13} delay={200 + i * 80} />
+            <Skeleton w="100%" h={4} r="2px" delay={200 + i * 80} />
+          </div>
+          <span class="sk-out"><Skeleton w={22} h={22} r="50%" delay={200 + i * 80} /></span>
+        </div>
+      {/each}
+    </ListGroup>
+  </div>
+{:else if !sessions.length}
+  <ListGroup header="Apps" footer="Apps show up here with their own volume as soon as they make a sound.">
+    <div class="mix-empty" role="status">
+      <span class="me-i" aria-hidden="true"><Icon name="speaker" size={18} stroke={2} /></span>
+      <span>No apps are playing sound</span>
+    </div>
+  </ListGroup>
+{:else}
   <section class="profiles" aria-labelledby="np-prof-hd">
     <h3 class="np-sec-hd t-eyebrow" id="np-prof-hd">Sound Profiles</h3>
     <div class="presets" role="group" aria-label="Sound profiles">
@@ -204,26 +239,29 @@
   </section>
   <ProfileSheet bind:open={sheetOpen} editing={editing ? { label: editing.label, icon: editing.icon } : null} {sessions} levels={pending} {onsave} />
 
-  <ListGroup header="Apps" footer="Per-app volume is relative to the master volume. Tap an app's icon to play it through a different output.">
+  <ListGroup header="Apps" footer={canRoute ? "Relative to the master volume. Tap an app's icon to mute it, or the glyph on the right to play it somewhere else." : "Relative to the master volume. Tap an app's icon to mute it."}>
     {#each sessions as s (s.id)}
       {@const dev = routedTo(s)}
-      <div class="mix" class:muted={s.muted}>
-        <ContextMenu bind:this={menus[s.id]} items={menuFor(s)} title="Play {s.name} through">
-          <Pressable class="mix-icon" label="{s.name} output" haptic="tick" onclick={() => menus[s.id]?.show()}>
-            <AppIcon app={s.app} pid={s.pid} {windows} muted={s.muted} />
-          </Pressable>
-        </ContextMenu>
-        <div class="mix-main">
-          <div class="mix-top">
-            <span class="mix-name">{s.name}</span>
-            {#if dev}<span class="mix-route"><Icon name="airplay" size={11} stroke={2.4} />{shortName(dev.name)}</span>{/if}
-            <span class="mix-val num">{s.muted ? 'Muted' : `${Math.round(s.volume * 100)}%`}</span>
-          </div>
-          <Scrubber label="{s.name} volume" value={s.volume} dim={s.muted} valuetext={s.muted ? `Muted, ${Math.round(s.volume * 100)}%` : `${Math.round(s.volume * 100)}%`} oninput={(v) => setVol(s, v)} />
-        </div>
-        <Pressable class="mix-mute" label={s.muted ? `Unmute ${s.name}` : `Mute ${s.name}`} pressed={s.muted} haptic={false} onclick={() => toggle(s)}>
-          <Icon name={s.muted ? 'volume-mute' : 'volume'} size={19} />
+      {@const on = playsOn(s)}
+      {@const pct = Math.round(s.volume * 100)}
+      <div class="mix" class:muted={s.muted} class:noroute={!canRoute}>
+        <Pressable class="mix-icon" label={s.muted ? `Unmute ${s.name}` : `Mute ${s.name}`} pressed={s.muted} haptic={false} onclick={() => toggle(s)}>
+          <AppIcon app={s.app} pid={s.pid} {windows} muted={s.muted} />
         </Pressable>
+        <div class="mix-main">
+          <span class="mix-name">{s.name}</span>
+          <div class="mix-line">
+            <Scrubber label="{s.name} volume" value={s.volume} dim={s.muted} valuetext={s.muted ? `Muted, ${pct}%` : `${pct}%`} oninput={(v) => setVol(s, v)} />
+            <span class="mix-val num" aria-hidden="true">{#if s.muted}<Icon name="volume-mute" size={14} stroke={2.2} />{:else}{pct}%{/if}</span>
+          </div>
+        </div>
+        {#if canRoute}
+          <ContextMenu bind:this={menus[s.id]} items={menuFor(s)} title="Play {s.name} on">
+            <Pressable class="mix-out {dev ? 'routed' : ''}" label="{s.name} plays on {on ? shortName(on.name) : 'the default output'}{dev ? '' : ' (same as system)'}. Change output" haptic="tick" onclick={() => menus[s.id]?.show()}>
+              <Icon name={on ? devIcon(on.name) : 'speaker'} size={19} stroke={2} />
+            </Pressable>
+          </ContextMenu>
+        {/if}
       </div>
     {/each}
   </ListGroup>
@@ -295,12 +333,23 @@
     color: var(--accent);
   }
 
+  .sk-hd {
+    padding: 0 var(--sp-4) 7px;
+  }
+  .presets :global(.sk-wrap) {
+    flex: 1 1 0;
+  }
+
   .mix {
     display: flex;
     align-items: center;
     gap: var(--sp-3);
-    padding: 10px var(--sp-1) 6px var(--sp-4);
+    min-height: 60px;
+    padding: 8px var(--sp-1) 4px var(--sp-4);
     position: relative;
+  }
+  .mix.noroute {
+    padding-right: var(--sp-4);
   }
   .mix + .mix::before {
     content: '';
@@ -313,10 +362,11 @@
   }
   .mix :global(.cm-host) {
     flex: none;
-    border-radius: 10px;
+    border-radius: 50%;
   }
   /* 44pt target around the 30pt icon */
   .mix :global(.mix-icon) {
+    flex: none;
     display: grid !important;
     place-items: center;
     width: 44px;
@@ -330,11 +380,6 @@
     display: flex;
     flex-direction: column;
   }
-  .mix-top {
-    display: flex;
-    justify-content: space-between;
-    gap: var(--sp-2);
-  }
   .mix-name {
     font-size: var(--fs-subhead);
     color: var(--label);
@@ -343,26 +388,24 @@
     text-overflow: ellipsis;
     transition: opacity var(--dur-ui) var(--ease-out);
   }
-  .mix-route {
-    display: inline-flex;
+  /* slider + its value on one line: the % sits at the trailing end of the track */
+  .mix-line {
+    display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 10px;
+    margin-top: -2px;
+  }
+  .mix-line :global(.scrubber) {
+    flex: 1;
     min-width: 0;
-    margin-right: auto;
-    padding: 1px 6px;
-    border-radius: 5px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: var(--fs-caption2);
-    font-weight: var(--w-semibold);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .mix-val {
-    margin-left: auto;
     flex: none;
+    width: 36px;
+    display: flex;
+    justify-content: flex-end;
     font-size: var(--fs-footnote);
+    font-variant-numeric: tabular-nums;
     color: var(--label-3);
   }
   .mix.muted .mix-name {
@@ -371,22 +414,59 @@
   .mix.muted .mix-val {
     color: var(--bad);
   }
-  .mix :global(.mix-mute) {
+  /* where the app plays: speaker / headphones / AirPods; accent when it's routed away from the default */
+  .mix :global(.mix-out) {
     flex: none;
-    display: grid;
+    position: relative;
+    isolation: isolate;
+    display: grid !important;
     place-items: center;
     width: 44px;
     height: 44px;
     border-radius: 50%;
+    color: var(--label-3);
+    transition: color var(--dur-ui) var(--ease-out);
+  }
+  .mix :global(.mix-out.routed) {
+    color: var(--accent);
+  }
+  .mix :global(.mix-out.routed)::before {
+    content: '';
+    position: absolute;
+    inset: 6px;
+    z-index: -1;
+    border-radius: 50%;
+    background: var(--accent-soft);
+  }
+
+  .sk-row {
+    pointer-events: none;
+  }
+  .sk-main {
+    gap: 10px;
+    padding: 3px 0 9px;
+  }
+  .sk-out {
+    display: grid;
+    place-items: center;
+    width: 44px;
+  }
+  .mix-empty {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 52px;
+    padding: 0 var(--sp-4);
+    font-size: var(--fs-body);
     color: var(--label-2);
   }
-  .mix.muted :global(.mix-mute) {
-    color: var(--bad);
-  }
-  /* sit the mute glyph on the slider track's line, not the row's middle: the scrubber's track is
-     14px above the bottom of its 28px hit area, the button's centre 22px above its bottom */
-  .mix :global(.mix-mute) {
-    align-self: flex-end;
-    margin-bottom: -8px;
+  .me-i {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--fill-3);
+    color: var(--label-3);
   }
 </style>

@@ -61,6 +61,22 @@
     }
     return out;
   });
+  // hour labels: clamped inside the visible strip at both ends (so the first / last never clip to
+  // "M") and faded out as the playhead passes over them, so the two never overlap
+  let sl = $state(0); // scrollLeft = playhead position in lane coords
+  const EDGE = 14; // matches the strip's mask fade
+  const labels = $derived(
+    hours.map((h) => {
+      const hw = h.label.length * 3.1 + 1; // ~half the label's width at caption2
+      const lo = sl - cw / 2 + EDGE + hw;
+      const hi = sl + cw / 2 - EDGE - hw;
+      const lx = Math.min(Math.max(h.x, lo), hi);
+      const shift = Math.abs(lx - h.x);
+      const edge = 1 - shift / (hw * 0.8);
+      const head = (Math.abs(lx - sl) - hw - 6) / 18; // clear by ~24 px past the label's edge
+      return { ...h, lx, o: Math.max(0, Math.min(1, edge, head)) };
+    }),
+  );
   const recorded = $derived((segments ?? []).map((s) => ({ l: x(Math.max(s.start_ms, start)), r: x(Math.min(s.end_ms, now)) })).filter((s) => s.r > s.l));
   const viewing = $derived(dragging ? current : value);
   const isRec = $derived(viewing == null || !!segments?.some((s) => viewing >= s.start_ms && viewing <= s.end_ms));
@@ -87,6 +103,7 @@
   }
 
   function onscroll() {
+    if (el) sl = el.scrollLeft;
     if (!el || prog) return;
     const ts = tsAt(el.scrollLeft);
     const t = ts ?? now;
@@ -151,6 +168,7 @@
 
   onMount(() => {
     scrollTo(value);
+    if (el) sl = el.scrollLeft;
     const t = setInterval(() => {
       now = Date.now();
       // keep the strip pinned to whatever is being viewed as time moves on
@@ -211,9 +229,9 @@
             <span class="void" style="left: {-cw / 2}px; width: {cw / 2}px"></span>
             <span class="void future" style="left: {W}px; width: {cw / 2}px"></span>
           {/if}
-          {#each hours as h (h.x)}
+          {#each labels as h (h.x)}
             <span class="hr" class:fut={h.future} style="left: {h.x}px"></span>
-            <span class="hl" class:fut={h.future} style="left: {h.x}px">{h.label}</span>
+            <span class="hl" class:fut={h.future} style="left: {h.lx}px; opacity: {h.o}" aria-hidden={h.o === 0}>{h.label}</span>
           {/each}
           <!-- recorded coverage: a tinted band (gaps = PC off / not recording) -->
           {#each recorded as s, i (i)}
@@ -304,8 +322,8 @@
     scrollbar-width: none;
     overscroll-behavior-x: contain;
     cursor: grab;
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 36px, #000 calc(100% - 36px), transparent);
-    mask-image: linear-gradient(90deg, transparent, #000 36px, #000 calc(100% - 36px), transparent);
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 14px), transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 14px), transparent);
     outline: none;
   }
   .strip::-webkit-scrollbar {

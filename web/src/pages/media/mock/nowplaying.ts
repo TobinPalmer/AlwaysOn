@@ -13,7 +13,7 @@ import { fail, publish, sleep } from '$lib/mock/ext';
 import { S, mediaCmd } from '$lib/mock/sim';
 import { transport } from '$lib/core/transport';
 import type { Proposal } from '$lib/types/ai';
-import type { AutoSwitch, LibList, LibListDetail, LibSearch, LibTrack, Library, Lyrics, Queue, QueueItem, Recent, RepeatMode, Session } from '../nowplaying/types';
+import type { AutoSwitch, SwitchRule, LibList, LibListDetail, LibSearch, LibTrack, Library, Lyrics, Queue, QueueItem, Recent, RepeatMode, Session } from '../nowplaying/types';
 import { artFor } from './art';
 
 /** Mirror of sim.ts TRACKS (same order). */
@@ -54,6 +54,8 @@ const NP = {
     rules: [
       { id: 'out-airpods', name: 'AirPods Pro', enabled: true },
       { id: 'bt-wh1000', name: 'WH-1000XM4', enabled: false },
+      // a custom rule (extension: the agent only learns per-device 'connect' rules today)
+      { id: 'out-airpods:call', name: 'AirPods Pro', enabled: true, trigger: 'call', device_id: 'out-airpods', app: null },
     ],
     ask: false,
   } as AutoSwitch,
@@ -552,7 +554,21 @@ export const npRoutes: MockRoute[] = [
     'PUT',
     /^\/audio\/auto-switch$/,
     (b) => {
-      if (Array.isArray(b.rules)) NP.auto.rules = NP.auto.rules.map((r) => ({ ...r, enabled: !!(b.rules as AutoSwitch['rules']).find((x) => x.id === r.id)?.enabled }));
+      if (Array.isArray(b.rules)) {
+        const inc = b.rules as SwitchRule[];
+        // the agent's learned per-device rules: only `enabled` changes (unlisted = off, like Rust)
+        const learned = NP.auto.rules.filter((r) => !r.device_id).map((r) => ({ ...r, enabled: !!inc.find((x) => x.id === r.id)?.enabled }));
+        // custom rules (extension): the list replaces them, so this adds and deletes
+        const custom = inc
+          .filter((x) => !!x.device_id)
+          .map((x): SwitchRule => {
+            const trigger = x.trigger ?? 'connect';
+            if (!['connect', 'call', 'app'].includes(trigger)) fail(400, 'trigger must be connect, call or app');
+            if (trigger === 'app' && !x.app) fail(400, 'Pick the app for this rule');
+            return { id: String(x.id), name: String(x.name), enabled: !!x.enabled, trigger, device_id: String(x.device_id), app: trigger === 'app' ? String(x.app) : null };
+          });
+        NP.auto.rules = [...learned, ...custom.filter((r, i, a) => a.findIndex((y) => y.id === r.id) === i)];
+      }
       if (typeof b.ask === 'boolean') NP.auto.ask = b.ask;
       return NP.auto;
     },
@@ -730,6 +746,30 @@ export function assist(b: Body, fallback: Session[] = []): { text: string; actio
     };
   }
 
+  // "Discord to 40% and Spotify to AirPods": one proposal per clause, resolved against the mixer
+  {
+    const DEV: [RegExp, RegExp][] = [
+      [/airpods/, /airpods/i],
+      [/speakers?/, /speaker/i],
+      [/monitor|display|tv|hdmi|ultragear/, /hdmi|monitor|display|ultragear|lg/i],
+    ];
+    const acts: AssistProposal[] = [];
+    for (const c of q.split(/\s*(?:,|;|\band\b|\bthen\b)\s*/)) {
+      const s = sessions.find((x) => c.includes(x.name.toLowerCase().split(' ')[0]));
+      if (!s) continue;
+      const v = c.match(/(\d{1,3})\s*%/);
+      if (v) {
+        const vol = Math.min(100, Number(v[1])) / 100;
+        acts.push({ action: 'audio.set_app_volume', title: `${s.name} → ${pct(vol)}`, args: { id: s.id, volume: vol, muted: false }, reason: s.muted ? 'Unmutes it too.' : `Now at ${pct(s.volume)}.`, dangerous: false });
+        continue;
+      }
+      const hit = DEV.find(([re]) => re.test(c));
+      const dv = hit && d.devices?.find((x) => hit[1].test(x.name));
+      if (dv) acts.push({ action: 'audio.route_app', title: `${s.name} → ${dv.name.replace(/\s*\(.*\)$/, '')}`, args: { id: s.id, device_id: dv.id }, reason: 'Only this app moves; everything else stays put.', dangerous: false });
+    }
+    if (acts.length) return { text: `Here's what I'll change — ${acts.length === 1 ? 'one tap' : 'tap each'} to apply:`, actions: acts };
+  }
+
   if (/except|everything but|all but|turn down|quieter|lower/.test(q)) {
     const keep = sessions.find(by) ?? sessions.find((s) => /discord/i.test(s.name)) ?? sessions[0];
     if (!keep) return null;
@@ -814,14 +854,43 @@ const MEANING: Record<string, string> = {
 const DEFAULT_MEANING = (title: string, artist: string) =>
   `There aren't lyrics for **${title}** available here, but here's the gist: ${artist}'s music is mostly about **mood and atmosphere** rather than a literal story — the build, the textures and the repetition carry the feeling. Ask me about the album or what to play next.`;
 
+/** Per-line notes for `media.lyrics.annotate` ("n|note", n = 1-based index into data.lines). */
+const NOTES: Record<string, string> = {
+  'Neon on the overpass': 'Sets the scene: the city at night, seen from a moving car.',
+  'And every window knows our name': 'The city feels like it\'s watching — and on your side.',
+  'Waiting for the city to wake': 'The flip side of the night: the morning is what ends it.',
+  'Run, the night is ours to keep': 'The chorus is a race against morning; the feeling only lasts while it\'s dark.',
+  "And I'm still wide awake": 'Restless rather than tired — youth as not wanting the night to end.',
+  'Porch light flickers on at nine': 'The central image: a light left on for someone who isn\'t coming.',
+  "We said we'd only stay an hour": 'Losing track of time — the summer the relationship happened.',
+  'Somebody leaves, somebody stays': 'The whole story in four words: one moved on, one didn\'t.',
+  'Different city, different rain': 'After the beat switch: years later, somewhere else, same feeling.',
+  'I still leave it on for you': 'Brings back the porch light — still waiting, without admitting it.',
+  'Hold me like water holds the light': 'Tender, but water can\'t keep light; it passes straight through.',
+  'Heartbeat under winter glass': 'The heartbeat is literally the kick drum — intimacy you can hear.',
+  'Fragile, and nobody knows': 'The bond is real but private, and could break quietly.',
+};
+const lineNote = (line: string, title: string) =>
+  NOTES[line] ? `${NOTES[line]} In context, it's one of the lines that carries the mood of “${title}”.` : `“${line}” is mostly imagery — it builds the atmosphere of “${title}” more than it tells part of a story.`;
+
 function lyricsAnswer(topic: string, b: Body): string {
   const t = TRACKS[S.track];
+  const lines = (LYRICS[S.track]?.lines ?? []).filter((l) => l.text);
   if (topic === 'media.lyrics.translate') {
-    const lines = (LYRICS[S.track]?.lines ?? []).filter((l) => l.text);
     if (!lines.length) return 'There are no lyrics to translate for this song.';
     return lines.map((l) => ES[l.text] ?? l.text).join('\n');
   }
-  void b;
+  if (topic === 'media.lyrics.annotate') {
+    const seen = new Set<string>();
+    return lines
+      .map((l, i) => (NOTES[l.text] && !seen.has(l.text) && seen.add(l.text) ? `${i + 1}|${NOTES[l.text]}` : ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (topic === 'media.lyrics.line') {
+    const d = (b.data ?? {}) as { line?: string };
+    return lineNote(String(d.line ?? ''), t.title);
+  }
   return MEANING[t.title] ?? DEFAULT_MEANING(t.title, t.artist);
 }
 

@@ -90,7 +90,7 @@
       </ListRow>
       <ListRow title="Chime Before Speaking" subtitle="A soft two-note tone">
         {#snippet accessory()}
-          <Switch checked={voice.chime} label="Chime before speaking" tint="accent" onchange={(c) => voice.setChime(c)} />
+          <Switch checked={voice.chime} label="Chime before speaking" onchange={(c) => voice.setChime(c)} />
         {/snippet}
       </ListRow>
     </ListGroup>

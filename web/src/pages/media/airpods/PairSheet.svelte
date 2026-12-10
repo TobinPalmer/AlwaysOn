@@ -1,6 +1,8 @@
 <!--
   "Pair New Device" sheet: scans while open (POST /bluetooth/scan streams `device` events), lists
-  nearby accessories with signal strength, and pairs on tap (POST /bluetooth/pair {address}).
+  nearby accessories with signal strength, and pairs from each row (POST /bluetooth/pair {address}).
+  Every row carries its own state: a trailing "Pair" button → spinner ("Pairing…") → checkmark with a
+  success haptic, or an inline error (red reason + "Retry") with an error haptic.
   Opens at roughly the medium detent and grows upward as devices are found (auto detent + min-height).
     <PairSheet bind:open onpaired={(d) => reload()} />
 -->
@@ -15,7 +17,6 @@
   import { api, ApiError } from '$lib/core/api';
   import { sse } from '$lib/core/sse';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte.js';
   import { session } from '$lib/core/session.svelte.js';
   import { bars, iconFor, kindLabel, signalLabel } from './device';
   import type { Device, Found } from './types';
@@ -30,8 +31,9 @@
   let scanning = $state(false);
   let unsupported = $state(false);
   let scanError = $state<string | null>(null);
-  let pairing = $state<string | null>(null);
-  let paired = $state<Record<string, boolean>>({});
+  type RowState = { s: 'pairing' } | { s: 'paired' } | { s: 'error'; msg: string };
+  let rows = $state<Record<string, RowState>>({});
+  const pairing = $derived(Object.keys(rows).find((a) => rows[a].s === 'pairing') ?? null);
   let ctl: AbortController | null = null;
 
   const pcName = $derived(session.info?.name || session.info?.hostname || 'your PC');
@@ -47,6 +49,7 @@
     const my = new AbortController();
     ctl = my;
     found = [];
+    rows = {};
     scanError = null;
     unsupported = false;
     scanning = true;
@@ -72,7 +75,7 @@
 
   $effect(() => {
     if (!open) return;
-    paired = {};
+    rows = {};
     scan();
     return () => {
       ctl?.abort();
@@ -81,21 +84,36 @@
     };
   });
 
+  function setRow(a: string, v: RowState) {
+    rows = { ...rows, [a]: v };
+  }
+  /** "Mia's Pixel 8 declined the pairing request" → "Declined the pairing request" (the title has the name) */
+  function reason(e: unknown, f: Found): string {
+    if (e instanceof ApiError && e.offline) return 'Can’t reach your PC';
+    const m = (e instanceof Error && e.message ? e.message : 'Couldn’t pair').replace(/\.$/, '');
+    const short = m.startsWith(f.name + ' ') ? m.slice(f.name.length + 1) : m;
+    return short.charAt(0).toUpperCase() + short.slice(1);
+  }
+
   async function pair(f: Found) {
-    if (pairing || paired[f.address]) return;
-    pairing = f.address;
+    if (pairing || rows[f.address]?.s === 'paired') return;
+    setRow(f.address, { s: 'pairing' });
     try {
       const r = await api.post<{ ok: boolean; device: Device }>('/bluetooth/pair', { address: f.address }, { timeoutMs: 30_000 });
-      paired = { ...paired, [f.address]: true };
+      setRow(f.address, { s: 'paired' });
       haptic('success');
-      toast.success(`${f.name} is paired and connected`, { icon: iconFor(f) });
       onpaired?.(r.device);
     } catch (e) {
+      setRow(f.address, { s: 'error', msg: reason(e, f) });
       haptic('error');
-      toast.error(e, { action: { label: 'Retry', run: () => pair(f) }, duration: 6000 });
-    } finally {
-      pairing = null;
     }
+  }
+
+  function subtitleFor(f: Found, st: RowState | undefined): string {
+    if (st?.s === 'pairing') return 'Pairing…';
+    if (st?.s === 'paired') return `Paired · Connected to ${pcName}`;
+    if (st?.s === 'error') return st.msg;
+    return `${kindLabel(f)} · ${signalLabel(f.rssi)} signal`;
   }
 </script>
 
@@ -121,28 +139,32 @@
       {#if scanError}
         <EmptyState compact icon="warning" tone="warn" title="Scan failed" body={scanError} action={{ label: 'Try Again', onclick: scan }} />
       {:else if found.length}
-        <ListGroup header="Nearby devices" footer="Tap a device to pair it with {pcName}. It stays discoverable only while this sheet is open.">
+        <ListGroup header="Nearby devices" footer="{pcName} stays discoverable only while this sheet is open.">
           {#each found as f (f.address)}
             {@const b = bars(f.rssi)}
-            <div class="row-in">
+            {@const st = rows[f.address]}
+            <div class="row-in" class:error={st?.s === 'error'} class:paired={st?.s === 'paired'}>
               <ListRow
                 title={f.name}
-                subtitle={paired[f.address] ? 'Paired · Connected' : pairing === f.address ? 'Pairing…' : `${kindLabel(f)} · ${signalLabel(f.rssi)} signal`}
+                subtitle={subtitleFor(f, st)}
                 icon={iconFor(f)}
-                iconTint={paired[f.address] ? 'good' : 'accent'}
-                onclick={() => pair(f)}
+                iconTint={st?.s === 'paired' ? 'good' : st?.s === 'error' ? 'bad' : 'accent'}
+                onclick={st?.s === 'paired' ? undefined : () => pair(f)}
                 disabled={!!pairing && pairing !== f.address}
                 haptic="light"
               >
                 {#snippet accessory()}
-                  {#if pairing === f.address}
-                    <Spinner size={18} />
-                  {:else if paired[f.address]}
-                    <span class="ok"><Icon name="check-circle" size={20} /></span>
+                  {#if st?.s === 'pairing'}
+                    <span class="state" aria-label="Pairing"><Spinner size={20} /></span>
+                  {:else if st?.s === 'paired'}
+                    <span class="state ok" aria-label="Paired"><Icon name="check-circle" size={24} /></span>
+                  {:else if st?.s === 'error'}
+                    <span class="pill retry">Retry</span>
                   {:else}
                     <span class="bars" aria-label="{signalLabel(f.rssi)} signal">
                       {#each [0, 1, 2] as i (i)}<i class:lit={i < Math.max(1, b)} style="height:{5 + i * 4}px"></i>{/each}
                     </span>
+                    <span class="pill">Pair</span>
                   {/if}
                 {/snippet}
               </ListRow>
@@ -240,8 +262,46 @@
   :global([data-motion='reduce']) .row-in {
     animation: none;
   }
+  .state {
+    display: inline-grid;
+    place-items: center;
+    min-width: 56px;
+    height: 30px;
+  }
   .ok {
-    display: inline-flex;
+    color: var(--good);
+    animation: pop var(--dur-spring-snappy) var(--spring-snappy) both;
+  }
+  @keyframes pop {
+    from {
+      transform: scale(0.4);
+      opacity: 0;
+    }
+  }
+  :global([data-motion='reduce']) .ok {
+    animation: none;
+  }
+  /* trailing capsule button (the whole row is the hit target; this is its visible affordance) */
+  .pill {
+    display: inline-grid;
+    place-items: center;
+    min-width: 56px;
+    height: 30px;
+    padding: 0 14px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+  }
+  .pill.retry {
+    background: var(--bad-bg);
+    color: var(--bad);
+  }
+  .row-in.error :global(.sub) {
+    color: var(--bad);
+  }
+  .row-in.paired :global(.sub) {
     color: var(--good);
   }
   .bars {

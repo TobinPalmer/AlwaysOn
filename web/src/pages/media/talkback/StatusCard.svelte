@@ -2,7 +2,11 @@
   Talk & Listen status: one surface that is always explicit about privacy.
     off / connecting / error → a compact row (state + Listen / Cancel / Retry)
     listening                → waveform of what the PC mic hears, elapsed time, listening volume
-    talking                  → your own voice level (PushToTalk.history) going to the PC speakers
+    talking                  → your own voice level (PushToTalk.history) going to the PC speakers;
+                               a neutral CONNECTING pill until the first audio has reached the PC
+                               (ptt.phase), then red TALKING ("chime playing" → "speak now")
+  State changes are announced through a persistent polite live region (the card itself re-renders
+  and its clock ticks, so it isn't live).
 -->
 <script lang="ts">
   import Button from '$lib/ui/Button.svelte';
@@ -41,16 +45,40 @@
   const micName = $derived(mic.device ? shortName(mic.device) : 'PC microphone');
   const micDetail = $derived(mic.device ? deviceDetail(mic.device)?.replace(/®/g, '') : undefined);
   const outName = $derived(output ? shortName(output) : 'the PC speakers');
+
+  /** talking, but nothing has reached the PC yet */
+  const pending = $derived(mode === 'talking' && ptt.phase === 'connecting');
+  const chiming = $derived(mode === 'talking' && ptt.phase === 'chime');
+
+  // ---------------------------------------------------------------- screen-reader announcements
+  let wasOn = false;
+  const announce = $derived.by(() => {
+    if (mode === 'talking') return pending ? 'Connecting your microphone' : chiming ? 'Talking. Chime playing on your PC' : 'Talking. Your voice is playing on your PC';
+    if (mode === 'listening') return 'Listening';
+    if (mode === 'connecting') return 'Connecting';
+    if (mode === 'error') return "Couldn't connect";
+    return wasOn ? 'Stopped' : '';
+  });
+  $effect(() => {
+    wasOn = mode !== 'off';
+  });
 </script>
 
+<p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announce}</p>
+
 {#if mode === 'listening' || mode === 'talking'}
-  <section class="status live surface mode-{mode}" bind:this={el} aria-live="polite">
+  <section class="status live surface mode-{mode}" class:pending bind:this={el} aria-label={mode === 'talking' ? 'Talking' : 'Listening'}>
     <div class="top">
-      <span class="tag"><span class="dot" aria-hidden="true"></span>{mode === 'talking' ? 'Talking' : 'Listening'}</span>
-      {#if mode === 'listening'}
-        <span class="time">{clock(elapsed)}</span>
+      {#if pending}
+        <span class="tag"><Spinner size={11} />Connecting</span>
+        <span class="time">To {outName}</span>
       {:else}
-        <span class="time">{ptt.status === 'live' ? `On ${outName}` : 'Connecting…'}</span>
+        <span class="tag"><span class="dot" aria-hidden="true"></span>{mode === 'talking' ? 'Talking' : 'Listening'}</span>
+        {#if mode === 'listening'}
+          <span class="time">{clock(elapsed)}</span>
+        {:else}
+          <span class="time">On {outName}</span>
+        {/if}
       {/if}
       <span class="sp"></span>
       {#if mode === 'talking' && ptt.locked}
@@ -60,7 +88,13 @@
       {/if}
     </div>
     <div class="what">
-      {#if mode === 'talking'}
+      {#if pending}
+        <strong>Getting your mic ready…</strong>
+        <span>Nothing is playing on your PC yet — keep holding.</span>
+      {:else if chiming}
+        <strong>Chime playing on your PC</strong>
+        <span>Start speaking after the tick.</span>
+      {:else if mode === 'talking'}
         <strong>Your voice is playing on your PC</strong>
         <span>{ptt.locked ? 'Locked on — tap End when you’re done.' : 'Let go of the button to stop.'}</span>
       {:else}
@@ -70,7 +104,7 @@
     </div>
     <Waveform
       data={mode === 'talking' ? ptt.history : mic.history}
-      color={mode === 'talking' ? 'var(--bad)' : 'var(--warn)'}
+      color={pending ? 'var(--label-4)' : mode === 'talking' ? 'var(--bad)' : 'var(--warn)'}
       floor={mode === 'talking' ? 0.04 : 0.12}
       label={mode === 'talking' ? 'Your voice level' : 'Sound level at the PC'}
     />
@@ -84,7 +118,7 @@
     {/if}
   </section>
 {:else if canListen}
-  <section class="status row surface mode-{mode}" bind:this={el} aria-live="polite">
+  <section class="status row surface mode-{mode}" bind:this={el} aria-label="Listening status">
     <span class="chip" aria-hidden="true">
       {#if mode === 'connecting'}<Spinner size={18} />{:else if mode === 'error'}<Icon name="warning" size={20} />{:else}<Icon name="mic-off" size={20} />{/if}
     </span>
@@ -114,6 +148,10 @@
   }
   .status.mode-talking {
     --c: var(--bad);
+  }
+  /* talking, but nothing out yet: a neutral pill, not the red "on air" one */
+  .status.pending {
+    --c: var(--fill-2);
   }
   .row {
     display: flex;
@@ -194,6 +232,12 @@
   }
   .mode-talking .tag {
     color: #fff;
+  }
+  .pending .tag {
+    color: var(--label-2);
+  }
+  .pending .tag :global(.spinner) {
+    color: currentColor;
   }
   .tag .dot {
     width: 7px;

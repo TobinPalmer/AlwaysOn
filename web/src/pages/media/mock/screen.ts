@@ -48,6 +48,8 @@ desk.setClipboard = (text: string) => {
 // registry is still being filled while this module evaluates — to add a plausible exe per entry.
 
 const srcById = new Map<string, string>();
+/** mock-only (backend gap): DELETE /clipboard/history/{id} removes one entry; hidden from every GET */
+const deletedClips = new Set<string>();
 function sourceOf(e: ClipboardHistoryEntry): string {
   if (e.kind === 'image') return (e.width ?? 0) >= (e.height ?? 0) ? 'SnippingTool.exe' : 'PhoneExperienceHost.exe';
   const t = e.text ?? '';
@@ -73,7 +75,7 @@ function wrapClipHistory() {
     re,
     async (b, match, q) => {
       const r = (await h(b, match, q)) as ClipboardHistory;
-      const entries = (r.entries ?? []).map((e) => {
+      const entries = (r.entries ?? []).filter((e) => !deletedClips.has(e.id)).map((e) => {
         if ('source_app' in e) return e;
         let s = srcById.get(e.id);
         if (!s) srcById.set(e.id, (s = sourceOf(e)));
@@ -116,9 +118,11 @@ function suggest(b: Body) {
   const m = Number(b.monitor ?? desk.mon) || 0;
   const top = focusedWin(m);
   const out: Suggestion[] = [];
-  let dialog: { app: string; title: string } | null = null;
+  let dialog: { app: string; title: string; fix?: Body } | null = null;
   if (m === 0 && dialogOpen()) {
-    dialog = { app: 'Docker Desktop', title: 'Docker Engine stopped unexpectedly' };
+    // mock-only (backend gap): the single action that fixes the dialog, previewed before it runs
+    const fix = { action: 'input.click', title: 'Click Update in Docker Desktop', args: { ...dialogTarget('update'), button: 'left', monitor: 0 }, reason: 'Installs Docker 4.37.1 and restarts the engine — about half a minute' };
+    dialog = { app: 'Docker Desktop', title: 'Docker Engine stopped unexpectedly', fix };
     out.push({ label: 'Fix this', prompt: 'Docker says the engine stopped unexpectedly. Fix this.', icon: 'wand', tone: 'warn' });
     // chips read off the dialog itself: its default button, its close box, the window behind it
     out.push({ label: 'Click Update', prompt: 'Click “Update” in the Docker Desktop dialog.', icon: 'cursor' });
@@ -147,6 +151,12 @@ export const screenRoutes: MockRoute[] = [
     return { monitor: m, windows: windowsOn(m) };
   }],
   ['POST', /^\/ai\/vision\/suggest$/, (b) => suggest(b)],
+  // mock-only (backend gap): remove one clipboard history entry
+  ['DELETE', /^\/clipboard\/history\/([^/]+)$/, (_b, m) => {
+    deletedClips.add(decodeURIComponent(m[1]));
+    publish('clipboard');
+    return { ok: true };
+  }],
 ];
 
 // ------------------------------------------------------------------------------------------ actions

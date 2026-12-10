@@ -1,11 +1,14 @@
 <!--
   Now Playing (Apple Music–style): the cover over a blurred, colour-matched backdrop; swipe the cover
   to skip, hold it for more. Growing line scrubber, transport, master volume with the current output
-  named underneath, then lyrics · shuffle · love · repeat · Up Next. Below: per-app mixer with presets
-  and an assistant that proposes real changes (queue, mixer, automations) for you to confirm.
+  named underneath, then lyrics · shuffle · AirPlay · repeat · Up Next. Love sits beside ••• in the
+  title row (Music's star) and a running sleep timer replaces the source pill under the scrubber,
+  so the whole hero ends above the floating tab bar at rest (the cover shrinks on short screens).
+  Below: per-app mixer with presets (own skeleton) and an assistant that previews real changes
+  (queue, mixer, automations) as chips for you to confirm.
   The library button (nav bar, ••• menu, or the empty state) opens the Spotify library sheet: Liked
   Songs, Made For You, playlists, albums and search, and plays a pick straight away.
-  `#/media?sheet=queue|lyrics|output|library` opens a sheet directly (the sheets mount before the track arrives).
+  `#/media?sheet=queue|lyrics|meaning|output|library` opens a sheet directly (the sheets mount before the track arrives).
   The header is always the large "Now Playing" title (matches the route placeholder, so no jump on
   cold load); the hero is masked off under the nav bar as you scroll so nothing ghosts through it,
   and a compact play/pause appears in the bar once the transport has scrolled away.
@@ -276,12 +279,17 @@
   let outputOpen = $state(false);
   let queueOpen = $state(false);
   let lyricsOpen = $state(false);
+  let lyricsMode = $state<'lyrics' | 'meaning'>('lyrics');
   let libraryOpen = $state(false);
   $effect(() => {
     if (params.sheet === 'library') libraryOpen = true;
     if (params.sheet === 'output') outputOpen = true;
     if (params.sheet === 'queue') queueOpen = true;
     if (params.sheet === 'lyrics') lyricsOpen = true;
+    if (params.sheet === 'meaning') {
+      lyricsMode = 'meaning';
+      lyricsOpen = true;
+    }
   });
   const output = $derived(a?.devices.find((d) => d.default) ?? null);
 
@@ -447,6 +455,11 @@
                 <p class="artist">{m.artist}{m.album ? ` — ${m.album}` : ''}</p>
               {/key}
             </div>
+            {#if lib}
+              <Pressable class="like {m.liked ? 'is-liked' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
+                {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={19} /></span>{/key}
+              </Pressable>
+            {/if}
             <ContextMenu bind:this={moreMenu} items={menu} title={m.title ?? ''}>
               <Pressable class="more" label="More" haptic="tick" onclick={() => moreMenu?.show()}>
                 <Icon name="ellipsis" size={20} stroke={2.4} />
@@ -467,7 +480,13 @@
             />
             <div class="times num">
               <span class="el">{mmss(shownPos)}</span>
-              {#if m.app}
+              {#if sleepLeft != null}
+                <span class="slot">
+                  <Pressable class="sleep" label="Sleep timer: music stops in {sleepLeft} minutes. Tap to turn off" haptic={false} onclick={() => setSleep(null)}>
+                    <Icon name="moon" size={11} stroke={2.4} /><span class="sl-t">{sleepLeft} min</span><span class="x"><Icon name="close" size={8} stroke={3} /></span>
+                  </Pressable>
+                </span>
+              {:else if m.app}
                 {@const brand = appBrand(m.app)}
                 <span class="src" class:brand={!!brand} style={brand ? `--brand:${brand}` : ''}><Icon name={appLook({ name: m.app }).icon} size={11} stroke={2.4} />{m.app}</span>
               {/if}
@@ -500,7 +519,7 @@
           {/if}
           <Pressable class="out" label="Play on {output ? shortName(output.name) : 'another device'}" haptic="tick" onclick={() => (outputOpen = true)}>
             <span class="oi"><Icon name="airplay" size={22} stroke={1.9} /></span>
-            <span class="on">{output ? shortName(output.name) : 'Choose output'}</span>
+            <span class="out-name">{output ? shortName(output.name) : 'Choose output'}</span>
           </Pressable>
           {#if lib}
             <Pressable class="bb {m.repeat && m.repeat !== 'off' ? 'on' : ''}" label={m.repeat === 'one' ? 'Repeat one' : m.repeat === 'all' ? 'Repeat all' : 'Repeat'} pressed={!!m.repeat && m.repeat !== 'off'} haptic={false} onclick={cycleRepeat}>
@@ -511,41 +530,27 @@
             </Pressable>
           {/if}
         </div>
-        {#if lib || sleepLeft != null}
-          <div class="love" data-fade>
-            {#if lib}
-              <Pressable class="heart {m.liked ? 'on' : ''}" label={m.liked ? 'Remove from Liked Songs' : 'Add to Liked Songs'} pressed={!!m.liked} haptic={false} onclick={toggleLike}>
-                {#key heartPop}<span class="hg"><Glyph name={m.liked ? 'heart-fill' : 'heart'} size={20} /></span>{/key}
-                <span>{m.liked ? 'In Liked Songs' : 'Add to Liked Songs'}</span>
-              </Pressable>
-            {/if}
-            {#if sleepLeft != null}
-              <Pressable class="heart sleep" label="Sleep timer: music stops in {sleepLeft} minutes. Tap to turn off" haptic={false} onclick={() => setSleep(null)}>
-                <Icon name="moon" size={16} stroke={2.2} />
-                <span class="num sleep-t">Stops in {sleepLeft} min</span>
-                <span class="x"><Icon name="close" size={11} stroke={2.8} /></span>
-              </Pressable>
-            {/if}
-          </div>
-        {/if}
       {/if}
         </div>
       {/if}
 
-      {#if a}
+      {#if a || m}
         <div class="lower">
+          <!-- the mixer shows its own skeleton until the audio topic arrives -->
           <Mixer />
-          <AudioAssist
-            bind:this={assist}
-            m={m ?? null}
-            sessions={a.sessions ?? []}
-            output={output ? shortName(output.name) : null}
-            master={{ volume: a.volume, muted: a.muted }}
-            devices={a.devices}
-          />
+          {#if a}
+            <AudioAssist
+              bind:this={assist}
+              m={m ?? null}
+              sessions={a.sessions ?? []}
+              output={output ? shortName(output.name) : null}
+              master={{ volume: a.volume, muted: a.muted }}
+              devices={a.devices}
+              {sleepLeft}
+              onsleep={(min) => setSleep(min)}
+            />
+          {/if}
         </div>
-      {:else if m}
-        <div class="sk-line"><Skeleton w="100%" h={28} /></div>
       {/if}
     </div>
   </div>
@@ -556,7 +561,7 @@
 {/if}
 <!-- always mounted so a cold `?sheet=` deep link opens right away (they show their own skeletons) -->
 <QueueSheet bind:open={queueOpen} m={m ?? null} {art} onshuffle={toggleShuffle} onrepeat={cycleRepeat} />
-<LyricsSheet bind:open={lyricsOpen} m={m ?? null} {pos} onseek={(t) => seekTo(t)} />
+<LyricsSheet bind:open={lyricsOpen} bind:mode={lyricsMode} m={m ?? null} {pos} {art} onseek={(t) => seekTo(t)} />
 <LibrarySheet bind:open={libraryOpen} m={m ?? null} />
 
 <style>
@@ -629,15 +634,19 @@
     flex-direction: column;
   }
 
+  /* At rest the hero (cover → AirPlay row) ends above the floating tab bar: everything under the
+     cover is ≈ 330px, the large title + nav ≈ 100px + the top safe area, and the tab bar reserves
+     --tabbar-space. The cover gives up the difference on short screens (never below 232px). */
   .player {
     display: flex;
     flex-direction: column;
+    --np-art-max: max(232px, calc(100svh - 330px - 112px - env(safe-area-inset-top) - var(--tabbar-space)));
   }
   .player.stale {
     opacity: 0.7;
   }
   .sk-art {
-    width: min(100%, 360px);
+    width: min(100%, 360px, var(--np-art-max, 360px));
     aspect-ratio: 1;
     margin: 0 auto;
   }
@@ -737,18 +746,46 @@
     place-items: center;
     width: 44px;
     height: 44px;
-    margin: 0 -8px 0 0;
+    margin: 0;
+    padding-left: 8px;
     border-radius: 50%;
     color: var(--label);
   }
-  /* 36pt visual disc inside the 44pt hit area */
+  /* 36pt visual disc inside the 44pt hit area, flush with the right content edge so it lines up
+     with the scrubber's end cap (the spare 8pt of hit area sits on the inside) */
   .meta :global(.more)::before {
+    content: '';
+    position: absolute;
+    inset: 4px 0 4px 8px;
+    z-index: -1;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--label) 12%, transparent);
+  }
+  .meta :global(.like) {
+    position: relative;
+    isolation: isolate;
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--label);
+    transition: color var(--dur-ui) var(--ease-out);
+  }
+  .meta :global(.like)::before {
     content: '';
     position: absolute;
     inset: 4px;
     z-index: -1;
     border-radius: 50%;
     background: color-mix(in srgb, var(--label) 12%, transparent);
+  }
+  .meta :global(.like.is-liked) {
+    color: var(--bad);
+  }
+  .meta :global(.like) + :global(.cm-host) {
+    margin-left: -10px;
   }
   .meta :global(.cm-host) {
     flex: none;
@@ -809,8 +846,52 @@
     letter-spacing: 0.01em;
     transition: opacity var(--dur-fast) var(--ease-out);
   }
-  .scrub.active .src {
+  .scrub.active .src,
+  .scrub.active .slot {
     opacity: 0;
+  }
+  /* running sleep timer in the badge slot: moon · minutes · ✕, tap to cancel. The visible pill is
+     18pt; the hit area grows to ≈ 34pt × pill width without reaching the play button below */
+  .slot {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    z-index: 1;
+    transform: translate(-50%, -50%);
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+  .slot :global(.sleep) {
+    position: relative;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 3px 0 7px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--fs-caption2);
+    font-weight: var(--w-semibold);
+    letter-spacing: 0.01em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .slot :global(.sleep)::after {
+    content: '';
+    position: absolute;
+    inset: -6px -8px -10px;
+  }
+  .sl-t {
+    color: var(--label);
+  }
+  .times .x {
+    display: grid;
+    place-items: center;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--label) 14%, transparent);
+    color: var(--label-2);
   }
   /* the source app in its own colour (Spotify green, Apple Music red…): tinted pill, brand glyph,
      label stays in the primary colour for contrast */
@@ -849,20 +930,24 @@
       transform var(--dur-spring-bouncy) var(--spring-bouncy),
       color var(--dur-fast) var(--ease-out);
   }
+  /* the speaker glyphs sit inside the content margins, their outer edges on the same lines as the
+     scrubber's ends above (Music.app); while dragging they grow in place, anchored to those edges */
   .vol :global(.vi:first-child) {
-    margin-left: -6px;
+    margin-left: 0;
     justify-content: start;
+    transform-origin: left center;
   }
   .vol .end {
-    margin-right: -6px;
+    margin-right: 0;
     justify-content: end;
+    transform-origin: right center;
   }
   .vol.active :global(.vi:first-child) {
-    transform: translateX(-3px) scale(1.12);
+    transform: scale(1.12);
     color: var(--label);
   }
   .vol.active .end {
-    transform: translateX(3px) scale(1.12);
+    transform: scale(1.12);
     color: var(--label);
   }
   .vol.muted :global(.vi:first-child) {
@@ -911,7 +996,7 @@
     display: grid;
     color: var(--accent);
   }
-  .on {
+  .out-name {
     max-width: 100%;
     font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
@@ -921,61 +1006,6 @@
     text-overflow: ellipsis;
   }
 
-  .love {
-    display: flex;
-    justify-content: center;
-    margin-top: var(--sp-2);
-  }
-  .love :global(.heart) {
-    position: relative;
-    isolation: isolate;
-    display: inline-flex !important;
-    align-items: center;
-    gap: 7px;
-    min-height: 44px;
-    padding: 0 14px 0 12px;
-    border-radius: var(--r-pill);
-    color: var(--label-2);
-    font-size: var(--fs-footnote);
-    font-weight: var(--w-semibold);
-    transition: color var(--dur-ui) var(--ease-out);
-  }
-  /* 36pt visual pill inside the 44pt hit area */
-  .love :global(.heart)::before {
-    content: '';
-    position: absolute;
-    inset: 4px 0;
-    z-index: -1;
-    border-radius: var(--r-pill);
-    background: color-mix(in srgb, var(--label) 9%, transparent);
-  }
-  .love :global(.heart.on) {
-    color: var(--bad);
-  }
-  .love {
-    gap: var(--sp-2);
-    flex-wrap: wrap;
-  }
-  .love :global(.heart.sleep) {
-    color: var(--accent);
-    gap: 6px;
-    padding-right: 8px;
-  }
-  .love .sleep-t {
-    color: var(--label);
-  }
-  .love .x {
-    display: grid;
-    place-items: center;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: color-mix(in srgb, var(--label) 14%, transparent);
-    color: var(--label-2);
-  }
-  :global(.heart.on) span:last-child {
-    color: var(--label);
-  }
   .hg {
     display: grid;
     animation: heart-pop 460ms var(--spring-bouncy) both;

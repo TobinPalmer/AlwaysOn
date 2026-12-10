@@ -2,6 +2,12 @@
 // Holding starts capture; releasing (or losing the page) stops it. While talking, an optional
 // MicListener is ducked to 0 so there's no echo, and `history` keeps your own mic level.
 //
+// `phase` is honest about when your voice is actually going out:
+//   connecting → socket opening / mic warming up (nothing reaches the PC yet)
+//   chime      → the PC acknowledged the stream (`info`) and the first audio went out (success
+//                haptic); the two-note chime is playing there and your voice is held back
+//   live       → speak now (medium haptic + a soft tick on the phone when a chime was played)
+//
 //   const ptt = new PushToTalk({ duck: mic });
 //   <Pressable onpointerdown={() => ptt.start()} onpointerup={() => ptt.stop()} …>
 //   onDestroy(() => ptt.dispose());
@@ -23,6 +29,12 @@ export interface PushToTalkOptions {
 }
 
 const HISTORY = 48;
+/** the PC's jitter buffer (~150 ms, docs/API.md) — the chime ends audibly about this much after it's sent */
+const PC_BUFFER_MS = 150;
+/** start anyway if the server never sends its `info` greeting */
+const ACK_FALLBACK_MS = 450;
+
+export type TalkPhase = 'idle' | 'connecting' | 'chime' | 'live';
 
 /** Two soft sine notes (E6 → A5), 16 kHz s16le, ~360 ms, in 40 ms chunks. */
 export function chimePcm(): ArrayBuffer[] {
@@ -50,6 +62,8 @@ export function chimePcm(): ArrayBuffer[] {
 export class PushToTalk {
   talking = $state(false);
   starting = $state(false);
+  /** connecting → chime → live while `talking`; idle otherwise */
+  phase = $state<TalkPhase>('idle');
   /** latched (slid up to lock): keeps talking after the finger lifts until `stop()` */
   locked = $state(false);
   /** smoothed 0..1 level of your own voice */
@@ -63,14 +77,30 @@ export class PushToTalk {
   get error() {
     return this.#talk.error;
   }
+  /** talking, but no audio has reached the PC yet */
+  get connecting() {
+    return this.talking && this.phase === 'connecting';
+  }
 
   readonly supported = MicCapture.supported;
   #holding = false;
   #capture: MicCapture | null = null;
-  #talk = new StreamClient<AudioServerMsg>({ path: '/stream/talk', kind: 'none', retries: 0 });
+  #talk = new StreamClient<AudioServerMsg>({
+    path: '/stream/talk',
+    kind: 'none',
+    retries: 0,
+    onopen: () => (this.#openedAt = performance.now()),
+    onjson: (m) => {
+      if (m.type === 'info') this.#acked = true;
+    },
+  });
   #o: PushToTalkOptions;
   #tick = 0;
   #watch: ReturnType<typeof setInterval> | undefined;
+  #chimeTimer: ReturnType<typeof setTimeout> | undefined;
+  #acked = false;
+  #openedAt = 0;
+  #ctx: AudioContext | null = null;
 
   constructor(o: PushToTalkOptions = {}) {
     this.#o = o;
@@ -85,8 +115,12 @@ export class PushToTalk {
     this.#holding = true;
     this.talking = true;
     this.starting = true;
+    this.phase = 'connecting';
+    this.#acked = false;
+    this.#openedAt = 0;
     this.history = [];
     haptic('heavy');
+    this.#primeTick();
     if (this.#o.duck) this.#o.duck.volume = 0;
     this.#talk.open();
     // surface "someone else is talking" (server refuses the socket)
@@ -98,13 +132,8 @@ export class PushToTalk {
         this.stop(false);
       }
     }, 150);
-    if (this.#o.chime?.()) {
-      const send = () => chimePcm().forEach((c) => this.#talk.send(c));
-      if (this.#talk.status === 'live') send();
-      else setTimeout(send, 220);
-    }
     const c = (this.#capture = new MicCapture());
-    c.onchunk = (b) => this.#talk.send(b);
+    c.onchunk = (b) => this.#chunk(b);
     c.onlevel = (l) => {
       this.level = l > this.level ? l : this.level * 0.8 + l * 0.2;
       if (++this.#tick % 3 === 0) this.history = [...this.history.slice(-(HISTORY - 1)), Math.min(1, this.level * 1.6)];
@@ -122,11 +151,76 @@ export class PushToTalk {
     if (!this.#holding) this.stop();
   }
 
+  /** first audio out once the PC has acknowledged the stream; the voice waits for the chime */
+  #chunk(b: ArrayBuffer) {
+    if (!this.talking) return;
+    if (this.phase === 'connecting') {
+      if (!this.#talk.ready) return;
+      if (!this.#acked && performance.now() - this.#openedAt < ACK_FALLBACK_MS) return;
+      this.#begin();
+    }
+    if (this.phase === 'chime') return;
+    this.#talk.send(b);
+  }
+
+  #begin() {
+    haptic('success');
+    if (!this.#o.chime?.()) {
+      this.phase = 'live';
+      return;
+    }
+    const chunks = chimePcm();
+    for (const c of chunks) this.#talk.send(c);
+    this.phase = 'chime';
+    clearTimeout(this.#chimeTimer);
+    this.#chimeTimer = setTimeout(
+      () => {
+        if (!this.talking || this.phase !== 'chime') return;
+        this.phase = 'live';
+        haptic('medium');
+        this.#playTick();
+      },
+      chunks.length * 40 + PC_BUFFER_MS,
+    );
+  }
+
+  /** create/resume the tick's AudioContext inside the press gesture (iOS needs that) */
+  #primeTick() {
+    try {
+      const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      this.#ctx ??= new AC();
+      if (this.#ctx.state === 'suspended') void this.#ctx.resume();
+    } catch {
+      this.#ctx = null;
+    }
+  }
+
+  /** a short, soft tick on the phone: "you're live" */
+  #playTick() {
+    const ctx = this.#ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(1760, t);
+    o.frequency.exponentialRampToValueAtTime(1320, t + 0.05);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.07, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.07);
+    o.connect(g).connect(ctx.destination);
+    o.start(t);
+    o.stop(t + 0.08);
+  }
+
   stop(feedback = true) {
     this.#holding = false;
     this.locked = false;
     if (!this.talking) return;
     this.talking = false;
+    this.phase = 'idle';
+    clearTimeout(this.#chimeTimer);
     clearInterval(this.#watch);
     this.#capture?.stop();
     this.#capture = null;
@@ -158,5 +252,7 @@ export class PushToTalk {
   dispose() {
     this.stop(false);
     this.#talk.dispose();
+    void this.#ctx?.close().catch(() => {});
+    this.#ctx = null;
   }
 }
