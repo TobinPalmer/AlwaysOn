@@ -7,7 +7,7 @@
 import type { ActionResult, ActionSpec } from '$lib/types/core';
 import { api, ApiError } from './api';
 import { haptic } from './haptics';
-import { toast } from './toast.svelte';
+import { toast } from './toast.svelte.js';
 
 export interface RunOptions {
   /** Don't toast on errors (caller handles them). */

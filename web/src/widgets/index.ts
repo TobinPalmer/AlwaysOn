@@ -10,7 +10,7 @@
 
 import type { Component } from 'svelte';
 import type { IconName } from '$lib/ui/icons';
-import type { WidgetSize } from '$lib/core/settings.svelte';
+import type { WidgetSize } from '$lib/core/settings.svelte.js';
 import Briefing from './Briefing.svelte';
 import System from './System.svelte';
 import Toggles from './Toggles.svelte';
@@ -52,7 +52,7 @@ export interface WidgetDef {
 export const WIDGETS: WidgetDef[] = [
   { id: 'briefing', title: 'Briefing', icon: 'sparkle', size: 'full', cap: 'ai', topics: ['system', 'miner', 'packages', 'calendar'], blurb: 'Your AI summary, written from live stats', component: Briefing },
   { id: 'system', title: 'System', icon: 'cpu', size: 'full', sizes: ['medium', 'large'], cap: 'system', topics: ['system'], blurb: 'CPU, GPU and memory with trends', component: System },
-  { id: 'toggles', title: 'Quick Controls', icon: 'control', size: 'full', topics: ['power', 'audio', 'perf'], blurb: 'Lock, Keep Awake, Mute and more', component: Toggles },
+  { id: 'toggles', title: 'Quick Controls', icon: 'control', size: 'full', sizes: ['medium', 'small'], topics: ['power', 'audio', 'perf', 'vpn', 'miner'], blurb: 'Your pick of Control’s toggles: 4 small, 8 medium', component: Toggles },
   { id: 'media', title: 'Now Playing', icon: 'music', size: 'full', cap: 'media', topics: ['media', 'audio'], blurb: 'Playback, scrubbing, volume and output', component: Media },
   { id: 'miner', title: 'Miner', icon: 'miner', size: 'full', cap: 'miner', topics: ['miner'], blurb: 'Hashrate, earnings and holds', component: Miner },
   { id: 'weather', title: 'Weather', icon: 'cloud-sun', size: 'half', sizes: ['small', 'medium'], cap: 'weather', topics: ['weather'], blurb: 'Now, plus an hourly forecast at medium size', component: Weather },

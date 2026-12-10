@@ -25,7 +25,8 @@
     label?: string;
     /** aria-pressed for toggle-like buttons */
     pressed?: boolean;
-    role?: 'button' | 'tab' | 'link' | 'menuitem' | 'switch' | 'option';
+    /** 'radio' / 'checkbox' map `pressed` (or `selected`) to aria-checked */
+    role?: 'button' | 'tab' | 'link' | 'menuitem' | 'switch' | 'option' | 'radio' | 'checkbox';
     selected?: boolean;
     /** disable the scale/dim feedback (e.g. full-width list rows use a highlight instead) */
     feedback?: 'scale' | 'highlight' | 'none';
@@ -101,7 +102,8 @@
   tabindex={disabled ? -1 : 0}
   aria-disabled={disabled || undefined}
   aria-label={label}
-  aria-pressed={pressed}
+  aria-pressed={role === 'radio' || role === 'checkbox' ? undefined : pressed}
+  aria-checked={role === 'radio' || role === 'checkbox' ? !!(pressed ?? selected) : undefined}
   aria-selected={role === 'tab' || role === 'option' ? selected : undefined}
   {style}
   onclick={onClick}

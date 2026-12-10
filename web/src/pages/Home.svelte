@@ -32,6 +32,7 @@
   import { nav } from '$lib/router/router.svelte.js';
   import PowerSchedulePill from './core/control/PowerSchedulePill.svelte';
   import { lastSeenAt } from './core/home/offline.svelte.js';
+  import { qcEditor } from './core/control/qc.svelte.js';
   import { computers } from '$lib/core/computers.svelte.js';
   import type { SystemSample } from '$lib/types/system';
   import type { CalendarTopic } from '$lib/types/extras';
@@ -295,6 +296,7 @@
     } else if (next && next.span === slot.span) {
       items.push({ label: `Stack with ${next.ids.length > 1 ? 'Stack' : widgetById.get(next.ids[0])!.title}`, icon: 'copy', run: () => stackWithNext(slot.key) });
     }
+    if (id === 'toggles') items.push({ label: 'Edit Controls', icon: 'sliders', run: () => qcEditor.requested++ });
     items.push({ label: 'Edit Home Screen', icon: 'edit', run: startEditing });
     items.push({ label: 'Remove Widget', icon: 'minus', destructive: true, run: () => hide(id) });
     return items;

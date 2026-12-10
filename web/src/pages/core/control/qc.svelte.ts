@@ -41,3 +41,6 @@ class QcPrefs {
 }
 
 export const qcPrefs = new QcPrefs();
+
+/** Home's long-press "Edit Controls" asks the Quick Controls widget to open its picker. */
+export const qcEditor = $state({ requested: 0 });

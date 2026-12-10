@@ -17,7 +17,7 @@
   import PowerSheet from '$pages/core/control/PowerSheet.svelte';
   import QcEditSheet from '$pages/core/control/QcEditSheet.svelte';
   import { ctl, qcItem, runQc, type SheetOp } from '$pages/core/control/ctl.svelte.js';
-  import { qcPrefs } from '$pages/core/control/qc.svelte.js';
+  import { qcPrefs, qcEditor } from '$pages/core/control/qc.svelte.js';
   import { boost } from '$pages/core/control/boost.svelte.js';
   import { quick } from '$pages/core/control/quick.svelte.js';
   import { QC, QC_COUNT, type QcSize } from '$pages/core/control/tiles';
@@ -43,6 +43,11 @@
   });
 
   let editOpen = $state(untrack(() => params.qcedit === '1'));
+  // Home's long-press menu → "Edit Controls"
+  const seen = untrack(() => qcEditor.requested);
+  $effect(() => {
+    if (qcEditor.requested > seen) editOpen = true;
+  });
   let sheetOpen = $state(false);
   let sheetOp = $state<SheetOp>('sleep');
   function confirm(op: SheetOp) {

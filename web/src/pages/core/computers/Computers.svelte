@@ -63,7 +63,7 @@
         {/if}
       </div>
       <!-- svelte-ignore a11y_hidden -->
-      <h2 class="ntitle" class:show={collapsed} aria-hidden="true">Computers</h2>
+      <div class="ntitle" class:show={collapsed} aria-hidden="true">Computers</div>
       <div class="trail">
         <Button round variant="plain" icon="plus" label="Add Computer" onclick={() => (computers.adding = {})} />
       </div>
