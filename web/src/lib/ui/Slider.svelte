@@ -1,0 +1,287 @@
+<!--
+  Control-Center slider. Relative drag (grab anywhere, the value follows the finger's movement),
+  rubber-band stretch past the ends, haptic ticks every 10% and at the limits, arrow keys.
+    <Slider bind:value={vol} icon="volume" orientation="vertical" onchange={(v) => setVolume(v)} />
+    <Slider bind:value variant="line" />               // thin media-scrubber style
+  value is 0..1. `oninput` fires while dragging (coalesce network calls), `onchange` on release.
+-->
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import type { IconName } from './icons';
+  import { haptic } from '$lib/core/haptics';
+  import { rubber, spring, SPRINGS } from '$lib/core/motion';
+
+  interface Props {
+    value?: number;
+    orientation?: 'horizontal' | 'vertical';
+    /** block = big filled Control-Center slab; line = thin track that thickens while dragging */
+    variant?: 'block' | 'line';
+    icon?: IconName | ((v: number) => IconName);
+    label: string;
+    /** show the value as text (block horizontal: right side) */
+    showValue?: boolean;
+    format?: (v: number) => string;
+    step?: number;
+    disabled?: boolean;
+    oninput?: (v: number) => void;
+    onchange?: (v: number) => void;
+    class?: string;
+    style?: string;
+  }
+
+  let {
+    value = $bindable(0),
+    orientation = 'horizontal',
+    variant = 'block',
+    icon,
+    label,
+    showValue = false,
+    format = (v: number) => `${Math.round(v * 100)}%`,
+    step = 0.01,
+    disabled = false,
+    oninput,
+    onchange,
+    class: cls = '',
+    style = '',
+  }: Props = $props();
+
+  let el = $state<HTMLDivElement>();
+  let dragging = $state(false);
+  let stretch = $state(0); // px of overdrag (signed: <0 past min, >0 past max)
+  let startV = 0;
+  let startP = 0;
+  let len = 1;
+  let pid = -1;
+  let lastBucket = -1;
+  let moved = false;
+  let anim: { cancel: () => unknown } | null = null;
+
+  const vert = $derived(orientation === 'vertical');
+  const v = $derived(Math.max(0, Math.min(1, value ?? 0)));
+  const iconName = $derived(typeof icon === 'function' ? icon(v) : icon);
+
+  // stretch → scale along the axis, anchored at the opposite end
+  const scale = $derived(1 + Math.abs(stretch) / Math.max(1, len) * 0.9);
+  const thin = $derived(variant === 'line');
+
+  function pos(e: PointerEvent) {
+    return vert ? -e.clientY : e.clientX;
+  }
+
+  function down(e: PointerEvent) {
+    if (disabled || e.button > 0) return;
+    anim?.cancel();
+    stretch = 0;
+    const r = el!.getBoundingClientRect();
+    len = vert ? r.height : r.width;
+    startV = v;
+    startP = pos(e);
+    pid = e.pointerId;
+    moved = false;
+    lastBucket = Math.round(v * 10);
+    el!.setPointerCapture(pid);
+    dragging = true;
+  }
+
+  function move(e: PointerEvent) {
+    if (!dragging || e.pointerId !== pid) return;
+    const raw = startV + (pos(e) - startP) / len;
+    if (Math.abs(pos(e) - startP) > 3) moved = true;
+    const next = Math.max(0, Math.min(1, Math.round(raw / step) * step));
+    const over = raw < 0 ? raw * len : raw > 1 ? (raw - 1) * len : 0;
+    stretch = over ? rubber(over, len * 0.6, 0.4) * 0.25 : 0;
+    if (next !== value) {
+      const prev = value;
+      value = next;
+      oninput?.(next);
+      const bucket = Math.round(next * 10);
+      if ((next === 0 || next === 1) && prev !== next) haptic('light');
+      else if (bucket !== lastBucket) haptic('tick');
+      lastBucket = bucket;
+    }
+  }
+
+  function up(e: PointerEvent) {
+    if (!dragging || e.pointerId !== pid) return;
+    dragging = false;
+    if (stretch) {
+      anim = spring({ from: stretch, to: 0, ...SPRINGS.bouncy, restDelta: 0.1, onUpdate: (x) => (stretch = x) });
+    }
+    if (moved) onchange?.(value);
+  }
+
+  function key(e: KeyboardEvent) {
+    if (disabled) return;
+    const d = { ArrowUp: 0.05, ArrowRight: 0.05, ArrowDown: -0.05, ArrowLeft: -0.05, PageUp: 0.1, PageDown: -0.1 }[e.key];
+    let next: number | undefined;
+    if (d !== undefined) next = Math.max(0, Math.min(1, v + d));
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = 1;
+    if (next === undefined) return;
+    e.preventDefault();
+    value = Math.round(next / step) * step;
+    oninput?.(value);
+    onchange?.(value);
+  }
+
+  // text/icon contrast flips once the fill passes under them
+  const iconOnFill = $derived(vert ? v > 0.16 : v > 0.1);
+</script>
+
+<div
+  bind:this={el}
+  class="slider {orientation} {variant} {cls}"
+  class:dragging
+  class:disabled
+  style="--v:{v};--s:{scale};{style}"
+  role="slider"
+  tabindex={disabled ? -1 : 0}
+  aria-label={label}
+  aria-orientation={orientation}
+  aria-valuemin={0}
+  aria-valuemax={100}
+  aria-valuenow={Math.round(v * 100)}
+  aria-valuetext={format(v)}
+  aria-disabled={disabled || undefined}
+  onpointerdown={down}
+  onpointermove={move}
+  onpointerup={up}
+  onpointercancel={up}
+  onkeydown={key}
+>
+  <div class="body" style="transform-origin:{vert ? (stretch < 0 ? 'top' : 'bottom') : stretch < 0 ? 'right' : 'left'}">
+    <div class="track">
+      <div class="fill"></div>
+    </div>
+    {#if !thin && iconName}
+      <span class="icon" class:on={iconOnFill}><Icon name={iconName} size={vert ? 26 : 20} stroke={2} /></span>
+    {/if}
+    {#if !thin && showValue && !vert}
+      <span class="val num" class:on={v > 0.86}>{format(v)}</span>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .slider {
+    position: relative;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+    outline-offset: 3px;
+    border-radius: var(--r-card);
+  }
+  .slider.disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .body {
+    position: absolute;
+    inset: 0;
+    transition: transform var(--dur-spring-press) var(--spring-press);
+  }
+  .horizontal .body {
+    transform: scaleX(var(--s)) scaleY(calc(2 - var(--s)));
+  }
+  .vertical .body {
+    transform: scaleY(var(--s)) scaleX(calc(2 - var(--s)));
+  }
+  .dragging .body {
+    transition: none;
+  }
+  .track {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    background: var(--fill);
+    /* clip children to the rounded rect even while transformed (Safari) */
+    -webkit-mask-image: -webkit-radial-gradient(white, black);
+  }
+  .fill {
+    position: absolute;
+    inset: 0;
+    background: var(--tile-on-bg);
+    transition: transform 320ms var(--ease-out);
+    will-change: transform;
+  }
+  .dragging .fill {
+    transition: none;
+  }
+  .horizontal .fill {
+    transform: translateX(calc((var(--v) - 1) * 100%));
+  }
+  .vertical .fill {
+    transform: translateY(calc((1 - var(--v)) * 100%));
+  }
+
+  /* ----- block ----- */
+  .block .body,
+  .block .track {
+    border-radius: var(--r-card);
+  }
+  .block.horizontal {
+    height: 52px;
+  }
+  .block.vertical {
+    width: 100%;
+    height: 100%;
+    min-height: 150px;
+  }
+  .icon {
+    position: absolute;
+    display: grid;
+    place-items: center;
+    color: var(--label);
+    pointer-events: none;
+    transition: color var(--dur-ui) var(--ease-out);
+  }
+  .icon.on {
+    color: var(--tile-on-fg);
+  }
+  .horizontal .icon {
+    left: 16px;
+    top: 50%;
+    translate: 0 -50%;
+  }
+  .vertical .icon {
+    left: 50%;
+    bottom: 18px;
+    translate: -50% 0;
+  }
+  .val {
+    position: absolute;
+    right: 16px;
+    top: 50%;
+    translate: 0 -50%;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+    pointer-events: none;
+  }
+  .val.on {
+    color: var(--tile-on-fg);
+  }
+
+  /* ----- line (thin scrubber) ----- */
+  .line.horizontal {
+    height: 28px;
+    border-radius: var(--r-pill);
+  }
+  .line .track {
+    inset: 50% 0 auto 0;
+    height: 6px;
+    margin-top: -3px;
+    border-radius: var(--r-pill);
+    background: var(--track);
+    transition: transform var(--dur-spring-snappy) var(--spring-snappy);
+  }
+  .line .fill {
+    background: var(--label);
+    opacity: 0.9;
+  }
+  .line.dragging .track {
+    transform: scaleY(2);
+  }
+</style>

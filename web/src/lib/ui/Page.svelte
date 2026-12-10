@@ -1,0 +1,373 @@
+<!--
+  Page chrome: scroll container, sticky nav bar (back button, centred title that fades in as the
+  large title scrolls away, trailing actions), large title, optional pull-to-refresh / pull action.
+
+    <Page title="System" onrefresh={reload}>
+      {#snippet actions()}<Button round variant="plain" icon="ellipsis" label="More" onclick={...} />{/snippet}
+      ...content...
+    </Page>
+
+  `large={false}` for detail pages that want only the inline title.
+  `onpull` turns the pull-down into an action (Home opens the command bar).
+-->
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { getLayer } from '$lib/router/layer';
+  import { nav } from '$lib/router/router.svelte';
+  import { isIOS, haptic } from '$lib/core/haptics';
+  import { rubber, spring, SPRINGS } from '$lib/core/motion';
+  import Icon from './Icon.svelte';
+  import Spinner from './Spinner.svelte';
+  import type { IconName } from './icons';
+
+  interface Props {
+    title: string;
+    /** small grey line under the large title */
+    subtitle?: string;
+    large?: boolean;
+    /** override the back button (default: shows when there's a page underneath) */
+    back?: boolean;
+    actions?: Snippet;
+    /** content under the large title that scrolls with it (segmented control, search) */
+    header?: Snippet;
+    onrefresh?: () => Promise<unknown> | void;
+    onpull?: () => void;
+    pullIcon?: IconName;
+    pullLabel?: string;
+    /** no horizontal padding on the body (full-bleed content) */
+    bleed?: boolean;
+    class?: string;
+    children: Snippet;
+  }
+
+  let {
+    title,
+    subtitle,
+    large = true,
+    back,
+    actions,
+    header,
+    onrefresh,
+    onpull,
+    pullIcon = 'search',
+    pullLabel = 'Pull to search',
+    bleed = false,
+    class: cls = '',
+    children,
+  }: Props = $props();
+
+  const layer = getLayer();
+  const showBack = $derived(back ?? !!layer?.prevTitle);
+  const backLabel = $derived(layer?.prevTitle ?? 'Back');
+
+  let scroller = $state<HTMLDivElement>();
+  let scrollY = $state(0);
+  let pull = $state(0); // custom (non-iOS) pull distance, px
+  let refreshing = $state(false);
+  let armed = $state(false);
+
+  const collapsed = $derived(large ? scrollY > 38 : scrollY > 2);
+  const effectivePull = $derived(Math.max(pull, -scrollY));
+  const THRESH = 72;
+  const titleScale = $derived(large && scrollY < 0 ? 1 + Math.min(0.08, -scrollY / 900) : 1);
+  const pullable = $derived(!!(onrefresh || onpull));
+
+  let raf = 0;
+  function onScroll() {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      if (!scroller) return;
+      scrollY = scroller.scrollTop;
+      if (pullable && isIOS) checkArm(-scrollY);
+    });
+  }
+
+  function checkArm(d: number) {
+    const a = d > THRESH;
+    if (a !== armed) {
+      armed = a;
+      if (a) haptic('light');
+    }
+  }
+
+  // ----- pull handling -----
+  // iOS: native rubber band gives negative scrollTop; we read it and fire on touchend.
+  // Elsewhere: translate the content ourselves while at the top.
+  let ty = -1;
+  let pulling = false;
+  let anim: { cancel: () => unknown } | null = null;
+
+  function touchstart(e: TouchEvent) {
+    if (!pullable || refreshing || !scroller) return;
+    ty = scroller.scrollTop <= 0 ? e.touches[0].clientY : -1;
+    pulling = false;
+  }
+  function touchmove(e: TouchEvent) {
+    if (ty < 0 || isIOS || !scroller) return;
+    const dy = e.touches[0].clientY - ty;
+    if (dy > 0 && scroller.scrollTop <= 0) {
+      pulling = true;
+      anim?.cancel();
+      pull = rubber(dy, 600, 0.55);
+      checkArm(pull);
+      if (e.cancelable) e.preventDefault();
+    } else if (pulling) {
+      pull = 0;
+    }
+  }
+  async function touchend() {
+    if (ty < 0) return;
+    ty = -1;
+    const fire = armed;
+    armed = false;
+    if (!isIOS) {
+      const from = pull;
+      pulling = false;
+      anim = spring({ from, to: fire && onrefresh ? 56 : 0, ...SPRINGS.snappy, onUpdate: (v) => (pull = v) });
+    }
+    if (!fire) return;
+    if (onpull && !onrefresh) {
+      onpull();
+      return;
+    }
+    if (onrefresh) {
+      refreshing = true;
+      try {
+        await Promise.all([onrefresh(), new Promise((r) => setTimeout(r, 600))]);
+      } finally {
+        refreshing = false;
+        haptic('success');
+        if (!isIOS) anim = spring({ from: pull, to: 0, ...SPRINGS.smooth, onUpdate: (v) => (pull = v) });
+      }
+    }
+  }
+
+  $effect(() => {
+    const el = scroller;
+    if (!el) return;
+    el.addEventListener('touchmove', touchmove, { passive: false });
+    return () => el.removeEventListener('touchmove', touchmove);
+  });
+
+  /** Scroll to top (tab re-tap at root). */
+  export function scrollTop() {
+    scroller?.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+</script>
+
+<div
+  class="page {cls}"
+  bind:this={scroller}
+  onscroll={onScroll}
+  ontouchstart={touchstart}
+  ontouchend={touchend}
+  ontouchcancel={touchend}
+  data-page-scroller
+>
+  <header class="nav" class:collapsed class:solid={collapsed}>
+    <div class="nav-bg material" aria-hidden="true"></div>
+    <div class="nav-row">
+      <div class="lead">
+        {#if showBack}
+          <button class="backbtn" onclick={() => { haptic('tick'); nav.back(); }} aria-label="Back to {backLabel}">
+            <Icon name="chevron-left" size={24} stroke={2.4} />
+            <span class="backlbl">{backLabel}</span>
+          </button>
+        {/if}
+      </div>
+      <h2 class="ntitle" class:show={!large || collapsed} aria-hidden={large ? 'true' : undefined}>{title}</h2>
+      <div class="trail">
+        {#if actions}{@render actions()}{/if}
+      </div>
+    </div>
+  </header>
+
+  {#if pullable}
+    <div class="ptr" style="--d:{effectivePull}" aria-hidden={!refreshing}>
+      {#if refreshing}
+        <Spinner size={22} />
+      {:else if onrefresh}
+        <span class="ptr-spin" style="opacity:{Math.min(1, effectivePull / THRESH)};transform:rotate({effectivePull * 3}deg)">
+          <Spinner size={22} />
+        </span>
+      {:else}
+        <span class="ptr-hint" class:armed style="opacity:{Math.min(1, effectivePull / THRESH)}">
+          <Icon name={pullIcon} size={18} stroke={2.2} />
+          <span>{pullLabel}</span>
+        </span>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="content" style={pull ? `transform:translateY(${pull}px)` : ''}>
+    {#if large}
+      <div class="large">
+        <h1 class="ltitle" style="transform:scale({titleScale})">{title}</h1>
+        {#if subtitle}<p class="lsub">{subtitle}</p>{/if}
+      </div>
+    {/if}
+    {#if header}<div class="pheader">{@render header()}</div>{/if}
+    <div class="body" class:bleed>
+      {@render children()}
+    </div>
+  </div>
+</div>
+
+<style>
+  .page {
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    background: var(--bg-grouped);
+    scrollbar-width: none;
+  }
+  .page::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* ----- nav bar ----- */
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-nav);
+    padding-top: var(--safe-top);
+  }
+  .nav-bg {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    border-bottom: 0.5px solid var(--separator);
+    transition: opacity var(--dur-ui) var(--ease-out);
+  }
+  .nav.solid .nav-bg {
+    opacity: 1;
+  }
+  .nav-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    height: var(--nav-h);
+    padding: 0 calc(var(--margin-r) - 8px) 0 calc(var(--margin) - 8px);
+  }
+  .lead {
+    display: flex;
+    min-width: 0;
+  }
+  .trail {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 4px;
+  }
+  .backbtn {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    height: 44px;
+    padding: 0 8px 0 0;
+    margin-left: -2px;
+    color: var(--accent);
+    font-size: var(--fs-body);
+    min-width: 0;
+    max-width: 100%;
+  }
+  .backbtn:active {
+    opacity: 0.5;
+  }
+  .backlbl {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-left: -3px;
+  }
+  .ntitle {
+    font-size: var(--fs-headline);
+    font-weight: var(--w-semibold);
+    letter-spacing: -0.014em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 52vw;
+    opacity: 0;
+    transform: translateY(4px);
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-ui) var(--ease-out);
+  }
+  .ntitle.show {
+    opacity: 1;
+    transform: none;
+  }
+
+  /* ----- large title ----- */
+  .large {
+    padding: 2px var(--margin-r) 10px var(--margin);
+  }
+  .ltitle {
+    font-size: var(--fs-large);
+    line-height: 1.206;
+    font-weight: var(--w-bold);
+    letter-spacing: -0.022em;
+    transform-origin: left center;
+    will-change: transform;
+  }
+  .lsub {
+    margin-top: 2px;
+    color: var(--label-2);
+    font-size: var(--fs-subhead);
+  }
+  .pheader {
+    padding: 0 var(--margin-r) 12px var(--margin);
+  }
+  .body {
+    padding: 4px var(--margin-r) var(--tabbar-space) var(--margin);
+  }
+  .body.bleed {
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  /* ----- pull indicator ----- */
+  .ptr {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(var(--safe-top) + var(--nav-h));
+    height: 0;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .ptr > * {
+    margin-top: calc(min(var(--d), 72) * 0.5px - 18px);
+  }
+  .ptr-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    color: var(--label-2);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out),
+      scale var(--dur-spring-bouncy) var(--spring-bouncy);
+  }
+  .ptr-hint.armed {
+    background: var(--accent-soft);
+    color: var(--accent);
+    scale: 1.06;
+  }
+  .content {
+    will-change: auto;
+  }
+</style>

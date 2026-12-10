@@ -169,7 +169,7 @@ export function portal(node: HTMLElement) {
 }
 
 /** Svelte action: long-press (500ms) → callback; cancels on movement. */
-export function longpress(node: HTMLElement, cb: (e: PointerEvent) => void) {
+export function longpress(node: HTMLElement, cb: ((e: PointerEvent) => void) | null | undefined) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let sx = 0;
   let sy = 0;
@@ -177,12 +177,13 @@ export function longpress(node: HTMLElement, cb: (e: PointerEvent) => void) {
   let fired = false;
   const down = (e: PointerEvent) => {
     fired = false;
+    if (!handler) return;
     sx = e.clientX;
     sy = e.clientY;
     clearTimeout(timer);
     timer = setTimeout(() => {
       fired = true;
-      handler(e);
+      handler?.(e);
     }, 480);
   };
   const move = (e: PointerEvent) => {
@@ -196,7 +197,9 @@ export function longpress(node: HTMLElement, cb: (e: PointerEvent) => void) {
       fired = false;
     }
   };
-  const ctx = (e: Event) => e.preventDefault();
+  const ctx = (e: Event) => {
+    if (handler) e.preventDefault();
+  };
   node.addEventListener('pointerdown', down);
   node.addEventListener('pointermove', move, { passive: true });
   node.addEventListener('pointerup', cancel);
@@ -204,7 +207,7 @@ export function longpress(node: HTMLElement, cb: (e: PointerEvent) => void) {
   node.addEventListener('click', click, true);
   node.addEventListener('contextmenu', ctx);
   return {
-    update(next: (e: PointerEvent) => void) {
+    update(next: ((e: PointerEvent) => void) | null | undefined) {
       handler = next;
     },
     destroy() {

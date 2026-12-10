@@ -13,6 +13,7 @@
   import { haptic as buzz, hapticId, hapticSwitch, type HapticKind } from '$lib/core/haptics';
   import { pressable, longpress } from '$lib/core/motion';
   import { nav } from '$lib/router/router.svelte';
+  import { preload } from '$lib/router/pages';
 
   interface Props {
     onclick?: (e: MouseEvent | KeyboardEvent) => void;
@@ -74,7 +75,6 @@
     }
   }
 
-  const noop = () => {};
 </script>
 
 <label
@@ -93,8 +93,9 @@
   {style}
   onclick={onClick}
   onkeydown={onKey}
+  onpointerdown={to ? () => preload(to) : undefined}
   use:pressable={{ disabled: disabled || feedback === 'none' }}
-  use:longpress={onlongpress ?? noop}
+  use:longpress={onlongpress}
 >
   <input id={inputId} class="hx" use:hapticSwitch {disabled} />
   {@render children()}
