@@ -26,8 +26,13 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    opacity: 0;
-    animation: ao-fade-in 300ms var(--ease-out) forwards;
+    /* explicit `to`: the shared ao-fade-in only has a `from`, which would animate back to an
+       opacity:0 base value and leave the skeleton permanently invisible */
+    animation: sk-in 300ms var(--ease-out) both;
+  }
+  @keyframes sk-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .sk {
     position: relative;

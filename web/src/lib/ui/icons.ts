@@ -183,6 +183,9 @@ export const icons = {
   minus: '<path d="M5 12h14"/>',
   trash:
     '<path d="M3.5 6.5h17M9 6.5V4.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M5.5 6.5l1 13a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5l1-13M10 10.5V17M14 10.5V17"/>',
+  // SF "archivebox": lidded box with a handle slot
+  archive:
+    '<rect x="3" y="4" width="18" height="4.5" rx="1.25"/><path d="M4.75 8.5v10a2 2 0 0 0 2 2h10.5a2 2 0 0 0 2-2v-10M10 12.5h4"/>',
   edit: '<path d="M15.5 4.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/><path d="M13.5 6.5l3 3"/>',
   copy: '<rect x="8.5" y="8.5" width="12.5" height="12.5" rx="2.5"/><path d="M15.5 8.5V5.5A2.5 2.5 0 0 0 13 3H5.5A2.5 2.5 0 0 0 3 5.5V13a2.5 2.5 0 0 0 2.5 2.5h3"/>',
   share:

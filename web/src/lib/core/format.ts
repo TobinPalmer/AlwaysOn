@@ -75,16 +75,31 @@ export function clock(s: number | null | undefined): string {
   return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
-/** ms timestamp → "2 min ago" / "yesterday" */
+/** local calendar-day index (DST-safe) */
+const dayIndex = (ms: number) => {
+  const d = new Date(ms);
+  return Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+};
+
+/**
+ * ms timestamp → "just now" / "12 min ago" / "3 hr ago" / "yesterday" / "3 days ago" / "Mar 4".
+ * Hours are only used within the same local day (or for < 6 h across midnight), so a run 20–30 h ago
+ * reads "yesterday" — never "24 hr ago" next to "yesterday". Days are counted in calendar days.
+ * Future times mirror it ("in 2 hr", "tomorrow", "in 3 days").
+ */
 export function ago(ms: number | null | undefined, now = Date.now()): string {
   if (!ms) return '–';
   const diff = (ms - now) / 1000;
   const a = Math.abs(diff);
+  const sign = diff < 0 ? -1 : 1;
   if (a < 45) return diff < 0 ? 'just now' : 'now';
-  if (a < 3600) return rtf.format(Math.round(diff / 60), 'minute');
-  if (a < 86400) return rtf.format(Math.round(diff / 3600), 'hour');
-  if (a < 86400 * 30) return rtf.format(Math.round(diff / 86400), 'day');
-  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (a < 3600) return rtf.format(sign * Math.max(1, Math.min(59, Math.round(a / 60))), 'minute');
+  const days = Math.abs(dayIndex(ms) - dayIndex(now));
+  if (days === 0 || (days === 1 && a < 6 * 3600)) return rtf.format(sign * Math.max(1, Math.min(23, Math.round(a / 3600))), 'hour');
+  if (days < 30) return rtf.format(sign * days, 'day');
+  const d = new Date(ms);
+  const sameYear = d.getFullYear() === new Date(now).getFullYear();
+  return d.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });

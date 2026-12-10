@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   import { onFrame } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { easeOut, fillUnder, fitCanvas, lerp, resolveColor, strokeCurve, type Pt } from './chart';
 
   interface Props {

@@ -11,17 +11,19 @@
   `onpull` turns the pull-down into an action (Home opens the command bar). Tab roots with a large
   title and no onrefresh/onpull open the command bar on pull by default (`commandPull={false}` opts out).
   `leading` adds content at the left of the nav bar (after the back button, if any).
+  `actions`: put round icon <Button round variant="plain" icon=… label=…>s or <AIButton>s here — the
+  nav bar gives them one toolbar look (plain accent glyph, 44pt). Custom elements: class="nav-action".
   The nav bar is sticky: once the large title scrolls away it turns into a solid compact bar.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { getLayer } from '$lib/router/layer';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import { isIOS, haptic } from '$lib/core/haptics';
   import { rubber, spring, SPRINGS } from '$lib/core/motion';
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import type { IconName } from './icons';
 
   interface Props {
@@ -259,11 +261,13 @@
     z-index: var(--z-nav);
     padding-top: var(--safe-top);
   }
+  /* scroll-edge material: invisible at the top, a blurred ~84% chrome bar with a hairline once the
+     large title has scrolled away (.chrome-material in app.css: blur(20px) saturate(180%)) */
   .nav-bg {
     position: absolute;
     inset: 0;
     opacity: 0;
-    border-bottom: 0.5px solid var(--separator);
+    box-shadow: 0 0.5px 0 var(--separator);
     transition: opacity var(--dur-ui) var(--ease-out);
   }
   .nav.solid .nav-bg {
@@ -287,7 +291,33 @@
     display: flex;
     justify-content: flex-end;
     align-items: center;
-    gap: 4px;
+    gap: 0;
+  }
+  /* One toolbar icon-button look for every page: a plain accent glyph on a 44pt target. Round
+     <Button>s (any variant), <AIButton>s and anything with class="nav-action" all render alike;
+     text buttons (Edit / Done) keep their plain text style. */
+  .trail :global(:is(.btn:has(> .inner.round), .ai-btn, .nav-action)) {
+    width: 44px !important;
+    height: 44px !important;
+    padding: 0 !important;
+    display: inline-grid !important;
+    place-items: center;
+    border-radius: 50%;
+    background: none !important;
+    color: var(--accent) !important;
+  }
+  .trail :global(:is(.btn:has(> .inner.round), .ai-btn, .nav-action) svg) {
+    width: 22px;
+    height: 22px;
+  }
+  .trail :global(.ai-btn .glyph) {
+    width: auto;
+    height: auto;
+    background: none;
+  }
+  .trail :global(.btn.disabled:has(> .inner.round)) {
+    color: var(--label-4) !important;
+    opacity: 1;
   }
   .backbtn {
     display: flex;

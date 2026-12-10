@@ -3,7 +3,7 @@
   swipe it down or sideways to dismiss. Undo toasts show an action button.
 -->
 <script lang="ts">
-  import { toast, type Toast } from '$lib/core/toast.svelte';
+  import { toast, type Toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import Icon from './Icon.svelte';
 

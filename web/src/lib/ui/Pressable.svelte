@@ -12,7 +12,7 @@
   import type { Snippet } from 'svelte';
   import { haptic as buzz, hapticId, hapticSwitch, type HapticKind } from '$lib/core/haptics';
   import { pressable, longpress } from '$lib/core/motion';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import { preload } from '$lib/router/pages';
 
   interface Props {
@@ -117,9 +117,12 @@
 </label>
 
 <style>
-  .pressable {
+  /* defaults at zero specificity, so a consumer's class (even a plain `:global(.x)`) always wins */
+  :global(:where(.pressable)) {
     position: relative;
     display: block;
+  }
+  .pressable {
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;

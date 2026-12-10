@@ -5,6 +5,13 @@ import { findRoute, type PageProps, type RouteDef } from './routes';
 const cache = new Map<string, Component<PageProps>>();
 const inflight = new Map<string, Promise<Component<PageProps> | null>>();
 
+const errors = new Map<string, unknown>();
+
+/** The error from the last failed load of this route's chunk (cleared when a retry starts). */
+export function loadError(route: RouteDef): unknown {
+  return errors.get(route.path);
+}
+
 export function cached(route: RouteDef): Component<PageProps> | undefined {
   return cache.get(route.path);
 }
@@ -15,6 +22,7 @@ export function load(route: RouteDef): Promise<Component<PageProps> | null> {
   if (!route.load) return Promise.resolve(null);
   let p = inflight.get(route.path);
   if (!p) {
+    errors.delete(route.path);
     p = route
       .load()
       .then((m) => {
@@ -24,6 +32,7 @@ export function load(route: RouteDef): Promise<Component<PageProps> | null> {
       .catch((e) => {
         console.error('page load failed', route.path, e);
         inflight.delete(route.path);
+        errors.set(route.path, e);
         return null;
       });
     inflight.set(route.path, p);

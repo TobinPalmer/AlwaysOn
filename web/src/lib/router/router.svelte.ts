@@ -17,7 +17,7 @@
 // re-trigger them.
 
 import { findRoute, ROUTES, TABS, type RouteDef, type TabId } from './routes';
-import { settings } from '$lib/core/settings.svelte';
+import { settings } from '$lib/core/settings.svelte.js';
 
 const RECENTS_MAX = 8;
 
@@ -50,6 +50,17 @@ const clean = (params: Record<string, string | number | undefined>): Record<stri
   Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]));
 const same = (a: Record<string, string>, b: Record<string, string>) => JSON.stringify(a) === JSON.stringify(b);
 const has = (p: Record<string, string>) => Object.keys(p).length > 0;
+
+/** Registered routes for each path prefix of `path`, outermost first ('a/b/c' → ['a', 'a/b']). */
+function ancestors(path: string): RouteDef[] {
+  const parts = path.split('/');
+  const out: RouteDef[] = [];
+  for (let i = 1; i < parts.length; i++) {
+    const r = findRoute(parts.slice(0, i).join('/'));
+    if (r && !r.public) out.push(r);
+  }
+  return out;
+}
 
 function parseHash(hash = location.hash): { path: string; params: Record<string, string> } {
   const h = hash.replace(/^#\/?/, '');
@@ -102,11 +113,26 @@ class Router {
     if (this.#listening) return;
     this.#listening = true;
     this.#fromUrl(true);
-    addEventListener('popstate', () => this.#fromUrl(false));
-    addEventListener('hashchange', () => {
-      if (!this.#synthetic) this.#fromUrl(false);
-    });
+    addEventListener('popstate', this.#onPop);
+    addEventListener('hashchange', this.#onHash);
   }
+
+  /** Stop following the URL (dev hot-reload hands over to a fresh router). */
+  stop() {
+    if (!this.#listening) return;
+    this.#listening = false;
+    removeEventListener('popstate', this.#onPop);
+    removeEventListener('hashchange', this.#onHash);
+  }
+
+  get started(): boolean {
+    return this.#listening;
+  }
+
+  #onPop = () => this.#fromUrl(false);
+  #onHash = () => {
+    if (!this.#synthetic) this.#fromUrl(false);
+  };
 
   /** URL for an entry: tab roots never carry their (one-shot) params. */
   #href(e: Entry) {
@@ -264,8 +290,11 @@ class Router {
       this.activeTab = tab;
       this.visited[tab] = true;
       const rootEntry = this.stacks[tab][0];
-      const extra: Entry[] = [];
-      if (route.path.startsWith('settings/')) extra.push({ key: keySeq++, route: findRoute('settings')!, params: {} });
+      // parent pages by path ('performance/profiles' → 'performance', 'miner/config/thermal' → 'miner/config'),
+      // so the back button reads (and goes to) the parent instead of the tab root
+      const extra: Entry[] = ancestors(route.path)
+        .filter((r) => r.path !== rootEntry.route.path && !r.tab)
+        .map((r) => ({ key: keySeq++, route: r, params: {} }));
       this.stacks[tab] = [rootEntry, ...extra, { key: keySeq++, route, params }];
       history.replaceState({ ao: 0 }, '', hrefFor(rootEntry.route.path));
       for (let i = 0; i < extra.length; i++) history.pushState({ ao: i + 1 }, '', hrefFor(extra[i].route.path));
@@ -284,4 +313,16 @@ class Router {
 }
 
 export const nav = new Router();
+
+// Dev: editing routes.ts (or anything this module imports) re-evaluates it, and components pick up a
+// brand-new, never-started router sitting on the Home tab. Hand over: stop the old one, start the
+// new one from the current URL so deep links (`#/assistant?thread=…`) survive hot updates.
+if (import.meta.hot) {
+  const hot = import.meta.hot;
+  if (hot.data.started) queueMicrotask(() => nav.start());
+  hot.dispose((data) => {
+    data.started = nav.started;
+    nav.stop();
+  });
+}
 export { ROUTES, TABS };

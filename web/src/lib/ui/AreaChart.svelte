@@ -7,7 +7,9 @@
   (axis 'x', e.g. "mining paused"):
     <AreaChart ... bands={[{ from: 85, to: 100, color: 'var(--bad)', label: 'Hot' },
                           { axis: 'x', from: 40, to: 52, label: 'Paused' }]} />
-  The right-hand axis gutter sizes itself to the widest label.
+  The right-hand axis gutter sizes itself to the widest label. `axis="inside"` draws the y labels
+  inside the plot (above each gridline) so the chart spans the full width; `axis="none"` or
+  `grid={false}` drops the labels and the gutter entirely.
 -->
 <script lang="ts" module>
   export interface Series {
@@ -32,7 +34,7 @@
 
 <script lang="ts">
   import { onFrame } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { easeOut, fillUnder, fitCanvas, lerp, niceMax, resolveColor, strokeCurve, type Pt } from './chart';
 
@@ -47,12 +49,14 @@
     /** label for point i of n (scrub tooltip + first/last x labels) */
     xLabel?: (i: number, n: number) => string;
     grid?: boolean;
+    /** y-axis labels: 'right' gutter (default), 'inside' the plot (no gutter), or 'none' */
+    axis?: 'right' | 'inside' | 'none';
     label?: string;
     /** shaded annotation ranges drawn behind the series */
     bands?: Band[];
   }
 
-  let { series, height = 140, max, min = 0, format = (v: number) => String(Math.round(v)), xLabel, grid = true, label = 'Chart', bands = [] }: Props = $props();
+  let { series, height = 140, max, min = 0, format = (v: number) => String(Math.round(v)), xLabel, grid = true, axis = 'right', label = 'Chart', bands = [] }: Props = $props();
 
   let canvas = $state<HTMLCanvasElement>();
   let wrap = $state<HTMLDivElement>();
@@ -86,7 +90,8 @@
     const lo = min;
     const hi = hiShown;
     const font = `500 11px ${getComputedStyle(document.body).fontFamily}`;
-    if (grid) {
+    if (!grid || axis !== 'right') padR = 0;
+    else {
       // size the gutter to the widest of the (nice-target) labels so it doesn't wobble mid-animation
       ctx.save();
       ctx.font = font;
@@ -141,7 +146,7 @@
       ctx.setLineDash([2, 3]);
       ctx.font = font;
       ctx.fillStyle = labelColor;
-      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'right';
       for (let i = 0; i <= 2; i++) {
         const v = lo + ((hi - lo) * i) / 2;
         const yy = Math.round(y(v)) + 0.5;
@@ -149,7 +154,15 @@
         ctx.moveTo(0, yy);
         ctx.lineTo(plotW, yy);
         ctx.stroke();
-        ctx.fillText(format(v), plotW + 6, yy);
+        if (axis === 'right') {
+          // right-aligned to the canvas edge so labels never spill past the container
+          ctx.textBaseline = 'middle';
+          ctx.fillText(format(v), w, yy);
+        } else if (axis === 'inside') {
+          // above the line; the top line's label sits just below it
+          ctx.textBaseline = i === 2 ? 'top' : 'bottom';
+          ctx.fillText(format(v), plotW, i === 2 ? yy + 3 : yy - 3);
+        }
       }
       ctx.restore();
     }

@@ -1,6 +1,6 @@
 // Per-layer context provided by <StackView> to the page it renders (consumed by <Page>).
 import { getContext, setContext } from 'svelte';
-import type { Entry } from './router.svelte';
+import type { Entry } from './router.svelte.js';
 
 export interface LayerCtx {
   readonly entry: Entry;

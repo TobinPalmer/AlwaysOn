@@ -166,9 +166,15 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
+  /* trailing content stays inside the card's content inset (no negative right margin), so
+     badges / pills line up with the body's right edge; vertical bleed keeps 28–32px buttons
+     from growing the header */
   .acc {
     display: flex;
-    margin: -6px -6px -6px 0;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin: -6px 0;
   }
   /* sparkle: small glyph, 44pt hit pad via AIButton's ::after; doesn't grow the header */
   .acc.ai {

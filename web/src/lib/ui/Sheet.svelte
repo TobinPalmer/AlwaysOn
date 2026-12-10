@@ -16,7 +16,7 @@
   import { portal, spring, SPRINGS, VelocityTracker, rubber } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
   import { getLayer } from '$lib/router/layer';
-  import { nav } from '$lib/router/router.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
   import Icon from './Icon.svelte';
   import Pressable from './Pressable.svelte';
 

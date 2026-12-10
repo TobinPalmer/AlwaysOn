@@ -6,8 +6,8 @@
   import Page from './Page.svelte';
   import Icon from './Icon.svelte';
   import Button from './Button.svelte';
-  import { nav } from '$lib/router/router.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
 
   let { route }: { route: RouteDef } = $props();
   const missing = $derived(route.path === '404');

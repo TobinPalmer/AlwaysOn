@@ -4,9 +4,9 @@
 -->
 <script lang="ts">
   import { tick } from 'svelte';
-  import { nav, TABS, type Entry } from '$lib/router/router.svelte';
+  import { nav, TABS, type Entry } from '$lib/router/router.svelte.js';
   import type { TabId } from '$lib/router/routes';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { VelocityTracker } from '$lib/core/motion';
   import { haptic, isIOS } from '$lib/core/haptics';
   import Layer from './Layer.svelte';

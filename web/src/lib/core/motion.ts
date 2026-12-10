@@ -1,7 +1,7 @@
 // Physics helpers for gestures: an interruptible spring that keeps velocity, a velocity tracker,
 // rubber-banding, plus a single shared rAF loop for live visuals (paused when the page is hidden).
 
-import { settings } from './settings.svelte';
+import { settings } from './settings.svelte.js';
 
 export interface SpringOptions {
   from: number;

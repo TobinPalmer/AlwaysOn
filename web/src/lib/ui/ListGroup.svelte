@@ -3,12 +3,16 @@
   <ListGroup header="Appearance" footer="Applies to this phone only.">
     <ListRow title="Theme" value="System" to="settings/theme" />
   </ListGroup>
+  `footer` takes text or a snippet (e.g. text plus a "Learn More" link — give links class="gf-link"):
+    {#snippet foot()}Shared with your PC only. <a class="gf-link" href="#/settings/ai">Learn More…</a>{/snippet}
+    <ListGroup footer={foot}>…</ListGroup>
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
   interface Props {
     header?: string;
-    footer?: string;
+    /** grey caption under the group: text, or a snippet (links inside get the accent colour) */
+    footer?: string | Snippet;
     /** header accessory (e.g. "Edit" button) */
     action?: Snippet;
     children: Snippet;
@@ -27,7 +31,11 @@
   <div class="rows surface">
     {@render children()}
   </div>
-  {#if footer}<p class="gf t-footnote">{footer}</p>{/if}
+  {#if typeof footer === 'function'}
+    <div class="gf t-footnote">{@render footer()}</div>
+  {:else if footer}
+    <p class="gf t-footnote">{footer}</p>
+  {/if}
 </section>
 
 <style>
@@ -63,5 +71,17 @@
     padding: 7px var(--sp-4) 0;
     color: var(--label-3);
     text-wrap: pretty;
+  }
+  .gf :global(a),
+  .gf :global(.gf-link) {
+    color: var(--accent);
+    text-decoration: none;
+  }
+  .gf :global(:is(a, .gf-link):active) {
+    opacity: 0.5;
+  }
+  /* inline Button/Pressable links keep the footnote metrics */
+  .gf :global(.gf-link.pressable) {
+    display: inline;
   }
 </style>

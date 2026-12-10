@@ -4,10 +4,10 @@
   Actions the AI proposes show under the answer as confirmable chips (hold for dangerous ones).
 -->
 <script lang="ts">
-  import { overlays } from '$lib/core/overlays.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import { ask, defaultFollowups, type AskContext, type ProposedAction } from '$lib/core/ai';
   import { md } from '$lib/core/md';
-  import { Typewriter } from '$lib/core/typewriter.svelte';
+  import { Typewriter } from '$lib/core/typewriter.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import Sheet from './Sheet.svelte';
   import Icon from './Icon.svelte';

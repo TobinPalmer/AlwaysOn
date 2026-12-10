@@ -11,7 +11,7 @@
   import type { IconName } from './icons';
   import { haptic, hapticId, hapticSwitch } from '$lib/core/haptics';
   import { onFrame } from '$lib/core/motion';
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   interface Props {
     label: string;

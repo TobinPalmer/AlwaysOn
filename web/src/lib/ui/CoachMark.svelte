@@ -10,7 +10,7 @@
   `markCoach(id)` (module export) records a hint as learned when the user finds the gesture alone.
 -->
 <script lang="ts" module>
-  import { settings } from '$lib/core/settings.svelte';
+  import { settings } from '$lib/core/settings.svelte.js';
 
   export function coachSeen(id: string): boolean {
     return !!settings.current.coach?.[id];

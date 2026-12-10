@@ -5,6 +5,8 @@
       <ListRow title="chrome.exe" ... />
     </ContextMenu>
   Also opens on right-click (desktop) and via `open()` from a parent with bind:this.
+  Group items iOS-style with `{ separator: true }` (a thick section gap), optionally titled:
+    items={[{ label: 'Copy', run }, { separator: true, label: 'Sort By' }, { label: 'Name', checked: true, run }]}
 -->
 <script lang="ts" module>
   import type { IconName } from './icons';
@@ -17,6 +19,13 @@
     checked?: boolean;
     run: () => void;
   }
+  /** Section break between groups of items; `label` adds a small section title under the gap. */
+  export interface MenuSeparator {
+    separator: true;
+    label?: string;
+  }
+  export type MenuEntry = MenuItem | MenuSeparator;
+  export const isSeparator = (e: MenuEntry): e is MenuSeparator => 'separator' in e && e.separator === true;
 </script>
 
 <script lang="ts">
@@ -27,13 +36,22 @@
   import Icon from './Icon.svelte';
 
   interface Props {
-    items: MenuItem[];
+    items: MenuEntry[];
     title?: string;
     disabled?: boolean;
     children: Snippet;
   }
   let { items, title, disabled = false, children }: Props = $props();
-  const hasChecks = $derived(items.some((i) => i.checked !== undefined));
+  const hasChecks = $derived(items.some((i) => !isSeparator(i) && i.checked !== undefined));
+  /** items split into sections at separators (empty sections dropped: no leading/doubled gaps) */
+  const sections = $derived.by(() => {
+    const out: { label?: string; items: MenuItem[] }[] = [{ items: [] }];
+    for (const e of items) {
+      if (isSeparator(e)) out.push({ label: e.label, items: [] });
+      else out[out.length - 1].items.push(e);
+    }
+    return out.filter((sec) => sec.items.length);
+  });
 
   let host = $state<HTMLDivElement>();
   let menuEl = $state<HTMLDivElement>();
@@ -135,20 +153,25 @@
     </div>
     <div class="menu material" class:up={pos.up} bind:this={menuEl} style="top:{pos.top}px;left:{pos.left}px" role="menu" aria-label={title}>
       {#if title}<div class="mtitle">{title}</div>{/if}
-      {#each items as it}
-        <button
-          class="item"
-          class:destructive={it.destructive}
-          class:checkable={hasChecks}
-          disabled={it.disabled}
-          role={it.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
-          aria-checked={it.checked}
-          onclick={() => pick(it)}
-        >
-          {#if hasChecks}<span class="ck">{#if it.checked}<Icon name="check" size={16} stroke={2.4} />{/if}</span>{/if}
-          <span class="il">{it.label}</span>
-          {#if it.icon}<Icon name={it.icon} size={18} stroke={1.9} />{/if}
-        </button>
+      {#each sections as sec, si (si)}
+        <div class="sec" role="group" aria-label={sec.label}>
+          {#if sec.label}<div class="slabel">{sec.label}</div>{/if}
+          {#each sec.items as it}
+            <button
+              class="item"
+              class:destructive={it.destructive}
+              class:checkable={hasChecks}
+              disabled={it.disabled}
+              role={it.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
+              aria-checked={it.checked}
+              onclick={() => pick(it)}
+            >
+              {#if hasChecks}<span class="ck">{#if it.checked}<Icon name="check" size={16} stroke={2.4} />{/if}</span>{/if}
+              <span class="il">{it.label}</span>
+              {#if it.icon}<Icon name={it.icon} size={18} stroke={1.9} />{/if}
+            </button>
+          {/each}
+        </div>
       {/each}
     </div>
   </div>
@@ -247,6 +270,16 @@
   }
   .item + .item {
     border-top: 1px solid var(--separator);
+  }
+  /* iOS section break: a thick translucent gap between groups */
+  .sec + .sec {
+    border-top: 8px solid var(--fill-3);
+  }
+  .slabel {
+    padding: 8px 16px 6px;
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+    border-bottom: 1px solid var(--separator);
   }
   .item:active,
   .item:focus-visible {

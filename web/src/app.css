@@ -137,7 +137,7 @@
   --material-solid: oklch(0.22 calc(var(--tint) * 1.5) var(--hue) / 0.96);
   --material-thick: oklch(0.2 calc(var(--tint) * 1.5) var(--hue) / 0.84);
   /* systemChromeMaterial (nav bars): opaque enough that scrolled content never reads through */
-  --material-chrome: oklch(0.19 calc(var(--tint) * 1.5) var(--hue) / 0.8);
+  --material-chrome: oklch(0.19 calc(var(--tint) * 1.5) var(--hue) / 0.84);
   --scrim: oklch(0.05 0.005 var(--hue) / 0.55);
   --shadow-card: inset 0 0.5px 0 oklch(1 0 0 / 0.05);
   --shadow-pop: 0 0 0 0.5px oklch(1 0 0 / 0.08), 0 12px 40px oklch(0 0 0 / 0.5), 0 2px 8px oklch(0 0 0 / 0.3);
@@ -155,6 +155,10 @@
   --skeleton-hi: oklch(0.36 0.006 var(--hue));
   --tile-on-bg: oklch(0.96 0.004 var(--hue));
   --tile-on-fg: oklch(0.2 0.006 var(--hue));
+  /* metric hues shared by System / Home widgets / History charts (CPU = accent, memory = cool) */
+  --sys-gpu: oklch(0.78 0.12 190);
+  --sys-npu: oklch(0.74 0.15 330);
+  --sys-disk: oklch(0.72 0.13 290);
 }
 
 [data-theme='dark'][data-black] {
@@ -186,7 +190,7 @@
   --material: oklch(0.985 0.003 var(--hue) / 0.72);
   --material-solid: oklch(0.985 0.003 var(--hue) / 0.96);
   --material-thick: oklch(0.975 0.003 var(--hue) / 0.86);
-  --material-chrome: oklch(0.975 0.003 var(--hue) / 0.78);
+  --material-chrome: oklch(0.975 0.003 var(--hue) / 0.84);
   --scrim: oklch(0.2 0.01 var(--hue) / 0.3);
   --shadow-card: 0 0.5px 0 oklch(0.3 0.01 var(--hue) / 0.04), 0 1px 3px oklch(0.3 0.01 var(--hue) / 0.04), 0 6px 20px oklch(0.3 0.01 var(--hue) / 0.04);
   --shadow-pop: 0 0 0 0.5px oklch(0.3 0.01 var(--hue) / 0.08), 0 12px 40px oklch(0.3 0.01 var(--hue) / 0.18), 0 2px 8px oklch(0.3 0.01 var(--hue) / 0.08);
@@ -200,10 +204,14 @@
   --warn-bg: oklch(0.72 0.15 75 / 0.18);
   --bad-bg: oklch(0.58 0.2 25 / 0.12);
   --track: oklch(0.5 0.012 var(--hue) / 0.13);
-  --skeleton: oklch(0.92 0.004 var(--hue));
-  --skeleton-hi: oklch(0.96 0.003 var(--hue));
+  /* translucent so placeholders read on both the grouped background and white cards */
+  --skeleton: oklch(0.5 0.012 var(--hue) / 0.13);
+  --skeleton-hi: oklch(1 0 0 / 0.7);
   --tile-on-bg: oklch(0.998 0.001 var(--hue));
   --tile-on-fg: oklch(0.2 0.008 var(--hue));
+  --sys-gpu: oklch(0.6 0.11 195);
+  --sys-npu: oklch(0.58 0.17 335);
+  --sys-disk: oklch(0.55 0.15 290);
 }
 
 :root {
@@ -413,15 +421,17 @@ nav,
   }
 }
 
-/* Chrome material for sticky bars: heavier blur over a 78–80% opaque fill (both themes). */
+/* Chrome material for sticky bars (scroll-edge nav): blur + saturate over an ~84% opaque fill (both
+   themes). Keep the radius ≤ ~20px: Chromium silently drops backdrop blurs ≥ ~24px on short bars
+   (the content then shows through crisp), which is exactly the "barely blurred" look. */
 .chrome-material {
   background: var(--material-solid);
 }
 @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
   .chrome-material {
     background: var(--material-chrome);
-    -webkit-backdrop-filter: blur(30px) saturate(180%);
-    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
   }
 }
 

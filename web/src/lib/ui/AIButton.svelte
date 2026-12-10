@@ -5,8 +5,8 @@
 -->
 <script lang="ts">
   import type { AskContext } from '$lib/core/ai';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { caps } from '$lib/core/session.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
   import Pressable from './Pressable.svelte';
   import Icon from './Icon.svelte';
 
