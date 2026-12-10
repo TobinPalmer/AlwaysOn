@@ -42,6 +42,9 @@
   import { InputLink, MODS, diffText, loadPrefs, monitorName, savePrefs, type GroupId, type Mod, type Shortcut } from './control/inputLink.svelte.js';
   import type { Monitor } from '$lib/types/desktop';
   import type { PageProps } from '$lib/router/routes';
+  import Target from './control/input/Target.svelte';
+  import { tabbar } from '$lib/ui/tabbar.svelte.js';
+  import { getLayer } from '$lib/router/layer';
 
   let { params }: PageProps = $props();
 
@@ -93,6 +96,33 @@
     link?.setMonitor(i);
     if (feedback) haptic('select');
   }
+
+  // ------------------------------------------------------------------ immersive: the pad, buttons and key pager
+  // need the whole bottom edge, so the floating tab bar slides away while this page is the visible layer
+  // (pages stay mounted across tabs, hence the layer gate). A slim handle where the bar was brings it back
+  // for a few seconds — or until the next touch on the pad.
+  const layer = getLayer();
+  let peek = $state(false);
+  let peekTimer: ReturnType<typeof setTimeout> | undefined;
+  const immersive = $derived(enabled && (layer?.active ?? true));
+  $effect(() => {
+    if (immersive && !peek) return tabbar.request('hidden');
+  });
+  $effect(() => {
+    if (!immersive) peek = false;
+  });
+  function showTabs() {
+    haptic('light');
+    peek = true;
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => (peek = false), 4000);
+  }
+  function hideTabs() {
+    if (!peek) return;
+    clearTimeout(peekTimer);
+    peek = false;
+  }
+  $effect(() => () => clearTimeout(peekTimer));
 
   // ------------------------------------------------------------------ status (the pill is <ConnPill>)
   const status = $derived(link?.status ?? 'connecting');
@@ -369,7 +399,7 @@
   });
 </script>
 
-<Page title="Trackpad & Keyboard" large={false}>
+<Page title="Trackpad & Keyboard" large={false} class={immersive && !peek ? 'input-immersive' : ''}>
   {#snippet actions()}
     {#if enabled}
       {#if canAudio || canMedia}
@@ -382,10 +412,10 @@
   {#if !enabled}
     <EmptyState icon="keyboard" title="Remote input unavailable" body="The agent on this PC can’t control the mouse and keyboard." />
   {:else}
-    <div class="stack" class:typing>
+    <div class="stack" class:typing onpointerdowncapture={hideTabs}>
       <!-- status + mode -->
       <div class="bar">
-        <ConnPill {link} />
+        <ConnPill {link} initialOpen={params.conn === '1'} />
         <Segmented
           size="sm"
           label="Pointer mode"
@@ -507,6 +537,9 @@
           <p class="heard" aria-live="polite"><Icon name="waveform" size={14} /> {heard ? `“${heard}”` : 'Listening…'}</p>
         {/if}
 
+        <!-- keystrokes land in whatever has focus on the PC — name it -->
+        <Target lead={aiMode ? 'Keys go to' : 'Typing into'} class="dest" />
+
         {#if aiMode && !typing}
           <div class="chips" role="group" aria-label="Try">
             {#if canAi && canShot}
@@ -541,6 +574,13 @@
     </div>
   {/if}
 </Page>
+
+{#if immersive && !peek}
+  <!-- the tab bar is tucked away while the pad has the screen; this brings it back -->
+  <button type="button" class="handle" aria-label="Show tab bar" onclick={showTabs}>
+    <span aria-hidden="true"></span>
+  </button>
+{/if}
 
 <!-- sheets: mounted the first time they open, then kept (so they animate closed and keep their state) -->
 {#if settingsOpen || seen.settings}
@@ -840,6 +880,61 @@
 
   :global([data-motion='reduce']) .cb {
     transition: none;
+    animation: none;
+  }
+
+  /* immersive: with the tab bar tucked away the page only needs to clear the handle */
+  :global(.page.input-immersive) {
+    --tabbar-inset: calc(var(--tabbar-bottom) + 30px);
+  }
+  .combo :global(.dest) {
+    padding: 2px var(--sp-4) 0;
+  }
+  .handle {
+    position: fixed;
+    left: 50%;
+    bottom: max(0px, calc(var(--tabbar-bottom) - 14px));
+    z-index: var(--z-tabbar);
+    display: grid;
+    place-items: center;
+    width: 132px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    transform: translateX(-50%);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    animation: handle-in var(--dur-ui) var(--ease-out) both;
+  }
+  .handle span {
+    width: 44px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--label-3);
+    opacity: 0.55;
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-ui) var(--ease-out);
+  }
+  .handle:active span {
+    opacity: 0.9;
+    transform: scaleX(1.15);
+  }
+  .handle:focus-visible {
+    outline: none;
+  }
+  .handle:focus-visible span {
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  @keyframes handle-in {
+    from {
+      opacity: 0;
+      transform: translateX(-50%) translateY(8px);
+    }
+  }
+  :global([data-motion='reduce']) .handle {
     animation: none;
   }
 </style>

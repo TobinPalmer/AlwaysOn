@@ -256,6 +256,34 @@
   let touched = $state(false);
   let ctrlHeld = false;
 
+  // The direct-mode gesture chip sits over the bottom of the live picture, so it's a one-time lesson:
+  // it fades on the first touch (or after 6 s) and a seen flag keeps it away from then on.
+  // `#/input?mode=direct&hint=1` brings it back (previews / screenshots).
+  const HINT_KEY = 'ao.input.directHintSeen';
+  const hintSeenAtMount = (() => {
+    if (/[?&]hint=1\b/.test(location.hash)) return false;
+    try {
+      return localStorage.getItem(HINT_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })();
+  let hintFaded = $state(false);
+  function markHintSeen() {
+    if (hintSeenAtMount || hintFaded) return;
+    hintFaded = true;
+    try {
+      localStorage.setItem(HINT_KEY, '1');
+    } catch {
+      /* private mode: it just shows again next time */
+    }
+  }
+  $effect(() => {
+    if (!direct || pictureState !== 'live' || hintSeenAtMount || hintFaded || touched) return;
+    const t = setTimeout(markHintSeen, 6000);
+    return () => clearTimeout(t);
+  });
+
   const TAP_MS = 240;
   const SLOP = 7;
 
@@ -289,6 +317,7 @@
     if (!link || (e.pointerType === 'mouse' && e.button !== 0)) return;
     e.preventDefault(); // no focus change: an open keyboard stays up while pointing
     pad!.setPointerCapture(e.pointerId);
+    if (direct && pictureState === 'live' && !touched) markHintSeen();
     touched = true;
     const now = performance.now();
     const l = local(e);
@@ -587,8 +616,8 @@
     {/if}
   {/if}
 
-  {#if !direct || pictureState === 'live'}
-    <div class="hint" class:gone={touched} class:chip={direct} aria-hidden="true">
+  {#if !direct || (pictureState === 'live' && !hintSeenAtMount)}
+    <div class="hint" class:gone={touched || (direct && hintFaded)} class:chip={direct} aria-hidden="true">
       {#if direct}
         <Icon name="hand" size={14} />
         <span>Tap to click · hold to right-click · pinch to zoom</span>

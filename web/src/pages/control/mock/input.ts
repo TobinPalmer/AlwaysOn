@@ -68,13 +68,19 @@ function effects(raw: string) {
 
 // ------------------------------------------------------------------------------------------ socket
 
+/** `#/input?latency=270` simulates a slow link (to preview the High-latency pill and its popover). */
+function forcedLatency(): number | null {
+  const m = /[?&]latency=(\d{1,4})\b/.exec(location.hash);
+  return m ? Math.max(0, +m[1] - 6) : null;
+}
+
 class LatencySocket implements SocketLike {
   onopen: ((ev: Event) => void) | null = null;
   onclose: ((ev: CloseEvent) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
   onmessage: ((ev: MessageEvent) => void) | null = null;
   #inner: SocketLike;
-  #base = 14 + Math.random() * 10;
+  #base = forcedLatency() ?? 14 + Math.random() * 10;
 
   constructor(inner: SocketLike) {
     this.#inner = inner;

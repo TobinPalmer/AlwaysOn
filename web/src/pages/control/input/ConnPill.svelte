@@ -1,21 +1,28 @@
 <!--
   The Input page's connection pill + its tap popover: signal bars and the round-trip latency, with a
-  plain-English quality rating (Good / Some lag / High latency), a sparkline of recent pings and what to
-  do about it.
+  plain-English quality rating (Good / Some lag / High latency), a sparkline of recent pings, how this
+  phone reaches the PC (Wi-Fi / Tailscale direct / relayed / internet) and — when it's slow — the likely
+  cause with a one-tap fix (try a direct Tailscale path, switch address in Connection settings, measure
+  again).
 
-  <ConnPill {link} />
+  <ConnPill {link} />              <ConnPill {link} initialOpen />   (deep link `#/input?conn=1`)
 -->
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
   import { haptic } from '$lib/core/haptics';
+  import { caps } from '$lib/core/session.svelte.js';
   import SignalBars from './SignalBars.svelte';
+  import { probeRoute, tryDirect, type PingResult, type RouteInfo } from './route';
+  import type { IconName } from '$lib/ui/icons';
   import type { InputLink } from '../inputLink.svelte.js';
 
   interface Props {
     link: InputLink | null;
+    /** open the popover on mount (deep link / screenshots) */
+    initialOpen?: boolean;
   }
-  let { link }: Props = $props();
+  let { link, initialOpen = false }: Props = $props();
 
   type Band = 'good' | 'fair' | 'poor';
   const bandOf = (ms: number): Band => (ms < 60 ? 'good' : ms < 150 ? 'fair' : 'poor');
@@ -48,10 +55,72 @@
   function toggle() {
     open = !open;
     haptic('light');
-    if (open) link?.probe();
+    if (open) onopen();
   }
   function outside(e: PointerEvent) {
     if (open && root && !root.contains(e.target as Node)) open = false;
+  }
+
+  // ---------------------------------------------------------------- route: why it's slow, and the fix
+  let route = $state<RouteInfo | null>(null);
+  let ping = $state<PingResult | null>(null);
+  let pinging = $state(false);
+  let measuring = $state(false);
+  function onopen() {
+    link?.probe();
+    ping = null;
+    probeRoute(!caps.known || caps.has('tailscale'))
+      .then((r) => (route = r))
+      .catch(() => {});
+  }
+  $effect(() => {
+    if (initialOpen) {
+      open = true;
+      onopen();
+    }
+  });
+
+  const slow = $derived(status === 'live' && (band === 'fair' || band === 'poor'));
+  const relayed = $derived(route?.kind === 'tailscale' && !!route.relay && ping?.path !== 'direct');
+  const path = $derived.by((): { icon: IconName; text: string } | null => {
+    if (!route) return null;
+    if (route.kind === 'lan') return { icon: 'wifi', text: 'Same network as the PC' };
+    if (route.kind === 'remote') return { icon: 'globe', text: 'Over the internet' };
+    if (ping?.path === 'direct') return { icon: 'tailscale', text: 'Tailscale · direct' };
+    return { icon: 'tailscale', text: route.relay ? `Tailscale · relayed via ${route.relay.toUpperCase()}` : 'Tailscale · direct' };
+  });
+  /** the likely cause, when the link is slow */
+  const cause = $derived.by(() => {
+    if (!slow || !route) return null;
+    if (route.kind === 'remote')
+      return 'Your phone is reaching the PC over the internet, so every move makes a long round trip. On the same Wi-Fi, or over Tailscale, it’s a fraction of that.';
+    if (relayed)
+      return `Tailscale couldn’t connect your phone and PC directly, so taps detour through its ${route.relay!.toUpperCase()} relay server.`;
+    if (route.kind === 'tailscale')
+      return 'Tailscale has a direct path, so the delay is on one of the networks. If you’re near the PC, joining its Wi-Fi is fastest.';
+    return null; // LAN: the generic Wi-Fi advice below covers it
+  });
+
+  async function direct() {
+    if (!route?.peerId || pinging) return;
+    pinging = true;
+    haptic('light');
+    try {
+      ping = await tryDirect(route.peerId);
+      haptic(ping.path === 'direct' ? 'success' : 'warning');
+      link?.probe();
+    } catch {
+      ping = { latency_ms: null, path: 'timeout', relay: null };
+      haptic('error');
+    } finally {
+      pinging = false;
+    }
+  }
+  function measure() {
+    haptic('light');
+    measuring = true;
+    link?.probe();
+    setTimeout(() => (measuring = false), 900);
   }
 
   // sparkline of recent pings, scaled so 150 ms (the "high latency" line) sits at 75 % height
@@ -65,9 +134,10 @@
   <button
     type="button"
     class="pill {status}"
+    class:alert={slow && band === 'poor'}
     aria-expanded={open}
     aria-haspopup="dialog"
-    aria-label={rtt != null ? `Latency ${rtt} milliseconds, ${quality}. Connection details` : `${quality} Connection details`}
+    aria-label={`${rtt != null ? `Latency ${rtt} milliseconds, ${quality}.` : quality} ${slow ? 'See the cause and a fix' : 'Connection details'}`}
     onclick={toggle}
   >
     <SignalBars {level} {tone} busy={status === 'connecting' || (status === 'live' && rtt == null)} />
@@ -76,6 +146,10 @@
       <span class="ms metric {band}">{rtt} ms</span>
     {:else}
       <span class="q">{quality}</span>
+    {/if}
+    {#if slow || status === 'offline'}
+      <!-- there's something to do about it: say so -->
+      <span class="more" aria-hidden="true"><Icon name="chevron-down" size={12} stroke={2.6} /></span>
     {/if}
   </button>
 
@@ -105,10 +179,43 @@
         </div>
       {/if}
 
-      <p class="adv">{advice}</p>
+      <p class="adv">{cause ?? advice}</p>
+
+      {#if path && status !== 'connecting'}
+        <div class="path" class:warn={slow && (route?.kind === 'remote' || relayed)}>
+          <Icon name={path.icon} size={16} />
+          <span>{path.text}</span>
+          {#if route?.ip}<span class="ip metric">{route.ip}</span>{/if}
+        </div>
+      {/if}
+
+      {#if ping && route?.kind === 'tailscale'}
+        <p class="result {ping.path === 'direct' ? 'ok' : 'no'}" aria-live="polite">
+          <Icon name={ping.path === 'direct' ? 'check-circle' : 'info'} size={15} />
+          {#if ping.path === 'direct'}
+            Direct path found{ping.latency_ms != null ? ` — ${Math.round(ping.latency_ms)} ms from the PC` : ''}.
+          {:else if ping.path === 'timeout'}
+            Couldn’t reach your phone over Tailscale just now.
+          {:else}
+            Still relayed — the two networks block direct UDP. Joining the PC’s Wi-Fi is the fix.
+          {/if}
+        </p>
+      {/if}
 
       {#if status === 'offline'}
         <Button variant="tinted" full icon="refresh" label="Reconnect" onclick={() => (link?.reconnect(), haptic('light'))}>Reconnect</Button>
+      {:else if slow}
+        <div class="fixes">
+          {#if relayed && route?.peerId}
+            <Button variant="filled" full icon="tailscale" loading={pinging} onclick={direct}>Try a direct connection</Button>
+          {/if}
+          {#if route?.kind === 'remote' || (route?.kind === 'tailscale' && ping?.path !== 'direct')}
+            <Button variant={route?.kind === 'remote' ? 'filled' : 'gray'} full icon="network" to="settings/connection" onclick={() => (open = false)}>
+              Switch to LAN or Tailscale
+            </Button>
+          {/if}
+          <Button variant={route?.kind === 'lan' || !route ? 'tinted' : 'plain'} full icon="refresh" loading={measuring} onclick={measure}>Measure again</Button>
+        </div>
       {:else}
         <p class="fine"><Icon name="info" size={13} /> Measured every 8 s while this page is open.</p>
       {/if}
@@ -295,6 +402,59 @@
     margin: 0;
     font-size: var(--fs-caption1);
     color: var(--label-3);
+  }
+  .pill.alert::before {
+    background: color-mix(in oklab, var(--bad) 14%, var(--fill-3));
+  }
+  .more {
+    display: grid;
+    place-items: center;
+    margin-left: -2px;
+    color: var(--label-2);
+  }
+  .path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 0 var(--sp-3);
+    border-radius: var(--r-control);
+    background: var(--fill-3);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-medium);
+    color: var(--label);
+  }
+  .path :global(svg) {
+    flex: none;
+    color: var(--label-2);
+  }
+  .path.warn :global(svg) {
+    color: var(--warn);
+  }
+  .path .ip {
+    margin-left: auto;
+    font-weight: var(--w-regular);
+    color: var(--label-2);
+  }
+  .result {
+    display: flex;
+    gap: 6px;
+    margin: 0;
+    font-size: var(--fs-footnote);
+    line-height: 1.4;
+    color: var(--label-2);
+  }
+  .result :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .result.ok :global(svg) {
+    color: var(--good);
+  }
+  .fixes {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
   }
   :global([data-motion='reduce']) .pop {
     animation: none;
