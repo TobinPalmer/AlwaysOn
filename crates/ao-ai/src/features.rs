@@ -194,13 +194,9 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
 
     let now = ao_core::now_ms();
     thread.messages.push(regen_user.unwrap_or_else(|| Message {
-        role: "user".into(),
-        text: req.message.clone(),
         ts: now,
         attachments: req.attachments.iter().map(|a| a.kind().to_string()).collect(),
-        actions: vec![],
-        model: None,
-        error: None,
+        ..Message::new("user", req.message.clone())
     }));
     thread.updated_ms = now;
     ai.threads.save(&thread);
@@ -218,7 +214,7 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
                 Err(e) => (String::new(), vec![], Some(e.to_string())),
             };
             if error.as_deref() != Some("cancelled") || !text.is_empty() {
-                thread.messages.push(Message { role: "assistant".into(), text, ts: ao_core::now_ms(), attachments: vec![], actions, model: Some(model2), error });
+                thread.messages.push(Message { actions, model: Some(model2), error, ..Message::new("assistant", text) });
                 thread.updated_ms = ao_core::now_ms();
                 ai2.threads.save(&thread);
             }
@@ -682,7 +678,7 @@ mod tests {
 
     #[test]
     fn regenerate_pops() {
-        let m = |role: &str, text: &str| Message { role: role.into(), text: text.into(), ts: 0, attachments: vec![], actions: vec![], model: None, error: None };
+        let m = |role: &str, text: &str| Message::new(role, text);
         let mut v = vec![m("user", "a"), m("assistant", "b"), m("user", "c"), m("assistant", "d"), m("assistant", "e")];
         assert_eq!(pop_for_regenerate(&mut v).as_deref(), Some("c"));
         assert_eq!(v.len(), 2);

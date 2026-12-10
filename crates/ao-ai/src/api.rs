@@ -21,6 +21,7 @@ pub fn router() -> ModRouter {
         .route("/ai/chat", post(h_chat))
         .route("/ai/threads", get(h_threads))
         .route("/ai/threads/{id}", get(h_thread).patch(h_patch_thread).delete(h_delete_thread))
+        .route("/ai/threads/{id}/fork", post(h_fork_thread))
         .route("/ai/usage/history", get(h_usage_history))
         .route("/ai/shortcut", post(h_shortcut))
         .route("/ai/command", post(h_command))
@@ -238,9 +239,36 @@ async fn h_shortcut(Json(req): Json<features::ShortcutReq>) -> ApiResult<Json<Va
 
 // ------------------------------------------------------------------ threads
 
-async fn h_threads() -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+struct ThreadsQ {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn h_threads(Query(q): Query<ThreadsQ>) -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
-    Ok(Json(json!({"threads": ai.threads.list()})))
+    match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(query) => {
+            let query = query.to_string();
+            let a = ai.clone();
+            let hits = tokio::task::spawn_blocking(move || a.threads.search(&query)).await.map_err(ApiError::internal)?;
+            Ok(Json(json!({"threads": hits})))
+        }
+        None => Ok(Json(json!({"threads": ai.threads.list()}))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ForkReq {
+    #[serde(default)]
+    keep: Option<usize>,
+}
+
+async fn h_fork_thread(Path(id): Path<String>, body: Option<Json<ForkReq>>) -> ApiResult<Json<Value>> {
+    let ai = get_ai()?;
+    let keep = body.and_then(|b| b.0.keep);
+    let s = ai.threads.fork(&id, keep).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
+    Ok(Json(serde_json::to_value(s)?))
 }
 
 async fn h_thread(Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -255,6 +283,8 @@ struct ThreadPatch {
     /// `null` clears the per-thread model (use the default); omit to keep it.
     #[serde(default, deserialize_with = "double_option")]
     model: Option<Option<String>>,
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -266,7 +296,7 @@ async fn h_patch_thread(Path(id): Path<String>, Json(p): Json<ThreadPatch>) -> A
     if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(ApiError::bad("title must not be empty"));
     }
-    let s = ai.threads.update(&id, p.title.as_deref(), p.model).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
+    let s = ai.threads.update(&id, p.title.as_deref(), p.model, p.pinned).ok_or_else(|| ApiError::NotFound(format!("thread {id}")))?;
     Ok(Json(serde_json::to_value(s)?))
 }
 
