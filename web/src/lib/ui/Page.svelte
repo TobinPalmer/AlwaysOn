@@ -8,7 +8,10 @@
     </Page>
 
   `large={false}` for detail pages that want only the inline title.
-  `onpull` turns the pull-down into an action (Home opens the command bar).
+  `onpull` turns the pull-down into an action (Home opens the command bar). Tab roots with a large
+  title and no onrefresh/onpull open the command bar on pull by default (`commandPull={false}` opts out).
+  `leading` adds content at the left of the nav bar (after the back button, if any).
+  The nav bar is sticky: once the large title scrolls away it turns into a solid compact bar.
 -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
@@ -18,6 +21,7 @@
   import { rubber, spring, SPRINGS } from '$lib/core/motion';
   import Icon from './Icon.svelte';
   import Spinner from './Spinner.svelte';
+  import { overlays } from '$lib/core/overlays.svelte';
   import type { IconName } from './icons';
 
   interface Props {
@@ -28,12 +32,16 @@
     /** override the back button (default: shows when there's a page underneath) */
     back?: boolean;
     actions?: Snippet;
+    /** left side of the nav bar (after the back button, if shown) */
+    leading?: Snippet;
     /** content under the large title that scrolls with it (segmented control, search) */
     header?: Snippet;
     onrefresh?: () => Promise<unknown> | void;
     onpull?: () => void;
     pullIcon?: IconName;
     pullLabel?: string;
+    /** tab roots: pull down opens the command bar when there's no onrefresh/onpull (default true) */
+    commandPull?: boolean;
     /** no horizontal padding on the body (full-bleed content) */
     bleed?: boolean;
     class?: string;
@@ -46,11 +54,13 @@
     large = true,
     back,
     actions,
+    leading,
     header,
     onrefresh,
     onpull,
     pullIcon = 'search',
-    pullLabel = 'Pull to search',
+    pullLabel,
+    commandPull = true,
     bleed = false,
     class: cls = '',
     children,
@@ -70,7 +80,10 @@
   const effectivePull = $derived(Math.max(pull, -scrollY));
   const THRESH = 72;
   const titleScale = $derived(large && scrollY < 0 ? 1 + Math.min(0.08, -scrollY / 900) : 1);
-  const pullable = $derived(!!(onrefresh || onpull));
+  const cmdPull = $derived(commandPull && large && !onrefresh && !onpull && !!layer?.entry.route.tab && !layer?.prevTitle);
+  const pullAction = $derived(onpull ?? (cmdPull ? () => overlays.openCommand('') : undefined));
+  const pullText = $derived(pullLabel ?? (cmdPull ? 'Pull to ask or search' : 'Pull to search'));
+  const pullable = $derived(!!(onrefresh || pullAction));
 
   let raf = 0;
   function onScroll() {
@@ -127,8 +140,9 @@
       anim = spring({ from, to: fire && onrefresh ? 56 : 0, ...SPRINGS.snappy, onUpdate: (v) => (pull = v) });
     }
     if (!fire) return;
-    if (onpull && !onrefresh) {
-      onpull();
+    if (pullAction && !onrefresh) {
+      haptic('medium');
+      pullAction();
       return;
     }
     if (onrefresh) {
@@ -176,6 +190,7 @@
             <span class="backlbl">{backLabel}</span>
           </button>
         {/if}
+        {#if leading}{@render leading()}{/if}
       </div>
       <!-- svelte-ignore a11y_hidden -->
       <h2 class="ntitle" class:show={!large || collapsed} aria-hidden={large ? 'true' : undefined}>{title}</h2>
@@ -196,7 +211,7 @@
       {:else}
         <span class="ptr-hint" class:armed style="opacity:{Math.min(1, effectivePull / THRESH)}">
           <Icon name={pullIcon} size={18} stroke={2.2} />
-          <span>{pullLabel}</span>
+          <span>{pullText}</span>
         </span>
       {/if}
     </div>
@@ -258,6 +273,8 @@
   }
   .lead {
     display: flex;
+    align-items: center;
+    gap: 4px;
     min-width: 0;
   }
   .trail {
