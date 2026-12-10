@@ -1,78 +1,83 @@
 <!--
-  One process (or app group) row: swipe left to reveal a red "Hold to end" action (hold ~0.9 s to
-  confirm, release to cancel), long-press for a context menu, tap for details. Protected processes
-  reveal a grey "Protected" panel instead. Only one row is open at a time (parent owns `open`).
+  One process / app-group row with fixed value columns (CPU · Memory · GPU or Disk) whose digits
+  roll in place. Swipe left to reveal a red "Hold to end" action (the red layer is only mounted
+  while the row is pulled, so it can't bleed through the card's rounded corner); long-press for a
+  context menu; tap for details. App groups get an in-place disclosure ("11 processes ⌄").
+  An amber "Unusual" badge marks a process running above its own baseline; tapping it explains.
+  The parent owns `open` (one row at a time) and `peek` (first-visit swipe hint).
+  `glyph` is re-exported for other monitor pages (Network's per-app list).
 -->
 <script lang="ts" module>
-  import type { IconName } from '$lib/ui/icons';
-
-  export interface Row {
-    key: string;
-    name: string;
-    label: string;
-    count: number;
-    cpu: number;
-    mem: number;
-    pids: number[];
-    exe: string | null;
-    user: string | null;
-    prot: string | null;
-    start: number | null;
-    status: string | null;
-    parent: number | null;
-  }
-
-  /** a recognisable glyph + tint for common apps; falls back to the initial */
-  const APP: [RegExp, IconName, string][] = [
-    [/^(chrome|msedge|firefox|brave|opera|arc|vivaldi)/, 'window', 'accent'],
-    [/^(code|devenv|idea|rider|pycharm|webstorm|windowsterminal|wt|powershell|pwsh|cmd|node|python|cargo|rustc|git)/, 'terminal', 'neutral'],
-    [/^(spotify|vlc|musicbee|itunes|foobar)/, 'music', 'good'],
-    [/^(discord|slack|teams|ms-teams|telegram|whatsapp|signal|zoom)/, 'send', 'cool'],
-    [/^(bzminer|nicehash|t-rex|lolminer|xmrig|gminer|nbminer)/, 'coin', 'warn'],
-    [/^(steam|epicgames|battle\.net|eadesktop|gog)/, 'apps', 'cool'],
-    [/^explorer/, 'folder', 'accent'],
-    [/^(nvcontainer|nvidia|nvdisplay)/, 'gpu', 'good'],
-    [/^(msmpeng|nissrv|securityhealth|mpdefender)/, 'shield', 'good'],
-    [/^(alwayson|ao-agent)/, 'server', 'accent'],
-    [/^(obs64|obs)/, 'camera', 'bad'],
-    [/^(onedrive|dropbox|googledrive)/, 'cloud', 'cool'],
-    [/^(vmmem|wsl|docker|com\.docker|vmcompute)/, 'server', 'neutral'],
-    [/^(audiodg|voicemeeter)/, 'volume', 'neutral'],
-  ];
-  export function glyph(name: string): { icon: IconName | null; tint: string } {
-    const n = name.toLowerCase();
-    for (const [re, icon, tint] of APP) if (re.test(n)) return { icon, tint };
-    return { icon: null, tint: 'neutral' };
-  }
+  import { glyph as glyphOf } from './processes/model';
+  export const glyph = glyphOf;
+  export type ValueCol = 'cpu' | 'mem' | 'gpu' | 'disk';
 </script>
 
 <script lang="ts">
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import Icon from '$lib/ui/Icon.svelte';
+  import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import { haptic } from '$lib/core/haptics';
   import { rubber } from '$lib/core/motion';
-  import { bytes } from '$lib/core/format';
+  import { settings } from '$lib/core/settings.svelte';
   import { load } from './util';
+  import { memShort, pctShort, rateShort, type Anomaly, type Row, type SortKey } from './processes/model';
 
   interface Props {
     row: Row;
-    sort: 'cpu' | 'mem' | 'name';
+    cols: ValueCol[];
+    sort: SortKey;
     open: boolean;
     busy?: boolean;
+    /** one-time swipe hint: nudge left to reveal End, then settle back */
+    peek?: boolean;
+    anomaly?: Anomaly | null;
+    expanded?: boolean;
     menu: MenuItem[];
     onopenchange: (open: boolean) => void;
     onselect: () => void;
+    /** the hold on the swipe action completed */
     onkill: () => void;
+    /** assistive-tech / keyboard path to ending (opens the confirmation sheet) */
+    onaskend?: () => void;
+    onexpand?: () => void;
+    onanomaly?: () => void;
   }
-  let { row, sort, open, busy = false, menu, onopenchange, onselect, onkill }: Props = $props();
+  let { row, cols, sort, open, busy = false, peek = false, anomaly = null, expanded = false, menu, onopenchange, onselect, onkill, onaskend, onexpand, onanomaly }: Props = $props();
 
   const ACT = 104;
   const HOLD_MS = 900;
 
   let x = $state(0);
   let dragging = $state(false);
+  let peeking = $state(false);
   $effect(() => {
-    if (!dragging) x = open ? -ACT : 0;
+    if (!dragging && !peeking) x = open ? -ACT : 0;
+  });
+
+  // mount the red layer only while the row is pulled (plus the settle-back spring)
+  let showAct = $state(false);
+  $effect(() => {
+    if (x < 0 || dragging) {
+      showAct = true;
+      return;
+    }
+    const t = setTimeout(() => (showAct = false), 460);
+    return () => clearTimeout(t);
+  });
+
+  $effect(() => {
+    if (!peek || row.prot) return;
+    if (settings.reducedMotion) return;
+    peeking = true;
+    x = -60;
+    const t1 = setTimeout(() => (x = 0), 720);
+    const t2 = setTimeout(() => (peeking = false), 1250);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      peeking = false;
+    };
   });
 
   let sx = 0;
@@ -139,12 +144,15 @@
     }
   }
   function key(e: KeyboardEvent) {
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       onselect();
-    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && !row.prot) {
       e.preventDefault();
-      onopenchange(!open);
+      onaskend?.();
+    } else if (row.children && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+      if ((e.key === 'ArrowRight') !== expanded) onexpand?.();
     }
   }
 
@@ -169,51 +177,77 @@
     holding = false;
   }
 
+  function stop(e: Event) {
+    e.stopPropagation();
+  }
+
   const g = $derived(glyph(row.name));
-  const primary = $derived(sort === 'mem' ? bytes(row.mem) : `${row.cpu < 10 ? row.cpu.toFixed(1) : Math.round(row.cpu)}%`);
-  const secondary = $derived(sort === 'mem' ? `${row.cpu.toFixed(1)}% CPU` : bytes(row.mem));
+  const child = $derived(row.depth === 1);
   const sub = $derived(
-    row.count > 1
-      ? `${row.count} processes${row.user ? ` · ${row.user}` : ''}`
-      : `PID ${row.pids[0]}${row.user ? ` · ${row.user}` : ''}`,
+    child ? `PID ${row.pids[0]}${row.main ? ' · main' : ''}` : row.count > 1 ? `${row.count} processes` : `PID ${row.pids[0]}${row.user && !row.system ? '' : row.user ? ` · ${row.user}` : ''}`,
   );
-  const hotCpu = $derived(row.cpu >= 25);
+  const val = (c: ValueCol) => (c === 'cpu' ? row.cpu : c === 'mem' ? row.mem : c === 'gpu' ? row.gpu : row.disk);
+  const fmt = (c: ValueCol) => (c === 'cpu' || c === 'gpu' ? pctShort : c === 'mem' ? memShort : rateShort);
+  const colour = (c: ValueCol) => {
+    const v = val(c);
+    if (v == null) return '';
+    if (c === 'cpu' && v >= 25) return `color:${load(v, 25, 50)}`;
+    if (c === 'gpu' && v >= 50) return 'color:var(--warn)';
+    return '';
+  };
+  const NAMES: Record<ValueCol, string> = { cpu: 'CPU', mem: 'memory', gpu: 'GPU', disk: 'disk' };
+  const aria = $derived(
+    [
+      row.label,
+      row.count > 1 && !child ? `${row.count} processes` : null,
+      ...cols.map((c) => (val(c) == null ? null : `${fmt(c)(val(c)!)} ${NAMES[c]}`)),
+      row.suspended ? 'suspended' : null,
+      anomaly ? `unusual, ${anomaly.usual}` : null,
+      row.prot ? 'protected' : null,
+    ]
+      .filter(Boolean)
+      .join(', '),
+  );
 </script>
 
-<ContextMenu items={menu} title={row.count > 1 ? `${row.label} · ${row.count} processes` : row.label}>
-  <div class="swipe" class:busy>
-    <div class="act" style="width:{ACT}px" aria-hidden={!open}>
-      {#if row.prot}
-        <div class="locked">
-          <Icon name="lock" size={18} stroke={2.2} />
-          <span>Protected</span>
-        </div>
-      {:else}
-        <button
-          class="end"
-          class:holding
-          tabindex={open ? 0 : -1}
-          aria-label="Hold to end {row.label}"
-          onpointerdown={holdStart}
-          onpointerup={holdEnd}
-          onpointercancel={holdEnd}
-          onpointerleave={holdEnd}
-          oncontextmenu={(e) => e.preventDefault()}
-          style="--hold:{HOLD_MS}ms"
-        >
-          <span class="hfill" aria-hidden="true"></span>
-          <Icon name="trash" size={19} stroke={2.2} />
-          <span>{busy ? 'Ending…' : holding ? 'Keep holding' : 'Hold to end'}</span>
-        </button>
-      {/if}
-    </div>
+<ContextMenu items={menu} title={row.count > 1 ? `${row.label} · ${row.count} processes` : `${row.label} · PID ${row.pids[0]}`}>
+  <div class="swipe" class:busy class:child>
+    {#if showAct}
+      <div class="act" style="width:{ACT}px" aria-hidden={!open}>
+        {#if row.prot}
+          <div class="locked">
+            <Icon name="lock" size={18} stroke={2.2} />
+            <span>Protected</span>
+          </div>
+        {:else}
+          <button
+            class="end"
+            class:holding
+            tabindex={open ? 0 : -1}
+            aria-label="Hold to end {row.label}"
+            onpointerdown={holdStart}
+            onpointerup={holdEnd}
+            onpointercancel={holdEnd}
+            onpointerleave={holdEnd}
+            oncontextmenu={(e) => e.preventDefault()}
+            style="--hold:{HOLD_MS}ms"
+          >
+            <span class="hfill" aria-hidden="true"></span>
+            <Icon name="trash" size={19} stroke={2.2} />
+            <span>{busy ? 'Ending…' : holding ? 'Keep holding' : 'Hold to end'}</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
     <div
       class="front"
       class:dragging
+      class:suspended={row.suspended}
       style="transform:translate3d({x}px,0,0)"
       role="button"
       tabindex="0"
-      aria-label="{row.label}, {primary} {sort === 'mem' ? 'memory' : 'CPU'}"
+      aria-label={aria}
+      aria-expanded={row.children ? expanded : undefined}
       onpointerdown={down}
       onpointermove={move}
       onpointerup={up}
@@ -221,23 +255,46 @@
       onclick={click}
       onkeydown={key}
     >
-      <span class="chip tint-{g.tint}">
-        {#if g.icon}<Icon name={g.icon} size={18} stroke={2} />{:else}<span class="initial">{row.label.charAt(0).toUpperCase()}</span>{/if}
-      </span>
+      {#if child}
+        <span class="branch" aria-hidden="true"></span>
+      {:else}
+        <span class="chip tint-{g.tint}">
+          {#if g.icon}<Icon name={g.icon} size={18} stroke={2} />{:else}<span class="initial">{row.label.charAt(0).toUpperCase()}</span>{/if}
+        </span>
+      {/if}
       <span class="main">
         <span class="text">
           <span class="name">
-            {row.label}
+            <span class="nm">{child ? (row.main ? row.label : `${row.label}`) : row.label}</span>
             {#if row.prot}<span class="lock" title="Protected"><Icon name="lock" size={12} stroke={2.4} /></span>{/if}
           </span>
-          <span class="sub num">{sub}</span>
+          <span class="sub">
+            {#if row.children}
+              <button class="disc" class:expanded aria-expanded={expanded} aria-label="{expanded ? 'Hide' : 'Show'} {row.count} {row.label} processes" onpointerdown={stop} onclick={(e) => { stop(e); haptic('select'); onexpand?.(); }}>
+                <span class="num">{sub}</span>
+                <Icon name="chevron-down" size={13} stroke={2.6} />
+              </button>
+            {:else if !anomaly && !row.suspended}
+              <span class="subt">{#if row.count > 1 && !child}{sub}{:else}PID <span class="pid">{row.pids[0]}</span>{sub.replace(`PID ${row.pids[0]}`, '')}{/if}</span>
+            {/if}
+            {#if row.suspended}<span class="tag paused"><Icon name="pause" size={10} stroke={3} />Suspended</span>{/if}
+            {#if anomaly}
+              <button class="tag unusual" class:compact={!!row.children} aria-label="Unusual: {anomaly.usual}. Explain" onpointerdown={stop} onclick={(e) => { stop(e); haptic('light'); onanomaly?.(); }}>
+                <span class="adot" aria-hidden="true"></span>{#if !row.children}Unusual{/if}
+              </button>
+            {/if}
+          </span>
         </span>
-        <span class="vals">
-          <span class="pri num" style={sort !== 'mem' && hotCpu ? `color:${load(row.cpu, 25, 50)}` : ''}>{primary}</span>
-          <span class="sec num">{secondary}</span>
-        </span>
+        {#each cols as c (c)}
+          <span class="cell c-{c}" class:on={sort === c} style={colour(c)}>
+            <NumberRoll value={val(c)} format={fmt(c)} />
+          </span>
+        {/each}
       </span>
     </div>
+    {#if onaskend && !row.prot}
+      <button class="sr" onclick={onaskend}>End {row.label}</button>
+    {/if}
   </div>
 </ContextMenu>
 
@@ -303,7 +360,7 @@
     align-items: center;
     gap: var(--sp-3);
     padding-left: var(--sp-4);
-    min-height: 62px;
+    min-height: 60px;
     background: var(--surface);
     touch-action: pan-y;
     cursor: pointer;
@@ -311,6 +368,10 @@
       transform 420ms var(--spring-snappy),
       background-color 250ms;
     -webkit-tap-highlight-color: transparent;
+  }
+  .child .front {
+    min-height: 48px;
+    padding-left: calc(var(--sp-4) + 22px);
   }
   .front.dragging {
     transition: none;
@@ -325,6 +386,10 @@
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
+  .front.suspended .chip,
+  .front.suspended .nm {
+    opacity: 0.55;
+  }
   .chip {
     width: 34px;
     height: 34px;
@@ -332,6 +397,16 @@
     border-radius: 9px;
     display: grid;
     place-items: center;
+  }
+  .branch {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    margin-right: -2px;
+    border-left: 1.5px solid var(--label-4);
+    border-bottom: 1.5px solid var(--label-4);
+    border-bottom-left-radius: 5px;
+    transform: translateY(-4px);
   }
   .initial {
     font-family: var(--font-rounded);
@@ -369,8 +444,8 @@
     align-self: stretch;
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
-    padding: 10px var(--sp-4) 10px 0;
+    gap: 6px;
+    padding: 9px var(--sp-4) 9px 0;
   }
   :global(.pitem + .pitem) .main::before {
     content: '';
@@ -392,35 +467,120 @@
     display: flex;
     align-items: center;
     gap: 5px;
+    min-width: 0;
     font-size: var(--fs-body);
+  }
+  .child .name {
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .nm {
+    min-width: 0;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
   }
   .lock {
     display: inline-grid;
+    flex-shrink: 0;
     color: var(--label-3);
   }
   .sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
     font-size: var(--fs-footnote);
     color: var(--label-3);
-    overflow: hidden;
     white-space: nowrap;
+  }
+  .subt {
+    overflow: hidden;
     text-overflow: ellipsis;
   }
-  .vals {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 1px;
+  .pid {
+    font-family: var(--font-mono);
+    font-size: 0.94em;
+  }
+  .disc {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    /* tall invisible hit area without changing the row's rhythm */
+    padding: 12px 6px 12px 0;
+    margin: -12px 0;
+    color: var(--accent);
+    font: inherit;
     flex-shrink: 0;
   }
-  .pri {
-    font-size: var(--fs-body);
+  .disc :global(svg) {
+    transition: transform 280ms var(--spring-snappy);
+    transform: rotate(-90deg);
+  }
+  .disc.expanded :global(svg) {
+    transform: rotate(0deg);
+  }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--fs-caption1);
+    font-weight: var(--w-semibold);
+    flex-shrink: 0;
+  }
+  .paused {
+    color: var(--label-2);
+  }
+  .unusual {
+    color: var(--warn);
+    padding: 12px 6px;
+    margin: -12px -6px;
+    font: inherit;
+    font-size: var(--fs-caption1);
     font-weight: var(--w-semibold);
   }
-  .sec {
+  .unusual.compact {
+    padding: 12px 10px;
+    margin: -12px -10px -12px -6px;
+  }
+  .adot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--warn) 22%, transparent);
+  }
+  .cell {
+    flex-shrink: 0;
+    display: flex;
+    justify-content: flex-end;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .cell.on {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .c-cpu,
+  .c-gpu {
+    width: 44px;
+  }
+  .c-mem {
+    width: 64px;
+  }
+  .c-disk {
+    width: 56px;
+  }
+  .child .cell {
     font-size: var(--fs-footnote);
-    color: var(--label-3);
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
 </style>

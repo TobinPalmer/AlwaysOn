@@ -1,110 +1,133 @@
 <!--
-  Processes: what's running on the PC, live (3 s poll while visible). Sort by CPU / memory / name,
-  search, group by app. Swipe a row left and hold to end it; long-press for a menu (end, end all,
-  open file location, ask AI); tap for details with a streamed AI "what is this?" that can
-  propose ending it (confirmed by a hold). Protected system processes can't be ended.
-  Data: GET /processes, POST /processes/{pid}/kill, POST /processes/kill-by-name, POST /ai/process-insight.
+  Processes: what's running on the PC, live (3 s poll while visible).
+  - Rows hold still while you touch or scroll the list (until 2 s after idle), while a row is swiped
+    open, and while a sheet or menu is up; otherwise a row only moves when it beats its neighbour by
+    more than 15 %. Values roll in place.
+  - Header pull-down (…): sort by CPU / Memory / GPU / Disk / Name, group by app, show system processes.
+  - Top consumers card: the 3 busiest apps as a stacked bar; the headline filters the list to that app.
+  - Rows: swipe left and hold to end, long-press for a menu (details, what is this, suspend,
+    change priority, open file location, end → confirmation sheet), app groups expand in place,
+    amber "Unusual" when an app runs above its own baseline.
+  - Detail sheet (processes?pid=… / ?name=… / &ai=1): sparklines, actions, AI explanation, details.
+  Data: GET /processes, /processes/baselines, /processes/{pid}, /processes/{pid}/history,
+  POST /processes/{pid}/kill|priority|suspend|resume|restart, /processes/kill-by-name,
+  POST /ai/process-insight. Endpoints the agent lacks (404/501) hide their UI.
 -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { flip } from 'svelte/animate';
-  import { fade, slide } from 'svelte/transition';
+  import { cubicOut } from 'svelte/easing';
+  import { fade } from 'svelte/transition';
   import Page from '$lib/ui/Page.svelte';
-  import Card from '$lib/ui/Card.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import ListRow from '$lib/ui/ListRow.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Segmented from '$lib/ui/Segmented.svelte';
   import SearchField from '$lib/ui/SearchField.svelte';
-  import Sheet from '$lib/ui/Sheet.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import Skeleton from '$lib/ui/Skeleton.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
   import type { MenuItem } from '$lib/ui/ContextMenu.svelte';
-  import ProcRow, { glyph, type Row } from './monitor/ProcRow.svelte';
-  import AiAnswer from './monitor/AiAnswer.svelte';
-  import { AiStream } from './monitor/stream.svelte';
-  import { copyText, poll, pref, procLabel } from './monitor/util';
+  import ProcRow, { type ValueCol } from './monitor/ProcRow.svelte';
+  import PullDownMenu, { type MenuSection } from './monitor/processes/PullDownMenu.svelte';
+  import ActionSheet, { type SheetChoice } from './monitor/processes/ActionSheet.svelte';
+  import TopBar from './monitor/processes/TopBar.svelte';
+  import DetailSheet, { type Caps } from './monitor/processes/DetailSheet.svelte';
+  import {
+    anomalyOf,
+    groupRows,
+    keyName,
+    MENU_PRIORITIES,
+    memShort,
+    PRIORITY_LABEL,
+    procLabel,
+    reorder,
+    SORT_LABEL,
+    SORTS,
+    toRow,
+    type Anomaly,
+    type Baseline,
+    type Priority,
+    type PriorityResult,
+    type ProcListX,
+    type Row,
+    type SortKey,
+  } from './monitor/processes/model';
+  import { copyText, poll, pref } from './monitor/util';
   import { topic } from '$lib/core/live.svelte';
   import { api, ApiError } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte';
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte';
-  import { ago, bytes, pct } from '$lib/core/format';
-  import type { KillByNameResult, KillResult, ProcessList, SystemSample, SystemStatic } from '$lib/types/system';
+  import { nav } from '$lib/router/router.svelte';
+  import type { KillByNameResult, KillResult, SystemSample, SystemStatic } from '$lib/types/system';
   import type { PageProps } from '$lib/router/routes';
 
   let { params }: PageProps = $props();
 
   const sys = topic<SystemSample>('system');
 
-  type Sort = 'cpu' | 'mem' | 'name';
-  const sortPref = pref<Sort>('processes.sort', 'cpu');
+  const sortPref = pref<SortKey>('processes.sort', 'cpu');
   const groupPref = pref<boolean>('processes.group', true);
-  let sort = $state<Sort>(sortPref.get());
+  const systemPref = pref<boolean>('processes.system', false);
+  const peekPref = pref<boolean>('processes.peeked', false);
+
+  const linkedSort = SORTS.find((s) => s === params?.sort);
+  let sort = $state<SortKey>(linkedSort ?? sortPref.get());
   let grouped = $state<boolean>(groupPref.get());
+  let showSystem = $state<boolean>(systemPref.get());
   let query = $state('');
 
   // mirrors ao-system's PROTECTED list (the agent refuses these anyway; this just explains it up front)
   const PROTECTED = new Set(['system', 'system idle process', 'registry', 'memory compression', 'secure system', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'lsaiso', 'fontdrvhost', 'dwm', 'svchost']);
   let agentPid = $state<number | null>(null);
   const protectedWhy = (pid: number, name: string): string | null =>
-    pid <= 4
-      ? 'System process'
-      : pid === agentPid
-        ? 'This is the AlwaysOn agent itself'
-        : PROTECTED.has(procLabel(name).toLowerCase())
-          ? 'Critical Windows process'
-          : null;
+    pid <= 4 ? 'System process' : pid === agentPid ? 'This is the AlwaysOn agent itself' : PROTECTED.has(procLabel(name).toLowerCase()) ? 'Critical Windows process' : null;
+
+  // what the connected agent can do (endpoints that answer 404/501 hide their buttons)
+  let caps = $state<Caps>({ suspend: true, restart: true, priority: true });
 
   // ------------------------------------------------------------------ data
-  let list = $state.raw<Row[]>([]);
+  /** every process as a per-PID row (grouping happens client-side so groups can expand in place) */
+  let procs = $state.raw<Row[]>([]);
   let total = $state(0);
   let loaded = $state(false);
   let error = $state<string | null>(null);
-  let removing = $state<Set<string>>(new Set());
-  let busyKeys = $state<Set<string>>(new Set());
+  let gonePids = $state.raw<Set<number>>(new Set());
+  let busyKeys = $state.raw<Set<string>>(new Set());
   let inflight = false;
+
+  /** optimistic overrides until the agent's list catches up */
+  type Over = { priority?: Priority; suspended?: boolean; until: number };
+  const overrides = new Map<number, Over>();
+  function applyOver(r: Row): Row {
+    const o = overrides.get(r.pids[0]);
+    if (!o) return r;
+    if (Date.now() > o.until) {
+      overrides.delete(r.pids[0]);
+      return r;
+    }
+    return {
+      ...r,
+      priority: o.priority ?? r.priority,
+      suspended: o.suspended ?? r.suspended,
+      cpu: o.suspended ? 0 : r.cpu,
+    };
+  }
+
+  let baselines = $state.raw<Record<string, Baseline>>({});
+  const baselinesReady = api
+    .get<{ baselines?: Record<string, Baseline> }>('/processes/baselines')
+    .then((r) => (baselines = r?.baselines ?? {}))
+    .catch(() => {});
 
   async function fetchList() {
     if (inflight) return;
     inflight = true;
     try {
-      const r = await api.get<ProcessList>('/processes', { query: { sort: sort === 'name' ? 'name' : sort, order: sort === 'name' ? 'asc' : 'desc', group: grouped, limit: 500 } });
-      total = r.total;
-      if (r.grouped) {
-        list = r.groups.map((g) => ({
-          key: `g:${g.name}`,
-          name: g.name,
-          label: procLabel(g.name),
-          count: g.count,
-          cpu: g.cpu,
-          mem: g.mem,
-          pids: g.pids,
-          exe: g.exe,
-          user: g.user,
-          prot: g.pids.map((p) => protectedWhy(p, g.name)).find(Boolean) ?? null,
-          start: null,
-          status: null,
-          parent: null,
-        }));
-      } else {
-        list = r.processes.map((p) => ({
-          key: `p:${p.pid}`,
-          name: p.name,
-          label: procLabel(p.name),
-          count: 1,
-          cpu: p.cpu,
-          mem: p.mem,
-          pids: [p.pid],
-          exe: p.exe,
-          user: p.user,
-          prot: protectedWhy(p.pid, p.name),
-          start: p.start_time_ms,
-          status: p.status,
-          parent: p.parent,
-        }));
-      }
+      const [r] = await Promise.all([api.get<ProcListX>('/processes', { query: { sort: 'cpu', order: 'desc', limit: 500 } }), baselinesReady]);
+      const list = Array.isArray(r.processes) ? r.processes : [];
+      total = r.total ?? list.length;
+      procs = list.map((p) => applyOver(toRow(p, protectedWhy(p.pid, p.name))));
+      updateAnomalies(groupRows(procs));
       error = null;
     } catch (e) {
       error = e instanceof ApiError && e.offline ? "Couldn't reach your PC." : ((e as Error)?.message ?? 'Something went wrong.');
@@ -112,6 +135,10 @@
       loaded = true;
       inflight = false;
     }
+  }
+  function refresh() {
+    inflight = false;
+    return fetchList();
   }
 
   $effect(() => {
@@ -121,112 +148,349 @@
       .catch(() => {});
   });
   $effect(() => {
-    void sort;
-    void grouped;
     fetchList();
     return poll(fetchList, 3000);
   });
 
-  const rows = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    let r = list.filter((x) => !removing.has(x.key));
-    if (q) r = r.filter((x) => x.name.toLowerCase().includes(q) || (x.exe ?? '').toLowerCase().includes(q) || x.pids.some((p) => String(p) === q));
-    const by =
-      sort === 'name'
-        ? (a: Row, b: Row) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
-        : sort === 'mem'
-          ? (a: Row, b: Row) => b.mem - a.mem
-          : (a: Row, b: Row) => b.cpu - a.cpu || b.mem - a.mem;
-    return r.slice().sort(by);
+  // ------------------------------------------------------------------ anomalies (with hysteresis)
+  const streak = new Map<string, number>();
+  let anomalies = $state.raw<Map<string, Anomaly>>(new Map());
+  function updateAnomalies(apps: Row[]) {
+    const next = new Map(anomalies);
+    const seen = new Set<string>();
+    for (const a of apps) {
+      const k = keyName(a.name);
+      seen.add(k);
+      const an = anomalyOf(a, baselines[k]);
+      const s = streak.get(k);
+      if (an) {
+        const n = s && s > 0 ? s + 1 : 1;
+        streak.set(k, n);
+        // first sighting shows straight away; flipping back on needs two polls in a row
+        if (s === undefined || n >= 2 || next.has(k)) next.set(k, an);
+      } else {
+        const n = s && s < 0 ? s - 1 : -1;
+        streak.set(k, n);
+        if (n <= -2) next.delete(k);
+      }
+    }
+    for (const k of next.keys()) if (!seen.has(k)) next.delete(k);
+    anomalies = next;
+  }
+  const anomalyFor = (r: Row) => anomalies.get(keyName(r.name)) ?? null;
+
+  // ------------------------------------------------------------------ rows
+  const q = $derived(query.trim().toLowerCase());
+  const matches = (r: Row) => r.name.toLowerCase().includes(q) || (r.exe ?? '').toLowerCase().includes(q) || r.pids.some((p) => String(p) === q);
+  const live = $derived(procs.filter((p) => !gonePids.has(p.pids[0])));
+  /** search also finds system processes even when they're hidden */
+  const base = $derived(live.filter((p) => showSystem || !p.system || (q && matches(p))));
+  const hiddenSystem = $derived(showSystem ? 0 : live.filter((p) => p.system).length);
+  const allApps = $derived(groupRows(live));
+  const topRows = $derived(grouped ? groupRows(base) : base);
+  const shown = $derived(q ? topRows.filter(matches) : topRows);
+  const rowMap = $derived(new Map(shown.map((r) => [r.key, r])));
+
+  const gpuKnown = $derived(live.some((p) => p.gpu != null));
+  const diskKnown = $derived(live.some((p) => p.disk != null));
+  const cols = $derived.by<ValueCol[]>(() => {
+    const c: ValueCol[] = ['cpu', 'mem'];
+    if (sort === 'disk' && diskKnown) c.push('disk');
+    else if (gpuKnown) c.push('gpu');
+    else if (diskKnown) c.push('disk');
+    return c;
   });
+
+  // ------------------------------------------------------------------ ordering (frozen while you interact)
+  let current = $state.raw<string[]>([]);
+  const order = $derived(current);
+  let lastCfg = '';
+  let touching = false;
+  let idleUntil = 0;
+  let thawTimer: ReturnType<typeof setTimeout> | undefined;
+  let thaw = $state(0);
+  let openKey = $state<string | null>(null);
+  let detailOpen = $state(false);
+  let sheetOpen = $state(false);
+  let menuOpen = $state(false);
+
+  function frozen() {
+    return touching || Date.now() < idleUntil || openKey != null || detailOpen || sheetOpen || menuOpen || !!document.querySelector('.cm-layer');
+  }
+  function idle(ms = 2000) {
+    idleUntil = Date.now() + ms;
+    clearTimeout(thawTimer);
+    thawTimer = setTimeout(() => thaw++, ms + 30);
+  }
+  $effect(() => {
+    const onScroll = () => idle();
+    const onUp = () => {
+      if (!touching) return;
+      touching = false;
+      idle();
+    };
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    return () => {
+      window.removeEventListener('scroll', onScroll, { capture: true });
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onUp, true);
+      clearTimeout(thawTimer);
+    };
+  });
+  // overlays closing: re-sort a beat later (not under the finger)
+  $effect(() => {
+    if (!openKey && !detailOpen && !sheetOpen && !menuOpen) idle(700);
+  });
+
+  $effect(() => {
+    const m = rowMap;
+    void thaw;
+    const cfg = `${sort}|${grouped}|${showSystem}|${q}`;
+    const order = untrack(() => current);
+    if (cfg !== lastCfg) {
+      // the user changed what's listed: plain sort, no hysteresis, no freeze
+      lastCfg = cfg;
+      current = reorder([], m, sort, false);
+      return;
+    }
+    if (frozen()) {
+      // hold every row where it is; drop the ones that exited, append newcomers
+      const keep = order.filter((k) => m.has(k));
+      const seen = new Set(keep);
+      const fresh = reorder([], new Map([...m].filter(([k]) => !seen.has(k))), sort, false);
+      if (fresh.length || keep.length !== order.length) current = [...keep, ...fresh];
+      return;
+    }
+    const next = reorder(order, m, sort, true);
+    if (next.length !== order.length || next.some((k, i) => k !== order[i])) current = next;
+  });
+
   let showAll = $state(false);
   const LIMIT = 60;
-  const visible = $derived(showAll || query ? rows : rows.slice(0, LIMIT));
+  let expanded = $state.raw<Set<string>>(new Set());
+  const display = $derived.by(() => {
+    const keys = showAll || q ? order : order.slice(0, LIMIT);
+    const out: Row[] = [];
+    for (const k of keys) {
+      const r = rowMap.get(k);
+      if (!r) continue;
+      out.push(r);
+      if (r.children && expanded.has(k)) out.push(...r.children);
+    }
+    return out;
+  });
+  function toggleExpand(r: Row) {
+    const s = new Set(expanded);
+    if (s.has(r.key)) s.delete(r.key);
+    else s.add(r.key);
+    expanded = s;
+  }
 
-  let openKey = $state<string | null>(null);
-
-  function setSort(v: Sort) {
+  // ------------------------------------------------------------------ view options
+  let optsBtn = $state<HTMLElement>();
+  function setSort(v: SortKey) {
+    sort = v;
     sortPref.set(v);
     openKey = null;
   }
-  function toggleGroup() {
-    grouped = !grouped;
-    groupPref.set(grouped);
+  function setGrouped(v: boolean) {
+    grouped = v;
+    groupPref.set(v);
     openKey = null;
-    haptic('tick');
-    toast.show(grouped ? 'Grouped by app' : 'Showing every process', { icon: grouped ? 'apps' : 'activity', duration: 1600 });
+    expanded = new Set();
+  }
+  function setSystem(v: boolean) {
+    showSystem = v;
+    systemPref.set(v);
+    openKey = null;
+  }
+  const sortItems = $derived<MenuItem[]>(
+    (['cpu', 'mem', 'gpu', 'disk', 'name'] as SortKey[])
+      .filter((s) => (s === 'gpu' ? gpuKnown : s === 'disk' ? diskKnown : true))
+      .map((s) => ({
+        label: SORT_LABEL[s],
+        icon: s === 'cpu' ? 'cpu' : s === 'mem' ? 'memory' : s === 'gpu' ? 'gpu' : s === 'disk' ? 'disk' : 'text',
+        checked: sort === s,
+        run: () => setSort(s),
+      })),
+  );
+  const menuSections = $derived<MenuSection[]>([
+    { title: 'Sort by', items: sortItems },
+    {
+      items: [
+        { label: 'Group by app', icon: 'apps', checked: grouped, run: () => setGrouped(!grouped) },
+        { label: 'Show system processes', icon: 'settings', checked: showSystem, run: () => setSystem(!showSystem) },
+      ],
+    },
+  ]);
+
+  // ------------------------------------------------------------------ action sheet (confirmations, priority)
+  let sheet = $state.raw<{ title?: string; message?: string; choices: SheetChoice[] }>({ choices: [] });
+  function ask(s: typeof sheet) {
+    sheet = s;
+    sheetOpen = true;
   }
 
-  // ------------------------------------------------------------------ kill
-  async function kill(row: Row, all = row.count > 1) {
-    if (row.prot) {
-      toast.warning(`${row.label} can't be ended — ${row.prot.toLowerCase()}.`);
+  function askEnd(r: Row) {
+    if (r.prot) {
+      toast.warning(`${r.label} can't be ended — ${r.prot.toLowerCase()}.`);
       return;
     }
-    busyKeys = new Set(busyKeys).add(row.key);
+    haptic('warning');
+    const group = r.count > 1;
+    ask({
+      title: group ? `End ${r.label}?` : `End ${r.label} (PID ${r.pids[0]})?`,
+      message: group ? `This closes all ${r.count} of its processes. Unsaved work will be lost.` : 'Unsaved work in it will be lost.',
+      choices: group
+        ? [
+            { label: `End all ${r.count} processes`, destructive: true, run: () => kill(r, true) },
+            { label: 'End main process only', destructive: true, run: () => kill(r, false) },
+          ]
+        : [{ label: 'End process', destructive: true, run: () => kill(r, false) }],
+    });
+  }
+
+  function askPriority(r: Row) {
+    ask({
+      title: `${r.label} priority`,
+      message: 'Lower priority lets everything else go first when the CPU is busy. Nothing is closed.',
+      choices: MENU_PRIORITIES.map((p) => ({ label: PRIORITY_LABEL[p], checked: r.priority === p, run: () => setPriority(r, p) })),
+    });
+  }
+
+  function askRestart(r: Row) {
+    ask({
+      title: `Restart ${r.label}?`,
+      message: `${r.label} will close and open again${r.count > 1 ? ` (all ${r.count} processes)` : ''}. Unsaved work may be lost.`,
+      choices: [{ label: 'Restart', icon: 'restart', run: () => restart(r) }],
+    });
+  }
+
+  // ------------------------------------------------------------------ mutations
+  const routeMissing = (e: unknown) => e instanceof ApiError && (e.unsupported || e.status === 404 || e.status === 405);
+  const setBusy = (k: string, on: boolean) => {
+    const s = new Set(busyKeys);
+    if (on) s.add(k);
+    else s.delete(k);
+    busyKeys = s;
+  };
+
+  async function kill(r: Row, all: boolean) {
+    if (r.prot) return;
+    setBusy(r.key, true);
     try {
       let n = 0;
-      if (all) {
-        const r = await api.post<KillByNameResult>('/processes/kill-by-name', { name: row.name });
-        n = r.killed;
-        if (!n) throw new Error(r.results.find((x) => x.error)?.error ?? `Couldn't end ${row.label}`);
+      if (all && r.count > 1) {
+        const res = await api.post<KillByNameResult>('/processes/kill-by-name', { name: r.name });
+        n = res.killed;
+        if (!n) throw new Error(res.results.find((x) => x.error)?.error ?? `Couldn't end ${r.label}`);
+        gonePids = new Set([...gonePids, ...r.pids]);
       } else {
-        const r = await api.post<KillResult>(`/processes/${row.pids[0]}/kill`, {});
-        if (!r.killed) throw new Error(r.error ?? `Couldn't end ${row.label}`);
+        const res = await api.post<KillResult>(`/processes/${r.pids[0]}/kill`, {});
+        if (!res.killed) throw new Error(res.error ?? `Couldn't end ${r.label}`);
         n = 1;
+        gonePids = new Set([...gonePids, r.pids[0]]);
       }
       openKey = null;
-      removing = new Set(removing).add(row.key);
       haptic('success');
-      toast.show(n > 1 ? `Ended ${n} ${row.label} processes` : `Ended ${row.label}`, { icon: 'check-circle' });
-      if (detail?.key === row.key) detailOpen = false;
+      toast.show(n > 1 ? `Ended ${n} ${r.label} processes` : `Ended ${r.label}`, { icon: 'check-circle' });
+      if (detailOpen && detail && (detail.key === r.key || r.pids.includes(detail.pids[0]))) detailOpen = false;
       setTimeout(async () => {
-        await fetchList();
-        const s = new Set(removing);
-        s.delete(row.key);
-        removing = s;
-      }, 900);
+        await refresh();
+        gonePids = new Set();
+      }, 1200);
     } catch (e) {
       haptic('error');
-      toast.error(e instanceof ApiError ? e.message : ((e as Error)?.message ?? `Couldn't end ${row.label}`));
+      toast.error(e instanceof ApiError ? e.message : ((e as Error)?.message ?? `Couldn't end ${r.label}`));
     } finally {
-      const s = new Set(busyKeys);
-      s.delete(row.key);
-      busyKeys = s;
+      setBusy(r.key, false);
     }
   }
 
-  async function reveal(row: Row) {
-    if (!row.exe) return;
-    const dir = row.exe.replace(/[\\/][^\\/]*$/, '');
+  function patch(pids: number[], o: Omit<Over, 'until'>) {
+    for (const pid of pids) overrides.set(pid, { ...overrides.get(pid), ...o, until: Date.now() + 9000 });
+    procs = procs.map(applyOver);
+  }
+  function unpatch(pids: number[], prev: Row[]) {
+    for (const pid of pids) overrides.delete(pid);
+    const m = new Map(prev.map((p) => [p.pids[0], p]));
+    procs = procs.map((p) => m.get(p.pids[0]) ?? p);
+  }
+
+  async function setPriority(r: Row, p: Priority) {
+    if (r.priority === p) return;
+    const pids = r.pids;
+    const prev = procs.filter((x) => pids.includes(x.pids[0]));
+    patch(pids, { priority: p });
+    haptic('select');
+    const res = await Promise.allSettled(pids.map((pid) => api.post<PriorityResult>(`/processes/${pid}/priority`, { priority: p })));
+    const ok = res.filter((x) => x.status === 'fulfilled').length;
+    if (!ok) {
+      unpatch(pids, prev);
+      const err = (res[0] as PromiseRejectedResult).reason;
+      haptic('error');
+      if (err instanceof ApiError && err.unsupported) {
+        caps.priority = false;
+        toast.warning("This PC's agent can't change priority yet.");
+      } else toast.error(err);
+      return;
+    }
+    haptic('success');
+    toast.show(`${r.label} set to ${PRIORITY_LABEL[p]} priority${ok < pids.length ? ` (${ok} of ${pids.length})` : ''}`, { icon: 'sliders' });
+  }
+
+  async function suspend(r: Row, on: boolean) {
+    const pids = r.pids;
+    const prev = procs.filter((x) => pids.includes(x.pids[0]));
+    patch(pids, { suspended: on });
+    haptic(on ? 'medium' : 'light');
+    const res = await Promise.allSettled(pids.map((pid) => api.post(`/processes/${pid}/${on ? 'suspend' : 'resume'}`, {})));
+    const ok = res.filter((x) => x.status === 'fulfilled').length;
+    if (!ok) {
+      unpatch(pids, prev);
+      const err = (res[0] as PromiseRejectedResult).reason;
+      haptic('error');
+      if (routeMissing(err)) {
+        caps.suspend = false;
+        toast.warning("This PC's agent can't suspend processes yet.");
+      } else toast.error(err);
+      return;
+    }
+    if (on) toast.undo(`Suspended ${r.label}`, () => suspend({ ...r, suspended: true }, false), { icon: 'pause' });
+    else toast.show(`Resumed ${r.label}`, { icon: 'play' });
+  }
+
+  async function restart(r: Row) {
+    setBusy(r.key, true);
     try {
-      await api.post('/files/open', { path: dir });
+      const res = await api.post<{ pid: number; name: string; restarted: boolean; previous_pid: number }>(`/processes/${r.pids[0]}/restart`, {});
       haptic('success');
-      toast.show('Opened on your PC', { icon: 'folder' });
+      toast.success(`Restarted ${r.label}`);
+      if (detailKey === `p:${r.pids[0]}` && res?.pid) detailKey = `p:${res.pid}`;
+      gonePids = new Set([...gonePids, ...r.pids]);
+      setTimeout(async () => {
+        await refresh();
+        gonePids = new Set();
+      }, 1500);
     } catch (e) {
-      toast.error(e);
+      haptic('error');
+      if (routeMissing(e)) {
+        caps.restart = false;
+        toast.warning("This PC's agent can't restart apps yet.");
+      } else toast.error(e);
+    } finally {
+      setBusy(r.key, false);
     }
   }
 
-  function menuFor(row: Row): MenuItem[] {
-    const items: MenuItem[] = [
-      { label: 'Details', icon: 'info', run: () => openDetail(row) },
-      { label: 'What is this?', icon: 'sparkle', run: () => openDetail(row, true) },
-    ];
-    if (row.exe) items.push({ label: 'Open file location', icon: 'folder', run: () => reveal(row) });
-    items.push({ label: 'Copy name', icon: 'copy', run: () => copy(row.name, 'Name') });
-    items.push({ label: 'Change priority', icon: 'sliders', disabled: true, run: () => {} });
-    if (!row.prot) {
-      if (row.count > 1) items.push({ label: `End all ${row.count}`, icon: 'trash', destructive: true, run: () => askKill(row, true) });
-      else items.push({ label: 'End process', icon: 'trash', destructive: true, run: () => askKill(row, false) });
-    }
-    return items;
-  }
-
-  // menu → kill still needs a hold: open the row's swipe action (or the detail sheet's hold button)
-  function askKill(row: Row, all: boolean) {
-    openDetail(row);
-    killAll = all;
+  function reveal(r: Row) {
+    if (!r.exe) return;
+    const dir = r.exe.replace(/[\\/][^\\/]*$/, '');
+    haptic('tick');
+    detailOpen = false;
+    nav.push('files', { path: dir });
   }
 
   async function copy(v: string, what: string) {
@@ -236,89 +500,133 @@
     }
   }
 
-  // ------------------------------------------------------------------ detail sheet + AI
-  let detailOpen = $state(false);
-  let detailKey = $state<string | null>(null);
-  let killAll = $state(true);
-  let lastDetail = $state.raw<Row | null>(null);
-  const detail = $derived(detailKey ? (list.find((r) => r.key === detailKey) ?? lastDetail) : null);
-  const insight = new AiStream();
+  function menuFor(r: Row): MenuItem[] {
+    const items: MenuItem[] = [
+      { label: 'Details', icon: 'info', run: () => openDetail(r) },
+      { label: 'What is this?', icon: 'sparkle', run: () => openDetail(r, true) },
+    ];
+    if (!r.prot && caps.suspend) items.push(r.suspended ? { label: 'Resume', icon: 'play', run: () => suspend(r, false) } : { label: 'Suspend', icon: 'pause', run: () => suspend(r, true) });
+    if (!r.prot && caps.priority) items.push({ label: 'Change priority…', icon: 'sliders', run: () => askPriority(r) });
+    if (r.exe) items.push({ label: 'Open file location', icon: 'folder', run: () => reveal(r) });
+    items.push({ label: 'Copy name', icon: 'copy', run: () => copy(r.name, 'Name') });
+    if (!r.prot) items.push({ label: r.count > 1 ? `End all ${r.count}…` : 'End process…', icon: 'trash', destructive: true, run: () => askEnd(r) });
+    return items;
+  }
 
-  function openDetail(row: Row, ai = false) {
-    detailKey = row.key;
-    lastDetail = row;
-    killAll = row.count > 1;
-    insight.reset();
-    detailOpen = true;
-    if (ai) askInsight(row);
+  // ------------------------------------------------------------------ detail sheet
+  let detailKey = $state<string | null>(null);
+  let forceAi = $state(false);
+  let lastDetail = $state.raw<Row | null>(null);
+  function findRow(key: string): Row | null {
+    if (key.startsWith('g:')) return allApps.find((r) => r.key === key) ?? null;
+    return live.find((r) => r.key === key) ?? null;
   }
-  function askInsight(row: Row) {
-    haptic('light');
-    insight.start('/ai/process-insight', { pid: row.pids[0], name: row.name });
-  }
+  const detail = $derived(detailKey ? (findRow(detailKey) ?? (lastDetail?.key === detailKey ? lastDetail : null)) : null);
   $effect(() => {
-    if (!detailOpen) insight.cancel();
+    if (detail) lastDetail = detail;
   });
 
-  // deep link: #/processes?pid=1234 or ?name=chrome.exe
+  function openDetail(r: Row, ai = false) {
+    openKey = null;
+    detailKey = r.key;
+    lastDetail = r;
+    forceAi = ai;
+    detailOpen = true;
+  }
+  function openPid(pid: number) {
+    const r = live.find((x) => x.pids[0] === pid) ?? procs.find((x) => x.pids[0] === pid);
+    if (!r) {
+      toast.show('That process is no longer running', { icon: 'info' });
+      return;
+    }
+    haptic('tick');
+    detailKey = r.key;
+    lastDetail = r;
+    forceAi = false;
+  }
+
+  // deep links: #/processes?pid=1234 · ?name=chrome.exe · &ai=1
   let linked = false;
   $effect(() => {
-    if (linked || !loaded || !list.length) return;
-    const pid = Number(params?.pid);
-    const name = params?.name ? String(params.name).toLowerCase() : null;
-    const hit = list.find((r) => (pid && r.pids.includes(pid)) || (name && (r.name.toLowerCase() === name || r.label.toLowerCase() === name)));
+    if (linked || !loaded || !procs.length) return;
     linked = true;
+    const pid = Number(params?.pid);
+    const name = params?.name ? String(params.name).toLowerCase().replace(/\.exe$/, '') : null;
+    let hit: Row | null = null;
+    if (pid) {
+      const p = procs.find((x) => x.pids[0] === pid) ?? null;
+      const app = p && grouped ? allApps.find((a) => a.children && a.pids[0] === pid) : null;
+      hit = app ?? p;
+    } else if (name) hit = allApps.find((a) => a.label.toLowerCase() === name) ?? null;
     if (hit) openDetail(hit, params?.ai === '1');
+    else if (pid || name) toast.show('That process is no longer running', { icon: 'info' });
   });
 
-  // ------------------------------------------------------------------ summary
+  // ------------------------------------------------------------------ first-visit swipe hint
+  let peekKey = $state<string | null>(null);
+  const peekReady = $derived(loaded && display.length > 0);
+  $effect(() => {
+    if (!peekReady || peekPref.get() || settings.reducedMotion) return;
+    const t1 = setTimeout(() => {
+      const first = display.find((r) => !r.prot && r.depth === 0);
+      if (!first || frozen()) return;
+      peekKey = first.key;
+      peekPref.set(true);
+      setTimeout(() => (peekKey = null), 1500);
+    }, 2600);
+    return () => clearTimeout(t1);
+  });
+
+  // ------------------------------------------------------------------ summary card
   const s = $derived(sys.value);
-  const topCpu = $derived(rows.length && sort === 'cpu' && !query ? rows[0] : null);
+  const metric = $derived(sort === 'name' ? 'cpu' : sort);
+  const used = $derived(
+    !s ? null : metric === 'cpu' ? s.cpu.usage : metric === 'mem' ? s.mem.used : metric === 'gpu' ? (s.gpu?.[0]?.usage ?? null) : null,
+  );
+  const scale = $derived(metric === 'cpu' || metric === 'gpu' ? 100 : metric === 'mem' ? (s?.mem.total ?? null) : null);
   const aiData = $derived({
     total,
     cpu: s ? Math.round(s.cpu.usage) : null,
     mem_pct: s ? Math.round(s.mem.percent) : null,
-    top_cpu: list.slice().sort((a, b) => b.cpu - a.cpu).slice(0, 5).map((r) => `${r.label} ${r.cpu.toFixed(1)}%`),
-    top_mem: list.slice().sort((a, b) => b.mem - a.mem).slice(0, 5).map((r) => `${r.label} ${bytes(r.mem)}`),
+    top_cpu: allApps.slice().sort((a, b) => b.cpu - a.cpu).slice(0, 5).map((r) => `${r.label} ${r.cpu.toFixed(1)}%`),
+    top_mem: allApps.slice().sort((a, b) => b.mem - a.mem).slice(0, 5).map((r) => `${r.label} ${memShort(r.mem)}`),
+    top_gpu: gpuKnown ? allApps.filter((r) => (r.gpu ?? 0) > 1).sort((a, b) => (b.gpu ?? 0) - (a.gpu ?? 0)).slice(0, 3).map((r) => `${r.label} ${Math.round(r.gpu ?? 0)}%`) : undefined,
+    unusual: [...anomalies].map(([k, a]) => `${k}: ${a.usual}`),
   });
 
+  function filterTo(label: string) {
+    query = label;
+    openKey = null;
+  }
+
   const anim = $derived(settings.reducedMotion ? 0 : 1);
+  const COLNAME: Record<ValueCol, string> = { cpu: 'CPU', mem: 'Mem', gpu: 'GPU', disk: 'Disk' };
 </script>
 
-<Page title="Processes" subtitle={loaded && !error ? `${total} running` : undefined} onrefresh={fetchList}>
+<Page title="Processes" subtitle={loaded && !error ? `${total} running` : undefined} onrefresh={refresh}>
   {#snippet actions()}
-    <Button variant="plain" round icon="apps" label={grouped ? 'Show every process' : 'Group by app'} onclick={toggleGroup} />
+    <span bind:this={optsBtn} class="optsbtn">
+      <Button
+        variant="plain"
+        round
+        icon="ellipsis"
+        label="View options"
+        onclick={() => {
+          haptic('tick');
+          menuOpen = !menuOpen;
+        }}
+      />
+    </span>
   {/snippet}
   {#snippet header()}
     <div class="hdr">
       <SearchField bind:value={query} placeholder="Search name, path or PID" />
-      <Segmented
-        options={[
-          { value: 'cpu', label: 'CPU' },
-          { value: 'mem', label: 'Memory' },
-          { value: 'name', label: 'Name' },
-        ]}
-        bind:value={sort}
-        onchange={(v) => setSort(v as Sort)}
-        label="Sort by"
-      />
     </div>
   {/snippet}
 
   <div class="stack">
-    {#if !query}
-      <Card title="Overview" icon="activity" stale={sys.stale} ai={{ topic: 'processes', title: 'Processes', data: aiData }}>
-        <div class="ov">
-          <div><span class="ovv metric">{s ? pct(s.cpu.usage) : '–'}</span><span class="ovl">CPU</span></div>
-          <div><span class="ovv metric">{s ? bytes(s.mem.used) : '–'}</span><span class="ovl">Memory</span></div>
-          <div><span class="ovv metric">{loaded && !error ? total : (s?.process_count ?? '–')}</span><span class="ovl">Processes</span></div>
-        </div>
-        {#if topCpu && topCpu.cpu >= 8}
-          <p class="ovnote">
-            <strong>{topCpu.label}</strong> is the busiest at <span class="num">{topCpu.cpu.toFixed(0)}%</span> CPU{topCpu.count > 1 ? ` across ${topCpu.count} processes` : ''}.
-          </p>
-        {/if}
-      </Card>
+    {#if !q && loaded && procs.length}
+      <TopBar apps={allApps} {sort} {used} {scale} stale={sys.stale || !!error} ai={{ topic: 'processes', title: 'Processes', data: aiData }} onpick={filterTo} />
     {/if}
 
     {#if !loaded}
@@ -327,122 +635,98 @@
           <div class="skrow"><Skeleton w="34px" h="34px" r="9px" /><div class="sklines"><Skeleton w="{40 + ((i * 17) % 40)}%" h="14px" /><Skeleton w="30%" h="11px" /></div></div>
         {/each}
       </ListGroup>
-    {:else if error && !list.length}
-      <EmptyState icon="warning" tone="warn" title="Couldn't load processes" body={error}>
-        {#snippet action()}<Button variant="tinted" icon="refresh" onclick={fetchList}>Try again</Button>{/snippet}
+    {:else if error && !procs.length}
+      <EmptyState icon={error.startsWith("Couldn't reach") ? 'wifi-off' : 'warning'} tone="warn" title="Couldn't load processes" body={error}>
+        {#snippet action()}<Button variant="tinted" icon="refresh" onclick={refresh}>Try again</Button>{/snippet}
       </EmptyState>
-    {:else if !rows.length}
-      <EmptyState icon="search" title={query ? `No results for “${query}”` : 'Nothing running'} body={query ? 'Try part of the name, the .exe, or a PID.' : undefined} compact />
+    {:else if !display.length}
+      <EmptyState icon="search" title={q ? `No results for “${query.trim()}”` : 'Nothing running'} body={q ? 'Try part of the name, the .exe, or a PID.' : undefined} compact>
+        {#snippet action()}{#if q}<Button variant="tinted" onclick={() => (query = '')}>Clear search</Button>{/if}{/snippet}
+      </EmptyState>
     {:else}
+      {#if error}
+        <p class="stalenote" transition:fade={{ duration: 160 * anim }}><Icon name="wifi-off" size={14} stroke={2.2} /> Couldn't refresh — showing the last list.</p>
+      {/if}
       <ListGroup
-        header={query ? `${rows.length} match${rows.length === 1 ? '' : 'es'}` : grouped ? 'Apps' : 'All processes'}
+        header={q ? `${shown.length} match${shown.length === 1 ? '' : 'es'}` : grouped ? 'Apps' : 'All processes'}
         footer="Swipe left and hold to end. Long-press for more."
       >
-        {#each visible as r (r.key)}
-          <div class="pitem" animate:flip={{ duration: 320 * anim }} out:slide={{ duration: 260 * anim }}>
-            <ProcRow
-              row={r}
-              {sort}
-              open={openKey === r.key}
-              busy={busyKeys.has(r.key)}
-              menu={menuFor(r)}
-              onopenchange={(o) => (openKey = o ? r.key : null)}
-              onselect={() => openDetail(r)}
-              onkill={() => kill(r)}
-            />
-          </div>
-        {/each}
-      </ListGroup>
-      {#if !showAll && !query && rows.length > LIMIT}
-        <div class="more" transition:fade>
-          <Button variant="tinted" full onclick={() => (showAll = true)}>Show all {rows.length}</Button>
+        <div class="colhead" role="group" aria-label="Sort by column">
+          <button class="ch-name" class:on={sort === 'name'} onclick={() => { haptic('select'); setSort('name'); }} aria-pressed={sort === 'name'}>Name</button>
+          {#each cols as c (c)}
+            <button class="ch c-{c}" class:on={sort === c} onclick={() => { haptic('select'); setSort(c); }} aria-pressed={sort === c} aria-label="Sort by {SORT_LABEL[c]}">
+              {COLNAME[c]}{#if sort === c}<Icon name="chevron-down" size={11} stroke={2.8} />{/if}
+            </button>
+          {/each}
         </div>
+        <div class="rows" role="list" onpointerdowncapture={() => (touching = true)}>
+          {#each display as r (r.key)}
+            <div class="pitem" role="listitem" animate:flip={{ duration: 280 * anim, easing: cubicOut }}>
+              <ProcRow
+                row={r}
+                {cols}
+                {sort}
+                open={openKey === r.key}
+                busy={busyKeys.has(r.key)}
+                peek={peekKey === r.key}
+                anomaly={r.depth === 0 ? anomalyFor(r) : null}
+                expanded={expanded.has(r.key)}
+                menu={menuFor(r)}
+                onopenchange={(o) => (openKey = o ? r.key : null)}
+                onselect={() => openDetail(r)}
+                onkill={() => kill(r, r.count > 1)}
+                onaskend={() => askEnd(r)}
+                onexpand={() => toggleExpand(r)}
+                onanomaly={() => openDetail(r, true)}
+              />
+            </div>
+          {/each}
+        </div>
+      </ListGroup>
+      {#if !showAll && !q && order.length > LIMIT}
+        <div class="more">
+          <Button variant="tinted" full onclick={() => (showAll = true)}>Show all {order.length}</Button>
+        </div>
+      {/if}
+      {#if hiddenSystem && !q}
+        <button class="sysnote" onclick={() => { haptic('tick'); setSystem(true); }}>
+          {hiddenSystem} system processes hidden · <span>Show</span>
+        </button>
       {/if}
     {/if}
   </div>
 </Page>
 
-<Sheet bind:open={detailOpen} detents={['medium', 'large']} closeButton title={detail?.label ?? ''} subtitle={detail ? (detail.count > 1 ? `${detail.count} processes` : `PID ${detail.pids[0]}`) : undefined}>
-  {#if detail}
-    {@const g = glyph(detail.name)}
-    <div class="sheet">
-      <div class="dhero">
-        <span class="dchip tint-{g.tint}">
-          {#if g.icon}<Icon name={g.icon} size={26} stroke={1.9} />{:else}<span class="dinitial">{detail.label.charAt(0).toUpperCase()}</span>{/if}
-        </span>
-        <div class="dstats">
-          <div><span class="metric dv">{detail.cpu.toFixed(1)}<small>%</small></span><span class="dl">CPU</span></div>
-          <div><span class="metric dv">{bytes(detail.mem)}</span><span class="dl">Memory</span></div>
-          {#if detail.count > 1}
-            <div><span class="metric dv">{detail.count}</span><span class="dl">Processes</span></div>
-          {:else if detail.start}
-            <div><span class="metric dv">{ago(detail.start).replace(' ago', '')}</span><span class="dl">Running</span></div>
-          {/if}
-        </div>
-      </div>
+<PullDownMenu bind:open={menuOpen} anchor={optsBtn} sections={menuSections} label="View options" />
 
-      <section class="aiwrap" aria-label="What is this?">
-        <div class="aihead">
-          <span class="aititle"><Icon name="sparkle" size={15} stroke={2.2} /> What is this?</span>
-          {#if insight.started && !insight.running}
-            <Button variant="plain" size="sm" icon="refresh" onclick={() => askInsight(detail)}>Ask again</Button>
-          {/if}
-        </div>
-        {#if insight.started}
-          <AiAnswer stream={insight} onretry={() => askInsight(detail)} onexecuted={() => { detailOpen = false; fetchList(); }} />
-        {:else}
-          <p class="aihint">Find out what {detail.label} does, whether it's normal for it to use this much, and if it's safe to end.</p>
-          <Button variant="tinted" icon="sparkle" onclick={() => askInsight(detail)}>Ask AI</Button>
-        {/if}
-      </section>
+<ActionSheet bind:open={sheetOpen} title={sheet.title} message={sheet.message} choices={sheet.choices} />
 
-      <ListGroup>
-        <ListRow title="Name" value={detail.name} mono onclick={() => copy(detail.name, 'Name')} chevron={false} />
-        {#if detail.exe}<ListRow title="Location" subtitle={detail.exe} onclick={() => reveal(detail)} icon="folder" iconTint="none" />{/if}
-        {#if detail.user}<ListRow title="User" value={detail.user} />{/if}
-        <ListRow title={detail.count > 1 ? 'PIDs' : 'PID'} value={detail.pids.slice(0, 6).join(', ') + (detail.pids.length > 6 ? ` +${detail.pids.length - 6}` : '')} mono onclick={() => copy(detail.pids.join(' '), 'PIDs')} chevron={false} />
-        {#if detail.parent}<ListRow title="Parent PID" value={detail.parent} mono />{/if}
-        {#if detail.status}<ListRow title="Status" value={detail.status.charAt(0).toUpperCase() + detail.status.slice(1)} />{/if}
-      </ListGroup>
-
-      {#if detail.prot}
-        <p class="protnote"><Icon name="lock" size={14} stroke={2.2} /> {detail.prot}. Windows needs it to keep running, so it can't be ended from here.</p>
-      {:else}
-        <div class="killzone">
-          {#if detail.count > 1}
-            <Segmented
-              options={[
-                { value: 'all', label: `All ${detail.count}` },
-                { value: 'one', label: 'Main process only' },
-              ]}
-              value={killAll ? 'all' : 'one'}
-              onchange={(v) => (killAll = v === 'all')}
-              size="sm"
-              label="What to end"
-            />
-          {/if}
-          <HoldButton
-            full
-            tone="bad"
-            icon="trash"
-            label={detail.count > 1 && killAll ? `Hold to end all ${detail.count}` : `Hold to end ${detail.label}`}
-            holdingLabel="Keep holding…"
-            busy={busyKeys.has(detail.key)}
-            onconfirm={() => kill(detail, killAll && detail.count > 1)}
-          />
-          <p class="killnote">Unsaved work in {detail.label} will be lost.</p>
-        </div>
-      {/if}
-    </div>
-  {/if}
-</Sheet>
+<DetailSheet
+  bind:open={detailOpen}
+  row={detail}
+  anomaly={detail ? anomalyFor(detail) : null}
+  baseline={detail ? baselines[keyName(detail.name)] : undefined}
+  {forceAi}
+  busy={detail ? busyKeys.has(detail.key) : false}
+  {caps}
+  onkill={kill}
+  onsuspend={suspend}
+  onrestart={askRestart}
+  onreveal={reveal}
+  onpriority={askPriority}
+  onopenpid={openPid}
+  onexecuted={() => {
+    detailOpen = false;
+    refresh();
+  }}
+/>
 
 <style>
   .hdr {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
     padding-bottom: var(--sp-2);
+  }
+  .optsbtn {
+    display: inline-flex;
   }
   .stack {
     display: flex;
@@ -454,40 +738,67 @@
     margin-bottom: 0;
     margin-top: var(--sp-2);
   }
-  .pitem {
+  .rows {
     position: relative;
   }
-
-  .ov {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--sp-2);
+  .pitem {
+    position: relative;
+    background: var(--surface);
   }
-  .ov > div {
+  .colhead {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .ovv {
-    font-size: var(--fs-title3);
-    white-space: nowrap;
-  }
-  .ovl {
+    align-items: stretch;
+    gap: 6px;
+    height: 34px;
+    padding: 0 var(--sp-4);
+    border-bottom: 0.5px solid var(--separator);
     font-size: var(--fs-caption1);
-    color: var(--label-3);
-  }
-  .ovnote {
-    margin: var(--sp-3) 0 0;
-    padding-top: var(--sp-3);
-    border-top: 0.5px solid var(--separator);
-    font-size: var(--fs-footnote);
-    color: var(--label-2);
-  }
-  .ovnote strong {
-    color: var(--label);
     font-weight: var(--w-semibold);
+    color: var(--label-3);
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
   }
-
+  .colhead button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* 44 px tall hit area on a 34 px strip */
+  .colhead button::after {
+    content: '';
+    position: absolute;
+    inset: -5px -3px;
+  }
+  .colhead button.on {
+    color: var(--accent);
+  }
+  .ch-name {
+    flex: 1;
+    min-width: 0;
+    padding-left: calc(34px + var(--sp-3));
+  }
+  .ch {
+    flex-shrink: 0;
+    justify-content: flex-end;
+  }
+  .c-cpu,
+  .c-gpu {
+    width: 44px;
+  }
+  .c-mem {
+    width: 64px;
+  }
+  .c-disk {
+    width: 56px;
+  }
+  .ch :global(svg) {
+    margin-right: -3px;
+  }
   .skrow {
     display: flex;
     align-items: center;
@@ -503,137 +814,24 @@
   .more {
     padding: 0 var(--sp-2);
   }
-
-  /* sheet */
-  .sheet {
+  .stalenote {
     display: flex;
-    flex-direction: column;
-    gap: var(--sp-4);
-    padding-bottom: var(--sp-6);
-  }
-  .sheet :global(.group) {
-    margin: 0;
-  }
-  .dhero {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-4);
-  }
-  .dchip {
-    width: 56px;
-    height: 56px;
-    border-radius: 14px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .dinitial {
-    font-family: var(--font-rounded);
-    font-weight: var(--w-bold);
-    font-size: var(--fs-title2);
-  }
-  .tint-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .tint-good {
-    background: color-mix(in oklch, var(--good) 18%, transparent);
-    color: var(--good);
-  }
-  .tint-warn {
-    background: color-mix(in oklch, var(--warn) 18%, transparent);
-    color: var(--warn);
-  }
-  .tint-bad {
-    background: color-mix(in oklch, var(--bad) 18%, transparent);
-    color: var(--bad);
-  }
-  .tint-cool {
-    background: color-mix(in oklch, var(--cool) 18%, transparent);
-    color: var(--cool);
-  }
-  .tint-neutral {
-    background: var(--fill);
-    color: var(--label-2);
-  }
-  .dstats {
-    flex: 1;
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--sp-2);
-  }
-  .dstats > div {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    min-width: 0;
-  }
-  .dv {
-    font-size: var(--fs-title3);
-    white-space: nowrap;
-  }
-  .dv small {
-    font-size: 0.7em;
-    margin-left: 1px;
-    opacity: 0.75;
-  }
-  .dl {
-    font-size: var(--fs-caption1);
-    color: var(--label-3);
-  }
-  .aiwrap {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    padding: var(--sp-4);
-    border-radius: var(--r-card);
-    background: var(--accent-softer);
-  }
-  .aiwrap :global(.btn) {
-    align-self: flex-start;
-  }
-  .aihead {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    min-height: 28px;
-  }
-  .aititle {
-    display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: var(--fs-subhead);
-    font-weight: var(--w-semibold);
-    color: var(--accent);
-  }
-  .aihint {
-    margin: 0;
-    font-size: var(--fs-subhead);
-    color: var(--label-2);
-    line-height: 1.4;
-  }
-  .protnote {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
     margin: 0 var(--sp-2);
     font-size: var(--fs-footnote);
-    color: var(--label-3);
-    line-height: 1.4;
+    color: var(--warn);
   }
-  .protnote :global(svg) {
-    flex-shrink: 0;
-    margin-top: 2px;
-  }
-  .killzone {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-  }
-  .killnote {
-    margin: 0;
-    text-align: center;
+  .sysnote {
+    align-self: center;
+    min-height: 44px;
+    padding: 0 var(--sp-4);
     font-size: var(--fs-footnote);
     color: var(--label-3);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .sysnote span {
+    color: var(--accent);
+    font-weight: var(--w-semibold);
   }
 </style>

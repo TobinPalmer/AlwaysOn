@@ -1,0 +1,250 @@
+<!--
+  "What is this?" for one process / app.
+  - Known executables show the cached signature one-liner (signatures.ts) plus a deep-dive button.
+  - Unknown or unsigned binaries, anything above 20% CPU, and anything running above its own
+    baseline stream an explanation automatically (POST /ai/process-insight) with the baseline and
+    current usage in the body so the answer can say "usually 1%, now 11%".
+  - Finished answers are cached per executable (localStorage) and shown with "Answered 2 h ago".
+  - Proposals (end, set priority…) render through AiAnswer: dangerous ones need a hold.
+-->
+<script lang="ts">
+  import Icon from '$lib/ui/Icon.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import { md } from '$lib/core/md';
+  import { haptic } from '$lib/core/haptics';
+  import { ago } from '$lib/core/format';
+  import type { Proposal } from '$lib/types/ai';
+  import AiAnswer from '../AiAnswer.svelte';
+  import { AiStream } from '../stream.svelte';
+  import { signatureFor } from './signatures';
+  import type { Anomaly, Baseline, ProcDetails, Row } from './model';
+
+  interface Props {
+    row: Row;
+    details: ProcDetails | null;
+    /** details request finished (ok or not): safe to decide on auto-run */
+    ready: boolean;
+    anomaly: Anomaly | null;
+    baseline: Baseline | undefined;
+    /** opened via "What is this?" / ai=1 / the Unusual badge: always stream */
+    force?: boolean;
+    onexecuted?: (p: Proposal) => void;
+  }
+  let { row, details, ready, anomaly, baseline, force = false, onexecuted }: Props = $props();
+
+  const KEY = 'ao.monitor.processes.insights';
+  const MAX = 40;
+  /** cached answers for busy / unusual processes go stale quickly */
+  const FRESH_MS = 30 * 60_000;
+  const KEEP_MS = 14 * 86_400_000;
+  type Cached = { text: string; at: number };
+
+  const cacheKey = $derived((row.exe || row.name).toLowerCase());
+  function readCache(): Record<string, Cached> {
+    try {
+      return JSON.parse(localStorage.getItem(KEY) ?? '{}') ?? {};
+    } catch {
+      return {};
+    }
+  }
+  function writeCache(k: string, v: Cached) {
+    try {
+      const all = readCache();
+      all[k] = v;
+      const keep = Object.entries(all)
+        .filter(([, c]) => Date.now() - c.at < KEEP_MS)
+        .sort((a, b) => b[1].at - a[1].at)
+        .slice(0, MAX);
+      localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(keep)));
+    } catch {
+      /* storage full / private mode: just don't cache */
+    }
+  }
+
+  // read once per process (the sheet re-mounts this component per row key)
+  let cached = $state<Cached | null>(null);
+  $effect.pre(() => {
+    const c = readCache()[cacheKey];
+    cached = c && Date.now() - c.at < KEEP_MS ? c : null;
+  });
+
+  const sig = $derived(signatureFor(row.name));
+  const unsigned = $derived(details != null && details.signer === null);
+  const busy = $derived(row.cpu > 20);
+  const reason = $derived(
+    anomaly ? 'unusual' : unsigned ? 'unsigned' : busy ? 'busy' : !sig ? 'unknown' : null,
+  );
+
+  const stream = new AiStream();
+
+  function ask() {
+    haptic('light');
+    const pid = row.pids[0];
+    void stream.start('/ai/process-insight', {
+      pid,
+      pids: row.pids.slice(0, 32),
+      name: row.name,
+      exe: row.exe,
+      signer: details?.signer,
+      cmdline: details?.cmdline ?? undefined,
+      group_count: row.count,
+      current: { cpu: row.cpu, mem: row.mem, gpu: row.gpu, disk: row.disk },
+      baseline: baseline ? { cpu_p50: baseline.cpu_p50, cpu_p95: baseline.cpu_p95, mem_p50: baseline.mem_p50 } : null,
+      anomaly: anomaly ? { kind: anomaly.kind, usual: anomaly.usual } : null,
+      reason,
+    });
+  }
+
+  // auto-run once, when the reason warrants it and the cache doesn't already answer it
+  let decided = false;
+  $effect(() => {
+    if (decided || !ready) return;
+    decided = true;
+    const c = cached;
+    const fresh = c && (reason === 'unknown' || reason === 'unsigned' || !reason ? true : Date.now() - c.at < FRESH_MS);
+    if (force || (reason && !fresh)) ask();
+  });
+
+  // cache the finished answer
+  $effect(() => {
+    if (stream.finishedAt && !stream.error && stream.tw.target) {
+      const v = { text: stream.tw.target, at: stream.finishedAt };
+      writeCache(cacheKey, v);
+      cached = v;
+    }
+  });
+  $effect(() => () => stream.cancel());
+
+  const showCached = $derived(!stream.started && cached != null);
+  const NOTE: Record<string, string> = {
+    unusual: 'Running well above its usual level — here’s why that might be.',
+    unsigned: 'This program isn’t digitally signed, so it’s worth knowing what it is.',
+    busy: 'Using a lot of CPU right now.',
+  };
+</script>
+
+<section class="ins" aria-label="What is this?">
+  <div class="head">
+    <span class="title"><Icon name="sparkle" size={15} stroke={2.2} /> What is this?</span>
+    {#if (stream.started && !stream.running) || showCached}
+      <Button variant="plain" size="sm" icon="refresh" onclick={ask}>Ask again</Button>
+    {/if}
+  </div>
+
+  {#if sig}
+    <div class="sig">
+      <span class="sigt">{sig.title}</span>
+      <span class="sigp">{sig.publisher}</span>
+    </div>
+    <p class="blurb">{sig.blurb}</p>
+  {:else if unsigned}
+    <p class="flag"><Icon name="warning" size={14} stroke={2.2} /> Not signed by a publisher</p>
+  {/if}
+
+  {#if stream.started}
+    {#if reason && NOTE[reason] && stream.running && !stream.tw.shown}<p class="note">{NOTE[reason]}</p>{/if}
+    <AiAnswer {stream} onretry={ask} {onexecuted} />
+  {:else if showCached && cached}
+    <div class="answer">{@html md(cached.text)}</div>
+    <p class="when">Answered {ago(cached.at)}</p>
+  {:else if sig}
+    <Button variant="tinted" icon="sparkle" onclick={ask}>{anomaly || busy ? 'Why is it this busy?' : 'Is this normal?'}</Button>
+  {:else}
+    <p class="hint">Find out what {row.label} does, whether this much use is normal for it, and if it’s safe to end.</p>
+    <Button variant="tinted" icon="sparkle" onclick={ask}>Ask AI</Button>
+  {/if}
+</section>
+
+<style>
+  .ins {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-4);
+    border-radius: var(--r-card);
+    background: var(--accent-softer);
+  }
+  .ins > :global(.btn) {
+    align-self: flex-start;
+  }
+  .head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    min-height: 28px;
+    margin-bottom: calc(-1 * var(--sp-1));
+  }
+  .title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-semibold);
+    color: var(--accent);
+  }
+  .sig {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 8px;
+  }
+  .sigt {
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+  }
+  .sigp {
+    font-size: var(--fs-footnote);
+    color: var(--label-3);
+  }
+  .blurb,
+  .hint,
+  .note {
+    margin: 0;
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+  .blurb {
+    margin-top: calc(-1 * var(--sp-2));
+  }
+  .flag {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--warn);
+  }
+  .answer {
+    font-size: var(--fs-body);
+    line-height: 1.5;
+    color: var(--label);
+    text-wrap: pretty;
+  }
+  .answer :global(p + p),
+  .answer :global(ul),
+  .answer :global(ol) {
+    margin-top: 0.7em;
+  }
+  .answer :global(ul),
+  .answer :global(ol) {
+    padding-left: 1.2em;
+  }
+  .answer :global(strong) {
+    font-weight: var(--w-semibold);
+  }
+  .answer :global(code) {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--fill);
+    overflow-wrap: anywhere;
+  }
+  .when {
+    margin: calc(-1 * var(--sp-1)) 0 0;
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+  }
+</style>

@@ -1,0 +1,77 @@
+// Local signature table: a cached one-liner for well-known executables so the detail sheet can say
+// what something is instantly, without an AI round trip. Unknown names (or unsigned binaries that
+// aren't listed here) get the streamed AI explanation automatically.
+
+export interface Signature {
+  /** product name */
+  title: string;
+  publisher: string;
+  /** one-liner shown under "What is this?" */
+  blurb: string;
+  /** Windows needs it: ending it is refused anyway */
+  system?: boolean;
+}
+
+const T: Record<string, Signature> = {
+  chrome: { title: 'Google Chrome', publisher: 'Google LLC', blurb: 'Web browser. Every tab, extension and the GPU helper run as separate processes, so a dozen entries is normal.' },
+  msedge: { title: 'Microsoft Edge', publisher: 'Microsoft Corporation', blurb: 'Web browser. Each tab and extension runs in its own process.' },
+  msedgewebview2: { title: 'Edge WebView2', publisher: 'Microsoft Corporation', blurb: 'The embedded browser engine other apps (widgets, Teams, installers) use to draw their UI.' },
+  firefox: { title: 'Mozilla Firefox', publisher: 'Mozilla Corporation', blurb: 'Web browser; content, GPU and extension processes are split out.' },
+  code: { title: 'Visual Studio Code', publisher: 'Microsoft Corporation', blurb: 'Code editor. Extra processes are the extension host, file watcher, terminals and GPU helper.' },
+  'rust-analyzer': { title: 'rust-analyzer', publisher: 'rust-lang', blurb: 'The Rust language server VS Code starts for your workspace. It indexes the crate graph, so 1 GB+ of memory is normal.' },
+  node: { title: 'Node.js', publisher: 'OpenJS Foundation', blurb: 'JavaScript runtime — here, dev servers and tools you started from a terminal.' },
+  bzminer: { title: 'BzMiner', publisher: 'BzMiner', blurb: 'The GPU miner AlwaysOn supervises. Near-100% GPU is expected while it mines; CPU stays low.' },
+  vmmemwsl: { title: 'WSL 2 virtual machine', publisher: 'Microsoft Windows', blurb: 'Memory and CPU of the Linux VM behind WSL. Everything running inside Ubuntu shows up here.' },
+  wslservice: { title: 'WSL service', publisher: 'Microsoft Windows', blurb: 'Starts and manages the WSL 2 virtual machine.' },
+  explorer: { title: 'Windows Explorer', publisher: 'Microsoft Windows', blurb: 'The taskbar, Start menu and File Explorer windows. Restarting it fixes a frozen taskbar.' },
+  dwm: { title: 'Desktop Window Manager', publisher: 'Microsoft Windows', blurb: 'Composites every window on screen with the GPU.', system: true },
+  svchost: { title: 'Service Host', publisher: 'Microsoft Windows', blurb: 'Container for background Windows services (networking, audio, updates…).', system: true },
+  csrss: { title: 'Client/Server Runtime', publisher: 'Microsoft Windows', blurb: 'Core Windows subsystem for consoles and shutdown.', system: true },
+  lsass: { title: 'Local Security Authority', publisher: 'Microsoft Windows', blurb: 'Handles sign-in and security policy.', system: true },
+  services: { title: 'Service Control Manager', publisher: 'Microsoft Windows', blurb: 'Starts and stops Windows services.', system: true },
+  wininit: { title: 'Windows Start-Up', publisher: 'Microsoft Windows', blurb: 'Launches core services at boot.', system: true },
+  winlogon: { title: 'Windows Logon', publisher: 'Microsoft Windows', blurb: 'Manages sign-in, lock screen and Ctrl+Alt+Del.', system: true },
+  smss: { title: 'Session Manager', publisher: 'Microsoft Windows', blurb: 'Creates user sessions at start-up.', system: true },
+  system: { title: 'NT Kernel & System', publisher: 'Microsoft Windows', blurb: 'The Windows kernel: drivers, disk and network I/O are accounted here.', system: true },
+  registry: { title: 'Registry', publisher: 'Microsoft Windows', blurb: 'Holds the Windows registry in memory.', system: true },
+  'memory compression': { title: 'Memory Compression', publisher: 'Microsoft Windows', blurb: 'Compresses rarely used memory instead of paging it to disk.', system: true },
+  fontdrvhost: { title: 'Font Driver Host', publisher: 'Microsoft Windows', blurb: 'Renders fonts in a sandbox.', system: true },
+  msmpeng: { title: 'Microsoft Defender', publisher: 'Microsoft Windows', blurb: 'Antivirus engine. Short CPU and disk spikes are scheduled or on-access scans.', system: true },
+  securityhealthservice: { title: 'Windows Security Health', publisher: 'Microsoft Windows', blurb: 'Reports the status shown in Windows Security.' },
+  audiodg: { title: 'Windows Audio Graph', publisher: 'Microsoft Windows', blurb: 'Mixes and applies effects to all sound output.' },
+  sihost: { title: 'Shell Infrastructure Host', publisher: 'Microsoft Windows', blurb: 'Part of the Windows shell (notifications, Start).' },
+  taskhostw: { title: 'Task Host', publisher: 'Microsoft Windows', blurb: 'Runs scheduled tasks and DLL-based services.' },
+  ctfmon: { title: 'Text Input (CTF Loader)', publisher: 'Microsoft Windows', blurb: 'Keyboard layouts, IME and touch keyboard.' },
+  runtimebroker: { title: 'Runtime Broker', publisher: 'Microsoft Windows', blurb: 'Checks permissions for Store apps.' },
+  searchhost: { title: 'Windows Search', publisher: 'Microsoft Windows', blurb: 'The Start menu search UI. Suspended while closed.' },
+  startmenuexperiencehost: { title: 'Start menu', publisher: 'Microsoft Windows', blurb: 'Draws the Start menu. Suspended while closed.' },
+  shellexperiencehost: { title: 'Windows Shell Experience', publisher: 'Microsoft Windows', blurb: 'Action center, clock flyout and other shell pop-ups.' },
+  textinputhost: { title: 'Text Input Host', publisher: 'Microsoft Windows', blurb: 'Emoji panel, clipboard history and touch keyboard.' },
+  conhost: { title: 'Console Window Host', publisher: 'Microsoft Windows', blurb: 'Hosts a command-line program’s console.' },
+  openconsole: { title: 'Windows Terminal console', publisher: 'Microsoft Corporation', blurb: 'Console host bundled with Windows Terminal.' },
+  windowsterminal: { title: 'Windows Terminal', publisher: 'Microsoft Corporation', blurb: 'Terminal app with tabs for PowerShell, WSL and more.' },
+  pwsh: { title: 'PowerShell 7', publisher: 'Microsoft Corporation', blurb: 'Command-line shell, usually inside a terminal tab.' },
+  phoneexperiencehost: { title: 'Phone Link', publisher: 'Microsoft Corporation', blurb: 'Syncs notifications and photos with your phone.' },
+  onedrive: { title: 'OneDrive', publisher: 'Microsoft Corporation', blurb: 'Syncs your OneDrive files. Disk activity spikes while syncing.' },
+  discord: { title: 'Discord', publisher: 'Discord Inc.', blurb: 'Chat and voice app (Electron): UI, voice and GPU helpers run separately.' },
+  spotify: { title: 'Spotify', publisher: 'Spotify AB', blurb: 'Music player; playback, UI and cache run as separate processes.' },
+  steam: { title: 'Steam', publisher: 'Valve Corp.', blurb: 'Game launcher and store.' },
+  steamwebhelper: { title: 'Steam web helper', publisher: 'Valve Corp.', blurb: 'Renders the Steam store and library pages.' },
+  obsidian: { title: 'Obsidian', publisher: 'Dynalist Inc.', blurb: 'Markdown notes app (Electron).' },
+  '1password': { title: '1Password', publisher: 'AgileBits Inc.', blurb: 'Password manager and its browser helper.' },
+  'nvdisplay.container': { title: 'NVIDIA Display Container', publisher: 'NVIDIA Corporation', blurb: 'Hosts the NVIDIA Control Panel and display services.' },
+  nvcontainer: { title: 'NVIDIA Container', publisher: 'NVIDIA Corporation', blurb: 'Runs NVIDIA telemetry, overlay and update services.' },
+  'armourycrate.service': { title: 'Armoury Crate service', publisher: 'ASUSTeK Computer Inc.', blurb: 'ASUS fan, lighting and performance-mode service.' },
+  armourycrate: { title: 'Armoury Crate', publisher: 'ASUSTeK Computer Inc.', blurb: 'ASUS control app for fans, lighting and modes.' },
+  asusoptimization: { title: 'ASUS Optimization', publisher: 'ASUSTeK Computer Inc.', blurb: 'ASUS hotkeys and system optimisation service.' },
+  tailscaled: { title: 'Tailscale daemon', publisher: 'Tailscale Inc.', blurb: 'Keeps the Tailscale VPN tunnel up — AlwaysOn reaches your PC through it.' },
+  'tailscale-ipn': { title: 'Tailscale', publisher: 'Tailscale Inc.', blurb: 'Tailscale tray app.' },
+  glazewm: { title: 'GlazeWM', publisher: 'glzr.io', blurb: 'Tiling window manager.' },
+  zebar: { title: 'Zebar', publisher: 'glzr.io', blurb: 'Status bar for GlazeWM.' },
+  'alwayson-agent': { title: 'AlwaysOn agent', publisher: 'AlwaysOn', blurb: 'The program this app talks to. Protected so you can’t lock yourself out.', system: true },
+  hwinfo64: { title: 'HWiNFO', publisher: 'REALiX', blurb: 'Hardware sensor monitor.' },
+};
+
+export function signatureFor(name: string): Signature | null {
+  return T[name.toLowerCase().replace(/\.exe$/, '')] ?? null;
+}
