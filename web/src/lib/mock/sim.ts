@@ -22,7 +22,7 @@ const round = (v: number, d = 1) => Math.round(v * 10 ** d) / 10 ** d;
 // ------------------------------------------------------------------------------------------ state
 
 const BOOT = now() - (3 * 86400 + 7 * 3600 + 22 * 60) * 1000;
-const THREADS = 22;
+const THREADS = 24;
 
 interface Track {
   title: string;
@@ -127,18 +127,18 @@ export function system(): SystemSample {
   const cpuW = 18 + S.cpu * 0.9;
   return {
     ts: now(),
-    cpu: { usage: round(S.cpu), per_core: perCore(), freq_mhz: Math.round(2400 + S.cpu * 22), name: 'Intel Core Ultra 9 185H', cores: 16, threads: THREADS, temp_c: round(S.cpuTemp) },
+    cpu: { usage: round(S.cpu), per_core: perCore(), freq_mhz: Math.round(2400 + S.cpu * 22), name: 'AMD Ryzen AI 9 HX 370', cores: 12, threads: THREADS, temp_c: round(S.cpuTemp) },
     mem: { used: Math.round(S.mem * 32 * GiB), total: 32 * GiB, available: Math.round((1 - S.mem) * 32 * GiB), percent: round(S.mem * 100), swap_used: 1.2 * GiB, swap_total: 8 * GiB },
     gpu: [
       {
         index: 0,
-        name: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+        name: 'NVIDIA GeForce RTX 5080 Laptop GPU',
         usage: Math.round(S.gpu),
         mem_used: Math.round((S.minerOn ? 5.6 : 1.1) * GiB),
         mem_total: 8 * GiB,
         temp_c: Math.round(S.gpuTemp),
         power_w: round(S.minerOn ? 68 + rnd(-3, 3) : 9 + rnd(-1, 1)),
-        power_limit_w: 115,
+        power_limit_w: 150,
         fan_pct: Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100)),
         clock_mhz: S.minerOn ? 1785 : 420,
         mem_clock_mhz: S.minerOn ? 8001 : 405,
@@ -410,9 +410,9 @@ export function miner(): MinerStatus {
   const elec = on ? round((78 * 24 * 0.16) / 1000, 2) : 0;
   return {
     state: on ? 'mining' : 'stopped',
-    message: on ? 'Mining Pearl on the RTX 4070' : 'Stopped',
+    message: on ? 'Mining Pearl on the RTX 5080' : 'Stopped',
     coins: [prl, erg],
-    gpu: { name: 'RTX 4070 Laptop', temp_c: Math.round(S.gpuTemp), hotspot_c: Math.round(S.gpuTemp + 11), power_w: on ? round(68 + rnd(-2, 2)) : 9, power_limit_w: 115, fan_pct: Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100)), usage: Math.round(S.gpu), core_mhz: on ? 1785 : 420, mem_mhz: on ? 8001 : 405, vram_used_mib: on ? 5734 : 1100, vram_total_mib: 8188, temp_limit_c: 87 },
+    gpu: { name: 'RTX 5080 Laptop', temp_c: Math.round(S.gpuTemp), hotspot_c: Math.round(S.gpuTemp + 11), power_w: on ? round(68 + rnd(-2, 2)) : 9, power_limit_w: 150, fan_pct: Math.round(clamp((S.gpuTemp - 40) * 1.6, 0, 100)), usage: Math.round(S.gpu), core_mhz: on ? 1785 : 420, mem_mhz: on ? 8001 : 405, vram_used_mib: on ? 5734 : 1100, vram_total_mib: 16303, temp_limit_c: 87 },
     cpu: { temp_c: Math.round(S.cpuTemp), temp_limit_c: 95 },
     power_w: on ? 78 : null,
     earnings: {
@@ -653,7 +653,7 @@ export function timeline(): TimelineEntry[] {
     e(3, 'ai', 'info', 'Briefing refreshed'),
     e(14, 'packages', 'info', '11 updates available', 'winget 5 · apt 3 · npm 1 · Windows Update 1'),
     e(52, 'auth', 'success', 'iPhone connected'),
-    e(118, 'miner', 'success', 'Miner started', 'Pearl · RTX 4070 Laptop'),
+    e(118, 'miner', 'success', 'Miner started', 'Pearl · RTX 5080 Laptop'),
     e(240, 'perf', 'info', 'Performance mode → Balanced'),
     e(380, 'power', 'warn', 'Woke from sleep', 'Lid opened'),
     e(1440, 'packages', 'success', 'Upgraded 4 packages', 'winget'),
