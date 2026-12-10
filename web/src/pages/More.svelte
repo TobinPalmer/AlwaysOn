@@ -1,6 +1,9 @@
 <!--
   More: every destination, iOS-Settings style.
-  • PC profile card on top (name, OS, connection, uptime → Your PC) with Settings right beneath.
+  • PC card on top (core/more/PcCard): live status (connection, OS, uptime, CPU/temp/memory or a
+    pending power schedule → Your PC) plus quick Lock / Sleep / Restart (Sleep & Restart hold to confirm).
+  • Alerts row = the single "needs attention" number (unread alerts + security updates, the same
+    count as the More tab badge) with a plain-words breakdown; Settings right beneath.
   • Pinned (long-press any row → Pin) and Recent (visits tracked by the router) up top.
   • Each page gets its own coloured tile and a live trailing value (Updates badge, Battery %,
     Miner earnings, Camera state…) streamed from topics while this page is on screen.
@@ -24,16 +27,17 @@
   import type { IconName } from '$lib/ui/icons';
   import { GROUPS, ROUTES, findRoute, type RouteDef, type PageProps } from '$lib/router/routes';
   import { getLayer } from '$lib/router/layer';
-  import { nav } from '$lib/router/router.svelte';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { hub, topic } from '$lib/core/live.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
+  import { nav } from '$lib/router/router.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { topic } from '$lib/core/live.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { runAction } from '$lib/core/actions';
   import { search, loadActions, cachedActions, routeColor, allowed, type Hit } from '$lib/core/search';
-  import { inbox } from './core/settings/inbox.svelte.js';
+  import { inbox, attention, securityUpdates } from './core/settings/inbox.svelte.js';
+  import PcCard from './core/more/PcCard.svelte';
   import type { ActionSpec } from '$lib/types/core';
   import type { SystemSample, PerfState, NetworkStatus } from '$lib/types/system';
   import type { MediaState, ViewerState } from '$lib/types/desktop';
@@ -112,7 +116,15 @@
   const autoT = topic<AutomationsTopic>('automations');
   const shortT = topic<ShortcutsTopic>('shortcuts');
 
-  type Live = { text?: string; badge?: number; tone?: 'good' | 'warn' | 'bad' | 'accent' };
+  type Live = { text?: string; badge?: number; tone?: 'good' | 'warn' | 'bad' | 'accent'; sub?: string };
+  /** shorter blurbs where a live trailing value shares the row (keeps every subtitle on one line) */
+  const SHORT: Record<string, string> = {
+    miner: 'Hashrate & earnings',
+    performance: 'Modes & fan curves',
+    battery: 'Health & cycles',
+    system: 'CPU, GPU, memory & disks',
+    network: 'Wi-Fi, IPs & speed test',
+  };
   const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
   const read = <T,>(t: { value: T | undefined }, c?: string): T | undefined => (live && allowed(c) ? t.value : undefined);
 
@@ -153,7 +165,15 @@
           : { text: cap(miner.state), tone: miner.state === 'failed' || miner.state === 'cooling' ? 'bad' : miner.state === 'stopped' || miner.state === 'paused' ? 'warn' : undefined };
     }
     const pkg = read(pkgT, 'packages');
-    if (pkg) v.packages = pkg.total_updates ? { badge: pkg.total_updates } : { text: pkg.checking ? 'Checking…' : 'Up to Date' };
+    if (pkg) {
+      // security updates are part of the "needs attention" total; the row names them, the subtitle
+      // carries the full count (no second, conflicting red badge)
+      const sec = securityUpdates(pkg);
+      const n = pkg.total_updates;
+      v.packages = n
+        ? { text: sec ? `${sec} security` : `${n}`, tone: sec ? 'bad' : undefined, sub: `${n} update${n === 1 ? '' : 's'} ready${sec ? ` · ${sec} security` : ''}` }
+        : { text: pkg.checking ? 'Checking…' : 'Up to Date' };
+    }
     const wx = read(wxT, 'weather');
     if (wx?.current) v.weather = { text: `${Math.round(wx.current.temp)}°` };
     const cal = read(calT, 'calendar');
@@ -169,28 +189,15 @@
     return v;
   });
 
-  // ------------------------------------------------------------------ PC header card
+  // ------------------------------------------------------------------ needs attention
   // Alerts inbox: unread warning/error count (refresh on open, live bumps while here)
   $effect(() => {
     void inbox.refresh(true);
     return inbox.watch();
   });
   const info = $derived(session.info);
-  const uptime = $derived.by(() => {
-    const s = read(sysT, 'system')?.uptime_s;
-    if (!s) return '';
-    const d = Math.floor(s / 86400);
-    const h = Math.floor((s % 86400) / 3600);
-    const mi = Math.floor((s % 3600) / 60);
-    return `up ${d ? `${d}d ${h}h` : h ? `${h}h ${mi}m` : `${mi}m`}`;
-  });
-  const conn = $derived(
-    hub.status === 'live'
-      ? { label: 'Online', tone: 'good' }
-      : hub.status === 'connecting' || hub.status === 'reconnecting'
-        ? { label: 'Connecting…', tone: 'warn' }
-        : { label: 'Offline', tone: 'bad' },
-  );
+  const need = $derived(attention(read(pkgT, 'packages')));
+  const needTo = $derived(!need.alerts && need.security ? 'packages' : 'inbox');
 
   // ------------------------------------------------------------------ search
   const results = $derived(q ? search(q, specs, { pages: 8, jumps: 3, actions: 5 }) : null);
@@ -247,7 +254,7 @@
       ...(where === 'recent' ? [{ label: 'Remove from Recent', icon: 'close' as IconName, run: () => forget(r) }] : []),
     ]}
   >
-    <ListRow icon={r.icon} iconColor={routeColor(r.path)} iconTint={r.tint ?? 'accent'} title={r.title} subtitle={where === 'list' ? r.summary : undefined} to={r.path}>
+    <ListRow icon={r.icon} iconColor={routeColor(r.path)} iconTint={r.tint ?? 'accent'} title={r.title} subtitle={where === 'list' ? (values[r.path]?.sub ?? SHORT[r.path] ?? r.summary) : undefined} to={r.path}>
       {#snippet accessory()}{@render value(r.path)}{/snippet}
     </ListRow>
   </ContextMenu>
@@ -295,23 +302,14 @@
       </ListRow>
     </ListGroup>
   {:else}
+    <div class="body">
     <ListGroup>
-      <Pressable class="pc" to="settings/agent" feedback="highlight" label={`${info?.name ?? 'Your PC'}, ${conn.label}`}>
-        <span class="pc-tile" aria-hidden="true"><Icon name="laptop" size={30} stroke={1.9} /></span>
-        <span class="pc-text">
-          <span class="pc-name">{info?.name ?? 'Your PC'}</span>
-          <span class="pc-sub">
-            <span class="pc-dot {conn.tone}" aria-hidden="true"></span>
-            {[conn.label, info?.os === 'windows' ? 'Windows' : info?.os === 'macos' ? 'macOS' : info?.os === 'linux' ? 'Linux' : info?.os, uptime].filter(Boolean).join(' · ')}
-          </span>
-        </span>
-        <span class="pc-chev" aria-hidden="true"><Icon name="chevron-right" size={15} stroke={2.25} /></span>
-      </Pressable>
+      <PcCard {live} />
     </ListGroup>
     <ListGroup>
-      <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={inbox.unread ? undefined : 'Nothing new from your PC'} to="inbox">
+      <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={need.summary || 'Nothing needs your attention'} to={needTo}>
         {#snippet accessory()}
-          {#if inbox.unread}<Badge tone={inbox.urgent ? 'bad' : 'warn'} count={inbox.unread} />{/if}
+          {#if need.total}<Badge tone="bad" count={need.total} />{/if}
         {/snippet}
       </ListRow>
       <ListRow icon="settings" iconColor={routeColor('settings')} title="Settings" to="settings" />
@@ -335,6 +333,7 @@
       </ListGroup>
     {/each}
     <p class="tip"><Icon name="pin" size={13} stroke={2} /> Touch and hold a page to pin it to the top.</p>
+    </div>
   {/if}
 
   <p class="foot">AlwaysOn · {info?.version ? `agent ${info.version}` : 'not connected'}</p>
@@ -372,66 +371,14 @@
   .val.accent {
     color: var(--accent);
   }
-  :global(.pc) {
-    display: flex !important;
-    align-items: center;
-    gap: var(--sp-3);
-    min-height: 76px;
-    padding: var(--sp-3) var(--sp-4);
-  }
-  .pc-tile {
-    flex-shrink: 0;
-    width: 56px;
-    height: 56px;
-    border-radius: 14px;
-    display: grid;
-    place-items: center;
-    background: oklch(0.6 0.17 255);
-    color: #fff;
-  }
-  .pc-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .pc-name {
-    font-size: var(--fs-title3);
-    font-weight: var(--w-semibold);
-    color: var(--label);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .pc-sub {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-subhead);
-    color: var(--label-3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .pc-dot {
-    flex-shrink: 0;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--label-3);
-  }
-  .pc-dot.good {
-    background: var(--good);
-  }
-  .pc-dot.warn {
-    background: var(--warn);
-  }
-  .pc-dot.bad {
-    background: var(--bad);
-  }
-  .pc-chev {
-    color: var(--label-4);
+  /* Subtitles may wrap to a second line instead of truncating next to a trailing value.
+     Scoped to More's body, nothing leaks to other pages. */
+  .body :global(.lrow .sub) {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
   .clear {
     min-height: 44px;

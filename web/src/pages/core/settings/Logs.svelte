@@ -18,11 +18,11 @@
   import Icon from '$lib/ui/Icon.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { overlays } from '$lib/core/overlays.svelte';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { overlays } from '$lib/core/overlays.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { longpress } from '$lib/core/motion';
   import { num } from '$lib/core/format';
   import type { PageProps } from '$lib/router/routes';

@@ -3,13 +3,19 @@
   root, or scrolls to the top when already there. Long-press anywhere on the bar → a sparkle pops
   out of the finger and the command bar opens (ask / search / jump anywhere); a one-time coach mark
   teaches the gesture. Selected tabs swap to a filled glyph with identical geometry (no weight jump).
-  Live badges: More shows a quiet dot for routine updates (a red count only for security/critical
-  ones; hidden entirely with Settings › Notifications › Tab Badge off), Miner a dot when it's
-  stopped or overheating. A long-press swallows the click that follows so the tab under the
-  finger doesn't also activate.
+  Live badges: More shows the single "needs attention" count (unread alerts + security updates,
+  see pages/core/settings/inbox.svelte.ts — the same number More's Alerts row shows) as a red badge,
+  or a quiet dot when only routine updates are pending; hidden entirely with Settings › Notifications
+  › Tab Badge off. Miner gets a dot when it's stopped or overheating. A long-press swallows the click
+  that follows so the tab under the finger doesn't also activate.
+  Keyboard: one tab stop (roving tabindex); Left/Right/Home/End move focus, Enter/Space opens.
+  Presentation: `tabbar.setMode('hidden' | 'minimized' | 'visible')` / `tabbar.request(mode)` from
+  ./tabbar.svelte.ts; the legacy html[data-ao-tabs] attribute still works.
 -->
 <script lang="ts">
-  import { nav, TABS } from '$lib/router/router.svelte';
+  import { nav, TABS } from '$lib/router/router.svelte.js';
+  import { tabbar } from './tabbar.svelte.js';
+  import { attention, inbox } from '$pages/core/settings/inbox.svelte.js';
   import type { TabId } from '$lib/router/routes';
   import Pressable from './Pressable.svelte';
   import Icon from './Icon.svelte';
@@ -17,11 +23,11 @@
   import type { IconName } from './icons';
   import { longpress } from '$lib/core/motion';
   import { haptic } from '$lib/core/haptics';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { topic } from '$lib/core/live.svelte';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import type { PackagesTopic, PackageUpdate } from '$lib/types/packages';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { hub, topic } from '$lib/core/live.svelte.js';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import type { PackagesTopic } from '$lib/types/packages';
   import type { MinerStatus } from '$lib/types/miner';
 
   const COACH = 'tabbar-longpress';
@@ -30,13 +36,15 @@
   // live badges (only subscribe when the PC has the feature)
   const pkgT = topic<PackagesTopic>('packages');
   const minerT = topic<MinerStatus>('miner');
-  const updates = $derived(caps.known && !caps.has('packages') ? 0 : (pkgT.value?.total_updates ?? 0));
-  const SECURITY = /secur|critical|cve-|\bsecurity\b/i;
-  const isSecurity = (u: PackageUpdate) => SECURITY.test(`${u.source ?? ''} ${u.detail ?? ''} ${u.name}`);
-  /** security/critical updates get a counted red badge; routine ones only a dot */
-  const security = $derived(
-    updates ? (pkgT.value?.managers ?? []).reduce((n, m) => n + (m.updates ?? []).filter(isSecurity).length, 0) : 0,
-  );
+  const pkg = $derived(caps.known && !caps.has('packages') ? undefined : pkgT.value);
+  const updates = $derived(pkg?.total_updates ?? 0);
+  /** the one "needs attention" number (unread alerts + security updates) gets the red badge */
+  const need = $derived(attention(pkg));
+  // keep the alert count fresh app-wide (coalesced; re-checked whenever the link comes back)
+  $effect(() => {
+    if (hub.status === 'live') void inbox.refresh();
+  });
+  $effect(() => inbox.watch());
   const badgeOn = $derived(settings.notifications.tabBadge !== false);
   const minerAlert = $derived.by((): { level: 'bad' | 'warn'; label: string } | null => {
     if (caps.known && !caps.has('miner')) return null;
@@ -59,9 +67,9 @@
   };
 
   function ariaLabel(id: TabId, title: string) {
-    if (id === 'more' && updates && badgeOn) {
-      const base = `${title}, ${updates} update${updates === 1 ? '' : 's'}`;
-      return security ? `${base}, ${security} security` : base;
+    if (id === 'more' && badgeOn) {
+      if (need.total) return `${title}, ${need.total} need${need.total === 1 ? 's' : ''} attention: ${need.summary}`;
+      if (updates) return `${title}, ${updates} update${updates === 1 ? '' : 's'} available`;
     }
     if (id === 'miner' && minerAlert && badgeOn) return `${title}, ${minerAlert.label}`;
     return title;
@@ -90,6 +98,33 @@
     nav.tab(id);
   }
 
+  // ── roving tabindex: one tab stop; arrows / Home / End move focus between tabs ──
+  let list = $state<HTMLElement>();
+  let focusIdx = $state(-1); // -1 = follow the selected tab
+  const stop = $derived(focusIdx >= 0 ? focusIdx : index);
+  const items = () => [...(list?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
+  $effect(() => {
+    void TABS.length;
+    items().forEach((el, i) => (el.tabIndex = i === stop ? 0 : -1));
+  });
+  $effect(() => {
+    void nav.activeTab;
+    focusIdx = -1;
+  });
+  function onKeydown(e: KeyboardEvent) {
+    const n = TABS.length;
+    const next = e.key === 'ArrowRight' ? (stop + 1) % n : e.key === 'ArrowLeft' ? (stop - 1 + n) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    focusIdx = next;
+    items()[next]?.focus();
+  }
+  function onFocusout(e: FocusEvent) {
+    if (!list?.contains(e.relatedTarget as Node | null)) focusIdx = -1;
+  }
+
+  const mode = $derived(tabbar.mode);
+
   let bar = $state<HTMLElement>();
   let spark = $state<{ x: number; k: number } | null>(null);
   function summon(e: PointerEvent) {
@@ -105,22 +140,32 @@
   }
 </script>
 
-<nav class="tabbar material" aria-label="Tabs" style="--i:{index};--n:{TABS.length}" bind:this={bar} use:longpress={summon} onclickcapture={swallow}>
+<nav
+  class="tabbar material"
+  data-mode={mode}
+  aria-label="Tabs"
+  aria-hidden={mode === 'hidden' || undefined}
+  inert={mode === 'hidden'}
+  style="--i:{index};--n:{TABS.length}"
+  bind:this={bar}
+  use:longpress={summon}
+  onclickcapture={swallow}
+>
   <span class="pill" aria-hidden="true"></span>
   {#if spark}
     {#key spark.k}
       <span class="spark" style="left:{spark.x}px" aria-hidden="true"><Icon name="sparkle" size={26} stroke={2} /></span>
     {/key}
   {/if}
-  <div class="items" role="tablist">
+  <div class="items" role="tablist" aria-orientation="horizontal" tabindex="-1" bind:this={list} onkeydown={onKeydown} onfocusout={onFocusout}>
     {#each TABS as t (t.id)}
       {@const sel = nav.activeTab === t.id}
       <Pressable class="tabitem {sel ? 'sel' : ''}" role="tab" selected={sel} haptic="select" label={ariaLabel(t.id, t.title)} onclick={() => select(t.id)}>
         <span class="ic">
           <Icon name={sel ? filled[t.id] : t.icon} size={23} stroke={1.85} />
-          {#if t.id === 'more' && updates && badgeOn}
-            {#if security}
-              <span class="badge" aria-hidden="true">{security > 99 ? '99+' : security}</span>
+          {#if t.id === 'more' && badgeOn && (need.total || updates)}
+            {#if need.total}
+              {#key need.total}<span class="badge" aria-hidden="true">{need.total > 99 ? '99+' : need.total}</span>{/key}
             {:else}
               <span class="dot info" aria-hidden="true"></span>
             {/if}
@@ -161,6 +206,32 @@
       var(--shadow-float),
       inset 0 0 0 0.5px var(--hairline);
     padding: 4px;
+    transition:
+      transform var(--dur-spring-snappy) var(--spring-snappy),
+      opacity var(--dur-ui) var(--ease-out);
+  }
+  /* Thicker than the shared .material: content scrolling underneath must never stay legible
+     between the labels (~94% fill + 30px blur, saturate 180%). */
+  @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    .tabbar.material {
+      background: color-mix(in oklch, var(--material-solid) 94%, transparent);
+      -webkit-backdrop-filter: blur(30px) saturate(180%);
+      backdrop-filter: blur(30px) saturate(180%);
+    }
+  }
+  .tabbar[data-mode='hidden'] {
+    transform: translateX(-50%) translateY(calc(100% + var(--tabbar-bottom) + 16px));
+    opacity: 0;
+    pointer-events: none;
+  }
+  .tabbar[data-mode='minimized'] {
+    transform: translateX(-50%) translateY(10px) scale(0.84);
+  }
+  .tabbar[data-mode='minimized'] .lbl {
+    opacity: 0;
+  }
+  .tabbar[data-mode='minimized'] .ic {
+    transform: translateY(7px);
   }
   .items {
     position: relative;
@@ -289,9 +360,12 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    transition: opacity var(--dur-ui) var(--ease-out);
   }
   :global([data-motion='reduce']) .pill,
-  :global([data-motion='reduce']) .ic {
+  :global([data-motion='reduce']) .ic,
+  :global([data-motion='reduce']) .lbl,
+  :global([data-motion='reduce']) .tabbar {
     transition: none;
   }
   :global([data-motion='reduce']) .spark {
@@ -300,7 +374,9 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .pill,
-    .ic {
+    .ic,
+    .lbl,
+    .tabbar {
       transition: none;
     }
     .spark {

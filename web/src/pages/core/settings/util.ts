@@ -3,7 +3,7 @@
 //   timed(base)                             GET <base>/api/v1/health and measure the round trip
 
 import { haptic } from '$lib/core/haptics';
-import { toast } from '$lib/core/toast.svelte';
+import { toast } from '$lib/core/toast.svelte.js';
 import { transport } from '$lib/core/transport';
 
 export async function copyValue(label: string, value: string | number | null | undefined) {

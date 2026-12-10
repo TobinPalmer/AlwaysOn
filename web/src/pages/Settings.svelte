@@ -2,7 +2,8 @@
   Settings (iOS style). Root: Your PC banner, the look-and-feel knobs (appearance, accent, density
   with a live preview, motion, haptics, true black), General links to the sub-pages
   (Notifications, Assistant & Privacy, Face ID & Security, Connection) + Default Tab, paired
-  devices, About and Unpair (sheet + hold-to-confirm).
+  devices, Reset Home / Control Layout (sheet + hold-to-confirm), About and Unpair (sheet + hold-to-confirm).
+  The banner shows a skeleton for name + host until the PC's info has loaded (no placeholder flash).
   Pickers are real radio groups (role=radio + aria-checked, roving focus, arrow keys).
   Deep links: #/settings?sheet=tab (Default Tab sheet) · ?fail=devices (demo: device count fails).
 -->
@@ -17,15 +18,17 @@
   import Sheet from '$lib/ui/Sheet.svelte';
   import Button from '$lib/ui/Button.svelte';
   import HoldButton from '$lib/ui/HoldButton.svelte';
+  import Skeleton from '$lib/ui/Skeleton.svelte';
+  import { DEFAULT_ORDER as CONTROL_ORDER, resetControlLayout } from './core/control/tiles';
   import RadioGroup from './core/settings/RadioGroup.svelte';
-  import { settings, ACCENTS, type Appearance, type Density, type MotionPref, type Accent, type Settings } from '$lib/core/settings.svelte';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { hub } from '$lib/core/live.svelte';
+  import { settings, ACCENTS, type Appearance, type Density, type MotionPref, type Accent, type Settings } from '$lib/core/settings.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { hub } from '$lib/core/live.svelte.js';
   import { hapticsSupported, haptic } from '$lib/core/haptics';
   import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { TABS } from '$lib/router/routes';
-  import { biometricName } from './core/settings/lock.svelte';
+  import { biometricName } from './core/settings/lock.svelte.js';
   import { connectionKind, timedHealth } from './core/settings/util';
   import type { Device } from '$lib/types/core';
   import type { PageProps } from '$lib/router/routes';
@@ -93,6 +96,36 @@
         : { tone: 'warn', label: 'Connecting' },
   );
 
+  // ── banner: skeleton until the PC's info resolves (unless we know we're offline) ──
+  const info = $derived(session.info);
+  const infoLoading = $derived(!info && hub.status !== 'offline');
+
+  // ── reset layouts (Home widgets + Quick Controls; Control tiles) ──
+  type ResetWhat = 'home' | 'control';
+  const homeCustom = $derived(s.widgets !== undefined || s.toggles !== undefined);
+  const controlCustom = $derived.by(() => {
+    const c = s.controls;
+    if (!c) return false;
+    return c.hidden.length > 0 || c.order.length !== CONTROL_ORDER.length || c.order.some((id, i) => id !== CONTROL_ORDER[i]);
+  });
+  let resetWhat = $state<ResetWhat>('home');
+  let resetOpen = $state(false);
+  function askReset(what: ResetWhat) {
+    resetWhat = what;
+    resetOpen = true;
+  }
+  function doReset() {
+    if (resetWhat === 'home') {
+      settings.set('widgets', undefined);
+      settings.set('toggles', undefined);
+    } else {
+      resetControlLayout();
+    }
+    haptic('success');
+    toast.success(resetWhat === 'home' ? 'Home layout reset' : 'Control layout reset');
+    resetOpen = false;
+  }
+
   let unpairOpen = $state(false);
   async function unpair() {
     try {
@@ -108,17 +141,25 @@
 
 <Page title="Settings">
   <ListGroup>
-    <Pressable class="set-pc" to="settings/agent" feedback="highlight" label={`${session.info?.name ?? 'Your PC'}, ${status.label}`}>
+    <div class="banner" aria-busy={infoLoading || undefined}>
+    <Pressable class="set-pc" to="settings/agent" feedback="highlight" label={infoLoading ? 'Your PC, loading' : `${info?.name ?? 'Your PC'}, ${status.label}`}>
       <span class="pcicon" aria-hidden="true"><Icon name="laptop" size={30} stroke={1.6} /></span>
       <span class="pctext">
-        <span class="pcname">{session.info?.name ?? 'Your PC'}</span>
-        <span class="pcsub"><i class="dot tone-{status.tone}"></i>{status.label}{session.info?.hostname ? ` · ${session.info.hostname}` : ''}</span>
+        {#if infoLoading}
+          <Skeleton w={156} h={20} delay={0} />
+          <Skeleton w={204} h={14} delay={0} />
+        {:else}
+          <span class="pcname">{info?.name ?? 'Your PC'}</span>
+          <span class="pcsub"><i class="dot tone-{status.tone}"></i>{status.label}{info?.hostname ? ` · ${info.hostname}` : ''}</span>
+        {/if}
       </span>
       <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={16} stroke={2.5} /></span>
     </Pressable>
+    </div>
   </ListGroup>
 
   <ListGroup header="Appearance">
+    <div class="looks">
     <RadioGroup label="Appearance" options={APPEARANCES} value={s.appearance} onchange={(v) => settings.set('appearance', v)} class="set-looks" itemClass="set-look">
       {#snippet item(o, checked)}
         <span class="mock {o.value}" aria-hidden="true">
@@ -129,12 +170,14 @@
         <span class="radio" class:on={checked} aria-hidden="true">{#if checked}<Icon name="check" size={12} stroke={3.25} />{/if}</span>
       {/snippet}
     </RadioGroup>
+    </div>
     <ListRow title="True Black" subtitle="Pure black backgrounds in dark mode">
       {#snippet accessory()}<Switch checked={s.trueBlack} label="True black" onchange={(v) => settings.set('trueBlack', v)} />{/snippet}
     </ListRow>
   </ListGroup>
 
   <ListGroup header="Accent Color" footer={`${ACCENTS.find((a) => a.id === s.accent)?.name ?? ''} · used for buttons, toggles and highlights.`}>
+    <div class="swatches">
     <RadioGroup label="Accent color" options={SWATCHES} value={s.accent} onchange={(v) => settings.set('accent', v)} class="set-swatches" itemClass="set-sw">
       {#snippet item(o, checked)}
         <span class="swdot" data-accent={o.value} class:on={checked} aria-hidden="true">
@@ -142,9 +185,10 @@
         </span>
       {/snippet}
     </RadioGroup>
+    </div>
   </ListGroup>
 
-  <ListGroup header="Layout & Feel" footer={hapticsSupported ? 'Haptics need a supported phone; iPhone gives a light tick on toggles.' : undefined}>
+  <ListGroup header="Layout & Feel" footer={hapticsSupported ? 'Vibration feedback on supported phones. iPhone doesn’t allow web apps to vibrate.' : undefined}>
     <ListRow title="Density">
       {#snippet accessory()}
         <Segmented
@@ -159,13 +203,22 @@
         />
       {/snippet}
     </ListRow>
-    <div class="preview" aria-label={`Preview of the ${s.density} layout`} role="img">
-      <div class="ptiles">
-        <span class="ptile"><Icon name="cpu" size={16} /><b>34%</b><small>CPU</small></span>
-        <span class="ptile"><Icon name="gpu" size={16} /><b>61°</b><small>GPU</small></span>
-        <span class="ptile"><Icon name="memory" size={16} /><b>48%</b><small>Memory</small></span>
-      </div>
-      <span class="prow"><span class="pchip"></span><span class="pline"></span><span class="pval">On</span></span>
+    <div class="preview" data-d={s.density} aria-label={`Preview of the ${s.density} layout`} role="img">
+      {#each ['comfortable', 'compact'] as d (d)}
+        <div class="pv {d}" class:on={s.density === d} aria-hidden="true">
+          <div class="ptiles">
+            <span class="ptile"><Icon name="cpu" size={16} /><b>34%</b><small>CPU</small></span>
+            <span class="ptile"><Icon name="gpu" size={16} /><b>61°</b><small>GPU</small></span>
+            <span class="ptile"><Icon name="memory" size={16} /><b>48%</b><small>Memory</small></span>
+          </div>
+          <span class="prow">
+            <span class="pchip"><Icon name="wifi" size={14} stroke={2.2} /></span>
+            <span class="ptitle">Wi‑Fi</span>
+            <span class="pval">Home</span>
+            <Icon name="chevron-right" size={13} stroke={2.4} />
+          </span>
+        </div>
+      {/each}
     </div>
     <ListRow title="Reduce Motion">
       {#snippet accessory()}
@@ -197,6 +250,11 @@
     <ListRow title="Connection" icon="network" iconTint="cool" value={connValue} to="settings/connection" chevron />
   </ListGroup>
 
+  <ListGroup header="Home & Control" footer="Puts widgets, Quick Controls and tiles back in their original order and sizes. Your other settings stay.">
+    <ListRow title="Reset Home Layout" icon="home" iconTint="neutral" value={homeCustom ? undefined : 'Default'} disabled={!homeCustom} onclick={() => askReset('home')} />
+    <ListRow title="Reset Control Layout" icon="control" iconTint="neutral" value={controlCustom ? undefined : 'Default'} disabled={!controlCustom} onclick={() => askReset('control')} />
+  </ListGroup>
+
   <ListGroup header="Devices">
     <ListRow title="Paired Devices" icon="devices" iconTint="neutral" value={devices ? String(devices.length) : devErr ? '—' : ''} to="settings/devices" chevron />
     {#if devErr}
@@ -226,6 +284,18 @@
   </ListGroup>
 </Sheet>
 
+<Sheet bind:open={resetOpen} title={resetWhat === 'home' ? 'Reset Home layout?' : 'Reset Control layout?'} detents={['auto']}>
+  <div class="unpair">
+    <span class="ug reset"><Icon name={resetWhat === 'home' ? 'home' : 'control'} size={28} stroke={1.8} /></span>
+    <p>
+      {resetWhat === 'home'
+        ? 'Widgets, their sizes, stacks and the Quick Controls go back to how they were when you first paired. Hidden widgets come back.'
+        : 'Control tiles go back to their original order and every hidden tile comes back.'}
+    </p>
+    <HoldButton label="Hold to Reset" holdingLabel="Keep holding…" icon="refresh" tone="bad" full onconfirm={doReset} />
+  </div>
+</Sheet>
+
 <Sheet bind:open={unpairOpen} title="Unpair this phone?" detents={['auto']}>
   <div class="unpair">
     <span class="ug"><Icon name="unlock" size={28} stroke={1.8} /></span>
@@ -236,7 +306,7 @@
 
 <style>
   /* ── PC banner ── */
-  :global(.set-pc) {
+  .banner :global(.set-pc) {
     display: flex !important;
     align-items: center;
     gap: var(--sp-3);
@@ -258,9 +328,14 @@
   .pctext {
     flex: 1;
     min-width: 0;
+    min-height: 46px;
     display: flex;
     flex-direction: column;
+    justify-content: center;
     gap: 2px;
+  }
+  .pctext :global(.sk-wrap + .sk-wrap) {
+    margin-top: 6px;
   }
   .pcname {
     font-size: var(--fs-title3);
@@ -301,14 +376,14 @@
   }
 
   /* ── appearance cards ── */
-  :global(.set-looks) {
+  .looks :global(.set-looks) {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: var(--sp-2);
     padding: var(--sp-4) var(--sp-3) var(--sp-3);
     border-bottom: 0.5px solid var(--separator);
   }
-  :global(.set-look) {
+  .looks :global(.set-look) {
     display: flex !important;
     flex-direction: column;
     align-items: center;
@@ -387,19 +462,27 @@
   }
 
   /* ── accent swatches: 44×44 hit area, 30px dot, check on the selected one ── */
-  :global(.set-swatches) {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
+  /* one even row of 8 (each column is the hit area); 4 × 2 when the group is too narrow for 40px columns */
+  .swatches {
+    container-type: inline-size;
+  }
+  .swatches :global(.set-swatches) {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
     row-gap: 4px;
     padding: var(--sp-2);
   }
-  :global(.set-sw) {
-    width: 44px;
+  @container (max-width: 340px) {
+    .swatches :global(.set-swatches) {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+  .swatches :global(.set-sw) {
+    width: 100%;
     height: 44px;
     display: grid !important;
     place-items: center;
-    border-radius: 50% !important;
+    border-radius: 12px !important;
   }
   .swdot {
     width: 30px;
@@ -422,34 +505,59 @@
     color: oklch(0.25 0.04 70);
   }
 
-  /* ── density live preview (uses the same tokens the app does) ── */
+  /* ── density preview: two static mock-ups (real comfortable / compact metrics) crossfading with a
+     slight scale — opacity + transform only, nothing re-lays out ── */
   .preview {
-    display: flex;
-    flex-direction: column;
-    gap: var(--gap);
+    display: grid;
     padding: var(--sp-1) var(--sp-4) var(--sp-4) 0;
     margin-left: var(--sp-4);
     border-bottom: 0.5px solid var(--separator);
   }
+  .pv {
+    grid-area: 1 / 1;
+    align-self: start;
+    display: flex;
+    flex-direction: column;
+    gap: var(--pv-gap);
+    opacity: 0;
+    transform: scale(0.97);
+    transform-origin: 50% 0;
+    transition:
+      opacity var(--dur-ui) var(--ease-out),
+      transform var(--dur-spring) var(--spring-snappy);
+  }
+  .pv.on {
+    opacity: 1;
+    transform: none;
+  }
+  .pv.comfortable {
+    --pv-gap: 12px;
+    --pv-pad: 16px;
+    --pv-tile: 76px;
+    --pv-row: 48px;
+  }
+  .pv.compact {
+    --pv-gap: 8px;
+    --pv-pad: 12px;
+    --pv-tile: 64px;
+    --pv-row: 44px;
+  }
   .ptiles {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: var(--gap);
+    gap: var(--pv-gap);
   }
   .ptile {
-    height: var(--tile-h);
-    border-radius: calc(var(--r-card) - 4px);
+    height: var(--pv-tile);
+    border-radius: 14px;
     background: var(--fill);
-    padding: 0 var(--card-pad);
+    padding: 0 var(--pv-pad);
     display: grid;
     grid-template-columns: auto 1fr;
     grid-template-rows: 1fr 1fr;
     column-gap: 6px;
     align-items: center;
     color: var(--accent);
-    transition:
-      height var(--dur-ui) var(--ease-out),
-      padding var(--dur-ui) var(--ease-out);
   }
   .ptile :global(svg) {
     grid-row: 1 / 3;
@@ -466,31 +574,31 @@
     color: var(--label-3);
   }
   .prow {
-    height: calc(var(--row-h) - 4px);
-    border-radius: 10px;
+    height: var(--pv-row);
+    border-radius: 12px;
     background: var(--fill);
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
-    padding: 0 var(--card-pad);
-    transition: height var(--dur-ui) var(--ease-out);
+    gap: 10px;
+    padding: 0 var(--pv-pad) 0 10px;
+    color: var(--label-4);
   }
   .pchip {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    background: var(--accent);
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    background: var(--cool);
+    color: #fff;
   }
-  .pline {
+  .ptitle {
     flex: 1;
-    max-width: 40%;
-    height: 8px;
-    border-radius: 4px;
-    background: var(--label-4);
+    font-size: var(--fs-subhead);
+    color: var(--label);
   }
   .pval {
-    margin-left: auto;
-    font-size: var(--fs-footnote);
+    font-size: var(--fs-subhead);
     color: var(--label-3);
   }
 
@@ -516,6 +624,10 @@
     gap: var(--sp-4);
     padding: var(--sp-2) var(--sp-2) var(--sp-4);
   }
+  .ug.reset {
+    color: var(--accent);
+    background: var(--accent-softer, var(--fill));
+  }
   .ug {
     width: 60px;
     height: 60px;
@@ -533,14 +645,12 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .ptile,
-    .prow,
+    .pv,
     .swdot {
       transition: none;
     }
   }
-  :global([data-motion='reduce']) .ptile,
-  :global([data-motion='reduce']) .prow,
+  :global([data-motion='reduce']) .pv,
   :global([data-motion='reduce']) .swdot {
     transition: none;
   }

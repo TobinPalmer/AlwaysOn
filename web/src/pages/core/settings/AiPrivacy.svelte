@@ -18,10 +18,10 @@
   import Icon from '$lib/ui/Icon.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte';
-  import { settings, type AiPrefs } from '$lib/core/settings.svelte';
+  import { caps } from '$lib/core/session.svelte.js';
+  import { settings, type AiPrefs } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { AiModel, AiModelsResponse, AiSettings, AiSettingsPatch, AiThreadSummary } from '$lib/types/ai';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';

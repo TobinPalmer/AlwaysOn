@@ -1,11 +1,16 @@
-// Alert inbox state shared by More (unread badge), Settings › Notifications (link) and the Alerts page.
+// Alert inbox state shared by the tab bar (More badge), More, Settings › Notifications and the Alerts page.
 // Alerts = warning/error timeline entries (GET /timeline?level=warning,error + live `timeline` emits).
 // "Read" is per phone: the newest alert timestamp this phone has seen, kept in localStorage
 // (the agent has no per-device ack yet — backend gap).
+//
+// "Needs attention" is ONE number used everywhere (More tab badge, More's Alerts row, Inbox header):
+//   unread warning/error alerts + pending security/critical updates.
+// Routine updates never count (the tab shows a quiet dot for them; the Updates row shows the total).
 
 import { getTimeline, needsAttention } from '$lib/core/timeline';
-import { on } from '$lib/core/live.svelte';
+import { on } from '$lib/core/live.svelte.js';
 import type { TimelineEntry } from '$lib/types/core';
+import type { PackagesTopic, PackageUpdate } from '$lib/types/packages';
 import type { IconName } from '$lib/ui/icons';
 
 const KEY = 'ao.inbox.seen';
@@ -31,6 +36,8 @@ class Inbox {
   urgent = $state(false);
   #loading: Promise<void> | null = null;
   #last = 0;
+  #watchers = 0;
+  #unwatch: (() => void) | null = null;
 
   /** Refresh the unread count (coalesced; at most every 20 s unless forced). */
   refresh(force = false): Promise<void> {
@@ -61,17 +68,60 @@ class Inbox {
     }
   }
 
-  /** Live: bump the count when the PC raises a new warning/error. Returns unsubscribe. */
+  /**
+   * Live: bump the count when the PC raises a new warning/error. Returns unsubscribe.
+   * Ref-counted: the tab bar, More and Settings may all watch at once without double counting.
+   */
   watch(): () => void {
-    return on<TimelineEntry>('timeline', (d) => {
-      if (!d || !needsAttention(d.level) || d.ts <= this.seen) return;
-      this.unread = Math.min(99, this.unread + 1);
-      if (d.level === 'error') this.urgent = true;
-    });
+    if (this.#watchers++ === 0) {
+      this.#unwatch = on<TimelineEntry>('timeline', (d) => {
+        if (!d || !needsAttention(d.level) || d.ts <= this.seen) return;
+        this.unread = Math.min(99, this.unread + 1);
+        if (d.level === 'error') this.urgent = true;
+      });
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      if (--this.#watchers === 0) {
+        this.#unwatch?.();
+        this.#unwatch = null;
+      }
+    };
   }
 }
 
 export const inbox = new Inbox();
+
+// ------------------------------------------------------------------ needs attention
+const SECURITY = /secur|critical|cve-|\bsecurity\b/i;
+/** Security/critical package update (by source, detail or name). */
+export const isSecurityUpdate = (u: PackageUpdate) => SECURITY.test(`${u.source ?? ''} ${u.detail ?? ''} ${u.name}`);
+/** Pending security/critical updates in a `packages` topic value. */
+export function securityUpdates(pkg: PackagesTopic | undefined): number {
+  if (!pkg?.total_updates) return 0;
+  return (pkg.managers ?? []).reduce((n, m) => n + (m.updates ?? []).filter(isSecurityUpdate).length, 0);
+}
+
+export interface Attention {
+  /** unread warning/error alerts */
+  alerts: number;
+  /** pending security/critical updates */
+  security: number;
+  /** alerts + security — the one badge number */
+  total: number;
+  /** plain-words breakdown, e.g. "3 alerts · 4 security updates" ('' when nothing) */
+  summary: string;
+}
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** The single "needs attention" count (pass the live `packages` topic value, or undefined without the cap). */
+export function attention(pkg: PackagesTopic | undefined): Attention {
+  const alerts = inbox.unread;
+  const security = securityUpdates(pkg);
+  const parts = [alerts ? plural(alerts, 'unread alert') : '', security ? plural(security, 'security update') : ''].filter(Boolean);
+  return { alerts, security, total: Math.min(99, alerts + security), summary: parts.join(' · ') };
+}
 
 /** Where an alert from a timeline source should take you. */
 export const SOURCE_ROUTE: Record<string, string> = {

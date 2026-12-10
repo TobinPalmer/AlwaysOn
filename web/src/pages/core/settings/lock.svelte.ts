@@ -14,7 +14,7 @@
 // App.svelte needs no change.
 
 import { mount } from 'svelte';
-import { settings } from '$lib/core/settings.svelte';
+import { settings } from '$lib/core/settings.svelte.js';
 import { transport } from '$lib/core/transport';
 import LockScreen from './LockScreen.svelte';
 

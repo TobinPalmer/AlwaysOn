@@ -12,10 +12,10 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Badge from '$lib/ui/Badge.svelte';
-  import { settings, type NotificationPrefs } from '$lib/core/settings.svelte';
-  import { session } from '$lib/core/session.svelte';
+  import { settings, type NotificationPrefs } from '$lib/core/settings.svelte.js';
+  import { session } from '$lib/core/session.svelte.js';
   import { haptic, isIOS } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { enablePush, disablePush, permission, sendTest, support, syncPush, type PushPermission } from './push';
   import type { IconName } from '$lib/ui/icons';
   import type { PageProps } from '$lib/router/routes';

@@ -9,7 +9,7 @@
 import { api } from '$lib/core/api';
 import { transport } from '$lib/core/transport';
 import { isIOS } from '$lib/core/haptics';
-import { settings, type NotificationPrefs } from '$lib/core/settings.svelte';
+import { settings, type NotificationPrefs } from '$lib/core/settings.svelte.js';
 
 export type PushPermission = NotificationPermission | 'unsupported';
 export type PushSupport = { ok: true } | { ok: false; reason: 'install' | 'insecure' | 'browser' };

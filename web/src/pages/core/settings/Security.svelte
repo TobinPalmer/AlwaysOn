@@ -14,14 +14,14 @@
   import Badge from '$lib/ui/Badge.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import { settings, type SecurityPrefs } from '$lib/core/settings.svelte';
-  import { session } from '$lib/core/session.svelte';
+  import { settings, type SecurityPrefs } from '$lib/core/settings.svelte.js';
+  import { session } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { portal } from '$lib/core/motion';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import LockScreen from './LockScreen.svelte';
-  import { armLock, biometricName, disarmLock, lock, lockNow, lockSupport, lockUsableHere, passkeyError, registerPasskey, verifyPasskey, type LockSupport } from './lock.svelte';
+  import { armLock, biometricName, disarmLock, lock, lockNow, lockSupport, lockUsableHere, passkeyError, registerPasskey, verifyPasskey, type LockSupport } from './lock.svelte.js';
 
   let { params }: PageProps = $props();
 

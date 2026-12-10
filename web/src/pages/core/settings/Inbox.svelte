@@ -6,6 +6,8 @@
   • Live: new warnings/errors (`timeline` emits) spring in on top while you watch.
   • Summarize with Gemini (ExplainSheet, topic timeline.digest) when there's anything new.
   • Tap → the event in Timeline (detail + AI explanation). Long-press → Explain / Open page / Timeline.
+  • Pending security updates (part of the one "needs attention" count on the More tab) get a row
+    on top that opens Updates, so the badge number always adds up to what's on this page.
   • Pull to refresh; skeleton after 200 ms; error + Retry; calm empty state.
   Deep links: #/inbox?level=error · ?fail=inbox (demo: load fails).
 -->
@@ -23,17 +25,18 @@
   import Button from '$lib/ui/Button.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import { getTimeline, needsAttention, normLevel, type Severity } from '$lib/core/timeline';
-  import { on } from '$lib/core/live.svelte';
-  import { nav } from '$lib/router/router.svelte';
+  import { on, topic } from '$lib/core/live.svelte.js';
+  import { nav } from '$lib/router/router.svelte.js';
   import { findRoute, type PageProps } from '$lib/router/routes';
-  import { overlays } from '$lib/core/overlays.svelte';
-  import { caps, session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
+  import { overlays } from '$lib/core/overlays.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { toast } from '$lib/core/toast.svelte';
+  import { toast } from '$lib/core/toast.svelte.js';
   import { ago, timeOfDay } from '$lib/core/format';
-  import { inbox, SOURCE_ICON, SOURCE_LABEL, SOURCE_ROUTE } from './inbox.svelte.js';
+  import { inbox, securityUpdates, SOURCE_ICON, SOURCE_LABEL, SOURCE_ROUTE } from './inbox.svelte.js';
   import type { TimelineEntry } from '$lib/types/core';
+  import type { PackagesTopic } from '$lib/types/packages';
 
   let { params }: PageProps = $props();
 
@@ -140,6 +143,8 @@
   const when = (e: Entry) => (now - e.ts < 6 * 3600_000 ? ago(e.ts, now) : timeOfDay(e.ts));
   const src = (e: Entry) => SOURCE_LABEL[e.source] ?? e.source.charAt(0).toUpperCase() + e.source.slice(1);
   const ai = $derived(!caps.known || caps.has('ai'));
+  const pkgT = topic<PackagesTopic>('packages');
+  const security = $derived(caps.known && !caps.has('packages') ? 0 : securityUpdates(pkgT.value));
   const pc = $derived(session.info?.name ?? 'your PC');
 
   function openEvent(e: Entry, explain = false) {
@@ -217,6 +222,12 @@
       }}
     />
   {/snippet}
+
+  {#if security}
+    <ListGroup footer="Security fixes count toward the badge on More until they're installed.">
+      <ListRow icon="shield" iconTint="bad" title={`${security} Security Update${security === 1 ? '' : 's'}`} subtitle="Ready to install on {pc}" to="packages" />
+    </ListGroup>
+  {/if}
 
   {#if error && !entries}
     <EmptyState icon="wifi-off" tone="warn" title="Couldn’t load alerts" body={`${error}. Check that ${pc} is online.`} action={{ label: 'Try Again', onclick: load }} />

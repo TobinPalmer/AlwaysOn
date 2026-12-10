@@ -10,9 +10,9 @@
   import Pressable from '$lib/ui/Pressable.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { haptic } from '$lib/core/haptics';
-  import { session } from '$lib/core/session.svelte';
-  import { settings } from '$lib/core/settings.svelte';
-  import { biometricName, lock, unlock, disarmLock } from './lock.svelte';
+  import { session } from '$lib/core/session.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
+  import { biometricName, lock, unlock, disarmLock } from './lock.svelte.js';
 
   interface Props {
     preview?: boolean;
