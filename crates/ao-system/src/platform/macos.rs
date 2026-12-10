@@ -257,6 +257,11 @@ pub async fn power_op(op: PowerOp) -> Result<(), ApiError> {
 
 pub async fn cancel_os_shutdown() {}
 
+/// Windows-only (`powercfg /batteryreport`).
+pub async fn battery_report(_dir: &std::path::Path) -> Option<String> {
+    None
+}
+
 pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
     Err(ApiError::unsupported("power plans on macOS"))
 }

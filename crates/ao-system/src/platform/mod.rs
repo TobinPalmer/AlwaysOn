@@ -9,6 +9,7 @@
 //!   `set_os_power_mode()`, `os_power_mode_supported()`
 //! * power: `power_supported()`, `power_op()`, `cancel_os_shutdown()`, `keep_awake()`,
 //!   `power_plans()`, `set_power_plan()`
+//! * battery: `battery_report()`
 //! * network: `wifi()`, `arp_table()`, `ping_command()`
 //! * files: `open_path()`, `extra_roots()`
 //! * processes: `process_priority()`, `set_process_priority()`, `process_gpu()`,

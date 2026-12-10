@@ -286,6 +286,7 @@ fn build_state(ctx: &Ctx) -> Value {
         "charge_limit": charge_limit,
         "charge_limit_supported": hw.charge_limit,
         "charge_limit_range": [CHARGE_LIMIT_MIN, CHARGE_LIMIT_MAX],
+        "charge_once": crate::battery_care::once_state(),
         "gpu_mode": gpu_mode,
         "gpu_mode_supported": hw.gpu_mode,
         "fan_curves_supported": hw.fan_curves,
@@ -372,15 +373,34 @@ pub async fn set_mode(ctx: &Ctx, mode: PerfMode) -> Result<Value, ApiError> {
 
 pub async fn set_charge_limit(ctx: &Ctx, limit: i64) -> Result<Value, ApiError> {
     let limit = validate_charge_limit(limit).map_err(ApiError::bad)?;
+    write_charge_limit(ctx, limit, None).await?;
+    // A hand-picked limit ends "charge to 100% once".
+    crate::battery_care::on_manual_limit(ctx);
+    Ok(publish(ctx).await)
+}
+
+/// Write + persist the charge limit (no publish). `note` overrides the timeline line.
+pub(crate) async fn write_charge_limit(ctx: &Ctx, limit: u8, note: Option<String>) -> Result<(), ApiError> {
     if !HW.read().charge_limit {
         return Err(ApiError::unsupported("battery charge limit"));
     }
     let _g = WRITE_LOCK.lock().await;
     blocking(move || platform::hw_set_charge_limit(limit)).await?;
     save_cfg(ctx, |c| c.perf.charge_limit = Some(limit))?;
-    ctx.timeline().info("perf", format!("Battery charge limit: {limit}%"));
-    drop(_g);
-    Ok(publish(ctx).await)
+    ctx.timeline().info("perf", note.unwrap_or_else(|| format!("Battery charge limit: {limit}%")));
+    Ok(())
+}
+
+pub(crate) fn charge_limit_ok() -> bool {
+    HW.read().charge_limit
+}
+
+/// The limit AlwaysOn set (or the hardware reports), when charge limits are supported.
+pub(crate) fn current_charge_limit(ctx: &Ctx) -> Option<u8> {
+    if !HW.read().charge_limit {
+        return None;
+    }
+    cfg(ctx).perf.charge_limit.or_else(platform::hw_charge_limit)
 }
 
 fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<PerfMode, ApiError> {

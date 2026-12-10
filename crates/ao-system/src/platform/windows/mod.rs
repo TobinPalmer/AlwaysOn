@@ -321,6 +321,20 @@ pub async fn cancel_os_shutdown() {
     let _ = ao_core::cmd::run("shutdown.exe", &["/a"], Duration::from_secs(10)).await;
 }
 
+/// `powercfg /batteryreport /xml` → the XML text (written to `dir`, then read back).
+pub async fn battery_report(dir: &std::path::Path) -> Option<String> {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("battery-report.xml");
+    let p = path.to_string_lossy().to_string();
+    let out = ao_core::cmd::run("powercfg.exe", &["/batteryreport", "/xml", "/output", &p], Duration::from_secs(60)).await;
+    if !out.ok() {
+        tracing::debug!("powercfg /batteryreport failed: {}", out.stderr.trim());
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    Some(crate::util::decode_text(&bytes))
+}
+
 pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
     let out = ao_core::cmd::run("powercfg.exe", &["/list"], Duration::from_secs(10)).await;
     if !out.ok() {

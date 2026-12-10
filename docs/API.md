@@ -10,14 +10,21 @@ Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|confli
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/health` | `{ok, name, version}` (public) |
+| GET | `/health` | `{ok, app, version, name, hostname, addr}` (public). `name` = configured PC name, `hostname` = OS host name, `addr` = primary LAN IPv4 (or null) |
 | POST | `/pair/request` | `{device}` → `{request_id}`; PC shows a toast with a 6-digit code |
 | POST | `/pair/confirm` | `{code, device, request_id?}` → `{token, device_id}` + cookie |
+| POST | `/pair/invite` | (authed) → `{code, expires_in: 300, url}`: a one-time code a paired phone can show/share so another phone pairs without a toast on the PC. `url` = `http://<lan ip>:<port>/#/pair?code=…`. A new invite replaces the previous one; `DELETE /pair/invite` revokes it |
 | GET | `/auth/me` · POST `/auth/logout` | |
-| GET | `/devices` · DELETE `/devices/{id}` | paired phones |
+| GET | `/devices` | `{devices:[{id, name, created, last_seen, user_agent, current, last_ip, last_network, last_location}], security:{rotation_days, stale_days}}`. `last_ip` = peer address of the last authenticated request (`X-Forwarded-For` only honoured from loopback); `last_network` = `lan\|tailscale\|remote` classified from it; `last_location` always null (no GeoIP). `rotation_days` null (tokens don't rotate); `stale_days` from config `[security] stale_days` (unset = never) — devices unseen for longer are unpaired hourly (timeline entry) |
+| PATCH | `/devices/{id}` | `{name}` (1-40 chars, no control chars) → device. 404 unknown id |
+| DELETE | `/devices/{id}` | unpair (also drops its timeline ack state and push subscriptions) |
 | GET | `/info` | `{name, os, version, caps: {<cap>: bool}, wsl, started_ms}` |
 | GET | `/snapshot` | latest value of every hub topic `{topic: data}` |
-| GET | `/timeline?limit=&since=&before=&source=&level=&q=` | `{entries:[{id, ts, level, source, title, detail?}]}` newest first. `limit` 1-500 (default 100); `since`/`before` epoch ms (exclusive); `source`/`level` comma lists; `q` case-insensitive substring of title/detail/source |
+| GET | `/timeline?limit=&since=&before=&source=&level=&q=&acked=&muted=` | `{entries:[{id, ts, level, source, title, detail?, acked, muted}], unread}` newest first. `limit` 1-500 (default 100); `since`/`before` epoch ms (exclusive); `source`/`level` comma lists; `q` case-insensitive substring of title/detail/source; `acked=false` only entries the calling device hasn't reviewed (`true` the opposite); `muted=false` hides muted entries. `unread` = warning/error entries in the in-memory ring (last 500) that this device hasn't acked and that aren't muted. Ack state is per paired device |
+| POST | `/timeline/ack` | `{ids?: [id], all_before_ms? (alias before_ts), acked? = true}` → `{ok, count, unread}`. `all_before_ms` marks everything up to that time; `acked: false` un-acks the listed ids. Emits `timeline.ack {device, count, unread}` |
+| GET | `/timeline/{id}` | one entry (memory, then the JSONL log) with `acked`/`muted`; 404 "That event is no longer in the timeline" |
+| GET | `/timeline/days?since=&until=` | `{days:[{date: "YYYY-MM-DD", count, attention}]}` ascending, local time zone, read from the timeline log file (default `since` = 62 days ago). `attention` = unacked, unmuted warning/error entries |
+| GET | `/timeline/mutes` · POST · DELETE `/timeline/mutes/{id}` | `{rules:[{id, source, match, label, created_ms}]}`. POST `{source, match, label?}` → the rule (an identical existing rule is returned instead of a duplicate; max 200 → 409); DELETE → `{ok}` (404 "No such rule"). An entry is muted when `source` equals and the entry title's *kind key* (digit runs replaced by `#`, like the PWA's `kindKey`) equals `match`. Muted entries are flagged `muted`, excluded from `unread`/`attention`, and never pushed. Stored in config `[timeline] mutes` |
 | GET | `/actions` · POST `/actions/{id}` | registry; body = args JSON → `{ok, result}` |
 | WS | `/ws` | see below |
 
@@ -50,9 +57,10 @@ miner, packages, ai, weather, calendar, usage, vpn, airpods, automations, shortc
 | `weather` · `calendar` · `usage.ai` · `vpn` · `airpods` | per module | |
 | `ai.briefing` | `{text, bullets[], generated_ms, model}` | 30 min |
 | `alert` | `{level, title, body, source}` (emit) | |
+| `timeline` | timeline entry (emit) | |
+| `timeline.ack` | `{device, count, unread}` (emit) after `POST /timeline/ack` | |
 
 Levels everywhere (timeline, alerts, automations) are `info|success|warning|error`; `warn` is accepted on input and normalised to `warning`.
-| `timeline` | timeline entry (emit) | |
 
 ## Module endpoints
 
@@ -325,11 +333,39 @@ Actions `shortcut.run {id, confirm?}`, `shortcuts.create {name, actions, icon?, 
 ### Shell — topics `shell` and `shell.output` — **dangerous**
 `POST /shell/run {shell: "powershell"|"pwsh"|"cmd"|"wsl"|"bash", command, cwd?, timeout_s? (300, max 3600), confirm: true, wait?}`
 → `{job}`, or with `wait: true` → `{job, status, code, output, truncated}`. Without `confirm: true` → 400.
-PowerShell runs `-NoProfile -NonInteractive`; `cmd` gets the command line verbatim (`cmd /D /S /C "…"`); `wsl` runs `bash -lc`
+PowerShell runs `-NoProfile` (plus `-NonInteractive` for `wait` jobs); `cmd` gets the command line verbatim (`cmd /D /S /C "…"`); `wsl` runs `bash -lc`
 in the configured distro (cwd is a Linux path there).
-`GET /shell/jobs` → `{jobs}`, `GET /shell/jobs/{id}` → job incl. `lines` (last 2000), `POST /shell/jobs/{id}/cancel`.
-Topic `shell`: `{jobs:[{id,shell,command,cwd,status:"running|success|failed|cancelled|timeout|error",code,started_ms,ended_ms,line_count}], running}`.
-`shell.output` (emit): `{job, line, stream}` per line, then `{job, done: true, status, code}`.
+`GET /shell/jobs` → `{jobs}`, `GET /shell/jobs/{id}` → job incl. `lines` (last 2000), `POST /shell/jobs/{id}/cancel` → job summary + `ok`
+(no-op on finished jobs), `DELETE /shell/jobs/{id}` → `{ok}` (409 "Cancel it first" while running, 404 "No such job").
+
+**Input.** Jobs started without `wait` keep stdin open: `POST /shell/jobs/{id}/stdin {line, secret?, eof?}` → `{ok}` writes one line
+(CRLF for Windows shells). Non-secret input is echoed as a `stdin` stream line; `secret: true` (or a last output line that looks like
+a password/PIN/token prompt) is never echoed, stored or logged. `eof: true` closes stdin after the line (for programs that read to end of
+input). 409 "That command already finished" / "This command doesn't take input" (`wait` jobs get no stdin). There is no pseudo-terminal:
+programs that read the console device directly (e.g. `sudo`'s password prompt) can't be answered; output without a trailing newline is
+flushed after 250 ms of silence (`partial: true` on `shell.output`) so prompts appear.
+
+**Job summary**: `{id, shell, command, cwd, session, status:"running|success|failed|cancelled|timeout|error", code, started_ms, ended_ms,
+line_count, preview, tail, waiting, interactive}`. `preview`/`tail` = first/last non-empty output line (ANSI-stripped, ≤200 chars).
+`waiting` is a heuristic (no TTY to ask): the job printed a partial line and went quiet, or its last line looks like a question
+(`?`/`:`/`]`/`>`/`)` endings, `[Y/n]`, "password", "press enter") and nothing happened for 1.5 s.
+
+**Sessions (tabs)** persist a cwd and environment across commands (each command still runs in a fresh process); stored in
+`<data>/extras/shell_sessions.json`.
+`GET /shell/sessions` → `{sessions:[{id, name, shell, cwd, env, created_ms, last_used_ms}]}` ·
+`POST /shell/sessions {shell, cwd?, name?}` → session (400 "Unknown shell"; default name PowerShell / PowerShell 7 / Command Prompt /
+<WSL distro> / Bash, made unique with " 2", " 3"…; default cwd = home, `~` for WSL; max 20) ·
+`PUT /shell/sessions/{id} {cwd?, name? (≤32), env?}` → session (`cwd: ""`/null = shell default; host-shell cwds must exist) ·
+`DELETE /shell/sessions/{id}` → `{ok}` (409 "A command is still running in this tab", 404 "That session was closed") ·
+`POST /shell/sessions/{id}/run {command, confirm: true, cwd?, timeout_s?}` → `{job, cwd}`.
+In a session, a plain `cd`/`chdir`/`Set-Location`/`sl`/`pushd <dir>` (PowerShell/cmd: resolved in-process — `~`, `..`, `$env:USERPROFILE`,
+`%USERPROFILE%`, drive roots, UNC — and checked to exist; bash/WSL: run for real with `&& pwd` and the printed directory adopted, waiting
+≤10 s) updates the session's `cwd`; `export K=V`/`unset K` (bash), `$env:K = 'V'`/`Remove-Item Env:K` (PowerShell) and `set K=V`/`set K=`
+(cmd) update its `env`. Only single literal statements are tracked (no `;`, pipes, `&&`, expansions). The returned `cwd` is the session's
+cwd after the command.
+
+Topic `shell`: `{jobs:[summary], running, sessions}`.
+`shell.output` (emit): `{job, line, stream: "stdout|stderr|stdin", partial?}` per line, then `{job, done: true, status, code}`.
 Action `shell.run {shell, command, cwd?, timeout_s?}` (danger; waits and returns the output). Every run is logged to the timeline.
 Config `[shell]`: `enabled = true`, `default_timeout_s = 300`, `max_timeout_s = 3600`.
 
@@ -460,16 +496,33 @@ they're POSTs). Events, each `data:` is JSON:
 
 | Event | Data |
 |---|---|
-| `meta` | `{request_id, model, feature, …extra}` (chat: `thread_id, title`; ask: `topic`; vision/log-doctor: `source`; process: `pid, info`; summarize: `hours, entries`) |
-| `delta` | `{text}` — Markdown chunk (the trailing ```` ```actions ```` block is filtered out) |
+| `meta` | `{request_id, model, feature, …extra}` (chat: `thread_id, title, sources: string[], route_reason?`; ask: `topic`; vision/log-doctor: `source`; process: `pid, info`; summarize: `hours, entries`; explain-event: `event_id, found, around`; fan-curve: `goal`) |
+| `step` | chat only: `{id, label, state: "running"\|"done"\|"error"}` — context gathering (attachments, sources read, memory, thinking); the same id is re-sent when its state changes |
+| `status` | fan-curve only: `{text}` progress line |
+| `delta` | `{text}` — Markdown chunk (trailing ```` ```actions ````/```` ```meta ````/```` ```curves ```` blocks are filtered out) |
 | `actions` | `Proposal[]` — sent before `done` when the model proposed actions |
-| `done` | `{request_id, text, model, usage:{input_tokens,output_tokens,thinking_tokens,cache_read_tokens}, latency_ms, first_delta_ms, warm, actions: Proposal[], thread_id?}` |
+| `memory` | chat only: `MemoryItem` the assistant just saved (see `/ai/memory`) |
+| `curves` · `notes` | fan-curve only: `{cpu, gpu}` validated curves · `[{fan, temp, pct, text}]` |
+| `done` | `{request_id, text, model, usage:{input_tokens,output_tokens,thinking_tokens,cache_read_tokens}, latency_ms, first_delta_ms, warm, actions: Proposal[], …extra}`. Chat extra: `thread_id, new_thread, sources: string[], followups: string[] (≤3), widgets?: [{kind:"sparkline", metric: "gpu_temp"\|"cpu_temp"\|"cpu"\|"gpu"\|"mem"\|"gpu_power"\|"battery", window_ms} \| {kind:"processes", sort:"cpu"\|"mem", limit}], memories_used?: [{id,text}], route_reason?`. Fan-curve extra: the JSON body below |
 | `error` | `{error, request_id}` (`"cancelled"` after cancel) |
 
 Closing the connection cancels the generation. Validation errors before streaming starts are
 normal JSON errors.
 
-`Proposal = {proposal_id, action, title, args, reason, dangerous, status: "proposed|running|executed|failed|rejected", result?, error?, source, created_ms}`.
+`Proposal = {proposal_id, action, title, args, reason, effect?, dangerous, status: "proposed|running|executed|failed|rejected", result?, error?, source, created_ms}`.
+`effect` is the model's short expected outcome ("About 5 °C cooler · quieter fans"). An executed
+proposal's `result` may carry `delta: {label, from, to, unit?}` (only when the change is fully
+determined by the args and the pre-action state: `perf.set_mode`, `audio.set_volume`,
+`display.set_brightness`, `*.set_power_limit {watts}`, miner start/stop/pause/resume) and
+`job: {id, label, eta_ms?}` for package jobs (`eta_ms` = median of earlier finished jobs of the
+same manager + kind; omitted without history).
+
+Chat memory/follow-up protocol: the chat prompt asks the model to end with a hidden
+```` ```meta ```` block (`used: <memory ids>`, `remember: <fact>` ≤2, `followup: <question>` ≤3);
+the server strips it, saves `remember` facts (source `ai`, emitted as `memory` events and logged to
+the timeline) and resolves `used` ids into `done.memories_used`. When the model omits follow-ups,
+deterministic ones are derived from the question. `sources`/`widgets` come from keyword heuristics
+on the question (only sources whose hub topics have data).
 
 ### Endpoints
 
@@ -481,23 +534,29 @@ normal JSON errors.
 | PUT | `/ai/settings` | any of `{chat_model, fast_model, vision_model, effort, warm_per_model, warm_keepalive_min, briefing_interval_min, briefing_morning, anomalies_enabled, anomaly_max_per_hour, agy_path}` (`""` clears `vision_model`/`effort`/`agy_path`) → full config |
 | POST | `/ai/warm` | `{model?}` → `{ok, model, warm_sessions}` — keep a warm session for this model |
 | POST | `/ai/chat` | **SSE** `{thread_id?, message, model?, attachments?: [{kind:"image", data_base64 (raw or data URL), name?} \| {kind:"screen"} \| {kind:"camera"}]}` (max 4 images, 15 MB each), `regenerate?: bool`. New thread when `thread_id` is omitted. `regenerate:true` (needs `thread_id`) drops the trailing assistant reply and re-answers the last user message without appending a new one (`message` may be empty; when given it replaces the stored text). |
-| GET | `/ai/threads` | → `{threads:[{id,title,created_ms,updated_ms,messages,preview}]}` |
-| GET · DELETE | `/ai/threads/{id}` | → `{id,title,created_ms,updated_ms,model?,messages:[{role,text,ts,attachments?,actions?,model?,error?}]}` · `{ok}` |
-| PATCH | `/ai/threads/{id}` | `{title?, model?: string\|null}` → thread summary `{id,title,created_ms,updated_ms,messages,preview}` (404 unknown, 400 empty title) |
+| GET | `/ai/threads?q=` | → `{threads:[ThreadSummary]}` newest first. `ThreadSummary = {id,title,created_ms,updated_ms,messages,preview (raw Markdown of the last message, ≤400 chars),pinned,model\|null}`. With `q`: full-text search (all terms, case-insensitive) over titles and message text; each hit adds `match: {text (snippet around the first hit), ts} \| null` (`null` = title match) |
+| GET · DELETE | `/ai/threads/{id}` | → `{id,title,created_ms,updated_ms,model?,pinned,messages:[{role,text,ts,attachments?,actions?,model?,error?,steps?,sources?,followups?,widgets?,memories_used?,route_reason?}]}` · `{ok}` |
+| PATCH | `/ai/threads/{id}` | `{title?, model?: string\|null, pinned?: bool}` → `ThreadSummary` (404 unknown, 400 empty title; pinning doesn't bump `updated_ms`) |
+| POST | `/ai/threads/{id}/fork` | `{keep?}` → `ThreadSummary` of a new chat holding the first `keep` messages (default all; same title/model) |
+| POST | `/ai/threads/{id}/title` | → `{title, model}` — short AI title (fast model) from the first messages, saved on the chat without bumping `updated_ms` (404 unknown, 400 no messages) |
+| GET · PUT | `/ai/memory` | → `{items: MemoryItem[]}` · `{items: MemoryItem[]}` (replace all; ≤50, text clipped to 240, 400 `items must be an array` / `Memory holds up to 50 items`) → `{items}`. `MemoryItem = {id, text, created_ms, source: "user"\|"ai", thread_id?}`. Persisted in `<data>/ai/memory.json`; injected into every chat prompt. AI saves dedupe case-insensitively and evict the oldest `ai` item when full |
 | GET | `/ai/usage/history?days=14` | → `{days:[{date:"YYYY-MM-DD" (local), calls, errors, input_tokens, output_tokens, models:{<model>:{calls,errors,input_tokens,output_tokens}}, features:{<feature>:calls}}] (oldest first, zero-filled, ends today), totals:{calls,errors,input_tokens,output_tokens}}`. Persisted in `<data>/ai/usage_daily.json` (120 days); `days` 1-120 |
+| GET | `/ai/usage/history?hours=24` | → `{hours:[{start_ms, calls, errors, input_tokens, output_tokens, models, features}]}` hourly buckets, oldest first, zero-filled, ending with the current hour; `hours` 1-168 (`<data>/ai/usage_hourly.json`, 7 days) |
+| POST | `/ai/usage/reset` | → `{ok: true, reset_ms}` — clears the runner's counters + recent calls and both usage ledgers |
 | POST | `/ai/command` | `{text, execute?: bool, model?}` → `{reply, actions: Proposal[] (awaiting confirm), executed: Proposal[] (status executed\|failed), model, latency_ms, warm}`. With `execute:true` non-dangerous actions run immediately; dangerous ones never do. |
 | POST | `/ai/ask` | **SSE** `{topic, question?, data, model?}` — "explain this" for any card |
 | GET | `/ai/briefing` | → `{briefing: {text, bullets[], generated_ms, model, kind:"morning"\|"status"} \| null}` (triggers a background refresh if stale) |
 | POST | `/ai/briefing/refresh` | → `{briefing}` (waits for generation) |
 | POST | `/ai/vision` | **SSE** `{source:"screen"\|"camera"\|"image", prompt?, data_base64? (image), model?}` |
-| POST | `/ai/fan-curve` | `{goal, model?}` → `{curves:{cpu:[[t,pct]×8], gpu:[[t,pct]×8]}, explanation, proposal: Proposal\|null (perf.set_fan_curve), model, latency_ms}` |
+| POST | `/ai/fan-curve` | `{goal, model?, stream?: bool}` → `{curves:{cpu:[[t,pct]×8], gpu:[[t,pct]×8]}, explanation, notes:[{fan:"cpu"\|"gpu", temp, pct, text}] (≤2), proposal: Proposal\|null (perf.set_fan_curve), model, latency_ms}`. **SSE** with `stream:true` or `Accept: text/event-stream`: `meta` → `status`* → `delta`* (explanation) → `curves` → `notes` → `done` (same body + `text`); an invalid curve → `error` |
 | POST | `/ai/automation` | `{text, model?}` → `{automation: AutomationDraft, explanation, warnings[], proposal: Proposal\|null (automations.create), model, latency_ms}` |
 | POST | `/ai/shortcut` | `{text, model?}` → `{shortcut:{name, icon, color, actions:[{action,args,delay_s?,continue_on_error?}], dangerous}, explanation, warnings[], proposal: Proposal\|null (shortcuts.create), model, latency_ms}`. Unknown actions are removed with a warning |
-| GET | `/ai/anomalies` | → `{enabled, interval_s, max_per_hour, recent:[{ts,flags,title,explanation,model,error}], last_check}` |
-| POST | `/ai/anomalies` | `{force?: true}` → run the heuristics now: `{ts, flags:[{key,title,detail}], new, rate_limited, explanation\|null, model?, error?}` |
+| GET | `/ai/anomalies` | → `{enabled, interval_s, max_per_hour, recent:[{ts,flags,title,explanation,model,error,proposal: Proposal\|null}], last_check}` (`proposal` = one-tap fix the model suggested, with its current status) |
+| POST | `/ai/anomalies` | `{force?: true}` → run the heuristics now: `{ts, flags:[{key,title,detail}], new, rate_limited, explanation\|null, proposal: Proposal\|null, model?, error?}` |
 | POST | `/ai/summarize-timeline` | **SSE** `{hours?: 24, model?}` — daily digest |
 | POST | `/ai/process-insight` | **SSE** `{pid, name?, model?}` — what is it, is it safe to kill (proposes `process.kill` etc. as dangerous proposals) |
 | POST | `/ai/log-doctor` | **SSE** `{source, lines: string \| string[], model?}` |
+| POST | `/ai/explain-event` | **SSE** `{id?, event?: TimelineEntry, around?: TimelineEntry[], system?, window_ms?: 600000, model?}` — explain a timeline entry: looked up server-side by `id` (or `event.id`, then `event.ts`+`title`), falling back to the posted `event`; neighbours within ±`window_ms` (≤20) come from the server timeline (else the posted `around`). Proposes actions when one directly helps. 400 `event or id required` |
 | GET | `/ai/proposals` | → `{proposals: Proposal[]}` (last hour) |
 | POST | `/ai/actions/confirm` | `{proposal_id}` → executed `Proposal` (409 if already handled, 404 if expired) |
 | POST | `/ai/actions/reject` | `{proposal_id}` → `Proposal` |
@@ -524,7 +583,7 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | `system` | `SystemSample` = `{ts, cpu:{usage,per_core[],freq_mhz,name,cores,threads,temp_c}, mem:{used,total,available,percent,swap_used,swap_total}, gpu:[{index,name,usage,mem_used,mem_total,temp_c,power_w,power_limit_w,fan_pct,clock_mhz,mem_clock_mhz,source}], disks:[{name,mount,used,total,fs,removable,read_bytes_s,write_bytes_s}], disk_io:{read_bytes_s,write_bytes_s}, net:{rx_bps,tx_bps}, battery:{percent,state,plugged,time_to_empty_s,time_to_full_s,power_w,health_pct,cycles,design_wh,full_wh,energy_wh,voltage_v,temp_c,vendor,model}\|null, fans:[{name,rpm}], uptime_s, process_count, load:{one,five,fifteen}\|null, top:{cpu:[{pid,name,cpu,mem}×5], mem:[…×5]}, idle_s:number\|null}` | 2 s with subscribers, 10 s idle. GPU is polled every 60 s when idle so the dGPU can sleep. Disk I/O is bytes/s since the previous sample (sysinfo; 0 where the OS doesn't report it). `idle_s` = seconds since the last keyboard/mouse input (Windows `GetLastInputInfo`, macOS `HIDIdleTime`; `null` on Linux) |
 | `processes` | `{ts, total, processes:[ProcInfo] (top 150 by CPU)}`. `ProcInfo` = the `/processes` row plus optional `gpu` (%; Windows PDH GPU Engine counters, busiest engine type), `disk_read_bytes_s`, `disk_write_bytes_s`, `priority`, `efficiency` (Windows EcoQoS), `description` (file description, filled in the background). `status:"stop"` while suspended | with the `system` sample, only while a client is connected. Per-pid history and per-app baselines are recorded on every sample, even with no client connected |
 | `process` (event, not cached) | `{event:"start"\|"exit", name, pid, title}` | when an executable name appears/disappears between samples (max 20 per sample). Use as an automation event trigger: `{type:"event", topic:"process", contains:"steam.exe"}` |
-| `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
+| `perf` | `PerfState` = `{mode, mode_source:"alwayson\|bios\|os\|unknown", modes[], backend:"asus\|windows_power_mode\|platform_profile"\|null, os_power_mode, charge_limit, charge_limit_supported, charge_limit_range:[20,100], charge_once:ChargeOnce, gpu_mode:"eco\|standard\|ultimate"\|null, gpu_mode_supported, fan_curves_supported, curves:{mode, cpu:FanCurve, gpu:FanCurve}\|null, custom_curve_modes[], sync_windows_power_mode}`, where `FanCurve = {points:[{temp,pct}×8]\|null, custom, default}` | on change, plus a 30 s poll |
 | `power` | `{supported, actions[], scheduled:{action,at_ms,in_s,delay_s,scheduled_ms}\|null (`delay_s` = original delay, for progress), keep_awake:{active,until_ms,display,since_ms}}` | on change |
 | `network` | `{online, interfaces:[{name,description,kind:"ethernet\|wifi\|cellular\|vpn\|virtual\|loopback\|other",up,mac,ipv4[] (CIDR),ipv6[],gateway,dns[],speed_mbps,default}], default_interface, local_ip, gateway, dns[], wifi:{ssid,signal (0-100),bssid,radio,band,channel,rx_mbps,tx_mbps,auth,state,interface}\|null, ssid, signal, public_ip, public:{ip,country,colo,fetched_ms}\|null, latency_ms (TCP to 1.1.1.1:443), ts}` | 15 s with subscribers, 60 s idle. Public IP is cached 10 min |
 | `network.speedtest` | `{running, phase:"idle\|ping\|down\|up\|done\|error", ping_ms, jitter_ms, down_mbps, up_mbps, progress (0-1), server, error, started_ms, finished_ms}` (after a cancel: `phase:"idle", error:"cancelled"`, partial results kept) | ~4×/s during a test |
@@ -538,7 +597,11 @@ Units: bytes for sizes, bits/s for throughput, ms epoch for timestamps, °C, W.
 | GET | `/system/static` | → `{hostname, os:{family,name,version,build,kernel,arch,wsl}, machine:{vendor,model,family,bios}, cpu:{name,vendor,cores,threads}, memory:{total,swap_total}, gpus:[{name,vram,vendor,source}], boot_time_ms, agent_pid}` |
 | GET | `/perf` | → `PerfState` |
 | POST | `/perf/mode` | `{mode:"silent\|balanced\|turbo"}` → `PerfState`. ASUS: ATKACPI DEVS 0x00120075 (also syncs the Windows power mode overlay); otherwise the OS power mode (Windows overlay / Linux `platform_profile`). Re-applies saved custom curves for that mode |
-| POST | `/perf/charge-limit` | `{limit: 20-100}` → `PerfState` (ASUS 0x00120057; Linux `charge_control_end_threshold`) |
+| POST | `/perf/charge-limit` | `{limit: 20-100}` → `PerfState` (ASUS 0x00120057; Linux `charge_control_end_threshold`). Setting a limit by hand ends "charge to 100% once" |
+| GET | `/perf/charge-limit/once` | → `ChargeOnce` = `{active, previous (limit to restore)\|null, until_ms\|null, started_ms\|null, revert:"unplug_or_time"}` |
+| POST | `/perf/charge-limit/once` | `{hours? (1-48, default 12)}` → `PerfState` (which includes `charge_once`). Raises the limit to 100 %, then restores the previous limit after the PC is unplugged following a charge, or after `hours`. The state survives agent restarts (`system/charge-once.json`). Topic `perf.charge_once` on every change. 400 if the limit is already 100 %, 501 without charge-limit support. Actions `perf.charge_once` {hours?} and `perf.charge_once_cancel` |
+| DELETE | `/perf/charge-limit/once` | → `PerfState`: restores the previous limit now |
+| GET | `/battery/health-history` | → `{points:[{ts, full_wh, design_wh, cycles\|null}] (≤ 120, oldest first), last_calibrated_ms\|null (last discharge to ≤ 5 % followed by a charge to ≥ 99 %), report_ms\|null, stats:{window_days:30, days_recorded, samples, docked_pct, time_at_full_pct (≥ 98 %), avg_temp_c, peak_temp_c}, pack:{chemistry, serial}, source:"samples\|battery_report+samples"}`. Merges the agent's own daily capacity samples (one per minute; stats kept 30 days, points persisted in `system/battery-health.json`) with the history from the Windows battery report (`powercfg /batteryreport /xml`, refreshed daily). Stats fields are null until enough samples exist. 501 with no battery |
 | GET | `/perf/curves?mode=` | → `{mode, cpu:FanCurve, gpu:FanCurve, limits:{points,min_temp,max_temp,min_last_pct,hot_temp,hot_min_pct}}` |
 | POST | `/perf/curves` | `{fan:"cpu\|gpu", points:[{temp,pct}×8], mode?}` and/or `{cpu:[[temp,pct]×8], gpu:[[temp,pct]×8], mode?}` → `PerfState + {applied}`. Saved for the mode (default: current); written to hardware right away only when that mode is active. All curves are validated before anything is written |
 | POST | `/perf/curves/reset` | `{fan?:"cpu\|gpu\|all", mode?}` → `PerfState` (the BIOS default is restored by re-selecting the mode) |
@@ -588,6 +651,8 @@ All paths must be absolute. `..` and NUL are rejected, and paths are canonicaliz
 |---|---|---|
 | `perf.set_mode` | `{mode}` | |
 | `perf.set_charge_limit` | `{limit}` | |
+| `perf.charge_once` | `{hours?}` | |
+| `perf.charge_once_cancel` | — | |
 | `perf.set_fan_curve` | `{cpu?:[[t,p]×8], gpu?:[[t,p]×8], mode?}` or `{fan, points:[{temp,pct}], mode?}` | ⚠️ |
 | `perf.reset_fan_curve` | `{fan?, mode?}` | |
 | `perf.set_gpu_mode` | `{mode:"eco\|standard", force?}` | ⚠️ |

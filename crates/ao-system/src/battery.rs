@@ -114,6 +114,19 @@ pub fn read() -> Option<BatteryInfo> {
     Some(info)
 }
 
+/// Blocking: `(chemistry, serial)` of the first battery pack, when the OS reports them.
+pub fn pack_info() -> (Option<String>, Option<String>) {
+    let Some(b) = starship_battery::Manager::new().ok().and_then(|m| m.batteries().ok()?.flatten().next()) else {
+        return (None, None);
+    };
+    let chem = match b.technology() {
+        starship_battery::Technology::Unknown => None,
+        t => Some(t.to_string()),
+    };
+    let serial = b.serial_number().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    (chem, serial)
+}
+
 /// Refresh the WMI fallback cache (Windows). No-op elsewhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn refresh_wmi() {

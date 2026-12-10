@@ -2,6 +2,7 @@
 use ao_core::{Ctx, ModRouter};
 
 mod battery;
+mod battery_care;
 mod config;
 mod files;
 mod gpu;
@@ -19,6 +20,7 @@ pub fn router() -> ModRouter {
     axum::Router::new()
         .merge(telemetry::router())
         .merge(perf::router())
+        .merge(battery_care::router())
         .merge(processes::router())
         .merge(power::router())
         .merge(network::router())
@@ -29,6 +31,7 @@ pub fn router() -> ModRouter {
 pub async fn start(ctx: Ctx) {
     telemetry::start(&ctx);
     perf::start(&ctx);
+    battery_care::start(&ctx);
     processes::start(&ctx);
     power::start(&ctx);
     network::start(&ctx);

@@ -202,6 +202,11 @@ pub fn keep_awake(display: bool) -> Result<KeepAwake, ApiError> {
 }
 
 /// power-profiles-daemon profiles (performance / balanced / power-saver).
+/// Windows-only (`powercfg /batteryreport`).
+pub async fn battery_report(_dir: &std::path::Path) -> Option<String> {
+    None
+}
+
 pub async fn power_plans() -> Result<Vec<super::PowerPlan>, ApiError> {
     if !ao_core::cmd::which("powerprofilesctl") {
         return Err(ApiError::unsupported("power plans (no powerprofilesctl)"));

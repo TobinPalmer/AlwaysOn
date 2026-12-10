@@ -60,6 +60,7 @@ The macOS bodies below were written without a Mac to compile on. They follow the
 | `set_efficiency(pid, on)` | EcoQoS (`SetProcessInformation`) + IDLE priority class | `Unsupported` (cap `process_efficiency` false) | `Unsupported` |
 | `exe_meta(paths)` → `path → ExeMeta{description, version, signer, signed_known}` | one PowerShell call: `VersionInfo` + `Get-AuthenticodeSignature` | empty map (candidate: `codesign -dv`, Info.plist) | empty map |
 | `relaunch(exe, args)` | `explorer.exe <exe>` (un-elevated; the original args are dropped) | spawns the binary detached, with args | same as macOS |
+| `battery_report(dir)` → battery-report XML | `powercfg /batteryreport /xml /output <dir>\battery-report.xml` (design vs full-charge capacity history) | `None` (health history uses only the agent's own samples; candidate: `ioreg -rc AppleSmartBattery`) | `None` |
 
 ## Capabilities you'll gain as you go
 
