@@ -3,6 +3,9 @@
   preset it applies, the games that trigger it, and the times of day it runs. Opened from the
   Profiles page, from the 24 h timeline, and from the AI designer's "Save as Profile" (which seeds
   a custom curve). Deleting is undoable (toast).
+  What it applies starts from "Copy settings from: Current / Gaming / Night…" with a one-line
+  summary ("Turbo · Cool fans · Max limits"); the four individual controls (mode, fans, GPU,
+  limits) sit collapsed under "Customize" — open by default only when editing or seeded.
 -->
 <script lang="ts">
   import Sheet from '$lib/ui/Sheet.svelte';
@@ -20,9 +23,11 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { MODE_META, PRESETS } from '../curve';
   import { appIcon as gameIcon, installed, loadInstalled } from '../../miner/apps.svelte.js';
-  import { DAY_NAME, DAY_SHORT, PROFILE_ICONS, blockId, daysLabel, hhmm, profiles, type PerfProfile, type ProfileInput, type ScheduleBlock } from './profiles.svelte.js';
+  import { DAY_NAME, DAY_SHORT, PROFILE_ICONS, blockId, daysLabel, hhmm, iconColor, profileColors, profileSummary, profiles, type PerfProfile, type ProfileInput, type ScheduleBlock } from './profiles.svelte.js';
+  import { settings } from '$lib/core/settings.svelte.js';
   import type { GpuMode, PerfMode } from '$lib/types/system';
   import type { LimitPresetId } from './types';
+  import type { IconName } from '$lib/ui/icons';
 
   interface Props {
     open?: boolean;
@@ -31,8 +36,10 @@
     seed?: Partial<ProfileInput> | null;
     modes: PerfMode[];
     gpuModes: GpuMode[];
+    /** the PC's mode right now — "Copy settings from: Current" */
+    currentMode?: PerfMode | null;
   }
-  let { open = $bindable(false), profile = null, seed = null, modes, gpuModes }: Props = $props();
+  let { open = $bindable(false), profile = null, seed = null, modes, gpuModes, currentMode = null }: Props = $props();
 
   const blank = (): ProfileInput => ({ name: '', icon: 'gamepad', mode: 'turbo', curve: null, curves: null, gpu_mode: null, limits: null, apps: [], schedule: [], when_mining: false, enabled: true });
   let f = $state<ProfileInput>(blank());
@@ -47,6 +54,11 @@
       const src = profile ? { ...profile } : { ...blank(), ...(seed ?? {}) };
       f = JSON.parse(JSON.stringify({ ...blank(), ...src, id: undefined }));
       picking = false;
+      // a brand-new profile starts from the PC as it is now; edits and seeds show the controls
+      const seeded = !!seed && ('mode' in seed || 'curve' in seed || 'curves' in seed);
+      customize = !!profile || seeded;
+      copied = profile || seeded ? null : 'current';
+      if (copied === 'current' && currentMode) f.mode = currentMode;
       void loadInstalled();
     }
     wasOpen = o;
@@ -58,6 +70,40 @@
     ...(f.curves ? [{ value: 'custom', label: 'AI Custom' }] : []),
   ]);
   let curveSel = $derived(f.curve ?? 'mode');
+
+  // ------------------------------------------------------------------ copy settings from…
+  let customize = $state(false);
+  /** 'current' | a profile id | null (hand-tuned) */
+  let copied = $state<string | null>(null);
+  const others = $derived((profiles.state?.profiles ?? []).filter((x) => x.id !== profile?.id));
+  const sources = $derived([
+    { id: 'current', label: 'Current', icon: (currentMode ? MODE_META[currentMode].icon : 'activity') as IconName, color: 'var(--accent)' },
+    ...others.slice(0, 5).map((x) => ({ id: x.id, label: x.name, icon: x.icon as IconName, color: '' })),
+  ]);
+  const otherColors = $derived(profileColors(others));
+  function copyFrom(id: string) {
+    copied = id;
+    if (id === 'current') {
+      f.mode = currentMode && modes.includes(currentMode) ? currentMode : f.mode;
+      f.curve = null;
+      f.curves = null;
+      f.gpu_mode = null;
+      f.limits = null;
+      return;
+    }
+    const src = others.find((x) => x.id === id);
+    if (!src) return;
+    f.mode = src.mode;
+    f.curve = src.curve;
+    f.curves = src.curves ? JSON.parse(JSON.stringify(src.curves)) : null;
+    f.gpu_mode = src.gpu_mode;
+    f.limits = src.limits;
+  }
+  const summaryLine = $derived(profileSummary(f));
+  /** what "Keep" means in the summary, so it never reads as just "Turbo" */
+  const summaryFull = $derived(
+    summaryLine + (f.curve ? '' : ' · Mode’s fans') + (f.limits ? '' : ' · Current limits'),
+  );
   const gpuOpts = $derived([{ value: 'keep', label: 'Keep' }, ...gpuModes.filter((g) => g !== 'ultimate').map((g) => ({ value: g, label: g === 'eco' ? 'Eco' : 'Standard' }))]);
   let gpuSel = $derived<string>(f.gpu_mode ?? 'keep');
   let limSel = $derived<string>(f.limits ?? 'keep');
@@ -135,7 +181,7 @@
     <div class="ident surface">
       <div class="icons" role="listbox" aria-label="Icon">
         {#each PROFILE_ICONS as ic (ic)}
-          <Pressable class="ic {f.icon === ic ? 'on' : ''} tint-{MODE_META[f.mode].tint}" role="option" selected={f.icon === ic} label={ic} haptic="select" onclick={() => (f.icon = ic)}>
+          <Pressable class="ic {f.icon === ic ? 'on' : ''}" style="--tc:{iconColor(ic)}" role="option" selected={f.icon === ic} label={ic} haptic="select" onclick={() => (f.icon = ic)}>
             <Icon name={ic} size={18} stroke={2.1} />
           </Pressable>
         {/each}
@@ -147,18 +193,38 @@
     </div>
 
     <ListGroup header="Applies">
+      <div class="copy">
+        <span class="c-l">Copy settings from</span>
+        <div class="chips" role="radiogroup" aria-label="Copy settings from">
+          {#each sources as src (src.id)}
+            {@const c = src.color || otherColors.get(src.id) || 'var(--accent)'}
+            <Pressable class="chip {copied === src.id ? 'on' : ''}" role="radio" selected={copied === src.id} haptic="select" onclick={() => copyFrom(src.id)} style="--cc:{c}">
+              <Icon name={src.icon} size={14} stroke={2.2} /><span>{src.label}</span>
+            </Pressable>
+          {/each}
+        </div>
+      </div>
+      <button type="button" class="sum" aria-expanded={customize} onclick={() => (haptic('light'), (customize = !customize))}>
+        <span class="s-t">
+          <b>{summaryFull}</b>
+          <small>{customize ? 'Hide controls' : 'Customize mode, fans, graphics and limits'}</small>
+        </span>
+        <span class="s-chev" class:open={customize}><Icon name="chevron-down" size={16} stroke={2.4} /></span>
+      </button>
+      {#if customize}
+      <div class="more" class:still={settings.reducedMotion}>
       <div class="ctl">
         <span class="c-l">Mode</span>
-        <Segmented bind:value={f.mode} size="sm" label="Mode" options={modes.map((m) => ({ value: m, label: MODE_META[m].label }))} />
+        <Segmented value={f.mode} size="sm" label="Mode" options={modes.map((m) => ({ value: m, label: MODE_META[m].label }))} onchange={(v) => ((f.mode = v as PerfMode), (copied = null))} />
       </div>
       <div class="ctl">
         <span class="c-l">Fan Curve</span>
-        <Segmented value={curveSel} size="sm" label="Fan curve" options={curveOpts} onchange={(v) => (f.curve = v === 'mode' ? null : v)} />
+        <Segmented value={curveSel} size="sm" label="Fan curve" options={curveOpts} onchange={(v) => ((f.curve = v === 'mode' ? null : v), (copied = null))} />
       </div>
       {#if gpuModes.length}
         <div class="ctl">
           <span class="c-l">Graphics</span>
-          <Segmented value={gpuSel} size="sm" label="Graphics" options={gpuOpts} onchange={(v) => (f.gpu_mode = v === 'keep' ? null : (v as GpuMode))} />
+          <Segmented value={gpuSel} size="sm" label="Graphics" options={gpuOpts} onchange={(v) => ((f.gpu_mode = v === 'keep' ? null : (v as GpuMode)), (copied = null))} />
         </div>
       {/if}
       <div class="ctl">
@@ -173,9 +239,11 @@
             { value: 'stock', label: 'Stock' },
             { value: 'max', label: 'Max' },
           ]}
-          onchange={(v) => (f.limits = v === 'keep' ? null : (v as LimitPresetId))}
+          onchange={(v) => ((f.limits = v === 'keep' ? null : (v as LimitPresetId)), (copied = null))}
         />
       </div>
+      </div>
+      {/if}
     </ListGroup>
 
     <ListGroup header="When These Games Open" footer={installed.loaded && !installed.ok ? 'This PC doesn’t list installed games yet.' : 'Games take priority over scheduled times.'}>
@@ -302,14 +370,87 @@
     opacity: 1;
     transform: none;
   }
-  .icons :global(.tint-cool) {
-    --tc: var(--cool);
+  .copy {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px var(--sp-4);
   }
-  .icons :global(.tint-accent) {
-    --tc: var(--accent);
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
   }
-  .icons :global(.tint-bad) {
-    --tc: var(--bad);
+  .chips :global(.chip) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: var(--r-pill);
+    background: var(--fill-3);
+    color: var(--label);
+    font-size: var(--fs-subhead);
+    font-weight: var(--w-medium, 500);
+    transition:
+      background-color var(--dur-ui) var(--ease-out),
+      color var(--dur-ui) var(--ease-out);
+  }
+  .chips :global(.chip svg) {
+    color: var(--cc);
+  }
+  .chips :global(.chip.on) {
+    background: color-mix(in srgb, var(--cc) 18%, transparent);
+    color: var(--cc);
+    box-shadow: inset 0 0 0 1.5px var(--cc);
+  }
+  .sum {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    width: 100%;
+    min-height: 56px;
+    padding: 10px var(--sp-4);
+    border: 0;
+    background: none;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    box-shadow: inset 0 0.5px 0 var(--separator);
+  }
+  .sum:active {
+    background: var(--fill-4, var(--fill-3));
+  }
+  .s-t {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .s-t b {
+    font-size: var(--fs-body);
+    font-weight: var(--w-semibold);
+    color: var(--label);
+  }
+  .s-t small {
+    font-size: var(--fs-footnote);
+    color: var(--accent);
+  }
+  .s-chev {
+    flex: none;
+    color: var(--label-3);
+    transition: transform var(--dur-ui) var(--ease-out);
+  }
+  .s-chev.open {
+    transform: rotate(180deg);
+  }
+  .more {
+    box-shadow: inset 0 0.5px 0 var(--separator);
+    animation: ao-fade-in 220ms var(--ease-out) both;
+  }
+  .more.still {
+    animation: none;
   }
   .name input {
     width: 100%;
