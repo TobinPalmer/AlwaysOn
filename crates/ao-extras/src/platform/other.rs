@@ -1,4 +1,4 @@
-//! Platforms without a VPN / Bluetooth backend yet (macOS).
+//! Platforms without a VPN / Bluetooth backend yet.
 use super::BtNode;
 use ao_core::ApiError;
 use serde_json::Value;

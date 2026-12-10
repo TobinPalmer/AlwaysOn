@@ -163,7 +163,7 @@ async fn post_device(State(ctx): State<Ctx>, Json(b): Json<DeviceBody>) -> ApiRe
 }
 
 pub fn start(ctx: &Ctx) {
-    ctx.set_cap("audio", cfg!(windows));
+    ctx.set_cap("audio", cfg!(any(windows, target_os = "macos")));
     let (tx, rx) = mpsc::channel();
     *POKE.lock() = Some(tx);
     let c = ctx.clone();

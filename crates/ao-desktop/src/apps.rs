@@ -36,6 +36,23 @@ fn poke() {
     POKE.get_or_init(Notify::new).notify_one();
 }
 
+/// macOS: `.app` bundles from the Applications folders; `id` is the bundle path.
+#[cfg(target_os = "macos")]
+async fn apps(refresh: bool) -> ApiResult<Vec<App>> {
+    if !refresh {
+        if let Some((t, list)) = APPS.lock().as_ref() {
+            if t.elapsed() < Duration::from_secs(600) {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let found = blocking(|| Ok(platform::installed_apps())).await?;
+    let list: Vec<App> = found.into_iter().map(|(id, name)| App { icon_url: format!("/api/v1/apps/icon?id={}", url_encode(&id)), id, name }).collect();
+    *APPS.lock() = Some((Instant::now(), list.clone()));
+    Ok(list)
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn apps(refresh: bool) -> ApiResult<Vec<App>> {
     if !cfg!(windows) {
         return Err(ApiError::unsupported("apps"));
@@ -109,8 +126,13 @@ async fn launch(ctx: &Ctx, id: Option<&str>, name: Option<&str>) -> ApiResult<Ap
         None => return Err(ApiError::NotFound(format!("no app matching '{}'", name.unwrap_or_default()))),
     };
     // explorer.exe hands the launch to the (non-elevated) shell.
+    #[cfg(not(target_os = "macos"))]
     let target = format!("shell:AppsFolder\\{}", app.id);
+    #[cfg(not(target_os = "macos"))]
     let _ = cmd::run("explorer.exe", &[&target], Duration::from_secs(10)).await;
+    // LaunchServices opens (or activates) the bundle as the logged-in user.
+    #[cfg(target_os = "macos")]
+    let _ = cmd::run("open", &[&app.id], Duration::from_secs(10)).await;
     ctx.timeline().info("apps", format!("Launched {}", app.name));
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -367,10 +389,10 @@ async fn publish_loop(ctx: Ctx) {
 }
 
 pub fn start(ctx: &Ctx) {
-    ctx.set_cap("apps", cfg!(windows));
-    ctx.set_cap("windows", cfg!(windows));
+    ctx.set_cap("apps", cfg!(any(windows, target_os = "macos")));
+    ctx.set_cap("windows", cfg!(any(windows, target_os = "macos")));
     ctx.set_cap("glazewm", false);
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         tokio::spawn(publish_loop(ctx.clone()));
         // Warm the app list in the background.
         tokio::spawn(async {

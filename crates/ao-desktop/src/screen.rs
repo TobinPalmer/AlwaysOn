@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 fn ensure_supported() -> ApiResult<()> {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         Ok(())
     } else {
         Err(ApiError::unsupported("screen capture is only implemented on Windows"))
@@ -415,8 +415,8 @@ async fn post_input(Json(b): Json<InputBody>) -> ApiResult<Json<Value>> {
 }
 
 pub fn start(ctx: &Ctx) {
-    ctx.set_cap("screen", cfg!(windows));
-    ctx.set_cap("screen_stream", cfg!(windows));
+    ctx.set_cap("screen", cfg!(any(windows, target_os = "macos")));
+    ctx.set_cap("screen_stream", cfg!(any(windows, target_os = "macos")));
     ctx.set_cap("input", input::supported());
     ctx.actions().register(
         spec("screen.screenshot", "Take a screenshot of the computer").args(json!({ "monitor": "index (default 0)", "max_width": "px (default 1280)" })),

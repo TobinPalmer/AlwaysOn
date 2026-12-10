@@ -146,7 +146,7 @@ pub fn start(ctx: &Ctx) {
         return;
     }
     // optimistic until the first probe says otherwise
-    ctx.set_cap("vpn", cfg!(any(windows, target_os = "linux")));
+    ctx.set_cap("vpn", cfg!(any(windows, target_os = "linux", target_os = "macos")));
     let a = ctx.actions();
     a.register(spec("vpn.connect", "Connect the VPN").args(json!({"name": "profile name (default IPVanish)"})), |ctx, a: Value| async move {
         connect(&ctx, arg_name(&a)).await

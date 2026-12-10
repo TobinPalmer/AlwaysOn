@@ -155,7 +155,7 @@ async fn h_airpods(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
 
 pub fn start(ctx: &Ctx) {
     let c: BluetoothConfig = ctx.module_config("bluetooth");
-    let supported = c.enabled && cfg!(any(windows, target_os = "linux"));
+    let supported = c.enabled && cfg!(any(windows, target_os = "linux", target_os = "macos"));
     ctx.set_cap("bluetooth", supported);
     ctx.set_cap("bluetooth_connect", supported && platform::bt_can_connect());
     let helper = helper_path(&c);
@@ -210,6 +210,22 @@ pub fn start(ctx: &Ctx) {
             tokio::time::sleep(Duration::from_secs(secs)).await;
         }
     });
+
+    // macOS: no helper; the OS reports AirPods batteries through system_profiler.
+    #[cfg(target_os = "macos")]
+    if c.enabled && platform::airpods_status().is_some() {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                let c: BluetoothConfig = ctx.module_config("bluetooth");
+                let watched = ctx.hub().receiver_count() > 0;
+                platform::airpods_poll().await;
+                refresh_airpods(&ctx);
+                let secs = if watched { c.airpods_interval_s.max(5) } else { 60 };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+        });
+    }
 
     // AirPods loop (cheap file read)
     if let Some(helper) = helper {

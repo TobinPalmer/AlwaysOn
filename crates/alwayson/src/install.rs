@@ -58,27 +58,7 @@ pub fn install(elevated: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let _ = elevated;
-        let home = dirs_home();
-        let plist = home.join("Library/LaunchAgents/com.alwayson.agent.plist");
-        std::fs::create_dir_all(plist.parent().unwrap())?;
-        std::fs::write(
-            &plist,
-            format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.alwayson.agent</string>
-  <key>ProgramArguments</key><array><string>{exe}</string><string>run</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Interactive</string>
-</dict></plist>"#
-            ),
-        )?;
-        let _ = std::process::Command::new("launchctl").args(["unload", "-w"]).arg(&plist).status();
-        std::process::Command::new("launchctl").args(["load", "-w"]).arg(&plist).status()?;
-        println!("Installed LaunchAgent {}", plist.display());
-        return Ok(());
+        macos::install(&exe)
     }
     #[cfg(target_os = "linux")]
     {
@@ -105,12 +85,7 @@ pub fn uninstall() -> anyhow::Result<()> {
         println!("Removed login task.");
     }
     #[cfg(target_os = "macos")]
-    {
-        let plist = dirs_home().join("Library/LaunchAgents/com.alwayson.agent.plist");
-        let _ = std::process::Command::new("launchctl").args(["unload", "-w"]).arg(&plist).status();
-        let _ = std::fs::remove_file(plist);
-        println!("Removed LaunchAgent.");
-    }
+    macos::uninstall();
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", "alwayson"]).status();
@@ -121,6 +96,113 @@ pub fn uninstall() -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos {
+    //! LaunchAgent in the GUI session (`gui/<uid>`), so TCC prompts (camera, mic, screen recording,
+    //! accessibility) can appear and the menu-bar privacy indicators work.
+    use super::dirs_home;
+    use ao_core::cmd::std_command;
+    use std::path::{Path, PathBuf};
+
+    pub const LABEL: &str = "com.alwayson.agent";
+
+    pub fn plist_path() -> PathBuf {
+        dirs_home().join("Library/LaunchAgents").join(format!("{LABEL}.plist"))
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    }
+
+    /// The agent's LaunchAgent property list.
+    pub fn plist_xml(exe: &str, home: &Path) -> String {
+        let logs = home.join("Library/Logs/AlwaysOn");
+        let h = home.to_string_lossy();
+        // launchd starts agents with PATH=/usr/bin:/bin:/usr/sbin:/sbin; add Homebrew, cargo, ~/.local/bin
+        // so brew / mas / blueutil / tailscale / agy are found.
+        let path = format!("{h}/.local/bin:{h}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>{exe}</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
+  <key>StandardOutPath</key><string>{out}</string>
+  <key>StandardErrorPath</key><string>{err}</string>
+</dict></plist>
+"#,
+            exe = xml_escape(exe),
+            path = xml_escape(&path),
+            out = xml_escape(&logs.join("agent.out.log").to_string_lossy()),
+            err = xml_escape(&logs.join("agent.err.log").to_string_lossy()),
+        )
+    }
+
+    fn domain() -> String {
+        format!("gui/{}", unsafe { libc_getuid() })
+    }
+
+    extern "C" {
+        #[link_name = "getuid"]
+        fn libc_getuid() -> u32;
+    }
+
+    fn launchctl(args: &[&str]) -> bool {
+        std_command("/bin/launchctl").args(args).status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    pub fn install(exe: &str) -> anyhow::Result<()> {
+        let home = dirs_home();
+        let plist = plist_path();
+        std::fs::create_dir_all(plist.parent().unwrap())?;
+        std::fs::create_dir_all(home.join("Library/Logs/AlwaysOn"))?;
+        std::fs::write(&plist, plist_xml(exe, &home))?;
+        let p = plist.to_string_lossy().to_string();
+        let domain = domain();
+        // Replace a running instance, then load into the GUI session.
+        let _ = std_command("/bin/launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).stderr(std::process::Stdio::null()).status();
+        if !launchctl(&["bootstrap", &domain, &p]) && !launchctl(&["load", "-w", &p]) {
+            anyhow::bail!("launchctl could not load {p}");
+        }
+        let _ = launchctl(&["enable", &format!("{domain}/{LABEL}")]);
+        println!("Installed LaunchAgent {p}");
+        println!("Logs: {}", home.join("Library/Logs/AlwaysOn").display());
+        if exe.contains("/target/debug/") {
+            println!("Note: this registers the debug build at {exe}; install a release build (cargo build --release) for daily use.");
+        }
+        println!("macOS asks for Camera, Microphone, Screen Recording, Accessibility and Automation the first time each is used.");
+        Ok(())
+    }
+
+    pub fn uninstall() {
+        let plist = plist_path();
+        let domain = domain();
+        if !launchctl(&["bootout", &format!("{domain}/{LABEL}")]) {
+            let _ = launchctl(&["unload", "-w", &plist.to_string_lossy()]);
+        }
+        let _ = std::fs::remove_file(plist);
+        println!("Removed LaunchAgent.");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn plist_is_escaped_and_complete() {
+            let p = super::plist_xml("/Apps/A&B/alwayson", std::path::Path::new("/Users/me"));
+            assert!(p.contains("<string>/Apps/A&amp;B/alwayson</string><string>run</string>"));
+            assert!(p.contains("<key>ProcessType</key><string>Interactive</string>"));
+            assert!(p.contains("/Users/me/Library/Logs/AlwaysOn/agent.err.log"));
+            assert!(p.contains("/opt/homebrew/bin"));
+        }
+    }
+}
+
 fn dirs_home() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| ".".into())
 }

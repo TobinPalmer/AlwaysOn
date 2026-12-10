@@ -2,6 +2,7 @@
 //! External monitors (DDC/CI) aren't covered; `brightness` cap is false when WMI has no panel.
 
 use ao_core::actions::spec;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use ao_core::{cmd, ApiError, ApiResult, Ctx, ModRouter};
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -10,6 +11,20 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// macOS: built-in panel via DisplayServices.
+#[cfg(target_os = "macos")]
+async fn read_brightness() -> ApiResult<f32> {
+    crate::util::blocking(crate::platform::display_brightness).await
+}
+
+#[cfg(target_os = "macos")]
+pub async fn set_brightness(ctx: &Ctx, value: f32) -> ApiResult<f32> {
+    let v = crate::util::blocking(move || crate::platform::set_display_brightness(value)).await?;
+    ctx.hub().publish("display", json!({ "brightness": v }));
+    Ok(v)
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn read_brightness() -> ApiResult<f32> {
     if !cfg!(windows) {
         return Err(ApiError::unsupported("brightness"));
@@ -23,6 +38,7 @@ async fn read_brightness() -> ApiResult<f32> {
     Ok((v / 100.0).clamp(0.0, 1.0))
 }
 
+#[cfg(not(target_os = "macos"))]
 pub async fn set_brightness(ctx: &Ctx, value: f32) -> ApiResult<f32> {
     if !cfg!(windows) {
         return Err(ApiError::unsupported("brightness"));
@@ -67,7 +83,7 @@ pub fn start(ctx: &Ctx) {
             Ok(json!({ "brightness": v }))
         },
     );
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return;
     }
     let ctx = ctx.clone();

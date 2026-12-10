@@ -106,7 +106,7 @@ async fn ws_camera(
     RawQuery(raw): RawQuery,
     Query(q): Query<CamQuery>,
 ) -> ApiResult<Response> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return Err(ApiError::unsupported("camera"));
     }
     let who = caller_name(&ctx, &headers, raw.as_deref(), q.client.as_deref());
@@ -131,7 +131,7 @@ async fn get_devices() -> ApiResult<Json<Value>> {
 
 /// Open the camera, let auto-exposure settle, grab one frame, close. Still toasts.
 async fn snapshot(ctx: &Ctx, req: Req, who: &str) -> ApiResult<Vec<u8>> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return Err(ApiError::unsupported("camera"));
     }
     let viewer = ViewerGuard::new(ctx, "camera", "view", who);
@@ -186,7 +186,7 @@ pub fn start(ctx: &Ctx) {
             Ok(json!({ "image": format!("data:image/jpeg;base64,{b64}") }))
         },
     );
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         let c = ctx.clone();
         tokio::spawn(async move {
             let n = blocking(platform::camera_devices).await.map(|d| d.len()).unwrap_or(0);
