@@ -2,10 +2,10 @@
 //  - GET /system/static: the base PC plus where the agent runs (`os.runtime`, backend gap).
 //  - GET /system/history: downsampled long-range history (the base mock only has the 2 s ring), with
 //    disk and fan fields on every point.
-//  - topic `system`: the base sample plus the fields the System page wants but the agent doesn't send
-//    yet (backend gaps, see the report): NPU, per-core clocks + core clusters, NVENC/NVDEC load,
-//    displays, SMART health (one drive needing attention), a removable drive, per-process GPU use. Spread over the base sample, so
-//    every other page keeps working.
+//  - topic `system`: the base sample plus the agent's optional fields (per-core clocks + core clusters,
+//    NVENC/NVDEC load, SMART health with one drive needing attention, `top.gpu`, a removable drive) and
+//    the ones it still lacks (backend gaps: NPU, displays). Spread over the base sample, so every other
+//    page keeps working.
 //  - `/ai/ask` text for `system` and `system.thermal` (the Sensors "Why is it hot?" action), plus
 //    `askActions` proposals for it (merged by lib/mock/ext/monitor.ts).
 // Helpers from $lib/mock/ext are only touched inside functions (ext.ts imports the monitor mock

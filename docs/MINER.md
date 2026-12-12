@@ -8,8 +8,8 @@ API reference: `docs/API.md` → "Miner (`ao-miner`)". PWA types: `web/src/lib/t
 
 ## How it works
 
-- **One BzMiner process per coin** — `prl` (Pearl, GPU, `pearl` algo), `erg` (Ergo, GPU), `xmr` (Monero,
-  CPU/RandomX) — each with its HTTP API on its own port (4014 / 4015 / 4016 by default).
+- **Pearl only.** The BzMiner process uses the GPU and serves its HTTP API on port 4014 by default.
+  The agent filters older coin selections and keeps the existing Pearl wallet and pool.
 - **Windows**: the agent runs natively and launches BzMiner *inside WSL* through
   `ao_core::cmd::linux_command` (distro from `[wsl]` in config.toml). The BzMiner APIs are polled on
   `localhost` (WSL mirrored networking; set `api_host` if yours differs). **Linux**: native.
@@ -54,7 +54,7 @@ Ported from `mining_thermal.py`:
 | GPU ≥ `gpu_stop_c` (89 °C) for `sustain_seconds` | **stopped**: GPU miners are killed; `alert` + toast + timeline |
 | Below `reduce − resume_margin_c` for `cooldown_seconds` (60 s) | resumes automatically |
 
-CPU (`xmr`) has the same guard with `cpu_reduce_c` / `cpu_stop_c` (88 / 95 °C). Disable with
+Disable the thermal guard with
 `[miner.thermal] enabled = false` (not recommended on a laptop).
 
 ## Rules (when to mine)
@@ -73,6 +73,26 @@ CPU (`xmr`) has the same guard with `cpu_reduce_c` / `cpu_stop_c` (88 / 95 °C).
 While a rule holds, desired coins show `paused` with `rules.hold_reason`; own processes are stopped and
 started again when allowed.
 
+## CyberGhost on Windows
+
+1. In your CyberGhost account, create a manual OpenVPN configuration for your preferred location and
+   download the export. Install OpenVPN Community 2.6 or newer on Windows.
+2. In `%LOCALAPPDATA%\AlwaysOn\vpn\cyberghost` (or `%ALWAYSON_HOME%\vpn\cyberghost`), save the
+   exported `.ovpn` file as `cyberghost.ovpn`. Keep the exported certificates and key next to it
+   under the names the profile references.
+3. Create `credentials.txt` there with the manual OpenVPN username on the first line and password
+   on the second. Restrict access to this folder to the Windows account that runs AlwaysOn and
+   SYSTEM. The agent needs permission to configure Windows network routes.
+4. In AlwaysOn, open **VPN**, select **Check Setup**, and connect **CyberGhost**. To do this on each
+   mining start, turn on **Connect CyberGhost Before Mining** in **Miner Settings → Mining**.
+
+The start setting is off until enabled. With it on, the Windows agent waits for the OpenVPN
+connection, compares the public IPv4 addresses reported from Windows and WSL, and checks
+that WSL cannot reach the public internet over IPv6. If preflight fails, Pearl waits and AlwaysOn
+retries after 30 seconds.
+The same check applies to automatic starts and BzMiner restarts. This setting checks the connection
+at launch. It does not monitor the connection continuously. Stopping the miner leaves the VPN connected.
+
 ## Configuration
 
 `[miner]` in the agent's `config.toml` (also `GET/PUT /api/v1/miner/config`):
@@ -82,7 +102,8 @@ started again when allowed.
 enabled = true
 bzminer_path = "/home/tobin/.local/bin/bzminer"   # Linux path (inside WSL on Windows)
 api_host = "127.0.0.1"
-auto_start = false              # start default_coins when the agent boots
+auto_start = false              # start Pearl when the agent boots
+cyberghost_on_start = false     # Windows: require CyberGhost and verify WSL before launch
 resume_after_restart = true     # resume if the agent restarted while mining
 default_coins = ["prl"]
 electricity_usd_per_kwh = 0.0
@@ -101,10 +122,6 @@ api_port = 4014
 worker = "alwayson"
 gpu_intensity = 0               # 0 = BzMiner default
 extra_args = []
-
-[miner.coins.xmr]
-cpu_threads = 0                 # 0 = auto (logical cores − cpu_reserve_threads, max 8)
-cpu_reserve_threads = 4
 
 [miner.thermal]
 gpu_reduce_c = 85
@@ -157,7 +174,7 @@ imported = true
 
 - ASUS fan profile switching through `ATKACPI` (`miner_app.py`) — use `on_start_action` /
   `on_stop_action` with the fan action from `ao-system` instead.
-- Benchmark / intensity optimizer, VPN helper (`miner_vpn.py`), price-history charts from the old
+- Benchmark / intensity optimizer, price-history charts from the old
   dashboard, and the Vercel relay.
 
 ## Safety notes
@@ -167,3 +184,23 @@ imported = true
 - `miner.start`, `miner.resume` and `miner.set_coins` are marked dangerous (they use power/heat).
 - When the agent stops normally on Linux, child processes die with it; on Windows a WSL-side BzMiner
   can outlive an abruptly killed agent — it is swept (and possibly resumed) at the next agent start.
+
+## Locked In mode
+
+Locked In is a separate, opt-in switch on the Miner page and in Zebar. It can be
+enabled only while mining and turns off when mining stops. It pauses selected
+app processes without closing them, and Windows releases those pauses on request
+or if the recovery worker exits unexpectedly. It leaves the Pearl Wallet, its descendants, the WSL miner and its
+launcher, AlwaysOn, Zebar, system services, VPN and remote recovery tools alone.
+Apps launched after activation, apps with unknown ancestry, and unrecognized or
+unresponsive processes are skipped. Currently the reviewed paths are standard
+Firefox, Chrome and Microsoft Office installations. If no app qualifies, the switch reports this; it can still run if the GPU maximum is available. Pausing a process preserves its state but does not necessarily release its GPU memory.
+
+Process pauses are held by Windows state-change handles and automatically reverse
+when those handles close, including if the worker crashes. The GPU power adjustment
+is journaled for recovery after an interrupted worker.
+It attempts the NVIDIA driver's advertised maximum power limit only after saving
+the previous requested limit, verifies the change and restores that limit on exit.
+The driver may refuse the change; the switch reports such errors. The miner's
+thermal guard remains enabled and can reduce or stop mining. This mode cannot
+guarantee a hashrate or profit increase.

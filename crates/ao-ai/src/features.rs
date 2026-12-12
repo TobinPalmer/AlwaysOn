@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::context::{self, clip, clip_str, DigestOpts};
 use crate::protocol::{extract_json, Proposal, Proposed};
-use crate::runner::TurnSpec;
+use crate::runner::{Image, Input, TurnSpec};
 use crate::sse::{Finished, Job, Tx};
 use parking_lot::Mutex;
 use crate::threads::Message;
@@ -102,27 +102,38 @@ async fn capture(ai: &Ai, source: &str) -> Result<Vec<u8>, String> {
     image_from_result(&r).await
 }
 
-/// Store attachments where the sandboxed agent can read them; returns prompt lines.
-async fn stage_attachments(ai: &Ai, atts: &[Attachment]) -> Result<Vec<String>, String> {
+/// Capture once so either provider can use the same image.
+async fn prepare_image(ai: &Ai, attachment: &Attachment) -> Result<Image, String> {
     let cfg = ai.cfg();
-    let mut lines = Vec::new();
-    for (i, a) in atts.iter().enumerate().take(4) {
-        let (bytes, label) = match a {
-            Attachment::Image { data_base64, name } => (decode_b64(data_base64)?, name.clone().unwrap_or_else(|| "user image".into())),
-            Attachment::Screen => (capture(ai, "screen").await?, "current screenshot of the PC".into()),
-            Attachment::Camera => (capture(ai, "camera").await?, "webcam snapshot from the PC".into()),
-        };
-        if bytes.len() > 15 * 1024 * 1024 {
-            return Err("image too large (max 15 MB)".into());
-        }
-        let name = format!("{}-{i}.{}", uuid::Uuid::new_v4(), sniff_ext(&bytes));
-        let path = ai.agy.write_attachment(&cfg, &name, &bytes).await?;
-        if matches!(a, Attachment::Screen | Attachment::Camera) {
-            ai.ctx.timeline().info("ai", format!("AI looked at the {}", if matches!(a, Attachment::Camera) { "camera" } else { "screen" }));
-        }
-        lines.push(format!("[Attached image ({label}) at {path} — open exactly this file with your file viewer before answering]"));
+    let (bytes, label) = match attachment {
+        Attachment::Image { data_base64, name } => (decode_b64(data_base64)?, name.clone().unwrap_or_else(|| "user image".into())),
+        Attachment::Screen => (capture(ai, "screen").await?, "current screenshot of the PC".into()),
+        Attachment::Camera => (capture(ai, "camera").await?, "webcam snapshot from the PC".into()),
+    };
+    if bytes.len() > 15 * 1024 * 1024 {
+        return Err("image too large (max 15 MB)".into());
     }
-    Ok(lines)
+    let ext = sniff_ext(&bytes);
+    let media_type = match ext {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/jpeg",
+    };
+    let agy_path = if ai.agy.path().is_some() {
+        let name = format!("{}.{ext}", uuid::Uuid::new_v4());
+        match ai.agy.write_attachment(&cfg, &name, &bytes).await {
+            Ok(path) => Some(path),
+            Err(_) if cfg.purdue_backup_enabled && ai.runner.purdue.configured() => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    if matches!(attachment, Attachment::Screen | Attachment::Camera) {
+        ai.ctx.timeline().info("ai", format!("AI looked at the {}", attachment.kind()));
+    }
+    Ok(Image { bytes, media_type, label, agy_path })
 }
 
 // ---------------------------------------------------------------- chat
@@ -241,16 +252,16 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
         let message = req.message.clone();
         let attachments = req.attachments.clone();
         let labels: Vec<&'static str> = ctx_sources.iter().map(|s| s.label).collect();
-        Box::new(move |tx: Tx| -> futures::future::BoxFuture<'static, Result<String, String>> {
+        Box::new(move |tx: Tx| -> futures::future::BoxFuture<'static, Result<Input, String>> {
             Box::pin(async move {
                 let mut n = 0;
-                let mut att_lines = Vec::new();
+                let mut images = Vec::new();
                 for a in attachments.iter().take(4) {
                     n += 1;
                     let label = attachment_step(a).0;
                     step(&tx, &steps, n, label, "running").await;
-                    match stage_attachments(&ai, std::slice::from_ref(a)).await {
-                        Ok(l) => att_lines.extend(l),
+                    match prepare_image(&ai, a).await {
+                        Ok(image) => images.push(image),
                         Err(e) => {
                             step(&tx, &steps, n, label, "error").await;
                             return Err(e);
@@ -280,12 +291,8 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
                 }
                 prompt.push_str(hints::META_RULES);
                 prompt.push_str("\n\n");
-                for l in &att_lines {
-                    prompt.push_str(l);
-                    prompt.push('\n');
-                }
                 prompt.push_str(&format!("User: {message}"));
-                Ok(prompt)
+                Ok(Input { text: prompt, images })
             })
         })
     };
@@ -294,7 +301,7 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
     let model2 = model.clone();
     let question = req.message.clone();
     Ok(Job {
-        spec: TurnSpec { feature: "chat", model, schema: None, prompt: String::new(), timeout: None },
+        spec: TurnSpec { feature: "chat", model, schema: None, input: Input::default(), timeout: None },
         propose: true,
         source: "chat",
         meta,
@@ -336,7 +343,8 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
                 Err(e) => (String::new(), vec![], Some(e.to_string())),
             };
             if error.as_deref() != Some("cancelled") || !text.is_empty() {
-                thread.messages.push(Message { actions, model: Some(model2), error, extra, ..Message::new("assistant", text) });
+                let model = r.ok().map(|f| f.result.model.clone()).unwrap_or(model2);
+                thread.messages.push(Message { actions, model: Some(model), error, extra, ..Message::new("assistant", text) });
                 thread.updated_ms = ao_core::now_ms();
                 ai2.threads.save(&thread);
             }
@@ -369,7 +377,7 @@ pub struct AskReq {
 pub async fn ask_job(ai: Arc<Ai>, req: AskReq) -> Result<Job, String> {
     let prompt = ask_prompt(&ai, &req.topic, req.question.as_deref(), &req.data);
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "ask", model, schema: None, prompt, timeout: None }, propose: true, source: "ask", meta: json!({"topic": req.topic}), on_done: None, gather: None, memory: false })
+    Ok(Job { spec: TurnSpec { feature: "ask", model, schema: None, input: prompt.into(), timeout: None }, propose: true, source: "ask", meta: json!({"topic": req.topic}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- vision
@@ -390,11 +398,11 @@ pub async fn vision_job(ai: Arc<Ai>, req: VisionReq) -> Result<Job, String> {
         "image" => Attachment::Image { data_base64: req.data_base64.clone().ok_or("data_base64 required for source=image")?, name: None },
         _ => return Err("source must be screen|camera|image".into()),
     };
-    let lines = stage_attachments(&ai, &[att]).await?;
+    let image = prepare_image(&ai, &att).await?;
     let ask = req.prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Describe what is visible and point out anything noteworthy (errors, warnings, who/what is there).".into());
-    let prompt = format!("{}\n\nAvailable AlwaysOn actions:\n{}\n\nTask: {ask}", lines.join("\n"), context::actions_text(&ai.ctx));
+    let prompt = format!("Available AlwaysOn actions:\n{}\n\nTask: {ask}", context::actions_text(&ai.ctx));
     let model = req.model.unwrap_or_else(|| ai.cfg().vision_model());
-    Ok(Job { spec: TurnSpec { feature: "vision", model, schema: None, prompt, timeout: None }, propose: true, source: "vision", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
+    Ok(Job { spec: TurnSpec { feature: "vision", model, schema: None, input: Input { text: prompt, images: vec![image] }, timeout: None }, propose: true, source: "vision", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- timeline digest
@@ -417,7 +425,7 @@ pub async fn summarize_job(ai: Arc<Ai>, req: SummarizeReq) -> Result<Job, String
         "Activity timeline of the PC for the last {hours} hours (oldest first; t = time ago):\n{tl_text}\n\nWrite a short daily digest: 1-sentence overview, then grouped bullets (mining, updates, security/access like camera/screen/pairing, errors/warnings, other). Highlight anything that needs attention."
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().fast_model);
-    Ok(Job { spec: TurnSpec { feature: "summarize", model, schema: None, prompt, timeout: None }, propose: false, source: "summarize", meta: json!({"hours": hours, "entries": tl.len()}), on_done: None, gather: None, memory: false })
+    Ok(Job { spec: TurnSpec { feature: "summarize", model, schema: None, input: prompt.into(), timeout: None }, propose: false, source: "summarize", meta: json!({"hours": hours, "entries": tl.len()}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- process insight
@@ -474,7 +482,7 @@ pub async fn process_job(ai: Arc<Ai>, req: ProcessReq) -> Result<Job, String> {
         context::actions_text(&ai.ctx)
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "process", model, schema: None, prompt, timeout: None }, propose: true, source: "process-insight", meta: json!({"pid": req.pid, "info": info}), on_done: None, gather: None, memory: false })
+    Ok(Job { spec: TurnSpec { feature: "process", model, schema: None, input: prompt.into(), timeout: None }, propose: true, source: "process-insight", meta: json!({"pid": req.pid, "info": info}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- log doctor
@@ -511,7 +519,7 @@ pub async fn log_job(ai: Arc<Ai>, req: LogReq) -> Result<Job, String> {
         context::actions_text(&ai.ctx)
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
-    Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, prompt, timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
+    Ok(Job { spec: TurnSpec { feature: "log-doctor", model, schema: None, input: prompt.into(), timeout: None }, propose: true, source: "log-doctor", meta: json!({"source": req.source}), on_done: None, gather: None, memory: false })
 }
 
 // ---------------------------------------------------------------- chat titles
@@ -533,10 +541,10 @@ pub async fn thread_title(ai: Arc<Ai>, t: crate::threads::Thread) -> Result<Valu
         title_excerpt(&t.messages)
     );
     let model = ai.cfg().fast_model;
-    let r = ai.generate("title", model.clone(), prompt, None).await.map_err(ApiError::internal)?;
+    let r = ai.generate("title", model, prompt, None).await.map_err(ApiError::internal)?;
     let title = hints::clean_title(&r.text).ok_or_else(|| ApiError::internal("the model returned no title"))?;
     ai.threads.set_title_quiet(&t.id, &title);
-    Ok(json!({"title": title, "model": model}))
+    Ok(json!({"title": title, "model": r.model}))
 }
 
 // ---------------------------------------------------------------- explain a timeline event
@@ -648,7 +656,7 @@ pub async fn explain_event_job(ai: Arc<Ai>, req: ExplainEventReq) -> Result<Job,
     );
     let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
     Ok(Job {
-        spec: TurnSpec { feature: "explain-event", model, schema: None, prompt, timeout: None },
+        spec: TurnSpec { feature: "explain-event", model, schema: None, input: prompt.into(), timeout: None },
         propose: true,
         source: "explain-event",
         meta: json!({"event_id": ev_id, "found": from_server, "around": around.len()}),
@@ -849,7 +857,7 @@ pub async fn fan_curve_job(ai: Arc<Ai>, req: FanReq) -> Result<Job, String> {
             let _ = tx.send(("status", json!({"text": "Reading current temperatures and load…"}))).await;
             let prompt = fan_prompt(&a, &goal);
             let _ = tx.send(("status", json!({"text": "Shaping the CPU and GPU curves…"}))).await;
-            Ok(prompt)
+            Ok(prompt.into())
         })
     });
     let a = ai.clone();
@@ -882,7 +890,7 @@ pub async fn fan_curve_job(ai: Arc<Ai>, req: FanReq) -> Result<Job, String> {
         gather(tx)
     });
     Ok(Job {
-        spec: TurnSpec { feature: "fan-curve", model, schema: None, prompt: String::new(), timeout: None },
+        spec: TurnSpec { feature: "fan-curve", model, schema: None, input: Input::default(), timeout: None },
         propose: false,
         source: "fan-curve",
         meta: json!({"goal": req.goal}),

@@ -99,9 +99,25 @@ fn since_ms(prev: Option<&Value>, v: &Value, now: i64) -> Value {
 }
 
 pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
-    let raw = platform::vpn_status().await?;
+    #[allow(unused_mut)]
+    let mut raw = platform::vpn_status().await?;
+    #[cfg(windows)]
+    let cyberghost = {
+        let (status, profile) = crate::cyberghost::status(ctx).await;
+        if !profile.is_null() {
+            if let Some(profiles) = raw["profiles"].as_array_mut() {
+                profiles.retain(|p| p["name"] != crate::cyberghost::NAME);
+                profiles.insert(0, profile);
+            }
+        }
+        status
+    };
     let (s, cat) = if raw["ipvanish"]["installed"].as_bool() == Some(true) { ipvanish::load().await } else { (None, None) };
     let mut v = shape(raw, s.as_ref(), cat.as_deref().map(Vec::as_slice));
+    #[cfg(windows)]
+    {
+        v["cyberghost"] = cyberghost;
+    }
     let prev = ctx.hub().latest("vpn");
     v["since_ms"] = since_ms(prev.as_deref(), &v, now_ms());
     if let Some(p) = prev.as_ref().filter(|p| p.get("connected").is_some()) {
@@ -137,6 +153,12 @@ async fn after_change(ctx: Ctx) {
 }
 
 async fn connect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
+    #[cfg(windows)]
+    if name.as_deref() == Some(crate::cyberghost::NAME) {
+        let result = crate::cyberghost::connect(ctx).await?;
+        let _ = refresh(ctx).await;
+        return Ok(result);
+    }
     let r = platform::vpn_connect(name.as_deref()).await?;
     ctx.timeline().info("vpn", format!("VPN connect requested: {}", name.as_deref().unwrap_or("IPVanish")));
     tokio::spawn(after_change(ctx.clone()));
@@ -145,6 +167,12 @@ async fn connect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
 
 pub(crate) async fn disconnect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
     let name = name.or_else(|| ctx.hub().latest("vpn").and_then(|v| v["name"].as_str().map(String::from)));
+    #[cfg(windows)]
+    if name.as_deref() == Some(crate::cyberghost::NAME) {
+        let result = crate::cyberghost::disconnect().await?;
+        let _ = refresh(ctx).await;
+        return Ok(result);
+    }
     let r = platform::vpn_disconnect(name.as_deref()).await?;
     tokio::spawn(after_change(ctx.clone()));
     Ok(r)
@@ -173,13 +201,20 @@ async fn h_refresh(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
 async fn h_connect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiResult<Json<Value>> {
     vpn_tools::note_request("phone");
     let b = body.map(|b| b.0).unwrap_or_default();
+    // Keep the guarded operation alive even if changing the default route drops the request.
+    if b.revert_after_s.is_some() {
+        return tokio::spawn(async move { connect_with_revert(&ctx, b).await }).await.map_err(ApiError::internal)?;
+    }
+    connect_with_revert(&ctx, b).await
+}
+async fn connect_with_revert(ctx: &Ctx, b: NameReq) -> ApiResult<Json<Value>> {
     let was_up = ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true) && b.name.as_deref().is_none_or(|n| v["name"].as_str() == Some(n)));
-    let r = connect(&ctx, b.name.clone()).await?;
-    let ticket = if was_up {
+    let r = connect(ctx, b.name.clone()).await?;
+    let ticket = if was_up || r["already_connected"] == true {
         None
     } else {
         let label = format!("{} connected", b.name.as_deref().unwrap_or("IPVanish"));
-        revert::arm(&ctx, b.revert_after_s, "connect", &label, Undo::Disconnect { name: b.name })
+        revert::arm(ctx, b.revert_after_s, "connect", &label, Undo::Disconnect { name: b.name })
     };
     Ok(Json(revert::merge(r, ticket)))
 }
@@ -215,6 +250,22 @@ pub fn start(ctx: &Ctx) {
         disconnect(&ctx, arg_name(&a)).await
     });
     a.register(spec("vpn.refresh", "Refresh VPN status"), |ctx, _| async move { refresh(&ctx).await });
+    #[cfg(windows)]
+    a.register(spec("vpn.cyberghost.prepare_mining", "Connect CyberGhost and verify WSL networking").danger(), |ctx, _| async move {
+        tokio::spawn(async move {
+            let name = Some(crate::cyberghost::NAME.into());
+            let result = connect(&ctx, name.clone()).await?;
+            if let Err(error) = crate::cyberghost::verify_wsl(&ctx).await {
+                if result["already_connected"] == false {
+                    let _ = disconnect(&ctx, name).await;
+                }
+                return Err(error);
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(ApiError::internal)?
+    });
     let ctx = ctx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -223,7 +274,7 @@ pub fn start(ctx: &Ctx) {
             match refresh(&ctx).await {
                 Ok(v) => {
                     failures = 0;
-                    let any = v["ipvanish"]["installed"].as_bool().unwrap_or(false) || v["profiles"].as_array().is_some_and(|p| !p.is_empty());
+                    let any = v["cyberghost"].is_object() || v["ipvanish"]["installed"].as_bool().unwrap_or(false) || v["profiles"].as_array().is_some_and(|p| !p.is_empty());
                     ctx.set_cap("vpn", any);
                 }
                 Err(ApiError::Unsupported(_)) => {

@@ -93,6 +93,10 @@ export interface AiSettings {
 	workdir: string;
 	chat_model: string;
 	fast_model: string;
+	purdue_backup_enabled?: boolean;
+	purdue_backup_configured?: boolean;
+	purdue_backup_model?: string;
+	purdue_backup_reason?: string | null;
 	vision_model: string | null;
 	effort: AiEffort | null;
 	warm_per_model: number;
@@ -117,6 +121,7 @@ export type AiSettingsPatch = Partial<
 		AiSettings,
 		| 'chat_model'
 		| 'fast_model'
+		| 'purdue_backup_enabled'
 		| 'warm_per_model'
 		| 'warm_keepalive_min'
 		| 'briefing_interval_min'

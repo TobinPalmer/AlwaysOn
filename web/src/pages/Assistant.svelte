@@ -1156,7 +1156,7 @@
     <div class="col">
       {#if !hasCap}
         <div class="center">
-          <EmptyState icon="assistant" title="Assistant isn’t set up" body="This PC’s agent doesn’t have AI turned on. Install the Antigravity CLI (agy) on the PC and enable AI in the agent’s config." />
+          <EmptyState icon="assistant" title="Assistant isn’t set up" body="Set up Antigravity on this computer or enable the Purdue backup in Assistant & Privacy." />
         </div>
       {:else if aiOff}
         <div class="center">

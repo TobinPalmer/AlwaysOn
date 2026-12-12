@@ -10,6 +10,7 @@ use ao_core::actions::spec;
 use ao_core::{ApiError, Ctx, ModRouter};
 use serde_json::{json, Value};
 
+mod asus_fans;
 mod bench;
 mod bzminer;
 mod coins;
@@ -19,6 +20,10 @@ mod games;
 mod gpu;
 mod history;
 mod legacy;
+mod locked_in;
+mod locked_in_classify;
+mod locked_in_snapshot;
+mod locked_in_tree;
 mod platform;
 mod pool;
 mod prices;
@@ -70,6 +75,7 @@ pub async fn start(ctx: Ctx) {
         return;
     }
     register_actions(&ctx);
+    locked_in::init(m.clone());
 
     if !platform::SUPPORTED {
         m.publish();
@@ -98,7 +104,7 @@ pub async fn start(ctx: Ctx) {
 
 fn register_actions(ctx: &Ctx) {
     let a = ctx.actions();
-    let coins_doc = json!({"coins": ["coin id: prl | erg | xmr (optional, default = configured coins)"]});
+    let coins_doc = json!({"coins": ["prl (optional, default = Pearl)"]});
     a.register(spec("miner.start", "Start crypto mining").args(coins_doc.clone()).danger(), |_ctx, v| async move {
         let coins = coins_arg(&v)?;
         miner()?.start(coins).await
@@ -120,8 +126,8 @@ fn register_actions(ctx: &Ctx) {
         miner()?.pause(coins, false).await
     });
     a.register(
-        spec("miner.set_coins", "Choose which coins are mined")
-            .args(json!({"coins": ["coin id: prl | erg | xmr"]}))
+        spec("miner.set_coins", "Start or stop mining Pearl")
+            .args(json!({"coins": ["prl"]}))
             .danger(),
         |_ctx, v| async move {
             let coins = coins_arg(&v)?.ok_or_else(|| ApiError::bad("coins is required"))?;
@@ -140,7 +146,7 @@ fn register_actions(ctx: &Ctx) {
     );
     a.register(
         spec("miner.set_config", "Change a coin's miner settings")
-            .args(json!({"coin": "prl | erg | xmr", "gpu_intensity": "number? 0-32 (0 = BzMiner default)", "extra_args": ["string? extra BzMiner arguments"]}))
+            .args(json!({"coin": "prl", "gpu_intensity": "number? 0-32 (0 = BzMiner default)", "extra_args": ["string? extra BzMiner arguments"]}))
             .danger(),
         |_ctx, v| async move { miner()?.set_coin_config(&v).await },
     );

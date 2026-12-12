@@ -1,5 +1,6 @@
 // Shapes the System page reads beyond lib/types/system.ts. Every extra field is optional: the agent
-// doesn't send them yet (backend gaps, see the report); the mock does, and the UI hides what's absent.
+// sends per_core_mhz / clusters / encoder_pct / decoder_pct / smart / top.gpu where the OS reports
+// them (docs/API.md `system` topic); npu and displays are still backend gaps. The UI hides what's absent.
 
 import type { DiskSample, GpuInfo, SystemSample, SystemStatic, TopProc } from '$lib/types/system';
 import type { HistPointX } from '../history.svelte.js';

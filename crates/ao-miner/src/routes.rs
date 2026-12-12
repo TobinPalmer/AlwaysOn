@@ -32,6 +32,20 @@ async fn status() -> ApiResult<Json<Value>> {
     Ok(Json(miner()?.status()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockedInBody { enabled: bool }
+
+async fn locked_in_status() -> ApiResult<Json<Value>> {
+    let m = miner()?;
+    Ok(Json(serde_json::to_value(crate::locked_in::status(&m).await).map_err(ApiError::internal)?))
+}
+
+async fn locked_in_set(Json(body): Json<LockedInBody>) -> ApiResult<Json<Value>> {
+    let m = miner()?;
+    Ok(Json(serde_json::to_value(crate::locked_in::set(&m, body.enabled).await?).map_err(ApiError::internal)?))
+}
+
 async fn start(body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
     Ok(Json(miner()?.start(coins_of(body)?).await?))
 }
@@ -77,7 +91,12 @@ async fn history(Query(q): Query<RangeQ>) -> ApiResult<Json<Value>> {
     let m = miner()?;
     let range = q.range.unwrap_or_else(|| "24h".into());
     let now = ao_core::now_ms();
-    let (from, step, points) = m.hist.lock().query(&range, now).ok_or_else(|| ApiError::bad("range must be 1h, 6h, 24h, 7d or 30d"))?;
+    let (from, step, mut points) = m.hist.lock().query(&range, now).ok_or_else(|| ApiError::bad("range must be 1h, 6h, 24h, 7d or 30d"))?;
+    for point in &mut points {
+        point.hashrate.retain(|id, _| id == "prl");
+        point.accepted.retain(|id, _| id == "prl");
+        point.earned.retain(|id, _| id == "prl");
+    }
     Ok(Json(json!({ "range": range, "from_ms": from, "to_ms": now, "step_s": step / 1000, "points": points })))
 }
 
@@ -217,6 +236,7 @@ async fn compat_action(Path(action): Path<String>) -> Json<Value> {
 pub fn router() -> ModRouter {
     axum::Router::new()
         .route("/miner", get(status))
+        .route("/miner/locked-in", get(locked_in_status).post(locked_in_set))
         .route("/miner/start", post(start))
         .route("/miner/stop", post(stop))
         .route("/miner/restart", post(restart))

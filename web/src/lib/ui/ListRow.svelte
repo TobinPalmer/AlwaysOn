@@ -165,14 +165,21 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* a long value wraps (right-aligned, up to two lines) instead of truncating next to a truncated
+     title — two ellipses on one row read as a bug */
   .value {
     flex-shrink: 0;
     max-width: 55%;
     font-size: var(--fs-body);
+    line-height: 1.25;
     color: var(--label-3);
+    text-align: right;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
   }
   .value.mono {
     font-family: var(--font-mono);

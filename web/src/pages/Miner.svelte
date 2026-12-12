@@ -52,7 +52,6 @@
   import ThermalBar from './miner/ThermalBar.svelte';
   import CoinSheet from './miner/CoinSheet.svelte';
   import CoinRow from './miner/CoinRow.svelte';
-  import ChooseCoins from './miner/ChooseCoins.svelte';
   import DropSheet, { dropFromInfo, dropCause, type Cause } from './miner/DropSheet.svelte';
   import ExplainMiner from './miner/ExplainMiner.svelte';
   import { runLogDoctor, doctorHeadline, doctorLine, localDiagnosis } from './miner/doctor';
@@ -380,14 +379,58 @@
     if (day) openDrop(a, day.points, day.step_s);
   }
 
+  // Locked In is deliberately separate from starting the miner and defaults off.
+  type LockedInStatus = { active: boolean; pending?: boolean; can_enable?: boolean; affected: number; gpu_maximized: boolean; errors: string[] };
+  let lockedIn = $state<LockedInStatus | null>(null);
+  let lockedInBusy = $state(false);
+  let lockedInRequest = 0;
+  let lockedInMayCancel = $state(false);
+  async function observeLockedInPreparation(request: number) {
+    while (request === lockedInRequest && lockedInBusy && !lockedInMayCancel) {
+      try {
+        const status = await api.get<LockedInStatus>('/miner/locked-in', { timeoutMs: 5000 });
+        if (request !== lockedInRequest) return;
+        if (status.pending || status.active) { lockedIn = status; lockedInMayCancel = true; return; }
+      } catch { /* The request may still be reaching the agent. */ }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  async function refreshLockedIn() {
+    if (lockedInBusy) return;
+    try { lockedIn = await api.get<LockedInStatus>('/miner/locked-in', { timeoutMs: 60000 }); }
+    catch { lockedIn = null; }
+  }
+  async function setLockedIn(enabled: boolean) {
+    if (enabled && lockedInBusy) return;
+    const request = ++lockedInRequest;
+    lockedInBusy = true;
+    if (enabled && lockedIn) {
+      lockedInMayCancel = false;
+      lockedIn = { ...lockedIn, pending: true, errors: [] };
+      void observeLockedInPreparation(request);
+    }
+    try {
+      const result = await api.post<LockedInStatus>('/miner/locked-in', { enabled }, { timeoutMs: 120000 });
+      if (request === lockedInRequest) lockedIn = result;
+    } catch (e) {
+      if (request === lockedInRequest) { toast.error(e); lockedInBusy = false; await refreshLockedIn(); }
+    } finally { if (request === lockedInRequest) { lockedInBusy = false; lockedInMayCancel = false; } }
+  }
+  $effect(() => {
+    void refreshLockedIn();
+    const timer = setInterval(refreshLockedIn, 5000);
+    return () => clearInterval(timer);
+  });
+
   // ----- controls
   let busy = $state<string | null>(null);
+  const MINER_REQUEST = { timeoutMs: 95000 };
 
   function apply(r: MinerStatus | null | undefined) {
     if (r?.coins) t.patch(() => r);
   }
   async function control(verb: 'start' | 'stop' | 'pause' | 'resume', body: Record<string, unknown> = {}) {
-    if (busy) return;
+    if (busy && !(verb === 'stop' && busy === 'start' && cfg?.cyberghost_on_start)) return;
     busy = verb;
     const optimisticState = ({ start: 'starting', stop: 'stopping', pause: 'paused', resume: 'starting' } as const)[verb];
     // pause / resume: the medium tap lands with the orb's ring morph (both start on this frame)
@@ -395,8 +438,9 @@
     if (morph) haptic('medium');
     t.patch((v) => ({ ...v, state: optimisticState }));
     try {
-      apply(await api.post<MinerStatus>(`/miner/${verb}`, body));
-      if (!morph) haptic(verb === 'start' ? 'success' : 'medium');
+      const result = await api.post<MinerStatus>(`/miner/${verb}`, body, MINER_REQUEST);
+      apply(result);
+      if (!morph && !result.vpn_start_message) haptic(verb === 'start' ? 'success' : 'medium');
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -418,7 +462,7 @@
       'Mining stopped',
       () => {
         api
-          .post<MinerStatus>('/miner/start', prev.length ? { coins: prev } : {})
+          .post<MinerStatus>('/miner/start', prev.length ? { coins: prev } : {}, MINER_REQUEST)
           .then((r) => {
             apply(r);
             haptic('success');
@@ -433,7 +477,7 @@
     busy = 'restart';
     haptic('medium');
     try {
-      apply(await api.post<MinerStatus>(id ? `/miner/coin/${id}/restart` : '/miner/restart', {}));
+      apply(await api.post<MinerStatus>(id ? `/miner/coin/${id}/restart` : '/miner/restart', {}, MINER_REQUEST));
       toast.show('Restarting BzMiner', { icon: 'restart' });
     } catch (e) {
       haptic('error');
@@ -452,9 +496,12 @@
     haptic('medium');
     try {
       await api.post<MinerStatus>(`/miner/coin/${id}/stop`, {});
-      apply(await api.post<MinerStatus>(`/miner/coin/${id}/start`, {}));
-      haptic('success');
-      toast.success(`AlwaysOn is running ${coin?.name ?? id.toUpperCase()} now`);
+      const result = await api.post<MinerStatus>(`/miner/coin/${id}/start`, {}, MINER_REQUEST);
+      apply(result);
+      if (!result.vpn_start_message) {
+        haptic('success');
+        toast.success(`AlwaysOn is starting ${coin?.name ?? id.toUpperCase()}`);
+      }
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -465,9 +512,10 @@
   async function coinVerb(id: string, verb: 'start' | 'stop') {
     const name = m?.coins.find((c) => c.id === id)?.name ?? id.toUpperCase();
     try {
-      apply(await api.post<MinerStatus>(`/miner/coin/${id}/${verb}`, {}));
+      const result = await api.post<MinerStatus>(`/miner/coin/${id}/${verb}`, {}, MINER_REQUEST);
+      apply(result);
       if (verb === 'stop') toast.undo(`${name} stopped`, () => coinVerb(id, 'start'), { icon: 'stop' });
-      else {
+      else if (!result.vpn_start_message) {
         haptic('success');
         toast.success(`Mining ${name}`);
       }
@@ -536,9 +584,8 @@
   // ----- sheets
   let coinOpen = $state(false);
   let coinId = $state<string | undefined>(undefined);
-  let chooseOpen = $state(false);
   let explainOpen = $state(false);
-  // deep links: #/miner?sheet=coin&coin=prl, #/miner?sheet=coins
+  // deep link: #/miner?sheet=coin&coin=prl
   // (the router drops params on tab roots, so fall back to the initial URL query once)
   const initialQuery = new URLSearchParams(location.hash.split('?')[1] ?? '');
   $effect(() => {
@@ -546,7 +593,7 @@
     if (sheet === 'coin') {
       coinId = params.coin ?? initialQuery.get('coin') ?? undefined;
       coinOpen = true;
-    } else if (sheet === 'coins') chooseOpen = true;
+    }
     else if (sheet === 'explain') explainOpen = true;
   });
   const sheetCoin = $derived(m?.coins.find((c) => c.id === (coinId ?? coin?.id)));
@@ -592,7 +639,6 @@
     if (held && !overriding && s !== 'mining') items.push(...anywayItems);
     if (overriding) items.push({ label: 'Follow Rules Again', icon: 'shield', run: () => mineAnyway(0) });
     if ((s === 'mining' || s === 'paused' || s === 'retrying' || s === 'failed') && !coin.external && !(held && s !== 'mining')) items.push({ label: s === 'failed' ? 'Restart Without Changes' : 'Restart', icon: 'restart', run: () => (s === 'failed' ? control('start').catch(() => {}) : restart()) });
-    items.push({ label: 'Switch Coin…', icon: 'coin', run: () => (chooseOpen = true) });
     if (s === 'mining' && aiOn) items.push({ label: 'Optimize…', icon: 'wand', run: () => nav.push('miner/optimize') });
     if (coin.pool_url) items.push({ label: 'Copy Pool URL', icon: 'copy', run: () => copy(coin!.pool_url, 'Pool URL') });
     items.push({ label: 'View Log', icon: 'terminal', run: () => nav.push('miner/log') });
@@ -780,6 +826,7 @@
   const latency = $derived(m?.state === 'mining' ? (coin?.latency_ms ?? null) : null);
   const subline = $derived.by(() => {
     if (!m || !coin) return '';
+    if (m.vpn_start_message) return m.vpn_start_message;
     if (m.state === 'mining') return joinMeta(coin.pool, latency != null ? `${latency} ms` : null, m.uptime_s != null ? `up ${duration(m.uptime_s)}` : null);
     // held: the rule's end condition ("Resumes when ELDEN RING closes"); the orb already says On Hold
     if (held && (m.state === 'stopped' || m.state === 'paused')) return holdApp ? `Paused for ${holdApp}` : holdLine;
@@ -908,6 +955,16 @@
     <EmptyState icon="miner" title="Miner not available" body="This PC doesn't report the miner module. Install BzMiner and enable [miner] in AlwaysOn's config." />
   {:else}
     <div class="stack">
+      {#if lockedIn}
+        <ListGroup>
+          <ListRow title="Locked In" subtitle={lockedIn.pending ? (lockedInMayCancel ? 'Checking apps · tap to cancel' : 'Checking apps…') : lockedIn.active ? `${lockedIn.affected} app processes paused${lockedIn.gpu_maximized ? " · GPU maximum" : ""} · wallet protected` : 'Optional: pause eligible app processes while mining'} icon="power" iconTint="good">
+            {#snippet accessory()}
+              <Switch checked={Boolean(lockedIn?.active || lockedIn?.pending)} disabled={(lockedInBusy && !lockedInMayCancel) || (!lockedIn?.active && !lockedIn?.pending && (m?.state !== 'mining' || lockedIn?.can_enable === false))} label="Locked In" onchange={setLockedIn} />
+            {/snippet}
+          </ListRow>
+          {#if lockedIn.errors?.length}<ListRow title="Locked In notice" subtitle={lockedIn.errors.join(' · ')} />{/if}
+        </ListGroup>
+      {/if}
       <!-- ===================================================== hero -->
       <Card stale={t.stale} class="hero-card" label="Miner status" onlongpress={() => heroMenu?.show()}>
         {#if m && coin}
@@ -1036,7 +1093,7 @@
             {:else if m.can_start}
               <Button size="lg" icon="play" full loading={busy === 'start'} onclick={() => control('start').catch(() => {})}>Start Mining</Button>
             {:else if m.state === 'stopped'}
-              <Button variant="tinted" size="lg" icon="settings" full to="miner/config">Set Up a Coin</Button>
+              <Button variant="tinted" size="lg" icon="settings" full to="miner/config">Set Up Pearl</Button>
             {/if}
             <ContextMenu bind:this={heroMenu} items={heroItems} title={joinMeta(coin.name, held && m.state !== 'mining' ? 'On Hold' : STATE_LABEL[m.state])}>
               <Button variant="gray" size="lg" round icon="ellipsis" label="More miner actions" onclick={() => heroMenu?.show()} />
@@ -1345,11 +1402,8 @@
 
       <!-- ===================================================== coins -->
       {#if m}
-        <ListGroup header="Coins">
-          {#snippet action()}
-            <Button size="sm" variant="plain" onclick={() => (chooseOpen = true)}>Choose</Button>
-          {/snippet}
-          {#each m.coins as c (c.id)}
+        <ListGroup header="Pearl">
+          {#each m.coins.filter((c) => c.id === 'prl') as c (c.id)}
             <div class="coin-item">
               <CoinRow
                 {c}
@@ -1402,7 +1456,6 @@
 </Page>
 
 <CoinSheet bind:open={coinOpen} coin={sheetCoin} onstatus={(r) => t.patch(() => r)} />
-{#if m}<ChooseCoins bind:open={chooseOpen} {m} />{/if}
 {#if m}<ExplainMiner bind:open={explainOpen} {m} {cfg} drops={dayDrops} onDrop={openDayDrop} />{/if}
 <DropSheet bind:open={dropOpen} drop={dropSel?.drop ?? null} points={dropSel?.points ?? []} stepS={dropSel?.stepS ?? 30} {unit} coin={coin?.id} {reduceC} live={dropSel?.live} hotspotC={dropSel?.live ? (m?.gpu?.hotspot_c ?? null) : null} />
 {#if doc}

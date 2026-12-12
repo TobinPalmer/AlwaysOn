@@ -62,19 +62,17 @@ async fn h_status(Query(q): Query<StatusQ>) -> ApiResult<Json<Value>> {
     let cfg = ai.cfg();
     let ready = ai.ready();
     // Opening an AI surface → keep the default models warm (lazy pre-warm).
-    if ready && q.warm != Some(0) {
+    let agy_available = cfg.enabled && ai.agy.path().is_some();
+    if agy_available && q.warm != Some(0) {
         ai.runner.touch(&cfg.fast_model, None);
         ai.runner.touch(&cfg.chat_model, None);
         *ai.last_request.lock() = Some(std::time::Instant::now());
     }
-    let quota = if ready {
-        let force = q.quota == Some(1);
-        match ai.agy.cached_quota().filter(|_| !force) {
-            Some(qv) => Some(qv),
-            None => tokio::time::timeout(Duration::from_secs(10), ai.agy.quota(&cfg, force)).await.ok().and_then(Result::ok),
-        }
+    let quota = if agy_available && q.quota == Some(1) {
+        tokio::time::timeout(Duration::from_secs(10), ai.agy.quota(&cfg, true)).await.ok().and_then(Result::ok)
     } else {
-        None
+        ai.agy.refresh_quota(cfg.clone());
+        ai.agy.cached_quota()
     };
     let st = ai.runner.status();
     let bg_model = cfg.background_model_at(ao_core::now_ms());
@@ -118,7 +116,15 @@ async fn h_models(Query(q): Query<ModelsQ>) -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
     ai.require()?;
     let cfg = ai.cfg();
-    let models = ai.agy.models(&cfg, q.refresh == Some(1)).await.map_err(ApiError::internal)?;
+    let models = if ai.agy.path().is_none() {
+        vec![]
+    } else {
+        match ai.agy.models(&cfg, q.refresh == Some(1)).await {
+            Ok(models) => models,
+            Err(_) if cfg.purdue_backup_enabled && ai.runner.purdue.configured() => ai.agy.cached_models().unwrap_or_default(),
+            Err(e) => return Err(ApiError::internal(e)),
+        }
+    };
     Ok(Json(json!({
         "models": models,
         "defaults": {"chat": cfg.chat_model, "fast": cfg.fast_model, "vision": cfg.vision_model()},
@@ -128,30 +134,43 @@ async fn h_models(Query(q): Query<ModelsQ>) -> ApiResult<Json<Value>> {
 
 async fn h_settings() -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
-    Ok(Json(serde_json::to_value(ai.cfg())?))
+    settings_response(&ai, &ai.cfg())
+}
+
+fn settings_response(ai: &crate::Ai, cfg: &crate::config::AiConfig) -> ApiResult<Json<Value>> {
+    let mut settings = serde_json::to_value(cfg)?;
+    settings["purdue_backup_configured"] = json!(ai.runner.purdue.configured());
+    settings["purdue_backup_model"] = json!(crate::purdue::MODEL);
+    settings["purdue_backup_reason"] = json!(
+        if ai.runner.backup_available(cfg) { ai.runner.primary_unavailable(&cfg.chat_model) } else { None }
+    );
+    Ok(Json(settings))
 }
 
 async fn h_put_settings(Json(patch): Json<SettingsPatch>) -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
-    let before = ai.cfg();
-    {
+    if patch.purdue_backup_enabled == Some(true) && !ai.runner.purdue.configured() {
+        return Err(ApiError::bad("Add the Purdue API key to ai/purdue.key in the agent data directory first"));
+    }
+    let (before, after) = {
         let mut c = ai.cfg.write();
         let mut next = c.clone();
         patch.apply(&mut next).map_err(ApiError::bad)?;
-        *c = next;
-    }
-    let after = ai.cfg();
-    ai.save_cfg();
+        ai.ctx.save_module_config("ai", &next).map_err(|e| ApiError::internal(format!("Could not save AI settings: {e}")))?;
+        let before = std::mem::replace(&mut *c, next);
+        (before, c.clone())
+    };
     if before.effort != after.effort || before.agy_path != after.agy_path {
         // process flags changed → restart every session
         ai.runner.flush();
     }
     if before.agy_path != after.agy_path {
-        let found = ai.agy.detect(&after).await;
-        ai.ctx.set_cap("ai", found.is_some());
+        ai.agy.detect(&after).await;
     }
+    ai.agy.refresh_quota(after.clone());
+    ai.ctx.set_cap("ai", ai.ready());
     ai.ctx.timeline().info("ai", "AI settings updated");
-    Ok(Json(serde_json::to_value(after)?))
+    settings_response(&ai, &after)
 }
 
 #[derive(Deserialize, Default)]

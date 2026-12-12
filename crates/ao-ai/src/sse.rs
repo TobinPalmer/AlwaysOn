@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::hints::{split_meta, MetaBlock};
 use crate::memory::MemoryItem;
 use crate::protocol::{split_actions, DeltaFilter, Proposal};
-use crate::runner::{TurnResult, TurnSpec};
+use crate::runner::{Input, TurnResult, TurnSpec};
 use crate::Ai;
 
 pub type Tx = mpsc::Sender<(&'static str, Value)>;
@@ -42,7 +42,7 @@ pub struct Finished {
 pub type OnDone = Box<dyn FnOnce(Result<&Finished, &str>) -> Option<Value> + Send>;
 
 /// Runs after the `meta` event and returns the final prompt; may send live `step` events.
-pub type Gather = Box<dyn FnOnce(Tx) -> BoxFuture<'static, Result<String, String>> + Send>;
+pub type Gather = Box<dyn FnOnce(Tx) -> BoxFuture<'static, Result<Input, String>> + Send>;
 
 /// A prepared generation job.
 pub struct Job {
@@ -54,7 +54,7 @@ pub struct Job {
     pub meta: Value,
     /// Called once with the outcome; may return extra fields merged into `done`.
     pub on_done: Option<OnDone>,
-    /// Builds the prompt after `meta` was sent (`spec.prompt` is replaced by its result).
+    /// Builds the input after `meta` was sent.
     pub gather: Option<Gather>,
     /// Honour the ```meta block's memory lines: save `remember:` facts (emitting `memory`
     /// events, tagged with `meta.thread_id`) and resolve `used:` ids.
@@ -113,7 +113,7 @@ async fn run_stream(ai: Arc<Ai>, prep: Prep, tx: Tx) {
     let on_done = job.on_done;
     if let Some(gather) = job.gather {
         match gather(tx.clone()).await {
-            Ok(prompt) => spec.prompt = prompt,
+            Ok(input) => spec.input = input,
             Err(e) => {
                 if let Some(f) = on_done {
                     f(Err(&e));

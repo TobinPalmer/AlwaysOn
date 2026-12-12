@@ -18,7 +18,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import { api, ApiError } from '$lib/core/api';
-  import { caps } from '$lib/core/session.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
   import { settings, type AiPrefs } from '$lib/core/settings.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -35,19 +35,26 @@
   let models = $state<AiModel[] | null>(null);
   let cfg = $state<AiSettings | null>(null);
   let loadErr = $state<string | null>(null);
+  let settingsErr = $state(false);
   let loading = $state(true);
+  let savingBackup = $state(false);
   async function load() {
     loading = true;
     loadErr = null;
-    try {
-      const [m, s] = await Promise.all([api.get<AiModelsResponse>('/ai/models'), api.get<AiSettings>('/ai/settings')]);
-      models = m.models;
-      cfg = s;
-    } catch (e) {
-      loadErr = e instanceof ApiError && e.unsupported ? 'This PC’s agent doesn’t have the Assistant set up.' : (e as Error).message;
-    } finally {
-      loading = false;
-    }
+    settingsErr = false;
+    await Promise.all([
+      api.get<AiModelsResponse>('/ai/models').then((m) => {
+        models = m.models;
+      }).catch((e) => {
+        loadErr = e instanceof ApiError && e.unsupported ? 'This computer’s agent doesn’t have the Assistant set up.' : (e as Error).message;
+      }),
+      api.get<AiSettings>('/ai/settings').then((s) => {
+        cfg = s;
+      }).catch(() => {
+        settingsErr = true;
+      }),
+    ]);
+    loading = false;
   }
   $effect(() => {
     void load();
@@ -65,6 +72,16 @@
       cfg = before;
       haptic('error');
       toast.error(e, { detail: 'Change undone' });
+    }
+  }
+
+  async function toggleBackup(enabled: boolean) {
+    savingBackup = true;
+    try {
+      await put({ purdue_backup_enabled: enabled }, enabled ? 'Purdue backup on' : 'Purdue backup off');
+      await session.refresh().catch(() => {});
+    } finally {
+      savingBackup = false;
     }
   }
 
@@ -187,8 +204,35 @@
 </script>
 
 <Page title="Assistant & Privacy" large={false}>
+  <ListGroup header="Backup Model Provider" footer="AlwaysOn checks Antigravity usage in the background. If quota runs out or a reply fails to start, Purdue can answer using the same context and attachments. Your default model stays selected.">
+    <ListRow
+      title="Purdue GenAI Studio"
+      subtitle={cfg?.purdue_backup_configured
+        ? cfg.purdue_backup_reason
+          ? `Using Purdue for chat · ${cfg.purdue_backup_reason}`
+          : cfg.purdue_backup_model
+        : cfg?.purdue_backup_configured === false
+          ? 'Add the API key to ai/purdue.key in the agent data folder, then refresh.'
+          : cfg ? 'Update this computer’s agent to use the backup.' : undefined}
+      icon="sparkle"
+      iconTint="accent"
+    >
+      {#snippet accessory()}
+        <Switch
+          checked={!!cfg?.purdue_backup_enabled}
+          disabled={savingBackup || !(cfg?.purdue_backup_configured || cfg?.purdue_backup_enabled)}
+          label="Purdue GenAI Studio backup"
+          onchange={toggleBackup}
+        />
+      {/snippet}
+    </ListRow>
+    {#if settingsErr || cfg?.purdue_backup_configured === false}
+      <ListRow title={settingsErr ? 'Retry Loading Settings' : 'Check for API Key'} icon="refresh" onclick={load} />
+    {/if}
+  </ListGroup>
+
   {#if !aiOn}
-    <EmptyState icon="sparkle" title="Assistant isn’t set up" body="Add a Gemini key in the agent config on your PC to turn on the Assistant, briefings and explanations." />
+    <EmptyState icon="sparkle" title="Assistant isn’t set up" body="Set up Antigravity on this computer or enable the Purdue backup above." />
   {:else}
     <ListGroup header="Chat Model" footer={cfg ? `Quick answers and titles use ${models?.find((m) => m.id === cfg?.fast_model)?.name ?? cfg.fast_model}.` : undefined}>
       {#if loading && !models}
@@ -201,6 +245,8 @@
           <span>Couldn’t load models. {loadErr}</span>
           <Button variant="plain" size="sm" icon="refresh" onclick={load}>Retry</Button>
         </div>
+      {:else if models?.length === 0}
+        <ListRow title="Antigravity models unavailable" subtitle="The Assistant uses Purdue while the backup is enabled." />
       {:else}
         {#each visible as m (m.id)}
           <ListRow title={m.name} subtitle={modelSub(m)} checked={cfg?.chat_model === m.id} haptic={false} onclick={() => chooseModel(m)} />

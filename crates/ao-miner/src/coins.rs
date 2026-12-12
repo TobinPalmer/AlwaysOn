@@ -18,7 +18,7 @@ impl Device {
 
 #[derive(Debug, Clone, Copy)]
 pub struct CoinDef {
-    /// Config / API id (`prl`, `erg`, `xmr`).
+    /// Config / API id (`prl`).
     pub id: &'static str,
     pub symbol: &'static str,
     pub name: &'static str,
@@ -56,38 +56,6 @@ pub const COINS: &[CoinDef] = &[
         default_pool: "stratum+tcp://us.pearl.herominers.com:1200",
         default_worker: "g14",
         default_dev_fee: 0.02,
-    },
-    CoinDef {
-        id: "erg",
-        symbol: "ERG",
-        name: "Ergo",
-        algo: "ergo",
-        pool_name: "ergo",
-        coingecko_id: "ergo",
-        unit_scale: 1e6,
-        unit: "MH/s",
-        atomic: 1e9,
-        device: Device::Gpu,
-        default_port: 4015,
-        default_pool: "stratum+tcp://us.ergo.herominers.com:1180",
-        default_worker: "g14-erg",
-        default_dev_fee: 0.01,
-    },
-    CoinDef {
-        id: "xmr",
-        symbol: "XMR",
-        name: "Monero",
-        algo: "randomx",
-        pool_name: "monero",
-        coingecko_id: "monero",
-        unit_scale: 1e3,
-        unit: "kH/s",
-        atomic: 1e12,
-        device: Device::Cpu,
-        default_port: 4016,
-        default_pool: "stratum+tcp://us.monero.herominers.com:1111",
-        default_worker: "g14-xmr",
-        default_dev_fee: 0.01,
     },
 ];
 
@@ -127,7 +95,7 @@ mod tests {
         let prl = coin("prl").unwrap();
         assert_eq!(rate_text(prl, Some(105456747130816.8)), "105.46 TH/s");
         assert_eq!(rate_text(prl, None), "—");
-        assert_eq!(rate_text(coin("xmr").unwrap(), Some(5000.0)), "5.00 kH/s");
+        assert_eq!(ids().collect::<Vec<_>>(), vec!["prl"]);
         assert_eq!(si(1.1e12, "H/W"), "1.10 TH/W");
     }
 }

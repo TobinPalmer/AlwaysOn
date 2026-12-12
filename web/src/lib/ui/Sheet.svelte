@@ -8,6 +8,8 @@
            and ListGroups inside read as inset cards) | 'plain' (one flat surface colour).
   leading / trailing: snippets placed before the title / before the close button in the default
            header. `header` still replaces the whole header (title + close).
+  background: snippet drawn full-bleed behind everything (clipped to the panel); panelStyle: extra
+           inline style on the panel. The header draws a scroll-edge hairline once content scrolls.
   Buttons, links and inputs in the header get their clicks; dragging starts once the pointer moves.
 -->
 <script lang="ts">
@@ -38,6 +40,10 @@
     /** background treatment; default 'grouped' */
     surface?: 'grouped' | 'plain';
     footer?: Snippet;
+    /** full-bleed layer behind the header/content/footer (artwork, gradient…); clipped to the panel */
+    background?: Snippet;
+    /** extra inline style for the panel (e.g. `--bg-sheet: …` or a custom background colour) */
+    panelStyle?: string;
     children: Snippet;
     class?: string;
   }
@@ -55,6 +61,8 @@
     trailing,
     surface = 'grouped',
     footer,
+    background,
+    panelStyle = '',
     children,
     class: cls = '',
   }: Props = $props();
@@ -67,6 +75,8 @@
   let vh = $state(typeof innerHeight === 'number' ? innerHeight : 800);
   let anim: { cancel: () => { value: number; velocity: number } } | null = null;
   let lastFocus: Element | null = null;
+  /** content scrolled off the top → the header shows its scroll-edge hairline */
+  let scrolled = $state(false);
   const titleId = `sheet-${Math.random().toString(36).slice(2, 8)}`;
 
   const isLarge = $derived(detents.includes('large'));
@@ -91,6 +101,7 @@
   async function show() {
     lastFocus = document.activeElement;
     mounted = true;
+    scrolled = false;
     vh = innerHeight;
     await tick();
     if (!panel) return;
@@ -311,14 +322,16 @@
       class="panel {cls}"
       class:large={isLarge}
       class:grouped={surface === 'grouped'}
-      style="transform: translate3d(0, {y}px, 0); max-height: {vh - 54}px; {isLarge ? `height:${vh - 54}px` : ''}"
+      style="transform: translate3d(0, {y}px, 0); max-height: {vh - 54}px; {isLarge ? `height:${vh - 54}px` : ''}{panelStyle ? `; ${panelStyle}` : ''}"
       role="dialog"
       aria-modal="true"
       aria-labelledby={title ? titleId : undefined}
       tabindex="-1"
     >
+      {#if background}<div class="panel-bg" aria-hidden="true">{@render background()}</div>{/if}
       <div
         class="grab-zone"
+        class:scrolled
         onpointerdown={onHandleDown}
         onpointermove={onHandleMove}
         onpointerup={onHandleUp}
@@ -345,7 +358,7 @@
         {/if}
       </div>
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="content" bind:this={scroller} ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchEnd}>
+      <div class="content" bind:this={scroller} onscroll={() => (scrolled = (scroller?.scrollTop ?? 0) > 1)} ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchEnd}>
         {@render children()}
       </div>
       {#if footer}<div class="footer">{@render footer()}</div>{/if}
@@ -403,10 +416,29 @@
     --surface-3: oklch(0.355 calc(var(--tint) * 1.6) var(--hue));
   }
   .grab-zone {
+    position: relative;
+    z-index: 1;
     flex-shrink: 0;
     touch-action: none;
     cursor: grab;
     padding-top: 6px;
+    transition: box-shadow var(--dur-fast) var(--ease-out);
+  }
+  /* scroll-edge hairline once the content has scrolled under the header */
+  .grab-zone.scrolled {
+    box-shadow: 0 0.5px 0 var(--separator);
+  }
+  .panel-bg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .panel-bg ~ .content,
+  .panel-bg ~ .footer {
+    position: relative;
+    z-index: 1;
   }
   .grabber {
     width: 36px;

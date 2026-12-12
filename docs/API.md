@@ -399,10 +399,10 @@ Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,count
 `since_ms` = when the current connection was first seen coming up (carried across polls while the same connection stays up); null when disconnected or when it was already connected before the agent started.
 | Method | Path | Body | Notes |
 |---|---|---|---|
-| GET | `/vpn` | | |
+| GET | `/vpn` | | Windows includes `cyberghost: {ready, setup}` and a CyberGhost profile once configured. |
 | POST | `/vpn/refresh` | | |
-| POST | `/vpn/connect` | `{name?, revert_after_s?}` (default `IPVanish`) | `rasdial` when credentials are saved, else opens the Windows dial dialog on the PC; opens the IPVanish app if there is no RAS profile. With `revert_after_s` (and the VPN wasn't already up) the response adds `{revert_token, revert_at_ms}` — see lockout guard below |
-| POST | `/vpn/disconnect` | `{name?}` (default: connected one) | `rasdial /disconnect` — IKEv2 only; 409 for OpenVPN/WireGuard (use the app) |
+| POST | `/vpn/connect` | `{name?, revert_after_s?}` (default `IPVanish`) | On Windows, `CyberGhost` starts the local OpenVPN profile. Other profiles use Windows dialing or open the IPVanish app. A new connection can return `{revert_token, revert_at_ms}` when a revert deadline is requested. |
+| POST | `/vpn/disconnect` | `{name?}` (default: connected one) | Stops the managed CyberGhost OpenVPN session or disconnects an IKEv2 profile through Windows. |
 | POST | `/vpn/open` | | launches the IPVanish app |
 | GET | `/vpn/public-ip` | `?refresh=1` | `{ip, city, region, country, country_code, isp, vpn, fetched_ms}` (ip-api.com, ipwho.is fallback; cached 60 s). `vpn` = the address belongs to a VPN/hosting network (or differs from the remembered home IP while tunnelled). The home IP is remembered whenever the PC is online without a tunnel |
 | POST | `/vpn/leak-test` | | `{ok, ran_ms, duration_ms, public, checks:[{id:"ip"\|"dns"\|"ipv6"\|"killswitch", label, level:"pass"\|"warn"\|"fail", value, detail}]}`. DNS resolvers via bash.ws, IPv6 via api6.ipify.org, kill switch from the IPVanish settings (row omitted without IPVanish). No WebRTC row (browser-only) |
@@ -601,7 +601,9 @@ Config `[shell]`: `enabled = true`, `default_timeout_s = 300`, `max_timeout_s = 
 
 ## Miner (`ao-miner`)
 
-Supervises BzMiner (Pearl `prl` on GPU, Ergo `erg` on GPU, Monero `xmr` on CPU via HeroMiners pools).
+Supervises BzMiner for Pearl (`prl`) on the GPU. On Windows, set `miner.cyberghost_on_start` in
+`PUT /miner/config` to connect CyberGhost and verify WSL networking before launch. The miner topic
+reports `vpn_start_message` during preflight or when the VPN has blocked a start.
 On Windows BzMiner runs inside WSL (`ao_core::cmd::linux_command`), on Linux natively; macOS reports
 `unavailable`. Each coin is its own BzMiner process with its HTTP API on `api_port` (4014/4015/4016),
 polled on `api_host` (localhost — WSL mirrored networking). A BzMiner already running on a coin's port
@@ -747,9 +749,10 @@ and `usd` (null for older payouts).
 
 ## AI (`ao-ai`)
 
-Gemini/Claude via the Antigravity CLI (`agy`, enterprise subscription). Design, sandboxing, latency
-and privacy: `docs/AI.md`. TS types: `web/src/lib/types/ai.ts`. Every route returns 501
-`unsupported` when agy is missing and 409 `conflict` when AI is disabled (`GET /ai/status`,
+Gemini/Claude via the Antigravity CLI (`agy`, enterprise subscription) with an optional Purdue
+GenAI Studio backup. See `docs/AI.md` for setup and privacy. TS types are in `web/src/lib/types/ai.ts`.
+Generation returns 501 `unsupported` when neither provider is available and 409 `conflict`
+when AI is disabled (`GET /ai/status`,
 `/ai/settings`, `/ai/threads*`, `/ai/proposals`, `/ai/briefing`, `/ai/anomalies` still work).
 
 ### Streaming (SSE)
@@ -794,7 +797,8 @@ on the question (only sources whose hub topics have data).
 |---|---|---|
 | GET | `/ai/status?quota=1&warm=0` | → `{ready, enabled, agy_path, defaults:{chat,fast,vision,features:{<feature>:model}}, effort, warm_sessions, runner:{sessions[],busy,spawning,queued,max_processes,warm_keys[],stats:{<model>:{calls,errors,cold_starts,input_tokens,output_tokens,avg_latency_ms,avg_first_delta_ms}},recent[]}, quota:[{group,model,remaining_pct,reset,reset_ms}]\|null, briefing_generated_ms, anomalies_enabled, background_model, background_paused: string\|null, uptime_s}` (`background_paused` = reason while background AI is paused for low quota, from cached quota). Calling it pre-warms the default models (unless `warm=0`); `quota=1` forces a fresh `agy usage`. |
 | GET | `/ai/models?refresh=1` | → `{models:[{id,name,family,effort,quota_remaining}], defaults:{chat,fast,vision}, effort}` (cached 1 h) |
-| GET | `/ai/settings` | → full `[ai]` config |
+| GET | `/ai/settings` | → full `[ai]` config plus read-only `purdue_backup_configured` and `purdue_backup_model` fields |
+| PUT | `/ai/settings` | `{purdue_backup_enabled: boolean}` changes the backup provider setting. Enabling requires a local `ai/purdue.key` file. The key stays on the agent. |
 | PUT | `/ai/settings` | any of `{chat_model, fast_model, vision_model, effort, warm_per_model, warm_keepalive_min, briefing_interval_min, briefing_morning, anomalies_enabled, anomaly_max_per_hour, agy_path, pause_background_below_pct, background_model, background_model_until_ms}` (`""` clears `vision_model`/`effort`/`agy_path`; `null`/`""` clears `background_model` and its expiry) → full config. `pause_background_below_pct` (0–90, 0 = off): scheduled briefings and anomaly explanations are skipped while the background model's remaining quota (`agy usage`, 5-min cache) is below it; unknown quota never pauses, explicit refresh/check still runs. `background_model` overrides `fast_model` for briefing + anomaly watch until `background_model_until_ms` (epoch ms, `null` = until cleared) |
 | POST | `/ai/warm` | `{model?}` → `{ok, model, warm_sessions}` — keep a warm session for this model |
 | POST | `/ai/chat` | **SSE** `{thread_id?, message, model?, attachments?: [{kind:"image", data_base64 (raw or data URL), name?} \| {kind:"screen"} \| {kind:"camera"}]}` (max 4 images, 15 MB each), `regenerate?: bool`. New thread when `thread_id` is omitted. `regenerate:true` (needs `thread_id`) drops the trailing assistant reply and re-answers the last user message without appending a new one (`message` may be empty; when given it replaces the stored text). |

@@ -56,6 +56,7 @@ class Session {
     try {
       await this.refresh();
       this.state = 'paired';
+      void api.get('/ai/status?warm=0').catch(() => {});
       await this.#launchPrefs();
       hub.start();
     } catch (e) {

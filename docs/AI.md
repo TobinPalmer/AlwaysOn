@@ -1,14 +1,32 @@
 # AI in AlwaysOn (`ao-ai`)
 
-AlwaysOn's AI features run on the user's **enterprise Gemini subscription through the official
-Antigravity CLI (`agy`)**. No API keys, no credential scraping: we spawn `agy` exactly like a user
-would and talk to it over its documented `stream-json` print mode. Every model `agy models` lists
+AlwaysOn's primary provider uses the **official Antigravity CLI (`agy`)** and its signed-in
+subscription through its documented `stream-json` print mode. Every model `agy models` lists
 (Gemini 4 Carbon/Neon/Hydrogen/Argon, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, …) can be chosen
 per feature or per request.
 
-Cap `ai` is true iff `agy` was found (`command -v agy`, then `~/.local/bin/agy`, or
-`[ai].agy_path`). On a Windows host every call goes through `wsl.exe -d <distro> --exec …`
-(`ao_core::cmd::linux_command`); on Linux/macOS it runs natively.
+On Windows the agent runs `agy` through WSL. On Linux and macOS it runs natively.
+The `ai` capability requires AI to be enabled and either `agy` to be installed or the Purdue backup
+to have a key and be enabled.
+
+## Purdue GenAI Studio backup
+
+Place the Purdue API key in `ai/purdue.key` inside the agent's data folder, as plain text with no
+quotes or variable name. The defaults are `%LOCALAPPDATA%\AlwaysOn` on Windows,
+`~/Library/Application Support/AlwaysOn` on macOS and `~/.local/share/alwayson` on Linux.
+`ALWAYSON_HOME` overrides the folder. Restrict the file to your agent's user account
+(`chmod 600` on macOS or Linux).
+
+On that computer's **Settings → Assistant & Privacy** page, turn on **Purdue GenAI Studio** under
+**Backup Model Provider**. The agent sends the request to Purdue's hosted `qwen3.8:27b` model
+when Antigravity is unavailable, its usage check fails, the selected model is out of quota, or
+a request fails before streaming a reply. The usage check runs in the background on agent startup
+and when the app opens. An early reply failure routes that model to Purdue for up to one minute,
+and AlwaysOn refreshes cached usage as it ages. AlwaysOn keeps your
+selected default and shows which model answered. Requests can contain selected images, computer
+context and conversation history.
+The backup also applies to enabled background features. Enabling it is per computer, and the
+agent reads the key from disk for each backup request.
 
 ## Features
 

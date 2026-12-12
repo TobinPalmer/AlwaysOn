@@ -1,7 +1,7 @@
 <!--
   App lock overlay. Mounted once on <body> by armLock() (see lock.svelte.ts) and shown while
   `lock.locked`; the app root is made inert underneath so nothing is focusable or readable.
-  Tries Face ID straight away (works when launched by a tap), otherwise waits for the button.
+  Tries Face ID after a brief foreground check. Tapping the button starts verification immediately.
   `preview` renders it inline for Settings › Face ID & Security (?preview=lock) without locking.
 -->
 <script lang="ts">
@@ -26,7 +26,7 @@
   let confirmUnpair = $state(false);
   const dur = $derived(settings.reducedMotion ? 0 : 220);
 
-  async function tryUnlock(auto = false) {
+  async function tryUnlock(signal?: AbortSignal) {
     if (busy) return;
     if (preview) {
       busy = true;
@@ -38,11 +38,12 @@
     }
     busy = true;
     error = null;
-    const err = await unlock();
+    const err = await unlock(signal);
     busy = false;
+    if (err === undefined) return;
     if (err) {
       // a refused auto-prompt (no user gesture yet) isn't an error: the button is right there
-      if (auto && err.includes('cancelled')) return;
+      if (signal && err.includes('cancelled')) return;
       error = err;
       haptic('error');
     } else {
@@ -50,18 +51,67 @@
     }
   }
 
-  // Auto-prompt when the overlay appears (Safari may refuse without a tap; then the button stays).
-  let prompted = false;
+  // A notification can briefly foreground the PWA on its way to another screen.
+  const FOREGROUND_DELAY_MS = 10;
   $effect(() => {
-    if (shown && !preview && !prompted) {
-      prompted = true;
-      queueMicrotask(() => void tryUnlock(true));
-    }
     if (!shown) {
-      prompted = false;
       error = null;
       confirmUnpair = false;
     }
+    if (!shown || preview) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let request: AbortController | undefined;
+    let prompted = false;
+    let pageHidden = false;
+    let disposed = false;
+
+    function schedule() {
+      if (disposed || pageHidden || document.visibilityState !== 'visible' || prompted || request || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (pageHidden || document.visibilityState !== 'visible' || busy) return;
+        prompted = true;
+        const controller = new AbortController();
+        request = controller;
+        void tryUnlock(controller.signal).finally(() => {
+          request = undefined;
+          if (controller.signal.aborted) schedule();
+        });
+      }, FOREGROUND_DELAY_MS);
+    }
+
+    function cancel() {
+      clearTimeout(timer);
+      timer = undefined;
+      prompted = false;
+      request?.abort();
+    }
+
+    function onVisibility() {
+      if (document.visibilityState === 'visible') schedule();
+      else cancel();
+    }
+    function onPageHide() {
+      pageHidden = true;
+      cancel();
+    }
+    function onPageShow() {
+      pageHidden = false;
+      schedule();
+    }
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    schedule();
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      cancel();
+    };
   });
 
   async function unpair() {

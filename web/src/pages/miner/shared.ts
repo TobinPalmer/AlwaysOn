@@ -52,7 +52,7 @@ export const toneVar = (t: Tone) => (t === 'neutral' ? 'var(--label-3)' : `var(-
 export const isBusy = (s: MinerState | undefined) => s === 'starting' || s === 'stopping';
 export const isActive = (s: MinerState | undefined) => s === 'mining' || s === 'starting' || s === 'cooling' || s === 'retrying' || s === 'paused';
 
-export const COIN_COLOR: Record<string, string> = { prl: 'var(--warn)', erg: 'var(--good)', xmr: 'var(--cool)' };
+export const COIN_COLOR: Record<string, string> = { prl: 'var(--warn)' };
 export const coinColor = (id: string) => COIN_COLOR[id] ?? 'var(--accent)';
 
 export function unitScale(unit: string | undefined): number {
@@ -94,18 +94,8 @@ export function coinAmt(v: number | null | undefined, symbol = ''): string {
   return `${v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d })}${symbol ? ` ${symbol}` : ''}`;
 }
 
-/** The coin the hero shows: running GPU coin first, then any running, then desired/enabled. */
 export function primaryCoin(m: MinerStatus | undefined): MinerCoin | undefined {
-  if (!m) return undefined;
-  const cs = m.coins;
-  return (
-    cs.find((c) => c.running && c.device === 'gpu') ??
-    cs.find((c) => c.running) ??
-    cs.find((c) => c.state === 'failed' || c.state === 'retrying' || c.state === 'cooling') ??
-    cs.find((c) => c.desired) ??
-    cs.find((c) => c.enabled && c.wallet_configured) ??
-    cs[0]
-  );
+  return m?.coins.find((c) => c.id === 'prl');
 }
 
 /** Launch stepper: 0 launching, 1 connecting, 2 waiting for first share, 3 mining. */

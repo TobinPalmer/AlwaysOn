@@ -152,6 +152,8 @@ pub struct State {
     pub game: Option<String>,
     pub last_proc_scan_ms: i64,
     pub binary_ok: Option<bool>,
+    /// Retry time and current message for the CyberGhost preflight.
+    pub vpn_start: Option<(i64, String)>,
     pub binary_checked_ms: i64,
     pub dev_fees: BTreeMap<String, f64>,
     pub gpu: GpuView,
@@ -193,6 +195,17 @@ fn device_guard(st: &State, d: Device) -> &Guard {
         Device::Gpu => &st.gpu_guard,
         Device::Cpu => &st.cpu_guard,
     }
+}
+
+/// Consume a short-lived, one-use guard written by the local upgrade procedure.
+/// Malformed, expired or excessively long-lived guards never suppress cleanup.
+fn take_upgrade_preserve_guard(dir: &std::path::Path, now: i64) -> bool {
+    let path = dir.join("preserve-running-on-upgrade.json");
+    let Ok(contents) = std::fs::read(&path) else { return false };
+    let _ = std::fs::remove_file(&path);
+    let value: serde_json::Value = match serde_json::from_slice(&contents) { Ok(v) => v, Err(_) => return false };
+    let Some(expiry) = value.get("expires_ms").and_then(serde_json::Value::as_i64) else { return false };
+    expiry >= now && expiry.saturating_sub(now) <= 300_000
 }
 
 fn local_date() -> String {
@@ -259,8 +272,12 @@ impl Miner {
     pub fn new(ctx: Ctx) -> Arc<Self> {
         let dir = ctx.paths().sub("miner");
         let _ = std::fs::create_dir_all(&dir);
-        let cfg: MinerConfig = ctx.module_config("miner");
-        let p: Persisted = std::fs::read_to_string(dir.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut cfg: MinerConfig = ctx.module_config("miner");
+        cfg.retain_pearl();
+        let mut p: Persisted = std::fs::read_to_string(dir.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        p.desired.retain(|id| id == "prl");
+        p.paused.retain(|id| id == "prl");
+        p.auto_idle.retain(|device| device == "gpu");
         let client = bzminer::Client::new(&cfg.api_host);
         let web = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -283,6 +300,7 @@ impl Miner {
                 game: None,
                 last_proc_scan_ms: 0,
                 binary_ok: None,
+                vpn_start: None,
                 binary_checked_ms: 0,
                 dev_fees: BTreeMap::new(),
                 cpu_temp: None,
@@ -388,9 +406,16 @@ impl Miner {
             st.binary_checked_ms = now_ms();
         }
         if ok {
-            let n = proc::sweep(&ctx, None).await;
-            if n > 0 {
-                self.notify(Level::Info, &format!("Stopped {n} leftover BzMiner process(es) from a previous run"), None, false);
+            // A deliberate in-place agent upgrade can request a one-time
+            // handoff: leave existing miners alive and discover their APIs on
+            // the first reconciliation. Normal crash cleanup is unchanged.
+            if take_upgrade_preserve_guard(&self.dir, now_ms()) {
+                self.ctx.timeline().info("miner", "Preserving running miners during agent upgrade");
+            } else {
+                let n = proc::sweep(&ctx, None).await;
+                if n > 0 {
+                    self.notify(Level::Info, &format!("Stopped {n} leftover BzMiner process(es) from a previous run"), None, false);
+                }
             }
             let me = self.clone();
             tokio::spawn(async move { me.load_dev_fees().await });
@@ -556,6 +581,7 @@ impl Miner {
         }
         {
             let mut st = self.st.lock();
+            st.vpn_start = None;
             for id in &ids {
                 st.p.desired.insert(id.to_string());
                 st.p.paused.remove(*id);
@@ -575,6 +601,10 @@ impl Miner {
     }
 
     pub async fn stop(&self, coins: Option<Vec<String>>) -> ApiResult<Value> {
+        // Restore application priorities before deliberately stopping the miner.
+        if let Err(e) = crate::locked_in::set(self, false).await {
+            tracing::warn!("Could not restore Locked In priorities while stopping miner: {e}");
+        }
         let ids = match coins {
             Some(c) if !c.is_empty() => self.resolve_coins(Some(c), false)?,
             _ => coins::ids().collect(),
@@ -582,6 +612,7 @@ impl Miner {
         let mut external = Vec::new();
         {
             let mut st = self.st.lock();
+            st.vpn_start = None;
             for id in &ids {
                 st.p.desired.remove(*id);
                 st.p.paused.remove(*id);
@@ -624,6 +655,7 @@ impl Miner {
         let mut external = Vec::new();
         {
             let mut st = self.st.lock();
+            st.vpn_start = None;
             for id in &ids {
                 let port = st.cfg.coin(id).api_port;
                 st.p.paused.remove(*id);
@@ -646,6 +678,7 @@ impl Miner {
         // Sessions started outside AlwaysOn can only be bounced through their API.
         let client = self.st.lock().client.clone();
         for port in external {
+            self.prepare_vpn().await?;
             client.action(port, "stop").await;
             client.action(port, "start").await;
         }
@@ -692,7 +725,8 @@ impl Miner {
         self.start(Some(ids.iter().map(|s| s.to_string()).collect())).await
     }
 
-    pub async fn put_config(&self, new: MinerConfig) -> ApiResult<Value> {
+    pub async fn put_config(&self, mut new: MinerConfig) -> ApiResult<Value> {
+        new.retain_pearl();
         new.validate().map_err(ApiError::bad)?;
         self.ctx.save_module_config("miner", &new)?;
         let mut restarted = Vec::new();
@@ -700,6 +734,9 @@ impl Miner {
         {
             let mut st = self.st.lock();
             let old = std::mem::replace(&mut st.cfg, new.clone());
+            if old.cyberghost_on_start != new.cyberghost_on_start {
+                st.vpn_start = None;
+            }
             if old.api_host != new.api_host {
                 st.client = bzminer::Client::new(&new.api_host);
             }
@@ -739,6 +776,45 @@ impl Miner {
     }
 
     // ---------- the tick ----------
+
+    async fn prepare_vpn(&self) -> ApiResult<()> {
+        if !self.st.lock().cfg.cyberghost_on_start {
+            return Ok(());
+        }
+        if self.ctx.actions().spec("vpn.cyberghost.prepare_mining").is_none() {
+            return Err(ApiError::Conflict("CyberGhost mining setup is unavailable on this computer".into()));
+        }
+        self.ctx.actions().run(self.ctx.clone(), "vpn.cyberghost.prepare_mining", json!({})).await?;
+        Ok(())
+    }
+
+    async fn ready_to_start(&self, id: &str) -> bool {
+        {
+            let mut st = self.st.lock();
+            if !st.cfg.cyberghost_on_start {
+                return true;
+            }
+            if st.vpn_start.as_ref().is_some_and(|(retry, _)| *retry > now_ms()) {
+                return false;
+            }
+            st.vpn_start = Some((0, "Connecting CyberGhost before mining…".into()));
+        }
+        self.publish();
+        let result = self.prepare_vpn().await;
+        let mut st = self.st.lock();
+        if !st.cfg.enabled || !st.p.desired.contains(id) || st.p.paused.contains(id) {
+            st.vpn_start = None;
+            return false;
+        }
+        if let Err(err) = result {
+            if st.cfg.cyberghost_on_start {
+                st.vpn_start = Some((now_ms() + 30_000, err.to_string()));
+                return false;
+            }
+        }
+        st.vpn_start = None;
+        true
+    }
 
     pub async fn reconcile(&self) {
         let _g = self.op.lock().await;
@@ -1204,12 +1280,19 @@ impl Miner {
                     stops.push(self.stop_proc(id, p));
                 }
                 Op::Api(id, port, action) => {
+                    if action == "start" && !self.ready_to_start(id).await {
+                        continue;
+                    }
                     let client = self.st.lock().client.clone();
                     if !client.action(port, action).await {
                         tracing::debug!("miner {id}: API {action} failed");
                     }
                 }
-                Op::Spawn(id) => self.spawn_coin(id),
+                Op::Spawn(id) => {
+                    if self.ready_to_start(id).await {
+                        self.spawn_coin(id);
+                    }
+                }
             }
         }
         futures::future::join_all(stops).await;
@@ -1330,6 +1413,12 @@ impl Miner {
                 st.p.total_mining_seconds += dt;
             }
             let active = st.coins.values().any(|c| c.proc.is_some() || (c.external && c.api.as_ref().is_some_and(|a| a.state == "mining")));
+            let gpu_active = st.coins.iter().any(|(id, c)| {
+                coins::coin(id).is_some_and(|d| d.device == Device::Gpu)
+                    && (c.proc.is_some()
+                        || (c.external && c.api.as_ref().is_some_and(|a| a.state == "mining"))
+                        || (desired.contains(*id) && !c.stopping && !c.failed && !hold && !gg.stopped && !st.p.paused.contains(*id)))
+            });
             if active && !st.was_active {
                 if st.p.session_started_ms.is_none() {
                     st.p.session_started_ms = Some(now);
@@ -1343,6 +1432,12 @@ impl Miner {
                 st.p.session_started_ms = None;
             }
             st.was_active = active;
+            // Keep fans maxed whenever GPU mining is active; restore normal mode once stopped.
+            if gpu_active {
+                crate::asus_fans::ensure_mining();
+            } else {
+                crate::asus_fans::ensure_normal();
+            }
             // Day baseline for "today" earnings
             let today = local_date();
             if st.p.day.as_ref().is_none_or(|d| d.date != today) {
@@ -1885,7 +1980,8 @@ pub fn status_json(st: &State) -> Value {
         }));
     }
     let stopping = st.coins.values().any(|c| c.stopping);
-    let state = if !st.ready && crate::platform::SUPPORTED {
+    let vpn_start = st.vpn_start.as_ref().filter(|_| !st.p.desired.is_empty() && st.hold.is_none());
+    let state = if crate::platform::SUPPORTED && (!st.ready || vpn_start.is_some_and(|(retry, _)| *retry == 0)) {
         "starting"
     } else if !crate::platform::SUPPORTED {
         "unavailable"
@@ -1917,13 +2013,14 @@ pub fn status_json(st: &State) -> Value {
         .min()
         .map(|m| (now - m) / 1000)
         .or_else(|| st.p.session_started_ms.filter(|_| state != "stopped").map(|m| (now - m) / 1000));
-    let prices: BTreeMap<&String, &f64> = st.p.market.prices.iter().collect();
-    let unpaid: BTreeMap<&String, f64> = st.p.accounts.iter().map(|(k, a)| (k, a.balance)).collect();
+    let prices: BTreeMap<&String, &f64> = st.p.market.prices.iter().filter(|(id, _)| id.as_str() == "prl").collect();
+    let unpaid: BTreeMap<&String, f64> = st.p.accounts.iter().filter(|(id, _)| id.as_str() == "prl").map(|(k, a)| (k, a.balance)).collect();
     let session: BTreeMap<&str, Value> = e.by_coin.iter().map(|(k, v)| (k.as_str(), v["session"].clone())).collect();
     let today: BTreeMap<&str, Value> = e.by_coin.iter().map(|(k, v)| (k.as_str(), v["today"].clone())).collect();
     json!({
         "state": state,
         "message": message,
+        "vpn_start_message": vpn_start.map(|(_, message)| message),
         "coins": coins_out,
         "gpu": st.gpu,
         "cpu": { "temp_c": st.cpu_temp, "temp_limit_c": th.cpu_stop_c },
@@ -2044,6 +2141,51 @@ async fn nvidia_smi() -> Option<SmiInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_guard_is_short_lived_and_consumed_once() {
+        let dir = std::env::temp_dir().join(format!("ao-upgrade-{}-{}", std::process::id(), ao_core::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preserve-running-on-upgrade.json");
+        let now = 1_000_000i64;
+        std::fs::write(&path, format!(r#"{{"expires_ms":{}}}"#, now + 60_000)).unwrap();
+        assert!(take_upgrade_preserve_guard(&dir, now));
+        assert!(!take_upgrade_preserve_guard(&dir, now));
+        std::fs::write(&path, format!(r#"{{"expires_ms":{}}}"#, now - 1)).unwrap();
+        assert!(!take_upgrade_preserve_guard(&dir, now));
+        std::fs::write(&path, format!(r#"{{"expires_ms":{}}}"#, now + 300_001)).unwrap();
+        assert!(!take_upgrade_preserve_guard(&dir, now));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(!take_upgrade_preserve_guard(&dir, now));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+
+    #[tokio::test]
+    async fn cyberghost_preflight_blocks_launch_and_backs_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let data = std::env::temp_dir().join(format!("alwayson-miner-vpn-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&data).unwrap();
+        let ctx = Ctx::new(ao_core::paths::Paths { data: data.clone() });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        ctx.actions().register(ao_core::actions::spec("vpn.cyberghost.prepare_mining", "Test preflight"), move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            async { Err(ApiError::Conflict("Test tunnel unavailable".into())) }
+        });
+        let miner = Miner::new(ctx);
+        miner.st.lock().p.desired.insert("prl".into());
+        assert!(miner.ready_to_start("prl").await);
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        miner.st.lock().cfg.cyberghost_on_start = true;
+        assert!(!miner.ready_to_start("prl").await);
+        assert!(!miner.ready_to_start("prl").await);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(miner.status()["vpn_start_message"].as_str().unwrap().contains("Test tunnel unavailable"));
+        drop(miner);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn aggregate_precedence() {

@@ -80,8 +80,12 @@ const V = {
   kill: true,
   dns: false,
   since: now() - 2 * HOUR - 14 * MIN,
-  ras: { Work: false } as Record<string, boolean>,
+  ras: { Work: false, CyberGhost: false } as Record<string, boolean>,
 };
+export function connectMockCyberGhost() {
+  V.ras.CyberGhost = true;
+  publish('vpn', vpnTopic());
+}
 const countryName = (cc: string) => CATALOG.find((c) => c[0] === cc)?.[1] ?? cc;
 
 function vpnTopic(): Vpn {
@@ -106,8 +110,10 @@ function vpnTopic(): Vpn {
       kill_switch: V.kill,
       dns_protection: V.dns,
     },
+    cyberghost: { ready: true, setup: null },
     profiles: [
       { name: 'IPVanish', server: `${V.server}.ipvanish.com`, tunnel: V.protocol === 'ikev2' ? 'IKEv2' : 'Automatic', status: on ? 'Connected' : 'Disconnected', remember_credential: true },
+      { name: 'CyberGhost', server: null, tunnel: 'OpenVPN', status: V.ras.CyberGhost ? 'Connected' : 'Disconnected' },
       { name: 'Work', server: 'vpn.acme-corp.com', tunnel: 'IKEv2', status: V.ras.Work ? 'Connected' : 'Disconnected', remember_credential: true },
     ],
     updated_ms: now(),
@@ -122,6 +128,7 @@ const HOME: PublicIpInfo = { ip: '73.158.42.17', city: 'San Jose', region: 'Cali
 const ISPS = ['M247', 'Datacamp', 'Highwinds', 'Leaseweb'];
 
 function publicIp(): PublicIpInfo {
+  if (V.ras.CyberGhost) return { ip: '198.51.100.25', city: 'Los Angeles', region: 'California', country: 'United States', country_code: 'US', isp: 'CyberGhost', vpn: true, fetched_ms: now() };
   if (S.vpn) {
     const h = hash(V.city + V.server);
     return { ip: `${[185, 89, 146, 212][h % 4]}.${(h >> 3) % 250}.${(h >> 7) % 250}.${(h >> 11) % 250}`, city: V.city, region: null, country: countryName(V.cc), country_code: V.cc, isp: ISPS[h % ISPS.length], vpn: true, fetched_ms: now() };
@@ -134,7 +141,7 @@ function leakTest(): LeakTest {
   const on = S.vpn;
   const pub = publicIp();
   const exit = T.running && !!T.exit;
-  const hidden = on || exit;
+  const hidden = on || exit || V.ras.CyberGhost;
   const checks: LeakCheck[] = [
     hidden
       ? { id: 'ip', label: 'IP Address', level: 'pass', value: pub.ip, detail: `Sites see ${pub.city}, ${pub.isp} — not your home connection.` }

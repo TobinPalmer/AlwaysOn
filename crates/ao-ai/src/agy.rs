@@ -47,12 +47,14 @@ struct Cached<T> {
     value: T,
 }
 
+type QuotaResult = Result<Vec<QuotaEntry>, String>;
+
 /// Locates agy and caches slow metadata calls.
 pub struct Agy {
     ctx: Ctx,
     path: RwLock<Option<String>>,
     models: RwLock<Option<Cached<Vec<ModelInfo>>>>,
-    quota: RwLock<Option<Cached<Vec<QuotaEntry>>>>,
+    quota: RwLock<Option<Cached<QuotaResult>>>,
     models_lock: tokio::sync::Mutex<()>,
     quota_lock: tokio::sync::Mutex<()>,
 }
@@ -86,7 +88,12 @@ impl Agy {
         if found.is_none() {
             tracing::info!("ai: agy not found (code {}, {})", out.code, out.stderr.trim());
         }
-        *self.path.write() = found.clone();
+        let mut path = self.path.write();
+        if *path != found {
+            *self.quota.write() = None;
+            *self.models.write() = None;
+            *path = found.clone();
+        }
         found
     }
 
@@ -143,42 +150,78 @@ impl Agy {
     }
 
     fn with_quota(&self, mut list: Vec<ModelInfo>) -> Vec<ModelInfo> {
-        if let Some(q) = self.quota.read().as_ref() {
+        if let Some(q) = self.cached_quota() {
             for m in &mut list {
-                let norm = normalize_name(&m.name);
-                m.quota_remaining =
-                    q.value.iter().find(|e| normalize_name(&e.model) == norm).and_then(|e| e.remaining_pct).map(|p| p / 100.0);
+                m.quota_remaining = remaining_quota(&q, &m.id, Some(&m.name));
             }
         }
         list
     }
 
-    /// `agy usage --json` (cached 5 min).
+    /// `agy usage --json` (cached for five minutes, or one minute after failure).
     pub async fn quota(&self, cfg: &AiConfig, force: bool) -> Result<Vec<QuotaEntry>, String> {
-        let fresh = |c: &Option<Cached<Vec<QuotaEntry>>>| c.as_ref().filter(|c| c.at.elapsed() < Duration::from_secs(300)).map(|c| c.value.clone());
         if !force {
-            if let Some(v) = fresh(&self.quota.read()) {
-                return Ok(v);
+            if let Some(v) = self.fresh_quota() {
+                return v;
             }
         }
         let _g = self.quota_lock.lock().await;
         if !force {
-            if let Some(v) = fresh(&self.quota.read()) {
-                return Ok(v);
+            if let Some(v) = self.fresh_quota() {
+                return v;
             }
         }
+        self.check_quota(cfg).await
+    }
+
+    /// Start a check without holding up requests or opening the app.
+    pub fn refresh_quota(self: &Arc<Self>, cfg: AiConfig) {
+        if !cfg.enabled || self.path().is_none() || self.fresh_quota().is_some() {
+            return;
+        }
+        let agy = self.clone();
+        tokio::spawn(async move {
+            let Ok(_guard) = agy.quota_lock.try_lock() else { return };
+            if agy.fresh_quota().is_none() {
+                let _ = agy.check_quota(&cfg).await;
+            }
+        });
+    }
+
+    async fn check_quota(&self, cfg: &AiConfig) -> Result<Vec<QuotaEntry>, String> {
+        let path = self.path();
+        let result = self.fetch_quota(cfg).await;
+        if path == *self.path.read() {
+            *self.quota.write() = Some(Cached { at: Instant::now(), value: result.clone() });
+        }
+        result
+    }
+
+    async fn fetch_quota(&self, cfg: &AiConfig) -> Result<Vec<QuotaEntry>, String> {
         let text = self.run_sub(cfg, &["usage", "--json"], Duration::from_secs(45)).await?;
-        let body = serde_json::from_str::<Value>(text.trim())
-            .ok()
-            .and_then(|v| v.get("response").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or(text);
-        let list = parse_usage(&body);
-        *self.quota.write() = Some(Cached { at: Instant::now(), value: list.clone() });
-        Ok(list)
+        decode_quota(&text)
+    }
+
+    fn fresh_quota(&self) -> Option<QuotaResult> {
+        let cache = self.quota.read();
+        let cache = cache.as_ref()?;
+        let ttl = if cache.value.is_ok() { 300 } else { 60 };
+        (cache.at.elapsed() < Duration::from_secs(ttl)).then(|| cache.value.clone())
     }
 
     pub fn cached_quota(&self) -> Option<Vec<QuotaEntry>> {
-        self.quota.read().as_ref().map(|c| c.value.clone())
+        self.fresh_quota()?.ok()
+    }
+
+    pub fn quota_for_model(&self, model: &str) -> Option<f64> {
+        let quota = self.cached_quota()?;
+        let models = self.models.read();
+        let display_name = models.as_ref().and_then(|c| c.value.iter().find(|m| m.id == model)).map(|m| m.name.as_str());
+        remaining_quota(&quota, model, display_name)
+    }
+
+    pub fn quota_failed(&self) -> bool {
+        self.fresh_quota().is_some_and(|quota| quota.is_err())
     }
 
     /// Write bytes to `<workdir>/att/<name>` inside Linux (WSL on Windows) and return the Linux
@@ -230,6 +273,28 @@ fn normalize_name(s: &str) -> String {
     s.to_lowercase().replace("extra high", "xhigh").chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
+fn remaining_quota(quota: &[QuotaEntry], model: &str, display_name: Option<&str>) -> Option<f64> {
+    let id = normalize_name(model);
+    let display = display_name.map(normalize_name);
+    quota.iter().filter_map(|entry| {
+        let name = normalize_name(&entry.model);
+        (name == id || display.as_ref() == Some(&name)).then_some(entry.remaining_pct).flatten()
+    }).min_by(f64::total_cmp).map(|pct| pct / 100.0)
+}
+
+fn decode_quota(text: &str) -> Result<Vec<QuotaEntry>, String> {
+    let json = serde_json::from_str::<Value>(text.trim()).ok();
+    if json.as_ref().and_then(|v| v.get("status")).and_then(Value::as_str).is_some_and(|status| status != "SUCCESS") {
+        return Err("Antigravity reported a usage error".into());
+    }
+    let body = json.as_ref().and_then(|v| v.get("response")).and_then(Value::as_str).unwrap_or(text);
+    let rows = parse_usage(body);
+    if !rows.iter().any(|row| row.remaining_pct.is_some()) {
+        return Err("Antigravity returned no usable quota information".into());
+    }
+    Ok(rows)
+}
+
 /// `id<TAB>Display name` per line; skips headers like "Fetching available models...".
 pub fn parse_models(text: &str) -> Vec<ModelInfo> {
     text.lines()
@@ -263,7 +328,7 @@ pub fn parse_usage(text: &str) -> Vec<QuotaEntry> {
             if parts.len() < 3 {
                 return None;
             }
-            let pct = parts[2].trim_end_matches('%').parse::<f64>().ok();
+            let pct = parts[2].trim_end_matches('%').parse::<f64>().ok().filter(|pct| (0.0..=100.0).contains(pct));
             Some(QuotaEntry {
                 group: parts[0].into(),
                 model: parts[1].into(),
@@ -286,5 +351,19 @@ mod tests {
         let u = parse_usage("All Models\tGemini 4 Neon (XHigh)\t93%\t\n");
         assert_eq!(u[0].remaining_pct, Some(93.0));
         assert_eq!(normalize_name(&m[0].name), normalize_name(&u[0].model));
+    }
+
+    #[test]
+    fn quota_errors_and_exhaustion_can_be_detected_before_listing_models() {
+        let response = json!({
+            "status": "SUCCESS",
+            "response": "All Models\tGemini 3.8 Flash (Medium)\t0%\nAll Models\tGemini 3.8 Flash (Low)\t95%"
+        });
+        let rows = decode_quota(&response.to_string()).unwrap();
+        assert_eq!(remaining_quota(&rows, "gemini-3.8-flash-medium", None), Some(0.0));
+        assert_eq!(remaining_quota(&rows, "gemini-3.8-flash-low", None), Some(0.95));
+        assert_eq!(remaining_quota(&rows, "claude-opus", None), None);
+        assert!(decode_quota(r#"{"status":"ERROR","response":"403 Permission denied"}"#).is_err());
+        assert!(decode_quota("All Models\tGemini 3.8 Flash (Medium)\tN/A").is_err());
     }
 }

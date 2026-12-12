@@ -74,7 +74,11 @@ async fn refresh_with(ai: &Arc<Ai>, model: String) -> Result<Value, String> {
 
 /// Trigger a background refresh if stale (used by GET /ai/briefing).
 pub fn refresh_if_stale(ai: &Arc<Ai>) {
-    let interval = ai.cfg().briefing_interval_min.max(5) as i64 * 60_000;
+    let minutes = ai.cfg().briefing_interval_min;
+    if minutes == 0 {
+        return;
+    }
+    let interval = minutes.max(5) as i64 * 60_000;
     if ai.ready() && ai.briefing.age_ms() > interval {
         let a = ai.clone();
         tokio::spawn(async move {

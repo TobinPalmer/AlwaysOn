@@ -84,12 +84,13 @@ export async function registerPasskey(device = 'This phone'): Promise<string> {
 }
 
 /** Ask the phone to verify the user with the registered passkey. */
-export async function verifyPasskey(id: string): Promise<boolean> {
+export async function verifyPasskey(id: string, signal?: AbortSignal): Promise<boolean> {
   if (mock()) {
     await sleep(800);
     return true;
   }
   const res = (await navigator.credentials.get({
+    signal,
     publicKey: {
       challenge: random(32),
       rpId: location.hostname,
@@ -168,19 +169,22 @@ export function lockNow() {
   if (lock.armed) setLocked(true);
 }
 
-/** Verify and unlock. Returns an error message or null. */
-export async function unlock(): Promise<string | null> {
+/** Verify and unlock. Returns an error message, null on success, or undefined when aborted. */
+export async function unlock(signal?: AbortSignal): Promise<string | null | undefined> {
+  if (signal?.aborted) return;
   const id = settings.security.credentialId;
   if (!id) {
     setLocked(false);
     return null;
   }
   try {
-    const ok = await verifyPasskey(id);
+    const ok = await verifyPasskey(id, signal);
+    if (signal?.aborted) return;
     if (!ok) return `${biometricName} didn’t verify you.`;
     setLocked(false);
     return null;
   } catch (e) {
+    if (signal?.aborted) return;
     return passkeyError(e);
   }
 }

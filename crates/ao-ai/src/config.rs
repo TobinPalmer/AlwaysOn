@@ -20,6 +20,8 @@ pub struct AiConfig {
     pub vision_model: Option<String>,
     /// `--effort` passed to agy (`none|low|medium|high|xhigh|max`); `None` = model default.
     pub effort: Option<String>,
+    /// Send failed Antigravity turns to Purdue GenAI Studio, using the agent's local key.
+    pub purdue_backup_enabled: bool,
 
     // ---- runner / warm pool ----
     /// Idle warm sessions kept per warm model while the AI was used recently.
@@ -69,6 +71,7 @@ impl Default for AiConfig {
             fast_model: "gemini-3.8-flash-low".into(),
             vision_model: None,
             effort: None,
+            purdue_backup_enabled: false,
             warm_per_model: 1,
             warm_keepalive_min: 30,
             max_processes: 4,
@@ -123,6 +126,7 @@ where
 /// Body of `PUT /ai/settings` – every field optional.
 #[derive(Debug, Default, Deserialize)]
 pub struct SettingsPatch {
+    pub purdue_backup_enabled: Option<bool>,
     pub chat_model: Option<String>,
     pub fast_model: Option<String>,
     pub vision_model: Option<String>,
@@ -177,6 +181,9 @@ impl SettingsPatch {
             } else {
                 return Err(format!("effort must be one of {EFFORTS:?}"));
             }
+        }
+        if let Some(enabled) = self.purdue_backup_enabled {
+            c.purdue_backup_enabled = enabled;
         }
         if let Some(n) = self.warm_per_model {
             c.warm_per_model = n.min(3);

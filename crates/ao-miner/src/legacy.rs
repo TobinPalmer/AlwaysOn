@@ -222,11 +222,9 @@ mod tests {
             "electricity_usd_per_kwh": 0.13
         });
         let (coins, n) = apply_local(&mut cfg, &v);
-        assert_eq!(coins, vec!["prl", "xmr"]);
-        assert!(n >= 10);
-        assert_eq!(cfg.coin("xmr").pool, "stratum+tcp://us.monero.herominers.com:1111");
-        assert_eq!(cfg.coin("xmr").cpu_threads, 6);
-        assert!(!cfg.coin("xmr").enabled);
+        assert_eq!(coins, vec!["prl"]);
+        assert!(n >= 8);
+        assert!(!cfg.coins.contains_key("xmr"));
         assert_eq!(cfg.default_coins, vec!["prl"]);
         assert_eq!(cfg.thermal.gpu_stop_c, 88.0);
         assert_eq!(cfg.restart.limit, 3);

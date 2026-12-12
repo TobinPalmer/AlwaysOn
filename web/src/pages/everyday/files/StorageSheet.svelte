@@ -28,7 +28,7 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import AiAnswer from '../AiAnswer.svelte';
   import FileIcon from '../FileIcon.svelte';
-  import { treemap } from './treemap';
+  import { treemap, type Tile } from './treemap';
   import { when } from '../files';
 
   interface Props {
@@ -53,6 +53,10 @@
     data = null;
     err = null;
     nonce = 0;
+    trail = [];
+    level = null;
+    levelErr = null;
+    pop = null;
     try {
       const u = await api.get<Usage>('/files/usage', { query: { path: drive.path }, timeoutMs: 60_000 });
       if (my !== seq) return;
@@ -76,8 +80,78 @@
 
   let tmW = $state(0);
   const tmH = $derived(Math.round(Math.min(300, Math.max(180, tmW * 0.62))));
-  const tiles = $derived(data && tmW ? treemap(data.folders.slice(0, 9), (f) => f.size, tmW, tmH) : []);
-  const fmax = $derived(Math.max(1, ...(data?.folders ?? []).map((f) => f.size)));
+
+  // ------------------------------------------------ drill-down: tap a folder tile/row to see inside it
+  type Folder = Usage['folders'][number];
+  type Item = Folder & { rest?: Folder[] };
+  let trail = $state<{ name: string; path: string }[]>([]);
+  let level = $state<Usage | null>(null);
+  let levelErr = $state<string | null>(null);
+  let lseq = 0;
+  const view = $derived(trail.length ? level : data);
+  async function loadLevel(path: string) {
+    const my = ++lseq;
+    level = null;
+    levelErr = null;
+    try {
+      const u = await api.get<Usage>('/files/usage', { query: { path }, timeoutMs: 60_000 });
+      if (my === lseq) level = u;
+    } catch (x) {
+      if (my === lseq) levelErr = x instanceof Error ? x.message : 'Couldn’t analyse this folder';
+    }
+  }
+  const fileLike = (f: Folder) => f.items <= 1 && isFile(f.path);
+  function drill(f: Folder) {
+    pop = null;
+    if (fileLike(f)) return openFolder(f.path);
+    haptic('select');
+    trail = [...trail, { name: f.name, path: f.path }];
+    void loadLevel(f.path);
+  }
+  function crumb(i: number) {
+    pop = null;
+    if (i === trail.length - 1) return;
+    haptic('tick');
+    trail = trail.slice(0, i + 1);
+    if (trail.length) void loadLevel(trail[i].path);
+    else {
+      lseq++;
+      level = null;
+      levelErr = null;
+    }
+  }
+
+  // Every tile gets a label: if the smallest tiles would be too small to name, fold them into one
+  // labelled "N more" tile (tap it for the list) rather than leaving anonymous colour blocks.
+  const MIN_W = 58;
+  const MIN_H = 40;
+  function layout(folders: Folder[], w: number, h: number) {
+    const list = folders.filter((f) => f.size > 0).sort((a, b) => b.size - a.size).slice(0, 12);
+    let best: Tile<Item>[] = [];
+    for (let k = list.length; k >= 1; k--) {
+      const rest = list.slice(k);
+      const items: Item[] = list.slice(0, k);
+      if (rest.length === 1) continue; // one leftover is better shown as itself
+      if (rest.length) items.push({ name: `${rest.length} more`, path: '\u0000other', size: rest.reduce((n, f) => n + f.size, 0), items: rest.reduce((n, f) => n + f.items, 0), rest });
+      best = treemap(items, (f) => f.size, w, h);
+      if (best.every((t) => t.w >= MIN_W && t.h >= MIN_H)) return best;
+    }
+    return best;
+  }
+  const tiles = $derived(view && tmW ? layout(view.folders, tmW, tmH) : []);
+  const fmax = $derived(Math.max(1, ...(view?.folders ?? []).map((f) => f.size)));
+  const viewSize = $derived(trail.length ? (view?.folders ?? []).reduce((n, f) => n + f.size, 0) : 0);
+
+  /** the "N more" tile's popover: names + sizes of what it folds, each one drillable */
+  let pop = $state<{ x: number; y: number; up: boolean; room: number; items: Folder[] } | null>(null);
+  function tap(t: (typeof tiles)[number]) {
+    if (!t.item.rest) return drill(t.item);
+    haptic('light');
+    // open toward whichever side has more room, and cap the height to that room so it never clips
+    const up = t.y > tmH - (t.y + t.h);
+    const room = Math.max(80, (up ? t.y : tmH - (t.y + t.h)) - 12);
+    pop = pop?.items === t.item.rest ? null : { x: Math.min(Math.max(t.x + t.w / 2, 120), tmW - 120), y: up ? t.y : t.y + t.h, up, room, items: t.item.rest };
+  }
 
   const isFile = (p: string) => /\.[a-z0-9]{2,4}$/i.test(p) && !/\\(Program Files|AppData)/i.test(p);
   function openFolder(p: string) {
@@ -137,32 +211,64 @@
       {/if}
     </div>
 
-    <h3 class="t-eyebrow st-h">Largest Items</h3>
-    <div class="st-tm" bind:clientWidth={tmW} style="height:{tmH}px">
-      {#if !data}
+    {#if trail.length}
+      <nav class="st-crumbs" aria-label="Folder path">
+        <Pressable class="st-back" haptic={false} onclick={() => crumb(trail.length - 2)} label="Back to {trail.length > 1 ? trail[trail.length - 2].name : drive.name}">
+          <Icon name="chevron-left" size={17} stroke={2.4} />
+        </Pressable>
+        <div class="st-path">
+          <Pressable class="st-crumb" haptic={false} onclick={() => crumb(-1)}>{drive.path?.replace(/[\\/]+$/, '') || drive.name}</Pressable>
+          {#each trail as c, i (c.path)}
+            <span class="st-sep" aria-hidden="true">›</span>
+            <Pressable class="st-crumb {i === trail.length - 1 ? 'cur' : ''}" haptic={false} onclick={() => crumb(i)} label={c.name}>{c.name}</Pressable>
+          {/each}
+        </div>
+        <Button variant="plain" size="sm" onclick={() => openFolder(trail[trail.length - 1].path)}>Open</Button>
+      </nav>
+      {#if view}<p class="st-lvl">{bytes(viewSize, 0)} in the largest {view.folders.length === 1 ? 'item' : `${view.folders.length} items`}</p>{/if}
+    {:else}
+      <h3 class="t-eyebrow st-h">Largest Items</h3>
+    {/if}
+    <div class="st-tm" data-chart bind:clientWidth={tmW} style="height:{tmH}px">
+      {#if levelErr && trail.length}
+        <div class="st-lerr"><Icon name="warning" size={18} /><span>{levelErr}</span><Button variant="plain" size="sm" onclick={() => loadLevel(trail[trail.length - 1].path)}>Retry</Button></div>
+      {:else if !view}
         <Skeleton w="100%" h={tmH || 200} r="14px" delay={0} />
+      {:else if !tiles.length}
+        <div class="st-lerr"><Icon name="folder" size={18} /><span>Nothing here takes up space</span></div>
       {:else}
         {#each tiles as t, i (t.item.path)}
           <Pressable
-            class="st-tile"
-            style="left:{t.x}px; top:{t.y}px; width:{t.w}px; height:{t.h}px; --c:{COLORS[i % COLORS.length]}"
-            onclick={() => openFolder(t.item.path)}
-            label="{t.item.name}, {bytes(t.item.size)}"
+            class="st-tile {t.item.rest ? 'more' : ''}"
+            style="left:{t.x}px; top:{t.y}px; width:{t.w}px; height:{t.h}px; --c:{t.item.rest ? 'oklch(0.6 0.02 250)' : COLORS[i % COLORS.length]}"
+            haptic={false}
+            onclick={() => tap(t)}
+            label="{t.item.rest ? `${t.item.rest.length} smaller items: ${t.item.rest.map((f) => f.name).join(', ')}` : t.item.name}, {bytes(t.item.size)}"
           >
-            {#if t.w > 54 && t.h > 42}
+            {#if t.w >= 40 && t.h >= 30}
               <span class="tn">{t.item.name}</span>
               <span class="ts">{bytes(t.item.size, 0)}</span>
             {/if}
           </Pressable>
         {/each}
+        {#if pop}
+          <button class="st-scrim" aria-label="Close" onclick={() => (pop = null)}></button>
+          <div class="st-pop" class:up={pop.up} style="left:{pop.x}px; top:{pop.y}px; max-height:{pop.room}px" role="dialog" aria-label="Smaller items">
+            {#each pop.items as f (f.path)}
+              <Pressable class="st-pi" feedback="highlight" onclick={() => drill(f)} label="{f.name}, {bytes(f.size)}">
+                <span class="pn">{f.name}</span><span class="ps">{bytes(f.size, f.size > 10e9 ? 0 : 1)}</span>
+              </Pressable>
+            {/each}
+          </div>
+        {/if}
       {/if}
     </div>
 
-    {#if data}
+    {#if view}
       <ListGroup>
-        {#each data.folders as f (f.path)}
-          <Pressable class="st-row" feedback="highlight" onclick={() => openFolder(f.path)} label="{f.name}, {bytes(f.size)}">
-            <FileIcon kind={isFile(f.path) ? 'other' : 'folder'} size={30} />
+        {#each view.folders as f (f.path)}
+          <Pressable class="st-row" feedback="highlight" onclick={() => drill(f)} label="{f.name}, {bytes(f.size)}">
+            <FileIcon kind={fileLike(f) ? 'other' : 'folder'} size={30} />
             <span class="sr-m">
               <span class="sr-t"><span class="sr-n">{f.name}</span><span class="sr-v">{bytes(f.size, f.size > 10e9 ? 0 : 1)}</span></span>
               <span class="sr-b"><span style="transform:scaleX({Math.max(0.015, f.size / fmax)})"></span></span>
@@ -403,5 +509,118 @@
   }
   :global([data-motion='reduce']) .st-tm :global(.st-tile) {
     animation: none;
+  }
+  .st-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 var(--sp-2) 2px 0;
+  }
+  .st-crumbs :global(.st-back) {
+    display: grid !important;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    color: var(--accent);
+  }
+  .st-path {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+    mask-image: linear-gradient(to right, transparent, #000 10px);
+    direction: rtl;
+  }
+  .st-path > :global(*) {
+    direction: ltr;
+  }
+  .st-path :global(.st-crumb) {
+    flex: none;
+    padding: 6px 2px !important;
+    font-size: var(--fs-subhead);
+    color: var(--accent);
+  }
+  .st-path :global(.st-crumb.cur) {
+    color: var(--label);
+    font-weight: var(--w-semibold);
+  }
+  .st-sep {
+    flex: none;
+    color: var(--label-3);
+  }
+  .st-lvl {
+    padding: 0 var(--sp-4) 10px;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+  }
+  .st-lerr {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 100%;
+    border-radius: 14px;
+    background: var(--surface);
+    font-size: var(--fs-subhead);
+    color: var(--label-2);
+  }
+  .st-tm :global(.st-tile.more) {
+    background: color-mix(in oklch, var(--c) 70%, var(--surface));
+  }
+  .st-scrim {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    background: rgb(0 0 0 / 0.18);
+    z-index: 1;
+  }
+  .st-pop {
+    position: absolute;
+    z-index: 2;
+    width: 230px;
+    overflow-y: auto;
+    transform: translate(-50%, 8px);
+    padding: 4px 0;
+    border-radius: 14px;
+    background: var(--bg-elevated, var(--surface));
+    box-shadow: 0 10px 30px rgb(0 0 0 / 0.28);
+    animation: st-pop 180ms var(--ease-out) both;
+  }
+  .st-pop.up {
+    transform: translate(-50%, calc(-100% - 8px));
+  }
+  @keyframes st-pop {
+    from {
+      opacity: 0;
+    }
+  }
+  .st-pop :global(.st-pi) {
+    display: flex !important;
+    align-items: baseline;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 14px !important;
+    text-align: left;
+  }
+  .pn {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--fs-subhead);
+    color: var(--label);
+  }
+  .ps {
+    flex: none;
+    font-size: var(--fs-footnote);
+    color: var(--label-2);
+    font-variant-numeric: tabular-nums;
   }
 </style>

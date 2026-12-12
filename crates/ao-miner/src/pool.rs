@@ -186,9 +186,9 @@ mod tests {
         assert!((n.pool_fee - 0.009).abs() < 1e-12);
         assert_eq!(n.min_payout, Some(1.0));
         let explicit = json!({"config":{"coinDifficultyTarget":120},"network":{"networkHashps":"5e9","difficultyTarget":60},"lastblock":{"reward":"1000000000"}});
-        let n2 = parse_network(&explicit, coin("erg").unwrap()).unwrap();
-        assert_eq!((n2.hashps, n2.block_seconds, n2.reward), (5e9, 60.0, 1.0));
-        assert!(parse_network(&json!({"error":"x"}), coin("erg").unwrap()).is_none());
+        let n2 = parse_network(&explicit, coin("prl").unwrap()).unwrap();
+        assert_eq!((n2.hashps, n2.block_seconds, n2.reward), (5e9, 60.0, 10.0));
+        assert!(parse_network(&json!({"error":"x"}), coin("prl").unwrap()).is_none());
     }
 
     #[test]

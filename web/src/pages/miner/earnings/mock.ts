@@ -10,8 +10,6 @@ import type { MinerPrices } from './data';
 
 const BASE: Record<string, { now: number; change: number; vol: number; yearAgo: number }> = {
   prl: { now: 0.3125, change: 3.8, vol: 0.012, yearAgo: 0.21 },
-  xmr: { now: 168.4, change: -1.2, vol: 0.004, yearAgo: 142 },
-  erg: { now: 0.84, change: 0.6, vol: 0.008, yearAgo: 1.32 },
 };
 
 const wave = (i: number, seed: number) => Math.sin(i * 0.37 + seed) * 0.6 + Math.sin(i * 0.11 + seed * 2.3) * 0.4;

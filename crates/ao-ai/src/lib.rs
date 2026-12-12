@@ -15,6 +15,7 @@ mod hints;
 mod memory;
 pub mod prompts;
 pub mod protocol;
+mod purdue;
 pub mod runner;
 mod sse;
 mod threads;
@@ -59,38 +60,30 @@ impl Ai {
     }
 
     pub fn ready(&self) -> bool {
-        self.cfg.read().enabled && self.agy.path().is_some()
+        let cfg = self.cfg.read();
+        cfg.enabled && (self.agy.path().is_some() || self.runner.backup_available(&cfg))
     }
 
-    /// Error unless agy is available.
+    /// Error unless at least one provider is available.
     pub fn require(&self) -> Result<(), ApiError> {
         if !self.cfg.read().enabled {
             return Err(ApiError::Conflict("AI is disabled in settings".into()));
         }
-        if self.agy.path().is_none() {
-            return Err(ApiError::unsupported("agy (Antigravity CLI) not found"));
+        if !self.ready() {
+            return Err(ApiError::unsupported("Antigravity CLI unavailable. Set up the Purdue backup in Assistant & Privacy."));
         }
         *self.last_request.lock() = Some(Instant::now());
         Ok(())
-    }
-
-    pub fn save_cfg(&self) {
-        let c = self.cfg();
-        if let Err(e) = self.ctx.save_module_config("ai", &c) {
-            tracing::warn!("ai: saving config failed: {e}");
-        }
-    }
-
-    /// Remaining quota fraction (0–1) of `model` from the cached `agy models`/`agy usage` data.
-    fn cached_quota_of(&self, model: &str) -> Option<f64> {
-        self.agy.cached_models()?.into_iter().find(|m| m.id == model)?.quota_remaining
     }
 
     /// Why background AI is paused right now (cached quota only), `None` when it may run.
     pub fn background_paused(&self) -> Option<String> {
         let cfg = self.cfg();
         let model = cfg.background_model_at(ao_core::now_ms());
-        let remaining = self.cached_quota_of(&model);
+        if self.runner.backup_available(&cfg) && self.runner.primary_unavailable(&model).is_some() {
+            return None;
+        }
+        let remaining = self.agy.quota_for_model(&model);
         config::quota_below(cfg.pause_background_below_pct, remaining).then(|| {
             format!(
                 "Background AI paused: {model} has {:.0}% quota left (pauses under {}%)",
@@ -105,11 +98,8 @@ impl Ai {
     /// (5-minute cached) quota first so the gate doesn't act on stale numbers.
     pub async fn background_model(&self) -> Result<String, String> {
         let cfg = self.cfg();
-        if cfg.pause_background_below_pct > 0 {
+        if cfg.pause_background_below_pct > 0 && self.agy.path().is_some() {
             let _ = tokio::time::timeout(Duration::from_secs(50), self.agy.quota(&cfg, false)).await;
-            if self.agy.cached_models().is_none() {
-                let _ = tokio::time::timeout(Duration::from_secs(50), self.agy.models(&cfg, false)).await;
-            }
         }
         match self.background_paused() {
             Some(reason) => Err(reason),
@@ -119,7 +109,7 @@ impl Ai {
 
     /// One-shot, non-streaming generation (used by actions/background jobs).
     pub async fn generate(&self, feature: &'static str, model: String, prompt: String, schema: Option<runner::Schema>) -> Result<runner::TurnResult, String> {
-        self.runner.run(runner::TurnSpec { feature, model, schema, prompt, timeout: None }, None, CancellationToken::new()).await
+        self.runner.run(runner::TurnSpec { feature, model, schema, input: prompt.into(), timeout: None }, None, CancellationToken::new()).await
     }
 }
 
@@ -137,7 +127,8 @@ pub async fn start(ctx: Ctx) {
     let cfg: AiConfig = ctx.module_config("ai");
     let cfg = Arc::new(RwLock::new(cfg));
     let agy = agy::Agy::new(ctx.clone());
-    let runner = runner::Runner::new(agy.clone(), cfg.clone());
+    let backup = purdue::Purdue::new(ctx.paths().sub("ai").join("purdue.key"));
+    let runner = runner::Runner::new(agy.clone(), cfg.clone(), backup);
     usage_log::init(ctx.paths().sub("ai"));
     let ai = Arc::new(Ai {
         ctx: ctx.clone(),
@@ -156,7 +147,7 @@ pub async fn start(ctx: Ctx) {
     if AI.set(ai.clone()).is_err() {
         return;
     }
-    ctx.set_cap("ai", false);
+    ctx.set_cap("ai", ai.ready());
     if let Some(b) = ai.briefing.latest() {
         ctx.hub().publish("ai.briefing", b);
     }
@@ -167,20 +158,20 @@ pub async fn start(ctx: Ctx) {
     tokio::spawn(async move {
         let c = a.cfg();
         let found = if c.enabled { a.agy.detect(&c).await } else { None };
-        a.ctx.set_cap("ai", found.is_some());
-        match &found {
-            Some(p) => tracing::info!("ai: using agy at {p}"),
-            None => return,
+        a.ctx.set_cap("ai", a.ready());
+        if let Some(p) = &found {
+            tracing::info!("ai: using agy at {p}");
         }
-        // warm metadata caches
-        let a2 = a.clone();
-        tokio::spawn(async move {
-            let c = a2.cfg();
-            let _ = a2.agy.quota(&c, false).await;
-            if let Err(e) = a2.agy.models(&c, false).await {
-                tracing::warn!("ai: listing models failed: {e}");
-            }
-        });
+        if found.is_some() {
+            a.agy.refresh_quota(c.clone());
+            let a2 = a.clone();
+            tokio::spawn(async move {
+                let c = a2.cfg();
+                if let Err(e) = a2.agy.models(&c, false).await {
+                    tracing::warn!("ai: listing models failed: {e}");
+                }
+            });
+        }
         // runner maintenance
         let a3 = a.clone();
         tokio::spawn(async move {

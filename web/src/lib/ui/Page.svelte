@@ -198,7 +198,7 @@
   data-page-scroller
 >
   <header class="nav" class:collapsed class:solid={collapsed}>
-    <div class="nav-bg chrome-material" aria-hidden="true"></div>
+    <div class="nav-bg" aria-hidden="true"></div>
     <div class="nav-row">
       <div class="lead">
         {#if showBack}
@@ -224,7 +224,7 @@
   </header>
 
   {#if pullable}
-    <div class="ptr" style="--d:{effectivePull}" aria-hidden={!refreshing}>
+    <div class="ptr" style="--pull-offset:{(isIOS ? -1 : 1) * Math.min(effectivePull, 72) / 2 - 34}px" aria-hidden={!refreshing}>
       {#if refreshing}
         <Spinner size={22} />
       {:else if onrefresh}
@@ -279,11 +279,11 @@
     z-index: var(--z-nav);
     padding-top: var(--safe-top);
   }
-  /* scroll-edge material: invisible at the top, a blurred ~84% chrome bar with a hairline once the
-     large title has scrolled away (.chrome-material in app.css: blur(20px) saturate(180%)) */
+  /* Keep scrolled content out of the status area and behind an opaque navigation bar. */
   .nav-bg {
     position: absolute;
     inset: 0;
+    background: var(--bg-grouped);
     opacity: 0;
     box-shadow: 0 0.5px 0 var(--separator);
     transition: opacity var(--dur-ui) var(--ease-out);
@@ -446,7 +446,9 @@
     z-index: 1;
   }
   .ptr > * {
-    margin-top: calc(min(var(--d), 72) * 0.5px - 18px);
+    /* iOS moves the whole scroll container during rubber-banding. Counter half that movement
+       so the indicator stays in the space above the title, as it does with the custom pull. */
+    margin-top: var(--pull-offset);
   }
   .ptr-hint {
     display: inline-flex;
@@ -455,6 +457,7 @@
     height: 32px;
     padding: 0 12px;
     border-radius: var(--r-pill);
+    background: var(--bg-grouped);
     color: var(--label-2);
     font-size: var(--fs-footnote);
     font-weight: var(--w-semibold);

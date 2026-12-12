@@ -39,6 +39,10 @@ export interface RouteDef {
   public?: boolean;
   /** Accent tint for the More-list icon chip (semantic, optional). */
   tint?: 'accent' | 'good' | 'warn' | 'bad' | 'cool' | 'neutral';
+  /** Lazy-load placeholder shown after 150 ms: 'page' (title + card/rows/card, default), 'list'
+   *  (title + grouped rows, for settings-style pages) or 'none' (blank; pages with their own top bar
+   *  or a centred layout, e.g. Assistant, Pair). */
+  skeleton?: 'page' | 'list' | 'none';
 }
 
 export const GROUPS: { id: Group; title: string }[] = [
@@ -62,7 +66,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'miner/advanced', title: 'Advanced', icon: 'sliders', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Advanced.svelte') },
   { path: 'miner/config/thermal', title: 'Thermal Guard', icon: 'shield', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Thermal.svelte') },
   { path: 'miner/optimize', title: 'Optimize', icon: 'wand', homeTab: 'miner', cap: 'miner', load: () => import('$pages/miner/Optimize.svelte') },
-  { path: 'assistant', title: 'Assistant', icon: 'assistant', tab: 'assistant', cap: 'ai', summary: 'Ask anything about your PC', load: () => import('$pages/Assistant.svelte') },
+  { path: 'assistant', title: 'Assistant', icon: 'assistant', tab: 'assistant', cap: 'ai', summary: 'Ask anything about your PC', skeleton: 'none', load: () => import('$pages/Assistant.svelte') },
   { path: 'more', title: 'More', icon: 'more', tab: 'more', load: () => import('$pages/More.svelte') },
 
   // ----- monitor -----
@@ -107,8 +111,8 @@ export const ROUTES: RouteDef[] = [
 
   // ----- app -----
   { path: 'settings', title: 'Settings', icon: 'settings', group: 'app', tint: 'neutral', summary: 'Appearance, haptics, devices', load: () => import('$pages/Settings.svelte') },
-  { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', load: () => import('$pages/Devices.svelte') },
-  { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', load: () => import('$pages/AgentInfo.svelte') },
+  { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', skeleton: 'list', load: () => import('$pages/Devices.svelte') },
+  { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', skeleton: 'list', load: () => import('$pages/AgentInfo.svelte') },
   { path: 'settings/logs', title: 'Agent Logs', icon: 'terminal', homeTab: 'more', load: () => import('$pages/core/settings/Logs.svelte') },
   { path: 'settings/notifications', title: 'Notifications', icon: 'bell', homeTab: 'more', load: () => import('$pages/core/settings/Notifications.svelte') },
   { path: 'settings/ai', title: 'Assistant & Privacy', icon: 'sparkle', homeTab: 'more', load: () => import('$pages/core/settings/AiPrivacy.svelte') },
@@ -117,7 +121,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'inbox', title: 'Alerts', icon: 'bell', homeTab: 'more', summary: 'What your PC flagged while you were away', load: () => import('$pages/core/settings/Inbox.svelte') },
 
   // ----- public -----
-  { path: 'pair', title: 'Pair', icon: 'qr', public: true, load: () => import('$pages/Pair.svelte') },
+  { path: 'pair', title: 'Pair', icon: 'qr', public: true, skeleton: 'none', load: () => import('$pages/Pair.svelte') },
 ];
 
 export const TABS: { id: TabId; title: string; icon: IconName }[] = [

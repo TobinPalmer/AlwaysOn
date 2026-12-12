@@ -202,6 +202,7 @@ export interface VpnTopic {
 	/** Name of the connected VPN (IPVanish or a profile). */
 	name: string | null;
 	ipvanish: IpVanishStatus;
+	cyberghost?: { ready: boolean; setup: string | null };
 	profiles: VpnProfile[];
 	updated_ms: number;
 }

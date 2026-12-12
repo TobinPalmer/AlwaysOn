@@ -15,6 +15,8 @@ pub struct MinerConfig {
     pub api_host: String,
     /// Start `default_coins` when the agent boots.
     pub auto_start: bool,
+    /// Connect CyberGhost and verify the mining environment's route before starting work.
+    pub cyberghost_on_start: bool,
     /// If the agent restarts while mining, pick up where it left off.
     pub resume_after_restart: bool,
     /// Coins started by a bare `POST /miner/start`.
@@ -262,6 +264,7 @@ impl Default for MinerConfig {
             bzminer_path: "/home/tobin/.local/bin/bzminer".into(),
             api_host: "127.0.0.1".into(),
             auto_start: false,
+            cyberghost_on_start: false,
             resume_after_restart: true,
             default_coins: vec!["prl".into()],
             coins: coins::COINS.iter().map(|d| (d.id.to_string(), CoinConfig::defaults_for(d))).collect(),
@@ -285,6 +288,12 @@ impl Default for MinerConfig {
 }
 
 impl MinerConfig {
+    pub fn retain_pearl(&mut self) {
+        self.coins.retain(|id, _| id == "prl");
+        self.coins.entry("prl".into()).or_insert_with(|| CoinConfig::defaults_for(&coins::COINS[0]));
+        self.default_coins = vec!["prl".into()];
+    }
+
     /// Effective per-coin config: user values with blanks filled from the coin table.
     pub fn coin(&self, id: &str) -> CoinConfig {
         let def = coins::coin(id);
@@ -309,17 +318,13 @@ impl MinerConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let mut ports = BTreeMap::new();
         for id in self.coins.keys() {
             if coins::coin(id).is_none() {
-                return Err(format!("unknown coin '{id}' (supported: prl, erg, xmr)"));
+                return Err(format!("unknown coin '{id}' (supported: prl)"));
             }
         }
         for def in coins::COINS {
             let c = self.coin(def.id);
-            if let Some(other) = ports.insert(c.api_port, def.id) {
-                return Err(format!("{} and {} use the same api_port {}", other, def.id, c.api_port));
-            }
             if !(c.pool.starts_with("stratum+tcp://") || c.pool.starts_with("stratum+ssl://") || c.pool.starts_with("stratum://"))
                 || pool_host(&c.pool).is_none()
             {
@@ -419,11 +424,13 @@ mod tests {
     fn defaults_validate_and_fill() {
         let c = MinerConfig::default();
         assert!(c.validate().is_ok());
-        assert_eq!(c.coin("xmr").api_port, 4016);
+        assert_eq!(c.coin("prl").api_port, 4014);
         assert_eq!(pool_host(&c.coin("prl").pool).as_deref(), Some("us.pearl.herominers.com"));
         let mut c2 = c.clone();
-        c2.coins.get_mut("erg").unwrap().api_port = 4014;
-        assert!(c2.validate().unwrap_err().contains("same api_port"));
+        c2.coins.insert("erg".into(), CoinConfig::default());
+        assert!(c2.validate().unwrap_err().contains("unknown coin"));
+        c2.retain_pearl();
+        assert_eq!(c2, c);
         let mut c3 = c.clone();
         c3.coins.get_mut("prl").unwrap().wallet = "abc; rm -rf /".into();
         assert!(c3.validate().is_err());

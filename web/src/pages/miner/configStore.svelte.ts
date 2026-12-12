@@ -62,7 +62,7 @@ export function setPowerLimit(w: number | null, delay = 500) {
   }, delay);
 }
 
-const NAMES: Record<string, string> = { prl: 'Pearl', erg: 'Ergo', xmr: 'Monero' };
+const NAMES: Record<string, string> = { prl: 'Pearl' };
 
 class MinerConfigStore {
   cfg = $state<MinerConfigX | null>(null);
@@ -109,7 +109,7 @@ class MinerConfigStore {
     const body = $state.snapshot(this.cfg) as MinerConfigX;
     this.saving = true;
     try {
-      const r = await api.put<MinerConfigSaved>('/miner/config', body);
+      const r = await api.put<MinerConfigSaved>('/miner/config', body, { timeoutMs: body.cyberghost_on_start ? 95000 : 15000 });
       const next = r.config as MinerConfigX;
       this.#saved = structuredClone(next);
       if (!this.#pending) this.cfg = next;

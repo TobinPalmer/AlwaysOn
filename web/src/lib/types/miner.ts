@@ -146,6 +146,7 @@ export interface MinerEarnings {
 export interface MinerStatus {
 	state: MinerState;
 	message: string | null;
+	vpn_start_message?: string | null;
 	coins: MinerCoin[];
 	gpu: MinerGpu;
 	cpu: { temp_c: number | null; temp_limit_c: number };
@@ -324,6 +325,7 @@ export interface MinerConfig {
 	bzminer_path: string;
 	api_host: string;
 	auto_start: boolean;
+	cyberghost_on_start?: boolean;
 	resume_after_restart: boolean;
 	default_coins: string[];
 	coins: Record<string, MinerCoinConfig>;

@@ -1,6 +1,6 @@
 // Lazy page loading with a cache so revisits (and pushes after a prefetch) render synchronously.
 import type { Component } from 'svelte';
-import { findRoute, type PageProps, type RouteDef } from './routes';
+import { findRoute, ROUTES, type PageProps, type RouteDef } from './routes';
 
 const cache = new Map<string, Component<PageProps>>();
 const inflight = new Map<string, Promise<Component<PageProps> | null>>();
@@ -44,4 +44,22 @@ export function load(route: RouteDef): Promise<Component<PageProps> | null> {
 export function preload(path: string) {
   const r = findRoute(path);
   if (r) void load(r);
+}
+
+/** Warm every tab root's chunk once the app is idle, one at a time, so switching tabs never shows the
+ *  lazy-load skeleton. Skipped on Save-Data / 2G connections. Safe to call more than once. */
+let tabsWarmed = false;
+export function preloadTabs() {
+  if (tabsWarmed || typeof window === 'undefined') return;
+  tabsWarmed = true;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (conn?.saveData || /2g/.test(conn?.effectiveType ?? '')) return;
+  const idle = (fn: () => void) =>
+    'requestIdleCallback' in window ? window.requestIdleCallback(fn, { timeout: 4000 }) : setTimeout(fn, 1200);
+  const queue = ROUTES.filter((r) => r.tab && r.load && !cache.has(r.path));
+  const next = () => {
+    const r = queue.shift();
+    if (r) idle(() => void load(r).then(next));
+  };
+  idle(next);
 }

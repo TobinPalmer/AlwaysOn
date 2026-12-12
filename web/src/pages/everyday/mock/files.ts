@@ -562,6 +562,34 @@ const USAGE_D = {
     { name: 'phone-backup-2026-11.zip', path: 'D:\\Backups\\phone-backup-2026-11.zip', size: 38 * GB, items: 1 },
   ],
 };
+/** Folders the mock tree doesn't model (Program Files, AppData…): stable made-up children whose sizes add up
+ *  to what the drive-level scan reported, so the storage treemap can drill into them. */
+const SYNTH: Record<string, string[]> = {
+  'C:\\Program Files (x86)': ['Steam', 'Microsoft', 'Ubisoft', 'Common Files', 'Battle.net', 'Google', 'Windows Kits', 'NVIDIA Corporation', 'Razer', 'Microsoft.NET', 'Windows Defender', 'Internet Explorer'],
+  'C:\\Program Files (x86)\\Steam': ['steamapps', 'appcache', 'package', 'logs', 'bin', 'config', 'dumps', 'userdata'],
+  'C:\\Program Files': ['WindowsApps', 'NVIDIA Corporation', 'Adobe', 'Microsoft Office', 'JetBrains', 'Docker', 'ASUS', 'Mozilla Firefox', 'Git', 'PowerShell', 'Zoom', 'VideoLAN'],
+  [HOME + '\\AppData']: ['Local', 'Roaming', 'LocalLow'],
+  [HOME + '\\AppData\\Local']: ['Docker', 'NVIDIA', 'Google', 'Microsoft', 'Packages', 'Temp', 'pnpm', 'Discord', 'Spotify', 'D3DSCache', 'CrashDumps', 'npm-cache'],
+  'C:\\Windows': ['WinSxS', 'System32', 'SysWOW64', 'Installer', 'SoftwareDistribution', 'assembly', 'Fonts', 'Logs', 'Temp', 'servicing'],
+  'D:\\Games\\SteamLibrary': ['Cyberpunk 2077', 'Baldur’s Gate 3', 'Call of Duty', 'Starfield', 'Red Dead Redemption 2', 'Forza Horizon 5', 'Elden Ring', 'Counter-Strike 2', 'Hades II', 'Stardew Valley'],
+  'D:\\Games\\Epic Games': ['Fortnite', 'Alan Wake 2', 'Hogwarts Legacy', 'Rocket League', 'Launcher'],
+  'D:\\Media': ['Movies', 'TV', 'Music', 'Recordings'],
+};
+const scanned = (p: string) => [...USAGE_C.folders, ...USAGE_D.folders].find((f) => f.path === p)?.size;
+function synthKids(p: string): { name: string; path: string; size: number; items: number }[] {
+  const names = SYNTH[p] ?? ['Data', 'Cache', 'Logs', 'Backup', 'Temp', 'Config'].slice(0, 3 + (hash(p) % 4));
+  const total = scanned(p) ?? synthSize.get(p) ?? folderSize(p).size;
+  // a steep, stable power-law split: a couple of big folders and a long tail of small ones
+  const w = names.map((n, i) => 1 / Math.pow(i + 1, 1.35) * (0.8 + (hash(p + n) % 40) / 100));
+  const sum = w.reduce((a, b) => a + b, 0);
+  return names.map((n, i) => {
+    const path = join(p, n);
+    const size = Math.round((w[i] / sum) * total);
+    synthSize.set(path, size);
+    return { name: n, path, size, items: Math.max(2, Math.round(size / (3 * 1024 * 1024))) };
+  });
+}
+const synthSize = new Map<string, number>();
 function usage(path: string) {
   const p = norm(path);
   const root = [...DRIVES, ...roots().other].find((r) => r.path && norm(r.path) === p);
@@ -572,6 +600,7 @@ function usage(path: string) {
   }
   if (root && p === 'D:\\') return { path: p, total: root.total, free: root.free, used: root.total! - root.free!, ...USAGE_D, scanned_ms: now() - 22 * MIN };
   const kids = (tree.get(p) ?? []).map((e) => (e.kind === 'dir' ? { name: e.name, path: e.path, ...folderSize(e.path) } : { name: e.name, path: e.path, size: e.size ?? 0, items: 1 }));
+  if (!kids.length) kids.push(...synthKids(p));
   kids.sort((a, b) => b.size - a.size);
   const used = kids.reduce((n, k) => n + k.size, 0);
   const media = kids.filter((k) => /\.(jpg|png|heic|mp4|mov|dng)$/i.test(k.name) || /pictures|videos|photos|camera/i.test(k.name)).reduce((n, k) => n + k.size, 0);

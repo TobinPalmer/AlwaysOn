@@ -2,7 +2,7 @@
   Miner settings: every everyday `[miner]` option, applied immediately (shared coalesced PUT, rolled
   back on error — see configStore). Crash recovery, start/stop actions, legacy import and BzMiner
   plumbing live one level down on miner/advanced.
-  Deep links: #/miner/config?section=mining|rules|thermal|power|coins  ·  &coin=erg (highlights that
+  Deep links: #/miner/config?section=mining|rules|thermal|power|coins  ·  &coin=prl (highlights that
   coin and opens its sheet)  ·  section=recovery|hooks|legacy|advanced → redirects to miner/advanced.
 -->
 <script lang="ts">
@@ -22,7 +22,7 @@
   import { topic } from '$lib/core/live.svelte.js';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
-  import { caps } from '$lib/core/session.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
   import { duration, money } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
@@ -367,13 +367,6 @@
     save((c) => (c.coins[id].enabled = v));
   }
 
-  // ----- default coins
-  let defOpen = $state(false);
-  function toggleDefault(id: string) {
-    haptic('select');
-    save((c) => (c.default_coins = c.default_coins.includes(id) ? c.default_coins.filter((x) => x !== id) : [...c.default_coins, id]));
-  }
-
   const g = $derived(st.value?.gpu);
   const unsupported = $derived(caps.known && !caps.has('miner'));
   const deg = (v: number) => `${v}°`;
@@ -419,7 +412,7 @@
     <div class="stack">
       <!-- ============================================================ mining -->
       <section id="sec-mining">
-        <ListGroup header="Mining" footer="Start Automatically mines your default coins whenever AlwaysOn starts with the PC. Resume After Restart picks up where it left off after an update or crash.">
+        <ListGroup header="Mining" footer="Start Automatically mines Pearl when AlwaysOn starts with the PC. Resume After Restart picks up where it left off after an update or crash.">
           <ListRow title="Miner Enabled" icon="miner" iconTint="warn" chevron={false}>
             {#snippet accessory()}<Switch checked={cfg!.enabled} label="Miner enabled" onchange={(v) => save((c) => (c.enabled = v))} />{/snippet}
           </ListRow>
@@ -429,7 +422,13 @@
           <ListRow title="Resume After Restart" subtitle="If it was mining before" icon="restart" iconTint="cool" chevron={false} disabled={!cfg.enabled}>
             {#snippet accessory()}<Switch checked={cfg!.resume_after_restart} disabled={!cfg!.enabled} label="Resume after restart" onchange={(v) => save((c) => (c.resume_after_restart = v))} />{/snippet}
           </ListRow>
-          <ListRow title="Default Coins" value={cfg.default_coins.length ? cfg.default_coins.map((id) => coinName(id)).join(', ') : 'None'} icon="coin" iconTint="warn" chevron onclick={() => (defOpen = true)} />
+          {#if cfg.cyberghost_on_start !== undefined && session.info?.os === 'windows'}
+            <ListRow title="Connect CyberGhost Before Mining" subtitle="Wait for the VPN before starting Pearl" icon="vpn" iconTint="accent">
+              {#snippet accessory()}
+                <Switch checked={cfg.cyberghost_on_start} label="Connect CyberGhost before mining" onchange={(v) => save((c) => (c.cyberghost_on_start = v))} />
+              {/snippet}
+            </ListRow>
+          {/if}
         </ListGroup>
       </section>
 
@@ -650,8 +649,8 @@
 
       <!-- ============================================================ coins -->
       <section id="sec-coins">
-        <ListGroup header="Coins" footer="Pool, wallet and tuning per coin. Changing these restarts that coin if it's mining.">
-          {#each Object.entries(cfg.coins) as [id, c] (id)}
+        <ListGroup header="Pearl" footer="Changing the pool, wallet or tuning restarts Pearl if it’s mining.">
+          {#each Object.entries(cfg.coins).filter(([id]) => id === 'prl') as [id, c] (id)}
             <ContextMenu
               title={coinName(id)}
               items={[
@@ -795,19 +794,6 @@
       </ul>
       <p class="hint">Drag the marks on the bar or use the steppers. The guard watches the GPU hotspot too when the driver reports it.</p>
       <Button variant="filled" size="lg" full onclick={() => (thermalHelp = false)}>Done</Button>
-    </div>
-  {/if}
-</Sheet>
-
-<!-- default coins (picker) -->
-<Sheet bind:open={defOpen} title="Default Coins" subtitle="Mined when the miner starts on its own">
-  {#if cfg}
-    <div class="sheet">
-      <ListGroup>
-        {#each Object.keys(cfg.coins) as id (id)}
-          <ListRow title={coinName(id)} subtitle={cfg.coins[id].wallet ? deviceOf(id).toUpperCase() : 'No wallet yet'} checked={cfg.default_coins.includes(id)} disabled={!cfg.coins[id].wallet} haptic={false} onclick={() => toggleDefault(id)} />
-        {/each}
-      </ListGroup>
     </div>
   {/if}
 </Sheet>

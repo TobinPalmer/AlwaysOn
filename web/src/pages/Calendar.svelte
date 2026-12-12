@@ -2,6 +2,7 @@
   import { tick, untrack } from 'svelte';
   import type { PageProps } from '$lib/router/routes';
   import type { AutomationsTopic, CalendarEvent, CalendarTopic } from '$lib/types/extras';
+  import type { FileEntry } from '$lib/types/system';
   import { topic } from '$lib/core/live.svelte.js';
   import { api, ApiError } from '$lib/core/api';
   import { caps } from '$lib/core/session.svelte.js';
@@ -459,6 +460,12 @@
       .filter((f, i, all) => all.findIndex((x) => x.path === f.path) === i && stem(f.name).length >= 4 && t.includes(stem(f.name)));
   });
   let citing = $state<string | null>(null);
+  let prepWait = $state(false);
+  let prepTimer: ReturnType<typeof setTimeout> | undefined;
+  function gotDocs(d: Record<string, FileEntry[]>) {
+    prepFiles = d;
+    if (prepMeetings.every((e) => e.id in d)) prepWait = false;
+  }
   async function openCited(f: FileEntry) {
     citing = f.path;
     try {
@@ -489,6 +496,12 @@
   });
   function pick(p: { label: string; question: string }) {
     aiText = '';
+    if (p.label === PROMPTS[0].label && prepMeetings.length && Object.keys(prepFiles).length < prepMeetings.length) {
+      // let the linked files load first (they render above the answer) so the AI can cite them
+      prepWait = true;
+      clearTimeout(prepTimer);
+      prepTimer = setTimeout(() => (prepWait = false), 2500);
+    }
     aiQ = PROMPTS.find((x) => x.label === p.label) ?? (p as Prompt);
     aiNonce = Date.now();
   }
@@ -793,8 +806,23 @@
     <div class="chips"><AiChips prompts={PROMPTS} active={aiQ?.label} onpick={pick} /></div>
     {#if aiQ}
       <div class="ai">
-        <AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)}>
+        {#if aiQ.id === 'prep'}
+          <!-- the docs come first: the answer refers to them, so they must already be on screen -->
+          <div class="docs first"><PrepDocs meetings={prepMeetings} ondocs={gotDocs} /></div>
+        {/if}
+        {#if !(aiQ.id === 'prep' && prepWait)}
+        <AiAnswer context={aiContext} question={aiQ.question} title={aiQ.label} nonce={aiNonce} onclose={() => (aiQ = null)} ontext={(t) => (aiText = t)}>
           {#snippet footer()}
+            {#if aiQ?.id === 'prep' && cited.length}
+              <p class="cite-h">Mentioned in this answer</p>
+              <div class="cites">
+                {#each cited as f (f.path)}
+                  <Pressable class="cite" feedback="scale" haptic="light" disabled={citing === f.path} onclick={() => openCited(f)} label="Open {f.name} on your PC">
+                    <Icon name="file" size={14} stroke={2.1} /><span>{f.name}</span><Icon name="screen" size={13} stroke={2.1} />
+                  </Pressable>
+                {/each}
+              </div>
+            {/if}
             {#if aiQ?.id === 'free'}
               <div class="slots">
                 {#each slots.slice(0, 5) as s (s.start)}
@@ -810,8 +838,6 @@
             {/if}
           {/snippet}
         </AiAnswer>
-        {#if aiQ.id === 'prep'}
-          <div class="docs"><PrepDocs meetings={prepMeetings} /></div>
         {/if}
       </div>
     {/if}
@@ -1295,6 +1321,38 @@
   }
   .docs {
     margin-top: var(--sp-5);
+  }
+  .docs.first {
+    margin: 0 0 var(--sp-4);
+  }
+  .cite-h {
+    margin: 12px 0 8px;
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+    color: var(--label-2);
+  }
+  .cites {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .cites :global(.cite) {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-size: var(--fs-footnote);
+    font-weight: var(--w-semibold);
+  }
+  .cites :global(.cite span) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* ------------------------------------------------ week strip */

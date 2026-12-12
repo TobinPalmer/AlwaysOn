@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agy::AgyRef;
 use crate::config::AiConfig;
 use crate::prompts;
+use crate::purdue::{Purdue, MODEL_LABEL};
 
 /// Tools the sandboxed agent may start. Anything else (browser, subagents, workflows, image
 /// generation, MCP…) kills the session immediately. Shell/writes/URL fetches are additionally
@@ -36,13 +37,31 @@ pub struct Schema {
     pub json: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+pub struct Input {
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+impl From<String> for Input {
+    fn from(text: String) -> Self {
+        Self { text, images: vec![] }
+    }
+}
+
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub media_type: &'static str,
+    pub label: String,
+    pub agy_path: Option<String>,
+}
+
 pub struct TurnSpec {
     /// Feature label for accounting (`chat`, `command`, `briefing`…).
     pub feature: &'static str,
     pub model: String,
     pub schema: Option<Schema>,
-    pub prompt: String,
+    pub input: Input,
     pub timeout: Option<Duration>,
 }
 
@@ -80,6 +99,11 @@ enum TurnErr {
     Cancelled,
     /// Session is unusable (process died, error result, blocked tool, timeout).
     Fatal(String),
+}
+
+enum PrimaryError {
+    BeforeReply(String),
+    Final(String),
 }
 
 struct Session {
@@ -271,6 +295,7 @@ pub struct RunnerStatus {
 
 pub struct Runner {
     agy: AgyRef,
+    pub(crate) purdue: Purdue,
     cfg: Arc<parking_lot::RwLock<AiConfig>>,
     idle: Mutex<HashMap<String, Vec<Session>>>,
     busy_info: Mutex<HashMap<u64, SessionInfo>>,
@@ -282,6 +307,7 @@ pub struct Runner {
     next_id: AtomicU64,
     /// key → (model, schema, last used)
     recent_keys: Mutex<HashMap<String, RecentKey>>,
+    primary_failures: Mutex<HashMap<String, Instant>>,
     stats: Mutex<HashMap<String, ModelStats>>,
     recent: Mutex<VecDeque<RecentCall>>,
 }
@@ -293,10 +319,11 @@ fn key_of(model: &str, schema: Option<Schema>, effort: Option<&str>) -> String {
 }
 
 impl Runner {
-    pub fn new(agy: AgyRef, cfg: Arc<parking_lot::RwLock<AiConfig>>) -> RunnerRef {
+    pub(crate) fn new(agy: AgyRef, cfg: Arc<parking_lot::RwLock<AiConfig>>, purdue: Purdue) -> RunnerRef {
         let max = cfg.read().max_processes.clamp(1, 8);
         Arc::new(Self {
             agy,
+            purdue,
             cfg,
             idle: Default::default(),
             busy_info: Default::default(),
@@ -307,13 +334,35 @@ impl Runner {
             queued: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             recent_keys: Default::default(),
+            primary_failures: Default::default(),
             stats: Default::default(),
             recent: Default::default(),
         })
     }
 
+    pub(crate) fn backup_available(&self, cfg: &AiConfig) -> bool {
+        cfg.enabled && cfg.purdue_backup_enabled && self.purdue.configured()
+    }
+
+    pub(crate) fn primary_unavailable(&self, model: &str) -> Option<&'static str> {
+        if self.agy.path().is_none() {
+            Some("Antigravity CLI unavailable")
+        } else if self.agy.quota_failed() {
+            Some("Antigravity usage check failed")
+        } else if self.agy.quota_for_model(model) == Some(0.0) {
+            Some("Antigravity model quota exhausted")
+        } else if self.primary_failures.lock().get(model).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            Some("Antigravity recently failed to reply")
+        } else {
+            None
+        }
+    }
+
     /// Mark a model as "in use" so the maintenance loop keeps a warm session for it.
     pub fn touch(&self, model: &str, schema: Option<Schema>) {
+        if self.agy.path().is_none() {
+            return;
+        }
         let effort = self.cfg.read().effort.clone();
         let key = key_of(model, schema, effort.as_deref());
         self.recent_keys.lock().insert(key, (model.to_string(), schema, Instant::now()));
@@ -469,22 +518,77 @@ impl Runner {
     /// the delta receiver) stops waiting; the in-flight turn is drained in the background and the
     /// session reused.
     pub async fn run(self: &Arc<Self>, spec: TurnSpec, deltas: Option<mpsc::Sender<String>>, cancel: CancellationToken) -> Result<TurnResult, String> {
-        let (effort, default_timeout) = {
-            let c = self.cfg.read();
-            (c.effort.clone(), c.turn_timeout_s)
+        let cfg = self.cfg.read().clone();
+        let backup = self.backup_available(&cfg);
+        let timeout = spec.timeout.unwrap_or(Duration::from_secs(cfg.turn_timeout_s.max(10)));
+        let request_started = Instant::now();
+        self.agy.refresh_quota(cfg);
+        let failure = if let Some(reason) = backup.then(|| self.primary_unavailable(&spec.model)).flatten() {
+            reason.to_string()
+        } else {
+            match self.run_agy(&spec, deltas.as_ref(), &cancel, timeout, !backup).await {
+                Ok(result) => return Ok(result),
+                Err(PrimaryError::Final(e)) => return Err(e),
+                Err(PrimaryError::BeforeReply(e)) => {
+                    let mut failures = self.primary_failures.lock();
+                    failures.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+                    failures.insert(spec.model.clone(), Instant::now());
+                    e
+                }
+            }
         };
+        if !backup || !self.backup_available(&self.cfg.read()) {
+            return Err(failure);
+        }
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let started = Instant::now();
+        let result = self.purdue.run(&spec, deltas.as_ref(), &cancel, timeout, started).await;
+        match result {
+            Ok(mut r) => {
+                self.record(spec.feature, MODEL_LABEL, true, false, started, r.first_delta_ms, &r.usage, None);
+                // The response timing includes the wait for the primary.
+                let primary_ms = started.duration_since(request_started).as_millis() as u64;
+                r.latency_ms += primary_ms;
+                r.first_delta_ms = r.first_delta_ms.map(|ms| ms + primary_ms);
+                Ok(r)
+            }
+            Err(e) => {
+                self.record(spec.feature, MODEL_LABEL, false, false, started, None, &Usage::default(), Some(e.clone()));
+                if e == "cancelled" { Err(e) } else { Err(format!("{failure}. Backup: {e}")) }
+            }
+        }
+    }
+
+    async fn run_agy(
+        self: &Arc<Self>,
+        spec: &TurnSpec,
+        deltas: Option<&mpsc::Sender<String>>,
+        cancel: &CancellationToken,
+        timeout: Duration,
+        retry_warm: bool,
+    ) -> Result<TurnResult, PrimaryError> {
+        if self.agy.path().is_none() {
+            return Err(PrimaryError::BeforeReply("Antigravity CLI unavailable".into()));
+        }
+        let effort = self.cfg.read().effort.clone();
         let key = key_of(&spec.model, spec.schema, effort.as_deref());
+        let mut input = spec.input.text.clone();
+        for image in &spec.input.images {
+            let path = image.agy_path.as_ref().ok_or_else(|| PrimaryError::BeforeReply("Could not stage an image for Antigravity".into()))?;
+            input.push_str(&format!("\n[Attached image ({}) at {path} — open exactly this file with your file viewer before answering]", image.label));
+        }
         self.touch(&spec.model, spec.schema);
-        let timeout = spec.timeout.unwrap_or(Duration::from_secs(default_timeout.max(10)));
         let t0 = Instant::now();
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let (mut s, warm) = match self.acquire(&key, &spec.model, spec.schema, &cancel).await {
+            let (mut s, warm) = match self.acquire(&key, &spec.model, spec.schema, cancel).await {
                 Ok(v) => v,
                 Err(e) => {
-                    self.record(&spec, false, false, t0, None, &Usage::default(), Some(e.clone()));
-                    return Err(e);
+                    self.record(spec.feature, &spec.model, false, false, t0, None, &Usage::default(), Some(e.clone()));
+                    return if e == "cancelled" || (retry_warm && e.starts_with("AI is busy")) { Err(PrimaryError::Final(e)) } else { Err(PrimaryError::BeforeReply(e)) };
                 }
             };
             self.busy_info.lock().insert(
@@ -492,17 +596,17 @@ impl Runner {
                 SessionInfo { id: s.id, model: s.model.clone(), schema: spec.schema.map(|x| x.name.to_string()), state: "busy", turns: s.turns, age_s: s.spawned.elapsed().as_secs(), idle_s: 0 },
             );
             let prompt = if s.primed {
-                format!("{}\n\n{}", prompts::NEW_REQUEST, spec.prompt)
+                format!("{}\n\n{input}", prompts::NEW_REQUEST)
             } else {
-                format!("{}\n\n{}\n\n{}", prompts::PREAMBLE, prompts::NEW_REQUEST, spec.prompt)
+                format!("{}\n\n{}\n\n{input}", prompts::PREAMBLE, prompts::NEW_REQUEST)
             };
             s.primed = true;
             let mut first = None;
-            let r = s.turn(&prompt, deltas.as_ref(), &cancel, timeout, t0, &mut first).await;
+            let r = s.turn(&prompt, deltas, cancel, timeout, t0, &mut first).await;
             self.busy_info.lock().remove(&s.id);
             match r {
                 Ok((text, structured, usage, tools)) => {
-                    self.record(&spec, true, warm, t0, first, &usage, None);
+                    self.record(spec.feature, &spec.model, true, warm, t0, first, &usage, None);
                     let res = TurnResult {
                         text,
                         structured,
@@ -517,7 +621,7 @@ impl Runner {
                     return Ok(res);
                 }
                 Err(TurnErr::Cancelled) => {
-                    self.record(&spec, false, warm, t0, first, &Usage::default(), Some("cancelled".into()));
+                    self.record(spec.feature, &spec.model, false, warm, t0, first, &Usage::default(), Some("cancelled".into()));
                     let me = self.clone();
                     tokio::spawn(async move {
                         if s.drain(Duration::from_secs(90)).await {
@@ -527,7 +631,7 @@ impl Runner {
                             me.notify.notify_waiters();
                         }
                     });
-                    return Err("cancelled".into());
+                    return Err(PrimaryError::Final("cancelled".into()));
                 }
                 Err(TurnErr::Fatal(e)) => {
                     let produced = first.is_some();
@@ -535,24 +639,24 @@ impl Runner {
                     self.notify.notify_waiters();
                     // A pooled session that died before producing anything (stale process,
                     // expired auth refresh…) – retry once on a fresh one.
-                    if warm && !produced && attempt == 1 && !cancel.is_cancelled() && !e.contains("blocked tool") {
+                    if retry_warm && warm && !produced && attempt == 1 && !cancel.is_cancelled() && !e.contains("blocked tool") {
                         tracing::info!("ai: warm session failed ({e}); retrying cold");
                         continue;
                     }
-                    self.record(&spec, false, warm, t0, first, &Usage::default(), Some(e.clone()));
-                    return Err(e);
+                    self.record(spec.feature, &spec.model, false, warm, t0, first, &Usage::default(), Some(e.clone()));
+                    return if produced || e.contains("blocked tool") { Err(PrimaryError::Final(e)) } else { Err(PrimaryError::BeforeReply(e)) };
                 }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record(&self, spec: &TurnSpec, ok: bool, warm: bool, t0: Instant, first: Option<u64>, usage: &Usage, error: Option<String>) {
+    fn record(&self, feature: &'static str, model: &str, ok: bool, warm: bool, t0: Instant, first: Option<u64>, usage: &Usage, error: Option<String>) {
         let latency = t0.elapsed().as_millis() as u64;
-        crate::usage_log::record(spec.feature, &spec.model, ok, usage.input_tokens + usage.cache_read_tokens, usage.output_tokens);
+        crate::usage_log::record(feature, model, ok, usage.input_tokens + usage.cache_read_tokens, usage.output_tokens);
         {
             let mut st = self.stats.lock();
-            let m = st.entry(spec.model.clone()).or_default();
+            let m = st.entry(model.to_string()).or_default();
             m.calls += 1;
             if !ok {
                 m.errors += 1;
@@ -579,8 +683,8 @@ impl Runner {
         }
         r.push_back(RecentCall {
             ts: ao_core::now_ms(),
-            feature: spec.feature,
-            model: spec.model.clone(),
+            feature,
+            model: model.to_string(),
             warm,
             ok,
             latency_ms: latency,
@@ -634,16 +738,18 @@ impl Runner {
     /// Keys to keep warm: used within the keep-alive window, most recent first (max 3).
     fn warm_targets(&self) -> Vec<(String, String, Option<Schema>)> {
         let cfg = self.cfg.read().clone();
-        if cfg.warm_keepalive_min == 0 || cfg.warm_per_model == 0 {
+        if self.agy.path().is_none() || cfg.warm_keepalive_min == 0 || cfg.warm_per_model == 0 {
             return vec![];
         }
         let window = Duration::from_secs(cfg.warm_keepalive_min * 60);
         let effort = cfg.effort.clone();
+        let backup = self.backup_available(&cfg);
         let mut keys: Vec<(String, String, Option<Schema>, Instant)> = self
             .recent_keys
             .lock()
             .iter()
             .filter(|(k, (m, s, t))| t.elapsed() < window && **k == key_of(m, *s, effort.as_deref()))
+            .filter(|(_, (m, _, _))| !backup || self.primary_unavailable(m).is_none())
             .map(|(k, (m, s, t))| (k.clone(), m.clone(), *s, *t))
             .collect();
         keys.sort_by_key(|k| std::cmp::Reverse(k.3));
@@ -733,6 +839,7 @@ impl Runner {
 
     /// Kill every session (settings changed, shutdown).
     pub fn flush(&self) {
+        self.primary_failures.lock().clear();
         let all: Vec<Session> = self.idle.lock().drain().flat_map(|(_, v)| v).collect();
         for s in all {
             s.kill();

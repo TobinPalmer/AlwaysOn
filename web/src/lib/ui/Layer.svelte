@@ -1,14 +1,16 @@
 <!--
   One page of a navigation stack: loads the route's component (cached) and provides layer context.
   States: cached → the page renders synchronously. Loading → nothing for 150 ms (fast loads never
-  flash), then the route's title over a neutral skeleton. Failed chunk → an error with Try Again
+  flash), then the route's title over a skeleton shaped by `route.skeleton` ('page' default, 'list',
+  or 'none' = blank for pages with their own top bar). Tab roots are prefetched at idle (pages.ts), so
+  switching tabs normally never shows this. Failed chunk → an error with Try Again
   (never a silent "Coming soon"). No `load` at all → the Placeholder.
 -->
 <script lang="ts">
   import type { Component } from 'svelte';
   import { onDestroy } from 'svelte';
   import { setLayer } from '$lib/router/layer';
-  import { cached, load, loadError } from '$lib/router/pages';
+  import { cached, load, loadError, preloadTabs } from '$lib/router/pages';
   import type { Entry } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import Placeholder from '$lib/ui/Placeholder.svelte';
@@ -49,7 +51,7 @@
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function start() {
-    if (Comp || missing) return;
+    if (Comp || missing) return preloadTabs();
     clearTimeout(timer);
     timer = setTimeout(() => (showLoading = true), SHOW_AFTER);
     load(entry.route).then((c) => {
@@ -58,6 +60,8 @@
       if (c) {
         Comp = c;
         error = null;
+        // the first page is up: warm the other tabs' chunks in idle time
+        preloadTabs();
       } else {
         error = loadError(entry.route) ?? new Error('Page failed to load');
       }
@@ -113,23 +117,38 @@
       </EmptyState>
     </div>
   </Page>
-{:else if showLoading}
+{:else if showLoading && (entry.route.skeleton ?? 'page') !== 'none'}
   <div class="fade">
     <Page title={entry.route.title} large={!!entry.route.tab}>
       <div class="loading" aria-busy="true" aria-label="Loading {entry.route.title}">
-        <Skeleton h={132} r="var(--r-card)" delay={0} />
-        <div class="rows surface">
-          {#each [62, 48, 70, 54] as w, i (i)}
-            <div class="row">
-              <Skeleton w={30} h={30} r="8px" delay={0} />
-              <Skeleton w="{w}%" h={13} delay={0} />
+        {#if entry.route.skeleton === 'list'}
+          {#each [[56, 44, 66], [48, 70]] as group, g (g)}
+            <div class="rows surface">
+              {#each group as w, i (i)}
+                <div class="row">
+                  <Skeleton w={30} h={30} r="8px" delay={0} />
+                  <Skeleton w="{w}%" h={13} delay={0} />
+                </div>
+              {/each}
             </div>
           {/each}
-        </div>
-        <Skeleton h={180} r="var(--r-card)" delay={0} />
+        {:else}
+          <Skeleton h={132} r="var(--r-card)" delay={0} />
+          <div class="rows surface">
+            {#each [62, 48, 70, 54] as w, i (i)}
+              <div class="row">
+                <Skeleton w={30} h={30} r="8px" delay={0} />
+                <Skeleton w="{w}%" h={13} delay={0} />
+              </div>
+            {/each}
+          </div>
+          <Skeleton h={180} r="var(--r-card)" delay={0} />
+        {/if}
       </div>
     </Page>
   </div>
+{:else if showLoading}
+  <div class="blank" aria-busy="true" aria-label="Loading {entry.route.title}"></div>
 {/if}
 
 <style>
@@ -174,5 +193,9 @@
     padding-top: 10vh;
     /* dev error messages carry long module URLs */
     overflow-wrap: anywhere;
+  }
+  .blank {
+    position: absolute;
+    inset: 0;
   }
 </style>

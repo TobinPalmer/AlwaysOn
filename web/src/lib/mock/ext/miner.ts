@@ -12,6 +12,7 @@ import type { Proposal } from '$lib/types/ai';
 import { S, setMiner } from '../sim';
 import { transport } from '$lib/core/transport';
 import { prices as earningsPrices, legacyPreview, pricesDown } from '../../../pages/miner/earnings/mock';
+import { connectMockCyberGhost } from '$pages/everyday/mock/vpn';
 import type {
   MinerCoin,
   MinerConfig,
@@ -56,12 +57,11 @@ const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc; rules:
   bzminer_path: '/opt/bzminer/bzminer',
   api_host: '127.0.0.1',
   auto_start: true,
+  cyberghost_on_start: false,
   resume_after_restart: true,
   default_coins: ['prl'],
   coins: {
     prl: { enabled: true, wallet: 'prl1q5feryxhrdz9m6y09mr8wrerwzgj6f8ntxvhxyrdlm5aahn0t09nldwgjgm', pool: 'stratum+tcp://pearl.herominers.com:1190', api_port: 4014, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 0, extra_args: [] },
-    erg: { enabled: false, wallet: '', pool: 'stratum+tcp://erg.2miners.com:8888', api_port: 4015, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 0, extra_args: [] },
-    xmr: { enabled: true, wallet: '4AoVKf58ZTBqNAYT3j5qcdsyuMNmPfYetW5v6JXmj54omLidkuVKnRyjP2WPBg8Y4ErK9pGSSxY6BVScJy9uUxcJnTPkyRF', pool: 'stratum+tcp://gulf.moneroocean.stream:10128', api_port: 4016, worker: 'zephyrus', gpu_intensity: 0, cpu_threads: 0, cpu_reserve_threads: 4, extra_args: [] },
   },
   thermal: { enabled: true, gpu_reduce_c: 85, gpu_stop_c: 89, cpu_reduce_c: 88, cpu_stop_c: 95, sustain_seconds: 15, cooldown_seconds: 60, resume_margin_c: 5 },
   restart: { limit: 5, base_seconds: 10, max_seconds: 300, disconnect_seconds: 120, healthy_reset_seconds: 600 },
@@ -85,8 +85,6 @@ interface Rt {
   startedAt: number | null;
   base: number; // accepted offset (prl uses S.accepted)
   rejBase: number;
-  acc: number; // own counters (xmr)
-  rej: number;
   restarts: number;
   frozen: boolean;
   error: string | null;
@@ -94,21 +92,17 @@ interface Rt {
   nextRetry: number | null;
   pid: number;
 }
-const rt = (phase: Phase, startedAt: number | null, pid: number): Rt => ({ phase, at: now(), startedAt, base: 0, rejBase: 0, acc: 0, rej: 0, restarts: 0, frozen: false, error: null, external: false, nextRetry: null, pid });
+const rt = (phase: Phase, startedAt: number | null, pid: number): Rt => ({ phase, at: now(), startedAt, base: 0, rejBase: 0, restarts: 0, frozen: false, error: null, external: false, nextRetry: null, pid });
 const RT: Record<string, Rt> = {
   prl: rt(S.minerOn ? 'mining' : 'stopped', S.minerOn ? S.minerStarted : null, 2231),
-  erg: rt('stopped', null, 0),
-  xmr: rt('stopped', null, 0),
 };
 const desired = new Set<string>(S.minerOn ? ['prl'] : []);
 const paused = new Set<string>();
 
 const META: Record<string, { symbol: string; name: string; algo: string; device: 'gpu' | 'cpu'; unit: string; price: number; dailyAt: number; refHash: number; host: string }> = {
   prl: { symbol: 'PRL', name: 'Pearl', algo: 'pearl', device: 'gpu', unit: 'MH/s', price: 0.3125, dailyAt: 3.42, refHash: 28.4e6, host: 'pearl.herominers.com' },
-  erg: { symbol: 'ERG', name: 'Ergo', algo: 'ergo', device: 'gpu', unit: 'MH/s', price: 0.84, dailyAt: 0.61, refHash: 118e6, host: 'erg.2miners.com' },
-  xmr: { symbol: 'XMR', name: 'Monero', algo: 'randomx', device: 'cpu', unit: 'kH/s', price: 168.4, dailyAt: 0.21, refHash: 6.2e3, host: 'gulf.moneroocean.stream' },
 };
-const ORDER = ['prl', 'erg', 'xmr'];
+const ORDER = ['prl'];
 
 const START_MS = 6000;
 const STOP_MS = 2000;
@@ -267,12 +261,12 @@ function startCoin(id: string, quick = false) {
   const r = RT[id];
   if (!r || !config.coins[id]?.enabled) return;
   if (r.phase === 'mining' || r.phase === 'starting') return;
+  if (config.cyberghost_on_start) connectMockCyberGhost();
   desired.add(id);
   paused.delete(id);
   Object.assign(r, { phase: 'starting', at: now() - (quick ? 3600 : 0), frozen: false, error: null, nextRetry: null, external: false });
   if (!quick) r.pid = 2000 + Math.floor(Math.random() * 6000);
   if (META[id].device === 'gpu') setMiner(true);
-  if (id === 'xmr') r.acc = r.rej = 0;
   pushLog(id, quick ? 'resuming…' : `launching bzminer -a ${META[id].algo} -p ${config.coins[id].pool} --http_port ${config.coins[id].api_port}`, 'stdout');
   kick();
 }
@@ -428,14 +422,13 @@ function thermalOf(sensor: 'gpu' | 'cpu', temp: number): MinerThermal {
 interface Sample {
   ts: number;
   prl: number;
-  xmr: number;
   gpu: number;
   cpu: number;
   power: number;
 }
 const samples: Sample[] = [];
 
-const todayBase = { prl: 6.82, xmr: 0 };
+const todayBase = 6.82;
 const sessionAtLoad = S.sessionPrl;
 
 function coinHash(id: string): number | null {
@@ -448,7 +441,6 @@ function coinHash(id: string): number | null {
   }
   if (r.phase !== 'mining') return null;
   if (id === 'prl') return Math.round(S.prlHash * gpuFactor());
-  if (id === 'xmr') return Math.round(6.2e3 * (1 - (config.coins.xmr.cpu_reserve_threads ?? 0) * 0.03) + (Math.random() - 0.5) * 180);
   return Math.round(META[id].refHash);
 }
 
@@ -463,21 +455,15 @@ function buildCoin(id: string): MinerCoin {
   const e = r.phase === 'starting' ? t - r.at : Infinity;
   const pidOk = r.external ? null : running && e >= 1500 ? r.pid : null;
   const connected = r.phase === 'starting' ? (e >= 3500 ? true : e >= 1500 ? false : null) : mining || r.phase === 'paused' || r.phase === 'cooling' ? true : r.phase === 'retrying' ? false : null;
-  const accepted = id === 'prl' ? (mining || r.phase === 'paused' || r.phase === 'cooling' ? S.accepted - r.base : r.phase === 'starting' ? 0 : null) : mining ? r.acc : r.phase === 'starting' ? 0 : null;
-  const rejected = id === 'prl' ? (accepted != null ? S.rejected - r.rejBase : null) : accepted != null ? r.rej : null;
+  const accepted = mining || r.phase === 'paused' || r.phase === 'cooling' ? S.accepted - r.base : r.phase === 'starting' ? 0 : null;
+  const rejected = accepted == null ? null : S.rejected - r.rejBase;
   const scale = m.unit.startsWith('M') ? 1e6 : m.unit.startsWith('k') ? 1e3 : 1;
-  const power = hash == null ? null : id === 'xmr' ? round(34 + Math.random() * 3) : round(118 * gpuPower() + (Math.random() - 0.5) * 3);
+  const power = hash == null ? null : round(118 * gpuPower() + (Math.random() - 0.5) * 3);
   const daily = hash == null ? null : round((hash / m.refHash) * m.dailyAt, 2);
   const state: MinerState = r.phase;
   const uptime = r.startedAt && (mining || r.phase === 'paused' || r.phase === 'cooling') ? Math.round((t - r.startedAt) / 1000) : null;
-  let earnings: MinerCoin['earnings'] = null;
-  if (id === 'prl') {
-    const today = round(todayBase.prl + (S.sessionPrl - sessionAtLoad), 3);
-    earnings = { session: r.startedAt ? round(S.sessionPrl, 3) : null, today, unpaid: round(S.unpaidPrl, 3), lifetime: round(1246.58 + S.unpaidPrl, 2), session_usd: r.startedAt ? round(S.sessionPrl * m.price, 2) : null, today_usd: round(today * m.price, 2), unpaid_usd: round(S.unpaidPrl * m.price, 2) };
-  } else if (id === 'xmr' && cc.wallet) {
-    const xs = r.startedAt ? ((t - r.startedAt) / 86400e3) * 0.00125 : 0;
-    earnings = { session: r.startedAt ? round(xs, 6) : null, today: round(todayBase.xmr + xs, 6), unpaid: round(0.00412 + xs, 6), lifetime: 0.01884, session_usd: r.startedAt ? round(xs * m.price, 2) : null, today_usd: round((todayBase.xmr + xs) * m.price, 2), unpaid_usd: round((0.00412 + xs) * m.price, 2) };
-  }
+  const today = round(todayBase + (S.sessionPrl - sessionAtLoad), 3);
+  const earnings = { session: r.startedAt ? round(S.sessionPrl, 3) : null, today, unpaid: round(S.unpaidPrl, 3), lifetime: round(1246.58 + S.unpaidPrl, 2), session_usd: r.startedAt ? round(S.sessionPrl * m.price, 2) : null, today_usd: round(today * m.price, 2), unpaid_usd: round(S.unpaidPrl * m.price, 2) };
   return {
     id,
     symbol: m.symbol,
@@ -503,13 +489,13 @@ function buildCoin(id: string): MinerCoin {
     pool_url: cc.pool,
     connected,
     // slow drift (not per-request noise) so every view of the same tick agrees within a ms
-    latency_ms: connected ? Math.round((id === 'xmr' ? 58 : 38) + 4 + Math.sin(t / 90e3 + (id === 'xmr' ? 1 : 0)) * 3) : null,
+    latency_ms: connected ? Math.round(42 + Math.sin(t / 90e3) * 3) : null,
     worker: cc.worker,
     api_port: cc.api_port,
     power_w: power,
-    temp_c: hash == null ? null : id === 'xmr' ? Math.round(S.cpuTemp) : gpuTemp(),
+    temp_c: hash == null ? null : gpuTemp(),
     efficiency: hash != null && power ? Math.round(hash / power) : null,
-    efficiency_text: hash != null && power ? (id === 'xmr' ? `${(hash / power).toFixed(0)} H/W` : `${(hash / power / 1e3).toFixed(0)} kH/W`) : null,
+    efficiency_text: hash != null && power ? (`${(hash / power / 1e3).toFixed(0)} kH/W`) : null,
     uptime_s: uptime,
     restarts: r.restarts,
     next_retry_ms: r.phase === 'retrying' ? r.nextRetry : null,
@@ -580,7 +566,7 @@ function status(): MinerStatus {
   const t = now();
   // record a sample for history stitching (≈ every 2 s)
   if (!samples.length || t - samples[samples.length - 1].ts > 1800) {
-    samples.push({ ts: t, prl: coins[0].hashrate ?? 0, xmr: coins[2].hashrate ?? 0, gpu: gT, cpu: cT, power: power ?? 12 });
+    samples.push({ ts: t, prl: coins[0].hashrate ?? 0, gpu: gT, cpu: cT, power: power ?? 12 });
     if (samples.length > 4000) samples.splice(0, 1000);
   }
   const p = coins[0];
@@ -735,8 +721,6 @@ function liveAt(ts: number, stepS: number): MinerHistoryPoint | null {
   const power = avg((s) => s.power);
   const est = (hash / 28.4e6) * 3.42;
   const pt: MinerHistoryPoint = { ts, hashrate: { prl: Math.round(hash) }, accepted: { prl: hash ? Math.round(stepS * 0.175) : 0 }, gpu_temp_c: round(avg((s) => s.gpu)), cpu_temp_c: round(avg((s) => s.cpu)), power_w: round(power), est_daily_usd: round(est, 2), net_daily_usd: round(est - (power * 24 * 0.16) / 1000, 2) };
-  const x = avg((s) => s.xmr);
-  if (x) pt.hashrate!.xmr = Math.round(x);
   return pt;
 }
 
@@ -812,23 +796,7 @@ function earnings(): MinerEarningsReport {
       fetched_ms: t - 74e3,
       error: null,
     },
-    {
-      id: 'xmr',
-      symbol: 'XMR',
-      name: 'Monero',
-      wallet_configured: !!config.coins.xmr.wallet,
-      pool: 'gulf.moneroocean.stream',
-      pool_api: 'https://api.moneroocean.stream',
-      price_usd: META.xmr.price,
-      network: { hashps: 5.1e9, block_seconds: 120, reward: 0.6, pool_fee: 0, min_payout: 0.003 },
-      account: { balance: 0.00412, paid: 0.01472, total: 0.01884, hashrate: st.coins[2].hashrate, last_share: Math.floor(t / 1000) - 4 * 86400, shares_good: 1822, workers: [{ name: 'zephyrus', hashrate: st.coins[2].hashrate, last_share: Math.floor(t / 1000) - 4 * 86400 }], payments: [{ ts: Math.floor(t / 1000) - 9 * 86400, tx: 'b7c2e4f19a0d3c5e8f7a6b4c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e', amount: 0.01472, fee: 0.0001 }] },
-      balance_usd: round(0.00412 * META.xmr.price, 2),
-      paid_usd: round(0.01472 * META.xmr.price, 2),
-      total_usd: round(0.01884 * META.xmr.price, 2),
-      fetched_ms: t - 74e3,
-      error: null,
-    },
-    { id: 'erg', symbol: 'ERG', name: 'Ergo', wallet_configured: false, pool: 'erg.2miners.com', pool_api: 'https://erg.2miners.com/api', price_usd: META.erg.price, network: { hashps: 21.4e12, block_seconds: 120, reward: 6, pool_fee: 0.01, min_payout: 0.5 }, account: null, balance_usd: null, paid_usd: null, total_usd: null, fetched_ms: null, error: 'No wallet configured' },
+
   ];
   if (pricesDown()) {
     // ?mock_prices=down — price feed unreachable: amounts stay, USD goes null
@@ -857,11 +825,8 @@ function switches() {
   const h = 3600e3;
   return {
     switches: [
-      { ts_ms: t - 3.2 * h, device: 'cpu', from: null, to: 'xmr', gain_usd_day: 0.08, reason: 'Off-peak rate started — Monero pays again' },
       { ts_ms: t - 9.6 * h, device: 'gpu', from: null, to: 'prl', gain_usd_day: 0.42, reason: 'Off-peak rate started' },
       { ts_ms: t - 14.1 * h, device: 'gpu', from: 'prl', to: null, gain_usd_day: 0.11, reason: 'Peak rate — Pearl cost more than it earned' },
-      { ts_ms: t - 14.3 * h, device: 'cpu', from: 'xmr', to: null, gain_usd_day: 0.03, reason: 'Peak rate — Monero cost more than it earned' },
-      { ts_ms: t - 51 * h, device: 'gpu', from: 'erg', to: 'prl', gain_usd_day: 0.31, reason: 'Pearl paid 9% more after a difficulty drop' },
     ],
   };
 }
@@ -926,10 +891,9 @@ setInterval(() => {
       if (e >= 3500 && e < 5500 && logI % 2 === 0) pushLog(id, `stratum: authorized worker ${config.coins[id].worker} — waiting for first job`);
     }
     if (r.phase !== 'mining') continue;
-    if (id === 'xmr' && Math.random() < 0.4) r.acc++;
     const hash = coinHash(id) ?? 0;
-    const acc = id === 'prl' ? S.accepted - r.base : r.acc;
-    const rej = id === 'prl' ? S.rejected - r.rejBase : r.rej;
+    const acc = S.accepted - r.base;
+    const rej = S.rejected - r.rejBase;
     for (const [line, stream] of linesFor(id, t, logI, hash, acc, rej)) pushLog(id, line, stream);
   }
 }, 2000);
@@ -1481,7 +1445,7 @@ export const actions: MockAction[] = [
   { id: 'miner.resume', title: 'Resume miner', args: null, dangerous: true, run: (a) => cmd('resume', coinsArg(a)) },
   { id: 'miner.restart', title: 'Restart miner', args: { coins: 'string[]?' }, dangerous: true, run: (a) => restart(Array.isArray(a.coins) && a.coins.length ? (a.coins as string[]) : null) },
   { id: 'miner.set_config', title: 'Change coin settings', args: { coin: 'string', gpu_intensity: 'number?', extra_args: 'string[]?' }, dangerous: false, run: (a) => setCoinConfig(a) },
-  { id: 'miner.set_coins', title: 'Choose coins to mine', args: { coins: 'string[]' }, dangerous: true, run: (a) => setCoins(Array.isArray(a.coins) ? (a.coins as string[]) : []) },
+  { id: 'miner.set_coins', title: 'Start or stop mining Pearl', args: { coins: 'string[]' }, dangerous: true, run: (a) => setCoins(Array.isArray(a.coins) ? (a.coins as string[]) : []) },
   // backend gap: the real API has no rule override yet (POST /miner/override {minutes?|until?:'app_exit'})
   { id: 'miner.override', title: 'Mine anyway', args: { minutes: 'number?', until: 'string?' }, dangerous: false, run: (a) => override(a) },
 ];

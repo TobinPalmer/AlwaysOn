@@ -732,7 +732,7 @@
 
   onMount(() => {
     if (!live.value) load();
-    if (ts === undefined) loadTs().then(pingAll);
+    if (ts === undefined) loadTs().then(() => pingAll());
     else {
       loadTs();
       pingAll();
@@ -749,7 +749,7 @@
 <Page title="VPN" subtitle={enabled && v ? (live.stale ? 'Offline · showing the last known status' : `Updated ${ago(v.updated_ms, now)}`) : undefined} onrefresh={enabled ? refresh : undefined}>
   {#if !enabled}
     <div class="empty">
-      <EmptyState icon="shield" title="No VPN on This PC" body="Install IPVanish or add a VPN connection in Windows Settings, and it’ll show up here.">
+      <EmptyState icon="shield" title="No VPN on This PC" body="Add a VPN connection on this computer to control it here.">
         {#snippet action()}<Button variant="tinted" icon="settings" onclick={openVpnSettings}>Open VPN Settings</Button>{/snippet}
       </EmptyState>
     </div>
@@ -770,6 +770,19 @@
       </div>
     {/if}
   {:else}
+    {#if v.cyberghost && !v.cyberghost.ready}
+      <ListGroup header="CyberGhost" footer="Keep the exported OpenVPN profile, certificates and credentials in the Windows agent’s vpn/cyberghost folder.">
+        <ListRow title="Set Up CyberGhost" subtitle={v.cyberghost.setup ?? undefined} icon="vpn" iconTint="accent" />
+        <ListRow title="Check Setup" icon="refresh" onclick={async () => {
+          try {
+            fetched = await api.post<Vpn>('/vpn/refresh', {}, { timeoutMs: 70000 });
+            fetchedAt = Date.now();
+          } catch (e) {
+            toast.error(e);
+          }
+        }} />
+      </ListGroup>
+    {/if}
     <!-- ============================================================ hero -->
     {@const idle = phase === 'off' || phase === 'connecting'}
     <!-- nothing hides this PC: say so in words and a glyph, not just amber -->

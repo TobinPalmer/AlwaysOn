@@ -468,12 +468,8 @@ mod tests {
         assert!(s.contains("--nvidia 1 --cpu 0 --intensity 20"));
         assert!(!s.contains("--ssl-verify"));
 
-        let xmr = coin("xmr").unwrap();
-        let mut x = crate::config::CoinConfig::defaults_for(xmr);
-        x.pool = "stratum+ssl://us.monero.herominers.com:1111".into();
-        let s = launch_args(xmr, &x, 8).join(" ");
-        assert!(s.contains("--ssl-verify"));
-        assert!(s.contains("--nvidia 0 --cpu 1 --cpu_threads 8 --disable_huge_pages"));
+        c.pool = "stratum+ssl://us.pearl.herominers.com:1200".into();
+        assert!(launch_args(prl, &c, 0).join(" ").contains("--ssl-verify"));
         assert_eq!(randomx_threads(24, 12, 4), 8);
         assert_eq!(randomx_threads(8, 4, 4), 4);
         assert_eq!(randomx_threads(2, 0, 4), 1);

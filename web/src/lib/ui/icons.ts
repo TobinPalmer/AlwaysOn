@@ -335,6 +335,18 @@ export const icons = {
   // square.and.pencil (new message / new chat)
   compose:
     '<path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13"/><path d="M17.7 3.8a1.9 1.9 0 0 1 2.7 2.7l-8.1 8.1-3.6.9.9-3.6Z"/>',
+  // ── Listening modes (AirPods-style): a listener (head + shoulders) in every glyph ──
+  'person-bust': '<path d="M8.8 7.6a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z"/><path d="M7.2 20v-.7a4.8 4.8 0 0 1 9.6 0v.7"/>',
+  transparency:
+    '<path d="M9.5 9a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z"/><path d="M8.6 19.6v-.3a3.4 3.4 0 0 1 6.8 0v.3"/><path d="M6.2 8.6a6 6 0 0 0 0 6.8M3.8 6.4a9 9 0 0 0 0 11.2M17.8 8.6a6 6 0 0 1 0 6.8M20.2 6.4a9 9 0 0 1 0 11.2"/>',
+  'adaptive-audio':
+    '<path d="M7.6 8.4a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z"/><path d="M6 20v-.7a4.8 4.8 0 0 1 9.6 0v.7"/><path d="M18.6 1.9q.55 2.95 3.5 3.5q-2.95 .55 -3.5 3.5q-.55 -2.95 -3.5 -3.5q2.95 -.55 3.5 -3.5z" ' +
+    F +
+    '/>',
+  'noise-cancellation':
+    '<path d="M9.5 9a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z"/><path d="M8.6 19.6v-.3a3.4 3.4 0 0 1 6.8 0v.3"/><path d="M6.4 4.6a9 9 0 0 0 0 13.8a14 14 0 0 1 0 -13.8zM17.6 4.6a9 9 0 0 1 0 13.8a14 14 0 0 0 0 -13.8z" fill="currentColor"/>',
+  // play.rectangle (video / watch)
+  'play-rectangle': '<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M10 9.2v5.6l4.8-2.8Z" ' + F + '/>',
   // Tailscale mark: 3×3 dots, the "T" solid and the rest faint
   tailscale: [
     [5, 5, 0.35], [12, 5, 0.35], [19, 5, 0.35],

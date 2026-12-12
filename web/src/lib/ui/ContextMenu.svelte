@@ -7,6 +7,7 @@
   Also opens on right-click (desktop) and via `open()` from a parent with bind:this.
   Group items iOS-style with `{ separator: true }` (a thick section gap), optionally titled:
     items={[{ label: 'Copy', run }, { separator: true, label: 'Sort By' }, { label: 'Name', checked: true, run }]}
+  or with first-class sections: { section: 'Sort By', items: [{ label: 'Name', checked: true, run }] }
 -->
 <script lang="ts" module>
   import type { IconName } from './icons';
@@ -25,7 +26,14 @@
     label?: string;
   }
   export type MenuEntry = MenuItem | MenuSeparator;
-  export const isSeparator = (e: MenuEntry): e is MenuSeparator => 'separator' in e && e.separator === true;
+  /** First-class section: its items as one group, with an optional small title.
+   *  items={[{ label: 'Copy', run }, { section: 'Sort By', items: [{ label: 'Name', checked: true, run }] }]} */
+  export interface MenuSection {
+    section?: string;
+    items: MenuItem[];
+  }
+  export const isSection = (e: MenuEntry | MenuSection): e is MenuSection => 'items' in e && Array.isArray(e.items);
+  export const isSeparator = (e: MenuEntry | MenuSection): e is MenuSeparator => 'separator' in e && e.separator === true;
 </script>
 
 <script lang="ts">
@@ -36,18 +44,21 @@
   import Icon from './Icon.svelte';
 
   interface Props {
-    items: MenuEntry[];
+    items: (MenuEntry | MenuSection)[];
     title?: string;
     disabled?: boolean;
     children: Snippet;
   }
   let { items, title, disabled = false, children }: Props = $props();
-  const hasChecks = $derived(items.some((i) => !isSeparator(i) && i.checked !== undefined));
-  /** items split into sections at separators (empty sections dropped: no leading/doubled gaps) */
+  const flat = $derived(items.flatMap((i) => (isSection(i) ? i.items : isSeparator(i) ? [] : [i])));
+  const hasChecks = $derived(flat.some((i) => i.checked !== undefined));
+  /** items split into sections at separators / sections (empty sections dropped: no leading/doubled gaps) */
   const sections = $derived.by(() => {
     const out: { label?: string; items: MenuItem[] }[] = [{ items: [] }];
     for (const e of items) {
-      if (isSeparator(e)) out.push({ label: e.label, items: [] });
+      if (isSection(e)) {
+        out.push({ label: e.section, items: [...e.items] }, { items: [] });
+      } else if (isSeparator(e)) out.push({ label: e.label, items: [] });
       else out[out.length - 1].items.push(e);
     }
     return out.filter((sec) => sec.items.length);
