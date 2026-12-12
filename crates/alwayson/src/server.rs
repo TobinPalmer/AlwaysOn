@@ -15,7 +15,7 @@ async fn health(State(ctx): State<Ctx>, req: axum::extract::Request) -> Json<Val
     let mut v = json!({
         "ok": true,
         "app": "alwayson",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": web::build_version(),
         "name": ctx.config().name.unwrap_or_else(|| hostname.clone()),
         "hostname": hostname,
         "addr": auth::lan_ip(),
@@ -39,7 +39,7 @@ async fn info(State(ctx): State<Ctx>) -> Json<Value> {
         "hostname": ao_core::os::hostname(),
         "machine_id": crate::multi::machine_id(&ctx),
         "os": ao_core::os::OS,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": web::build_version(),
         "started": ctx.started_ms(),
         "caps": ctx.caps(),
         "wsl": { "enabled": cfg.wsl.enabled, "distro": cfg.wsl.distro },

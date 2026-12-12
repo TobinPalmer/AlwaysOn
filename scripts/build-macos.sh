@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-release}"; shift || true
 cd "$ROOT"
 
-if [[ "$MODE" == "release" && "${SKIP_WEB:-0}" != "1" ]]; then
+if [[ "$MODE" == "release" ]]; then
   (cd "$ROOT/web" && pnpm install --frozen-lockfile >/dev/null && pnpm build >/dev/null)
 fi
 

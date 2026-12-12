@@ -82,6 +82,13 @@ tailscale serve --bg 7777             # https://<pc>.<tailnet>.ts.net
 dist\alwayson.exe status
 ```
 
+For automatic local releases on this Windows PC, run `scripts/install-local-ci.sh` once in WSL.
+Each commit then builds the committed web app and Windows agent, replaces the installed executable,
+and restarts the AlwaysOn scheduled task. The hook reports build failures after the commit, and the
+installer restores the previous executable if the new agent fails its health check. Run
+`scripts/local-ci.sh` to build and install the current commit manually. The restart briefly interrupts
+the phone connection and may interrupt an active miner session.
+
 ## Setup (macOS)
 
 ```sh

@@ -16,7 +16,7 @@ LOCK="/tmp/alwayson-winbuild.lock"
 exec 9>"$LOCK"
 flock 9
 
-if [[ "$MODE" == "release" && "${SKIP_WEB:-0}" != "1" ]]; then
+if [[ "$MODE" == "release" ]]; then
   (cd "$ROOT/web" && pnpm build >/dev/null)
 fi
 

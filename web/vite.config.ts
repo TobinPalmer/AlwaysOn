@@ -1,12 +1,14 @@
 import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const r = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 const AGENT = process.env.AO_AGENT ?? 'http://localhost:7777';
 const pkg = JSON.parse(readFileSync(r('./package.json'), 'utf8')) as { version: string };
+// Build metadata distinguishes releases even when the source version stays the same.
+const buildVersion = `${pkg.version}+${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
 
 /**
  * Inline the entry stylesheet into index.html (critical CSS = all of the shell's CSS; it is small),
@@ -40,6 +42,7 @@ function serviceWorker(): Plugin {
     apply: 'build',
     enforce: 'post',
     generateBundle(_opts, bundle) {
+      this.emitFile({ type: 'asset', fileName: 'build-version.txt', source: buildVersion });
       const files = Object.keys(bundle).filter((f) => !f.endsWith('.map') && f !== 'index.html');
       const hash = createHash('sha256');
       for (const f of Object.keys(bundle).sort()) {
@@ -61,7 +64,7 @@ function serviceWorker(): Plugin {
 
 export default defineConfig({
   plugins: [svelte(), inlineEntryCss(), serviceWorker()],
-  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
+  define: { __APP_VERSION__: JSON.stringify(buildVersion) },
   resolve: {
     alias: {
       $lib: r('./src/lib'),

@@ -9,6 +9,14 @@ use rust_embed::RustEmbed;
 #[folder = "../../web/dist"]
 struct Assets;
 
+/// The version of the bundled PWA, shared with the agent's health and info endpoints.
+pub fn build_version() -> String {
+    Assets::get("build-version.txt")
+        .and_then(|file| String::from_utf8(file.data.into_owned()).ok())
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
 pub async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
@@ -27,7 +35,7 @@ fn respond(path: &str, file: rust_embed::EmbeddedFile) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let cache = if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
-    } else if path == "sw.js" || path.ends_with(".html") || path.ends_with(".webmanifest") {
+    } else if path == "sw.js" || path == "build-version.txt" || path.ends_with(".html") || path.ends_with(".webmanifest") {
         "no-cache"
     } else {
         "public, max-age=3600"
