@@ -53,6 +53,39 @@
     ready = true;
   });
 
+  // iOS standalone PWAs can leave the outer document scrolled after keyboard dismiss or app resume,
+  // lifting position:fixed bottom bars off the bottom edge. Snap the outer viewport back to (0, 0).
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const snap = () => {
+      const el = document.activeElement;
+      if (el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || (el as HTMLElement).isContentEditable)) return;
+      if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    };
+    const schedule = () => {
+      clearTimeout(t);
+      t = setTimeout(snap, 60);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        snap();
+        setTimeout(snap, 140);
+      }
+    };
+    window.addEventListener('focusout', schedule, true);
+    window.visualViewport?.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('scroll', schedule);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener('focusout', schedule, true);
+      window.visualViewport?.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('scroll', schedule);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  });
+
   /** Switching computers: the fresh page stack slides in from the side of the list it came from. */
   $effect(() => {
     const epoch = computers.epoch;
