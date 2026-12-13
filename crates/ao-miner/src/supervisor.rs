@@ -154,6 +154,7 @@ pub struct State {
     pub binary_ok: Option<bool>,
     /// Retry time and current message for the CyberGhost preflight.
     pub vpn_start: Option<(i64, String)>,
+    pub last_wallet_launch_ms: i64,
     pub binary_checked_ms: i64,
     pub dev_fees: BTreeMap<String, f64>,
     pub gpu: GpuView,
@@ -195,6 +196,13 @@ fn device_guard(st: &State, d: Device) -> &Guard {
         Device::Gpu => &st.gpu_guard,
         Device::Cpu => &st.cpu_guard,
     }
+}
+
+#[cfg(windows)]
+fn pearl_wallet_exe() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let p = PathBuf::from(local).join("Programs").join("Pearl Wallet").join("Pearl Wallet.exe");
+    p.is_file().then_some(p)
 }
 
 /// Consume a short-lived, one-use guard written by the local upgrade procedure.
@@ -301,6 +309,7 @@ impl Miner {
                 last_proc_scan_ms: 0,
                 binary_ok: None,
                 vpn_start: None,
+                last_wallet_launch_ms: 0,
                 binary_checked_ms: 0,
                 dev_fees: BTreeMap::new(),
                 cpu_temp: None,
@@ -679,6 +688,7 @@ impl Miner {
         let client = self.st.lock().client.clone();
         for port in external {
             self.prepare_vpn().await?;
+            self.ensure_pearl_wallet_open("prl").await;
             client.action(port, "stop").await;
             client.action(port, "start").await;
         }
@@ -844,6 +854,42 @@ impl Miner {
         }
         st.vpn_start = None;
         true
+    }
+
+    async fn ensure_pearl_wallet_open(&self, id: &str) {
+        if !cfg!(windows) || id != "prl" {
+            return;
+        }
+        let is_open = self.scan_processes(vec!["pearl wallet".into()]).await.is_some();
+        self.launch_pearl_wallet_if_needed(is_open).await;
+    }
+
+    async fn launch_pearl_wallet_if_needed(&self, is_open: bool) {
+        if is_open {
+            return;
+        }
+        let now = now_ms();
+        {
+            let mut st = self.st.lock();
+            if st.last_wallet_launch_ms > 0 && now - st.last_wallet_launch_ms < 10_000 {
+                return;
+            }
+            st.last_wallet_launch_ms = now;
+        }
+        if self.ctx.actions().spec("apps.launch").is_some() {
+            if self.ctx.actions().run(self.ctx.clone(), "apps.launch", json!({ "id": "com.pearl.pearl.wallet" })).await.is_ok()
+                || self.ctx.actions().run(self.ctx.clone(), "apps.launch", json!({ "name": "Pearl Wallet" })).await.is_ok()
+            {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(exe) = pearl_wallet_exe() {
+            match tokio::process::Command::new("explorer.exe").arg(&exe).spawn() {
+                Ok(_) => self.ctx.timeline().info("apps", "Launched Pearl Wallet"),
+                Err(e) => tracing::warn!("Could not open Pearl Wallet ({}): {e}", exe.display()),
+            }
+        }
     }
 
     pub async fn reconcile(&self) {
@@ -1310,8 +1356,11 @@ impl Miner {
                     stops.push(self.stop_proc(id, p));
                 }
                 Op::Api(id, port, action) => {
-                    if action == "start" && !self.ready_to_start(id).await {
-                        continue;
+                    if action == "start" {
+                        if !self.ready_to_start(id).await {
+                            continue;
+                        }
+                        self.ensure_pearl_wallet_open(id).await;
                     }
                     let client = self.st.lock().client.clone();
                     if !client.action(port, action).await {
@@ -1320,6 +1369,7 @@ impl Miner {
                 }
                 Op::Spawn(id) => {
                     if self.ready_to_start(id).await {
+                        self.ensure_pearl_wallet_open(id).await;
                         self.spawn_coin(id);
                     }
                 }
@@ -2213,6 +2263,30 @@ mod tests {
         assert!(!miner.ready_to_start("prl").await);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         assert!(miner.status()["vpn_start_message"].as_str().unwrap().contains("Test tunnel unavailable"));
+        drop(miner);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn opens_pearl_wallet_only_when_not_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let data = std::env::temp_dir().join(format!("alwayson-miner-wallet-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&data).unwrap();
+        let ctx = Ctx::new(ao_core::paths::Paths { data: data.clone() });
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counter = launches.clone();
+        ctx.actions().register(ao_core::actions::spec("apps.launch", "Test launch"), move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            async { Ok(json!({ "ok": true })) }
+        });
+        let miner = Miner::new(ctx);
+        miner.launch_pearl_wallet_if_needed(true).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+        miner.launch_pearl_wallet_if_needed(false).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        miner.launch_pearl_wallet_if_needed(false).await;
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
         drop(miner);
         std::fs::remove_dir_all(data).unwrap();
     }
