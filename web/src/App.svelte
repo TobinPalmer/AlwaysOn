@@ -53,17 +53,16 @@
     ready = true;
   });
 
-  // iOS standalone PWAs can leave the outer document scrolled after keyboard dismiss or app resume,
-  // lifting position:fixed bottom bars off the bottom edge. Snap the outer viewport back to (0, 0).
+  // iOS standalone PWAs can scroll the outer document when opening the keyboard or resuming,
+  // shifting position:fixed/top bars off-screen and lifting bottom bars. Keep window at (0, 0).
   $effect(() => {
     if (typeof window === 'undefined') return;
     let t: ReturnType<typeof setTimeout> | undefined;
     const snap = () => {
-      const el = document.activeElement;
-      if (el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || (el as HTMLElement).isContentEditable)) return;
       if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
     };
     const schedule = () => {
+      snap();
       clearTimeout(t);
       t = setTimeout(snap, 60);
     };
@@ -73,12 +72,14 @@
         setTimeout(snap, 140);
       }
     };
+    window.addEventListener('focusin', schedule, true);
     window.addEventListener('focusout', schedule, true);
     window.visualViewport?.addEventListener('resize', schedule);
     window.visualViewport?.addEventListener('scroll', schedule);
     document.addEventListener('visibilitychange', onVis);
     return () => {
       clearTimeout(t);
+      window.removeEventListener('focusin', schedule, true);
       window.removeEventListener('focusout', schedule, true);
       window.visualViewport?.removeEventListener('resize', schedule);
       window.visualViewport?.removeEventListener('scroll', schedule);

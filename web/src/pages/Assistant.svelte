@@ -1060,12 +1060,30 @@
   const isIOS = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
   // ------------------------------------------------------------ keyboard (keep the composer above it)
+  let vvTop = $state(0);
+  let vvTimers: ReturnType<typeof setTimeout>[] = [];
   function onViewport() {
     const vv = window.visualViewport;
     if (!vv) return;
-    const k = Math.round(innerHeight - vv.height - vv.offsetTop);
-    kb = k > 60 ? k : 0;
+    if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    const box = wrap?.getBoundingClientRect();
+    const bottom = box ? box.bottom : innerHeight;
+    const top = box ? box.top : 0;
+    const height = box ? box.height : innerHeight;
+    const open = height - vv.height > 60;
+    kb = open ? Math.max(0, Math.round(bottom - (vv.offsetTop + vv.height))) : 0;
+    vvTop = open ? Math.max(0, Math.round(vv.offsetTop - top)) : 0;
   }
+  $effect(() => {
+    void composerFocused;
+    onViewport();
+    vvTimers.forEach(clearTimeout);
+    vvTimers = [setTimeout(onViewport, 80), setTimeout(onViewport, 220), setTimeout(onViewport, 400)];
+    return () => {
+      vvTimers.forEach(clearTimeout);
+      vvTimers = [];
+    };
+  });
 
   // reconnects → resync chats and send anything typed while away
   let wasOffline = false;
@@ -1149,8 +1167,8 @@
   const tilesOff = $derived(composerDisabled || offline || chat.busy);
 </script>
 
-<div class="root" bind:this={wrap}>
-  <Page title="" large={false} back={false} computerChip={false}>
+<div class="root" bind:this={wrap} style="--kb-top:{vvTop}px">
+  <Page title="" large={false} back={false} computerChip={false} class="as-page">
     <h1 class="sr-only">Assistant{chat.current ? ` — ${chat.current.title}` : ''}</h1>
 
     <div class="col">
@@ -1460,6 +1478,9 @@
     inset: 0;
     overflow: hidden;
   }
+  :global(.as-page > .nav) {
+    padding-top: calc(var(--safe-top) + var(--kb-top, 0px)) !important;
+  }
   .sr-only {
     position: absolute;
     width: 1px;
@@ -1479,7 +1500,7 @@
   /* ----- top bar (overlays Page's compact nav, which supplies the shared blurred material + hairline when scrolled) ----- */
   .topbar {
     position: absolute;
-    top: 0;
+    top: var(--kb-top, 0px);
     left: 0;
     right: 0;
     z-index: calc(var(--z-nav) + 1);

@@ -144,7 +144,7 @@
   });
 
   export function focus() {
-    field?.focus();
+    field?.focus({ preventScroll: true });
   }
 
   function grow() {
