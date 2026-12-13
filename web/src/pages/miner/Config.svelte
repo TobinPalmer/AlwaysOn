@@ -26,6 +26,7 @@
   import { duration, money } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
   import type { PageProps } from '$lib/router/routes';
+  import type { VpnTopic } from '$lib/types/extras';
   import type { MinerHistory, MinerScheduleWindow, MinerStatus } from '$lib/types/miner';
   import NumStep from './NumStep.svelte';
   import ThermalBar from './ThermalBar.svelte';
@@ -281,6 +282,17 @@
   let touOpen = $state(false);
   const tou = $derived(cfg?.tou_rates ?? []);
 
+  // ----- mining VPN
+  const vpn = topic<VpnTopic>('vpn');
+  let vpnSheet = $state(false);
+  const vpnChoices = $derived.by(() => {
+    const names = new Set<string>(['CyberGhost']);
+    if (vpn.value?.ipvanish?.installed) names.add('IPVanish');
+    for (const p of vpn.value?.profiles ?? []) if (p.name) names.add(p.name);
+    return [...names];
+  });
+  const miningVpn = $derived(cfg?.vpn_on_start_name || 'CyberGhost');
+
   // ----- coin sheet
   let coinOpen = $state(false);
   let coinId = $state<string>('prl');
@@ -422,12 +434,16 @@
           <ListRow title="Resume After Restart" subtitle="If it was mining before" icon="restart" iconTint="cool" chevron={false} disabled={!cfg.enabled}>
             {#snippet accessory()}<Switch checked={cfg!.resume_after_restart} disabled={!cfg!.enabled} label="Resume after restart" onchange={(v) => save((c) => (c.resume_after_restart = v))} />{/snippet}
           </ListRow>
-          {#if cfg.cyberghost_on_start !== undefined && session.info?.os === 'windows'}
-            <ListRow title="Connect CyberGhost Before Mining" subtitle="Wait for the VPN before starting Pearl" icon="vpn" iconTint="accent">
+          {#if !session.info?.os || session.info.os === 'windows'}
+            <ListRow title="Auto-Connect VPN Before Mining" subtitle="Connect and verify VPN before starting Pearl" icon="vpn" iconTint="accent" chevron={false}>
               {#snippet accessory()}
-                <Switch checked={cfg.cyberghost_on_start} label="Connect CyberGhost before mining" onchange={(v) => save((c) => (c.cyberghost_on_start = v))} />
+                <Switch checked={!!cfg!.cyberghost_on_start} label="Auto-connect VPN before mining" onchange={(v) => save((c) => (c.cyberghost_on_start = v))} />
               {/snippet}
             </ListRow>
+            {#if cfg!.cyberghost_on_start}
+              <ListRow title="Mining VPN" value={miningVpn} icon="shield" iconTint="good" onclick={() => (vpnSheet = true)} />
+            {/if}
+            <ListRow title="CyberGhost & VPN Settings" subtitle="Credentials, OpenVPN profile, and tunnel check" icon="sliders" iconTint="neutral" onclick={() => nav.push('vpn', { sheet: 'cyberghost' })} />
           {/if}
         </ListGroup>
       </section>
@@ -801,6 +817,42 @@
 {#if cfg}
   <AppPicker bind:open={pickerOpen} selected={cfg.rules.pause_processes} ontoggle={setApp} />
   <TouSheet bind:open={touOpen} rates={tou} standard={cfg.electricity_usd_per_kwh} onchange={(r) => save((c) => (c.tou_rates = r), 400)} />
+  <Sheet bind:open={vpnSheet} title="Mining VPN">
+    <div class="sheet">
+      <ListGroup footer="AlwaysOn connects this VPN automatically before starting Pearl whenever Auto-Connect VPN Before Mining is turned on.">
+        {#each vpnChoices as name (name)}
+          <ListRow
+            title={name}
+            subtitle={name === 'CyberGhost' ? 'Verifies Windows + WSL tunnel route' : 'Connects Windows VPN profile'}
+            icon={name === 'CyberGhost' ? 'shield' : 'vpn'}
+            iconTint={name === miningVpn ? 'accent' : 'neutral'}
+            chevron={false}
+            onclick={() => {
+              haptic('light');
+              save((c) => (c.vpn_on_start_name = name));
+              vpnSheet = false;
+            }}
+          >
+            {#snippet accessory()}
+              {#if name === miningVpn}<Icon name="check" size={18} stroke={2.4} />{/if}
+            {/snippet}
+          </ListRow>
+        {/each}
+      </ListGroup>
+      <Button
+        variant="tinted"
+        size="lg"
+        full
+        icon="sliders"
+        onclick={() => {
+          vpnSheet = false;
+          nav.push('vpn', { sheet: 'cyberghost' });
+        }}
+      >
+        Open CyberGhost & VPN Settings
+      </Button>
+    </div>
+  </Sheet>
 {/if}
 
 <style>

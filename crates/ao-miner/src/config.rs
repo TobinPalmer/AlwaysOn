@@ -17,6 +17,8 @@ pub struct MinerConfig {
     pub auto_start: bool,
     /// Connect CyberGhost and verify the mining environment's route before starting work.
     pub cyberghost_on_start: bool,
+    /// Optional VPN profile name to connect before mining (defaults to "CyberGhost").
+    pub vpn_on_start_name: Option<String>,
     /// If the agent restarts while mining, pick up where it left off.
     pub resume_after_restart: bool,
     /// Coins started by a bare `POST /miner/start`.
@@ -265,6 +267,7 @@ impl Default for MinerConfig {
             api_host: "127.0.0.1".into(),
             auto_start: false,
             cyberghost_on_start: false,
+            vpn_on_start_name: None,
             resume_after_restart: true,
             default_coins: vec!["prl".into()],
             coins: coins::COINS.iter().map(|d| (d.id.to_string(), CoinConfig::defaults_for(d))).collect(),

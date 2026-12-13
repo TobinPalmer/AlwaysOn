@@ -279,17 +279,16 @@
     z-index: var(--z-nav);
     padding-top: var(--safe-top);
   }
-  /* Keep scrolled content out of the status area and behind an opaque navigation bar. */
+  /* Keep scrolled content out of the status area behind a solid navigation bar with no blur. */
   .nav-bg {
     position: absolute;
     inset: 0;
     background: var(--bg-grouped);
-    opacity: 0;
-    box-shadow: 0 0.5px 0 var(--separator);
-    transition: opacity var(--dur-ui) var(--ease-out);
+    box-shadow: 0 0.5px 0 transparent;
+    transition: box-shadow var(--dur-ui) var(--ease-out);
   }
   .nav.solid .nav-bg {
-    opacity: 1;
+    box-shadow: 0 0.5px 0 var(--separator);
   }
   .nav-row {
     position: relative;

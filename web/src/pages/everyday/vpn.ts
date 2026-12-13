@@ -391,108 +391,113 @@ export interface VpnRule {
   icon: IconName;
   tint: 'accent' | 'good' | 'warn' | 'bad' | 'cool';
   cap?: string;
-  build: () => AutomationInput;
+  build: (vpnName?: string) => AutomationInput;
 }
 
-const connect = { action: 'vpn.connect', args: { name: 'IPVanish' } };
+const connect = (name: string) => ({ action: 'vpn.connect', args: { name } });
 /** the automation engine's game signal (same as Automations' gaming template) */
 const GAME = 'steam';
 
-export const RULES: VpnRule[] = [
-  {
-    template: 'vpn.miner',
-    title: 'When mining starts',
-    sub: 'Pool traffic always leaves through IPVanish',
-    subOff: 'Mining traffic uses your normal connection',
-    icon: 'pickaxe',
-    tint: 'warn',
-    cap: 'miner',
-    build: () => ({
-      name: 'Connect VPN when mining starts',
-      description: 'Turns IPVanish on as soon as the miner starts mining.',
+export function rulesFor(vpnName = 'IPVanish'): VpnRule[] {
+  const n = vpnName || 'IPVanish';
+  return [
+    {
       template: 'vpn.miner',
-      enabled: true,
-      trigger: { type: 'metric', path: 'miner.state', op: '==', value: 'mining', for_s: 0 },
-      conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
-      actions: [connect],
-      cooldown_s: 300,
-    }),
-  },
-  {
-    template: 'vpn.torrent',
-    title: 'When qBittorrent opens',
-    sub: 'IPVanish is up before the first peer connects',
-    subOff: 'Torrents use your home IP unless IPVanish is on',
-    icon: 'download',
-    tint: 'cool',
-    build: () => ({
-      name: 'Connect VPN for qBittorrent',
-      description: 'Turns IPVanish on when qbittorrent.exe starts.',
+      title: 'When mining starts',
+      sub: `Pool traffic leaves through ${n}`,
+      subOff: 'Mining traffic uses your normal connection',
+      icon: 'pickaxe',
+      tint: 'warn',
+      cap: 'miner',
+      build: (target = n) => ({
+        name: 'Connect VPN when mining starts',
+        description: `Turns ${target} on as soon as the miner starts mining.`,
+        template: 'vpn.miner',
+        enabled: true,
+        trigger: { type: 'metric', path: 'miner.state', op: '==', value: 'mining', for_s: 0 },
+        conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
+        actions: [connect(target)],
+        cooldown_s: 300,
+      }),
+    },
+    {
       template: 'vpn.torrent',
-      enabled: true,
-      trigger: { type: 'event', topic: 'process', contains: 'qbittorrent.exe' },
-      conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
-      actions: [connect],
-      cooldown_s: 60,
-    }),
-  },
-  {
-    template: 'vpn.wifi',
-    title: 'On open Wi-Fi',
-    sub: 'IPVanish turns on when a network has no password',
-    subOff: 'Open networks use your normal connection',
-    icon: 'wifi',
-    tint: 'accent',
-    build: () => ({
-      name: 'Connect VPN on open Wi-Fi',
-      description: 'Turns IPVanish on when the PC joins a Wi-Fi network without a password.',
+      title: 'When qBittorrent opens',
+      sub: `${n} is up before the first peer connects`,
+      subOff: `Torrents use your home IP unless ${n} is on`,
+      icon: 'download',
+      tint: 'cool',
+      build: (target = n) => ({
+        name: 'Connect VPN for qBittorrent',
+        description: `Turns ${target} on when qbittorrent.exe starts.`,
+        template: 'vpn.torrent',
+        enabled: true,
+        trigger: { type: 'event', topic: 'process', contains: 'qbittorrent.exe' },
+        conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
+        actions: [connect(target)],
+        cooldown_s: 60,
+      }),
+    },
+    {
       template: 'vpn.wifi',
-      enabled: true,
-      trigger: { type: 'metric', path: 'network.wifi.auth', op: '==', value: 'Open', for_s: 0 },
-      conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
-      actions: [connect],
-      cooldown_s: 120,
-      notify: true,
-    }),
-  },
-  {
-    template: 'vpn.reconnect',
-    title: 'Reconnect if it drops',
-    sub: 'Back on after 30 s, then your phone is notified',
-    subOff: 'If IPVanish drops, it stays off until you reconnect',
-    icon: 'refresh',
-    tint: 'good',
-    build: () => ({
-      name: 'Reconnect VPN when it drops',
-      description: 'Reconnects IPVanish if it has been down for 30 seconds and sends a notification.',
+      title: 'On open Wi-Fi',
+      sub: `${n} turns on when a network has no password`,
+      subOff: 'Open networks use your normal connection',
+      icon: 'wifi',
+      tint: 'accent',
+      build: (target = n) => ({
+        name: 'Connect VPN on open Wi-Fi',
+        description: `Turns ${target} on when the PC joins a Wi-Fi network without a password.`,
+        template: 'vpn.wifi',
+        enabled: true,
+        trigger: { type: 'metric', path: 'network.wifi.auth', op: '==', value: 'Open', for_s: 0 },
+        conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: false }],
+        actions: [connect(target)],
+        cooldown_s: 120,
+        notify: true,
+      }),
+    },
+    {
       template: 'vpn.reconnect',
-      enabled: true,
-      trigger: { type: 'metric', path: 'vpn.connected', op: '==', value: false, for_s: 30 },
-      conditions: [],
-      actions: [connect, { action: 'alert.send', args: { title: 'VPN dropped — reconnected', body: 'IPVanish went down and AlwaysOn reconnected it.', level: 'warning' } }],
-      cooldown_s: 120,
-    }),
-  },
-  {
-    template: 'vpn.gaming',
-    title: 'Pause while gaming',
-    sub: 'IPVanish pauses while a Steam game is open',
-    subOff: 'Games go through IPVanish whenever it’s on',
-    icon: 'gamepad',
-    tint: 'bad',
-    build: () => ({
-      name: 'Pause VPN while gaming',
-      description: 'Disconnects IPVanish while a Steam game is open for lower ping. Connect again from your phone when you’re done.',
+      title: 'Reconnect if it drops',
+      sub: 'Back on after 30 s, then your phone is notified',
+      subOff: `If ${n} drops, it stays off until you reconnect`,
+      icon: 'refresh',
+      tint: 'good',
+      build: (target = n) => ({
+        name: 'Reconnect VPN when it drops',
+        description: `Reconnects ${target} if it has been down for 30 seconds and sends a notification.`,
+        template: 'vpn.reconnect',
+        enabled: true,
+        trigger: { type: 'metric', path: 'vpn.connected', op: '==', value: false, for_s: 30 },
+        conditions: [],
+        actions: [connect(target), { action: 'alert.send', args: { title: 'VPN dropped — reconnected', body: `${target} went down and AlwaysOn reconnected it.`, level: 'warning' } }],
+        cooldown_s: 120,
+      }),
+    },
+    {
       template: 'vpn.gaming',
-      enabled: true,
-      trigger: { type: 'metric', path: 'windows', op: 'contains', value: GAME, for_s: 10 },
-      conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: true }],
-      actions: [{ action: 'vpn.disconnect', args: { name: 'IPVanish' } }],
-      cooldown_s: 300,
-      notify: true,
-    }),
-  },
-];
+      title: 'Pause while gaming',
+      sub: `${n} pauses while a Steam game is open`,
+      subOff: `Games go through ${n} whenever it’s on`,
+      icon: 'gamepad',
+      tint: 'bad',
+      build: (target = n) => ({
+        name: 'Pause VPN while gaming',
+        description: `Disconnects ${target} while a Steam game is open for lower ping. Connect again from your phone when you’re done.`,
+        template: 'vpn.gaming',
+        enabled: true,
+        trigger: { type: 'metric', path: 'windows', op: 'contains', value: GAME, for_s: 10 },
+        conditions: [{ type: 'metric', path: 'vpn.connected', op: '==', value: true }],
+        actions: [{ action: 'vpn.disconnect', args: { name: target } }],
+        cooldown_s: 300,
+        notify: true,
+      }),
+    },
+  ];
+}
+
+export const RULES: VpnRule[] = rulesFor('IPVanish');
 
 // ------------------------------------------------------------------------------------ flags
 // Simplified vector flags (no emoji allowed). Unknown codes fall back to a code badge.

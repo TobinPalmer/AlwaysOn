@@ -326,6 +326,7 @@ export interface MinerConfig {
 	api_host: string;
 	auto_start: boolean;
 	cyberghost_on_start?: boolean;
+	vpn_on_start_name?: string | null;
 	resume_after_restart: boolean;
 	default_coins: string[];
 	coins: Record<string, MinerCoinConfig>;

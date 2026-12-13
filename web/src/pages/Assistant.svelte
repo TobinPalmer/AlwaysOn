@@ -1494,24 +1494,22 @@
     position: relative;
     pointer-events: auto;
   }
-  /* Its own thick chrome material once the conversation scrolls under it (Page's compact nav alone let
-     the user bubble read through the title). The material runs 16px past the bar and is masked to fade
-     out there, so text dissolves into the bar instead of showing through a hard edge. */
+  /* Solid header bar when the conversation scrolls under it (no blur/bleed at the top on iOS). */
   .topbar::before {
     content: '';
     position: absolute;
-    inset: 0 0 -16px;
-    background: var(--material-chrome);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-    backdrop-filter: saturate(180%) blur(20px);
-    -webkit-mask-image: linear-gradient(#000 calc(100% - 16px), transparent);
-    mask-image: linear-gradient(#000 calc(100% - 16px), transparent);
+    inset: 0;
+    background: var(--bg-grouped);
+    box-shadow: 0 0.5px 0 transparent;
     opacity: 0;
-    transition: opacity var(--dur-fast) var(--ease-out);
+    transition:
+      opacity var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
     pointer-events: none;
   }
   .topbar.solid::before {
     opacity: 1;
+    box-shadow: 0 0.5px 0 var(--separator);
   }
   .tb-side {
     display: flex;

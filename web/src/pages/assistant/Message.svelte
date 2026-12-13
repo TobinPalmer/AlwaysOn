@@ -349,12 +349,28 @@
       <ul class="ran">
         {#each m.ran as r, i (i)}
           {@const left = ranLeft(i)}
-          <li>
-            <span class="pill" class:bad={!r.ok} class:undone={r.undone}>
-              <Icon name={r.undone ? 'history' : r.ok ? 'check-circle' : 'error'} size={16} stroke={2.2} />{r.title}{r.undone ? ' · Undone' : r.ok ? '' : ' failed'}
-            </span>
-            {#if left > 0 || ranUndoing === i}
-              <UndoPill left={left} busy={ranUndoing === i} onclick={() => undoRan(i)} />
+          {@const shot = !r.undone ? (r.image ?? r.thumb) : undefined}
+          <li class:with-shot={!!shot}>
+            <div class="ran-row">
+              <span class="pill" class:bad={!r.ok} class:undone={r.undone}>
+                <Icon name={r.undone ? 'history' : r.ok ? 'check-circle' : 'error'} size={16} stroke={2.2} />{r.title}{r.undone ? ' · Undone' : r.ok ? '' : ' failed'}
+              </span>
+              {#if left > 0 || ranUndoing === i}
+                <UndoPill left={left} busy={ranUndoing === i} onclick={() => undoRan(i)} />
+              {/if}
+            </div>
+            {#if shot}
+              <button
+                type="button"
+                class="ran-shot tap"
+                aria-label="Open captured image: {r.title}"
+                onclick={() => {
+                  haptic('light');
+                  onimage?.(shot, r.title);
+                }}
+              >
+                <img src={shot} alt={r.title} />
+              </button>
             {/if}
           </li>
         {/each}
@@ -363,10 +379,10 @@
 
     {#if m.props?.length && !typing}
       {#if plan}
-        <PlanCard {m} />
+        <PlanCard {m} {onimage} />
       {:else}
         {#each m.props as p (p.id)}
-          <ProposalCard {p} onrun={() => chat.runProp(m, p)} ondismiss={() => chat.dismissProp(p)} onundo={() => undoProp(p)} />
+          <ProposalCard {p} {onimage} onrun={() => chat.runProp(m, p)} ondismiss={() => chat.dismissProp(p)} onundo={() => undoProp(p)} />
         {/each}
       {/if}
     {/if}
@@ -944,6 +960,32 @@
     align-items: center;
     gap: 8px;
     min-height: 32px;
+  }
+  .ran li.with-shot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ran-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+  }
+  .ran-shot {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+  .ran-shot img {
+    display: block;
+    width: 100%;
+    max-height: 280px;
+    object-fit: cover;
+    border-radius: 14px;
+    border: 0.5px solid var(--hairline);
+    background: var(--fill-2);
   }
   .pill {
     display: inline-flex;

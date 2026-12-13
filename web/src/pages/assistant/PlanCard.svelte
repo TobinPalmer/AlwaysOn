@@ -18,7 +18,7 @@
   import { iconFor, undoLeft, undoClock, doneAt } from './ProposalCard.svelte';
   import UndoPill from './UndoPill.svelte';
 
-  let { m }: { m: Msg } = $props();
+  let { m, onimage }: { m: Msg; onimage?: (src: string, name?: string) => void } = $props();
 
   const steps = $derived(m.props ?? []);
   const pending = $derived(steps.filter((p) => p.status === 'proposed'));
@@ -119,6 +119,20 @@
               {#if p.dangerous}<span class="warn"><Icon name="shield" size={11} stroke={2.4} />Needs a hold · </span>{/if}{p.effect ?? p.reason}
             {/if}
           </div>
+          {#if p.status === 'executed' && (p.image ?? p.thumb) && !p.undone}
+            {@const shot = p.image ?? p.thumb!}
+            <button
+              type="button"
+              class="pshot tap"
+              aria-label="Open captured image: {p.title}"
+              onclick={() => {
+                haptic('light');
+                onimage?.(shot, p.title);
+              }}
+            >
+              <img src={shot} alt={p.title} />
+            </button>
+          {/if}
         </div>
         <span class="trail">
           {#if reviewing}
@@ -318,5 +332,22 @@
   :global([data-motion='reduce']) .plan,
   :global([data-motion='reduce']) .step[data-status='executed'] .num {
     animation: none;
+  }
+  .pshot {
+    display: block;
+    width: 100%;
+    margin-top: 8px;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+  .pshot img {
+    display: block;
+    width: 100%;
+    max-height: 220px;
+    object-fit: cover;
+    border-radius: 10px;
+    border: 0.5px solid var(--hairline);
+    background: var(--fill-2);
   }
 </style>

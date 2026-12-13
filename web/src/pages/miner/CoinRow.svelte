@@ -13,7 +13,7 @@
   import { rubber } from '$lib/core/motion';
   import { money } from '$lib/core/format';
   import type { MinerCoin } from '$lib/types/miner';
-  import { STATE_LABEL, stateTone, dailyOf, deviceAlgo, hashFmt, hashNum, unitScale } from './shared';
+  import { STATE_LABEL, stateTone, dailyOf, deviceAlgo, hashFmt, hashNum, autoHashUnit, unitScale } from './shared';
   import NumberRoll from '$lib/ui/NumberRoll.svelte';
   import CoinBadge from './CoinBadge.svelte';
 
@@ -114,7 +114,7 @@
   const active = $derived(c.running || c.desired || c.state === 'starting');
   const daily = $derived(dailyOf(c));
   // only a coin that's actually hashing "earns" — an idle one shows what it could make, dimmer
-  const hUnit = $derived(c.display_unit ?? (c.device === 'gpu' ? 'MH/s' : 'kH/s'));
+  const hUnit = $derived(autoHashUnit(c.hashrate, c.display_unit ?? (c.device === 'gpu' ? 'TH/s' : 'kH/s')));
   const earning = $derived(c.state === 'mining' || (c.running && (c.hashrate ?? 0) > 0));
   const sub = $derived(
     !c.enabled

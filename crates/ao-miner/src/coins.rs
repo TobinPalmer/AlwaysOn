@@ -67,17 +67,30 @@ pub fn ids() -> impl Iterator<Item = &'static str> {
     COINS.iter().map(|c| c.id)
 }
 
-/// `105.46 TH/s`, or `—` for no reading (same format as the Python `rate_text`).
+/// `105.46 TH/s` (scaling above `def.unit` to `PH/s`, `EH/s`, … when needed), or `—` for no reading.
 pub fn rate_text(def: &CoinDef, rate: Option<f64>) -> String {
     match rate {
+        Some(r) if r.abs() >= def.unit_scale * 1000.0 => si(r, "H/s"),
         Some(r) => format!("{:.2} {}", r / def.unit_scale, def.unit),
         None => "—".into(),
     }
 }
 
-/// Human hashrate with automatic SI prefix (used for efficiency, e.g. `1.11 TH/W`).
+/// Human hashrate with automatic SI prefix (supports up to `QH/s` / `QH/W`).
 pub fn si(value: f64, suffix: &str) -> String {
-    const P: [(&str, f64); 6] = [("P", 1e15), ("T", 1e12), ("G", 1e9), ("M", 1e6), ("k", 1e3), ("", 1.0)];
+    const P: [(&str, f64); 11] = [
+        ("Q", 1e30),
+        ("R", 1e27),
+        ("Y", 1e24),
+        ("Z", 1e21),
+        ("E", 1e18),
+        ("P", 1e15),
+        ("T", 1e12),
+        ("G", 1e9),
+        ("M", 1e6),
+        ("k", 1e3),
+        ("", 1.0),
+    ];
     for (p, s) in P {
         if value.abs() >= s {
             return format!("{:.2} {p}{suffix}", value / s);
@@ -94,8 +107,13 @@ mod tests {
     fn rate_text_matches_python() {
         let prl = coin("prl").unwrap();
         assert_eq!(rate_text(prl, Some(105456747130816.8)), "105.46 TH/s");
+        assert_eq!(rate_text(prl, Some(1.5e15)), "1.50 PH/s");
+        assert_eq!(rate_text(prl, Some(2.4e18)), "2.40 EH/s");
+        assert_eq!(rate_text(prl, Some(1.2e21)), "1.20 ZH/s");
+        assert_eq!(rate_text(prl, Some(3.5e24)), "3.50 YH/s");
         assert_eq!(rate_text(prl, None), "—");
         assert_eq!(ids().collect::<Vec<_>>(), vec!["prl"]);
         assert_eq!(si(1.1e12, "H/W"), "1.10 TH/W");
+        assert_eq!(si(2.5e18, "H/s"), "2.50 EH/s");
     }
 }

@@ -11,6 +11,7 @@
   import { api } from '$lib/core/api';
   import { topic } from '$lib/core/live.svelte.js';
   import { caps } from '$lib/core/session.svelte.js';
+  import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { ago } from '$lib/core/format';
   import { nav } from '$lib/router/router.svelte.js';
@@ -18,15 +19,25 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Icon from '$lib/ui/Icon.svelte';
   import Switch from '$lib/ui/Switch.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
   import ContextMenu, { type MenuItem } from '$lib/ui/ContextMenu.svelte';
   import TrustedNetworks, { trustedOf } from './TrustedNetworks.svelte';
-  import { RULES, type VpnRule } from '../vpn';
+  import { rulesFor, type VpnRule } from '../vpn';
+  import { minerCfg } from '../../miner/configStore.svelte.js';
+
+  interface Props {
+    preferredVpn?: string;
+    vpnChoices?: string[];
+    cyberghostReady?: boolean;
+    onOpenCyberGhost?: () => void;
+  }
+  let { preferredVpn = 'IPVanish', vpnChoices = [], cyberghostReady = false, onOpenCyberGhost }: Props = $props();
 
   const live = topic<AutomationsTopic>('automations');
   let fetched = $state<Automation[] | null>(null);
   let loadErr = $state(false);
   const list = $derived(live.value?.automations ?? fetched ?? []);
-  const rules = $derived(RULES.filter((r) => !r.cap || !caps.known || caps.has(r.cap)));
+  const rules = $derived(rulesFor(preferredVpn).filter((r) => !r.cap || !caps.known || caps.has(r.cap)));
   /** keys with a request in flight — a Set so toggling two rules at once can't clobber each other */
   const busy = new SvelteSet<string>();
   /** optimistic enabled state while a request is in flight */
@@ -42,7 +53,28 @@
   }
   onMount(() => {
     if (!live.value) load();
+    if (!caps.known || caps.has('miner')) void minerCfg.load();
   });
+
+  let mineVpnOpen = $state(false);
+  const hasMiner = $derived(!caps.known || caps.has('miner'));
+  const preMineOn = $derived(!!minerCfg.cfg?.cyberghost_on_start);
+  const preMineName = $derived(minerCfg.cfg?.vpn_on_start_name?.trim() || 'CyberGhost');
+  const mineChoices = $derived(vpnChoices.length ? vpnChoices : [preMineName]);
+  function setPreMine(on: boolean) {
+    if (!minerCfg.cfg) return;
+    haptic('select');
+    minerCfg.save((c) => {
+      c.cyberghost_on_start = on;
+      if (on && !c.vpn_on_start_name) c.vpn_on_start_name = preMineName;
+    });
+  }
+  function setPreMineName(name: string) {
+    if (!minerCfg.cfg) return;
+    haptic('select');
+    mineVpnOpen = false;
+    minerCfg.save((c) => (c.vpn_on_start_name = name));
+  }
 
   // "Last ran 3 min ago" keeps ticking without waiting for the next automations frame
   let now = $state(Date.now());
@@ -66,15 +98,15 @@
     /** a “connect away from these networks” rule: gets a Trusted Networks row */
     wifi: boolean;
   }
-  const TEMPLATES = new Set(RULES.map((r) => r.template));
+  const TEMPLATES = new Set(rulesFor().map((r) => r.template));
   const vpnAction = (a: Automation) => a.actions.find((s) => s.action === 'vpn.connect' || s.action === 'vpn.disconnect')?.action ?? null;
   const isSsidRule = (a: Automation) => a.trigger.type === 'metric' && /(^|\.)ssid$/.test(a.trigger.path) && a.trigger.op === '!=' && vpnAction(a) === 'vpn.connect';
   function ownSubs(a: Automation): Pick<Item, 'sub' | 'subOff'> {
-    if (isSsidRule(a)) return { sub: 'IPVanish turns on away from your trusted Wi-Fi', subOff: 'Other Wi-Fi uses your normal connection' };
+    if (isSsidRule(a)) return { sub: `${preferredVpn} turns on away from your trusted Wi-Fi`, subOff: 'Other Wi-Fi uses your normal connection' };
     const connects = vpnAction(a) === 'vpn.connect';
     return {
-      sub: a.description || (connects ? 'Turns IPVanish on — made in Automations' : 'Turns IPVanish off — made in Automations'),
-      subOff: connects ? 'Won’t turn IPVanish on by itself' : 'Won’t turn IPVanish off by itself',
+      sub: a.description || (connects ? `Turns ${preferredVpn} on — made in Automations` : `Turns ${preferredVpn} off — made in Automations`),
+      subOff: connects ? `Won’t turn ${preferredVpn} on by itself` : `Won’t turn ${preferredVpn} off by itself`,
     };
   }
   const items = $derived<Item[]>([
@@ -108,7 +140,7 @@
     try {
       let next: Automation;
       if (a) next = await api.put<Automation>(`/automations/${a.id}`, { enabled: on });
-      else next = await api.post<Automation>('/automations', { ...it.rule!.build(), enabled: on });
+      else next = await api.post<Automation>('/automations', { ...it.rule!.build(preferredVpn), enabled: on });
       fetched = [...(fetched ?? list).filter((x) => x.id !== next.id), next];
       if (!quiet && on && !a) toast.success(`${it.title} — added to Automations`, { action: { label: 'Edit', run: () => nav.push('automations', { edit: next.id }) } });
       return true;
@@ -184,7 +216,7 @@
   const clash = $derived(ruleOn('vpn.gaming') && ruleOn('vpn.reconnect'));
   /** the clash is called out on both toggles, where you'd actually fix it */
   const clashText = (it: Item) =>
-    !clash ? null : it.key === 'vpn.gaming' ? 'Clashes with “Reconnect if it drops”' : it.key === 'vpn.reconnect' ? 'Turns IPVanish back on 30 s into a game' : null;
+    !clash ? null : it.key === 'vpn.gaming' ? 'Clashes with “Reconnect if it drops”' : it.key === 'vpn.reconnect' ? `Turns ${preferredVpn} back on 30 s into a game` : null;
   const footer = $derived(
     clash
       ? 'Two rules fight over gaming — turn one of them off.'
@@ -242,29 +274,60 @@
   </span>
 {/snippet}
 
-{#if !caps.known || caps.has('automations')}
+{#if !caps.known || caps.has('automations') || hasMiner}
   <div class="vrules">
     <ListGroup header="Auto-Connect" {footer}>
-      {#if loadErr}
-        <ListRow title="Couldn’t load your rules" subtitle="Switches may not match the PC" icon="warning" iconTint="warn" value="Retry" onclick={load} chevron={false} />
-      {/if}
-      {#each items as it (it.key)}
-        {#if it.a}
-          {@const a = it.a}
-          <ContextMenu title={it.title} items={menu(it)}>
-            <div class="lrow rrow static">{@render row(it)}</div>
-          </ContextMenu>
-          {#if it.wifi}
-            <ListRow title="Trusted Networks" value={trustedValue(a)} icon="home" iconTint="neutral" chevron onclick={() => openTrusted(a)} />
+      {#if hasMiner && minerCfg.cfg}
+        <div class="lrow rrow static">
+          <span class="rrow-in">
+            <span class="chip t-accent" aria-hidden="true"><Icon name="vpn" size={18} stroke={2} /></span>
+            <span class="rmain">
+              <span class="rtx">
+                <span class="rt">Connect VPN before mining</span>
+                <span class="rs">{preMineOn ? `Waits for ${preMineName} to connect before starting Pearl` : 'Starts Pearl without waiting for a VPN'}</span>
+              </span>
+              <span class="racc"><Switch checked={preMineOn} disabled={minerCfg.saving} label="Auto-connect VPN before mining" onchange={setPreMine} /></span>
+            </span>
+          </span>
+        </div>
+        {#if preMineOn}
+          {#if mineChoices.length > 1}
+            <ListRow title="Mining VPN" value={preMineName} icon="shield" iconTint="good" chevron onclick={() => (mineVpnOpen = true)} />
           {/if}
-        {:else}
-          <div class="lrow rrow static">{@render row(it)}</div>
+          {#if preMineName === 'CyberGhost' && !cyberghostReady && onOpenCyberGhost}
+            <ListRow title="Finish CyberGhost Setup" subtitle="Add your .ovpn profile & credentials so mining can connect" icon="warning" iconTint="warn" chevron onclick={onOpenCyberGhost} />
+          {/if}
         {/if}
-      {/each}
-      <ListRow title="Open in Automations" icon="automation" iconTint="accent" to="automations" />
+      {/if}
+      {#if !caps.known || caps.has('automations')}
+        {#if loadErr}
+          <ListRow title="Couldn’t load your rules" subtitle="Switches may not match the PC" icon="warning" iconTint="warn" value="Retry" onclick={load} chevron={false} />
+        {/if}
+        {#each items as it (it.key)}
+          {#if it.a}
+            {@const a = it.a}
+            <ContextMenu title={it.title} items={menu(it)}>
+              <div class="lrow rrow static">{@render row(it)}</div>
+            </ContextMenu>
+            {#if it.wifi}
+              <ListRow title="Trusted Networks" value={trustedValue(a)} icon="home" iconTint="neutral" chevron onclick={() => openTrusted(a)} />
+            {/if}
+          {:else}
+            <div class="lrow rrow static">{@render row(it)}</div>
+          {/if}
+        {/each}
+        <ListRow title="Open in Automations" icon="automation" iconTint="accent" to="automations" />
+      {/if}
     </ListGroup>
   </div>
   <TrustedNetworks bind:open={trustedOpen} automation={trustedFor} onsaved={saved} />
+  <Sheet bind:open={mineVpnOpen} title="Mining VPN" subtitle="VPN connected automatically before Pearl starts">
+    <ListGroup>
+      {#each mineChoices as name (name)}
+        <ListRow title={name} subtitle={name === 'CyberGhost' ? 'Verifies Windows + WSL IPv4 & blocks IPv6' : undefined} icon="vpn" iconTint={name === 'CyberGhost' ? 'accent' : 'neutral'} checked={preMineName === name} onclick={() => setPreMineName(name)} />
+      {/each}
+    </ListGroup>
+  </Sheet>
 {/if}
 
 <style>

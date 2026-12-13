@@ -55,12 +55,25 @@ export const isActive = (s: MinerState | undefined) => s === 'mining' || s === '
 export const COIN_COLOR: Record<string, string> = { prl: 'var(--warn)' };
 export const coinColor = (id: string) => COIN_COLOR[id] ?? 'var(--accent)';
 
+const SI_PREFIXES: [number, string][] = [
+  [1e30, 'Q'],
+  [1e27, 'R'],
+  [1e24, 'Y'],
+  [1e21, 'Z'],
+  [1e18, 'E'],
+  [1e15, 'P'],
+  [1e12, 'T'],
+  [1e9, 'G'],
+  [1e6, 'M'],
+  [1e3, 'k'],
+];
+
 export function unitScale(unit: string | undefined): number {
   const u = (unit ?? 'H/s').trim();
-  if (u.startsWith('T')) return 1e12;
-  if (u.startsWith('G')) return 1e9;
-  if (u.startsWith('M')) return 1e6;
-  if (u.startsWith('k') || u.startsWith('K')) return 1e3;
+  const c = u[0];
+  for (const [s, p] of SI_PREFIXES) {
+    if (c === p || (p === 'k' && c === 'K')) return s;
+  }
   return 1;
 }
 
@@ -73,17 +86,27 @@ export function hashNum(hs: number | null | undefined, unit: string): string {
 }
 export const hashText = (hs: number | null | undefined, unit: string) => (hs == null ? '–' : `${hashNum(hs, unit)} ${unit}`);
 
-/** Pick a nice unit for an arbitrary H/s value (pool-side numbers). */
+/** Pick a nice unit for an arbitrary H/s value (pool-side and network numbers). */
 export function autoHash(hs: number | null | undefined): string {
-  if (hs == null) return '–';
-  const units: [number, string][] = [
-    [1e12, 'TH/s'],
-    [1e9, 'GH/s'],
-    [1e6, 'MH/s'],
-    [1e3, 'kH/s'],
-  ];
-  for (const [s, u] of units) if (hs >= s) return `${(hs / s).toFixed(hs / s >= 100 ? 0 : 1)} ${u}`;
+  if (hs == null || !Number.isFinite(hs)) return '–';
+  const a = Math.abs(hs);
+  for (const [s, p] of SI_PREFIXES) {
+    if (a >= s) {
+      const v = hs / s;
+      return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${p}H/s`;
+    }
+  }
   return `${Math.round(hs)} H/s`;
+}
+
+/** Step a base display unit up to PH/s, EH/s, ... when a rate exceeds 1000x the floor unit. */
+export function autoHashUnit(hs: number | null | undefined, minUnit = 'H/s'): string {
+  const floor = unitScale(minUnit);
+  if (hs == null || !Number.isFinite(hs) || Math.abs(hs) < floor * 1000) return minUnit;
+  for (const [s, p] of SI_PREFIXES) {
+    if (Math.abs(hs) >= s && s >= floor) return `${p}H/s`;
+  }
+  return minUnit;
 }
 
 /** Coin amounts: more decimals for small values. */

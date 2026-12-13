@@ -81,17 +81,20 @@ pub struct Source {
 }
 
 pub const SOURCES: &[Source] = &[
-    Source { id: "sensors", label: "Reading sensors", topics: &["system"], keywords: &["temp", "hot", "heat", "fan", "loud", "noise", "noisy", "thermal", "cool", "warm", "overheat", "throttl", "sensor", "gpu", "cpu"] },
+    Source { id: "sensors", label: "Reading sensors", topics: &["system", "perf.sensors"], keywords: &["temp", "hot", "heat", "fan", "loud", "noise", "noisy", "thermal", "cool", "warm", "overheat", "throttl", "sensor", "gpu", "cpu", "rtx", "watt", "clock"] },
     Source { id: "processes", label: "Listing busy apps", topics: &["processes"], keywords: &["slow", "lag", "busy", "process", "apps", "hog", "freez", "using", "ram", "memory", "sluggish", "kill"] },
-    Source { id: "miner", label: "Checking miner", topics: &["miner"], keywords: &["mine", "miner", "mining", "hash", "pool", "earn", "profit", "coin", "payout"] },
+    Source { id: "miner", label: "Checking miner", topics: &["miner"], keywords: &["mine", "miner", "mining", "hash", "hashrate", "pool", "earn", "profit", "coin", "payout", "pearl", "prl", "bzminer", "share", "unpaid", "rtx", "5080", "locked"] },
+    Source { id: "vpn", label: "Checking VPN", topics: &["vpn"], keywords: &["vpn", "cyberghost", "ipvanish", "tailscale", "tunnel", "leak", "exit"] },
     Source { id: "updates", label: "Checking updates", topics: &["packages"], keywords: &["update", "upgrade", "package", "install", "winget", "patch"] },
     Source { id: "weather", label: "Checking the forecast", topics: &["weather"], keywords: &["weather", "rain", "umbrella", "forecast", "sunny", "snow", "jacket", "wind"] },
     Source { id: "calendar", label: "Checking calendar", topics: &["calendar"], keywords: &["meeting", "calendar", "event", "schedule", "appointment", "agenda"] },
-    Source { id: "network", label: "Checking network", topics: &["network", "vpn"], keywords: &["network", "wifi", "internet", "ping", "latency", "connection", "vpn", "download", "upload", "bandwidth", "online"] },
+    Source { id: "network", label: "Checking network", topics: &["network", "network.speedtest"], keywords: &["network", "wifi", "internet", "ping", "latency", "connection", "download", "upload", "bandwidth", "online", "speed"] },
     Source { id: "media", label: "Checking what’s playing", topics: &["media"], keywords: &["music", "song", "playing", "spotify", "media", "track", "video", "podcast"] },
     Source { id: "audio", label: "Checking audio", topics: &["audio"], keywords: &["volume", "sound", "audio", "speaker", "headphone", "mute", "mic", "airpods"] },
-    Source { id: "battery", label: "Reading battery", topics: &["system"], keywords: &["battery", "charge", "charging", "plugged", "unplug"] },
-    Source { id: "perf", label: "Checking performance mode", topics: &["perf"], keywords: &["silent", "turbo", "performance", "balanced", "mode"] },
+    Source { id: "battery", label: "Reading battery", topics: &["system", "perf.charge_once"], keywords: &["battery", "charge", "charging", "plugged", "unplug"] },
+    Source { id: "perf", label: "Checking performance mode", topics: &["perf", "perf.profiles"], keywords: &["silent", "turbo", "performance", "balanced", "mode", "curve", "profile"] },
+    Source { id: "power", label: "Checking power schedule", topics: &["power"], keywords: &["sleep", "shutdown", "restart", "wake", "awake", "timer", "power"] },
+    Source { id: "windows", label: "Checking open windows", topics: &["windows", "display"], keywords: &["window", "screen", "display", "monitor", "brightness", "hdr", "open"] },
 ];
 
 fn words(q: &str) -> Vec<String> {

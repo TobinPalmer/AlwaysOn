@@ -256,12 +256,27 @@ pub async fn chat_job(ai: Arc<Ai>, mut req: ChatReq) -> Result<Job, String> {
             Box::pin(async move {
                 let mut n = 0;
                 let mut images = Vec::new();
-                for a in attachments.iter().take(4) {
+                for (idx, a) in attachments.iter().take(4).enumerate() {
                     n += 1;
                     let label = attachment_step(a).0;
                     step(&tx, &steps, n, label, "running").await;
                     match prepare_image(&ai, a).await {
-                        Ok(image) => images.push(image),
+                        Ok(image) => {
+                            if matches!(a, Attachment::Screen | Attachment::Camera) {
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+                                let _ = tx
+                                    .send((
+                                        "attachment",
+                                        json!({
+                                            "index": idx,
+                                            "kind": a.kind(),
+                                            "data_url": format!("data:{};base64,{b64}", image.media_type),
+                                        }),
+                                    ))
+                                    .await;
+                            }
+                            images.push(image);
+                        }
                         Err(e) => {
                             step(&tx, &steps, n, label, "error").await;
                             return Err(e);

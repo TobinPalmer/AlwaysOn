@@ -8,7 +8,7 @@
 
 <script lang="ts">
   import type { PageProps } from '$lib/router/routes';
-  import type { VpnActionResponse, VpnProfile } from '$lib/types/extras';
+  import type { VpnActionResponse, VpnProfile, VpnSettings } from '$lib/types/extras';
   import type { NetworkStatus, SystemSample } from '$lib/types/system';
   import { onMount, tick, untrack } from 'svelte';
   import { topic } from '$lib/core/live.svelte.js';
@@ -39,6 +39,7 @@
   import Rules from './everyday/vpn/Rules.svelte';
   import Guard from './everyday/vpn/Guard.svelte';
   import SplitTunnelSheet from './everyday/vpn/SplitTunnel.svelte';
+  import CyberGhostSheet from './everyday/vpn/CyberGhostSheet.svelte';
   import { PROTOCOL, PROTOCOLS, lanAddr, mbps, osIcon, osLabel, placeLine, since, currentHost, routeOf, riskOf, type FixOption, type GuardAsk, type GuardKind, type LeakTest, type Revertable, type RevertTicket, type Risk, type SplitTunnel, type TsPeer, type Vpn } from './everyday/vpn';
 
   let { params }: PageProps = $props();
@@ -120,20 +121,73 @@
     }
   }
 
-  // ---------------------------------------------------------------- state
+  // ---------------------------------------------------------------- state & settings
   const ip = $derived(v?.ipvanish);
   const viaIpv = $derived(!!ip?.connected);
   const connected = $derived(!!v?.connected);
+  const cg = $derived(v?.cyberghost ?? null);
+  const cgReady = $derived(!!cg?.ready);
+  const isOn = (name: string) => (name === 'IPVanish' ? viaIpv : v?.profiles.some((p) => p.name === name && p.status === 'Connected')) ?? false;
+  const cgOn = $derived(isOn('CyberGhost'));
+
+  let vpnSettings = $state<VpnSettings | null>(null);
+  let cgOpen = $state(false);
+  let prefOpen = $state(false);
+  let settingsBusy = $state(false);
+
+  async function loadVpnSettings() {
+    try {
+      vpnSettings = await api.get<VpnSettings>('/vpn/settings', { timeoutMs: 10000 });
+    } catch {
+      /* optional on older agents */
+    }
+  }
+  async function saveVpnSettings(patch: { preferred_vpn?: string | null; clear_preferred?: boolean; auto_connect_on_boot?: boolean }) {
+    if (settingsBusy) return;
+    settingsBusy = true;
+    try {
+      vpnSettings = await api.put<VpnSettings>('/vpn/settings', patch, { timeoutMs: 12000 });
+      haptic('success');
+      await load();
+    } catch (e) {
+      haptic('error');
+      toast.error(e);
+    } finally {
+      settingsBusy = false;
+    }
+  }
 
   let pending = $state<{ name: string; to: 'on' | 'off' } | null>(null);
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
-  const isOn = (name: string) => (name === 'IPVanish' ? viaIpv : v?.profiles.some((p) => p.name === name && p.status === 'Connected')) ?? false;
 
-  // the hero is IPVanish when it's installed (its controls live right under it); otherwise the first Windows profile
-  const heroName = $derived(ip?.installed ? 'IPVanish' : (v?.profiles.find((p) => p.status === 'Connected')?.name ?? v?.profiles[0]?.name ?? null));
+  const vpnChoices = $derived.by(() => {
+    const out: string[] = [];
+    if (cg) out.push('CyberGhost');
+    if (ip?.installed) out.push('IPVanish');
+    for (const p of v?.profiles ?? []) {
+      if (!out.includes(p.name)) out.push(p.name);
+    }
+    return out;
+  });
+  const preferredVpn = $derived.by(() => {
+    const p = vpnSettings?.preferred_vpn ?? v?.preferred ?? null;
+    if (p && vpnChoices.includes(p)) return p;
+    if (cgReady && !ip?.installed) return 'CyberGhost';
+    if (ip?.installed) return 'IPVanish';
+    return vpnChoices[0] ?? 'IPVanish';
+  });
+
+  // Hero: show whichever VPN is currently connected first; otherwise show the preferred VPN.
+  const heroName = $derived.by(() => {
+    if (viaIpv) return 'IPVanish';
+    const liveProfile = v?.profiles.find((p) => p.status === 'Connected')?.name;
+    if (liveProfile) return liveProfile;
+    if (vpnChoices.includes(preferredVpn)) return preferredVpn;
+    return ip?.installed ? 'IPVanish' : (v?.profiles[0]?.name ?? (cg ? 'CyberGhost' : null));
+  });
   const heroOn = $derived(heroName ? isOn(heroName) : false);
   const heroProfile = $derived(heroName && heroName !== 'IPVanish' ? (v?.profiles.find((p) => p.name === heroName) ?? null) : null);
-  const others = $derived(v?.profiles.filter((p) => p.name !== heroName) ?? []);
+  const others = $derived(v?.profiles.filter((p) => p.name !== heroName && p.name !== 'CyberGhost') ?? []);
   const otherOn = $derived(others.find((p) => p.status === 'Connected') ?? null);
   const heroBusy = $derived(!!pending && pending.name === heroName);
   const phase = $derived<'on' | 'off' | 'connecting' | 'disconnecting'>(heroBusy ? (pending!.to === 'on' ? 'connecting' : 'disconnecting') : heroOn ? 'on' : 'off');
@@ -712,6 +766,7 @@
       if (params.sheet === 'location' && ip?.installed) locOpen = true;
       else if (params.sheet === 'protocol' && ip?.installed) protoOpen = true;
       else if (params.sheet === 'exit') exitOpen = true;
+      else if (params.sheet === 'cyberghost' && cg) cgOpen = true;
       if (params.check) runCheck();
       if (params.sheet === 'split') splitOpen = true;
     });
@@ -739,6 +794,7 @@
     }
     if (!ipCache || Date.now() - ipCache.fetched_ms > 60000) refreshIp();
     loadSplit();
+    loadVpnSettings();
     return () => {
       clearTimeout(pubTimer);
       clearTimeout(pendingTimer);
@@ -770,19 +826,6 @@
       </div>
     {/if}
   {:else}
-    {#if v.cyberghost && !v.cyberghost.ready}
-      <ListGroup header="CyberGhost" footer="Keep the exported OpenVPN profile, certificates and credentials in the Windows agent’s vpn/cyberghost folder.">
-        <ListRow title="Set Up CyberGhost" subtitle={v.cyberghost.setup ?? undefined} icon="vpn" iconTint="accent" />
-        <ListRow title="Check Setup" icon="refresh" onclick={async () => {
-          try {
-            fetched = await api.post<Vpn>('/vpn/refresh', {}, { timeoutMs: 70000 });
-            fetchedAt = Date.now();
-          } catch (e) {
-            toast.error(e);
-          }
-        }} />
-      </ListGroup>
-    {/if}
     <!-- ============================================================ hero -->
     {@const idle = phase === 'off' || phase === 'connecting'}
     <!-- nothing hides this PC: say so in words and a glyph, not just amber -->
@@ -864,6 +907,8 @@
             {:else}
               <Button full size="lg" variant="gray" onclick={() => conn(heroName!, false)}>Disconnect</Button>
             {/if}
+          {:else if heroName === 'CyberGhost' && !cgReady}
+            <Button full size="lg" icon="settings" onclick={() => (cgOpen = true)}>Set Up CyberGhost</Button>
           {:else}
             <Button full size="lg" icon={pending ? undefined : 'shield'} loading={heroBusy} disabled={!!pending} onclick={() => conn(heroName!, true)}>
               {heroBusy ? (pending!.to === 'on' ? 'Connecting…' : 'Disconnecting…') : heroName === 'IPVanish' ? (ip?.city || ip?.country ? `Connect to ${locShort}` : 'Connect IPVanish') : `Connect ${heroName}`}
@@ -893,6 +938,54 @@
           {/snippet}
         </AiAnswer>
       </div>
+    {/if}
+
+    <!-- ============================================================ CyberGhost -->
+    {#if cg}
+      <ListGroup
+        header="CyberGhost"
+        footer={cgReady
+          ? 'OpenVPN profile and credentials are configured on this PC.'
+          : (cg.setup ?? 'Configure your CyberGhost OpenVPN profile and credentials right here.')}
+      >
+        {#if cgReady}
+          {@const cgBusy = pending?.name === 'CyberGhost'}
+          <ListRow
+            title="CyberGhost"
+            subtitle={cgOn ? [cg.remote, cg.proto?.toUpperCase(), 'Connected'].filter(Boolean).join(' · ') : [cg.remote, cg.proto?.toUpperCase()].filter(Boolean).join(' · ') || 'OpenVPN · Ready'}
+            icon="vpn"
+            iconTint={cgOn ? 'good' : 'accent'}
+          >
+            {#snippet accessory()}
+              {#if cgBusy}
+                <span class="rbusy"><Spinner size={18} /></span>
+              {:else}
+                {#key swKey}<Switch checked={cgOn} disabled={!!pending} label="CyberGhost VPN" onchange={(c) => conn('CyberGhost', c)} />{/key}
+              {/if}
+            {/snippet}
+          </ListRow>
+        {:else}
+          <ListRow title="Set Up CyberGhost" subtitle={cg.setup ?? 'Add .ovpn profile & credentials'} icon="warning" iconTint="warn" chevron onclick={() => (cgOpen = true)} />
+        {/if}
+        <ListRow title="CyberGhost Settings" subtitle="Profile, credentials, IPv6 block & OpenVPN path" icon="sliders" iconTint="accent" chevron onclick={() => (cgOpen = true)} />
+      </ListGroup>
+    {/if}
+
+    <!-- ============================================================ VPN settings -->
+    {#if vpnSettings || vpnChoices.length > 0}
+      <ListGroup header="VPN Settings" footer="Default VPN is used by Quick Controls and auto-connect rules.">
+        {#if vpnChoices.length > 1}
+          <ListRow title="Default VPN" value={preferredVpn} icon="shield" iconTint="accent" chevron onclick={() => (prefOpen = true)} />
+        {/if}
+        {#if vpnSettings}
+          <ListRow title="Connect VPN on PC Startup" subtitle={`Automatically connect ${preferredVpn} when AlwaysOn starts`} icon="power" iconTint={vpnSettings.auto_connect_on_boot ? 'good' : 'neutral'}>
+            {#snippet accessory()}
+              <Switch checked={vpnSettings!.auto_connect_on_boot} disabled={settingsBusy} label="Connect VPN on PC startup" onchange={(on) => saveVpnSettings({ auto_connect_on_boot: on })} />
+            {/snippet}
+          </ListRow>
+        {/if}
+        <ListRow title="Windows VPN Settings" subtitle="Open system VPN settings on this PC" icon="external" iconTint="neutral" chevron={false} onclick={openVpnSettings} />
+      </ListGroup>
     {/if}
 
     <!-- ============================================================ IPVanish controls -->
@@ -925,7 +1018,7 @@
       </ListGroup>
     {/if}
 
-    <Rules bind:this={rules} />
+    <Rules bind:this={rules} {preferredVpn} {vpnChoices} cyberghostReady={cgReady} onOpenCyberGhost={() => (cgOpen = true)} />
 
     <!-- ============================================================ other connections -->
     {#if others.length}
@@ -1024,6 +1117,18 @@
 
 <!-- ============================================================ sheets -->
 <Guard bind:this={guard} {pc} {route} {host} onsettled={settled} />
+{#if cg}
+  <CyberGhostSheet bind:open={cgOpen} onupdated={() => load()} />
+{/if}
+{#if vpnChoices.length > 1}
+  <Sheet bind:open={prefOpen} title="Default VPN" subtitle="Used as your main VPN in Control and auto-connect rules">
+    <ListGroup>
+      {#each vpnChoices as name (name)}
+        <ListRow title={name} subtitle={name === 'CyberGhost' ? 'OpenVPN supervised by AlwaysOn' : name === 'IPVanish' ? 'IPVanish Windows app / IKEv2' : 'Windows VPN profile'} icon="vpn" iconTint={name === 'CyberGhost' ? 'accent' : 'neutral'} checked={preferredVpn === name} onclick={() => { prefOpen = false; void saveVpnSettings({ preferred_vpn: name }); }} />
+      {/each}
+    </ListGroup>
+  </Sheet>
+{/if}
 {#if ip?.installed}
   <LocationSheet bind:open={locOpen} current={{ cc: ip.country_code ?? null, city: ip.city ?? null }} connected={viaIpv} onpick={setLocation} />
 

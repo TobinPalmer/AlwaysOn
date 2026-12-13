@@ -11,6 +11,7 @@
 import { publish, sleep, fail, type MockRoute, type MockRaw, type MockExt } from '$lib/mock/ext';
 import { S } from '$lib/mock/sim';
 import { now, MIN, HOUR, hash } from './util';
+import type { CyberGhostConfig, VpnSettings } from '$lib/types/extras';
 import type { GuardKind, LeakCheck, LeakTest, PendingRevert, PublicIpInfo, RevertTicket, SplitApp, SplitCandidate, SplitTunnel, TailscaleStatus, TaildropResult, TsLogin, TsPing, Vpn, VpnCountry, VpnDay, VpnEvent, VpnHistory, VpnLoc, VpnPingReply, VpnProto, VpnServers } from '../vpn';
 import { splitKind } from '../vpn';
 
@@ -81,6 +82,25 @@ const V = {
   dns: false,
   since: now() - 2 * HOUR - 14 * MIN,
   ras: { Work: false, CyberGhost: false } as Record<string, boolean>,
+  preferred: 'CyberGhost' as string | null,
+  autoConnectOnBoot: false,
+  intervalS: 5,
+  idleIntervalS: 30,
+};
+const CG: CyberGhostConfig = {
+  ready: true,
+  setup: null,
+  openvpn_found: true,
+  openvpn_detected_path: 'C:\\Program Files\\CyberGhost 8\\Applications\\VPN\\Data\\OpenVPN\\x64\\openvpn.exe',
+  data_dir: 'C:\\Users\\tobin\\AppData\\Local\\AlwaysOn\\vpn\\cyberghost',
+  has_ovpn: true,
+  ovpn_content: 'client\ndev tun\nproto udp\nremote us-chi.cg-dialup.net 443\nauth-user-pass credentials.txt\n',
+  ovpn_summary: { remote: 'us-chi.cg-dialup.net', port: '443', proto: 'udp', missing_files: [] },
+  has_credentials: true,
+  has_password: true,
+  username: 'cg-mock-user',
+  extra_files: ['ca.crt', 'client.crt', 'client.key'],
+  settings: { openvpn_path: null, block_ipv6: true, redirect_gateway: true, disable_dco: true },
 };
 export function connectMockCyberGhost() {
   V.ras.CyberGhost = true;
@@ -95,6 +115,7 @@ function vpnTopic(): Vpn {
   return {
     connected: on || !!ras,
     name: on ? 'IPVanish' : ras,
+    preferred: V.preferred,
     ipvanish: {
       installed: true,
       connected: on,
@@ -110,7 +131,17 @@ function vpnTopic(): Vpn {
       kill_switch: V.kill,
       dns_protection: V.dns,
     },
-    cyberghost: { ready: true, setup: null },
+    cyberghost: {
+      ready: CG.ready,
+      setup: CG.setup,
+      state: V.ras.CyberGhost ? 'Connected' : 'Disconnected',
+      connected: V.ras.CyberGhost,
+      remote: CG.ovpn_summary.remote,
+      proto: CG.ovpn_summary.proto,
+      openvpn_found: CG.openvpn_found,
+      has_ovpn: CG.has_ovpn,
+      has_credentials: CG.has_credentials,
+    },
     profiles: [
       { name: 'IPVanish', server: `${V.server}.ipvanish.com`, tunnel: V.protocol === 'ikev2' ? 'IKEv2' : 'Automatic', status: on ? 'Connected' : 'Disconnected', remember_credential: true },
       { name: 'CyberGhost', server: null, tunnel: 'OpenVPN', status: V.ras.CyberGhost ? 'Connected' : 'Disconnected' },
@@ -520,6 +551,63 @@ const vpnRoutes: MockRoute[] = [
       await sleep(250 + p.lat * 4);
       const jitter = (Math.random() - 0.4) * Math.max(1, p.lat * 0.12);
       return { id: p.id, ip: p.ip, latency_ms: Math.max(1, Math.round(p.lat + jitter)), path: p.relay ? 'derp' : 'direct', relay: p.relay, endpoint: p.relay ? null : (p.addrs[0] ?? null) };
+    },
+  ],
+  [
+    'GET',
+    /^\/vpn\/settings$/,
+    (): VpnSettings => ({
+      preferred_vpn: V.preferred,
+      auto_connect_on_boot: V.autoConnectOnBoot,
+      interval_s: V.intervalS,
+      idle_interval_s: V.idleIntervalS,
+    }),
+  ],
+  [
+    'PUT',
+    /^\/vpn\/settings$/,
+    (b): VpnSettings => {
+      if ('preferred_vpn' in b) V.preferred = (b.preferred_vpn as string | null) ?? null;
+      if (typeof b.auto_connect_on_boot === 'boolean') V.autoConnectOnBoot = b.auto_connect_on_boot;
+      publish('vpn', vpnTopic());
+      return {
+        preferred_vpn: V.preferred,
+        auto_connect_on_boot: V.autoConnectOnBoot,
+        interval_s: V.intervalS,
+        idle_interval_s: V.idleIntervalS,
+      };
+    },
+  ],
+  ['GET', /^\/vpn\/cyberghost\/config$/, () => CG],
+  [
+    'PUT',
+    /^\/vpn\/cyberghost\/config$/,
+    async (b) => {
+      await sleep(200);
+      if (typeof b.username === 'string') CG.username = b.username;
+      if (typeof b.password === 'string' && b.password) CG.has_password = true;
+      CG.has_credentials = !!CG.username && CG.has_password;
+      if (typeof b.ovpn_content === 'string') {
+        CG.ovpn_content = b.ovpn_content;
+        CG.has_ovpn = b.ovpn_content.trim().length > 0;
+      }
+      if (b.settings && typeof b.settings === 'object') Object.assign(CG.settings, b.settings);
+      if (Array.isArray(b.extra_files)) {
+        for (const f of b.extra_files as { name?: string }[]) if (f?.name && !CG.extra_files.includes(f.name)) CG.extra_files.push(f.name);
+      }
+      CG.ready = CG.openvpn_found && CG.has_ovpn && CG.has_credentials;
+      publish('vpn', vpnTopic());
+      return CG;
+    },
+  ],
+  [
+    'POST',
+    /^\/vpn\/cyberghost\/test$/,
+    async () => {
+      await sleep(600);
+      V.ras.CyberGhost = true;
+      publish('vpn', vpnTopic());
+      return { ok: true, message: 'CyberGhost connected and WSL route verified' };
     },
   ],
 ];

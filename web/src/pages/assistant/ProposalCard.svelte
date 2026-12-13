@@ -121,8 +121,9 @@
     ondismiss: () => void;
     /** reverse a finished reversible action (offered for 10 s when `p.undo` exists) */
     onundo?: () => void | Promise<unknown>;
+    onimage?: (src: string, name?: string) => void;
   }
-  let { p, onrun, ondismiss, onundo }: Props = $props();
+  let { p, onrun, ondismiss, onundo, onimage }: Props = $props();
 
   const chips = $derived(argChips(p.args));
   const icon = $derived(iconFor(p.action));
@@ -233,6 +234,22 @@
       <div class="bar" aria-hidden="true"><span style="transform:scaleX({progress})" class:done={p.job.done}></span></div>
       <div class="jsub">{p.job.label}</div>
     </div>
+  {/if}
+
+  {#if p.status === 'executed' && (p.image ?? p.thumb) && !p.undone}
+    {@const shot = p.image ?? p.thumb!}
+    <button
+      type="button"
+      class="shot tap"
+      aria-label="Open captured image: {p.title}"
+      onclick={() => {
+        haptic('light');
+        onimage?.(shot, p.title);
+      }}
+    >
+      <img src={shot} alt={p.title} />
+      <span class="shot-cap">Tap to view full screen</span>
+    </button>
   {/if}
 
   {#if open && p.effect}
@@ -576,5 +593,30 @@
     .bar span {
       transition: none;
     }
+  }
+  .shot {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+    margin-top: 10px;
+    padding: 0;
+    border: 0;
+    background: none;
+    text-align: left;
+  }
+  .shot img {
+    display: block;
+    width: 100%;
+    max-height: 280px;
+    object-fit: cover;
+    border-radius: 12px;
+    border: 0.5px solid var(--hairline);
+    background: var(--fill-2);
+  }
+  .shot-cap {
+    font-size: var(--fs-caption1);
+    color: var(--label-3);
+    padding: 0 2px;
   }
 </style>

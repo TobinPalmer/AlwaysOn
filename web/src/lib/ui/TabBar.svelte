@@ -140,10 +140,6 @@
   }
 </script>
 
-{#if mode !== 'hidden'}
-  <div class="home-inset" aria-hidden="true"></div>
-{/if}
-
 <nav
   class="tabbar material"
   data-mode={mode}
@@ -197,14 +193,6 @@
 {/if}
 
 <style>
-  .home-inset {
-    position: fixed;
-    inset: auto 0 0;
-    height: env(safe-area-inset-bottom, 0px);
-    z-index: calc(var(--z-tabbar) - 1);
-    background: var(--bg-grouped);
-    pointer-events: none;
-  }
   .tabbar {
     position: fixed;
     left: 50%;

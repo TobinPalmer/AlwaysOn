@@ -5,7 +5,6 @@ use ao_core::{Ctx, ModRouter};
 pub mod automations;
 pub mod bluetooth;
 pub mod calendar;
-#[cfg(windows)]
 mod cyberghost;
 pub mod eventlog;
 pub mod ipvanish;

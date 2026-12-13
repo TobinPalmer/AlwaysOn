@@ -58,6 +58,7 @@ const config: MinerConfig & { auto_switch?: boolean; gpu_oc?: MinerGpuOc; rules:
   api_host: '127.0.0.1',
   auto_start: true,
   cyberghost_on_start: false,
+  vpn_on_start_name: 'CyberGhost',
   resume_after_restart: true,
   default_coins: ['prl'],
   coins: {

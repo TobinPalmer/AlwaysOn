@@ -734,7 +734,7 @@ impl Miner {
         {
             let mut st = self.st.lock();
             let old = std::mem::replace(&mut st.cfg, new.clone());
-            if old.cyberghost_on_start != new.cyberghost_on_start {
+            if old.cyberghost_on_start != new.cyberghost_on_start || old.vpn_on_start_name != new.vpn_on_start_name {
                 st.vpn_start = None;
             }
             if old.api_host != new.api_host {
@@ -777,15 +777,44 @@ impl Miner {
 
     // ---------- the tick ----------
 
+    fn vpn_target(cfg: &MinerConfig) -> String {
+        cfg.vpn_on_start_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CyberGhost")
+            .to_string()
+    }
+
     async fn prepare_vpn(&self) -> ApiResult<()> {
-        if !self.st.lock().cfg.cyberghost_on_start {
+        let (on, target) = {
+            let st = self.st.lock();
+            (st.cfg.cyberghost_on_start, Self::vpn_target(&st.cfg))
+        };
+        if !on {
             return Ok(());
         }
-        if self.ctx.actions().spec("vpn.cyberghost.prepare_mining").is_none() {
-            return Err(ApiError::Conflict("CyberGhost mining setup is unavailable on this computer".into()));
+        if target.eq_ignore_ascii_case("CyberGhost") {
+            if self.ctx.actions().spec("vpn.cyberghost.prepare_mining").is_none() {
+                return Err(ApiError::Conflict("CyberGhost mining setup is unavailable on this computer".into()));
+            }
+            self.ctx.actions().run(self.ctx.clone(), "vpn.cyberghost.prepare_mining", json!({})).await?;
+            return Ok(());
         }
-        self.ctx.actions().run(self.ctx.clone(), "vpn.cyberghost.prepare_mining", json!({})).await?;
-        Ok(())
+        if self.ctx.actions().spec("vpn.connect").is_none() {
+            return Err(ApiError::Conflict("VPN module is unavailable on this computer".into()));
+        }
+        self.ctx.actions().run(self.ctx.clone(), "vpn.connect", json!({ "name": target })).await?;
+        for _ in 0..10 {
+            if self.ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true)) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if self.ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true)) {
+            return Ok(());
+        }
+        Err(ApiError::Conflict(format!("Timed out waiting for {target} to connect before mining")))
     }
 
     async fn ready_to_start(&self, id: &str) -> bool {
@@ -797,7 +826,8 @@ impl Miner {
             if st.vpn_start.as_ref().is_some_and(|(retry, _)| *retry > now_ms()) {
                 return false;
             }
-            st.vpn_start = Some((0, "Connecting CyberGhost before mining…".into()));
+            let target = Self::vpn_target(&st.cfg);
+            st.vpn_start = Some((0, format!("Connecting {target} before mining…")));
         }
         self.publish();
         let result = self.prepare_vpn().await;

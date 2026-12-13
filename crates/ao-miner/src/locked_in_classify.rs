@@ -70,10 +70,10 @@ fn protects_tree(p: &ProcessFacts) -> bool {
         "powertoys.exe" | "powertoys.alwaysontop.exe" | "powertoys.awake.exe" | "powertoys.keyboardmanagerengine.exe" |
         "openconsole.exe" | "conhost.exe" |
         "rustdesk.exe" | "openvpn.exe" | "openvpnserv.exe" |
-        "wireguard.exe" | "tailscaled.exe" | "tailscale-ipn.exe" | "cyberghost.exe" | "wghelper.exe" | "vpnagent.exe" | "services.exe" |
+        "wireguard.exe" | "tailscale.exe" | "tailscaled.exe" | "tailscale-ipn.exe" | "cyberghost.exe" | "wghelper.exe" | "vpnagent.exe" | "services.exe" |
         "t3 code (beta).exe" | "t3 code.exe" | "t3-resource-monitor.exe" | "agy.exe" | "cloudflared.exe" | "codex.exe" | "codex"
-    ) || n.contains("vpn") || path.contains("\\pearl wallet\\")
-        || path.contains("\\cyberghost") || path.contains("\\rustdesk\\")
+    ) || n.contains("vpn") || n.contains("tailscale") || path.contains("\\pearl wallet\\")
+        || path.contains("\\tailscale\\") || path.contains("\\cyberghost") || path.contains("\\rustdesk\\")
 }
 
 // Protect these individual processes without protecting all of their
@@ -196,9 +196,13 @@ mod tests {
         assert_eq!(classify(2, &s, &p), Decision::Protected);
     }
     #[test] fn protects_control_and_mining_trees() {
-        for n in ["wsl.exe", "wezterm-gui.exe", "alwayson.exe", "zebar.exe", "GHelper.exe", "rustdesk.exe", "openvpn.exe", "bzminer.exe"] {
+        for n in ["wsl.exe", "wezterm-gui.exe", "alwayson.exe", "zebar.exe", "GHelper.exe", "rustdesk.exe", "openvpn.exe", "bzminer.exe", "tailscale.exe", "tailscaled.exe", "tailscale-ipn.exe"] {
             let (mut s, p) = setup(); s[1].name = Some(n.into()); assert_eq!(classify(2, &s, &p), Decision::Protected, "{n}");
         }
+        let (mut s, p) = setup();
+        s[1].name = Some("helper.exe".into());
+        s[1].executable = Some(r"C:\Program Files\Tailscale\helper.exe".into());
+        assert_eq!(classify(2, &s, &p), Decision::Protected);
     }
     #[test] fn rejects_new_young_unknown_service_and_unready() {
         let (s, p) = setup();

@@ -18,6 +18,7 @@
   import { topic } from '$lib/core/live.svelte.js';
   import { api } from '$lib/core/api';
   import { money, temp } from '$lib/core/format';
+  import { autoHashUnit, unitScale } from '$pages/miner/shared';
   import { toast } from '$lib/core/toast.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import type { MinerHistoryPoint, MinerState, MinerStatus } from '$lib/types/miner';
@@ -34,9 +35,9 @@
   let series = $state<number[]>([...buf]);
   let busy = $state(false);
 
-  // hashrate in the coin's display unit ("28.4 MH/s" → scale + unit)
-  const unit = $derived(coin?.display_unit ?? 'MH/s');
-  const scale = $derived(unit.startsWith('G') ? 1e9 : unit.startsWith('M') ? 1e6 : unit.startsWith('k') || unit.startsWith('K') ? 1e3 : 1);
+  // hashrate in the coin's display unit ("120.1 TH/s" → scale + unit)
+  const unit = $derived(autoHashUnit(coin?.hashrate, coin?.display_unit ?? 'TH/s'));
+  const scale = $derived(unitScale(unit));
 
   $effect(() => {
     if (seeded) return;

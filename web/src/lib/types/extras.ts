@@ -197,12 +197,60 @@ export interface VpnProfile {
 	remember_credential?: boolean;
 }
 
+export interface CyberGhostStatus {
+	ready: boolean;
+	setup: string | null;
+	state?: 'Connected' | 'Connecting' | 'Disconnected' | string;
+	connected?: boolean;
+	remote?: string | null;
+	proto?: string | null;
+	openvpn_found?: boolean;
+	has_ovpn?: boolean;
+	has_credentials?: boolean;
+}
+
+export interface CyberGhostSettings {
+	openvpn_path: string | null;
+	block_ipv6: boolean;
+	redirect_gateway: boolean;
+	disable_dco: boolean;
+}
+
+export interface CyberGhostConfig {
+	ready: boolean;
+	setup: string | null;
+	openvpn_found: boolean;
+	openvpn_detected_path: string | null;
+	data_dir: string;
+	has_ovpn: boolean;
+	ovpn_content: string;
+	ovpn_summary: {
+		remote: string | null;
+		port: string | null;
+		proto: string | null;
+		missing_files: string[];
+	};
+	has_credentials: boolean;
+	has_password: boolean;
+	username: string;
+	extra_files: string[];
+	settings: CyberGhostSettings;
+}
+
+export interface VpnSettings {
+	preferred_vpn: string | null;
+	auto_connect_on_boot: boolean;
+	interval_s: number;
+	idle_interval_s: number;
+}
+
 export interface VpnTopic {
 	connected: boolean;
 	/** Name of the connected VPN (IPVanish or a profile). */
 	name: string | null;
+	preferred?: string | null;
 	ipvanish: IpVanishStatus;
-	cyberghost?: { ready: boolean; setup: string | null };
+	cyberghost?: CyberGhostStatus | null;
 	profiles: VpnProfile[];
 	updated_ms: number;
 }

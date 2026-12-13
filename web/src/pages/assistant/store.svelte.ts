@@ -15,6 +15,7 @@ import { plainText, previewText } from './md';
 import { speak, stopSpeaking, SpeechStream } from './speech';
 import { reversal, snapshot, type Undo } from './undo';
 import { deltaFor, jobFor, notifyLocal, type Delta, type Job } from './delta';
+import { thumbOf } from './images';
 
 /** Inline live widget a reply asks for (`done.widgets`). */
 export type Widget =
@@ -93,6 +94,9 @@ export interface Prop {
   delta?: Delta;
   /** still running on the PC after the call returned (installs, restarts) */
   job?: Job;
+  /** inline image returned by capture actions (`screen.screenshot`, `camera.snapshot`) */
+  image?: string;
+  thumb?: string;
 }
 
 /** An action Command mode ("Run without asking") already ran. */
@@ -105,6 +109,34 @@ export interface Ran {
   done_ms?: number;
   undo?: Undo;
   undone?: boolean;
+  image?: string;
+  thumb?: string;
+}
+
+function imageFromResult(v: unknown): string | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>;
+  for (const k of ['image', 'data_url', 'data_base64', 'jpeg_base64'] as const) {
+    const raw = o[k];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const s = raw.trim();
+    if (s.startsWith('data:image/')) return s;
+    if (/^[A-Za-z0-9+/=\r\n]{64,}$/.test(s)) return `data:image/jpeg;base64,${s.replace(/\s+/g, '')}`;
+  }
+  return undefined;
+}
+
+function imageFromMsg(m: Msg | undefined): string | undefined {
+  if (!m) return undefined;
+  for (let i = (m.props?.length ?? 0) - 1; i >= 0; i--) {
+    const p = m.props![i];
+    if (p.status === 'executed' && !p.undone && (p.image || p.thumb)) return p.image ?? p.thumb;
+  }
+  for (let i = (m.ran?.length ?? 0) - 1; i >= 0; i--) {
+    const r = m.ran![i];
+    if (r.ok && !r.undone && (r.image || r.thumb)) return r.image ?? r.thumb;
+  }
+  return undefined;
 }
 
 export interface MsgStats {
@@ -418,7 +450,12 @@ class ChatStore {
             .slice(0, n)
             .map((t) => ({
               ...t,
-              messages: t.messages.slice(-MAX_MSGS).map((m) => ({ ...m, atts: m.atts?.map(({ data: _d, thumb, ...a }) => (thumbs ? { ...a, thumb } : a)) })),
+              messages: t.messages.slice(-MAX_MSGS).map((m) => ({
+                ...m,
+                atts: m.atts?.map(({ data: _d, thumb, ...a }) => (thumbs ? { ...a, thumb } : a)),
+                props: m.props?.map(({ image: _i, thumb, ...p }) => (thumbs ? { ...p, thumb } : p)),
+                ran: m.ran?.map(({ image: _i, thumb, ...r }) => (thumbs ? { ...r, thumb } : r)),
+              })),
             })),
         );
       for (const [n, thumbs] of [
@@ -606,6 +643,7 @@ class ChatStore {
     stopSpeaking();
     this.speakingId = null;
     const t = this.#ensureThread(text || 'Photo');
+    const prevBot = t.messages.findLast((m) => m.role === 'assistant');
     if (!opts.regenerate) {
       t.messages.push({ id: uid(), role: 'user', text, ts: Date.now(), atts: atts.length ? atts : undefined, status: 'done' });
     }
@@ -627,12 +665,14 @@ class ChatStore {
     const attachments: AiAttachment[] = atts
       .filter((a) => a.kind !== 'context')
       .map((a) => (a.data ? { kind: 'image', data_base64: a.data, name: a.name ?? a.kind } : a.kind === 'image' ? { kind: 'image', data_base64: a.thumb ?? '', name: a.name } : { kind: a.kind as 'screen' | 'camera' }));
+    const carry = !atts.length ? imageFromMsg(prevBot) : undefined;
+    const sendAtts: AiAttachment[] = attachments.length ? attachments : carry ? [{ kind: 'image', data_base64: carry, name: 'latest-capture.jpg' }] : [];
     const onlyCtx = !attachments.length && atts.length > 0;
     const body = {
       thread_id: t.synced ? t.id : undefined,
       message: withContext(text || (onlyCtx ? 'Take a look at this and tell me what stands out.' : 'What’s in this picture?'), atts),
       model: this.model || undefined,
-      attachments: attachments.length ? attachments : undefined,
+      attachments: sendAtts.length ? sendAtts : undefined,
       regenerate: opts.regenerate || undefined,
     };
 
@@ -663,6 +703,20 @@ class ChatStore {
           if (Array.isArray(src)) bot.sources = src.map(String);
           const why = (j as { route_reason?: unknown }).route_reason;
           if (typeof why === 'string' && why) bot.routeReason = why;
+        } else if (ev.event === 'attachment') {
+          const attEv = j as { index?: unknown; data_url?: unknown } | undefined;
+          const idx = typeof attEv?.index === 'number' ? attEv.index : -1;
+          const url = typeof attEv?.data_url === 'string' ? attEv.data_url : '';
+          const mine = t.messages.findLast((m) => m.role === 'user');
+          const visual = (mine?.atts ?? []).filter((a) => a.kind !== 'context');
+          const target = idx >= 0 ? visual[idx] : undefined;
+          if (target && url.startsWith('data:image/')) {
+            target.data = url;
+            void thumbOf(url, 560).then((th) => {
+              target.thumb = th;
+              this.save();
+            });
+          }
         } else if (ev.event === 'memory') {
           // the assistant saved something to memory while answering: {id, text, source: 'ai'}
           const mem = j as { id?: unknown; text?: unknown } | undefined;
@@ -951,7 +1005,15 @@ class ChatStore {
       bot.text = r.reply ?? '';
       bot.ran = (r.executed ?? []).map((p) => {
         const ok = p.status === 'executed';
-        return { title: p.title ?? 'Action', ok, action: p.action, args: p.args ?? {}, error: p.error, done_ms: doneAt, undo: ok ? reversal(p.action, p.args ?? {}, snap) : undefined };
+        const image = ok ? imageFromResult(p.result) : undefined;
+        const row: Ran = { title: p.title ?? 'Action', ok, action: p.action, args: p.args ?? {}, error: p.error, done_ms: doneAt, undo: ok ? reversal(p.action, p.args ?? {}, snap) : undefined, image };
+        if (image) {
+          void thumbOf(image, 560).then((th) => {
+            row.thumb = th;
+            this.save();
+          });
+        }
+        return row;
       });
       bot.props = (r.actions ?? []).filter((p) => (p.status ?? 'proposed') === 'proposed').map(toProp);
       bot.status = 'done';
@@ -1028,10 +1090,18 @@ class ChatStore {
     try {
       // a failed proposal is spent on the agent (confirm answers 409), so a retry runs the action directly
       const result = await runProposed({ id: p.id, action: p.action, title: p.title, args: p.args, dangerous: p.dangerous, reason: p.reason, proposal_id: retry ? undefined : p.proposal_id });
+      const image = imageFromResult(result);
       p.status = 'executed';
       p.undo = undo;
       p.delta = deltaFor(p.action, p.args, before, result, p.effect);
       p.job = jobFor(p.action, p.title, result);
+      if (image) {
+        p.image = image;
+        void thumbOf(image, 560).then((th) => {
+          p.thumb = th;
+          this.save();
+        });
+      }
       if (p.job) this.#watchJob(p);
       if (!opts.quiet) haptic('success');
     } catch (e) {

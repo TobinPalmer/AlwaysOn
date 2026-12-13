@@ -25,7 +25,9 @@ export interface Jump {
 }
 
 export const JUMPS: Jump[] = [
-  { title: 'Choose Mining Coins', icon: 'coin', path: 'miner', params: { sheet: 'coins' }, keywords: 'coin pearl monero ergo switch', cap: 'miner' },
+  { title: 'Choose Mining Coins', icon: 'coin', path: 'miner', params: { sheet: 'coins' }, keywords: 'coin pearl switch', cap: 'miner' },
+  { title: 'Auto-Connect VPN Before Mining', icon: 'vpn', path: 'miner/config', params: { section: 'mining' }, keywords: 'cyberghost ipvanish vpn mining autostart', cap: 'miner' },
+  { title: 'CyberGhost Settings', icon: 'shield', path: 'vpn', params: { sheet: 'cyberghost' }, keywords: 'cyberghost vpn openvpn credentials profile', cap: 'vpn' },
   { title: 'Chat History', icon: 'history', path: 'assistant', params: { threads: '1' }, keywords: 'threads conversations' },
   { title: 'Choose AI Model', icon: 'sparkle', path: 'assistant', params: { sheet: 'model' }, keywords: 'gemini claude model' },
   { title: 'Your PC', icon: 'laptop', path: 'settings/agent', keywords: 'agent version hostname about pc computer' },
@@ -129,7 +131,8 @@ const KEYWORDS: Record<string, string> = {
   notify: 'notification say speak message',
   settings: 'preferences appearance theme haptics',
   usage: 'quota spend tokens cost',
-  miner: 'mining hashrate earnings',
+  vpn: 'cyberghost ipvanish tailscale openvpn exit node settings',
+  miner: 'mining pearl bzminer hashrate earnings vpn cyberghost',
 };
 
 /**

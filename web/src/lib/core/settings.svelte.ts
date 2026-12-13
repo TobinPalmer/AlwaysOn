@@ -203,7 +203,7 @@ class SettingsStore {
     else delete d.dataset.black;
     if (this.reducedMotion) d.dataset.motion = 'reduce';
     else delete d.dataset.motion;
-    const bg = theme === 'dark' ? (this.current.trueBlack ? '#000000' : '#0c0d0f') : '#f2f2f7';
+    const bg = theme === 'dark' ? (this.current.trueBlack ? '#000000' : '#0b0d10') : '#f1f4f6';
     document.querySelector('meta[name=theme-color]')?.setAttribute('content', bg);
     d.style.backgroundColor = bg;
     if (themeChange) requestAnimationFrame(() => requestAnimationFrame(() => d.removeAttribute('data-theme-switching')));

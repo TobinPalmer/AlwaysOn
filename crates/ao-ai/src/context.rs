@@ -5,8 +5,36 @@ use serde_json::{json, Map, Value};
 /// Topics included in the digest, in priority order (later ones are dropped first when the
 /// digest is too large).
 const TOPICS: &[&str] = &[
-    "system", "perf", "miner", "packages", "media", "weather", "calendar", "network", "audio", "display", "processes", "windows", "vpn", "camera",
-    "mic", "screen", "airpods", "usage.ai",
+    "system",
+    "perf",
+    "perf.sensors",
+    "miner",
+    "power",
+    "vpn",
+    "packages",
+    "media",
+    "weather",
+    "calendar",
+    "network",
+    "network.speedtest",
+    "audio",
+    "display",
+    "processes",
+    "windows",
+    "perf.profiles",
+    "perf.charge_once",
+    "camera",
+    "mic",
+    "screen",
+    "bluetooth",
+    "airpods",
+    "lighting",
+    "automations",
+    "shortcuts",
+    "clipboard",
+    "shell",
+    "usage.ai",
+    "ai.briefing",
 ];
 
 /// Keys never worth sending (bulky / private / useless to a model).
@@ -22,7 +50,7 @@ pub struct DigestOpts {
 
 impl Default for DigestOpts {
     fn default() -> Self {
-        Self { timeline: 20, max_chars: 7000, topics: None }
+        Self { timeline: 20, max_chars: 18_000, topics: None }
     }
 }
 
@@ -151,17 +179,58 @@ fn shape(topic: &str, v: &Value) -> Value {
         "windows" => {
             let wins = v.get("windows").and_then(Value::as_array).cloned().unwrap_or_default();
             let focused = wins.iter().find(|w| w.get("focused").and_then(Value::as_bool) == Some(true)).cloned();
-            let apps: Vec<Value> = wins.iter().filter_map(|w| w.get("app").cloned()).take(12).collect();
-            compact(&json!({"focused": focused.map(|f| json!({"title": f.get("title"), "app": f.get("app")})), "open_apps": apps, "count": wins.len()}), 0, 12)
+            let items: Vec<Value> = wins
+                .iter()
+                .take(16)
+                .map(|w| json!({"title": w.get("title"), "app": w.get("app"), "focused": w.get("focused"), "monitor": w.get("monitor")}))
+                .collect();
+            compact(&json!({"focused": focused.map(|f| json!({"title": f.get("title"), "app": f.get("app")})), "windows": items, "count": wins.len()}), 0, 16)
         }
         "processes" => {
             let mut c = v.clone();
-            if let Some(list) = c.get_mut("processes").or(None).and_then(Value::as_array_mut) {
-                list.truncate(10);
+            if let Some(list) = c.get_mut("processes").and_then(Value::as_array_mut) {
+                list.truncate(15);
             }
-            compact(&c, 0, 10)
+            compact(&c, 0, 15)
         }
-        _ => compact(v, 0, 8),
+        "miner" => {
+            let mut m = v.clone();
+            if let Some(coins) = m.get_mut("coins").and_then(Value::as_array_mut) {
+                for c in coins.iter_mut() {
+                    if let Some(o) = c.as_object_mut() {
+                        if o.get("hashrate_text").is_some() {
+                            o.remove("hashrate");
+                            o.remove("hashrate_unit");
+                        }
+                    }
+                }
+            }
+            compact(&m, 0, 10)
+        }
+        "automations" => {
+            let list = v.get("automations").and_then(Value::as_array).cloned().unwrap_or_default();
+            let items: Vec<Value> = list
+                .iter()
+                .take(16)
+                .map(|a| json!({"id": a.get("id"), "name": a.get("name"), "enabled": a.get("enabled"), "last_run_ms": a.get("last_run_ms"), "trigger": a.get("trigger")}))
+                .collect();
+            compact(&json!({"automations": items, "pause": v.get("pause")}), 0, 16)
+        }
+        "shortcuts" => {
+            let list = v.get("shortcuts").and_then(Value::as_array).cloned().unwrap_or_default();
+            let items: Vec<Value> = list.iter().take(20).map(|s| json!({"id": s.get("id"), "name": s.get("name")})).collect();
+            compact(&json!({"shortcuts": items}), 0, 20)
+        }
+        "clipboard" => {
+            let list = v.get("items").or_else(|| v.get("history")).and_then(Value::as_array).cloned().unwrap_or_default();
+            let items: Vec<Value> = list
+                .iter()
+                .take(4)
+                .map(|it| json!({"kind": it.get("kind"), "preview": it.get("preview").or_else(|| it.get("text")), "ts": it.get("ts")}))
+                .collect();
+            compact(&json!({"items": items}), 0, 4)
+        }
+        _ => compact(v, 0, 10),
     }
 }
 
@@ -209,11 +278,45 @@ pub fn digest(ctx: &Ctx, opts: &DigestOpts) -> Value {
         }
     }
     let caps: Vec<String> = ctx.caps().into_iter().filter(|(_, v)| *v).map(|(k, _)| k).collect();
+    let cfg = ctx.config();
+    let mut settings = Map::new();
+    let miner_sec: Value = cfg.section("miner");
+    if !miner_sec.is_null() {
+        settings.insert(
+            "miner".into(),
+            compact(
+                &json!({
+                    "enabled": miner_sec.get("enabled"),
+                    "auto_start": miner_sec.get("auto_start"),
+                    "cyberghost_on_start": miner_sec.get("cyberghost_on_start"),
+                    "vpn_on_start_name": miner_sec.get("vpn_on_start_name"),
+                    "electricity_usd_per_kwh": miner_sec.get("electricity_usd_per_kwh"),
+                }),
+                0,
+                8,
+            ),
+        );
+    }
+    let vpn_sec: Value = cfg.section("vpn");
+    if !vpn_sec.is_null() {
+        settings.insert(
+            "vpn".into(),
+            compact(
+                &json!({
+                    "preferred_vpn": vpn_sec.get("preferred_vpn"),
+                    "auto_connect_on_boot": vpn_sec.get("auto_connect_on_boot"),
+                }),
+                0,
+                8,
+            ),
+        );
+    }
     let now = chrono::Local::now();
     let mut d = json!({
         "now": now.format("%a %Y-%m-%d %H:%M %Z").to_string(),
-        "machine": {"name": ctx.config().name.unwrap_or_else(ao_core::os::hostname), "os": ao_core::os::OS},
+        "machine": {"name": cfg.name.unwrap_or_else(ao_core::os::hostname), "os": ao_core::os::OS},
         "state": state,
+        "settings": settings,
         "caps": caps,
     });
     if opts.timeline > 0 {

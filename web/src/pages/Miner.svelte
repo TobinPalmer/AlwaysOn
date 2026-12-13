@@ -62,6 +62,7 @@
   import {
     STATE_LABEL,
     unitScale,
+    autoHashUnit,
     primaryCoin,
     startStep,
     totalHash,
@@ -85,8 +86,8 @@
   const t = topic<MinerStatus>('miner');
   const m = $derived(t.value);
   const coin = $derived(primaryCoin(m));
-  const unit = $derived(coin?.display_unit ?? 'MH/s');
   const total = $derived(m ? m.coins.filter((c) => c.device === coin?.device).reduce((s, c) => s + (c.hashrate ?? 0), 0) : 0);
+  const unit = $derived(autoHashUnit(total || coin?.hashrate, coin?.display_unit ?? 'TH/s'));
   const unsupported = $derived(caps.known && !caps.has('miner'));
   const aiOn = $derived(!caps.known || caps.has('ai'));
 
@@ -842,8 +843,9 @@
   function deviceHash(dev: 'gpu' | 'cpu') {
     const cs = (m?.coins ?? []).filter((c) => c.device === dev && c.running && (c.hashrate ?? 0) > 0);
     if (!cs.length || m?.state !== 'mining') return null;
-    const u = cs[0].display_unit ?? (dev === 'gpu' ? 'MH/s' : 'kH/s');
-    return { v: cs.reduce((s, c) => s + (c.hashrate ?? 0), 0) / unitScale(u), unit: u, names: cs.map((c) => c.symbol).join(' + ') };
+    const sum = cs.reduce((s, c) => s + (c.hashrate ?? 0), 0);
+    const u = autoHashUnit(sum, cs[0].display_unit ?? (dev === 'gpu' ? 'TH/s' : 'kH/s'));
+    return { v: sum / unitScale(u), unit: u, names: cs.map((c) => c.symbol).join(' + ') };
   }
   const gpuHash = $derived(deviceHash('gpu'));
   const cpuHash = $derived(deviceHash('cpu'));

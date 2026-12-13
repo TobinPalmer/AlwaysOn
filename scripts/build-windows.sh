@@ -32,9 +32,9 @@ cd "$DEST/src"
 WIN_DEST="$(wslpath -w "$DEST")"
 export CARGO_TARGET_DIR_WIN="$WIN_DEST\\target"
 case "$MODE" in
-  check)   "$CARGO" check --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@" ;;
-  build)   "$CARGO" build --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@" ;;
-  release) "$CARGO" build --release --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@"
+  check)   "$CARGO" check --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@" < /dev/null ;;
+  build)   "$CARGO" build --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@" < /dev/null ;;
+  release) "$CARGO" build --release --target-dir "$CARGO_TARGET_DIR_WIN" --message-format short "$@" < /dev/null
            mkdir -p "$ROOT/dist"
            cp "$DEST/target/release/alwayson.exe" "$ROOT/dist/alwayson.exe"
            echo "Built $ROOT/dist/alwayson.exe" ;;

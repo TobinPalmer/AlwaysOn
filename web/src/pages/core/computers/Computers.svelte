@@ -55,7 +55,7 @@
 
 <div class="computers" in:enter out:leave role="dialog" aria-modal="true" aria-label="Computers">
   <header class="nav" class:solid={collapsed}>
-    <div class="nav-bg chrome-material" aria-hidden="true"></div>
+    <div class="nav-bg" aria-hidden="true"></div>
     <div class="nav-row">
       <div class="lead">
         {#if computers.overviewReturn && computers.active}
@@ -107,12 +107,12 @@
   .nav-bg {
     position: absolute;
     inset: 0;
-    opacity: 0;
-    box-shadow: 0 0.5px 0 var(--separator);
-    transition: opacity var(--dur-ui) var(--ease-out);
+    background: var(--bg-grouped);
+    box-shadow: 0 0.5px 0 transparent;
+    transition: box-shadow var(--dur-ui) var(--ease-out);
   }
   .nav.solid .nav-bg {
-    opacity: 1;
+    box-shadow: 0 0.5px 0 var(--separator);
   }
   .nav-row {
     position: relative;

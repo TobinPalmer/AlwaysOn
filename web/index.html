@@ -6,7 +6,7 @@
     <title>AlwaysOn</title>
     <meta name="description" content="Your PC, always within reach." />
     <meta name="color-scheme" content="dark light" />
-    <meta name="theme-color" content="#0c0d0f" />
+    <meta name="theme-color" content="#0b0d10" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -29,7 +29,7 @@
         if (s.trueBlack) d.dataset.black = '';
         var rm = s.reduceMotion === 'on' || (s.reduceMotion !== 'off' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
         if (rm) d.dataset.motion = 'reduce';
-        var bg = theme === 'dark' ? (s.trueBlack ? '#000000' : '#0c0d0f') : '#f2f2f7';
+        var bg = theme === 'dark' ? (s.trueBlack ? '#000000' : '#0b0d10') : '#f1f4f6';
         document.querySelector('meta[name=theme-color]').setAttribute('content', bg);
         d.style.backgroundColor = bg;
       })();

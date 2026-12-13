@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VpnConfig {
     pub enabled: bool,
@@ -23,11 +23,21 @@ pub struct VpnConfig {
     pub interval_s: u64,
     /// Poll interval when nobody watches (still tracks state changes for the timeline).
     pub idle_interval_s: u64,
+    /// Preferred VPN profile ("CyberGhost", "IPVanish", or a system profile name).
+    pub preferred_vpn: Option<String>,
+    /// Connect `preferred_vpn` automatically when the agent starts.
+    pub auto_connect_on_boot: bool,
 }
 
 impl Default for VpnConfig {
     fn default() -> Self {
-        Self { enabled: true, interval_s: 15, idle_interval_s: 120 }
+        Self {
+            enabled: true,
+            interval_s: 15,
+            idle_interval_s: 120,
+            preferred_vpn: None,
+            auto_connect_on_boot: false,
+        }
     }
 }
 
@@ -114,6 +124,8 @@ pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
     };
     let (s, cat) = if raw["ipvanish"]["installed"].as_bool() == Some(true) { ipvanish::load().await } else { (None, None) };
     let mut v = shape(raw, s.as_ref(), cat.as_deref().map(Vec::as_slice));
+    let cfg: VpnConfig = ctx.module_config("vpn");
+    v["preferred"] = json!(cfg.preferred_vpn);
     #[cfg(windows)]
     {
         v["cyberghost"] = cyberghost;
@@ -152,7 +164,23 @@ async fn after_change(ctx: Ctx) {
     }
 }
 
+fn resolve_default_name(ctx: &Ctx) -> Option<String> {
+    let cfg: VpnConfig = ctx.module_config("vpn");
+    if let Some(pref) = cfg.preferred_vpn.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Some(pref);
+    }
+    if let Some(latest) = ctx.hub().latest("vpn") {
+        let cg_ready = latest["cyberghost"]["ready"].as_bool() == Some(true);
+        let ipv_installed = latest["ipvanish"]["installed"].as_bool() == Some(true);
+        if cg_ready && !ipv_installed {
+            return Some(crate::cyberghost::NAME.into());
+        }
+    }
+    None
+}
+
 async fn connect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
+    let name = name.or_else(|| resolve_default_name(ctx));
     #[cfg(windows)]
     if name.as_deref() == Some(crate::cyberghost::NAME) {
         let result = crate::cyberghost::connect(ctx).await?;
@@ -185,6 +213,9 @@ pub fn router() -> ModRouter {
         .route("/vpn/connect", post(h_connect))
         .route("/vpn/disconnect", post(h_disconnect))
         .route("/vpn/open", post(h_open))
+        .route("/vpn/settings", get(h_settings).put(h_settings_put))
+        .route("/vpn/cyberghost/config", get(h_cg_config).put(h_cg_config_put))
+        .route("/vpn/cyberghost/test", post(h_cg_test))
         .merge(vpn_tools::router())
         .merge(revert::router())
 }
@@ -208,13 +239,14 @@ async fn h_connect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> ApiRe
     connect_with_revert(&ctx, b).await
 }
 async fn connect_with_revert(ctx: &Ctx, b: NameReq) -> ApiResult<Json<Value>> {
-    let was_up = ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true) && b.name.as_deref().is_none_or(|n| v["name"].as_str() == Some(n)));
-    let r = connect(ctx, b.name.clone()).await?;
+    let target = b.name.clone().or_else(|| resolve_default_name(ctx));
+    let was_up = ctx.hub().latest("vpn").is_some_and(|v| v["connected"].as_bool() == Some(true) && target.as_deref().is_none_or(|n| v["name"].as_str() == Some(n)));
+    let r = connect(ctx, target.clone()).await?;
     let ticket = if was_up || r["already_connected"] == true {
         None
     } else {
-        let label = format!("{} connected", b.name.as_deref().unwrap_or("IPVanish"));
-        revert::arm(ctx, b.revert_after_s, "connect", &label, Undo::Disconnect { name: b.name })
+        let label = format!("{} connected", target.as_deref().unwrap_or("IPVanish"));
+        revert::arm(ctx, b.revert_after_s, "connect", &label, Undo::Disconnect { name: target })
     };
     Ok(Json(revert::merge(r, ticket)))
 }
@@ -224,6 +256,57 @@ async fn h_disconnect(State(ctx): State<Ctx>, body: Option<Json<NameReq>>) -> Ap
 }
 async fn h_open(State(_ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     Ok(Json(platform::vpn_open_app().await?))
+}
+
+#[derive(Deserialize, Default)]
+struct VpnSettingsUpdate {
+    #[serde(default)]
+    preferred_vpn: Option<String>,
+    #[serde(default)]
+    clear_preferred: bool,
+    #[serde(default)]
+    auto_connect_on_boot: Option<bool>,
+}
+
+async fn h_settings(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    let c: VpnConfig = ctx.module_config("vpn");
+    Ok(Json(json!({
+        "preferred_vpn": c.preferred_vpn,
+        "auto_connect_on_boot": c.auto_connect_on_boot,
+        "interval_s": c.interval_s,
+        "idle_interval_s": c.idle_interval_s,
+    })))
+}
+
+async fn h_settings_put(State(ctx): State<Ctx>, Json(b): Json<VpnSettingsUpdate>) -> ApiResult<Json<Value>> {
+    let mut c: VpnConfig = ctx.module_config("vpn");
+    if b.clear_preferred {
+        c.preferred_vpn = None;
+    } else if let Some(p) = b.preferred_vpn {
+        c.preferred_vpn = Some(p.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if let Some(auto) = b.auto_connect_on_boot {
+        c.auto_connect_on_boot = auto;
+    }
+    ctx.save_module_config("vpn", &c).map_err(|e| ApiError::internal(format!("Could not save VPN settings: {e}")))?;
+    let _ = refresh(&ctx).await;
+    h_settings(State(ctx)).await
+}
+
+async fn h_cg_config(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::cyberghost::get_config(&ctx)?))
+}
+
+async fn h_cg_config_put(State(ctx): State<Ctx>, Json(b): Json<crate::cyberghost::CyberGhostConfigUpdate>) -> ApiResult<Json<Value>> {
+    let out = crate::cyberghost::update_config(&ctx, b)?;
+    let _ = refresh(&ctx).await;
+    Ok(Json(out))
+}
+
+async fn h_cg_test(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    let out = crate::cyberghost::test_connection(&ctx).await?;
+    let _ = refresh(&ctx).await;
+    Ok(Json(out))
 }
 
 fn arg_name(a: &Value) -> Option<String> {
@@ -269,6 +352,7 @@ pub fn start(ctx: &Ctx) {
     let ctx = ctx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut boot_done = false;
         let mut failures = 0u32;
         loop {
             match refresh(&ctx).await {
@@ -276,6 +360,18 @@ pub fn start(ctx: &Ctx) {
                     failures = 0;
                     let any = v["cyberghost"].is_object() || v["ipvanish"]["installed"].as_bool().unwrap_or(false) || v["profiles"].as_array().is_some_and(|p| !p.is_empty());
                     ctx.set_cap("vpn", any);
+                    if !boot_done {
+                        boot_done = true;
+                        let cfg: VpnConfig = ctx.module_config("vpn");
+                        if any && cfg.auto_connect_on_boot && v["connected"].as_bool() != Some(true) {
+                            let c2 = ctx.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = connect(&c2, cfg.preferred_vpn).await {
+                                    tracing::warn!("vpn auto-connect on startup failed: {e}");
+                                }
+                            });
+                        }
+                    }
                 }
                 Err(ApiError::Unsupported(_)) => {
                     ctx.set_cap("vpn", false);
