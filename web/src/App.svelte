@@ -201,7 +201,7 @@
     background: var(--bg-grouped);
   }
   .mini-dock {
-    position: fixed;
+    position: absolute;
     left: 0;
     right: 0;
     bottom: calc(var(--tabbar-h) + var(--tabbar-bottom) + 8px);

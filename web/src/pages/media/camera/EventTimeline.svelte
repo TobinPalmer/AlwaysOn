@@ -100,7 +100,7 @@
     // when the bar is stuck, bring the top of the (now shorter) list back up under it
     if (stuck && barEl) {
       const sc = barEl.closest<HTMLElement>('[data-page-scroller]');
-      const nav = sc?.querySelector<HTMLElement>('header.nav');
+      const nav = sc?.closest('.page')?.querySelector<HTMLElement>('header.nav') ?? sc?.querySelector<HTMLElement>('header.nav');
       const head = barEl.previousElementSibling as HTMLElement | null;
       if (sc && nav && head) {
         // the bar's natural (unstuck) top = just under the section heading
@@ -117,7 +117,7 @@
   function stick(node: HTMLElement) {
     barEl = node;
     const sc = node.closest<HTMLElement>('[data-page-scroller]');
-    const nav = sc?.querySelector<HTMLElement>('header.nav');
+    const nav = sc?.closest('.page')?.querySelector<HTMLElement>('header.nav') ?? sc?.querySelector<HTMLElement>('header.nav');
     if (!sc || !nav) return;
     let raf = 0;
     const run = () => {
@@ -258,10 +258,10 @@
     font-size: var(--fs-footnote);
     color: var(--label-3);
   }
-  /* sticks flush under the nav bar; overlaps its bottom hairline by a pixel so the two read as one bar */
+  /* sticks flush under the nav bar */
   .bar {
     position: sticky;
-    top: calc(var(--safe-top) + var(--nav-h) - 1px);
+    top: 0;
     z-index: calc(var(--z-nav) + 1);
     margin: -6px calc(-1 * var(--margin)) calc(var(--sp-3) - 6px);
   }

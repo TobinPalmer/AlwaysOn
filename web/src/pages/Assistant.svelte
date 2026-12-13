@@ -1494,21 +1494,17 @@
     position: relative;
     pointer-events: auto;
   }
-  /* Solid header bar when the conversation scrolls under it (no blur/bleed at the top on iOS). */
+  /* Solid header bar above the scroller (no blur/bleed at the top on iOS). */
   .topbar::before {
     content: '';
     position: absolute;
     inset: 0;
     background: var(--bg-grouped);
     box-shadow: 0 0.5px 0 transparent;
-    opacity: 0;
-    transition:
-      opacity var(--dur-fast) var(--ease-out),
-      box-shadow var(--dur-fast) var(--ease-out);
+    transition: box-shadow var(--dur-fast) var(--ease-out);
     pointer-events: none;
   }
   .topbar.solid::before {
-    opacity: 1;
     box-shadow: 0 0.5px 0 var(--separator);
   }
   .tb-side {

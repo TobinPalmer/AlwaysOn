@@ -457,7 +457,7 @@
   // (the shared nav material lets bold text show through; same idea as Media's clipUnderNav)
   function clipUnderNav(node: HTMLElement) {
     const sc = node.closest<HTMLElement>('[data-page-scroller]');
-    const navEl = sc?.querySelector<HTMLElement>('header.nav');
+    const navEl = sc?.closest('.page')?.querySelector<HTMLElement>('header.nav') ?? sc?.querySelector<HTMLElement>('header.nav');
     if (!sc || !navEl) return;
     let raf = 0;
     const run = () => {

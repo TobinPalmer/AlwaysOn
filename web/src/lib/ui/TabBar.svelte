@@ -194,7 +194,7 @@
 
 <style>
   .tabbar {
-    position: fixed;
+    position: absolute;
     left: 50%;
     bottom: var(--tabbar-bottom);
     z-index: var(--z-tabbar);

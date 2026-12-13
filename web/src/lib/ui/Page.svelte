@@ -187,16 +187,7 @@
   }
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div
-  class="page {cls}"
-  bind:this={scroller}
-  onscroll={onScroll}
-  ontouchstart={touchstart}
-  ontouchend={touchend}
-  ontouchcancel={touchend}
-  data-page-scroller
->
+<div class="page {cls}">
   <header class="nav" class:collapsed class:solid={collapsed}>
     <div class="nav-bg" aria-hidden="true"></div>
     <div class="nav-row">
@@ -223,33 +214,44 @@
     </div>
   </header>
 
-  {#if pullable}
-    <div class="ptr" style="--pull-offset:{(isIOS ? -1 : 1) * Math.min(effectivePull, 72) / 2 - 34}px" aria-hidden={!refreshing}>
-      {#if refreshing}
-        <Spinner size={22} />
-      {:else if onrefresh}
-        <span class="ptr-spin" style="opacity:{Math.min(1, effectivePull / THRESH)};transform:rotate({effectivePull * 3}deg)">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="scroller"
+    bind:this={scroller}
+    onscroll={onScroll}
+    ontouchstart={touchstart}
+    ontouchend={touchend}
+    ontouchcancel={touchend}
+    data-page-scroller
+  >
+    {#if pullable}
+      <div class="ptr" style="--pull-offset:{(isIOS ? -1 : 1) * Math.min(effectivePull, 72) / 2 - 34}px" aria-hidden={!refreshing}>
+        {#if refreshing}
           <Spinner size={22} />
-        </span>
-      {:else}
-        <span class="ptr-hint" class:armed style="opacity:{Math.min(1, effectivePull / THRESH)}">
-          <Icon name={pullIcon} size={18} stroke={2.2} />
-          <span>{pullText}</span>
-        </span>
-      {/if}
-    </div>
-  {/if}
-
-  <div class="content" style={pull ? `transform:translateY(${pull}px)` : ''}>
-    {#if large}
-      <div class="large">
-        <h1 class="ltitle" style="transform:scale({titleScale})">{title}</h1>
-        {#if subtitle}<p class="lsub">{subtitle}</p>{/if}
+        {:else if onrefresh}
+          <span class="ptr-spin" style="opacity:{Math.min(1, effectivePull / THRESH)};transform:rotate({effectivePull * 3}deg)">
+            <Spinner size={22} />
+          </span>
+        {:else}
+          <span class="ptr-hint" class:armed style="opacity:{Math.min(1, effectivePull / THRESH)}">
+            <Icon name={pullIcon} size={18} stroke={2.2} />
+            <span>{pullText}</span>
+          </span>
+        {/if}
       </div>
     {/if}
-    {#if header}<div class="pheader">{@render header()}</div>{/if}
-    <div class="body" class:bleed>
-      {@render children()}
+
+    <div class="content" style={pull ? `transform:translateY(${pull}px)` : ''}>
+      {#if large}
+        <div class="large">
+          <h1 class="ltitle" style="transform:scale({titleScale})">{title}</h1>
+          {#if subtitle}<p class="lsub">{subtitle}</p>{/if}
+        </div>
+      {/if}
+      {#if header}<div class="pheader">{@render header()}</div>{/if}
+      <div class="body" class:bleed>
+        {@render children()}
+      </div>
     </div>
   </div>
 </div>
@@ -258,26 +260,36 @@
   .page {
     position: absolute;
     inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-grouped);
+  }
+  .scroller {
+    flex: 1;
+    min-height: 0;
+    position: relative;
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
     background: var(--bg-grouped);
     scrollbar-width: none;
-    /* keep focused / scrolled-into-view content clear of the sticky nav and the floating tab bar */
-    scroll-padding-top: calc(var(--safe-top) + var(--nav-h) + 8px);
+    /* keep focused / scrolled-into-view content clear of the nav edge and the floating tab bar */
+    scroll-padding-top: 8px;
     scroll-padding-bottom: calc(var(--tabbar-inset) + 16px);
   }
-  .page::-webkit-scrollbar {
+  .scroller::-webkit-scrollbar {
     display: none;
   }
 
   /* ----- nav bar ----- */
   .nav {
-    position: sticky;
-    top: 0;
+    flex: none;
+    position: relative;
     z-index: var(--z-nav);
     padding-top: var(--safe-top);
+    background: var(--bg-grouped);
   }
   /* Keep scrolled content out of the status area behind a solid navigation bar with no blur. */
   .nav-bg {
@@ -437,12 +449,12 @@
     position: absolute;
     left: 0;
     right: 0;
-    top: calc(var(--safe-top) + var(--nav-h));
+    top: 0;
     height: 0;
     display: flex;
     justify-content: center;
     pointer-events: none;
-    z-index: 1;
+    z-index: 2;
   }
   .ptr > * {
     /* iOS moves the whole scroll container during rubber-banding. Counter half that movement

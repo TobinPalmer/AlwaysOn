@@ -137,10 +137,8 @@
     const el = barEl;
     const s = el?.closest<HTMLElement>('[data-page-scroller]');
     if (!el || !s) return;
-    const nav = s.querySelector<HTMLElement>(':scope > .nav');
     const io = new IntersectionObserver(([e]) => (barAway = !e.isIntersecting), {
       root: s,
-      rootMargin: `-${Math.round(nav?.getBoundingClientRect().height ?? 0)}px 0px 0px 0px`,
     });
     io.observe(el);
     return () => io.disconnect();
@@ -651,12 +649,12 @@
   }
   /* the log card fills the screen below the title + filters and its lines sit at the bottom, so a
      short log doesn't leave a hole under the last line and new lines always arrive in one place */
-  :global(.page.logpage > .content) {
+  :global(.page.logpage .content) {
     display: flex;
     flex-direction: column;
-    min-height: calc(100% - var(--safe-top) - var(--nav-h));
+    min-height: 100%;
   }
-  :global(.page.logpage > .content > .body) {
+  :global(.page.logpage .content > .body) {
     flex: 1;
     display: flex;
     flex-direction: column;

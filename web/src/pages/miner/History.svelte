@@ -243,7 +243,7 @@
     const sc = el?.closest<HTMLElement>('[data-page-scroller]');
     if (!el || !sc) return;
     const check = () => {
-      const nav = sc.querySelector<HTMLElement>('.nav');
+      const nav = sc.closest('.page')?.querySelector<HTMLElement>('.nav') ?? sc.querySelector<HTMLElement>('.nav');
       const navBottom = (nav?.getBoundingClientRect().bottom ?? 0) + 0.5;
       rangeStuck = sc.scrollTop > 4 && el.getBoundingClientRect().top <= navBottom;
     };
@@ -629,7 +629,7 @@
   }
   .rangebar {
     position: sticky;
-    top: calc(var(--safe-top) + var(--nav-h));
+    top: 0;
     z-index: 6;
     margin: -4px calc(-1 * var(--margin-r)) var(--sp-3) calc(-1 * var(--margin));
     padding: 4px var(--margin-r) 8px var(--margin);
@@ -650,7 +650,7 @@
   .scrubbar {
     position: sticky;
     /* below the pinned range bar */
-    top: calc(var(--safe-top) + var(--nav-h) + 52px);
+    top: 52px;
     z-index: 5;
     height: 0;
     margin-bottom: calc(-1 * var(--gap));

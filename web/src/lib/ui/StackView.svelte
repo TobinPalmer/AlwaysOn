@@ -265,7 +265,7 @@
 
 <style>
   .stack {
-    position: fixed;
+    position: absolute;
     inset: 0;
     overflow: hidden;
     background: var(--bg-grouped);

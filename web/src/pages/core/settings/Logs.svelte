@@ -428,7 +428,7 @@
   }
   .bar {
     position: sticky;
-    top: calc(var(--safe-top) + var(--nav-h));
+    top: 0;
     z-index: 2;
     margin: 0 calc(-1 * var(--margin-r, var(--margin))) 0 calc(-1 * var(--margin));
     padding: var(--sp-2) var(--margin) var(--sp-3);

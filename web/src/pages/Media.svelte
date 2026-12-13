@@ -335,7 +335,7 @@
   const FADE = 36;
   function clipUnderNav(node: HTMLElement, hero = true) {
     const sc = node.closest<HTMLElement>('[data-page-scroller]');
-    const nav = sc?.querySelector<HTMLElement>('header.nav');
+    const nav = sc?.closest('.page')?.querySelector<HTMLElement>('header.nav') ?? sc?.querySelector<HTMLElement>('header.nav');
     if (!sc || !nav) return;
     let raf = 0;
     const run = () => {
