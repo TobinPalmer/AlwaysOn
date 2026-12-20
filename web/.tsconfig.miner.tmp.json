@@ -1,0 +1,1 @@
+{ "extends": "./tsconfig.json", "include": ["src/pages/Miner.svelte", "src/pages/miner/**/*.ts", "src/pages/miner/**/*.svelte", "src/lib/mock/ext/miner.ts", "src/**/*.d.ts"], "exclude": ["src/sw.js"] }

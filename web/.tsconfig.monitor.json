@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/env.d.ts",
+    "src/pages/System.svelte",
+    "src/pages/Processes.svelte",
+    "src/pages/Battery.svelte",
+    "src/pages/Network.svelte",
+    "src/pages/Timeline.svelte",
+    "src/pages/monitor/**/*",
+    "src/lib/mock/ext/monitor.ts"
+  ]
+}

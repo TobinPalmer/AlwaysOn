@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*.d.ts", "src/pages/Files.svelte", "src/pages/Packages.svelte", "src/pages/Vpn.svelte", "src/pages/Notify.svelte", "src/pages/Weather.svelte", "src/pages/Calendar.svelte", "src/pages/everyday/**/*.ts", "src/pages/everyday/**/*.svelte", "src/lib/mock/ext/everyday.ts"]
+}

@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/env.d.ts", "src/pages/core/computers/**/*", "src/lib/core/computers.svelte.ts", "src/lib/mock/computers.ts"]
+}

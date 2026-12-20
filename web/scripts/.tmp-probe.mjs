@@ -1,0 +1,14 @@
+import { chromium } from 'playwright-core';
+import { findChromium } from './chromium.mjs';
+const b = await chromium.launch({ executablePath: findChromium() });
+const p = await b.newPage({ viewport: { width: 393, height: 852 } });
+p.on('pageerror', (e) => console.log('ERR', e.message));
+p.on('console', (m) => m.type() === 'error' && console.log('CONSOLE', m.text().slice(0, 300)));
+const t0 = Date.now();
+await p.goto('http://localhost:5173/?mock=1#/assistant', { waitUntil: 'load', timeout: 90000 });
+console.log('load', Date.now() - t0);
+await p.waitForTimeout(15000);
+console.log(await p.evaluate(() => document.body.innerText.slice(0, 400)));
+console.log('composer?', await p.evaluate(() => !!document.querySelector('.composer')));
+await p.screenshot({ path: 'shots/probe.png' });
+await b.close();

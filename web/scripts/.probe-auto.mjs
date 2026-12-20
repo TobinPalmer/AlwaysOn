@@ -1,0 +1,12 @@
+import { chromium } from 'playwright-core';
+import { findChromium } from './chromium.mjs';
+const route = process.argv[2] || 'automations';
+const browser = await chromium.launch({ executablePath: findChromium() });
+const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+page.on('pageerror', (e) => console.log('PAGEERROR', e.message, e.stack?.split('\n').slice(0, 4).join(' | ')));
+page.on('console', (m) => (m.type() === 'error' || m.type() === 'warning') && console.log('CONSOLE', m.type(), m.text().slice(0, 400)));
+await page.goto(`http://localhost:5173/?mock=1#/${route}`, { waitUntil: 'load', timeout: 180000 });
+await page.waitForTimeout(12000);
+const txt = await page.evaluate(() => document.querySelector('[data-page-scroller]')?.innerText?.slice(0, 1500));
+console.log('TEXT:', txt);
+await browser.close();

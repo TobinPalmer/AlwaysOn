@@ -1,0 +1,11 @@
+import { chromium } from 'playwright-core';
+import { findChromium } from '/home/tobin/Documents/Code/Web/AlwaysOn/web/scripts/chromium.mjs';
+const b = await chromium.launch({ executablePath: findChromium() });
+const p = await b.newPage({ viewport: { width: 393, height: 852 } });
+p.on('pageerror', (e) => console.log('PAGEERR', e.message, e.stack?.split('\n').slice(0,4).join(' | ')));
+p.on('console', (m) => m.type() === 'error' && console.log('CONSOLE', m.text()));
+p.on('response', (r) => (r.status() >= 400 || process.env.ALL) && console.log('HTTP', r.status(), r.url()));
+await p.goto('http://localhost:5173/?mock=1#/' + (process.argv[2] ?? 'battery'), { waitUntil: 'networkidle', timeout: 120000 });
+await p.waitForTimeout(2500);
+console.log((await p.textContent('body')).slice(0, 600));
+await b.close();
