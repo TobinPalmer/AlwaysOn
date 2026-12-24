@@ -111,6 +111,12 @@ For a quick test on the same Wi-Fi, `http://<pc-ip>:7777` also works (no HTTPS, 
 
 Other commands: `alwayson run [--port N]`, `alwayson pair`, `alwayson devices`, `alwayson uninstall`.
 
+### macOS feature notes
+
+The macOS agent currently skips the VPN/IPVanish integration and the remaining
+platform-specific VPN helpers. Those features are TODO for macOS. Android
+Simulator management is available under **More → Android Simulator**.
+
 ## Development
 
 ```sh

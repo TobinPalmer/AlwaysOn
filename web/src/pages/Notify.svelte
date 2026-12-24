@@ -470,8 +470,8 @@
       return out.text || out.title ? out : null;
     }
     if (m === 'attention') return { at, mode: 'attention', text: t || 'Over here!', vol: attnVol, device: myDevice, ...repeatOpt };
-    if (m === 'notify') return t || schedTitle.trim() ? { at, mode, title: schedTitle.trim() || undefined, text: t, actions: replyActions.length ? [...replyActions] : undefined, device: myDevice, ...repeatOpt } : null;
-    if (m === 'speak') return t ? { at, mode, text: t, rate, voice: voice ?? undefined, device: myDevice, ...repeatOpt } : null;
+    if (m === 'notify') return t || schedTitle.trim() ? { at, mode: m, title: schedTitle.trim() || undefined, text: t, actions: replyActions.length ? [...replyActions] : undefined, device: myDevice, ...repeatOpt } : null;
+    if (m === 'speak') return t ? { at, mode: m, text: t, rate, voice: voice ?? undefined, device: myDevice, ...repeatOpt } : null;
     return null;
   }
 

@@ -1,0 +1,122 @@
+<script lang="ts">
+  import Page from '$lib/ui/Page.svelte';
+  import Button from '$lib/ui/Button.svelte';
+  import ListGroup from '$lib/ui/ListGroup.svelte';
+  import ListRow from '$lib/ui/ListRow.svelte';
+  import EmptyState from '$lib/ui/EmptyState.svelte';
+  import { api, authedUrl } from '$lib/core/api';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import type { PageProps } from '$lib/router/routes';
+
+  let { params: _params }: PageProps = $props();
+
+  type Instance = { id: string; name: string; avd: string; serial?: string; android_id: string; running: boolean; salt_straw_installed: boolean };
+  let instances = $state<Instance[]>([]);
+  let loading = $state(false);
+  let creating = $state(false);
+  let selected = $state<string | null>(null);
+  let tick = $state(0);
+  let fullscreen = $state<string | null>(null);
+  let start: {x:number; y:number; time:number; pointer:number} | null = null;
+
+  async function refresh() {
+    loading = true;
+    try { instances = (await api.get<{ instances: Instance[] }>('/android/instances')).instances; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not load Android simulators'); }
+    finally { loading = false; }
+  }
+  async function create() {
+    creating = true;
+    try {
+      const i = await api.post<Instance>('/android/instances', { name: `Salt & Straw ${instances.length + 1}`, install_salt_straw: true }, {timeoutMs: 150000});
+      instances = [i, ...instances]; selected = i.id; toast.show('Fresh Android simulator created', { kind: 'success' });
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not create simulator'); }
+    finally { creating = false; }
+  }
+  async function action(i: Instance, path: string) {
+    try { const updated = await api.post<Instance>(`/android/instances/${i.id}/${path}`, {}, {timeoutMs: 110000}); instances = instances.map(x => x.id === i.id ? updated : x); }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Simulator action failed'); }
+  }
+  async function remove(i: Instance) {
+    if (!window.confirm(`Delete ${i.name} and all its files?`)) return;
+    try { await api.del(`/android/instances/${i.id}`); instances = instances.filter(x => x.id !== i.id); if (selected === i.id) selected = null; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not delete simulator'); }
+  }
+  function point(event: PointerEvent) {
+    const img = event.currentTarget as HTMLImageElement;
+    const rect = img.getBoundingClientRect();
+    const x = Math.max(0, Math.min(img.naturalWidth-1, Math.floor((event.clientX-rect.left)*img.naturalWidth/rect.width)));
+    const y = Math.max(0, Math.min(img.naturalHeight-1, Math.floor((event.clientY-rect.top)*img.naturalHeight/rect.height)));
+    return {x,y};
+  }
+  function down(event: PointerEvent) {
+    const img = event.currentTarget as HTMLImageElement;
+    if (!event.isPrimary || !img.naturalWidth) return;
+    img.setPointerCapture(event.pointerId);
+    start = {...point(event), time:performance.now(), pointer:event.pointerId};
+  }
+  async function tap(i: Instance, event: PointerEvent) {
+    if (!start || event.pointerId !== start.pointer) return;
+    const {x,y,time} = start;
+    start = null;
+    const end = point(event);
+    const ms = Math.round(performance.now()-time);
+    const body = ms > 450 || Math.hypot(end.x-x,end.y-y)>16
+      ? {kind:'swipe',x,y,end_x:end.x,end_y:end.y,ms} : {kind:'tap',x,y};
+    try { await api.post(`/android/instances/${i.id}/input`, body); tick += 1; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not send touch input'); }
+  }
+  async function typeText(i: Instance) {
+    const text = window.prompt('Type on Android');
+    if (text == null) return;
+    try { await api.post(`/android/instances/${i.id}/input`, { kind: 'text', text }); tick += 1; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not send text'); }
+  }
+  async function key(i: Instance, value: string) {
+    try { await api.post(`/android/instances/${i.id}/input`, { kind: 'key', key: value }); tick += 1; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not send key'); }
+  }
+  function full(i: Instance) {
+    fullscreen = fullscreen === i.id ? null : i.id;
+  }
+  $effect(() => {
+    if (!instances.some(i => i.running)) return;
+    const timer = setInterval(() => { if (!document.hidden && !start) tick += 1; }, 1200);
+    return () => clearInterval(timer);
+  });
+  $effect(() => { refresh(); });
+</script>
+
+<Page title="Android Simulator" subtitle="Fresh, persistent Android devices" onrefresh={refresh}>
+  {#snippet actions()}<Button round icon="plus" label="New simulator" loading={creating} onclick={create} />{/snippet}
+  <p class="intro">Each simulator has new userdata and a unique Android ID. New devices install Salt & Straw by default.</p>
+  {#if loading && !instances.length}<EmptyState title="Loading simulators…" />
+  {:else if !instances.length}<EmptyState title="No Android simulators" body="Create one to get a fresh device." />
+    <div class="empty-action"><Button label="Create simulator" onclick={create} /></div>
+  {:else}
+    <ListGroup header="Devices">
+      {#each instances as i (i.id)}
+        <ListRow icon="devices" title={i.name} subtitle={i.running ? `Running · ${i.serial ?? 'connecting'}` : 'Stopped'}>
+          {#snippet accessory()}<Button size="sm" variant={i.running ? 'gray' : 'tinted'} label={i.running ? 'Stop' : 'Start'} onclick={() => action(i, i.running ? 'stop' : 'start')} />{/snippet}
+        </ListRow>
+        {#if i.running}
+          <div class="screen-card" class:fullscreen={fullscreen === i.id}>
+            <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
+            <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
+          </div>
+        {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'Salt & Straw installed' : 'Base device only'} <Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></div>{/if}
+      {/each}
+    </ListGroup>
+  {/if}
+</Page>
+
+<style>
+  .intro { color: var(--label-2); margin: 0 4px 16px; }
+  .screen-card { margin: -8px 0 14px; padding: 0 14px 12px; }
+  .screen-card img { display: block; width: auto; height: auto; margin: auto; max-width: 100%; max-height: 54dvh; object-fit: contain; border-radius: 14px; background: #111; touch-action: none; cursor: pointer; }
+  .screen-card.fullscreen { position: fixed; inset: 0; z-index: 100; margin: 0; padding: max(12px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom)); background: #000; display: grid; place-items: center; }
+  .screen-card.fullscreen img { max-height: calc(100dvh - 170px); max-width: 96vw; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  .device-meta { margin: -8px 14px 14px; color: var(--label-2); font-size: var(--fs-footnote); }
+  code { font-family: ui-monospace, SFMono-Regular, monospace; }
+</style>

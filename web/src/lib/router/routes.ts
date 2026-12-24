@@ -111,6 +111,7 @@ export const ROUTES: RouteDef[] = [
 
   // ----- app -----
   { path: 'settings', title: 'Settings', icon: 'settings', group: 'app', tint: 'neutral', summary: 'Appearance, haptics, devices', load: () => import('$pages/Settings.svelte') },
+  { path: 'android', title: 'Android Simulator', icon: 'devices', group: 'app', tint: 'accent', summary: 'Create and control fresh Android devices', load: () => import('$pages/Android.svelte') },
   { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', skeleton: 'list', load: () => import('$pages/Devices.svelte') },
   { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', skeleton: 'list', load: () => import('$pages/AgentInfo.svelte') },
   { path: 'settings/logs', title: 'Agent Logs', icon: 'terminal', homeTab: 'more', load: () => import('$pages/core/settings/Logs.svelte') },

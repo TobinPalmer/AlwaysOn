@@ -23,7 +23,9 @@ async fn iface() -> ApiResult<String> {
 
 pub async fn wifi_state() -> ApiResult<WifiState> {
     let dev = iface().await?;
-    let (power, pref, info) = tokio::join!(ns(&["-getairportpower", &dev]), ns(&["-listpreferredwirelessnetworks", &dev]), super::wifi());
+    let power_args = ["-getairportpower", &dev];
+    let pref_args = ["-listpreferredwirelessnetworks", &dev];
+    let (power, pref, info) = tokio::join!(ns(&power_args), ns(&pref_args), super::wifi());
     let enabled = power.stdout.trim_end().ends_with("On");
     let current = info.filter(|_| enabled).and_then(|w| {
         Some(WifiCurrent {
