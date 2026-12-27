@@ -144,13 +144,13 @@ export function sse(gen: (signal?: AbortSignal | null) => AsyncGenerator<[string
 /** Stream text word-by-word as `delta` events then `done` (the shape ao-ai uses). */
 export function sseText(text: string, signal?: AbortSignal | null, extra: Record<string, unknown> = {}): Response {
   return sse(async function* (sig) {
-    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3.8-flash-medium', ...extra }];
+    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-helium-medium', ...extra }];
     await sleep(420, sig);
     const words = text.match(/\S+\s*/g) ?? [text];
     for (let i = 0; i < words.length; i += 2) {
       yield ['delta', { text: words.slice(i, i + 2).join('') }];
       await sleep(25 + Math.random() * 35, sig);
     }
-    yield ['done', { text, model: 'gemini-3.8-flash-medium', latency_ms: 1800, warm: true, actions: [] }];
+    yield ['done', { text, model: 'gemini-helium-medium', latency_ms: 1800, warm: true, actions: [] }];
   }, signal);
 }

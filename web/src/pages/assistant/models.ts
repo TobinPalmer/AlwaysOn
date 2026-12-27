@@ -1,5 +1,5 @@
 // Model list + friendly labels. Ids come from the agent (`GET /ai/models`, parsed from `agy models`),
-// e.g. "gemini-3.8-flash-medium" → "Gemini 3.8 Flash" + effort "Medium".
+// e.g. "gemini-helium-medium" → "Gemini Helium" + effort "Medium".
 
 import { api } from '$lib/core/api';
 import type { AiModel, AiModelsResponse, AiRecentCall, AiStatus } from '$lib/types/ai';
@@ -33,7 +33,7 @@ export function groupModels(models: AiModel[]): { family: string; label: string;
   return order.filter((f) => groups.has(f)).map((f) => ({ family: f, label: familyLabel(f), models: groups.get(f)! }));
 }
 
-/** One model with its reasoning-effort variants ("Gemini 3.8 Flash" → Low / Medium / High). */
+/** One model with its reasoning-effort variants ("Gemini Helium" → Low / Medium / High). */
 export interface ModelGroup {
   key: string;
   name: string;
@@ -60,7 +60,7 @@ export function groupByModel(models: AiModel[]): ModelGroup[] {
 /** Short effort label for the inline picker. */
 export const effortShort = (e: string | null | undefined) => (e === 'medium' ? 'Med' : e === 'xhigh' ? 'X-High' : effortLabel(e));
 
-/** "Gemini 3.8 Flash" → "Flash", "Claude Sonnet 5.5" → "Sonnet", "GPT-OSS 120B" → "GPT-OSS" (for compact copy). */
+/** "Gemini Helium" → "Flash", "Claude Sonnet 5.5" → "Sonnet", "GPT-OSS 120B" → "GPT-OSS" (for compact copy). */
 export function nickname(name: string): string {
   const words = name.split(/\s+/).filter((w) => !/^(gemini|claude)$/i.test(w) && !/^v?\d[\d.]*[a-z]?$/i.test(w));
   return words.join(' ') || name;

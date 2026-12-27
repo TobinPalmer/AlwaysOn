@@ -368,7 +368,7 @@ function explain(c: ExplainCtx): { text: string; actions: Proposal[] } {
 function explainStream(body: Body, signal?: AbortSignal | null): Response {
   const { text, actions } = explain(body as ExplainCtx);
   return X.sse(async function* (sig) {
-    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3.8-flash-medium', feature: 'explain-event' }];
+    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-helium-medium', feature: 'explain-event' }];
     await X.sleep(380, sig);
     const words = text.match(/\S+\s*/g) ?? [text];
     for (let i = 0; i < words.length; i += 2) {
@@ -376,7 +376,7 @@ function explainStream(body: Body, signal?: AbortSignal | null): Response {
       await X.sleep(22 + Math.random() * 30, sig);
     }
     yield ['actions', actions];
-    yield ['done', { text, model: 'gemini-3.8-flash-medium', latency_ms: 1600, actions }];
+    yield ['done', { text, model: 'gemini-helium-medium', latency_ms: 1600, actions }];
   }, signal);
 }
 

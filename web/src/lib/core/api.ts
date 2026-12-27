@@ -173,7 +173,9 @@ export async function request<T = unknown>(path: string, opts: RequestOptions = 
         const code: ErrorCode =
           body?.code ??
           (res.status === 401 ? 'unauthorized' : res.status === 404 ? 'not_found' : res.status === 501 ? 'unsupported' : res.status === 409 ? 'conflict' : res.status >= 500 ? 'internal' : 'bad_request');
-        const err = new ApiError(res.status, code, body?.error ?? res.statusText ?? 'Request failed', body);
+        const rawMessage: unknown = body?.error ?? res.statusText ?? 'Request failed';
+        const message = typeof rawMessage === 'string' ? rawMessage : rawMessage && typeof rawMessage === 'object' && 'error' in rawMessage ? String((rawMessage as { error?: unknown }).error) : String(rawMessage);
+        const err = new ApiError(res.status, code, message, body);
         err.computer = tgt?.id;
         if (code === 'unauthorized') unauthorizedListeners.forEach((f) => f(err));
         if (res.status >= 500 && res.status !== 501 && attempt < retries) throw err;

@@ -125,7 +125,8 @@ fn get_ai() -> Result<Arc<Ai>, ApiError> {
 
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
 pub async fn start(ctx: Ctx) {
-    let cfg: AiConfig = ctx.module_config("ai");
+    let mut cfg: AiConfig = ctx.module_config("ai");
+    cfg.migrate_legacy_models();
     let cfg = Arc::new(RwLock::new(cfg));
     let agy = agy::Agy::new(ctx.clone());
     let backup = purdue::Purdue::new(ctx.paths().sub("ai").join("purdue.key"));

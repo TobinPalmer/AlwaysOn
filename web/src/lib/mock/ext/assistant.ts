@@ -20,9 +20,9 @@ const pick = <T>(xs: T[]) => xs[Math.floor(Math.random() * xs.length)];
 // ------------------------------------------------------------------------------------------ models
 
 const MODELS: AiModel[] = [
-  { id: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low)', family: 'gemini', effort: 'low', quota_remaining: 0.94 },
-  { id: 'gemini-3.8-flash-medium', name: 'Gemini 3.8 Flash (Medium)', family: 'gemini', effort: 'medium', quota_remaining: 0.94 },
-  { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)', family: 'gemini', effort: 'high', quota_remaining: 0.94 },
+  { id: 'gemini-helium-low', name: 'Gemini Helium (Low)', family: 'gemini', effort: 'low', quota_remaining: 0.94 },
+  { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', family: 'gemini', effort: 'medium', quota_remaining: 0.94 },
+  { id: 'gemini-helium-high', name: 'Gemini Helium (High)', family: 'gemini', effort: 'high', quota_remaining: 0.94 },
   { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', family: 'gemini', effort: 'medium', quota_remaining: 0.72 },
   { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (Extra High)', family: 'gemini', effort: 'xhigh', quota_remaining: 0.72 },
   { id: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5', family: 'claude', effort: null, quota_remaining: 0.58 },
@@ -34,8 +34,8 @@ const SETTINGS: AiSettings = {
   enabled: true,
   agy_path: 'C:\\Users\\tobin\\.local\\bin\\agy.exe',
   workdir: 'C:\\ProgramData\\AlwaysOn\\ai',
-  chat_model: 'gemini-3.8-flash-medium',
-  fast_model: 'gemini-3.8-flash-low',
+  chat_model: 'gemini-helium-medium',
+  fast_model: 'gemini-helium-low',
   purdue_backup_enabled: false,
   purdue_backup_configured: true,
   purdue_backup_model: 'qwen3.8:27b',
@@ -365,7 +365,7 @@ function status(): AiStatus {
     [
       ['Gemini Pro', 'Gemini 4 Neon (Extra High)', 'gemini_pro'],
       ['Gemini Pro', 'Gemini 4 Carbon (Medium)', 'gemini_pro'],
-      ['Gemini Flash', 'Gemini 3.8 Flash', 'gemini_flash'],
+      ['Gemini Flash', 'Gemini Helium', 'gemini_flash'],
       ['Claude & GPT', 'Claude Sonnet 5.5', 'claude_gpt'],
       ['Claude & GPT', 'Claude Opus 5.5 (Max)', 'claude_gpt'],
     ].map(([group, model, k]) => ({ group, model, remaining_pct: Math.round(POOL[k]), reset: rtext(k), reset_ms: RESET[k] }))),
@@ -400,7 +400,7 @@ function usageAi(): UsageAiTopic {
         {
           name: 'Gemini Flash',
           description: 'Everyday model for chat, briefings and commands',
-          buckets: [bucket('gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)', 'gemini_flash'), bucket('gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)', 'gemini_flash'), bucket('gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)', 'gemini_flash')],
+          buckets: [bucket('gemini-helium-low', 'Gemini Helium (Low)', 'gemini_flash'), bucket('gemini-helium-medium', 'Gemini Helium (Medium)', 'gemini_flash'), bucket('gemini-helium-high', 'Gemini Helium (High)', 'gemini_flash')],
         },
         { name: 'Claude & GPT', description: 'Third-party models, weekly quota', buckets: [bucket('claude-sonnet-5.5', 'Claude Sonnet 5.5', 'claude_gpt'), bucket('claude-opus-5.5-max', 'Claude Opus 5.5 (Max)', 'claude_gpt'), bucket('gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)', 'claude_gpt')] },
       ],

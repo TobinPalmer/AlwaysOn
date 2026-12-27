@@ -1,7 +1,7 @@
 //! agy process manager: warm pool of persistent `--input-format stream-json` sessions, queueing,
 //! timeouts, cancellation, tool guard and usage accounting.
 //!
-//! Latency (measured in WSL, gemini-3.8-flash-low): cold process start + first turn ≈ 7–9 s;
+//! Latency (measured in WSL, gemini-helium-low): cold process start + first turn ≈ 7–9 s;
 //! a turn on a warm session ≈ 1.6–3 s; image turns (agent opens the file) ≈ 4–5 s.
 //! Each warm session keeps its conversation, so the runner recycles it after
 //! `max_turns_per_session` turns or `max_session_tokens` input tokens, and every prompt starts

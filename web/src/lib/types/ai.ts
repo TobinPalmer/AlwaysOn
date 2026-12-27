@@ -1,7 +1,7 @@
 // Types for the AI module (crates/ao-ai). See docs/API.md "AI (`ao-ai`)" and docs/AI.md.
 
 export interface AiModel {
-	id: string; // e.g. "gemini-3.8-flash-low"
+	id: string; // e.g. "gemini-helium-low"
 	name: string; // display name
 	family: 'gemini' | 'claude' | 'other';
 	provider?: 'gemini' | 'purdue' | 'openai' | 'antigravity' | string;

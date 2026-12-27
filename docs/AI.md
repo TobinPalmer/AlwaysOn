@@ -2,7 +2,7 @@
 
 AlwaysOn's primary provider uses the **official Antigravity CLI (`agy`)** and its signed-in
 subscription through its documented `stream-json` print mode. Every model `agy models` lists
-(Gemini 4 Carbon/Neon/Hydrogen/Argon, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, …) can be chosen
+(Gemini 4 Carbon/Neon/Hydrogen/Argon, Gemini Helium, Claude Opus/Sonnet 5.5, …) can be chosen
 per feature or per request.
 
 On Windows the agent runs `agy` through WSL. On Linux and macOS it runs natively.
@@ -52,7 +52,7 @@ through Antigravity.
 | Log doctor (failed upgrades, miner errors) | `POST /ai/log-doctor` | chat | SSE |
 | Actions for automations/shortcuts | `ai.ask {question, topic?, data?}` → `{text, model}`, `ai.briefing.refresh` | fast | JSON |
 
-Defaults: `chat_model = gemini-3.8-flash-medium`, `fast_model = gemini-3.8-flash-low`, both
+Defaults: `chat_model = gemini-helium-medium`, `fast_model = gemini-helium-low`, both
 changeable at runtime with `PUT /ai/settings` (also `effort`, warm pool size, briefing schedule,
 anomaly watcher on/off + hourly limit). Any request may pass `model` to override.
 

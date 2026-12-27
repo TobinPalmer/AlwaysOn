@@ -1044,7 +1044,7 @@ function doctorCrash(lines: string[], signal?: AbortSignal | null): Response {
     registerProposal({ proposal_id: '', action: 'miner.restart', title: 'Restart miner', args: { coins: [coin] }, reason: 'Relaunch BzMiner with the new settings', dangerous: true, status: 'proposed', source: 'log-doctor', created_ms: Date.now() }),
   ];
   return sseStream(async function* (sig) {
-    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-3.8-flash-medium', feature: 'log_doctor', source: 'miner' }];
+    yield ['meta', { request_id: 'r' + Date.now(), model: 'gemini-helium-medium', feature: 'log_doctor', source: 'miner' }];
     await sleep(520, sig);
     const words = md.match(/\S+\s*/g) ?? [md];
     for (let i = 0; i < words.length; i += 2) {
@@ -1052,7 +1052,7 @@ function doctorCrash(lines: string[], signal?: AbortSignal | null): Response {
       await sleep(22 + Math.random() * 30, sig);
     }
     yield ['actions', props];
-    yield ['done', { request_id: 'r' + Date.now(), text: md, model: 'gemini-3.8-flash-medium', latency_ms: 2400, warm: true, actions: props }];
+    yield ['done', { request_id: 'r' + Date.now(), text: md, model: 'gemini-helium-medium', latency_ms: 2400, warm: true, actions: props }];
   }, signal);
 }
 

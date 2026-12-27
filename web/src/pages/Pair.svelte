@@ -20,6 +20,7 @@
   import Button from '$lib/ui/Button.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import { session, deviceName } from '$lib/core/session.svelte.js';
+  import { computers } from '$lib/core/computers.svelte.js';
   import { api, ApiError, setToken } from '$lib/core/api';
   import { haptic } from '$lib/core/haptics';
   import { settings } from '$lib/core/settings.svelte.js';
@@ -80,7 +81,19 @@
   // ------------------------------------------------------------------ host discovery
   let health = $state<Health | null>(null);
   let hostState = $state<'loading' | 'ok' | 'error'>('loading');
-  const remoteUrl = $derived(settings.current.connection?.remoteUrl ?? '');
+  const remoteUrl = $derived.by(() => {
+    const value = settings.current.connection?.remoteUrl ?? '';
+    return value && value !== location.origin ? value : '';
+  });
+
+  // A shared hosted app is not an agent. Clear an old self-origin value from an earlier setup.
+  $effect(() => {
+    const value = settings.current.connection?.remoteUrl;
+    if (value && value === location.origin) {
+      const { remoteUrl: _drop, ...rest } = settings.current.connection ?? {};
+      settings.set('connection', rest);
+    }
+  });
 
   async function probe() {
     hostState = 'loading';
@@ -103,7 +116,7 @@
       }
     }
     const h = location.hostname;
-    if (!isLoopback(h)) return h;
+    if (!isLoopback(h) && health?.ok) return h;
     // served from localhost (dev / on the PC itself): only the agent's own LAN address is meaningful
     return health?.addr && !isLoopback(health.addr) ? health.addr : null;
   });
@@ -180,6 +193,15 @@
     try {
       // Same contract as session.confirm(), but we hold the pairing screen for the success moment
       // and only hand over to the app (session.boot) once it has played.
+      if (remoteUrl) {
+        const added = await computers.confirmPair(remoteUrl, code, requestId);
+        computers.switchTo(added.id);
+        saveName();
+        fromRect = glyphEl?.getBoundingClientRect() ?? null;
+        done = true;
+        session.refresh().catch(() => {});
+        return;
+      }
       const res = await api.post<PairConfirmResponse>('/pair/confirm', { code, device, request_id: requestId });
       setToken(res.token);
       saveName();
@@ -204,7 +226,7 @@
     error = null;
     saveName();
     try {
-      const r = await session.requestCode(device);
+      const r = remoteUrl ? await computers.requestPair(remoteUrl) : await session.requestCode(device);
       requestId = r.request_id;
       now = Date.now();
       expiresAt = now + (r.expires_in || 120) * 1000;

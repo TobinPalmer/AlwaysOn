@@ -113,7 +113,7 @@ class UsageData {
 
   modelOf = (id: string) => this.models.find((m) => m.id === id);
   nameOf = (id: string) => shortName(this.modelOf(id), id);
-  /** "Gemini 3.8 Flash (Medium)": tells apart variants of one model */
+  /** "Gemini Helium (Medium)": tells apart variants of one model */
   fullName = (id: string) => {
     const e = this.modelOf(id)?.effort ?? id.match(/-(low|medium|high|xhigh|max)$/)?.[1];
     return e ? `${this.nameOf(id)} (${effortLabel(e)})` : this.nameOf(id);

@@ -13,9 +13,9 @@
 // already-paired phone to pair again. Other computers are reached by absolute URL with their own
 // bearer token (each agent sends CORS for *.ts.net origins; crates/alwayson/src/multi.rs).
 //
-// localStorage is per origin: the registry lives with the home-screen app that created it (e.g. the
-// one served by https://laptop.tailnet.ts.net). Opening the PWA from the Mac's own URL is a separate
-// app with its own registry.
+// localStorage is per origin. The registry belongs to the normal AlwaysOn app URL, while the saved
+// computer entries can point at either computer's Tailscale URL. This lets one hosted PWA be the
+// control surface for both machines instead of installing a separate app from each agent.
 //
 // ── Launch / resume rules ───────────────────────────────────────────────────────────────────────
 // 1. Plain resume (app backgrounded, process alive): nothing reloads; in-memory state keeps the
@@ -23,17 +23,11 @@
 // 2. Reload within the same app session (iOS discards the WebContent process under memory pressure
 //    and reloads the page; pull-to-refresh; bfcache misses): sessionStorage `ao.active` survives
 //    those, so we reopen that computer in the main UI.
-// 3. Real cold start (first launch, or after a force-quit — sessionStorage is gone) with 2+ computers:
-//    show the Computers screen. With one computer, go straight in.
-// 4. Fallback heuristic for 2 vs 3: iOS can also kill the *whole* standalone app while it sits in the
-//    background, which wipes sessionStorage exactly like a force-quit does — the two are
-//    indistinguishable from inside the page. We record `{id, hiddenAt}` whenever the app is hidden;
-//    if the app comes back cold within RESUME_WINDOW_MS of being hidden we treat it as "reopened",
-//    not "freshly launched", and stay on that computer. Rationale: a relaunch minutes after leaving
-//    is almost always the user continuing what they were doing (and the Computers screen is one tap
-//    away in the sidebar), while after a longer gap the overview is the more useful first screen.
-//    Limitation: after a long time in the background iOS may cold-start the app and the user lands
-//    on the Computers screen rather than the last computer.
+// 3. Real cold start (first launch, or after a force-quit — sessionStorage is gone) checks all saved
+//    computers. If exactly one is online it opens that computer. If several are online, it shows the
+//    chooser. With no saved choice, the first launch therefore asks only when there is a real choice.
+// 4. A soft close records the selected computer in localStorage. Reopening resumes it even when the
+//    other computer is also online. The sidebar remains available for switching at any time.
 //
 // Query hooks (screenshots / links): ?computers=1 (overview), ?drawer=1 (sidebar open),
 // ?computer=<id> (enter that one), ?addcomputer=1 (Add Computer sheet), ?manage=<id> (that
@@ -158,8 +152,6 @@ const KEY = 'ao.computers';
 const MOCK_KEY = 'ao.mock.computers';
 const ACTIVE_KEY = 'ao.active';
 const LAST_KEY = 'ao.lastActive';
-/** See "Launch / resume rules" (4) above. */
-const RESUME_WINDOW_MS = 10 * 60_000;
 const POLL_MS = 5000;
 
 /** The simulated second computer (?mock=1). lib/mock/computers.ts answers for this origin. */
@@ -259,16 +251,21 @@ class Computers {
     const byId = (id: string | null | undefined) => (id ? this.list.find((c) => c.id === id || c.machineId === id) : undefined);
     const session_ = byId(sessionStorage.getItem(ACTIVE_KEY));
     const last = readJson<{ id: string; hiddenAt: number }>(localStorage, LAST_KEY);
-    const recent = last && Date.now() - last.hiddenAt < RESUME_WINDOW_MS ? byId(last.id) : undefined;
+    // A soft close should always resume the last computer. There is no reliable browser API that
+    // distinguishes a force-quit from the OS reclaiming a backgrounded PWA, so the persisted choice
+    // is the least surprising behavior in both cases. The Computers screen remains one tap away.
+    const recent = byId(last?.id);
     const asked = byId(q.get('computer'));
     const fallback = byId(last?.id) ?? this.list.find((c) => this.isOrigin(c)) ?? this.list[0];
     const pick = asked ?? session_ ?? recent ?? fallback;
     // a deep link into a page (notification, shortcut, shared link) opens that page, not the overview
     const deep = /^#\/(?!home(?:[?/]|$))[a-z]/i.test(location.hash) || !!q.get('sheet');
     // ?mock=1: the overview only when asked (?computers=1), so page deep links / screenshots are stable
-    this.overview = q.get('computers') === '1' || (!this.#mock && !deep && !asked && !session_ && !recent && this.list.length > 1);
+    const coldMultiple = !this.#mock && !deep && !asked && !session_ && !recent && this.list.length > 1;
+    this.overview = q.get('computers') === '1' || coldMultiple;
     this.drawer = q.get('drawer') === '1';
     if (pick) this.#apply(pick);
+    if (coldMultiple) void this.#chooseOnlineComputer();
 
     const pairUrl = q.get('pair');
     if (pairUrl) this.adding = { url: normalizeUrl(pairUrl) ?? pairUrl, code: q.get('code') ?? undefined };
@@ -305,6 +302,17 @@ class Computers {
         if (info) this.#learn(this.activeId, info);
       });
     });
+  }
+
+  /** On the first launch, use the only reachable computer without making the user choose it. */
+  async #chooseOnlineComputer() {
+    await Promise.all(this.list.map((c) => this.refresh(c.id)));
+    const online = this.list.filter((c) => this.status[c.id]?.state === 'online');
+    if (online.length === 1) {
+      this.switchTo(online[0].id);
+      return;
+    }
+    this.overview = true;
   }
 
   // ───────────── persistence ─────────────

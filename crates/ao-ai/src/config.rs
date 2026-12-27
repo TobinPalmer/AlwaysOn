@@ -67,8 +67,8 @@ impl Default for AiConfig {
             enabled: true,
             agy_path: None,
             workdir: "/tmp/alwayson-ai".into(),
-            chat_model: "gemini-3.8-flash-medium".into(),
-            fast_model: "gemini-3.8-flash-low".into(),
+            chat_model: "gemini-helium-medium".into(),
+            fast_model: "gemini-helium-low".into(),
             vision_model: None,
             effort: None,
             purdue_backup_enabled: false,
@@ -94,6 +94,24 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Migrate defaults from releases that targeted the retired Flash model IDs.
+    /// User-selected models are preserved, while the old built-in defaults move to
+    /// the currently advertised Gemini model in the enterprise `agy` subscription.
+    pub fn migrate_legacy_models(&mut self) {
+        fn migrate(value: &mut String) {
+            *value = match value.as_str() {
+                "gemini-3.8-flash-low" => "gemini-helium-low".into(),
+                "gemini-3.8-flash-medium" => "gemini-helium-medium".into(),
+                "gemini-3.8-flash-high" => "gemini-helium-high".into(),
+                _ => return,
+            };
+        }
+        migrate(&mut self.chat_model);
+        migrate(&mut self.fast_model);
+        if let Some(value) = self.vision_model.as_mut() { migrate(value); }
+        if let Some(value) = self.background_model.as_mut() { migrate(value); }
+    }
+
     pub fn vision_model(&self) -> String {
         self.vision_model.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| self.chat_model.clone())
     }
@@ -243,10 +261,10 @@ mod tests {
     fn background_override_and_patch() {
         let mut c = AiConfig::default();
         assert_eq!(c.background_model_at(1000), c.fast_model);
-        let p: SettingsPatch = serde_json::from_str(r#"{"background_model":"gemini-3.8-flash-medium","background_model_until_ms":5000,"pause_background_below_pct":120}"#).unwrap();
+        let p: SettingsPatch = serde_json::from_str(r#"{"background_model":"gemini-helium-medium","background_model_until_ms":5000,"pause_background_below_pct":120}"#).unwrap();
         p.apply(&mut c).unwrap();
         assert_eq!(c.pause_background_below_pct, 90);
-        assert_eq!(c.background_model_at(4999), "gemini-3.8-flash-medium");
+        assert_eq!(c.background_model_at(4999), "gemini-helium-medium");
         assert_eq!(c.background_model_at(5000), c.fast_model);
         // absent fields leave the override alone
         serde_json::from_str::<SettingsPatch>(r#"{"anomalies_enabled":true}"#).unwrap().apply(&mut c).unwrap();
@@ -255,6 +273,22 @@ mod tests {
         serde_json::from_str::<SettingsPatch>(r#"{"background_model":null,"background_model_until_ms":null}"#).unwrap().apply(&mut c).unwrap();
         assert_eq!((c.background_model.as_deref(), c.background_model_until_ms), (None, None));
         assert!(serde_json::from_str::<SettingsPatch>(r#"{"background_model":"bad model!"}"#).unwrap().apply(&mut c).is_err());
+    }
+
+    #[test]
+    fn migrates_retired_flash_defaults() {
+        let mut c = AiConfig {
+            chat_model: "gemini-3.8-flash-medium".into(),
+            fast_model: "gemini-3.8-flash-low".into(),
+            vision_model: Some("gemini-3.8-flash-high".into()),
+            background_model: Some("gemini-3.8-flash-medium".into()),
+            ..Default::default()
+        };
+        c.migrate_legacy_models();
+        assert_eq!(c.chat_model, "gemini-helium-medium");
+        assert_eq!(c.fast_model, "gemini-helium-low");
+        assert_eq!(c.vision_model.as_deref(), Some("gemini-helium-high"));
+        assert_eq!(c.background_model.as_deref(), Some("gemini-helium-medium"));
     }
 
     #[test]
