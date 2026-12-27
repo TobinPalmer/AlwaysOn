@@ -5,9 +5,10 @@
 //   optimistic({ apply: () => t.patch(...), rollback: () => t.patch(...), run: () => runAction(...) })
 
 import type { ActionResult, ActionSpec } from '$lib/types/core';
-import { api, ApiError } from './api';
+import { api, ApiError, getTarget } from './api';
 import { haptic } from './haptics';
 import { toast } from './toast.svelte.js';
+import { caps } from './session.svelte.js';
 
 export interface RunOptions {
   /** Don't toast on errors (caller handles them). */
@@ -18,6 +19,11 @@ export interface RunOptions {
 }
 
 export async function runAction<T = unknown>(id: string, args: Record<string, unknown> = {}, opts: RunOptions = {}): Promise<T | undefined> {
+  if (id.startsWith('miner.') && (caps.isMac || (caps.known && !caps.has('miner')))) {
+    const error = new Error('Mining is disabled on this computer.');
+    if (!opts.silent) toast.error(error);
+    throw error;
+  }
   try {
     const res = await api.post<ActionResult<T>>(`/actions/${encodeURIComponent(id)}`, args, { signal: opts.signal });
     if (opts.success) toast.success(opts.success);
@@ -30,18 +36,22 @@ export async function runAction<T = unknown>(id: string, args: Record<string, un
   }
 }
 
+let cachedTarget: ReturnType<typeof getTarget>;
 let specsCache: Promise<ActionSpec[]> | null = null;
+const available = (spec: ActionSpec) => !spec.id.startsWith('miner.') || (!caps.isMac && (!caps.known || caps.has('miner')));
 export function listActions(force = false): Promise<ActionSpec[]> {
-  if (!specsCache || force) {
+  const target = getTarget();
+  if (!specsCache || force || target !== cachedTarget) {
+    cachedTarget = target;
     specsCache = api
       .get<{ actions: ActionSpec[] }>('/actions')
       .then((r) => r.actions ?? [])
       .catch((e) => {
-        specsCache = null;
+        if (target === cachedTarget) specsCache = null;
         throw e;
       });
   }
-  return specsCache;
+  return specsCache.then((specs) => target === getTarget() ? specs.filter(available) : []);
 }
 
 /**

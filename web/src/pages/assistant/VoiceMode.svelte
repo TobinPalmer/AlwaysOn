@@ -49,6 +49,7 @@
   let botId = $state<string | null>(null);
   let spoken = $state(0);
   let error = $state('');
+  let errorTitle = $state('Can’t hear you');
   let sessionStart = $state(0);
   let now = $state(0);
   let orb = $state<HTMLDivElement>();
@@ -109,13 +110,16 @@
     const status = m.status;
     const typing = chat.isTyping(m);
     untrack(() => {
-      if (!ss) return;
       if (status === 'error') {
-        ss.push(`${txt}\n\n${m.error ?? 'Something went wrong.'}\n`);
-        ss.end();
+        ss?.stop();
+        ss = null;
+        errorTitle = 'Gemini unavailable';
+        error = m.error ?? 'Couldn’t connect to Gemini.';
+        phase = 'error';
         haptic('error');
         return;
       }
+      if (!ss) return;
       if (txt) ss.push(txt);
       if ((status === 'done' || status === 'stopped') && !typing) {
         if (!txt && m.props?.length) ss.push(`I’ve put ${m.props.length === 1 ? 'an action' : `${m.props.length} actions`} in the chat for you to confirm.\n`);
@@ -236,6 +240,7 @@
           const fatal = code === 'audio-capture' || code === 'language-not-supported' || ((code === 'not-allowed' || code === 'service-not-allowed') && !(auto && everHeard));
           if (fatal) {
             phase = 'error';
+            errorTitle = 'Can’t hear you';
             error = msg;
             haptic('error');
           } else phase = 'paused'; // e.g. iOS wanting a fresh tap to reopen the mic
@@ -267,6 +272,7 @@
     }
     if (!alive) return;
     const s: SpeechStream = new SpeechStream({
+      engine: 'phone',
       onstart: () => {
         if (ss === s && phase === 'thinking') {
           phase = 'speaking';
@@ -311,6 +317,7 @@
       ss?.stop();
       sysLine = text;
       const s: SpeechStream = new SpeechStream({
+        engine: 'phone',
         onstart: () => {
           if (ss !== s) return;
           phase = 'speaking';
@@ -531,6 +538,7 @@
       haptic('medium');
       muted = false;
       error = '';
+      errorTitle = 'Can’t hear you';
       restarts = 0;
       listen(false);
     } else if (phase === 'listening' && dict && (heard || heardInterim)) {
@@ -633,7 +641,7 @@
       case 'paused':
         return 'Tap the orb to talk';
       case 'error':
-        return 'Microphone unavailable';
+        return errorTitle;
       case 'unsupported':
         return 'Voice isn’t available here';
     }
@@ -703,7 +711,7 @@
         </div>
       {:else if phase === 'error'}
         <div class="explain">
-          <h2>Can’t hear you</h2>
+          <h2>{errorTitle}</h2>
           <p>{error}</p>
           <button class="type" onclick={orbTap}><Icon name="refresh" size={18} />Try again</button>
         </div>

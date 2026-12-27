@@ -288,6 +288,7 @@
     flex: none;
     position: relative;
     z-index: var(--z-nav);
+    isolation: isolate;
     padding-top: var(--safe-top);
     background: var(--bg-grouped);
   }
@@ -296,6 +297,7 @@
     position: absolute;
     inset: 0;
     background: var(--bg-grouped);
+    opacity: 1;
     box-shadow: 0 0.5px 0 transparent;
     transition: box-shadow var(--dur-ui) var(--ease-out);
   }

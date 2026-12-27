@@ -6,8 +6,7 @@ subscription through its documented `stream-json` print mode. Every model `agy m
 per feature or per request.
 
 On Windows the agent runs `agy` through WSL. On Linux and macOS it runs natively.
-The `ai` capability requires AI to be enabled and either `agy` to be installed or the Purdue backup
-to have a key and be enabled.
+The `ai` capability requires AI to be enabled and either `agy` to be installed or a Purdue or OpenAI key to be configured.
 
 ## Purdue GenAI Studio backup
 
@@ -27,6 +26,14 @@ selected default and shows which model answered. Requests can contain selected i
 context and conversation history.
 The backup also applies to enabled background features. Enabling it is per computer, and the
 agent reads the key from disk for each backup request.
+
+## Explicit provider selection
+
+Assistant & Privacy lists configured providers together. Selecting Purdue sends that request
+directly to Purdue GenAI Studio. Selecting an OpenAI model sends it directly to OpenAI. OpenAI
+models become available after placing an API key in `ai/openai.key` inside the agent data folder.
+The supported choices are GPT-4.1, GPT-4.1 mini and o4-mini. Gemini and Claude remain available
+through Antigravity.
 
 ## Features
 

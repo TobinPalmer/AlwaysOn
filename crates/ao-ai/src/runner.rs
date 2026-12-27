@@ -23,6 +23,7 @@ use crate::agy::AgyRef;
 use crate::config::AiConfig;
 use crate::prompts;
 use crate::purdue::{Purdue, MODEL_LABEL};
+use crate::openai::OpenAi;
 
 /// Tools the sandboxed agent may start. Anything else (browser, subagents, workflows, image
 /// generation, MCP…) kills the session immediately. Shell/writes/URL fetches are additionally
@@ -296,6 +297,7 @@ pub struct RunnerStatus {
 pub struct Runner {
     agy: AgyRef,
     pub(crate) purdue: Purdue,
+    pub(crate) openai: OpenAi,
     cfg: Arc<parking_lot::RwLock<AiConfig>>,
     idle: Mutex<HashMap<String, Vec<Session>>>,
     busy_info: Mutex<HashMap<u64, SessionInfo>>,
@@ -319,11 +321,12 @@ fn key_of(model: &str, schema: Option<Schema>, effort: Option<&str>) -> String {
 }
 
 impl Runner {
-    pub(crate) fn new(agy: AgyRef, cfg: Arc<parking_lot::RwLock<AiConfig>>, purdue: Purdue) -> RunnerRef {
+    pub(crate) fn new(agy: AgyRef, cfg: Arc<parking_lot::RwLock<AiConfig>>, purdue: Purdue, openai: OpenAi) -> RunnerRef {
         let max = cfg.read().max_processes.clamp(1, 8);
         Arc::new(Self {
             agy,
             purdue,
+            openai,
             cfg,
             idle: Default::default(),
             busy_info: Default::default(),
@@ -360,7 +363,7 @@ impl Runner {
 
     /// Mark a model as "in use" so the maintenance loop keeps a warm session for it.
     pub fn touch(&self, model: &str, schema: Option<Schema>) {
-        if self.agy.path().is_none() {
+        if model.starts_with("purdue:") || model.starts_with("openai:") || self.agy.path().is_none() {
             return;
         }
         let effort = self.cfg.read().effort.clone();
@@ -519,6 +522,16 @@ impl Runner {
     /// session reused.
     pub async fn run(self: &Arc<Self>, spec: TurnSpec, deltas: Option<mpsc::Sender<String>>, cancel: CancellationToken) -> Result<TurnResult, String> {
         let cfg = self.cfg.read().clone();
+        if spec.model.starts_with("purdue:") {
+            if !self.purdue.configured() { return Err("Purdue provider is not configured".into()); }
+            let started = Instant::now();
+            return self.purdue.run(&spec, deltas.as_ref(), &cancel, spec.timeout.unwrap_or(Duration::from_secs(cfg.turn_timeout_s.max(10))), started).await;
+        }
+        if spec.model.starts_with("openai:") {
+            if !self.openai.configured() { return Err("OpenAI provider is not configured".into()); }
+            let started = Instant::now();
+            return self.openai.run(&spec, deltas.as_ref(), &cancel, spec.timeout.unwrap_or(Duration::from_secs(cfg.turn_timeout_s.max(10))), started).await;
+        }
         let backup = self.backup_available(&cfg);
         let timeout = spec.timeout.unwrap_or(Duration::from_secs(cfg.turn_timeout_s.max(10)));
         let request_started = Instant::now();

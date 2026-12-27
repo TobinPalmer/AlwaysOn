@@ -85,19 +85,28 @@
     }
   }
 
-  let showAll = $state(false);
+  let provider = $state('all');
   const gemini = $derived((models ?? []).filter((m) => m.family === 'gemini'));
-  const others = $derived((models ?? []).filter((m) => m.family !== 'gemini'));
-  const visible = $derived(showAll || (cfg && others.some((m) => m.id === cfg!.chat_model)) ? (models ?? []) : gemini);
+  const providerOptions = $derived([
+    { value: 'all', label: 'All' },
+    ...(gemini.length ? [{ value: 'gemini', label: 'Gemini' }] : []),
+    ...((models ?? []).some((m) => m.provider === 'purdue') ? [{ value: 'purdue', label: 'Purdue' }] : []),
+    ...((models ?? []).some((m) => m.provider === 'openai') ? [{ value: 'openai', label: 'OpenAI' }] : []),
+  ]);
+  const visible = $derived(
+    provider === 'all' ? (models ?? []) : provider === 'gemini' ? gemini : (models ?? []).filter((m) => m.provider === provider),
+  );
   const EFFORT: Record<string, string> = { low: 'Fastest', medium: 'Balanced', high: 'Thorough', xhigh: 'Deep thinking', max: 'Maximum effort' };
   function modelSub(m: AiModel) {
-    const parts = [m.effort ? EFFORT[m.effort] : m.family === 'claude' ? 'Anthropic' : 'Other'];
+    const provider = m.provider === 'purdue' ? 'Purdue GenAI Studio' : m.provider === 'openai' ? 'OpenAI' : m.family === 'claude' ? 'Anthropic' : m.family === 'gemini' ? 'Google Gemini' : 'Other';
+    const parts = [provider, ...(m.effort ? [EFFORT[m.effort]] : [])];
     if (m.quota_remaining != null) parts.push(`${Math.round(m.quota_remaining * 100)}% quota left`);
     return parts.join(' · ');
   }
   function chooseModel(m: AiModel) {
     if (!cfg || m.id === cfg.chat_model) return;
     haptic('select');
+    provider = m.provider === 'purdue' || m.provider === 'openai' ? m.provider : m.family === 'gemini' ? 'gemini' : 'all';
     void put({ chat_model: m.id });
   }
 
@@ -136,13 +145,14 @@
     settings.patch('ai', { briefing: { ...prefs.briefing, morning: v } });
     void put({ briefing_morning: v ? cfg?.briefing_morning || '07:30' : '' });
   }
-  const SECTIONS: { key: string; title: string; icon: IconName }[] = [
+  const sections: { key: string; title: string; icon: IconName }[] = [
     { key: 'system', title: 'PC Health', icon: 'activity' },
     { key: 'miner', title: 'Miner', icon: 'pickaxe' },
     { key: 'calendar', title: 'Calendar', icon: 'calendar' },
     { key: 'weather', title: 'Weather', icon: 'cloud-sun' },
     { key: 'updates', title: 'Updates', icon: 'download' },
   ];
+  const SECTIONS = $derived(sections.filter((s) => s.key !== 'miner' || caps.has('miner')));
   const sectionsOn = $derived(SECTIONS.filter((s) => prefs.briefing.sections?.[s.key] !== false).length);
   function setSection(key: string, v: boolean) {
     settings.patch('ai', { briefing: { ...prefs.briefing, sections: { ...prefs.briefing.sections, [key]: v } } });
@@ -248,12 +258,12 @@
       {:else if models?.length === 0}
         <ListRow title="Antigravity models unavailable" subtitle="The Assistant uses Purdue while the backup is enabled." />
       {:else}
+        {#if providerOptions.length > 2}
+          <Segmented size="sm" label="AI provider" options={providerOptions} value={provider} onchange={(v) => (provider = v)} />
+        {/if}
         {#each visible as m (m.id)}
           <ListRow title={m.name} subtitle={modelSub(m)} checked={cfg?.chat_model === m.id} haptic={false} onclick={() => chooseModel(m)} />
         {/each}
-        {#if others.length && visible.length !== (models?.length ?? 0)}
-          <ListRow title={`Show ${others.length} More Models`} icon="chevron-down" iconTint="none" onclick={() => (showAll = true)} />
-        {/if}
       {/if}
     </ListGroup>
 

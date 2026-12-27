@@ -13,7 +13,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import { settings, type NotificationPrefs } from '$lib/core/settings.svelte.js';
-  import { session } from '$lib/core/session.svelte.js';
+  import { caps, session } from '$lib/core/session.svelte.js';
   import { haptic, isIOS } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
   import { enablePush, disablePush, permission, sendTest, support, syncPush, type PushPermission } from './push';
@@ -115,13 +115,14 @@
     }
   }
 
-  const CATS: { key: string; title: string; subtitle: string; icon: IconName; tint: 'bad' | 'warn' | 'accent' | 'cool' | 'neutral' }[] = [
+  const categories: { key: string; title: string; subtitle: string; icon: IconName; tint: 'bad' | 'warn' | 'accent' | 'cool' | 'neutral' }[] = [
     { key: 'temps', title: 'High Temperatures', subtitle: 'CPU or GPU running hot for a while', icon: 'thermometer', tint: 'bad' },
     { key: 'miner', title: 'Miner Stopped', subtitle: 'Crashed, paused by a rule, or hashrate dropped', icon: 'pickaxe', tint: 'warn' },
     { key: 'updates', title: 'Updates Available', subtitle: 'Apps, drivers and the agent', icon: 'download', tint: 'accent' },
     { key: 'camera', title: 'Camera Motion', subtitle: 'Movement seen by the PC camera', icon: 'camera', tint: 'cool' },
     { key: 'offline', title: 'PC Offline', subtitle: 'Asleep, shut down or lost network', icon: 'power', tint: 'neutral' },
   ];
+  const CATS = $derived(categories.filter((c) => c.key !== 'miner' || caps.has('miner')));
   const onCount = $derived(CATS.filter((c) => n.categories[c.key]).length);
   const pc = $derived(session.info?.name ?? 'your PC');
   $effect(() => {

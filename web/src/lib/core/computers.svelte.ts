@@ -45,7 +45,7 @@ import type { TailscaleStatus } from '$lib/types/extras';
 import { untrack } from 'svelte';
 import { api, ApiError, setTarget, type ApiTarget } from './api';
 import { hub } from './live.svelte.js';
-import { session, deviceName } from './session.svelte.js';
+import { session, deviceName, caps } from './session.svelte.js';
 import { transport } from './transport';
 import { nav } from '$lib/router/router.svelte.js';
 import type { TabId } from '$lib/router/routes';
@@ -386,7 +386,7 @@ class Computers {
     }
     setTarget(this.target(c), (id, token) => this.#update(id, { token }));
     hub.switchTo(this.storageKey('ao.live-cache', c));
-    session.switchInfo(this.storageKey('ao.info', c));
+    session.switchInfo(this.storageKey('ao.info', c), c.platform);
   }
 
   /** Enter a computer (from the overview, the sidebar, or a card). Instant from cache. */
@@ -435,8 +435,7 @@ class Computers {
   /** Every tab back to its root; keep the current tab when the new computer can show it. */
   #resetStacks() {
     let tab: TabId = nav.activeTab;
-    const caps = session.info?.caps;
-    if (caps && ((tab === 'miner' && !caps.miner) || (tab === 'assistant' && caps.ai === false))) tab = 'home';
+    if ((tab === 'miner' && !caps.has('miner')) || (tab === 'assistant' && !caps.has('ai') && caps.known)) tab = 'home';
     for (const t of Object.keys(nav.stacks) as TabId[]) {
       const root = nav.stacks[t][0];
       nav.stacks[t] = [{ ...root, params: {} }];

@@ -76,8 +76,8 @@
 
   // ── default tab ──
   type TabId = NonNullable<Settings['defaultTab']>;
-  const tabChoices = $derived(TABS.filter((t) => (t.id === 'miner' ? caps.has('miner') || !caps.known : t.id === 'assistant' ? caps.has('ai') || !caps.known : true)));
-  const defaultTab = $derived<TabId>(s.defaultTab ?? 'home');
+  const tabChoices = $derived(TABS.filter((t) => (t.id === 'miner' ? caps.has('miner') : t.id === 'assistant' ? caps.has('ai') || !caps.known : true)));
+  const defaultTab = $derived<TabId>(tabChoices.find((t) => t.id === s.defaultTab)?.id ?? 'home');
   let tabOpen = $state(false);
   $effect(() => {
     if (params?.sheet === 'tab') tabOpen = true;

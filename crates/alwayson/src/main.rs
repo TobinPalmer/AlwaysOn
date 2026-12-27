@@ -104,6 +104,8 @@ fn run(paths: Paths, port: Option<u16>) -> anyhow::Result<()> {
         ao_packages::start(ctx.clone()).await;
         ao_extras::start(ctx.clone()).await;
         ao_ai::start(ctx.clone()).await;
+        #[cfg(target_os = "macos")]
+        start_tailscale_autoconnect();
         tokio::spawn(auth::stale_loop(ctx.clone()));
         auth::register_actions(&ctx);
         push::start(&ctx);
@@ -111,6 +113,46 @@ fn run(paths: Paths, port: Option<u16>) -> anyhow::Result<()> {
         ctx.timeline().info("agent", format!("AlwaysOn agent started on {}", ao_core::os::hostname()));
         server::serve(ctx).await
     })
+}
+
+/// Tailscale's macOS app starts its backend at login, but it can come up a few
+/// seconds after the AlwaysOn LaunchAgent. Give the backend a short window to
+/// appear, then ask the CLI to restore the signed-in connection.
+#[cfg(target_os = "macos")]
+fn start_tailscale_autoconnect() {
+    tokio::spawn(async move {
+        let bin = if ao_core::cmd::which("tailscale") {
+            Some("tailscale".to_string())
+        } else {
+            [
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                "/opt/homebrew/bin/tailscale",
+                "/usr/local/bin/tailscale",
+            ]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).is_file())
+            .map(str::to_string)
+        };
+        let Some(bin) = bin else {
+            tracing::debug!("Tailscale CLI not found, skipping macOS auto-connect");
+            return;
+        };
+
+        for attempt in 0..8 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let out = ao_core::cmd::run(&bin, &["up"], std::time::Duration::from_secs(20)).await;
+            if out.ok() {
+                tracing::info!("Tailscale connected at macOS startup");
+                return;
+            }
+            tracing::debug!(attempt = attempt + 1, error = %out.stderr.trim(), "Tailscale startup connection not ready");
+        }
+        tracing::warn!("Tailscale was not connected at macOS startup");
+    });
 }
 
 fn init_logging(paths: &Paths) -> tracing_appender::non_blocking::WorkerGuard {

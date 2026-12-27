@@ -42,8 +42,8 @@
 
   const groups = $derived(data ? groupByModel(data.models) : []);
   const families = $derived(
-    ['gemini', 'claude', 'other']
-      .map((f) => ({ family: f, label: familyLabel(f), items: groups.filter((g) => (f === 'other' ? g.family !== 'gemini' && g.family !== 'claude' : g.family === f)) }))
+    ['gemini', 'purdue', 'openai', 'claude', 'other']
+      .map((f) => ({ family: f, label: f === 'purdue' ? 'Purdue GenAI Studio' : f === 'openai' ? 'OpenAI' : familyLabel(f), items: groups.filter((g) => (g.variants[0].provider ?? g.family) === f) }))
       .filter((f) => f.items.length),
   );
   const lines = $derived(strengths(groups, data?.defaults));
@@ -171,7 +171,7 @@
   <span class="check" class:on aria-hidden="true">{#if on}<Icon name="check" size={19} stroke={2.6} />{/if}</span>
 {/snippet}
 
-<Sheet bind:open title="Model" subtitle="Runs through Antigravity on {pc}" detents={['auto']}>
+<Sheet bind:open title="Model" subtitle="Providers configured on {pc}" detents={['auto']}>
   {#if error && !data}
     <EmptyState icon="warning" tone="warn" title="Couldn’t load models" body={error} compact>
       {#snippet action()}<Button variant="tinted" icon="refresh" onclick={onretry}>Try again</Button>{/snippet}
@@ -229,7 +229,7 @@
                       <span class="text">
                         <span class="title"><span class="name">{g.name}</span>{#if isWarm(status, m.id)}{@render ready()}{/if}</span>
                         <span class="str wrap">{out(m) ? `Quota used up${reset ? ` · resets ${reset}` : ''}` : lines.get(g.key)}</span>
-                        {#if status && !out(m)}<span class="meta">{firstWords(status, m.id)}</span>{/if}
+                        {#if status && !m.provider && !out(m)}<span class="meta">{firstWords(status, m.id)}</span>{/if}
                       </span>
                       {@render quota(m)}
                       {@render check(sel)}

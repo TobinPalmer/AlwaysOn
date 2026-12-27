@@ -46,7 +46,9 @@ class Session {
   }
 
   /** Multi-computer switch: show the new computer's cached /info instantly (refresh() follows). */
-  switchInfo(key: string) {
+  platform = $state<string>();
+  switchInfo(key: string, platform?: string) {
+    this.platform = platform;
     this.#infoKey = key;
     this.info = cachedInfo(key);
     this.error = null;
@@ -156,14 +158,30 @@ class Session {
 export const session = new Session();
 
 export const caps = {
+  get isMac(): boolean {
+    return session.platform === 'macos' || session.info?.os === 'macos';
+  },
   has(name: string): boolean {
+    // The miner is deliberately unavailable on macOS. The agent already reports
+    // this, but an older cached /info response can survive a computer switch and
+    // briefly expose mining controls until the fresh response arrives.
+    if ((name === 'miner' || name.startsWith('miner_')) && this.isMac) return false;
     return !!session.info?.caps?.[name];
+  },
+  allows(name?: string): boolean {
+    if (!name) return true;
+    if (name === 'miner') return this.has(name);
+    return !this.known || this.has(name);
   },
   get known(): boolean {
     return !!session.info;
   },
   get all(): Record<string, boolean> {
-    return session.info?.caps ?? {};
+    const all = { ...(session.info?.caps ?? {}) };
+    if (this.isMac) {
+      for (const name of Object.keys(all)) if (name === 'miner' || name.startsWith('miner_')) all[name] = false;
+    }
+    return all;
   },
 };
 

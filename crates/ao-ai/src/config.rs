@@ -151,7 +151,7 @@ pub struct SettingsPatch {
 impl SettingsPatch {
     pub fn apply(self, c: &mut AiConfig) -> Result<(), String> {
         const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
-        let valid_model = |m: &str| !m.is_empty() && m.len() < 80 && m.chars().all(|ch| ch.is_ascii_alphanumeric() || "-._".contains(ch));
+        let valid_model = |m: &str| !m.is_empty() && m.len() < 80 && m.chars().all(|ch| ch.is_ascii_alphanumeric() || "-._:".contains(ch));
         if let Some(m) = self.chat_model {
             if !valid_model(&m) {
                 return Err("invalid chat_model".into());

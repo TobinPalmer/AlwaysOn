@@ -34,20 +34,28 @@
   function clear(...els: (HTMLElement | null)[]) {
     for (const e of els) {
       if (!e) continue;
-      e.style.transform = '';
       e.getAnimations().forEach((a) => a.cancel());
+      // Cancel before clearing the inline value. WebKit can otherwise keep the
+      // animation's composited surface alive for a frame and leave text in the
+      // navigation bar looking soft after an interrupted transition.
+      e.style.transform = '';
       const d = dimOf(e);
       if (d) {
-        d.style.opacity = '';
         d.getAnimations().forEach((a) => a.cancel());
+        d.style.opacity = '';
       }
     }
   }
 
   let animating: Animation[] = [];
+  let transitionSerial = 0;
   function finishRunning() {
-    for (const a of animating) a.finish();
+    // A new navigation can interrupt a push/pop. Finishing an animation with
+    // `fill: forwards` leaves its transform applied, which is especially prone
+    // to stale blurred compositing on iOS. Cancel and clear every layer instead.
+    for (const a of animating) a.cancel();
     animating = [];
+    clear(...Array.from(root?.querySelectorAll<HTMLElement>('.layer') ?? []));
   }
 
   $effect(() => {
@@ -57,6 +65,7 @@
   });
 
   async function run(ev: NonNullable<typeof nav.event>) {
+    const serial = ++transitionSerial;
     const reduce = settings.reducedMotion;
     if (ev.type === 'tab') {
       finishRunning();
@@ -91,6 +100,9 @@
           ];
       animating = anims;
       await Promise.allSettled(anims.map((a) => a.finished));
+      if (serial !== transitionSerial) return;
+      clear(top, under);
+      animating = [];
       if (reveal === ev.from.key) reveal = null;
       return;
     }
@@ -125,6 +137,9 @@
         ];
     animating = anims;
     await Promise.allSettled(anims.map((a) => a.finished));
+    if (serial !== transitionSerial) return;
+    clear(leaving, under);
+    animating = [];
     nav.finishLeave();
     if (reveal === ev.to.key) reveal = null;
   }
@@ -164,6 +179,7 @@
     const s = nav.stack;
     const top = el(s[s.length - 1].key);
     if (!top) return;
+    transitionSerial++;
     finishRunning();
     g = { x0: t.clientX, y0: t.clientY, w: root!.clientWidth, top, under: null, dx: 0, decided: false, vt: new VelocityTracker() };
     g.vt.add(t.clientX, t.clientY);

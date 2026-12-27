@@ -7,6 +7,7 @@
 // silent…). Opt-in `presets` adds quick actions with fixed args ('Switch to Silent', 'Boost Fans');
 // run any action hit with `runHit(h)` so preset args are sent.
 
+import { getTarget } from './api';
 import { rank, fold, type Ranked } from './fuzzy';
 import { listActions, runAction, type RunOptions } from './actions';
 import { caps } from './session.svelte.js';
@@ -174,21 +175,26 @@ export const ROUTE_COLORS: Record<string, string> = {
 };
 export const routeColor = (path: string): string | undefined => ROUTE_COLORS[path];
 
-export const allowed = (cap?: string) => !cap || !caps.known || caps.has(cap);
+export const allowed = (cap?: string) => caps.allows(cap);
 export const groupTitle = (g?: string) => GROUPS.find((x) => x.id === g)?.title;
 
 /** Pages a user can open from search (everything routable except public / tab-internal pages). */
 export const searchablePages = () => ROUTES.filter((r) => !r.public && r.path !== '404' && allowed(r.cap));
 
+let cachedTarget: ReturnType<typeof getTarget>;
 let actionsCache: ActionSpec[] | null = null;
+const availableAction = (a: ActionSpec) => !a.id.startsWith('miner.') || (!caps.isMac && (!caps.known || caps.has('miner')));
 /** No-arg actions, deduped by id (cached after the first successful fetch). */
 export async function loadActions(): Promise<ActionSpec[]> {
-  if (actionsCache) return actionsCache;
+  const target = getTarget();
+  if (actionsCache && target === cachedTarget) return cachedActions();
   const a = await listActions();
+  if (target !== getTarget()) return [];
+  cachedTarget = target;
   actionsCache = [...new Map(a.map((s) => [s.id, s])).values()];
-  return actionsCache;
+  return actionsCache.filter(availableAction);
 }
-export const cachedActions = () => actionsCache ?? [];
+export const cachedActions = () => cachedTarget === getTarget() ? (actionsCache ?? []).filter(availableAction) : [];
 
 export type Hit =
   | { kind: 'page'; r: RouteDef; hits: number[]; score: number; subHits?: number[] }
@@ -232,7 +238,7 @@ export function search(
   );
   const jumps = rankWide(JUMPS.filter((j) => allowed(j.cap)), n, (j) => [j.title, j.keywords], limits.jumps ?? 2);
   type Act = { a: ActionSpec; preset?: Record<string, unknown>; kw?: string };
-  const pool: Act[] = specs.filter((a) => !a.args || Object.keys(a.args).length === 0).map((a) => ({ a }));
+  const pool: Act[] = specs.filter((a) => availableAction(a) && (!a.args || Object.keys(a.args).length === 0)).map((a) => ({ a }));
   if (limits.presets) {
     const ids = new Set(specs.map((s) => s.id));
     for (const p of PRESETS) {

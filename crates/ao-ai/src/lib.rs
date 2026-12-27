@@ -16,6 +16,7 @@ mod memory;
 pub mod prompts;
 pub mod protocol;
 mod purdue;
+mod openai;
 pub mod runner;
 mod sse;
 mod threads;
@@ -61,7 +62,7 @@ impl Ai {
 
     pub fn ready(&self) -> bool {
         let cfg = self.cfg.read();
-        cfg.enabled && (self.agy.path().is_some() || self.runner.backup_available(&cfg))
+        cfg.enabled && (self.agy.path().is_some() || self.runner.purdue.configured() || self.runner.openai.configured())
     }
 
     /// Error unless at least one provider is available.
@@ -70,7 +71,7 @@ impl Ai {
             return Err(ApiError::Conflict("AI is disabled in settings".into()));
         }
         if !self.ready() {
-            return Err(ApiError::unsupported("Antigravity CLI unavailable. Set up the Purdue backup in Assistant & Privacy."));
+            return Err(ApiError::unsupported("No AI provider is configured. Set up Gemini, Purdue, or OpenAI in Assistant & Privacy."));
         }
         *self.last_request.lock() = Some(Instant::now());
         Ok(())
@@ -128,7 +129,8 @@ pub async fn start(ctx: Ctx) {
     let cfg = Arc::new(RwLock::new(cfg));
     let agy = agy::Agy::new(ctx.clone());
     let backup = purdue::Purdue::new(ctx.paths().sub("ai").join("purdue.key"));
-    let runner = runner::Runner::new(agy.clone(), cfg.clone(), backup);
+    let openai = openai::OpenAi::new(ctx.paths().sub("ai").join("openai.key"));
+    let runner = runner::Runner::new(agy.clone(), cfg.clone(), backup, openai);
     usage_log::init(ctx.paths().sub("ai"));
     let ai = Arc::new(Ai {
         ctx: ctx.clone(),

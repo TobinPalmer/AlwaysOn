@@ -480,6 +480,8 @@ export interface SpeechStreamOptions {
   onstart?: () => void;
   /** everything spoken after end(), or stopped */
   onend?: (stopped: boolean) => void;
+  /** Override the saved voice destination for this stream. */
+  engine?: 'phone' | 'pc';
 }
 
 /**
@@ -506,11 +508,12 @@ export class SpeechStream {
   #pulse = 0;
   #pulseAt = 0;
   /** decided once per stream so a reply never switches voices halfway */
-  #engine: 'phone' | 'pc' = speechEngine();
+  #engine: 'phone' | 'pc';
   #pcStop = { stopped: false };
 
   constructor(o: SpeechStreamOptions = {}) {
     this.#o = o;
+    this.#engine = o.engine ?? speechEngine();
   }
 
   /** speech comes out of the PC's speakers (POST /speak) rather than this phone */

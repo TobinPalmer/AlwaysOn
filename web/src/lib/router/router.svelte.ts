@@ -16,6 +16,7 @@
 // still see them), and returning to the tab later writes the plain root URL so a reload won't
 // re-trigger them.
 
+import { caps } from '$lib/core/session.svelte.js';
 import { findRoute, ROUTES, TABS, type RouteDef, type TabId } from './routes';
 import { settings } from '$lib/core/settings.svelte.js';
 
@@ -146,6 +147,10 @@ class Router {
 
   push(path: string, params: Record<string, string | number | undefined> = {}) {
     const route = findRoute(path) ?? NOT_FOUND;
+    if (route.cap === 'miner' && !caps.has('miner')) {
+      history.replaceState({ ao: 0 }, '', hrefFor('home'));
+      return this.#fromUrl(false);
+    }
     const p = clean(params);
     if (route.tab) {
       if (has(p)) this.#setRootParams(route.tab, p);
@@ -213,6 +218,7 @@ class Router {
 
   /** Switch tab; switching to the active tab pops to its root. */
   tab(id: TabId) {
+    if (id === 'miner' && !caps.has('miner')) id = 'home';
     if (id === this.activeTab) {
       this.popToRoot();
       return;
@@ -227,6 +233,10 @@ class Router {
 
   replace(path: string, params: Record<string, string> = {}) {
     const route = findRoute(path) ?? NOT_FOUND;
+    if (route.cap === 'miner' && !caps.has('miner')) {
+      history.replaceState({ ao: 0 }, '', hrefFor('home'));
+      return this.#fromUrl(false);
+    }
     const tab = this.activeTab;
     const s = this.stacks[tab];
     this.stacks[tab] = [...s.slice(0, -1), { key: keySeq++, route, params }];
@@ -244,6 +254,10 @@ class Router {
       return this.#fromUrl(initial);
     }
     const route = findRoute(path) ?? NOT_FOUND;
+    if (route.cap === 'miner' && !caps.has('miner')) {
+      history.replaceState({ ao: 0 }, '', hrefFor('home'));
+      return this.#fromUrl(false);
+    }
     const s = this.stack;
     // back to the previous entry → pop (tab roots match by path: their params are one-shot)
     if (s.length > 1) {

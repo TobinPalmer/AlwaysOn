@@ -31,7 +31,8 @@
   import type { MinerStatus } from '$lib/types/miner';
 
   const COACH = 'tabbar-longpress';
-  const index = $derived(Math.max(0, TABS.findIndex((t) => t.id === nav.activeTab)));
+  const tabs = $derived(TABS.filter((t) => t.id !== 'miner' || caps.has('miner')));
+  const index = $derived(Math.max(0, tabs.findIndex((t) => t.id === nav.activeTab)));
 
   // live badges (only subscribe when the PC has the feature)
   const pkgT = topic<PackagesTopic>('packages');
@@ -104,7 +105,7 @@
   const stop = $derived(focusIdx >= 0 ? focusIdx : index);
   const items = () => [...(list?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
   $effect(() => {
-    void TABS.length;
+    void tabs.length;
     items().forEach((el, i) => (el.tabIndex = i === stop ? 0 : -1));
   });
   $effect(() => {
@@ -112,7 +113,7 @@
     focusIdx = -1;
   });
   function onKeydown(e: KeyboardEvent) {
-    const n = TABS.length;
+    const n = tabs.length;
     const next = e.key === 'ArrowRight' ? (stop + 1) % n : e.key === 'ArrowLeft' ? (stop - 1 + n) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
     if (next < 0) return;
     e.preventDefault();
@@ -146,7 +147,7 @@
   aria-label="Tabs"
   aria-hidden={mode === 'hidden' || undefined}
   inert={mode === 'hidden'}
-  style="--i:{index};--n:{TABS.length}"
+  style="--i:{index};--n:{tabs.length}"
   bind:this={bar}
   use:longpress={summon}
   onclickcapture={swallow}
@@ -158,7 +159,7 @@
     {/key}
   {/if}
   <div class="items" role="tablist" aria-orientation="horizontal" tabindex="-1" bind:this={list} onkeydown={onKeydown} onfocusout={onFocusout}>
-    {#each TABS as t (t.id)}
+    {#each tabs as t (t.id)}
       {@const sel = nav.activeTab === t.id}
       <Pressable class="tabitem {sel ? 'sel' : ''}" role="tab" selected={sel} haptic="select" label={ariaLabel(t.id, t.title)} onclick={() => select(t.id)}>
         <span class="ic">

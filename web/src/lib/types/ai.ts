@@ -4,6 +4,7 @@ export interface AiModel {
 	id: string; // e.g. "gemini-3.8-flash-low"
 	name: string; // display name
 	family: 'gemini' | 'claude' | 'other';
+	provider?: 'gemini' | 'purdue' | 'openai' | 'antigravity' | string;
 	effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
 	quota_remaining: number | null; // 0..1
 }

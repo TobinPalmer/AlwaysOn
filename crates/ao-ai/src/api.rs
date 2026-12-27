@@ -116,15 +116,23 @@ async fn h_models(Query(q): Query<ModelsQ>) -> ApiResult<Json<Value>> {
     let ai = get_ai()?;
     ai.require()?;
     let cfg = ai.cfg();
-    let models = if ai.agy.path().is_none() {
+    let mut models: Vec<Value> = if ai.agy.path().is_none() {
         vec![]
     } else {
         match ai.agy.models(&cfg, q.refresh == Some(1)).await {
-            Ok(models) => models,
-            Err(_) if cfg.purdue_backup_enabled && ai.runner.purdue.configured() => ai.agy.cached_models().unwrap_or_default(),
+            Ok(models) => models.into_iter().filter_map(|m| serde_json::to_value(m).ok()).collect(),
+            Err(_) if ai.runner.openai.configured() || ai.runner.purdue.configured() => ai.agy.cached_models().unwrap_or_default().into_iter().filter_map(|m| serde_json::to_value(m).ok()).collect(),
             Err(e) => return Err(ApiError::internal(e)),
         }
     };
+    if ai.runner.purdue.configured() {
+        models.push(json!({"id": "purdue:qwen3.8:27b", "name": crate::purdue::MODEL_LABEL, "family": "other", "effort": null, "quota_remaining": null, "provider": "purdue"}));
+    }
+    if ai.runner.openai.configured() {
+        for (id, name) in crate::openai::MODELS {
+            models.push(json!({"id": format!("openai:{id}"), "name": name, "family": "other", "effort": null, "quota_remaining": null, "provider": "openai"}));
+        }
+    }
     Ok(Json(json!({
         "models": models,
         "defaults": {"chat": cfg.chat_model, "fast": cfg.fast_model, "vision": cfg.vision_model()},
@@ -144,6 +152,7 @@ fn settings_response(ai: &crate::Ai, cfg: &crate::config::AiConfig) -> ApiResult
     settings["purdue_backup_reason"] = json!(
         if ai.runner.backup_available(cfg) { ai.runner.primary_unavailable(&cfg.chat_model) } else { None }
     );
+    settings["openai_configured"] = json!(ai.runner.openai.configured());
     Ok(Json(settings))
 }
 

@@ -69,6 +69,9 @@ pub async fn start(ctx: Ctx) {
     ctx.set_cap("miner_gpu_mem_offset", false);
     ctx.set_cap("miner_benchmark", platform::SUPPORTED);
     ctx.set_cap("miner_installed_games", platform::INSTALLED_GAMES);
+    if !platform::SUPPORTED {
+        return;
+    }
     let m = Miner::new(ctx.clone());
     if MINER.set(m.clone()).is_err() {
         tracing::warn!("ao-miner started twice; ignoring");
@@ -76,11 +79,6 @@ pub async fn start(ctx: Ctx) {
     }
     register_actions(&ctx);
     locked_in::init(m.clone());
-
-    if !platform::SUPPORTED {
-        m.publish();
-        return;
-    }
 
     let sup = m.clone();
     tokio::spawn(async move {
