@@ -120,6 +120,10 @@ pub fn cors_layer(ctx: &Ctx) -> CorsLayer {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT, header::CACHE_CONTROL, HeaderName::from_static("last-event-id")])
         .expose_headers([header::CONTENT_DISPOSITION, header::CONTENT_LENGTH, header::RETRY_AFTER])
         .max_age(Duration::from_secs(86_400))
+        // Vercel is a public origin while a Tailscale MagicDNS name resolves to a private
+        // 100.x address. Chromium-based clients send a Private Network Access preflight for
+        // that hosted-to-tailnet fetch, even though direct navigation to the URL works.
+        .allow_private_network(true)
 }
 
 // ───────────────────────────── /summary ─────────────────────────────
