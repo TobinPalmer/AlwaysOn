@@ -94,7 +94,8 @@
   }
 </script>
 
-<Sheet bind:open title="Connect by Address" detents={['auto']}>
+<!-- Keep the address field and action buttons above the iPhone keyboard while pasting. -->
+<Sheet bind:open title="Connect by Address" detents={['large']}>
   <div class="addr">
     <p class="intro">Away from home, or using Tailscale? Enter the address your PC is reachable at.</p>
 
