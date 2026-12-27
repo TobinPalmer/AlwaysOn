@@ -48,7 +48,11 @@
     testing = true;
     result = null;
     try {
-      const h = await api.get<Health>(`${u}/api/v1/health`, { retries: 0, timeoutMs: 6000 });
+      const h = await api.get<Health>(`${u}/api/v1/health`, {
+        target: { id: 'address-test', origin: u, token: null },
+        retries: 0,
+        timeoutMs: 6000,
+      });
       if (!h?.ok) throw new Error('Not an AlwaysOn agent');
       result = { ok: true, h, url: u };
       haptic('success');

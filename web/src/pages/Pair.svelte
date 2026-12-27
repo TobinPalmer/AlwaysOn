@@ -98,7 +98,11 @@
   async function probe() {
     hostState = 'loading';
     try {
-      const h = await api.get<Health>(remoteUrl ? `${remoteUrl}/api/v1/health` : '/health', { retries: 1, timeoutMs: 5000 });
+      const h = await api.get<Health>(remoteUrl ? `${remoteUrl}/api/v1/health` : '/health', {
+        target: remoteUrl ? { id: 'pair-probe', origin: remoteUrl, token: null } : undefined,
+        retries: 1,
+        timeoutMs: 5000,
+      });
       health = h;
       hostState = h?.ok ? 'ok' : 'error';
     } catch {
