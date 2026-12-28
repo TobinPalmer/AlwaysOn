@@ -246,6 +246,7 @@
   <ListGroup header="General">
     <ListRow title="Default Tab" icon="home" iconTint="neutral" value={TABS.find((t) => t.id === defaultTab)?.title} onclick={() => (tabOpen = true)} chevron />
     <ListRow title="Notifications" icon="bell" iconTint="bad" value={settings.notifications.enabled ? 'On' : 'Off'} to="settings/notifications" chevron />
+    <ListRow title="BoilerTracker Reminders" icon="bell" iconTint="accent" to="settings/tracker" chevron />
     <ListRow title="Assistant & Privacy" icon="sparkle" iconTint="accent" to="settings/ai" chevron />
     <ListRow title="Face ID & Security" icon="face-id" iconTint="good" value={settings.security.lock ? biometricName : 'Off'} to="settings/security" chevron />
     <ListRow title="Connection" icon="network" iconTint="cool" value={connValue} to="settings/connection" chevron />
