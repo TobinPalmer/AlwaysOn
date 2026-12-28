@@ -87,7 +87,7 @@
   $effect(() => { refresh(); });
 </script>
 
-<Page title="Android Simulator" subtitle="Fresh, persistent Android devices" onrefresh={refresh}>
+<Page title="Android Simulator" subtitle="Fresh Android devices with Salt & Straw" onrefresh={refresh}>
   {#snippet actions()}<Button round icon="plus" label="New simulator" loading={creating} onclick={create} />{/snippet}
   <p class="intro">Each simulator has new userdata and a unique Android ID. New devices install Salt & Straw by default.</p>
   {#if loading && !instances.length}<EmptyState title="Loading simulators…" />

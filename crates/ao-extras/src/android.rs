@@ -79,6 +79,66 @@ fn tool(n: &str) -> String {
         + "/"
         + n
 }
+fn avd_path(avd: &str) -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".android/avd").join(format!("{avd}.avd")))
+}
+/// Stop an emulator and remove every AVD file left behind by avdmanager.
+/// The Salt & Straw runner uses this same cleanup strategy because avdmanager
+/// can leave the .avd directory or the companion .ini after a failed shutdown.
+fn delete_avd(avd: &str, serial: Option<&str>) {
+    if let Some(serial) = serial {
+        let _ = adb(serial, &["emu", "kill"]);
+    }
+    // Give the emulator a moment to release its userdata lock before deleting.
+    let emulator_pids = || {
+        Command::new("ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| {
+                        line.contains("emulator") && line.contains("-avd") && line.contains(avd)
+                    })
+                    .filter_map(|line| {
+                        line.split_whitespace()
+                            .next()
+                            .and_then(|pid| pid.parse::<u32>().ok())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    // `adb emu kill` normally ends the process. If it does not, terminate the
+    // exact emulator command before asking avdmanager to remove its userdata.
+    for _ in 0..15 {
+        if emulator_pids().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let pids = emulator_pids();
+    for pid in &pids {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if !pids.is_empty() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    for pid in emulator_pids() {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    let _ = Command::new(tool("cmdline-tools/latest/bin/avdmanager"))
+        .args(["delete", "avd", "--name", avd])
+        .output();
+    if let Some(path) = avd_path(avd) {
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_file(path.with_extension("ini"));
+    }
+}
 fn adb(serial: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new(tool("platform-tools/adb"))
         .args(["-s", serial])
@@ -105,6 +165,14 @@ fn device_id(serial: &str) -> String {
     )
     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     .unwrap_or_default()
+}
+fn set_android_identity(serial: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+    let _ = adb(
+        serial,
+        &["shell", "settings", "put", "secure", "android_id", &id],
+    );
+    id
 }
 fn matches_avd(i: &Instance) -> bool {
     i.serial.as_ref().is_some_and(|serial| {
@@ -196,7 +264,7 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
             .stderr(Stdio::null())
             .spawn()?;
         if let Some(serial) = find_serial(&i.avd) {
-            i.android_id = device_id(&serial);
+            i.android_id = set_android_identity(&serial);
             i.serial = Some(serial.clone());
             let _ = adb(
                 &serial,
@@ -209,8 +277,29 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
                     "1",
                 ],
             );
+            let _ = adb(
+                &serial,
+                &[
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "show_ime_with_hardware_keyboard",
+                    "1",
+                ],
+            );
             i.running = true;
             i.salt_straw_installed = install_salt_straw(&serial);
+            if !i.salt_straw_installed {
+                delete_avd(&i.avd, Some(&serial));
+                return Err(ApiError::internal(
+                    "Salt & Straw APKs were not found or could not be installed",
+                ));
+            }
+            launch_salt_straw(&serial);
+        } else {
+            delete_avd(&i.avd, None);
+            return Err(ApiError::internal("Android emulator did not become ready"));
         }
     }
     s.instances.lock().insert(id, i.clone());
@@ -247,6 +336,7 @@ fn find_serial(avd: &str) -> Option<String> {
 }
 fn salt_apks() -> Option<Vec<String>> {
     let base = std::env::var("ALWAYSON_SALT_STRAW_APK").ok().map(PathBuf::from)
+    .or_else(|| std::env::var("ALWAYSON_SALT_STRAW_APK_DIR").ok().map(PathBuf::from).map(|dir| dir.join("com.thanx.saltandstraw.apk")))
     .or_else(|| dirs::home_dir().map(|home| home.join("LocalWorkspaces/mitm-proxy-dashboard/artifacts/salt-and-straw/com.thanx.saltandstraw.apk")))?.to_string_lossy().into_owned();
     let p = std::path::PathBuf::from(&base);
     if !p.exists() {
@@ -273,6 +363,34 @@ fn install_salt_straw(serial: &str) -> bool {
         .output()
         .map(|x| x.status.success())
         .unwrap_or(false)
+}
+fn launch_salt_straw(serial: &str) {
+    let Ok(out) = adb(
+        serial,
+        &[
+            "shell",
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-p",
+            "com.thanx.saltandstraw",
+        ],
+    ) else {
+        return;
+    };
+    let activity_output = String::from_utf8_lossy(&out.stdout);
+    let Some(activity) = activity_output
+        .lines()
+        .find(|line| line.contains("com.thanx.saltandstraw/"))
+    else {
+        return;
+    };
+    let _ = adb(serial, &["shell", "am", "start", "-n", activity]);
 }
 async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
     let s = store(&ctx);
@@ -308,6 +426,17 @@ async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Jso
             "1",
         ],
     );
+    let _ = adb(
+        &serial,
+        &[
+            "shell",
+            "settings",
+            "put",
+            "system",
+            "show_ime_with_hardware_keyboard",
+            "1",
+        ],
+    );
     i.running = true;
     s.instances.lock().insert(id, i.clone());
     save(&s)?;
@@ -329,13 +458,7 @@ async fn stop(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<
 async fn remove(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let s = store(&ctx);
     let i = find_instance(&s, &id)?;
-    if matches_avd(&i) {
-        let serial = i.serial.as_ref().unwrap();
-        let _ = adb(serial, &["emu", "kill"]);
-    }
-    let _ = Command::new(tool("cmdline-tools/latest/bin/avdmanager"))
-        .args(["delete", "avd", "--name", &i.avd])
-        .output();
+    delete_avd(&i.avd, i.serial.as_deref());
     s.instances.lock().remove(&id);
     save(&s)?;
     Ok(Json(json!({"ok":true})))
