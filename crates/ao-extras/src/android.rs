@@ -57,6 +57,7 @@ struct Store {
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static RESETTING: AtomicBool = AtomicBool::new(false);
 static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
+static INSTANCE_ACTIVITY: OnceLock<parking_lot::Mutex<HashMap<String, i64>>> = OnceLock::new();
 static LAST_AUTO_RESET: OnceLock<parking_lot::Mutex<String>> = OnceLock::new();
 fn store(ctx: &Ctx) -> Arc<Store> {
     STORE
@@ -152,6 +153,10 @@ fn adb(serial: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         .output()
 }
 fn activity() { LAST_ACTIVITY.store(now_ms(), Ordering::Relaxed); }
+fn instance_activity(id: &str) {
+    activity();
+    INSTANCE_ACTIVITY.get_or_init(Default::default).lock().insert(id.to_owned(), now_ms());
+}
 
 const TEMPLATE_PACKAGES: [&str; 4] = [
     "com.coffeebean.apps.production",
@@ -342,7 +347,10 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
         .join(".android/avd")
         .join(format!("{avd}.avd/config.ini"));
     let mut ini = std::fs::read_to_string(&config).unwrap_or_default();
-    ini.push_str("\nhw.keyboard=yes\nhw.keyboard.lid=yes\n");
+    // Keep enough persistent userdata for four APKs, app caches, and checkout
+    // state. These are sparse files, so the reservation does not consume the
+    // full size until Android writes data.
+    ini.push_str("\nhw.keyboard=yes\nhw.keyboard.lid=yes\ndisk.dataPartition.size=8G\ndisk.cachePartition.size=512M\nhw.ramSize=3072\nvm.heapSize=512\n");
     std::fs::write(config, ini)?;
     let mut i = Instance {
         id: id.clone(),
@@ -376,6 +384,10 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        // Persist the registration before waiting for Android boot or APK
+        // installation. Closing the PWA cannot orphan a newly requested AVD.
+        s.instances.lock().insert(id.clone(), i.clone());
+        save(&s)?;
         if let Some(serial) = find_serial(&i.avd) {
             i.android_id = set_android_identity(&serial);
             i.serial = Some(serial.clone());
@@ -584,7 +596,7 @@ async fn remove(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Jso
     Ok(Json(json!({"ok":true})))
 }
 async fn screenshot(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Response> {
-    activity();
+    instance_activity(&id);
     let s = store(&ctx);
     let i = find_instance(&s, &id)?;
     if !matches_avd(&i) {
@@ -638,7 +650,7 @@ async fn input(
     if !matches_avd(&i) {
         return Err(ApiError::Conflict("Device disconnected".into()));
     }
-    activity();
+    instance_activity(&id);
     let serial = i
         .serial
         .ok_or_else(|| ApiError::Conflict("instance is not connected".into()))?;
@@ -712,6 +724,18 @@ pub fn start(ctx: &Ctx) {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
+            let now_ms_value = now_ms();
+            let activity = INSTANCE_ACTIVITY.get_or_init(Default::default).lock().clone();
+            let idle_ids = store(&ctx).instances.lock().values().filter(|i| {
+                i.running && activity.get(&i.id).copied().unwrap_or(i.created_ms) + 30 * 60 * 1000 < now_ms_value
+            }).map(|i| i.id.clone()).collect::<Vec<_>>();
+            for id in idle_ids {
+                if let Ok(mut i) = find_instance(&store(&ctx), &id) {
+                    if let Some(serial) = i.serial.as_deref() { let _ = adb(serial, &["emu", "kill"]); }
+                    i.running = false; i.serial = None;
+                    let s = store(&ctx); s.instances.lock().insert(id, i); let _ = save(&s);
+                }
+            }
             let now = chrono::Local::now();
             if now.hour() != 4 || now.minute() != 0 || now.second() > 35 || LAST_ACTIVITY.load(Ordering::Relaxed) + 120_000 > now_ms() { continue; }
             let today = now.format("%Y-%m-%d").to_string();
