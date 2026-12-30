@@ -93,3 +93,28 @@ function offline() {
     { headers: { 'content-type': 'text/html; charset=utf-8' } },
   );
 }
+
+// Display the agent's Web Push even while the PWA is suspended.
+self.addEventListener('push', event => {
+  let message;
+  try { message = event.data?.json(); } catch { message = null; }
+  event.waitUntil(self.registration.showNotification(message?.title || 'AlwaysOn', {
+    body: message?.body || 'Open AlwaysOn to review this update.',
+    icon: '/icons/icon-192.png',
+    tag: message?.tag,
+    data: { url: message?.url || '/' }
+  }));
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const path = event.notification.data?.url;
+    const url = new URL(typeof path === 'string' && path.startsWith('/#/') ? path : '/', self.location.origin);
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const existing = windows.find(client => new URL(client.url).origin === url.origin);
+    if (!existing) return self.clients.openWindow(url.href);
+    await existing.focus();
+    if (existing.url !== url.href && url.hash) await existing.navigate(url.href);
+  })());
+});

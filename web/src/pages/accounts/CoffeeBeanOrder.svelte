@@ -3,6 +3,8 @@
   import Button from '$lib/ui/Button.svelte';
   import { api } from '$lib/core/api';
 
+  import CoffeeScreen from './CoffeeScreen.svelte';
+  import { remember } from './coffee-cache';
   type Device = { id: string; name: string };
   type Reward = { available: boolean | null; detail?: string };
   let { email, store }: { email: string; store?: { street: string; zip: string } } = $props();
@@ -12,10 +14,6 @@
   let message = $state('');
   let reward = $state<Reward>();
   let visible = $state(false);
-  let frame = $state('');
-  let path = $derived('/android/instances/' + device);
-  let start: { x: number; y: number; pointer: number } | undefined;
-
   onMount(() => {
     api.get<{ instances: Device[] }>('/android/instances').then(({ instances }) => {
       devices = instances;
@@ -24,37 +22,12 @@
     }).catch(e => message = e.message).finally(() => busy = '');
   });
 
-  $effect(() => {
-    if (!visible || busy) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const url = path + '/screenshot';
-    async function refresh() {
-      try {
-        if (document.hidden || start) return;
-        const response = await api.get<Response>(url, { raw: true, retries: 0, signal: controller.signal, query: { t: Date.now() } });
-        const blob = await response.blob();
-        if (controller.signal.aborted || start) return;
-        if (frame) URL.revokeObjectURL(frame);
-        frame = URL.createObjectURL(blob);
-      } catch {
-        if (!controller.signal.aborted) message = 'Screen unavailable. Check the Android connection.';
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 1300);
-      }
-    }
-    void refresh();
-    return () => { controller.abort(); clearTimeout(timer); };
-  });
-
-  onMount(() => () => { if (frame) URL.revokeObjectURL(frame); });
-
   type Cart = {
     store: string; ready: string; subtotal: string; review: string; applied?: boolean; rewards: string;
     items: { name: string; size: string; price: string }[];
   };
   type Result = {
-    error?: string; reward?: Reward; confirmChange?: boolean; category?: string;
+    total?: string; error?: string; reward?: Reward; confirmChange?: boolean; category?: string;
     categories?: string[]; drinks?: string[]; cart?: Cart; checkout?: boolean;
   };
   const progress = {
@@ -78,8 +51,6 @@
     message = category = '';
     drinks = [];
     categories = [];
-    if (frame) URL.revokeObjectURL(frame);
-    frame = '';
   }
 
   async function run(action: keyof typeof progress, drink = '', group = category) {
@@ -103,6 +74,7 @@
       if (result.reward) reward = result.reward;
       if (result.error || result.confirmChange) throw new Error(result.error || 'Unable to switch stores.');
       if (result.drinks) {
+        remember(store?.street ?? '', result.category ?? '', result.drinks, action === 'connect');
         connected = true;
         if (action === 'more' && drinks.join('|') === result.drinks.join('|')) message = 'End of this category. Select a category to start again.';
         drinks = result.drinks;
@@ -115,7 +87,7 @@
         checkout = true;
         connected = false;
         visible = true;
-        message = 'Review Coffee Bean’s checkout screen below. Complete any remaining steps there.';
+        message = 'Order total ' + result.total + '. Review in Coffee Bean. Nothing was submitted.';
       }
     } catch (e) {
       issue = true;
@@ -123,40 +95,6 @@
     } finally { busy = ''; }
   }
 
-  async function input(body: object) {
-    if (busy) return;
-    busy = 'Updating…';
-    try {
-      await api.post(path + '/input', body);
-      await new Promise(resolve => setTimeout(resolve, 350));
-      message = '';
-    } catch (e) { message = e instanceof Error ? e.message : 'Touch failed'; }
-    finally { busy = ''; }
-  }
-
-  function point(event: PointerEvent) {
-    const img = event.currentTarget as HTMLImageElement;
-    const rect = img.getBoundingClientRect();
-    return {
-      x: Math.round((event.clientX - rect.left) * img.naturalWidth / rect.width),
-      y: Math.round((event.clientY - rect.top) * img.naturalHeight / rect.height),
-      pointer: event.pointerId
-    };
-  }
-  function down(e: PointerEvent) {
-    if (busy || !e.isPrimary) return;
-    (e.currentTarget as HTMLImageElement).setPointerCapture(e.pointerId);
-    start = point(e);
-  }
-  function up(e: PointerEvent) {
-    if (!start || start.pointer !== e.pointerId) return;
-    const { x, y } = start;
-    start = undefined;
-    const end = point(e);
-    void input(Math.hypot(end.x-x, end.y-y) > 20
-      ? { kind: 'swipe', x, y, end_x: end.x, end_y: end.y, ms: 460 }
-      : { kind: 'tap', x, y });
-  }
 </script>
 
 <section aria-label="Coffee Bean pickup">
@@ -215,13 +153,7 @@
     </div>
     <Button size="sm" variant="tinted" label="More drinks" disabled={!!busy} onclick={() => run('more')} />
   {/if}
-  {#if visible && frame}
-    <img src={frame} draggable="false" alt="Live Coffee Bean app" onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined} />
-    <div class="controls">
-      <Button size="sm" label="Back" variant="gray" disabled={!!busy} onclick={() => input({ kind: 'key', key: 'BACK' })} />
-      <Button size="sm" label="Type" variant="gray" disabled={!!busy} onclick={() => { const text = window.prompt('Enter text for Android'); if (text) void input({ kind: 'text', text }); }} />
-    </div>
-  {/if}
+  {#if visible && !busy}<CoffeeScreen {device} />{/if}
 </section>
 
 <style>
@@ -229,7 +161,7 @@
   .controls, .line { display: flex; align-items: center; gap: 8px; }
   .controls { flex-wrap: wrap; }
   .line { justify-content: space-between; }
-  .reward, .basket, .drinks { border-radius: 12px; background: var(--fill-1); padding: 12px; font-size: var(--fs-subhead); }
+  .reward, .basket, .drinks { border-radius: 12px; background: var(--fill-2); padding: 12px; font-size: var(--fs-subhead); }
   .drinks { padding: 0; overflow: hidden; }
   .drinks button { width: 100%; font: inherit; text-align: left; background: transparent; border: 0; color: var(--label); padding: 14px 12px; cursor: pointer; }
   .drinks button + button, .total { border-top: 1px solid var(--separator); }
@@ -238,5 +170,4 @@
   .drinks button:disabled { opacity: .55; }
   small { display: block; color: var(--label-2); font-size: var(--fs-footnote); line-height: 1.4; }
   .issue { color: var(--red, #d34c45); }
-  img { width: min(100%, 34svh); justify-self: center; border-radius: 12px; touch-action: none; user-select: none; -webkit-touch-callout: none; }
 </style>

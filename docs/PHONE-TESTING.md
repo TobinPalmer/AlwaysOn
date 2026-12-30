@@ -56,6 +56,14 @@ Public routes:
 The PWA uses `/api/v1` through the agent proxy. Do not call the vendor APIs directly from the phone.
 Vendor credentials, HMAC keys, and account tokens stay in the Rust backend.
 
+## Drinks and favorites
+
+Coffee Bean opens on Drinks. The bundled reference menu has 184 beverages. Stars are local to this browser. Visible drink names from the APK supplement the catalog by store, with a daily refresh on login. Bottles are browse-only. Use Accounts to sign in before preparing a drink.
+
+Enable notifications from the phone PWA. Choose a drink to start a background job on the computer. The job checks the signed-in email and existing reward, opens pickup, verifies a regular drink, applies the reward and taps the prevalidation button once. Only the actual Order Total can indicate a zero balance. Review and complete payment in the merchant app. If a cart is already open, inspect it using Open Coffee Bean. Do not restart the host while preparing an order.
+
+The authenticated phone starts a job with `POST /coffeebean/order` using `email`, `device`, `street`, `zip`, `drink` and `category`. It reads the latest in-memory status with `GET /coffeebean/order`. Only the initiating device receives that job's status and push.
+
 ## Coffee Bean pickup in the Android app
 
 On the computer hosting the emulator, install Python 3 and use an existing AlwaysOn Android device with the Coffee Bean app installed. The agent starts a stopped device headlessly. Use one controller at a time.

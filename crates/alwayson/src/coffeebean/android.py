@@ -179,7 +179,7 @@ def swipe(nodes, down=False, cart=False):
 
 
 # Only navigate drink category tiles, never featured food or promotional cards.
-GROUPS = ("The Perfect Americano", "Espresso", "Iced Espresso", "Iced Coffee",
+GROUPS = ("The Barista Edit", "The Perfect Americano", "Espresso", "Iced Espresso", "Iced Coffee", "Brewed Coffee",
           "Cold Brew Coffee", "Cold Brew Tea", "Coffee Based", "Kid Friendly",
           "Tea Based", "Hot Tea", "Iced Tea", "Hot Tea Latte", "Iced Tea Latte", "Cocoas")
 
@@ -213,6 +213,13 @@ def browse(nodes, category=""):
         choices = categories(nodes)
         if target in choices:
             break
+        if target == "Brewed Coffee" and "Iced Coffee" in choices:
+            row = find(nodes, "productName", "Iced Coffee")
+            l, t, r, b = map(int, re.findall(r"\d+", row.get("bounds")))
+            y = str((t+b)//2)
+            adb("shell", "input", "swipe", str(r-32), y, "50", y, "460")
+            nodes = screen()
+            continue
         reverse = bool(choices and GROUPS.index(target) < GROUPS.index(choices[0]))
         nodes = swipe(nodes, down=reverse)
     choices = categories(nodes)
@@ -224,6 +231,10 @@ def browse(nodes, category=""):
 
 
 def menu(store):
+    def selected(nodes):
+        if store.get("drink") and find(nodes, "checkoutButton") is not None:
+            raise ScreenError("An existing cart needs review before starting another order.")
+        return browse(nodes, store.get("category", ""))
     nodes = screen()
     if find(nodes, "store_search_bar") is None:
         tap(find(nodes, desc="Order"))
@@ -233,7 +244,7 @@ def menu(store):
             nodes = screen()
         if find(nodes, "store_search_bar") is None and find(nodes, "addressHeader") is not None:
             if matches_store(value(nodes, "address"), store) and value(nodes, "deliveryType") == "Pickup":
-                return browse(nodes)
+                return selected(nodes)
             tap(find(nodes, "addressHeader"))
             tap(find(screen(), "confirmBtn", "Change Store"))
             nodes = screen()
@@ -270,7 +281,7 @@ def menu(store):
         nodes = wait_for("addressHeader")
     if not matches_store(value(nodes, "address"), store) or value(nodes, "deliveryType") != "Pickup":
         raise ScreenError("Could not verify pickup at the selected address.")
-    return browse(nodes)
+    return selected(nodes)
 
 
 def wait_for(key):
@@ -290,7 +301,8 @@ def open_cart(nodes):
 
 
 def summary(nodes):
-    if (find(nodes, "title", "Checkout") is None or value(nodes, "deliveryTypeText") != "Pickup"
+    if (find(nodes, "totalLabel") is not None or find(nodes, "totalAmount") is not None
+            or find(nodes, "title", "Checkout") is None or value(nodes, "deliveryTypeText") != "Pickup"
             or not value(nodes, "address") or find(nodes, "checkoutPrevalidateButton", "Checkout") is None):
         raise ScreenError("Cannot verify pickup details. Check the cart in Debug screen.")
     items = []
@@ -356,7 +368,7 @@ def cart_action(data, action):
     if action == "checkout":
         # Stop after the one user-requested Checkout tap. Never confirm payment.
         tap(find(nodes, "checkoutPrevalidateButton", "Checkout"))
-        return {"checkout": True}
+        return order_total(wait_for("totalAmount"))
     for _ in range(4):
         button = reward_button(nodes, "Apply")
         if button is not None:
@@ -372,7 +384,10 @@ def cart_action(data, action):
     removed = reward_button(nodes, "Remove") is not None
     if find(nodes, "title", "Checkout") is None:
         raise ScreenError("Coffee Bean needs attention. Check Debug screen before retrying.")
-    updated = review(cart_top(nodes))
+    top = cart_top(nodes)
+    updated = review(top)
+    indicator = value(top, "appliedRewardIndicatorTitle")
+    removed = removed or bool(re.search(r"free regular (?:size[d]? )?(?:drink|beverage)", indicator, re.I))
     def cents(cart):
         price = cart["subtotal"].strip().lstrip("$").replace(",", "")
         if not re.fullmatch(r"[0-9]+[.][0-9]{2}", price):
@@ -384,11 +399,61 @@ def cart_action(data, action):
     return updated
 
 
+def order_total(nodes):
+    if find(nodes, "totalLabel", "Order Total") is None:
+        raise ScreenError("Order Total was not shown. Review the screen manually.")
+    total = value(nodes, "totalAmount")
+    if not re.fullmatch(r"\$[0-9]+\.[0-9]{2}", total):
+        raise ScreenError("Unrecognized total. Check the app before continuing.")
+    return {"checkout": True, "total": total, "zero": total == "$0.00"}
+
+
+def prepare(data):
+    # Background orders can only use an already signed-in account.
+    nodes = screen()
+    if find(nodes, "totalLabel") is not None or find(nodes, "checkoutPrevalidateButton") is not None:
+        raise ScreenError("There is already an order to review. Finish or cancel it in the app first.")
+    nodes = launch()
+    if find(nodes, "usernameTextView") is None:
+        raise ScreenError("Sign in under Accounts before preparing a drink.")
+    available = reward(nodes)["available"]
+    if find(settings(nodes), "emailAddress", data["email"]) is None:
+        raise ScreenError("Choose the signed-in account or log in from Accounts first.")
+    adb("shell", "input", "keyevent", "BACK")
+    tap(find(screen(), desc="Home"))
+    if not available:
+        raise ScreenError("No free regular drink was confirmed on this account.")
+    selection = menu(data)
+    if selection.get("confirmChange"):
+        raise ScreenError("Changing stores would clear your existing basket.")
+    seen = []
+    for _ in range(18):
+        names = selection["drinks"]
+        previous = len(seen)
+        seen.extend(n for n in names if n not in seen)
+        if data["drink"] in names:
+            break
+        if len(seen) == previous:
+            break
+        selection = drinks(swipe(screen()), data["category"], [])
+    if data["drink"] not in selection["drinks"]:
+        raise ScreenError("This drink was not found at your store.")
+    cart = regular(data)["cart"]
+    if len(cart["items"]) != 1:
+        raise ScreenError("Extra items in the cart. Check the app.")
+    applied = cart_action(cart, "apply")["cart"]
+    result = cart_action(applied, "checkout")
+    result.update(cart=applied, seen=seen)
+    return result
+
+
 if __name__ == "__main__":
     binary, serial, action = sys.argv[1:]
     data = json.load(sys.stdin)
     try:
-        if action == "connect":
+        if action == "prepare":
+            result = prepare(data)
+        elif action == "connect":
             result = login(data)
         elif action == "logout":
             result = sign_out()

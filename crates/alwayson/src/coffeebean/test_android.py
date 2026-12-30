@@ -102,13 +102,44 @@ class CoffeeBeanTest(unittest.TestCase):
     @patch.object(android, "screen")
     def test_checkout_requires_unchanged_cart(self, screen, tap):
         before = self.cart("$6.65")
-        screen.side_effect = [self.cart("$7.00"), before]
+        total = [node("totalLabel", "Order Total"), node("totalAmount", "$0.00")] + before
+        screen.side_effect = [self.cart("$7.00"), before, total, total]
         data = android.review(before)["cart"]
         with self.assertRaisesRegex(android.ScreenError, "cart changed"):
             android.cart_action(data, "checkout")
         tap.assert_not_called()
-        android.cart_action(data, "checkout")
+        result = android.cart_action(data, "checkout")
+        self.assertTrue(result["zero"])
+        with self.assertRaises(android.ScreenError):
+            android.cart_action(data, "checkout")
         tap.assert_called_once_with(before[3])
+
+    def test_final_amount_ignores_subtotal_and_tax(self):
+        with self.assertRaises(android.ScreenError):
+            android.order_total(self.cart("$0.00"))
+        result = android.order_total([node("amount", "$0.00"), node("totalLabel", "Order Total"),
+                                      node("totalAmount", "$0.50")])
+        self.assertFalse(result["zero"])
+
+    @patch.object(android, "screen")
+    @patch.object(android, "launch")
+    def test_existing_order_is_left_untouched(self, launch, screen):
+        screen.return_value = self.cart("$6.65")
+        with self.assertRaisesRegex(android.ScreenError, "already an order"):
+            android.prepare({})
+        launch.assert_not_called()
+
+    @patch.object(android, "screen")
+    @patch.object(android, "launch")
+    @patch.object(android, "settings")
+    @patch.object(android, "tap")
+    def test_background_job_never_switches_accounts(self, tap, settings, launch, screen):
+        screen.return_value = []
+        launch.return_value = [node("usernameTextView")]
+        settings.return_value = [node("emailAddress", "someone@example.org")]
+        with self.assertRaisesRegex(android.ScreenError, "signed-in account"):
+            android.prepare({"email": "another@example.org"})
+        tap.assert_not_called()
 
 
 if __name__ == "__main__":

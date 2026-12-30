@@ -877,6 +877,7 @@ pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/coffeebean", get(status))
         .route("/coffeebean/apk", post(apk::run))
+        .route("/coffeebean/order", get(apk::latest).post(apk::prepare))
         .route("/coffeebean/locations", get(locations_route))
         .route("/coffeebean/signup", post(signup))
         .route("/coffeebean/inbox", get(inbox))
