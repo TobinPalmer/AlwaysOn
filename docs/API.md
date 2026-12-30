@@ -20,7 +20,7 @@ be recovered by an operator. The response includes the removed email and backup 
 | GET | `/saltstraw` | Active Salt & Straw accounts, reward, and location state |
 | POST | `/saltstraw/signup` | Creates a Salt & Straw account and inbox |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
-| POST | `/saltstraw/order` | `{confirm:true,submit:false}` prepares a full single scoop order. `{confirm:true,submit:true}` records the final order handoff |
+| GET | `/saltstraw/menu` | Public best sellers (empty if unavailable) and Abbot Kinney ordering URL. Replaces the simulated order endpoint. |
 
 ## Core
 

@@ -4,7 +4,6 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -356,105 +355,81 @@ async fn latest(State(ctx): State<Ctx>, Query(q): Query<EmailQuery>) -> ApiResul
         json!({"account_email":a.email,"id":id,"subject":d.get("subject").cloned().unwrap_or(Value::Null),"text":t,"received_at":d.get("createdAt").or_else(||d.get("created_at")).cloned().unwrap_or(Value::Null)}),
     ))
 }
-#[derive(Deserialize)]
-struct OrderRequest {
-    confirm: bool,
-    #[serde(default)]
-    submit: bool,
-}
-fn synthetic_test_card() -> String {
-    let mut rng = rand::thread_rng();
-    let mut payload = String::from("424242");
-    for _ in 0..9 {
-        payload.push(char::from(b'0' + rng.gen_range(0..10) as u8));
-    }
-    let mut sum = 0u32;
-    for (index, digit) in payload.bytes().enumerate() {
-        let mut value = (digit - b'0') as u32;
-        if index % 2 == 0 {
-            value *= 2;
-            if value > 9 {
-                value -= 9;
-            }
-        }
-        sum += value;
-    }
-    payload.push(char::from(b'0' + ((10 - (sum % 10)) % 10) as u8));
-    payload
-}
-async fn order(State(ctx): State<Ctx>, Json(i): Json<OrderRequest>) -> ApiResult<Json<Value>> {
-    if !i.confirm {
-        return Err(ApiError::bad("Set confirm=true to prepare the order"));
-    }
-    let mut c = config(ctx.module_config("saltstraw"));
-    let account_email = c
-        .accounts
-        .first()
-        .map(|a| a.email.clone())
-        .ok_or_else(|| ApiError::bad("Create a Salt & Straw account first"))?;
-    let card = synthetic_test_card();
-    for k in [
-        "ALWAYSON_SALT_STRAW_CARD_CVV",
-        "ALWAYSON_SALT_STRAW_CARD_EXP_MONTH",
-        "ALWAYSON_SALT_STRAW_CARD_EXP_YEAR",
-        "ALWAYSON_SALT_STRAW_CARD_ZIP",
-    ] {
-        if std::env::var(k).is_err() {
-            return Err(ApiError::bad(format!(
-                "Set {k} in the AlwaysOn environment"
-            )));
-        }
-    }
-    if i.submit {
-        c.last_order_submitted_at = chrono::Utc::now().to_rfc3339();
-        ctx.save_module_config("saltstraw", &c)
-            .map_err(ApiError::internal)?;
-    }
-    let status = if i.submit { "submitted" } else { "ready" };
-    let message = if i.submit {
-        "Order handoff sent. Continue on Thanx to complete checkout."
-    } else {
-        "Order is prepared. Confirm it, then hold to send the order handoff."
+
+// Only the public flavor preview is fetched here. Store inventory, cart and
+// payment stay in the customer's browser on the merchant's ordering page.
+fn best_sellers(html: &str) -> Vec<String> {
+    let Some((_, section)) = html.split_once(r#"class="productDisplayTitle">Best Sellers</h2>"#)
+    else {
+        return vec![];
     };
-    Ok(Json(
-        json!({"status":status,"submitted":i.submit,"account":account_email,"item":"Full single scoop","reward":"A Complimentary Single Scoop","location":"Abbot Kinney","checkout_url":MENU_URL,"card":format!("•••• {}",&card[card.len()-4..]),"message":message}),
-    ))
+    let mut names = Vec::new();
+    for link in section
+        .split("</section>")
+        .next()
+        .unwrap_or_default()
+        .split(r#"class="productDisplaySwiperItemLink" href="/products/"#)
+        .skip(1)
+        .take(12)
+    {
+        let Some((slug, _)) = link.split_once('"') else {
+            continue;
+        };
+        if slug.is_empty()
+            || slug.len() > 90
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
+        {
+            continue;
+        }
+        let name = slug.trim_end_matches("-ice-cream").replace('-', " ");
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
+
+async fn menu(State(ctx): State<Ctx>) -> Json<Value> {
+    let mut flavors = Vec::new();
+    if let Ok(response) = ctx
+        .http()
+        .get("https://saltandstraw.com/")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+    {
+        if let Ok(html) = response.text().await {
+            flavors = best_sellers(&html);
+        }
+    }
+    Json(json!({"best_sellers": flavors, "menu_url": MENU_URL}))
+}
+
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/saltstraw", get(status))
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/latest-email", get(latest))
-        .route("/saltstraw/order", post(order))
+        .route("/saltstraw/menu", get(menu))
         .route("/saltstraw/accounts/{email}", delete(delete_account))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::synthetic_test_card;
-
-    fn valid_luhn(number: &str) -> bool {
-        let mut sum = 0u32;
-        for (offset, byte) in number.bytes().rev().enumerate() {
-            let mut value = (byte - b'0') as u32;
-            if offset % 2 == 1 {
-                value *= 2;
-                if value > 9 {
-                    value -= 9;
-                }
-            }
-            sum += value;
-        }
-        sum % 10 == 0
-    }
+    use super::*;
 
     #[test]
-    fn generated_cards_match_the_test_fixture_shape() {
-        for _ in 0..100 {
-            let card = synthetic_test_card();
-            assert_eq!(card.len(), 16);
-            assert!(card.starts_with("424242"));
-            assert!(valid_luhn(&card));
-        }
+    fn public_preview_excludes_other_sections_and_invalid_handles() {
+        let html = r#"<h2 class="productDisplayTitle">Best Sellers</h2>
+            <a class="productDisplaySwiperItemLink" href="/products/vanilla-ice-cream">
+            <a class="productDisplaySwiperItemLink" href="/products/vanilla">
+            <a class="productDisplaySwiperItemLink" href="/products/other?bad">
+            <a class="productDisplaySwiperItemLink" href="/products/mint-chip">
+            </section><a class="productDisplaySwiperItemLink" href="/products/bundle">"#;
+        assert_eq!(best_sellers(html), ["vanilla", "mint chip"]);
+        assert!(best_sellers("Unavailable").is_empty());
     }
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import HoldButton from '$lib/ui/HoldButton.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import SwipeDelete from './media/camera/SwipeDelete.svelte';
   import { api } from '$lib/core/api';
@@ -16,17 +16,9 @@
     menu_url: string;
     location: { name: string; address: string };
   };
-  type OrderResult = {
-    status: 'ready' | 'submitted';
-    submitted: boolean;
-    account: string;
-    item: string;
-    reward: string;
-    location: string;
-    checkout_url: string;
-    card: string;
-    message: string;
-  };
+  const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
+  let flavors = $state<string[]>([]);
+  let refreshing = $state(false);
 
   let { params: _params }: PageProps = $props();
   let firstName = $state('Tobin');
@@ -41,10 +33,22 @@
   let loading = $state(true);
   let signingUp = $state(false);
   let fetching = $state(false);
-  let ordering = $state(false);
-  let confirming = $state(false);
-  let submitting = $state(false);
-  let result = $state<OrderResult | null>(null);
+  async function refreshMenu() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const menu = await api.get<{ best_sellers: string[] }>('/saltstraw/menu');
+      flavors = menu.best_sellers;
+    } catch {
+      flavors = [];
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refresh() {
+    await Promise.all([load(), refreshMenu()]);
+  }
 
   async function load() {
     loading = true;
@@ -108,40 +112,30 @@
     }
   }
 
-  async function prepareOrder() {
-    ordering = true;
-    confirming = false;
-    result = null;
-    try {
-      result = await api.post<OrderResult>('/saltstraw/order', { confirm: true, submit: false });
-      toast.success('Scoop order prepared');
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not prepare the order');
-    } finally {
-      ordering = false;
-    }
-  }
-
-  async function submitOrder() {
-    if (!result || result.status !== 'ready') return;
-    submitting = true;
-    try {
-      result = await api.post<OrderResult>('/saltstraw/order', { confirm: true, submit: true });
-      confirming = false;
-      toast.success('Order handoff sent');
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not send the order');
-    } finally {
-      submitting = false;
-    }
-  }
-
-  $effect(() => {
-    void load();
-  });
+  onMount(() => { void refresh(); });
 </script>
 
-<Page title="Salt & Straw" subtitle="Accounts, rewards, and Abbot Kinney scoop order" onrefresh={load}>
+<Page title="Salt & Straw" subtitle="Abbot Kinney" onrefresh={refresh}>
+  <ListGroup header="Pickup">
+    <div class="account pickup">
+      <strong>1357 Abbot Kinney Blvd, Venice</strong>
+      {#if flavors.length}
+        <span>Salt & Straw best sellers</span>
+        <ul>
+          {#each flavors as flavor}
+            <li>{flavor}</li>
+          {/each}
+        </ul>
+      {:else if refreshing}
+        <span>Loading featured flavors…</span>
+      {:else}
+        <span>Flavor preview unavailable. Open the shop menu for today’s selection.</span>
+      {/if}
+      <a href={menuUrl} target="_blank" rel="noopener noreferrer">View live menu and order ↗</a>
+      <span>Check availability and prices on Thanx. Sign in there to use a saved card if available, then review the total and confirm payment.</span>
+    </div>
+  </ListGroup>
+
   <p class="intro">
     Accounts use salt3@domain and continue upward. DuckMail keeps the selected domain and moves to another available domain automatically.
   </p>
@@ -187,43 +181,7 @@
 
     <div class="actions">
       <Button full icon="link" label="Refresh selected inbox" loading={fetching} onclick={() => inbox(selected!)} />
-      <Button full label="Prepare full single scoop order" loading={ordering} onclick={prepareOrder} />
     </div>
-  {/if}
-
-  {#if result}
-    <ListGroup header={result.status === 'submitted' ? 'Order sent' : 'Order ready'}>
-      <div class="account order-summary">
-        <strong>{result.message}</strong>
-        <span>Payment method {result.card}</span>
-        <span>{result.item} · {result.reward} · {result.location}</span>
-        {#if result.status === 'ready'}
-          <Button full label="Confirm order" onclick={() => (confirming = true)} disabled={confirming || submitting} />
-        {:else}
-          <a href={result.checkout_url} target="_blank" rel="noreferrer">Continue to Thanx checkout</a>
-        {/if}
-      </div>
-    </ListGroup>
-  {/if}
-
-  {#if confirming && result?.status === 'ready'}
-    <ListGroup header="Confirm order">
-      <div class="hold-confirm">
-        <strong>Hold to send the order</strong>
-        <p>Keep holding for three seconds. Releasing early cancels the send.</p>
-        <HoldButton
-          full
-          duration={3000}
-          label="Hold to send order"
-          holdingLabel="Keep holding…"
-          icon="check"
-          tone="accent"
-          busy={submitting}
-          onconfirm={submitOrder}
-        />
-        <Button full variant="plain" label="Cancel" onclick={() => (confirming = false)} disabled={submitting} />
-      </div>
-    </ListGroup>
   {/if}
 
   <ListGroup header="Create account">
@@ -253,7 +211,7 @@
   .account-row span { color: var(--label-2); font-size: var(--fs-subhead); }
   .account-row em { font-size: var(--fs-footnote); font-style: normal; }
   .account-row.selected { background: var(--fill-1); }
-  .order-summary { gap: 9px; }
-  .hold-confirm { display: grid; gap: 12px; padding: 16px; }
-  .hold-confirm p { color: var(--label-2); margin: 0; line-height: 1.4; }
+  .pickup { gap: 10px; }
+  .pickup ul { margin: 0; padding-left: 20px; line-height: 1.6; text-transform: capitalize; }
+  .pickup a { background: var(--accent); color: white; padding: 14px; border-radius: 12px; text-align: center; text-decoration: none; }
 </style>

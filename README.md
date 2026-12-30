@@ -128,16 +128,8 @@ pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 
 ### Salt & Straw ordering
 
-The AlwaysOn Salt & Straw page uses the Thanx account and reward APIs and prepares a full single scoop order at Abbot Kinney. The PAN is generated per preparation with the documented `424242` Stripe test prefix and a valid Luhn checksum. Configure the remaining test payment values in the process environment instead of committing card data:
+AlwaysOn previews best sellers from Salt & Straw’s public website. Select **View live menu and order** to see Abbot Kinney availability and pricing on Thanx. Sign in on Thanx to select a saved payment method if available and confirm the purchase. AlwaysOn does not collect card details, transfer account sessions, submit orders or track payment status. The ordering link remains available if the preview or account lookup fails.
 
-```sh
-export ALWAYSON_SALT_STRAW_CARD_CVV='your-cvv'
-export ALWAYSON_SALT_STRAW_CARD_EXP_MONTH='08'
-export ALWAYSON_SALT_STRAW_CARD_EXP_YEAR='31'
-export ALWAYSON_SALT_STRAW_CARD_ZIP='90405'
-```
-
-After preparation, select `Confirm order`, then hold the animated button for three seconds to send the order handoff. The handoff returns a masked card and checkout URL. Final payment completion stays on Thanx, and the generated PAN is a test fixture rather than a payment credential.
 
 ### Account cleanup
 
