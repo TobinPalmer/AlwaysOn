@@ -10,3 +10,5 @@ health and info endpoints. Preserve this behavior when changing the build or rel
 Whenever a big change is complete, commit and push the changes, then publish all versions, including
 the phone version and the PC version. Production releases must use the aligned version numbers and
 fresh build metadata described above.
+
+Every deployment must update all distribution targets. Rebuild and restart the local PC agent, rebuild the phone PWA, and verify that the Vercel production deployment is ready and serves the same build version. Keep the repository-level Vercel configuration in place so pushes build from `web/` with the correct install and output paths.
