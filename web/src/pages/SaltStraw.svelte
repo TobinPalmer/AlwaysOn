@@ -77,6 +77,10 @@
 
   let loading = $state(true);
   let signingUp = $state(false);
+  type AndroidInstance = { id: string; name: string; running: boolean };
+  let androidInstances = $state<AndroidInstance[]>([]);
+  let resetDevice = $state('');
+  let resetting = $state(false);
 
   async function refreshMenu() {
     if (refreshing || adding) return;
@@ -145,7 +149,22 @@
     }
   }
 
-  onMount(() => { void refresh(); });
+  async function resetAfterOrder() {
+    if (!resetDevice || !window.confirm('Confirm that you placed the Salt & Straw order. Reset this emulator now?')) return;
+    resetting = true;
+    try {
+      await api.post(`/android/instances/${resetDevice}/reset`, { confirmation: 'RESET_DEVICE_DATA' }, { timeoutMs: 300000 });
+      toast.success('Salt & Straw emulator reset and ready for the next order');
+      await loadDevices();
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not reset the Salt & Straw emulator'); }
+    finally { resetting = false; }
+  }
+  async function loadDevices() {
+    try { androidInstances = (await api.get<{ instances: AndroidInstance[] }>('/android/instances')).instances; if (!resetDevice) resetDevice = androidInstances[0]?.id ?? ''; }
+    catch { androidInstances = []; }
+  }
+
+  onMount(() => { void refresh(); void loadDevices(); });
 </script>
 
 <Page title="Salt & Straw" subtitle="Abbot Kinney" onrefresh={refresh}>
@@ -216,6 +235,18 @@
   <p class="intro">
     Accounts use salt3@domain and continue upward. DuckMail keeps the selected domain and moves to another available domain automatically.
   </p>
+
+  {#if androidInstances.length}
+    <ListGroup header="After checkout">
+      <div class="account pickup">
+        <span>Open Thanx, review the cart, and press its final order button yourself. After the order is confirmed, reset the emulator to remove its account and order data.</span>
+        <select bind:value={resetDevice} aria-label="Salt & Straw emulator">
+          {#each androidInstances as device}<option value={device.id}>{device.name} · {device.running ? 'online' : 'offline'}</option>{/each}
+        </select>
+        <Button full label="Order confirmed — reset emulator" variant="destructive" loading={resetting} disabled={!resetDevice} onclick={resetAfterOrder} />
+      </div>
+    </ListGroup>
+  {/if}
 
   {#if accounts.length}
     <ListGroup header="Accounts">

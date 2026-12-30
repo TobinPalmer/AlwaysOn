@@ -437,6 +437,15 @@ def payment_form(nodes):
     # card fields, saving preferences, the Add Card action and final checkout.
     if payment_state(nodes) != "required":
         return payment_state(nodes)
+    # Select a card that is already saved in the merchant account. Masked card
+    # rows are safe to select, while card number, expiry, CVV, and final order
+    # controls remain entirely manual.
+    for n in nodes:
+        text = n.get("text", "")
+        if re.search(r"(?:visa|mastercard|amex|discover|••••|\*{4}).*(?:\d{4})", text, re.I):
+            if n.get("clickable") == "true" and n.get("enabled") == "true":
+                tap(n)
+                return payment_state(payment_screen())
     tap(find(nodes, "addPaymentToOrder", "Add a Payment Method"))
     for label in ("Add a Card", "Add New Credit/Debit Card"):
         nodes = payment_screen()

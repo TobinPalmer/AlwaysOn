@@ -166,6 +166,15 @@ class CoffeeBeanTest(unittest.TestCase):
         total[1].set("text", "$0.25")
         self.assertEqual(android.payment_state(total + [final]), "unknown")
 
+    @patch.object(android, "tap")
+    @patch.object(android, "payment_screen")
+    def test_payment_form_selects_saved_masked_card_without_submitting(self, payment_screen, tap):
+        saved = node("savedCard", "Visa •••• 4242", clickable="true", enabled="true")
+        payment_screen.return_value = [node("totalLabel", "Order Total"), node("totalAmount", "$0.00"), node("place", "Place Order", clickable="true", enabled="true"), saved]
+        initial = [node("totalLabel", "Order Total"), node("totalAmount", "$0.00"), node("addPaymentToOrder", "Add a Payment Method"), saved]
+        self.assertEqual(android.payment_form(initial), "ready")
+        tap.assert_called_once_with(saved)
+
 
 if __name__ == "__main__":
     unittest.main()
