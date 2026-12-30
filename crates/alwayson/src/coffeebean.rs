@@ -20,7 +20,10 @@ const DEFAULT_DOMAIN: &str = "niceground.shop";
 const DEFAULT_PASSWORD: &str = "Lmao123!";
 const OLO: &str = "https://ordering.api.olo.com/v1.1/";
 const OLO_KEY: &str = "bxtSqBHUxE7ePZluXkhpbi2Vu2AXemq9";
-const DEVICE_ID: &str = "alwayson-coffeebean";
+// Matches the shipped Android app's Punchh SDK initialization.
+const DEVICE_ID: &str = "coffeebean";
+const PUNCHH_USER_AGENT: &str =
+    "coffeebean/5.12.0/3957(Android;Google;sdk_gphone64_arm64;15;xhdpi)";
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanAccount {
@@ -370,7 +373,8 @@ fn sign(path: &str, body: &str) -> ApiResult<String> {
 struct PunchhLoginUser<'a> {
     email: &'a str,
     password: &'a str,
-    gcm_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gcm_token: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -403,7 +407,7 @@ async fn punchh_login_request(
         user: PunchhLoginUser {
             email: &account.email,
             password: &account.password,
-            gcm_token: "alwayson",
+            gcm_token: None,
         },
         client: CLIENT_ID,
     };
@@ -413,12 +417,12 @@ async fn punchh_login_request(
         .http()
         .post(format!("{PUNCHH}/login"))
         .body(encoded.clone())
-        .header("Content-Type", "application/json")
+        .header("Content-Type", "application/json; charset=utf-8")
         .header("Accept", "application/json")
         .header("Accept-Language", "en")
         .header("x-pch-digest", sign(&path, &encoded)?)
         .header("punchh-app-device-id", DEVICE_ID)
-        .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
+        .header("User-Agent", PUNCHH_USER_AGENT)
         .send()
         .await
         .map_err(ApiError::from)?;
@@ -526,7 +530,7 @@ mod tests {
             user: PunchhLoginUser {
                 email: "cb5@niceground.shop",
                 password: "Lmao123!",
-                gcm_token: "test-gcm-token",
+                gcm_token: Some("test-gcm-token"),
             },
             client: CLIENT_ID,
         };
@@ -535,12 +539,37 @@ mod tests {
             encoded,
             format!(
                 "{{\"user\":{{\"email\":\"cb5@niceground.shop\",\"password\":\"Lmao123!\",\"gcm_token\":\"{}\"}},\"client\":\"{}\"}}",
-                body.user.gcm_token, CLIENT_ID
+                body.user.gcm_token.unwrap(),
+                CLIENT_ID
             )
         );
         assert_eq!(
             sign("/api2/mobile/users/login", &encoded).unwrap(),
             "7654ba1ad04a0da7ab7024f573c1f26d7a3e716af8a7b634e56eb72dcb2114cf"
+        );
+    }
+
+    #[test]
+    fn login_without_push_token_matches_android_sdk_shape() {
+        let body = PunchhLoginBody {
+            user: PunchhLoginUser {
+                email: "cb5@niceground.shop",
+                password: "Lmao123!",
+                gcm_token: None,
+            },
+            client: CLIENT_ID,
+        };
+        let encoded = serde_json::to_string(&body).unwrap();
+        assert_eq!(
+            encoded,
+            format!(
+                "{{\"user\":{{\"email\":\"cb5@niceground.shop\",\"password\":\"Lmao123!\"}},\"client\":\"{}\"}}",
+                CLIENT_ID
+            )
+        );
+        assert_eq!(
+            sign("/api2/mobile/users/login", &encoded).unwrap(),
+            "72a835d2cb55945388dc55614e0362409f249bd8a1afc6eb3f609dce0f4b9a83"
         );
     }
 

@@ -8,7 +8,7 @@
   let message = $state('');
   let frame = $state('');
   let path = $derived('/android/instances/' + device);
-  let start: { x: number; y: number; pointer: number } | undefined;
+  let start: { x: number; y: number; pointer: number; time: number } | undefined;
 
   $effect(() => {
     if (busy) return;
@@ -26,7 +26,7 @@
       } catch {
         if (!controller.signal.aborted) message = 'Screen unavailable. Check the Android connection.';
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 1300);
+        if (!controller.signal.aborted) timer = setTimeout(refresh, document.hidden ? 1200 : 260);
       }
     }
     void refresh();
@@ -40,7 +40,6 @@
     busy = 'Updating…';
     try {
       await api.post(path + '/input', body);
-      await new Promise(resolve => setTimeout(resolve, 350));
       message = '';
     } catch (e) { message = e instanceof Error ? e.message : 'Touch failed'; }
     finally { busy = ''; }
@@ -58,15 +57,17 @@
   function down(e: PointerEvent) {
     if (busy || !e.isPrimary) return;
     (e.currentTarget as HTMLImageElement).setPointerCapture(e.pointerId);
-    start = point(e);
+    start = { ...point(e), time: performance.now() };
   }
   function up(e: PointerEvent) {
     if (!start || start.pointer !== e.pointerId) return;
-    const { x, y } = start;
+    const { x, y, time } = start;
     start = undefined;
     const end = point(e);
-    void input(Math.hypot(end.x-x, end.y-y) > 20
-      ? { kind: 'swipe', x, y, end_x: end.x, end_y: end.y, ms: 460 }
+    const distance = Math.hypot(end.x-x, end.y-y);
+    const elapsed = Math.max(60, Math.min(700, Math.round(performance.now() - time)));
+    void input(distance > 20
+      ? { kind: 'swipe', x, y, end_x: end.x, end_y: end.y, ms: elapsed }
       : { kind: 'tap', x, y });
   }
 </script>

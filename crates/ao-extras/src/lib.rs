@@ -48,6 +48,7 @@ pub fn router() -> ModRouter {
 
 /// Register actions/capabilities and spawn background tasks. Must return quickly.
 pub async fn start(ctx: Ctx) {
+    android::start(&ctx);
     weather::start(&ctx);
     calendar::start(&ctx);
     usage::start(&ctx);

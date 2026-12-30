@@ -42,6 +42,17 @@
     try { await api.del(`/android/instances/${i.id}`); instances = instances.filter(x => x.id !== i.id); if (selected === i.id) selected = null; }
     catch (e) { toast.error(e instanceof Error ? e.message : 'Could not delete simulator'); }
   }
+  async function reset(i: Instance) {
+    if (!window.confirm(`Reset ${i.name} completely? This permanently removes apps, accounts, cookies, downloads, and settings.`)) return;
+    try {
+      toast.show('Reset started. The device will return when clean and ready.', { kind: 'success' });
+      const updated = await api.post<Instance>(`/android/instances/${i.id}/reset`, { confirmation: 'RESET_DEVICE_DATA' }, { timeoutMs: 300000 });
+      instances = instances.map(x => x.id === i.id ? updated : x);
+      selected = i.id;
+      toast.show(`${i.name} is back online and ready`, { kind: 'success' });
+      tick += 1;
+    } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not reset simulator'); await refresh(); }
+  }
   function point(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement;
     const rect = img.getBoundingClientRect();
@@ -81,7 +92,7 @@
   }
   $effect(() => {
     if (!instances.some(i => i.running)) return;
-    const timer = setInterval(() => { if (!document.hidden && !start) tick += 1; }, 1200);
+    const timer = setInterval(() => { if (!document.hidden && !start) tick += 1; }, 280);
     return () => clearInterval(timer);
   });
   $effect(() => { refresh(); });
@@ -102,7 +113,7 @@
         {#if i.running}
           <div class="screen-card" class:fullscreen={fullscreen === i.id}>
             <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
-            <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
+            <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
           </div>
         {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'Salt & Straw installed' : 'Base device only'} <Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></div>{/if}
       {/each}

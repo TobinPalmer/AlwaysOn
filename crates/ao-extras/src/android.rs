@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+use chrono::Timelike;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
@@ -52,6 +55,9 @@ struct Store {
     instances: Mutex<HashMap<String, Instance>>,
 }
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
+static RESETTING: AtomicBool = AtomicBool::new(false);
+static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
+static LAST_AUTO_RESET: OnceLock<parking_lot::Mutex<String>> = OnceLock::new();
 fn store(ctx: &Ctx) -> Arc<Store> {
     STORE
         .get_or_init(|| {
@@ -144,6 +150,100 @@ fn adb(serial: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         .args(["-s", serial])
         .args(args)
         .output()
+}
+fn activity() { LAST_ACTIVITY.store(now_ms(), Ordering::Relaxed); }
+
+const TEMPLATE_PACKAGES: [&str; 4] = [
+    "com.coffeebean.apps.production",
+    "com.thanx.saltandstraw",
+    "com.mobilerun.portal",
+    "com.insomniacookies.insomnia",
+];
+
+fn installer_candidates(package: &str) -> Vec<PathBuf> {
+    let key = package.replace('.', "_").to_uppercase() + "_APK";
+    let mut out = std::env::var_os(&key).map(PathBuf::from).into_iter().collect::<Vec<_>>();
+    if let Some(home) = dirs::home_dir() {
+        let dirs = [home.join("Downloads"), home.join("LocalWorkspaces/AlwaysOn/artifacts")];
+        for dir in dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                out.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                    p.extension().is_some_and(|x| matches!(x.to_string_lossy().to_ascii_lowercase().as_str(), "apk" | "xapk" | "apkm" | "zip"))
+                        && p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&package.split('.').next().unwrap_or(package)))
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn apk_package(path: &std::path::Path) -> Option<String> {
+    let tool = if PathBuf::from(tool("build-tools/35.0.0/aapt")).exists() { tool("build-tools/35.0.0/aapt") } else { "aapt".into() };
+    Command::new(tool).args(["dump", "badging", &path.to_string_lossy()]).output().ok().and_then(|o| {
+        let text = String::from_utf8_lossy(&o.stdout);
+        text.lines().find_map(|l| l.strip_prefix("package: name='")).and_then(|x| x.split('\'').next()).map(str::to_owned)
+    })
+}
+
+fn verify_insomnia_assetlinks(apk: &std::path::Path) -> bool {
+    let cert = Command::new(tool("build-tools/35.0.0/apksigner")).args(["verify", "--print-certs", &apk.to_string_lossy()]).output().ok();
+    let Some(cert) = cert else { return false; };
+    let cert = String::from_utf8_lossy(&cert.stdout);
+    let links = Command::new("curl").args(["-fsSL", "https://insomniacookies.com/.well-known/assetlinks.json"]).output().ok();
+    let Some(links) = links else { return false; };
+    let links = String::from_utf8_lossy(&links.stdout);
+    cert.lines().find_map(|line| line.strip_prefix("Signer #1 certificate SHA-256 digest: ")).is_some_and(|digest| {
+        let normalized = digest.to_ascii_uppercase().replace(':', "");
+        links.to_ascii_uppercase().replace(':', "").contains(&normalized)
+    })
+}
+
+fn template_installers() -> ApiResult<Vec<PathBuf>> {
+    let mut result = Vec::new();
+    for package in TEMPLATE_PACKAGES {
+        let path = installer_candidates(package).into_iter().find(|p| apk_package(p).as_deref() == Some(package) && (package != "com.insomniacookies.insomnia" || verify_insomnia_assetlinks(p))).ok_or_else(|| ApiError::bad(format!("Missing, invalid, or unsigned installer for {package}")))?;
+        result.push(path);
+    }
+    Ok(result)
+}
+
+fn install_templates(serial: &str, installers: &[PathBuf]) -> bool {
+    installers.iter().enumerate().all(|(index, apk)| {
+        let package = TEMPLATE_PACKAGES[index];
+        let mut apks = vec![apk.clone()];
+        if package == "com.thanx.saltandstraw" {
+            if let Some(splits) = salt_apks() { apks = splits.into_iter().map(PathBuf::from).collect(); }
+        }
+        let mut args = vec!["-s", serial, "install-multiple", "-r"];
+        let paths = apks.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        args.extend(paths.iter().map(String::as_str));
+        Command::new(tool("platform-tools/adb")).args(args).output().is_ok_and(|o| o.status.success())
+    })
+        && TEMPLATE_PACKAGES.iter().all(|package| adb(serial, &["shell", "pm", "path", package]).is_ok_and(|o| o.status.success() && !o.stdout.is_empty()))
+}
+
+fn reset_instance_blocking(ctx: &Ctx, id: &str, confirmation: &str) -> ApiResult<Instance> {
+    if confirmation != "RESET_DEVICE_DATA" { return Err(ApiError::bad("Explicit confirmation RESET_DEVICE_DATA is required")); }
+    if RESETTING.swap(true, Ordering::AcqRel) { return Err(ApiError::Conflict("Android reset already in progress".into())); }
+    let result = (|| {
+        let installers = template_installers()?;
+        let s = store(ctx);
+        let mut i = find_instance(&s, id)?;
+        if let Some(serial) = i.serial.as_deref() { let _ = adb(serial, &["emu", "kill"]); }
+        i.running = false; i.serial = None;
+        s.instances.lock().insert(id.to_owned(), i.clone()); save(&s)?;
+        let mut emulator = Command::new(tool("emulator/emulator"));
+        emulator.args(["-avd", &i.avd, "-port", &i.port.to_string(), "-wipe-data", "-no-snapshot", "-no-boot-anim", "-no-audio", "-gpu", "swiftshader_indirect"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let _ = &mut emulator;
+        let serial = find_serial(&i.avd).ok_or_else(|| ApiError::internal("Reset emulator did not become ready"))?;
+        if !install_templates(&serial, &installers) { return Err(ApiError::internal("Clean template installation failed")); }
+        i.serial = Some(serial.clone()); i.running = true; i.android_id = set_android_identity(&serial); i.salt_straw_installed = true;
+        s.instances.lock().insert(id.to_owned(), i.clone()); save(&s)?;
+        Ok(i)
+    })();
+    RESETTING.store(false, Ordering::Release);
+    result
 }
 fn find_instance(s: &Store, id: &str) -> ApiResult<Instance> {
     s.instances
@@ -482,6 +582,7 @@ async fn remove(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Jso
     Ok(Json(json!({"ok":true})))
 }
 async fn screenshot(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Response> {
+    activity();
     let s = store(&ctx);
     let i = find_instance(&s, &id)?;
     if !matches_avd(&i) {
@@ -501,6 +602,30 @@ async fn screenshot(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult
         .body(out.stdout.into())
         .map_err(ApiError::internal)?)
 }
+#[derive(Debug, Deserialize)]
+struct ResetReq { confirmation: String }
+async fn reset(State(ctx): State<Ctx>, Path(id): Path<String>, Json(req): Json<ResetReq>) -> ApiResult<Json<Value>> {
+    let c = ctx.clone();
+    let result = tokio::task::spawn_blocking(move || reset_instance_blocking(&c, &id, &req.confirmation))
+        .await.map_err(ApiError::internal)??;
+    Ok(Json(json!({"ok": true, "ready": result.running, "instance": result})))
+}
+
+/// A short-lived H.264 stream. Browsers that cannot decode the stream use the PNG endpoint.
+/// The child process is tied to the request and therefore leaves no recording on disk.
+async fn stream(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Response> {
+    activity();
+    let s = store(&ctx); let i = find_instance(&s, &id)?;
+    let serial = i.serial.ok_or_else(|| ApiError::Conflict("instance is not connected".into()))?;
+    let mut child = tokio::process::Command::new(tool("platform-tools/adb"))
+        .args(["-s", &serial, "exec-out", "screenrecord", "--output-format=h264", "--size", "540x960", "--bit-rate", "2500000", "--time-limit", "3", "-"])
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
+        .map_err(ApiError::internal)?;
+    let stdout = child.stdout.take().ok_or_else(|| ApiError::internal("stream unavailable"))?;
+    let stream = tokio_util::io::ReaderStream::new(stdout);
+    tokio::spawn(async move { let _ = child.wait().await; });
+    Ok(Response::builder().header(header::CONTENT_TYPE, "video/h264").body(axum::body::Body::from_stream(stream)).map_err(ApiError::internal)?)
+}
 async fn input(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,
@@ -511,6 +636,7 @@ async fn input(
     if !matches_avd(&i) {
         return Err(ApiError::Conflict("Device disconnected".into()));
     }
+    activity();
     let serial = i
         .serial
         .ok_or_else(|| ApiError::Conflict("instance is not connected".into()))?;
@@ -573,6 +699,24 @@ pub fn router() -> ModRouter {
         .route("/android/instances/{id}/stop", post(stop))
         .route("/android/instances/{id}", delete(remove))
         .route("/android/instances/{id}/screenshot", route_get(screenshot))
+        .route("/android/instances/{id}/stream", route_get(stream))
         .route("/android/instances/{id}/input", post(input))
+        .route("/android/instances/{id}/reset", post(reset))
 }
-pub fn start(_ctx: &Ctx) {}
+pub fn start(ctx: &Ctx) {
+    if LAST_ACTIVITY.load(Ordering::Relaxed) == 0 { activity(); }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now = chrono::Local::now();
+            if now.hour() != 4 || now.minute() != 0 || now.second() > 35 || LAST_ACTIVITY.load(Ordering::Relaxed) + 120_000 > now_ms() { continue; }
+            let today = now.format("%Y-%m-%d").to_string();
+            let state = LAST_AUTO_RESET.get_or_init(|| parking_lot::Mutex::new(String::new()));
+            if *state.lock() == today { continue; }
+            let ids = store(&ctx).instances.lock().keys().cloned().collect::<Vec<_>>();
+            for id in ids { if reset_instance_blocking(&ctx, &id, "RESET_DEVICE_DATA").is_ok() { *state.lock() = today.clone(); } }
+        }
+    });
+}

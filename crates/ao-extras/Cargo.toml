@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ao-core.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
