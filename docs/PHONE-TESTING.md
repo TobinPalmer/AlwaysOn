@@ -64,6 +64,8 @@ Enable notifications from the phone PWA. Choose a drink to start a background jo
 
 The authenticated phone starts a job with `POST /coffeebean/order` using `email`, `device`, `street`, `zip`, `drink` and `category`. It reads the latest in-memory status with `GET /coffeebean/order`. Only the initiating device receives that job's status and push.
 
+If the zero-total order needs payment, AlwaysOn navigates to the merchant card form. Enter and submit the card in Coffee Bean. The background job watches for an enabled final order control and a zero Order Total before notifying the paired phone. A form opened manually can be monitored with **Open Coffee Bean → Notify after card entry** after enabling notifications. The monitor expires after 15 minutes or after three consecutive checks outside the card form without a confirmed checkout. The notification means ready for review, not ready for pickup.
+
 ## Coffee Bean pickup in the Android app
 
 On the computer hosting the emulator, install Python 3 and use an existing AlwaysOn Android device with the Coffee Bean app installed. The agent starts a stopped device headlessly. Use one controller at a time.

@@ -368,7 +368,11 @@ def cart_action(data, action):
     if action == "checkout":
         # Stop after the one user-requested Checkout tap. Never confirm payment.
         tap(find(nodes, "checkoutPrevalidateButton", "Checkout"))
-        return order_total(wait_for("totalAmount"))
+        review_nodes = wait_for("totalAmount")
+        result = order_total(review_nodes)
+        if result["zero"]:
+            result["payment"] = payment_form(review_nodes)
+        return result
     for _ in range(4):
         button = reward_button(nodes, "Apply")
         if button is not None:
@@ -399,6 +403,54 @@ def cart_action(data, action):
     return updated
 
 
+def payment_screen():
+    # Only return navigation labels, control IDs and state from the device.
+    # Do not transfer editable field values or card labels into the agent.
+    script = r"""uiautomator dump /dev/tty | sed 's/<node /\n<node /g' |
+        sed -E 's/content-desc="[^"]*"/content-desc=""/g; /class="android.widget.EditText"/s/text="[^"]*"/text=""/g;
+        /text="(Add a Payment Method|Add a Card|Add Card|Add New Credit\/Debit Card|Order Total|\$0\.00|Checkout|Place Order|Submit Order|Pay Now|ADD A CARD|ADD NEW CREDIT\/DEBIT CARD|PLACE ORDER|SUBMIT ORDER|CHECKOUT|PAY NOW)"/!s/text="[^"]*"/text=""/g'"""
+    raw = adb("exec-out", "sh", "-c", script)
+    if b"</hierarchy>" not in raw:
+        raise ScreenError("Payment screen unavailable.")
+    return list(ET.fromstring(raw.split(b"</hierarchy>")[0] + b"</hierarchy>").iter("node"))
+
+
+def payment_state(nodes):
+    if find(nodes, "cardNumber") is not None or find(nodes, "addCardButton") is not None:
+        return "entry"
+    if find(nodes, "totalAmount", "$0.00") is None or find(nodes, "totalLabel", "Order Total") is None:
+        return "unknown"
+    if find(nodes, "addPaymentToOrder", "Add a Payment Method") is not None:
+        return "required"
+    for n in nodes:
+        if n.get("package") != PACKAGE or n.get("enabled") != "true" or n.get("clickable") != "true":
+            continue
+        if n.get("resource-id", "").endswith("/checkoutPrevalidateButton"):
+            continue
+        if n.get("text", "").lower() in ("place order", "submit order", "checkout", "pay now"):
+            return "ready"
+    return "unknown"
+
+
+def payment_form(nodes):
+    # Only advance from the verified zero-dollar review. The merchant owns all
+    # card fields, saving preferences, the Add Card action and final checkout.
+    if payment_state(nodes) != "required":
+        return payment_state(nodes)
+    tap(find(nodes, "addPaymentToOrder", "Add a Payment Method"))
+    for label in ("Add a Card", "Add New Credit/Debit Card"):
+        nodes = payment_screen()
+        if payment_state(nodes) == "entry":
+            return "entry"
+        target = find(nodes, text=label)
+        if target is None and label == "Add a Card":
+            continue
+        if target is None or target.get("resource-id", "").endswith(("/addCardButton", "/title")):
+            return "unknown"
+        tap(target)
+    return payment_state(payment_screen())
+
+
 def order_total(nodes):
     if find(nodes, "totalLabel", "Order Total") is None:
         raise ScreenError("Order Total was not shown. Review the screen manually.")
@@ -410,8 +462,9 @@ def order_total(nodes):
 
 def prepare(data):
     # Background orders can only use an already signed-in account.
-    nodes = screen()
-    if find(nodes, "totalLabel") is not None or find(nodes, "checkoutPrevalidateButton") is not None:
+    nodes = payment_screen()
+    if (find(nodes, "totalLabel") is not None or find(nodes, "checkoutPrevalidateButton") is not None
+            or payment_state(nodes) == "entry"):
         raise ScreenError("There is already an order to review. Finish or cancel it in the app first.")
     nodes = launch()
     if find(nodes, "usernameTextView") is None:
@@ -451,7 +504,9 @@ if __name__ == "__main__":
     binary, serial, action = sys.argv[1:]
     data = json.load(sys.stdin)
     try:
-        if action == "prepare":
+        if action == "payment":
+            result = {"payment": payment_state(payment_screen())}
+        elif action == "prepare":
             result = prepare(data)
         elif action == "connect":
             result = login(data)

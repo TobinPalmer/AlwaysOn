@@ -12,6 +12,7 @@ use tokio::{
 enum Action {
     Connect,
     Prepare,
+    Payment,
     Logout,
     Menu,
     Regular,
@@ -49,6 +50,7 @@ async fn drive(adb: &str, serial: &str, action: Action, data: &Value) -> ApiResu
     let name = match action {
         Action::Connect => "connect",
         Action::Prepare => "prepare",
+        Action::Payment => "payment",
         Action::Logout => "logout",
         Action::Menu => "menu",
         Action::Regular => "regular",
@@ -94,7 +96,7 @@ pub(super) async fn run(
     let mut active = ACTIVE
         .try_lock()
         .map_err(|_| ApiError::Conflict("Android is busy".into()))?;
-    if matches!(req.action, Action::Prepare) {
+    if matches!(req.action, Action::Prepare | Action::Payment) {
         return Err(ApiError::bad("Use the order endpoint"));
     }
     let account = config(ctx.module_config("coffeebean"))
@@ -245,35 +247,105 @@ pub(super) async fn prepare(
     let reply = state.clone();
     tokio::spawn(async move {
         let host = ctx.clone();
+        let mut target = None;
         let result: ApiResult<Value> = async {
             let (adb, serial) = tokio::task::spawn_blocking(move || {
                 ao_extras::android::headless_device(&host, pick.device)
             })
             .await
             .map_err(ApiError::internal)??;
-            drive(&adb, &serial, Action::Prepare, &data).await
+            let output = drive(&adb, &serial, Action::Prepare, &data).await?;
+            target = Some((adb, serial));
+            Ok(output)
         }
         .await;
         let output = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
         state["running"] = json!(false);
         state["result"] = output;
-        let message = match state["result"]["total"].as_str() {
-            Some("$0.00") => format!("{} · $0.00 verified. Review before ordering.", pick.drink),
-            Some(price) => format!(
-                "{} · Total {price}. Check the price in Coffee Bean.",
-                pick.drink
-            ),
-            None => "Open Coffee Bean to check your order. Nothing was submitted.".to_string(),
-        };
         *LAST_ORDER.lock().await = Some((phone.id.clone(), state.clone()));
         *guard = None;
-        drop(guard);
-        let delivered = crate::push::coffee_ready(&ctx, &phone.id, message).await;
-        if let Some((_, last)) = LAST_ORDER.lock().await.as_mut() {
-            if last["id"] == state["id"] {
-                last["notified"] = json!(delivered);
-            }
+        if let Some((adb, serial)) = target {
+            finish_payment(&ctx, &phone.id, state, &adb, &serial).await;
         }
     });
     Ok(Json(reply))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Watch {
+    device: String,
+}
+
+// Attach to an already-open merchant form, including after a host restart.
+pub(super) async fn watch_payment(
+    State(ctx): State<Ctx>,
+    Extension(phone): Extension<AuthedDevice>,
+    Json(request): Json<Watch>,
+) -> ApiResult<Json<Value>> {
+    let guard = ACTIVE
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("Android is already busy".into()))?;
+    let host = ctx.clone();
+    let device = request.device.clone();
+    let (adb, serial) =
+        tokio::task::spawn_blocking(move || ao_extras::android::headless_device(&host, device))
+            .await
+            .map_err(ApiError::internal)??;
+    if drive(&adb, &serial, Action::Payment, &Value::Null).await?["payment"] != "entry" {
+        return Err(ApiError::bad(
+            "Open Add New Credit/Debit Card in Coffee Bean first.",
+        ));
+    }
+    let state = json!({"running":false, "device":request.device, "drink":"Coffee Bean",
+        "id":uuid::Uuid::new_v4().to_string(), "result":{"payment":"entry"}});
+    *LAST_ORDER.lock().await = Some((phone.id.clone(), state.clone()));
+    let response = state.clone();
+    tokio::spawn(async move {
+        finish_payment(&ctx, &phone.id, state, &adb, &serial).await;
+        drop(guard);
+    });
+    Ok(Json(response))
+}
+
+async fn finish_payment(ctx: &Ctx, phone: &str, mut state: Value, adb: &str, serial: &str) {
+    if state["result"]["payment"] == "entry" {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+        let mut away = 0;
+        while tokio::time::Instant::now() < deadline {
+            sleep(Duration::from_secs(10)).await;
+            if let Ok(status) = drive(adb, serial, Action::Payment, &Value::Null).await {
+                if status["payment"] == "entry" {
+                    away = 0;
+                    continue;
+                }
+                if status["payment"] == "ready" {
+                    state["result"]["payment"] = json!("ready");
+                    state["result"]["total"] = json!("$0.00");
+                    state["result"]["zero"] = json!(true);
+                    break;
+                }
+                away += 1;
+                if away >= 3 {
+                    break;
+                }
+            }
+        }
+        if state["result"]["payment"] != "ready" {
+            state["result"]["payment"] = json!("unconfirmed");
+            state["result"]["error"] =
+                json!("Payment was not confirmed. Review Coffee Bean manually.");
+        }
+        *LAST_ORDER.lock().await = Some((phone.to_owned(), state.clone()));
+    }
+    if state["result"]["payment"] != "ready" || state["result"]["total"] != "$0.00" {
+        return;
+    }
+    let name = state["drink"].as_str().unwrap_or("Coffee Bean");
+    let body = format!("{name} · $0.00 verified. Ready for final checkout. No order placed.");
+    let sent = crate::push::coffee_ready(ctx, phone, body).await;
+    if let Some((_, last)) = LAST_ORDER.lock().await.as_mut() {
+        if last["id"] == state["id"] {
+            last["notified"] = json!(sent);
+        }
+    }
 }

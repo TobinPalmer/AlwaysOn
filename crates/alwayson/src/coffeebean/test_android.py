@@ -121,7 +121,7 @@ class CoffeeBeanTest(unittest.TestCase):
                                       node("totalAmount", "$0.50")])
         self.assertFalse(result["zero"])
 
-    @patch.object(android, "screen")
+    @patch.object(android, "payment_screen")
     @patch.object(android, "launch")
     def test_existing_order_is_left_untouched(self, launch, screen):
         screen.return_value = self.cart("$6.65")
@@ -129,7 +129,7 @@ class CoffeeBeanTest(unittest.TestCase):
             android.prepare({})
         launch.assert_not_called()
 
-    @patch.object(android, "screen")
+    @patch.object(android, "payment_screen")
     @patch.object(android, "launch")
     @patch.object(android, "settings")
     @patch.object(android, "tap")
@@ -140,6 +140,31 @@ class CoffeeBeanTest(unittest.TestCase):
         with self.assertRaisesRegex(android.ScreenError, "signed-in account"):
             android.prepare({"email": "another@example.org"})
         tap.assert_not_called()
+
+
+    @patch.object(android, "payment_screen")
+    @patch.object(android, "tap")
+    def test_navigate_to_card_form_only(self, tap, screen):
+        add = node("addPaymentToOrder", "Add a Payment Method")
+        first = node("add", "Add a Card")
+        second = node("new", "Add New Credit/Debit Card")
+        form = [node("cardNumber"), node("addCardButton", "Add Card")]
+        screen.side_effect = [[first], [second], form]
+        nodes = [node("totalLabel", "Order Total"), node("totalAmount", "$0.00"), add]
+        self.assertEqual(android.payment_form(nodes), "entry")
+        self.assertEqual([c.args[0] for c in tap.call_args_list], [add, first, second])
+        self.assertEqual(android.payment_form(form), "entry")
+        self.assertEqual(tap.call_count, 3)
+
+    def test_payment_state_needs_zero_and_final_control(self):
+        total = [node("totalLabel", "Order Total"), node("totalAmount", "$0.00")]
+        final = node("submit", "Place Order", clickable="true", enabled="true")
+        prior = node("checkoutPrevalidateButton", "Checkout", clickable="true", enabled="true")
+        self.assertEqual(android.payment_state(total + [prior]), "unknown")
+        self.assertEqual(android.payment_state(total + [final]), "ready")
+        self.assertEqual(android.payment_state(total + [final, node("cardNumber")]), "entry")
+        total[1].set("text", "$0.25")
+        self.assertEqual(android.payment_state(total + [final]), "unknown")
 
 
 if __name__ == "__main__":
