@@ -14,6 +14,7 @@
   let instances = $state<Instance[]>([]);
   let loading = $state(false);
   let creating = $state(false);
+  let resetting = $state<string | null>(null);
   let selected = $state<string | null>(null);
   let tick = $state(0);
   let fullscreen = $state<string | null>(null);
@@ -28,7 +29,7 @@
   async function create() {
     creating = true;
     try {
-      const i = await api.post<Instance>('/android/instances', { name: `Salt & Straw ${instances.length + 1}`, install_salt_straw: true }, {timeoutMs: 150000});
+      const i = await api.post<Instance>('/android/instances', { name: `Android clone ${instances.length + 1}`, install_salt_straw: true }, {timeoutMs: 300000});
       instances = [i, ...instances]; selected = i.id; toast.show('Fresh Android simulator created', { kind: 'success' });
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not create simulator'); }
     finally { creating = false; }
@@ -44,6 +45,7 @@
   }
   async function reset(i: Instance) {
     if (!window.confirm(`Reset ${i.name} completely? This permanently removes apps, accounts, cookies, downloads, and settings.`)) return;
+    resetting = i.id;
     try {
       toast.show('Reset started. The device will return when clean and ready.', { kind: 'success' });
       const updated = await api.post<Instance>(`/android/instances/${i.id}/reset`, { confirmation: 'RESET_DEVICE_DATA' }, { timeoutMs: 300000 });
@@ -52,6 +54,7 @@
       toast.show(`${i.name} is back online and ready`, { kind: 'success' });
       tick += 1;
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not reset simulator'); await refresh(); }
+    finally { resetting = null; }
   }
   function point(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement;
@@ -98,9 +101,9 @@
   $effect(() => { refresh(); });
 </script>
 
-<Page title="Android Simulator" subtitle="Fresh Android devices with Salt & Straw" onrefresh={refresh}>
+<Page title="Android Simulator" subtitle="Fast, disposable Android clones with all four template apps" onrefresh={refresh}>
   {#snippet actions()}<Button round icon="plus" label="New simulator" loading={creating} onclick={create} />{/snippet}
-  <p class="intro">Each simulator has new userdata and a unique Android ID. New devices install Salt & Straw by default.</p>
+  <p class="intro">Each simulator starts from the clean template set. Reset removes all user data and reinstalls Coffee Bean, Salt & Straw, MobileRun Portal, and Insomnia Cookies. Delete removes the simulator entirely.</p>
   {#if loading && !instances.length}<EmptyState title="Loading simulators…" />
   {:else if !instances.length}<EmptyState title="No Android simulators" body="Create one to get a fresh device." />
     <div class="empty-action"><Button label="Create simulator" onclick={create} /></div>
@@ -113,9 +116,9 @@
         {#if i.running}
           <div class="screen-card" class:fullscreen={fullscreen === i.id}>
             <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
-            <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
+            <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
           </div>
-        {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'Salt & Straw installed' : 'Base device only'} <Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></div>{/if}
+        {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'All templates installed' : 'Template installation incomplete'} <span class="stopped-actions"><Button size="sm" variant="tinted" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></span></div>{/if}
       {/each}
     </ListGroup>
   {/if}
@@ -129,5 +132,6 @@
   .screen-card.fullscreen img { max-height: calc(100dvh - 170px); max-width: 96vw; }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
   .device-meta { margin: -8px 14px 14px; color: var(--label-2); font-size: var(--fs-footnote); }
+  .stopped-actions { display: inline-flex; gap: 8px; margin-left: 8px; vertical-align: middle; }
   code { font-family: ui-monospace, SFMono-Regular, monospace; }
 </style>

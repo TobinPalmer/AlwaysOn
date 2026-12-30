@@ -355,7 +355,10 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
         running: false,
         salt_straw_installed: false,
     };
-    if req.install_salt_straw {
+    // Every user-facing simulator is a clean clone of the template device.
+    // Keep the request field for API compatibility, but never create an unprovisioned device.
+    {
+        let installers = template_installers()?;
         let _ = Command::new(tool("emulator/emulator"))
             .args([
                 "-avd",
@@ -399,11 +402,11 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
                 ],
             );
             i.running = true;
-            i.salt_straw_installed = install_salt_straw(&serial);
+            i.salt_straw_installed = install_templates(&serial, &installers);
             if !i.salt_straw_installed {
                 delete_avd(&i.avd, Some(&serial));
                 return Err(ApiError::internal(
-                    "Salt & Straw APKs were not found or could not be installed",
+                    "Android template APKs were not found or could not be installed",
                 ));
             }
             launch_salt_straw(&serial);
@@ -462,18 +465,6 @@ fn salt_apks() -> Option<Vec<String>> {
         }
     }
     Some(files)
-}
-fn install_salt_straw(serial: &str) -> bool {
-    let Some(apks) = salt_apks() else {
-        return false;
-    };
-    let mut args = vec!["-s", serial, "install-multiple", "-r"];
-    args.extend(apks.iter().map(String::as_str));
-    Command::new(tool("platform-tools/adb"))
-        .args(args)
-        .output()
-        .map(|x| x.status.success())
-        .unwrap_or(false)
 }
 fn launch_salt_straw(serial: &str) {
     let Ok(out) = adb(
