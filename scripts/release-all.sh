@@ -179,19 +179,6 @@ else
   echo "Skipping local agent update because $LOCAL_AGENT_BINARY does not exist" >&2
 fi
 
-log "Deploying the prebuilt web output to Vercel"
-(
-  cd web
-  vercel deploy --prebuilt --prod --yes >/tmp/alwayson-vercel-deploy.log 2>&1
-  cat /tmp/alwayson-vercel-deploy.log
-)
-PRODUCTION_URL="${ALWAYSON_PRODUCTION_URL:-https://web-ten-zeta-16.vercel.app}"
-PRODUCTION_VERSION="$(curl -fsS "$PRODUCTION_URL/build-version.txt")"
-[[ "$PRODUCTION_VERSION" == "$BUILD_VERSION" ]] || {
-  echo "Vercel production reported $PRODUCTION_VERSION, expected $BUILD_VERSION" >&2
-  exit 1
-}
-
 BRANCH="$(git branch --show-current)"
 [[ "$BRANCH" == "main" ]] || {
   echo "Releases must run from main, current branch is $BRANCH" >&2
@@ -242,6 +229,19 @@ if [[ "${ALWAYSON_SKIP_WINDOWS_WAIT:-0}" != 1 ]]; then
   done
   [[ "$state" == "completed success" ]] || { echo "Windows release timed out" >&2; exit 1; }
 fi
+
+log "Deploying the prebuilt web output to Vercel after all source pushes"
+(
+  cd web
+  vercel deploy --prebuilt --prod --yes >/tmp/alwayson-vercel-deploy.log 2>&1
+  cat /tmp/alwayson-vercel-deploy.log
+)
+PRODUCTION_URL="${ALWAYSON_PRODUCTION_URL:-https://web-ten-zeta-16.vercel.app}"
+PRODUCTION_VERSION="$(curl -fsS "$PRODUCTION_URL/build-version.txt")"
+[[ "$PRODUCTION_VERSION" == "$BUILD_VERSION" ]] || {
+  echo "Vercel production reported $PRODUCTION_VERSION, expected $BUILD_VERSION" >&2
+  exit 1
+}
 
 log "Release $VERSION completed"
 printf 'Build version: %s\n' "$BUILD_VERSION"
