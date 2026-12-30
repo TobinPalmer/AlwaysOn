@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "alwayson"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-ai",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "android_system_properties"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
@@ -163,7 +163,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ao-ai"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "ao-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "ao-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "ao-extras"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "ao-miner"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "ao-packages"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "ao-system"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "ao-core",
@@ -874,7 +874,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-common"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "getset"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6cf442baaabe4213ce7d1239afc26c039180b6456da2cededa316ae2c8a77a77"
 dependencies = [
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "sharded-slab"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "windows-version"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
