@@ -22,6 +22,8 @@ struct SaltStrawAccount {
     password: String,
     access_token: String,
     mailbox_token: String,
+    #[serde(default)]
+    pickup_cart: String,
     first_name: String,
     last_name: String,
     created_at: String,
@@ -75,6 +77,7 @@ fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
             password: std::mem::take(&mut c.password),
             access_token: std::mem::take(&mut c.access_token),
             mailbox_token: String::new(),
+            pickup_cart: String::new(),
             first_name: std::mem::take(&mut c.first_name),
             last_name: std::mem::take(&mut c.last_name),
             created_at: std::mem::take(&mut c.created_at),
@@ -88,7 +91,7 @@ fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
     c
 }
 fn public_account(a: &SaltStrawAccount) -> Value {
-    json!({"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"created_at":a.created_at})
+    json!({"cart_linked":!a.pickup_cart.is_empty(),"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"created_at":a.created_at})
 }
 fn api(
     ctx: &Ctx,
@@ -244,6 +247,7 @@ async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResu
         password: pass,
         access_token: tok,
         mailbox_token: m,
+        pickup_cart: String::new(),
         first_name: i.first_name,
         last_name: i.last_name,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -519,6 +523,38 @@ fn pending(o: &Value) -> bool {
         && o["status"] == "pending"
         && o["handoff"] == "pickup"
 }
+// Mobile pending carts can be absent from the order history. Store only
+// the verified cart reference for this account, never a phone session.
+fn remember_cart(ctx: &Ctx, email: &str, id: &str) -> ApiResult<()> {
+    let mut saved = config(ctx.module_config("saltstraw"));
+    let account = saved
+        .accounts
+        .iter_mut()
+        .find(|a| a.email == email)
+        .ok_or_else(|| ApiError::bad("Account removed"))?;
+    account.pickup_cart = id.to_owned();
+    ctx.save_module_config("saltstraw", &saved)
+        .map_err(ApiError::internal)
+}
+
+fn item_count(order: &Value, item: u64) -> u64 {
+    order["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["item_id"] == item)
+        .filter_map(|i| i["quantity"].as_u64())
+        .sum()
+}
+
+fn cart_reference<'a>(explicit: &'a str, account: &'a SaltStrawAccount) -> &'a str {
+    if explicit.trim().is_empty() {
+        &account.pickup_cart
+    } else {
+        explicit.trim()
+    }
+}
+
 async fn add_item(
     State(ctx): State<Ctx>,
     Json(input): Json<CartRequest>,
@@ -532,7 +568,7 @@ async fn add_item(
         .ok_or_else(|| ApiError::bad("Select an account"))?;
     let request =
         |method, path: &str| ordering(ctx.http(), method, path).bearer_auth(&account.access_token);
-    let mut id = input.cart_id;
+    let mut id = cart_reference(&input.cart_id, account).to_owned();
     if id.is_empty() {
         let data = value(request(Method::GET, "/orders")).await?;
         let carts: Vec<_> = data["orders"]
@@ -543,7 +579,7 @@ async fn add_item(
             .collect();
         if carts.len() != 1 {
             return Err(ApiError::bad(
-                "Enter the pending pickup cart ID from Thanx for this account.",
+                "Thanx did not list a unique pickup cart. Enter the phone cart ID once to link it.",
             ));
         }
         id = carts[0]["id"].as_str().unwrap_or_default().to_owned();
@@ -552,12 +588,19 @@ async fn add_item(
         return Err(ApiError::bad("Invalid cart ID"));
     }
     let path = format!("/orders/{id}");
-    let data = value(request(Method::GET, &path)).await?;
+    let data = value(request(Method::GET, &path)).await.map_err(|_| {
+        ApiError::bad(
+            "Could not open this cart. Check the account and enter the current phone cart ID.",
+        )
+    })?;
     if !pending(&data["order"]) || data["order"]["id"] != id {
         return Err(ApiError::bad("Expected a pending Abbot Kinney pickup cart"));
     }
     let items = scoops(ctx.http(), Some(input.item_id)).await?;
     let body = build_item(&items[0], &input.options, input.price_cents)?;
+    if account.pickup_cart != id {
+        remember_cart(&ctx, &account.email, &id)?;
+    }
     let added = request(Method::POST, &format!("{path}/items"))
         .json(&body)
         .send()
@@ -578,8 +621,23 @@ async fn add_item(
                 .iter()
                 .all(|k| o[*k].as_array().is_some_and(Vec::is_empty))
     });
+    // A closed shop can reject validation after the item has already been saved.
+    // Read the cart again in that case. Never retry the item POST.
+    let before = item_count(&data["order"], input.item_id);
+    let confirmed = if let Some(o) = order {
+        item_count(o, input.item_id) > before
+    } else {
+        value(request(Method::GET, &path))
+            .await
+            .ok()
+            .is_some_and(|v| {
+                let o = &v["order"];
+                pending(o) && o["id"] == id && item_count(o, input.item_id) > before
+            })
+    };
     Ok(Json(
-        json!({"validated":order.is_some(),"total":order.and_then(|o|o["prices"]["total"].as_f64())}),
+        json!({"confirmed":confirmed,"validated":confirmed && order.is_some(),
+        "total":order.and_then(|o|o["prices"]["total"].as_f64())}),
     ))
 }
 
@@ -596,6 +654,20 @@ pub fn router() -> Router<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cart_links_are_per_account_and_can_be_replaced() {
+        let account = SaltStrawAccount {
+            pickup_cart: "saved".into(),
+            ..Default::default()
+        };
+        assert_eq!(cart_reference("", &account), "saved");
+        assert_eq!(cart_reference(" other ", &account), "other");
+        assert_eq!(cart_reference("", &SaltStrawAccount::default()), "");
+        let cart = json!({"items":[{"item_id":3,"quantity":2},{"item_id":1,"quantity":1}]});
+        assert_eq!(item_count(&cart, 3), 2);
+        assert_eq!(item_count(&cart, 4), 0);
+    }
+
     #[test]
     fn checks_cart_scope() {
         let mut order =

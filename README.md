@@ -128,7 +128,7 @@ pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 
 ### Salt & Straw ordering
 
-AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. If AlwaysOn cannot find a unique pending cart, enter its ID. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
+AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. AlwaysOn remembers the verified cart ID for each account. If Thanx omits the phone cart from order history or the saved cart has expired, enter the new ID once. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 
 ### Account cleanup

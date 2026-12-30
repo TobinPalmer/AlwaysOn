@@ -8,7 +8,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
 
-  type Account = { email: string; password: string; first_name: string; last_name: string; created_at: string };
+  type Account = { cart_linked?: boolean; email: string; password: string; first_name: string; last_name: string; created_at: string };
   type Latest = { subject: string; text?: string; received_at?: string };
   type Status = {
     accounts: Account[];
@@ -24,8 +24,10 @@
   let index = $state(0);
   let scoop = $derived(scoops[index]);
   let picks = $state<number[]>([]);
+  let accounts = $state<Account[]>([]);
   let cartEmail = $state('');
   let cartId = $state('');
+  let linked = $derived(accounts.find(a => a.email === cartEmail)?.cart_linked);
   let adding = $state(false);
   let message = $state('');
   const money = (price: number) => '$' + price.toFixed(2);
@@ -46,12 +48,16 @@
     adding = true;
     message = '';
     try {
-      const result = await api.post<{ validated: boolean; total: number | null }>('/saltstraw/cart/items', {
+      const result = await api.post<{ confirmed: boolean; validated: boolean; total: number | null }>('/saltstraw/cart/items', {
         email: cartEmail, cart_id: cartId.trim(), item_id: scoop.id, options: picks, price_cents: price
       }, { timeoutMs: 55000 });
       message = result.validated
         ? 'Added and validated.' + (result.total == null ? '' : ' Cart total ' + money(result.total))
+        : result.confirmed ? 'Added to your cart. Check pickup availability on Thanx.'
         : 'Item sent. Check your cart on Thanx before adding anything else.';
+      const account = accounts.find(a => a.email === cartEmail);
+      if (account) account.cart_linked = true;
+      cartId = '';
       picks = [];
     } catch (e) {
       message = (e instanceof Error ? e.message : 'Could not confirm item.') + ' Check Thanx before retrying.';
@@ -66,7 +72,6 @@
   let lastName = $state('P');
   let email = $state('');
   let password = $state('Lmao123!');
-  let accounts = $state<Account[]>([]);
   let selected = $state<Account | null>(null);
   let openAccount = $state<string | null>(null);
   let status = $state<Status | null>(null);
@@ -206,9 +211,12 @@
               {#each accounts as account}<option value={account.email}>{account.email}</option>{/each}
             </select>
           </label>
-          <label>Pending pickup cart ID
-            <input placeholder="Find automatically" bind:value={cartId} disabled={adding} />
-          </label>
+          {#if cartEmail}
+            <span>{linked ? 'Using the saved pickup cart for this account.' : 'AlwaysOn will look for a pending cart. Some phone carts need to be linked once.'}</span>
+            <label>{linked ? 'Use a different cart ID' : 'Phone cart ID (optional)'}
+              <input placeholder={linked ? 'Leave blank for saved cart' : 'Look up on Thanx'} bind:value={cartId} disabled={adding} />
+            </label>
+          {/if}
           <Button full label="Add to existing cart" disabled={adding || !complete || !accounts.some(a => a.email === cartEmail)} loading={adding} onclick={add} />
           <span role="status">{message}</span>
         {/if}

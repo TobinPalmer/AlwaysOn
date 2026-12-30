@@ -21,7 +21,7 @@ be recovered by an operator. The response includes the removed email and backup 
 | POST | `/saltstraw/signup` | Creates a Salt & Straw account and inbox |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |
-| POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. Use an empty cart_id for automatic lookup. Repeat option IDs for quantities. Returns validated and total. Check Thanx before retrying. No checkout. |
+| POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. An empty cart_id uses the saved account cart first, then order history if unlinked. An explicit ID replaces the saved link after verification. Repeat option IDs for quantities. Returns confirmed, validated and total. Check Thanx before retrying. No checkout. |
 
 ## Core
 
