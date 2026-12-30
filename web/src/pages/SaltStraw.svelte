@@ -17,7 +17,48 @@
     location: { name: string; address: string };
   };
   const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
-  let flavors = $state<string[]>([]);
+  type Option = { id: number; name: string; price: number; max_quantity: number | null };
+  type Group = { id: number; name: string; options: Option[]; min_selections: number; max_selections: number | null };
+  type Scoop = { id: number; name: string; price: number; groups: Group[] };
+  let scoops = $state<Scoop[]>([]);
+  let index = $state(0);
+  let scoop = $derived(scoops[index]);
+  let picks = $state<number[]>([]);
+  let cartEmail = $state('');
+  let cartId = $state('');
+  let adding = $state(false);
+  let message = $state('');
+  const money = (price: number) => '$' + price.toFixed(2);
+  const count = (id: number) => picks.filter(p => p === id).length;
+  const size = (g: Group) => g.options.reduce((n, o) => n + count(o.id), 0);
+  let chosen = $derived(scoop?.groups.flatMap(g => g.options.filter(o => count(o.id))) ?? []);
+  let price = $derived(chosen.reduce((n, o) => n + Math.round(o.price * 100) * count(o.id), Math.round((scoop?.price ?? 0) * 100)));
+  let complete = $derived(scoop?.groups.every(g => size(g) >= g.min_selections && size(g) <= (g.max_selections ?? Infinity)));
+
+  function choose(g: Group, o: Option, quantity: number) {
+    message = '';
+    picks = picks.filter(id => g.max_selections === 1 ? !g.options.some(x => x.id === id) : id !== o.id);
+    picks.push(...Array(quantity).fill(o.id));
+  }
+
+  async function add() {
+    if (adding || !complete || !cartEmail) return;
+    adding = true;
+    message = '';
+    try {
+      const result = await api.post<{ validated: boolean; total: number | null }>('/saltstraw/cart/items', {
+        email: cartEmail, cart_id: cartId.trim(), item_id: scoop.id, options: picks, price_cents: price
+      }, { timeoutMs: 55000 });
+      message = result.validated
+        ? 'Added and validated.' + (result.total == null ? '' : ' Cart total ' + money(result.total))
+        : 'Item sent. Check your cart on Thanx before adding anything else.';
+      picks = [];
+    } catch (e) {
+      message = (e instanceof Error ? e.message : 'Could not confirm item.') + ' Check Thanx before retrying.';
+    } finally {
+      adding = false;
+    }
+  }
   let refreshing = $state(false);
 
   let { params: _params }: PageProps = $props();
@@ -34,13 +75,16 @@
   let signingUp = $state(false);
   let fetching = $state(false);
   async function refreshMenu() {
-    if (refreshing) return;
+    if (refreshing || adding) return;
+    picks = [];
+    index = 0;
+    message = "";
     refreshing = true;
     try {
-      const menu = await api.get<{ best_sellers: string[] }>('/saltstraw/menu');
-      flavors = menu.best_sellers;
+      const menu = await api.get<{ scoops: Scoop[] }>('/saltstraw/menu');
+      scoops = menu.scoops ?? [];
     } catch {
-      flavors = [];
+      scoops = [];
     } finally {
       refreshing = false;
     }
@@ -119,20 +163,61 @@
   <ListGroup header="Pickup">
     <div class="account pickup">
       <strong>1357 Abbot Kinney Blvd, Venice</strong>
-      {#if flavors.length}
-        <span>Salt & Straw best sellers</span>
-        <ul>
-          {#each flavors as flavor}
-            <li>{flavor}</li>
-          {/each}
-        </ul>
-      {:else if refreshing}
-        <span>Loading featured flavors…</span>
+      {#if refreshing}
+        <span>Loading pickup flavors…</span>
+      {:else if scoop}
+        <label>Scoop
+          <select bind:value={index} disabled={adding} onchange={() => { picks = []; message = ''; }}>
+            {#each scoops as item, i}
+              <option value={i}>{item.name} · {money(item.price)}</option>
+            {/each}
+          </select>
+        </label>
+        {#each scoop.groups as g (g.id)}
+          {@const full = size(g) >= (g.max_selections ?? Infinity)}
+          <fieldset disabled={adding}>
+            <legend>{g.name}</legend>
+            <span>{g.min_selections ? 'Choose ' + g.min_selections : 'Optional'}{g.max_selections && g.max_selections !== g.min_selections ? ' to ' + g.max_selections : ''}</span>
+            {#each g.options as o (o.id)}
+              <label class="choice">
+                {#if (o.max_quantity ?? 1) > 1}
+                  <select aria-label={o.name} value={count(o.id)} onchange={e => choose(g, o, Number(e.currentTarget.value))}>
+                    {#each Array((o.max_quantity ?? 1) + 1) as _, n}
+                      <option value={n} disabled={size(g) - count(o.id) + n > (g.max_selections ?? Infinity)}>{n}</option>
+                    {/each}
+                  </select>
+                {:else if g.max_selections === 1}
+                  <input type="radio" name={String(g.id)} checked={!!count(o.id)} onchange={() => choose(g, o, 1)} />
+                {:else}
+                  <input type="checkbox" checked={!!count(o.id)} disabled={full && !count(o.id)} onchange={e => choose(g, o, +e.currentTarget.checked)} />
+                {/if}
+                {o.name}
+                {#if o.price}<span>+{money(o.price)}</span>{/if}
+              </label>
+            {/each}
+          </fieldset>
+        {/each}
+        <strong>{scoop.name} · {money(price / 100)}</strong>
+        <span>{chosen.map(o => (count(o.id) > 1 ? count(o.id) + ' × ' : '') + o.name).join(' · ')}</span>
+        {#if accounts.length}
+          <label>Thanx account
+            <select bind:value={cartEmail} disabled={adding} onchange={() => { cartId = ''; message = ''; }}>
+              <option value="">Select an account</option>
+              {#each accounts as account}<option value={account.email}>{account.email}</option>{/each}
+            </select>
+          </label>
+          <label>Pending pickup cart ID
+            <input placeholder="Find automatically" bind:value={cartId} disabled={adding} />
+          </label>
+          <Button full label="Add to existing cart" disabled={adding || !complete || !accounts.some(a => a.email === cartEmail)} loading={adding} onclick={add} />
+          <span role="status">{message}</span>
+        {/if}
+        <span>Adding requires an existing Abbot Kinney cart on the same account. Review your cart and confirm payment on Thanx.</span>
       {:else}
-        <span>Flavor preview unavailable. Open the shop menu for today’s selection.</span>
+        <span>Pickup menu unavailable.</span>
+        <Button label="Retry" onclick={refreshMenu} />
       {/if}
-      <a href={menuUrl} target="_blank" rel="noopener noreferrer">View live menu and order ↗</a>
-      <span>Check availability and prices on Thanx. Sign in there to use a saved card if available, then review the total and confirm payment.</span>
+      <a href={menuUrl} target="_blank" rel="noopener noreferrer">Open Thanx ↗</a>
     </div>
   </ListGroup>
 
@@ -212,6 +297,13 @@
   .account-row em { font-size: var(--fs-footnote); font-style: normal; }
   .account-row.selected { background: var(--fill-1); }
   .pickup { gap: 10px; }
-  .pickup ul { margin: 0; padding-left: 20px; line-height: 1.6; text-transform: capitalize; }
+  .pickup { grid-template-columns: minmax(0, 1fr); }
+  .pickup fieldset { min-width: 0; border: 0; margin: 8px 0; padding: 0; }
+  .pickup legend { font-weight: var(--w-semibold); padding: 0; }
+  .pickup select, .pickup input:not([type]) { display: block; width: 100%; min-height: 44px; border: 1px solid var(--separator); background: var(--fill-1); color: var(--label); border-radius: 10px; padding: 6px; font: inherit; }
+  .choice { display: flex; align-items: center; gap: 10px; min-height: 44px; border-bottom: 1px solid var(--separator); }
+  .choice input { accent-color: var(--accent); width: 19px; height: 19px; flex-shrink: 0; }
+  .choice select { width: auto; }
+  .choice span { margin-left: auto; }
   .pickup a { background: var(--accent); color: white; padding: 14px; border-radius: 12px; text-align: center; text-decoration: none; }
 </style>

@@ -358,54 +358,229 @@ async fn latest(State(ctx): State<Ctx>, Query(q): Query<EmailQuery>) -> ApiResul
 
 // Only the public flavor preview is fetched here. Store inventory, cart and
 // payment stay in the customer's browser on the merchant's ordering page.
-fn best_sellers(html: &str) -> Vec<String> {
-    let Some((_, section)) = html.split_once(r#"class="productDisplayTitle">Best Sellers</h2>"#)
-    else {
-        return vec![];
-    };
-    let mut names = Vec::new();
-    for link in section
-        .split("</section>")
-        .next()
-        .unwrap_or_default()
-        .split(r#"class="productDisplaySwiperItemLink" href="/products/"#)
-        .skip(1)
-        .take(12)
-    {
-        let Some((slug, _)) = link.split_once('"') else {
-            continue;
-        };
-        if slug.is_empty()
-            || slug.len() > 90
-            || !slug
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
-        {
-            continue;
-        }
-        let name = slug.trim_end_matches("-ice-cream").replace('-', " ");
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+// Ordering still uses v3.5. The v4 account API returns 404 for menu categories.
+fn ordering(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .request(method, format!("{API}{path}"))
+        .header("X-ClientId", CLIENT_ID)
+        .header("Accept-Version", "v3.5")
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(8))
 }
 
-async fn menu(State(ctx): State<Ctx>) -> Json<Value> {
-    let mut flavors = Vec::new();
-    if let Ok(response) = ctx
-        .http()
-        .get("https://saltandstraw.com/")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-    {
-        if let Ok(html) = response.text().await {
-            flavors = best_sellers(&html);
+#[derive(Deserialize, Serialize)]
+struct Choice {
+    id: u64,
+    name: String,
+    price: f64,
+    available_now: bool,
+    is_disabled: bool,
+    max_quantity: Option<usize>,
+}
+#[derive(Deserialize, Serialize)]
+struct Group {
+    id: u64,
+    name: String,
+    required: bool,
+    min_selections: Option<usize>,
+    max_selections: Option<usize>,
+    options: Vec<Choice>,
+}
+#[derive(Serialize)]
+struct Scoop {
+    id: u64,
+    name: String,
+    price: f64,
+    groups: Vec<Group>,
+}
+async fn scoops(client: &reqwest::Client, only: Option<u64>) -> ApiResult<Vec<Scoop>> {
+    use reqwest::Method;
+    let data = value(
+        ordering(client, Method::GET, "/menu_categories")
+            .query(&[("location_id", ORDER_LOCATION_ID), ("handoff", "pickup")]),
+    )
+    .await?;
+    let items = data["categories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["name"] == "Ice Cream Scoops" && c["is_disabled"] != true)
+        .flat_map(|c| c["items"].as_array().into_iter().flatten())
+        .filter(|i| {
+            i["available_now"] == true
+                && i["is_disabled"] == false
+                && only.is_none_or(|id| i["id"] == id)
+        });
+    let results = futures::future::join_all(items.map(|i| async move {
+        let item: Choice = serde_json::from_value(i.clone())?;
+        let data = value(
+            ordering(
+                client,
+                Method::GET,
+                &format!("/items/{}/modifiers", item.id),
+            )
+            .query(&[("location_id", ORDER_LOCATION_ID)]),
+        )
+        .await?;
+        let mut groups: Vec<Group> = serde_json::from_value(data["modifiers"].clone())?;
+        for g in &mut groups {
+            g.options
+                .retain(|o| o.available_now && !o.is_disabled && o.max_quantity != Some(0));
+            let min = g.min_selections.unwrap_or(0).max(usize::from(g.required));
+            // Thanx uses a required group without explicit limits for radio buttons.
+            if g.required && g.max_selections.is_none() {
+                g.max_selections = Some(min);
+            }
+            g.min_selections = Some(min);
+        }
+        if !groups
+            .iter()
+            .any(|g| g.name == "Ice Cream Flavors" && !g.options.is_empty())
+            || groups
+                .iter()
+                .any(|g| g.options.is_empty() && g.min_selections != Some(0))
+        {
+            return Err(ApiError::bad("Scoop options unavailable"));
+        }
+        Ok(Scoop {
+            id: item.id,
+            name: item.name,
+            price: item.price,
+            groups,
+        })
+    }))
+    .await;
+    let available: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+    if available.is_empty() {
+        return Err(ApiError::bad(
+            "No pickup scoops available. Refresh the menu.",
+        ));
+    }
+    Ok(available)
+}
+
+async fn menu(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        json!({"scoops":scoops(ctx.http(),None).await?,"menu_url":MENU_URL}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CartRequest {
+    email: String,
+    cart_id: String,
+    item_id: u64,
+    options: Vec<u64>,
+    price_cents: i64,
+}
+fn cents(n: f64) -> i64 {
+    (n * 100.).round() as i64
+}
+fn build_item(item: &Scoop, options: &[u64], expected: i64) -> ApiResult<Value> {
+    let mut price = cents(item.price);
+    let mut modifiers = vec![];
+    let mut matched = 0;
+    for group in &item.groups {
+        let start = matched;
+        for option in &group.options {
+            let quantity = options.iter().filter(|&&id| id == option.id).count();
+            if quantity == 0 {
+                continue;
+            }
+            if quantity > option.max_quantity.unwrap_or(1) {
+                return Err(ApiError::bad("Too many of one option"));
+            }
+            price += cents(option.price) * quantity as i64;
+            matched += quantity;
+            modifiers.push(json!({"id":group.id,"option_id":option.id,"quantity":quantity}));
+        }
+        let count = matched - start;
+        if count < group.min_selections.unwrap_or(0)
+            || group.max_selections.is_some_and(|max| count > max)
+        {
+            return Err(ApiError::bad(format!("Check {}", group.name)));
         }
     }
-    Json(json!({"best_sellers": flavors, "menu_url": MENU_URL}))
+    if matched != options.len() || price != expected {
+        return Err(ApiError::bad("Menu changed. Refresh before adding."));
+    }
+    Ok(
+        json!({"item":{"id":item.id,"name":item.name,"quantity":1,"notes":"","modifiers":modifiers,"price":price as f64/100.}}),
+    )
+}
+
+fn pending(o: &Value) -> bool {
+    o["merchant_id"] == 1095
+        && o["location_id"].to_string() == ORDER_LOCATION_ID
+        && o["status"] == "pending"
+        && o["handoff"] == "pickup"
+}
+async fn add_item(
+    State(ctx): State<Ctx>,
+    Json(input): Json<CartRequest>,
+) -> ApiResult<Json<Value>> {
+    use reqwest::Method;
+    let config = config(ctx.module_config("saltstraw"));
+    let account = config
+        .accounts
+        .iter()
+        .find(|a| a.email == input.email)
+        .ok_or_else(|| ApiError::bad("Select an account"))?;
+    let request =
+        |method, path: &str| ordering(ctx.http(), method, path).bearer_auth(&account.access_token);
+    let mut id = input.cart_id;
+    if id.is_empty() {
+        let data = value(request(Method::GET, "/orders")).await?;
+        let carts: Vec<_> = data["orders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| pending(o))
+            .collect();
+        if carts.len() != 1 {
+            return Err(ApiError::bad(
+                "Enter the pending pickup cart ID from Thanx for this account.",
+            ));
+        }
+        id = carts[0]["id"].as_str().unwrap_or_default().to_owned();
+    }
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad("Invalid cart ID"));
+    }
+    let path = format!("/orders/{id}");
+    let data = value(request(Method::GET, &path)).await?;
+    if !pending(&data["order"]) || data["order"]["id"] != id {
+        return Err(ApiError::bad("Expected a pending Abbot Kinney pickup cart"));
+    }
+    let items = scoops(ctx.http(), Some(input.item_id)).await?;
+    let body = build_item(&items[0], &input.options, input.price_cents)?;
+    let added = request(Method::POST, &format!("{path}/items"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| {
+            ApiError::bad("Check your Thanx cart before retrying. The add could not be confirmed.")
+        })?;
+    if !added.status().is_success() {
+        return Err(ApiError::bad(
+            "Thanx could not confirm the item. Check your cart.",
+        ));
+    }
+    let checked = value(request(Method::POST, &format!("{path}/validate"))).await;
+    let order = checked.as_ref().ok().map(|v| &v["order"]).filter(|o| {
+        pending(o)
+            && o["id"] == id
+            && ["removed_items", "unavailable_items"]
+                .iter()
+                .all(|k| o[*k].as_array().is_some_and(Vec::is_empty))
+    });
+    Ok(Json(
+        json!({"validated":order.is_some(),"total":order.and_then(|o|o["prices"]["total"].as_f64())}),
+    ))
 }
 
 pub fn router() -> Router<Ctx> {
@@ -414,22 +589,94 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/latest-email", get(latest))
         .route("/saltstraw/menu", get(menu))
+        .route("/saltstraw/cart/items", post(add_item))
         .route("/saltstraw/accounts/{email}", delete(delete_account))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checks_cart_scope() {
+        let mut order =
+            json!({"merchant_id":1095,"location_id":12659,"status":"pending","handoff":"pickup"});
+        assert!(pending(&order));
+        order["status"] = json!("submitted");
+        assert!(!pending(&order));
+    }
 
     #[test]
-    fn public_preview_excludes_other_sections_and_invalid_handles() {
-        let html = r#"<h2 class="productDisplayTitle">Best Sellers</h2>
-            <a class="productDisplaySwiperItemLink" href="/products/vanilla-ice-cream">
-            <a class="productDisplaySwiperItemLink" href="/products/vanilla">
-            <a class="productDisplaySwiperItemLink" href="/products/other?bad">
-            <a class="productDisplaySwiperItemLink" href="/products/mint-chip">
-            </section><a class="productDisplaySwiperItemLink" href="/products/bundle">"#;
-        assert_eq!(best_sellers(html), ["vanilla", "mint chip"]);
-        assert!(best_sellers("Unavailable").is_empty());
+    fn validates_options_and_repeated_quantities() {
+        let group = Group {
+            id: 3,
+            name: "Flavor".into(),
+            required: false,
+            min_selections: Some(1),
+            max_selections: Some(2),
+            options: vec![Choice {
+                id: 14_212_296_400,
+                name: "Vanilla".into(),
+                price: 0.75,
+                available_now: true,
+                is_disabled: false,
+                max_quantity: Some(2),
+            }],
+        };
+        let scoop = Scoop {
+            id: 1,
+            name: "Double".into(),
+            price: 9.25,
+            groups: vec![group],
+        };
+        let option = 14_212_296_400;
+        let body = build_item(&scoop, &[option, option], 1075).unwrap();
+        assert_eq!(
+            body["item"]["modifiers"],
+            json!([{"id":3,"option_id":option,"quantity":2}])
+        );
+        assert!(build_item(&scoop, &[], 925).is_err());
+        assert!(build_item(&scoop, &[option, 999], 1000).is_err());
+        assert!(build_item(&scoop, &[option], 925).is_err());
+        assert!(build_item(&scoop, &[option; 3], 1150).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the live pickup menu"]
+    async fn live_pickup() {
+        let items = scoops(&reqwest::Client::new(), None).await.unwrap();
+        for item in &items {
+            println!(
+                "{} {:?}",
+                item.name,
+                item.groups
+                    .iter()
+                    .map(|g| (&g.name, g.options.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let single = items.iter().find(|i| i.name == "Single Scoop").unwrap();
+        let ids: Vec<_> = [
+            "Chocolate Gooey Brownie",
+            "Waffle Cone (on the side)",
+            "Dark Chocolate Sauce",
+            "Chocolate Sprinkles",
+        ]
+        .iter()
+        .map(|name| {
+            single
+                .groups
+                .iter()
+                .flat_map(|g| &g.options)
+                .find(|o| o.name == *name)
+                .unwrap()
+                .id
+        })
+        .collect();
+        assert!(build_item(single, &ids[..1], 1040).is_err());
+        assert!(build_item(single, &ids, 725).is_err());
+        let body = build_item(single, &ids, 1040).unwrap();
+        println!("{body}");
+        assert_eq!(body["item"]["price"], 10.4);
+        assert_eq!(body["item"]["modifiers"].as_array().unwrap().len(), 4);
     }
 }

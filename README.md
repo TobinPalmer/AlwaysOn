@@ -128,7 +128,7 @@ pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 
 ### Salt & Straw ordering
 
-AlwaysOn previews best sellers from Salt & Straw’s public website. Select **View live menu and order** to see Abbot Kinney availability and pricing on Thanx. Sign in on Thanx to select a saved payment method if available and confirm the purchase. AlwaysOn does not collect card details, transfer account sessions, submit orders or track payment status. The ordering link remains available if the preview or account lookup fails.
+AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. If AlwaysOn cannot find a unique pending cart, enter its ID. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 
 ### Account cleanup
