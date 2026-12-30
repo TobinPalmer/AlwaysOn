@@ -144,3 +144,11 @@ The final checkout confirmation stays on Thanx. The order endpoint only returns 
 
 Coffee Bean and Salt & Straw account rows support a trailing swipe or the Delete/Backspace key. Deleting
 an account removes it from the active ledger and keeps a private backup in the module configuration.
+
+### Release automation
+
+Run `scripts/release-all.sh 0.1.14` from macOS to run checks, build the phone PWA, create the matching
+macOS agent, restart the local launch agent, deploy the prebuilt web output to Vercel, push `main`, tag
+the release, and wait for the Windows workflow. With no version argument, the script selects the next
+patch version when the current version already has a release tag. Set `ALWAYSON_SKIP_WINDOWS_WAIT=1` when
+the Windows workflow should continue in the background.
