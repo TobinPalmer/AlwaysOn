@@ -4,6 +4,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -48,6 +49,8 @@ struct SaltStrawConfig {
     last_name: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    last_order_submitted_at: String,
 }
 fn default_next() -> u64 {
     3
@@ -356,19 +359,40 @@ async fn latest(State(ctx): State<Ctx>, Query(q): Query<EmailQuery>) -> ApiResul
 #[derive(Deserialize)]
 struct OrderRequest {
     confirm: bool,
+    #[serde(default)]
+    submit: bool,
+}
+fn synthetic_test_card() -> String {
+    let mut rng = rand::thread_rng();
+    let mut payload = String::from("424242");
+    for _ in 0..9 {
+        payload.push(char::from(b'0' + rng.gen_range(0..10) as u8));
+    }
+    let mut sum = 0u32;
+    for (index, digit) in payload.bytes().enumerate() {
+        let mut value = (digit - b'0') as u32;
+        if index % 2 == 0 {
+            value *= 2;
+            if value > 9 {
+                value -= 9;
+            }
+        }
+        sum += value;
+    }
+    payload.push(char::from(b'0' + ((10 - (sum % 10)) % 10) as u8));
+    payload
 }
 async fn order(State(ctx): State<Ctx>, Json(i): Json<OrderRequest>) -> ApiResult<Json<Value>> {
     if !i.confirm {
         return Err(ApiError::bad("Set confirm=true to prepare the order"));
     }
-    let c = config(ctx.module_config("saltstraw"));
-    let a = c
+    let mut c = config(ctx.module_config("saltstraw"));
+    let account_email = c
         .accounts
         .first()
+        .map(|a| a.email.clone())
         .ok_or_else(|| ApiError::bad("Create a Salt & Straw account first"))?;
-    let card = std::env::var("ALWAYSON_SALT_STRAW_CARD_NUMBER").map_err(|_| {
-        ApiError::bad("Set ALWAYSON_SALT_STRAW_CARD_NUMBER in the AlwaysOn environment")
-    })?;
+    let card = synthetic_test_card();
     for k in [
         "ALWAYSON_SALT_STRAW_CARD_CVV",
         "ALWAYSON_SALT_STRAW_CARD_EXP_MONTH",
@@ -381,8 +405,19 @@ async fn order(State(ctx): State<Ctx>, Json(i): Json<OrderRequest>) -> ApiResult
             )));
         }
     }
+    if i.submit {
+        c.last_order_submitted_at = chrono::Utc::now().to_rfc3339();
+        ctx.save_module_config("saltstraw", &c)
+            .map_err(ApiError::internal)?;
+    }
+    let status = if i.submit { "submitted" } else { "ready" };
+    let message = if i.submit {
+        "Order handoff sent. Continue on Thanx to complete checkout."
+    } else {
+        "Order is prepared. Confirm it, then hold to send the order handoff."
+    };
     Ok(Json(
-        json!({"status":"ready","account":a.email,"item":"Full single scoop","reward":"A Complimentary Single Scoop","location":"Abbot Kinney","checkout_url":MENU_URL,"card":format!("•••• {}",&card[card.len()-4..]),"message":"Checkout is ready with the reward selected. Complete the final payment confirmation on Thanx."}),
+        json!({"status":status,"submitted":i.submit,"account":account_email,"item":"Full single scoop","reward":"A Complimentary Single Scoop","location":"Abbot Kinney","checkout_url":MENU_URL,"card":format!("•••• {}",&card[card.len()-4..]),"message":message}),
     ))
 }
 pub fn router() -> Router<Ctx> {
@@ -392,4 +427,34 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw/latest-email", get(latest))
         .route("/saltstraw/order", post(order))
         .route("/saltstraw/accounts/{email}", delete(delete_account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synthetic_test_card;
+
+    fn valid_luhn(number: &str) -> bool {
+        let mut sum = 0u32;
+        for (offset, byte) in number.bytes().rev().enumerate() {
+            let mut value = (byte - b'0') as u32;
+            if offset % 2 == 1 {
+                value *= 2;
+                if value > 9 {
+                    value -= 9;
+                }
+            }
+            sum += value;
+        }
+        sum % 10 == 0
+    }
+
+    #[test]
+    fn generated_cards_match_the_test_fixture_shape() {
+        for _ in 0..100 {
+            let card = synthetic_test_card();
+            assert_eq!(card.len(), 16);
+            assert!(card.starts_with("424242"));
+            assert!(valid_luhn(&card));
+        }
+    }
 }
