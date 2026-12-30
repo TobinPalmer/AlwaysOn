@@ -133,7 +133,11 @@ AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, fla
 
 ### Coffee Bean and Salt & Straw inboxes
 
-Use **Copy email** or **Copy password** on any account. Tap the account to sync available mail, then tap a subject to read it. Remote images are off until you choose to load them. Opening or refreshing an inbox saves message bodies in the agent’s data directory under `inbox/`. Each account has a separate archive, including messages that later expire at DuckMail. The archive stays on that computer when an account is removed from the active list.
+Use **Copy email** or **Copy password** on any account. Tap the account to sync available mail, then tap a subject to read it. Remote HTTPS images load automatically when you open a message. This can tell the sender that you opened it.
+
+Tap a link to open it. Hold a link to **Copy link** or **Highlight similar links**. AlwaysOn remembers selections in this browser per service and sender. It matches recurring URL paths and query names, ignoring common tracking parameters and changing codes. Matching messages show a shortcut in the inbox using that message’s own URL. Hold it again to stop highlighting. Checking for matches does not open the links or load remote images.
+
+Opening or refreshing an inbox saves message bodies in the agent’s data directory under `inbox/`. Each account has a separate archive, including messages that later expire at DuckMail. The archive stays on that computer when an account is removed from the active list.
 
 ### Account cleanup
 

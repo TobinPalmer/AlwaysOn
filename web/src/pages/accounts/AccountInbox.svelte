@@ -1,24 +1,88 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import DOMPurify from 'dompurify';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import ActionSheet from '../monitor/processes/ActionSheet.svelte';
+  import { copyText } from '../monitor/util';
+  import { holdLink, prepareMail, senderKey, type MailLink, type Message } from './mailLinks';
   import { api } from '$lib/core/api';
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
 
-  type Message = {
-    id: string;
-    subject?: string;
-    from?: string | { name?: string; address?: string };
-    received_at?: string;
-    html?: string;
-    text?: string;
-    verification_link?: string;
-  };
   let { service, email }: { service: string; email: string } = $props();
   let rows = $state<Message[]>([]);
   let message = $state<Message | null>(null);
   let open = $state(false);
-  let images = $state(false);
+  let menu = $state(false);
+  let target = $state<{ link: MailLink; sender: string }>();
+  let rules = $state<{ sender: string; pattern: string }[]>([]);
+  let indexed = $state<Record<string, MailLink[]>>({});
+  let prepared = $derived(message ? prepareMail(message) : null);
+  let frame = $state<HTMLIFrameElement>();
+  let frameVersion = $state(0);
+  const storageKey = () => 'ao.mailLinks.' + service;
+  const matches = (sender: string, link: MailLink) =>
+    rules.some(rule => rule.sender === sender && rule.pattern === link.pattern);
+  let highlighted = $derived(target && matches(target.sender, target.link));
+
+  function show(link: MailLink, row: Message) {
+    target = {link, sender: senderKey(row)};
+    menu = true;
+  }
+
+  async function copy() {
+    if (!target) return;
+    if (await copyText(target.link.href)) toast.success('Link copied');
+    else toast.error('Could not copy link');
+  }
+
+  function toggle() {
+    if (!target) return;
+    const {sender, link} = target;
+    const removing = highlighted;
+    rules = removing
+      ? rules.filter(r => r.sender !== sender || r.pattern !== link.pattern)
+      : [...rules, { sender, pattern: link.pattern }];
+    try { localStorage.setItem(storageKey(), JSON.stringify(rules)); }
+    catch { toast.error('This selection will only last while the inbox is open.'); return; }
+    toast.success(removing ? 'Highlight removed' : 'Similar links will appear in the inbox');
+  }
+
+  async function detail(id: string) {
+    return api.get<Message>(`/${service}/inbox`, { query: { email, id } });
+  }
+
+  // Only inspect previously unread bodies from senders with saved shortcuts.
+  // The agent serves these reads from its local archive.
+  $effect(() => {
+    const pending = rows.filter(r => !indexed[r.id] && rules.some(rule => rule.sender === senderKey(r)));
+    if (!pending.length) return;
+    let stopped = false;
+    void (async () => {
+      const found: Record<string, MailLink[]> = {};
+      for (const row of pending) {
+        if (stopped) return;
+        try { found[row.id] = prepareMail(await detail(row.id)).links; }
+        catch { /* A later refresh can retry this message. */ }
+      }
+      if (!stopped && Object.keys(found).length) indexed = {...indexed, ...found};
+    })();
+    return () => { stopped = true; };
+  });
+
+  $effect(() => {
+    if (!frameVersion || !message || !prepared) return;
+    const doc = frame?.contentDocument;
+    if (!doc) return;
+    const row = message;
+    const handlers: ReturnType<typeof holdLink>[] = [];
+    for (const el of doc.querySelectorAll('a[data-mail-index],area[data-mail-index]')) {
+      const link = prepared.links[Number(el.getAttribute('data-mail-index'))];
+      if (!link || el.getAttribute('href') !== link.href) continue;
+      el.toggleAttribute('data-selected', matches(senderKey(row), link));
+      handlers.push(holdLink(el, () => show(link, row)));
+    }
+    return () => handlers.forEach(handler => handler.destroy());
+  });
   let busy = $state(false);
   let warning = $state('');
   let error = $state('');
@@ -49,37 +113,34 @@
     const current = ++request;
     message = null;
     error = '';
-    images = false;
+
     open = true;
     try {
-      const detail = await api.get<Message>(`/${service}/inbox`, { query: {email, id: row.id} });
-      if (current === request) message = detail;
+      const body = await detail(row.id);
+      if (current === request) {
+        message = body;
+        indexed[row.id] = prepared?.links ?? [];
+      }
     } catch {
       if (current === request) error = 'Could not open this message. Refresh the inbox and try again.';
     }
   }
 
-  function documentFor(html: string, loadImages: boolean) {
-    const body = DOMPurify.sanitize(html, {
-      USE_PROFILES: {html: true}, RETURN_DOM: true,
-      FORBID_TAGS: ['form','input','button','textarea','select','video','audio','source','base','meta','link'],
-      FORBID_ATTR: ['srcset','ping','download','autofocus']
-    });
-    if (!body) return 'Unable to display this email.';
-    for (const link of body.querySelectorAll('a')) {
-      if (!/^https?:\/\//i.test(link.getAttribute('href') ?? '')) link.removeAttribute('href');
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-    }
-    const policy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data:" + (loadImages ? ' https:' : '');
-    return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}">
-      <meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width">
-      <style>body{font:16px/1.45 system-ui;overflow-wrap:anywhere;margin:12px;color:#222;background:#fff}
-      img,table,div{max-width:100%!important}img{height:auto!important}pre{white-space:pre-wrap}</style>
-      </head><body>${body.innerHTML}</body></html>`;
-  }
-  onMount(() => { void refresh(); });
+  onMount(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey()) || '[]');
+      if (Array.isArray(saved)) rules = saved.filter(r => typeof r?.sender === 'string' && typeof r?.pattern === 'string');
+    } catch { /* Start with no saved shortcuts. */ }
+    void refresh();
+  });
 </script>
+
+{#snippet shortcut(link: MailLink, row: Message)}
+  <a class="shortcut" href={link.href} target="_blank" rel="noopener noreferrer"
+    title={link.host} use:holdLink={() => show(link, row)}>
+    {link.label} ↗
+  </a>
+{/snippet}
 
 <div class="inbox">
   <div class="heading">
@@ -92,6 +153,9 @@
       <strong>{row.subject || '(No subject)'}</strong>
       <span>{sender(row)} {row.received_at ? '· ' + new Date(row.received_at).toLocaleString() : ''}</span>
     </button>
+    {#each (indexed[row.id] ?? []).filter(link => matches(senderKey(row), link)) as link (link.href)}
+      {@render shortcut(link, row)}
+    {/each}
   {:else}
     {#if !warning}<p>{busy ? 'Checking for messages…' : 'No messages yet'}</p>{/if}
   {/each}
@@ -102,22 +166,27 @@
     <div class="summary">
       <strong>{message.subject || '(No subject)'}</strong>
       <span>{sender(message)} {message.received_at ? '· ' + new Date(message.received_at).toLocaleString() : ''}</span>
-      {#if message.verification_link?.startsWith('https://')}
-        <a href={message.verification_link} target="_blank" rel="noopener noreferrer">Open verification link ↗</a>
-      {/if}
-      {#if message.html && !images}
-        <Button size="sm" variant="tinted" label="Load remote images" onclick={() => images = true} />
-      {/if}
+      {#each prepared?.links ?? [] as link (link.href)}
+        {#if matches(senderKey(message), link) || link.href === message.verification_link}
+          {@render shortcut(link, message)}
+        {/if}
+      {/each}
+      {#if prepared?.links.length}<span>Hold a link to copy it or highlight similar links.</span>{/if}
     </div>
-    {#if message.html}
-      <iframe title="Email content" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc={documentFor(message.html, images)}></iframe>
-    {:else}
-      <pre>{message.text || 'This message has no readable body.'}</pre>
+    {#if prepared}
+      <iframe bind:this={frame} onload={() => frameVersion++} title="Email content"
+        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+        referrerpolicy="no-referrer" srcdoc={prepared.html}></iframe>
     {/if}
   {:else}
     <p>{error || 'Opening message…'}</p>
   {/if}
 </Sheet>
+
+<ActionSheet bind:open={menu} title={target?.link.host} choices={[
+  {label: 'Copy link', icon: 'copy', run: copy},
+  {label: highlighted ? 'Stop highlighting similar links' : 'Highlight similar links', run: toggle}
+]} />
 
 <style>
   .inbox { padding: 4px 16px 10px; }
@@ -127,7 +196,6 @@
   .message:active { background: var(--fill-1); }
   .summary { justify-items: start; }
   span, p { color: var(--label-2); font-size: var(--fs-subhead); }
-  a { color: var(--accent); padding: 8px 0; }
+  .shortcut { display: inline-block; padding: 10px 12px; margin: 0 6px 10px 0; background: #ffeb94; color: #392200; border-radius: 10px; font-weight: var(--w-semibold); overflow-wrap: anywhere; max-width: 100%; -webkit-touch-callout: none; }
   iframe { width: 100%; height: 62dvh; background: white; border: none; border-radius: 10px; }
-  pre { white-space: pre-wrap; font: inherit; overflow-wrap: anywhere; }
 </style>
