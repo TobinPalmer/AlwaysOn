@@ -33,6 +33,7 @@ rand.workspace = true
 sha2.workspace = true
 hex.workspace = true
 hmac.workspace = true
+reqwest.workspace = true
 uuid.workspace = true
 clap = { version = "4", features = ["derive"] }
 rust-embed = { version = "8", features = ["include-exclude"] }
