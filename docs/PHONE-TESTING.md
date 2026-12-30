@@ -1,0 +1,167 @@
+# Phone testing and account-ordering runbook
+
+This document is the quick reference for testing the AlwaysOn phone PWA against a local PC agent.
+It also records the account-ordering API paths so a future client can use the same contracts without
+reconstructing traffic from a phone capture.
+
+## Connection checklist
+
+The phone must reach the PC agent, not the phone's own `localhost`.
+
+1. Put the phone and PC on the same Tailscale network.
+2. Open the PC's Tailscale HTTPS URL in Safari. Use the exact hostname shown by `tailscale status`.
+3. For a same-Wi-Fi test, use `http://<pc-lan-ip>:7777`. Camera and PWA installation require HTTPS.
+4. Pair from the phone with the PC's six-digit code.
+5. After a rebuild, reload the PWA once. A stale service worker can keep an older JavaScript bundle.
+
+Useful checks on the PC:
+
+```sh
+tailscale status
+curl -fsS http://127.0.0.1:7777/api/v1/health | jq
+curl -fsS https://<pc>.<tailnet>.ts.net/api/v1/health | jq
+curl -fsS https://<production-host>/build-version.txt
+```
+
+The health response has the agent version. `build-version.txt` has the web version plus unique build
+metadata. The two should share the same base version after a release.
+
+If the phone cannot connect, check these in order:
+
+- The agent is running and port 7777 is listening.
+- The phone is signed into the same Tailscale account as the PC.
+- The URL is the PC hostname or LAN address, never `localhost` or `127.0.0.1` on the phone.
+- The phone's paired token is still present. Re-pair if the device was revoked.
+- The browser is not holding a stale service worker. Reload, then close and reopen the PWA.
+- The PWA's API base is the selected PC URL. Cross-PC requests use an `Authorization: Bearer` token.
+
+## Core API contract
+
+The agent base is `https://<host>:7777/api/v1`. Authenticated calls use:
+
+```http
+Authorization: Bearer <device-token>
+Accept: application/json
+Content-Type: application/json
+```
+
+Public routes:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Agent health and version |
+| POST | `/pair/request` | Request a pairing code with `{ "device": "Phone" }` |
+| POST | `/pair/confirm` | Confirm `{ "code": "123456", "request_id": "...", "device": "Phone" }` |
+
+The PWA uses `/api/v1` through the agent proxy. Do not call the vendor APIs directly from the phone.
+Vendor credentials, HMAC keys, and account tokens stay in the Rust backend.
+
+## Coffee Bean account and ordering endpoints
+
+All paths below are relative to the agent API base and require the device token.
+
+| Method | Path | Request / result |
+| --- | --- | --- |
+| GET | `/coffeebean` | Accounts, saved locations, and the default Third Street Promenade location |
+| GET | `/coffeebean/locations` | Approved Coffee Bean locations and Olo store references |
+| POST | `/coffeebean/signup` | `{first_name,last_name,email?,password?,birthday,location_id?}` |
+| GET | `/coffeebean/inbox?email=...` | Sync and list the account's saved inbox messages |
+| GET | `/coffeebean/latest-email?email=...` | Return the newest message for the account |
+| GET | `/coffeebean/menu?email=...&location_id=...` | Authenticates the account and returns `{location,categories}` |
+| POST | `/coffeebean/cart/items` | `{email,location_id,product_id}`. Adds one item using the live Olo Regular option |
+| POST | `/coffeebean/cart/coupon` | `{email,code:"free"}` applies the qualifying free regular drink reward. A vendor coupon code can also be passed |
+| DELETE | `/coffeebean/accounts/{email}` | Removes the active account and preserves its private backup |
+
+The menu response is intentionally grouped for the UI:
+
+```json
+{
+  "location": { "id": 191779, "name": "..." },
+  "categories": [
+    {
+      "name": "Espresso",
+      "products": [
+        { "id": 51279044, "name": "Flat White|Classic Flat White", "description": "...", "price": 6.65 }
+      ]
+    }
+  ]
+}
+```
+
+The backend fetches `/products/{product_id}/options` and selects the option whose name is `Regular`.
+It does not assume a permanent option ID.
+
+## Coffee Bean vendor flow
+
+These are backend-only vendor paths. They are recorded here for debugging and API contract tests.
+
+### Punchh
+
+- `GET /api2/mobile/meta?client=<client-id>` returns the location catalog.
+- `POST /api2/mobile/users?client=<client-id>` creates an account.
+- `POST /api2/mobile/users/login?client=<client-id>` logs in an account.
+- `POST /api2/mobile/users/send_verification_email` requests another verification email.
+
+Punchh requests require the app client, device ID, Android user agent, and `x-pch-digest`. The digest is
+an HMAC-SHA256 of the exact request path followed by the exact compact JSON body. Never copy the client
+secret or HMAC key into this document or the web bundle.
+
+### DuckMail verification inbox
+
+- `POST https://api.duckmail.sbs/token` with `{address,password}` returns a mailbox bearer token.
+- `GET https://api.duckmail.sbs/messages` with `Authorization: Bearer <mailbox-token>` lists messages.
+- `GET https://api.duckmail.sbs/messages/{id}` returns a message body and links.
+
+The verification flow should extract a `https://www.coffeebeanrewards.com/verify/...` URL, visit it from
+the backend with redirects enabled, then retry Punchh login. A 412 response from Punchh means the account
+has not completed verification yet. A missing mailbox message, missing URL, or failed verification page
+must produce a specific error for the user.
+
+### Olo ordering
+
+- `POST /v1.1/baskets/create` with `{vendorid,authtoken}` creates a basket.
+- `GET /v1.1/restaurants/byref/{store-number}` maps a Coffee Bean store to Olo.
+- `GET /v1.1/restaurants/{vendor-id}/menu` loads the categorized menu.
+- `GET /v1.1/products/{product-id}/options` loads size choices.
+- `POST /v1.1/baskets/{basket-id}/products` adds a product. The Regular size is sent as the `options` value.
+- `GET /v1.1/baskets/{basket-id}/loyaltyschemes` returns the Punchh membership ID.
+- `GET /v1.1/baskets/{basket-id}/loyaltyrewards/qualifying?authtoken=...&membershipid=...` finds the free regular drink reward.
+- `PUT /v1.1/baskets/{basket-id}/loyaltyrewards/byref` applies `{membershipid,references:[reference]}`.
+- `PUT /v1.1/baskets/{basket-id}/coupon` applies a normal vendor coupon code.
+
+Always stop at the basket. AlwaysOn does not submit checkout or payment.
+
+## Salt & Straw endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/saltstraw` | Accounts, reward, and pickup location |
+| POST | `/saltstraw/signup` | Create an account and mailbox |
+| GET | `/saltstraw/inbox?email=...` | Sync and list inbox messages |
+| GET | `/saltstraw/menu` | Live Abbot Kinney pickup menu and modifier groups |
+| POST | `/saltstraw/cart/items` | Add one validated scoop to an existing pending Thanx cart |
+| DELETE | `/saltstraw/accounts/{email}` | Remove the active account with private backup retained |
+
+Salt & Straw also stops at the cart. Review the cart and complete payment in Thanx.
+
+## Release verification
+
+From macOS, production releases use:
+
+```sh
+scripts/release-all.sh <version>
+```
+
+The script checks the web app, runs Rust tests, builds Vercel output, builds and restarts the local
+macOS agent, pushes `main` and a version tag, waits for the Windows workflow, deploys the prebuilt web
+output to Vercel, and compares production `build-version.txt` with the built version.
+
+After a release, verify all three values manually:
+
+```sh
+curl -fsS http://127.0.0.1:7777/api/v1/health | jq -r .version
+curl -fsS https://<production-host>/build-version.txt
+git describe --tags --abbrev=0
+```
+
+Do not commit credentials, bearer tokens, mailbox passwords, generated evidence files, or MITM captures.
