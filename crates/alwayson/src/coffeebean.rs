@@ -1,13 +1,13 @@
 use crate::inbox::MailQuery;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
+    Json, Router,
     extract::{Query, State},
     routing::{delete, get, post},
-    Json, Router,
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::Sha256;
 
 const DUCKMAIL: &str = "https://api.duckmail.sbs";
@@ -365,16 +365,56 @@ fn sign(path: &str, body: &str) -> ApiResult<String> {
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+#[derive(Serialize)]
+struct PunchhLoginUser<'a> {
+    email: &'a str,
+    password: &'a str,
+    gcm_token: &'a str,
+}
+
+#[derive(Serialize)]
+struct PunchhLoginBody<'a> {
+    user: PunchhLoginUser<'a>,
+    client: &'a str,
+}
+
 async fn punchh_login(ctx: &Ctx, account: &CoffeeBeanAccount) -> ApiResult<String> {
-    let body = json!({"user":{"email":account.email,"password":account.password,"gcm_token":"alwayson"},"client":CLIENT_ID});
+    let (status, text) = punchh_login_request(ctx, account).await?;
+    if status == reqwest::StatusCode::PRECONDITION_FAILED && verification_required_response(&text) {
+        verify_from_inbox(ctx, account).await?;
+        let (retry_status, retry_text) = punchh_login_request(ctx, account).await?;
+        return parse_punchh_login(retry_status, &retry_text);
+    }
+    parse_punchh_login(status, &text)
+}
+
+fn verification_required_response(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    !text.contains("invalid_signature")
+        && (text.is_empty() || text.contains("verif") || text.contains("precondition"))
+}
+
+async fn punchh_login_request(
+    ctx: &Ctx,
+    account: &CoffeeBeanAccount,
+) -> ApiResult<(reqwest::StatusCode, String)> {
+    let body = PunchhLoginBody {
+        user: PunchhLoginUser {
+            email: &account.email,
+            password: &account.password,
+            gcm_token: "alwayson",
+        },
+        client: CLIENT_ID,
+    };
     let encoded = serde_json::to_string(&body).map_err(ApiError::from)?;
-    let path = format!("/api2/mobile/users/login?client={CLIENT_ID}");
+    let path = "/api2/mobile/users/login";
     let response = ctx
         .http()
-        .post(format!("{PUNCHH}?client={CLIENT_ID}"))
-        .json(&body)
+        .post(PUNCHH)
+        .body(encoded.clone())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
+        .header("Accept-Language", "en")
         .header("x-pch-digest", sign(&path, &encoded)?)
         .header("punchh-app-device-id", DEVICE_ID)
         .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
@@ -383,18 +423,154 @@ async fn punchh_login(ctx: &Ctx, account: &CoffeeBeanAccount) -> ApiResult<Strin
         .map_err(ApiError::from)?;
     let status = response.status();
     let text = response.text().await.map_err(ApiError::from)?;
+    Ok((status, text))
+}
+
+fn parse_punchh_login(status: reqwest::StatusCode, text: &str) -> ApiResult<String> {
     if !status.is_success() {
         return Err(ApiError::bad(format!(
-            "Coffee Bean login failed ({status}). Verify the account from its inbox first."
+            "Coffee Bean login failed ({status})."
         )));
     }
-    let value: Value = serde_json::from_str(&text).map_err(ApiError::from)?;
+    let value: Value = serde_json::from_str(text).map_err(ApiError::from)?;
     value
         .pointer("/authorization/access_token")
         .and_then(Value::as_str)
         .or_else(|| value.pointer("/access_token/token").and_then(Value::as_str))
         .map(str::to_owned)
         .ok_or_else(|| ApiError::bad("Coffee Bean login returned no access token"))
+}
+
+fn valid_verification_link(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(
+            url.host_str(),
+            Some("coffeebeanrewards.com") | Some("www.coffeebeanrewards.com")
+        )
+        && url.path().starts_with("/verify/")
+        && url.path().len() > "/verify/".len()
+}
+
+async fn verify_from_inbox(ctx: &Ctx, account: &CoffeeBeanAccount) -> ApiResult<()> {
+    if account.mailbox_token.trim().is_empty() {
+        return Err(ApiError::bad(
+            "Coffee Bean account is unverified, but it has no saved DuckMail mailbox token",
+        ));
+    }
+    let Json(data) = crate::inbox::inbox(
+        ctx,
+        "coffeebean",
+        &account.email,
+        &account.mailbox_token,
+        None,
+        false,
+    )
+    .await?;
+    let messages = data["messages"].as_array().cloned().unwrap_or_default();
+    let mut found_verification_email = false;
+    for row in messages {
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        let Json(detail) = crate::inbox::inbox(
+            ctx,
+            "coffeebean",
+            &account.email,
+            &account.mailbox_token,
+            Some(id),
+            false,
+        )
+        .await?;
+        let Some(link) = detail["verification_link"].as_str() else {
+            continue;
+        };
+        found_verification_email = true;
+        if !valid_verification_link(link) {
+            continue;
+        }
+        let response = ctx
+            .http()
+            .get(link)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .header("User-Agent", "AlwaysOn Coffee Bean verification")
+            .send()
+            .await
+            .map_err(ApiError::from)?;
+        // The legacy Punchh verifier can apply the verification and then return an HTML 500.
+        // The retry below is the authoritative check that the account is now verified.
+        let _status = response.status();
+        return Ok(());
+    }
+    if found_verification_email {
+        Err(ApiError::bad(
+            "Coffee Bean verification email was found, but it did not contain a valid verification link",
+        ))
+    } else {
+        Err(ApiError::bad(
+            "Coffee Bean verification email was not found in the account's DuckMail inbox",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_digest_matches_captured_android_request() {
+        let body = PunchhLoginBody {
+            user: PunchhLoginUser {
+                email: "cb5@niceground.shop",
+                password: "Lmao123!",
+                gcm_token: "test-gcm-token",
+            },
+            client: CLIENT_ID,
+        };
+        let encoded = serde_json::to_string(&body).unwrap();
+        assert_eq!(
+            encoded,
+            format!(
+                "{{\"user\":{{\"email\":\"cb5@niceground.shop\",\"password\":\"Lmao123!\",\"gcm_token\":\"{}\"}},\"client\":\"{}\"}}",
+                body.user.gcm_token, CLIENT_ID
+            )
+        );
+        assert_eq!(
+            sign("/api2/mobile/users/login", &encoded).unwrap(),
+            "7654ba1ad04a0da7ab7024f573c1f26d7a3e716af8a7b634e56eb72dcb2114cf"
+        );
+    }
+
+    #[test]
+    fn recognizes_only_coffee_bean_verification_links() {
+        assert!(valid_verification_link(
+            "https://www.coffeebeanrewards.com/verify/example-token"
+        ));
+        assert!(valid_verification_link(
+            "http://coffeebeanrewards.com/verify/example-token"
+        ));
+        assert!(!valid_verification_link(
+            "https://coffeebeanrewards.com/account"
+        ));
+        assert!(!valid_verification_link(
+            "https://coffeebeanrewards.com/verify/"
+        ));
+        assert!(!valid_verification_link(
+            "https://example.com/verify/example-token"
+        ));
+    }
+
+    #[test]
+    fn does_not_treat_invalid_signature_as_verification_required() {
+        assert!(!verification_required_response(
+            r#"{"errors":{"invalid_signature":["Signature doesn't match"]}}"#
+        ));
+        assert!(verification_required_response(
+            r#"{"errors":{"email":["Email verification is required"]}}"#
+        ));
+    }
 }
 
 async fn olo<T: serde::de::DeserializeOwned>(
