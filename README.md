@@ -131,6 +131,10 @@ pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. AlwaysOn remembers the verified cart ID for each account. If Thanx omits the phone cart from order history or the saved cart has expired, enter the new ID once. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 
+### Coffee Bean and Salt & Straw inboxes
+
+Use **Copy email** or **Copy password** on any account. Tap the account to sync available mail, then tap a subject to read it. Remote images are off until you choose to load them. Opening or refreshing an inbox saves message bodies in the agent’s data directory under `inbox/`. Each account has a separate archive, including messages that later expire at DuckMail. The archive stays on that computer when an account is removed from the active list.
+
 ### Account cleanup
 
 Coffee Bean and Salt & Straw account rows support a trailing swipe or the Delete/Backspace key. Deleting

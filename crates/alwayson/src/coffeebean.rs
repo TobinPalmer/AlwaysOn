@@ -1,3 +1,4 @@
+use crate::inbox::MailQuery;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -64,10 +65,6 @@ pub struct SignupRequest {
     pub email: Option<String>,
     pub password: Option<String>,
     pub birthday: String,
-}
-#[derive(Deserialize, Default)]
-struct LatestQuery {
-    email: Option<String>,
 }
 
 fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
@@ -279,74 +276,38 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
         json!({"accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),"account":c.accounts.first().map(public_account),"domain":c.domain,"next_number":c.next_number}),
     ))
 }
-fn text(v: &Value) -> String {
-    v.get("text")
-        .and_then(Value::as_str)
-        .or_else(|| v.get("intro").and_then(Value::as_str))
-        .unwrap_or_default()
-        .into()
+async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
+    let c = config(ctx.module_config("coffeebean"));
+    let account = match q.email {
+        Some(email) => c.accounts.iter().find(|a| a.email == email),
+        None => c.accounts.first(),
+    }
+    .ok_or_else(|| ApiError::NotFound("Account not found".into()))?;
+    crate::inbox::inbox(
+        &ctx,
+        "coffeebean",
+        &account.email,
+        &account.mailbox_token,
+        q.id.as_deref(),
+        latest,
+    )
+    .await
 }
-fn link(v: &Value, t: &str) -> Option<String> {
-    let h = v.get("html").and_then(Value::as_str).unwrap_or_default();
-    format!("{h}\n{t}")
-        .split_whitespace()
-        .map(|x| x.trim_matches(|c: char| ",.;)>\"]}".contains(c)))
-        .find(|x| x.contains("coffeebeanrewards.com/verify/"))
-        .map(|x| x.to_owned())
+async fn inbox(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
+    mail(ctx, q, false).await
 }
 async fn latest_email(
     State(ctx): State<Ctx>,
-    Query(q): Query<LatestQuery>,
+    Query(q): Query<MailQuery>,
 ) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("coffeebean"));
-    let a = q
-        .email
-        .as_deref()
-        .and_then(|e| c.accounts.iter().find(|a| a.email == e))
-        .or_else(|| c.accounts.first())
-        .ok_or_else(|| ApiError::bad("Create a Coffee Bean account first"))?;
-    let list: Value = duck(
-        &ctx,
-        reqwest::Method::GET,
-        "/messages",
-        None,
-        Some(&a.mailbox_token),
-    )
-    .await?;
-    let xs = list
-        .get("hydra:member")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ApiError::internal("DuckMail returned no message list"))?;
-    let s = xs
-        .iter()
-        .max_by_key(|x| {
-            x.get("createdAt")
-                .or_else(|| x.get("created_at"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        })
-        .ok_or_else(|| ApiError::NotFound("No email has arrived yet".into()))?;
-    let id = s
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::internal("DuckMail message id missing"))?;
-    let d: Value = duck(
-        &ctx,
-        reqwest::Method::GET,
-        &format!("/messages/{id}"),
-        None,
-        Some(&a.mailbox_token),
-    )
-    .await?;
-    let t = text(&d);
-    Ok(Json(
-        json!({"account_email":a.email,"id":id,"subject":d.get("subject").cloned().unwrap_or(Value::Null),"from":d.get("from").cloned().unwrap_or(Value::Null),"received_at":d.get("createdAt").or_else(||d.get("created_at")).cloned().unwrap_or(Value::Null),"verification_link":link(&d,&t),"text":t}),
-    ))
+    mail(ctx, q, true).await
 }
+
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/coffeebean", get(status))
         .route("/coffeebean/signup", post(signup))
+        .route("/coffeebean/inbox", get(inbox))
         .route("/coffeebean/latest-email", get(latest_email))
         .route("/coffeebean/accounts/{email}", delete(delete_account))
 }

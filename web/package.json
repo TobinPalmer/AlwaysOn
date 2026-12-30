@@ -1,7 +1,7 @@
 {
   "name": "alwayson-web",
   "private": true,
-  "version": "0.1.18",
+  "version": "0.1.19",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -20,6 +20,7 @@
     "vite": "^8.4.2"
   },
   "dependencies": {
+    "dompurify": "^3.5.2",
     "jsqr": "1.4.0"
   }
 }

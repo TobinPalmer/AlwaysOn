@@ -16,9 +16,11 @@ be recovered by an operator. The response includes the removed email and backup 
 |---|---|---|
 | GET | `/coffeebean` | Active Coffee Bean accounts and account-generation state |
 | POST | `/coffeebean/signup` | Creates a Coffee Bean account and inbox |
+| GET | `/coffeebean/inbox?email=…` | Sync the account and list saved messages newest first. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/coffeebean/accounts/{email}` | Removes one active Coffee Bean account |
 | GET | `/saltstraw` | Active Salt & Straw accounts, reward, and location state |
 | POST | `/saltstraw/signup` | Creates a Salt & Straw account and inbox |
+| GET | `/saltstraw/inbox?email=…` | Sync the account and list saved messages newest first. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |
 | POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. An empty cart_id uses the saved account cart first, then order history if unlinked. An explicit ID replaces the saved link after verification. Repeat option IDs for quantities. Returns confirmed, validated and total. Check Thanx before retrying. No checkout. |

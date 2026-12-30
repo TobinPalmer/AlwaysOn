@@ -1,3 +1,4 @@
+use crate::inbox::MailQuery;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -65,10 +66,6 @@ struct SignupRequest {
     last_name: String,
     email: Option<String>,
     password: Option<String>,
-}
-#[derive(Deserialize, Default)]
-struct EmailQuery {
-    email: Option<String>,
 }
 fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
     if c.accounts.is_empty() && !c.email.is_empty() {
@@ -281,87 +278,47 @@ async fn delete_account(
 
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("saltstraw"));
-    let mut reward = Value::Null;
-    let mut profile = Value::Null;
-    if let Some(a) = c.accounts.first() {
-        profile = value(api(
-            &ctx,
-            reqwest::Method::GET,
-            "/users/me",
-            Some(&a.access_token),
-        ))
-        .await?;
-        reward = value(api(
-            &ctx,
-            reqwest::Method::GET,
-            "/rewards",
-            Some(&a.access_token),
-        ))
-        .await?
-    }
+    // A merchant outage should not hide locally saved accounts or their inboxes.
+    let (profile, reward) = if let Some(a) = c.accounts.first() {
+        let get = |path: &str| {
+            value(
+                api(&ctx, reqwest::Method::GET, path, Some(&a.access_token))
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+        };
+        let (profile, reward) = tokio::join!(get("/users/me"), get("/rewards"));
+        (profile.unwrap_or_default(), reward.unwrap_or_default())
+    } else {
+        (Value::Null, Value::Null)
+    };
     Ok(Json(
         json!({"accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),"account":c.accounts.first().map(public_account),"profile":profile,"reward":reward,"domain":c.domain,"next_number":c.next_number,"menu_url":MENU_URL,"location":{"id":LOCATION_ID,"order_id":ORDER_LOCATION_ID,"name":"Abbot Kinney","address":"1357 Abbot Kinney Blvd, Venice, CA 90291"}}),
     ))
 }
-fn text(v: &Value) -> String {
-    v.get("text")
-        .and_then(Value::as_str)
-        .or_else(|| v.get("intro").and_then(Value::as_str))
-        .unwrap_or_default()
-        .into()
-}
-async fn latest(State(ctx): State<Ctx>, Query(q): Query<EmailQuery>) -> ApiResult<Json<Value>> {
+async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("saltstraw"));
-    let a = q
-        .email
-        .as_deref()
-        .and_then(|e| c.accounts.iter().find(|a| a.email == e))
-        .or_else(|| c.accounts.first())
-        .ok_or_else(|| ApiError::bad("Create a Salt & Straw account first"))?;
-    if a.mailbox_token.is_empty() {
-        return Err(ApiError::bad("This account has no saved inbox"));
+    let account = match q.email {
+        Some(email) => c.accounts.iter().find(|a| a.email == email),
+        None => c.accounts.first(),
     }
-    let l: Value = duck(
+    .ok_or_else(|| ApiError::NotFound("Account not found".into()))?;
+    crate::inbox::inbox(
         &ctx,
-        reqwest::Method::GET,
-        "/messages",
-        None,
-        Some(&a.mailbox_token),
+        "saltstraw",
+        &account.email,
+        &account.mailbox_token,
+        q.id.as_deref(),
+        latest,
     )
-    .await?;
-    let xs = l
-        .get("hydra:member")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ApiError::internal("DuckMail returned no message list"))?;
-    let s = xs
-        .iter()
-        .max_by_key(|x| {
-            x.get("createdAt")
-                .or_else(|| x.get("created_at"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        })
-        .ok_or_else(|| ApiError::NotFound("No email has arrived yet".into()))?;
-    let id = s
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::internal("DuckMail message id missing"))?;
-    let d: Value = duck(
-        &ctx,
-        reqwest::Method::GET,
-        &format!("/messages/{id}"),
-        None,
-        Some(&a.mailbox_token),
-    )
-    .await?;
-    let t = text(&d);
-    Ok(Json(
-        json!({"account_email":a.email,"id":id,"subject":d.get("subject").cloned().unwrap_or(Value::Null),"text":t,"received_at":d.get("createdAt").or_else(||d.get("created_at")).cloned().unwrap_or(Value::Null)}),
-    ))
+    .await
+}
+async fn inbox(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
+    mail(ctx, q, false).await
+}
+async fn latest(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
+    mail(ctx, q, true).await
 }
 
-// Only the public flavor preview is fetched here. Store inventory, cart and
-// payment stay in the customer's browser on the merchant's ordering page.
 // Ordering still uses v3.5. The v4 account API returns 404 for menu categories.
 fn ordering(
     client: &reqwest::Client,
@@ -645,6 +602,7 @@ pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/saltstraw", get(status))
         .route("/saltstraw/signup", post(signup))
+        .route("/saltstraw/inbox", get(inbox))
         .route("/saltstraw/latest-email", get(latest))
         .route("/saltstraw/menu", get(menu))
         .route("/saltstraw/cart/items", post(add_item))
