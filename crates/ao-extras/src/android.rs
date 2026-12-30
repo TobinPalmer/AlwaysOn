@@ -164,10 +164,16 @@ fn installer_candidates(package: &str) -> Vec<PathBuf> {
     let key = package.replace('.', "_").to_uppercase() + "_APK";
     let mut out = std::env::var_os(&key).map(PathBuf::from).into_iter().collect::<Vec<_>>();
     if let Some(home) = dirs::home_dir() {
-        let dirs = [home.join("Downloads"), home.join("LocalWorkspaces/AlwaysOn/artifacts")];
+        let dirs = [home.join("Downloads"), home.join("LocalWorkspaces/AlwaysOn/artifacts"), home.join("Library/Application Support/AlwaysOn/android/templates")];
         for dir in dirs {
             if let Ok(entries) = std::fs::read_dir(dir) {
-                out.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                let mut paths = Vec::new();
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() { if let Ok(children) = std::fs::read_dir(p) { paths.extend(children.flatten().map(|e| e.path())); } }
+                    else { paths.push(p); }
+                }
+                out.extend(paths.into_iter().filter(|p| {
                     p.extension().is_some_and(|x| matches!(x.to_string_lossy().to_ascii_lowercase().as_str(), "apk" | "xapk" | "apkm" | "zip"))
                         && p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&package.split('.').next().unwrap_or(package)))
                 }));
@@ -213,6 +219,10 @@ fn install_templates(serial: &str, installers: &[PathBuf]) -> bool {
         let mut apks = vec![apk.clone()];
         if package == "com.thanx.saltandstraw" {
             if let Some(splits) = salt_apks() { apks = splits.into_iter().map(PathBuf::from).collect(); }
+        } else if package == "com.coffeebean.apps.production" {
+            if let Ok(entries) = std::fs::read_dir(apk.parent().unwrap_or_else(|| std::path::Path::new("."))) {
+                apks.extend(entries.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("config.") && p.extension().is_some_and(|x| x == "apk"))));
+            }
         }
         let mut args = vec!["-s", serial, "install-multiple", "-r"];
         let paths = apks.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
@@ -437,6 +447,7 @@ fn find_serial(avd: &str) -> Option<String> {
 fn salt_apks() -> Option<Vec<String>> {
     let base = std::env::var("ALWAYSON_SALT_STRAW_APK").ok().map(PathBuf::from)
     .or_else(|| std::env::var("ALWAYSON_SALT_STRAW_APK_DIR").ok().map(PathBuf::from).map(|dir| dir.join("com.thanx.saltandstraw.apk")))
+    .or_else(|| dirs::home_dir().map(|home| home.join("Library/Application Support/AlwaysOn/android/templates/saltandstraw/com.thanx.saltandstraw.apk")))
     .or_else(|| dirs::home_dir().map(|home| home.join("LocalWorkspaces/mitm-proxy-dashboard/artifacts/salt-and-straw/com.thanx.saltandstraw.apk")))?.to_string_lossy().into_owned();
     let p = std::path::PathBuf::from(&base);
     if !p.exists() {
