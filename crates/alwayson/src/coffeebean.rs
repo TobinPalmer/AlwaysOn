@@ -871,9 +871,11 @@ async fn latest_email(
     mail(ctx, q, true).await
 }
 
+mod apk;
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/coffeebean", get(status))
+        .route("/coffeebean/apk", post(apk::run))
         .route("/coffeebean/locations", get(locations_route))
         .route("/coffeebean/signup", post(signup))
         .route("/coffeebean/inbox", get(inbox))

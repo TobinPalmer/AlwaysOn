@@ -56,6 +56,19 @@ Public routes:
 The PWA uses `/api/v1` through the agent proxy. Do not call the vendor APIs directly from the phone.
 Vendor credentials, HMAC keys, and account tokens stay in the Rust backend.
 
+## Coffee Bean pickup in the Android app
+
+On the computer hosting the emulator, install Python 3 and use an existing AlwaysOn Android device with the Coffee Bean app installed. The agent starts a stopped device headlessly. Use one controller at a time.
+
+1. Choose the pickup store and open the saved account in Coffee Bean.
+2. Select **Sign in & check rewards**. The agent opens the APK, signs in if needed and compares Account Settings with the saved email. If a different account is active, log out in the live view and reconnect. An email verification prompt triggers an inbox check and one sign-in retry.
+3. Check the reward summary. Only a redeemable card counts as available. An unknown status means you should inspect Rewards +.
+4. Choose **Pickup menu** from Home. If automatic store selection stops, use the live view to choose the store and confirm its address.
+5. Tap or swipe to a drink and open it. **Add regular** selects Regular and checks the size before tapping Add to Order. Review the cart before retrying a delayed action.
+6. Apply any eligible reward and finish checkout manually in the app. Reconnecting reopens the APK and can interrupt an unfinished order.
+
+The phone calls `POST /coffeebean/apk` with `device` (the Android instance ID), `email` and `action` (`connect`, `menu` or `regular`). Menu also takes `street` and `zip`. The APK cart and the legacy API basket are separate.
+
 ## Coffee Bean account and ordering endpoints
 
 All paths below are relative to the agent API base and require the device token.

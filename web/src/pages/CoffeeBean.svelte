@@ -46,7 +46,7 @@
           open={openAccount === a.email}
           onopenchange={(o) => (openAccount = o ? a.email : null)}
           location={`${store.name} · ${store.street}`}
-          locationId={a.location_id ?? store.id}
+          {store}
         />
       {/each}
     </ListGroup>

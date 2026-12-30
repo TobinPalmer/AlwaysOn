@@ -393,9 +393,27 @@ fn launch_salt_straw(serial: &str) {
     let _ = adb(serial, &["shell", "am", "start", "-n", activity]);
 }
 async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
-    let s = store(&ctx);
+    start_instance(&ctx, id, false).map(Json)
+}
+
+pub fn headless_device(ctx: &Ctx, id: String) -> ApiResult<(String, String)> {
+    let device = start_instance(ctx, id, true)?;
+    let serial = device.serial.ok_or_else(|| ApiError::bad("Android is disconnected"))?;
+    Ok((tool("platform-tools/adb"), serial))
+}
+
+fn start_instance(ctx: &Ctx, id: String, headless: bool) -> ApiResult<Instance> {
+    let s = store(ctx);
     let mut i = find_instance(&s, &id)?;
-    let _ = Command::new(tool("emulator/emulator"))
+    if matches_avd(&i) {
+        i.running = true;
+        return Ok(i);
+    }
+    let mut emulator = Command::new(tool("emulator/emulator"));
+    if headless {
+        emulator.arg("-no-window");
+    }
+    emulator
         .args([
             "-avd",
             &i.avd,
@@ -440,7 +458,7 @@ async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Jso
     i.running = true;
     s.instances.lock().insert(id, i.clone());
     save(&s)?;
-    Ok(Json(i))
+    Ok(i)
 }
 async fn stop(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
     let s = store(&ctx);

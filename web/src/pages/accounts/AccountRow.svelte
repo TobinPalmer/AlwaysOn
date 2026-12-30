@@ -7,7 +7,7 @@
   import CoffeeBeanOrder from './CoffeeBeanOrder.svelte';
 
   type Account = { email: string; password: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
-  let { account, service, selected, open, onselect, ondelete, onopenchange, location, locationId }: {
+  let { account, service, selected, open, onselect, ondelete, onopenchange, location, store }: {
     account: Account;
     service: 'coffeebean' | 'saltstraw';
     selected: boolean;
@@ -16,7 +16,7 @@
     ondelete: () => void;
     onopenchange: (open: boolean) => void;
     location?: string;
-    locationId?: number;
+    store?: { street: string; zip: string };
   } = $props();
 
   async function copy(field: 'email' | 'password') {
@@ -42,7 +42,7 @@
   {#if selected}
     <AccountInbox {service} email={account.email} />
     {#if service === 'coffeebean'}
-      <CoffeeBeanOrder email={account.email} locationId={locationId ?? account.location_id ?? 308877} />
+      <CoffeeBeanOrder email={account.email} {store} />
     {/if}
   {/if}
 </div>
