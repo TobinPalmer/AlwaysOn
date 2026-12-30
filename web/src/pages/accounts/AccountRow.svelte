@@ -32,7 +32,7 @@
       <span>{account.first_name} {account.last_name} · Password {account.password}</span>
       {#if selected && account.birthday}<span>Birthday {account.birthday}</span>{/if}
       {#if selected && location}<span>{location}</span>{/if}
-      <b>{selected ? 'Close inbox' : 'Open inbox'}</b>
+      <b>{selected ? 'Close' : service === 'coffeebean' ? 'Order & inbox' : 'Open inbox'}</b>
     </div>
   </SwipeDelete>
   <div class="copies">
@@ -40,10 +40,12 @@
     <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copy('password')} />
   </div>
   {#if selected}
-    <AccountInbox {service} email={account.email} />
     {#if service === 'coffeebean'}
-      <CoffeeBeanOrder email={account.email} {store} />
+      {#key store?.street + '/' + store?.zip}
+        <CoffeeBeanOrder email={account.email} {store} />
+      {/key}
     {/if}
+    <AccountInbox {service} email={account.email} />
   {/if}
 </div>
 

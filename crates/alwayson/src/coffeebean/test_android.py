@@ -55,5 +55,61 @@ class CoffeeBeanTest(unittest.TestCase):
         self.assertEqual(android.login({"email": email, "password": "example"}), {"verify": True})
 
 
+    @patch.object(android.time, "sleep")
+    @patch.object(android, "adb")
+    @patch.object(android, "tap")
+    @patch.object(android, "screen")
+    def test_switch_confirms_logout_before_login(self, screen, tap, adb, sleep):
+        home = [node("usernameTextView"), node("more", **{"content-desc":"More"})]
+        settings = [node("account_settings")]
+        old = [node("emailAddress", "old@example.org"), node("logout")]
+        dialog = [node("message", "Are you sure you want to log out?"), node("yes", "YES")]
+        welcome = [node("logIn")]
+        screen.side_effect = [home, settings, old, dialog, welcome, welcome, []]
+        with self.assertRaisesRegex(android.ScreenError, "login form"):
+            android.login({"email": "new@example.org"})
+        self.assertEqual([call.args[0] for call in tap.call_args_list][-3:],
+                         [old[1], dialog[1], welcome[0]])
+
+    def test_store_must_match_street_and_zip(self):
+        store = {"street": "1312 Third St Promenade", "zip": "90401"}
+        self.assertTrue(android.matches_store("1312 Third St Promenade\nSanta Monica, California 90401", store))
+        self.assertFalse(android.matches_store("1313 Third St Promenade\n90401", store))
+        self.assertFalse(android.matches_store("1312 Third St Promenade\n90001", store))
+
+    def cart(self, amount):
+        return [node("title", "Checkout"), node("deliveryTypeText", "Pickup"),
+                node("address", "Third St Promenade"), node("checkoutPrevalidateButton", "Checkout"),
+                node("productName", "Iced Latte"), node("productOptions", "Regular"),
+                node("productCost", "$6.65"), node("addItemButton"),
+                node("checkoutPrevalidateSubTotalValueTextView", amount)]
+
+    @patch.object(android.time, "sleep")
+    @patch.object(android, "tap")
+    @patch.object(android, "screen")
+    def test_apply_only_matching_card_and_stop(self, screen, tap, sleep):
+        before = self.cart("$6.65")
+        for title in ("Free Large Upgrade", "Free Regular Size Drink"):
+            card = node("rewardConstraintLayout")
+            card.extend([node("rewardTitle", title), node("applyOrRemove", "Apply")])
+            before.append(card)
+        screen.side_effect = [before, self.cart("$0.00")]
+        result = android.cart_action(android.review(before)["cart"], "apply")
+        self.assertTrue(result["cart"]["applied"])
+        tap.assert_called_once_with(before[-1][1])
+
+    @patch.object(android, "tap")
+    @patch.object(android, "screen")
+    def test_checkout_requires_unchanged_cart(self, screen, tap):
+        before = self.cart("$6.65")
+        screen.side_effect = [self.cart("$7.00"), before]
+        data = android.review(before)["cart"]
+        with self.assertRaisesRegex(android.ScreenError, "cart changed"):
+            android.cart_action(data, "checkout")
+        tap.assert_not_called()
+        android.cart_action(data, "checkout")
+        tap.assert_called_once_with(before[3])
+
+
 if __name__ == "__main__":
     unittest.main()

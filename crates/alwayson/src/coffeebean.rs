@@ -259,6 +259,7 @@ async fn signup(
     {
         return Err(ApiError::bad("Select a valid Coffee Bean store"));
     }
+    apk::before_signup(&ctx).await?;
     let explicit = input.email.clone().filter(|e| !e.trim().is_empty());
     let (email, mailbox_token, domain, used) = if let Some(e) = explicit {
         (

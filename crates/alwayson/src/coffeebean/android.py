@@ -65,10 +65,40 @@ def reward(nodes):
     return {"available": False if count is not None and count.get("text") == "0" else None}
 
 
-def login(account):
+def logout(nodes):
+    tap(find(nodes, "logout"))
+    dialog = screen()
+    if find(dialog, text="Are you sure you want to log out?") is None:
+        raise ScreenError("Coffee Bean did not ask to log out.")
+    tap(find(dialog, text="Yes"))
+    time.sleep(2)
+    welcome = wait_for("logIn")
+    if find(welcome, "logIn") is None:
+        raise ScreenError("Sign-out was not confirmed. No credentials were entered.")
+    return welcome
+
+
+def launch():
     adb("shell", "am", "start", "-S", "-n", PACKAGE + "/com.coffeebean.apps.CoffeeBean.Views.Splash.SplashActivity")
     time.sleep(3)
-    nodes = screen()
+    return screen()
+
+
+def settings(nodes):
+    tap(find(nodes, desc="More"))
+    tap(find(screen(), "account_settings"))
+    return screen()
+
+
+def sign_out():
+    nodes = launch()
+    if find(nodes, "logIn") is None:
+        logout(settings(nodes))
+    return {"signedOut": True}
+
+
+def login(account, switching=False):
+    nodes = launch()
     if find(nodes, "logIn") is not None:
         tap(find(nodes, "logIn"))
         nodes = screen()
@@ -92,20 +122,23 @@ def login(account):
     if find(nodes, "usernameTextView") is None:
         raise ScreenError("Sign-in did not reach Home. Check the Coffee Bean screen.")
     result = reward(nodes)
-    tap(find(nodes, desc="More"))
-    tap(find(screen(), "account_settings"))
-    nodes = screen()
+    nodes = settings(nodes)
     if find(nodes, "emailAddress", account["email"]) is None:
-        raise ScreenError("A different account is signed in. Log out in Account Settings, then reconnect.")
+        current = find(nodes, "emailAddress")
+        if switching or current is None or "@" not in current.get("text", ""):
+            raise ScreenError("Could not confirm the active Coffee Bean account.")
+        logout(nodes)
+        return login(account, switching=True)
     adb("shell", "input", "keyevent", "BACK")
     tap(find(screen(), desc="Home"))
     return {"reward": result}
 
 
-def add_regular():
+def add_regular(expected=None):
     nodes = screen()
     product = find(nodes, "productName")
-    if product is None or find(nodes, "mediumButton", "Regular") is None:
+    if (product is None or find(nodes, "mediumButton", "Regular") is None or
+            (expected and product.get("text").casefold() != expected.casefold())):
         raise ScreenError("Open a drink with a visible Regular size first.")
     tap(find(nodes, "mediumButton", "Regular"))
     nodes = screen()
@@ -119,43 +152,236 @@ def add_regular():
     return {"message": "Check the cart for your regular " + product.get("text") + "."}
 
 
+def value(nodes, key):
+    n = find(nodes, key)
+    return n.get("text", "").strip() if n is not None else ""
+
+
+def matches_store(address, store):
+    def normalize(s):
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+    street = normalize(store["street"])
+    return bool(street and store["zip"] and address and
+                normalize(address.splitlines()[0]) == street and
+                store["zip"][:5] in address)
+
+
+def swipe(nodes, down=False, cart=False):
+    root = find(nodes, "scrollView") if cart else nodes[0]
+    if root is None:
+        raise ScreenError("No scrollable menu.")
+    l, t, r, b = map(int, re.findall(r"\d+", root.get("bounds")))
+    x = str((l+r)//2)
+    start, end = (.25, .89) if down else (.81, .29)
+    adb("shell", "input", "swipe", x, str(t+int((b-t)*start)), x, str(t+int((b-t)*end)), "490")
+    time.sleep(.6)
+    return screen()
+
+
+# Only navigate drink category tiles, never featured food or promotional cards.
+GROUPS = ("The Perfect Americano", "Espresso", "Iced Espresso", "Iced Coffee",
+          "Cold Brew Coffee", "Cold Brew Tea", "Coffee Based", "Kid Friendly",
+          "Tea Based", "Hot Tea", "Iced Tea", "Hot Tea Latte", "Iced Tea Latte", "Cocoas")
+
+
+def categories(nodes):
+    return [name for name in GROUPS if find(nodes, "productName", name) is not None]
+
+
+def drinks(nodes, category, choices):
+    if not category or find(nodes, "title", category) is None:
+        raise ScreenError("Coffee Bean did not open that drink category.")
+    names = [n.get("text").strip() for n in nodes if find([n], "productName") is not None]
+    if not names:
+        raise ScreenError("No drinks visible in this category.")
+    return {"drinks": names, "category": category, "categories": choices}
+
+
+def browse(nodes, category=""):
+    if find(nodes, "title", "Checkout") is not None:
+        tap(find(nodes, "addItemButton"))
+        nodes = screen()
+    elif find(nodes, desc="Navigate up") is not None and find(nodes, "productName") is not None:
+        tap(find(nodes, desc="Navigate up"))
+        nodes = screen()
+    if find(nodes, text="Menu") is None:
+        raise ScreenError("Log in again to open the store menu.")
+    if category and category not in GROUPS:
+        raise ScreenError("Unknown drink category.")
+    target = category or "Iced Espresso"
+    for _ in range(5):
+        choices = categories(nodes)
+        if target in choices:
+            break
+        reverse = bool(choices and GROUPS.index(target) < GROUPS.index(choices[0]))
+        nodes = swipe(nodes, down=reverse)
+    choices = categories(nodes)
+    if not choices or (category and category not in choices):
+        raise ScreenError("The selected category is unavailable at this store.")
+    category = target if target in choices else choices[0]
+    tap(find(nodes, "productName", category))
+    return drinks(wait_for("title"), category, choices)
+
+
 def menu(store):
-    tap(find(screen(), desc="Order"))
-    tap(find(screen(), "orderPickupButton"))
     nodes = screen()
-    search = find(nodes, "store_search_bar")
-    if search is None:
-        return {"message": "Choose pickup in the app and confirm the store."}
-    tap(search)
+    if find(nodes, "store_search_bar") is None:
+        tap(find(nodes, desc="Order"))
+        nodes = screen()
+        if find(nodes, "orderPickupButton") is not None:
+            tap(find(nodes, "orderPickupButton"))
+            nodes = screen()
+        if find(nodes, "store_search_bar") is None and find(nodes, "addressHeader") is not None:
+            if matches_store(value(nodes, "address"), store) and value(nodes, "deliveryType") == "Pickup":
+                return browse(nodes)
+            tap(find(nodes, "addressHeader"))
+            tap(find(screen(), "confirmBtn", "Change Store"))
+            nodes = screen()
+            if "clear your basket" in value(nodes, "message").lower():
+                if not store.get("clear"):
+                    return {"confirmChange": True}
+                tap(find(nodes, text="Change"))
+                nodes = screen()
+    tap(find(nodes, "store_search_bar"))
     tap(find(screen(), "places_autocomplete_search_input"))
     field = find(screen(), "places_autocomplete_search_bar")
     postal = store["zip"][:5]
     if field is None or not re.fullmatch("[0-9]{5}", postal):
-        return {"message": "Search for your pickup store."}
-    enter(field, postal)
+        raise ScreenError("Store search requires a five-digit ZIP code.")
+    query = postal if postal == "90401" and store["street"].startswith("1312 ") else store["street"] + " " + postal
+    enter(field, query)
     nodes = screen()
-    prediction = find(nodes, "places_autocomplete_prediction_primary_text", postal)
-    if prediction is None:
-        return {"message": "Choose your city from the search results."}
+    prediction = find(nodes, "places_autocomplete_prediction_primary_text", postal if query == postal else "")
     tap(prediction)
     time.sleep(4)
     nodes = screen()
-    # The map marker has no accessibility ID. Only proceed past the preview
-    # when the visible street address and postal code match the chosen store.
+    # Map markers have no accessibility IDs. Verify both the preview and dialog.
     map_view = find(nodes, desc="Google Map")
     if map_view is not None:
         l, t, r, b = map(int, re.findall(r"\d+", map_view.get("bounds")))
         adb("shell", "input", "tap", str((l+r)//2), str(t+int((b-t)*.475)))
         nodes = screen()
     for key in ("storeName", "confirmBtn"):
-        address = find(nodes, "storeAddress")
-        if (address is None or not store["street"] or
-                address.get("text").splitlines()[0].casefold() != store["street"].casefold()
-                or postal not in address.get("text")):
-            return {"message": "Tap your store on the map, then choose Order Pickup."}
+        if not matches_store(value(nodes, "storeAddress"), store):
+            raise ScreenError("The map did not match the selected address. Check the store in Debug screen.")
         tap(find(nodes, key, "Order Pickup" if key == "confirmBtn" else ""))
         nodes = screen()
-    return {"message": "Open a drink, then choose Add regular."}
+    if find(nodes, "addressHeader") is None:
+        nodes = wait_for("addressHeader")
+    if not matches_store(value(nodes, "address"), store) or value(nodes, "deliveryType") != "Pickup":
+        raise ScreenError("Could not verify pickup at the selected address.")
+    return browse(nodes)
+
+
+def wait_for(key):
+    for _ in range(3):
+        nodes = screen()
+        if find(nodes, key) is not None:
+            break
+        time.sleep(.7)
+    return nodes
+
+
+def open_cart(nodes):
+    if find(nodes, "checkoutButton") is None or not value(nodes, "itemCount").isdigit():
+        raise ScreenError("No cart was confirmed. Check the app before adding again.")
+    tap(find(nodes, "checkoutButton"))
+    return wait_for("checkoutPrevalidateButton")
+
+
+def summary(nodes):
+    if (find(nodes, "title", "Checkout") is None or value(nodes, "deliveryTypeText") != "Pickup"
+            or not value(nodes, "address") or find(nodes, "checkoutPrevalidateButton", "Checkout") is None):
+        raise ScreenError("Cannot verify pickup details. Check the cart in Debug screen.")
+    items = []
+    for n in nodes:
+        if find([n], "recommendationTitle") is not None:
+            break
+        if find([n], "productName") is not None:
+            items.append({"name": n.get("text")})
+        for key, field in (("productOptions", "size"), ("productCost", "price")):
+            if items and find([n], key) is not None:
+                items[-1][field] = n.get("text")
+    subtotal = value(nodes, "checkoutPrevalidateSubTotalValueTextView")
+    if (not items or not subtotal or find(nodes, "addItemButton") is None
+            or any(not item.get("price") for item in items)):
+        raise ScreenError("The full cart is not visible. Review it in Debug screen.")
+    return {"items": items, "store": value(nodes, "address"), "subtotal": subtotal,
+            "ready": value(nodes, "readyInTime"), "rewards": value(nodes, "rewardsCount")}
+
+
+def review(nodes):
+    import hashlib
+    cart = summary(nodes)
+    stable = [cart[k] for k in ("items", "store", "subtotal")]
+    cart["review"] = hashlib.sha256(json.dumps(stable).encode()).hexdigest()
+    return {"cart": cart}
+
+
+def regular(data):
+    nodes = screen()
+    name = data["drink"]
+    if not name or not data["category"] or find(nodes, "title", data["category"]) is None:
+        raise ScreenError("Refresh the drink list before adding.")
+    tap(find(nodes, "productName", name))
+    add_regular(name)
+    result = review(open_cart(wait_for("checkoutButton")))
+    if not any(item["name"].casefold() == name.casefold() and "regular" in item.get("size", "").lower()
+               for item in result["cart"]["items"]):
+        raise ScreenError("The cart did not confirm this regular drink. Check before retrying.")
+    return result
+
+
+def reward_button(nodes, label):
+    for card in nodes:
+        if find([card], "rewardConstraintLayout") is not None and re.search(
+                r"\bfree regular (?:size[d]? )?(?:drink|beverage)\b", value(card.iter(), "rewardTitle"), re.I):
+            return find(card.iter(), "applyOrRemove", label)
+    return None
+
+
+def cart_top(nodes):
+    for _ in range(3):
+        if find(nodes, "title", "Checkout") is None or value(nodes, "deliveryTypeText"):
+            break
+        nodes = swipe(nodes, down=True, cart=True)
+    return nodes
+
+
+def cart_action(data, action):
+    nodes = screen()
+    current = review(nodes)
+    if not data.get("review") or current["cart"]["review"] != data["review"]:
+        raise ScreenError("The cart changed. Refresh it before continuing.")
+    if action == "checkout":
+        # Stop after the one user-requested Checkout tap. Never confirm payment.
+        tap(find(nodes, "checkoutPrevalidateButton", "Checkout"))
+        return {"checkout": True}
+    for _ in range(4):
+        button = reward_button(nodes, "Apply")
+        if button is not None:
+            break
+        if find(nodes, "recommendationTitle") is not None or value(nodes, "rewardsCount") == "0":
+            break
+        nodes = swipe(nodes, cart=True)
+    if button is None:
+        raise ScreenError("No applicable free regular drink reward was found.")
+    tap(button)
+    time.sleep(1)
+    nodes = screen()
+    removed = reward_button(nodes, "Remove") is not None
+    if find(nodes, "title", "Checkout") is None:
+        raise ScreenError("Coffee Bean needs attention. Check Debug screen before retrying.")
+    updated = review(cart_top(nodes))
+    def cents(cart):
+        price = cart["subtotal"].strip().lstrip("$").replace(",", "")
+        if not re.fullmatch(r"[0-9]+[.][0-9]{2}", price):
+            raise ScreenError("Review the discount in the Coffee Bean app.")
+        return int(price.replace(".", ""))
+    if not removed and cents(updated["cart"]) >= cents(current["cart"]):
+        raise ScreenError("No discount was confirmed. Check the cart before continuing.")
+    updated["cart"]["applied"] = True
+    return updated
 
 
 if __name__ == "__main__":
@@ -164,10 +390,27 @@ if __name__ == "__main__":
     try:
         if action == "connect":
             result = login(data)
+        elif action == "logout":
+            result = sign_out()
         elif action == "menu":
             result = menu(data)
         elif action == "regular":
-            result = add_regular()
+            result = regular(data)
+        elif action == "browse":
+            result = browse(screen(), data["category"])
+        elif action == "more":
+            nodes = screen()
+            if not data["category"] or find(nodes, "title", data["category"]) is None:
+                raise ScreenError("Reopen the drink list.")
+            result = drinks(swipe(nodes), data["category"], [])
+        elif action == "cart":
+            nodes = screen()
+            if find(nodes, desc="Navigate up") is not None:
+                tap(find(nodes, desc="Navigate up"))
+                nodes = screen()
+            result = review(cart_top(nodes) if find(nodes, "title", "Checkout") is not None else open_cart(nodes))
+        elif action in ("apply", "checkout"):
+            result = cart_action(data, action)
         print(json.dumps(result))
     except ScreenError as exc:
         print(json.dumps({"error": str(exc)}))

@@ -61,13 +61,13 @@ Vendor credentials, HMAC keys, and account tokens stay in the Rust backend.
 On the computer hosting the emulator, install Python 3 and use an existing AlwaysOn Android device with the Coffee Bean app installed. The agent starts a stopped device headlessly. Use one controller at a time.
 
 1. Choose the pickup store and open the saved account in Coffee Bean.
-2. Select **Sign in & check rewards**. The agent opens the APK, signs in if needed and compares Account Settings with the saved email. If a different account is active, log out in the live view and reconnect. An email verification prompt triggers an inbox check and one sign-in retry.
-3. Check the reward summary. Only a redeemable card counts as available. An unknown status means you should inspect Rewards +.
-4. Choose **Pickup menu** from Home. If automatic store selection stops, use the live view to choose the store and confirm its address.
-5. Tap or swipe to a drink and open it. **Add regular** selects Regular and checks the size before tapping Add to Order. Review the cart before retrying a delayed action.
-6. Apply any eligible reward and finish checkout manually in the app. Reconnecting reopens the APK and can interrupt an unfinished order.
+2. Select **Log in**. The APK checks Account Settings, logs out a different user and confirms the welcome screen before signing in. An email verification prompt triggers an inbox check and one retry. API signup signs out an active managed session before creating the account.
+3. Check the reward summary and the store. Third St Promenade is the default. AlwaysOn checks the street and ZIP before opening the drink selection. Confirm any store change that would clear the previous basket.
+4. Choose a drink category and use **More drinks** to scroll. Tap **+ Add** for one regular drink. Check the actual pickup store, items and subtotal. If a request times out, check **View cart** before trying again.
+5. Select **Apply reward** for the free regular drink, then verify the updated subtotal. Only **Checkout** and its confirmation advance checkout. Complete any subsequent payment steps directly in Coffee Bean.
+6. **Debug screen** toggles the live emulator. Manual navigation may require reloading the store.
 
-The phone calls `POST /coffeebean/apk` with `device` (the Android instance ID), `email` and `action` (`connect`, `menu` or `regular`). Menu also takes `street` and `zip`. The APK cart and the legacy API basket are separate.
+The phone calls `POST /coffeebean/apk` with `device`, `email`, `street`, `zip` and `action`. Use `connect` to sign in and load drinks, `browse` or `more` with `category`, `regular` with `drink` and `category`, or `cart` to refresh. Both `apply` and `checkout` require the current cart's `review` value. The APK cart is separate from the legacy API basket.
 
 ## Coffee Bean account and ordering endpoints
 
