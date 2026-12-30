@@ -4,9 +4,10 @@
   import { copyText } from '../monitor/util';
   import SwipeDelete from '../media/camera/SwipeDelete.svelte';
   import AccountInbox from './AccountInbox.svelte';
+  import CoffeeBeanOrder from './CoffeeBeanOrder.svelte';
 
-  type Account = { email: string; password: string; first_name: string; last_name: string; birthday?: string };
-  let { account, service, selected, open, onselect, ondelete, onopenchange, location }: {
+  type Account = { email: string; password: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
+  let { account, service, selected, open, onselect, ondelete, onopenchange, location, locationId }: {
     account: Account;
     service: 'coffeebean' | 'saltstraw';
     selected: boolean;
@@ -15,6 +16,7 @@
     ondelete: () => void;
     onopenchange: (open: boolean) => void;
     location?: string;
+    locationId?: number;
   } = $props();
 
   async function copy(field: 'email' | 'password') {
@@ -37,7 +39,12 @@
     <Button size="sm" variant="tinted" icon="copy" label="Copy email" onclick={() => copy('email')} />
     <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copy('password')} />
   </div>
-  {#if selected}<AccountInbox {service} email={account.email} />{/if}
+  {#if selected}
+    <AccountInbox {service} email={account.email} />
+    {#if service === 'coffeebean'}
+      <CoffeeBeanOrder email={account.email} locationId={locationId ?? account.location_id ?? 308877} />
+    {/if}
+  {/if}
 </div>
 
 <style>

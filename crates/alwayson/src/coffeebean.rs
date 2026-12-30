@@ -12,10 +12,15 @@ use sha2::Sha256;
 
 const DUCKMAIL: &str = "https://api.duckmail.sbs";
 const PUNCHH: &str = "https://mobileandroidcbtl.punchh.com/api2/mobile/users";
+const PUNCHH_META: &str = "https://mobileandroidcbtl.punchh.com/api2/mobile/meta";
+const DEFAULT_LOCATION_ID: u64 = 308877;
 const CLIENT_ID: &str = "9149c33dcaf0e8088065c32157921c30a456be1715df9c8dbd5ffc49145fea64";
 const HMAC_KEY: &str = "92e20e5a9db8a59dc6ac5b880e65d0e0fde4a4a29760dd6199a02de8b5d48184";
 const DEFAULT_DOMAIN: &str = "niceground.shop";
 const DEFAULT_PASSWORD: &str = "Lmao123!";
+const OLO: &str = "https://ordering.api.olo.com/v1.1/";
+const OLO_KEY: &str = "bxtSqBHUxE7ePZluXkhpbi2Vu2AXemq9";
+const DEVICE_ID: &str = "alwayson-coffeebean";
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanAccount {
@@ -26,6 +31,14 @@ struct CoffeeBeanAccount {
     last_name: String,
     birthday: String,
     created_at: String,
+    #[serde(default)]
+    location_id: u64,
+    #[serde(default)]
+    punchh_token: String,
+    #[serde(default)]
+    olo_token: String,
+    #[serde(default)]
+    basket_id: String,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanConfig {
@@ -65,6 +78,8 @@ pub struct SignupRequest {
     pub email: Option<String>,
     pub password: Option<String>,
     pub birthday: String,
+    #[serde(default)]
+    pub location_id: Option<u64>,
 }
 
 fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
@@ -77,6 +92,10 @@ fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
             last_name: std::mem::take(&mut c.last_name),
             birthday: std::mem::take(&mut c.birthday),
             created_at: std::mem::take(&mut c.created_at),
+            location_id: DEFAULT_LOCATION_ID,
+            punchh_token: String::new(),
+            olo_token: String::new(),
+            basket_id: String::new(),
         });
         c.next_number = c.next_number.max(4);
     }
@@ -87,7 +106,63 @@ fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
     c
 }
 fn public_account(a: &CoffeeBeanAccount) -> Value {
-    json!({"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"birthday":a.birthday,"created_at":a.created_at})
+    json!({"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"birthday":a.birthday,"created_at":a.created_at,"location_id":if a.location_id == 0 { DEFAULT_LOCATION_ID } else { a.location_id }})
+}
+
+async fn locations(ctx: &Ctx) -> ApiResult<Vec<Value>> {
+    let meta_path = format!("/api2/mobile/meta?client={CLIENT_ID}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(HMAC_KEY.as_bytes())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    mac.update(meta_path.as_bytes());
+    let digest = hex::encode(mac.finalize().into_bytes());
+    let response = ctx
+        .http()
+        .get(PUNCHH_META)
+        .query(&[("client", CLIENT_ID)])
+        .header("Accept", "application/json")
+        .header("x-pch-digest", digest)
+        .header("punchh-app-device-id", "alwayson-location-catalog")
+        .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
+        .send()
+        .await
+        .map_err(ApiError::from)?;
+    let status = response.status();
+    let text = response.text().await.map_err(ApiError::from)?;
+    if !status.is_success() {
+        return Err(ApiError::bad(format!(
+            "Coffee Bean locations HTTP {status}"
+        )));
+    }
+    let data: Value = serde_json::from_str(&text).map_err(ApiError::from)?;
+    Ok(data
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|l| {
+            l.get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == "approved")
+        })
+        .map(|l| {
+            json!({
+                "id": l.get("location_id").cloned().unwrap_or(Value::Null),
+                "name": l.get("name").cloned().unwrap_or(Value::Null),
+                "street": l.get("address").cloned().unwrap_or(Value::Null),
+                "city": l.get("city").cloned().unwrap_or(Value::Null),
+                "state": l.get("state").cloned().unwrap_or(Value::Null),
+                "zip": l.get("post_code").cloned().unwrap_or(Value::Null),
+                "phone": l.get("phone_number").cloned().unwrap_or(Value::Null),
+                "latitude": l.get("latitude").cloned().unwrap_or(Value::Null),
+                "longitude": l.get("longitude").cloned().unwrap_or(Value::Null),
+                "store_number": l.get("store_number").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect())
+}
+
+async fn locations_route(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"locations": locations(&ctx).await?})))
 }
 async fn duck<T: serde::de::DeserializeOwned>(
     ctx: &Ctx,
@@ -175,6 +250,15 @@ async fn signup(
         ));
     }
     let mut cfg = config(ctx.module_config("coffeebean"));
+    let location_id = input.location_id.unwrap_or(DEFAULT_LOCATION_ID);
+    if location_id != DEFAULT_LOCATION_ID
+        && !locations(&ctx)
+            .await?
+            .iter()
+            .any(|l| l["id"].as_u64() == Some(location_id))
+    {
+        return Err(ApiError::bad("Select a valid Coffee Bean store"));
+    }
     let explicit = input.email.clone().filter(|e| !e.trim().is_empty());
     let (email, mailbox_token, domain, used) = if let Some(e) = explicit {
         (
@@ -242,6 +326,10 @@ async fn signup(
         last_name: input.last_name,
         birthday: input.birthday,
         created_at: chrono::Utc::now().to_rfc3339(),
+        location_id,
+        punchh_token: String::new(),
+        olo_token: String::new(),
+        basket_id: String::new(),
     };
     cfg.accounts.push(a.clone());
     cfg.domain = domain;
@@ -252,6 +340,308 @@ async fn signup(
         json!({"account":public_account(&a),"message":"Account created. Select it to view the inbox."}),
     ))
 }
+#[derive(Deserialize)]
+struct OrderQuery {
+    email: String,
+    #[serde(default)]
+    location_id: Option<u64>,
+}
+#[derive(Deserialize)]
+struct CartRequest {
+    email: String,
+    location_id: u64,
+    product_id: u64,
+}
+#[derive(Deserialize)]
+struct CouponRequest {
+    email: String,
+    code: String,
+}
+
+fn sign(path: &str, body: &str) -> ApiResult<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(HMAC_KEY.as_bytes())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    mac.update(format!("{path}{body}").as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn punchh_login(ctx: &Ctx, account: &CoffeeBeanAccount) -> ApiResult<String> {
+    let body = json!({"user":{"email":account.email,"password":account.password,"gcm_token":"alwayson"},"client":CLIENT_ID});
+    let encoded = serde_json::to_string(&body).map_err(ApiError::from)?;
+    let path = format!("/api2/mobile/users/login?client={CLIENT_ID}");
+    let response = ctx
+        .http()
+        .post(format!("{PUNCHH}?client={CLIENT_ID}"))
+        .json(&body)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("x-pch-digest", sign(&path, &encoded)?)
+        .header("punchh-app-device-id", DEVICE_ID)
+        .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
+        .send()
+        .await
+        .map_err(ApiError::from)?;
+    let status = response.status();
+    let text = response.text().await.map_err(ApiError::from)?;
+    if !status.is_success() {
+        return Err(ApiError::bad(format!(
+            "Coffee Bean login failed ({status}). Verify the account from its inbox first."
+        )));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(ApiError::from)?;
+    value
+        .pointer("/authorization/access_token")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/access_token/token").and_then(Value::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::bad("Coffee Bean login returned no access token"))
+}
+
+async fn olo<T: serde::de::DeserializeOwned>(
+    ctx: &Ctx,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> ApiResult<T> {
+    let mut request = ctx
+        .http()
+        .request(method, format!("{OLO}{path}"))
+        .header("Authorization", format!("OloKey {OLO_KEY}"))
+        .header("x-device-id", DEVICE_ID)
+        .header("Accept", "application/json");
+    if let Some(t) = token {
+        request = request.header("x-olo-user-token", t);
+    }
+    if let Some(b) = body {
+        request = request.json(&b);
+    }
+    let response = request.send().await.map_err(ApiError::from)?;
+    let status = response.status();
+    let text = response.text().await.map_err(ApiError::from)?;
+    if !status.is_success() {
+        return Err(ApiError::bad(format!(
+            "Coffee Bean ordering HTTP {status}: {}",
+            text.chars().take(300).collect::<String>()
+        )));
+    }
+    serde_json::from_str(&text).map_err(ApiError::from)
+}
+
+async fn account_with_auth(
+    ctx: &Ctx,
+    email: &str,
+) -> ApiResult<(CoffeeBeanConfig, usize, CoffeeBeanAccount)> {
+    let mut c = config(ctx.module_config("coffeebean"));
+    let i = c
+        .accounts
+        .iter()
+        .position(|a| a.email.eq_ignore_ascii_case(email))
+        .ok_or_else(|| ApiError::NotFound("Coffee Bean account not found".into()))?;
+    let mut a = c.accounts[i].clone();
+    if a.punchh_token.is_empty() {
+        a.punchh_token = punchh_login(ctx, &a).await?;
+    }
+    if a.olo_token.is_empty() {
+        let v: Value = olo(
+            ctx,
+            reqwest::Method::POST,
+            "users/getorcreate",
+            None,
+            Some(json!({"provider":"punchh","providertoken":a.punchh_token})),
+        )
+        .await?;
+        a.olo_token = v["authtoken"]
+            .as_str()
+            .ok_or_else(|| ApiError::bad("Ordering login returned no token"))?
+            .into();
+    }
+    c.accounts[i] = a.clone();
+    ctx.save_module_config("coffeebean", &c)
+        .map_err(ApiError::internal)?;
+    Ok((c, i, a))
+}
+
+async fn vendor(ctx: &Ctx, location_id: u64) -> ApiResult<Value> {
+    let shops = locations(ctx).await?;
+    let store = shops
+        .iter()
+        .find(|s| s["id"].as_u64() == Some(location_id))
+        .ok_or_else(|| ApiError::bad("Select a valid Coffee Bean store"))?;
+    let reference = store["store_number"].as_str().unwrap_or_default();
+    let v: Value = olo(
+        ctx,
+        reqwest::Method::GET,
+        &format!("restaurants/byref/{reference}"),
+        None,
+        None,
+    )
+    .await?;
+    v["restaurants"]
+        .as_array()
+        .and_then(|a| a.first())
+        .cloned()
+        .ok_or_else(|| ApiError::bad("This Coffee Bean store is not available for pickup ordering"))
+}
+
+async fn menu(State(ctx): State<Ctx>, Query(q): Query<OrderQuery>) -> ApiResult<Json<Value>> {
+    let location_id = q.location_id.unwrap_or(DEFAULT_LOCATION_ID);
+    let (_, _, account) = account_with_auth(&ctx, &q.email).await?;
+    let restaurant = vendor(&ctx, location_id).await?;
+    let id = restaurant["id"]
+        .as_u64()
+        .ok_or_else(|| ApiError::bad("Ordering store has no ID"))?;
+    let raw: Value = olo(
+        &ctx,
+        reqwest::Method::GET,
+        &format!("restaurants/{id}/menu"),
+        Some(&account.olo_token),
+        None,
+    )
+    .await?;
+    let categories = raw["categories"].as_array().into_iter().flatten().filter_map(|c| {
+        let products = c["products"].as_array()?.iter().filter(|p| p["availability"]["now"] == true && p["availability"]["isdisabled"] != true).map(|p| json!({"id":p["id"],"name":p["name"],"category":c["name"],"description":p["description"],"price":p["cost"]})).collect::<Vec<_>>();
+        (!products.is_empty()).then(|| json!({"name":c["name"],"products":products}))
+    }).collect::<Vec<_>>();
+    Ok(Json(json!({"location":restaurant,"categories":categories})))
+}
+
+async fn add_to_cart(
+    State(ctx): State<Ctx>,
+    Json(input): Json<CartRequest>,
+) -> ApiResult<Json<Value>> {
+    let (mut c, i, account) = account_with_auth(&ctx, &input.email).await?;
+    let restaurant = vendor(&ctx, input.location_id).await?;
+    let vendor_id = restaurant["id"]
+        .as_u64()
+        .ok_or_else(|| ApiError::bad("Ordering store has no ID"))?;
+    let options: Value = olo(
+        &ctx,
+        reqwest::Method::GET,
+        &format!("products/{}/options", input.product_id),
+        Some(&account.olo_token),
+        None,
+    )
+    .await?;
+    let regular_option = options["optiongroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["options"].as_array().into_iter().flatten())
+        .find(|option| {
+            option["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("regular"))
+        })
+        .and_then(|option| option["id"].as_u64())
+        .ok_or_else(|| ApiError::bad("This drink does not offer a regular size"))?;
+    let basket: Value = if account.basket_id.is_empty() {
+        olo(
+            &ctx,
+            reqwest::Method::POST,
+            "baskets/create",
+            Some(&account.olo_token),
+            Some(json!({"vendorid":vendor_id,"authtoken":account.olo_token})),
+        )
+        .await?
+    } else {
+        olo(
+            &ctx,
+            reqwest::Method::GET,
+            &format!("baskets/{}", account.basket_id),
+            Some(&account.olo_token),
+            None,
+        )
+        .await?
+    };
+    let basket_id = basket["id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad("Ordering basket has no ID"))?
+        .to_owned();
+    let updated: Value = olo(
+        &ctx,
+        reqwest::Method::POST,
+        &format!("baskets/{basket_id}/products"),
+        Some(&account.olo_token),
+        Some(
+            json!({"productid":input.product_id,"quantity":1,"options":regular_option.to_string()}),
+        ),
+    )
+    .await?;
+    c.accounts[i].basket_id = basket_id;
+    ctx.save_module_config("coffeebean", &c)
+        .map_err(ApiError::internal)?;
+    Ok(Json(updated))
+}
+
+async fn apply_coupon(
+    State(ctx): State<Ctx>,
+    Json(input): Json<CouponRequest>,
+) -> ApiResult<Json<Value>> {
+    let (_, _, account) = account_with_auth(&ctx, &input.email).await?;
+    if account.basket_id.is_empty() {
+        return Err(ApiError::bad("Add a drink to the cart first"));
+    }
+    let updated: Value = if input.code.trim().is_empty()
+        || input.code.eq_ignore_ascii_case("free")
+        || input.code.eq_ignore_ascii_case("free regular drink")
+    {
+        let schemes: Value = olo(
+            &ctx,
+            reqwest::Method::GET,
+            &format!("baskets/{}/loyaltyschemes", account.basket_id),
+            Some(&account.olo_token),
+            None,
+        )
+        .await?;
+        let membership_id = schemes["schemes"][0]["membership"]["id"]
+            .as_u64()
+            .ok_or_else(|| ApiError::bad("Coffee Bean rewards membership is unavailable"))?;
+        let qualifying: Value = olo(
+            &ctx,
+            reqwest::Method::GET,
+            &format!(
+                "baskets/{}/loyaltyrewards/qualifying?authtoken={}&membershipid={}",
+                account.basket_id, account.olo_token, membership_id
+            ),
+            Some(&account.olo_token),
+            None,
+        )
+        .await?;
+        let reward = qualifying["rewards"]
+            .as_array()
+            .and_then(|rewards| {
+                rewards.iter().find(|reward| {
+                    reward["label"]
+                        .as_str()
+                        .is_some_and(|label| label.to_ascii_lowercase().contains("free regular"))
+                })
+            })
+            .ok_or_else(|| ApiError::bad("No free regular drink reward is available"))?;
+        let reference = reward["reference"]
+            .as_str()
+            .ok_or_else(|| ApiError::bad("Coffee Bean reward has no reference"))?;
+        olo(
+            &ctx,
+            reqwest::Method::PUT,
+            &format!("baskets/{}/loyaltyrewards/byref", account.basket_id),
+            Some(&account.olo_token),
+            Some(json!({"membershipid": membership_id, "references": [reference]})),
+        )
+        .await?
+    } else {
+        olo(
+            &ctx,
+            reqwest::Method::PUT,
+            &format!("baskets/{}/coupon", account.basket_id),
+            Some(&account.olo_token),
+            Some(json!({"couponcode": input.code})),
+        )
+        .await?
+    };
+    Ok(Json(updated))
+}
+
 async fn delete_account(
     State(ctx): State<Ctx>,
     axum::extract::Path(email): axum::extract::Path<String>,
@@ -272,8 +662,10 @@ async fn delete_account(
 }
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("coffeebean"));
+    let shops = locations(&ctx).await.unwrap_or_default();
+    let selected = shops.iter().find(|s| s["id"].as_u64() == Some(DEFAULT_LOCATION_ID)).cloned().unwrap_or_else(|| json!({"id": DEFAULT_LOCATION_ID, "name": "Third St Promenade, Santa Monica", "street": "1312 Third St Promenade", "city": "Santa Monica", "state": "CA", "zip": "90401"}));
     Ok(Json(
-        json!({"accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),"account":c.accounts.first().map(public_account),"domain":c.domain,"next_number":c.next_number}),
+        json!({"accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),"account":c.accounts.first().map(public_account),"domain":c.domain,"next_number":c.next_number,"location":selected,"locations":shops}),
     ))
 }
 async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
@@ -306,8 +698,12 @@ async fn latest_email(
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/coffeebean", get(status))
+        .route("/coffeebean/locations", get(locations_route))
         .route("/coffeebean/signup", post(signup))
         .route("/coffeebean/inbox", get(inbox))
         .route("/coffeebean/latest-email", get(latest_email))
         .route("/coffeebean/accounts/{email}", delete(delete_account))
+        .route("/coffeebean/menu", get(menu))
+        .route("/coffeebean/cart/items", post(add_to_cart))
+        .route("/coffeebean/cart/coupon", post(apply_coupon))
 }

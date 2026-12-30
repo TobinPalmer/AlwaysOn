@@ -6,16 +6,33 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
   import AccountRow from './accounts/AccountRow.svelte';
-  type Account = { email: string; password: string; first_name: string; last_name: string; birthday: string; created_at: string };
+  type Account = { email: string; password: string; first_name: string; last_name: string; birthday: string; created_at: string; location_id?: number };
+  type Store = { id: number; name: string; street: string; city: string; state: string; zip: string; phone?: string };
+  type Status = { accounts: Account[]; locations?: Store[]; location?: Store };
+  const defaultStore: Store = { id: 308877, name: 'Third St Promenade, Santa Monica', street: '1312 Third St Promenade', city: 'Santa Monica', state: 'CA', zip: '90401' };
+  let shops = $state<Store[]>([defaultStore]);
+  let storeId = $state(defaultStore.id);
+  let store = $derived(shops.find((s) => s.id === storeId) ?? defaultStore);
   let { params: _params }: PageProps = $props();
   let firstName = $state('Tobin'); let lastName = $state('P'); let email = $state(''); let password = $state('Lmao123!'); let birthday = $state('2002-01-04');
   let accounts = $state<Account[]>([]); let selected = $state<Account | null>(null); let openAccount = $state<string | null>(null); let loading = $state(true); let signingUp = $state(false);
-  async function load() { loading = true; try { const r = await api.get<{ accounts: Account[] }>('/coffeebean'); accounts = r.accounts ?? []; if (selected) selected = accounts.find((a) => a.email === selected?.email) ?? null; } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not load Coffee Bean accounts'); } finally { loading = false; } }
-  async function signup() { signingUp = true; try { const r = await api.post<{ account: Account }>('/coffeebean/signup', { first_name: firstName.trim(), last_name: lastName.trim(), email: email.trim() || undefined, password, birthday }); await load(); selected = r.account; email = ''; toast.success('Coffee Bean account created'); } catch (e) { toast.error(e instanceof Error ? e.message : 'Coffee Bean signup failed'); } finally { signingUp = false; } }
+  async function load() { loading = true; try { const r = await api.get<Status>('/coffeebean'); accounts = r.accounts ?? []; if (r.locations?.length) shops = r.locations; if (r.location?.id) storeId = r.location.id; if (selected) selected = accounts.find((a) => a.email === selected?.email) ?? null; } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not load Coffee Bean accounts'); } finally { loading = false; } }
+  async function signup() { signingUp = true; try { const r = await api.post<{ account: Account }>('/coffeebean/signup', { first_name: firstName.trim(), last_name: lastName.trim(), email: email.trim() || undefined, password, birthday, location_id: storeId }); await load(); selected = r.account; email = ''; toast.success('Coffee Bean account created'); } catch (e) { toast.error(e instanceof Error ? e.message : 'Coffee Bean signup failed'); } finally { signingUp = false; } }
   async function remove(a: Account) { try { await api.del(`/coffeebean/accounts/${encodeURIComponent(a.email)}`); accounts = accounts.filter((x) => x.email !== a.email); openAccount = null; if (selected?.email === a.email) { selected = null; } toast.success('Coffee Bean account deleted and backed up'); } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not delete account'); } }
   $effect(() => { void load(); });
 </script>
-<Page title="Coffee Bean" subtitle="Create accounts and open each inbox" onrefresh={load}>
+<Page title="Coffee Bean" subtitle={store.name} onrefresh={load}>
+  <ListGroup header="Location">
+    <div class="location">
+      <label for="coffee-store">Coffee Bean store</label>
+      <select id="coffee-store" bind:value={storeId} disabled={loading}>
+        {#each shops as shop}<option value={shop.id}>{shop.name} · {shop.city}</option>{/each}
+      </select>
+      <strong>{store.street}, {store.city}, {store.state} {store.zip}</strong>
+      <span>New accounts use this store by default. You can switch stores any time.</span>
+    </div>
+  </ListGroup>
+
   <p class="intro">Accounts use cb3@domain and continue upward. DuckMail keeps the selected domain and automatically moves to another available domain when needed.</p>
   {#if accounts.length}
     <ListGroup header="Accounts">
@@ -28,6 +45,8 @@
           ondelete={() => remove(a)}
           open={openAccount === a.email}
           onopenchange={(o) => (openAccount = o ? a.email : null)}
+          location={`${store.name} · ${store.street}`}
+          locationId={a.location_id ?? store.id}
         />
       {/each}
     </ListGroup>
@@ -37,5 +56,6 @@
   <div class="actions"><Button full label="Create Coffee Bean account" loading={signingUp || loading} disabled={loading} onclick={signup} /></div>
 </Page>
 <style>
+  .location { display: grid; gap: 8px; padding: 14px 16px; }.location label { color: var(--label-2); font-size: var(--fs-footnote); }.location select { min-height: 44px; border: 1px solid var(--separator); border-radius: 10px; background: var(--fill-1); color: var(--label); padding: 0 10px; font: inherit; }.location span { color: var(--label-2); font-size: var(--fs-subhead); }
   .intro { color: var(--label-2); margin: 0 4px 16px; line-height: 1.45; }.field { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-bottom: 1px solid var(--separator); }.field:last-child { border-bottom: 0; }.field label { color: var(--label-2); font-size: var(--fs-footnote); }.field input { min-height: 40px; border: 1px solid var(--separator); border-radius: 10px; background: var(--fill-1); color: var(--label); padding: 0 10px; font: inherit; }.actions { display: grid; gap: 10px; margin: 4px; }
 </style>
