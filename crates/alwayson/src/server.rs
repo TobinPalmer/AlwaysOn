@@ -5,7 +5,7 @@ use axum::{middleware, Json, Router};
 use serde_json::{json, Value};
 use tower_http::compression::CompressionLayer;
 
-use crate::{auth, timeline_ext, web, ws};
+use crate::{auth, coffeebean, timeline_ext, web, ws};
 
 /// Public. `name` = friendly machine name, `addr` = primary LAN address (what pairing URLs use).
 /// Paired callers also get `mac` / `wake` (Wake-on-LAN targets) so a relay can wake this PC later;
@@ -79,6 +79,7 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .merge(ao_packages::router())
         .merge(ao_extras::router())
         .merge(ao_ai::router())
+        .merge(coffeebean::router())
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth::require_auth));
 
     let api = Router::new().route("/health", get(health)).merge(auth::public_routes()).merge(protected);

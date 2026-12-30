@@ -9,6 +9,7 @@
 //! `alwayson status`     is the agent running? where?
 
 mod auth;
+mod coffeebean;
 mod install;
 mod multi;
 mod notifier;
