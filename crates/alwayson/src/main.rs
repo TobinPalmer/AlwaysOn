@@ -10,6 +10,7 @@
 
 mod auth;
 mod coffeebean;
+mod saltstraw;
 mod install;
 mod multi;
 mod notifier;

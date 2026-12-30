@@ -125,3 +125,17 @@ cd web && pnpm install && pnpm dev    # open http://localhost:5173/?mock=1 for a
 pnpm check                            # svelte-check, 0 errors / 0 warnings
 pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 ```
+
+### Salt & Straw ordering
+
+The AlwaysOn Salt & Straw page uses the Thanx account and reward APIs and prepares a full single scoop order at Abbot Kinney. Configure payment values in the process environment instead of committing card data:
+
+```sh
+export ALWAYSON_SALT_STRAW_CARD_NUMBER='your-pan'
+export ALWAYSON_SALT_STRAW_CARD_CVV='your-cvv'
+export ALWAYSON_SALT_STRAW_CARD_EXP_MONTH='08'
+export ALWAYSON_SALT_STRAW_CARD_EXP_YEAR='31'
+export ALWAYSON_SALT_STRAW_CARD_ZIP='90405'
+```
+
+The final checkout confirmation stays on Thanx. The order endpoint only returns a masked card and checkout URL.
