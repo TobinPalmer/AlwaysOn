@@ -5,14 +5,16 @@
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
+  import SwipeDelete from './media/camera/SwipeDelete.svelte';
   type Account = { email: string; password: string; first_name: string; last_name: string; birthday: string; created_at: string };
   type Latest = { account_email?: string; subject: string; from?: { name?: string; address?: string } | string; received_at?: string; verification_link?: string; text?: string };
   let { params: _params }: PageProps = $props();
   let firstName = $state('Tobin'); let lastName = $state('P'); let email = $state(''); let password = $state('Lmao123!'); let birthday = $state('2002-01-04');
-  let accounts = $state<Account[]>([]); let selected = $state<Account | null>(null); let latest = $state<Latest | null>(null); let loading = $state(true); let signingUp = $state(false); let fetching = $state(false);
+  let accounts = $state<Account[]>([]); let selected = $state<Account | null>(null); let latest = $state<Latest | null>(null); let openAccount = $state<string | null>(null); let loading = $state(true); let signingUp = $state(false); let fetching = $state(false);
   async function load() { loading = true; try { const r = await api.get<{ accounts: Account[] }>('/coffeebean'); accounts = r.accounts ?? []; if (selected) selected = accounts.find((a) => a.email === selected?.email) ?? null; } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not load Coffee Bean accounts'); } finally { loading = false; } }
   async function signup() { signingUp = true; latest = null; try { const r = await api.post<{ account: Account }>('/coffeebean/signup', { first_name: firstName.trim(), last_name: lastName.trim(), email: email.trim() || undefined, password, birthday }); await load(); selected = r.account; email = ''; toast.success('Coffee Bean account created'); } catch (e) { toast.error(e instanceof Error ? e.message : 'Coffee Bean signup failed'); } finally { signingUp = false; } }
   async function showInbox(a: Account) { selected = a; fetching = true; latest = null; try { latest = await api.get<Latest>('/coffeebean/latest-email', { query: { email: a.email } }); toast.success('Inbox loaded'); } catch (e) { toast.error(e instanceof Error ? e.message : 'No email has arrived yet'); } finally { fetching = false; } }
+  async function remove(a: Account) { try { await api.del(`/coffeebean/accounts/${encodeURIComponent(a.email)}`); accounts = accounts.filter((x) => x.email !== a.email); openAccount = null; if (selected?.email === a.email) { selected = null; latest = null; } toast.success('Coffee Bean account deleted and backed up'); } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not delete account'); } }
   function sender() { return typeof latest?.from === 'string' ? latest.from : latest?.from?.address || latest?.from?.name || 'Coffee Bean'; }
   $effect(() => { void load(); });
 </script>
@@ -21,7 +23,7 @@
   {#if accounts.length}
     <ListGroup header="Accounts">
       {#each accounts as a}
-        <button class="account-row" class:selected={selected?.email === a.email} onclick={() => showInbox(a)}><strong>{a.email}</strong><span>{a.first_name} {a.last_name} · password {a.password}</span><em>Open account and inbox</em></button>
+        <SwipeDelete label={a.email} onselect={() => showInbox(a)} ondelete={() => remove(a)} open={openAccount === a.email} onopenchange={(o) => (openAccount = o ? a.email : null)}><button class="account-row" class:selected={selected?.email === a.email}><strong>{a.email}</strong><span>{a.first_name} {a.last_name} · password {a.password}</span><em>Open account and inbox</em></button></SwipeDelete>
       {/each}
     </ListGroup>
   {/if}

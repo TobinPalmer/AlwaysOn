@@ -1,7 +1,7 @@
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ struct SaltStrawAccount {
 struct SaltStrawConfig {
     #[serde(default)]
     accounts: Vec<SaltStrawAccount>,
+    #[serde(default)]
+    deleted_accounts: Vec<SaltStrawAccount>,
     #[serde(default = "default_next")]
     next_number: u64,
     #[serde(default = "default_domain")]
@@ -252,6 +254,25 @@ async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResu
         json!({"account":public_account(&a),"message":"Salt & Straw account created. Select it to view rewards and inbox."}),
     ))
 }
+async fn delete_account(
+    State(ctx): State<Ctx>,
+    axum::extract::Path(email): axum::extract::Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut c = config(ctx.module_config("saltstraw"));
+    let i = c
+        .accounts
+        .iter()
+        .position(|a| a.email.eq_ignore_ascii_case(&email))
+        .ok_or_else(|| ApiError::NotFound("Salt & Straw account not found".into()))?;
+    let removed = c.accounts.remove(i);
+    c.deleted_accounts.push(removed);
+    ctx.save_module_config("saltstraw", &c)
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({"ok": true, "email": email, "backup_count": c.deleted_accounts.len()}),
+    ))
+}
+
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("saltstraw"));
     let mut reward = Value::Null;
@@ -370,4 +391,5 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/latest-email", get(latest))
         .route("/saltstraw/order", post(order))
+        .route("/saltstraw/accounts/{email}", delete(delete_account))
 }

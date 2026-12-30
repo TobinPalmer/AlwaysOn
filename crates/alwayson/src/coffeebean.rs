@@ -1,7 +1,7 @@
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use hmac::{Hmac, Mac};
@@ -30,6 +30,8 @@ struct CoffeeBeanAccount {
 struct CoffeeBeanConfig {
     #[serde(default)]
     accounts: Vec<CoffeeBeanAccount>,
+    #[serde(default)]
+    deleted_accounts: Vec<CoffeeBeanAccount>,
     #[serde(default = "default_next")]
     next_number: u64,
     #[serde(default = "default_domain")]
@@ -253,6 +255,24 @@ async fn signup(
         json!({"account":public_account(&a),"message":"Account created. Select it to view the inbox."}),
     ))
 }
+async fn delete_account(
+    State(ctx): State<Ctx>,
+    axum::extract::Path(email): axum::extract::Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut c = config(ctx.module_config("coffeebean"));
+    let i = c
+        .accounts
+        .iter()
+        .position(|a| a.email.eq_ignore_ascii_case(&email))
+        .ok_or_else(|| ApiError::NotFound("Coffee Bean account not found".into()))?;
+    let removed = c.accounts.remove(i);
+    c.deleted_accounts.push(removed);
+    ctx.save_module_config("coffeebean", &c)
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({"ok": true, "email": email, "backup_count": c.deleted_accounts.len()}),
+    ))
+}
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("coffeebean"));
     Ok(Json(
@@ -328,4 +348,5 @@ pub fn router() -> Router<Ctx> {
         .route("/coffeebean", get(status))
         .route("/coffeebean/signup", post(signup))
         .route("/coffeebean/latest-email", get(latest_email))
+        .route("/coffeebean/accounts/{email}", delete(delete_account))
 }

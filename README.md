@@ -139,3 +139,8 @@ export ALWAYSON_SALT_STRAW_CARD_ZIP='90405'
 ```
 
 The final checkout confirmation stays on Thanx. The order endpoint only returns a masked card and checkout URL.
+
+### Account cleanup
+
+Coffee Bean and Salt & Straw account rows support a trailing swipe or the Delete/Backspace key. Deleting
+an account removes it from the active ledger and keeps a private backup in the module configuration.

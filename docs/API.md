@@ -6,6 +6,21 @@ Base: `http(s)://<host>:7777/api/v1`. All routes except `/health` and `/pair/*` 
 Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|conflict|unauthorized|internal" }`.
 `unsupported` (HTTP 501) means "this platform / machine can't do it" — the UI hides or disables the feature.
 
+## Coffee Bean and Salt & Straw accounts
+
+These account-ledger routes are authenticated. `DELETE` removes the selected account from the active
+ledger and keeps its credentials in the module's private deleted-account backup so a mistaken swipe can
+be recovered by an operator. The response includes the removed email and backup count.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/coffeebean` | Active Coffee Bean accounts and account-generation state |
+| POST | `/coffeebean/signup` | Creates a Coffee Bean account and inbox |
+| DELETE | `/coffeebean/accounts/{email}` | Removes one active Coffee Bean account |
+| GET | `/saltstraw` | Active Salt & Straw accounts, reward, and location state |
+| POST | `/saltstraw/signup` | Creates a Salt & Straw account and inbox |
+| DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
+
 ## Core
 
 | Method | Path | Notes |
