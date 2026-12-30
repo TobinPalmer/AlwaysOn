@@ -410,7 +410,7 @@ async fn punchh_login_request(
     let path = "/api2/mobile/users/login";
     let response = ctx
         .http()
-        .post(PUNCHH)
+        .post(format!("{PUNCHH}/login"))
         .body(encoded.clone())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
