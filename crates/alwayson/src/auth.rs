@@ -423,7 +423,7 @@ pub fn permission_for_path(path: &str) -> Option<&'static str> {
     match p {
         "/camera/snapshot" | "/stream/camera" | "/actions/camera.snapshot" => Some("camera"),
         "/stream/mic" => Some("mic"),
-        // CPX renders a live terminal, including sign-in prompts.
+        // CPX shows full account identities and interactive sign-in prompts.
         "/usage/cpx" | "/usage/cpx/session" => Some("screen"),
         "/screen/shot" | "/stream/screen" | "/actions/screen.screenshot" => Some("screen"),
         _ => None,

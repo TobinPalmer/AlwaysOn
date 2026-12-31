@@ -15,6 +15,7 @@
   type Report = { accounts: Account[]; checked_ms: number; attempted: number };
 
   let cpx = $state(false);
+  let linux = $state(false);
   let panel = $state<CpxPanel>();
   let working = $state('');
   let result = $state('');
@@ -35,7 +36,7 @@
     if (busy) return;
     busy = 'reading';
     result = '';
-    const availability = api.get<{ available: boolean }>('/usage/cpx', {retries:0}).catch(() => null);
+    const availability = api.get<{ available: boolean; gui:boolean; linux:boolean }>('/usage/cpx', {retries:0}).catch(() => null);
     error = '';
     finished = false;
     try {
@@ -46,7 +47,9 @@
       error = e instanceof Error ? e.message : 'Couldn’t check CLIProxyAPI.';
       report = undefined;
     } finally {
-      cpx = (await availability)?.available === true;
+      const support = await availability;
+      cpx = !!(support?.gui && support.available);
+      linux = !!support?.linux;
       busy = null;
     }
   }
@@ -90,11 +93,11 @@
     {/snippet}
     <div class="group">
       {#if cpx}
-        <CpxPanel bind:this={panel} {refresh} disabled={!!busy || !!working} />
+        <CpxPanel {linux} bind:this={panel} {refresh} disabled={!!busy || !!working} />
       {/if}
       {#if result}<p role="status">{result}</p>{/if}
       {#if unavailable && cpx}
-        <p>Open the CPX dashboard to see accounts on this computer.</p>
+        <p>Manage accounts and quotas in CPX.</p>
       {:else if error}
         <p role="alert">{error}</p>
       {:else if !report}
@@ -128,7 +131,7 @@
                     {/if}
                     {#if cpx}
                       <Button variant="plain" size="sm" label="Sign in again" disabled={!!busy || !!working}
-                        onclick={() => panel?.show('swap', row.label)} />
+                        onclick={() => panel?.show('accounts', row.handle)} />
                     {/if}
                   </div>
                 {/if}

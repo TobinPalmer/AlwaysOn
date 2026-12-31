@@ -2,6 +2,7 @@
 //! (same source as Zebar's codex-usage.ps1) and Antigravity/Gemini/Claude quota via the official
 //! `agy usage --json` CLI. The separate CLIProxyAPI controls use its local management interface.
 mod cliproxy;
+pub use cliproxy::resolve_cpx_account;
 use ao_core::actions::spec;
 use ao_core::{cmd, now_ms, ApiResult, Ctx, ModRouter};
 use axum::extract::State;

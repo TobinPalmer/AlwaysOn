@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      '@xterm/xterm':
-        specifier: 6.0.0
-        version: 6.0.0
       dompurify:
         specifier: ^3.5.2
         version: 3.5.2
@@ -192,9 +189,6 @@ packages:
 
   '@types/trusted-types@2.0.7':
     resolution: {integrity: sha512-ScaPdn1dQczgbl0QFTeTOmVHFULt394XJgOQNoyVhZ6r2vLnMLJfBPd53SB52T/3G36VI1/g2MZaX0cwDuXsfw==}
-
-  '@xterm/xterm@6.0.0':
-    resolution: {integrity: sha512-TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg==}
 
   acorn@8.19.0:
     resolution: {integrity: sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==}
@@ -566,8 +560,6 @@ snapshots:
 
   '@types/trusted-types@2.0.7':
     optional: true
-
-  '@xterm/xterm@6.0.0': {}
 
   acorn@8.19.0: {}
 

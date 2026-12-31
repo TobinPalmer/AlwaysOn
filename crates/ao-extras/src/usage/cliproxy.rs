@@ -349,6 +349,18 @@ pub(super) async fn reconnect(Json(request): Json<ReconnectRequest>) -> ApiResul
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn resolve_cpx_account(handle: &str) -> Option<String> {
+    Proxy::local()
+        .await
+        .ok()?
+        .list()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|row| row.handle.as_deref() == Some(handle))
+        .map(|row| row.name)
+}
+
 pub(super) async fn accounts() -> ApiResult<Json<Report>> {
     let accounts = Proxy::local().await?.list().await?;
     Ok(Json(Report {
