@@ -49,8 +49,8 @@
   function point(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement | HTMLVideoElement;
     const rect = img.getBoundingClientRect();
-    const width = 'videoWidth' in img ? img.videoWidth : img.naturalWidth;
-    const height = 'videoHeight' in img ? img.videoHeight : img.naturalHeight;
+    const width = ('videoWidth' in img ? img.videoWidth : img.naturalWidth) || 540;
+    const height = ('videoHeight' in img ? img.videoHeight : img.naturalHeight) || 960;
     return {
       x: Math.round((event.clientX - rect.left) * width / rect.width),
       y: Math.round((event.clientY - rect.top) * height / rect.height),
@@ -59,6 +59,7 @@
   }
   function down(e: PointerEvent) {
     if (busy || !e.isPrimary) return;
+    e.preventDefault();
     (e.currentTarget as HTMLImageElement | HTMLVideoElement).setPointerCapture(e.pointerId);
     start = { ...point(e), time: performance.now() };
   }
@@ -77,7 +78,7 @@
 <div class="screen">
   {#if message}<small>{message}</small>{/if}
   {#if streaming}
-    <video src={authedUrl(path + '/stream')} autoplay muted playsinline onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined} onerror={() => streaming = false} onended={() => streaming = false} aria-label="Live Coffee Bean app"></video>
+    <div class="frame"><video src={authedUrl(path + '/stream')} autoplay muted playsinline controls={false} onerror={() => streaming = false} onended={() => streaming = false} aria-label="Live Coffee Bean app"></video><div class="gesture-layer" role="application" aria-label="Android touch surface" onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined}></div></div>
     <div class="controls"><Button size="sm" label="Back" variant="gray" disabled={!!busy} onclick={() => input({ kind: 'key', key: 'BACK' })} /></div>
   {:else if frame}
     <img src={frame} draggable="false" alt="Live Coffee Bean app" onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined} />
@@ -91,4 +92,7 @@
   .controls { display: flex; justify-content: center; gap: 8px; }
   img { width: min(100%, 41svh); justify-self: center; border-radius: 12px; touch-action: none; user-select: none; -webkit-touch-callout: none; }
   video { width: min(100%, 41svh); justify-self: center; border-radius: 12px; touch-action: none; user-select: none; background: #111; }
+  .frame { position: relative; width: min(100%, 41svh); aspect-ratio: 9 / 16; justify-self: center; background: #111; border-radius: 12px; overflow: hidden; }
+  .frame video { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .gesture-layer { position: absolute; inset: 0; touch-action: none; }
 </style>

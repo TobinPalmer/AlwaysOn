@@ -60,15 +60,16 @@
   function point(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement | HTMLVideoElement;
     const rect = img.getBoundingClientRect();
-    const width = 'videoWidth' in img ? img.videoWidth : img.naturalWidth;
-    const height = 'videoHeight' in img ? img.videoHeight : img.naturalHeight;
+    const width = ('videoWidth' in img ? img.videoWidth : img.naturalWidth) || 540;
+    const height = ('videoHeight' in img ? img.videoHeight : img.naturalHeight) || 960;
     const x = Math.max(0, Math.min(width-1, Math.floor((event.clientX-rect.left)*width/rect.width)));
     const y = Math.max(0, Math.min(height-1, Math.floor((event.clientY-rect.top)*height/rect.height)));
     return {x,y};
   }
   function down(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement;
-    if (!event.isPrimary || (!('videoWidth' in img) && !img.naturalWidth) || ('videoWidth' in img && !img.videoWidth)) return;
+    if (!event.isPrimary) return;
+    event.preventDefault();
     img.setPointerCapture(event.pointerId);
     start = {...point(event), time:performance.now(), pointer:event.pointerId};
   }
@@ -119,7 +120,7 @@
         {#if i.running}
           <div class="screen-card" class:fullscreen={fullscreen === i.id}>
             {#if streaming[i.id] !== false}
-              <video src={authedUrl(`/android/instances/${i.id}/stream`)} autoplay muted playsinline onerror={() => streaming = {...streaming, [i.id]: false}} onended={() => streaming = {...streaming, [i.id]: false}} draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} aria-label={`${i.name} screen`}></video>
+              <div class="stream-frame"><video src={authedUrl(`/android/instances/${i.id}/stream`)} autoplay muted playsinline controls={false} onerror={() => streaming = {...streaming, [i.id]: false}} onended={() => streaming = {...streaming, [i.id]: false}} draggable="false" aria-label={`${i.name} screen`}></video><div class="gesture-layer" role="application" aria-label={`${i.name} touch surface`} onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)}></div></div>
             {:else}
               <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
             {/if}
@@ -136,6 +137,9 @@
   .screen-card { margin: -8px 0 14px; padding: 0 14px 12px; }
   .screen-card img { display: block; width: auto; height: auto; margin: auto; max-width: 100%; max-height: 54dvh; object-fit: contain; border-radius: 14px; background: #111; touch-action: none; cursor: pointer; }
   .screen-card video { display: block; width: auto; height: auto; margin: auto; max-width: 100%; max-height: 54dvh; object-fit: contain; border-radius: 14px; background: #111; touch-action: none; cursor: pointer; }
+  .stream-frame { position: relative; width: min(100%, 540px); aspect-ratio: 9 / 16; max-height: 54dvh; margin: auto; background: #111; border-radius: 14px; overflow: hidden; }
+  .stream-frame video { width: 100%; height: 100%; object-fit: contain; }
+  .gesture-layer { position: absolute; inset: 0; touch-action: none; }
   .screen-card.fullscreen { position: fixed; inset: 0; z-index: 100; margin: 0; padding: max(12px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom)); background: #000; display: grid; place-items: center; }
   .screen-card.fullscreen img { max-height: calc(100dvh - 170px); max-width: 96vw; }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
