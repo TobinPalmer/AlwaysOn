@@ -48,7 +48,7 @@
     <section class="wrapped">
       <h2>{year} Wrapped</h2>
       {#if favorite}
-        <p>You opened {favorite.title} {pages[0][1] === 1 ? 'once' : pages[0][1] + ' times'}, more than or as often as any other page.</p>
+        <p>Your top page was {favorite.title}, with {pages[0][1]} {pages[0][1] === 1 ? 'visit' : 'visits'}.</p>
       {:else}
         <p>No page visits recorded for {year}.</p>
       {/if}

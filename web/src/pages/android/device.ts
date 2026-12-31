@@ -7,6 +7,7 @@ export type Device = {
   android_id: string;
   running: boolean;
   salt_straw_installed: boolean;
+  salt_straw_only: boolean;
   last_reset_ms: number;
 };
 
@@ -14,8 +15,8 @@ export async function devices() {
   return (await api.get<{ instances: Device[] }>('/android/instances')).instances;
 }
 
-export function createDevice(name: string) {
-  return api.post<Device>('/android/instances', { name, install_salt_straw: true }, { timeoutMs: 300000 });
+export function createDevice(name: string, saltOnly = false) {
+  return api.post<Device>('/android/instances', { name, install_salt_straw: true, salt_straw_only: saltOnly }, { timeoutMs: 300000 });
 }
 
 export function confirmReset(device: Device) {
@@ -24,8 +25,8 @@ export function confirmReset(device: Device) {
 
 export async function resetDevice(device: Device) {
   const { instance } = await api.post<{ instance: Device }>(`/android/instances/${device.id}/reset`,
-    { confirmation: 'RESET_DEVICE_DATA' }, { timeoutMs: 300000 });
-  if (!instance?.running || instance.id !== device.id || !instance.android_id || instance.android_id === device.android_id) {
+    { confirmation: 'RESET_DEVICE_DATA', expected_reset_ms: device.last_reset_ms }, { timeoutMs: 300000 });
+  if (!instance?.running || instance.id !== device.id || !instance.salt_straw_installed || instance.last_reset_ms <= device.last_reset_ms || !instance.android_id || instance.android_id === device.android_id) {
     throw new Error('Could not confirm a clean device. Check the simulator before continuing.');
   }
   return instance;

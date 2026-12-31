@@ -172,7 +172,7 @@
     <a class="verify" href={verification.href} target="_blank" rel="noopener noreferrer">
       Verify your email <span aria-hidden="true">↗</span>
     </a>
-  {:else if waiting && !warning}
+  {:else if waiting && !warning && service === 'coffeebean'}
     <p role="status">Waiting for the verification email. Tap Refresh to check again.</p>
   {/if}
   {#if warning}<p role="status">{warning}</p>{/if}
@@ -185,7 +185,7 @@
       {@render shortcut(link, row)}
     {/each}
   {:else}
-    {#if !warning && !waiting}<p>{busy ? 'Checking for messages…' : 'No messages yet'}</p>{/if}
+    {#if !warning && (!waiting || service === 'saltstraw')}<p>{busy ? 'Checking for messages…' : 'No messages yet'}</p>{/if}
   {/each}
 </div>
 

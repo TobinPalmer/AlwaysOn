@@ -55,7 +55,7 @@
 
 <Page title="Android Simulator" subtitle="Remote touch and keyboard" onrefresh={refresh}>
   {#snippet actions()}<Button round icon="plus" label="New simulator" loading={creating} onclick={create} />{/snippet}
-  <p class="intro">Each simulator starts from the clean template set. Reset removes all user data and reinstalls Coffee Bean, Salt & Straw, MobileRun Portal, and Insomnia Cookies. Delete removes the simulator entirely.</p>
+  <p class="intro">Reset erases all data and reinstalls the original apps. Dedicated Salt & Straw devices only reinstall Salt & Straw. Delete removes the simulator entirely.</p>
   {#if loading && !instances.length}<EmptyState title="Loading simulators…" />
   {:else if !instances.length}<EmptyState title="No Android simulators" body="Create one to get a fresh device." />
     <div class="empty-action"><Button label="Create simulator" onclick={create} /></div>
@@ -70,7 +70,7 @@
         {:else if i.running}
           <AndroidScreen device={i} reset={() => reset(i)} />
           <div class="delete"><Button size="sm" variant="plain" label="Delete simulator" onclick={() => remove(i)} /></div>
-        {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'All templates installed' : 'Template installation incomplete'} <span class="stopped-actions"><Button size="sm" variant="tinted" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></span></div>{/if}
+        {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'Apps installed' : 'Template installation incomplete'} <span class="stopped-actions"><Button size="sm" variant="tinted" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></span></div>{/if}
       {/each}
     </ListGroup>
   {/if}

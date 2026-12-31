@@ -14,12 +14,18 @@ be recovered by an operator. The response includes the removed email and backup 
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/coffeebean` | Active Coffee Bean accounts and account-generation state |
+| GET | `/stats` | Returns `coffeebean` and `saltstraw`, each with `total` and `years` including archived accounts. |
+| GET | `/coffeebean` | Active Coffee Bean accounts, `total_created` including backups, and account-generation state |
 | POST | `/coffeebean/signup` | Creates a Coffee Bean account and inbox |
-| GET | `/coffeebean/inbox?email=…` | Sync the account and list saved messages newest first. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
+| GET | `/coffeebean/inbox?email=…` | Sync the account and list saved messages newest first. `verification` contains the latest trusted Coffee Bean link or null. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/coffeebean/accounts/{email}` | Removes one active Coffee Bean account |
-| GET | `/saltstraw` | Active Salt & Straw accounts, reward, and location state |
-| POST | `/saltstraw/signup` | Creates a Salt & Straw account and inbox |
+| GET | `/saltstraw` | Active Salt & Straw accounts, archived device sessions and location state |
+| POST | `/saltstraw/signup` | Creates an account and inbox with `{first_name,last_name,email?,device,device_reset_ms}`. The device is the selected instance ID. Use its `last_reset_ms` for the reset timestamp. |
+| POST | `/saltstraw/apk` | `{device,device_reset_ms}` starts or resumes that emulator, opens the APK and returns the running instance. |
+| GET | `/saltstraw/rewards?email=…` | Named rewards for the selected account, or null for an unknown format. |
+| GET, POST | `/android/instances` | List emulators or create one. Set `salt_straw_only` to true for a dedicated emulator. |
+| WS | `/android/instances/{id}/stream` | Binary JPEG frames. Client sends `ack` per frame, `keepalive` while idle, or an array of all active fingers with `id` (0–9) and normalized `x`, `y`. An empty array lifts all fingers. |
+| POST | `/android/instances/{id}/reset` | Destructive. Requires `confirmation` equal to `RESET_DEVICE_DATA` and `expected_reset_ms` equal to the displayed instance's `last_reset_ms`. Returns the new instance after a successful factory reset and installation. |
 | GET | `/saltstraw/inbox?email=…` | Sync the account and list saved messages newest first. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |

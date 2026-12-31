@@ -22,9 +22,15 @@ fn verification_url(raw: &str) -> Option<String> {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
-        && matches!(url.host_str(), Some("coffeebeanrewards.com" | "www.coffeebeanrewards.com"))
-        && url.path().strip_prefix("/verify/").is_some_and(|token| !token.trim_matches('/').is_empty()))
-        .then(|| url.into())
+        && matches!(
+            url.host_str(),
+            Some("coffeebeanrewards.com" | "www.coffeebeanrewards.com")
+        )
+        && url
+            .path()
+            .strip_prefix("/verify/")
+            .is_some_and(|token| !token.trim_matches('/').is_empty()))
+    .then(|| url.into())
 }
 
 fn message(id: &str, email: &str, v: &Value) -> Value {
@@ -45,7 +51,9 @@ fn message(id: &str, email: &str, v: &Value) -> Value {
     let link = format!("{html}\n{text}")
         .split(|c: char| c.is_whitespace() || "<>\\\"'".contains(c))
         .filter(|part| part.starts_with("https://"))
-        .find_map(|part| verification_url(&part.trim_end_matches(['.', ',', ')']).replace("&amp;", "&")));
+        .find_map(|part| {
+            verification_url(&part.trim_end_matches(['.', ',', ')']).replace("&amp;", "&"))
+        });
     json!({"id":id,"account_email":email,"subject":v["subject"],"from":v["from"],
        "received_at":v.get("createdAt").or_else(||v.get("created_at")),
        "text":text,"html":html,"verification_link":link})
@@ -94,8 +102,14 @@ fn list(dir: &Path) -> ApiResult<Vec<Value>> {
     }
     rows.sort_by_cached_key(|row| {
         let date = row["received_at"].as_str().unwrap_or_default();
-        let ts = chrono::DateTime::parse_from_rfc3339(date).ok().map(|t| t.timestamp_millis());
-        std::cmp::Reverse((ts, date.to_owned(), row["id"].as_str().unwrap_or_default().to_owned()))
+        let ts = chrono::DateTime::parse_from_rfc3339(date)
+            .ok()
+            .map(|t| t.timestamp_millis());
+        std::cmp::Reverse((
+            ts,
+            date.to_owned(),
+            row["id"].as_str().unwrap_or_default().to_owned(),
+        ))
     });
     Ok(rows)
 }
@@ -193,11 +207,14 @@ pub async fn inbox(
         row.as_object_mut().unwrap().remove("verification_link");
         if service == "coffeebean" && verification.is_none() {
             if let Some(url) = link.as_str().and_then(verification_url) {
-                verification = Some(json!({"id":row["id"], "href":url, "received_at":row["received_at"]}));
+                verification =
+                    Some(json!({"id":row["id"], "href":url, "received_at":row["received_at"]}));
             }
         }
     }
-    Ok(Json(json!({"messages":rows, "complete":complete, "verification":verification})))
+    Ok(Json(
+        json!({"messages":rows, "complete":complete, "verification":verification}),
+    ))
 }
 
 #[cfg(test)]
@@ -243,19 +260,36 @@ mod tests {
         let dir = root.join("inbox/coffeebean").join(key("a"));
         std::fs::create_dir_all(&dir).unwrap();
         for (id, date, href) in [
-            ("news","2027-01-02T01:00:00Z","https://example.com/"),
-            ("fake","2027-01-01T08:00:00Z","https://coffeebeanrewards.com.evil.org/verify/fake"),
-            ("old","2027-01-01T04:00:00Z","https://coffeebeanrewards.com/verify/old"),
-            ("new","2026-12-31T23:59:00-08:00","https://www.coffeebeanrewards.com/verify/new?a=1&amp;b=2"),
+            ("news", "2027-01-02T01:00:00Z", "https://example.com/"),
+            (
+                "fake",
+                "2027-01-01T08:00:00Z",
+                "https://coffeebeanrewards.com.evil.org/verify/fake",
+            ),
+            (
+                "old",
+                "2027-01-01T04:00:00Z",
+                "https://coffeebeanrewards.com/verify/old",
+            ),
+            (
+                "new",
+                "2026-12-31T23:59:00-08:00",
+                "https://www.coffeebeanrewards.com/verify/new?a=1&amp;b=2",
+            ),
         ] {
             let m = message(id, "a", &json!({"createdAt":date,"text":href}));
             std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
         }
         let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
-        let Json(data) = inbox(&ctx, "coffeebean", "a", "", None, false).await.unwrap();
+        let Json(data) = inbox(&ctx, "coffeebean", "a", "", None, false)
+            .await
+            .unwrap();
         assert_eq!(data["messages"][0]["id"], "news");
         assert_eq!(data["verification"]["id"], "new");
-        assert_eq!(data["verification"]["href"], "https://www.coffeebeanrewards.com/verify/new?a=1&b=2");
+        assert_eq!(
+            data["verification"]["href"],
+            "https://www.coffeebeanrewards.com/verify/new?a=1&b=2"
+        );
         assert!(data["messages"][2].get("verification_link").is_none());
         assert!(verification_url("https://coffeebeanrewards.com/verify/../away").is_none());
         assert!(verification_url("https://coffeebeanrewards.com/verify/").is_none());

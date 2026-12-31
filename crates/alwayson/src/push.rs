@@ -739,6 +739,25 @@ async fn delete_subscribe(State(ctx): State<Ctx>, Extension(dev): Extension<Auth
     Json(json!({ "ok": true, "removed": removed }))
 }
 
+/// Send the review prompt only to the paired client that prepared this cart.
+pub(crate) async fn salt_straw_ready(ctx: Ctx, device: String) {
+    let targets: Vec<_> = subs(&ctx).into_iter().filter(|s| s.device == device).collect();
+    if targets.is_empty() {
+        return;
+    }
+    let message = Message {
+        title: "Salt & Straw · Review cart".into(),
+        body: "Your pickup cart is ready to review. Confirm payment in the app.".into(),
+        tag: "ao-saltstraw-order".into(),
+        url: "/#/saltstraw".into(),
+        level: "info".into(),
+        source: "saltstraw".into(),
+        category: "order".into(),
+        ts: now_ms(),
+    };
+    deliver(&ctx, targets, &message, "high").await;
+}
+
 async fn test_push(ctx: &Ctx, device: Option<&str>) -> ApiResult<Value> {
     let targets: Vec<Sub> = subs(ctx).into_iter().filter(|s| device.is_none_or(|d| s.device == d)).collect();
     if targets.is_empty() {

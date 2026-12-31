@@ -1,13 +1,13 @@
 use crate::inbox::MailQuery;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
-    Json, Router,
     extract::{Query, State},
     routing::{delete, get, post},
+    Json, Router,
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::Sha256;
 
 const DUCKMAIL: &str = "https://api.duckmail.sbs";
@@ -16,7 +16,7 @@ const DEFAULT_LOCATION_ID: u64 = 308877;
 const CLIENT_ID: &str = "9149c33dcaf0e8088065c32157921c30a456be1715df9c8dbd5ffc49145fea64";
 const HMAC_KEY: &str = "92e20e5a9db8a59dc6ac5b880e65d0e0fde4a4a29760dd6199a02de8b5d48184";
 const DEFAULT_DOMAIN: &str = "niceground.shop";
-const DEFAULT_PASSWORD: &str = "Lmao123!";
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanAccount {
     email: String,
@@ -136,8 +136,7 @@ async fn available_domains(ctx: &Ctx, preferred: &str) -> Vec<String> {
     out
 }
 async fn create_mailbox(ctx: &Ctx, email: &str) -> ApiResult<String> {
-    let local = email.split('@').next().unwrap_or("coffeebean");
-    let pass = format!("{local}-mailbox");
+    let pass = uuid::Uuid::new_v4().to_string();
     duck::<Value>(
         ctx,
         reqwest::Method::POST,
@@ -170,7 +169,7 @@ async fn signup(
     let password = input
         .password
         .clone()
-        .unwrap_or_else(|| DEFAULT_PASSWORD.into());
+        .unwrap_or_else(|| format!("Aa1!{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
     if input.first_name.trim().is_empty()
         || input.last_name.trim().is_empty()
         || password.len() < 8
@@ -180,9 +179,14 @@ async fn signup(
             "First name, last name, birthday, and an 8-character password are required",
         ));
     }
-    let _guard = WRITING.try_lock().map_err(|_| ApiError::Conflict("A Coffee Bean account update is in progress".into()))?;
+    let _guard = WRITING
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("A Coffee Bean account update is in progress".into()))?;
     let mut cfg = config(ctx.module_config("coffeebean"));
-    let explicit = input.email.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+    let explicit = input
+        .email
+        .map(|e| e.trim().to_owned())
+        .filter(|e| !e.is_empty());
     let (email, mailbox_token, domain, used) = if let Some(e) = explicit {
         (
             e.clone(),
@@ -285,7 +289,12 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
 
 pub(crate) fn counts(ctx: &Ctx) -> crate::stats::Counts {
     let c = config(ctx.module_config("coffeebean"));
-    crate::stats::counts(c.accounts.iter().chain(&c.deleted_accounts).map(|a| a.created_at.as_str()))
+    crate::stats::counts(
+        c.accounts
+            .iter()
+            .chain(&c.deleted_accounts)
+            .map(|a| a.created_at.as_str()),
+    )
 }
 
 async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {

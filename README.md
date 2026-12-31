@@ -126,14 +126,28 @@ pnpm check                            # svelte-check, 0 errors / 0 warnings
 pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 ```
 
+### Coffee Bean
+
+Tap **Create account** or use **Edit** to change the signup details. Leaving the password blank generates a unique password. The newest account opens first. Tap **Verify your email** to open the newest saved Coffee Bean verification link yourself. The inbox checks for new mail for about a minute after signup. Use **Refresh** to check again. Coffee Bean has no emulator, ordering, or automatic verification actions.
+
+### Stats & Wrapped
+
+**More → Stats & Wrapped** shows annual page visits, distinct pages, active days and the most visited pages. Visits start when this version is installed and stay in this browser. Only page names and counts are saved alongside the active dates. Account totals come from the connected computer's ledger, including archived accounts. Entries without dates count toward lifetime totals. Wrapped opens by default on December 31 and is available year-round.
+
 ### Salt & Straw ordering
+
+Select an Android emulator or set up a dedicated one from Salt & Straw. The agent needs the Android SDK, a compatible system image and the locally supplied Salt & Straw APK with its splits. **Create account & open app** saves the account, launches the APK and displays its touch screen. If the app fails to launch, use **Open Salt & Straw** to retry on the same device. Focus the email field, tap **Type email** and finish sign-in through the inbox. Review rewards and confirm payment in the app.
+
+When finished, use **Reset device** and confirm the named emulator. This erases every app, account, setting and file on that emulator and reinstalls its original apps. AlwaysOn checks the Android ID after the wipe and requires a successful reset before another signup on the same device. Computer-side accounts and mail remain available. There is no scheduled wipe.
+
+The live screen targets 20 frames per second and sends a native-resolution still after motion stops. It supports multiple fingers and full screen. If the emulator lacks live control, the viewer falls back to snapshots and single-touch input. Stop and start older emulators to enable live control.
 
 AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. AlwaysOn remembers the verified cart ID for each account. If Thanx omits the phone cart from order history or the saved cart has expired, enter the new ID once. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 
 ### Coffee Bean and Salt & Straw inboxes
 
-Use **Copy email** or **Copy password** on any account. Tap the account to sync available mail, then tap a subject to read it. Remote HTTPS images load automatically when you open a message. This can tell the sender that you opened it.
+Tap an account to sync mail and reveal **Copy email**. Coffee Bean also offers **Copy password**. Tap a subject to read the message. Remote HTTPS images load automatically when you open a message. This can tell the sender that you opened it.
 
 Tap a link to open it. Hold a link to **Copy link** or **Highlight similar links**. AlwaysOn remembers selections in this browser per service and sender. It matches recurring URL paths and query names, ignoring common tracking parameters and changing codes. Matching messages show a shortcut in the inbox using that message’s own URL. Hold it again to stop highlighting. Checking for matches does not open the links or load remote images.
 

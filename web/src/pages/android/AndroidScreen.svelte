@@ -7,7 +7,7 @@
   import Button from '$lib/ui/Button.svelte';
   import type { Device } from './device';
 
-  let { device, reset, email }: { device: Device; reset: () => void; email?: string } = $props();
+  let { device, reset, email, resetInFullscreenOnly = false }: { device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean } = $props();
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
   let visible = $state(!document.hidden);
@@ -77,6 +77,9 @@
 
     const ws = new WebSocket(wsUrl(base + '/stream'));
     socket = ws;
+    const keepalive = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send('keepalive');
+    }, 10000);
     const timeout = setTimeout(() => { if (!ready) ws.close(); }, 6000);
     ws.onmessage = async e => {
       if (signal.aborted || ws.readyState !== WebSocket.OPEN) return;
@@ -98,6 +101,7 @@
     return () => {
       controller.abort();
       clearTimeout(timeout);
+      clearInterval(keepalive);
       clearTimeout(timer);
       clearTimeout(poll);
       release();
@@ -179,16 +183,19 @@
     <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
     {#if email}<Button size="sm" variant="gray" label="Type email" onclick={() => type(email ?? null)} />{/if}
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
-    <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
+    {#if (fullscreen && email) || !resetInFullscreenOnly}
+      <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
+    {/if}
   </div>
 </div>
 
 <style>
-  .viewer { display:grid; gap:10px; padding:8px; }
-  .frame { display:grid; place-items:center; min-height:0; position:relative; }
+  .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:8px; }
+  .frame { display:grid; grid-template-columns:minmax(0,1fr); place-items:center; min-height:0; position:relative; }
   canvas { display:block; width:auto; height:auto; max-width:100%; max-height:54dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }
   .frame span { position:absolute; top:8px; pointer-events:none; color:#fff; background:#141414; padding:6px 10px; border-radius:9px; font-size:var(--fs-footnote); }
   .controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; justify-content:center; }
   .fullscreen { position:fixed; inset:0; z-index:100; margin:0; background:var(--bg); grid-template-rows:minmax(0, 1fr) auto; padding:max(8px, var(--safe-top)) var(--margin) max(8px, var(--safe-bottom)); }
   .fullscreen canvas { max-height:100%; }
+  @media (orientation:landscape) and (max-height:520px) { .fullscreen { grid-template-columns:minmax(0,1fr) 120px; grid-template-rows:minmax(0,1fr); } }
 </style>

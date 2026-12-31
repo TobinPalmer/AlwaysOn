@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/ui/Icon.svelte';
 
-  type Details = { first_name: string; last_name: string; email?: string; password: string; birthday?: string };
+  type Details = { first_name: string; last_name: string; email?: string; password?: string; birthday?: string };
   let { coffee = false, disabled = false, busy, submit, domain, next }: {
     coffee?: boolean;
     disabled?: boolean;
@@ -14,7 +14,7 @@
   let first = $state('Tobin');
   let last = $state('P');
   let email = $state('');
-  let password = $state('Lmao123!');
+  let password = $state('');
   let birthday = $state('2002-01-04');
   let editing = $state(false);
   const suggested = $derived(domain && next ? `${coffee ? 'cb' : 'salt'}${next}@${domain}` : 'New inbox');
@@ -24,16 +24,16 @@
     if (busy || disabled) return;
     if (await submit({
       first_name: first.trim(), last_name: last.trim(), email: email.trim() || undefined,
-      password, birthday: coffee ? birthday : undefined,
+      password: coffee && password ? password : undefined, birthday: coffee ? birthday : undefined,
     })) {
-      email = '';
+      email = password = '';
       editing = false;
     }
   }
 </script>
 
 <form class="surface" class:coffee onsubmit={create} oninvalidcapture={() => editing = true}>
-  <button type="button" class="summary" aria-expanded={editing} disabled={busy} onclick={() => editing = !editing}>
+  <button type="button" class="summary" aria-expanded={editing} disabled={busy} onclick={e => { if (!editing || e.currentTarget.form?.reportValidity()) editing = !editing; }}>
     <span class="mark"><Icon name={coffee ? 'coffee' : 'sparkle'} size={24} /></span>
     <span class="identity">
       <strong>{first} {last}</strong>
@@ -47,8 +47,10 @@
     <label class="wide">Inbox address (optional)
       <input type="email" autocapitalize="none" autocomplete="off" placeholder={suggested} bind:value={email} />
     </label>
-    <label class="wide">Password<input required minlength="8" type="password" autocomplete="new-password" bind:value={password} /></label>
-    {#if coffee}<label class="wide">Birthday<input required type="date" autocomplete="bday" bind:value={birthday} /></label>{/if}
+    {#if coffee}
+      <label class="wide">Password (optional)<input minlength="8" type="password" autocomplete="new-password" placeholder="Generate a unique password" bind:value={password} /></label>
+      <label class="wide">Birthday<input required type="date" autocomplete="bday" bind:value={birthday} /></label>
+    {/if}
   </fieldset>
   <button class="create" type="submit" disabled={busy || disabled}>
     {#if !busy}<Icon name="plus" size={19} stroke={2.4} />{/if}

@@ -48,6 +48,7 @@
 
   let { params: _params }: PageProps = $props();
 
+  const today = new Date();
   let query = $state('');
   const q = $derived(query.trim());
   let specs = $state<ActionSpec[]>(cachedActions());
@@ -317,6 +318,9 @@
       <PcCard {live} />
     </ListGroup>
     <ListGroup>
+      {#if today.getMonth() === 11 && today.getDate() === 31}
+        <ListRow icon="sparkle" iconTint="cool" title={today.getFullYear() + ' Wrapped'} to="stats" />
+      {/if}
       <ListRow icon="bell" iconTint="bad" title="Alerts" subtitle={alertSub} to={needTo}>
         {#snippet accessory()}
           {#if need.total}<Badge tone="bad" count={need.total} />{/if}

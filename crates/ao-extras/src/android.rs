@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
 use std::time::Duration;
 mod live;
 
@@ -31,12 +31,16 @@ pub struct Instance {
     pub created_ms: i64,
     pub running: bool,
     pub salt_straw_installed: bool,
+    #[serde(default)]
+    pub salt_straw_only: bool,
 }
 #[derive(Debug, Deserialize, Default)]
 pub struct CreateReq {
     pub name: Option<String>,
     #[serde(default = "default_install")]
     pub install_salt_straw: bool,
+    #[serde(default)]
+    pub salt_straw_only: bool,
 }
 fn default_install() -> bool {
     true
@@ -57,8 +61,8 @@ struct Store {
     instances: Mutex<HashMap<String, Instance>>,
 }
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-static RESETTING: AtomicBool = AtomicBool::new(false);
-static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
+static LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static INSTANCE_ACTIVITY: OnceLock<parking_lot::Mutex<HashMap<String, i64>>> = OnceLock::new();
 static WARM_INSTANCE: OnceLock<parking_lot::Mutex<Option<String>>> = OnceLock::new();
 
@@ -108,7 +112,17 @@ fn delete_avd(avd: &str, serial: Option<&str>) {
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
                     .filter(|line| {
-                        line.contains("emulator") && line.contains("-avd") && line.contains(avd)
+                        let mut args = line.split_whitespace().skip(1);
+                        let Some(program) = args.next() else {
+                            return false;
+                        };
+                        let name = std::path::Path::new(program)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        (name == "emulator" || name.starts_with("qemu-system-"))
+                            && args.find(|arg| *arg == "-avd").is_some()
+                            && args.next() == Some(avd)
                     })
                     .filter_map(|line| {
                         line.split_whitespace()
@@ -155,10 +169,11 @@ fn adb(serial: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         .args(args)
         .output()
 }
-fn activity() { LAST_ACTIVITY.store(now_ms(), Ordering::Relaxed); }
 fn instance_activity(id: &str) {
-    activity();
-    INSTANCE_ACTIVITY.get_or_init(Default::default).lock().insert(id.to_owned(), now_ms());
+    INSTANCE_ACTIVITY
+        .get_or_init(Default::default)
+        .lock()
+        .insert(id.to_owned(), now_ms());
 }
 
 const TEMPLATE_PACKAGES: [&str; 4] = [
@@ -170,20 +185,40 @@ const TEMPLATE_PACKAGES: [&str; 4] = [
 
 fn installer_candidates(package: &str) -> Vec<PathBuf> {
     let key = package.replace('.', "_").to_uppercase() + "_APK";
-    let mut out = std::env::var_os(&key).map(PathBuf::from).into_iter().collect::<Vec<_>>();
+    let mut out = std::env::var_os(&key)
+        .map(PathBuf::from)
+        .into_iter()
+        .collect::<Vec<_>>();
     if let Some(home) = dirs::home_dir() {
-        let dirs = [home.join("Downloads"), home.join("LocalWorkspaces/AlwaysOn/artifacts"), home.join("Library/Application Support/AlwaysOn/android/templates")];
+        let dirs = [
+            home.join("Library/Application Support/AlwaysOn/android/templates"),
+            home.join("LocalWorkspaces/AlwaysOn/artifacts"),
+            home.join("Downloads"),
+        ];
         for dir in dirs {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 let mut paths = Vec::new();
                 for entry in entries.flatten() {
                     let p = entry.path();
-                    if p.is_dir() { if let Ok(children) = std::fs::read_dir(p) { paths.extend(children.flatten().map(|e| e.path())); } }
-                    else { paths.push(p); }
+                    if p.is_dir() {
+                        if let Ok(children) = std::fs::read_dir(p) {
+                            paths.extend(children.flatten().map(|e| e.path()));
+                        }
+                    } else {
+                        paths.push(p);
+                    }
                 }
                 out.extend(paths.into_iter().filter(|p| {
-                    p.extension().is_some_and(|x| matches!(x.to_string_lossy().to_ascii_lowercase().as_str(), "apk" | "xapk" | "apkm" | "zip"))
-                        && p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&package.split('.').next().unwrap_or(package)))
+                    p.extension().is_some_and(|x| {
+                        matches!(
+                            x.to_string_lossy().to_ascii_lowercase().as_str(),
+                            "apk" | "xapk" | "apkm" | "zip"
+                        )
+                    }) && p.file_name().is_some_and(|n| {
+                        n.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&package.split('.').next().unwrap_or(package))
+                    })
                 }));
             }
         }
@@ -192,112 +227,234 @@ fn installer_candidates(package: &str) -> Vec<PathBuf> {
 }
 
 fn apk_package(path: &std::path::Path) -> Option<String> {
-    let tool = if PathBuf::from(tool("build-tools/35.0.0/aapt")).exists() { tool("build-tools/35.0.0/aapt") } else { "aapt".into() };
-    Command::new(tool).args(["dump", "badging", &path.to_string_lossy()]).output().ok().and_then(|o| {
-        let text = String::from_utf8_lossy(&o.stdout);
-        text.lines().find_map(|l| l.strip_prefix("package: name='")).and_then(|x| x.split('\'').next()).map(str::to_owned)
-    })
+    let tool = if PathBuf::from(tool("build-tools/35.0.0/aapt")).exists() {
+        tool("build-tools/35.0.0/aapt")
+    } else {
+        "aapt".into()
+    };
+    Command::new(tool)
+        .args(["dump", "badging", &path.to_string_lossy()])
+        .output()
+        .ok()
+        .and_then(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.lines()
+                .find_map(|l| l.strip_prefix("package: name='"))
+                .and_then(|x| x.split('\'').next())
+                .map(str::to_owned)
+        })
 }
 
 fn verify_insomnia_assetlinks(apk: &std::path::Path) -> bool {
-    let cert = Command::new(tool("build-tools/35.0.0/apksigner")).args(["verify", "--print-certs", &apk.to_string_lossy()]).output().ok();
-    let Some(cert) = cert else { return false; };
+    let cert = Command::new(tool("build-tools/35.0.0/apksigner"))
+        .args(["verify", "--print-certs", &apk.to_string_lossy()])
+        .output()
+        .ok();
+    let Some(cert) = cert.filter(|o| o.status.success()) else {
+        return false;
+    };
     let cert = String::from_utf8_lossy(&cert.stdout);
-    let links = Command::new("curl").args(["-fsSL", "https://insomniacookies.com/.well-known/assetlinks.json"]).output().ok();
-    let Some(links) = links else { return false; };
+    let links = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "https://insomniacookies.com/.well-known/assetlinks.json",
+        ])
+        .output()
+        .ok();
+    let Some(links) = links else {
+        return false;
+    };
     let links = String::from_utf8_lossy(&links.stdout);
-    cert.lines().find_map(|line| line.strip_prefix("Signer #1 certificate SHA-256 digest: ")).is_some_and(|digest| {
-        let normalized = digest.to_ascii_uppercase().replace(':', "");
-        links.to_ascii_uppercase().replace(':', "").contains(&normalized)
-    })
+    cert.lines()
+        .find_map(|line| line.strip_prefix("Signer #1 certificate SHA-256 digest: "))
+        .is_some_and(|digest| {
+            let normalized = digest.to_ascii_uppercase().replace(':', "");
+            links
+                .to_ascii_uppercase()
+                .replace(':', "")
+                .contains(&normalized)
+        })
 }
 
-fn template_installers() -> ApiResult<Vec<PathBuf>> {
+fn template_installers(salt_only: bool) -> ApiResult<Vec<PathBuf>> {
+    if salt_only {
+        let paths = salt_apks().ok_or_else(|| {
+            ApiError::bad("Add the Salt & Straw APK to the Android templates folder first.")
+        })?;
+        if apk_package(std::path::Path::new(&paths[0])).as_deref() != Some("com.thanx.saltandstraw")
+        {
+            return Err(ApiError::bad("Invalid Salt & Straw APK"));
+        }
+        return Ok(vec![PathBuf::from(&paths[0])]);
+    }
     let mut result = Vec::new();
     for package in TEMPLATE_PACKAGES {
-        let path = installer_candidates(package).into_iter().find(|p| apk_package(p).as_deref() == Some(package) && (package != "com.insomniacookies.insomnia" || verify_insomnia_assetlinks(p))).ok_or_else(|| ApiError::bad(format!("Missing, invalid, or unsigned installer for {package}")))?;
+        let path = installer_candidates(package)
+            .into_iter()
+            .find(|p| {
+                apk_package(p).as_deref() == Some(package)
+                    && (package != "com.insomniacookies.insomnia" || verify_insomnia_assetlinks(p))
+            })
+            .ok_or_else(|| {
+                ApiError::bad(format!(
+                    "Missing, invalid, or unsigned installer for {package}"
+                ))
+            })?;
         result.push(path);
     }
     Ok(result)
 }
 
 fn install_templates(serial: &str, installers: &[PathBuf]) -> bool {
-    installers.iter().enumerate().all(|(index, apk)| {
-        let package = TEMPLATE_PACKAGES[index];
+    let packages = if installers.len() == 1 {
+        &TEMPLATE_PACKAGES[1..2]
+    } else {
+        &TEMPLATE_PACKAGES[..]
+    };
+    installers.iter().zip(packages).all(|(apk, &package)| {
         let mut apks = vec![apk.clone()];
         if package == "com.thanx.saltandstraw" {
-            if let Some(splits) = salt_apks() { apks = splits.into_iter().map(PathBuf::from).collect(); }
+            if let Some(splits) = salt_apks() {
+                apks = splits.into_iter().map(PathBuf::from).collect();
+            }
         } else if package == "com.coffeebean.apps.production" {
-            if let Ok(entries) = std::fs::read_dir(apk.parent().unwrap_or_else(|| std::path::Path::new("."))) {
-                apks.extend(entries.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("config.") && p.extension().is_some_and(|x| x == "apk"))));
+            if let Ok(entries) =
+                std::fs::read_dir(apk.parent().unwrap_or_else(|| std::path::Path::new(".")))
+            {
+                apks.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+                    p.file_name().is_some_and(|n| {
+                        n.to_string_lossy().starts_with("config.")
+                            && p.extension().is_some_and(|x| x == "apk")
+                    })
+                }));
             }
         }
         let mut args = vec!["-s", serial, "install-multiple", "-r"];
-        let paths = apks.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let paths = apks
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
         args.extend(paths.iter().map(String::as_str));
-        Command::new(tool("platform-tools/adb")).args(args).output().is_ok_and(|o| o.status.success())
+        Command::new(tool("platform-tools/adb"))
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }) && packages.iter().all(|package| {
+        adb(serial, &["shell", "pm", "path", package])
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
     })
-        && TEMPLATE_PACKAGES.iter().all(|package| adb(serial, &["shell", "pm", "path", package]).is_ok_and(|o| o.status.success() && !o.stdout.is_empty()))
 }
 
 // Bind gRPC only on loopback with the emulator's per-boot bearer token.
 // The phone never receives the discovery file or a local control credential.
 fn emulator_command(i: &Instance, wipe: bool) -> Command {
     let mut command = Command::new(tool("emulator/emulator"));
-    command.args(["-avd", &i.avd, "-port", &i.port.to_string(), "-no-window",
-        "-grpc", &(i.port + 3000).to_string(), "-grpc-use-token", "-no-snapshot",
-        "-no-boot-anim", "-no-audio", "-gpu", "auto"]);
-    if wipe { command.arg("-wipe-data"); }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.args([
+        "-avd",
+        &i.avd,
+        "-port",
+        &i.port.to_string(),
+        "-no-window",
+        "-grpc",
+        &(i.port + 3000).to_string(),
+        "-grpc-use-token",
+        "-no-snapshot",
+        "-no-boot-anim",
+        "-no-audio",
+        "-gpu",
+        "auto",
+    ]);
+    if wipe {
+        command.arg("-wipe-data");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command
 }
 
-fn reset_instance_blocking(ctx: &Ctx, id: &str, confirmation: &str) -> ApiResult<Instance> {
-    if confirmation != "RESET_DEVICE_DATA" { return Err(ApiError::bad("Explicit confirmation RESET_DEVICE_DATA is required")); }
-    if RESETTING.swap(true, Ordering::AcqRel) { return Err(ApiError::Conflict("Android reset already in progress".into())); }
-    let result = (|| {
-        let installers = template_installers()?;
-        let s = store(ctx);
-        let mut i = find_instance(&s, id)?;
-        let serial = format!("emulator-{}", i.port);
-        i.serial = Some(serial.clone());
-        let old = if matches_avd(&i) {
-            let old = device_id(&serial);
-            adb(&serial, &["emu", "kill"])?;
-            for _ in 0..100 {
-                if !matches_avd(&i) && std::net::TcpListener::bind(("127.0.0.1", i.port)).is_ok() { break; }
-                std::thread::sleep(Duration::from_millis(200));
-            }
+fn reset_instance_blocking(
+    ctx: &Ctx,
+    id: &str,
+    confirmation: &str,
+    expected_reset: i64,
+) -> ApiResult<Instance> {
+    if confirmation != "RESET_DEVICE_DATA" {
+        return Err(ApiError::bad(
+            "Explicit confirmation RESET_DEVICE_DATA is required",
+        ));
+    }
+    let _guard = LIFECYCLE
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("Android is busy".into()))?;
+    let s = store(ctx);
+    let mut i = find_instance(&s, id)?;
+    if i.last_reset_ms != expected_reset {
+        return Err(ApiError::Conflict(
+            "Device already reset. Refresh the device list.".into(),
+        ));
+    }
+    let installers = template_installers(i.salt_straw_only)?;
+    let serial = format!("emulator-{}", i.port);
+    i.serial = Some(serial.clone());
+    let old = if matches_avd(&i) {
+        let old = device_id(&serial);
+        let old = if valid_reset_id("", &old) {
             old
-        } else { i.android_id.clone() };
-        if std::net::TcpListener::bind(("127.0.0.1", i.port)).is_err() {
-            return Err(ApiError::Conflict("Emulator port is still busy. Try reset again.".into()));
+        } else {
+            i.android_id.clone()
+        };
+        adb(&serial, &["emu", "kill"])?;
+        for _ in 0..100 {
+            if !matches_avd(&i) && std::net::TcpListener::bind(("127.0.0.1", i.port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        i.running = false; i.serial = None; i.salt_straw_installed = false;
-        s.instances.lock().insert(id.to_owned(), i.clone()); save(&s)?;
-        let mut child = emulator_command(&i, true).spawn()?;
-        let serial = find_serial(&i.avd, i.port, &mut child)
-            .ok_or_else(|| ApiError::internal("Reset emulator did not become ready"))?;
-        i.serial = Some(serial.clone());
-        i.running = true;
-        i.android_id = set_android_identity(&serial);
-        s.instances.lock().insert(id.to_owned(), i.clone());
-        save(&s)?;
-        // Read the OS-assigned ID after a real wipe. Never report an ID the
-        // device did not actually adopt.
-        if !valid_reset_id(&old, &i.android_id) {
-            return Err(ApiError::internal("Android did not confirm a fresh device ID. Retry reset."));
-        }
-        configure_keyboard(&serial);
-        if !install_templates(&serial, &installers) { return Err(ApiError::internal("Clean template installation failed. Retry reset.")); }
-        i.salt_straw_installed = true;
-        i.last_reset_ms = now_ms();
-        launch_salt_straw(&serial);
-        s.instances.lock().insert(id.to_owned(), i.clone()); save(&s)?;
-        Ok(i)
-    })();
-    RESETTING.store(false, Ordering::Release);
-    result
+        old
+    } else {
+        i.android_id.clone()
+    };
+    if std::net::TcpListener::bind(("127.0.0.1", i.port)).is_err() {
+        return Err(ApiError::Conflict(
+            "Emulator port is still busy. Try reset again.".into(),
+        ));
+    }
+    i.running = false;
+    i.serial = None;
+    i.salt_straw_installed = false;
+    s.instances.lock().insert(id.to_owned(), i.clone());
+    save(&s)?;
+    let mut child = emulator_command(&i, true).spawn()?;
+    let serial = find_serial(&i.avd, i.port, &mut child)
+        .ok_or_else(|| ApiError::internal("Reset emulator did not become ready"))?;
+    i.serial = Some(serial.clone());
+    i.running = true;
+    i.android_id = device_id(&serial);
+    s.instances.lock().insert(id.to_owned(), i.clone());
+    save(&s)?;
+    // Read the OS-assigned ID after a real wipe. Never report an ID the
+    // device did not actually adopt.
+    if !valid_reset_id(&old, &i.android_id) {
+        return Err(ApiError::internal(
+            "Android did not confirm a fresh device ID. Retry reset.",
+        ));
+    }
+    configure_keyboard(&serial);
+    if !install_templates(&serial, &installers) {
+        return Err(ApiError::internal(
+            "Clean template installation failed. Retry reset.",
+        ));
+    }
+    i.salt_straw_installed = true;
+    instance_activity(id);
+    i.last_reset_ms = now_ms().max(i.last_reset_ms.saturating_add(1));
+    s.instances.lock().insert(id.to_owned(), i.clone());
+    save(&s)?;
+    Ok(i)
 }
 fn find_instance(s: &Store, id: &str) -> ApiResult<Instance> {
     s.instances
@@ -306,11 +463,17 @@ fn find_instance(s: &Store, id: &str) -> ApiResult<Instance> {
         .cloned()
         .ok_or_else(|| ApiError::NotFound(format!("android instance {id}")))
 }
-fn choose_port() -> u16 {
+fn choose_port(s: &Store) -> ApiResult<u16> {
+    let instances = s.instances.lock();
     (5554..5650)
         .step_by(2)
-        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .unwrap_or_else(|| 5554)
+        .find(|&port| {
+            !instances.values().any(|i| i.port == port)
+                && [port, port + 1, port + 3000]
+                    .iter()
+                    .all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        })
+        .ok_or_else(|| ApiError::Conflict("No Android emulator ports available".into()))
 }
 fn device_id(serial: &str) -> String {
     adb(
@@ -320,18 +483,22 @@ fn device_id(serial: &str) -> String {
     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     .unwrap_or_default()
 }
-fn set_android_identity(serial: &str) -> String {
-    let candidate = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
-    let _ = adb(serial, &["shell", "settings", "put", "secure", "android_id", &candidate]);
-    device_id(serial)
-}
-
 fn valid_reset_id(old: &str, new: &str) -> bool {
     !new.is_empty() && new.len() <= 16 && new.bytes().all(|c| c.is_ascii_hexdigit()) && new != old
 }
 
 fn configure_keyboard(serial: &str) {
-    let _ = adb(serial, &["shell", "settings", "put", "secure", "show_ime_with_hardware_keyboard", "1"]);
+    let _ = adb(
+        serial,
+        &[
+            "shell",
+            "settings",
+            "put",
+            "secure",
+            "show_ime_with_hardware_keyboard",
+            "1",
+        ],
+    );
 }
 fn matches_avd(i: &Instance) -> bool {
     i.serial.as_ref().is_some_and(|serial| {
@@ -343,20 +510,33 @@ fn matches_avd(i: &Instance) -> bool {
 async fn list(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let s = store(&ctx);
     let mut items = s.instances.lock().values().cloned().collect::<Vec<_>>();
-    for i in &mut items {
-        i.running = matches_avd(i);
-        if i.running {
-            i.android_id = device_id(i.serial.as_deref().unwrap());
+    tokio::task::spawn_blocking(move || {
+        for i in &mut items {
+            i.running = matches_avd(i);
+            if i.running {
+                i.android_id = device_id(i.serial.as_deref().unwrap());
+            }
         }
-    }
-    items.sort_by_key(|i| i.created_ms);
-    Ok(Json(json!({"instances": items})))
+        items.sort_by_key(|i| i.created_ms);
+        Ok(Json(json!({"instances": items})))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult<Json<Instance>> {
+    tokio::task::spawn_blocking(move || create_blocking(ctx, req))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+fn create_blocking(ctx: Ctx, req: CreateReq) -> ApiResult<Json<Instance>> {
+    let _guard = LIFECYCLE.blocking_lock();
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Err(ApiError::unsupported("Android emulators"));
     }
+    let installers = template_installers(req.salt_straw_only)?;
     let s = store(&ctx);
+    let port = choose_port(&s)?;
     let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     let avd = format!("alwayson_android_{id}");
     let android_id = String::new();
@@ -401,18 +581,24 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
         name: req.name.unwrap_or_else(|| format!("Android {}", &id[..4])),
         avd,
         serial: None,
-        port: choose_port(),
+        port,
         android_id,
         created_ms: now_ms(),
         last_reset_ms: 0,
         running: false,
         salt_straw_installed: false,
+        salt_straw_only: req.salt_straw_only,
     };
     // Every user-facing simulator is a clean clone of the template device.
     // Keep the request field for API compatibility, but never create an unprovisioned device.
     {
-        let installers = template_installers()?;
-        let mut child = emulator_command(&i, true).spawn()?;
+        let mut child = match emulator_command(&i, true).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                delete_avd(&i.avd, None);
+                return Err(e.into());
+            }
+        };
         // Persist the registration before waiting for Android boot or APK
         // installation. Closing the PWA cannot orphan a newly requested AVD.
         s.instances.lock().insert(id.clone(), i.clone());
@@ -423,15 +609,18 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
             configure_keyboard(&serial);
             i.running = true;
             i.salt_straw_installed = install_templates(&serial, &installers);
-            if !i.salt_straw_installed {
+            if !i.salt_straw_installed || !valid_reset_id("", &i.android_id) {
                 delete_avd(&i.avd, Some(&serial));
+                s.instances.lock().remove(&id);
+                save(&s)?;
                 return Err(ApiError::internal(
                     "Android template APKs were not found or could not be installed",
                 ));
             }
-            launch_salt_straw(&serial);
         } else {
             delete_avd(&i.avd, None);
+            s.instances.lock().remove(&id);
+            save(&s)?;
             return Err(ApiError::internal("Android emulator did not become ready"));
         }
     }
@@ -442,11 +631,14 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
 fn find_serial(avd: &str, port: u16, child: &mut std::process::Child) -> Option<String> {
     let serial = format!("emulator-{port}");
     for _ in 0..120 {
-        if child.try_wait().ok()?.is_some() { return None; }
-        if adb(&serial, &["emu", "avd", "name"]).is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout).lines().next() == Some(avd)
-        }) && adb(&serial, &["shell", "getprop", "sys.boot_completed"])
-            .is_ok_and(|o| o.stdout.trim_ascii() == b"1") {
+        if child.try_wait().ok()?.is_some() {
+            return None;
+        }
+        if adb(&serial, &["emu", "avd", "name"])
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().next() == Some(avd))
+            && adb(&serial, &["shell", "getprop", "sys.boot_completed"])
+                .is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+        {
             return Some(serial);
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -474,8 +666,8 @@ fn salt_apks() -> Option<Vec<String>> {
     }
     Some(files)
 }
-fn launch_salt_straw(serial: &str) {
-    let Ok(out) = adb(
+fn launch_salt_straw(serial: &str) -> ApiResult<()> {
+    let output = adb(
         serial,
         &[
             "shell",
@@ -490,33 +682,94 @@ fn launch_salt_straw(serial: &str) {
             "-p",
             "com.thanx.saltandstraw",
         ],
-    ) else {
-        return;
-    };
-    let activity_output = String::from_utf8_lossy(&out.stdout);
-    let Some(activity) = activity_output
+    )?;
+    let activity = String::from_utf8_lossy(&output.stdout);
+    let component = activity
         .lines()
-        .find(|line| line.contains("com.thanx.saltandstraw/"))
-    else {
-        return;
-    };
-    let _ = adb(serial, &["shell", "am", "start", "-n", activity]);
-}
-async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
-    tokio::task::spawn_blocking(move || start_instance(&ctx, id)).await.map_err(ApiError::internal)?.map(Json)
+        .find(|l| l.starts_with("com.thanx.saltandstraw/"))
+        .ok_or_else(|| ApiError::bad("Salt & Straw is missing. Check the APK installation."))?;
+    // am start -W may time out while Android is finishing a cold boot.
+    // Verify the actual resumed activity, including for an already open app.
+    let started = adb(
+        serial,
+        &[
+            "shell",
+            "am",
+            "start",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-n",
+            component,
+        ],
+    )?;
+    if started.status.success() {
+        for _ in 0..40 {
+            let active = adb(serial, &["shell", "dumpsys", "activity", "activities"])?;
+            if String::from_utf8_lossy(&active.stdout).lines().any(|line| {
+                (line.contains("topResumedActivity") || line.contains("mResumedActivity"))
+                    && line.contains("com.thanx.saltandstraw/")
+            }) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    Err(ApiError::bad("Salt & Straw did not open. Try again."))
 }
 
-pub fn headless_device(ctx: &Ctx, id: String) -> ApiResult<(String, String)> {
-    let device = start_instance(ctx, id)?;
-    let serial = device.serial.ok_or_else(|| ApiError::bad("Android is disconnected"))?;
-    Ok((tool("platform-tools/adb"), serial))
+/// Keep a confirmed reset or deletion from racing account creation.
+pub fn reserve_for_signup(
+    ctx: &Ctx,
+    id: &str,
+) -> ApiResult<(Instance, tokio::sync::MutexGuard<'static, ()>)> {
+    let guard = LIFECYCLE
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("Android is busy. Try again shortly.".into()))?;
+    Ok((find_instance(&store(ctx), id)?, guard))
+}
+
+pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = LIFECYCLE.blocking_lock();
+        if find_instance(&store(&ctx), &id)?.last_reset_ms != expected_reset {
+            return Err(ApiError::Conflict(
+                "This emulator was reset. Refresh the device list.".into(),
+            ));
+        }
+        let i = start_instance(&ctx, id)?;
+        let serial = i
+            .serial
+            .as_deref()
+            .ok_or_else(|| ApiError::bad("Emulator disconnected"))?;
+        launch_salt_straw(serial)?;
+        instance_activity(&i.id);
+        Ok(i)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = LIFECYCLE.blocking_lock();
+        start_instance(&ctx, id)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map(Json)
 }
 
 fn start_instance(ctx: &Ctx, id: String) -> ApiResult<Instance> {
     let s = store(ctx);
     let mut i = find_instance(&s, &id)?;
+    instance_activity(&id);
+    i.serial = Some(format!("emulator-{}", i.port));
     if matches_avd(&i) {
+        i.android_id = device_id(i.serial.as_deref().unwrap());
         i.running = true;
+        s.instances.lock().insert(id, i.clone());
+        save(&s)?;
         return Ok(i);
     }
     let mut child = emulator_command(&i, false).spawn()?;
@@ -526,12 +779,14 @@ fn start_instance(ctx: &Ctx, id: String) -> ApiResult<Instance> {
     i.serial = Some(serial.clone());
     configure_keyboard(&serial);
     i.running = true;
-    launch_salt_straw(&serial);
     s.instances.lock().insert(id, i.clone());
     save(&s)?;
     Ok(i)
 }
 async fn stop(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
+    let _guard = LIFECYCLE
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("Android is busy".into()))?;
     let s = store(&ctx);
     let mut i = find_instance(&s, &id)?;
     if matches_avd(&i) {
@@ -545,12 +800,19 @@ async fn stop(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<
     Ok(Json(i))
 }
 async fn remove(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let s = store(&ctx);
-    let i = find_instance(&s, &id)?;
-    delete_avd(&i.avd, i.serial.as_deref());
-    s.instances.lock().remove(&id);
-    save(&s)?;
-    Ok(Json(json!({"ok":true})))
+    tokio::task::spawn_blocking(move || {
+        let _guard = LIFECYCLE
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Android is busy".into()))?;
+        let s = store(&ctx);
+        let i = find_instance(&s, &id)?;
+        delete_avd(&i.avd, i.serial.as_deref().filter(|_| matches_avd(&i)));
+        s.instances.lock().remove(&id);
+        save(&s)?;
+        Ok(Json(json!({"ok":true})))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 async fn screenshot(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Response> {
     instance_activity(&id);
@@ -574,12 +836,24 @@ async fn screenshot(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult
         .map_err(ApiError::internal)?)
 }
 #[derive(Debug, Deserialize)]
-struct ResetReq { confirmation: String }
-async fn reset(State(ctx): State<Ctx>, Path(id): Path<String>, Json(req): Json<ResetReq>) -> ApiResult<Json<Value>> {
+struct ResetReq {
+    confirmation: String,
+    expected_reset_ms: i64,
+}
+async fn reset(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(req): Json<ResetReq>,
+) -> ApiResult<Json<Value>> {
     let c = ctx.clone();
-    let result = tokio::task::spawn_blocking(move || reset_instance_blocking(&c, &id, &req.confirmation))
-        .await.map_err(ApiError::internal)??;
-    Ok(Json(json!({"ok": true, "ready": result.running, "instance": result})))
+    let result = tokio::task::spawn_blocking(move || {
+        reset_instance_blocking(&c, &id, &req.confirmation, req.expected_reset_ms)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(
+        json!({"ok": true, "ready": result.running, "instance": result}),
+    ))
 }
 
 async fn input(
@@ -660,14 +934,24 @@ pub fn router() -> ModRouter {
         .route("/android/instances/{id}/reset", post(reset))
 }
 pub fn start(ctx: &Ctx) {
-    if LAST_ACTIVITY.load(Ordering::Relaxed) == 0 { activity(); }
     // Keep one registered simulator warm in headless mode so closing the PWA
     // does not stop the device. The web UI renders it only while visible.
-    let warm = store(ctx).instances.lock().values().min_by_key(|i| i.created_ms).map(|i| i.id.clone());
+    let warm = store(ctx)
+        .instances
+        .lock()
+        .values()
+        .min_by_key(|i| i.created_ms)
+        .map(|i| i.id.clone());
     if let Some(id) = warm.clone() {
         *WARM_INSTANCE.get_or_init(Default::default).lock() = Some(id.clone());
         let host = ctx.clone();
-        tokio::spawn(async move { let _ = tokio::task::spawn_blocking(move || start_instance(&host, id)).await; });
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = LIFECYCLE.blocking_lock();
+                start_instance(&host, id)
+            })
+            .await;
+        });
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -675,18 +959,105 @@ pub fn start(ctx: &Ctx) {
         loop {
             tick.tick().await;
             let now_ms_value = now_ms();
-            let activity = INSTANCE_ACTIVITY.get_or_init(Default::default).lock().clone();
-            let idle_ids = store(&ctx).instances.lock().values().filter(|i| {
-                i.running && WARM_INSTANCE.get_or_init(Default::default).lock().as_deref() != Some(i.id.as_str())
-                    && activity.get(&i.id).copied().unwrap_or(i.created_ms) + 30 * 60 * 1000 < now_ms_value
-            }).map(|i| i.id.clone()).collect::<Vec<_>>();
+            let activity = INSTANCE_ACTIVITY
+                .get_or_init(Default::default)
+                .lock()
+                .clone();
+            let idle_ids = store(&ctx)
+                .instances
+                .lock()
+                .values()
+                .filter(|i| {
+                    i.running
+                        && WARM_INSTANCE
+                            .get_or_init(Default::default)
+                            .lock()
+                            .as_deref()
+                            != Some(i.id.as_str())
+                        && activity.get(&i.id).copied().unwrap_or(i.created_ms) + 30 * 60 * 1000
+                            < now_ms_value
+                })
+                .map(|i| i.id.clone())
+                .collect::<Vec<_>>();
             for id in idle_ids {
+                let Ok(_guard) = LIFECYCLE.try_lock() else {
+                    continue;
+                };
                 if let Ok(mut i) = find_instance(&store(&ctx), &id) {
-                    if let Some(serial) = i.serial.as_deref() { let _ = adb(serial, &["emu", "kill"]); }
-                    i.running = false; i.serial = None;
-                    let s = store(&ctx); s.instances.lock().insert(id, i); let _ = save(&s);
+                    if matches_avd(&i) {
+                        let _ = adb(i.serial.as_deref().unwrap(), &["emu", "kill"]);
+                    }
+                    i.running = false;
+                    i.serial = None;
+                    let s = store(&ctx);
+                    s.instances.lock().insert(id, i);
+                    let _ = save(&s);
                 }
             }
         }
     });
+}
+
+#[cfg(test)]
+mod disposable_test {
+    use super::*;
+    #[test]
+    fn rejects_missing_or_unchanged_device_ids() {
+        for invalid in ["", "null", "deadbeef", "0123456789abcdef0"] {
+            assert!(!valid_reset_id("deadbeef", invalid));
+        }
+        assert!(valid_reset_id("deadbeef", "0123456789abcdef"));
+    }
+
+    #[test]
+    #[ignore = "creates a disposable Android emulator and requires the Salt & Straw APK"]
+    fn reset_disposable_emulator() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx::new(ao_core::paths::Paths { data: dir.clone() });
+        assert!(store(&ctx).file.starts_with(&dir));
+        let Json(i) = create_blocking(
+            ctx.clone(),
+            CreateReq {
+                name: Some("Disposable test".into()),
+                salt_straw_only: true,
+                install_salt_straw: true,
+            },
+        )
+        .unwrap();
+        struct Cleanup(Instance);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let i = &self.0;
+                delete_avd(&i.avd, i.serial.as_deref().filter(|_| matches_avd(i)));
+            }
+        }
+        let _cleanup = Cleanup(i.clone());
+        assert!(matches_avd(&i));
+        let serial = i.serial.as_ref().unwrap();
+        launch_salt_straw(serial).unwrap();
+        assert!(adb(serial, &["shell", "touch", "/sdcard/ao-test-marker"])
+            .unwrap()
+            .status
+            .success());
+        assert!(reset_instance_blocking(&ctx, &i.id, "", i.last_reset_ms).is_err());
+        let fresh =
+            reset_instance_blocking(&ctx, &i.id, "RESET_DEVICE_DATA", i.last_reset_ms).unwrap();
+        assert!(matches_avd(&fresh));
+        assert!(fresh.last_reset_ms > i.last_reset_ms);
+        assert!(fresh.salt_straw_installed);
+        assert!(
+            reset_instance_blocking(&ctx, &i.id, "RESET_DEVICE_DATA", i.last_reset_ms).is_err()
+        );
+        assert!(valid_reset_id(&i.android_id, &fresh.android_id));
+        assert!(adb(
+            serial,
+            &["shell", "test", "!", "-e", "/sdcard/ao-test-marker"]
+        )
+        .unwrap()
+        .status
+        .success());
+        launch_salt_straw(serial).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

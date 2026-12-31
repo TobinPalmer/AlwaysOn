@@ -6,7 +6,7 @@
   import AccountInbox from './AccountInbox.svelte';
   import Icon from '$lib/ui/Icon.svelte';
 
-  type Account = { email: string; password: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
+  type Account = { email: string; password?: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
   let { account, service, selected, open, onselect, ondelete, onopenchange, location, waiting = false, revision = 0 }: {
     account: Account;
     service: 'coffeebean' | 'saltstraw';
@@ -21,7 +21,8 @@
   } = $props();
 
   async function copy(field: 'email' | 'password') {
-    if (await copyText(account[field])) toast.success(field === 'email' ? 'Email copied' : 'Password copied');
+    const value = account[field];
+    if (value && await copyText(value)) toast.success(field === 'email' ? 'Email copied' : 'Password copied');
     else toast.error('Could not copy ' + field);
   }
 </script>
@@ -41,16 +42,18 @@
     {#key revision}
       <AccountInbox {service} email={account.email} {waiting} />
     {/key}
+    <div class="copies">
+      <Button size="sm" variant="tinted" icon="copy" label="Copy email" onclick={() => copy('email')} />
+      {#if account.password}
+        <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copy('password')} />
+      {/if}
+    </div>
   {/if}
-  <div class="copies">
-    <Button size="sm" variant="tinted" icon="copy" label="Copy email" onclick={() => copy('email')} />
-    <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copy('password')} />
-  </div>
 </div>
 
 <style>
   .row:not(:first-child) { border-top:1px solid var(--separator); }
-  .details { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:14px 16px 8px; color:var(--label-2); }
+  .details { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:14px 16px; color:var(--label-2); }
   .details div { min-width:0; display:grid; gap:4px; overflow-wrap:anywhere; }
   .details strong { color:var(--label); }
   .details span { font-size:var(--fs-footnote); }
