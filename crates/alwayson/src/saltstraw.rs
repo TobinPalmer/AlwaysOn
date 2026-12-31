@@ -8,6 +8,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod sign_in;
+
 const API: &str = "https://api.thanx.com";
 const DUCKMAIL: &str = "https://api.duckmail.sbs";
 const CLIENT_ID: &str = "5f5e3f062fe08303328ea044cf2144137090030ce77dd6ef319dd3ea9baa1e3d";
@@ -30,6 +32,8 @@ struct SaltStrawAccount {
     device: String,
     #[serde(default)]
     device_reset_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    opened_sign_in: String,
     first_name: String,
     last_name: String,
     created_at: String,
@@ -371,7 +375,7 @@ async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
         None => c.accounts.first(),
     }
     .ok_or_else(|| ApiError::NotFound("Account not found".into()))?;
-    crate::inbox::inbox(
+    let Json(mut data) = crate::inbox::inbox(
         &ctx,
         "saltstraw",
         &account.email,
@@ -379,7 +383,13 @@ async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
         q.id.as_deref(),
         latest,
     )
-    .await
+    .await?;
+    if !latest && q.id.is_none() {
+        if let Some((id, _)) = sign_in::pending(&ctx, account, &data).await {
+            data["sign_in_id"] = json!(id);
+        }
+    }
+    Ok(Json(data))
 }
 async fn inbox(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
     mail(ctx, q, false).await
@@ -677,6 +687,7 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw", get(status))
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/apk", post(open_apk))
+        .route("/saltstraw/sign-in", post(sign_in::open))
         .route("/saltstraw/rewards", get(rewards))
         .route("/saltstraw/inbox", get(inbox))
         .route("/saltstraw/latest-email", get(latest))

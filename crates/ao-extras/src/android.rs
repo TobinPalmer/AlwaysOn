@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 use std::time::Duration;
 mod live;
+mod salt_sign_in;
+pub use salt_sign_in::SaltSignIn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {

@@ -87,9 +87,14 @@
   let creating = $state(false);
   let signingUp = $state(false);
   let launching = $state(false);
+  let inbox = $state<AccountInbox>();
+  let signInId = $state('');
+  let openedMail = $state('');
+  let openingLink = $state(false);
+  let linkError = $state('');
   let resetting = $state(false);
   let menuOpen = $state(false);
-  let busy = $derived(loading || creating || signingUp || launching || resetting || adding);
+  let busy = $derived(loading || creating || signingUp || launching || openingLink || resetting || adding);
   let device = $derived(instances.find(d => d.id === selectedId));
   const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
   const accountFor = (d: Device) => accounts.find(a => matches(d, a));
@@ -117,6 +122,7 @@
 
   function chooseDevice(id: string) {
     selectedId = id;
+    signInId = openedMail = linkError = '';
     opened = '';
     error = '';
     cartEmail = current?.email ?? '';
@@ -144,7 +150,7 @@
   }
 
   async function refresh() {
-    if (signingUp || creating || resetting || launching || adding) return;
+    if (signingUp || creating || resetting || launching || openingLink || adding) return;
     loading = true;
     try {
       const [data, list] = await Promise.all([api.get<Status>('/saltstraw'), devices()]);
@@ -178,6 +184,32 @@
 
   const sessionFor = (d: Device) => ({ device: d.id, device_reset_ms: d.last_reset_ms });
 
+  function signInMail(email: string, id: string) {
+    if (email !== current?.email || openingLink) return;
+    if (id && id !== signInId) linkError = '';
+    signInId = id === openedMail ? '' : id;
+  }
+
+  async function signIn() {
+    if (busy || !showing || !current || !device || !signInId) return;
+    const id = signInId;
+    const email = current.email;
+    openingLink = true;
+    linkError = '';
+    try {
+      const result = await api.post<{opened: boolean}>('/saltstraw/sign-in', {
+        ...sessionFor(device), email, message_id: id
+      }, { retries: 0, timeoutMs: 45000 });
+      if (!result.opened) throw new Error('Check the Android app before retrying.');
+      openedMail = id;
+      signInId = '';
+      toast.success('Sign-in link opened in Salt & Straw.');
+    } catch (e) {
+      linkError = e instanceof Error ? e.message : 'Couldn’t open the sign-in link.';
+      inbox?.watchForSignIn();
+    } finally { openingLink = false; }
+  }
+
   async function launch(d: Device) {
     if (launching || resetting) return;
     error = '';
@@ -187,6 +219,7 @@
       if (live.id !== d.id || !live.running || live.last_reset_ms !== d.last_reset_ms) throw new Error('Refresh the device list and try again.');
       replaceDevice(live);
       opened = d.id;
+      inbox?.watchForSignIn();
     } catch (e) {
       error = e instanceof Error ? e.message : 'Could not open Salt & Straw. Try again.';
     } finally { launching = false; }
@@ -202,6 +235,7 @@
       const result = await api.post<{account: Account; domain: string; next_number: number}>(
         '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000 });
       accounts.unshift(result.account);
+      signInId = openedMail = linkError = '';
       status.domain = result.domain;
       status.next_number = result.next_number;
       cartEmail = result.account.email;
@@ -286,7 +320,17 @@
         {:else}
           <div class="session">
             <strong>{current?.email ?? (used ? 'Account in backup' : 'Incomplete installation')}</strong>
-            <span>{current ? 'Sign in by email and confirm payment in the app. Reset this device when you’re finished.' : 'Reset this device before creating an account.'}</span>
+            {#if current}
+              {#if signInId}
+                <span role="status">Sign-in email received. Open the link from the Android controls below.</span>
+              {:else if openedMail}
+                <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
+              {:else}
+                <span>Request a sign-in email in the app. You can use Type email to fill in your address.</span>
+              {/if}
+            {:else}
+              <span>Reset this device before creating an account.</span>
+            {/if}
           </div>
           {#if !showing && d.salt_straw_installed}
             <Button full label="Open Salt & Straw" disabled={busy} loading={launching} onclick={() => launch(d)} />
@@ -295,7 +339,16 @@
         {#if showing}
           <div class="surface screen" bind:this={viewer}>
             {#key d.id}
-              <AndroidScreen resetInFullscreenOnly device={d} email={current?.email} reset={() => resetAfterOrder(d)} />
+              <AndroidScreen resetInFullscreenOnly device={d} email={current?.email} reset={() => resetAfterOrder(d)}
+                onEmailTyped={() => { linkError = ''; inbox?.watchForSignIn(); }}>
+                {#snippet accountAction(fullscreen)}
+                  {#if current && signInId}
+                    <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen} label={fullscreen ? 'Sign in' : 'Sign in on Android'}
+                      loading={openingLink} disabled={busy} onclick={signIn} />
+                  {/if}
+                  {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
+                {/snippet}
+              </AndroidScreen>
             {/key}
           </div>
         {/if}
@@ -308,7 +361,7 @@
               {:else}<strong>Rewards</strong> {rewards.join(' · ')}{/if}
             </div>
             {#key current.email}
-              <AccountInbox service="saltstraw" email={current.email} waiting />
+              <AccountInbox bind:this={inbox} service="saltstraw" email={current.email} waiting onSignIn={signInMail} />
             {/key}
           </div>
         {/if}

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import { getLayer } from '$lib/router/layer';
   import { api, wsUrl } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -7,7 +7,10 @@
   import Button from '$lib/ui/Button.svelte';
   import type { Device } from './device';
 
-  let { device, reset, email, resetInFullscreenOnly = false }: { device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean } = $props();
+  let { device, reset, email, resetInFullscreenOnly = false, onEmailTyped, accountAction }: {
+    device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean;
+    onEmailTyped?: () => void; accountAction?: Snippet<[boolean]>;
+  } = $props();
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
   let visible = $state(!document.hidden);
@@ -111,11 +114,11 @@
   });
 
   async function input(body: object) {
-    try { await api.post(path + '/input', body); }
-    catch (e) { toast.error(e instanceof Error ? e.message : 'Android input failed'); }
+    try { await api.post(path + '/input', body); return true; }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Android input failed'); return false; }
   }
-  function type(text: string | null) {
-    if (text) void input({ kind: 'text', text });
+  async function type(text: string | null, done?: () => void) {
+    if (text && await input({ kind: 'text', text })) done?.();
   }
   function point(e: PointerEvent) {
     const r = screen.getBoundingClientRect();
@@ -178,10 +181,11 @@
     {#if status}<span role="status">{status}</span>{/if}
   </div>
   <div class="controls">
+    {@render accountAction?.(fullscreen)}
     <Button size="sm" variant="tinted" label={fullscreen ? 'Exit' : 'Full screen'} onclick={() => fullscreen = !fullscreen} />
     <Button size="sm" variant="gray" label="Back" onclick={() => input({kind:'key', key:'BACK'})} />
     <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
-    {#if email}<Button size="sm" variant="gray" label="Type email" onclick={() => type(email ?? null)} />{/if}
+    {#if email}<Button size="sm" variant="gray" label="Type email" onclick={() => type(email ?? null, onEmailTyped)} />{/if}
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
     {#if (fullscreen && email) || !resetInFullscreenOnly}
       <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />

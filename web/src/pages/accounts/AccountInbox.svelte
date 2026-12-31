@@ -9,7 +9,10 @@
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
 
-  let { service, email, waiting = false }: { service: string; email: string; waiting?: boolean } = $props();
+  let { service, email, waiting = false, onSignIn }: {
+    service: string; email: string; waiting?: boolean;
+    onSignIn?: (email: string, messageId: string) => void;
+  } = $props();
   const layer = getLayer();
   type Verification = { id: string; href: string; received_at?: string };
   let verification = $state<Verification | null>(null);
@@ -96,31 +99,42 @@
   let error = $state('');
   let request = 0;
 
+  // A slow Android boot can outlast the initial inbox checks. Start a fresh
+  // interval when the user fills in the app's email field.
+  export function watchForSignIn() {
+    if (!onSignIn || stopped) return;
+    attempts = 0;
+    void refresh();
+  }
+
   function sender(m: Message) {
     return typeof m.from === 'string' ? m.from : m.from?.name || m.from?.address || 'Unknown sender';
   }
 
   async function refresh() {
     if (busy || stopped) return;
+    let ready = false;
     clearTimeout(timer);
     busy = true;
     warning = '';
     try {
-      const data = await api.get<{messages: Message[]; complete: boolean; verification?: Verification}>(`/${service}/inbox`, {
+      const data = await api.get<{messages: Message[]; complete: boolean; verification?: Verification; sign_in_id?: string}>(`/${service}/inbox`, {
         query: { email }, signal: controller.signal, timeoutMs: 60000, retries: 0
       });
       if (stopped) return;
       rows = data.messages;
+      ready = !!(onSignIn && data.complete && data.sign_in_id);
+      onSignIn?.(email, data.complete ? data.sign_in_id ?? '' : '');
       verification = service === 'coffeebean' ? data.verification ?? null : null;
       if (!data.complete) warning = 'Showing saved messages. Some mail could not be synced.';
     } catch {
       warning = 'Could not refresh this inbox. Try again.';
     } finally {
       busy = false;
-      if (waiting && !verification && !stopped && attempts++ < 12) {
+      if (waiting && !verification && !ready && !stopped && attempts++ < (onSignIn ? 30 : 12)) {
         timer = setTimeout(() => {
           if (!document.hidden && layer?.active !== false) void refresh();
-        }, 5000);
+        }, onSignIn ? 3000 : 5000);
       }
     }
   }
@@ -143,6 +157,10 @@
   }
 
   onMount(() => {
+    const resume = () => {
+      if (onSignIn && !document.hidden && layer?.active !== false) watchForSignIn();
+    };
+    if (onSignIn) document.addEventListener('visibilitychange', resume);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey()) || '[]');
       if (Array.isArray(saved)) rules = saved.filter(r => typeof r?.sender === 'string' && typeof r?.pattern === 'string');
@@ -150,6 +168,7 @@
     void refresh();
     return () => {
       stopped = true;
+      document.removeEventListener('visibilitychange', resume);
       controller.abort();
       clearTimeout(timer);
     };

@@ -29,11 +29,12 @@ be recovered by an operator. The response includes the removed email and backup 
 | GET | `/saltstraw` | Active Salt & Straw accounts, archived device sessions and location state |
 | POST | `/saltstraw/signup` | Creates an account and inbox with `{first_name,last_name,email?,device,device_reset_ms}`. The device is the selected instance ID. Use its `last_reset_ms` for the reset timestamp. |
 | POST | `/saltstraw/apk` | `{device,device_reset_ms}` starts or resumes that emulator, opens the APK and returns the running instance. |
+| POST | `/saltstraw/sign-in` | On a user tap, send `{email,device,device_reset_ms,message_id}` using the inbox’s `sign_in_id`. Rechecks the inbox, account and running device before opening the official link in Salt & Straw. `{opened:true}` confirms Android accepted the link. The app determines whether sign-in succeeded. |
 | GET | `/saltstraw/rewards?email=…` | Named rewards for the selected account, or null for an unknown format. |
 | GET, POST | `/android/instances` | List emulators or create one. Set `salt_straw_only` to true for a dedicated emulator. |
 | WS | `/android/instances/{id}/stream` | Binary JPEG frames. Client sends `ack` per frame, `keepalive` while idle, or an array of all active fingers with `id` (0–9) and normalized `x`, `y`. An empty array lifts all fingers. |
 | POST | `/android/instances/{id}/reset` | Destructive. Requires `confirmation` equal to `RESET_DEVICE_DATA` and `expected_reset_ms` equal to the displayed instance's `last_reset_ms`. Returns the new instance after a successful factory reset and installation. |
-| GET | `/saltstraw/inbox?email=…` | Sync the account and list saved messages newest first. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
+| GET | `/saltstraw/inbox?email=…` | Sync the account and list saved messages newest first. An optional `sign_in_id` identifies the latest eligible sign-in message for up to ten minutes. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |
 | POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. An empty cart_id uses the saved account cart first, then order history if unlinked. An explicit ID replaces the saved link after verification. Repeat option IDs for quantities. Returns confirmed, validated and total. Check Thanx before retrying. No checkout. |

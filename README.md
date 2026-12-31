@@ -142,7 +142,9 @@ Tap **Create account** or use **Edit** to change the signup details. Leaving the
 
 ### Salt & Straw ordering
 
-Select an Android emulator or set up a dedicated one from Salt & Straw. The agent needs the Android SDK, a compatible system image and the locally supplied Salt & Straw APK with its splits. **Create account & open app** saves the account, launches the APK and displays its touch screen. If the app fails to launch, use **Open Salt & Straw** to retry on the same device. Focus the email field, tap **Type email** and finish sign-in through the inbox. Review rewards and confirm payment in the app.
+Select an Android emulator or set up a dedicated one from Salt & Straw. The agent needs the Android SDK, a compatible system image and the locally supplied Salt & Straw APK with its splits. **Create account & open app** saves the account, launches the APK and displays its touch screen. If the app fails to launch, use **Open Salt & Straw** to retry on the same device.
+
+To sign in, focus the email field in Salt & Straw, tap **Type email** and request the email in the app. AlwaysOn checks the inbox for about 90 seconds. When the email arrives, tap **Sign in on Android** under the emulator screen, or **Sign in** in full screen. This opens the merchant’s link directly in the app on that emulator. Check the app for the sign-in result. If the button doesn’t appear, refresh the inbox or request a fresh email. AlwaysOn offers only the latest matching link for up to ten minutes. Enter payment information and review checkout in Salt & Straw.
 
 When finished, use **Reset device** and confirm the named emulator. This erases every app, account, setting and file on that emulator and reinstalls its original apps. AlwaysOn checks the Android ID after the wipe and requires a successful reset before another signup on the same device. Computer-side accounts and mail remain available. There is no scheduled wipe.
 
