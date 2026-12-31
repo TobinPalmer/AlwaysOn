@@ -58,6 +58,7 @@ static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static RESETTING: AtomicBool = AtomicBool::new(false);
 static LAST_ACTIVITY: AtomicI64 = AtomicI64::new(0);
 static INSTANCE_ACTIVITY: OnceLock<parking_lot::Mutex<HashMap<String, i64>>> = OnceLock::new();
+static WARM_INSTANCE: OnceLock<parking_lot::Mutex<Option<String>>> = OnceLock::new();
 static LAST_AUTO_RESET: OnceLock<parking_lot::Mutex<String>> = OnceLock::new();
 fn store(ctx: &Ctx) -> Arc<Store> {
     STORE
@@ -373,6 +374,7 @@ async fn create(State(ctx): State<Ctx>, Json(req): Json<CreateReq>) -> ApiResult
                 &i.avd,
                 "-port",
                 &i.port.to_string(),
+                "-no-window",
                 "-wipe-data",
                 "-no-snapshot",
                 "-no-boot-anim",
@@ -507,7 +509,7 @@ fn launch_salt_straw(serial: &str) {
     let _ = adb(serial, &["shell", "am", "start", "-n", activity]);
 }
 async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
-    start_instance(&ctx, id, false).map(Json)
+    start_instance(&ctx, id, true).map(Json)
 }
 
 pub fn headless_device(ctx: &Ctx, id: String) -> ApiResult<(String, String)> {
@@ -533,6 +535,7 @@ fn start_instance(ctx: &Ctx, id: String, headless: bool) -> ApiResult<Instance> 
             &i.avd,
             "-port",
             &i.port.to_string(),
+            "-no-window",
             "-no-snapshot",
             "-no-boot-anim",
             "-no-audio",
@@ -719,6 +722,14 @@ pub fn router() -> ModRouter {
 }
 pub fn start(ctx: &Ctx) {
     if LAST_ACTIVITY.load(Ordering::Relaxed) == 0 { activity(); }
+    // Keep one registered simulator warm in headless mode so closing the PWA
+    // does not stop the device. The web UI renders it only while visible.
+    let warm = store(ctx).instances.lock().values().min_by_key(|i| i.created_ms).map(|i| i.id.clone());
+    if let Some(id) = warm.clone() {
+        *WARM_INSTANCE.get_or_init(Default::default).lock() = Some(id.clone());
+        let host = ctx.clone();
+        tokio::spawn(async move { let _ = tokio::task::spawn_blocking(move || start_instance(&host, id, true)).await; });
+    }
     let ctx = ctx.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -727,7 +738,8 @@ pub fn start(ctx: &Ctx) {
             let now_ms_value = now_ms();
             let activity = INSTANCE_ACTIVITY.get_or_init(Default::default).lock().clone();
             let idle_ids = store(&ctx).instances.lock().values().filter(|i| {
-                i.running && activity.get(&i.id).copied().unwrap_or(i.created_ms) + 30 * 60 * 1000 < now_ms_value
+                i.running && WARM_INSTANCE.get_or_init(Default::default).lock().as_deref() != Some(i.id.as_str())
+                    && activity.get(&i.id).copied().unwrap_or(i.created_ms) + 30 * 60 * 1000 < now_ms_value
             }).map(|i| i.id.clone()).collect::<Vec<_>>();
             for id in idle_ids {
                 if let Ok(mut i) = find_instance(&store(&ctx), &id) {
