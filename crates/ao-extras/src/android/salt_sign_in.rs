@@ -22,6 +22,7 @@ pub(super) async fn checked_session(
         return Err(disconnected());
     }
     let serial = instance.serial.clone().ok_or_else(disconnected)?;
+    let session = instance.clone();
     let probe_serial = serial.clone();
     let check = tokio::task::spawn_blocking(move || {
         matches_avd(&instance)
@@ -34,6 +35,7 @@ pub(super) async fn checked_session(
     ) {
         return Err(disconnected());
     }
+    super::idle::input(&session)?;
     instance_activity(device);
     Ok((serial, _guard))
 }

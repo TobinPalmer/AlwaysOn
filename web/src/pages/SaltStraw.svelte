@@ -10,7 +10,7 @@
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import AndroidScreen from './android/AndroidScreen.svelte';
-  import { devices, createDevice, resetDevice, confirmReset, type Device } from './android/device';
+  import { devices, createDevice, resetDevice, confirmReset, watchReset, resetNotice, type Device } from './android/device';
   import type { PageProps } from '$lib/router/routes';
 
   type Session = { device: string; device_reset_ms: number };
@@ -100,8 +100,9 @@
   let earlyTap: {x: number; y: number; time: number} | undefined;
   let resetting = $state(false);
   let menuOpen = $state(false);
-  let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || resetting || adding);
   let device = $derived(instances.find(d => d.id === selectedId));
+  const autoResetting = $derived(device?.idle_reset?.state === 'resetting');
+  let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || resetting || autoResetting || adding);
   const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
   const accountFor = (d: Device) => accounts.find(a => matches(d, a));
   let current = $derived(device && accountFor(device));
@@ -194,6 +195,18 @@
     instances = instances.map(d => d.id === updated.id ? updated : d);
   }
 
+  $effect(() => {
+    if (!device || !layer?.active || resetting || loading || launching) return;
+    const previous = device;
+    return watchReset(previous, next => {
+      replaceDevice(next);
+      if (next.last_reset_ms !== previous.last_reset_ms || next.idle_reset?.state === 'resetting') {
+        chooseDevice(next.id);
+        if (next.last_reset_ms !== previous.last_reset_ms) toast.success('Device reset. Salt & Straw is ready.');
+      }
+    });
+  });
+
   async function refreshMenu() {
     if (refreshing || adding) return;
     picks = [];
@@ -220,7 +233,8 @@
       accounts = data.accounts.slice().reverse();
       instances = list;
       const pending = accounts.find(a => list.some(d => matches(d, a)));
-      if (!device) chooseDevice(pending?.device ?? list.find(d => d.salt_straw_only)?.id ?? list[0]?.id ?? '');
+      const active = list.find(d => d.idle_reset?.state === 'waiting' || d.idle_reset?.state === 'resetting');
+      if (!device) chooseDevice(pending?.device ?? active?.id ?? list.find(d => d.salt_straw_only)?.id ?? list[0]?.id ?? '');
       if (!device?.running || (old && (!matches(device, old) || current?.email !== old.email))) {
         opened = '';
         clearField();
@@ -376,20 +390,31 @@
             <option value={item.id}>{item.name} · {item.running ? 'Online' : 'Stopped'}</option>
           {/each}
         </select>
-        {#if used || !d.salt_straw_installed}
+        {#if used || !d.salt_straw_installed || d.idle_reset?.state === 'failed'}
           <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
         {:else}
           <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
             onclick={() => showing ? opened = '' : launch(d)} />
         {/if}
       </div>
-      {#if resetting}
+      {#if resetting || autoResetting}
         <p class="caption" role="status">Erasing {d.name} and reinstalling apps…</p>
       {:else}
+        {#if d.idle_reset?.state === 'failed'}
+          <p class="problem" role="alert">{resetNotice(d)}</p>
+        {/if}
+        {#if d.salt_location_granted === false}
+          <p class="caption">Android couldn’t confirm location access. Allow location in Salt & Straw if prompted.</p>
+        {/if}
+        {#if !showing && d.idle_reset?.state === 'off'}
+          <p class="caption">After you open Salt & Straw, 30 minutes without input erases all data on this emulator.</p>
+        {:else if !showing && d.idle_reset?.state === 'waiting'}
+          <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
+        {/if}
         {#if !used && d.salt_straw_installed}
           <Signup busy={signingUp} disabled={busy} submit={signup} domain={status?.domain} next={status?.next_number} />
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
-            <p class="caption">Reset after checkout erases the entire emulator.</p>
+            {#if !d.idle_reset}<p class="caption">Reset after checkout erases the entire emulator.</p>{/if}
             <Button variant="plain" size="sm" label="Set up a dedicated device" disabled={busy} loading={creating} onclick={create} />
           {/if}
         {:else}

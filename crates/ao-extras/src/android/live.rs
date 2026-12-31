@@ -300,7 +300,11 @@ async fn run(socket: WebSocket, instance: Instance, mut control: Controller) -> 
                         }
                     }
                     ClientMessage::Contacts(points) => {
-                        control.touch(fingers.update(points, size)?).await?
+                        let touches = fingers.update(points, size)?;
+                        if !touches.is_empty() {
+                            super::idle::input(&instance)?;
+                            control.touch(touches).await?;
+                        }
                     }
                 },
                 Message::Close(_) => break,

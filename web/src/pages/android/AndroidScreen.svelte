@@ -5,7 +5,7 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import { tabbar } from '$lib/ui/tabbar.svelte.js';
   import Button from '$lib/ui/Button.svelte';
-  import type { Device } from './device';
+  import { resetNotice, type Device } from './device';
 
   let { device, reset, email, resetInFullscreenOnly = false, onEmailTyped, accountAction, onScreenTap, typing = false }: {
     device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean;
@@ -116,7 +116,7 @@
   });
 
   async function input(body: object) {
-    try { await api.post(path + '/input', body); return true; }
+    try { await api.post(path + '/input', { ...body, expected_reset_ms: device.last_reset_ms }); return true; }
     catch (e) { toast.error(e instanceof Error ? e.message : 'Android input failed'); return false; }
   }
   async function type(text: string | null, done?: () => void) {
@@ -190,7 +190,7 @@
   }
 </script>
 
-<div class="viewer" class:fullscreen>
+<div class="viewer" class:fullscreen class:timed={device.idle_reset?.state === 'waiting'}>
   <div class="frame">
     <canvas bind:this={screen} width="720" height="1280" data-android-touch
       aria-label={device.name + ' touch screen'} oncontextmenu={e => e.preventDefault()}
@@ -207,6 +207,9 @@
     {#if (fullscreen && email) || !resetInFullscreenOnly}
       <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
     {/if}
+    {#if device.idle_reset?.state === 'waiting'}
+      <span class="idle" class:soon={device.idle_reset.at_ms - Date.now() < 120000}>{resetNotice(device)}</span>
+    {/if}
   </div>
 </div>
 
@@ -214,8 +217,13 @@
   .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:8px; }
   .frame { display:grid; grid-template-columns:minmax(0,1fr); place-items:center; min-height:0; position:relative; }
   canvas { display:block; width:auto; height:auto; max-width:100%; max-height:54dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }
+  @media (orientation:portrait) {
+    .timed:not(.fullscreen) canvas { max-height:clamp(280px, calc(100dvh - 420px - var(--safe-top) - var(--safe-bottom)), 54dvh); }
+  }
   .frame span { position:absolute; top:8px; pointer-events:none; color:#fff; background:#141414; padding:6px 10px; border-radius:9px; font-size:var(--fs-footnote); }
   .controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; justify-content:center; }
+  .idle { color:var(--label-2); font-size:var(--fs-footnote); font-variant-numeric:tabular-nums; text-align:center; }
+  .idle.soon { color:var(--bad); font-weight:var(--w-semibold); }
   .fullscreen { position:fixed; inset:0; z-index:100; margin:0; background:var(--bg); grid-template-rows:minmax(0, 1fr) auto; padding:max(8px, var(--safe-top)) var(--margin) max(8px, var(--safe-bottom)); }
   /* WebKit otherwise sizes the grid row to the canvas’s intrinsic height on rotation. */
   .fullscreen .frame { grid-template-rows:minmax(0,1fr); min-width:0; }

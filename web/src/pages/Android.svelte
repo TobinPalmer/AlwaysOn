@@ -1,16 +1,19 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
+  import { getLayer } from '$lib/router/layer';
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
   import EmptyState from '$lib/ui/EmptyState.svelte';
   import AndroidScreen from './android/AndroidScreen.svelte';
-  import { devices, createDevice, resetDevice, confirmReset, type Device as Instance } from './android/device';
+  import { devices, createDevice, resetDevice, confirmReset, watchReset, resetNotice, type Device as Instance } from './android/device';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
 
   let { params: _params }: PageProps = $props();
+  const layer = getLayer();
 
   let instances = $state<Instance[]>([]);
   let loading = $state(false);
@@ -50,7 +53,16 @@
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not reset simulator'); await refresh(); }
     finally { resetting = null; }
   }
-  $effect(() => { refresh(); });
+  $effect(() => { if (layer?.active) void refresh(); });
+  // A countdown refresh for one phone must not cancel another phone's request.
+  const sessions = $derived(instances.map(i => [i.id, i.last_reset_ms, i.idle_reset?.state].join(':')).join(','));
+  $effect(() => {
+    if (!layer?.active || loading || resetting || !sessions) return;
+    const watchers = untrack(() => instances.map(i => watchReset(i, next => {
+      instances = instances.map(x => x.id === next.id ? next : x);
+    })));
+    return () => watchers.forEach(stop => stop?.());
+  });
 </script>
 
 <Page title="Android Simulator" subtitle="Remote touch and keyboard" onrefresh={refresh}>
@@ -63,12 +75,15 @@
     <ListGroup header="Devices">
       {#each instances as i (i.id)}
         <ListRow icon="devices" title={i.name} subtitle={i.running ? `Running · ${i.serial ?? 'connecting'}` : 'Stopped'}>
-          {#snippet accessory()}<Button size="sm" disabled={!!resetting} variant={i.running ? 'gray' : 'tinted'} label={i.running ? 'Stop' : 'Start'} onclick={() => action(i, i.running ? 'stop' : 'start')} />{/snippet}
+          {#snippet accessory()}<Button size="sm" disabled={!!resetting || i.idle_reset?.state === 'resetting'} variant={i.running ? 'gray' : 'tinted'} label={i.running ? 'Stop' : 'Start'} onclick={() => action(i, i.running ? 'stop' : 'start')} />{/snippet}
         </ListRow>
-        {#if resetting === i.id}
+        {#if i.idle_reset?.state === 'failed' || (!i.running && i.idle_reset?.state === 'waiting')}
+          <p class="intro" role="status">{resetNotice(i)}</p>
+        {/if}
+        {#if resetting === i.id || i.idle_reset?.state === 'resetting'}
           <p class="intro" role="status">Resetting {i.name}…</p>
         {:else if i.running}
-          <AndroidScreen device={i} reset={() => reset(i)} />
+          {#key i.last_reset_ms}<AndroidScreen device={i} reset={() => reset(i)} />{/key}
           <div class="delete"><Button size="sm" variant="plain" label="Delete simulator" onclick={() => remove(i)} /></div>
         {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'Apps installed' : 'Template installation incomplete'} <span class="stopped-actions"><Button size="sm" variant="tinted" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></span></div>{/if}
       {/each}

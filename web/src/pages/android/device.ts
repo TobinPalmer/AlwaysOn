@@ -9,7 +9,41 @@ export type Device = {
   salt_straw_installed: boolean;
   salt_straw_only: boolean;
   last_reset_ms: number;
+  idle_reset?: {state: 'off' | 'resetting' | 'failed'} | {state: 'waiting'; at_ms: number};
+  salt_location_granted?: boolean | null;
 };
+
+// The agent owns the deadline. Reading it never keeps a session alive.
+export function watchReset(d: Device, update: (next: Device) => void) {
+  const phase = d.idle_reset?.state;
+  if (phase !== 'waiting' && phase !== 'resetting') return;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let pending = false;
+  async function check() {
+    if (pending || document.hidden) return;
+    pending = true;
+    try {
+      const next = await api.get<Device>('/android/instances/' + d.id, { retries: 0, signal });
+      if (!signal.aborted && next.id === d.id && next.last_reset_ms >= d.last_reset_ms) update(next);
+    } catch { /* Keep the session visible while reconnecting. */ }
+    finally { pending = false; }
+  }
+  const timer = setInterval(check, phase === 'resetting' ? 3000 : 15000);
+  document.addEventListener('visibilitychange', check);
+  return () => {
+    controller.abort();
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', check);
+  };
+}
+
+export function resetNotice(d: Device) {
+  if (d.idle_reset?.state === 'failed') return 'Reset incomplete. Use Reset device to retry.';
+  if (d.idle_reset?.state !== 'waiting') return '';
+  const minutes = Math.ceil((d.idle_reset.at_ms - Date.now()) / 60000);
+  return minutes <= 0 ? 'Full reset due now' : `Full reset in ${minutes} min if idle`;
+}
 
 export async function devices() {
   return (await api.get<{ instances: Device[] }>('/android/instances')).instances;

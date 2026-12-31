@@ -152,7 +152,11 @@ AlwaysOn checks the inbox for about 90 seconds after filling the address. Use **
 
 The shortcut uses a temporary Android test helper that reads the app's on-screen controls. It has no network or storage permissions. The agent installs it for each action and removes it afterward. The helper only fills an empty, focused email field on the Salt & Straw login form. The macOS and Linux builds include it when Android SDK Platform 35 and Build Tools 35.0.0 are available at build time. Use `ANDROID_SDK_ROOT` for a custom SDK path and `ALWAYSON_ANDROID_BUILD_TOOLS` for a different Build Tools version. Building the helper also requires a JDK (tested with JDK 21).
 
-When finished, use **Reset device** and confirm the named emulator. This erases every app, account, setting and file on that emulator and reinstalls its original apps. AlwaysOn checks the Android ID after the wipe and requires a successful reset before another signup on the same device. Computer-side accounts and mail remain available. There is no scheduled wipe.
+**Opening Salt & Straw through AlwaysOn starts a 30-minute idle timer on that emulator, including shared devices.** Touches, typing, Android keys and sign-in actions restart the timer. Watching the stream, checking mail and keeping the simulator running in the background do not. You can close the PWA or stop the simulator. The computer agent checks the deadline every 30 seconds and resumes pending timers after a restart.
+
+When the timer expires, the agent erases all local accounts, files and settings across every app on that emulator. It reinstalls the original apps and verifies that Android assigned a fresh ID. Computer-side accounts and mail remain available. The clean device stays ready without another automatic wipe until you open Salt & Straw again. You can also tap **Reset device** and confirm the named emulator to reset immediately or retry an incomplete reset.
+
+During setup and after each reset, AlwaysOn grants Salt & Straw approximate and precise location access while the app is in use. Existing emulators get the same permissions the next time you launch Salt & Straw through AlwaysOn. The APK does not request background location. Other apps keep their own permission prompts.
 
 The live screen targets 20 frames per second and sends a native-resolution still after motion stops. It supports multiple fingers and full screen. If the emulator lacks live control, the viewer falls back to snapshots and single-touch input. Stop and start older emulators to enable live control.
 
