@@ -226,7 +226,7 @@ async fn signup(
         .header("x-pch-digest", digest)
         .header("Content-Type", "application/json")
         .header("Accept-Language", "en")
-        .header("punchh-app-device-id", "coffeebean")
+        .header("punchh-app-device-id", format!("cb{}", &uuid::Uuid::new_v4().simple().to_string()[..16]))
         .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
         .send()
         .await
