@@ -160,6 +160,8 @@ During setup and after each reset, AlwaysOn grants Salt & Straw approximate and 
 
 The live screen targets 20 frames per second and sends a native-resolution still after motion stops. It supports multiple fingers and full screen. If the emulator lacks live control, the viewer falls back to snapshots and single-touch input. Stop and start older emulators to enable live control.
 
+After an account is in use, **Swap** opens the same new-account form without changing the current account or resetting a phone. Choose an available phone, edit the details if needed, and tap **Create account & open app**. Swap does not create phones or accounts in the background. A phone that already has an account for its current reset session is unavailable until it is reset. Use **Manage devices** to create or reset another phone.
+
 AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. AlwaysOn remembers the verified cart ID for each account. If Thanx omits the phone cart from order history or the saved cart has expired, enter the new ID once. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 

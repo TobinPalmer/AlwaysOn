@@ -5,6 +5,7 @@
   import AccountInbox from './accounts/AccountInbox.svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import AccountRow from './accounts/AccountRow.svelte';
   import { api } from '$lib/core/api';
@@ -82,6 +83,9 @@
   let instances = $state<Device[]>([]);
   let selectedId = $state('');
   let opened = $state('');
+  let swapOpen = $state(false);
+  let swapId = $state('');
+  let swapError = $state('');
   let viewer = $state<HTMLElement>();
   let error = $state('');
   let failed = $state(false);
@@ -105,10 +109,26 @@
   let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || resetting || autoResetting || adding);
   const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
   const accountFor = (d: Device) => accounts.find(a => matches(d, a));
+  const inUse = (d: Device) => !!accountFor(d) || !!status?.archived_sessions?.some(a => matches(d, a));
   let current = $derived(device && accountFor(device));
-  let used = $derived(!!current || !!device && !!status?.archived_sessions?.some(a => matches(device!, a)));
+  let used = $derived(device && inUse(device));
+  const swapDevice = $derived(instances.find(d => d.id === swapId));
   let showing = $derived(device?.running && opened === device.id);
   const canNavigate = $derived(!!current && !!status?.sign_in_screen);
+
+  function signupBlock(d: Device) {
+    if (d.idle_reset?.state === 'resetting') return 'This phone is resetting.';
+    if (d.idle_reset?.state === 'failed' || !d.salt_straw_installed) return 'Phone setup is incomplete.';
+    if (inUse(d)) return 'This phone already has an account for this session.';
+    return '';
+  }
+
+  function openSwap() {
+    if (busy || !device) return;
+    swapId = instances.length === 1 ? device.id : '';
+    swapError = '';
+    swapOpen = true;
+  }
 
   function clearField() {
     emailField = undefined;
@@ -307,18 +327,16 @@
     } finally { launching = false; }
   }
 
-  async function signup(details: object) {
-    if (!device || used || busy || !status) return false;
-    const d = device;
-    opened = '';
+  async function signup(details: object, d = device) {
+    if (!d || signupBlock(d) || busy || !status) return false;
     signingUp = true;
-    error = '';
+    error = swapError = '';
     try {
       const result = await api.post<{account: Account; domain: string; next_number: number}>(
         '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000 });
       accounts.unshift(result.account);
-      clearField();
-      signInId = openedMail = linkError = '';
+      swapOpen = false;
+      chooseDevice(d.id);
       status.domain = result.domain;
       status.next_number = result.next_number;
       cartEmail = result.account.email;
@@ -327,7 +345,9 @@
       await launch(d);
       return true;
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Could not confirm signup. Refresh before retrying.';
+      const reason = e instanceof Error ? e.message : 'Could not confirm signup. Refresh before retrying.';
+      if (swapOpen) swapError = reason;
+      else error = reason;
       return false;
     } finally { signingUp = false; }
   }
@@ -371,6 +391,10 @@
   });
 </script>
 
+{#snippet swapButton()}
+  <Button size="sm" variant="tinted" label="Swap" disabled={busy} onclick={openSwap} />
+{/snippet}
+
 <Page title="Salt & Straw" onrefresh={refresh}>
   {#snippet actions()}<Button round icon="devices" label="Manage devices" to="android" />{/snippet}
   {#if error}
@@ -390,6 +414,7 @@
             <option value={item.id}>{item.name} · {item.running ? 'Online' : 'Stopped'}</option>
           {/each}
         </select>
+        {#if used && !showing}{@render swapButton()}{/if}
         {#if used || !d.salt_straw_installed || d.idle_reset?.state === 'failed'}
           <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
         {:else}
@@ -411,7 +436,7 @@
         {:else if !showing && d.idle_reset?.state === 'waiting'}
           <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
         {/if}
-        {#if !used && d.salt_straw_installed}
+        {#if !signupBlock(d)}
           <Signup busy={signingUp} disabled={busy} submit={signup} domain={status?.domain} next={status?.next_number} />
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
             {#if !d.idle_reset}<p class="caption">Reset after checkout erases the entire emulator.</p>{/if}
@@ -470,6 +495,7 @@
                         onclick={() => controlScreen('navigate')} />
                     {/if}
                   {/if}
+                  {@render swapButton()}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
                 {/snippet}
               </AndroidScreen>
@@ -586,10 +612,39 @@
   {/if}
 </Page>
 
+<Sheet bind:open={swapOpen} title="New account" dismissible={!signingUp}>
+  {#if instances.length > 1}
+    <div class="selector">
+      <select aria-label="Phone for new account" bind:value={swapId} disabled={busy} onchange={() => swapError = ''}>
+        <option value="" disabled>Choose a phone</option>
+        {#each instances as item (item.id)}
+          <option value={item.id} disabled={!!signupBlock(item)}>
+            {item.name}{signupBlock(item) ? ' · Unavailable' : ''}
+          </option>
+        {/each}
+      </select>
+    </div>
+  {:else if swapDevice}
+    <p class="caption">{swapDevice.name}</p>
+  {/if}
+  {#if swapError}
+    <p class="problem" role="alert">{swapError}</p>
+  {:else if swapDevice && signupBlock(swapDevice)}
+    <p class="caption" role="status">{signupBlock(swapDevice)}</p>
+    <Button full variant="plain" label="Manage devices" to="android" onclick={() => swapOpen = false} />
+  {:else if !instances.some(d => !signupBlock(d))}
+    <p class="caption" role="status">No phone is available for a new account.</p>
+  {/if}
+  <Signup busy={signingUp} disabled={busy || !swapDevice || !!signupBlock(swapDevice)}
+    submit={details => swapDevice ? signup(details, swapDevice) : Promise.resolve(false)}
+    domain={status?.domain} next={status?.next_number} />
+</Sheet>
+
 <style>
   .selector, .problem { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:0 4px; margin-bottom:12px; }
   .selector select { min-width:0; max-width:100%; color:var(--label); font:inherit; background:var(--surface); border-radius:12px; padding:10px 12px; min-height:44px; }
   .selector :global(button) { flex:none; }
+  .selector select:only-child { width:100%; }
   .problem, .caption, .session span { font-size:var(--fs-subhead); line-height:1.45; color:var(--label-2); }
   .problem { color:var(--bad); overflow-wrap:anywhere; }
   .caption { margin:0 4px 4px; }

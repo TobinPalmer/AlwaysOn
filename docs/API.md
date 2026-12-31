@@ -39,6 +39,7 @@ be recovered by an operator. The response includes the removed email and backup 
 | POST | `/android/instances/{id}/reset` | Destructive. Requires `confirmation` equal to `RESET_DEVICE_DATA` and `expected_reset_ms` equal to the displayed instance's `last_reset_ms`. Returns the new instance after a successful factory reset and installation. |
 | GET | `/saltstraw/inbox?email=…` | Sync the account and list saved messages newest first. An optional `sign_in_id` identifies the latest eligible sign-in message for up to ten minutes. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/saltstraw/accounts/{email}` | Removes one active Salt & Straw account |
+| — | — | The Salt & Straw **Swap** control is a frontend shortcut to the existing signup flow. It does not create emulators, reset phones or submit signup requests until the user chooses a phone and taps **Create account & open app**. |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |
 | POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. An empty cart_id uses the saved account cart first, then order history if unlinked. An explicit ID replaces the saved link after verification. Repeat option IDs for quantities. Returns confirmed, validated and total. Check Thanx before retrying. No checkout. |
 
