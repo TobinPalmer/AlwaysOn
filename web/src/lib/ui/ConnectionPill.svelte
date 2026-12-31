@@ -24,7 +24,7 @@
 
 {#if show}
   <button
-    class="pill material"
+    class="pill"
     class:offline={hub.status === 'offline'}
     aria-live="polite"
     onclick={() => {
@@ -45,6 +45,7 @@
 <style>
   .pill {
     position: fixed;
+    background: var(--surface-2);
     top: calc(var(--safe-top) + 6px);
     left: 50%;
     z-index: var(--z-toast);

@@ -96,7 +96,6 @@
   const collapsed = $derived(large ? scrollY > 38 : scrollY > 2);
   const effectivePull = $derived(Math.max(pull, -scrollY));
   const THRESH = 72;
-  const titleScale = $derived(large && scrollY < 0 ? 1 + Math.min(0.08, -scrollY / 900) : 1);
   const cmdPull = $derived(commandPull && large && !onrefresh && !onpull && !!layer?.entry.route.tab && !layer?.prevTitle);
   const pullAction = $derived(onpull ?? (cmdPull ? () => overlays.openCommand('') : undefined));
   const pullText = $derived(pullLabel ?? (cmdPull ? 'Pull to ask or search' : 'Pull to search'));
@@ -129,6 +128,10 @@
   let anim: { cancel: () => unknown } | null = null;
 
   function touchstart(e: TouchEvent) {
+    if (e.target instanceof Element && e.target.closest('[data-android-touch]')) {
+      ty = -1;
+      return;
+    }
     if (!pullable || refreshing || !scroller) return;
     ty = scroller.scrollTop <= 0 ? e.touches[0].clientY : -1;
     pulling = false;
@@ -244,7 +247,7 @@
     <div class="content" style={pull ? `transform:translateY(${pull}px)` : ''}>
       {#if large}
         <div class="large">
-          <h1 class="ltitle" style="transform:scale({titleScale})">{title}</h1>
+          <h1 class="ltitle">{title}</h1>
           {#if subtitle}<p class="lsub">{subtitle}</p>{/if}
         </div>
       {/if}
@@ -408,10 +411,7 @@
     text-overflow: ellipsis;
     max-width: 52vw;
     opacity: 0;
-    transform: translateY(4px);
-    transition:
-      opacity var(--dur-ui) var(--ease-out),
-      transform var(--dur-ui) var(--ease-out);
+    transition: opacity var(--dur-ui) var(--ease-out);
   }
   .ntitle.show {
     opacity: 1;
@@ -427,8 +427,6 @@
     line-height: 1.206;
     font-weight: var(--w-bold);
     letter-spacing: -0.022em;
-    transform-origin: left center;
-    will-change: transform;
   }
   .lsub {
     margin-top: 2px;

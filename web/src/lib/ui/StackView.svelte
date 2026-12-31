@@ -173,6 +173,7 @@
   }
 
   function tstart(e: TouchEvent) {
+    if (e.target instanceof Element && e.target.closest('[data-android-touch]')) return;
     if (!gestureEnabled || nav.depth === 0 || nav.leaving || e.touches.length > 1) return;
     const t = e.touches[0];
     if (t.clientX > 24) return;

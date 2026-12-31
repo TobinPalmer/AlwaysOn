@@ -8,7 +8,8 @@
   Home and More tab roots; html[data-ao-mini] grows that tab's bottom inset so content clears it.
 -->
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { recordVisit } from '$lib/core/stats.svelte.js';
   import { chooseTransport } from '$lib/core/transport';
   import { session } from '$lib/core/session.svelte.js';
   import { on } from '$lib/core/live.svelte.js';
@@ -51,6 +52,16 @@
     await session.boot();
     nav.start();
     ready = true;
+  });
+
+  let lastVisit = '';
+  $effect(() => {
+    const entry = nav.current;
+    if (!ready || session.state !== 'paired' || !entry || entry.route.public) return;
+    const visit = computers.epoch + '/' + entry.key;
+    if (lastVisit === visit) return;
+    lastVisit = visit;
+    untrack(() => recordVisit(entry.route.path));
   });
 
   // iOS standalone PWAs can scroll the outer document when opening the keyboard or resuming,

@@ -6,6 +6,8 @@
   import AccountRow from './accounts/AccountRow.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
+  import AndroidScreen from './android/AndroidScreen.svelte';
+  import { devices, type Device } from './android/device';
   import type { PageProps } from '$lib/router/routes';
 
   type Account = { cart_linked?: boolean; email: string; password: string; first_name: string; last_name: string; created_at: string };
@@ -78,7 +80,8 @@
   let loading = $state(true);
   let signingUp = $state(false);
   type AndroidInstance = { id: string; name: string; running: boolean };
-  let androidInstances = $state<AndroidInstance[]>([]);
+  let androidInstances = $state<(AndroidInstance & Device)[]>([]);
+  let activeDevice = $state<Device | null>(null);
   let resetDevice = $state('');
   let resetting = $state(false);
 
@@ -126,6 +129,12 @@
       });
       await load();
       selected = r.account;
+      const device = androidInstances[0];
+      if (device) {
+        try {
+          activeDevice = await api.post<Device>('/android/instances/' + device.id + '/start', {}, { timeoutMs: 150000 });
+        } catch { activeDevice = device; }
+      }
       email = '';
       toast.success('Salt & Straw account created');
     } catch (e) {
@@ -155,12 +164,13 @@
     try {
       await api.post(`/android/instances/${resetDevice}/reset`, { confirmation: 'RESET_DEVICE_DATA' }, { timeoutMs: 300000 });
       toast.success('Salt & Straw emulator reset and ready for the next order');
+      activeDevice = null;
       await loadDevices();
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not reset the Salt & Straw emulator'); }
     finally { resetting = false; }
   }
   async function loadDevices() {
-    try { androidInstances = (await api.get<{ instances: AndroidInstance[] }>('/android/instances')).instances; if (!resetDevice) resetDevice = androidInstances[0]?.id ?? ''; }
+    try { androidInstances = await devices(); if (!resetDevice) resetDevice = androidInstances[0]?.id ?? ''; }
     catch { androidInstances = []; }
   }
 
@@ -235,6 +245,15 @@
   <p class="intro">
     Accounts use salt3@domain and continue upward. DuckMail keeps the selected domain and moves to another available domain automatically.
   </p>
+
+  {#if activeDevice}
+    <ListGroup header="Salt & Straw app">
+      <div class="account pickup">
+        <span>Account created. Finish the email sign-in in this app, then place your order there.</span>
+        <AndroidScreen device={activeDevice} email={selected?.email} reset={() => resetAfterOrder()} />
+      </div>
+    </ListGroup>
+  {/if}
 
   {#if androidInstances.length}
     <ListGroup header="After checkout">

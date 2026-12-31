@@ -224,12 +224,6 @@
   --accent-softer: oklch(var(--a-l) var(--a-c) var(--a-h) / 0.1);
   --on-accent: oklch(0.99 0.004 var(--a-h));
   --focus: var(--accent);
-  /* sticky-bar blur. Chromium drops (renders crisp) backdrop blurs above ~20px on short bars, so only
-     WebKit on iOS (where it renders properly) gets the thicker 30px radius. */
-  --chrome-blur: blur(20px) saturate(180%);
-}
-@supports (-webkit-touch-callout: none) {
-  :root { --chrome-blur: blur(30px) saturate(180%); }
 }
 [data-theme='dark'] { --on-accent: oklch(0.17 0.02 var(--a-h)); }
 [data-theme='dark'][data-accent='graphite'] { --accent: oklch(0.86 0.01 260); --on-accent: oklch(0.18 0.01 260); }
@@ -500,18 +494,16 @@ canvas,
   }
 }
 
-/* Chrome material for sticky bars (scroll-edge nav, sheet headers): blur + saturate over a thick
-   fill (--material-chrome). The fill alone keeps scrolled text illegible even where the blur is
-   weak or unsupported; the blur only adds the colour bleed. */
+/* Solid scroll edges avoid stale backdrop layers after iOS resumes. */
 .chrome-material {
-  background: var(--material-solid);
+  background: var(--surface);
 }
-@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-  .chrome-material {
-    background: var(--material-chrome);
-    -webkit-backdrop-filter: var(--chrome-blur);
-    backdrop-filter: var(--chrome-blur);
+@supports (-webkit-touch-callout: none) {
+  .material, .tabbar.material, .nav, .nav-bg {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
+  .material, .tabbar.material { background: var(--surface-2) !important; }
 }
 
 /* Pressable feedback: scale + dim, slow-ish in, springy out. */

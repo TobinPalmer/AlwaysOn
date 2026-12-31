@@ -65,6 +65,7 @@ async fn snapshot(State(ctx): State<Ctx>) -> Json<Value> {
 pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
     let protected = Router::new()
         .route("/info", get(info))
+        .route("/stats", get(crate::stats::summary))
         .merge(timeline_ext::routes())
         .route("/snapshot", get(snapshot))
         .route("/summary", get(crate::multi::summary))

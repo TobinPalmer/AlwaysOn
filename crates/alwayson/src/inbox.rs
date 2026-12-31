@@ -16,6 +16,17 @@ fn key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
+fn verification_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(url.host_str(), Some("coffeebeanrewards.com" | "www.coffeebeanrewards.com"))
+        && url.path().strip_prefix("/verify/").is_some_and(|token| !token.trim_matches('/').is_empty()))
+        .then(|| url.into())
+}
+
 fn message(id: &str, email: &str, v: &Value) -> Value {
     let html = match &v["html"] {
         Value::String(s) => s.clone(),
@@ -33,11 +44,8 @@ fn message(id: &str, email: &str, v: &Value) -> Value {
         .unwrap_or_default();
     let link = format!("{html}\n{text}")
         .split(|c: char| c.is_whitespace() || "<>\\\"'".contains(c))
-        .find(|s| {
-            s.starts_with("https://coffeebeanrewards.com/verify/")
-                || s.starts_with("https://www.coffeebeanrewards.com/verify/")
-        })
-        .map(|s| s.trim_end_matches(['.', ',', ')']).replace("&amp;", "&"));
+        .filter(|part| part.starts_with("https://"))
+        .find_map(|part| verification_url(&part.trim_end_matches(['.', ',', ')']).replace("&amp;", "&")));
     json!({"id":id,"account_email":email,"subject":v["subject"],"from":v["from"],
        "received_at":v.get("createdAt").or_else(||v.get("created_at")),
        "text":text,"html":html,"verification_link":link})
@@ -81,15 +89,13 @@ fn list(dir: &Path) -> ApiResult<Vec<Value>> {
         if let Some(obj) = v.as_object_mut() {
             obj.remove("html");
             obj.remove("text");
-            obj.remove("verification_link");
             rows.push(v);
         }
     }
-    rows.sort_by(|a, b| {
-        b["received_at"]
-            .as_str()
-            .cmp(&a["received_at"].as_str())
-            .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
+    rows.sort_by_cached_key(|row| {
+        let date = row["received_at"].as_str().unwrap_or_default();
+        let ts = chrono::DateTime::parse_from_rfc3339(date).ok().map(|t| t.timestamp_millis());
+        std::cmp::Reverse((ts, date.to_owned(), row["id"].as_str().unwrap_or_default().to_owned()))
     });
     Ok(rows)
 }
@@ -171,7 +177,7 @@ pub async fn inbox(
         return detail(id);
     }
     let complete = !token.is_empty() && sync(ctx, &dir, email, token).await.unwrap_or(false);
-    let rows = list(&dir)?;
+    let mut rows = list(&dir)?;
     if latest {
         let id = rows
             .first()
@@ -179,7 +185,19 @@ pub async fn inbox(
             .ok_or_else(|| ApiError::NotFound("No email has arrived yet".into()))?;
         return detail(id);
     }
-    Ok(Json(json!({"messages":rows,"complete":complete})))
+    // Pin just one trusted link from this mailbox. A newer unrelated email
+    // must not hide it. Never follow verification links on the agent.
+    let mut verification = None;
+    for row in &mut rows {
+        let link = row["verification_link"].take();
+        row.as_object_mut().unwrap().remove("verification_link");
+        if service == "coffeebean" && verification.is_none() {
+            if let Some(url) = link.as_str().and_then(verification_url) {
+                verification = Some(json!({"id":row["id"], "href":url, "received_at":row["received_at"]}));
+            }
+        }
+    }
+    Ok(Json(json!({"messages":rows, "complete":complete, "verification":verification})))
 }
 
 #[cfg(test)]
@@ -216,6 +234,31 @@ mod tests {
         assert!(inbox(&ctx, "coffeebean", "b", "", Some("old"), false)
             .await
             .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pins_only_the_newest_trusted_link_across_offset_dates() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("inbox/coffeebean").join(key("a"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, date, href) in [
+            ("news","2027-01-02T01:00:00Z","https://example.com/"),
+            ("fake","2027-01-01T08:00:00Z","https://coffeebeanrewards.com.evil.org/verify/fake"),
+            ("old","2027-01-01T04:00:00Z","https://coffeebeanrewards.com/verify/old"),
+            ("new","2026-12-31T23:59:00-08:00","https://www.coffeebeanrewards.com/verify/new?a=1&amp;b=2"),
+        ] {
+            let m = message(id, "a", &json!({"createdAt":date,"text":href}));
+            std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
+        let Json(data) = inbox(&ctx, "coffeebean", "a", "", None, false).await.unwrap();
+        assert_eq!(data["messages"][0]["id"], "news");
+        assert_eq!(data["verification"]["id"], "new");
+        assert_eq!(data["verification"]["href"], "https://www.coffeebeanrewards.com/verify/new?a=1&b=2");
+        assert!(data["messages"][2].get("verification_link").is_none());
+        assert!(verification_url("https://coffeebeanrewards.com/verify/../away").is_none());
+        assert!(verification_url("https://coffeebeanrewards.com/verify/").is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

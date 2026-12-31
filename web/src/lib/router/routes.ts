@@ -112,9 +112,11 @@ export const ROUTES: RouteDef[] = [
   // ----- app -----
   { path: 'settings', title: 'Settings', icon: 'settings', group: 'app', tint: 'neutral', summary: 'Appearance, haptics, devices', load: () => import('$pages/Settings.svelte') },
   { path: 'settings/tracker', title: 'BoilerTracker Reminders', icon: 'bell', homeTab: 'more', cap: 'tracker_reminders', summary: 'Assignment alerts before deadlines', load: () => import('$pages/Tracker.svelte') },
+  { path: 'stats', title: 'Stats & Wrapped', icon: 'chart', group: 'app', tint: 'cool', summary: 'Visits, accounts and your year in AlwaysOn', load: () => import('$pages/Stats.svelte') },
   { path: 'android', title: 'Android Simulator', icon: 'devices', group: 'app', tint: 'accent', summary: 'Create and control fresh Android devices', load: () => import('$pages/Android.svelte') },
   { path: 'coffeebean', title: 'Coffee Bean', icon: 'coffee', group: 'app', tint: 'warn', summary: 'Create an account and retrieve its verification email', load: () => import('$pages/CoffeeBean.svelte') },
-  { path: 'saltstraw', title: 'Salt & Straw', icon: 'sparkle', group: 'app', tint: 'cool', summary: 'Create an account, view rewards, and prepare a scoop order', load: () => import('$pages/SaltStraw.svelte') },
+  { path: 'saltstraw', title: 'Salt & Straw', icon: 'sparkle', group: 'app', tint: 'cool', summary: 'Create an account and open the Android app', load: () => import('$pages/SaltStraw.svelte') },
+  { path: 'insomnia', title: 'Insomnia Cookies', icon: 'moon', group: 'app', tint: 'warn', summary: 'Account and pickup preview', load: () => import('$pages/Insomnia.svelte') },
   { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', skeleton: 'list', load: () => import('$pages/Devices.svelte') },
   { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', skeleton: 'list', load: () => import('$pages/AgentInfo.svelte') },
   { path: 'settings/logs', title: 'Agent Logs', icon: 'terminal', homeTab: 'more', load: () => import('$pages/core/settings/Logs.svelte') },

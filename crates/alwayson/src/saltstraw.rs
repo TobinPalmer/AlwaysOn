@@ -276,6 +276,11 @@ async fn delete_account(
     ))
 }
 
+pub(crate) fn counts(ctx: &Ctx) -> crate::stats::Counts {
+    let c = config(ctx.module_config("saltstraw"));
+    crate::stats::counts(c.accounts.iter().chain(&c.deleted_accounts).map(|a| a.created_at.as_str()))
+}
+
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = config(ctx.module_config("saltstraw"));
     // A merchant outage should not hide locally saved accounts or their inboxes.

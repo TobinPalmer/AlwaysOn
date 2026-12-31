@@ -739,24 +739,6 @@ async fn delete_subscribe(State(ctx): State<Ctx>, Extension(dev): Extension<Auth
     Json(json!({ "ok": true, "removed": removed }))
 }
 
-pub(crate) async fn coffee_ready(ctx: &Ctx, device: &str, body: String) -> bool {
-    let targets: Vec<_> = subs(ctx).into_iter().filter(|s| s.device == device).collect();
-    if targets.is_empty() {
-        return false;
-    }
-    let message = Message {
-        title: "Coffee Bean · Review order".into(),
-        body,
-        tag: "ao-coffee-order".into(),
-        url: "/#/coffeebean".into(),
-        level: "info".into(),
-        source: "coffeebean".into(),
-        category: "order".into(),
-        ts: now_ms(),
-    };
-    deliver(ctx, targets, &message, "high").await > 0
-}
-
 async fn test_push(ctx: &Ctx, device: Option<&str>) -> ApiResult<Value> {
     let targets: Vec<Sub> = subs(ctx).into_iter().filter(|s| device.is_none_or(|d| s.device == d)).collect();
     if targets.is_empty() {

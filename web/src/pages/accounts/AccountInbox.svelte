@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getLayer } from '$lib/router/layer';
   import { toast } from '$lib/core/toast.svelte.js';
   import ActionSheet from '../monitor/processes/ActionSheet.svelte';
   import { copyText } from '../monitor/util';
@@ -8,7 +9,14 @@
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
 
-  let { service, email }: { service: string; email: string } = $props();
+  let { service, email, waiting = false }: { service: string; email: string; waiting?: boolean } = $props();
+  const layer = getLayer();
+  type Verification = { id: string; href: string; received_at?: string };
+  let verification = $state<Verification | null>(null);
+  let attempts = 0;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const controller = new AbortController();
   let rows = $state<Message[]>([]);
   let message = $state<Message | null>(null);
   let open = $state(false);
@@ -93,19 +101,27 @@
   }
 
   async function refresh() {
-    if (busy) return;
+    if (busy || stopped) return;
+    clearTimeout(timer);
     busy = true;
     warning = '';
     try {
-      const data = await api.get<{messages: Message[]; complete: boolean}>(`/${service}/inbox`, {
-        query: { email }, timeoutMs: 60000, retries: 0
+      const data = await api.get<{messages: Message[]; complete: boolean; verification?: Verification}>(`/${service}/inbox`, {
+        query: { email }, signal: controller.signal, timeoutMs: 60000, retries: 0
       });
+      if (stopped) return;
       rows = data.messages;
+      verification = service === 'coffeebean' ? data.verification ?? null : null;
       if (!data.complete) warning = 'Showing saved messages. Some mail could not be synced.';
     } catch {
       warning = 'Could not refresh this inbox. Try again.';
     } finally {
       busy = false;
+      if (waiting && !verification && !stopped && attempts++ < 12) {
+        timer = setTimeout(() => {
+          if (!document.hidden && layer?.active !== false) void refresh();
+        }, 5000);
+      }
     }
   }
 
@@ -132,6 +148,11 @@
       if (Array.isArray(saved)) rules = saved.filter(r => typeof r?.sender === 'string' && typeof r?.pattern === 'string');
     } catch { /* Start with no saved shortcuts. */ }
     void refresh();
+    return () => {
+      stopped = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
   });
 </script>
 
@@ -147,6 +168,13 @@
     <strong>Inbox · {rows.length}</strong>
     <Button size="sm" variant="tinted" label="Refresh" icon="refresh" loading={busy} disabled={busy} onclick={refresh} />
   </div>
+  {#if verification}
+    <a class="verify" href={verification.href} target="_blank" rel="noopener noreferrer">
+      Verify your email <span aria-hidden="true">↗</span>
+    </a>
+  {:else if waiting && !warning}
+    <p role="status">Waiting for the verification email. Tap Refresh to check again.</p>
+  {/if}
   {#if warning}<p role="status">{warning}</p>{/if}
   {#each rows as row (row.id)}
     <button class="message" onclick={() => view(row)}>
@@ -157,7 +185,7 @@
       {@render shortcut(link, row)}
     {/each}
   {:else}
-    {#if !warning}<p>{busy ? 'Checking for messages…' : 'No messages yet'}</p>{/if}
+    {#if !warning && !waiting}<p>{busy ? 'Checking for messages…' : 'No messages yet'}</p>{/if}
   {/each}
 </div>
 
@@ -196,6 +224,8 @@
   .message:active { background: var(--fill-1); }
   .summary { justify-items: start; }
   span, p { color: var(--label-2); font-size: var(--fs-subhead); }
+  .verify { display:flex; gap:8px; align-items:center; justify-content:center; padding:14px; margin:0 0 10px; background:#ebdeff; color:#37165d; font-weight:650; border-radius:var(--r-control); text-decoration:none; }
+  .verify span { color:inherit; font-size:inherit; }
   .shortcut { display: inline-block; padding: 10px 12px; margin: 0 6px 10px 0; background: #ffeb94; color: #392200; border-radius: 10px; font-weight: var(--w-semibold); overflow-wrap: anywhere; max-width: 100%; -webkit-touch-callout: none; }
   iframe { width: 100%; height: 62dvh; background: white; border: none; border-radius: 10px; }
 </style>

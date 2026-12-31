@@ -12,6 +12,7 @@ mod auth;
 mod coffeebean;
 mod inbox;
 mod saltstraw;
+mod stats;
 mod install;
 mod multi;
 mod notifier;
