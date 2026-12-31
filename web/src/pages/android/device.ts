@@ -11,6 +11,7 @@ export type Device = {
   last_reset_ms: number;
   idle_reset?: {state: 'off' | 'resetting' | 'failed'} | {state: 'waiting'; at_ms: number};
   salt_location_granted?: boolean | null;
+  notifications_granted?: boolean | null;
 };
 
 // The agent owns the deadline. Reading it never keeps a session alive.

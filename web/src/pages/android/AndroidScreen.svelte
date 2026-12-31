@@ -7,20 +7,20 @@
   import Button from '$lib/ui/Button.svelte';
   import { resetNotice, type Device } from './device';
 
-  let { device, reset, email, resetInFullscreenOnly = false, onEmailTyped, accountAction, onScreenTap, typing = false }: {
-    device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean;
+  let { device, reset, email, fullscreen = $bindable(false), fullscreenHeader, onEmailTyped, accountAction, onScreenTap, typing = false }: {
+    device: Device; reset: () => void; email?: string; fullscreen?: boolean; fullscreenHeader?: Snippet;
     onEmailTyped?: () => void; accountAction?: Snippet<[boolean]>;
     onScreenTap?: (x: number, y: number) => void; typing?: boolean;
   } = $props();
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
   let visible = $state(!document.hidden);
-  let fullscreen = $state(false);
   let connected = $state(false);
   let status = $state('');
   let retry = $state(0);
   let screen: HTMLCanvasElement;
   let socket: WebSocket | undefined;
+  let disposed = false;
   let moveFrame = 0;
   type Finger = { id: number; x: number; y: number };
   const fingers = new Map<number, Finger>();
@@ -33,6 +33,7 @@
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('keydown', onKey);
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('keydown', onKey);
     };
@@ -116,8 +117,14 @@
   });
 
   async function input(body: object) {
-    try { await api.post(path + '/input', { ...body, expected_reset_ms: device.last_reset_ms }); return true; }
-    catch (e) { toast.error(e instanceof Error ? e.message : 'Android input failed'); return false; }
+    try {
+      await api.post(path + '/input', { ...body, expected_reset_ms: device.last_reset_ms });
+      // A delayed typing or tap response must never drive the newly selected phone.
+      return !disposed;
+    } catch (e) {
+      if (!disposed) toast.error(e instanceof Error ? e.message : 'Android input failed');
+      return false;
+    }
   }
   async function type(text: string | null, done?: () => void) {
     if (text && await input({ kind: 'text', text })) done?.();
@@ -190,7 +197,8 @@
   }
 </script>
 
-<div class="viewer" class:fullscreen class:timed={device.idle_reset?.state === 'waiting'}>
+<div class="viewer" class:fullscreen class:headed={fullscreen && !!fullscreenHeader} class:timed={device.idle_reset?.state === 'waiting'}>
+  {#if fullscreen && fullscreenHeader}{@render fullscreenHeader()}{/if}
   <div class="frame">
     <canvas bind:this={screen} width="720" height="1280" data-android-touch
       aria-label={device.name + ' touch screen'} oncontextmenu={e => e.preventDefault()}
@@ -204,9 +212,7 @@
     <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
     {#if email}<Button size="sm" variant="gray" label="Type email" disabled={typing} onclick={() => type(email ?? null, onEmailTyped)} />{/if}
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
-    {#if (fullscreen && email) || !resetInFullscreenOnly}
-      <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
-    {/if}
+    <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
     {#if device.idle_reset?.state === 'waiting'}
       <span class="idle" class:soon={device.idle_reset.at_ms - Date.now() < 120000}>{resetNotice(device)}</span>
     {/if}
@@ -225,8 +231,14 @@
   .idle { color:var(--label-2); font-size:var(--fs-footnote); font-variant-numeric:tabular-nums; text-align:center; }
   .idle.soon { color:var(--bad); font-weight:var(--w-semibold); }
   .fullscreen { position:fixed; inset:0; z-index:100; margin:0; background:var(--bg); grid-template-rows:minmax(0, 1fr) auto; padding:max(8px, var(--safe-top)) var(--margin) max(8px, var(--safe-bottom)); }
+  .fullscreen.headed { grid-template-rows:auto minmax(0, 1fr) auto; }
   /* WebKit otherwise sizes the grid row to the canvas’s intrinsic height on rotation. */
   .fullscreen .frame { grid-template-rows:minmax(0,1fr); min-width:0; }
   .fullscreen canvas { max-height:100%; }
-  @media (orientation:landscape) and (max-height:520px) { .fullscreen { grid-template-columns:minmax(0,1fr) 120px; grid-template-rows:minmax(0,1fr); } }
+  @media (orientation:landscape) and (max-height:520px) {
+    .fullscreen { grid-template-columns:minmax(0,1fr) 120px; grid-template-rows:minmax(0,1fr); }
+    .fullscreen.headed { grid-template-rows:auto minmax(0,1fr); }
+    .headed .frame { grid-area:2 / 1; }
+    .fullscreen .controls { grid-column:2; grid-row:1 / -1; max-height:100%; overflow:auto; }
+  }
 </style>

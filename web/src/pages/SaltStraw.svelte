@@ -5,6 +5,7 @@
   import AccountInbox from './accounts/AccountInbox.svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
+  import Icon from '$lib/ui/Icon.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import AccountRow from './accounts/AccountRow.svelte';
@@ -82,7 +83,10 @@
   let openAccount = $state('');
   let instances = $state<Device[]>([]);
   let selectedId = $state('');
-  let opened = $state('');
+  const opened = $state<Record<string, number>>({});
+  let fullscreen = $state(false);
+  let previousPhone = $state<Session>();
+  let starting = $state<string[]>([]);
   let swapOpen = $state(false);
   let swapId = $state('');
   let swapError = $state('');
@@ -95,7 +99,7 @@
   let launching = $state(false);
   let inbox = $state<AccountInbox>();
   let signInId = $state('');
-  let openedMail = $state('');
+  const openedMail = $state<Record<string, string>>({});
   let openingLink = $state(false);
   let linkError = $state('');
   let shortcut = $state<'navigate' | 'fill_email' | ''>('');
@@ -113,19 +117,38 @@
   let current = $derived(device && accountFor(device));
   let used = $derived(device && inUse(device));
   const swapDevice = $derived(instances.find(d => d.id === swapId));
-  let showing = $derived(device?.running && opened === device.id);
+  const clone = $derived(instances.find(d => !d.salt_straw_only && d.name === 'Android clone 1')
+    ?? instances.find(d => !d.salt_straw_only));
+  const dedicated = $derived(instances.find(d => d.salt_straw_only && d.name === 'Salt & Straw')
+    ?? instances.find(d => d.salt_straw_only));
+  const partner = $derived(instances.find(d => previousPhone && matches(d, previousPhone) && d.id !== selectedId)
+    ?? (device?.salt_straw_only ? clone : dedicated) ?? instances.find(d => d.id !== selectedId));
+  const phoneName = (d: Device) => d.name === 'Salt & Straw' ? 'Salt & Straw phone' : d.name;
+  let showing = $derived(device?.running && opened[device.id] === device.last_reset_ms);
   const canNavigate = $derived(!!current && !!status?.sign_in_screen);
 
-  function signupBlock(d: Device) {
+  function setupProblem(d: Device) {
     if (d.idle_reset?.state === 'resetting') return 'This phone is resetting.';
     if (d.idle_reset?.state === 'failed' || !d.salt_straw_installed) return 'Phone setup is incomplete.';
-    if (inUse(d)) return 'This phone already has an account for this session.';
     return '';
   }
 
+  function signupBlock(d: Device) {
+    return setupProblem(d) || (inUse(d) ? 'This phone already has an account for this session.' : '');
+  }
+
   function openSwap() {
-    if (busy || !device) return;
-    swapId = instances.length === 1 ? device.id : '';
+    if (busy || !device || swapOpen) return;
+    const next = partner;
+    // Remember the return phone even if the user swapped before signing up there.
+    // A reset invalidates the return session, so it needs a fresh confirmation.
+    if (next && !setupProblem(next) && (accountFor(next) || (previousPhone && matches(next, previousPhone)))) {
+      chooseDevice(next.id, true);
+      if (!showing && current) void launch(next);
+      else if (!showing) fullscreen = false;
+      return;
+    }
+    swapId = next?.id ?? device.id;
     swapError = '';
     swapOpen = true;
   }
@@ -201,31 +224,56 @@
     return () => controller.abort();
   });
 
-  function chooseDevice(id: string) {
+  function chooseDevice(id: string, swapping = false) {
+    previousPhone = swapping && device ? sessionFor(device) : undefined;
+    if (!swapping) fullscreen = false;
     clearField();
     selectedId = id;
-    signInId = openedMail = linkError = '';
-    opened = '';
+    signInId = linkError = '';
     error = '';
     cartEmail = current?.email ?? '';
-    cartId = message = '';
+    cartId = message = validatedFor = '';
+    selected = openAccount = '';
   }
 
   function replaceDevice(updated: Device) {
     instances = instances.map(d => d.id === updated.id ? updated : d);
   }
 
+  // Watch both reset generations. An idle reset on the other phone must
+  // invalidate its old account and stream without disturbing the active one.
+  const sessions = $derived(instances.map(d => [d.id, d.last_reset_ms, d.idle_reset?.state].join(':')).join(','));
   $effect(() => {
-    if (!device || !layer?.active || resetting || loading || launching) return;
-    const previous = device;
-    return watchReset(previous, next => {
+    if (!layer?.active || loading || resetting || launching || !sessions) return;
+    const watchers = untrack(() => instances.map(before => watchReset(before, next => {
       replaceDevice(next);
-      if (next.last_reset_ms !== previous.last_reset_ms || next.idle_reset?.state === 'resetting') {
-        chooseDevice(next.id);
-        if (next.last_reset_ms !== previous.last_reset_ms) toast.success('Device reset. Salt & Straw is ready.');
+      if (next.last_reset_ms !== before.last_reset_ms || setupProblem(next)) {
+        delete opened[next.id];
+        if (next.id === selectedId) {
+          chooseDevice(next.id);
+          if (next.last_reset_ms !== before.last_reset_ms && !setupProblem(next)) toast.success('Device reset. Salt & Straw is ready.');
+        }
       }
-    });
+    })));
+    return () => watchers.forEach(stop => stop?.());
   });
+
+  async function warm(d: Device) {
+    if (d.running || setupProblem(d) || starting.includes(d.id)) return;
+    starting.push(d.id);
+    try {
+      const live = await api.post<Device>('/android/instances/' + d.id + '/start', {},
+        { query: { background: true }, timeoutMs: 270000 });
+      const latest = instances.find(i => i.id === d.id);
+      if (!latest || latest.idle_reset?.state === 'resetting' || !matches(latest, sessionFor(d))) return;
+      if (!live.running || live.id !== d.id) throw new Error();
+      replaceDevice(live);
+    } catch {
+      error = 'Could not start ' + phoneName(d) + '. Refresh to retry.';
+    } finally {
+      starting = starting.filter(id => id !== d.id);
+    }
+  }
 
   async function refreshMenu() {
     if (refreshing || adding) return;
@@ -244,7 +292,7 @@
   }
 
   async function refresh() {
-    if (signingUp || creating || resetting || launching || openingLink || shortcut || adding) return;
+    if (signingUp || creating || resetting || launching || openingLink || shortcut || adding || starting.length) return;
     loading = true;
     try {
       const [data, list] = await Promise.all([api.get<Status>('/saltstraw'), devices()]);
@@ -254,14 +302,22 @@
       instances = list;
       const pending = accounts.find(a => list.some(d => matches(d, a)));
       const active = list.find(d => d.idle_reset?.state === 'waiting' || d.idle_reset?.state === 'resetting');
-      if (!device) chooseDevice(pending?.device ?? active?.id ?? list.find(d => d.salt_straw_only)?.id ?? list[0]?.id ?? '');
-      if (!device?.running || (old && (!matches(device, old) || current?.email !== old.email))) {
-        opened = '';
+      if (!device) chooseDevice((clone && dedicated ? clone.id : pending?.device) ?? active?.id ?? list[0]?.id ?? '');
+      for (const d of list) {
+        if (!d.running || setupProblem(d)) delete opened[d.id];
+        else if (d.idle_reset?.state === 'waiting' && accountFor(d)) opened[d.id] = d.last_reset_ms;
+      }
+      if (!showing || (old && device && (!matches(device, old) || current?.email !== old.email))) {
         clearField();
-        signInId = openedMail = linkError = '';
+        signInId = linkError = '';
+        fullscreen = false;
       }
       failed = false;
       error = '';
+      if (device && partner) {
+        void warm(device);
+        void warm(partner);
+      }
       if (menuOpen) await refreshMenu();
     } catch (e) {
       failed = true;
@@ -287,7 +343,7 @@
   function signInMail(email: string, id: string) {
     if (email !== current?.email || openingLink) return;
     if (id && id !== signInId) linkError = '';
-    signInId = id === openedMail ? '' : id;
+    signInId = id === openedMail[email] ? '' : id;
     if (signInId) clearField();
   }
 
@@ -302,7 +358,7 @@
         ...sessionFor(device), email, message_id: id
       }, { retries: 0, timeoutMs: 45000 });
       if (!result.opened) throw new Error('Check the Android app before retrying.');
-      openedMail = id;
+      openedMail[email] = id;
       signInId = '';
       toast.success('Sign-in link opened in Salt & Straw.');
     } catch (e) {
@@ -320,27 +376,27 @@
       const live = await api.post<Device>('/saltstraw/apk', sessionFor(d), { timeoutMs: 150000 });
       if (live.id !== d.id || !live.running || live.last_reset_ms !== d.last_reset_ms) throw new Error('Refresh the device list and try again.');
       replaceDevice(live);
-      opened = d.id;
+      opened[d.id] = d.last_reset_ms;
       inbox?.watchForSignIn();
     } catch (e) {
+      fullscreen = false;
       error = e instanceof Error ? e.message : 'Could not open Salt & Straw. Try again.';
     } finally { launching = false; }
   }
 
   async function signup(details: object, d = device) {
-    if (!d || signupBlock(d) || busy || !status) return false;
+    if (!d || signupBlock(d) || busy || starting.length || !status) return false;
     signingUp = true;
     error = swapError = '';
     try {
       const result = await api.post<{account: Account; domain: string; next_number: number}>(
         '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000 });
       accounts.unshift(result.account);
+      chooseDevice(d.id, swapOpen);
       swapOpen = false;
-      chooseDevice(d.id);
       status.domain = result.domain;
       status.next_number = result.next_number;
       cartEmail = result.account.email;
-      selected = openAccount = cartId = message = '';
       toast.success('Account saved. Opening Salt & Straw…');
       await launch(d);
       return true;
@@ -357,7 +413,7 @@
       await api.del('/saltstraw/accounts/' + encodeURIComponent(a.email));
       if (current?.email === a.email) {
         clearField();
-        signInId = openedMail = linkError = '';
+        signInId = linkError = '';
       }
       accounts = accounts.filter(x => x.email !== a.email);
       openAccount = '';
@@ -373,7 +429,8 @@
     if (busy || d.id !== selectedId || !confirmReset(d)) return;
     resetting = true;
     error = '';
-    opened = '';
+    delete opened[d.id];
+    fullscreen = false;
     clearField();
     try {
       const clean = await resetDevice(d);
@@ -391,11 +448,28 @@
   });
 </script>
 
-{#snippet swapButton()}
-  <Button size="sm" variant="tinted" label="Swap" disabled={busy} onclick={openSwap} />
+{#snippet phoneHeader()}
+  {#if device}
+    <div class="phone-header">
+      <div class="phone">
+        <h1 aria-live="polite">{phoneName(device)}</h1>
+        {#if !fullscreen && instances.length > 1}
+          <Icon name="chevron-down" size={16} />
+          <select aria-label="Salt & Straw emulator" disabled={busy} value={selectedId} onchange={e => chooseDevice(e.currentTarget.value)}>
+            {#each instances as item}
+              <option value={item.id}>{phoneName(item)} · {starting.includes(item.id) ? 'Starting…' : item.running ? 'Online' : 'Stopped'}</option>
+            {/each}
+          </select>
+        {/if}
+      </div>
+      {#if partner || used || showing}
+        <Button variant="tinted" label="Swap" disabled={busy} onclick={openSwap} />
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
-<Page title="Salt & Straw" onrefresh={refresh}>
+<Page title="Salt & Straw" large={false} onrefresh={refresh}>
   {#snippet actions()}<Button round icon="devices" label="Manage devices" to="android" />{/snippet}
   {#if error}
     <div class="problem" role="alert">
@@ -408,25 +482,18 @@
   {:else if !failed}
     {#if device}
       {@const d = device}
-      <div class="selector">
-        <select aria-label="Salt & Straw emulator" disabled={busy} value={selectedId} onchange={e => chooseDevice(e.currentTarget.value)}>
-          {#each instances as item}
-            <option value={item.id}>{item.name} · {item.running ? 'Online' : 'Stopped'}</option>
-          {/each}
-        </select>
-        {#if used && !showing}{@render swapButton()}{/if}
-        {#if used || !d.salt_straw_installed || d.idle_reset?.state === 'failed'}
-          <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
-        {:else}
-          <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
-            onclick={() => showing ? opened = '' : launch(d)} />
-        {/if}
-      </div>
+      {#if !fullscreen || !showing}{@render phoneHeader()}{/if}
+      {#if starting.length}
+        <p class="caption" role="status">Starting {instances.filter(i => starting.includes(i.id)).map(phoneName).join(' and ')}…</p>
+      {/if}
       {#if resetting || autoResetting}
         <p class="caption" role="status">Erasing {d.name} and reinstalling apps…</p>
       {:else}
         {#if d.idle_reset?.state === 'failed'}
           <p class="problem" role="alert">{resetNotice(d)}</p>
+        {/if}
+        {#if d.notifications_granted === false}
+          <p class="caption">Some apps may still ask for notification access.</p>
         {/if}
         {#if d.salt_location_granted === false}
           <p class="caption">Android couldn’t confirm location access. Allow location in Salt & Straw if prompted.</p>
@@ -437,7 +504,9 @@
           <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
         {/if}
         {#if !signupBlock(d)}
-          <Signup busy={signingUp} disabled={busy} submit={signup} domain={status?.domain} next={status?.next_number} />
+          <Signup busy={signingUp} disabled={busy || !!starting.length} submit={signup} domain={status?.domain} next={status?.next_number} />
+          <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
+            onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} />
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
             {#if !d.idle_reset}<p class="caption">Reset after checkout erases the entire emulator.</p>{/if}
             <Button variant="plain" size="sm" label="Set up a dedicated device" disabled={busy} loading={creating} onclick={create} />
@@ -458,7 +527,7 @@
                 <span role="status">The field already has text. Check the address before continuing.</span>
               {:else if emailState === 'filled'}
                 <span role="status">Tap Continue in Salt & Straw, then open the link here.</span>
-              {:else if openedMail}
+              {:else if openedMail[current.email]}
                 <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
               {:else if canNavigate && showing}
                 <span>Choose Sign in, then tap the email field to fill it.</span>
@@ -469,14 +538,19 @@
               <span>Reset this device before creating an account.</span>
             {/if}
           </div>
-          {#if !showing && d.salt_straw_installed}
-            <Button full label="Open Salt & Straw" disabled={busy} loading={launching} onclick={() => launch(d)} />
+          {#if !showing}
+            <div class="session-actions">
+              {#if d.salt_straw_installed}
+                <Button label="Open Salt & Straw" disabled={busy} loading={launching} onclick={() => launch(d)} />
+              {/if}
+              <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
+            </div>
           {/if}
         {/if}
         {#if showing}
           <div class="surface screen" bind:this={viewer}>
             {#key d.id + ':' + d.last_reset_ms}
-              <AndroidScreen resetInFullscreenOnly device={d} email={current?.email} reset={() => resetAfterOrder(d)}
+              <AndroidScreen bind:fullscreen fullscreenHeader={phoneHeader} device={d} email={current?.email} reset={() => resetAfterOrder(d)}
                 typing={!!shortcut} onScreenTap={canNavigate ? screenTap : undefined} onEmailTyped={typedEmail}>
                 {#snippet accountAction(fullscreen)}
                   {#if current && signInId}
@@ -495,7 +569,6 @@
                         onclick={() => controlScreen('navigate')} />
                     {/if}
                   {/if}
-                  {@render swapButton()}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
                 {/snippet}
               </AndroidScreen>
@@ -619,13 +692,13 @@
         <option value="" disabled>Choose a phone</option>
         {#each instances as item (item.id)}
           <option value={item.id} disabled={!!signupBlock(item)}>
-            {item.name}{signupBlock(item) ? ' · Unavailable' : ''}
+            {phoneName(item)}{signupBlock(item) ? ' · Unavailable' : ''}
           </option>
         {/each}
       </select>
     </div>
   {:else if swapDevice}
-    <p class="caption">{swapDevice.name}</p>
+    <p class="caption">{phoneName(swapDevice)}</p>
   {/if}
   {#if swapError}
     <p class="problem" role="alert">{swapError}</p>
@@ -635,15 +708,24 @@
   {:else if !instances.some(d => !signupBlock(d))}
     <p class="caption" role="status">No phone is available for a new account.</p>
   {/if}
-  <Signup busy={signingUp} disabled={busy || !swapDevice || !!signupBlock(swapDevice)}
+  {#if starting.length}<p class="caption" role="status">Waiting for Android to start…</p>{/if}
+  <Signup busy={signingUp} disabled={busy || !!starting.length || !swapDevice || !!signupBlock(swapDevice)}
     submit={details => swapDevice ? signup(details, swapDevice) : Promise.resolve(false)}
     domain={status?.domain} next={status?.next_number} />
 </Sheet>
 
 <style>
+  .phone-header, .session-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .phone-header { margin:0 4px 12px; }
+  .phone { position:relative; display:flex; align-items:center; gap:6px; min-width:0; min-height:44px; }
+  .phone h1 { margin:0; font-size:var(--fs-title2); line-height:1.15; letter-spacing:-0.02em; overflow-wrap:anywhere; }
+  .phone :global(svg) { flex:none; color:var(--label-2); }
+  .phone select { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
+  .phone:focus-within { outline:2px solid var(--accent); outline-offset:3px; border-radius:var(--r-sm); }
+  .session-actions { flex-wrap:wrap; }
+  .screen .phone-header { margin-bottom:0; }
   .selector, .problem { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:0 4px; margin-bottom:12px; }
   .selector select { min-width:0; max-width:100%; color:var(--label); font:inherit; background:var(--surface); border-radius:12px; padding:10px 12px; min-height:44px; }
-  .selector :global(button) { flex:none; }
   .selector select:only-child { width:100%; }
   .problem, .caption, .session span { font-size:var(--fs-subhead); line-height:1.45; color:var(--label-2); }
   .problem { color:var(--bad); overflow-wrap:anywhere; }

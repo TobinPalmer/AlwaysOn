@@ -1,6 +1,6 @@
 //! Persistent Android emulator instances for AlwaysOn.
 use ao_core::{now_ms, ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::Response;
 use axum::routing::{delete, get as route_get, post};
@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 mod idle;
 mod live;
+mod notifications;
 mod salt_screen;
 mod salt_sign_in;
 use idle::IdleReset;
@@ -43,6 +44,8 @@ pub struct Instance {
     pub idle_reset: IdleReset,
     #[serde(default)]
     pub salt_location_granted: Option<bool>,
+    #[serde(default)]
+    pub notifications_granted: Option<bool>,
 }
 #[derive(Debug, Deserialize, Default)]
 pub struct CreateReq {
@@ -75,7 +78,6 @@ static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static INSTANCE_ACTIVITY: OnceLock<parking_lot::Mutex<HashMap<String, i64>>> = OnceLock::new();
-static WARM_INSTANCE: OnceLock<parking_lot::Mutex<Option<String>>> = OnceLock::new();
 
 fn store(ctx: &Ctx) -> Arc<Store> {
     STORE
@@ -485,6 +487,7 @@ fn wipe_and_reinstall(s: &Store, mut i: Instance, installers: &[PathBuf]) -> Api
     i.serial = None;
     i.salt_straw_installed = false;
     i.salt_location_granted = None;
+    i.notifications_granted = None;
     s.instances.lock().insert(i.id.clone(), i.clone());
     save(s)?;
     let mut child = emulator_command(&i, true).spawn()?;
@@ -510,6 +513,7 @@ fn wipe_and_reinstall(s: &Store, mut i: Instance, installers: &[PathBuf]) -> Api
     }
     i.salt_straw_installed = true;
     i.salt_location_granted = Some(grant_salt_location(&serial));
+    i.notifications_granted = Some(notifications::grant(&serial));
     i.idle_reset = IdleReset::Off;
     instance_activity(&i.id);
     i.last_reset_ms = now_ms().max(i.last_reset_ms.saturating_add(1));
@@ -655,6 +659,7 @@ fn create_blocking(ctx: Ctx, req: CreateReq) -> ApiResult<Json<Instance>> {
         salt_straw_only: req.salt_straw_only,
         idle_reset: IdleReset::Off,
         salt_location_granted: None,
+        notifications_granted: None,
     };
     // Every user-facing simulator is a clean clone of the template device.
     // Keep the request field for API compatibility, but never create an unprovisioned device.
@@ -685,6 +690,7 @@ fn create_blocking(ctx: Ctx, req: CreateReq) -> ApiResult<Json<Instance>> {
                 ));
             }
             i.salt_location_granted = Some(grant_salt_location(&serial));
+            i.notifications_granted = Some(notifications::grant(&serial));
         } else {
             delete_avd(&i.avd, None);
             s.instances.lock().remove(&id);
@@ -826,11 +832,24 @@ pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiRe
     .await
     .map_err(ApiError::internal)?
 }
-async fn launch(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Instance>> {
+#[derive(Deserialize)]
+struct StartOptions {
+    #[serde(default)]
+    background: bool,
+}
+
+async fn launch(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Query(options): Query<StartOptions>,
+) -> ApiResult<Json<Instance>> {
     tokio::task::spawn_blocking(move || {
         let _guard = LIFECYCLE.blocking_lock();
         let i = start_instance(&ctx, id)?;
-        idle::input(&i)?;
+        // Warming a stopped phone must not extend an existing reset timer.
+        if !options.background {
+            idle::input(&i)?;
+        }
         find_instance(&store(&ctx), &i.id)
     })
     .await
@@ -1018,24 +1037,30 @@ pub fn router() -> ModRouter {
         .route("/android/instances/{id}/input", post(input))
         .route("/android/instances/{id}/reset", post(reset))
 }
+// Keep one shared clone and the dedicated Salt & Straw phone ready. Explicit
+// stops still stick until the user opens the page or restarts the agent.
+fn warm_phones(instances: &HashMap<String, Instance>) -> Vec<String> {
+    [(false, "Android clone 1"), (true, "Salt & Straw")]
+        .into_iter()
+        .filter_map(|(dedicated, name)| {
+            instances
+                .values()
+                .filter(|i| i.salt_straw_only == dedicated)
+                .min_by_key(|i| (i.name != name, i.created_ms))
+                .map(|i| i.id.clone())
+        })
+        .collect()
+}
+
 pub fn start(ctx: &Ctx) {
-    // Keep one registered simulator warm in headless mode so closing the PWA
-    // does not stop the device. The web UI renders it only while visible.
-    let warm = store(ctx)
-        .instances
-        .lock()
-        .values()
-        .min_by_key(|i| i.created_ms)
-        .map(|i| i.id.clone());
-    if let Some(id) = warm.clone() {
-        *WARM_INSTANCE.get_or_init(Default::default).lock() = Some(id.clone());
+    let warm = warm_phones(&store(ctx).instances.lock());
+    for id in warm {
         let host = ctx.clone();
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = LIFECYCLE.blocking_lock();
-                start_instance(&host, id)
-            })
-            .await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = LIFECYCLE.blocking_lock();
+            if let Err(e) = start_instance(&host, id) {
+                tracing::warn!("Could not start Android emulator: {e}");
+            }
         });
     }
     let ctx = ctx.clone();
@@ -1053,23 +1078,22 @@ pub fn start(ctx: &Ctx) {
                 .get_or_init(Default::default)
                 .lock()
                 .clone();
-            let idle_ids = store(&ctx)
-                .instances
-                .lock()
-                .values()
-                .filter(|i| {
-                    i.running
-                        && !i.idle_reset.waiting()
-                        && WARM_INSTANCE
-                            .get_or_init(Default::default)
-                            .lock()
-                            .as_deref()
-                            != Some(i.id.as_str())
-                        && activity.get(&i.id).copied().unwrap_or(i.created_ms) + idle::IDLE_MS
-                            < now_ms_value
-                })
-                .map(|i| i.id.clone())
-                .collect::<Vec<_>>();
+            let idle_ids = {
+                let s = store(&ctx);
+                let instances = s.instances.lock();
+                let warm = warm_phones(&instances);
+                instances
+                    .values()
+                    .filter(|i| {
+                        i.running
+                            && !i.idle_reset.waiting()
+                            && !warm.contains(&i.id)
+                            && activity.get(&i.id).copied().unwrap_or(i.created_ms) + idle::IDLE_MS
+                                < now_ms_value
+                    })
+                    .map(|i| i.id.clone())
+                    .collect::<Vec<_>>()
+            };
             for id in idle_ids {
                 let Ok(_guard) = LIFECYCLE.try_lock() else {
                     continue;
@@ -1095,6 +1119,34 @@ pub fn start(ctx: &Ctx) {
 #[cfg(test)]
 mod disposable_test {
     use super::*;
+    #[test]
+    fn warm_only_the_shared_and_dedicated_phones() {
+        let mut phones = HashMap::new();
+        for (created, (id, name, dedicated)) in [
+            ("extra", "Android clone 2", false),
+            ("another", "Extra Salt", true),
+            ("shared", "Android clone 1", false),
+            ("salt", "Salt & Straw", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let phone = serde_json::from_value(json!({
+                "id": id, "name": name, "created_ms": created, "avd": "test",
+                "android_id": "abcd", "salt_straw_only": dedicated,
+                "running": false, "salt_straw_installed": true
+            }))
+            .unwrap();
+            phones.insert(id.to_owned(), phone);
+        }
+        assert_eq!(warm_phones(&phones), ["shared", "salt"]);
+        phones.remove("shared");
+        phones.remove("salt");
+        assert_eq!(warm_phones(&phones), ["extra", "another"]);
+        phones.remove("another");
+        assert_eq!(warm_phones(&phones), ["extra"]);
+    }
+
     #[test]
     fn rejects_missing_or_unchanged_device_ids() {
         for invalid in ["", "null", "deadbeef", "0123456789abcdef0"] {
@@ -1147,6 +1199,7 @@ mod disposable_test {
         assert!(matches_avd(&i));
         assert_eq!(i.idle_reset, IdleReset::Off);
         assert_eq!(i.salt_location_granted, Some(true));
+        assert_eq!(i.notifications_granted, Some(true));
         let serial = i.serial.as_ref().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1185,6 +1238,7 @@ mod disposable_test {
         assert!(matches_avd(&fresh));
         assert_eq!(fresh.idle_reset, IdleReset::Off);
         assert_eq!(fresh.salt_location_granted, Some(true));
+        assert_eq!(fresh.notifications_granted, Some(true));
         assert!(idle::input(&opened).is_err());
         idle::sweep(&s);
         assert_eq!(
