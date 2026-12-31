@@ -15,7 +15,9 @@
 
   type Session = { device: string; device_reset_ms: number };
   type Account = Session & { cart_linked?: boolean; email: string; first_name: string; last_name: string };
-  type Status = { accounts: Account[]; archived_sessions: Session[]; domain: string; next_number: number };
+  type Status = { accounts: Account[]; archived_sessions: Session[]; domain: string; next_number: number; sign_in_screen?: boolean };
+  type Field = [number, number, number, number];
+  type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' };
   const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
   type Option = { id: number; name: string; price: number; max_quantity: number | null };
   type Group = { id: number; name: string; options: Option[]; min_selections: number; max_selections: number | null };
@@ -92,15 +94,73 @@
   let openedMail = $state('');
   let openingLink = $state(false);
   let linkError = $state('');
+  let shortcut = $state<'navigate' | 'fill_email' | ''>('');
+  let emailField = $state<Field>();
+  let emailState = $state<'filled' | 'occupied' | ''>('');
+  let earlyTap: {x: number; y: number; time: number} | undefined;
   let resetting = $state(false);
   let menuOpen = $state(false);
-  let busy = $derived(loading || creating || signingUp || launching || openingLink || resetting || adding);
+  let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || resetting || adding);
   let device = $derived(instances.find(d => d.id === selectedId));
   const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
   const accountFor = (d: Device) => accounts.find(a => matches(d, a));
   let current = $derived(device && accountFor(device));
   let used = $derived(!!current || !!device && !!status?.archived_sessions?.some(a => matches(device!, a)));
   let showing = $derived(device?.running && opened === device.id);
+  const canNavigate = $derived(!!current && !!status?.sign_in_screen);
+
+  function clearField() {
+    emailField = undefined;
+    earlyTap = undefined;
+    emailState = '';
+  }
+
+  function typedEmail(state: 'filled' | 'occupied' = 'filled') {
+    clearField();
+    emailState = state;
+    linkError = '';
+    inbox?.watchForSignIn();
+  }
+
+  function screenTap(x: number, y: number) {
+    if (!layer?.active || document.hidden || !showing || !current || signInId) return;
+    if (shortcut === 'navigate') {
+      earlyTap = { x, y, time: performance.now() };
+      return;
+    }
+    if (!emailField || busy) return;
+    const [left, top, right, bottom] = emailField;
+    if (x >= left && x <= right && y >= top && y <= bottom) void controlScreen('fill_email');
+  }
+
+  async function controlScreen(action: 'navigate' | 'fill_email') {
+    if (busy || !canNavigate || !current || !device || !showing || signInId) return;
+    const email = current.email;
+    const target = sessionFor(device);
+    const stillHere = () => layer?.active && showing && !signInId && current?.email === email && device && matches(device, target);
+    shortcut = action;
+    linkError = '';
+    clearField();
+    try {
+      const response = await api.post<ScreenResult>('/saltstraw/sign-in-screen',
+        { ...target, email, action }, { timeoutMs: 62000, retries: 0 });
+      if (!stillHere()) return;
+      if (response.state === 'ready') emailField = response.field;
+      else if (response.state === 'filled' || response.state === 'occupied') typedEmail(response.state);
+      else if (response.state === 'menu') linkError = 'Account menu open. Check your sign-in status there.';
+      else linkError = 'Use Type email to enter the address.';
+    } catch (e) {
+      if (!stillHere()) return;
+      linkError = action === 'fill_email' ? 'Check the email field. If it’s empty, tap Type email.'
+        : e instanceof Error ? e.message : 'Open More, then Log In in the app.';
+    } finally {
+      shortcut = '';
+      // A tap on the newly visible form can arrive before Android returns its bounds.
+      const tap = earlyTap;
+      earlyTap = undefined;
+      if (emailField && tap && performance.now() - tap.time < 2500) screenTap(tap.x, tap.y);
+    }
+  }
 
   // The rewards lookup is specific to the current device session and never delays APK launch.
   $effect(() => {
@@ -121,6 +181,7 @@
   });
 
   function chooseDevice(id: string) {
+    clearField();
     selectedId = id;
     signInId = openedMail = linkError = '';
     opened = '';
@@ -150,16 +211,21 @@
   }
 
   async function refresh() {
-    if (signingUp || creating || resetting || launching || openingLink || adding) return;
+    if (signingUp || creating || resetting || launching || openingLink || shortcut || adding) return;
     loading = true;
     try {
       const [data, list] = await Promise.all([api.get<Status>('/saltstraw'), devices()]);
+      const old = current;
       status = data;
       accounts = data.accounts.slice().reverse();
       instances = list;
       const pending = accounts.find(a => list.some(d => matches(d, a)));
       if (!device) chooseDevice(pending?.device ?? list.find(d => d.salt_straw_only)?.id ?? list[0]?.id ?? '');
-      if (!device?.running) opened = '';
+      if (!device?.running || (old && (!matches(device, old) || current?.email !== old.email))) {
+        opened = '';
+        clearField();
+        signInId = openedMail = linkError = '';
+      }
       failed = false;
       error = '';
       if (menuOpen) await refreshMenu();
@@ -188,6 +254,7 @@
     if (email !== current?.email || openingLink) return;
     if (id && id !== signInId) linkError = '';
     signInId = id === openedMail ? '' : id;
+    if (signInId) clearField();
   }
 
   async function signIn() {
@@ -212,6 +279,7 @@
 
   async function launch(d: Device) {
     if (launching || resetting) return;
+    clearField();
     error = '';
     launching = true;
     try {
@@ -235,6 +303,7 @@
       const result = await api.post<{account: Account; domain: string; next_number: number}>(
         '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000 });
       accounts.unshift(result.account);
+      clearField();
       signInId = openedMail = linkError = '';
       status.domain = result.domain;
       status.next_number = result.next_number;
@@ -252,6 +321,10 @@
   async function remove(a: Account) {
     try {
       await api.del('/saltstraw/accounts/' + encodeURIComponent(a.email));
+      if (current?.email === a.email) {
+        clearField();
+        signInId = openedMail = linkError = '';
+      }
       accounts = accounts.filter(x => x.email !== a.email);
       openAccount = '';
       if (selected === a.email) selected = '';
@@ -267,6 +340,7 @@
     resetting = true;
     error = '';
     opened = '';
+    clearField();
     try {
       const clean = await resetDevice(d);
       replaceDevice(clean);
@@ -279,6 +353,7 @@
 
   $effect(() => {
     if (layer?.active) untrack(() => void refresh());
+    else clearField();
   });
 </script>
 
@@ -322,9 +397,21 @@
             <strong>{current?.email ?? (used ? 'Account in backup' : 'Incomplete installation')}</strong>
             {#if current}
               {#if signInId}
-                <span role="status">Sign-in email received. Open the link from the Android controls below.</span>
+                <span role="status">Email received. Tap Open sign-in link below.</span>
+              {:else if shortcut === 'navigate'}
+                <span role="status">Opening the sign-in screen…</span>
+              {:else if shortcut === 'fill_email'}
+                <span role="status">Filling your email…</span>
+              {:else if emailField}
+                <span role="status">Tap the email field to fill it, then tap Continue.</span>
+              {:else if emailState === 'occupied'}
+                <span role="status">The field already has text. Check the address before continuing.</span>
+              {:else if emailState === 'filled'}
+                <span role="status">Tap Continue in Salt & Straw, then open the link here.</span>
               {:else if openedMail}
                 <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
+              {:else if canNavigate && showing}
+                <span>Choose Sign in, then tap the email field to fill it.</span>
               {:else}
                 <span>Request a sign-in email in the app. You can use Type email to fill in your address.</span>
               {/if}
@@ -338,13 +425,25 @@
         {/if}
         {#if showing}
           <div class="surface screen" bind:this={viewer}>
-            {#key d.id}
+            {#key d.id + ':' + d.last_reset_ms}
               <AndroidScreen resetInFullscreenOnly device={d} email={current?.email} reset={() => resetAfterOrder(d)}
-                onEmailTyped={() => { linkError = ''; inbox?.watchForSignIn(); }}>
+                typing={!!shortcut} onScreenTap={canNavigate ? screenTap : undefined} onEmailTyped={typedEmail}>
                 {#snippet accountAction(fullscreen)}
                   {#if current && signInId}
-                    <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen} label={fullscreen ? 'Sign in' : 'Sign in on Android'}
+                    <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen} label={fullscreen ? 'Open link' : 'Open sign-in link'}
                       loading={openingLink} disabled={busy} onclick={signIn} />
+                  {:else if current}
+                    {#if emailField}
+                      <span class="hint" role="status">Tap the email field to fill</span>
+                    {:else if emailState}
+                      {#if fullscreen && emailState === 'occupied'}<span class="hint" role="status">Check the existing address</span>{/if}
+                      <Button size="sm" variant="tinted" label="Check inbox" disabled={busy} onclick={() => inbox?.watchForSignIn()} />
+                    {/if}
+                    {#if canNavigate}
+                      <Button size="sm" variant={emailField || emailState ? 'gray' : 'filled'}
+                        label={shortcut === 'fill_email' ? 'Filling…' : 'Sign in'} disabled={busy} loading={!!shortcut}
+                        onclick={() => controlScreen('navigate')} />
+                    {/if}
                   {/if}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
                 {/snippet}
@@ -470,6 +569,7 @@
   .problem { color:var(--bad); overflow-wrap:anywhere; }
   .caption { margin:0 4px 4px; }
   .session { display:grid; gap:5px; padding:0 4px 14px; overflow-wrap:anywhere; }
+  .hint { font-size:var(--fs-footnote); color:var(--accent); font-weight:var(--w-semibold); text-align:center; }
   .screen, .mail { margin:12px 0; }
   .rewards { padding:14px 16px; border-bottom:1px solid var(--separator); color:var(--label-2); font-size:var(--fs-subhead); }
   details { margin:20px 0; }

@@ -8,6 +8,36 @@ use tokio::{io::AsyncWriteExt, process::Command};
 // No Debug or Serialize: this is a short-lived sign-in secret.
 pub struct SaltSignIn(String);
 
+pub(super) async fn checked_session(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+) -> ApiResult<(String, tokio::sync::MutexGuard<'static, ()>)> {
+    let _guard = LIFECYCLE
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("Android is busy. Try again shortly.".into()))?;
+    let instance = find_instance(&store(ctx), device)?;
+    let disconnected = || ApiError::Conflict("Reopen Salt & Straw on the original device.".into());
+    if instance.last_reset_ms != reset_ms || !instance.salt_straw_installed || !instance.running {
+        return Err(disconnected());
+    }
+    let serial = instance.serial.clone().ok_or_else(disconnected)?;
+    let probe_serial = serial.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        matches_avd(&instance)
+            && !instance.android_id.is_empty()
+            && instance.android_id == super::device_id(&probe_serial)
+    });
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), check).await,
+        Ok(Ok(true))
+    ) {
+        return Err(disconnected());
+    }
+    instance_activity(device);
+    Ok((serial, _guard))
+}
+
 impl SaltSignIn {
     pub fn from_email_url(raw: &str) -> Option<Self> {
         let query = raw.strip_prefix("https://auth.thanx.com/magic?redirect_to=")?;
@@ -28,30 +58,7 @@ impl SaltSignIn {
     }
 
     pub async fn open(self, ctx: &Ctx, device: &str, reset_ms: i64) -> ApiResult<()> {
-        let _guard = LIFECYCLE
-            .try_lock()
-            .map_err(|_| ApiError::Conflict("Android is busy. Try again shortly.".into()))?;
-        let instance = find_instance(&store(ctx), device)?;
-        let disconnected =
-            || ApiError::Conflict("Reopen Salt & Straw on the original device.".into());
-        if instance.last_reset_ms != reset_ms || !instance.salt_straw_installed || !instance.running
-        {
-            return Err(disconnected());
-        }
-        let serial = instance.serial.clone().ok_or_else(disconnected)?;
-        let probe_serial = serial.clone();
-        let check = tokio::task::spawn_blocking(move || {
-            matches_avd(&instance)
-                && !instance.android_id.is_empty()
-                && instance.android_id == super::device_id(&probe_serial)
-        });
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(5), check).await,
-            Ok(Ok(true))
-        ) {
-            return Err(disconnected());
-        }
-        instance_activity(device);
+        let (serial, _guard) = checked_session(ctx, device, reset_ms).await?;
         let adb = Command::new(tool("platform-tools/adb"));
         let opened =
             tokio::time::timeout(Duration::from_secs(20), self.dispatch(adb, &serial)).await;

@@ -15,7 +15,9 @@ use std::sync::{Arc, OnceLock};
 
 use std::time::Duration;
 mod live;
+mod salt_screen;
 mod salt_sign_in;
+pub use salt_screen::{salt_screen, SALT_SCREEN_AVAILABLE};
 pub use salt_sign_in::SaltSignIn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

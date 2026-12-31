@@ -7,9 +7,10 @@
   import Button from '$lib/ui/Button.svelte';
   import type { Device } from './device';
 
-  let { device, reset, email, resetInFullscreenOnly = false, onEmailTyped, accountAction }: {
+  let { device, reset, email, resetInFullscreenOnly = false, onEmailTyped, accountAction, onScreenTap, typing = false }: {
     device: Device; reset: () => void; email?: string; resetInFullscreenOnly?: boolean;
     onEmailTyped?: () => void; accountAction?: Snippet<[boolean]>;
+    onScreenTap?: (x: number, y: number) => void; typing?: boolean;
   } = $props();
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
@@ -23,6 +24,7 @@
   let moveFrame = 0;
   type Finger = { id: number; x: number; y: number };
   const fingers = new Map<number, Finger>();
+  let tap: { id: number; x: number; y: number; time: number } | undefined;
   let fallback: { x: number; y: number; time: number; id: number } | undefined;
 
   onMount(() => {
@@ -131,6 +133,7 @@
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify([...fingers.values()]));
   }
   function release() {
+    tap = undefined;
     fallback = undefined;
     if (fingers.size) { fingers.clear(); send(); }
   }
@@ -139,6 +142,8 @@
     e.preventDefault();
     screen.setPointerCapture(e.pointerId);
     const p = point(e);
+    tap = onScreenTap && e.isPrimary && !fingers.size
+      ? { id: e.pointerId, x: e.clientX, y: e.clientY, time: performance.now() } : undefined;
     if (!connected) {
       if (e.isPrimary && status.startsWith('Snapshot')) fallback = { ...p, time: performance.now(), id: e.pointerId };
       return;
@@ -149,12 +154,16 @@
     send();
   }
   function move(e: PointerEvent) {
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) tap = undefined;
     const finger = fingers.get(e.pointerId);
     if (!finger) return;
     Object.assign(finger, point(e));
     if (!moveFrame) moveFrame = requestAnimationFrame(send);
   }
   function up(e: PointerEvent) {
+    const isTap = tap?.id === e.pointerId && e.type === 'pointerup'
+      && performance.now() - tap.time < 450 && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= 8;
+    tap = undefined;
     if (fallback?.id === e.pointerId) {
       const start = fallback;
       fallback = undefined;
@@ -163,13 +172,21 @@
       const x = Math.round(start.x * (screen.width - 1)), y = Math.round(start.y * (screen.height - 1));
       const end_x = Math.round(p.x * (screen.width - 1)), end_y = Math.round(p.y * (screen.height - 1));
       const ms = Math.round(performance.now() - start.time);
-      void input(ms > 450 || Math.hypot(end_x - x, end_y - y) > 16
-        ? {kind:'swipe', x, y, end_x, end_y, ms} : {kind:'tap', x, y});
+      if (ms > 450 || Math.hypot(end_x - x, end_y - y) > 16) {
+        void input({kind:'swipe', x, y, end_x, end_y, ms});
+      } else {
+        const notify = onScreenTap;
+        void input({kind:'tap', x, y}).then(ok => { if (ok && isTap) notify?.(p.x, p.y); });
+      }
     }
     if (!fingers.has(e.pointerId)) return;
     if (e.type === 'pointerup') { move(e); send(); }
     fingers.delete(e.pointerId);
     send();
+    if (isTap) {
+      const p = point(e);
+      onScreenTap?.(p.x, p.y);
+    }
   }
 </script>
 
@@ -185,7 +202,7 @@
     <Button size="sm" variant="tinted" label={fullscreen ? 'Exit' : 'Full screen'} onclick={() => fullscreen = !fullscreen} />
     <Button size="sm" variant="gray" label="Back" onclick={() => input({kind:'key', key:'BACK'})} />
     <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
-    {#if email}<Button size="sm" variant="gray" label="Type email" onclick={() => type(email ?? null, onEmailTyped)} />{/if}
+    {#if email}<Button size="sm" variant="gray" label="Type email" disabled={typing} onclick={() => type(email ?? null, onEmailTyped)} />{/if}
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
     {#if (fullscreen && email) || !resetInFullscreenOnly}
       <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />

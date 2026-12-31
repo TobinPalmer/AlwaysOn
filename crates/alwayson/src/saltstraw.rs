@@ -284,6 +284,59 @@ async fn open_apk(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenRequest {
+    device: String,
+    device_reset_ms: i64,
+    email: String,
+    action: ScreenAction,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScreenAction {
+    Navigate,
+    FillEmail,
+}
+
+impl ScreenRequest {
+    fn account<'a>(&self, c: &'a SaltStrawConfig) -> ApiResult<&'a SaltStrawAccount> {
+        c.accounts
+            .iter()
+            .find(|a| {
+                !self.device.is_empty()
+                    && self.device == a.device
+                    && self.device_reset_ms == a.device_reset_ms
+                    && !self.email.is_empty()
+                    && self.email == a.email
+            })
+            .ok_or_else(|| {
+                ApiError::Conflict("This device session changed. Refresh Salt & Straw.".into())
+            })
+    }
+}
+
+async fn sign_in_screen(
+    State(ctx): State<Ctx>,
+    Json(req): Json<ScreenRequest>,
+) -> ApiResult<Json<Value>> {
+    // Finish removing the temporary helper even if the phone disconnects.
+    tokio::spawn(async move {
+        let _guard = WRITING
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
+        let c = config(ctx.module_config("saltstraw"));
+        let account = req.account(&c)?;
+        let fill = matches!(req.action, ScreenAction::FillEmail).then_some(account.email.as_str());
+        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill)
+            .await
+            .map(Json)
+    })
+    .await
+    .map_err(|_| ApiError::internal("The Android shortcut was interrupted."))?
+}
+
 async fn delete_account(
     State(ctx): State<Ctx>,
     axum::extract::Path(email): axum::extract::Path<String>,
@@ -325,6 +378,7 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),
+        "sign_in_screen":ao_extras::android::SALT_SCREEN_AVAILABLE,
         "archived_sessions":archived, "domain":c.domain,"next_number":c.next_number,"menu_url":MENU_URL,
         "location":{"id":LOCATION_ID,"order_id":ORDER_LOCATION_ID,"name":"Abbot Kinney","address":"1357 Abbot Kinney Blvd, Venice, CA 90291"}
     })))
@@ -687,6 +741,7 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw", get(status))
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/apk", post(open_apk))
+        .route("/saltstraw/sign-in-screen", post(sign_in_screen))
         .route("/saltstraw/sign-in", post(sign_in::open))
         .route("/saltstraw/rewards", get(rewards))
         .route("/saltstraw/inbox", get(inbox))
@@ -699,6 +754,30 @@ pub fn router() -> Router<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screen_shortcut_is_scoped_to_the_active_device_account() {
+        let mut c = SaltStrawConfig::default();
+        c.accounts.push(SaltStrawAccount {
+            device: "phone".into(),
+            device_reset_ms: 15,
+            email: "demo@example.test".into(),
+            ..Default::default()
+        });
+        let mut data = json!({"device":"phone","device_reset_ms":15,"email":"demo@example.test","action":"navigate"});
+        let mut req: ScreenRequest = serde_json::from_value(data.clone()).unwrap();
+        assert!(req.account(&c).is_ok());
+        req.email = "different@example.test".into();
+        assert!(req.account(&c).is_err());
+        req.email = "demo@example.test".into();
+        req.device_reset_ms = 16;
+        assert!(req.account(&c).is_err());
+        req.device_reset_ms = 15;
+        c.deleted_accounts.push(c.accounts.pop().unwrap());
+        assert!(req.account(&c).is_err());
+        data["action"] = json!("submit");
+        assert!(serde_json::from_value::<ScreenRequest>(data).is_err());
+    }
+
     #[test]
     fn session_survives_archival_until_the_same_device_is_reset() {
         let mut c = SaltStrawConfig::default();
