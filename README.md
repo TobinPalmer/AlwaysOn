@@ -144,7 +144,9 @@ Tap **Create account** or use **Edit** to change the signup details. Leaving the
 
 Select an Android emulator or set up a dedicated one from Salt & Straw. The agent needs the Android SDK, a compatible system image and the locally supplied Salt & Straw APK with its splits. **Create account & open app** saves the account, launches the APK and displays its touch screen. If the app fails to launch, use **Open Salt & Straw** to retry on the same device.
 
-1. Tap **Sign in** under the emulator or in full screen. AlwaysOn dismisses the intro cards, opens **More** and selects **Log In**.
+To return to an existing account, tap its email under **Saved accounts**. **Open app** takes you back to its assigned phone. If that phone was reset or removed, **Open & sign in** uses the available phone named below the button and opens the sign-in form when the shortcut is available. This keeps your account and inbox, leaves other accounts on their phones and does not count as a signup. If every phone is in use, wait for a phone to become available or use **Manage devices**.
+
+1. If the login form isn’t already open, tap **Sign in** under the emulator or in full screen. AlwaysOn dismisses the intro cards, opens **More** and selects **Log In**.
 2. Tap the empty email field to fill it with the saved address for this emulator session. Check the address, then tap **Continue** in Salt & Straw. If the shortcut is unavailable, open the form yourself, focus the empty field and tap **Type email**.
 3. Tap **Open sign-in link** (**Open link** in full screen) when the email arrives. The link opens in Salt & Straw on the same emulator. Confirm you’re signed in there, then enter payment information and review checkout in the app.
 

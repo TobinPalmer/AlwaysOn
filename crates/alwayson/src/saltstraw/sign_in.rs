@@ -65,6 +65,7 @@ fn newest<'a>(account: &SaltStrawAccount, data: &'a Value, now: i64) -> Option<&
     (!id.is_empty()
         && id != account.opened_sign_in
         && received >= created - 30_000
+        && received >= account.sign_in_since_ms
         && (-30_000..=600_000).contains(&(now - received)))
     .then_some(id)
 }
@@ -177,6 +178,10 @@ mod tests {
         assert_eq!(newest(&account, &data, now), Some("newest"));
         assert_eq!(newest(&account, &data, now + 600_000), None);
         assert_eq!(newest(&account, &data, now - 120_000), None);
+        account.sign_in_since_ms = now;
+        assert!(newest(&account, &data, now).is_none());
+        account.sign_in_since_ms = now - 60_000;
+        assert_eq!(newest(&account, &data, now), Some("newest"));
         account.opened_sign_in = "newest".into();
         assert!(newest(&account, &data, now).is_none());
         account.opened_sign_in.clear();

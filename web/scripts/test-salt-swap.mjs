@@ -19,6 +19,8 @@ try {
   const instances = [spare, salt, clone];
   const accounts = [{ email: 'first@example.test', device: clone.id, device_reset_ms: 10 }];
   const writes = [], streams = [], errors = [];
+  let failOpen = true;
+  let helper = true;
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     const id = ws.url().match(/instances\/([^/]+)\/stream/)?.[1];
@@ -43,7 +45,20 @@ try {
       salt.running = true;
       return json(salt);
     }
-    if (api === '/saltstraw') return json({ accounts, archived_sessions: [], domain: 'example.test', next_number: 2 });
+    if (api === '/saltstraw') return json({ accounts, sign_in_screen: helper, archived_sessions: [], domain: 'example.test', next_number: 2 });
+    if (api === '/saltstraw/open-account') {
+      if (failOpen) {
+        failOpen = false;
+        return route.fulfill({ status: 409, json: { error: 'Phone unavailable. Please retry.' } });
+      }
+      const body = request.postDataJSON();
+      const account = accounts.find(a => a.email === body.email);
+      const instance = instances.find(d => d.id === body.device);
+      instance.idle_reset = { state: 'waiting', at_ms: Date.now() + 1800000 };
+      Object.assign(account, body);
+      return json({ instance, account });
+    }
+    if (api === '/saltstraw/sign-in-screen') return json({ state: 'ready', field: [0.1, 0.3, 0.9, 0.4] });
     if (api === '/saltstraw/signup') {
       const account = { email: 'second@example.test', device: salt.id, device_reset_ms: 20 };
       accounts.push(account);
@@ -111,7 +126,46 @@ try {
   await sheet.waitFor();
   assert.equal(await sheet.getByLabel('Phone for new account').inputValue(), clone.id);
   assert.equal(writes.length, 3);
+  await sheet.getByRole('button', { name: 'Close', exact: true }).click();
+  await sheet.waitFor({ state: 'detached' });
+
+  // Reopen the old email after a reset. Failed launches keep the current phone intact.
+  await button(accounts[0].email).click();
+  const reopen = button('Open & sign in');
+  await reopen.click();
+  await page.getByText('Phone unavailable. Please retry.').waitFor();
+  await active(salt);
+  assert.equal(accounts[0].device_reset_ms, 10);
+  await reopen.evaluate(el => { el.click(); el.click(); });
+  await active(clone);
+  await page.getByText('Tap the email field to fill it, then tap Continue.').waitFor();
+  const first = { email: accounts[0].email, device: clone.id, device_reset_ms: 11 };
+  assert.deepEqual(writes.slice(3).map(w => w.api), [
+    '/saltstraw/open-account', '/saltstraw/open-account', '/saltstraw/sign-in-screen'
+  ]);
+  assert.deepEqual(writes[3].body, first);
+  assert.deepEqual(writes[4].body, first);
+  assert.deepEqual(writes[5].body, { ...first, action: 'navigate' });
+  assert.equal(await page.locator('[data-page-scroller]').last().evaluate(el => el.scrollTop), 0);
+
+  // Reopening an assigned account preserves its app screen even without the helper.
+  helper = false;
+  spare.salt_straw_installed = false;
+  accounts.push({ email: 'older@example.test', device: clone.id, device_reset_ms: 1 });
+  await page.reload();
+  await active(clone);
+  await button(accounts[2].email).click();
+  await page.getByText('No phone available.', { exact: false }).waitFor();
+  assert.equal(await reopen.count(), 0);
+  await button(accounts[1].email).click();
+  await button('Open app').click();
+  await active(salt);
+  assert.equal(writes.length, 7);
+  assert.deepEqual(writes.at(-1), { api: '/saltstraw/open-account', query: '', body: {
+    email: accounts[1].email, device: salt.id, device_reset_ms: 20
+  } });
   assert.deepEqual(errors, []);
+  console.log('Saved email selection, retry, sign-in navigation and occupied phones passed.');
   console.log('Salt & Straw phone selection, confirmation, live swaps, reload and background reset passed.');
 } finally {
   await browser.close();

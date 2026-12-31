@@ -65,22 +65,28 @@ pub(super) fn grant(serial: &str) -> bool {
     }) {
         return true;
     }
-    // Android may still be finalizing system app permissions during first boot.
-    // Re-read after granting and retry only the packages still missing access.
-    for pass in 0..=3 {
+    // An app's notification permission can appear after its install command
+    // finishes. Drain Android's package work before checking the grants.
+    for queue in ["wait-for-handler", "wait-for-background-handler"] {
+        let _ = adb(serial, &["shell", "pm", queue, "--timeout", "3000"]);
+    }
+    let mut confirming = false;
+    for pass in 0..=5 {
         if pass > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Allow first-boot permission updates to settle after the first
+            // clean read. A late grant or a failed read restarts confirmation.
+            let delay = if confirming { 4000 } else { 500 };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
         }
-        let Some(dump) = read(serial) else { continue };
-        let Some(packages) = pending(&dump) else {
+        let dump = read(serial);
+        let Some(packages) = dump.as_deref().and_then(pending) else {
+            confirming = false;
             continue;
         };
-        if packages.is_empty() {
+        if confirming && packages.is_empty() {
             return true;
         }
-        if pass == 3 {
-            break;
-        }
+        confirming = packages.is_empty();
         for package in packages {
             // Continue through the list if a particular system app rejects a grant.
             let _ = adb(
@@ -94,8 +100,17 @@ pub(super) fn grant(serial: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::android) fn assert_granted(serial: &str) {
+        let dump = read(serial).unwrap();
+        let missing = pending(&dump).unwrap();
+        assert!(
+            missing.is_empty(),
+            "Missing notification access for {missing:?}"
+        );
+    }
 
     #[test]
     fn only_grant_missing_owner_permissions_on_installed_apps() {

@@ -34,6 +34,8 @@ struct SaltStrawAccount {
     device_reset_ms: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     opened_sign_in: String,
+    #[serde(default)]
+    sign_in_since_ms: i64,
     first_name: String,
     last_name: String,
     created_at: String,
@@ -282,6 +284,73 @@ async fn open_apk(
     ao_extras::android::open_salt_straw(ctx, i.device, i.device_reset_ms)
         .await
         .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAccount {
+    email: String,
+    device: String,
+    device_reset_ms: i64,
+}
+
+impl OpenAccount {
+    fn select<'a>(
+        &self,
+        config: &'a mut SaltStrawConfig,
+        still_assigned: impl FnOnce(&str, i64) -> bool,
+    ) -> ApiResult<&'a mut SaltStrawAccount> {
+        let occupied = in_use(config, &self.device, self.device_reset_ms);
+        let account = config
+            .accounts
+            .iter_mut()
+            .find(|a| !self.email.is_empty() && a.email == self.email)
+            .ok_or_else(|| ApiError::NotFound("Saved account not found.".into()))?;
+        if account.device == self.device && account.device_reset_ms == self.device_reset_ms {
+            return Ok(account);
+        }
+        if occupied {
+            return Err(ApiError::Conflict(
+                "That phone already has an account. Refresh and choose another phone.".into(),
+            ));
+        }
+        if !account.device.is_empty() && still_assigned(&account.device, account.device_reset_ms) {
+            return Err(ApiError::Conflict(
+                "This account is on another phone. Refresh to reopen it there.".into(),
+            ));
+        }
+        // Associate the inbox with this phone for the normal, user-confirmed
+        // login. Never transfer an Android login or count another signup.
+        account.device.clone_from(&self.device);
+        account.device_reset_ms = self.device_reset_ms;
+        account.sign_in_since_ms = ao_core::now_ms();
+        Ok(account)
+    }
+}
+
+async fn open_account(
+    State(ctx): State<Ctx>,
+    Json(req): Json<OpenAccount>,
+) -> ApiResult<Json<Value>> {
+    // Finish saving a successful launch if the PWA goes to sleep during boot.
+    tokio::spawn(async move {
+        let _guard = WRITING
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
+        let mut saved = config(ctx.module_config("saltstraw"));
+        let account = req.select(&mut saved, |id, reset| {
+            ao_extras::android::has_device_session(&ctx, id, reset)
+        })?;
+        let live =
+            ao_extras::android::open_salt_straw(ctx.clone(), req.device, req.device_reset_ms)
+                .await?;
+        let response = json!({"instance": live, "account": public_account(account)});
+        ctx.save_module_config("saltstraw", &saved)
+            .map_err(ApiError::internal)?;
+        Ok(Json(response))
+    })
+    .await
+    .map_err(|_| ApiError::internal("Could not confirm app launch. Refresh Salt & Straw."))?
 }
 
 #[derive(Deserialize)]
@@ -741,6 +810,7 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw", get(status))
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/apk", post(open_apk))
+        .route("/saltstraw/open-account", post(open_account))
         .route("/saltstraw/sign-in-screen", post(sign_in_screen))
         .route("/saltstraw/sign-in", post(sign_in::open))
         .route("/saltstraw/rewards", get(rewards))
@@ -754,6 +824,57 @@ pub fn router() -> Router<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_account_reopens_only_on_its_phone_or_a_free_session() {
+        let mut c = SaltStrawConfig {
+            next_number: 12,
+            ..Default::default()
+        };
+        let mut req = OpenAccount {
+            device: "clone".into(),
+            device_reset_ms: 12,
+            email: "saved@example.test".into(),
+        };
+        let saved = SaltStrawAccount {
+            email: req.email.clone(),
+            device: req.device.clone(),
+            device_reset_ms: 10,
+            created_at: "2026-12-31T10:00:00Z".into(),
+            pickup_cart: "keep".into(),
+            opened_sign_in: "used".into(),
+            ..Default::default()
+        };
+        c.accounts.push(saved.clone());
+        assert!(req.select(&mut c, |_, _| true).is_err());
+        let a = req.select(&mut c, |_, _| false).unwrap();
+        assert_eq!(a.device_reset_ms, 12);
+        assert_eq!(a.created_at, saved.created_at);
+        assert_eq!(a.pickup_cart, "keep");
+        assert_eq!(a.opened_sign_in, "used");
+        assert!(a.sign_in_since_ms > 0);
+        let since = a.sign_in_since_ms;
+        assert_eq!(
+            req.select(&mut c, |_, _| true).unwrap().sign_in_since_ms,
+            since
+        );
+        assert_eq!(c.accounts.len(), 1);
+        assert_eq!(c.next_number, 12);
+        req.device = "other".into();
+        c.accounts.push(SaltStrawAccount {
+            email: "other@example.test".into(),
+            device: req.device.clone(),
+            device_reset_ms: 12,
+            ..Default::default()
+        });
+        assert!(req.select(&mut c, |_, _| false).is_err());
+        c.deleted_accounts.push(c.accounts.pop().unwrap());
+        assert!(req.select(&mut c, |_, _| false).is_err());
+        req.email = "other@example.test".into();
+        assert!(req.select(&mut c, |_, _| false).is_err());
+        req.email = "unknown@example.test".into();
+        assert!(req.select(&mut c, |_, _| false).is_err());
+    }
+
     #[test]
     fn screen_shortcut_is_scoped_to_the_active_device_account() {
         let mut c = SaltStrawConfig::default();

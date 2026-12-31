@@ -81,6 +81,8 @@
   let status = $state<Status>();
   let selected = $state('');
   let openAccount = $state('');
+  let openingSaved = $state('');
+  let savedError = $state('');
   let instances = $state<Device[]>([]);
   let selectedId = $state('');
   const opened = $state<Record<string, number>>({});
@@ -135,6 +137,12 @@
 
   function signupBlock(d: Device) {
     return setupProblem(d) || (inUse(d) ? 'This phone already has an account for this session.' : '');
+  }
+
+  function phoneForSaved(a: Account) {
+    const assigned = instances.find(d => matches(d, a));
+    if (assigned) return setupProblem(assigned) ? undefined : assigned;
+    return [device, partner, ...instances].find((d): d is Device => !!d && !signupBlock(d));
   }
 
   function openSwap() {
@@ -384,6 +392,40 @@
     } finally { launching = false; }
   }
 
+  async function openSaved(a: Account, target: Device) {
+    if (busy || starting.length || phoneForSaved(a)?.id !== target.id) return;
+    const sameSession = matches(target, a);
+    openingSaved = a.email;
+    launching = true;
+    savedError = '';
+    try {
+      const { instance, account } = await api.post<{ instance: Device; account: Account }>(
+        '/saltstraw/open-account', { email: a.email, ...sessionFor(target) }, { timeoutMs: 150000, retries: 0 });
+      if (!instance?.running || instance.id !== target.id || instance.last_reset_ms !== target.last_reset_ms
+          || account?.email !== a.email || !matches(instance, account)) {
+        throw new Error('Phone changed. Refresh Salt & Straw and try again.');
+      }
+      replaceDevice(instance);
+      accounts = accounts.map(item => item.email === a.email ? account : item);
+      if (!sameSession) delete openedMail[a.email];
+      opened[instance.id] = instance.last_reset_ms;
+      chooseDevice(instance.id, instance.id !== selectedId);
+    } catch (e) {
+      savedError = e instanceof Error ? e.message : 'Could not open this account. Refresh and try again.';
+      return;
+    } finally {
+      launching = false;
+      openingSaved = '';
+    }
+
+    await tick();
+    if (!layer?.active || current?.email !== a.email || !showing) return;
+    viewer?.closest('[data-page-scroller]')?.scrollTo({ top: 0 });
+    // A phone already assigned to this account may still be signed in.
+    // Leave its app screen intact. On a fresh phone show the normal login form.
+    if (!sameSession && canNavigate && !document.hidden) void controlScreen('navigate');
+  }
+
   async function signup(details: object, d = device) {
     if (!d || signupBlock(d) || busy || starting.length || !status) return false;
     signingUp = true;
@@ -409,6 +451,7 @@
   }
 
   async function remove(a: Account) {
+    if (openingSaved) return;
     try {
       await api.del('/saltstraw/accounts/' + encodeURIComponent(a.email));
       if (current?.email === a.email) {
@@ -677,9 +720,29 @@
     <ListGroup header="Saved accounts">
       {#each accounts.filter(a => a.email !== current?.email) as a (a.email)}
         <AccountRow service="saltstraw" account={a}
-          selected={selected === a.email} onselect={() => selected = selected === a.email ? '' : a.email}
+          selected={selected === a.email} onselect={() => {
+            if (openingSaved) return;
+            savedError = '';
+            selected = selected === a.email ? '' : a.email;
+          }}
           ondelete={() => remove(a)} open={openAccount === a.email}
-          onopenchange={o => openAccount = o ? a.email : ''} />
+          onopenchange={o => openAccount = o ? a.email : ''}>
+          {#snippet actions()}
+            {@const target = phoneForSaved(a)}
+            <div class="saved-action" {@attach node => node.scrollIntoView({ block: 'nearest' })}>
+              {#if target}
+                <Button full label={matches(target, a) ? 'Open app' : 'Open & sign in'}
+                  disabled={busy || !!starting.length} loading={openingSaved === a.email}
+                  onclick={() => openSaved(a, target)} />
+                <span>{phoneName(target)} · After 30 minutes of inactivity, this phone erases all app data.</span>
+              {:else}
+                <span>No phone available. Wait for a reset to finish or set up another phone.</span>
+                <Button size="sm" variant="tinted" label="Manage devices" to="android" />
+              {/if}
+              {#if savedError}<span class="problem" role="alert">{savedError}</span>{/if}
+            </div>
+          {/snippet}
+        </AccountRow>
       {/each}
     </ListGroup>
   {/if}
@@ -715,6 +778,8 @@
 </Sheet>
 
 <style>
+  .saved-action { display:grid; gap:8px; padding:0 16px 12px; font-size:var(--fs-footnote); line-height:1.4; color:var(--label-2); }
+  .saved-action .problem { padding:0; margin:0; }
   .phone-header, .session-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; }
   .phone-header { margin:0 4px 12px; }
   .phone { position:relative; display:flex; align-items:center; gap:6px; min-width:0; min-height:44px; }

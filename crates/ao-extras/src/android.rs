@@ -804,10 +804,27 @@ pub fn reserve_for_signup(
     Ok((find_instance(&store(ctx), id)?, guard))
 }
 
+/// A stopped phone still owns its account until reset or deletion.
+pub fn has_device_session(ctx: &Ctx, id: &str, reset_ms: i64) -> bool {
+    store(ctx)
+        .instances
+        .lock()
+        .get(id)
+        .is_some_and(|i| i.last_reset_ms == reset_ms)
+}
+
 pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
     tokio::task::spawn_blocking(move || {
         let _guard = LIFECYCLE.blocking_lock();
-        if find_instance(&store(&ctx), &id)?.last_reset_ms != expected_reset {
+        let target = find_instance(&store(&ctx), &id)?;
+        if !target.salt_straw_installed
+            || matches!(target.idle_reset, IdleReset::Resetting | IdleReset::Failed)
+        {
+            return Err(ApiError::Conflict(
+                "Phone setup is incomplete. Check Android devices.".into(),
+            ));
+        }
+        if target.last_reset_ms != expected_reset {
             return Err(ApiError::Conflict(
                 "This emulator was reset. Refresh the device list.".into(),
             ));
@@ -1209,6 +1226,7 @@ mod disposable_test {
             .block_on(open_salt_straw(ctx.clone(), i.id.clone(), i.last_reset_ms))
             .unwrap();
         assert!(opened.idle_reset.waiting());
+        notifications::tests::assert_granted(serial);
         assert!(adb(serial, &["shell", "touch", "/sdcard/ao-test-marker"])
             .unwrap()
             .status
@@ -1259,6 +1277,7 @@ mod disposable_test {
         .status
         .success());
         launch_salt_straw(serial).unwrap();
+        notifications::tests::assert_granted(serial);
         s.instances.lock().remove(&i.id);
         std::fs::remove_dir_all(dir).unwrap();
     }

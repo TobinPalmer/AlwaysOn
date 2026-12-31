@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import Button from '$lib/ui/Button.svelte';
   import { toast } from '$lib/core/toast.svelte.js';
   import { copyText } from '../monitor/util';
@@ -7,7 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
 
   type Account = { email: string; password?: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
-  let { account, service, selected, open, onselect, ondelete, onopenchange, location, waiting = false, revision = 0 }: {
+  let { account, service, selected, open, onselect, ondelete, onopenchange, actions, location, waiting = false, revision = 0 }: {
     account: Account;
     service: 'coffeebean' | 'saltstraw';
     selected: boolean;
@@ -15,6 +16,7 @@
     onselect: () => void;
     ondelete: () => void;
     onopenchange: (open: boolean) => void;
+    actions?: Snippet;
     location?: string;
     waiting?: boolean;
     revision?: number;
@@ -39,6 +41,7 @@
     </div>
   </SwipeDelete>
   {#if selected}
+    {@render actions?.()}
     {#key revision}
       <AccountInbox {service} email={account.email} {waiting} />
     {/key}
