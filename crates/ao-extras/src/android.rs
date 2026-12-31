@@ -634,13 +634,24 @@ async fn stream(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Res
     activity();
     let s = store(&ctx); let i = find_instance(&s, &id)?;
     let serial = i.serial.ok_or_else(|| ApiError::Conflict("instance is not connected".into()))?;
-    let mut child = tokio::process::Command::new(tool("platform-tools/adb"))
-        .args(["-s", &serial, "exec-out", "screenrecord", "--output-format=h264", "--size", "540x960", "--bit-rate", "2500000", "--time-limit", "3", "-"])
+    let mut adb_child = tokio::process::Command::new(tool("platform-tools/adb"))
+        .args(["-s", &serial, "exec-out", "screenrecord", "--output-format=h264", "--size", "540x960", "--bit-rate", "600000", "--time-limit", "30", "-"])
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
         .map_err(ApiError::internal)?;
-    let stdout = child.stdout.take().ok_or_else(|| ApiError::internal("stream unavailable"))?;
+    let mut ffmpeg = tokio::process::Command::new(std::env::var("ALWAYSON_FFMPEG").unwrap_or_else(|_| "/opt/homebrew/bin/ffmpeg".into()))
+        .args(["-hide_banner", "-loglevel", "error", "-f", "h264", "-i", "pipe:0", "-vf", "fps=20", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "450k", "-maxrate", "600k", "-bufsize", "900k", "-f", "h264", "pipe:1"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
+        .map_err(ApiError::internal)?;
+    let mut source = adb_child.stdout.take().ok_or_else(|| ApiError::internal("stream unavailable"))?;
+    let mut sink = ffmpeg.stdin.take().ok_or_else(|| ApiError::internal("stream unavailable"))?;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut source, &mut sink).await;
+        drop(sink);
+        let _ = adb_child.wait().await;
+    });
+    let stdout = ffmpeg.stdout.take().ok_or_else(|| ApiError::internal("stream unavailable"))?;
     let stream = tokio_util::io::ReaderStream::new(stdout);
-    tokio::spawn(async move { let _ = child.wait().await; });
+    tokio::spawn(async move { let _ = ffmpeg.wait().await; });
     Ok(Response::builder().header(header::CONTENT_TYPE, "video/h264").body(axum::body::Body::from_stream(stream)).map_err(ApiError::internal)?)
 }
 async fn input(

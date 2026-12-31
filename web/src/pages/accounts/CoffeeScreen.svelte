@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Button from '$lib/ui/Button.svelte';
-  import { api } from '$lib/core/api';
+  import { api, authedUrl } from '$lib/core/api';
 
   let { device }: { device: string } = $props();
   let busy = $state('');
   let message = $state('');
   let frame = $state('');
+  let streaming = $state(true);
   let path = $derived('/android/instances/' + device);
   let start: { x: number; y: number; pointer: number; time: number } | undefined;
 
@@ -17,7 +18,7 @@
     const url = path + '/screenshot';
     async function refresh() {
       try {
-        if (document.hidden || start) return;
+        if (document.hidden || start || streaming) return;
         const response = await api.get<Response>(url, { raw: true, retries: 0, signal: controller.signal, query: { t: Date.now() } });
         const blob = await response.blob();
         if (controller.signal.aborted || start) return;
@@ -46,17 +47,19 @@
   }
 
   function point(event: PointerEvent) {
-    const img = event.currentTarget as HTMLImageElement;
+    const img = event.currentTarget as HTMLImageElement | HTMLVideoElement;
     const rect = img.getBoundingClientRect();
+    const width = 'videoWidth' in img ? img.videoWidth : img.naturalWidth;
+    const height = 'videoHeight' in img ? img.videoHeight : img.naturalHeight;
     return {
-      x: Math.round((event.clientX - rect.left) * img.naturalWidth / rect.width),
-      y: Math.round((event.clientY - rect.top) * img.naturalHeight / rect.height),
+      x: Math.round((event.clientX - rect.left) * width / rect.width),
+      y: Math.round((event.clientY - rect.top) * height / rect.height),
       pointer: event.pointerId
     };
   }
   function down(e: PointerEvent) {
     if (busy || !e.isPrimary) return;
-    (e.currentTarget as HTMLImageElement).setPointerCapture(e.pointerId);
+    (e.currentTarget as HTMLImageElement | HTMLVideoElement).setPointerCapture(e.pointerId);
     start = { ...point(e), time: performance.now() };
   }
   function up(e: PointerEvent) {
@@ -73,7 +76,10 @@
 </script>
 <div class="screen">
   {#if message}<small>{message}</small>{/if}
-  {#if frame}
+  {#if streaming}
+    <video src={authedUrl(path + '/stream')} autoplay muted playsinline onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined} onerror={() => streaming = false} onended={() => streaming = false} aria-label="Live Coffee Bean app"></video>
+    <div class="controls"><Button size="sm" label="Back" variant="gray" disabled={!!busy} onclick={() => input({ kind: 'key', key: 'BACK' })} /></div>
+  {:else if frame}
     <img src={frame} draggable="false" alt="Live Coffee Bean app" onpointerdown={down} onpointerup={up} onpointercancel={() => start = undefined} />
     <div class="controls">
       <Button size="sm" label="Back" variant="gray" disabled={!!busy} onclick={() => input({ kind: 'key', key: 'BACK' })} />
@@ -84,4 +90,5 @@
   .screen { display: grid; gap: 10px; }
   .controls { display: flex; justify-content: center; gap: 8px; }
   img { width: min(100%, 41svh); justify-self: center; border-radius: 12px; touch-action: none; user-select: none; -webkit-touch-callout: none; }
+  video { width: min(100%, 41svh); justify-self: center; border-radius: 12px; touch-action: none; user-select: none; background: #111; }
 </style>

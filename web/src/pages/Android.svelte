@@ -18,6 +18,7 @@
   let selected = $state<string | null>(null);
   let tick = $state(0);
   let fullscreen = $state<string | null>(null);
+  let streaming = $state<Record<string, boolean>>({});
   let start: {x:number; y:number; time:number; pointer:number} | null = null;
 
   async function refresh() {
@@ -57,15 +58,17 @@
     finally { resetting = null; }
   }
   function point(event: PointerEvent) {
-    const img = event.currentTarget as HTMLImageElement;
+    const img = event.currentTarget as HTMLImageElement | HTMLVideoElement;
     const rect = img.getBoundingClientRect();
-    const x = Math.max(0, Math.min(img.naturalWidth-1, Math.floor((event.clientX-rect.left)*img.naturalWidth/rect.width)));
-    const y = Math.max(0, Math.min(img.naturalHeight-1, Math.floor((event.clientY-rect.top)*img.naturalHeight/rect.height)));
+    const width = 'videoWidth' in img ? img.videoWidth : img.naturalWidth;
+    const height = 'videoHeight' in img ? img.videoHeight : img.naturalHeight;
+    const x = Math.max(0, Math.min(width-1, Math.floor((event.clientX-rect.left)*width/rect.width)));
+    const y = Math.max(0, Math.min(height-1, Math.floor((event.clientY-rect.top)*height/rect.height)));
     return {x,y};
   }
   function down(event: PointerEvent) {
     const img = event.currentTarget as HTMLImageElement;
-    if (!event.isPrimary || !img.naturalWidth) return;
+    if (!event.isPrimary || (!('videoWidth' in img) && !img.naturalWidth) || ('videoWidth' in img && !img.videoWidth)) return;
     img.setPointerCapture(event.pointerId);
     start = {...point(event), time:performance.now(), pointer:event.pointerId};
   }
@@ -115,7 +118,11 @@
         </ListRow>
         {#if i.running}
           <div class="screen-card" class:fullscreen={fullscreen === i.id}>
-            <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
+            {#if streaming[i.id] !== false}
+              <video src={authedUrl(`/android/instances/${i.id}/stream`)} autoplay muted playsinline onerror={() => streaming = {...streaming, [i.id]: false}} onended={() => streaming = {...streaming, [i.id]: false}} draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} aria-label={`${i.name} screen`}></video>
+            {:else}
+              <img draggable="false" onpointerdown={down} onpointercancel={() => start = null} onpointerup={(e) => tap(i, e)} src={authedUrl(`/android/instances/${i.id}/screenshot`, { t: tick })} alt={`${i.name} screen`} />
+            {/if}
             <div class="controls"><Button size="sm" variant="gray" label="Refresh" onclick={() => tick += 1} /><Button size="sm" variant="tinted" label={fullscreen === i.id ? "Exit" : "Full screen"} onclick={() => full(i)} /><Button size="sm" variant="gray" label="Text" onclick={() => typeText(i)} /><Button size="sm" variant="gray" label="Back" onclick={() => key(i, 'BACK')} /><Button size="sm" variant="destructive" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="destructive" label="Delete" onclick={() => remove(i)} /></div>
           </div>
         {:else}<div class="device-meta">Android ID <code>{i.android_id}</code> · {i.salt_straw_installed ? 'All templates installed' : 'Template installation incomplete'} <span class="stopped-actions"><Button size="sm" variant="tinted" loading={resetting === i.id} label="Reset device" onclick={() => reset(i)} /><Button size="sm" variant="plain" label="Delete" onclick={() => remove(i)} /></span></div>{/if}
@@ -128,6 +135,7 @@
   .intro { color: var(--label-2); margin: 0 4px 16px; }
   .screen-card { margin: -8px 0 14px; padding: 0 14px 12px; }
   .screen-card img { display: block; width: auto; height: auto; margin: auto; max-width: 100%; max-height: 54dvh; object-fit: contain; border-radius: 14px; background: #111; touch-action: none; cursor: pointer; }
+  .screen-card video { display: block; width: auto; height: auto; margin: auto; max-width: 100%; max-height: 54dvh; object-fit: contain; border-radius: 14px; background: #111; touch-action: none; cursor: pointer; }
   .screen-card.fullscreen { position: fixed; inset: 0; z-index: 100; margin: 0; padding: max(12px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom)); background: #000; display: grid; place-items: center; }
   .screen-card.fullscreen img { max-height: calc(100dvh - 170px); max-width: 96vw; }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
