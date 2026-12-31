@@ -423,6 +423,8 @@ pub fn permission_for_path(path: &str) -> Option<&'static str> {
     match p {
         "/camera/snapshot" | "/stream/camera" | "/actions/camera.snapshot" => Some("camera"),
         "/stream/mic" => Some("mic"),
+        // CPX renders a live terminal, including sign-in prompts.
+        "/usage/cpx" | "/usage/cpx/session" => Some("screen"),
         "/screen/shot" | "/stream/screen" | "/actions/screen.screenshot" => Some("screen"),
         _ => None,
     }
@@ -868,6 +870,8 @@ mod tests {
         assert_eq!(permission_for_path("/stream/mic"), Some("mic"));
         assert_eq!(permission_for_path("/screen/shot"), Some("screen"));
         assert_eq!(permission_for_path("/actions/screen.screenshot"), Some("screen"));
+        assert_eq!(permission_for_path("/api/v1/usage/cpx/session"), Some("screen"));
+        assert_eq!(permission_for_path("/usage/cpx"), Some("screen"));
         assert_eq!(permission_for_path("/camera/devices"), None);
         assert_eq!(permission_for_path("/stream/talk"), None);
     }

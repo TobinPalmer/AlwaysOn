@@ -309,6 +309,7 @@ pub fn router() -> ModRouter {
         .route("/usage/ai/refresh", post(h_refresh))
         .route("/usage/codex/accounts", get(cliproxy::accounts))
         .route("/usage/codex/ping", post(cliproxy::ping))
+        .route("/usage/codex/reconnect", post(cliproxy::reconnect))
 }
 
 async fn h_get(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {

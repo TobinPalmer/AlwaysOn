@@ -8,7 +8,9 @@ use reqwest::{header::HeaderValue, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -35,10 +37,14 @@ struct Credential {
     kind: String,
     account_type: String,
     auth_index: String,
+    name: String,
     email: String,
     id_token: Option<AccountId>,
     disabled: bool,
     status: String,
+    status_code: Option<u16>,
+    status_message: String,
+    last_error: Option<serde_json::Value>,
     requires_sign_in: bool,
     quota_blocked: bool,
     unavailable: bool,
@@ -74,14 +80,36 @@ struct Account {
     label: String,
     state: &'static str,
     reset_ms: Option<i64>,
+    handle: Option<String>,
     #[serde(skip)]
     index: String,
+    #[serde(skip)]
+    name: String,
 }
 
 impl Credential {
+    fn unauthorized(&self) -> bool {
+        self.status_code == Some(401)
+            || (self.status == "error"
+                && (self
+                    .last_error
+                    .as_ref()
+                    .and_then(|e| e["status_code"].as_u64())
+                    == Some(401)
+                    || ["HTTP ", "HTTP/1.1 ", "HTTP/2 "].iter().any(|prefix| {
+                        self.status_message
+                            .trim()
+                            .strip_prefix(prefix)
+                            .and_then(|s| s.split_whitespace().next())
+                            .is_some_and(|s| s.trim_end_matches(':') == "401")
+                    })))
+    }
+
     fn state(&self) -> &'static str {
         if self.disabled || self.status.eq_ignore_ascii_case("disabled") {
             "disabled"
+        } else if self.unauthorized() {
+            "http_401"
         } else if self.requires_sign_in {
             "sign_in"
         } else if self.quota_blocked {
@@ -153,11 +181,17 @@ fn select(inventory: Inventory) -> Vec<Account> {
             ),
             _ => format!("Account {number}"),
         };
+        // Bind the control to this registration, never a mutable list position or masked label.
+        static SALT: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let handle = (!f.auth_index.is_empty() && f.state() != "disabled")
+            .then(|| format!("{:016x}", SALT.hash_one((&f.auth_index, &email, id))));
         rows.push(Account {
+            handle,
             label,
             state: f.state(),
             reset_ms: f.reset_ms(),
             index: f.auth_index,
+            name: f.name,
         });
     }
     rows
@@ -223,6 +257,40 @@ impl Proxy {
         Ok(select(inventory))
     }
 
+    async fn reconnect(&self, handle: &str) -> ApiResult<()> {
+        let _guard = RUN
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Another Codex request is in progress.".into()))?;
+        let row = self
+            .list()
+            .await?
+            .into_iter()
+            .find(|a| a.handle.as_deref() == Some(handle))
+            .ok_or_else(|| {
+                ApiError::Conflict("Account changed. Refresh the account list.".into())
+            })?;
+        let mut payload = serde_json::json!({"auth_index":row.index});
+        if !row.name.is_empty() {
+            payload["name"] = row.name.into();
+        }
+        let res = self
+            .client
+            .post(format!("{}/refresh", self.base))
+            .header(reqwest::header::AUTHORIZATION, self.auth.clone())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| {
+                ApiError::bad("Couldn’t confirm the refresh. Check the account before retrying.")
+            })?;
+        if !res.status().is_success() {
+            return Err(ApiError::bad(
+                "Session refresh failed. Sign in again with CPX.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn verify(&self, mut a: Account) -> Account {
         if a.state != "ready" {
             return a;
@@ -236,6 +304,7 @@ impl Proxy {
             .await;
         a.state = match response {
             Err(_) => "unknown",
+            Ok(res) if res.status() == StatusCode::UNAUTHORIZED => "http_401",
             Ok(res) if res.status() == StatusCode::TOO_MANY_REQUESTS => "limited",
             Ok(res) if res.status().is_success() => match res.json::<Verification>().await {
                 Ok(v) if v.status == "ok" && v.verified => match v.credential {
@@ -265,6 +334,19 @@ impl Proxy {
             checked_ms: now_ms(),
         })
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReconnectRequest {
+    handle: String,
+}
+
+pub(super) async fn reconnect(Json(request): Json<ReconnectRequest>) -> ApiResult<StatusCode> {
+    let proxy = Proxy::local().await?;
+    tokio::spawn(async move { proxy.reconnect(&request.handle).await })
+        .await
+        .map_err(|_| ApiError::internal("Session refresh interrupted."))??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn accounts() -> ApiResult<Json<Report>> {
@@ -336,6 +418,22 @@ mod tests {
         assert!(!json.contains("demo@") && !json.contains("current") && !json.contains("ab…"));
     }
 
+    #[test]
+    fn identifies_401_without_forwarding_private_details() {
+        let rows = select(serde_json::from_value(json!({"files":[
+            {"provider":"codex","auth_index":"private1","status_code":401},
+            {"provider":"codex","auth_index":"private2","status":"error","status_message":"HTTP/2 401: private"},
+            {"provider":"codex","auth_index":"private3","status":"error","last_error":{"status_code":401}},
+            {"provider":"codex","auth_index":"private4","status_code":401,"disabled":true}
+        ]})).unwrap());
+        assert!(rows[..3]
+            .iter()
+            .all(|a| a.state == "http_401" && a.handle.is_some()));
+        assert_eq!(rows[3].state, "disabled");
+        assert!(rows[3].handle.is_none());
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+    }
+
     #[tokio::test]
     async fn requires_confirmation() {
         assert!(ping(Json(PingRequest { confirm: false })).await.is_err());
@@ -366,7 +464,9 @@ mod tests {
         for (index, expected) in [("busy", "limited"), ("unmatched", "unknown")] {
             let account = Account {
                 label: "Example".into(),
+                handle: None,
                 index: index.into(),
+                name: String::new(),
                 state: "ready",
                 reset_ms: None,
             };
@@ -384,9 +484,13 @@ mod tests {
         let router = Router::new()
             .route("/v8/management/credentials", get(|| async { Json(json!({"files":[
                 {"provider":"codex","auth_index":"first"},
-                {"provider":"codex","auth_index":"second"},
+                {"provider":"codex","auth_index":"second","name":"second.json"},
                 {"provider":"codex","auth_index":"third","quota_blocked":true}
             ]})) }))
+            .route("/v8/management/credentials/refresh", post(|Json(body):Json<Value>| async move {
+                assert_eq!(body,json!({"auth_index":"second","name":"second.json"}));
+                StatusCode::NO_CONTENT
+            }))
             .route("/v8/management/credentials/verify",post(move |headers: HeaderMap, Json(input): Json<Value>| {
                 let (a,b,h) = (a.clone(),b.clone(),h.clone());
                 async move {
@@ -409,7 +513,13 @@ mod tests {
         let service = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        assert_eq!(proxy.list().await.unwrap().len(), 3);
+        let rows = proxy.list().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(proxy.reconnect("second").await.is_err());
+        proxy
+            .reconnect(rows[1].handle.as_deref().unwrap())
+            .await
+            .unwrap();
         assert!(hits.lock().await.is_empty());
         let running = proxy.clone();
         let task = tokio::spawn(async move { running.run().await.unwrap() });

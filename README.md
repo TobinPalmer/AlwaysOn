@@ -130,7 +130,18 @@ pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 
 Open **More → AI Usage → Codex accounts** on a computer running CLIProxyAPI v8. **Ping all ready accounts** sends one minimal inference request to each available Codex login in parallel. Each request consumes a small amount of quota. CLIProxyAPI chooses the model for its built-in verification prompt. Accounts at their limit, disabled, unavailable or needing sign-in are listed separately. The provider controls each window and an existing window keeps its original reset time.
 
-AlwaysOn connects to the local proxy on port 8317 using the management key in `~/cliproxyapi/.management-key`. Set `ALWAYSON_CLIPROXY_PORT` or `ALWAYSON_CLIPROXY_KEY_FILE` on the agent to change those defaults. Refreshing or opening the page only reads account status. The phone receives masked labels, results and available reset times.
+AlwaysOn connects to the local proxy on port 8317 using the management key in `~/cliproxyapi/.management-key`. Set `ALWAYSON_CLIPROXY_PORT` or `ALWAYSON_CLIPROXY_KEY_FILE` on the agent to change those defaults. Refreshing or opening the page only reads account status. The account list uses masked labels and opaque handles. **Retry session** requests a single refresh of that registration. If the provider has revoked access or reports HTTP 401, use **Sign in again**.
+
+#### CPX remote controls
+
+Install CPX on the computer using its installer. AlwaysOn looks for `~/.local/bin/cliproxy-hub` or `cpx` on the agent’s PATH. On macOS and Linux you can set `ALWAYSON_CPX` to an absolute executable path. On Windows install CPX inside the configured WSL distribution as the configured user. The CPX controls work even when the native proxy inventory is unavailable.
+
+- **Sync vault** runs `cpx vault sync` after confirmation. Close KeePassXC first. An unlocked sync reconciles shared sessions and can remove accounts missing from the vault. If cleanup is deferred, use **CPX tools → Unlock vault**, then sync again.
+- **Reconnect** opens the account pool. Select the matching email with the arrows, tap **Device sign-in**, and authorize the displayed code on OpenAI’s device page. Check the selected identity before approving. For stored logins use **CPX dashboard → Reconnect**. If CPX needs a visible browser, choose **Show browser** and finish in Chromium on the computer.
+- **Add account** starts `cpx new`. Enter or paste each field, review and confirm inside CPX. Phone verification prompts appear there. For a device-only login, use **Reconnect → Add locally** and complete Chromium sign-in on the computer.
+- **CPX tools** includes the interactive dashboard, directory and vault operations, HTTP 401 retry settings, recovery, proxy updates and T3 model controls. The dashboard automatically starts its normal sync and scan. CPX platform limits still apply, including Linux-only service updates.
+
+Use HTTPS on a trusted connection. A paired device with screen access can operate CPX and see its full terminal, including emails and temporary authorization codes. A one-use ticket starts one fixed CPX operation. AlwaysOn does not store terminal input or output. CPX manages any saved credentials, clipboard actions and password caching on the computer. Keep the sheet open during sign-in. Closing it or leaving the session idle for 15 minutes ends the remote terminal. Check results before repeating an interrupted operation.
 
 ### Coffee Bean
 

@@ -81,6 +81,7 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .merge(ao_extras::router())
         .merge(ao_ai::router())
         .merge(coffeebean::router())
+        .merge(crate::cpx::routes())
         .merge(saltstraw::router())
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth::require_auth));
 

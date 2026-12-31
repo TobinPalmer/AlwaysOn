@@ -10,6 +10,7 @@
 
 mod auth;
 mod coffeebean;
+mod cpx;
 mod inbox;
 mod saltstraw;
 mod stats;
