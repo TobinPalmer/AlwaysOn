@@ -76,7 +76,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'battery', title: 'Battery', icon: 'battery', group: 'monitor', cap: 'battery', tint: 'good', summary: 'Health, cycles and charge limit', load: () => import('$pages/Battery.svelte') },
   { path: 'network', title: 'Network', icon: 'network', group: 'monitor', cap: 'network', tint: 'cool', summary: 'Interfaces, IPs and speed test', load: () => import('$pages/Network.svelte') },
   { path: 'timeline', title: 'Timeline', icon: 'timeline', group: 'monitor', tint: 'neutral', summary: 'Everything that happened on your PC', load: () => import('$pages/Timeline.svelte') },
-  { path: 'usage', title: 'AI Usage', icon: 'chart', group: 'monitor', cap: 'usage', tint: 'neutral', summary: 'Assistant quota and spend', load: () => import('$pages/Usage.svelte') },
+  { path: 'usage', title: 'AI Usage', icon: 'chart', group: 'monitor', cap: 'usage', tint: 'neutral', summary: 'Assistant usage and CLIProxyAPI Codex account pings', load: () => import('$pages/Usage.svelte') },
   { path: 'usage/advanced', title: 'Advanced', icon: 'chart', homeTab: 'more', cap: 'usage', summary: 'Reply speed, models and sessions', load: () => import('$pages/assistant/usage/Advanced.svelte') },
 
   // ----- control -----

@@ -73,6 +73,7 @@
   } from './assistant/usage';
   import { usageData as U } from './assistant/usage/data.svelte.js';
   import HistoryChart, { describe, type Bar } from './assistant/usage/HistoryChart.svelte';
+  import CodexAccounts from './assistant/usage/CodexAccounts.svelte';
   import BudgetSheet from './assistant/usage/BudgetSheet.svelte';
   import AlertSheet, { isLowAlert, isRunoutAlert, poolKeyOf } from './assistant/usage/AlertSheet.svelte';
 
@@ -119,8 +120,10 @@
     return stop;
   });
 
+  let proxyAccounts = $state<CodexAccounts>();
+
   async function refresh() {
-    const [u] = await Promise.allSettled([api.post<UsageAiTopic>('/usage/ai/refresh'), U.refreshAll(true), loadAutomations()]);
+    const [u] = await Promise.allSettled([api.post<UsageAiTopic>('/usage/ai/refresh'), U.refreshAll(true), loadAutomations(), proxyAccounts?.refresh()]);
     if (u.status === 'fulfilled' && u.value && 'codex' in u.value) {
       fetched = u.value;
       usageErr = null;
@@ -463,6 +466,9 @@
 </script>
 
 <Page title="AI Usage" {subtitle} class="usage-page" onrefresh={allowed ? refresh : undefined}>
+  {#if allowed && has('usage')}
+    <div class="proxy"><CodexAccounts bind:this={proxyAccounts} /></div>
+  {/if}
   {#if !allowed}
     <div class="empty">
       <EmptyState icon="chart" title="Not available" body="This PC’s agent doesn’t report AI usage. Update AlwaysOn on the PC to see quota and requests here." />
@@ -772,6 +778,7 @@
 <AlertSheet bind:open={alertOpen} pools={pools.map((p) => ({ key: p.key, label: p.label, left: p.pool!.remaining_pct }))} alerts={usageAlerts} {suggest} {pace} onchanged={loadAutomations} />
 
 <style>
+  .proxy:not(:empty) { margin-bottom:var(--sp-4); }
   /* The shared nav material is see-through enough that scrolled cards read through "AI Usage";
      on this page make it nearly opaque (shared issue reported). */
   /* Until the shared nav material is thick enough (shared issue), make the collapsed bar opaque here:

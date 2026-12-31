@@ -21,6 +21,7 @@
         var s = {};
         try { s = JSON.parse(localStorage.getItem('ao.settings') || '{}') || {}; } catch (e) {}
         var d = document.documentElement;
+        if (/iPhone/.test(navigator.userAgent)) d.dataset.iphone = '';
         var mq = window.matchMedia('(prefers-color-scheme: dark)').matches;
         var theme = s.appearance === 'light' ? 'light' : s.appearance === 'dark' ? 'dark' : mq ? 'dark' : 'light';
         d.dataset.theme = theme;

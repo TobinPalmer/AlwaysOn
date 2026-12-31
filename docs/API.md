@@ -6,6 +6,13 @@ Base: `http(s)://<host>:7777/api/v1`. All routes except `/health` and `/pair/*` 
 Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|conflict|unauthorized|internal" }`.
 `unsupported` (HTTP 501) means "this platform / machine can't do it" — the UI hides or disables the feature.
 
+## CLIProxyAPI Codex accounts
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/usage/codex/accounts` | Local CLIProxyAPI v8 account status. Returns `{checked_ms, attempted, accounts: [{label, state, reset_ms}]}` with masked labels and the observed 300-minute reset when available. |
+| POST | `/usage/codex/ping` | Requires `{"confirm":true}`. Starts one concurrent, account-specific CLIProxyAPI inference verification per available Codex login. Returns the same report shape with per-account outcomes. Overlapping requests return 409. |
+
 ## Coffee Bean and Salt & Straw accounts
 
 These account-ledger routes are authenticated. `DELETE` removes the selected account from the active

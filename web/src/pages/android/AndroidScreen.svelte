@@ -196,6 +196,8 @@
   .frame span { position:absolute; top:8px; pointer-events:none; color:#fff; background:#141414; padding:6px 10px; border-radius:9px; font-size:var(--fs-footnote); }
   .controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; justify-content:center; }
   .fullscreen { position:fixed; inset:0; z-index:100; margin:0; background:var(--bg); grid-template-rows:minmax(0, 1fr) auto; padding:max(8px, var(--safe-top)) var(--margin) max(8px, var(--safe-bottom)); }
+  /* WebKit otherwise sizes the grid row to the canvas’s intrinsic height on rotation. */
+  .fullscreen .frame { grid-template-rows:minmax(0,1fr); min-width:0; }
   .fullscreen canvas { max-height:100%; }
   @media (orientation:landscape) and (max-height:520px) { .fullscreen { grid-template-columns:minmax(0,1fr) 120px; grid-template-rows:minmax(0,1fr); } }
 </style>

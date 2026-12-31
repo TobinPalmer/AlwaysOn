@@ -126,6 +126,12 @@ pnpm check                            # svelte-check, 0 errors / 0 warnings
 pnpm shots home miner --dev           # phone-sized screenshots → web/shots/
 ```
 
+### Codex accounts
+
+Open **More → AI Usage → Codex accounts** on a computer running CLIProxyAPI v8. **Ping all ready accounts** sends one minimal inference request to each available Codex login in parallel. Each request consumes a small amount of quota. CLIProxyAPI chooses the model for its built-in verification prompt. Accounts at their limit, disabled, unavailable or needing sign-in are listed separately. The provider controls each window and an existing window keeps its original reset time.
+
+AlwaysOn connects to the local proxy on port 8317 using the management key in `~/cliproxyapi/.management-key`. Set `ALWAYSON_CLIPROXY_PORT` or `ALWAYSON_CLIPROXY_KEY_FILE` on the agent to change those defaults. Refreshing or opening the page only reads account status. The phone receives masked labels, results and available reset times.
+
 ### Coffee Bean
 
 Tap **Create account** or use **Edit** to change the signup details. Leaving the password blank generates a unique password. The newest account opens first. Tap **Verify your email** to open the newest saved Coffee Bean verification link yourself. The inbox checks for new mail for about a minute after signup. Use **Refresh** to check again. Coffee Bean has no emulator, ordering, or automatic verification actions.

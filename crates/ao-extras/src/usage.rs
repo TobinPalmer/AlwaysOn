@@ -1,6 +1,7 @@
 //! AI quota usage (topic `usage.ai`): Codex rate limits from the user's local Codex session logs
 //! (same source as Zebar's codex-usage.ps1) and Antigravity/Gemini/Claude quota via the official
-//! `agy usage --json` CLI. No credentials are read.
+//! `agy usage --json` CLI. The separate CLIProxyAPI controls use its local management interface.
+mod cliproxy;
 use ao_core::actions::spec;
 use ao_core::{cmd, now_ms, ApiResult, Ctx, ModRouter};
 use axum::extract::State;
@@ -303,7 +304,11 @@ pub async fn refresh(ctx: &Ctx) -> Value {
 }
 
 pub fn router() -> ModRouter {
-    axum::Router::new().route("/usage/ai", get(h_get)).route("/usage/ai/refresh", post(h_refresh))
+    axum::Router::new()
+        .route("/usage/ai", get(h_get))
+        .route("/usage/ai/refresh", post(h_refresh))
+        .route("/usage/codex/accounts", get(cliproxy::accounts))
+        .route("/usage/codex/ping", post(cliproxy::ping))
 }
 
 async fn h_get(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {

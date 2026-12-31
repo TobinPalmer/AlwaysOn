@@ -820,6 +820,21 @@
     margin: 0 auto;
     animation: drop var(--dur-spring-snappy) var(--spring-snappy) both;
   }
+  :global(html[data-iphone]) .scrim,
+  :global(html[data-iphone]) .material {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--surface-2);
+  }
+  :global(html[data-iphone]) .scrim {
+    background: var(--bg-grouped);
+  }
+  :global(html[data-iphone]) .panel {
+    animation-name: ao-fade-in;
+  }
+  :global(html[data-iphone]) .closing .panel {
+    animation-name: fade-out;
+  }
   .closing .panel {
     animation: lift-out 180ms var(--ease-exit) both;
   }

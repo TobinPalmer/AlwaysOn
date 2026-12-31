@@ -98,8 +98,14 @@
   /* full bottom inset the floating tab bar occupies (bar + its gap/safe area); pad scrollers by this + 16px */
   --tabbar-inset: calc(var(--tabbar-h) + var(--tabbar-bottom));
   --nav-h: 44px;
-  --safe-top: env(safe-area-inset-top);
+  --safe-top: calc(env(safe-area-inset-top, 0px) + var(--island-gap, 0px));
   --safe-bottom: env(safe-area-inset-bottom);
+}
+
+/* Keep the header and pull-down search below the Dynamic Island’s soft edge.
+   A standalone PWA can report zero inset when iOS already reserves the status bar. */
+@media (orientation: portrait) {
+  :root[data-iphone] { --island-gap: 12px; }
 }
 
 /* ---------- accent swatches: equal lightness + chroma (graphite is the quiet one) ---------- */
