@@ -76,11 +76,11 @@ async function check({ name, inset, expected, reserved = 0, installed = true, de
 }
 
 try {
-  await check({ name: 'full height', inset: 0, expected: 96 });
-  await check({ name: 'reported island', inset: 59, expected: 96 });
-  await check({ name: 'larger inset', inset: 68, expected: 100 });
-  await check({ name: 'reserved status bar', inset: 0, reserved: 59, expected: 37 });
-  await check({ name: 'browser', installed: false, inset: 0, expected: 32 });
+  await check({ name: 'full height', inset: 0, expected: 101 });
+  await check({ name: 'reported island', inset: 59, expected: 101 });
+  await check({ name: 'larger inset', inset: 68, expected: 105 });
+  await check({ name: 'reserved status bar', inset: 0, reserved: 59, expected: 42 });
+  await check({ name: 'browser', installed: false, inset: 0, expected: 37 });
   await check({ name: 'Android', device: 'Pixel 7', inset: 24, expected: 24 });
 } finally {
   await browser.close();

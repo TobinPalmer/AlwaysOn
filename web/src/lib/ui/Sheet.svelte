@@ -385,7 +385,7 @@
     bottom: 0;
     margin: 0 auto;
     max-width: 640px;
-    max-height: calc(100% - max(54px, var(--safe-top)));
+    max-height: calc(100% - max(54px + var(--header-gap, 0px), var(--safe-top)));
     display: flex;
     flex-direction: column;
     background: var(--surface);

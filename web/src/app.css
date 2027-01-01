@@ -105,14 +105,15 @@
 
 /* The iOS scroll-edge blur extends below the hardware inset. In a Home Screen
    app WebKit can also return zero, even with a full-height viewport. Reserve
-   the top 96px of the screen (less on short phones), crediting any space iOS
+   the top 101px of the screen (less on short phones), crediting any space iOS
    already took above the viewport. Use lvh so opening the keyboard cannot
    change that credit. In Safari the browser handles its own toolbar space. */
 @media (orientation: portrait) {
   :root[data-iphone] {
     --reserved-top: clamp(0px, var(--iphone-screen-height) - 100lvh, 64px);
     --standalone-top: calc(min(96px, var(--iphone-screen-height) * 0.12) - var(--reserved-top));
-    --safe-top: max(calc(var(--inset-top) + 32px), var(--standalone-top, 0px));
+    --header-gap: 5px;
+    --safe-top: calc(max(var(--inset-top) + 32px, var(--standalone-top, 0px)) + var(--header-gap));
   }
 }
 
