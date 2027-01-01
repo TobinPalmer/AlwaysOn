@@ -127,6 +127,14 @@ impl InsomniaConfig {
         Ok(i)
     }
 
+    fn replacement_index(&self, id: &str) -> ApiResult<usize> {
+        let i = self.pending(id)?;
+        if id.is_empty() || self.accounts[i].id != id {
+            return Err(ApiError::bad("Select a pending signup by ID."));
+        }
+        Ok(i)
+    }
+
     fn save(&self, ctx: &Ctx) -> ApiResult<()> {
         ctx.save_module_config("insomnia", self)
             .map_err(ApiError::internal)
@@ -373,6 +381,8 @@ async fn close_order(ctx: &Ctx, order_id: u64, action: &str) {
 #[derive(Deserialize)]
 struct Signup {
     #[serde(default)]
+    replace_pending_id: Option<String>,
+    #[serde(default)]
     birthday: Option<String>,
     first_name: String,
     last_name: String,
@@ -418,11 +428,18 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         .try_lock()
         .map_err(|_| ApiError::Conflict("An Insomnia account update is in progress".into()))?;
     let mut cfg: InsomniaConfig = ctx.module_config("insomnia");
+    // Hold WRITING through the single config save. A stale request must fail
+    // before provisioning an inbox or buying a number.
+    let replacement = input.replace_pending_id.as_deref()
+        .map(|id| cfg.replacement_index(id)).transpose()?;
     let email_in = input
         .email
         .as_deref()
         .map(str::trim)
         .filter(|e| !e.is_empty());
+    if replacement.is_some() && email_in.is_some() {
+        return Err(ApiError::bad("A replacement requires a new inbox."));
+    }
     if let Some(e) = email_in {
         if cfg.accounts.iter().any(|a| a.email.eq_ignore_ascii_case(e)) {
             return Err(ApiError::bad("Account already saved"));
@@ -446,6 +463,14 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
             "Enter a phone number or configure SMSCODE_API_TOKEN on this computer.",
         ));
     }
+    let dial = input.country_code.trim();
+    let dial = if dial.is_empty() { "+1" } else { dial };
+    if let (Some(i), Some(number)) = (replacement, phone_in) {
+        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+        if cfg.accounts[i].phone == format!("{dial}{digits}") {
+            return Err(ApiError::bad("Enter a different phone number."));
+        }
+    }
     let (email, mailbox) = match email_in {
         Some(e) => (e.to_owned(), Default::default()),
         None => crate::mail::create(&ctx, None).await?,
@@ -455,8 +480,6 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
     let (dial_code, national, order_id) = match phone_in {
         Some(p) => {
             let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-            let dial = input.country_code.trim();
-            let dial = if dial.is_empty() { "+1" } else { dial };
             (dial.to_string(), digits, 0u64)
         }
         None => {
@@ -465,6 +488,15 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
             (d, n, oid)
         }
     };
+    if let Some(i) = replacement {
+        let old = &cfg.accounts[i];
+        if old.phone == format!("{dial_code}{national}") || old.email.eq_ignore_ascii_case(&email) {
+            if order_id != old.smscode_order_id {
+                close_order(&ctx, order_id, "cancel").await;
+            }
+            return Err(ApiError::bad("The provider returned the same contact details. The old signup is unchanged."));
+        }
+    }
     let device_token = uuid::Uuid::new_v4().to_string().to_uppercase();
 
     let signup_result = async {
@@ -534,10 +566,14 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     let profile = account.profile();
+    let previous_order = replacement.map(|i| cfg.accounts.remove(i).smscode_order_id);
     cfg.accounts.push(account);
     if let Err(e) = cfg.save(&ctx) {
         close_order(&ctx, order_id, "cancel").await;
         return Err(e);
+    }
+    if let Some(old) = previous_order.filter(|id| *id != order_id) {
+        close_order(&ctx, old, "cancel").await;
     }
     Ok(Json(
         json!({"account": profile, "total_created": cfg.accounts.len()}),
@@ -833,6 +869,24 @@ mod tests {
         assert_eq!(body["text"], "Hello");
         assert!(inbox(State(ctx), request("other@example.test")).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_replace_a_current_pending_id() {
+        let mut cfg = InsomniaConfig::default();
+        cfg.accounts.push(InsomniaAccount {
+            id: "pending-id".into(),
+            email: "old@example.test".into(),
+            ..Default::default()
+        });
+        assert_eq!(cfg.replacement_index("pending-id").unwrap(), 0);
+        assert!(cfg.replacement_index("old@example.test").is_err());
+        cfg.accounts[0].status = Status::Verified;
+        assert!(cfg.replacement_index("pending-id").is_err());
+        cfg.accounts[0].status = Status::SignedIn;
+        assert!(cfg.replacement_index("pending-id").is_err());
+        cfg.accounts.clear();
+        assert!(cfg.replacement_index("pending-id").is_err());
     }
 
     #[test]

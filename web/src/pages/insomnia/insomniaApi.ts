@@ -96,12 +96,13 @@ export function saveAccounts(accounts: Account[]) {
 }
 
 /** Start signup with the supplied contact details; the agent sends the first SMS. */
-export async function createAccount(draft: SignupDraft): Promise<Account> {
+export async function createAccount(draft: SignupDraft, replaceId?: string): Promise<Account> {
   const digits = draft.rent ? '' : draft.phone.replace(/[^0-9]/g, '');
   if (!draft.rent && (digits.length < 7 || (draft.countryCode.length - 1 + digits.length) > 15)) {
     throw new Error('Check the phone number and country code.');
   }
   const r = await api.post<{ account: RawAccount }>('/insomnia/signup', {
+    replace_pending_id: replaceId,
     first_name: draft.first_name.trim(),
     last_name: draft.last_name.trim(),
     email: draft.email.trim() || null,

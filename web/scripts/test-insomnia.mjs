@@ -26,10 +26,13 @@ try {
     if (api === '/insomnia') return send({ accounts: account ? [account] : [] });
     if (api === '/insomnia/signup') {
       draft = request.postDataJSON();
-      account = { ...draft, email: 'fixture@example.test', phone: '+12025550123', id: 'abc',
+      const initial = !draft.replace_pending_id;
+      account = { ...draft, email: initial ? 'old@example.test' : 'fixture@example.test',
+        phone: initial ? '+12025550100' : '+12025550123', id: initial ? 'old' : 'abc',
         has_inbox: true, smscode_order_id: 22, status: 'pending' };
       return send({ account });
     }
+    if (api === '/insomnia/otp/old') return send({ code: null });
     if (api === '/insomnia/otp/abc') return send({ code: ++polls > 1 ? '0123' : null });
     if (api === '/insomnia/confirm') {
       assert.deepEqual(request.postDataJSON(), { account_id: 'abc', code: '0123' });
@@ -53,9 +56,20 @@ try {
   const expected = [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
   assert.equal(await page.getByLabel('Birthday', { exact: true }).inputValue(), expected);
   await button('Rent number and sign up').click();
-  await page.waitForFunction(() => document.querySelector('input.code')?.value === '0123');
+  await page.getByText('Verify +12025550100', {exact:true}).waitFor();
   assert.deepEqual(draft, { first_name: 'Tobin', last_name: 'P', email: null, phone: null,
     country_code: '+1', newsletter: false, auto_rent: true, birthday: expected });
+  await button('Number didn’t work?').click();
+  await button('Keep existing signup').click();
+  await page.getByText('Verify +12025550100', {exact:true}).waitFor();
+  await button('Number didn’t work?').click();
+  await button('Rent a new number and replace').click();
+  await page.getByText('Verify +12025550123', {exact:true}).waitFor();
+  assert.equal(draft.replace_pending_id, 'old');
+  assert.equal(draft.email, null);
+  assert.equal(draft.birthday, expected);
+  assert.equal(await page.getByText('old@example.test').count(), 0);
+  await page.waitForFunction(() => document.querySelector('input.code')?.value === '0123');
   await button('Verify code').click();
   await button('Sign out').waitFor();
   await button('Birthday').click();

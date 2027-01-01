@@ -12,8 +12,6 @@ const blank = (): SignupDraft => ({
   first_name: 'Tobin', last_name: 'P', birthday: defaultBirthday(), rent: true, email: '', countryCode: '+1', phone: '', newsletter: false
 });
 
-export const masked = (phone: string) => '••• ••• ' + phone.slice(-4);
-
 export class InsomniaState {
   accounts = $state.raw<Account[]>([]);
   draft = $state(blank());
@@ -21,6 +19,8 @@ export class InsomniaState {
   pollVersion = $state(0);
   code = $state('');
   current = $state('');
+  replaceId = $state('');
+  replacing = $derived(this.accounts.find(a => a.id === this.replaceId && a.status === 'pending'));
   account = $derived(this.accounts.find(a => a.id === this.current));
   busy = $state('');
   error = $state('');
@@ -46,7 +46,21 @@ export class InsomniaState {
     this.accounts = rows;
   }
 
+  restart(account: Account) {
+    if (this.busy || account.status !== 'pending') return;
+    this.select();
+    this.replaceId = account.id;
+    this.customBirthday = !!account.birthday;
+    this.draft = { ...blank(), first_name: account.first_name, last_name: account.last_name,
+      birthday: account.birthday || defaultBirthday(), newsletter: account.newsletter, rent: !!account.smscode_order_id };
+  }
+
   select(id = '') {
+    if (this.replaceId) {
+      this.replaceId = '';
+      this.customBirthday = false;
+      this.draft = blank();
+    }
     if (!id && !this.customBirthday) this.draft.birthday = defaultBirthday();
     this.current = id;
     this.pollVersion++;
@@ -65,8 +79,9 @@ export class InsomniaState {
   create() {
     return this.run('create', async () => {
       if (!this.customBirthday) this.draft.birthday = defaultBirthday();
-      const account = await api.createAccount($state.snapshot(this.draft));
-      this.save([account, ...this.accounts]);
+      const replacement = this.replacing;
+      const account = await api.createAccount($state.snapshot(this.draft), replacement?.id);
+      this.save([account, ...this.accounts.filter(a => a.id !== replacement?.id)]);
       this.customBirthday = false;
       this.draft = blank();
       this.select(account.id);
@@ -107,7 +122,7 @@ export class InsomniaState {
     return this.run(id, async () => {
       // Optimistic local update, then persist to the agent (best-effort offline).
       this.save(this.accounts.map(a => a.id === id ? { ...a, status: 'verified', token: '' } : a));
-      if (this.current === id) this.select();
+      if (this.current === id || this.replaceId === id) this.select();
       try { await api.signOut(id); } catch { /* offline: local state already updated */ }
     }, 'Signed out');
   }
@@ -115,7 +130,7 @@ export class InsomniaState {
   forget(id: string) {
     return this.run(id, async () => {
       this.save(this.accounts.filter(a => a.id !== id));
-      if (this.current === id) this.select();
+      if (this.current === id || this.replaceId === id) this.select();
       try { await api.forget(id); } catch { /* offline: local state already updated */ }
     }, 'Account forgotten');
   }

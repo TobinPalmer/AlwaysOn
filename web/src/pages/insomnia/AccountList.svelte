@@ -4,7 +4,7 @@
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
-  import { masked, type InsomniaState } from './state.svelte.js';
+  import type { InsomniaState } from './state.svelte.js';
 
   let { model }: { model: InsomniaState } = $props();
   const busy = $derived(!!model.busy);
@@ -18,7 +18,7 @@
   {#each model.accounts as account (account.id)}
     {@const pending = account.status === 'pending'}
     {@const active = account.status === 'signed_in'}
-    <ListRow title={account.email} subtitle={masked(account.phone)}>
+    <ListRow title={account.email} subtitle={account.phone}>
       {#snippet accessory()}
         <Badge tone={pending ? 'warn' : active ? 'good' : 'neutral'}>
           {pending ? 'Pending' : active ? 'Signed in' : 'Verified'}

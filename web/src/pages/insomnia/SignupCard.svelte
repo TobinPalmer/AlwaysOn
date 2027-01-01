@@ -5,7 +5,7 @@
   import ListRow from '$lib/ui/ListRow.svelte';
   import Spinner from '$lib/ui/Spinner.svelte';
   import Switch from '$lib/ui/Switch.svelte';
-  import { masked, type InsomniaState } from './state.svelte.js';
+  import type { InsomniaState } from './state.svelte.js';
 
   let { model }: { model: InsomniaState } = $props();
   const account = $derived(model.account);
@@ -50,7 +50,7 @@
   {:else if account}
     {#if account.status === 'pending'}
       <form onsubmit={e => { e.preventDefault(); void model.signIn(account); }}>
-        <strong>Verify {masked(account.phone)}</strong>
+        <strong>Verify {account.phone}</strong>
         {#if account.smscode_order_id}
           <p role="status">{model.code ? 'Review the code and tap Verify code.' : smsStatus || 'Waiting for the SMSCode text…'}</p>
           {#if smsStatus}<Button variant="tinted" label="Check again" disabled={busy} onclick={() => model.pollVersion++} />{/if}
@@ -69,22 +69,33 @@
           <Button variant="tinted" label="Resend" loading={model.busy === 'resend'} disabled={busy}
             onclick={() => model.resend(account.id)} />
         </div>
+        <Button variant="plain" label="Number didn’t work?" disabled={busy} onclick={() => model.restart(account)} />
       </form>
     {:else}
       <ListRow icon="check" iconTint="good" title="{account.first_name} {account.last_name}"
-        subtitle="Phone verified · {masked(account.phone)}" />
+        subtitle="Phone verified · {account.phone}" />
       <div class="pad">
         <Button full variant="tinted" icon="plus" label="Add another account" disabled={busy} onclick={() => model.select()} />
       </div>
     {/if}
   {:else}
     <form onsubmit={e => { e.preventDefault(); void model.create(); }}>
+      {#if model.replacing}
+        <strong>Replace {model.replacing.phone}</strong>
+        <p>A new signup uses a fresh inbox. Once saved, it removes {model.replacing.email} from AlwaysOn. The old inbox and any record at Insomnia remain.</p>
+        {#if model.replacing.smscode_order_id}
+          <p>We’ll request cancellation of the old rental. A refund isn’t guaranteed.</p>
+        {/if}
+        <Button variant="plain" label="Keep existing signup" disabled={busy} onclick={() => model.select(model.replacing?.id)} />
+      {/if}
       <fieldset disabled={busy}>
         <label>First name<input required pattern=".*\S.*" autocomplete="given-name" bind:value={model.draft.first_name} /></label>
         <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={model.draft.last_name} /></label>
         <label class="wide">Birthday<input type="date" required bind:value={model.draft.birthday} oninput={() => model.customBirthday = true} /></label>
+        {#if !model.replacing}
         <label class="wide">Email<input type="email" placeholder="Enter your email or leave blank" autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
         <p class="wide">{model.draft.email.trim() ? "Check this address in your own mail app." : "Leave blank to create an AgentMail inbox you can reopen from Accounts."}</p>
+        {/if}
         <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
         {#if model.draft.rent}
           <p class="wide">SMSCode charges for one number. We’ll check for the code for 30 seconds.</p>
@@ -102,7 +113,7 @@
         {/if}
         <div class="wide line">Email newsletter<Switch label="Email newsletter" bind:checked={model.draft.newsletter} disabled={busy} /></div>
       </fieldset>
-      <button type="submit" disabled={busy}>{#if model.busy === 'create'}<Spinner />{/if} {model.draft.rent ? 'Rent number and sign up' : 'Create account'}</button>
+      <button type="submit" disabled={busy}>{#if model.busy === 'create'}<Spinner />{/if} {model.replacing ? (model.draft.rent ? 'Rent a new number and replace' : 'Replace pending signup') : (model.draft.rent ? 'Rent number and sign up' : 'Create account')}</button>
     </form>
   {/if}
   {#if model.error}<p class="pad" role="alert">{model.error}</p>{/if}
@@ -112,6 +123,7 @@
   form, .pad { display:grid; gap:12px; padding:16px; }
   fieldset, .phone { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:0; padding:0; border:0; min-width:0; }
   .phone { grid-template-columns:auto minmax(0,1fr); }
+  p { overflow-wrap:anywhere; }
   .wide { grid-column:1/-1; }
   .line { display:flex; align-items:center; justify-content:space-between; gap:8px; }
   label, p { color:var(--label-2); font-size:var(--fs-footnote); }
