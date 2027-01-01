@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pollOtp } from './insomniaApi';
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import ListRow from '$lib/ui/ListRow.svelte';
@@ -9,6 +10,36 @@
   let { model }: { model: InsomniaState } = $props();
   const account = $derived(model.account);
   const busy = $derived(!!model.busy);
+  let smsStatus = $state('');
+  $effect(() => {
+    const row = account;
+    void model.pollVersion;
+    smsStatus = '';
+    if (!row?.smscode_order_id || row.status !== 'pending' || model.code || busy) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const deadline = Date.now() + 30000;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check(id: string) {
+      if (Date.now() >= deadline) {
+        smsStatus = 'No code yet. Check again or resend to this number.';
+        return;
+      }
+      try {
+        const code = await pollOtp(id, signal);
+        if (signal.aborted || model.current !== id || model.code) return;
+        if (code && /^\d{4}$/.test(code)) {
+          model.code = code;
+          return;
+        }
+        timer = setTimeout(() => void check(id), 2000);
+      } catch (error) {
+        if (!signal.aborted) smsStatus = error instanceof Error ? error.message : 'Could not check for a code.';
+      }
+    }
+    void check(row.id);
+    return () => { controller.abort(); clearTimeout(timer); };
+  });
 </script>
 
 <ListGroup header="Account">
@@ -20,7 +51,12 @@
     {#if account.status === 'pending'}
       <form onsubmit={e => { e.preventDefault(); void model.signIn(account); }}>
         <strong>Verify {masked(account.phone)}</strong>
-        <p>Enter the four-digit code sent to your phone.</p>
+        {#if account.smscode_order_id}
+          <p role="status">{model.code ? 'Review the code and tap Verify code.' : smsStatus || 'Waiting for the SMSCode text…'}</p>
+          {#if smsStatus}<Button variant="tinted" label="Check again" disabled={busy} onclick={() => model.pollVersion++} />{/if}
+        {:else}
+          <p>Enter the four-digit code sent to your phone.</p>
+        {/if}
         <label>SMS code
           <input class="code" required autocomplete="one-time-code" inputmode="numeric" maxlength="4"
             pattern={"[0-9]{4}"} placeholder="0000" disabled={busy} bind:value={model.code} />
@@ -46,7 +82,12 @@
       <fieldset disabled={busy}>
         <label>First name<input required pattern=".*\S.*" autocomplete="given-name" bind:value={model.draft.first_name} /></label>
         <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={model.draft.last_name} /></label>
-        <label class="wide">Email<input required type="email" autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
+        <label class="wide">Birthday<input type="date" required bind:value={model.draft.birthday} oninput={() => model.customBirthday = true} /></label>
+        <label class="wide">Email<input type="email" placeholder="Create a DuckMail inbox" autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
+        <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
+        {#if model.draft.rent}
+          <p class="wide">SMSCode charges for one number. We’ll check for the code for 30 seconds.</p>
+        {:else}
         <div class="wide phone">
           <label>Country code
             <select autocomplete="tel-country-code" bind:value={model.draft.countryCode}>
@@ -57,9 +98,10 @@
           </label>
           <label>Phone<input type="tel" required pattern="[0-9 \(\).\-]+" autocomplete="tel-national" bind:value={model.draft.phone} /></label>
         </div>
+        {/if}
         <div class="wide line">Email newsletter<Switch label="Email newsletter" bind:checked={model.draft.newsletter} disabled={busy} /></div>
       </fieldset>
-      <button type="submit" disabled={busy}>{#if model.busy === 'create'}<Spinner />{/if} Create account</button>
+      <button type="submit" disabled={busy}>{#if model.busy === 'create'}<Spinner />{/if} {model.draft.rent ? 'Rent number and sign up' : 'Create account'}</button>
     </form>
   {/if}
   {#if model.error}<p class="pad" role="alert">{model.error}</p>{/if}

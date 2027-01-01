@@ -2,8 +2,14 @@ import { toast } from '$lib/core/toast.svelte.js';
 import * as api from './insomniaApi';
 import type { Account, SignupDraft } from './insomniaApi';
 
+function defaultBirthday() {
+  const day = new Date();
+  day.setDate(day.getDate() + 3);
+  return [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
+}
+
 const blank = (): SignupDraft => ({
-  first_name: '', last_name: '', email: '', countryCode: '+1', phone: '', newsletter: false
+  first_name: 'Tobin', last_name: 'P', birthday: defaultBirthday(), rent: true, email: '', countryCode: '+1', phone: '', newsletter: false
 });
 
 export const masked = (phone: string) => '••• ••• ' + phone.slice(-4);
@@ -11,6 +17,8 @@ export const masked = (phone: string) => '••• ••• ' + phone.slice(-4
 export class InsomniaState {
   accounts = $state.raw<Account[]>([]);
   draft = $state(blank());
+  customBirthday = false;
+  pollVersion = $state(0);
   code = $state('');
   current = $state('');
   account = $derived(this.accounts.find(a => a.id === this.current));
@@ -39,7 +47,9 @@ export class InsomniaState {
   }
 
   select(id = '') {
+    if (!id && !this.customBirthday) this.draft.birthday = defaultBirthday();
     this.current = id;
+    this.pollVersion++;
     this.code = this.error = '';
   }
 
@@ -54,16 +64,19 @@ export class InsomniaState {
 
   create() {
     return this.run('create', async () => {
+      if (!this.customBirthday) this.draft.birthday = defaultBirthday();
       const account = await api.createAccount($state.snapshot(this.draft));
       this.save([account, ...this.accounts]);
+      this.customBirthday = false;
       this.draft = blank();
       this.select(account.id);
-    }, 'Enter the code sent by text.');
+    });
   }
 
   resend(id: string) {
     return this.run('resend', async () => {
       await api.resendOtp(id);
+      this.pollVersion++;
       this.code = '';
     }, 'New code sent by text.');
   }
@@ -71,13 +84,23 @@ export class InsomniaState {
   signIn(account: Account) {
     const pending = account.status === 'pending';
     return this.run(account.id, async () => {
-      const session = pending ? await api.confirmSignup(account.id, this.code) : await api.signIn(account.id);
-      this.save(this.accounts.map(a => a.id === account.id
-        ? { ...a, status: 'signed_in', token: session.token } : a));
+      const updated: Account = pending
+        ? await api.confirmSignup(account.id, this.code)
+        : { ...account, status: 'signed_in', token: (await api.signIn(account.id)).token };
+      this.save(this.accounts.map(a => a.id === account.id ? updated : a));
       this.select(account.id);
       const profile = await api.getUser(account.id);
       this.save(this.accounts.map(a => a.id === account.id ? { ...a, ...profile } : a));
     }, pending ? 'Phone verified. Signed in.' : 'Signed in');
+  }
+
+  async birthday(id: string, value: string) {
+    if (this.busy) return false;
+    await this.run('birthday', async () => {
+      const updated = await api.updateBirthday(id, value);
+      this.save(this.accounts.map(a => a.id === id ? updated : a));
+    }, 'Birthday saved');
+    return !this.error;
   }
 
   signOut(id: string) {

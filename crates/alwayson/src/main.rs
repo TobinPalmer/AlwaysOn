@@ -10,6 +10,7 @@
 
 mod auth;
 mod coffeebean;
+mod duckmail;
 mod cpx;
 mod inbox;
 pub mod insomnia;

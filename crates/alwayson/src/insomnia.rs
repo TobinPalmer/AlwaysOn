@@ -17,7 +17,7 @@
 // the OTP is 4 digits; SMSCode orders in OTP_RECEIVED cannot be cancelled.
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -26,9 +26,6 @@ use serde_json::{json, Value};
 
 const GRAPHQL: &str = "https://api.insomniacookies.com/graphql";
 const SMSCODE: &str = "https://api.smscode.gg/v1";
-/// SMSCode country id for the USA (the app's default market, selected-country 1).
-const SMSCODE_US_COUNTRY_ID: &str = "188";
-
 const SIGNUP_QUERY: &str = "mutation SIGNUP_CUSTOMER($email: String!, $firstName: String!, $lastName: String!, $code: String!, $phone: String!, $gRepcaptchaResponse: String, $newsletter: Boolean!, $subscriptionIds: [Int!], $inviteCode: String) { signupCustomerV2( email: $email firstName: $firstName lastName: $lastName code: $code phone: $phone gRepcaptchaResponse: $gRepcaptchaResponse newsletter: $newsletter subscriptionIds: $subscriptionIds inviteCode: $inviteCode ) { __typename customer { __typename id firstname lastname phone email } } }";
 const CONFIRM_QUERY: &str = "mutation confirmCustomerSignup($telephoneOtp: String!, $id: String, $orderCode: String) { confirmCustomerSignup(telephoneOtp: $telephoneOtp, id: $id, orderCode: $orderCode) { __typename token } }";
 const RESEND_QUERY: &str = "mutation resendCustomerVerificationTelephoneOtp($code: String, $phone: String, $email: String, $password: String, $id: String) { resendCustomerVerificationTelephoneOtp( code: $code phone: $phone email: $email password: $password id: $id ) }";
@@ -52,6 +49,12 @@ struct InsomniaAccount {
     email: String,
     first_name: String,
     last_name: String,
+    #[serde(default)]
+    mailbox_password: String,
+    #[serde(default)]
+    birthday: String,
+    #[serde(default)]
+    birthday_synced: bool,
     /// Full international number for display, e.g. "+15551234567".
     phone: String,
     /// Dial code sent as signupCustomerV2 `code`, e.g. "+1".
@@ -93,6 +96,8 @@ impl InsomniaAccount {
             "pending_id": self.pending_id, "customer_id": self.customer_id,
             "dial_code": self.dial_code, "national": self.national,
             "smscode_order_id": self.smscode_order_id,
+            "has_inbox":!self.mailbox_password.is_empty(),
+            "birthday":self.birthday, "birthday_synced": self.birthday_synced,
         })
     }
 }
@@ -237,49 +242,81 @@ async fn graphql(
         .ok_or_else(|| ApiError::internal("Insomnia: no data in response"))
 }
 
-/// Rent a number from SMSCode (cheapest active US product). Returns (order_id, phone).
-async fn rent_number(ctx: &Ctx, token: &str) -> ApiResult<(u64, String)> {
-    if token.is_empty() {
-        return Err(ApiError::bad(
-            "Provide a phone number or configure SMSCODE_API_TOKEN on this computer.",
-        ));
+async fn sms_data(request: reqwest::RequestBuilder) -> ApiResult<Value> {
+    let response = request
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    if !status.is_success() || body["success"] == false || body["data"].is_null() {
+        return Err(ApiError::bad(format!(
+            "SMSCode request failed ({status}). Check the token, balance and order status."
+        )));
     }
-    let res = ctx
-        .http()
-        .get(format!("{SMSCODE}/catalog/products"))
-        .bearer_auth(token)
-        .query(&[
-            ("country_id", SMSCODE_US_COUNTRY_ID),
-            ("sort", "price_asc"),
-            ("limit", "100"),
-        ])
-        .send()
-        .await
-        .map_err(ApiError::from)?;
-    let v: Value = res.json().await.map_err(ApiError::from)?;
-    let products = v
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let product_id = products
-        .iter()
-        .filter(|p| p.get("active").and_then(Value::as_bool).unwrap_or(true))
-        .min_by_key(|p| p.get("price").and_then(Value::as_u64).unwrap_or(u64::MAX))
-        .and_then(|p| p.get("id").and_then(Value::as_u64))
-        .ok_or_else(|| ApiError::internal("SMSCode: no active US products"))?;
-    let res = ctx
-        .http()
-        .post(format!("{SMSCODE}/orders/create"))
-        .bearer_auth(token)
-        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
-        .json(&json!({"product_id": product_id, "quantity": 1}))
-        .send()
-        .await
-        .map_err(ApiError::from)?;
-    let v: Value = res.json().await.map_err(ApiError::from)?;
-    // v1 envelope: {"success":true,"data":{"orders":[{...}],"failed_count":0}}
-    let data = v.get("data").cloned().unwrap_or(Value::Null);
+    Ok(body["data"].clone())
+}
+
+fn cheapest_product(products: &Value) -> ApiResult<u64> {
+    products
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            if p["active"] == false {
+                return None;
+            }
+            let price = p["price"]
+                .as_f64()
+                .or_else(|| p["price"].as_str()?.parse().ok())?;
+            if !price.is_finite() || price < 0.0 {
+                return None;
+            }
+            Some((price, p["id"].as_u64()?))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1)
+        .ok_or_else(|| ApiError::bad("SMSCode has no active US products."))
+}
+
+async fn rent_number(ctx: &Ctx, token: &str) -> ApiResult<(u64, String)> {
+    let countries = sms_data(
+        ctx.http()
+            .get(format!("{SMSCODE}/catalog/countries"))
+            .bearer_auth(token),
+    )
+    .await?;
+    let us = countries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| {
+            c["code"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("US"))
+        })
+        .and_then(|c| c["id"].as_u64())
+        .ok_or_else(|| ApiError::bad("SMSCode US country unavailable."))?;
+    let products = sms_data(
+        ctx.http()
+            .get(format!("{SMSCODE}/catalog/products"))
+            .bearer_auth(token)
+            .query(&[
+                ("country_id", us.to_string()),
+                ("sort", "price_asc".into()),
+                ("limit", "100".into()),
+            ]),
+    )
+    .await?;
+    let product_id = cheapest_product(&products)?;
+    let data = sms_data(
+        ctx.http()
+            .post(format!("{SMSCODE}/orders/create"))
+            .bearer_auth(token)
+            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+            .json(&json!({"product_id":product_id,"quantity":1})),
+    )
+    .await?;
     let order = data
         .get("orders")
         .and_then(Value::as_array)
@@ -288,44 +325,46 @@ async fn rent_number(ctx: &Ctx, token: &str) -> ApiResult<(u64, String)> {
     let id = order
         .get("id")
         .and_then(Value::as_u64)
-        .ok_or_else(|| ApiError::internal(format!("SMSCode order id missing: {v}")))?;
+        .ok_or_else(|| ApiError::internal("SMSCode order id missing"))?;
     let phone = order
         .get("phone_number")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if phone.is_empty() {
-        return Err(ApiError::internal("SMSCode order has no phone_number"));
+    if split_phone(&phone).1.len() != 10 {
+        close_order(ctx, id, "cancel").await;
+        return Err(ApiError::internal("SMSCode returned an invalid US number."));
     }
     Ok((id, phone))
 }
 
 /// Poll a rented SMSCode order for its 4-digit OTP (null until the SMS lands).
 async fn smscode_otp(ctx: &Ctx, token: &str, order_id: u64) -> ApiResult<Option<String>> {
-    let res = ctx
-        .http()
-        .get(format!("{SMSCODE}/orders/{order_id}"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(ApiError::from)?;
-    let v: Value = res.json().await.map_err(ApiError::from)?;
-    let d = v.get("data").cloned().unwrap_or(Value::Null);
-    Ok(d.get("otp_code")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(String::from))
+    let order = sms_data(
+        ctx.http()
+            .get(format!("{SMSCODE}/orders/{order_id}"))
+            .bearer_auth(token),
+    )
+    .await?;
+    if !matches!(order["status"].as_str(), Some("ACTIVE" | "OTP_RECEIVED")) {
+        return Err(ApiError::bad("This SMSCode order has closed."));
+    }
+    Ok(order["otp_code"]
+        .as_str()
+        .filter(|s| s.len() == 4 && s.bytes().all(|c| c.is_ascii_digit()))
+        .map(str::to_owned))
 }
 
 /// Release a rented SMSCode number once signup is confirmed.
-async fn finish_smscode_order(ctx: &Ctx, token: &str, order_id: u64) {
+async fn close_order(ctx: &Ctx, order_id: u64, action: &str) {
     if order_id == 0 {
         return;
     }
     let _ = ctx
         .http()
-        .post(format!("{SMSCODE}/orders/finish"))
-        .bearer_auth(token)
+        .post(format!("{SMSCODE}/orders/{action}"))
+        .timeout(std::time::Duration::from_secs(5))
+        .bearer_auth(smscode_token(ctx, &ctx.module_config("insomnia")))
         .json(&json!({"id": order_id}))
         .send()
         .await;
@@ -333,6 +372,8 @@ async fn finish_smscode_order(ctx: &Ctx, token: &str, order_id: u64) {
 
 #[derive(Deserialize)]
 struct Signup {
+    #[serde(default)]
+    birthday: Option<String>,
     first_name: String,
     last_name: String,
     #[serde(default)]
@@ -388,12 +429,32 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         }
     }
 
-    // Phone: user-provided, or rented from SMSCode when absent.
+    let birthday = match input.birthday.as_deref().filter(|v| !v.is_empty()) {
+        Some(day) => parse_birthday(day)?,
+        None => (chrono::Local::now().date_naive() + chrono::Duration::days(3)).to_string(),
+    };
     let phone_in = input
         .phone
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty());
+    if phone_in.is_none() && input.auto_rent != Some(true) {
+        return Err(ApiError::bad("Enter a phone number or select SMSCode."));
+    }
+    if phone_in.is_none() && smscode_token(&ctx, &cfg).is_empty() {
+        return Err(ApiError::bad(
+            "Enter a phone number or configure SMSCODE_API_TOKEN on this computer.",
+        ));
+    }
+    let (email, mailbox_password) = match email_in {
+        Some(e) => (e.to_owned(), String::new()),
+        None => {
+            let (email, mailbox) = crate::duckmail::generate(&ctx, "ic").await?;
+            (email, mailbox.password)
+        }
+    };
+
+    // Phone: user-provided, or rented from SMSCode when absent.
     let (dial_code, national, order_id) = match phone_in {
         Some(p) => {
             let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -401,62 +462,66 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
             let dial = if dial.is_empty() { "+1" } else { dial };
             (dial.to_string(), digits, 0u64)
         }
-        None if input.auto_rent.unwrap_or(true) => {
+        None => {
             let (oid, number) = rent_number(&ctx, &smscode_token(&ctx, &cfg)).await?;
             let (d, n) = split_phone(&number);
             (d, n, oid)
         }
-        None => {
-            return Err(ApiError::bad("Provide a phone number or enable auto_rent"));
-        }
     };
-    let email = email_in.map(String::from).unwrap_or_else(|| {
-        format!(
-            "qa_test_{}@example.com",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        )
-    });
     let device_token = uuid::Uuid::new_v4().to_string().to_uppercase();
 
-    let data = graphql(
-        &ctx,
-        "SIGNUP_CUSTOMER",
-        SIGNUP_QUERY,
-        json!({
-            "code": dial_code,
-            "email": email,
-            "firstName": input.first_name.trim(),
-            "lastName": input.last_name.trim(),
-            "phone": national,
-            "gRepcaptchaResponse": null,
-            "newsletter": input.newsletter,
-            "subscriptionIds": [11, 1],
-            "inviteCode": null,
-        }),
-        None,
-        &device_token,
-        None,
-    )
-    .await?;
-    let customer = data
-        .get("signupCustomerV2")
-        .and_then(|s| s.get("customer"))
-        .cloned()
-        .ok_or_else(|| ApiError::internal("Insomnia signup: no customer in response"))?;
-    let pending_id = customer
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let real_email = customer
-        .get("email")
-        .and_then(Value::as_str)
-        .unwrap_or(&email)
-        .to_string();
-
+    let signup_result = async {
+        let data = graphql(
+            &ctx,
+            "SIGNUP_CUSTOMER",
+            SIGNUP_QUERY,
+            json!({
+                "code": dial_code,
+                "email": email,
+                "firstName": input.first_name.trim(),
+                "lastName": input.last_name.trim(),
+                "phone": national,
+                "gRepcaptchaResponse": null,
+                "newsletter": input.newsletter,
+                "subscriptionIds": [11, 1],
+                "inviteCode": null,
+            }),
+            None,
+            &device_token,
+            None,
+        )
+        .await?;
+        let customer = data
+            .get("signupCustomerV2")
+            .and_then(|s| s.get("customer"))
+            .cloned()
+            .ok_or_else(|| ApiError::internal("Insomnia signup: no customer in response"))?;
+        let pending_id = customer
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if pending_id.is_empty() {
+            return Err(ApiError::internal(
+                "Insomnia did not return a pending account ID.",
+            ));
+        }
+        Ok(pending_id)
+    }
+    .await;
+    let pending_id = match signup_result {
+        Ok(id) => id,
+        Err(e) => {
+            close_order(&ctx, order_id, "cancel").await;
+            return Err(e);
+        }
+    };
     let account = InsomniaAccount {
         id: uuid::Uuid::new_v4().to_string(),
-        email: real_email,
+        email,
+        birthday,
+        birthday_synced: false,
+        mailbox_password,
         first_name: input.first_name.trim().to_string(),
         last_name: input.last_name.trim().to_string(),
         phone: format!("{dial_code}{national}"),
@@ -473,7 +538,10 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
     };
     let profile = account.profile();
     cfg.accounts.push(account);
-    cfg.save(&ctx)?;
+    if let Err(e) = cfg.save(&ctx) {
+        close_order(&ctx, order_id, "cancel").await;
+        return Err(e);
+    }
     Ok(Json(
         json!({"account": profile, "total_created": cfg.accounts.len()}),
     ))
@@ -536,10 +604,15 @@ async fn confirm(State(ctx): State<Ctx>, Json(input): Json<Confirm>) -> ApiResul
         account.status = Status::SignedIn;
         account.customer_id = customer_id.clone();
     }
-    let out = cfg.accounts[i].profile();
     cfg.save(&ctx)?;
     // Release the rented number now that signup is confirmed.
-    finish_smscode_order(&ctx, &smscode_token(&ctx, &cfg), order_id).await;
+    close_order(&ctx, order_id, "finish").await;
+    // Auth succeeded independently. Preserve the session if the date is rejected.
+    if !cfg.accounts[i].birthday.is_empty() && sync_birthday(&ctx, &cfg.accounts[i]).await.is_ok() {
+        cfg.accounts[i].birthday_synced = true;
+        cfg.save(&ctx)?;
+    }
+    let out = cfg.accounts[i].profile();
     Ok(Json(
         json!({"token": token, "customerId": customer_id, "account": out}),
     ))
@@ -615,7 +688,7 @@ async fn user(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<
 /// Poll a rented SMSCode number for its 4-digit code (UI auto-fill helper).
 async fn otp(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let cfg: InsomniaConfig = ctx.module_config("insomnia");
-    let account = &cfg.accounts[cfg.index(&id)?];
+    let account = &cfg.accounts[cfg.pending(&id)?];
     if account.smscode_order_id == 0 {
         return Ok(Json(json!({"code": null, "rented": false})));
     }
@@ -632,16 +705,103 @@ async fn delete_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> ApiRe
     let mut cfg: InsomniaConfig = ctx.module_config("insomnia");
     let i = cfg.index(&id)?;
     let removed = cfg.accounts.remove(i);
+    let cancel_id = if removed.status == Status::Pending {
+        removed.smscode_order_id
+    } else {
+        0
+    };
     cfg.deleted_accounts.push(removed);
     cfg.save(&ctx)?;
+    close_order(&ctx, cancel_id, "cancel").await;
     Ok(Json(
         json!({"ok": true, "id": id, "backup_count": cfg.deleted_accounts.len()}),
     ))
 }
 
+fn parse_birthday(value: &str) -> ApiResult<String> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map(|d| d.to_string())
+        .map_err(|_| ApiError::bad("Choose a valid birthday."))
+}
+
+async fn sync_birthday(ctx: &Ctx, a: &InsomniaAccount) -> ApiResult<()> {
+    if a.token.is_empty() {
+        return Err(ApiError::bad("Sign in first."));
+    }
+    let data = graphql(
+        ctx,
+        "updateCustomerDetails",
+        "mutation updateCustomerDetails($firstName: String!, $lastName: String!, $email: String!, $telephone: String!, $birthday: Date, $prefixTelephone: String!, $phoneTelephone: String!) { updateCustomer(input: { firstName: $firstName lastName: $lastName email: $email telephone: $telephone birthday: $birthday prefixTelephone: $prefixTelephone phoneTelephone: $phoneTelephone }) { __typename } }",
+        json!({"firstName":a.first_name,"lastName":a.last_name,"email":a.email,"telephone":format!("{} {}",a.dial_code,a.national),"prefixTelephone":a.dial_code,"phoneTelephone":a.national,"birthday":a.birthday}),
+        Some(&a.token),
+        &a.device_token,
+        Some(&a.customer_id),
+    ).await?;
+    if !data["updateCustomer"].is_object() {
+        return Err(ApiError::bad("Insomnia did not save the birthday."));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Birthday {
+    birthday: String,
+}
+
+async fn update_birthday(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    Json(body): Json<Birthday>,
+) -> ApiResult<Json<Value>> {
+    let _guard = WRITING.lock().await;
+    let mut cfg: InsomniaConfig = ctx.module_config("insomnia");
+    let i = cfg.index(&id)?;
+    let account = &mut cfg.accounts[i];
+    account.birthday = parse_birthday(&body.birthday)?;
+    account.birthday_synced = false;
+    if account.status != Status::Pending {
+        sync_birthday(&ctx, account).await?;
+        account.birthday_synced = true;
+    }
+    let out = account.profile();
+    cfg.save(&ctx)?;
+    Ok(Json(out))
+}
+
+async fn inbox(
+    State(ctx): State<Ctx>,
+    Query(q): Query<crate::inbox::MailQuery>,
+) -> ApiResult<Json<Value>> {
+    let cfg: InsomniaConfig = ctx.module_config("insomnia");
+    let account = cfg
+        .accounts
+        .iter()
+        .find(|a| Some(&a.email) == q.email.as_ref() && !a.mailbox_password.is_empty())
+        .ok_or_else(|| ApiError::NotFound("No saved DuckMail inbox for this account.".into()))?;
+    // Get a fresh short-lived token on each sync. A failed login still allows archived mail.
+    let token = if q.id.is_none() {
+        crate::duckmail::login(&ctx, &account.email, &account.mailbox_password)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    crate::inbox::inbox(
+        &ctx,
+        "insomnia",
+        &account.email,
+        &token,
+        q.id.as_deref(),
+        false,
+    )
+    .await
+}
+
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/insomnia", get(status))
+        .route("/insomnia/inbox", get(inbox))
+        .route("/insomnia/birthday/{id}", post(update_birthday))
         .route("/insomnia/signup", post(signup))
         .route("/insomnia/confirm", post(confirm))
         .route("/insomnia/resend", post(resend))
@@ -649,4 +809,63 @@ pub fn router() -> Router<Ctx> {
         .route("/insomnia/user/{id}", get(user))
         .route("/insomnia/otp/{id}", get(otp))
         .route("/insomnia/accounts/{id}", delete(delete_account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn archived_inbox_after_restart() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let paths = || ao_core::paths::Paths { data: root.clone() };
+        let email = "saved@example.test";
+        let cfg = InsomniaConfig {
+            accounts: vec![InsomniaAccount {
+                email: email.into(),
+                mailbox_password: "fixture".into(),
+                birthday: "2028-02-29".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        cfg.save(&Ctx::new(paths())).unwrap();
+        let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+        let dir = root.join("inbox/insomnia").join(hash(email));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(hash("saved")), br#"{"id":"saved","text":"Hello"}"#).unwrap();
+        let ctx = Ctx::new(paths());
+        let request = |address: &str| Query(crate::inbox::MailQuery {
+            email: Some(address.into()),
+            id: Some("saved".into()),
+        });
+        let Json(body) = inbox(State(ctx.clone()), request(email)).await.unwrap();
+        assert_eq!(body["text"], "Hello");
+        assert!(inbox(State(ctx), request("other@example.test")).await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn signup_fields() {
+        assert_eq!(split_phone("+1 (202) 555-0113").1, "2025550113");
+        assert_eq!(parse_birthday("2028-02-29").unwrap(), "2028-02-29");
+        assert!(parse_birthday("2027-02-29").is_err());
+        let row = InsomniaAccount {
+            mailbox_password: "private-fixture".into(),
+            birthday: "2028-02-29".into(),
+            ..Default::default()
+        };
+        let restored: InsomniaAccount =
+            serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap();
+        assert_eq!(restored.profile()["has_inbox"], true);
+        assert!(!restored.profile().to_string().contains("private-fixture"));
+        assert_eq!(restored.profile()["birthday"], "2028-02-29");
+    }
+    #[test]
+    fn selects_cheapest_active_product() {
+        let items = json!([{"id":1,"price":"0.35"},{"id":2,"price":0.01,"active":false},{"id":3,"price":0.15}]);
+        assert_eq!(cheapest_product(&items).unwrap(), 3);
+        assert!(cheapest_product(&json!([])).is_err());
+    }
 }

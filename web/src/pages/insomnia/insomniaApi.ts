@@ -5,16 +5,22 @@ export type SignupDraft = {
   last_name: string;
   email: string;
   countryCode: string;
+  birthday: string;
+  rent: boolean;
   phone: string;
   newsletter: boolean;
 };
 
-export type Profile = Omit<SignupDraft, 'countryCode'> & { id: string };
+export type Profile = Omit<SignupDraft, 'countryCode' | 'rent' | 'birthday'> & { id: string };
 export type Session = { token: string; customerId: string };
 export type Account = Profile & {
   status: 'pending' | 'verified' | 'signed_in';
   token: string;
   created_at: string;
+  birthday: string;
+  birthday_synced: boolean;
+  has_inbox: boolean;
+  smscode_order_id?: number;
 };
 
 // Local mirror for offline use; the agent (Rust /insomnia routes) is the source of truth.
@@ -31,11 +37,14 @@ type RawAccount = {
   status: Account['status'];
   token: string;
   created_at: string;
+  birthday: string;
+  birthday_synced: boolean;
+  has_inbox: boolean;
+  smscode_order_id?: number;
   pending_id?: string;
   customer_id?: string;
   dial_code?: string;
   national?: string;
-  smscode_order_id?: number;
 };
 
 function toAccount(a: RawAccount): Account {
@@ -48,6 +57,10 @@ function toAccount(a: RawAccount): Account {
     newsletter: a.newsletter,
     status: a.status,
     token: a.token ?? '',
+    birthday: a.birthday ?? '',
+    birthday_synced: !!a.birthday_synced,
+    has_inbox: !!a.has_inbox,
+    smscode_order_id: a.smscode_order_id,
     created_at: a.created_at ?? '',
   };
 }
@@ -84,8 +97,8 @@ export function saveAccounts(accounts: Account[]) {
 
 /** Start signup with the supplied contact details; the agent sends the first SMS. */
 export async function createAccount(draft: SignupDraft): Promise<Account> {
-  const digits = draft.phone.replace(/[^0-9]/g, '');
-  if (digits.length < 7 || (draft.countryCode.length - 1 + digits.length) > 15) {
+  const digits = draft.rent ? '' : draft.phone.replace(/[^0-9]/g, '');
+  if (!draft.rent && (digits.length < 7 || (draft.countryCode.length - 1 + digits.length) > 15)) {
     throw new Error('Check the phone number and country code.');
   }
   const r = await api.post<{ account: RawAccount }>('/insomnia/signup', {
@@ -95,8 +108,9 @@ export async function createAccount(draft: SignupDraft): Promise<Account> {
     phone: digits || null,
     country_code: draft.countryCode || '+1',
     newsletter: draft.newsletter,
-    auto_rent: false,
-  }, { timeoutMs: 60000 });
+    auto_rent: draft.rent,
+    birthday: draft.birthday,
+  }, { timeoutMs: 120000, retries: 0 });
   return toAccount(r.account);
 }
 
@@ -106,13 +120,13 @@ export async function resendOtp(accountId: string): Promise<void> {
 }
 
 /** Verify the four-digit SMS code and return the newly issued customer session. */
-export async function confirmSignup(accountId: string, code: string): Promise<Session> {
+export async function confirmSignup(accountId: string, code: string): Promise<Account> {
   if (!/^\d{4}$/.test(code)) throw new Error('Enter four digits.');
-  const r = await api.post<{ token: string; customerId: string }>('/insomnia/confirm', {
+  const r = await api.post<{ account: RawAccount }>('/insomnia/confirm', {
     account_id: accountId,
     code,
-  }, { timeoutMs: 60000 });
-  return { token: r.token, customerId: r.customerId || accountId };
+  }, { timeoutMs: 120000, retries: 0 });
+  return toAccount(r.account);
 }
 
 /** Restore a verified customer's session when signing back in (reuses the stored token). */
@@ -147,7 +161,12 @@ export async function forget(accountId: string): Promise<void> {
 }
 
 /** Poll a rented SMSCode number for its 4-digit code (auto-fill helper). */
-export async function pollOtp(accountId: string): Promise<string | null> {
-  const r = await api.get<{ code: string | null }>(`/insomnia/otp/${encodeURIComponent(accountId)}`);
+export async function pollOtp(accountId: string, signal: AbortSignal): Promise<string | null> {
+  const r = await api.get<{ code: string | null }>(`/insomnia/otp/${encodeURIComponent(accountId)}`, { signal, retries: 0 });
   return r.code;
+}
+
+export async function updateBirthday(id: string, birthday: string): Promise<Account> {
+  const row = await api.post<RawAccount>(`/insomnia/birthday/${encodeURIComponent(id)}`, { birthday });
+  return toAccount(row);
 }

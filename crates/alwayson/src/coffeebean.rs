@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-const DUCKMAIL: &str = "https://api.duckmail.sbs";
+use crate::duckmail::{available_domains, create_mailbox, DEFAULT_DOMAIN};
 const PUNCHH: &str = "https://mobileandroidcbtl.punchh.com/api2/mobile/users";
 const DEFAULT_LOCATION_ID: u64 = 308877;
 const CLIENT_ID: &str = "9149c33dcaf0e8088065c32157921c30a456be1715df9c8dbd5ffc49145fea64";
 const HMAC_KEY: &str = "92e20e5a9db8a59dc6ac5b880e65d0e0fde4a4a29760dd6199a02de8b5d48184";
-const DEFAULT_DOMAIN: &str = "niceground.shop";
+
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanAccount {
@@ -93,73 +93,6 @@ fn public_account(a: &CoffeeBeanAccount) -> Value {
     json!({"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"birthday":a.birthday,"created_at":a.created_at,"location_id":if a.location_id == 0 { DEFAULT_LOCATION_ID } else { a.location_id }})
 }
 
-async fn duck<T: serde::de::DeserializeOwned>(
-    ctx: &Ctx,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<Value>,
-    token: Option<&str>,
-) -> ApiResult<T> {
-    let mut r = ctx
-        .http()
-        .request(method, format!("{DUCKMAIL}{path}"))
-        .header("Accept", "application/json");
-    if let Some(t) = token {
-        r = r.bearer_auth(t);
-    }
-    if let Some(b) = body {
-        r = r.json(&b);
-    }
-    let res = r.send().await.map_err(ApiError::from)?;
-    let status = res.status();
-    let text = res.text().await.map_err(ApiError::from)?;
-    if !status.is_success() {
-        return Err(ApiError::internal(format!(
-            "DuckMail HTTP {status}: {text}"
-        )));
-    }
-    serde_json::from_str(&text).map_err(ApiError::from)
-}
-async fn available_domains(ctx: &Ctx, preferred: &str) -> Vec<String> {
-    let mut out = vec![preferred.to_owned()];
-    if let Ok(v) = duck::<Value>(ctx, reqwest::Method::GET, "/domains", None, None).await {
-        if let Some(xs) = v.get("hydra:member").and_then(Value::as_array) {
-            for x in xs {
-                if let Some(d) = x.get("domain").and_then(Value::as_str) {
-                    if !out.iter().any(|v| v == d) {
-                        out.push(d.into());
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-async fn create_mailbox(ctx: &Ctx, email: &str) -> ApiResult<String> {
-    let pass = uuid::Uuid::new_v4().to_string();
-    duck::<Value>(
-        ctx,
-        reqwest::Method::POST,
-        "/accounts",
-        Some(json!({"address":email,"password":pass})),
-        None,
-    )
-    .await?;
-    let token: Value = duck(
-        ctx,
-        reqwest::Method::POST,
-        "/token",
-        Some(json!({"address":email,"password":pass})),
-        None,
-    )
-    .await?;
-    Ok(token
-        .get("token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::internal("DuckMail token missing"))?
-        .into())
-}
-
 static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn signup(
@@ -190,7 +123,7 @@ async fn signup(
     let (email, mailbox_token, domain, used) = if let Some(e) = explicit {
         (
             e.clone(),
-            create_mailbox(&ctx, e.trim()).await?,
+            create_mailbox(&ctx, e.trim()).await?.token,
             cfg.domain.clone(),
             0,
         )
@@ -200,7 +133,7 @@ async fn signup(
             for n in cfg.next_number..cfg.next_number + 100 {
                 let e = format!("cb{n}@{d}");
                 if let Ok(t) = create_mailbox(&ctx, &e).await {
-                    found = Some((e, t, d, n - cfg.next_number));
+                    found = Some((e, t.token, d, n - cfg.next_number));
                     break;
                 }
             }
