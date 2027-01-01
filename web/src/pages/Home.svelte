@@ -521,7 +521,7 @@
   });
 </script>
 
-<Page title={greeting} compactTitle="Home" computerChip={false} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
+<Page title={greeting} large={false} computerChip={false} onpull={() => overlays.openCommand('')} pullLabel="Pull to ask or search" class="home-page">
   {#snippet leading()}
     {#if editing}
       <Button round variant="gray" size="sm" icon="plus" label="Add widget" onclick={() => (addOpen = true)} />
@@ -770,11 +770,6 @@
 </Sheet>
 
 <style>
-  /* tighter large title: Home's greeting sits right under the nav row */
-  :global(.home-page .large) {
-    margin-top: -6px;
-    padding-bottom: 0 !important;
-  }
   :global(.home-page .pheader) {
     padding-bottom: 10px !important;
   }

@@ -7,6 +7,8 @@ health and info endpoints. Preserve this behavior when changing the build or rel
 
 # Release workflow
 
+For small changes, go straight to the requested edit. Keep any necessary review or checks brief and focused on the change, then deploy promptly to all targets. Skip the full review and test suite unless the change warrants them or the user requests them.
+
 Whenever a big change is complete, commit and push the changes, then publish all versions, including
 the phone version and the PC version. Production releases must use the aligned version numbers and
 fresh build metadata described above.

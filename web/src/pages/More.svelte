@@ -271,7 +271,7 @@
   </ContextMenu>
 {/snippet}
 
-<Page title="More" subtitle={info?.name ? `Everything on ${info.name}` : undefined}>
+<Page title="More" large={false} onpull={() => overlays.openCommand('')}>
   {#snippet actions()}
     <Button round variant="plain" icon="sparkle" label="Ask or search anywhere" onclick={() => overlays.openCommand('')} />
   {/snippet}

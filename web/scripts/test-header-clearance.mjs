@@ -41,11 +41,15 @@ async function check({ name, inset, expected, reserved = 0, installed = true, de
     const y = await top('.page .nav-row');
     assert.equal(y, expected, name + ' / ' + path);
     assert.equal(await top('.page [data-page-scroller]'), y + 44);
+    if (['home', 'control', 'more'].includes(path)) {
+      const titleY = await top('.page .nav-row .ntitle.show');
+      assert.ok(titleY >= y && titleY < y + 44);
+      assert.equal(await page.locator('.page .ltitle').count(), 0);
+    }
   };
 
   await visit('more');
   await page.getByRole('button', { name: 'Ask or search anywhere' }).waitFor();
-  assert.ok(await top('.ltitle') >= expected + 44);
   await page.locator('[data-page-scroller]').last().evaluate(el => el.scrollTop = 180);
   assert.ok(await top('.nav.collapsed .ntitle.show') >= expected);
   assert.equal(await top('.nav-row'), expected);

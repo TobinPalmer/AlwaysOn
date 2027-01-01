@@ -108,7 +108,7 @@
 {:else if missing}
   <Placeholder route={entry.route} />
 {:else if error}
-  <Page title={entry.route.title} large={!!entry.route.tab}>
+  <Page title={entry.route.title} large={entry.route.tab === 'miner'}>
     <div class="err">
       <EmptyState icon="warning" tone="warn" title="Couldn't Open {entry.route.title}" body={detail}>
         {#snippet action()}
@@ -119,7 +119,7 @@
   </Page>
 {:else if showLoading && (entry.route.skeleton ?? 'page') !== 'none'}
   <div class="fade">
-    <Page title={entry.route.title} large={!!entry.route.tab}>
+    <Page title={entry.route.title} large={entry.route.tab === 'miner'}>
       <div class="loading" aria-busy="true" aria-label="Loading {entry.route.title}">
         {#if entry.route.skeleton === 'list'}
           {#each [[56, 44, 66], [48, 70]] as group, g (g)}

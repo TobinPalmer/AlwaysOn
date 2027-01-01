@@ -548,7 +548,7 @@
   }
 </script>
 
-<Page title="Control">
+<Page title="Control" large={false} onpull={() => overlays.openCommand('')}>
   {#snippet actions()}
     {#if editing}
       <Button variant="plain" onclick={stopEditing}><span class="done">Done</span></Button>
