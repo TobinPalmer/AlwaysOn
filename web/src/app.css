@@ -98,14 +98,22 @@
   /* full bottom inset the floating tab bar occupies (bar + its gap/safe area); pad scrollers by this + 16px */
   --tabbar-inset: calc(var(--tabbar-h) + var(--tabbar-bottom));
   --nav-h: 44px;
-  --safe-top: calc(env(safe-area-inset-top, 0px) + var(--island-gap, 0px));
+  --inset-top: env(safe-area-inset-top, 0px);
+  --safe-top: var(--inset-top);
   --safe-bottom: env(safe-area-inset-bottom);
 }
 
-/* Keep the header and pull-down search below the Dynamic Island’s soft edge.
-   A standalone PWA can report zero inset when iOS already reserves the status bar. */
+/* The iOS scroll-edge blur extends below the hardware inset. In a Home Screen
+   app WebKit can also return zero, even with a full-height viewport. Reserve
+   the top 96px of the screen (less on short phones), crediting any space iOS
+   already took above the viewport. Use lvh so opening the keyboard cannot
+   change that credit. In Safari the browser handles its own toolbar space. */
 @media (orientation: portrait) {
-  :root[data-iphone] { --island-gap: 12px; }
+  :root[data-iphone] {
+    --reserved-top: clamp(0px, var(--iphone-screen-height) - 100lvh, 64px);
+    --standalone-top: calc(min(96px, var(--iphone-screen-height) * 0.12) - var(--reserved-top));
+    --safe-top: max(calc(var(--inset-top) + 32px), var(--standalone-top, 0px));
+  }
 }
 
 /* ---------- accent swatches: equal lightness + chroma (graphite is the quiet one) ---------- */

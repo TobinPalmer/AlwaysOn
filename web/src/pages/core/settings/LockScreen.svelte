@@ -162,7 +162,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: space-between;
-    padding: calc(env(safe-area-inset-top) + 18vh) var(--sp-6) calc(env(safe-area-inset-bottom) + var(--sp-6));
+    padding: max(var(--safe-top), calc(var(--inset-top) + 18vh)) var(--sp-6) calc(env(safe-area-inset-bottom) + var(--sp-6));
     background: var(--bg);
     color: var(--label);
     text-align: center;

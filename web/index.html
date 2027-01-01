@@ -21,7 +21,13 @@
         var s = {};
         try { s = JSON.parse(localStorage.getItem('ao.settings') || '{}') || {}; } catch (e) {}
         var d = document.documentElement;
-        if (/iPhone/.test(navigator.userAgent)) d.dataset.iphone = '';
+        if (/iPhone/.test(navigator.userAgent)) {
+          d.dataset.iphone = '';
+          if (navigator.standalone || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches) {
+            // Use the portrait dimension even when the app starts in landscape.
+            d.style.setProperty('--iphone-screen-height', Math.max(screen.height, screen.width) + 'px');
+          }
+        }
         var mq = window.matchMedia('(prefers-color-scheme: dark)').matches;
         var theme = s.appearance === 'light' ? 'light' : s.appearance === 'dark' ? 'dark' : mq ? 'dark' : 'light';
         d.dataset.theme = theme;

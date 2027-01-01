@@ -644,7 +644,7 @@
   .player {
     display: flex;
     flex-direction: column;
-    --np-art-max: max(232px, calc(100svh - 330px - 112px - env(safe-area-inset-top) - var(--tabbar-space)));
+    --np-art-max: max(232px, calc(100svh - 330px - 112px - var(--safe-top) - var(--tabbar-space)));
   }
   .player.stale {
     opacity: 0.7;

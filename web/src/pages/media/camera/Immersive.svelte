@@ -316,7 +316,7 @@
   .mini {
     position: absolute;
     z-index: 2;
-    top: max(var(--sp-2), env(safe-area-inset-top));
+    top: max(var(--sp-2), var(--safe-top));
     left: max(var(--sp-2), env(safe-area-inset-left));
     display: grid;
     place-items: center;
@@ -386,7 +386,7 @@
     position: absolute;
     z-index: 2;
     left: 50%;
-    top: calc(max(var(--sp-3), env(safe-area-inset-top)) + 56px);
+    top: calc(max(var(--sp-3), var(--safe-top)) + 56px);
     translate: -50% 0;
     display: inline-flex;
     align-items: center;
@@ -457,7 +457,7 @@
   }
   .top {
     top: 0;
-    padding-top: max(var(--sp-3), env(safe-area-inset-top));
+    padding-top: max(var(--sp-3), var(--safe-top));
     padding-bottom: var(--sp-6);
     background: linear-gradient(rgb(0 0 0 / 0.5), transparent);
   }

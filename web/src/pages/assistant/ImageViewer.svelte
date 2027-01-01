@@ -453,7 +453,7 @@
   }
   .top {
     top: 0;
-    padding-top: max(10px, env(safe-area-inset-top));
+    padding-top: max(10px, var(--safe-top));
     padding-bottom: 18px;
     background: linear-gradient(to bottom, rgb(0 0 0 / 0.55), transparent);
   }

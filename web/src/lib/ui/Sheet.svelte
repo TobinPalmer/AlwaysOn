@@ -322,7 +322,7 @@
       class="panel {cls}"
       class:large={isLarge}
       class:grouped={surface === 'grouped'}
-      style="transform: translate3d(0, {y}px, 0); max-height: {vh - 54}px; {isLarge ? `height:${vh - 54}px` : ''}{panelStyle ? `; ${panelStyle}` : ''}"
+      style="transform: translate3d(0, {y}px, 0); {panelStyle}"
       role="dialog"
       aria-modal="true"
       aria-labelledby={title ? titleId : undefined}
@@ -385,6 +385,7 @@
     bottom: 0;
     margin: 0 auto;
     max-width: 640px;
+    max-height: calc(100% - max(54px, var(--safe-top)));
     display: flex;
     flex-direction: column;
     background: var(--surface);
@@ -394,6 +395,9 @@
     will-change: transform;
     outline: none;
     overflow: hidden;
+  }
+  .panel.large {
+    height: 100%;
   }
   /* extend the surface below the screen so spring overshoot never shows a gap */
   .panel::after {

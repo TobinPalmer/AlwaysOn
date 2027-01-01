@@ -396,7 +396,7 @@
     overflow-wrap: break-word;
   }
   .anchor {
-    scroll-margin-top: calc(env(safe-area-inset-top) + 64px);
+    scroll-margin-top: calc(var(--safe-top) + 64px);
   }
 
   /* memory */

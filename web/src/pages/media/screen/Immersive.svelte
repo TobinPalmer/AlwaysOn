@@ -340,7 +340,7 @@
 
   .top {
     position: absolute;
-    top: max(10px, env(safe-area-inset-top));
+    top: max(10px, var(--safe-top));
     left: 12px;
     display: flex;
     gap: 6px;
@@ -349,7 +349,7 @@
   }
   .stage.rot .top {
     top: 10px;
-    left: max(12px, env(safe-area-inset-top));
+    left: max(12px, var(--safe-top));
   }
   .pill {
     display: inline-flex;

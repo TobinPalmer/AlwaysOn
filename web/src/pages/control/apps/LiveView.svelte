@@ -375,12 +375,12 @@
     transform: translate(-50%, -50%) rotate(90deg);
   }
   .ovl .badge {
-    top: max(10px, env(safe-area-inset-top));
+    top: max(10px, var(--safe-top));
     left: max(10px, env(safe-area-inset-left));
   }
   .ovl :global(.xfull) {
     position: absolute !important;
-    top: max(8px, env(safe-area-inset-top));
+    top: max(8px, var(--safe-top));
     right: max(8px, env(safe-area-inset-right));
     width: 44px;
     height: 44px;
