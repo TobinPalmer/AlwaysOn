@@ -260,6 +260,7 @@
     "POST /audio/session/output": "media",
     "POST /audio/volume": "media",
     "POST /automations": "automation",
+    "POST /automations/compile": "automation",
     "POST /automations/estimate": "automation",
     "POST /automations/suggestions/{id}/dismiss": "automation",
     "POST /automations/{id}/run": "automation",

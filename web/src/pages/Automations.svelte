@@ -29,6 +29,7 @@
   import { caps } from '$lib/core/session.svelte.js';
   import { haptic } from '$lib/core/haptics';
   import { toast } from '$lib/core/toast.svelte.js';
+  import Workflow from './automation/Workflow.svelte';
   import AiComposer from './automation/AiComposer.svelte';
   import AutomationEditor from './automation/AutomationEditor.svelte';
   import RunDetail from './automation/RunDetail.svelte';
@@ -575,6 +576,7 @@
   {:else}
     <ListPause bind:this={pauser} bind:open={pauseOpen} bind:paused bind:ready={pauseReady} />
 
+    {#if !filtering}<Workflow {aiOn} oncreated={() => void load()} />{/if}
     {#if aiOn && !filtering}
       <section class="ai">
         <AiComposer

@@ -18,3 +18,4 @@ parking_lot.workspace = true
 dirs.workspace = true
 uuid.workspace = true
 futures.workspace = true
+matchit = "0.8"

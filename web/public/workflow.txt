@@ -1,0 +1,24 @@
+One instruction per line. Start with name and exactly one trigger. Times use each computer's local clock.
+name Quiet evenings
+at 21:30 mon tue wed thu fri
+do audio.set_volume {"value":0.2}
+wait 2
+POST /media/pause
+
+Other triggers (choose one instead of at):
+at 09:00 2027-05-20
+cron */15 * * * *
+when system.cpu.usage > 85 for 30
+on power battery
+on event alert contains temperature
+on calendar start -5
+manual
+
+Optional lines:
+if system.cpu.usage < 90
+if power plugged
+if time 08:00 18:00
+cooldown 300
+notify
+
+Use lowercase weekday abbreviations or omit for daily. Calendar start/end takes signed minutes. Power accepts plugged, battery or change. Event contains is optional. Metric values are JSON scalars, operators > >= < <= == != contains. Hold time (for), wait and cooldown are seconds. All if tests must pass. notify sends a run alert. Use do ACTION_ID with optional JSON object or POST, PUT, DELETE with a concrete local path (omit /api/v1) and optional JSON object. Never include credentials. Steps run in order and stop on failure.

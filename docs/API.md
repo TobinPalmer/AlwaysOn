@@ -24,6 +24,7 @@ the routes or this guide. Assign each new operation an explicit scope in `web/ap
 | POST | `/pair/blocked` | Block pairing requests from an IP address. |
 | DELETE | `/pair/blocked/{ip}` | Allow pairing requests from this address again. |
 | DELETE | `/pair/invite` | Cancel an outstanding pairing invitation. |
+| POST | `/automations/compile` | Validate a workflow without saving or running it. Send {"source":"…"} and review the returned automation and dangerous action IDs before POST /automations. See [language guide](/workflow.txt). |
 | POST | `/actions/{id}` | Run a registered action. GET /actions supplies the supported ids and arguments. Treat this scope as full machine access. |
 | GET | `/coffeebean/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
 | GET | `/saltstraw/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
@@ -926,7 +927,7 @@ on the question (only sources whose hub topics have data).
 | POST | `/ai/briefing/refresh` | → `{briefing}` (waits for generation) |
 | POST | `/ai/vision` | **SSE** `{source:"screen"\|"camera"\|"image", prompt?, data_base64? (image), model?}` |
 | POST | `/ai/fan-curve` | `{goal, model?, stream?: bool}` → `{curves:{cpu:[[t,pct]×8], gpu:[[t,pct]×8]}, explanation, notes:[{fan:"cpu"\|"gpu", temp, pct, text}] (≤2), proposal: Proposal\|null (perf.set_fan_curve), model, latency_ms}`. **SSE** with `stream:true` or `Accept: text/event-stream`: `meta` → `status`* → `delta`* (explanation) → `curves` → `notes` → `done` (same body + `text`); an invalid curve → `error` |
-| POST | `/ai/automation` | `{text, model?}` → `{automation: AutomationDraft, explanation, warnings[], proposal: Proposal\|null (automations.create), model, latency_ms}` |
+| POST | `/ai/automation` | Send `{text, workflow:true, model?}` for an editable `{source, warnings, model}` without a proposal. Default mode accepts `{text, model?}` → `{automation: AutomationDraft, explanation, warnings[], proposal: Proposal\|null (automations.create), model, latency_ms}` |
 | POST | `/ai/shortcut` | `{text, model?}` → `{shortcut:{name, icon, color, actions:[{action,args,delay_s?,continue_on_error?}], dangerous}, explanation, warnings[], proposal: Proposal\|null (shortcuts.create), model, latency_ms}`. Unknown actions are removed with a warning |
 | GET | `/ai/anomalies` | → `{enabled, interval_s, max_per_hour, recent:[{ts,flags,title,explanation,model,error,proposal: Proposal\|null, severity, paused?}], last_check}` (`proposal` = one-tap fix the model suggested, with its current status; for CPU/GPU heat without one, a deterministic `perf.set_mode {mode:"silent"}` proposal when not already Silent. `severity`: `alert` = a hard limit/failure flag (CPU ≥92 °C, GPU ≥86 °C, memory ≥93 %, disk ≥96 %, battery ≤8 %, miner error/hashrate drop/rejects), else `suggestion` when there's a proposal or the explanation doesn't call it normal, else `info`. `paused` = why the model was skipped (low-quota pause)) |
 | POST | `/ai/anomalies` | `{force?: true}` → run the heuristics now: `{ts, flags:[{key,title,detail}], new, rate_limited, explanation\|null, proposal: Proposal\|null, severity\|null, paused\|null, model?, error?}` (`force` ignores the low-quota pause) |
@@ -1140,3 +1141,11 @@ readable), `lid_lighting` (always false).
 New-device watch: every 5 min the ARP table is compared with `system/lan-known.json` (the first run records
 everything silently; static/multicast entries skipped; devices unseen for 90 days are forgotten). A new MAC adds a
 `network` timeline entry `New device: <hostname> (<vendor>)` with detail `<ip> · <MAC>`.
+
+## Workflows
+
+Choose **Automations → New workflow**. Type or dictate a request and tap **Draft with Gemini**, or write the [workflow language](../web/public/workflow.txt) directly. Review the resulting commands and select a destination. All online uses the paired computers online at review time. Each copy follows its own computer's clock, events, pause state and cooldown. Later edits, deletions and run histories are local to each computer. Offline and newly paired devices do not automatically receive copies.
+
+API clients can use an automation grant on each target. POST the source to `/automations/compile`. Check the returned `automation` and `dangerous` list. POST the automation object to `/automations` with `enabled: true` and only set `allow_dangerous: true` after approving the listed commands. A saved workflow survives token expiry. Disable or delete it explicitly to stop future runs.
+
+Use GET `/actions` for machine-specific IDs and arguments. Local POST, PUT and DELETE steps use the API policy for device control, files, terminal, software, media, weather, calendar, notifications and related commands. All such steps require approval. Account administration, streaming, nested workflow requests and external URLs are unavailable. Compilation checks syntax, registered action IDs and API route patterns. Hardware support, request bodies and current resource IDs are checked at execution. Keep credentials out of prompts and workflow bodies, which can appear in saved automations.

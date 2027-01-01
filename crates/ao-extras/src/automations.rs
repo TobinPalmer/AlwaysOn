@@ -1,5 +1,6 @@
 //! Automations engine: triggers (schedule, metric threshold, hub event, power source) + optional
 //! conditions → a list of actions. Persisted in `<data>/automations.json`; topic `automations`.
+mod workflow;
 use crate::steps::{self, failure_detail, run_steps, step, RunResult, Step};
 use ao_core::actions::spec;
 use ao_core::hub::Hub;
@@ -1142,6 +1143,7 @@ pub fn router() -> ModRouter {
         .route("/automations", get(h_list).post(h_create))
         .route("/automations/templates", get(h_templates))
         .route("/automations/events", get(crate::eventlog::h_events))
+        .route("/automations/compile", post(workflow::compile))
         .route("/automations/estimate", post(h_estimate))
         .route("/automations/pause", get(h_pause_get).put(h_pause_put).delete(h_pause_delete))
         .route("/automations/{id}", get(h_get).put(h_update).delete(h_delete))

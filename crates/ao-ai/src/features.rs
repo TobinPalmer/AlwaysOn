@@ -923,6 +923,8 @@ const AUTOMATION_ACTIONS: &[&str] = &["automations.create", "automation.create",
 
 #[derive(Debug, Deserialize)]
 pub struct AutomationReq {
+    #[serde(default)]
+    pub workflow: bool,
     pub text: String,
     pub model: Option<String>,
 }
@@ -937,6 +939,18 @@ pub async fn automation(ai: Arc<Ai>, req: AutomationReq) -> Result<Value, ApiErr
         })
         .collect();
     topics.sort();
+    if req.workflow {
+        let prompt = format!(
+            "Translate the request to one AlwaysOn workflow. Output JSON only: {{\"source\":\"lines of code\",\"warnings\":[]}}. If impossible, return empty source and explain in warnings. Prefer registered actions over API commands. Never invent IDs, arguments or targets. Do not create other automations. Devices are selected separately. Local date: {}.\n{}\nHub fields:\n{}\nActions:\n{}\nAvailable API commands (replace placeholders):\n{}\nUser request: {}",
+            chrono::Local::now().date_naive(), ao_core::workflow::GUIDE, topics.join("\n"),
+            context::actions_text(&ai.ctx), ao_core::workflow::OPERATIONS.join("\n"), req.text
+        );
+        let model = req.model.unwrap_or_else(|| ai.cfg().chat_model);
+        let result = ai.generate("automation", model, prompt, None).await.map_err(ApiError::internal)?;
+        let draft = extract_json(&result.text).ok_or_else(|| ApiError::internal("No workflow returned"))?;
+        let source = draft["source"].as_str().ok_or_else(|| ApiError::internal("Missing workflow source"))?;
+        return Ok(json!({"source":source,"warnings":draft["warnings"],"model":result.model}));
+    }
     let prompt = format!(
         "Draft an AlwaysOn automation from this request: \"{}\"\n\nSchema: {AUTOMATION_SCHEMA}\n\nHub topics (top-level keys): \n{}\n\nAvailable actions:\n{}\n\nReturn ONLY JSON: {{\"automation\": <draft>, \"explanation\": \"1-2 sentences\", \"warnings\": [strings]}}. Use only listed topics/actions; dangerous actions are allowed but add a warning.",
         req.text,

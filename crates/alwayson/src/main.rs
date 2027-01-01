@@ -24,6 +24,7 @@ mod push;
 mod server;
 mod timeline_ext;
 mod web;
+mod workflow;
 mod ws;
 
 use ao_core::paths::Paths;

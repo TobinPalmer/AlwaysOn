@@ -84,7 +84,9 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .merge(coffeebean::router())
         .merge(insomnia::router())
         .merge(crate::cpx::routes())
-        .merge(saltstraw::router())
+        .merge(saltstraw::router());
+    crate::workflow::register(&ctx, protected.clone());
+    let protected = protected
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth::require_auth));
 
     let api = Router::new().route("/health", get(health)).merge(auth::public_routes()).merge(protected);
