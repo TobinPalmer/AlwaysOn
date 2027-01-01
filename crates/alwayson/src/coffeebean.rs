@@ -129,13 +129,16 @@ async fn signup(
         )
     } else {
         let mut found = None;
-        for d in available_domains(&ctx, &cfg.domain).await {
+        for d in available_domains(&ctx, &cfg.domain).await? {
             for n in cfg.next_number..cfg.next_number + 100 {
                 let e = format!("cb{n}@{d}");
-                if let Ok(t) = create_mailbox(&ctx, &e).await {
-                    found = Some((e, t.token, d, n - cfg.next_number));
-                    break;
-                }
+                let t = match create_mailbox(&ctx, &e).await {
+                    Ok(t) => t,
+                    Err(ApiError::Conflict(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                found = Some((e, t.token, d, n - cfg.next_number));
+                break;
             }
             if found.is_some() {
                 break;
