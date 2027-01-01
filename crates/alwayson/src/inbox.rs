@@ -59,20 +59,6 @@ fn message(id: &str, email: &str, v: &Value) -> Value {
        "text":text,"html":html,"verification_link":link})
 }
 
-async fn fetch(ctx: &Ctx, token: &str, path: &str) -> ApiResult<Value> {
-    ctx.http()
-        .get(format!("https://api.duckmail.sbs/messages{path}"))
-        .bearer_auth(token)
-        .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-        .map_err(ApiError::from)
-}
-
 fn read(dir: &Path, id: &str) -> Option<Value> {
     let bytes = std::fs::read(dir.join(key(id))).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
@@ -114,33 +100,28 @@ fn list(dir: &Path) -> ApiResult<Vec<Value>> {
     Ok(rows)
 }
 
-async fn sync(ctx: &Ctx, dir: &Path, email: &str, token: &str) -> ApiResult<bool> {
+async fn sync(
+    ctx: &Ctx,
+    dir: &Path,
+    email: &str,
+    mailbox: &crate::mail::Mailbox,
+) -> ApiResult<bool> {
+    let session = mailbox.connect(ctx, email).await?;
+    let session = &session;
     let mut seen = HashSet::new();
-    let mut page = 1;
+    let mut cursor: Option<String> = None;
     let mut complete = true;
     loop {
-        let data = fetch(ctx, token, &format!("?page={page}")).await?;
-        let rows = data["hydra:member"]
-            .as_array()
-            .ok_or_else(|| ApiError::internal("Missing message list"))?;
         let previous = seen.len();
-        let mut ids = Vec::new();
-        for row in rows {
-            let Some(id) = row["id"].as_str().filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            }) else {
-                complete = false;
-                continue;
-            };
-            if seen.insert(id.to_owned()) && read(dir, id).is_none() {
-                ids.push(id.to_owned())
-            }
-        }
+        let page = session.list(ctx, cursor.as_deref(), previous).await?;
+        let ids = page
+            .ids
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()) && read(dir, id).is_none())
+            .collect::<Vec<_>>();
         let mut results = stream::iter(ids)
             .map(|id| async move {
-                let detail = fetch(ctx, token, &format!("/{id}")).await?;
+                let detail = session.detail(ctx, &id).await?;
                 let file = dir.join(key(&id));
                 let tmp = file.with_extension(uuid::Uuid::new_v4().to_string());
                 std::fs::write(&tmp, serde_json::to_vec(&message(&id, email, &detail))?)
@@ -152,17 +133,13 @@ async fn sync(ctx: &Ctx, dir: &Path, email: &str, token: &str) -> ApiResult<bool
         while let Some(result) = results.next().await {
             complete &= result.is_ok();
         }
-        let more = data["hydra:view"]["hydra:next"].is_string()
-            || data["hydra:totalItems"]
-                .as_u64()
-                .is_some_and(|n| n > seen.len() as u64);
-        if !more {
+        if page.next.is_none() {
             return Ok(complete);
         }
         if previous == seen.len() {
             return Ok(false);
         }
-        page += 1;
+        cursor = page.next;
     }
 }
 
@@ -170,7 +147,7 @@ pub async fn inbox(
     ctx: &Ctx,
     service: &str,
     email: &str,
-    token: &str,
+    mailbox: &crate::mail::Mailbox,
     id: Option<&str>,
     latest: bool,
 ) -> ApiResult<Json<Value>> {
@@ -190,7 +167,7 @@ pub async fn inbox(
     if let Some(id) = id {
         return detail(id);
     }
-    let complete = !token.is_empty() && sync(ctx, &dir, email, token).await.unwrap_or(false);
+    let complete = mailbox.configured() && sync(ctx, &dir, email, mailbox).await.unwrap_or(false);
     let mut rows = list(&dir)?;
     if latest {
         let id = rows
@@ -234,23 +211,44 @@ mod tests {
             std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
         }
         let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
-        let Json(data) = inbox(&ctx, "coffeebean", "a", "", None, false)
+        let Json(data) = inbox(&ctx, "coffeebean", "a", &Default::default(), None, false)
             .await
             .unwrap();
         let rows = data["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["id"], "new");
         assert!(rows[0].get("html").is_none());
-        let Json(body) = inbox(&ctx, "coffeebean", "a", "", Some("old"), false)
-            .await
-            .unwrap();
+        let Json(body) = inbox(
+            &ctx,
+            "coffeebean",
+            "a",
+            &Default::default(),
+            Some("old"),
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(body["html"], "<b>Saved</b>");
-        assert!(inbox(&ctx, "saltstraw", "a", "", Some("old"), false)
-            .await
-            .is_err());
-        assert!(inbox(&ctx, "coffeebean", "b", "", Some("old"), false)
-            .await
-            .is_err());
+        assert!(inbox(
+            &ctx,
+            "saltstraw",
+            "a",
+            &Default::default(),
+            Some("old"),
+            false
+        )
+        .await
+        .is_err());
+        assert!(inbox(
+            &ctx,
+            "coffeebean",
+            "b",
+            &Default::default(),
+            Some("old"),
+            false
+        )
+        .await
+        .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -281,7 +279,7 @@ mod tests {
             std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
         }
         let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
-        let Json(data) = inbox(&ctx, "coffeebean", "a", "", None, false)
+        let Json(data) = inbox(&ctx, "coffeebean", "a", &Default::default(), None, false)
             .await
             .unwrap();
         assert_eq!(data["messages"][0]["id"], "news");
@@ -314,7 +312,7 @@ mod tests {
 }
 
 #[tokio::test]
-#[ignore = "syncs configured mailboxes from DuckMail"]
+#[ignore = "syncs configured mailboxes"]
 async fn sync_saved_mailboxes() {
     let ctx = Ctx::new(ao_core::paths::Paths::discover());
     for service in ["coffeebean", "saltstraw"] {
@@ -323,16 +321,14 @@ async fn sync_saved_mailboxes() {
             let Some(email) = a["email"].as_str() else {
                 continue;
             };
-            let Some(token) = a["mailbox_token"].as_str() else {
-                continue;
-            };
-            let Json(data) = inbox(&ctx, service, email, token, None, false)
+            let mailbox: crate::mail::Mailbox = serde_json::from_value(a.clone()).unwrap();
+            let Json(data) = inbox(&ctx, service, email, &mailbox, None, false)
                 .await
                 .unwrap();
             let rows = data["messages"].as_array().unwrap();
             let mut html = 0;
             for row in rows {
-                let Json(body) = inbox(&ctx, service, email, token, row["id"].as_str(), false)
+                let Json(body) = inbox(&ctx, service, email, &mailbox, row["id"].as_str(), false)
                     .await
                     .unwrap();
                 assert_eq!(body["account_email"], email);

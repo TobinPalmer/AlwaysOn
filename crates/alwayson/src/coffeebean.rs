@@ -1,4 +1,5 @@
 use crate::inbox::MailQuery;
+use crate::mail::DEFAULT_DOMAIN;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -10,18 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::duckmail::{available_domains, create_mailbox, DEFAULT_DOMAIN};
 const PUNCHH: &str = "https://mobileandroidcbtl.punchh.com/api2/mobile/users";
 const DEFAULT_LOCATION_ID: u64 = 308877;
 const CLIENT_ID: &str = "9149c33dcaf0e8088065c32157921c30a456be1715df9c8dbd5ffc49145fea64";
 const HMAC_KEY: &str = "92e20e5a9db8a59dc6ac5b880e65d0e0fde4a4a29760dd6199a02de8b5d48184";
 
-
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct CoffeeBeanAccount {
     email: String,
     password: String,
-    mailbox_token: String,
+    #[serde(flatten)]
+    mailbox: crate::mail::Mailbox,
     first_name: String,
     last_name: String,
     birthday: String,
@@ -74,7 +74,7 @@ fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
         c.accounts.push(CoffeeBeanAccount {
             email: std::mem::take(&mut c.email),
             password: std::mem::take(&mut c.password),
-            mailbox_token: std::mem::take(&mut c.mailbox_token),
+            mailbox: crate::mail::Mailbox::legacy(std::mem::take(&mut c.mailbox_token)),
             first_name: std::mem::take(&mut c.first_name),
             last_name: std::mem::take(&mut c.last_name),
             birthday: std::mem::take(&mut c.birthday),
@@ -83,9 +83,7 @@ fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
         });
         c.next_number = c.next_number.max(4);
     }
-    if c.domain.trim().is_empty() {
-        c.domain = DEFAULT_DOMAIN.into();
-    }
+    c.domain = DEFAULT_DOMAIN.into();
     c.next_number = c.next_number.max(3);
     c
 }
@@ -116,38 +114,7 @@ async fn signup(
         .try_lock()
         .map_err(|_| ApiError::Conflict("A Coffee Bean account update is in progress".into()))?;
     let mut cfg = config(ctx.module_config("coffeebean"));
-    let explicit = input
-        .email
-        .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty());
-    let (email, mailbox_token, domain, used) = if let Some(e) = explicit {
-        (
-            e.clone(),
-            create_mailbox(&ctx, e.trim()).await?.token,
-            cfg.domain.clone(),
-            0,
-        )
-    } else {
-        let mut found = None;
-        for d in available_domains(&ctx, &cfg.domain).await? {
-            for n in cfg.next_number..cfg.next_number + 100 {
-                let e = format!("cb{n}@{d}");
-                let t = match create_mailbox(&ctx, &e).await {
-                    Ok(t) => t,
-                    Err(ApiError::Conflict(_)) => continue,
-                    Err(error) => return Err(error),
-                };
-                found = Some((e, t.token, d, n - cfg.next_number));
-                break;
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        found.ok_or_else(|| {
-            ApiError::bad("DuckMail could not create an inbox on any available domain")
-        })?
-    };
+    let (email, mailbox) = crate::mail::create(&ctx, input.email.as_deref()).await?;
     let body = json!({"user":{"first_name":input.first_name.clone(),"last_name":input.last_name.clone(),"email":email,"password":password,"password_confirmation":password,"terms_and_conditions":true,"birthday":input.birthday.clone()},"client":CLIENT_ID});
     let encoded = serde_json::to_string(&body).map_err(ApiError::from)?;
     let path = format!("/api2/mobile/users?client={CLIENT_ID}");
@@ -178,7 +145,7 @@ async fn signup(
     let a = CoffeeBeanAccount {
         email,
         password,
-        mailbox_token,
+        mailbox,
         first_name: input.first_name,
         last_name: input.last_name,
         birthday: input.birthday,
@@ -186,8 +153,7 @@ async fn signup(
         location_id: DEFAULT_LOCATION_ID,
     };
     cfg.accounts.push(a.clone());
-    cfg.domain = domain;
-    cfg.next_number = cfg.next_number + used + 1;
+    cfg.next_number = cfg.next_number.saturating_add(1);
     ctx.save_module_config("coffeebean", &cfg)
         .map_err(ApiError::internal)?;
     Ok(Json(
@@ -244,7 +210,7 @@ async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
         &ctx,
         "coffeebean",
         &account.email,
-        &account.mailbox_token,
+        &account.mailbox,
         q.id.as_deref(),
         latest,
     )

@@ -49,8 +49,8 @@ struct InsomniaAccount {
     email: String,
     first_name: String,
     last_name: String,
-    #[serde(default)]
-    mailbox_password: String,
+    #[serde(flatten)]
+    mailbox: crate::mail::Mailbox,
     #[serde(default)]
     birthday: String,
     #[serde(default)]
@@ -96,7 +96,7 @@ impl InsomniaAccount {
             "pending_id": self.pending_id, "customer_id": self.customer_id,
             "dial_code": self.dial_code, "national": self.national,
             "smscode_order_id": self.smscode_order_id,
-            "has_inbox":!self.mailbox_password.is_empty(),
+            "has_inbox":self.mailbox.configured(),
             "birthday":self.birthday, "birthday_synced": self.birthday_synced,
         })
     }
@@ -446,12 +446,9 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
             "Enter a phone number or configure SMSCODE_API_TOKEN on this computer.",
         ));
     }
-    let (email, mailbox_password) = match email_in {
-        Some(e) => (e.to_owned(), String::new()),
-        None => {
-            let (email, mailbox) = crate::duckmail::generate(&ctx, "ic").await?;
-            (email, mailbox.password)
-        }
+    let (email, mailbox) = match email_in {
+        Some(e) => (e.to_owned(), Default::default()),
+        None => crate::mail::create(&ctx, None).await?,
     };
 
     // Phone: user-provided, or rented from SMSCode when absent.
@@ -521,7 +518,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         email,
         birthday,
         birthday_synced: false,
-        mailbox_password,
+        mailbox,
         first_name: input.first_name.trim().to_string(),
         last_name: input.last_name.trim().to_string(),
         phone: format!("{dial_code}{national}"),
@@ -776,21 +773,13 @@ async fn inbox(
     let account = cfg
         .accounts
         .iter()
-        .find(|a| Some(&a.email) == q.email.as_ref() && !a.mailbox_password.is_empty())
-        .ok_or_else(|| ApiError::NotFound("No saved DuckMail inbox for this account.".into()))?;
-    // Get a fresh short-lived token on each sync. A failed login still allows archived mail.
-    let token = if q.id.is_none() {
-        crate::duckmail::login(&ctx, &account.email, &account.mailbox_password)
-            .await
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+        .find(|a| Some(&a.email) == q.email.as_ref() && a.mailbox.configured())
+        .ok_or_else(|| ApiError::NotFound("No saved inbox for this account.".into()))?;
     crate::inbox::inbox(
         &ctx,
         "insomnia",
         &account.email,
-        &token,
+        &account.mailbox,
         q.id.as_deref(),
         false,
     )
@@ -823,7 +812,7 @@ mod tests {
         let cfg = InsomniaConfig {
             accounts: vec![InsomniaAccount {
                 email: email.into(),
-                mailbox_password: "fixture".into(),
+                mailbox: serde_json::from_value(json!({"mailbox_password":"fixture"})).unwrap(),
                 birthday: "2028-02-29".into(),
                 ..Default::default()
             }],
@@ -852,7 +841,7 @@ mod tests {
         assert_eq!(parse_birthday("2028-02-29").unwrap(), "2028-02-29");
         assert!(parse_birthday("2027-02-29").is_err());
         let row = InsomniaAccount {
-            mailbox_password: "private-fixture".into(),
+            mailbox: serde_json::from_value(json!({"mailbox_password":"private-fixture"})).unwrap(),
             birthday: "2028-02-29".into(),
             ..Default::default()
         };

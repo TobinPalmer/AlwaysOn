@@ -129,11 +129,9 @@ Punchh requests require the app client, device ID, Android user agent, and `x-pc
 an HMAC-SHA256 of the exact request path followed by the exact compact JSON body. Never copy the client
 secret or HMAC key into this document or the web bundle.
 
-### DuckMail verification inbox
+### Verification inbox
 
-- `POST https://api.duckmail.sbs/token` with `{address,password}` returns a mailbox bearer token.
-- `GET https://api.duckmail.sbs/messages` with `Authorization: Bearer <mailbox-token>` lists messages.
-- `GET https://api.duckmail.sbs/messages/{id}` returns a message body and links.
+The shared agent client uses AgentMail for new inboxes. The agent creates an inbox with `POST /v0/inboxes`, then reads `GET /v0/inboxes/{inbox_id}/messages` and `GET /v0/inboxes/{inbox_id}/messages/{message_id}`. Keep the API key on the agent. Test list pagination and encoded message IDs. Older DuckMail accounts retain their original provider and archive.
 
 The verification flow should extract a `https://www.coffeebeanrewards.com/verify/...` URL, visit it from
 the backend with redirects enabled, then retry Punchh login. A 412 response from Punchh means the account

@@ -182,13 +182,19 @@ The agent keeps **Android clone 1** and the dedicated **Salt & Straw** phone run
 AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, flavors, serving style and toppings for an item estimate. To add one item, select the same account you used to start a pending pickup cart on Thanx. AlwaysOn remembers the verified cart ID for each account. If Thanx omits the phone cart from order history or the saved cart has expired, enter the new ID once. AlwaysOn checks current prices and choices before adding the item and requesting cart validation. Check the cart on Thanx before retrying an interrupted request. Review discounts, tips and payment there. AlwaysOn never submits the purchase.
 
 
-### Coffee Bean and Salt & Straw inboxes
+### Shared inboxes for Insomnia, Coffee Bean and Salt & Straw
+
+New inboxes use [AgentMail](https://console.agentmail.to/api-keys). Set `AGENTMAIL_API_KEY` in the agent process or put the key in `mail/agentmail-key` under the AlwaysOn data directory on each host. On macOS the file is `~/Library/Application Support/AlwaysOn/mail/agentmail-key`. Restrict access to the agent user. The phone never needs the key.
+
+A blank address creates a private inbox and counts against the AgentMail plan. Coffee Bean and Salt & Straw also accept an available address on an AgentMail-supported domain. Entering your own email in Insomnia skips inbox creation. If merchant signup fails after provisioning, the inbox remains in the AgentMail console. Removing a local account leaves remote mail intact.
+
+Saved DuckMail accounts still use DuckMail for live sync. Their credentials never go to AgentMail. Locally archived mail is available offline.
 
 Tap an account to sync mail and reveal **Copy email**. Coffee Bean also offers **Copy password**. Tap a subject to read the message. Remote HTTPS images load automatically when you open a message. This can tell the sender that you opened it.
 
 Tap a link to open it. Hold a link to **Copy link** or **Highlight similar links**. AlwaysOn remembers selections in this browser per service and sender. It matches recurring URL paths and query names, ignoring common tracking parameters and changing codes. Matching messages show a shortcut in the inbox using that message’s own URL. Hold it again to stop highlighting. Checking for matches does not open the links or load remote images.
 
-Opening or refreshing an inbox saves message bodies in the agent’s data directory under `inbox/`. Each account has a separate archive, including messages that later expire at DuckMail. The archive stays on that computer when an account is removed from the active list.
+Opening or refreshing an inbox saves message bodies in the agent’s data directory under `inbox/`. Each account has a separate archive, including messages that later expire at the provider. The archive stays on that computer when an account is removed from the active list.
 
 ### Account cleanup
 

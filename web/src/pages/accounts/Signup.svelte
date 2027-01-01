@@ -17,7 +17,7 @@
   let password = $state('');
   let birthday = $state('2002-01-04');
   let editing = $state(false);
-  const suggested = $derived(domain && next ? `${coffee ? 'cb' : 'salt'}${next}@${domain}` : 'New inbox');
+  const suggested = $derived(domain && next ? `New inbox at ${domain}` : 'New inbox');
 
   async function create(event: SubmitEvent) {
     event.preventDefault();
@@ -44,7 +44,7 @@
   <fieldset disabled={busy} hidden={!editing}>
     <label>First name<input required pattern=".*\S.*" autocomplete="given-name" bind:value={first} /></label>
     <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={last} /></label>
-    <label class="wide">Inbox address (optional)
+    <label class="wide">New inbox address (optional)
       <input type="email" autocapitalize="none" autocomplete="off" placeholder={suggested} bind:value={email} />
     </label>
     {#if coffee}

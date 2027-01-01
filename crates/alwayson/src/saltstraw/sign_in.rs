@@ -89,7 +89,7 @@ pub(super) async fn pending(
     data: &Value,
 ) -> Option<(String, SaltSignIn)> {
     let id = newest(account, data, ao_core::now_ms())?;
-    let Json(body) = crate::inbox::inbox(ctx, "saltstraw", &account.email, "", Some(id), false)
+    let Json(body) = crate::inbox::inbox(ctx, "saltstraw", &account.email, &account.mailbox, Some(id), false)
         .await
         .ok()?;
     if body["account_email"] != account.email {
@@ -108,7 +108,7 @@ pub(super) async fn open(
         &ctx,
         "saltstraw",
         &account.email,
-        &account.mailbox_token,
+        &account.mailbox,
         None,
         false,
     )

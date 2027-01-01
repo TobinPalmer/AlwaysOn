@@ -84,7 +84,7 @@
         <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={model.draft.last_name} /></label>
         <label class="wide">Birthday<input type="date" required bind:value={model.draft.birthday} oninput={() => model.customBirthday = true} /></label>
         <label class="wide">Email<input type="email" placeholder="Enter your email or leave blank" autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
-        <p class="wide">{model.draft.email.trim() ? "Check this address in your own mail app." : "Leave blank to create a DuckMail inbox you can reopen from Accounts."}</p>
+        <p class="wide">{model.draft.email.trim() ? "Check this address in your own mail app." : "Leave blank to create an AgentMail inbox you can reopen from Accounts."}</p>
         <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
         {#if model.draft.rent}
           <p class="wide">SMSCode charges for one number. We’ll check for the code for 30 seconds.</p>

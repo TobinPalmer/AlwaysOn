@@ -1,4 +1,5 @@
 use crate::inbox::MailQuery;
+use crate::mail::DEFAULT_DOMAIN;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -11,12 +12,11 @@ use serde_json::{json, Value};
 mod sign_in;
 
 const API: &str = "https://api.thanx.com";
-const DUCKMAIL: &str = "https://api.duckmail.sbs";
 const CLIENT_ID: &str = "5f5e3f062fe08303328ea044cf2144137090030ce77dd6ef319dd3ea9baa1e3d";
 const LOCATION_ID: &str = "qeyj4rqc57qxk8d";
 const ORDER_LOCATION_ID: &str = "12659";
 const MENU_URL: &str = "https://order.thanx.com/saltandstraw?location=12659";
-const DEFAULT_DOMAIN: &str = "niceground.shop";
+
 static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -25,7 +25,8 @@ struct SaltStrawAccount {
     #[serde(default)]
     password: String,
     access_token: String,
-    mailbox_token: String,
+    #[serde(flatten)]
+    mailbox: crate::mail::Mailbox,
     #[serde(default)]
     pickup_cart: String,
     #[serde(default)]
@@ -85,8 +86,6 @@ fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
             email: std::mem::take(&mut c.email),
             password: std::mem::take(&mut c.password),
             access_token: std::mem::take(&mut c.access_token),
-            mailbox_token: String::new(),
-
             first_name: std::mem::take(&mut c.first_name),
             last_name: std::mem::take(&mut c.last_name),
             created_at: std::mem::take(&mut c.created_at),
@@ -94,9 +93,7 @@ fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
         });
         c.next_number = c.next_number.max(4);
     }
-    if c.domain.trim().is_empty() {
-        c.domain = DEFAULT_DOMAIN.into();
-    }
+    c.domain = DEFAULT_DOMAIN.into();
     c.next_number = c.next_number.max(3);
     c
 }
@@ -132,69 +129,6 @@ async fn value(req: reqwest::RequestBuilder) -> ApiResult<Value> {
     }
     serde_json::from_str(&t).map_err(ApiError::from)
 }
-async fn duck<T: serde::de::DeserializeOwned>(
-    ctx: &Ctx,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<Value>,
-    token: Option<&str>,
-) -> ApiResult<T> {
-    let mut r = ctx
-        .http()
-        .request(method, format!("{DUCKMAIL}{path}"))
-        .header("Accept", "application/json");
-    if let Some(t) = token {
-        r = r.bearer_auth(t)
-    }
-    if let Some(b) = body {
-        r = r.json(&b)
-    }
-    let x = r.send().await.map_err(ApiError::from)?;
-    let s = x.status();
-    let t = x.text().await.map_err(ApiError::from)?;
-    if !s.is_success() {
-        return Err(ApiError::internal(format!("DuckMail HTTP {s}: {t}")));
-    }
-    serde_json::from_str(&t).map_err(ApiError::from)
-}
-async fn domains(ctx: &Ctx, p: &str) -> Vec<String> {
-    let mut o = vec![p.into()];
-    if let Ok(v) = duck::<Value>(ctx, reqwest::Method::GET, "/domains", None, None).await {
-        if let Some(xs) = v.get("hydra:member").and_then(Value::as_array) {
-            for x in xs {
-                if let Some(d) = x.get("domain").and_then(Value::as_str) {
-                    if !o.iter().any(|v| v == d) {
-                        o.push(d.into())
-                    }
-                }
-            }
-        }
-    }
-    o
-}
-async fn mailbox(ctx: &Ctx, email: &str) -> ApiResult<String> {
-    let p = uuid::Uuid::new_v4().to_string();
-    duck::<Value>(
-        ctx,
-        reqwest::Method::POST,
-        "/accounts",
-        Some(json!({"address":email,"password":p})),
-        None,
-    )
-    .await?;
-    let t: Value = duck(
-        ctx,
-        reqwest::Method::POST,
-        "/token",
-        Some(json!({"address":email,"password":p})),
-        None,
-    )
-    .await?;
-    Ok(t.get("token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::internal("DuckMail token missing"))?
-        .into())
-}
 // Account removal is archival. Only a successful OS reset releases a device.
 fn in_use(c: &SaltStrawConfig, device: &str, reset_ms: i64) -> bool {
     c.accounts
@@ -222,28 +156,8 @@ async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResu
             "Finish your order and reset this device before creating another account.".into(),
         ));
     }
-    let (email, mailbox_token) = if let Some(e) = i
-        .email
-        .map(|e| e.trim().to_owned())
-        .filter(|e| !e.is_empty())
-    {
-        let token = mailbox(&ctx, &e).await?;
-        (e, token)
-    } else {
-        let mut found = None;
-        'domains: for d in domains(&ctx, &c.domain).await {
-            for n in c.next_number..c.next_number.saturating_add(100) {
-                let e = format!("salt{n}@{d}");
-                if let Ok(token) = mailbox(&ctx, &e).await {
-                    found = Some((e, token));
-                    c.domain = d;
-                    c.next_number = n + 1;
-                    break 'domains;
-                }
-            }
-        }
-        found.ok_or_else(|| ApiError::bad("Could not create a Salt & Straw inbox"))?
-    };
+    let (email, mailbox) = crate::mail::create(&ctx, i.email.as_deref()).await?;
+    c.next_number = c.next_number.saturating_add(1);
     // Submit once. A failed response may still mean the merchant created an account.
     let body = json!({"user":{"email":email,"first_name":i.first_name.trim(),"last_name":i.last_name.trim(),"birth_date":{"year":2002,"month":1,"day":4}}});
     let out = value(api(&ctx, reqwest::Method::POST, "/users", None).json(&body)).await?;
@@ -256,7 +170,7 @@ async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResu
     let a = SaltStrawAccount {
         email,
         access_token,
-        mailbox_token,
+        mailbox,
         device: i.device,
         device_reset_ms: device.last_reset_ms,
         first_name: i.first_name.trim().into(),
@@ -502,7 +416,7 @@ async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
         &ctx,
         "saltstraw",
         &account.email,
-        &account.mailbox_token,
+        &account.mailbox,
         q.id.as_deref(),
         latest,
     )
