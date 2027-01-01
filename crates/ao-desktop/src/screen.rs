@@ -7,7 +7,6 @@ use crate::stream::{pump, Incoming, Msg};
 use crate::util::{blocking, caller_name, fmt_duration, ViewerGuard};
 use ao_core::actions::spec;
 use ao_core::{ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
@@ -211,7 +210,7 @@ fn mpsc_stream(rx: mpsc::Receiver<Msg>) -> impl futures::Stream<Item = Msg> + Un
 
 async fn ws_screen(
     State(ctx): State<Ctx>,
-    ws: WebSocketUpgrade,
+    ws: ao_core::upgrade::Upgrade,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
     Query(q): Query<StreamQuery>,
@@ -325,7 +324,7 @@ impl InputSession {
 
 async fn ws_input(
     State(ctx): State<Ctx>,
-    ws: WebSocketUpgrade,
+    ws: ao_core::upgrade::Upgrade,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
     Query(q): Query<InputQuery>,

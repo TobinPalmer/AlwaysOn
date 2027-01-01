@@ -11,3 +11,5 @@ web/dist/
 *.pdb
 /dist/
 web/shots/
+
+web/public/redoc.standalone.js*

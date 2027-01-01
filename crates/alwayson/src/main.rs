@@ -9,6 +9,7 @@
 //! `alwayson status`     is the agent running? where?
 
 mod auth;
+mod tokens;
 mod coffeebean;
 mod mail;
 mod cpx;

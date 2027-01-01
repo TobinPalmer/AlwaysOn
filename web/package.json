@@ -1,11 +1,11 @@
 {
   "name": "alwayson-web",
   "private": true,
-  "version": "0.1.57",
+  "version": "0.1.58",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "node scripts/api-docs.mjs && vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "shots": "node scripts/shots.mjs"
@@ -14,6 +14,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tsconfig/svelte": "^5.0.9",
     "playwright-core": "~1.57.0",
+    "redoc": "2.5.3",
     "svelte": "^5.60.2",
     "svelte-check": "^4.7.9",
     "typescript": "~5.9.3",

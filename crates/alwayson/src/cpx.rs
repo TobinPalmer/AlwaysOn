@@ -4,7 +4,7 @@ use crate::auth::AuthedDevice;
 use ao_core::{cmd, ApiError, ApiResult, Ctx};
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{Message, WebSocket},
         State,
     },
     response::Response,
@@ -155,7 +155,7 @@ fn redeem(device: &str, token: &str) -> Option<String> {
 async fn upgrade(
     State(ctx): State<Ctx>,
     Extension(device): Extension<AuthedDevice>,
-    ws: WebSocketUpgrade,
+    ws: ao_core::upgrade::Upgrade,
 ) -> Response {
     ws.max_message_size(16384)
         .on_upgrade(move |mut ws| async move {

@@ -33,6 +33,7 @@ export const JUMPS: Jump[] = [
   { title: 'Choose AI Model', icon: 'sparkle', path: 'assistant', params: { sheet: 'model' }, keywords: 'gemini claude model' },
   { title: 'Your PC', icon: 'laptop', path: 'settings/agent', keywords: 'agent version hostname about pc computer' },
   { title: 'Paired Devices', icon: 'devices', path: 'settings/devices', keywords: 'phones pair revoke devices' },
+  { title: 'API Tokens', icon: 'key', path: 'settings/tokens', keywords: 'api tokens scopes credentials revoke' },
   { title: 'Fan Curves', icon: 'fan', path: 'performance', keywords: 'fan fans curve cooling rpm noise', cap: 'perf' },
   { title: 'Design a Fan Curve', icon: 'sparkle', path: 'performance', params: { sheet: 'design' }, keywords: 'fan fans curve quiet cooling ai', cap: 'perf' },
 ];

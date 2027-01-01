@@ -19,6 +19,7 @@ pub mod os;
 pub mod paths;
 pub mod reltime;
 pub mod timeline;
+pub mod upgrade;
 
 pub use ctx::Ctx;
 pub use error::{ApiError, ApiResult};

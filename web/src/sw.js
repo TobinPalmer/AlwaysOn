@@ -36,7 +36,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   // Live API traffic is never cached here; the app keeps its own last-known snapshot.
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/api/') || ['/api-docs.html', '/openapi.json', '/redoc.standalone.js'].includes(url.pathname)) return;
 
   // App navigations: network-first (fresh deploys), fall back to the cached shell when offline.
   if (req.mode === 'navigate') {

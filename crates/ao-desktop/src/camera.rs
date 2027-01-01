@@ -7,7 +7,6 @@ use crate::platform::{self, CameraFormat};
 use crate::stream::{broadcast_stream, pump, CaptureCtx, Msg, Shared};
 use crate::util::{blocking, caller_name, fmt_duration, ViewerGuard};
 use ao_core::{ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
@@ -101,7 +100,7 @@ fn announce(ctx: &Ctx, who: &str, what: &str) {
 
 async fn ws_camera(
     State(ctx): State<Ctx>,
-    ws: WebSocketUpgrade,
+    ws: ao_core::upgrade::Upgrade,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
     Query(q): Query<CamQuery>,

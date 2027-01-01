@@ -363,14 +363,24 @@ pub fn is_paired(ctx: &Ctx, req: &Request) -> bool {
     })
 }
 
+pub fn can_issue(ctx: &Ctx, id: &str) -> bool {
+    load(ctx.paths()).devices.iter().any(|d| d.id == id && d.denied.is_empty())
+}
+
 /// Per device: when last_seen was last written.
 static LAST_SEEN_FLUSH: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
 pub async fn require_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) -> Result<Response, ApiError> {
     let token = presented_token(&req).ok_or(ApiError::Unauthorized)?;
+    if token.starts_with("ao_") {
+        return crate::tokens::authorize(ctx, req, next, &token).await;
+    }
     let h = hash(&token);
     let store = load(ctx.paths());
     let dev = store.devices.iter().find(|d| d.token_hash == h).cloned().ok_or(ApiError::Unauthorized)?;
+    if !dev.denied.is_empty() && req.uri().path().trim_start_matches("/api/v1").starts_with("/tokens") {
+        return Ok((axum::http::StatusCode::FORBIDDEN, Json(json!({"error":"An unrestricted paired device is required","code":"forbidden"}))).into_response());
+    }
     if let Some(cat) = permission_for_path(req.uri().path()) {
         if dev.denied.iter().any(|d| d == cat) {
             let what = if cat == "mic" { "microphone" } else { cat };

@@ -460,6 +460,9 @@ enum Outcome {
 }
 
 async fn send_one(ctx: &Ctx, sub: &Sub, m: &Message, urgency: &str) -> Outcome {
+    if sub.device.starts_with("grant-") && !crate::tokens::push_allowed(ctx, &sub.device) {
+        return Outcome::Gone;
+    }
     let res: ApiResult<Outcome> = async {
         let (kp, public) = vapid(ctx)?;
         let ua_pub = B64.decode(sub.p256dh.trim_end_matches('=')).map_err(|_| ApiError::bad("bad p256dh"))?;

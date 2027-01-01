@@ -11,7 +11,6 @@ use crate::sound::Resampler;
 use crate::stream::{broadcast_stream, pump, CaptureCtx, Msg, Shared};
 use crate::util::{caller_name, fmt_duration};
 use ao_core::{ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -206,7 +205,7 @@ fn capture(ctx: Ctx, rate: u32, channels: u16, c: CaptureCtx) {
     ctx.timeline().info("screen", format!("PC sound sharing stopped (on for {})", fmt_duration(started.elapsed())));
 }
 
-async fn ws_audio(State(ctx): State<Ctx>, ws: WebSocketUpgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<AudioQuery>) -> ApiResult<Response> {
+async fn ws_audio(State(ctx): State<Ctx>, ws: ao_core::upgrade::Upgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<AudioQuery>) -> ApiResult<Response> {
     if !tokio::task::spawn_blocking(platform::loopback_supported).await.unwrap_or(false) {
         return Err(ApiError::unsupported("PC sound streaming"));
     }

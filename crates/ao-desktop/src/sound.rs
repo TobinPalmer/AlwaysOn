@@ -6,7 +6,6 @@
 use crate::stream::{broadcast_stream, pump, Incoming, Msg, Shared};
 use crate::util::{caller_name, fmt_duration, ViewerGuard};
 use ao_core::{ApiError, ApiResult, Ctx, ModRouter};
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -68,7 +67,7 @@ struct SoundQuery {
 
 // ------------------------------------------------------------------------------------ mic
 
-async fn ws_mic(State(ctx): State<Ctx>, ws: WebSocketUpgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<SoundQuery>) -> ApiResult<Response> {
+async fn ws_mic(State(ctx): State<Ctx>, ws: ao_core::upgrade::Upgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<SoundQuery>) -> ApiResult<Response> {
     if !supported() {
         return Err(ApiError::unsupported("microphone streaming"));
     }
@@ -95,7 +94,7 @@ impl Drop for TalkReset {
     }
 }
 
-async fn ws_talk(State(ctx): State<Ctx>, ws: WebSocketUpgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<SoundQuery>) -> ApiResult<Response> {
+async fn ws_talk(State(ctx): State<Ctx>, ws: ao_core::upgrade::Upgrade, headers: HeaderMap, RawQuery(raw): RawQuery, Query(q): Query<SoundQuery>) -> ApiResult<Response> {
     if !supported() {
         return Err(ApiError::unsupported("talkback"));
     }

@@ -259,6 +259,7 @@
 
   <ListGroup header="Devices">
     <ListRow title="Paired Devices" icon="devices" iconTint="neutral" value={devices ? String(devices.length) : devErr ? '—' : ''} to="settings/devices" chevron />
+    <ListRow title="API Tokens" icon="key" iconTint="neutral" to="settings/tokens" chevron />
     {#if devErr}
       <div class="inlineerr" role="status">
         <Icon name="warning" size={15} />

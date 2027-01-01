@@ -6,7 +6,7 @@
 //! On subscribe the cached latest value of each topic is sent immediately.
 
 use ao_core::Ctx;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket};
 use axum::extract::State;
 use axum::response::Response;
 use serde::Deserialize;
@@ -20,7 +20,7 @@ struct ClientMsg {
     topics: Vec<String>,
 }
 
-pub async fn handler(State(ctx): State<Ctx>, ws: WebSocketUpgrade) -> Response {
+pub async fn handler(State(ctx): State<Ctx>, ws: ao_core::upgrade::Upgrade) -> Response {
     ws.on_upgrade(move |socket| session(ctx, socket))
 }
 

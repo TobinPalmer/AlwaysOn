@@ -1,10 +1,80 @@
 # AlwaysOn API contract
 
-Base: `http(s)://<host>:7777/api/v1`. All routes except `/health` and `/pair/*` need auth
+Base: `http(s)://<host>:7777/api/v1`. Only `/health`, `/pair/request` and `/pair/confirm` are public. Paired devices authenticate with
 (`Authorization: Bearer <token>`, cookie `ao_token`, or `?token=` for WebSockets / `<img>`).
 
 Errors: `{ "error": "message", "code": "bad_request|not_found|unsupported|conflict|unauthorized|internal" }`.
 `unsupported` (HTTP 501) means "this platform / machine can't do it" — the UI hides or disables the feature.
+
+## API tokens and additional operations
+
+Issue a separate grant on each computer in Settings → API Tokens. Use the chosen agent's HTTPS URL plus
+`/api/v1` and send `Authorization: Bearer <token>`. Never put an API token in a URL. Token administration
+requires an unrestricted paired device. The generated [ReDoc reference](/api-docs.html) and
+[OpenAPI document](/openapi.json) are included in every build. Run `pnpm --dir web build` after changing
+the routes or this guide. Assign each new operation an explicit scope in `web/api-policy.json`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/tokens` | List grants and available scope descriptions. Each grant includes id, name, issuer, created, expires (Unix milliseconds) and scopes. No secret or hash is returned. |
+| POST | `/tokens` | Create a grant with a name of 1–40 characters, duration_seconds (60–31536000) and at least one scope. Returns 201 with the one-time token and grant. Limit 100 active grants per computer. |
+| DELETE | `/tokens/{id}` | Revoke a grant immediately. Returns ok or 404. Active WebSockets close within about a second. Running jobs continue. |
+| GET | `/auth/me` | Identify the paired device by id and name. |
+| POST | `/auth/logout` | Revoke the current device and clear the pairing cookie. |
+| POST | `/pair/blocked` | Block pairing requests from an IP address. |
+| DELETE | `/pair/blocked/{ip}` | Allow pairing requests from this address again. |
+| DELETE | `/pair/invite` | Cancel an outstanding pairing invitation. |
+| POST | `/actions/{id}` | Run a registered action. GET /actions supplies the supported ids and arguments. Treat this scope as full machine access. |
+| GET | `/coffeebean/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
+| GET | `/saltstraw/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
+| GET | `/insomnia` | List saved Insomnia Cookies account profiles, suggested_email and total_created. |
+| POST | `/insomnia/signup` | Start registration with a personal email or managed inbox_address. Set auto_rent to false and supply a phone to avoid paid SMS rental. Check pending accounts before retrying. |
+| GET | `/insomnia/inbox` | Supply email to sync a managed inbox. Add id to read a saved message. |
+| POST | `/insomnia/confirm` | Verify the pending account_id with a four-digit code string. |
+| POST | `/insomnia/resend` | Request a new telephone verification code for the pending account_id. |
+| GET | `/insomnia/otp/{id}` | Read the pending SMS rental status and code when available. A personal number returns rented=false. |
+| POST | `/insomnia/signout` | Mark the selected account as signed out locally. Retains its saved token for future sign-in. |
+| GET | `/insomnia/user/{id}` | Fetch current user details for a signed-in account. |
+| POST | `/insomnia/birthday/{id}` | Update the account birthday using YYYY-MM-DD. |
+| DELETE | `/insomnia/accounts/{id}` | Remove the specified account from the active local ledger. |
+| DELETE | `/android/instances/{id}` | Remove the selected emulator instance. |
+| GET | `/android/instances/{id}/screenshot` | Capture a still image of the running emulator. |
+| POST | `/android/instances/{id}/stop` | Stop the selected Android emulator. |
+| GET | `/shell/jobs/{id}` | Fetch status and up to 2,000 retained output lines. A waiting job can accept piped stdin. |
+| DELETE | `/shell/jobs/{id}` | Forget a finished job. Cancel running jobs first (409). |
+| POST | `/shell/jobs/{id}/cancel` | Request cancellation. Returns the job summary and ok. Finished jobs are unchanged. |
+| POST | `/media/{cmd}` | Use play, pause, toggle, next, previous or seek. Send position_s for seek. |
+| GET | `/airpods` | Read available AirPods connection and battery information. |
+| POST | `/bluetooth/disconnect` | Disconnect a Bluetooth device. |
+| GET | `/calendar` | Read events from configured calendar sources. |
+| POST | `/calendar/refresh` | Refresh configured calendars. |
+| POST | `/miner/coin/{id}/{action}` | Start, stop, restart, pause or resume a single configured coin. Use lowercase action names. |
+| POST | `/miner/compat/{action}` | Compatibility endpoint for start or stop. Check ok and message in the response. |
+| GET | `/miner/locked-in` | Inspect locked-in mining mode. |
+| POST | `/miner/locked-in` | Change locked-in mode with enabled. |
+| POST | `/network/apps/{op}` | Pause, resume or limit an application. The limit operation takes limit_bps. |
+| POST | `/power/{op}` | Request a power action such as sleep, lock, restart or shutdown. Check GET /power for supported actions and pending schedules. |
+| POST | `/timeline/mutes` | Add a mute rule for matching timeline events. |
+| DELETE | `/timeline/mutes/{id}` | Remove a timeline mute rule. |
+| GET | `/tracker/settings` | Read BoilerTracker reminder preferences. |
+| PUT | `/tracker/settings` | Update BoilerTracker reminders and connection settings. |
+| POST | `/tracker/test` | Test the configured connection by fetching assignments. |
+| POST | `/usage/ai/refresh` | Refresh usage for configured AI accounts. |
+| POST | `/usage/codex/reconnect` | Reconnect the configured Codex account. |
+| GET | `/usage/cpx` | Check whether the CPX helper is available. |
+| POST | `/usage/cpx` | Prepare a supported GUI operation and receive a short-lived single-use ticket. |
+| WS | `/usage/cpx/session` | Present the ticket in the initial JSON message using the same credential that requested it. |
+| GET | `/vpn/cyberghost/config` | Read CyberGhost configuration. |
+| PUT | `/vpn/cyberghost/config` | Update CyberGhost configuration. |
+| POST | `/vpn/cyberghost/test` | Test CyberGhost connectivity. |
+| POST | `/vpn/revert/{token}/{action}` | Use keep or undo with a pending VPN change ticket. This path parameter is not an API credential. |
+| GET | `/vpn/settings` | Read VPN preferences. |
+| PUT | `/vpn/settings` | Update VPN preferences. |
+| GET | `/weather/geocode` | Search for locations by name. |
+| GET | `/weather/history` | Fetch weather history for a location. |
+| PUT | `/weather/notify` | Change weather notification preferences. |
+| POST | `/weather/refresh` | Refresh the configured forecast. |
+| POST | `/windows/{id}/{action}` | Use focus, close, minimize, maximize or restore on the selected window. |
 
 ## CLIProxyAPI Codex accounts
 

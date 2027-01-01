@@ -207,6 +207,7 @@
       <p>The lock runs on this phone and keeps what’s on screen private. {pc} separately checks this phone’s pairing key on every request, so a lost phone can be cut off by unpairing it.</p>
     </div>
     <ListRow title="Paired Devices" icon="devices" iconTint="neutral" to="settings/devices" chevron />
+    <ListRow title="API Tokens" icon="key" iconTint="neutral" to="settings/tokens" chevron />
   </ListGroup>
 </Page>
 

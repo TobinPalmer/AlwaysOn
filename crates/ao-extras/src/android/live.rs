@@ -3,7 +3,7 @@
 use super::{find_instance, instance_activity, matches_avd, store, Instance};
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::extract::{
-    ws::{Message, WebSocket, WebSocketUpgrade},
+    ws::{Message, WebSocket},
     Path, State,
 };
 use axum::response::{IntoResponse, Response};
@@ -323,7 +323,7 @@ async fn run(socket: WebSocket, instance: Instance, mut control: Controller) -> 
 pub(super) async fn stream(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,
-    ws: WebSocketUpgrade,
+    ws: ao_core::upgrade::Upgrade,
 ) -> ApiResult<Response> {
     let instance = find_instance(&store(&ctx), &id)?;
     let device = instance.clone();
