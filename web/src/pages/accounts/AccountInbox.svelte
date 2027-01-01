@@ -27,7 +27,8 @@
 
   async function findCode(messages: Message[]) {
     // Messages are newest first. Body reads come from the agent’s local archive.
-    for (const row of messages.slice(0, 10)) {
+    const time = (row: Message) => Date.parse(row.received_at ?? '') || 0;
+    for (const row of [...messages].sort((a, b) => time(b) - time(a))) {
       if (stopped) return;
       if (!codes.has(row.id)) {
         try {
@@ -208,20 +209,21 @@
 {/snippet}
 
 <div class="inbox">
-  <div class="heading">
-    <strong>Inbox · {rows.length}</strong>
-    <Button size="sm" variant="tinted" label="Refresh" icon="refresh" loading={busy} disabled={busy} onclick={refresh} />
-  </div>
   {#if latestCode}
     {@const { value, row } = latestCode}
     <div class="code" aria-live="polite">
       <div>
+        <span>Latest email code</span>
         <strong>{value}</strong>
         <span>{sender(row)}{row.received_at ? ' · ' + new Date(row.received_at).toLocaleString() : ''}</span>
       </div>
       <Button size="sm" variant="tinted" icon="copy" label="Copy code" onclick={() => copyAccountField('code', value)} />
     </div>
   {/if}
+  <div class="heading">
+    <strong>Inbox · {rows.length}</strong>
+    <Button size="sm" variant="tinted" label="Refresh" icon="refresh" loading={busy} disabled={busy} onclick={refresh} />
+  </div>
   {#if waiting && service === 'insomnia' && !latestCode && !warning}
     <p role="status">{attempts <= 12 ? 'Checking for an email code…' : 'No code yet. Tap Refresh to check again.'}</p>
   {/if}
@@ -274,7 +276,7 @@
 ]} />
 
 <style>
-  .code { display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--fill-2); border-radius:var(--r-control); padding:12px; margin-bottom:10px; }
+  .code { position:sticky; top:0; z-index:1; display:flex; align-items:center; justify-content:space-between; gap:8px; background:color-mix(in srgb, var(--accent) 10%, var(--surface)); border-radius:var(--r-control); padding:12px; margin-bottom:4px; }
   .code div { min-width:0; display:grid; gap:4px; overflow-wrap:anywhere; }
   .code strong { font-size:var(--fs-title2); letter-spacing:.16em; font-variant-numeric:tabular-nums; }
   .code span { font-size:var(--fs-footnote); }

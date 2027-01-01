@@ -13,7 +13,13 @@ try {
   page.setDefaultTimeout(7000);
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => window.copied = text } });
-    window.open = url => { window.loginUrl = url; };
+    navigation.addEventListener('navigate', event => {
+      if (event.destination.url.startsWith('https://insomniacookies.com/')) {
+        event.preventDefault();
+        window.loginUrl = event.destination.url;
+        window.pastedEmail = window.copied;
+      }
+    });
   });
   page.on('pageerror', error => errors.push(error.message));
   await page.routeWebSocket('**/*', () => {});
@@ -43,19 +49,21 @@ try {
       account = { ...account, status: 'signed_in', birthday_synced: true };
       return send({ account });
     }
-    if (api === '/insomnia/birthday/abc') {
-      account.birthday = request.postDataJSON().birthday;
-      return send(account);
-    }
     if (api === '/insomnia/user/abc') return send(account);
     if (api === '/insomnia/accounts/abc' && request.method() === 'DELETE') {
       account = undefined;
       return send({ ok: true });
     }
     if (api === '/insomnia/inbox') {
-      if (url.searchParams.has('id')) return send({ html: '<div data-id="9988">Your code is <b>0042</b></div>' });
+      if (url.searchParams.has('id')) return send({ html: url.searchParams.get('id') === 'm'
+        ? '<div data-id="9988">Your code is <table><tr><td>0</td><td>0</td><td>4</td><td>2</td></tr></table></div>'
+        : '<p>© 2027</p>' });
       mailbox = url.searchParams.get('email');
-      return send({ complete: true, messages: [{ id: 'm', subject: 'Saved message', from: { address: 'shop@example.test' } }] });
+      return send({ complete: true, messages: [
+        { id: 'old', subject: 'Your code is 5555', received_at: '2027-01-01T01:00:00Z' },
+        { id: 'promo', subject: 'Cookie news', received_at: '2027-01-01T03:00:00Z' },
+        { id: 'm', subject: 'Saved message', received_at: '2027-01-01T02:00:00Z', from: { address: 'shop@example.test' } },
+      ] });
     }
     return send(api === '/actions' ? [] : {});
   });
@@ -65,7 +73,8 @@ try {
   const expected = [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
   await page.getByText('TobinP11234@example.test').click();
   assert.equal(await page.getByLabel('Email', { exact: true }).inputValue(), 'TobinP11234@example.test');
-  assert.equal(await page.getByLabel('Birthday', { exact: true }).inputValue(), expected);
+  await page.getByText('Birthday · ' + expected).waitFor();
+  assert.equal(await page.locator('input[type=date]').count(), 0);
   await button('Rent number and sign up').click();
   await page.getByText('Verify +12025550100', {exact:true}).waitFor();
   assert.deepEqual(draft, { first_name: 'Tobin', last_name: 'P', email: null, inbox_address: 'TobinP11234@example.test', phone: null,
@@ -85,15 +94,18 @@ try {
   await button('Verify code').click();
   await button('Sign in with email').waitFor();
   assert.equal(await page.getByText(/Sign out|Forget|Pickup|Copy password/i).count(), 0);
-  await button('Birthday').click();
-  await page.getByLabel('Saved birthday').fill('2000-02-29');
-  await button('Save').click();
-  await page.getByText(/Tobin P · 2000-02-29/).waitFor();
+  assert.equal(await button('Birthday').count(), 0);
+  await page.getByText('Tobin P · ' + expected).waitFor();
   await page.reload();
   await button('Copy email').click();
   assert.equal(await page.evaluate(() => window.copied), account.email);
+  await page.evaluate(() => window.copied = '');
   await button('Sign in with email').click();
-  assert.equal(await page.evaluate(() => window.loginUrl), 'https://insomniacookies.com/login');
+  await page.waitForFunction(() => window.loginUrl);
+  assert.equal(await page.evaluate(() => window.pastedEmail), account.email);
+  assert.equal(await page.evaluate(() => window.loginUrl), 'https://insomniacookies.com/user');
+  await page.getByText('Latest email code').waitFor();
+  assert.equal(await page.locator('.inbox > :first-child').getByText('0042').count(), 1);
   await button('Copy code').click();
   assert.equal(await page.evaluate(() => window.copied), '0042');
   await page.getByText('Saved message').waitFor();

@@ -17,7 +17,6 @@ export class InsomniaState {
   accounts = $state.raw<Account[]>([]);
   draft = $state(blank());
   suggestion = $state('');
-  customBirthday = false;
   pollVersion = $state(0);
   code = $state('');
   current = $state('');
@@ -52,7 +51,6 @@ export class InsomniaState {
     if (this.busy || account.status !== 'pending') return;
     this.select();
     this.replaceId = account.id;
-    this.customBirthday = !!account.birthday;
     this.draft = { ...blank(this.suggestion), first_name: account.first_name, last_name: account.last_name,
       birthday: account.birthday || defaultBirthday(), newsletter: account.newsletter, rent: !!account.smscode_order_id };
   }
@@ -60,10 +58,9 @@ export class InsomniaState {
   select(id = '') {
     if (this.replaceId) {
       this.replaceId = '';
-      this.customBirthday = false;
       this.draft = blank(this.suggestion);
     }
-    if (!id && !this.customBirthday) this.draft.birthday = defaultBirthday();
+    if (!id) this.draft.birthday = defaultBirthday();
     this.current = id;
     this.pollVersion++;
     this.code = this.error = '';
@@ -83,12 +80,11 @@ export class InsomniaState {
 
   create() {
     return this.run('create', async () => {
-      if (!this.customBirthday) this.draft.birthday = defaultBirthday();
+      if (!this.replacing?.birthday) this.draft.birthday = defaultBirthday();
       const replacement = this.replacing;
       const { account, suggestion } = await api.createAccount($state.snapshot(this.draft), this.suggestion, replacement?.id);
       this.suggestion = suggestion;
       this.save([account, ...this.accounts.filter(a => a.id !== replacement?.id)]);
-      this.customBirthday = false;
       this.draft = blank(this.suggestion);
       this.select(account.id);
     });
@@ -110,15 +106,6 @@ export class InsomniaState {
       const profile = await api.getUser(account.id);
       this.save(this.accounts.map(a => a.id === account.id ? { ...a, ...profile } : a));
     }, 'Phone verified. Signed in.');
-  }
-
-  async birthday(id: string, value: string) {
-    if (this.busy) return false;
-    await this.run('birthday', async () => {
-      const updated = await api.updateBirthday(id, value);
-      this.save(this.accounts.map(a => a.id === id ? updated : a));
-    }, 'Birthday saved');
-    return !this.error;
   }
 
   remove(id: string) {

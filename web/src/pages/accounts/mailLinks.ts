@@ -15,12 +15,15 @@ export type Message = {
 export function emailCode(message: Message): string | undefined {
   const body = message.html ? DOMPurify.sanitize(message.html, {
     RETURN_DOM: true, FORBID_TAGS: ['style', 'script', 'template'],
-  })?.textContent : '';
-  const text = [message.subject, message.text, body].join(' ');
-  const explicit = text.match(/(?:code|otp|pin)\b[^\d]{0,48}\b(\d{4})\b/i)
+  }) : null;
+  // Table cells and line breaks frequently separate the digits in HTML mail.
+  body?.querySelectorAll('br,div,p,td,tr').forEach(el => el.after(' '));
+  const text = [message.subject, message.text, body?.textContent].join(' ')
+    .replace(/(?:©|copyright)\s*\d{4}/gi, '');
+  const explicit = text.match(/(?:code|otp|pin)\b[^\d]{0,64}\b(\d(?:\s*\d){3})\b/i)
     ?? text.match(/\b(\d{4})\b\s+is (?:your|the)\b/i);
-  if (explicit) return explicit[1];
-  return text.replace(/(?:©|copyright)\s*\d{4}/gi, '').match(/\b\d{4}\b/)?.[0];
+  if (explicit) return explicit[1].replace(/\s/g, '');
+  return text.match(/\b\d{4}\b/)?.[0];
 }
 
 export type MailLink = { href: string; label: string; host: string; pattern: string };

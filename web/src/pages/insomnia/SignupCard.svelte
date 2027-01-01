@@ -96,7 +96,7 @@
       <fieldset hidden={!editing} disabled={busy}>
         <label>First name<input required pattern=".*\S.*" autocomplete="given-name" bind:value={model.draft.first_name} /></label>
         <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={model.draft.last_name} /></label>
-        <label class="wide">Birthday<input type="date" required bind:value={model.draft.birthday} oninput={() => model.customBirthday = true} /></label>
+        <p class="wide">Birthday · {model.draft.birthday}</p>
         {#if !model.replacing}
         <label class="wide">Email<input type="email" placeholder={model.suggestion || "New inbox"} autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
         <p class="wide">{model.draft.email.trim() && model.draft.email.trim().toLowerCase() !== model.suggestion.toLowerCase() ? "Check this address in your own mail app." : "Creates an AgentMail inbox. Enter another email to use your own."}</p>

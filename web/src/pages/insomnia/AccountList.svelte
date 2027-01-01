@@ -10,17 +10,16 @@
   let watching = $state('');
   let revision = $state(0);
 
-  function signIn(email: string) {
+  async function signIn(email: string) {
     watching = email;
     revision++;
-    void copyAccountField('email', email);
-    window.open('https://insomniacookies.com/login', '_blank', 'noopener,noreferrer');
+    await copyAccountField('email', email);
+    // /user is registered for Universal Links and Android App Links. /login is web-only on iOS.
+    window.location.assign('https://insomniacookies.com/user');
   }
 
   let open = $state('');
   let selected = $state<string>();
-  let editing = $state('');
-  let date = $state('');
   const expanded = $derived(selected ?? (model.current || model.accounts[0]?.id));
 </script>
 
@@ -39,20 +38,7 @@
             <Button size="sm" variant="tinted" label="Verify" disabled={busy} onclick={() => model.select(account.id)} />
           {:else if !pending}
             <Button size="sm" variant="tinted" label="Sign in with email" onclick={() => signIn(account.email)} />
-            <span>Choose “Continue with Email” at Insomnia, then paste your email. {account.has_inbox ? 'Copy the code below.' : 'Check your own inbox for the code.'}</span>
-          {/if}
-          {#if editing === account.id}
-            <input aria-label="Saved birthday" type="date" bind:value={date} disabled={busy} />
-            <Button size="sm" label="Save" disabled={busy || !date} onclick={async () => {
-              if (await model.birthday(account.id, date)) editing = '';
-            }} />
-            <Button size="sm" variant="plain" label="Cancel" disabled={busy} onclick={() => editing = ''} />
-          {:else if pending || active}
-            <Button size="sm" variant="tinted" label="Birthday" disabled={busy}
-              onclick={() => { editing = account.id; date = account.birthday; }} />
-            {#if account.birthday && !account.birthday_synced}
-              <span>{pending ? 'Saves after verification' : 'Not synced. Edit birthday to retry.'}</span>
-            {/if}
+            <span>In the app, choose “Continue with Email” and paste your email. {account.has_inbox ? 'Copy the code below.' : 'Check your own inbox for the code.'}</span>
           {/if}
         </div>
       {/snippet}

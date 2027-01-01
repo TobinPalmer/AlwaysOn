@@ -120,8 +120,3 @@ export async function pollOtp(accountId: string, signal: AbortSignal): Promise<s
   const r = await api.get<{ code: string | null }>(`/insomnia/otp/${encodeURIComponent(accountId)}`, { signal, retries: 0 });
   return r.code;
 }
-
-export async function updateBirthday(id: string, birthday: string): Promise<Account> {
-  const row = await api.post<Account>(`/insomnia/birthday/${encodeURIComponent(id)}`, { birthday });
-  return toAccount(row);
-}
