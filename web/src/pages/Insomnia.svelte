@@ -4,7 +4,6 @@
   import type { PageProps } from '$lib/router/routes';
   import SignupCard from './insomnia/SignupCard.svelte';
   import AccountList from './insomnia/AccountList.svelte';
-  import Pickup from './insomnia/Pickup.svelte';
   import { InsomniaState } from './insomnia/state.svelte.js';
 
   let { params: _params }: PageProps = $props();
@@ -12,8 +11,7 @@
   onMount(() => { void model.load(); });
 </script>
 
-<Page title="Insomnia Cookies" subtitle="Signup sends a verification text. Pickup is a preview only.">
+<Page title="Insomnia Cookies">
   <SignupCard {model} />
   <AccountList {model} />
-  <Pickup />
 </Page>

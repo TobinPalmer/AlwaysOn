@@ -11,6 +11,18 @@ export type Message = {
   verification_link?: string;
 };
 
+// Read visible text only. HTML attributes can contain unrelated four-digit IDs.
+export function emailCode(message: Message): string | undefined {
+  const body = message.html ? DOMPurify.sanitize(message.html, {
+    RETURN_DOM: true, FORBID_TAGS: ['style', 'script', 'template'],
+  })?.textContent : '';
+  const text = [message.subject, message.text, body].join(' ');
+  const explicit = text.match(/(?:code|otp|pin)\b[^\d]{0,48}\b(\d{4})\b/i)
+    ?? text.match(/\b(\d{4})\b\s+is (?:your|the)\b/i);
+  if (explicit) return explicit[1];
+  return text.replace(/(?:©|copyright)\s*\d{4}/gi, '').match(/\b\d{4}\b/)?.[0];
+}
+
 export type MailLink = { href: string; label: string; host: string; pattern: string };
 const linkify = new LinkifyIt();
 

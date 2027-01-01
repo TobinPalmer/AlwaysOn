@@ -4,7 +4,8 @@
   import { toast } from '$lib/core/toast.svelte.js';
   import ActionSheet from '../monitor/processes/ActionSheet.svelte';
   import { copyText } from '../monitor/util';
-  import { holdLink, prepareMail, senderKey, type MailLink, type Message } from './mailLinks';
+  import { copyAccountField } from './accountApi';
+  import { emailCode, holdLink, prepareMail, senderKey, type MailLink, type Message } from './mailLinks';
   import { api } from '$lib/core/api';
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
@@ -16,11 +17,29 @@
   const layer = getLayer();
   type Verification = { id: string; href: string; received_at?: string };
   let verification = $state<Verification | null>(null);
-  let attempts = 0;
+  let attempts = $state(0);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const controller = new AbortController();
   let rows = $state<Message[]>([]);
+  let latestCode = $state<{ value: string; row: Message }>();
+  const codes = new Map<string, string | undefined>();
+
+  async function findCode(messages: Message[]) {
+    // Messages are newest first. Body reads come from the agent’s local archive.
+    for (const row of messages.slice(0, 10)) {
+      if (stopped) return;
+      if (!codes.has(row.id)) {
+        try {
+          const code = emailCode(row) ?? emailCode({ ...row, ...await detail(row.id) });
+          codes.set(row.id, code);
+        } catch { continue; }
+      }
+      const value = codes.get(row.id);
+      if (value) return { value, row };
+    }
+  }
+
   let message = $state<Message | null>(null);
   let open = $state(false);
   let menu = $state(false);
@@ -59,7 +78,7 @@
   }
 
   async function detail(id: string) {
-    return api.get<Message>(`/${service}/inbox`, { query: { email, id } });
+    return api.get<Message>(`/${service}/inbox`, { query: { email, id }, signal: controller.signal });
   }
 
   // Only inspect previously unread bodies from senders with saved shortcuts.
@@ -123,6 +142,7 @@
       });
       if (stopped) return;
       rows = data.messages;
+      if (service === 'insomnia') latestCode = await findCode(rows);
       ready = !!(onSignIn && data.complete && data.sign_in_id);
       onSignIn?.(email, data.complete ? data.sign_in_id ?? '' : '');
       verification = service === 'coffeebean' ? data.verification ?? null : null;
@@ -158,9 +178,14 @@
 
   onMount(() => {
     const resume = () => {
-      if (onSignIn && !document.hidden && layer?.active !== false) watchForSignIn();
+      if (document.hidden || layer?.active === false) return;
+      if (onSignIn) watchForSignIn();
+      else if (service === 'insomnia') {
+        attempts = 0;
+        void refresh();
+      }
     };
-    if (onSignIn) document.addEventListener('visibilitychange', resume);
+    if (onSignIn || service === 'insomnia') document.addEventListener('visibilitychange', resume);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey()) || '[]');
       if (Array.isArray(saved)) rules = saved.filter(r => typeof r?.sender === 'string' && typeof r?.pattern === 'string');
@@ -187,6 +212,19 @@
     <strong>Inbox · {rows.length}</strong>
     <Button size="sm" variant="tinted" label="Refresh" icon="refresh" loading={busy} disabled={busy} onclick={refresh} />
   </div>
+  {#if latestCode}
+    {@const { value, row } = latestCode}
+    <div class="code" aria-live="polite">
+      <div>
+        <strong>{value}</strong>
+        <span>{sender(row)}{row.received_at ? ' · ' + new Date(row.received_at).toLocaleString() : ''}</span>
+      </div>
+      <Button size="sm" variant="tinted" icon="copy" label="Copy code" onclick={() => copyAccountField('code', value)} />
+    </div>
+  {/if}
+  {#if waiting && service === 'insomnia' && !latestCode && !warning}
+    <p role="status">{attempts <= 12 ? 'Checking for an email code…' : 'No code yet. Tap Refresh to check again.'}</p>
+  {/if}
   {#if verification}
     <a class="verify" href={verification.href} target="_blank" rel="noopener noreferrer">
       Verify your email <span aria-hidden="true">↗</span>
@@ -236,6 +274,10 @@
 ]} />
 
 <style>
+  .code { display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--fill-2); border-radius:var(--r-control); padding:12px; margin-bottom:10px; }
+  .code div { min-width:0; display:grid; gap:4px; overflow-wrap:anywhere; }
+  .code strong { font-size:var(--fs-title2); letter-spacing:.16em; font-variant-numeric:tabular-nums; }
+  .code span { font-size:var(--fs-footnote); }
   .inbox { padding: 4px 16px 10px; }
   .heading { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; }
   .message, .summary { display: grid; gap: 6px; text-align: left; padding: 14px 0; overflow-wrap: anywhere; }

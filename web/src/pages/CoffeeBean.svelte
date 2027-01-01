@@ -6,6 +6,7 @@
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
+  import { deleteAccount } from './accounts/accountApi';
   import AccountRow from './accounts/AccountRow.svelte';
   import Signup from './accounts/Signup.svelte';
 
@@ -59,7 +60,7 @@
 
   async function remove(email: string) {
     try {
-      await api.del(`/coffeebean/accounts/${encodeURIComponent(email)}`);
+      await deleteAccount('coffeebean', email);
       if (status) status.accounts = status.accounts.filter(a => a.email !== email);
       if (selected === email) selected = null;
       open = '';

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SignupSummary from '../accounts/SignupSummary.svelte';
   import { pollOtp } from './insomniaApi';
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
@@ -10,6 +11,7 @@
   let { model }: { model: InsomniaState } = $props();
   const account = $derived(model.account);
   const busy = $derived(!!model.busy);
+  let editing = $state(false);
   let smsStatus = $state('');
   $effect(() => {
     const row = account;
@@ -42,14 +44,14 @@
   });
 </script>
 
-<ListGroup header="Account">
+<ListGroup>
   {#if !model.ready}
     <div class="pad">
       {#if busy}<Spinner />{:else}<Button label="Retry" onclick={() => model.load()} />{/if}
     </div>
   {:else if account}
     {#if account.status === 'pending'}
-      <form onsubmit={e => { e.preventDefault(); void model.signIn(account); }}>
+      <form onsubmit={e => { e.preventDefault(); void model.verify(account); }}>
         <strong>Verify {account.phone}</strong>
         {#if account.smscode_order_id}
           <p role="status">{model.code ? 'Review the code and tap Verify code.' : smsStatus || 'Waiting for the SMSCode text…'}</p>
@@ -79,7 +81,10 @@
       </div>
     {/if}
   {:else}
-    <form onsubmit={e => { e.preventDefault(); void model.create(); }}>
+    <form class="signup" oninvalidcapture={() => editing = true}
+      onsubmit={e => { e.preventDefault(); void model.create(); }}>
+      <SignupSummary icon="moon" name="{model.draft.first_name} {model.draft.last_name}"
+        address={model.draft.email.trim() || model.suggestion || 'New inbox'} {busy} bind:editing />
       {#if model.replacing}
         <strong>Replace {model.replacing.phone}</strong>
         <p>A new signup uses a fresh inbox. Once saved, it removes {model.replacing.email} from AlwaysOn. The old inbox and any record at Insomnia remain.</p>
@@ -88,19 +93,21 @@
         {/if}
         <Button variant="plain" label="Keep existing signup" disabled={busy} onclick={() => model.select(model.replacing?.id)} />
       {/if}
-      <fieldset disabled={busy}>
+      <fieldset hidden={!editing} disabled={busy}>
         <label>First name<input required pattern=".*\S.*" autocomplete="given-name" bind:value={model.draft.first_name} /></label>
         <label>Last name<input required pattern=".*\S.*" autocomplete="family-name" bind:value={model.draft.last_name} /></label>
         <label class="wide">Birthday<input type="date" required bind:value={model.draft.birthday} oninput={() => model.customBirthday = true} /></label>
         {#if !model.replacing}
-        <label class="wide">Email<input type="email" placeholder="Enter your email or leave blank" autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
-        <p class="wide">{model.draft.email.trim() ? "Check this address in your own mail app." : "Leave blank to create an AgentMail inbox you can reopen from Accounts."}</p>
+        <label class="wide">Email<input type="email" placeholder={model.suggestion || "New inbox"} autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
+        <p class="wide">{model.draft.email.trim() && model.draft.email.trim().toLowerCase() !== model.suggestion.toLowerCase() ? "Check this address in your own mail app." : "Creates an AgentMail inbox. Enter another email to use your own."}</p>
         {/if}
-        <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
+        <div class="wide line">Email newsletter<Switch label="Email newsletter" bind:checked={model.draft.newsletter} disabled={busy} /></div>
+      </fieldset>
+      <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
         {#if model.draft.rent}
           <p class="wide">SMSCode charges for one number. We’ll check for the code for 30 seconds.</p>
         {:else}
-        <div class="wide phone">
+        <fieldset class="wide phone" disabled={busy}>
           <label>Country code
             <select autocomplete="tel-country-code" bind:value={model.draft.countryCode}>
               {#each ['+1', '+33', '+44', '+49', '+52', '+61', '+81', '+91'] as prefix}
@@ -109,10 +116,8 @@
             </select>
           </label>
           <label>Phone<input type="tel" required pattern="[0-9 \(\).\-]+" autocomplete="tel-national" bind:value={model.draft.phone} /></label>
-        </div>
+        </fieldset>
         {/if}
-        <div class="wide line">Email newsletter<Switch label="Email newsletter" bind:checked={model.draft.newsletter} disabled={busy} /></div>
-      </fieldset>
       <button type="submit" disabled={busy}>{#if model.busy === 'create'}<Spinner />{/if} {model.replacing ? (model.draft.rent ? 'Rent a new number and replace' : 'Replace pending signup') : (model.draft.rent ? 'Rent number and sign up' : 'Create account')}</button>
     </form>
   {/if}
@@ -121,15 +126,16 @@
 
 <style>
   form, .pad { display:grid; gap:12px; padding:16px; }
-  fieldset, .phone { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:0; padding:0; border:0; min-width:0; }
-  .phone { grid-template-columns:auto minmax(0,1fr); }
+  .signup { --ink:var(--accent); padding-top:4px; }
+  fieldset:not([hidden]), .phone { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:0; padding:0; border:0; min-width:0; }
+  fieldset.phone { grid-template-columns:auto minmax(0,1fr); }
   p { overflow-wrap:anywhere; }
   .wide { grid-column:1/-1; }
   .line { display:flex; align-items:center; justify-content:space-between; gap:8px; }
   label, p { color:var(--label-2); font-size:var(--fs-footnote); }
   input, select { border:0; display:block; margin-top:4px; width:100%; min-width:0; min-height:44px; border-radius:var(--r-sm); padding:8px 10px; color:var(--label); background:var(--fill-2); font-size:var(--fs-body); }
   .code { text-align:center; font-size:var(--fs-title2); letter-spacing:.5em; font-variant-numeric:tabular-nums; }
-  button { display:flex; align-items:center; justify-content:center; gap:8px; min-height:48px; border-radius:var(--r-control); background:#48337a; color:white; font-weight:650; }
+  button { display:flex; align-items:center; justify-content:center; gap:8px; min-height:48px; border-radius:var(--r-control); background:var(--accent); color:var(--on-accent); font-weight:650; }
   button:disabled { opacity:.55; }
   [role=alert] { color:var(--bad); }
 </style>

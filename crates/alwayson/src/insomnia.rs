@@ -388,6 +388,8 @@ struct Signup {
     last_name: String,
     #[serde(default)]
     email: Option<String>,
+    /// Provision this managed address instead of using a personal email.
+    inbox_address: Option<String>,
     /// National number; when absent (and auto_rent) a number is rented via SMSCode.
     #[serde(default)]
     phone: Option<String>,
@@ -412,9 +414,15 @@ struct Confirm {
     code: String,
 }
 
+fn suggested_email() -> String {
+    let number = 1000 + uuid::Uuid::new_v4().as_u128() % 9000;
+    format!("TobinP1{number}@{}", crate::mail::DEFAULT_DOMAIN)
+}
+
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let cfg: InsomniaConfig = ctx.module_config("insomnia");
     Ok(Json(json!({
+        "suggested_email": suggested_email(),
         "accounts": cfg.accounts.iter().map(InsomniaAccount::profile).collect::<Vec<_>>(),
         "total_created": cfg.accounts.len() + cfg.deleted_accounts.len(),
     })))
@@ -473,7 +481,10 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
     }
     let (email, mailbox) = match email_in {
         Some(e) => (e.to_owned(), Default::default()),
-        None => crate::mail::create(&ctx, None).await?,
+        None => {
+            let address = input.inbox_address.unwrap_or_else(suggested_email);
+            crate::mail::create(&ctx, Some(&address)).await?
+        }
     };
 
     // Phone: user-provided, or rented from SMSCode when absent.
@@ -576,7 +587,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         close_order(&ctx, old, "cancel").await;
     }
     Ok(Json(
-        json!({"account": profile, "total_created": cfg.accounts.len()}),
+        json!({"account": profile, "suggested_email": suggested_email(), "total_created": cfg.accounts.len()}),
     ))
 }
 
@@ -887,6 +898,16 @@ mod tests {
         assert!(cfg.replacement_index("pending-id").is_err());
         cfg.accounts.clear();
         assert!(cfg.replacement_index("pending-id").is_err());
+    }
+
+    #[test]
+    fn generated_address_uses_mail_domain() {
+        let email = suggested_email();
+        let (name, domain) = email.split_once('@').unwrap();
+        assert_eq!(domain, crate::mail::DEFAULT_DOMAIN);
+        let digits = name.strip_prefix("TobinP1").unwrap();
+        assert_eq!(digits.len(), 4);
+        assert!(digits.bytes().all(|c| c.is_ascii_digit()));
     }
 
     #[test]

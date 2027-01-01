@@ -1,16 +1,15 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { copyAccountField, type AccountService } from './accountApi';
   import Button from '$lib/ui/Button.svelte';
-  import { toast } from '$lib/core/toast.svelte.js';
-  import { copyText } from '../monitor/util';
   import SwipeDelete from '../media/camera/SwipeDelete.svelte';
   import AccountInbox from './AccountInbox.svelte';
   import Icon from '$lib/ui/Icon.svelte';
 
-  type Account = { email: string; password?: string; first_name: string; last_name: string; birthday?: string; location_id?: number };
-  let { account, service, selected, open, onselect, ondelete, onopenchange, actions, location, waiting = false, revision = 0 }: {
+  type Account = { email: string; password?: string; first_name: string; last_name: string; birthday?: string; has_inbox?: boolean; location_id?: number };
+  let { account, service, selected, open, onselect, ondelete, onopenchange, actions, location, subtitle, waiting = false, revision = 0 }: {
     account: Account;
-    service: 'coffeebean' | 'saltstraw';
+    service: AccountService;
     selected: boolean;
     open: boolean;
     onselect: () => void;
@@ -18,15 +17,10 @@
     onopenchange: (open: boolean) => void;
     actions?: Snippet;
     location?: string;
+    subtitle?: string;
     waiting?: boolean;
     revision?: number;
   } = $props();
-
-  async function copy(field: 'email' | 'password') {
-    const value = account[field];
-    if (value && await copyText(value)) toast.success(field === 'email' ? 'Email copied' : 'Password copied');
-    else toast.error('Could not copy ' + field);
-  }
 </script>
 
 <div class="row">
@@ -35,6 +29,7 @@
       <div>
         <strong>{account.email}</strong>
         <span>{account.first_name} {account.last_name}{selected && account.birthday ? ' · ' + account.birthday : ''}</span>
+        {#if subtitle}<span>{subtitle}</span>{/if}
         {#if selected && location}<span>{location}</span>{/if}
       </div>
       <Icon name={selected ? 'chevron-down' : 'chevron-right'} size={17} />
@@ -42,13 +37,15 @@
   </SwipeDelete>
   {#if selected}
     {@render actions?.()}
-    {#key revision}
-      <AccountInbox {service} email={account.email} {waiting} />
-    {/key}
+    {#if account.has_inbox !== false}
+      {#key revision}
+        <AccountInbox {service} email={account.email} {waiting} />
+      {/key}
+    {/if}
     <div class="copies">
-      <Button size="sm" variant="tinted" icon="copy" label="Copy email" onclick={() => copy('email')} />
+      <Button size="sm" variant="tinted" icon="copy" label="Copy email" onclick={() => copyAccountField('email', account.email)} />
       {#if account.password}
-        <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copy('password')} />
+        <Button size="sm" variant="tinted" icon="copy" label="Copy password" onclick={() => copyAccountField('password', account.password)} />
       {/if}
     </div>
   {/if}

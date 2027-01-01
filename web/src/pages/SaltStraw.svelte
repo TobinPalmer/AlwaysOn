@@ -8,6 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
+  import { deleteAccount } from './accounts/accountApi';
   import AccountRow from './accounts/AccountRow.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -453,7 +454,7 @@
   async function remove(a: Account) {
     if (openingSaved) return;
     try {
-      await api.del('/saltstraw/accounts/' + encodeURIComponent(a.email));
+      await deleteAccount('saltstraw', a.email);
       if (current?.email === a.email) {
         clearField();
         signInId = linkError = '';
