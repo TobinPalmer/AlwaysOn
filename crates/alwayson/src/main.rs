@@ -12,6 +12,7 @@ mod auth;
 mod coffeebean;
 mod cpx;
 mod inbox;
+pub mod insomnia;
 mod saltstraw;
 mod stats;
 mod install;

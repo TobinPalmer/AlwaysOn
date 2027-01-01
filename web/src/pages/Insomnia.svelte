@@ -1,32 +1,19 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
-  import Button from '$lib/ui/Button.svelte';
-  import ListGroup from '$lib/ui/ListGroup.svelte';
   import type { PageProps } from '$lib/router/routes';
+  import SignupCard from './insomnia/SignupCard.svelte';
+  import AccountList from './insomnia/AccountList.svelte';
+  import Pickup from './insomnia/Pickup.svelte';
+  import { InsomniaState } from './insomnia/state.svelte.js';
+
   let { params: _params }: PageProps = $props();
+  const model = new InsomniaState();
+  onMount(() => { void model.load(); });
 </script>
 
-<Page title="Insomnia Cookies" subtitle="Preview only. These controls aren’t connected yet.">
-  <ListGroup header="Account">
-    <div class="preview">
-      <Button disabled full icon="plus" label="Create account" />
-      <Button disabled full variant="gray" label="Open inbox" />
-    </div>
-  </ListGroup>
-  <ListGroup header="Pickup">
-    <div class="preview">
-      <Button disabled full variant="gray" label="Choose a bakery" />
-      <Button disabled full variant="gray" label="Select cookies" />
-      <Button disabled full label="Review cart" />
-      <Button disabled full variant="tinted" icon="devices" label="Open Android" />
-    </div>
-  </ListGroup>
-  <ListGroup header="Saved accounts">
-    <p>Accounts will appear here.</p>
-  </ListGroup>
+<Page title="Insomnia Cookies" subtitle="Signup sends a verification text. Pickup is a preview only.">
+  <SignupCard {model} />
+  <AccountList {model} />
+  <Pickup />
 </Page>
-
-<style>
-  .preview { display:grid; gap:10px; padding:16px; }
-  p { color:var(--label-2); font-size:var(--fs-subhead); padding:16px; }
-</style>
