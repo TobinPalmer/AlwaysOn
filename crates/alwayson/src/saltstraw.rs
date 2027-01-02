@@ -38,6 +38,8 @@ struct SaltStrawAccount {
     #[serde(default)]
     sign_in_since_ms: i64,
     #[serde(default)]
+    card_added: bool,
+    #[serde(default)]
     birthday: Option<chrono::NaiveDate>,
     first_name: String,
     last_name: String,
@@ -94,7 +96,7 @@ impl Account for SaltStrawAccount {
         &self.mailbox
     }
     fn public(&self) -> Value {
-        json!({"birthday":self.birthday,"cart_linked":!self.pickup_cart.is_empty(),"email":self.email,"device":self.device,"device_reset_ms":self.device_reset_ms,"first_name":self.first_name,"last_name":self.last_name,"created_at":self.created_at})
+        json!({"birthday":self.birthday,"card_added":self.card_added,"cart_linked":!self.pickup_cart.is_empty(),"email":self.email,"device":self.device,"device_reset_ms":self.device_reset_ms,"first_name":self.first_name,"last_name":self.last_name,"created_at":self.created_at})
     }
 }
 fn api(
@@ -310,6 +312,8 @@ struct ScreenRequest {
 #[serde(rename_all = "snake_case")]
 enum ScreenAction {
     Cards,
+    /// Open Saved Cards and add the synthetic test card in one run.
+    AddCard,
     Scoop,
     Cart,
     Navigate,
@@ -344,20 +348,36 @@ async fn sign_in_screen(
         let _guard = WRITING
             .try_lock()
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
-        let c = SaltStrawConfig::load(&ctx);
+        let mut c = SaltStrawConfig::load(&ctx);
         let account = req.account(&c)?;
+        let email = account.email.clone();
         let fill = matches!(req.action, ScreenAction::FillEmail | ScreenAction::Auto)
             .then_some(account.email.as_str());
         let mode = match req.action {
             ScreenAction::Auto => Some("auto"),
             ScreenAction::Cards => Some("cards"),
+            ScreenAction::AddCard => Some("card"),
             ScreenAction::Scoop => Some("scoop"),
             ScreenAction::Cart => Some("cart"),
             _ => None,
         };
-        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill, mode)
-            .await
-            .map(Json)
+        let result = if matches!(req.action, ScreenAction::AddCard) {
+            ao_extras::android::salt_card_screen(&ctx, &account.device, account.device_reset_ms).await
+        } else {
+            ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill, mode)
+                .await
+        };
+        // Record only the confirmed outcome. An unverified or manual result
+        // leaves the flag unset so the next run can retry or the user can finish.
+        if matches!(req.action, ScreenAction::AddCard) {
+            if result.as_ref().map(|v| v["state"] == json!("card_added")).unwrap_or(false) {
+                if let Some(a) = c.accounts.iter_mut().find(|a| a.email == email) {
+                    a.card_added = true;
+                    c.save(&ctx)?;
+                }
+            }
+        }
+        result.map(Json)
     })
     .await
     .map_err(|_| ApiError::internal("The Android shortcut was interrupted."))?

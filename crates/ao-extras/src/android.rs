@@ -21,7 +21,8 @@ mod salt_screen;
 mod salt_sign_in;
 use idle::IdleReset;
 pub use salt_screen::{
-    coffee_screen, insomnia_screen, salt_order_screen, salt_screen, verify_coffee, SALT_SCREEN_AVAILABLE,
+    coffee_screen, insomnia_screen, salt_card_screen, salt_order_screen, salt_screen, verify_coffee,
+    SALT_SCREEN_AVAILABLE,
 };
 pub use salt_sign_in::SaltSignIn;
 

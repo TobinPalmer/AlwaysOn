@@ -56,7 +56,7 @@ try {
     if (api === '/saltstraw/sign-in') return json({ opened:true });
     if (api === '/saltstraw/sign-in-screen') {
       const body = request.postDataJSON();
-      const state = { cards:'cards', scoop:'flavor', cart:'cart_opened' }[body.action];
+      const state = { cards:'cards', add_card:'card_added', scoop:'flavor', cart:'cart_opened' }[body.action];
       if (state) return json({ state });
       return body?.action === 'auto'
         ? json({ state: 'auto' })
@@ -161,7 +161,7 @@ try {
   await button('Single scoop').click();
   await button('End').click();
   await page.getByText(/Check the cart/).waitFor();
-  assert.deepEqual(writes.slice(6).map(w => w.body.action ?? w.body.message_id), ['new-mail','cards','scoop','cart']);
+  assert.deepEqual(writes.slice(6).map(w => w.body.action ?? w.body.message_id), ['new-mail','cards','add_card','scoop','cart']);
   signInId = '';
 
   // Reopening an assigned account preserves its app screen even without the helper.
@@ -176,7 +176,7 @@ try {
   await button(accounts[1].email).click();
   await button('Open app').click();
   await active(salt);
-  assert.equal(writes.length, 11);
+  assert.equal(writes.length, 12);
   assert.deepEqual(writes.at(-1), { api: '/saltstraw/open-account', query: '', body: {
     email: accounts[1].email, device: salt.id, device_reset_ms: 20
   } });

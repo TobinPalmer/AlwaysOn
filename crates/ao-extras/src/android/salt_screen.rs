@@ -15,6 +15,36 @@ const VERIFY_PACKAGE: &str = "app.alwayson.coffeeverify";
 const PACKAGE: &str = "app.alwayson.saltui";
 const COMPONENT: &str = "app.alwayson.saltui/.SignInScreen";
 
+/// Fixed fields for the synthetic saved card. Only the PAN is generated.
+const CARD_EXPIRY: &str = "12/29";
+const CARD_CVV: &str = "123";
+const CARD_ZIP: &str = "90291";
+
+/// Synthetic Visa test PAN mirroring the `visa-test-card` shell generator:
+/// the 424242 test prefix, nine random digits and a Luhn check digit. These
+/// are development fixtures, not payment credentials.
+fn visa_test_number() -> String {
+    let mut id = uuid::Uuid::new_v4().as_u128();
+    let mut payload = String::from("424242");
+    for _ in 0..9 {
+        payload.push(char::from(b'0' + (id % 10) as u8));
+        id /= 10;
+    }
+    let mut sum = 0;
+    for (i, c) in payload.chars().enumerate() {
+        let mut d = c as u32 - u32::from(b'0');
+        if i % 2 == 0 {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    payload.push(char::from(b'0' + ((10 - sum % 10) % 10) as u8));
+    payload
+}
+
 fn unavailable() -> ApiError {
     ApiError::bad("Couldn't reach the sign-in screen. Open Log In and try again.")
 }
@@ -48,7 +78,8 @@ fn result(output: &[u8]) -> ApiResult<Value> {
         }
         Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification" | "loaded"
             | "code_sent" | "pending_code" | "switch_required" | "check_code"
-            | "cards" | "flavor" | "cart_opened" | "check_cart" | "choose_flavor"
+            | "card" | "cards" | "card_added" | "card_added_unverified" | "card_occupied" | "card_manual"
+            | "flavor" | "cart_opened" | "check_cart" | "choose_flavor"
             | "choose_pickup" | "login_needed" | "manual")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
@@ -103,7 +134,7 @@ fn instruction(
     let mode = mode.unwrap_or(if email.is_some() { "fill" } else { "navigate" });
     if !["navigate", "fill", "auto", "order"].contains(&mode)
         && !(package == INSOMNIA_PACKAGE && mode == "switch")
-        && !(package == SALT_STRAW_PACKAGE && matches!(mode, "cards" | "scoop" | "cart")) {
+        && !(package == SALT_STRAW_PACKAGE && matches!(mode, "cards" | "card" | "scoop" | "cart")) {
         return Err(ApiError::bad("Unknown helper mode."));
     }
     let mut params = format!("-e package '{package}' -e mode '{mode}' ");
@@ -161,7 +192,7 @@ async fn run(
     }
     // Allow time for Insomnia's cold-start video before navigating to Sign In.
     let seconds = if command.contains(INSOMNIA_PACKAGE)
-        || ["cards", "scoop", "cart"].iter().any(|mode| command.contains(&format!("-e mode '{mode}'"))) {
+        || ["cards", "card", "scoop", "cart"].iter().any(|mode| command.contains(&format!("-e mode '{mode}'"))) {
         60
     } else {
         18
@@ -235,6 +266,26 @@ pub async fn insomnia_screen(
         }
         command = command.replace(COMPONENT, &format!("-e otp '{code}' {COMPONENT}"));
     }
+    screen(ctx, device, reset_ms, command).await
+}
+
+/// Salt & Straw saved-card shortcut. Opens Saved Cards, fills the add-card
+/// form with a fresh synthetic Visa test PAN and the fixed expiry, CVV and
+/// ZIP constants, then taps Save. Never touches a real card credential.
+pub async fn salt_card_screen(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+) -> ApiResult<Value> {
+    let mut command = instruction(None, None, None, Some("card"), SALT_STRAW_PACKAGE)?;
+    let extras = format!(
+        "-e card_number '{}' -e card_expiry '{}' -e card_cvv '{}' -e card_zip '{}' ",
+        visa_test_number(),
+        CARD_EXPIRY,
+        CARD_CVV,
+        CARD_ZIP
+    );
+    command = command.replace(COMPONENT, &format!("{extras}{COMPONENT}"));
     screen(ctx, device, reset_ms, command).await
 }
 
@@ -387,8 +438,42 @@ mod tests {
     }
 
     #[test]
+    fn generated_visa_pan_is_sixteen_digits_luhn_valid_and_visa_shaped() {
+        for _ in 0..200 {
+            let pan = visa_test_number();
+            assert_eq!(pan.len(), 16, "{pan}");
+            assert!(pan.starts_with('4'), "{pan}");
+            assert!(pan.chars().all(|c| c.is_ascii_digit()), "{pan}");
+            let mut sum = 0;
+            for (i, c) in pan.chars().rev().enumerate() {
+                let mut d = c as u32 - u32::from(b'0');
+                if i % 2 == 1 {
+                    d *= 2;
+                    if d > 9 {
+                        d -= 9;
+                    }
+                }
+                sum += d;
+            }
+            assert_eq!(sum % 10, 0, "{pan}");
+        }
+    }
+
+    #[test]
+    fn card_mode_passes_fixed_fields_and_parses_card_results() {
+        let command = instruction(None, None, None, Some("card"), SALT_STRAW_PACKAGE).unwrap();
+        assert!(command.contains("-e mode 'card'"));
+        for state in ["card", "card_added", "card_added_unverified", "card_occupied", "card_manual"] {
+            assert_eq!(result(format!("AO_RESULT {state}").as_bytes()).unwrap()["state"], state);
+        }
+        for other in [INSOMNIA_PACKAGE, COFFEE_BEAN_PACKAGE] {
+            assert!(instruction(None, None, None, Some("card"), other).is_err());
+        }
+    }
+
+    #[test]
     fn salt_navigation_is_merchant_scoped() {
-        for mode in ["cards", "scoop", "cart"] {
+        for mode in ["cards", "card", "scoop", "cart"] {
             assert!(instruction(None, None, None, Some(mode), SALT_STRAW_PACKAGE).is_ok());
             for other in [INSOMNIA_PACKAGE, COFFEE_BEAN_PACKAGE] {
                 assert!(instruction(None, None, None, Some(mode), other).is_err());

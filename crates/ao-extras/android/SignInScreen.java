@@ -17,6 +17,10 @@ public final class SignInScreen extends Instrumentation {
     private String otp;
     private String mode;
     private String app;
+    private String cardNumber;
+    private String cardExpiry;
+    private String cardCvv;
+    private String cardZip;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
@@ -26,6 +30,10 @@ public final class SignInScreen extends Instrumentation {
         otp = args.getString("otp");
         mode = args.getString("mode");
         app = args.getString("package");
+        cardNumber = args.getString("card_number");
+        cardExpiry = args.getString("card_expiry");
+        cardCvv = args.getString("card_cvv");
+        cardZip = args.getString("card_zip");
         if (mode == null) mode = email == null ? "navigate" : "fill";
         if (app == null || app.isEmpty()) app = DEFAULT_APP;
         start();
@@ -143,8 +151,8 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private String runShortcut(UiAutomation ui) {
-        if (DEFAULT_APP.equals(app) && ("cards".equals(mode) || "scoop".equals(mode) || "cart".equals(mode)))
-            return SaltNavigation.run(ui, mode);
+        if (DEFAULT_APP.equals(app) && ("cards".equals(mode) || "card".equals(mode) || "scoop".equals(mode) || "cart".equals(mode)))
+            return SaltNavigation.run(ui, mode, cardNumber, cardExpiry, cardCvv, cardZip);
         long budget = "auto".equals(mode) || "order".equals(mode) ? 15000 : email == null ? 12000 : 1800;
         long until = SystemClock.uptimeMillis() + budget;
         boolean closed = false, opened = false, selected = false;

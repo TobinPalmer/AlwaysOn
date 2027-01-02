@@ -18,7 +18,7 @@
   import type { PageProps } from '$lib/router/routes';
 
   type Session = { device: string; device_reset_ms: number };
-  type Account = Session & { birthday?: string; email: string; first_name: string; last_name: string };
+  type Account = Session & { birthday?: string; card_added?: boolean; email: string; first_name: string; last_name: string };
   type Status = SignupState & { accounts: Account[]; archived_sessions: Session[]; sign_in_screen?: boolean };
   type Field = [number, number, number, number];
   type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' | 'auto' };
@@ -330,7 +330,20 @@
       if (!active()) return;
       if (state === 'cards') {
         nextStep = 'scoop';
-        guidance = 'Add your card in Salt & Straw, then tap Single scoop.';
+        guidance = 'Adding your card…';
+        // Chain the card step automatically. A fresh synthetic Visa test PAN
+        // is generated agent-side; the agent never sees or stores a real card.
+        try {
+          const card = await api.post<{state:string}>('/saltstraw/sign-in-screen',
+            { ...target, email, action: 'add_card' }, {timeoutMs:90000, retries:0});
+          if (!active()) return;
+          if (card.state === 'card_added') guidance = 'Card added. Choose your flavor, then tap End.';
+          else if (card.state === 'card_occupied') guidance = 'The card form already has entries. Review them, then tap Single scoop.';
+          else if (card.state === 'card_added_unverified') guidance = 'Card saved, but the app didn’t confirm it. Check Saved cards, then tap Single scoop.';
+          else guidance = 'Add your card in Salt & Straw, then tap Single scoop.';
+        } catch {
+          if (active()) guidance = 'Add your card in Salt & Straw, then tap Single scoop.';
+        }
       } else if (state === 'flavor') {
         nextStep = 'cart';
         guidance = 'Choose your flavor, then tap End to add it and open the cart.';
@@ -547,6 +560,7 @@
             <strong>{current?.email ?? (used ? 'Account in backup' : 'Incomplete installation')}</strong>
             {#if current}
               <Birthday value={current.birthday} />
+              {#if current.card_added}<span class="hint" role="status">Test card saved.</span>{/if}
               {#if signInId}
                 <span role="status">{openingLink ? 'Opening sign-in link…' : 'Sign-in link ready.'}</span>
               {:else if shortcut === 'navigate'}
