@@ -143,6 +143,8 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private String runShortcut(UiAutomation ui) {
+        if (DEFAULT_APP.equals(app) && ("cards".equals(mode) || "scoop".equals(mode) || "cart".equals(mode)))
+            return SaltNavigation.run(ui, mode);
         long budget = "auto".equals(mode) || "order".equals(mode) ? 15000 : email == null ? 12000 : 1800;
         long until = SystemClock.uptimeMillis() + budget;
         boolean closed = false, opened = false, selected = false;

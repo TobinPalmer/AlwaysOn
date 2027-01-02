@@ -47,7 +47,9 @@ fn result(output: &[u8]) -> ApiResult<Value> {
             Ok(json!({"state":"ready","field":field}))
         }
         Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification" | "loaded"
-            | "code_sent" | "pending_code" | "switch_required" | "check_code")) => Ok(json!({"state":state})),
+            | "code_sent" | "pending_code" | "switch_required" | "check_code"
+            | "cards" | "flavor" | "cart_opened" | "check_cart" | "choose_flavor"
+            | "choose_pickup" | "login_needed" | "manual")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
 }
@@ -99,7 +101,9 @@ fn instruction(
         return Err(ApiError::bad("Unknown merchant package for the sign-in helper."));
     }
     let mode = mode.unwrap_or(if email.is_some() { "fill" } else { "navigate" });
-    if !["navigate", "fill", "auto", "order"].contains(&mode) && !(package == INSOMNIA_PACKAGE && mode == "switch") {
+    if !["navigate", "fill", "auto", "order"].contains(&mode)
+        && !(package == INSOMNIA_PACKAGE && mode == "switch")
+        && !(package == SALT_STRAW_PACKAGE && matches!(mode, "cards" | "scoop" | "cart")) {
         return Err(ApiError::bad("Unknown helper mode."));
     }
     let mut params = format!("-e package '{package}' -e mode '{mode}' ");
@@ -156,7 +160,12 @@ async fn run(
         return Err(unavailable());
     }
     // Allow time for Insomnia's cold-start video before navigating to Sign In.
-    let seconds = if command.contains(INSOMNIA_PACKAGE) { 60 } else { 18 };
+    let seconds = if command.contains(INSOMNIA_PACKAGE)
+        || ["cards", "scoop", "cart"].iter().any(|mode| command.contains(&format!("-e mode '{mode}'"))) {
+        60
+    } else {
+        18
+    };
     let answer = shell(adb(), &[], command.as_bytes(), seconds)
         .await
         .and_then(|data| result(&data));
@@ -190,9 +199,9 @@ pub async fn salt_screen(
     device: &str,
     reset_ms: i64,
     email: Option<&str>,
-    auto: bool,
+    mode: Option<&str>,
 ) -> ApiResult<Value> {
-    let command = instruction(email, None, None, if auto { Some("auto") } else { None }, SALT_STRAW_PACKAGE)?;
+    let command = instruction(email, None, None, mode, SALT_STRAW_PACKAGE)?;
     screen(ctx, device, reset_ms, command).await
 }
 
@@ -375,6 +384,19 @@ mod tests {
         }
         assert!(instruction(None, None, None, Some("submit"), SALT_STRAW_PACKAGE).is_err());
         assert!(instruction(None, None, None, None, "com.evil.app").is_err());
+    }
+
+    #[test]
+    fn salt_navigation_is_merchant_scoped() {
+        for mode in ["cards", "scoop", "cart"] {
+            assert!(instruction(None, None, None, Some(mode), SALT_STRAW_PACKAGE).is_ok());
+            for other in [INSOMNIA_PACKAGE, COFFEE_BEAN_PACKAGE] {
+                assert!(instruction(None, None, None, Some(mode), other).is_err());
+            }
+        }
+        for state in ["cards", "flavor", "choose_flavor", "cart_opened", "check_cart", "manual"] {
+            assert_eq!(result(format!("AO_RESULT {state}").as_bytes()).unwrap()["state"], state);
+        }
     }
 
     #[test]

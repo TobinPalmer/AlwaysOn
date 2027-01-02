@@ -11,7 +11,6 @@ export type SignupDetails = {
   first_name: string;
   last_name: string;
   email?: string;
-  existing_inbox?: boolean;
   password?: string;
   birthday?: string;
 };

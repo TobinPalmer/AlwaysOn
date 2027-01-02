@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Birthday from "./accounts/Birthday.svelte";
   import { onMount, tick } from 'svelte';
   import { getLayer } from '$lib/router/layer';
   import Signup from './accounts/Signup.svelte';
@@ -316,6 +317,7 @@
       {:else}
         <div class="session">
           <strong>{current.email}</strong>
+          <Birthday value={current.birthday} />
           {#if openingVerification}
             <span role="status">Verifying your email and signing in…</span>
           {:else if shortcut === 'auto'}
@@ -412,7 +414,7 @@
   .session { display:grid; gap:4px; padding:0 0 12px; }
   .session span { font-size:var(--fs-subhead); color:var(--label-2); line-height:1.45; }
   .session strong { overflow-wrap:anywhere; }
-  .saved-action { padding:0 16px 8px; }
+  .saved-action { width:100%; }
   .surface { margin:0 0 18px; }
   .account { display:grid; gap:10px; padding:14px 16px; }
 </style>

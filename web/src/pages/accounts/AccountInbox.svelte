@@ -21,6 +21,12 @@
   function isVerification(href: string) {
     return service === 'coffeebean' && /^https:\/\/(?:www\.)?coffeebeanrewards\.com\/verify\//i.test(href);
   }
+  function received(value?: string) {
+    if (!value) return '';
+    const date = new Date(value);
+    const time = date.toLocaleTimeString([], { hour:'numeric', minute:'2-digit' });
+    return date.toDateString() === new Date().toDateString() ? time : date.toLocaleDateString([], {month:'short', day:'numeric'}) + ' · ' + time;
+  }
   let attempts = $state(0);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -228,13 +234,13 @@
 {/snippet}
 
 <div class="inbox">
-  {#if latestCode}
+  {#if latestCode && !verified}
     {@const { value, row } = latestCode}
     <div class="code" aria-live="polite">
       <div>
         <span>Latest email code</span>
         <strong>{value}</strong>
-        <span>{sender(row)}{row.received_at ? ' · ' + new Date(row.received_at).toLocaleString() : ''}</span>
+
       </div>
       <Button size="sm" variant="tinted" icon="copy" label="Copy code" onclick={() => copyAccountField('code', value)} />
     </div>
@@ -257,7 +263,7 @@
   {#each rows as row (row.id)}
     <button class="message" onclick={() => view(row)}>
       <strong>{row.subject || '(No subject)'}</strong>
-      <span>{sender(row)} {row.received_at ? '· ' + new Date(row.received_at).toLocaleString() : ''}</span>
+      <span>{sender(row)}</span><time>{received(row.received_at)}</time>
     </button>
     {#each (indexed[row.id] ?? []).filter(link => matches(senderKey(row), link)) as link (link.href)}
       {@render shortcut(link, row)}
@@ -295,14 +301,16 @@
 ]} />
 
 <style>
-  .code { position:sticky; top:0; z-index:1; display:flex; align-items:center; justify-content:space-between; gap:8px; background:color-mix(in srgb, var(--accent) 10%, var(--surface)); border-radius:var(--r-control); padding:12px; margin-bottom:4px; }
+  .code { display:flex; align-items:center; justify-content:space-between; gap:8px; background:color-mix(in srgb, var(--accent) 10%, var(--surface)); border-radius:var(--r-control); padding:12px; margin:10px 0 4px; }
   .code div { min-width:0; display:grid; gap:4px; overflow-wrap:anywhere; }
   .code strong { font-size:var(--fs-title2); letter-spacing:.16em; font-variant-numeric:tabular-nums; }
   .code span { font-size:var(--fs-footnote); }
   .inbox { padding: 4px 16px 10px; }
   .heading { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; }
   .message, .summary { display: grid; gap: 6px; text-align: left; padding: 14px 0; overflow-wrap: anywhere; }
-  .message { width: 100%; color: var(--label); font: inherit; background: transparent; border: 0; border-top: 1px solid var(--separator); }
+  .message strong { grid-column:1/-1; font-size:var(--fs-subhead); font-weight:600; }
+  .message span, time { font-size:var(--fs-footnote); color:var(--label-2); }
+  .message { grid-template-columns:minmax(0,1fr) auto; width: 100%; color: var(--label); font: inherit; background: transparent; border: 0; border-top: 1px solid var(--separator); }
   .message:active { background: var(--fill-1); }
   .summary { justify-items: start; }
   span, p { color: var(--label-2); font-size: var(--fs-subhead); }

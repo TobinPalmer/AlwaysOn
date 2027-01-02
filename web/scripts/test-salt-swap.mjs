@@ -21,6 +21,7 @@ try {
   const writes = [], streams = [], errors = [];
   let failOpen = true;
   let helper = true;
+  let signInId = '';
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     const id = ws.url().match(/instances\/([^/]+)\/stream/)?.[1];
@@ -48,8 +49,11 @@ try {
       Object.assign(account, body);
       return json({ instance, account });
     }
+    if (api === '/saltstraw/sign-in') return json({ opened:true });
     if (api === '/saltstraw/sign-in-screen') {
       const body = request.postDataJSON();
+      const state = { cards:'cards', scoop:'flavor', cart:'cart_opened' }[body.action];
+      if (state) return json({ state });
       return body?.action === 'auto'
         ? json({ state: 'auto' })
         : json({ state: 'ready', field: [0.1, 0.3, 0.9, 0.4] });
@@ -64,7 +68,7 @@ try {
       salt.idle_reset = { ...clone.idle_reset };
       return json(salt);
     }
-    if (api === '/saltstraw/inbox') return json({ complete: true, messages: [] });
+    if (api === '/saltstraw/inbox') return json({ complete: true, messages: [], sign_in_id:signInId });
     if (api === '/actions') return json([]);
     return json(instances.find(d => api === '/android/instances/' + d.id) ?? {});
   });
@@ -92,10 +96,9 @@ try {
   await active(clone);
   await button('Full screen').click();
   await button('Swap').click();
-  await sheet.getByRole('button', { name: 'Use an existing AgentMail inbox' }).click();
+  assert.equal(await sheet.getByText(/existing AgentMail/i).count(), 0);
+  assert.equal(await page.getByText(/Pickup menu/).count(), 0);
   const create = sheet.getByRole('button', { name: 'Create account & open app' });
-  assert.equal(await create.isDisabled(), true);
-  await sheet.getByLabel('Existing AgentMail inbox').selectOption('second@example.test');
   await create.click();
   await sheet.waitFor({ state: 'detached' });
   await active(salt);
@@ -111,8 +114,7 @@ try {
   await active(salt);
   assert.deepEqual(streams, ['clone', 'salt', 'clone', 'salt', 'clone', 'salt']);
   assert.deepEqual(writes.map(w => w.api), ['/android/instances/salt/start', '/saltstraw/signup', '/saltstraw/apk']);
-  assert.equal(writes[1].body.existing_inbox, true);
-  assert.equal(writes[1].body.email, 'second@example.test');
+  assert.equal(writes[1].body.existing_inbox, undefined);
   for (const { body } of writes.slice(1)) {
     assert.equal(body.device, 'salt');
     assert.equal(body.device_reset_ms, 20);
@@ -150,6 +152,14 @@ try {
   assert.deepEqual(writes[5].body, { ...first, action: 'auto' });
   assert.equal(await page.locator('[data-page-scroller]').last().evaluate(el => el.scrollTop), 0);
 
+  signInId = 'new-mail';
+  await button('Check inbox').click();
+  await button('Single scoop').click();
+  await button('End').click();
+  await page.getByText(/Check the cart/).waitFor();
+  assert.deepEqual(writes.slice(6).map(w => w.body.action ?? w.body.message_id), ['new-mail','cards','scoop','cart']);
+  signInId = '';
+
   // Reopening an assigned account preserves its app screen even without the helper.
   helper = false;
   spare.salt_straw_installed = false;
@@ -162,7 +172,7 @@ try {
   await button(accounts[1].email).click();
   await button('Open app').click();
   await active(salt);
-  assert.equal(writes.length, 7);
+  assert.equal(writes.length, 11);
   assert.deepEqual(writes.at(-1), { api: '/saltstraw/open-account', query: '', body: {
     email: accounts[1].email, device: salt.id, device_reset_ms: 20
   } });

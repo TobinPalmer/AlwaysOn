@@ -71,7 +71,7 @@ try {
   const expected = [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
   await page.getByText('TobinP11234@example.test').click();
   assert.equal(await page.getByLabel('Email', { exact: true }).inputValue(), 'TobinP11234@example.test');
-  await page.getByText('Birthday · ' + expected).waitFor();
+  await page.getByText('Birthday in 3 days').first().waitFor();
   assert.equal(await page.locator('input[type=date]').count(), 0);
   await button('Rent number and sign up').click();
   await page.getByText('Verify +12025550100', {exact:true}).waitFor();
@@ -93,7 +93,7 @@ try {
   await button('Sign in with email').waitFor();
   assert.equal(await page.getByText(/Sign out|Forget|Pickup|Copy password/i).count(), 0);
   assert.equal(await button('Birthday').count(), 0);
-  await page.getByText('Tobin P · ' + expected).waitFor();
+  await page.getByText('Birthday in 3 days').first().waitFor();
   await page.reload();
   await button('Sign in on Android').click();
   await button('Switch account').click();

@@ -37,6 +37,8 @@ struct SaltStrawAccount {
     opened_sign_in: String,
     #[serde(default)]
     sign_in_since_ms: i64,
+    #[serde(default)]
+    birthday: Option<chrono::NaiveDate>,
     first_name: String,
     last_name: String,
     created_at: String,
@@ -92,7 +94,7 @@ impl Account for SaltStrawAccount {
         &self.mailbox
     }
     fn public(&self) -> Value {
-        json!({"cart_linked":!self.pickup_cart.is_empty(),"email":self.email,"device":self.device,"device_reset_ms":self.device_reset_ms,"first_name":self.first_name,"last_name":self.last_name,"created_at":self.created_at})
+        json!({"birthday":self.birthday,"cart_linked":!self.pickup_cart.is_empty(),"email":self.email,"device":self.device,"device_reset_ms":self.device_reset_ms,"first_name":self.first_name,"last_name":self.last_name,"created_at":self.created_at})
     }
 }
 fn api(
@@ -201,6 +203,7 @@ async fn signup(
         .ok_or_else(|| ApiError::internal("Thanx signup returned no access token"))?
         .into();
     let a = SaltStrawAccount {
+        birthday: Some(date),
         email,
         access_token,
         mailbox,
@@ -306,6 +309,9 @@ struct ScreenRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ScreenAction {
+    Cards,
+    Scoop,
+    Cart,
     Navigate,
     FillEmail,
     /// Navigate, fill the empty email field and click Continue in one run.
@@ -342,8 +348,14 @@ async fn sign_in_screen(
         let account = req.account(&c)?;
         let fill = matches!(req.action, ScreenAction::FillEmail | ScreenAction::Auto)
             .then_some(account.email.as_str());
-        let auto = matches!(req.action, ScreenAction::Auto);
-        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill, auto)
+        let mode = match req.action {
+            ScreenAction::Auto => Some("auto"),
+            ScreenAction::Cards => Some("cards"),
+            ScreenAction::Scoop => Some("scoop"),
+            ScreenAction::Cart => Some("cart"),
+            _ => None,
+        };
+        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill, mode)
             .await
             .map(Json)
     })

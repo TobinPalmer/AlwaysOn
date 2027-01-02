@@ -70,6 +70,11 @@ try {
   await tools.click();
   await page.getByRole('button', {name: 'Type email', exact: true}).waitFor();
   await page.getByRole('button', {name: 'Reset device', exact: true}).waitFor();
+  await page.getByRole('button', {name:'Type text', exact:true}).click();
+  const editor = page.getByRole('textbox', {name:'Type on Android'});
+  assert.ok(await editor.evaluate(e => e === document.activeElement));
+  await editor.fill('draft');
+  await page.getByRole('button', {name:'Cancel', exact:true}).click();
   await page.getByRole('button', {name: 'Less', exact: true}).click();
   assert.equal(await page.getByRole('button', {name: 'Reset device', exact: true}).count(), 0);
   const reopened = page.waitForResponse(r => r.url().endsWith('/coffeebean/sign-in-screen'));

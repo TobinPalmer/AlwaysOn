@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Birthday from "./accounts/Birthday.svelte";
   import { tick, untrack } from 'svelte';
   import { getLayer } from '$lib/router/layer';
   import Signup from './accounts/Signup.svelte';
@@ -17,90 +18,11 @@
   import type { PageProps } from '$lib/router/routes';
 
   type Session = { device: string; device_reset_ms: number };
-  type Account = Session & { cart_linked?: boolean; email: string; first_name: string; last_name: string };
+  type Account = Session & { birthday?: string; email: string; first_name: string; last_name: string };
   type Status = SignupState & { accounts: Account[]; archived_sessions: Session[]; sign_in_screen?: boolean };
   type Field = [number, number, number, number];
   type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' | 'auto' };
-  const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
-  type Option = { id: number; name: string; price: number; max_quantity: number | null };
-  type Group = { id: number; name: string; options: Option[]; min_selections: number; max_selections: number | null };
-  type Scoop = { id: number; name: string; price: number; groups: Group[] };
-  let scoops = $state<Scoop[]>([]);
-  let index = $state(0);
-  let scoop = $derived(scoops[index]);
-  let picks = $state<number[]>([]);
   let accounts = $state<Account[]>([]);
-  let cartEmail = $state('');
-  let cartId = $state('');
-  let linked = $derived(accounts.find(a => a.email === cartEmail)?.cart_linked);
-  let adding = $state(false);
-  let message = $state('');
-  let validatedFor = $state('');
-  const money = (price: number) => '$' + price.toFixed(2);
-  const count = (id: number) => picks.filter(p => p === id).length;
-  const size = (g: Group) => g.options.reduce((n, o) => n + count(o.id), 0);
-  let chosen = $derived(scoop?.groups.flatMap(g => g.options.filter(o => count(o.id))) ?? []);
-  let price = $derived(chosen.reduce((n, o) => n + Math.round(o.price * 100) * count(o.id), Math.round((scoop?.price ?? 0) * 100)));
-  let complete = $derived(scoop?.groups.every(g => size(g) >= g.min_selections && size(g) <= (g.max_selections ?? Infinity)));
-
-  function choose(g: Group, o: Option, quantity: number) {
-    message = '';
-    picks = picks.filter(id => g.max_selections === 1 ? !g.options.some(x => x.id === id) : id !== o.id);
-    picks.push(...Array(quantity).fill(o.id));
-  }
-
-  async function add() {
-    if (busy || !complete || !cartEmail) return;
-    adding = true;
-    validatedFor = '';
-    message = '';
-    try {
-      const result = await api.post<{ confirmed: boolean; validated: boolean; total: number | null }>('/saltstraw/cart/items', {
-        email: cartEmail, cart_id: cartId.trim(), item_id: scoop.id, options: picks, price_cents: price
-      }, { timeoutMs: 55000 });
-      message = result.validated
-        ? 'Added and validated.' + (result.total == null ? '' : ' Cart total ' + money(result.total))
-        : result.confirmed ? 'Added to your cart. Check pickup availability on Thanx.'
-        : 'Item sent. Check your cart on Thanx before adding anything else.';
-      if (result.validated) validatedFor = cartEmail;
-      const account = accounts.find(a => a.email === cartEmail);
-      if (account) account.cart_linked = true;
-      cartId = '';
-      picks = [];
-    } catch (e) {
-      message = (e instanceof Error ? e.message : 'Could not confirm item.') + ' Check Thanx before retrying.';
-    } finally {
-      adding = false;
-    }
-  }
-
-  let coupon = $state('');
-  let ordering = $state(false);
-  let orderMessage = $state('');
-
-  // One press: build a single-scoop pickup cart, then drive the in-app checkout
-  // to the card entry step. The order is never submitted; the user pays in the app.
-  async function autoOrder() {
-    if (busy || ordering || !device || !current) return;
-    ordering = true;
-    orderMessage = '';
-    try {
-      if (!showing) await launch(device);
-      const result = await api.post<{ cart: { confirmed: boolean; validated: boolean; total: number | null }; screen: { state: string } }>(
-        '/saltstraw/order',
-        { ...sessionFor(device), coupon: coupon.trim() },
-        { timeoutMs: 120000, retries: 0 }
-      );
-      const total = result.cart.total != null ? ' Total ' + money(result.cart.total) + '.' : '';
-      orderMessage = result.screen.state === 'card'
-        ? 'Single scoop added' + total + ' Checkout stopped at the card entry step. Enter your card details in the app; the order was not submitted.'
-        : 'Single scoop added' + total + ' Checkout state: ' + result.screen.state + '. Review the order in Salt & Straw.';
-      if (showing) viewer?.scrollIntoView({ block: 'start' });
-    } catch (e) {
-      orderMessage = e instanceof Error ? e.message : 'Could not run the automatic order.';
-    } finally { ordering = false; }
-  }
-  let refreshing = $state(false);
   let rewards = $state<string[] | null>(null);
   let checking = $state(false);
 
@@ -133,15 +55,18 @@
   let openingLink = $state(false);
   let linkError = $state('');
   let shortcut = $state<'navigate' | 'fill_email' | 'auto' | ''>('');
+  type Step = 'cards' | 'scoop' | 'cart';
+  let navigating = $state<Step | ''>('');
+  let nextStep = $state<Step>('cards');
+  let guidance = $state('');
   let autoFlow = $state(false);
   let emailField = $state<Field>();
   let emailState = $state<'filled' | 'occupied' | ''>('');
   let earlyTap: {x: number; y: number; time: number} | undefined;
   let resetting = $state(false);
-  let menuOpen = $state(false);
   let device = $derived(instances.find(d => d.id === selectedId));
   const autoResetting = $derived(device?.idle_reset?.state === 'resetting');
-  let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || resetting || autoResetting || adding);
+  let busy = $derived(loading || creating || signingUp || launching || openingLink || !!shortcut || !!navigating || resetting || autoResetting);
   const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
   const accountFor = (d: Device) => accounts.find(a => matches(d, a));
   const inUse = (d: Device) => !!accountFor(d) || !!status?.archived_sessions?.some(a => matches(d, a));
@@ -271,6 +196,8 @@
   });
 
   function chooseDevice(id: string, swapping = false) {
+    nextStep = 'cards';
+    guidance = '';
     previousPhone = swapping && device ? sessionFor(device) : undefined;
     if (!swapping) fullscreen = false;
     clearField();
@@ -278,8 +205,6 @@
     signInId = linkError = '';
     autoFlow = false;
     error = '';
-    cartEmail = current?.email ?? '';
-    cartId = message = validatedFor = '';
     selected = openAccount = '';
   }
 
@@ -322,24 +247,8 @@
     }
   }
 
-  async function refreshMenu() {
-    if (refreshing || adding) return;
-    picks = [];
-    index = 0;
-    message = "";
-    refreshing = true;
-    try {
-      const menu = await api.get<{ scoops: Scoop[] }>('/saltstraw/menu');
-      scoops = menu.scoops ?? [];
-    } catch {
-      scoops = [];
-    } finally {
-      refreshing = false;
-    }
-  }
-
   async function refresh() {
-    if (signingUp || creating || resetting || launching || openingLink || shortcut || adding || starting.length) return;
+    if (signingUp || creating || resetting || launching || openingLink || shortcut || navigating || starting.length) return;
     loading = true;
     try {
       const [data, list] = await Promise.all([api.get<Status>('/saltstraw'), devices()]);
@@ -365,7 +274,6 @@
         void warm(device);
         void warm(partner);
       }
-      if (menuOpen) await refreshMenu();
     } catch (e) {
       failed = true;
       error = e instanceof Error ? e.message : 'Could not load Salt & Straw.';
@@ -388,7 +296,7 @@
   const sessionFor = (d: Device) => ({ device: d.id, device_reset_ms: d.last_reset_ms });
 
   function signInMail(email: string, id: string) {
-    if (email !== current?.email || openingLink) return;
+    if (email !== current?.email || openingLink || navigating) return;
     if (id && id !== signInId) linkError = '';
     signInId = id === openedMail[email] ? '' : id;
     if (signInId) clearField();
@@ -396,8 +304,46 @@
     if (autoFlow && signInId && !busy) void signIn();
   }
 
+  async function navigate(step: Step) {
+    if (busy || !canNavigate || !current || !device || !showing) return;
+    const target = sessionFor(device);
+    const email = current.email;
+    const active = () => device && matches(device, target) && current?.email === email;
+    navigating = step;
+    guidance = '';
+    linkError = '';
+    try {
+      const { state } = await api.post<{state:string}>('/saltstraw/sign-in-screen',
+        { ...target, email, action:step }, {timeoutMs:90000, retries:0});
+      if (!active()) return;
+      if (state === 'cards') {
+        nextStep = 'scoop';
+        guidance = 'Add your card in Salt & Straw, then tap Single scoop.';
+      } else if (state === 'flavor') {
+        nextStep = 'cart';
+        guidance = 'Choose your flavor, then tap End to add it and open the cart.';
+      } else if (state === 'choose_flavor') {
+        guidance = 'Finish your flavor selection in the app, then tap End.';
+      } else if (state === 'cart_opened' || state === 'check_cart') {
+        nextStep = 'scoop';
+        guidance = 'Check the cart and apply any eligible reward in Salt & Straw.';
+      } else if (state === 'login_needed') {
+        guidance = 'Sign in to Salt & Straw before opening Saved Cards.';
+      } else {
+        guidance = step === 'cards' ? 'Open Account in the More menu and try again.'
+          : 'Choose pickup at Abbot Kinney in the app and retry Single scoop.';
+      }
+    } catch {
+      if (active()) {
+        if (step === 'cart') nextStep = 'scoop';
+        guidance = step === 'cart' ? 'Check your cart before adding anything else.' : 'Check the app and try again.';
+      }
+    } finally { navigating = ''; }
+  }
+
   async function signIn() {
     if (busy || !showing || !current || !device || !signInId) return;
+    const target = sessionFor(device);
     const id = signInId;
     const email = current.email;
     openingLink = true;
@@ -407,9 +353,13 @@
         ...sessionFor(device), email, message_id: id
       }, { retries: 0, timeoutMs: 45000 });
       if (!result.opened) throw new Error('Check the Android app before retrying.');
+      if (!device || !matches(device, target) || current?.email !== email) return;
       openedMail[email] = id;
+      clearField();
+      autoFlow = false;
       signInId = '';
-      toast.success('Sign-in link opened in Salt & Straw.');
+      openingLink = false;
+      if (layer?.active && !document.hidden) await navigate('cards');
     } catch (e) {
       linkError = e instanceof Error ? e.message : 'Couldn’t open the sign-in link.';
       inbox?.watchForSignIn();
@@ -476,7 +426,6 @@
       accounts.unshift(account);
       chooseDevice(d.id, swapOpen);
       swapOpen = false;
-      cartEmail = account.email;
       await launch(d);
       return true;
     } catch (e) {
@@ -498,7 +447,6 @@
       accounts = accounts.filter(x => x.email !== a.email);
       openAccount = '';
       if (selected === a.email) selected = '';
-      if (cartEmail === a.email) cartEmail = cartId = '';
       toast.success('Account moved to backup');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not delete account');
@@ -585,6 +533,7 @@
           <div class="session">
             <strong>{current?.email ?? (used ? 'Account in backup' : 'Incomplete installation')}</strong>
             {#if current}
+              <Birthday value={current.birthday} />
               {#if signInId}
                 <span role="status">{openingLink ? 'Opening sign-in link…' : 'Sign-in link ready.'}</span>
               {:else if shortcut === 'navigate'}
@@ -601,6 +550,10 @@
                 <span role="status">{autoFlow
                   ? 'Waiting for your sign-in email…'
                   : 'Tap Continue in Salt & Straw, then open the link here.'}</span>
+              {:else if navigating}
+                <span role="status">Opening {navigating === 'cards' ? 'saved cards' : navigating === 'scoop' ? 'Single Scoop' : 'the cart'}…</span>
+              {:else if nextStep !== 'cards'}
+                <span>Abbot Kinney · Pickup</span>
               {:else if openedMail[current.email]}
                 <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
               {:else if canNavigate && showing}
@@ -625,8 +578,14 @@
           <div class="surface screen" bind:this={viewer}>
             {#key d.id + ':' + d.last_reset_ms}
               <AndroidScreen bind:fullscreen fullscreenHeader={phoneHeader} device={d} email={current?.email} reset={() => resetAfterOrder(d)}
-                typing={!!shortcut} onScreenTap={canNavigate ? screenTap : undefined} onEmailTyped={typedEmail}>
+                typing={!!shortcut || !!navigating} onScreenTap={canNavigate ? screenTap : undefined} onEmailTyped={typedEmail}>
                 {#snippet accountAction(fullscreen)}
+                  {#if current && canNavigate && !signInId && !emailField && !emailState && !shortcut}
+                    {#if guidance}<span class="hint" role="status">{guidance}</span>{/if}
+                    <Button size="sm" variant={nextStep === 'cards' ? 'tinted' : 'filled'}
+                      label={nextStep === 'cards' ? 'Saved cards' : nextStep === 'scoop' ? 'Single scoop' : 'End'}
+                      loading={!!navigating} disabled={busy} onclick={() => navigate(nextStep)} />
+                  {/if}
                   {#if current && signInId}
                     <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen} label={fullscreen ? 'Open link' : 'Open sign-in link'}
                       loading={openingLink} disabled={busy} onclick={signIn} />
@@ -637,7 +596,7 @@
                       {#if fullscreen && emailState === 'occupied'}<span class="hint" role="status">Check the existing address</span>{/if}
                       <Button size="sm" variant="tinted" label="Check inbox" disabled={busy} onclick={() => inbox?.watchForSignIn()} />
                     {/if}
-                    {#if canNavigate}
+                    {#if canNavigate && nextStep === 'cards' && !navigating}
                       <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen && !emailState} variant={emailField || emailState ? 'gray' : 'filled'}
                         label={shortcut === 'fill_email' ? 'Filling…' : shortcut === 'auto' ? 'Signing in…' : 'Sign in'}
                         disabled={busy} loading={!!shortcut}
@@ -674,88 +633,6 @@
       </ListGroup>
     {/if}
   {/if}
-  <details ontoggle={e => { menuOpen = e.currentTarget.open; if (menuOpen && !scoop) void refreshMenu(); }}>
-    <summary>Pickup menu · Abbot Kinney</summary>
-    <ListGroup>
-      <div class="account pickup">
-        <strong>1357 Abbot Kinney Blvd, Venice</strong>
-        {#if refreshing}
-          <span>Loading pickup flavors…</span>
-        {:else if scoop}
-          <label>Scoop
-            <select bind:value={index} disabled={adding} onchange={() => { picks = []; message = ''; }}>
-              {#each scoops as item, i}
-                <option value={i}>{item.name} · {money(item.price)}</option>
-              {/each}
-            </select>
-          </label>
-          {#each scoop.groups as g (g.id)}
-            {@const full = size(g) >= (g.max_selections ?? Infinity)}
-            <fieldset disabled={adding}>
-              <legend>{g.name}</legend>
-              <span>{g.min_selections ? 'Choose ' + g.min_selections : 'Optional'}{g.max_selections && g.max_selections !== g.min_selections ? ' to ' + g.max_selections : ''}</span>
-              {#each g.options as o (o.id)}
-                <label class="choice">
-                  {#if (o.max_quantity ?? 1) > 1}
-                    <select aria-label={o.name} value={count(o.id)} onchange={e => choose(g, o, Number(e.currentTarget.value))}>
-                      {#each Array((o.max_quantity ?? 1) + 1) as _, n}
-                        <option value={n} disabled={size(g) - count(o.id) + n > (g.max_selections ?? Infinity)}>{n}</option>
-                      {/each}
-                    </select>
-                  {:else if g.max_selections === 1}
-                    <input type="radio" name={String(g.id)} checked={!!count(o.id)} onchange={() => choose(g, o, 1)} />
-                  {:else}
-                    <input type="checkbox" checked={!!count(o.id)} disabled={full && !count(o.id)} onchange={e => choose(g, o, +e.currentTarget.checked)} />
-                  {/if}
-                  {o.name}
-                  {#if o.price}<span>+{money(o.price)}</span>{/if}
-                </label>
-              {/each}
-            </fieldset>
-          {/each}
-          <strong>{scoop.name} · {money(price / 100)}</strong>
-          <span>{chosen.map(o => (count(o.id) > 1 ? count(o.id) + ' × ' : '') + o.name).join(' · ')}</span>
-          {#if accounts.length}
-            <label>Thanx account
-              <select bind:value={cartEmail} disabled={adding} onchange={() => { cartId = ''; message = ''; }}>
-                <option value="">Select an account</option>
-                {#each accounts as account}<option value={account.email}>{account.email}</option>{/each}
-              </select>
-            </label>
-            {#if cartEmail}
-              <span>{linked ? 'Using the saved pickup cart for this account.' : 'AlwaysOn will look for a pending cart. Some phone carts need to be linked once.'}</span>
-              <label>{linked ? 'Use a different cart ID' : 'Phone cart ID (optional)'}
-                <input placeholder={linked ? 'Leave blank for saved cart' : 'Look up on Thanx'} bind:value={cartId} disabled={adding} />
-              </label>
-            {/if}
-            <Button full label="Add to existing cart" disabled={busy || !complete || !accounts.some(a => a.email === cartEmail)} loading={adding} onclick={add} />
-            <span role="status">{message}</span>
-            {#if device && current?.email === cartEmail && validatedFor === cartEmail}
-              {@const d = device}
-              <Button full variant="tinted" label="Review in Salt & Straw" disabled={busy} onclick={async () => {
-                await launch(d);
-                await tick();
-                if (showing) viewer?.scrollIntoView({block:'start'});
-              }} />
-            {/if}
-            {#if device && current}
-              <label>Coupon code (optional)
-                <input placeholder="e.g. WELCOME10" bind:value={coupon} disabled={busy || ordering} />
-              </label>
-              <Button full variant="tinted" label="Auto order: single scoop" disabled={busy || ordering} loading={ordering} onclick={autoOrder} />
-              <span role="status">{orderMessage}</span>
-            {/if}
-          {/if}
-          <span>Adding requires an existing Abbot Kinney cart on the same account. Review your cart and confirm payment on Thanx.</span>
-        {:else}
-          <span>Pickup menu unavailable.</span>
-          <Button label="Retry" onclick={refreshMenu} />
-        {/if}
-        <a href={menuUrl} target="_blank" rel="noopener noreferrer">Open Thanx ↗</a>
-      </div>
-    </ListGroup>
-  </details>
-
   {#if accounts.some(a => a.email !== current?.email)}
     <ListGroup header="Saved accounts">
       {#each accounts.filter(a => a.email !== current?.email) as a (a.email)}
@@ -819,7 +696,7 @@
 
 <style>
   .app-toggle { display:flex; justify-content:center; margin:-6px 0 18px; }
-  .saved-action { display:grid; gap:8px; padding:0 16px 12px; font-size:var(--fs-footnote); line-height:1.4; color:var(--label-2); }
+  .saved-action { display:grid; gap:8px; width:100%; font-size:var(--fs-footnote); line-height:1.4; color:var(--label-2); }
   .saved-action .problem { padding:0; margin:0; }
   .session-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
   .selector, .problem { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:0 4px; margin-bottom:12px; }
@@ -832,19 +709,6 @@
   .hint { font-size:var(--fs-footnote); color:var(--accent); font-weight:var(--w-semibold); text-align:center; }
   .screen, .mail { margin:0 0 18px; }
   .rewards { padding:14px 16px; border-bottom:1px solid var(--separator); color:var(--label-2); font-size:var(--fs-subhead); }
-  details { margin:20px 0; border-block:1px solid var(--separator); }
-  summary { padding:16px 0; cursor:pointer; font-weight:var(--w-semibold); }
   .account { display: grid; gap: 5px; padding: 14px 16px; }
   .account span { color: var(--label-2); font-size: var(--fs-subhead); margin: 0; }
-  .account a { color: var(--accent); font-weight: var(--w-semibold); }
-  .pickup { gap: 10px; }
-  .pickup { grid-template-columns: minmax(0, 1fr); }
-  .pickup fieldset { min-width: 0; border: 0; margin: 8px 0; padding: 0; }
-  .pickup legend { font-weight: var(--w-semibold); padding: 0; }
-  .pickup select, .pickup input:not([type]) { display: block; width: 100%; min-height: 44px; border: 1px solid var(--separator); background: var(--fill-1); color: var(--label); border-radius: 10px; padding: 6px; font: inherit; }
-  .choice { display: flex; align-items: center; gap: 10px; min-height: 44px; border-bottom: 1px solid var(--separator); }
-  .choice input { accent-color: var(--accent); width: 19px; height: 19px; flex-shrink: 0; }
-  .choice select { width: auto; }
-  .choice span { margin-left: auto; }
-  .pickup a { background: var(--accent); color: white; padding: 14px; border-radius: 12px; text-align: center; text-decoration: none; }
 </style>

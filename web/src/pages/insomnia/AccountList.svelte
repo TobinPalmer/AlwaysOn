@@ -36,17 +36,15 @@
       onselect={() => selected = expanded === account.id ? '' : account.id}
       ondelete={() => { if (!busy) void model.remove(account.id); }}>
       {#snippet actions()}
-        <div class="actions">
-          {#if pending && model.current !== account.id}
-            <Button size="sm" variant="tinted" label="Verify" disabled={busy} onclick={() => onPending(account.id)} />
-          {:else if !pending}
-            {#if openAndroid && activeId !== account.id}
-              <Button full label="Sign in on Android" disabled={busy} onclick={() => openAndroid?.(account)} />
-            {/if}
-            <Button size="sm" variant="tinted" label="Sign in with email" disabled={busy} onclick={() => signIn(account.email)} />
-            {#if !openAndroid}<span>Choose Continue with Email in the app and paste the copied address.</span>{/if}
+        {#if pending && model.current !== account.id}
+          <Button size="sm" variant="tinted" label="Verify" disabled={busy} onclick={() => onPending(account.id)} />
+        {:else if !pending}
+          {#if openAndroid && activeId !== account.id}
+            <Button full label="Sign in on Android" disabled={busy} onclick={() => openAndroid?.(account)} />
           {/if}
-        </div>
+          <Button size="sm" variant="tinted" label="Sign in with email" disabled={busy} onclick={() => signIn(account.email)} />
+          {#if !openAndroid}<span>Choose Continue with Email in the app and paste the copied address.</span>{/if}
+        {/if}
       {/snippet}
     </AccountRow>
   {:else}
@@ -55,7 +53,6 @@
 </ListGroup>
 
 <style>
-  .actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:0 16px 8px; }
   span, p { color:var(--label-2); font-size:var(--fs-footnote); }
   p { padding:16px; }
 </style>

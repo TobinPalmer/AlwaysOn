@@ -12,6 +12,18 @@
     onEmailTyped?: () => void; accountAction?: Snippet<[boolean]>;
     onScreenTap?: (x: number, y: number) => void; typing?: boolean;
   } = $props();
+  let editor: HTMLDialogElement;
+  let field: HTMLInputElement;
+  let sending = $state(false);
+
+  async function sendText(e: SubmitEvent) {
+    e.preventDefault();
+    if (!field.value || sending || typing) return;
+    sending = true;
+    try {
+      if (await input({ kind: 'text', text: field.value })) editor.close();
+    } finally { sending = false; }
+  }
   let toolsOpen = $state(false);
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
@@ -30,7 +42,7 @@
 
   onMount(() => {
     const onVisibility = () => visible = !document.hidden;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') fullscreen = false; };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !editor.open) fullscreen = false; };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('keydown', onKey);
     return () => {
@@ -216,7 +228,7 @@
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
     {#if toolsOpen}
       <div class="extras">
-        <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
+        <Button size="sm" variant="gray" label="Type text" disabled={typing} onclick={() => { editor.showModal(); field.focus(); }} />
         {#if email}<Button size="sm" variant="gray" label="Type email" disabled={typing} onclick={() => type(email ?? null, onEmailTyped)} />{/if}
         <Button size="sm" variant="destructive" label="Reset device" disabled={typing} onclick={reset} />
       </div>
@@ -227,7 +239,27 @@
   </div>
 </div>
 
+<dialog bind:this={editor} aria-labelledby={'type-' + device.id} onclose={() => field.value = ''}>
+  <form onsubmit={sendText}>
+    <label id={'type-' + device.id} for={'input-' + device.id}>Type on Android</label>
+    <input id={'input-' + device.id} bind:this={field} required autocomplete="off" autocapitalize="none"
+      spellcheck="false" enterkeyhint="send" placeholder="Enter text" disabled={sending} />
+    <div>
+      <Button size="sm" variant="gray" label="Cancel" disabled={sending} onclick={() => editor.close()} />
+      <button class="send" disabled={sending || typing}>{sending ? 'Sending…' : 'Send'}</button>
+    </div>
+  </form>
+</dialog>
+
 <style>
+  dialog { width:min(360px, calc(100% - 32px)); margin:auto; border:0; padding:20px; background:var(--surface); color:var(--label); border-radius:20px; }
+  dialog::backdrop { background:rgb(0 0 0 / 48%); }
+  form { display:grid; gap:14px; font-weight:600; }
+  form div { display:flex; justify-content:flex-end; gap:10px; }
+  input { width:100%; min-width:0; padding:12px; border-radius:12px; background:var(--fill-2); font-weight:400; font-family:inherit; font-size:16px; color:var(--label); }
+  input:focus { outline:2px solid var(--accent); }
+  .send { background:var(--accent); color:var(--on-accent); padding:10px 22px; border-radius:24px; }
+
   .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:14px 12px; }
   .frame { display:grid; grid-template-columns:minmax(0,1fr); place-items:center; min-height:0; position:relative; }
   canvas { display:block; width:auto; height:auto; max-width:100%; max-height:54dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }

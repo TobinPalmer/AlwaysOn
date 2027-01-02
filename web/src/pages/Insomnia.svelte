@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Birthday from "./accounts/Birthday.svelte";
   import { onMount, tick } from 'svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
@@ -108,6 +109,7 @@
     {@const d = device}
     <div class="session" bind:this={viewer}>
       <strong>{account.email}</strong>
+      <Birthday value={account.birthday} />
       <span role="status">
         {#if working}Opening Insomnia and checking for a new login code…
         {:else if status === 'signed_in'}Signed in on Android.
@@ -136,7 +138,7 @@
     {/if}
     {#if account.has_inbox && !working}
       <div class="surface phone">
-        {#key account.id}<AccountInbox service="insomnia" email={account.email} waiting={status !== 'signed_in'} />{/key}
+        {#key account.id}<AccountInbox service="insomnia" email={account.email} verified={status === 'signed_in'} waiting={status !== 'signed_in'} />{/key}
       </div>
     {/if}
     <div class="setup"><Button variant="tinted" label="Add another account" disabled={busy} onclick={() => { choose(d.id); model.select(); }} /></div>
