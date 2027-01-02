@@ -7,7 +7,7 @@
   import Icon from '$lib/ui/Icon.svelte';
 
   type Account = { email: string; password?: string; first_name: string; last_name: string; birthday?: string; has_inbox?: boolean; location_id?: number };
-  let { account, service, selected, open, onselect, ondelete, onopenchange, actions, location, subtitle, waiting = false, revision = 0 }: {
+  let { account, service, selected, open, onselect, ondelete, onopenchange, actions, location, subtitle, onVerification, waiting = false, revision = 0 }: {
     account: Account;
     service: AccountService;
     selected: boolean;
@@ -19,6 +19,7 @@
     location?: string;
     subtitle?: string;
     waiting?: boolean;
+    onVerification?: (email: string, id: string, manual: boolean) => void;
     revision?: number;
   } = $props();
 </script>
@@ -39,7 +40,7 @@
     {@render actions?.()}
     {#if account.has_inbox !== false}
       {#key revision}
-        <AccountInbox {service} email={account.email} {waiting} />
+        <AccountInbox {service} email={account.email} {waiting} {onVerification} />
       {/key}
     {/if}
     <div class="copies">

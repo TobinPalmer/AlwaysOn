@@ -15,7 +15,7 @@ try {
     salt_straw_installed: true, salt_straw_only: false, idle_reset: { state: 'waiting', at_ms: Date.now() + 1800000 } };
   const accounts = [];
   const writes = [], errors = [];
-  let state = 'verification';
+  let state = 'verification', messageId = 'v1';
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     ws.send(readFileSync('dist/icons/icon-192.png'));
@@ -40,7 +40,7 @@ try {
       return json({ state });
     }
     if (api === '/coffeebean/open-verification') return json({ opened: true, href: 'https://coffeebeanrewards.com/verify/abc' });
-    if (api === '/coffeebean/inbox') return json({ complete: true, messages: [], verification: { id: 'v1', href: 'https://coffeebeanrewards.com/verify/abc' } });
+    if (api === '/coffeebean/inbox') return json({ complete: true, messages: [], verification: messageId ? { id: messageId, href: 'https://coffeebeanrewards.com/verify/abc' } : null });
     if (api === '/actions') return json([]);
     return json(phone);
   });
@@ -50,9 +50,9 @@ try {
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
 
   // One press: signup → launch APK → automatic sign-in.
-  await page.getByText('Verify your email on the emulator or use the inbox link below. Then tap Finish sign-in.').waitFor();
+  await page.getByText('Verification opens automatically in Android Chrome. Once verified, tap Finish sign-in.').waitFor();
   // The inbox watch then opens the verification link on the phone automatically.
-  await page.getByText('Verification link opened on the phone.').waitFor();
+  await page.getByText('Verification link opened in Android Chrome.').waitFor();
 
   assert.deepEqual(writes.map(w => w.api), [
     '/coffeebean/signup', '/coffeebean/apk', '/coffeebean/sign-in-screen', '/coffeebean/open-verification'
@@ -60,7 +60,7 @@ try {
   const session = { device: 'cb', device_reset_ms: 10 };
   assert.deepEqual(writes[1].body, session);
   assert.deepEqual(writes[2].body, { ...session, email: 'new@example.test', action: 'auto' });
-  assert.deepEqual(writes[3].body, session);
+  assert.deepEqual(writes[3].body, { ...session, message_id: 'v1' });
   assert.equal(writes[0].body.device, 'cb');
   assert.equal(writes[0].body.device_reset_ms, 10);
   assert.ok(writes[0].body.first_name && writes[0].body.last_name && writes[0].body.birthday);
@@ -81,6 +81,28 @@ try {
   await page.getByText('The field already has text. Check the address before continuing.').first().waitFor();
   assert.deepEqual(errors, []);
 
+  // A restored device has no in-memory sign-in state. Refresh either inbox.
+  messageId = '';
+  await page.reload();
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+  await page.getByText('Waiting for the verification email.', { exact: false }).first().waitFor();
+  messageId = 'v2';
+  const count = writes.length;
+  const opened = page.waitForResponse(r => r.url().endsWith('/coffeebean/open-verification'));
+  await refresh.last().click();
+  await opened;
+  await page.getByRole('button', {name: 'Finish sign-in', exact: true}).waitFor();
+  assert.deepEqual(writes[count].body, { ...session, message_id: 'v2' });
+  await refresh.first().click();
+  await page.waitForTimeout(300);
+  assert.equal(writes.length, count + 1);
+  const retry = page.waitForResponse(r => r.url().endsWith('/coffeebean/open-verification'));
+  await page.getByRole('button', { name: 'Verify your email on Android' }).first().click();
+  await retry;
+  assert.deepEqual(writes[count + 1].body, { ...session, message_id: 'v2' });
+  assert.equal(page.context().pages().length, 1);
+  assert.deepEqual(errors, []);
+  console.log('Inbox refresh, duplicate suppression and manual Android verification passed.');
   console.log('Coffee Bean one-press signup, automatic sign-in, verification open and occupied-field handling passed.');
 } finally {
   await browser.close();

@@ -35,8 +35,7 @@
   let shortcut = $state<'navigate' | 'fill_email' | 'auto' | ''>('');
   let autoFlow = $state(false);
   let signedIn = $state(false);
-  let verificationEmail = $state('');
-  let openedVerification = $state('');
+  const verificationIds = new Map<string, string>();
   let linkError = $state('');
   let fresh = $state('');
   let selected = $state<string | null>(null);
@@ -146,7 +145,6 @@
         signedIn = true;
       } else if (response.state === 'verification') {
         autoFlow = true;
-        if (verificationEmail === email && openedVerification !== email && !document.hidden) void openVerification();
       } else if (response.state === 'filled') {
         linkError = 'Email and password filled. Tap Log In on the phone.';
       } else if (response.state === 'auto') {
@@ -159,28 +157,48 @@
     } catch (e) {
       if (!stillHere()) return;
       linkError = e instanceof Error ? e.message : 'Automatic sign-in failed. Try Sign in again.';
-    } finally { shortcut = ''; }
+    } finally {
+      shortcut = '';
+      // Mail can arrive during launch or while the helper holds the Android lock.
+      const id = verificationIds.get(email);
+      if (id && stillHere()) void verificationReady(email, id, false);
+    }
   }
 
-  async function openVerification() {
-    // The manual button is already disabled by busy; the auto-open only needs a re-entrancy guard.
-    if (openingVerification || !current || !device) return;
-    const email = current.email;
+  async function verificationReady(email: string, id: string, manual: boolean) {
+    const account = status?.accounts.find(a => a.email === email);
+    const target = account && instances.find(d => matches(d, account));
+    if (!target?.running || (!manual && current?.email !== email)) {
+      if (manual) toast.error('Open this account on Android first.');
+      return;
+    }
+    if (id) verificationIds.set(email, id);
+    const key = 'coffee-verification:' + target.id + ':' + target.last_reset_ms;
+    if (busy || (!manual && (signedIn || !showing || !layer?.active || document.hidden))) return;
+    if (!manual && sessionStorage.getItem(key) === id) return;
     openingVerification = true;
     linkError = '';
     try {
-      await api.post<{ opened: boolean }>('/coffeebean/open-verification', sessionFor(device), { retries: 0, timeoutMs: 45000 });
-      openedVerification = email;
-      toast.success('Verification link opened on the phone.');
+      const result = await api.post<{ browser_setup?: boolean }>('/coffeebean/open-verification',
+        { ...sessionFor(target), message_id: id || undefined }, { retries: 0, timeoutMs: 45000 });
+      if (id) sessionStorage.setItem(key, id);
+      if (current?.email !== email) chooseDevice(target.id);
+      opened[target.id] = target.last_reset_ms;
+      autoFlow = true;
+      signedIn = false;
+      if (result.browser_setup) {
+        linkError = 'Finish Chrome setup on Android to continue. If needed, tap Verify your email on Android again.';
+      } else {
+        toast.success('Verification link opened in Android Chrome.');
+      }
     } catch (e) {
       linkError = e instanceof Error ? e.message : 'Could not open the verification link.';
+      toast.error(linkError);
     } finally { openingVerification = false; }
   }
 
-  function verificationReady(email: string) {
-    if (email !== current?.email) return;
-    verificationEmail = email;
-    if (autoFlow && showing && layer?.active && openedVerification !== email && !document.hidden) void openVerification();
+  function openVerification() {
+    if (current) void verificationReady(current.email, verificationIds.get(current.email) ?? '', true);
   }
 
   async function resumeSignIn(d: Device) {
@@ -307,8 +325,8 @@
           {:else if signedIn}
             <span role="status">Coffee Bean member dashboard open.</span>
           {:else if autoFlow}
-            <span role="status">Verify your email on the emulator or use the inbox link below. Then tap Finish sign-in.</span>
-            <Button size="sm" variant="tinted" label={openingVerification ? 'Opening…' : 'Open verification on phone'}
+            <span role="status">Verification opens automatically in Android Chrome. Once verified, tap Finish sign-in.</span>
+            <Button size="sm" variant="tinted" label={openingVerification ? 'Opening…' : 'Open verification on Android'}
               disabled={busy} onclick={openVerification} />
           {:else if canNavigate}
             <span>Tap Sign in to open the form, fill your email and password and submit automatically.</span>
@@ -336,7 +354,7 @@
                       onclick={() => autoFlow ? resumeSignIn(d) : controlScreen('auto')} />
                   {/if}
                   {#if autoFlow}
-                    <Button size="sm" variant="tinted" label="Open verification on phone" disabled={busy} onclick={openVerification} />
+                    <Button size="sm" variant="tinted" label="Open verification on Android" disabled={busy} onclick={openVerification} />
                   {/if}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
                 {/if}
@@ -349,7 +367,7 @@
         {@const inboxEmail = current.email}
         <div class="surface mail">
           {#key inboxEmail}
-            <AccountInbox service="coffeebean" email={current.email} waiting={!signedIn} onVerification={() => verificationReady(inboxEmail)} />
+            <AccountInbox service="coffeebean" email={current.email} waiting={!signedIn} onVerification={verificationReady} />
           {/key}
         </div>
       {/if}
@@ -368,7 +386,7 @@
     {#if accounts.length}
       <ListGroup>
         {#each accounts as account (account.email)}
-          <AccountRow service="coffeebean" {account}
+          <AccountRow service="coffeebean" {account} onVerification={verificationReady}
             selected={selected === account.email} open={open === account.email}
             onopenchange={v => open = v ? account.email : ''}
             onselect={() => selected = selected === account.email ? null : account.email}

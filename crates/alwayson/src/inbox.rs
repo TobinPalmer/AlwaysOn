@@ -16,7 +16,7 @@ fn key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
-fn verification_url(raw: &str) -> Option<String> {
+pub(crate) fn verification_url(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw).ok()?;
     (url.scheme() == "https"
         && url.username().is_empty()

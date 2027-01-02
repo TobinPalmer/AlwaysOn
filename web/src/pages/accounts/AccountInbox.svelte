@@ -13,12 +13,14 @@
   let { service, email, waiting = false, onSignIn, onVerification }: {
     service: string; email: string; waiting?: boolean;
     onSignIn?: (email: string, messageId: string) => void;
-    onVerification?: (href: string) => void;
+    onVerification?: (email: string, id: string, manual: boolean) => void;
   } = $props();
   const layer = getLayer();
   type Verification = { id: string; href: string; received_at?: string };
   let verification = $state<Verification | null>(null);
-  let firedVerification = '';
+  function isVerification(href: string) {
+    return service === 'coffeebean' && /^https:\/\/(?:www\.)?coffeebeanrewards\.com\/verify\//i.test(href);
+  }
   let attempts = $state(0);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -112,6 +114,14 @@
       const link = prepared.links[Number(el.getAttribute('data-mail-index'))];
       if (!link || el.getAttribute('href') !== link.href) continue;
       el.toggleAttribute('data-selected', matches(senderKey(row), link));
+      if (isVerification(link.href)) {
+        const open = (event: Event) => {
+          event.preventDefault();
+          onVerification?.(email, row.id, true);
+        };
+        el.addEventListener('click', open);
+        handlers.push({ destroy: () => el.removeEventListener('click', open) });
+      }
       handlers.push(holdLink(el, () => show(link, row)));
     }
     return () => handlers.forEach(handler => handler.destroy());
@@ -149,19 +159,16 @@
       ready = !!(onSignIn && data.complete && data.sign_in_id);
       onSignIn?.(email, data.complete ? data.sign_in_id ?? '' : '');
       verification = service === 'coffeebean' ? data.verification ?? null : null;
-      if (verification && onVerification && verification.id !== firedVerification) {
-        firedVerification = verification.id;
-        onVerification(verification.href);
-      }
+      if (verification) onVerification?.(email, verification.id, false);
       if (!data.complete) warning = 'Showing saved messages. Some mail could not be synced.';
     } catch {
       warning = 'Could not refresh this inbox. Try again.';
     } finally {
       busy = false;
-      if (waiting && !verification && !ready && !stopped && attempts++ < (onSignIn ? 30 : 12)) {
+      if (waiting && !verification && !ready && !stopped && attempts++ < (onVerification ? 60 : onSignIn ? 30 : 12)) {
         timer = setTimeout(() => {
           if (!document.hidden && layer?.active !== false) void refresh();
-        }, onSignIn ? 3000 : 5000);
+        }, onVerification ? 2000 : onSignIn ? 3000 : 5000);
       }
     }
   }
@@ -187,12 +194,12 @@
     const resume = () => {
       if (document.hidden || layer?.active === false) return;
       if (onSignIn) watchForSignIn();
-      else if (service === 'insomnia') {
+      else if (service === 'insomnia' || (onVerification && waiting)) {
         attempts = 0;
         void refresh();
       }
     };
-    if (onSignIn || service === 'insomnia') document.addEventListener('visibilitychange', resume);
+    if (onSignIn || onVerification || service === 'insomnia') document.addEventListener('visibilitychange', resume);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey()) || '[]');
       if (Array.isArray(saved)) rules = saved.filter(r => typeof r?.sender === 'string' && typeof r?.pattern === 'string');
@@ -208,10 +215,14 @@
 </script>
 
 {#snippet shortcut(link: MailLink, row: Message)}
+  {#if isVerification(link.href)}
+    <button class="shortcut" onclick={() => onVerification?.(email, row.id, true)}>Verify on Android</button>
+  {:else}
   <a class="shortcut" href={link.href} target="_blank" rel="noopener noreferrer"
     title={link.host} use:holdLink={() => show(link, row)}>
     {link.label} ↗
   </a>
+  {/if}
 {/snippet}
 
 <div class="inbox">
@@ -234,9 +245,9 @@
     <p role="status">{attempts <= 12 ? 'Checking for an email code…' : 'No code yet. Tap Refresh to check again.'}</p>
   {/if}
   {#if verification}
-    <a class="verify" href={verification.href} target="_blank" rel="noopener noreferrer">
-      Verify your email <span aria-hidden="true">↗</span>
-    </a>
+    <button class="verify" onclick={() => verification && onVerification?.(email, verification.id, true)}>
+      Verify your email on Android
+    </button>
   {:else if waiting && !warning && service === 'coffeebean'}
     <p role="status">Waiting for the verification email. Tap Refresh to check again.</p>
   {/if}
@@ -293,8 +304,7 @@
   .message:active { background: var(--fill-1); }
   .summary { justify-items: start; }
   span, p { color: var(--label-2); font-size: var(--fs-subhead); }
-  .verify { display:flex; gap:8px; align-items:center; justify-content:center; padding:14px; margin:0 0 10px; background:#ebdeff; color:#37165d; font-weight:650; border-radius:var(--r-control); text-decoration:none; }
-  .verify span { color:inherit; font-size:inherit; }
+  .verify { width:100%; border:0; display:flex; gap:8px; align-items:center; justify-content:center; padding:14px; margin:0 0 10px; background:#ebdeff; color:#37165d; font-weight:650; border-radius:var(--r-control); text-decoration:none; }
   .shortcut { display: inline-block; padding: 10px 12px; margin: 0 6px 10px 0; background: #ffeb94; color: #392200; border-radius: 10px; font-weight: var(--w-semibold); overflow-wrap: anywhere; max-width: 100%; -webkit-touch-callout: none; }
   iframe { width: 100%; height: 62dvh; background: white; border: none; border-radius: 10px; }
 </style>

@@ -211,13 +211,13 @@ pub async fn salt_order_screen(
     screen(ctx, device, reset_ms, command).await
 }
 
-/// Open a verified https verification link inside the emulator's default handler.
+/// Launch the verified link in Android Chrome. Report first-run setup separately.
 pub async fn open_merchant_url(
     ctx: &Ctx,
     device: &str,
     reset_ms: i64,
     url: &str,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
     if !url.starts_with("https://") || url.len() > 2000 || url.chars().any(|c| c.is_whitespace() || c == '\'')
     {
         return Err(ApiError::bad("Invalid verification link."));
@@ -228,9 +228,16 @@ pub async fn open_merchant_url(
         adb.args(["-s", &serial, "shell", "-T"]);
         adb
     };
-    let command = format!("exec am start -a android.intent.action.VIEW -d '{url}'\n");
-    shell(adb(), &[], command.as_bytes()).await?;
-    Ok(())
+    let command = format!(
+        "exec am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -p com.android.chrome -d '{url}'\n"
+    );
+    let output = shell(adb(), &[], command.as_bytes()).await
+        .map_err(|_| ApiError::bad("Could not launch Chrome on Android."))?;
+    let result = String::from_utf8_lossy(&output);
+    if !result.lines().any(|line| line.trim() == "Status: ok") {
+        return Err(ApiError::bad("Could not open the verification link in Android Chrome."));
+    }
+    Ok(result.lines().any(|line| line.starts_with("Activity: ") && line.contains(".firstrun.")))
 }
 
 #[cfg(test)]

@@ -356,6 +356,7 @@ async fn open_account(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenVerification {
+    message_id: Option<String>,
     device: String,
     device_reset_ms: i64,
 }
@@ -379,22 +380,24 @@ async fn open_verification(
             ApiError::Conflict("This device session changed. Refresh Coffee Bean.".into())
         })?
         .clone();
+    // A refresh already archived the message. Read it from this account only,
+    // without waiting on another mailbox sync or accepting a client URL.
     let query = MailQuery {
         email: Some(account.email.clone()),
-        id: None,
+        id: req.message_id,
     };
-    // Only the inbox listing includes the newest trusted verification link.
     let (_, data) = c.mail(&ctx, &query, false).await?;
-    let href = data["verification"]["href"]
-        .as_str()
-        .filter(|h| h.starts_with("https://"))
-        .ok_or_else(|| {
-            ApiError::bad("No verification link yet. Wait for the email and try again.")
-        })?
-        .to_string();
-    ao_extras::android::open_merchant_url(&ctx, &account.device, account.device_reset_ms, &href)
-        .await?;
-    Ok(Json(json!({"opened":true,"href":href})))
+    let link = if query.id.is_some() {
+        &data["verification_link"]
+    } else {
+        &data["verification"]["href"]
+    };
+    let href = link.as_str().and_then(crate::inbox::verification_url)
+        .ok_or_else(|| ApiError::bad("No verification link yet. Refresh the inbox and try again."))?;
+    let browser_setup = ao_extras::android::open_merchant_url(
+        &ctx, &account.device, account.device_reset_ms, &href,
+    ).await?;
+    Ok(Json(json!({"opened":true,"href":href,"browser_setup":browser_setup})))
 }
 
 pub fn router() -> Router<Ctx> {

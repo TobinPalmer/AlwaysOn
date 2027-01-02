@@ -46,7 +46,7 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private static final class Screen {
-        AccessibilityNodeInfo close, more, login, field, next, pass, submit, backSignup, backEmail, coupon, card, nav;
+        AccessibilityNodeInfo close, more, login, field, next, pass, submit, skip, backSignup, backEmail, coupon, card, nav;
         boolean intro, drawer, loginForm, member;
         int remaining = 500;
         final String app;
@@ -75,6 +75,8 @@ public final class SignInScreen extends Instrumentation {
                     }
                 } else if (id != null && id.startsWith(app + ":id/")) {
                     String control = id.substring(id.indexOf('/') + 1);
+                    if ("skipButton".equals(control) && node.isClickable()
+                            && "Skip".equalsIgnoreCase(String.valueOf(node.getText()))) skip = node;
                     if ("tierMemberTextView".equals(control)) member = true;
                     if ("back_button_email".equals(control)) backEmail = node;
                     if ("back_button_log_in".equals(control)) loginForm = true;
@@ -185,7 +187,9 @@ public final class SignInScreen extends Instrumentation {
                     selected = true;
                     continue;
                 }
-                AccessibilityNodeInfo go = screen.backSignup != null ? screen.backSignup : screen.login;
+                // The first launch shows Rewards onboarding before the login choices.
+                AccessibilityNodeInfo go = screen.skip != null ? screen.skip
+                        : screen.backSignup != null ? screen.backSignup : screen.login;
                 if (go != null && go.refresh() && go.isVisibleToUser()
                         && go.performAction(AccessibilityNodeInfo.ACTION_CLICK)) SystemClock.sleep(300);
                 else SystemClock.sleep(120);
