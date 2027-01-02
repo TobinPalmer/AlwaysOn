@@ -14,6 +14,9 @@ public final class SignInScreen extends Instrumentation {
     private String email;
     private String password;
     private String coupon;
+    private String firstName;
+    private String lastName;
+    private String birthday;
     private String mode;
     private String app;
 
@@ -22,6 +25,9 @@ public final class SignInScreen extends Instrumentation {
         email = args.getString("email");
         password = args.getString("password");
         coupon = args.getString("coupon");
+        firstName = args.getString("firstName");
+        lastName = args.getString("lastName");
+        birthday = args.getString("birthday");
         mode = args.getString("mode");
         app = args.getString("package");
         if (mode == null) mode = email == null ? "navigate" : "fill";
@@ -47,6 +53,7 @@ public final class SignInScreen extends Instrumentation {
 
     private static final class Screen {
         AccessibilityNodeInfo close, more, login, field, emailField, next, pass, submit, coupon, card, nav;
+        AccessibilityNodeInfo firstNameField, lastNameField, birthdayField, advance;
         boolean intro, drawer, loginForm;
         int remaining = 500;
         final String app;
@@ -81,16 +88,30 @@ public final class SignInScreen extends Instrumentation {
                         else {
                             if (field == null) field = node;
                             if (emailField == null && combined.contains("email")) emailField = node;
+                            if (firstNameField == null && combined.contains("first")) firstNameField = node;
+                            if (lastNameField == null && combined.contains("last")) lastNameField = node;
+                            if (birthdayField == null && combined.contains("birth")) birthdayField = node;
                         }
                         if (card == null && combined.contains("card")) card = node;
                         if (coupon == null && (combined.contains("coupon") || combined.contains("promo"))) coupon = node;
                     }
-                    if (node.isClickable() && submit == null
-                            && (combined.contains("log in") || combined.contains("login")
-                                || combined.contains("sign in") || combined.contains("signin")
-                                || combined.contains("sign up") || combined.contains("signup")
-                                || combined.contains("continue") || combined.contains("next"))) {
-                        submit = node;
+                    if (node.isClickable()) {
+                        if (submit == null
+                                && (combined.contains("log in") || combined.contains("login")
+                                    || combined.contains("sign in") || combined.contains("signin")
+                                    || combined.contains("sign up") || combined.contains("signup")
+                                    || combined.contains("create account") || combined.contains("register")
+                                    || combined.contains("continue") || combined.contains("next"))) {
+                            submit = node;
+                        }
+                        if (advance == null
+                                && (combined.contains("get started") || combined.contains("skip")
+                                    || combined.contains("accept") || combined.contains("agree")
+                                    || combined.contains("got it") || combined.contains("let's go")
+                                    || combined.contains("begin") || combined.contains("okay")
+                                    || combined.contains("allow") || combined.contains("continue"))) {
+                            advance = node;
+                        }
                     }
                 }
                 if (node.isClickable()) {
@@ -175,8 +196,24 @@ public final class SignInScreen extends Instrumentation {
                         if (!setText(pass, password).equals("ok")) return "unavailable";
                     }
                 }
+                // Complete a signup form by filling name and birthday when present.
+                AccessibilityNodeInfo[] extras = {
+                    screen.firstNameField, screen.lastNameField, screen.birthdayField
+                };
+                String[] extraValues = { firstName, lastName, birthday };
+                for (int i = 0; i < extras.length; i++) {
+                    AccessibilityNodeInfo extra = extras[i];
+                    if (extra == null || extraValues[i] == null) continue;
+                    if (!extra.refresh() || !extra.isVisibleToUser()) continue;
+                    if (extra.getText() != null && extra.getText().length() != 0) continue;
+                    if (!extra.isFocused() && !extra.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
+                    SystemClock.sleep(80);
+                    if (!extra.refresh()) return "unavailable";
+                    if (!setText(extra, extraValues[i]).equals("ok")) return "unavailable";
+                }
                 if ("auto".equals(mode)) {
-                    AccessibilityNodeInfo submit = screen.next != null ? screen.next : screen.submit;
+                    AccessibilityNodeInfo submit = screen.next != null ? screen.next
+                            : screen.submit != null ? screen.submit : screen.advance;
                     if (submit != null && submit.refresh() && submit.isVisibleToUser()
                             && submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "auto";
                     return "filled";
@@ -197,9 +234,11 @@ public final class SignInScreen extends Instrumentation {
                     } else SystemClock.sleep(120);
                 } else SystemClock.sleep(120);
             } else {
-                // Generic app: nudge an intro/next button when no field is visible yet.
-                if ("auto".equals(mode) && screen.submit != null && screen.submit.refresh() && screen.submit.isVisibleToUser()) {
-                    if (screen.submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) SystemClock.sleep(240);
+                // Generic app: actively advance through onboarding until the form appears,
+                // mirroring how the Salt & Straw path drives intro -> menu -> Log In.
+                AccessibilityNodeInfo go = screen.advance != null ? screen.advance : screen.submit;
+                if (go != null && go.refresh() && go.isVisibleToUser()) {
+                    if (go.performAction(AccessibilityNodeInfo.ACTION_CLICK)) SystemClock.sleep(280);
                 } else SystemClock.sleep(120);
             }
         } while (SystemClock.uptimeMillis() < until);
