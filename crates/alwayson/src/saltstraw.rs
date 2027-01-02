@@ -647,6 +647,7 @@ fn default_scoop_selection(scoop: &Scoop) -> (Vec<u64>, i64) {
 async fn add_cart_item(
     ctx: &Ctx,
     account: &SaltStrawAccount,
+    cart_id: &str,
     item_id: u64,
     options: &[u64],
     price_cents: i64,
@@ -654,7 +655,7 @@ async fn add_cart_item(
     use reqwest::Method;
     let request =
         |method, path: &str| ordering(ctx.http(), method, path).bearer_auth(&account.access_token);
-    let mut id = account.pickup_cart.clone();
+    let mut id = cart_reference(cart_id, account).to_owned();
     if id.is_empty() {
         let data = value(request(Method::GET, "/orders")).await?;
         let carts: Vec<_> = data["orders"]
@@ -737,8 +738,15 @@ async fn add_item(
         .iter()
         .find(|a| a.email == input.email)
         .ok_or_else(|| ApiError::bad("Select an account"))?;
-    let result =
-        add_cart_item(&ctx, account, input.item_id, &input.options, input.price_cents).await?;
+    let result = add_cart_item(
+        &ctx,
+        account,
+        &input.cart_id,
+        input.item_id,
+        &input.options,
+        input.price_cents,
+    )
+    .await?;
     if result["validated"] == json!(true) {
         tokio::spawn(crate::push::salt_straw_ready(ctx, caller.id));
     }
@@ -776,7 +784,7 @@ async fn order(
     let scoops = scoops(ctx.http(), None).await?;
     let scoop = &scoops[0];
     let (options, price) = default_scoop_selection(scoop);
-    let cart = add_cart_item(&ctx, account, scoop.id, &options, price).await?;
+    let cart = add_cart_item(&ctx, account, "", scoop.id, &options, price).await?;
     let coupon = req.coupon.trim();
     let screen = ao_extras::android::salt_order_screen(
         &ctx,
