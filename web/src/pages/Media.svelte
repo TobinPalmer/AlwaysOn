@@ -379,7 +379,18 @@
   }
 </script>
 
-<Page title="Now Playing" bleed onrefresh={refresh}>
+{#snippet albumBackground()}
+  {#if art}
+    {#key art}
+      <div class="backdrop" style={washStyle} aria-hidden="true">
+        <img src={art} alt="" />
+        {#if amb}<div class="wash"></div>{/if}
+      </div>
+    {/key}
+  {/if}
+{/snippet}
+
+<Page title="Now Playing" bleed onrefresh={refresh} backdrop={art ? albumBackground : undefined}>
   {#snippet actions()}
     {#if m && active}
       <span class="np-mini" class:show={tucked} aria-hidden={!tucked}>
@@ -399,16 +410,7 @@
       </Pressable>
     {/if}
   {/snippet}
-  <div class="stage np-stage" style={washStyle}>
-    {#if art}
-      {#key art}
-        <div class="backdrop" aria-hidden="true">
-          <img src={art} alt="" />
-          {#if amb}<div class="wash"></div>{/if}
-        </div>
-      {/key}
-    {/if}
-
+  <div class="stage">
     <div class="col">
       {#if !m && failed}
         <div class="empty">
@@ -574,26 +576,12 @@
     min-height: 100%;
     isolation: isolate;
   }
-  /* the backdrop reaches up behind the large title (it's painted after it): lift the title above
-     the wash and pin it to the primary label colour so it never picks up the artwork's tint */
-  :global([data-page-scroller]:has(.np-stage) .large) {
-    position: relative;
-    z-index: 1;
-  }
-  :global([data-page-scroller]:has(.np-stage) .ltitle) {
-    color: var(--label);
-  }
-  /* the cover itself, blurred and scaled into a soft field of its colours (iOS Now Playing),
-     plus one hue sampled from it to deepen the wash; fades into the page background */
+  /* One stationary layer beneath both the navigation and player, including safe areas. */
   .backdrop {
     position: absolute;
-    inset: -160px 0 auto 0;
-    height: 980px;
-    z-index: -1;
+    inset: 0;
     overflow: hidden;
     pointer-events: none;
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
-    mask-image: linear-gradient(to bottom, #000 0%, #000 52%, transparent 100%);
     animation: ao-fade-in 800ms var(--ease-out) both;
   }
   .backdrop img {
@@ -617,10 +605,10 @@
     content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.82) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.55) 17%, hsl(var(--h, 220) var(--s, 10%) 6% / 0) 30%);
+    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.68) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.6) 6% / 0.55) 17%, hsl(var(--h, 220) var(--s, 10%) 6% / 0) 30%);
   }
   :global([data-theme='light']) .backdrop::after {
-    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.8) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.5) 17%, hsl(var(--h, 220) var(--s, 10%) 96% / 0) 30%);
+    background: linear-gradient(to bottom, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.58) 0, hsl(var(--h, 220) calc(var(--s, 10%) * 0.5) 96% / 0.5) 17%, hsl(var(--h, 220) var(--s, 10%) 96% / 0) 30%);
   }
   :global([data-theme='light']) .backdrop img {
     opacity: 0.4;

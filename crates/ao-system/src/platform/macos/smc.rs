@@ -1,9 +1,4 @@
-//! Minimal read-only client for the AppleSMC IOKit user client (fan speeds and temperatures).
-//!
-//! The SMC is reached through `IOConnectCallStructMethod(selector 2)` with an 80-byte
-//! `SMCKeyData_t` struct; this is the same interface `smcFanControl`, `iStats` and Stats use.
-//! Nothing here writes to the SMC: fan control on Apple Silicon is owned by the firmware, so it is
-//! intentionally not offered.
+//! AppleSMC fan and sensor access. Only the timed macOS cooling helper writes fan mode and maximum target.
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
@@ -287,5 +282,81 @@ mod tests {
         assert_eq!(&d.result as *const u8 as usize - base, 40);
         assert_eq!(&d.data32 as *const u32 as usize - base, 44);
         assert_eq!(&d.bytes as *const [u8; 32] as usize - base, 48);
+    }
+}
+
+impl Smc {
+    fn set_fan(&self, i: usize, field: &str, bytes: &[u8]) -> Result<(), String> {
+        let name = format!("F{i}{field}");
+        let key = fourcc(&name);
+        let info = self.key_info(key).ok_or_else(|| format!("Missing {name}"))?;
+        if info.size as usize != bytes.len() || info.attributes & 0x40 == 0 {
+            return Err(format!("Cannot write {name}"));
+        }
+        let mut input = KeyData {
+            key,
+            info,
+            data8: 6,
+            ..Default::default()
+        };
+        input.bytes[..bytes.len()].copy_from_slice(bytes);
+        self.call(&input).ok_or_else(|| format!("macOS refused {name}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn limits(&self) -> Result<Vec<f32>, String> {
+        let n = self.read_f64("FNum").unwrap_or_default() as usize;
+        if !(1..=8).contains(&n) {
+            return Err("No controllable fans".into());
+        }
+        (0..n)
+            .map(|i| {
+                let max = self.read_f64(&format!("F{i}Mx")).unwrap_or_default() as f32;
+                let writable = |field: &str, kind: &[u8; 4]| {
+                    self.key_info(fourcc(&format!("F{i}{field}")))
+                        .is_some_and(|v| v.kind == u32::from_be_bytes(*kind) && v.attributes & 0x40 != 0)
+                };
+                if !(1000.0..=15000.0).contains(&max) || !writable("Md", b"ui8 ") || !writable("Tg", b"flt ") {
+                    return Err("Unsupported SMC fan layout".into());
+                }
+                Ok(max)
+            })
+            .collect()
+    }
+
+    pub(crate) fn max_cooling(&self, limits: &[f32]) -> Result<(), String> {
+        if (0..limits.len()).any(|i| self.read_f64(&format!("F{i}Md")) != Some(0.0)) {
+            return Err("Return all fans to automatic control before boosting".into());
+        }
+        for (i, max) in limits.iter().enumerate() {
+            let set = self
+                .set_fan(i, "Md", &[1])
+                .and_then(|_| self.set_fan(i, "Tg", &max.to_le_bytes()));
+            // On Apple Silicon the read cache can lag a successful write.
+            if set.is_err()
+                || !(0..20).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    self.read_f64(&format!("F{i}Md")) == Some(1.0) && self.read_f64(&format!("F{i}Tg")) == Some(*max as f64)
+                })
+            {
+                self.restore(i + 1)?;
+                return Err(set.err().unwrap_or_else(|| "Fan boost did not take effect".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self, n: usize) -> Result<(), String> {
+        for _ in 0..5 {
+            for i in 0..n {
+                let _ = self.set_fan(i, "Md", &[0]);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if (0..n).all(|i| self.read_f64(&format!("F{i}Md")) == Some(0.0)) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        Err("Could not restore automatic cooling. Restart your Mac.".into())
     }
 }

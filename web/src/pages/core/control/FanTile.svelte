@@ -31,7 +31,7 @@
   const maxRpm = $derived(Math.max(0, ...fans.map((f) => f.rpm)));
   // one revolution every 2.4 s at idle → 0.35 s flat out; stopped fans don't spin
   const spin = $derived(maxRpm < 200 ? 0 : Math.max(0.35, 2.4 - (maxRpm / 6500) * 2.05));
-  const canBoost = $derived(!!perf?.fan_curves_supported);
+  const canBoost = $derived(!!(perf?.fan_curves_supported || perf?.fan_boost_supported));
 
   let now = $state(Date.now());
   $effect(() => {
@@ -59,7 +59,7 @@
   <div class="rows">
     {#each [{ l: 'CPU', f: cpuFan, t: cpuT, m: 'cpu_temp' as const }, { l: 'GPU', f: gpuFan, t: gpuT, m: 'gpu_temp' as const }] as r (r.l)}
       <div class="row" role="group" aria-label="{r.l} fan {r.f ? `${num(r.f.rpm)} rpm` : 'unavailable'}{r.t == null ? '' : `, ${Math.round(r.t)} degrees`}">
-        <span class="rl" aria-hidden="true">{r.l}</span>
+        <span class="rl" aria-hidden="true">{perf?.fan_boost_supported ? r.f?.name ?? r.l : r.l}</span>
         <span class="rpm num" aria-hidden="true">{#if r.f}<NumberRoll value={r.f.rpm} format={(n) => num(n)} /><span class="unit">rpm</span>{:else}–{/if}</span>
         <span class="rt num {hot(r.t, r.m)}" aria-hidden="true">{r.t == null ? '' : `${Math.round(r.t)}°`}</span>
       </div>

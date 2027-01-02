@@ -677,7 +677,7 @@ pub async fn test_connection(ctx: &Ctx) -> ApiResult<Value> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows,target_os = "macos")))]
 pub async fn test_connection(_ctx: &Ctx) -> ApiResult<Value> {
     Err(ApiError::unsupported("CyberGhost OpenVPN is only supported on Windows"))
 }

@@ -6,6 +6,10 @@ mod battery_care;
 mod batteryapps;
 mod config;
 mod eventlog;
+#[cfg(target_os = "macos")]
+mod fan_boost;
+#[cfg(target_os = "macos")]
+pub use fan_boost::helper as fan_helper;
 mod files;
 mod gpu;
 mod lanwatch;

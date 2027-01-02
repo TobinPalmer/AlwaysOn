@@ -40,6 +40,8 @@
     large?: boolean;
     /** override the back button (default: shows when there's a page underneath) */
     back?: boolean;
+    /** Page-sized background shared by the safe area, navigation and scrolling content. */
+    backdrop?: Snippet;
     actions?: Snippet;
     /** left side of the nav bar (after the back button, if shown) */
     leading?: Snippet;
@@ -66,6 +68,7 @@
     subtitle,
     large = true,
     back,
+    backdrop,
     actions,
     leading,
     header,
@@ -190,7 +193,8 @@
   }
 </script>
 
-<div class="page {cls}">
+<div class="page {cls}" class:immersive={!!backdrop}>
+  {@render backdrop?.()}
   <header class="nav" class:collapsed class:solid={collapsed}>
     <div class="nav-bg" aria-hidden="true"></div>
     <div class="nav-row">
@@ -306,6 +310,12 @@
   }
   .nav.solid .nav-bg {
     box-shadow: 0 0.5px 0 var(--separator);
+  }
+  .immersive > .nav,
+  .immersive > .nav > .nav-bg,
+  .immersive > .scroller {
+    background: transparent;
+    box-shadow: none;
   }
   .nav-row {
     position: relative;

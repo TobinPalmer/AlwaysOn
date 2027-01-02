@@ -14,9 +14,10 @@
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>AlwaysOn connects paired devices on your local network.</string>
   <key>NSCameraUsageDescription</key><string>AlwaysOn streams this Mac's camera to your phone while you are viewing it.</string>
   <key>NSMicrophoneUsageDescription</key><string>AlwaysOn streams this Mac's microphone to your phone while you are listening.</string>
-  <key>NSAppleEventsUsageDescription</key><string>AlwaysOn reads and controls what Spotify or Music is playing.</string>
+  <key>NSAppleEventsUsageDescription</key><string>AlwaysOn controls media, Finder and the CyberGhost VPN app through System Events.</string>
   <key>NSLocationUsageDescription</key><string>macOS only reveals the Wi-Fi network name to apps with Location access.</string>
   <key>NSLocationWhenInUseUsageDescription</key><string>macOS only reveals the Wi-Fi network name to apps with Location access.</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>AlwaysOn shows the battery of connected Bluetooth devices.</string>

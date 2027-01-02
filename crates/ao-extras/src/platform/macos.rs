@@ -66,10 +66,108 @@ async fn nc_services() -> Result<Vec<NcService>, ApiError> {
     Ok(parse_nc_list(&out.stdout))
 }
 
+
+const CG_APP: &str = "/Applications/CyberGhost VPN.app";
+fn cyberghost(s: &NcService) -> bool {
+    s.kind.to_lowercase().contains("cyberghost") || s.name.to_lowercase().starts_with("cyberghost")
+}
+
+fn tailscale(s: &NcService) -> bool {
+    s.kind.to_lowercase().contains("tailscale") || s.name.eq_ignore_ascii_case("tailscale")
+}
+
+async fn cg_control(verb: &str) -> Result<String, ApiError> {
+    let script = include_str!("cyberghost.applescript");
+    let result = cmd::run("/usr/bin/osascript", &["-e", script, verb], Duration::from_secs(6)).await;
+    if !result.ok() {
+        return Err(ApiError::bad("Allow AlwaysOn to use Accessibility and System Events in Settings → Mac Permissions, then open CyberGhost and sign in."));
+    }
+    Ok(result.stdout.trim().to_string())
+}
+
+// Only read UI state after the user has explicitly requested control. Background
+// refresh must never trigger a privacy prompt or launch an app.
+static CG_UI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+async fn cg_state() -> String {
+    if !cmd::run("/usr/bin/pgrep", &["-x", "CyberGhost VPN"], Duration::from_secs(3))
+        .await
+        .ok()
+    {
+        return "Disconnected".into();
+    }
+    if CG_UI.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(s) = cg_control("status").await {
+            if matches!(s.as_str(), "Connected" | "Disconnected") {
+                return s;
+            }
+        }
+    }
+    "Unknown".into()
+}
+
+pub async fn check_cyberghost() -> Result<Value, ApiError> {
+    if !nc_services().await?.iter().any(cyberghost) {
+        vpn_open_app().await?;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let status = cg_control("status").await?;
+        if !matches!(status.as_str(), "Connected" | "Disconnected") {
+            return Err(ApiError::bad(
+                "No connection control found. Open CyberGhost on this Mac and complete setup.",
+            ));
+        }
+        CG_UI.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    vpn_status().await
+}
+
+async fn cg_change(verb: &str) -> Result<Value, ApiError> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _lock = LOCK
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("CyberGhost is already switching".into()))?;
+    let want = if verb == "start" { "Connected" } else { "Disconnected" };
+    let services = nc_services().await?;
+    if let Some(s) = services.iter().find(|s| cyberghost(s)) {
+        if s.status == want {
+            return Ok(json!({"ok":true,"already_connected":verb=="start"}));
+        }
+        let result = cmd::run("/usr/sbin/scutil", &["--nc", verb, &s.id], T).await;
+        if !result.ok() || !result.stdout.trim().is_empty() {
+            return Err(ApiError::bad("macOS could not change the CyberGhost VPN service"));
+        }
+    } else {
+        vpn_open_app().await?;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let result = cg_control(verb).await?;
+        CG_UI.store(true, std::sync::atomic::Ordering::Relaxed);
+        if result == want {
+            return Ok(json!({"ok":true,"already_connected":verb=="start"}));
+        }
+        if result != "Requested" {
+            return Err(ApiError::bad("Open CyberGhost on the Mac, sign in and complete its VPN setup. No labeled connection control was available."));
+        }
+    }
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let services = nc_services().await?;
+        let state = match services.iter().find(|s| cyberghost(s)) {
+            Some(s) => s.status.clone(),
+            None => cg_state().await,
+        };
+        if state == want {
+            return Ok(json!({"ok":true}));
+        }
+    }
+    Err(ApiError::Conflict(
+        "CyberGhost did not confirm the change. Check the Mac before retrying.".into(),
+    ))
+}
+
 pub async fn vpn_status() -> Result<Value, ApiError> {
-    let profiles: Vec<Value> = nc_services()
+    let mut profiles: Vec<Value> = nc_services()
         .await?
         .into_iter()
+        .filter(|s| !tailscale(s))
         .map(|s| {
             let status = match s.status.as_str() {
                 "Connected" => "Connected",
@@ -77,29 +175,51 @@ pub async fn vpn_status() -> Result<Value, ApiError> {
                 "Disconnecting" => "Disconnecting",
                 _ => "Disconnected",
             };
-            json!({"name": s.name, "tunnel": tunnel(&s.kind), "server": null, "status": status})
+            json!({"name": if cyberghost(&s) {"CyberGhost"} else {&s.name}, "tunnel": tunnel(&s.kind), "server": null, "status": status})
         })
         .collect();
+    if !profiles.iter().any(|p| p["name"] == "CyberGhost") && std::path::Path::new(CG_APP).is_dir() {
+        profiles.insert(
+            0,
+            json!({"name":"CyberGhost","tunnel":"macOS","server":null,"status":cg_state().await}),
+        );
+    }
     Ok(json!({"ipvanish": {"installed": false, "connected": false}, "profiles": profiles}))
 }
 
 async fn nc(verb: &str, name: Option<&str>) -> Result<Value, ApiError> {
-    let services = nc_services().await?;
+    if name.is_some_and(|s| s.eq_ignore_ascii_case("CyberGhost")) {
+        return cg_change(verb).await;
+    }
+    let services: Vec<_> = nc_services().await?.into_iter().filter(|s| !tailscale(s)).collect();
     let svc = match name {
         Some(n) => services.iter().find(|s| s.name == n || s.id == n).or_else(|| {
             let q = n.to_lowercase();
             services.iter().find(|s| s.name.to_lowercase().contains(&q))
         }),
         // no name: the only configured VPN, or (for stop) the connected one
-        None => services.iter().find(|s| verb == "stop" && s.status == "Connected").or(if services.len() == 1 { services.first() } else { None }),
+        None => services
+            .iter()
+            .find(|s| verb == "stop" && s.status == "Connected")
+            .or(if services.len() == 1 { services.first() } else { None }),
     };
-    let svc = svc.ok_or_else(|| if name.is_none() { ApiError::bad("name is required") } else { ApiError::NotFound("VPN profile not found".into()) })?;
+    let svc = svc.ok_or_else(|| {
+        if name.is_none() {
+            ApiError::bad("name is required")
+        } else {
+            ApiError::NotFound("VPN profile not found".into())
+        }
+    })?;
     let out = cmd::run("/usr/sbin/scutil", &["--nc", verb, &svc.id], Duration::from_secs(30)).await;
     let msg = format!("{}{}", out.stdout.trim(), out.stderr.trim());
     if out.ok() && !msg.contains("No service") {
         Ok(json!({"ok": true, "message": msg}))
     } else {
-        Err(ApiError::Conflict(if msg.is_empty() { format!("scutil --nc {verb} failed") } else { msg }))
+        Err(ApiError::Conflict(if msg.is_empty() {
+            format!("scutil --nc {verb} failed")
+        } else {
+            msg
+        }))
     }
 }
 
@@ -112,7 +232,12 @@ pub async fn vpn_disconnect(name: Option<&str>) -> Result<Value, ApiError> {
 }
 
 pub async fn vpn_open_app() -> Result<Value, ApiError> {
-    Err(ApiError::unsupported("IPVanish app control is Windows-only"))
+    let out = cmd::run("/usr/bin/open", &["-b", "com.cyberghostsrl.cyberghostmac"], T).await;
+    if out.ok() {
+        Ok(json!({"ok":true}))
+    } else {
+        Err(ApiError::unsupported("Install CyberGhost VPN on this Mac"))
+    }
 }
 
 // ------------------------------------------------------------------------------------- Bluetooth
@@ -268,6 +393,15 @@ pub async fn game_running(patterns: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cyberghost_is_separate_from_the_phone_route() {
+        let list = parse_nc_list(r#"* (Connected) ABC VPN (io.tailscale.ipn.macsys) "Tailscale" [VPN:io.tailscale.ipn.macsys]
+* (Disconnected) DEF IPSec "CyberGhost VPN" [IPSec]"#);
+        assert_eq!(list.len(),2);
+        assert!(tailscale(&list[0]) && !cyberghost(&list[0]));
+        assert!(cyberghost(&list[1]) && !tailscale(&list[1]));
+    }
+
     use super::*;
 
     const NC: &str = r#"Available network connection services in the current set (*=enabled):

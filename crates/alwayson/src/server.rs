@@ -85,6 +85,8 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .merge(insomnia::router())
         .merge(crate::cpx::routes())
         .merge(saltstraw::router());
+    #[cfg(target_os="macos")]
+    let protected = protected.route("/devices/mac-permissions", post(crate::mac_permissions::permissions));
     crate::workflow::register(&ctx, protected.clone());
     let protected = protected
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth::require_auth));

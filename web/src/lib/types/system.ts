@@ -169,6 +169,7 @@ export interface PerfState {
 	gpu_mode: GpuMode | null;
 	gpu_mode_supported: boolean;
 	fan_curves_supported: boolean;
+	fan_boost_supported?: boolean;
 	curves: { mode: PerfMode; cpu: FanCurve; gpu: FanCurve } | null; // for the current mode
 	custom_curve_modes: PerfMode[];
 	sync_windows_power_mode: boolean;

@@ -20,6 +20,8 @@ mod stats;
 mod install;
 mod multi;
 mod notifier;
+#[cfg(target_os = "macos")]
+mod mac_permissions;
 mod push;
 mod server;
 mod timeline_ext;
@@ -40,6 +42,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    FanHelper { minutes: u64 },
     /// Run the agent in the foreground (default).
     Run {
         /// Override port from config.toml.
@@ -72,6 +77,10 @@ fn attach_console() {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(Cmd::FanHelper { minutes }) = &cli.cmd {
+        return ao_system::fan_helper(*minutes).map_err(anyhow::Error::msg);
+    }
     let paths = Paths::discover();
     match cli.cmd {
         None | Some(Cmd::Run { .. }) => {
@@ -84,6 +93,8 @@ fn main() -> anyhow::Result<()> {
         Some(cmd) => {
             attach_console();
             match cmd {
+                #[cfg(target_os = "macos")]
+                Cmd::FanHelper { .. } => unreachable!(),
                 Cmd::Install { elevated } => install::install(elevated),
                 Cmd::Uninstall => install::uninstall(),
                 Cmd::Pair => auth::cli_pair(&paths),

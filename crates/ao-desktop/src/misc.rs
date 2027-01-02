@@ -356,7 +356,7 @@ pub fn start(ctx: &Ctx) {
         let title = a.get("title").and_then(|x| x.as_str()).unwrap_or("AlwaysOn");
         let body = a.get("body").and_then(|x| x.as_str()).unwrap_or("");
         let id = crate::notify_store::new_id();
-        crate::notify_store::show(&c, &id, title, body, &[], false);
+        crate::notify_store::show(&c, &id, title, body, &[], false).await?;
         Ok(json!({ "ok": true, "id": id }))
     });
     a.register(spec("desktop.stop_speaking", "Stop anything the computer is saying out loud"), |_c, _a: Value| async move {

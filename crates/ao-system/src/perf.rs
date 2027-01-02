@@ -332,6 +332,7 @@ fn build_state(ctx: &Ctx) -> Value {
         "gpu_mode_deferred": crate::perfx::deferred(),
         "gpu_mode_deferred_waiting": crate::perfx::deferred_waiting(),
         "fan_curves_supported": hw.fan_curves,
+        "fan_boost_supported": ctx.caps().get("fan_boost").copied().unwrap_or(false),
         "curves": curves,
         "custom_curve_modes": custom_modes,
         "sync_windows_power_mode": c.perf.sync_windows_power_mode,
@@ -837,8 +838,12 @@ async fn post_gpu(State(ctx): State<Ctx>, Json(b): Json<GpuReq>) -> axum::respon
 }
 
 pub fn router() -> ModRouter {
-    axum::Router::new()
-        .route("/perf", get(get_perf))
+    let router = axum::Router::new();
+    #[cfg(target_os = "macos")]
+    let router = router
+        .route("/perf/fan-boost", get(crate::fan_boost::get_state).post(crate::fan_boost::start))
+        .route("/perf/fan-boost/stop", post(crate::fan_boost::stop));
+    router.route("/perf", get(get_perf))
         .route("/perf/mode", post(post_mode))
         .route("/perf/charge-limit", post(post_charge))
         .route("/perf/curves", get(get_curves).post(post_curve))
@@ -860,6 +865,8 @@ pub fn start(ctx: &Ctx) {
     register_actions(ctx);
     let ctx = ctx.clone();
     tokio::spawn(async move {
+        #[cfg(target_os = "macos")]
+        ctx.set_cap("fan_boost", crate::fan_boost::supported());
         let hw = tokio::task::spawn_blocking(probe).await.unwrap_or_default();
         tracing::info!("perf: {hw:?}");
         *HW.write() = hw.clone();

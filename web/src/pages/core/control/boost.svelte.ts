@@ -2,7 +2,7 @@
 // back. Boost only ever ADDS cooling, so it is always within the fan-curve safety rules (8 points,
 // rising temps, non-decreasing duty, ≥40 % from 80 °C, last point ≥50 %).
 //
-// Preferred path (backend gap, see report): POST /perf/fan-boost {minutes} → {active, until_ms, minutes},
+// Preferred path (macOS): POST /perf/fan-boost {minutes} → {active, until_ms, minutes},
 // POST /perf/fan-boost/stop, GET /perf/fan-boost. The agent applies the curve to hardware only (not saved)
 // and restores the stored/BIOS curve on expiry, on a mode change or on restart — so the phone can go away.
 //
@@ -45,6 +45,8 @@ class Boost {
   }
 
   async refresh() {
+    this.#legacy = false;
+    this.#set({ active: false, until_ms: null, minutes: null });
     try {
       this.#set(await api.get<BoostState>('/perf/fan-boost', { retries: 0 }));
     } catch (e) {

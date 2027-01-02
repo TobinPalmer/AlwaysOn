@@ -1,7 +1,6 @@
 //! macOS implementation. CPU/memory/disks/processes/battery come from cross-platform crates; fan
-//! speeds and CPU temperatures are read (never written) from the SMC through IOKit. Fan control,
-//! fan curves, GPU modes and charge limits are not offered: Apple Silicon firmware owns the fans and
-//! there is no public API for the rest. The "OS power mode" is Low Power Mode (`pmset`), which needs
+//! speeds and CPU temperatures come from the SMC. Timed maximum cooling is separate from ASUS curves.
+//! The "OS power mode" is Low Power Mode (`pmset`), which needs
 //! root, so it's only reported when the agent can actually change it. Power and network use the
 //! stock CLI tools.
 use std::path::Path;
@@ -14,7 +13,7 @@ use super::{AgentRuntime, ArpEntry, CoreCluster, DriveHealth, FanReading, FileRo
 use crate::perf::{Fan, GpuMode, PerfMode};
 use crate::processes::Priority;
 
-mod smc;
+pub(crate) mod smc;
 
 unsafe extern "C" {
     fn geteuid() -> u32;

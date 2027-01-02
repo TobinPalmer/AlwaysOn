@@ -56,7 +56,7 @@ function generate() {
         const op = {
           tags: [({coffeebean:'Coffee Bean',saltstraw:'Salt & Straw',insomnia:'Insomnia Cookies',shell:'Terminal',tokens:'API tokens',ai:'AI',ws:'Live events'})[group] || group[0].toUpperCase()+group.slice(1)],
           summary: (ws?'WS':method)+' '+path, operationId: verb+path.replace(/[^a-zA-Z0-9]+/g,'_').replace(/_$/,''),
-          description: [access+(ws?' · WebSocket upgrade, send Authorization during the handshake.':'')+(group==='vpn'||group==='relay'?' · Unavailable on macOS.':''), detail].filter(Boolean).join('\n\n'),
+          description: [access+(ws?' · WebSocket upgrade, send Authorization during the handshake.':'')+(group==='relay'?' · Unavailable on macOS.':''), detail].filter(Boolean).join('\n\n'),
           security: open ? [] : scope ? [{token:[]},{device:[]}] : [{device:[]}],
           parameters: params, responses: { [ws?'101':key==='POST /tokens'?'201':'200']:{description:ws?'Switching protocols':'Success'}, default:{description:'See error codes in the introduction.'} }
         };

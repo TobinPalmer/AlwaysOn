@@ -75,7 +75,7 @@
   const cpuT = $derived(sys?.cpu.temp_c ?? null);
   const gpuT = $derived(sys?.gpu?.[0]?.temp_c ?? null);
   const curves = $derived(ctl.perf.value?.curves ?? null);
-  const canBoost = $derived(!!ctl.perf.value?.fan_curves_supported);
+  const canBoost = $derived(!!(ctl.perf.value?.fan_curves_supported || ctl.perf.value?.fan_boost_supported));
   const tempTint = (t: number | null, m: 'cpu_temp' | 'gpu_temp') => {
     const lv = level(m, t);
     return lv === 'warn' || lv === 'bad' ? lv : '';
@@ -287,7 +287,7 @@
   {#if kind === 'fans'}
     <ListGroup header="Right Now">
       {#each [{ l: 'CPU Fan', f: cpuFan, t: cpuT, m: 'cpu_temp' as const, d: cpuDuty }, { l: 'GPU Fan', f: gpuFan, t: gpuT, m: 'gpu_temp' as const, d: gpuDuty }] as r (r.l)}
-        <ListRow title={r.l} subtitle={r.d != null ? `Curve asks for ${Math.round(r.d)}%` : undefined} icon="fan" iconTint="neutral">
+        <ListRow title={ctl.perf.value?.fan_boost_supported ? (r.f?.name ?? r.l) : r.l} subtitle={r.d != null ? `Curve asks for ${Math.round(r.d)}%` : undefined} icon="fan" iconTint="neutral">
           {#snippet accessory()}
             <span class="reading num">
               {r.f ? `${num(r.f.rpm)} rpm` : '–'}
@@ -358,7 +358,7 @@
       </ListGroup>
     {/if}
 
-    <ListGroup header="Fan Boost" footer={canBoost ? 'Runs the fans flat out, then puts your curve back.' : 'This PC doesn’t allow fan control.'}>
+    <ListGroup header="Fan Boost" footer={ctl.perf.value?.fan_boost_supported ? 'Runs the fans at their hardware maximum, then restores automatic cooling.' : canBoost ? 'Runs the fans flat out, then puts your curve back.' : 'This PC doesn’t allow fan control.'}>
       {#if boost.state.active}
         <ListRow title="End Boost" subtitle="{Math.ceil(boostLeft / 60000)} min left" icon="wind" iconTint="cool" haptic={false} onclick={() => ctl.stopBoost()}>
           {#snippet accessory()}{#if boost.busy}<Spinner size={16} />{/if}{/snippet}
@@ -372,7 +372,7 @@
 
     <ListGroup>
       <ListRow title="Why Is the Fan Loud?" icon="sparkle" iconTint="accent" onclick={explainFans} chevron />
-      <ListRow title="Edit Fan Curves" icon="sliders" iconTint="warn" onclick={() => go('performance')} chevron />
+      {#if ctl.perf.value?.fan_curves_supported}<ListRow title="Edit Fan Curves" icon="sliders" iconTint="warn" onclick={() => go('performance')} chevron />{/if}
     </ListGroup>
   {:else if kind === 'perf'}
     <ListGroup header="Mode">

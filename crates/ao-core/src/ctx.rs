@@ -32,6 +32,10 @@ struct Inner {
 /// binary crate; modules call [`Ctx::notify_desktop`].
 pub trait Notifier: Send + Sync {
     fn notify(&self, title: &str, body: &str);
+    fn submit(&self, title: &str, body: &str) -> anyhow::Result<()> {
+        self.notify(title,body);
+        Ok(())
+    }
 }
 
 impl Ctx {
@@ -113,6 +117,11 @@ impl Ctx {
 
     pub fn set_notifier(&self, n: Arc<dyn Notifier>) {
         *self.inner.notifier.write() = Some(n);
+    }
+
+    pub async fn submit_notification(&self, title: String, body: String) -> crate::ApiResult<()> {
+        let sink = self.inner.notifier.read().clone().ok_or_else(||crate::ApiError::unsupported("Desktop notifications"))?;
+        tokio::task::spawn_blocking(move || sink.submit(&title,&body)).await.map_err(crate::ApiError::internal)?.map_err(crate::ApiError::internal)
     }
 
     /// Show a toast on the computer itself (e.g. "Camera is being viewed from iPhone").

@@ -198,6 +198,7 @@ export interface VpnProfile {
 }
 
 export interface CyberGhostStatus {
+	native?: boolean;
 	ready: boolean;
 	setup: string | null;
 	state?: 'Connected' | 'Connecting' | 'Disconnected' | string;

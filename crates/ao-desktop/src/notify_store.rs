@@ -391,7 +391,7 @@ pub fn interactive() -> bool {
 
 /// Show a Send-to-PC notification. Windows: interactive toast with receipts / replies, keyed by
 /// `id`; elsewhere (or if the toast API fails) a plain desktop notification.
-pub fn show(ctx: &Ctx, id: &str, title: &str, body: &str, actions: &[String], reply_input: bool) {
+pub async fn show(ctx: &Ctx, id: &str, title: &str, body: &str, actions: &[String], reply_input: bool) -> ApiResult<()> {
     let title = if title.trim().is_empty() { "AlwaysOn".to_string() } else { clip_str(title, 200) };
     let body = clip_str(body, 1000);
     if interactive() {
@@ -420,8 +420,9 @@ pub fn show(ctx: &Ctx, id: &str, title: &str, body: &str, actions: &[String], re
             }
         });
     } else {
-        ctx.notify_desktop(&title, &body);
+        ctx.submit_notification(title, body).await?;
     }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -443,7 +444,7 @@ pub async fn post_notify(State(ctx): State<Ctx>, Json(b): Json<NotifyBody>) -> A
     let reply_input = b.reply_input.unwrap_or(false);
     let actions = clean_actions(b.actions, if reply_input { MAX_ACTIONS - 1 } else { MAX_ACTIONS }).unwrap_or_default();
     let id = new_id();
-    show(&ctx, &id, &b.title, &b.body, &actions, reply_input);
+    show(&ctx, &id, &b.title, &b.body, &actions, reply_input).await?;
     Ok(Json(json!({ "ok": true, "id": id, "interactive": interactive() })))
 }
 
@@ -585,7 +586,7 @@ async fn run_sched(ctx: &Ctx, s: &Sched) -> ApiResult<Option<Entry>> {
         ..Default::default()
     };
     match s.mode.as_str() {
-        "notify" => show(ctx, &e.id, s.title.as_deref().unwrap_or(""), &s.text, s.actions.as_deref().unwrap_or(&[]), s.reply_input.unwrap_or(false)),
+        "notify" => show(ctx, &e.id, s.title.as_deref().unwrap_or(""), &s.text, s.actions.as_deref().unwrap_or(&[]), s.reply_input.unwrap_or(false)).await?,
         "speak" => crate::misc::speak(&s.text, s.rate.map(|r| r.round() as i32), s.voice.as_deref()).await?,
         "link" => crate::misc::open_url(&s.text).await?,
         "clip" => crate::misc::clipboard_set_text(s.text.clone()).await?,

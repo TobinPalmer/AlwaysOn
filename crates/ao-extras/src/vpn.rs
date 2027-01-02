@@ -130,6 +130,10 @@ pub async fn refresh(ctx: &Ctx) -> ApiResult<Value> {
     {
         v["cyberghost"] = cyberghost;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(profile)=v["profiles"].as_array().and_then(|items|items.iter().find(|p|p["name"]=="CyberGhost")) {
+        v["cyberghost"]=json!({"ready":true,"native":true,"state":profile["status"],"connected":profile["status"]=="Connected","proto":"macOS","setup":null});
+    }
     let prev = ctx.hub().latest("vpn");
     v["since_ms"] = since_ms(prev.as_deref(), &v, now_ms());
     if let Some(p) = prev.as_ref().filter(|p| p.get("connected").is_some()) {
@@ -188,6 +192,8 @@ async fn connect(ctx: &Ctx, name: Option<String>) -> ApiResult<Value> {
         return Ok(result);
     }
     let r = platform::vpn_connect(name.as_deref()).await?;
+    #[cfg(target_os = "macos")]
+    let _ = refresh(ctx).await;
     ctx.timeline().info("vpn", format!("VPN connect requested: {}", name.as_deref().unwrap_or("IPVanish")));
     tokio::spawn(after_change(ctx.clone()));
     Ok(r)
@@ -202,6 +208,8 @@ pub(crate) async fn disconnect(ctx: &Ctx, name: Option<String>) -> ApiResult<Val
         return Ok(result);
     }
     let r = platform::vpn_disconnect(name.as_deref()).await?;
+    #[cfg(target_os = "macos")]
+    let _ = refresh(ctx).await;
     tokio::spawn(after_change(ctx.clone()));
     Ok(r)
 }
@@ -294,16 +302,25 @@ async fn h_settings_put(State(ctx): State<Ctx>, Json(b): Json<VpnSettingsUpdate>
 }
 
 async fn h_cg_config(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    #[cfg(target_os = "macos")]
+    return Ok(Json(refresh(&ctx).await?["cyberghost"].clone()));
+    #[cfg(not(target_os = "macos"))]
     Ok(Json(crate::cyberghost::get_config(&ctx)?))
 }
 
 async fn h_cg_config_put(State(ctx): State<Ctx>, Json(b): Json<crate::cyberghost::CyberGhostConfigUpdate>) -> ApiResult<Json<Value>> {
+    if cfg!(target_os = "macos") {
+        return Err(ApiError::unsupported("Configure the native CyberGhost app on your Mac"));
+    }
     let out = crate::cyberghost::update_config(&ctx, b)?;
     let _ = refresh(&ctx).await;
     Ok(Json(out))
 }
 
 async fn h_cg_test(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    #[cfg(target_os = "macos")]
+    let out = platform::check_cyberghost().await?;
+    #[cfg(not(target_os = "macos"))]
     let out = crate::cyberghost::test_connection(&ctx).await?;
     let _ = refresh(&ctx).await;
     Ok(Json(out))

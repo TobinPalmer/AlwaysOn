@@ -16,6 +16,10 @@ the routes or this guide. Assign each new operation an explicit scope in `web/ap
 
 | Method | Path | Notes |
 |---|---|---|
+| POST | `/devices/mac-permissions` | Unrestricted paired device on Mac only. Send action status, request or open. Request and open require a key from status. Approval happens on the Mac. |
+| GET | `/perf/fan-boost` | Mac timed maximum cooling status with active, minutes and until_ms. |
+| POST | `/perf/fan-boost` | On supported Macs send minutes (1–60). Requires noninteractive sudo for the fan helper. |
+| POST | `/perf/fan-boost/stop` | End a Mac boost and verify automatic cooling. |
 | GET | `/tokens` | List grants and available scope descriptions. Each grant includes id, name, issuer, created, expires (Unix milliseconds) and scopes. No secret or hash is returned. |
 | POST | `/tokens` | Create a grant with a name of 1–40 characters, duration_seconds (60–31536000) and at least one scope. Returns 201 with the one-time token and grant. Limit 100 active grants per computer. |
 | DELETE | `/tokens/{id}` | Revoke a grant immediately. Returns ok or 404. Active WebSockets close within about a second. Running jobs continue. |
@@ -65,9 +69,9 @@ the routes or this guide. Assign each new operation an explicit scope in `web/ap
 | GET | `/usage/cpx` | Check whether the CPX helper is available. |
 | POST | `/usage/cpx` | Prepare a supported GUI operation and receive a short-lived single-use ticket. |
 | WS | `/usage/cpx/session` | Present the ticket in the initial JSON message using the same credential that requested it. |
-| GET | `/vpn/cyberghost/config` | Read CyberGhost configuration. |
-| PUT | `/vpn/cyberghost/config` | Update CyberGhost configuration. |
-| POST | `/vpn/cyberghost/test` | Test CyberGhost connectivity. |
+| GET | `/vpn/cyberghost/config` | Read CyberGhost configuration. On macOS returns native service or app status. |
+| PUT | `/vpn/cyberghost/config` | Update the Windows CyberGhost OpenVPN configuration. Configure macOS in the native app. |
+| POST | `/vpn/cyberghost/test` | Test CyberGhost connectivity. On macOS reads connection controls without toggling. |
 | POST | `/vpn/revert/{token}/{action}` | Use keep or undo with a pending VPN change ticket. This path parameter is not an API credential. |
 | GET | `/vpn/settings` | Read VPN preferences. |
 | PUT | `/vpn/settings` | Update VPN preferences. |
@@ -509,9 +513,9 @@ Payload: `{connected, name, ipvanish:{installed,connected,protocol,country,count
 `since_ms` = when the current connection was first seen coming up (carried across polls while the same connection stays up); null when disconnected or when it was already connected before the agent started.
 | Method | Path | Body | Notes |
 |---|---|---|---|
-| GET | `/vpn` | | Windows includes `cyberghost: {ready, setup}` and a CyberGhost profile once configured. |
+| GET | `/vpn` | | macOS lists system VPNs and CyberGhost separately from Tailscale. Windows includes `cyberghost: {ready, setup}` and a CyberGhost profile once configured. |
 | POST | `/vpn/refresh` | | |
-| POST | `/vpn/connect` | `{name?, revert_after_s?}` (default `IPVanish`) | On Windows, `CyberGhost` starts the local OpenVPN profile. Other profiles use Windows dialing or open the IPVanish app. A new connection can return `{revert_token, revert_at_ms}` when a revert deadline is requested. |
+| POST | `/vpn/connect` | `{name?, revert_after_s?}` (default `IPVanish`) | On Mac, CyberGhost uses the matching system service or the signed-in desktop app through Accessibility and System Events. On Windows, `CyberGhost` starts the local OpenVPN profile. Other profiles use Windows dialing or open the IPVanish app. A new connection can return `{revert_token, revert_at_ms}` when a revert deadline is requested. |
 | POST | `/vpn/disconnect` | `{name?}` (default: connected one) | Stops the managed CyberGhost OpenVPN session or disconnects an IKEv2 profile through Windows. |
 | POST | `/vpn/open` | | launches the IPVanish app |
 | GET | `/vpn/public-ip` | `?refresh=1` | `{ip, city, region, country, country_code, isp, vpn, fetched_ms}` (ip-api.com, ipwho.is fallback; cached 60 s). `vpn` = the address belongs to a VPN/hosting network (or differs from the remembered home IP while tunnelled). The home IP is remembered whenever the PC is online without a tunnel |

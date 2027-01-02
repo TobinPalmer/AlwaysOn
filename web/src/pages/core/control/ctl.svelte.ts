@@ -139,7 +139,7 @@ class Ctl {
     const on = !this.vpnOn;
     this.vpn.patch((v) => ({ ...v, connected: on }));
     try {
-      await api.post(on ? '/vpn/connect' : '/vpn/disconnect', {});
+      await api.post(on ? '/vpn/connect' : '/vpn/disconnect', {}, { timeoutMs: 95000 });
       haptic('success');
     } catch (e) {
       this.vpn.patch((v) => ({ ...v, connected: !on }));
@@ -226,7 +226,7 @@ class Ctl {
     try {
       await boost.stop();
       haptic('light');
-      toast.show('Fan Boost ended · your curve is back', { icon: 'fan', duration: 2000 });
+      toast.show('Fan Boost ended · automatic cooling restored', { icon: 'fan', duration: 2000 });
     } catch (e) {
       haptic('error');
       toast.error(e);
@@ -345,8 +345,8 @@ export function qcItem(id: QcId, now = Date.now()): QcItem {
     case 'boost': {
       const s = boost.state;
       const left = s.active && s.until_ms ? Math.max(0, s.until_ms - now) : 0;
-      const st = s.active ? (left ? `${Math.ceil(left / 60000)} min left` : 'On') : c.perf.value?.fan_curves_supported ? 'Off' : 'Unavailable';
-      return { ...base, name: 'Fan Boost', state: st, icon: 'wind', on: s.active, tint: 'cool', disabled: !c.perf.value?.fan_curves_supported, busy: boost.busy, label: `Fan boost, ${st}` };
+      const st = s.active ? (left ? `${Math.ceil(left / 60000)} min left` : 'On') : (c.perf.value?.fan_curves_supported || c.perf.value?.fan_boost_supported) ? 'Off' : 'Unavailable';
+      return { ...base, name: 'Fan Boost', state: st, icon: 'wind', on: s.active, tint: 'cool', disabled: !(c.perf.value?.fan_curves_supported || c.perf.value?.fan_boost_supported), busy: boost.busy, label: `Fan boost, ${st}` };
     }
     case 'lock':
       return { ...base, toggle: false, name: 'Lock', state: 'Instantly', icon: 'lock', on: false, tint: 'accent', disabled: !c.canOp('lock'), busy: c.busyOp === 'lock', label: 'Lock PC' };

@@ -271,7 +271,7 @@
         title: s.title?.trim() || undefined,
         body: s.text.trim() || undefined,
         actions: s.actions?.length ? s.actions : undefined,
-      });
+      }, { timeoutMs: 65000 });
       return r?.id ?? null;
     }
     if (s.mode === 'speak') await api.post('/speak', { text: s.text.trim(), rate: s.rate ?? 0, voice: s.voice || undefined });

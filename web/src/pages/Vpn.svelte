@@ -320,6 +320,13 @@
     }
   }
 
+  async function checkMacVpn() {
+    try {
+      await api.post('/vpn/cyberghost/test', {}, { timeoutMs: 30000 });
+      await load();
+    } catch (e) { toast.error(e); }
+  }
+
   async function openApp(msg?: string) {
     try {
       const r = await api.post<VpnActionResponse>('/vpn/open');
@@ -333,6 +340,7 @@
 
   async function openVpnSettings() {
     try {
+      if (caps.isMac) return openApp('Opened CyberGhost on your Mac');
       await api.post('/open-url', { url: 'ms-settings:network-vpn' });
       toast.show('Opened VPN settings on your PC', { icon: 'settings' });
     } catch (e) {
@@ -944,7 +952,7 @@
     {#if cg}
       <ListGroup
         header="CyberGhost"
-        footer={cgReady
+        footer={cg.native ? "Uses CyberGhost on this Mac. Sign in and approve its VPN configuration there. App control needs Accessibility and System Events." : cgReady
           ? 'OpenVPN profile and credentials are configured on this PC.'
           : (cg.setup ?? 'Configure your CyberGhost OpenVPN profile and credentials right here.')}
       >
@@ -952,7 +960,7 @@
           {@const cgBusy = pending?.name === 'CyberGhost'}
           <ListRow
             title="CyberGhost"
-            subtitle={cgOn ? [cg.remote, cg.proto?.toUpperCase(), 'Connected'].filter(Boolean).join(' · ') : [cg.remote, cg.proto?.toUpperCase()].filter(Boolean).join(' · ') || 'OpenVPN · Ready'}
+            subtitle={cg.native ? 'macOS · ' + (cg.state === 'Unknown' ? 'Check status on Mac' : cg.state) : cgOn ? [cg.remote, cg.proto?.toUpperCase(), 'Connected'].filter(Boolean).join(' · ') : [cg.remote, cg.proto?.toUpperCase()].filter(Boolean).join(' · ') || 'OpenVPN · Ready'}
             icon="vpn"
             iconTint={cgOn ? 'good' : 'accent'}
           >
@@ -967,7 +975,12 @@
         {:else}
           <ListRow title="Set Up CyberGhost" subtitle={cg.setup ?? 'Add .ovpn profile & credentials'} icon="warning" iconTint="warn" chevron onclick={() => (cgOpen = true)} />
         {/if}
+        {#if cg.native}
+          <ListRow title="Check CyberGhost Status" subtitle="Read the Mac connection without changing it" icon="refresh" iconTint="accent" onclick={checkMacVpn} />
+          <ListRow title="Open CyberGhost on Mac" icon="external" iconTint="accent" onclick={() => openApp('Opened CyberGhost on your Mac')} />
+        {:else}
         <ListRow title="CyberGhost Settings" subtitle="Profile, credentials, IPv6 block & OpenVPN path" icon="sliders" iconTint="accent" chevron onclick={() => (cgOpen = true)} />
+        {/if}
       </ListGroup>
     {/if}
 
@@ -984,7 +997,7 @@
             {/snippet}
           </ListRow>
         {/if}
-        <ListRow title="Windows VPN Settings" subtitle="Open system VPN settings on this PC" icon="external" iconTint="neutral" chevron={false} onclick={openVpnSettings} />
+        {#if !caps.isMac}<ListRow title="Windows VPN Settings" subtitle="Open system VPN settings on this PC" icon="external" iconTint="neutral" chevron={false} onclick={openVpnSettings} />{/if}
       </ListGroup>
     {/if}
 
@@ -1018,7 +1031,7 @@
       </ListGroup>
     {/if}
 
-    <Rules bind:this={rules} {preferredVpn} {vpnChoices} cyberghostReady={cgReady} onOpenCyberGhost={() => (cgOpen = true)} />
+    <Rules bind:this={rules} {preferredVpn} {vpnChoices} cyberghostReady={cgReady} onOpenCyberGhost={() => cg?.native ? void openApp('Opened CyberGhost on your Mac') : (cgOpen = true)} />
 
     <!-- ============================================================ other connections -->
     {#if others.length}
@@ -1118,13 +1131,13 @@
 <!-- ============================================================ sheets -->
 <Guard bind:this={guard} {pc} {route} {host} onsettled={settled} />
 {#if cg}
-  <CyberGhostSheet bind:open={cgOpen} onupdated={() => load()} />
+  {#if !caps.isMac}<CyberGhostSheet bind:open={cgOpen} onupdated={() => load()} />{/if}
 {/if}
 {#if vpnChoices.length > 1}
   <Sheet bind:open={prefOpen} title="Default VPN" subtitle="Used as your main VPN in Control and auto-connect rules">
     <ListGroup>
       {#each vpnChoices as name (name)}
-        <ListRow title={name} subtitle={name === 'CyberGhost' ? 'OpenVPN supervised by AlwaysOn' : name === 'IPVanish' ? 'IPVanish Windows app / IKEv2' : 'Windows VPN profile'} icon="vpn" iconTint={name === 'CyberGhost' ? 'accent' : 'neutral'} checked={preferredVpn === name} onclick={() => { prefOpen = false; void saveVpnSettings({ preferred_vpn: name }); }} />
+        <ListRow title={name} subtitle={caps.isMac ? 'macOS VPN' : name === 'CyberGhost' ? 'OpenVPN supervised by AlwaysOn' : name === 'IPVanish' ? 'IPVanish Windows app / IKEv2' : 'Windows VPN profile'} icon="vpn" iconTint={name === 'CyberGhost' ? 'accent' : 'neutral'} checked={preferredVpn === name} onclick={() => { prefOpen = false; void saveVpnSettings({ preferred_vpn: name }); }} />
       {/each}
     </ListGroup>
   </Sheet>
