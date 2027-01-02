@@ -15,6 +15,7 @@ try {
     salt_straw_installed: true, salt_straw_only: false, idle_reset: { state: 'waiting', at_ms: Date.now() + 1800000 } };
   const accounts = [];
   const writes = [], errors = [];
+  let occupiedMode = false;
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     ws.send(readFileSync('dist/icons/icon-192.png'));
@@ -33,7 +34,7 @@ try {
       return json({ account, next_number: 3, domain: 'example.test' });
     }
     if (api === '/coffeebean/apk') return json(phone);
-    if (api === '/coffeebean/sign-in-screen') return json({ state: 'auto' });
+    if (api === '/coffeebean/sign-in-screen') return json({ state: occupiedMode ? 'occupied' : 'auto' });
     if (api === '/coffeebean/open-verification') return json({ opened: true, href: 'https://coffeebeanrewards.com/verify/abc' });
     if (api === '/coffeebean/inbox') return json({ complete: true, messages: [], verification: { id: 'v1', href: 'https://coffeebeanrewards.com/verify/abc' } });
     if (api === '/actions') return json([]);
@@ -60,7 +61,14 @@ try {
   assert.equal(writes[0].body.device_reset_ms, 10);
   assert.ok(writes[0].body.first_name && writes[0].body.last_name && writes[0].body.birthday);
   assert.deepEqual(errors, []);
-  console.log('Coffee Bean one-press signup, automatic sign-in and verification open passed.');
+
+  // The automation also reports a login field that already contains text.
+  occupiedMode = true;
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByText('The field already has text. Check the address before continuing.').first().waitFor();
+  assert.deepEqual(errors, []);
+
+  console.log('Coffee Bean one-press signup, automatic sign-in, verification open and occupied-field handling passed.');
 } finally {
   await browser.close();
 }

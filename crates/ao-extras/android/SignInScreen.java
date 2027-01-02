@@ -46,7 +46,7 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private static final class Screen {
-        AccessibilityNodeInfo close, more, login, field, next, pass, submit, coupon, card, nav;
+        AccessibilityNodeInfo close, more, login, field, emailField, next, pass, submit, coupon, card, nav;
         boolean intro, drawer, loginForm;
         int remaining = 500;
         final String app;
@@ -78,7 +78,10 @@ public final class SignInScreen extends Instrumentation {
                 } else {
                     if ("android.widget.EditText".equals(node.getClassName()) && node.isEditable()) {
                         if (node.isPassword()) { if (pass == null) pass = node; }
-                        else if (field == null) field = node;
+                        else {
+                            if (field == null) field = node;
+                            if (emailField == null && combined.contains("email")) emailField = node;
+                        }
                         if (card == null && combined.contains("card")) card = node;
                         if (coupon == null && (combined.contains("coupon") || combined.contains("promo"))) coupon = node;
                     }
@@ -146,8 +149,8 @@ public final class SignInScreen extends Instrumentation {
                 }
                 continue;
             }
-            if (screen.field != null) {
-                AccessibilityNodeInfo field = screen.field;
+            if (screen.field != null || screen.emailField != null) {
+                AccessibilityNodeInfo field = screen.emailField != null ? screen.emailField : screen.field;
                 if (!field.refresh() || !field.isVisibleToUser()) continue;
                 if (field.getText() != null && field.getText().length() != 0 && email != null) return "occupied";
                 if (email == null) {

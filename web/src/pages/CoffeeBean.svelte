@@ -143,6 +143,9 @@
       if (!stillHere()) return;
       if (response.state === 'auto' || response.state === 'filled') {
         autoFlow = action === 'auto';
+      } else if (response.state === 'ready') {
+        // The login form is open; the user can tap the field or press Sign in again.
+        autoFlow = false;
       } else if (response.state === 'occupied') {
         linkError = 'The field already has text. Check the address before continuing.';
       } else if (response.state === 'menu') {
