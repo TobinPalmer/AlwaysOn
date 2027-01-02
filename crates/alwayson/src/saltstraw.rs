@@ -77,6 +77,8 @@ struct SignupRequest {
     first_name: String,
     last_name: String,
     email: Option<String>,
+    #[serde(default)]
+    existing_inbox: bool,
     device: String,
     device_reset_ms: i64,
 }
@@ -137,7 +139,35 @@ fn in_use(c: &SaltStrawConfig, device: &str, reset_ms: i64) -> bool {
         .any(|a| !a.device.is_empty() && a.device == device && a.device_reset_ms == reset_ms)
 }
 
-async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResult<Json<Value>> {
+fn available(c: &SaltStrawConfig, email: &str) -> bool {
+    !c.accounts
+        .iter()
+        .chain(&c.deleted_accounts)
+        .any(|a| a.email.eq_ignore_ascii_case(email))
+}
+
+async fn inbox_choices(State(ctx): State<Ctx>) -> ApiResult<Json<Vec<String>>> {
+    let c = config(ctx.module_config("saltstraw"));
+    Ok(Json(
+        crate::mail::existing(&ctx)
+            .await?
+            .into_iter()
+            .map(|(email, _)| email)
+            .filter(|email| available(&c, email))
+            .collect(),
+    ))
+}
+
+async fn signup(
+    State(ctx): State<Ctx>,
+    scopes: Option<axum::Extension<crate::tokens::TokenScopes>>,
+    Json(i): Json<SignupRequest>,
+) -> ApiResult<Json<Value>> {
+    if i.existing_inbox
+        && scopes.is_some_and(|axum::Extension(scopes)| !scopes.0.iter().any(|s| s == "agentmail"))
+    {
+        return Err(ApiError::Unauthorized);
+    }
     if i.first_name.trim().is_empty() || i.last_name.trim().is_empty() {
         return Err(ApiError::bad("First and last names are required"));
     }
@@ -156,7 +186,21 @@ async fn signup(State(ctx): State<Ctx>, Json(i): Json<SignupRequest>) -> ApiResu
             "Finish your order and reset this device before creating another account.".into(),
         ));
     }
-    let (email, mailbox) = crate::mail::create(&ctx, i.email.as_deref()).await?;
+    let (email, mailbox) = if i.existing_inbox {
+        let selected = i.email.as_deref().unwrap_or_default().trim();
+        // Resolve against the provider again under the signup lock. Never trust a client ID.
+        crate::mail::existing(&ctx)
+            .await?
+            .into_iter()
+            .find(|(email, _)| email.eq_ignore_ascii_case(selected) && available(&c, email))
+            .ok_or_else(|| {
+                ApiError::bad(
+                    "Choose an available AgentMail inbox that hasn't been used for Salt & Straw.",
+                )
+            })?
+    } else {
+        crate::mail::create(&ctx, i.email.as_deref()).await?
+    };
     c.next_number = c.next_number.saturating_add(1);
     // Submit once. A failed response may still mean the merchant created an account.
     let body = json!({"user":{"email":email,"first_name":i.first_name.trim(),"last_name":i.last_name.trim(),"birth_date":{"year":2002,"month":1,"day":4}}});
@@ -722,6 +766,7 @@ async fn add_item(
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/saltstraw", get(status))
+        .route("/saltstraw/inboxes", get(inbox_choices))
         .route("/saltstraw/signup", post(signup))
         .route("/saltstraw/apk", post(open_apk))
         .route("/saltstraw/open-account", post(open_account))
@@ -738,6 +783,19 @@ pub fn router() -> Router<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_inboxes_exclude_saved_and_archived_addresses() {
+        let mut c = SaltStrawConfig::default();
+        c.accounts.push(SaltStrawAccount {
+            email: "one@example.test".into(),
+            ..Default::default()
+        });
+        assert!(!available(&c, "ONE@example.test"));
+        c.deleted_accounts = std::mem::take(&mut c.accounts);
+        assert!(!available(&c, "one@example.test"));
+        assert!(available(&c, "two@example.test"));
+    }
+
     #[test]
     fn saved_account_reopens_only_on_its_phone_or_a_free_session() {
         let mut c = SaltStrawConfig {

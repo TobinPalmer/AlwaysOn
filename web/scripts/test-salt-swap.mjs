@@ -59,6 +59,7 @@ try {
       return json({ instance, account });
     }
     if (api === '/saltstraw/sign-in-screen') return json({ state: 'ready', field: [0.1, 0.3, 0.9, 0.4] });
+    if (api === '/saltstraw/inboxes') return json(['second@example.test']);
     if (api === '/saltstraw/signup') {
       const account = { email: 'second@example.test', device: salt.id, device_reset_ms: 20 };
       accounts.push(account);
@@ -96,7 +97,11 @@ try {
   await active(clone);
   await button('Full screen').click();
   await button('Swap').click();
-  await sheet.getByRole('button', { name: 'Create account & open app' }).click();
+  await sheet.getByRole('button', { name: 'Use an existing inbox' }).click();
+  const create = sheet.getByRole('button', { name: 'Create account & open app' });
+  assert.equal(await create.isDisabled(), true);
+  await sheet.getByLabel('Existing AgentMail inbox').selectOption('second@example.test');
+  await create.click();
   await sheet.waitFor({ state: 'detached' });
   await active(salt);
   await button('Exit').waitFor();
@@ -111,6 +116,8 @@ try {
   await active(salt);
   assert.deepEqual(streams, ['clone', 'salt', 'clone', 'salt', 'clone', 'salt']);
   assert.deepEqual(writes.map(w => w.api), ['/android/instances/salt/start', '/saltstraw/signup', '/saltstraw/apk']);
+  assert.equal(writes[1].body.existing_inbox, true);
+  assert.equal(writes[1].body.email, 'second@example.test');
   for (const { body } of writes.slice(1)) {
     assert.equal(body.device, 'salt');
     assert.equal(body.device_reset_ms, 20);

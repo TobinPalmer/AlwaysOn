@@ -109,6 +109,9 @@ fn denied(scope: &str) -> Response {
         .into_response()
 }
 
+#[derive(Clone)]
+pub struct TokenScopes(pub Vec<String>);
+
 pub async fn authorize(ctx: Ctx, mut req: Request, next: Next, token: &str) -> ApiResult<Response> {
     if req
         .headers()
@@ -146,6 +149,7 @@ pub async fn authorize(ctx: Ctx, mut req: Request, next: Next, token: &str) -> A
                 lookup(&ctx, &hash).is_ok()
             })));
     }
+    req.extensions_mut().insert(TokenScopes(grant.scopes));
     req.extensions_mut().insert(AuthedDevice {
         id: grant.id,
         name: grant.name,

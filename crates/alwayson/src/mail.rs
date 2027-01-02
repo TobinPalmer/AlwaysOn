@@ -29,16 +29,23 @@ fn key(ctx: &Ctx) -> ApiResult<String> {
 }
 
 async fn request(r: RequestBuilder, provider: &str) -> ApiResult<Value> {
-    let response = r
-        .timeout(Duration::from_secs(12))
+    decode(send(r, provider).await?, provider).await
+}
+
+async fn send(r: RequestBuilder, provider: &str) -> ApiResult<reqwest::Response> {
+    r.timeout(Duration::from_secs(12))
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|_| ApiError::internal(format!("The agent couldn’t reach {provider}.")))?;
+        .map_err(|_| ApiError::internal(format!("The agent couldn’t reach {provider}.")))
+}
+
+async fn decode(response: reqwest::Response, provider: &str) -> ApiResult<Value> {
     let status = response.status();
     if !status.is_success() {
         let reason = match status.as_u16() {
-            401 | 403 => "Check mailbox credentials and permissions.",
+            401 => "Check the mailbox API credentials.",
+            403 => "Access denied. Check the mailbox permissions and domain.",
             409 => "This inbox address is already taken.",
             429 => "Rate limit reached. Try again later.",
             400 | 422 => "Check the address and available inbox quota.",
@@ -68,12 +75,63 @@ fn create_body(address: Option<&str>) -> ApiResult<Value> {
 
 pub async fn create(ctx: &Ctx, address: Option<&str>) -> ApiResult<(String, Mailbox)> {
     let body = create_body(address)?;
-    let data = request(
-        ctx.http().post(AGENT).bearer_auth(key(ctx)?).json(&body),
+    let token = key(ctx)?;
+    let response = send(
+        ctx.http().post(AGENT).bearer_auth(&token).json(&body),
         "AgentMail",
     )
     .await?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        // Check quota only after a refusal. Restricted keys may lack organization access.
+        let org = ctx
+            .http()
+            .get("https://api.agentmail.to/v0/organizations")
+            .bearer_auth(&token);
+        if let Ok(info) = request(org, "AgentMail").await {
+            if let Some(reason) = quota_error(&info) {
+                return Err(ApiError::Conflict(reason));
+            }
+        }
+    }
+    let data = decode(response, "AgentMail").await?;
     created(&data, address)
+}
+
+fn quota_error(info: &Value) -> Option<String> {
+    let count = info["inbox_count"].as_u64()?;
+    let limit = info["inbox_limit"].as_u64()?;
+    (count >= limit).then(|| format!("AgentMail inbox limit reached ({count}/{limit}). Choose an existing inbox where available or increase your AgentMail limit."))
+}
+
+pub async fn existing(ctx: &Ctx) -> ApiResult<Vec<(String, Mailbox)>> {
+    let token = key(ctx)?;
+    let mut rows = Vec::new();
+    let mut cursor = None::<String>;
+    for _ in 0..100 {
+        let mut r = ctx
+            .http()
+            .get(AGENT)
+            .bearer_auth(&token)
+            .query(&[("limit", 100)]);
+        if let Some(page) = &cursor {
+            r = r.query(&[("page_token", page)]);
+        }
+        let data = request(r, "AgentMail").await?;
+        for item in data["inboxes"]
+            .as_array()
+            .ok_or_else(|| ApiError::internal("Missing AgentMail inbox list."))?
+        {
+            rows.push(created(item, None)?);
+        }
+        cursor = data["next_page_token"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(rows);
+        }
+    }
+    Err(ApiError::internal("Too many AgentMail inbox pages."))
 }
 
 fn created(data: &Value, address: Option<&str>) -> ApiResult<(String, Mailbox)> {
@@ -254,6 +312,15 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_requires_confirmed_counts() {
+        assert!(quota_error(&json!({"inbox_count":3,"inbox_limit":3}))
+            .unwrap()
+            .contains("3/3"));
+        assert!(quota_error(&json!({"inbox_count":2,"inbox_limit":3})).is_none());
+        assert!(quota_error(&json!({"inbox_count":3})).is_none());
+    }
 
     #[test]
     fn provision_and_reopen() {

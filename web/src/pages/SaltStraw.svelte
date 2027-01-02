@@ -433,7 +433,7 @@
     error = swapError = '';
     try {
       const result = await api.post<{account: Account; domain: string; next_number: number}>(
-        '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000 });
+        '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000, retries: 0 });
       accounts.unshift(result.account);
       chooseDevice(d.id, swapOpen);
       swapOpen = false;
