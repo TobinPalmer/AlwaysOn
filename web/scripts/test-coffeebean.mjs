@@ -15,12 +15,12 @@ try {
     salt_straw_installed: true, salt_straw_only: false, idle_reset: { state: 'waiting', at_ms: Date.now() + 1800000 } };
   const accounts = [];
   const writes = [], errors = [];
-  let occupiedMode = false;
+  let state = 'verification';
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     ws.send(readFileSync('dist/icons/icon-192.png'));
   });
-  await mockAgent(page, ({ api, request, url, route, send: json }) => {
+  await mockAgent(page, async ({ api, request, url, route, send: json }) => {
     if (request.method() !== 'GET') writes.push({ api, query: url.search, body: request.postDataJSON() });
     if (api === '/android/instances') return json({ instances: [phone] });
     if (api === '/android/instances/cb') return json(phone);
@@ -34,7 +34,11 @@ try {
       return json({ account, next_number: 3, domain: 'example.test' });
     }
     if (api === '/coffeebean/apk') return json(phone);
-    if (api === '/coffeebean/sign-in-screen') return json({ state: occupiedMode ? 'occupied' : 'auto' });
+    if (api === '/coffeebean/open-account') return json({ instance: phone, account: accounts[0] });
+    if (api === '/coffeebean/sign-in-screen') {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      return json({ state });
+    }
     if (api === '/coffeebean/open-verification') return json({ opened: true, href: 'https://coffeebeanrewards.com/verify/abc' });
     if (api === '/coffeebean/inbox') return json({ complete: true, messages: [], verification: { id: 'v1', href: 'https://coffeebeanrewards.com/verify/abc' } });
     if (api === '/actions') return json([]);
@@ -46,9 +50,9 @@ try {
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
 
   // One press: signup → launch APK → automatic sign-in.
-  await page.getByText('Email and password filled and submitted. Watching for the verification email…').waitFor();
+  await page.getByText('Verify your email on the emulator or use the inbox link below. Then tap Finish sign-in.').waitFor();
   // The inbox watch then opens the verification link on the phone automatically.
-  await page.getByText('Verification link opened in Coffee Bean.').waitFor();
+  await page.getByText('Verification link opened on the phone.').waitFor();
 
   assert.deepEqual(writes.map(w => w.api), [
     '/coffeebean/signup', '/coffeebean/apk', '/coffeebean/sign-in-screen', '/coffeebean/open-verification'
@@ -63,7 +67,16 @@ try {
   assert.deepEqual(errors, []);
 
   // The automation also reports a login field that already contains text.
-  occupiedMode = true;
+  state = 'signed_in';
+  await page.getByRole('button', { name: 'Finish sign-in', exact: true }).click();
+  await page.getByText('Coffee Bean member dashboard open.').waitFor();
+  assert.deepEqual(writes.slice(4).map(w => w.api), ['/coffeebean/apk', '/coffeebean/sign-in-screen']);
+  const reopened = page.waitForResponse(r => r.url().endsWith('/coffeebean/sign-in-screen'));
+  await page.getByRole('button', { name: 'Open on phone', exact: true }).click();
+  await reopened;
+  await page.getByText('Coffee Bean member dashboard open.').waitFor();
+  assert.deepEqual(writes.slice(6).map(w => w.api), ['/coffeebean/open-account', '/coffeebean/sign-in-screen']);
+  state = 'occupied';
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.getByText('The field already has text. Check the address before continuing.').first().waitFor();
   assert.deepEqual(errors, []);

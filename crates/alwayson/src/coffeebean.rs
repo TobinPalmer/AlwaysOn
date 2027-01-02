@@ -283,14 +283,13 @@ async fn sign_in_screen(
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
         let c = CoffeeBeanConfig::load(&ctx);
         let account = req.account(&c)?;
-        let auto = matches!(req.action, ScreenAction::Auto);
+        let navigate = matches!(req.action, ScreenAction::Navigate);
         ao_extras::android::coffee_screen(
             &ctx,
             &account.device,
             account.device_reset_ms,
-            &account.email,
-            &account.password,
-            auto,
+            (!navigate).then_some((account.email.as_str(), account.password.as_str())),
+            matches!(req.action, ScreenAction::Auto),
         )
         .await
         .map(Json)
@@ -384,7 +383,8 @@ async fn open_verification(
         email: Some(account.email.clone()),
         id: None,
     };
-    let (_, data) = c.mail(&ctx, &query, true).await?;
+    // Only the inbox listing includes the newest trusted verification link.
+    let (_, data) = c.mail(&ctx, &query, false).await?;
     let href = data["verification"]["href"]
         .as_str()
         .filter(|h| h.starts_with("https://"))

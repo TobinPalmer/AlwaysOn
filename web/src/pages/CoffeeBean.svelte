@@ -34,7 +34,9 @@
   let error = $state('');
   let shortcut = $state<'navigate' | 'fill_email' | 'auto' | ''>('');
   let autoFlow = $state(false);
-  let autoSignIn = $state(false);
+  let signedIn = $state(false);
+  let verificationEmail = $state('');
+  let openedVerification = $state('');
   let linkError = $state('');
   let fresh = $state('');
   let selected = $state<string | null>(null);
@@ -60,7 +62,7 @@
   function chooseDevice(id: string) {
     selectedId = id;
     fullscreen = false;
-    autoFlow = false;
+    autoFlow = signedIn = false;
     linkError = '';
   }
 
@@ -113,7 +115,6 @@
       status.total_created = (status.total_created ?? status.accounts.length - 1) + 1;
       selected = fresh = account.email;
       open = '';
-      autoSignIn = true;
       // One press: create the account and open the app on the phone.
       await launch(device);
       toast.success('Account created and sign-in started.');
@@ -136,22 +137,24 @@
     const stillHere = () => layer?.active && showing && current?.email === email && device && matches(device, target);
     shortcut = action;
     linkError = '';
-    if (action === 'auto') autoSignIn = true;
+    autoFlow = signedIn = false;
     try {
       const response = await api.post<{ state: string }>('/coffeebean/sign-in-screen',
         { ...target, email, action }, { timeoutMs: 62000, retries: 0 });
       if (!stillHere()) return;
-      if (response.state === 'auto' || response.state === 'filled') {
-        autoFlow = action === 'auto';
-      } else if (response.state === 'ready') {
-        // The login form is open; the user can tap the field or press Sign in again.
-        autoFlow = false;
+      if (response.state === 'signed_in') {
+        signedIn = true;
+      } else if (response.state === 'verification') {
+        autoFlow = true;
+        if (verificationEmail === email && openedVerification !== email && !document.hidden) void openVerification();
+      } else if (response.state === 'filled') {
+        linkError = 'Email and password filled. Tap Log In on the phone.';
+      } else if (response.state === 'auto') {
+        linkError = 'Login submitted. Check the phone for the result.';
       } else if (response.state === 'occupied') {
         linkError = 'The field already has text. Check the address before continuing.';
-      } else if (response.state === 'menu') {
-        linkError = 'Account menu open. Check your sign-in status there.';
       } else {
-        linkError = 'Use Type email to enter the address.';
+        linkError = 'Open Log In and try again.';
       }
     } catch (e) {
       if (!stillHere()) return;
@@ -162,18 +165,28 @@
   async function openVerification() {
     // The manual button is already disabled by busy; the auto-open only needs a re-entrancy guard.
     if (openingVerification || !current || !device) return;
+    const email = current.email;
     openingVerification = true;
     linkError = '';
     try {
       await api.post<{ opened: boolean }>('/coffeebean/open-verification', sessionFor(device), { retries: 0, timeoutMs: 45000 });
-      toast.success('Verification link opened in Coffee Bean.');
+      openedVerification = email;
+      toast.success('Verification link opened on the phone.');
     } catch (e) {
       linkError = e instanceof Error ? e.message : 'Could not open the verification link.';
     } finally { openingVerification = false; }
   }
 
-  function autoOpenVerification(href: string) {
-    if (autoSignIn && current && !openingVerification && !document.hidden) void openVerification();
+  function verificationReady(email: string) {
+    if (email !== current?.email) return;
+    verificationEmail = email;
+    if (autoFlow && showing && layer?.active && openedVerification !== email && !document.hidden) void openVerification();
+  }
+
+  async function resumeSignIn(d: Device) {
+    await launch(d);
+    await tick();
+    if (!error && canNavigate && !document.hidden) void controlScreen('auto');
   }
 
   function phoneForSaved(a: Account) {
@@ -188,8 +201,7 @@
       toast.error('No phone available. Reset or create one first.');
       return;
     }
-    const sameSession = matches(target, a);
-    autoSignIn = true;
+    error = '';
     saving = true;
     try {
       const { instance, account } = await api.post<{ instance: Device; account: Account }>('/coffeebean/open-account',
@@ -201,12 +213,10 @@
       selected = account.email;
     } catch (e) {
       error = e instanceof Error ? e.message : 'Could not open this account. Refresh and try again.';
+      return;
     } finally { saving = false; }
-    // A fresh phone runs the automatic sign-in; an assigned phone may still be signed in.
-    if (!sameSession) {
-      await tick();
-      if (canNavigate && !document.hidden) void controlScreen('auto');
-    }
+    await tick();
+    if (current?.email === a.email && canNavigate && !document.hidden) void controlScreen('auto');
   }
 
   async function resetAfterOrder(d: Device) {
@@ -294,8 +304,10 @@
           <strong>{current.email}</strong>
           {#if shortcut === 'auto'}
             <span role="status">Signing in automatically…</span>
+          {:else if signedIn}
+            <span role="status">Coffee Bean member dashboard open.</span>
           {:else if autoFlow}
-            <span role="status">Email and password filled and submitted. Watching for the verification email…</span>
+            <span role="status">Verify your email on the emulator or use the inbox link below. Then tap Finish sign-in.</span>
             <Button size="sm" variant="tinted" label={openingVerification ? 'Opening…' : 'Open verification on phone'}
               disabled={busy} onclick={openVerification} />
           {:else if canNavigate}
@@ -307,7 +319,7 @@
         </div>
         {#if !showing}
           <div class="session">
-            <Button label="Open Coffee Bean" disabled={busy} loading={launching} onclick={() => launch(d)} />
+            <Button label="Open Coffee Bean" disabled={busy} loading={launching} onclick={() => resumeSignIn(d)} />
             <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
           </div>
         {/if}
@@ -320,8 +332,8 @@
                 {#if current}
                   {#if canNavigate}
                     <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen} variant={autoFlow ? 'gray' : 'filled'}
-                      label={shortcut === 'auto' ? 'Signing in…' : 'Sign in'} disabled={busy} loading={!!shortcut}
-                      onclick={() => controlScreen('auto')} />
+                      label={shortcut === 'auto' ? 'Signing in…' : autoFlow ? 'Finish sign-in' : 'Sign in'} disabled={busy} loading={!!shortcut}
+                      onclick={() => autoFlow ? resumeSignIn(d) : controlScreen('auto')} />
                   {/if}
                   {#if autoFlow}
                     <Button size="sm" variant="tinted" label="Open verification on phone" disabled={busy} onclick={openVerification} />
@@ -334,9 +346,10 @@
         </div>
       {/if}
       {#if current}
+        {@const inboxEmail = current.email}
         <div class="surface mail">
-          {#key current.email}
-            <AccountInbox service="coffeebean" email={current.email} waiting onVerification={autoOpenVerification} />
+          {#key inboxEmail}
+            <AccountInbox service="coffeebean" email={current.email} waiting={!signedIn} onVerification={() => verificationReady(inboxEmail)} />
           {/key}
         </div>
       {/if}

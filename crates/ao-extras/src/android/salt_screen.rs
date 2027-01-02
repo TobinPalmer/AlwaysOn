@@ -14,7 +14,7 @@ const PACKAGE: &str = "app.alwayson.saltui";
 const COMPONENT: &str = "app.alwayson.saltui/.SignInScreen";
 
 fn unavailable() -> ApiError {
-    ApiError::bad("Couldn't reach the sign-in screen. Open More, then Log In and use Type email.")
+    ApiError::bad("Couldn't reach the sign-in screen. Open Log In and try again.")
 }
 
 fn result(output: &[u8]) -> ApiResult<Value> {
@@ -44,7 +44,7 @@ fn result(output: &[u8]) -> ApiResult<Value> {
             ];
             Ok(json!({"state":"ready","field":field}))
         }
-        Some(state @ ("filled" | "occupied" | "menu" | "auto")) => Ok(json!({"state":state})),
+        Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
 }
@@ -191,11 +191,11 @@ pub async fn coffee_screen(
     ctx: &Ctx,
     device: &str,
     reset_ms: i64,
-    email: &str,
-    password: &str,
+    credentials: Option<(&str, &str)>,
     auto: bool,
 ) -> ApiResult<Value> {
-    let command = instruction(Some(email), Some(password), None, if auto { Some("auto") } else { None }, COFFEE_BEAN_PACKAGE)?;
+    let (email, password) = credentials.unzip();
+    let command = instruction(email, password, None, auto.then_some("auto"), COFFEE_BEAN_PACKAGE)?;
     screen(ctx, device, reset_ms, command).await
 }
 

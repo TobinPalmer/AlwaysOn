@@ -14,9 +14,6 @@ public final class SignInScreen extends Instrumentation {
     private String email;
     private String password;
     private String coupon;
-    private String firstName;
-    private String lastName;
-    private String birthday;
     private String mode;
     private String app;
 
@@ -25,9 +22,6 @@ public final class SignInScreen extends Instrumentation {
         email = args.getString("email");
         password = args.getString("password");
         coupon = args.getString("coupon");
-        firstName = args.getString("firstName");
-        lastName = args.getString("lastName");
-        birthday = args.getString("birthday");
         mode = args.getString("mode");
         app = args.getString("package");
         if (mode == null) mode = email == null ? "navigate" : "fill";
@@ -52,9 +46,8 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private static final class Screen {
-        AccessibilityNodeInfo close, more, login, field, emailField, next, pass, submit, coupon, card, nav;
-        AccessibilityNodeInfo firstNameField, lastNameField, birthdayField, advance;
-        boolean intro, drawer, loginForm;
+        AccessibilityNodeInfo close, more, login, field, next, pass, submit, backSignup, backEmail, coupon, card, nav;
+        boolean intro, drawer, loginForm, member;
         int remaining = 500;
         final String app;
         final boolean salt;
@@ -66,8 +59,6 @@ public final class SignInScreen extends Instrumentation {
             if (node.isVisibleToUser() && node.isEnabled()) {
                 String id = node.getViewIdResourceName();
                 String label = String.valueOf(node.getContentDescription());
-                String text = String.valueOf(node.getText());
-                String combined = (label + " " + text).toLowerCase();
                 if (salt) {
                     if ("Slide.Controller".equals(id)) intro = true;
                     if ("Close drawer".equals(label)) drawer = true;
@@ -82,37 +73,16 @@ public final class SignInScreen extends Instrumentation {
                         if ("More".equals(label)) more = node;
                         if ("Log In".equalsIgnoreCase(label)) login = node;
                     }
-                } else {
-                    if ("android.widget.EditText".equals(node.getClassName()) && node.isEditable()) {
-                        if (node.isPassword()) { if (pass == null) pass = node; }
-                        else {
-                            if (field == null) field = node;
-                            if (emailField == null && combined.contains("email")) emailField = node;
-                            if (firstNameField == null && combined.contains("first")) firstNameField = node;
-                            if (lastNameField == null && combined.contains("last")) lastNameField = node;
-                            if (birthdayField == null && combined.contains("birth")) birthdayField = node;
-                        }
-                        if (card == null && combined.contains("card")) card = node;
-                        if (coupon == null && (combined.contains("coupon") || combined.contains("promo"))) coupon = node;
-                    }
-                    if (node.isClickable()) {
-                        if (submit == null
-                                && (combined.contains("log in") || combined.contains("login")
-                                    || combined.contains("sign in") || combined.contains("signin")
-                                    || combined.contains("sign up") || combined.contains("signup")
-                                    || combined.contains("create account") || combined.contains("register")
-                                    || combined.contains("continue") || combined.contains("next"))) {
-                            submit = node;
-                        }
-                        if (advance == null
-                                && (combined.contains("get started") || combined.contains("skip")
-                                    || combined.contains("accept") || combined.contains("agree")
-                                    || combined.contains("got it") || combined.contains("let's go")
-                                    || combined.contains("begin") || combined.contains("okay")
-                                    || combined.contains("allow") || combined.contains("continue"))) {
-                            advance = node;
-                        }
-                    }
+                } else if (id != null && id.startsWith(app + ":id/")) {
+                    String control = id.substring(id.indexOf('/') + 1);
+                    if ("tierMemberTextView".equals(control)) member = true;
+                    if ("back_button_email".equals(control)) backEmail = node;
+                    if ("back_button_log_in".equals(control)) loginForm = true;
+                    if ("back_button_sign_up".equals(control)) backSignup = node;
+                    if ("logIn".equals(control) && node.isClickable()) login = node;
+                    if ("emailAddress".equals(control) && node.isEditable() && !node.isPassword()) field = node;
+                    if ("password".equals(control) && node.isEditable() && node.isPassword()) pass = node;
+                    if (node.isClickable() && "loginButton".equals(control)) submit = node;
                 }
                 if (node.isClickable()) {
                     String navLabel = (String.valueOf(node.getContentDescription()) + " "
@@ -136,6 +106,34 @@ public final class SignInScreen extends Instrumentation {
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
         return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? "ok" : "unavailable";
+    }
+
+    private boolean empty(AccessibilityNodeInfo node) {
+        return node.isShowingHintText() || node.getText() == null || node.getText().length() == 0;
+    }
+
+    private String coffeeLogin(UiAutomation ui, Screen screen) {
+        AccessibilityNodeInfo address = screen.field, secret = screen.pass;
+        if (email == null || password == null || !address.refresh() || !secret.refresh()) return "unavailable";
+        if (!empty(address) && !email.contentEquals(address.getText())) return "occupied";
+        if (!empty(secret)) return "occupied";
+        if (!setText(address, email).equals("ok") || !address.refresh()
+                || !email.contentEquals(address.getText())) return "unavailable";
+        if (!secret.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
+        SystemClock.sleep(180);
+        if (!secret.refresh() || !secret.isFocused() || !setText(secret, password).equals("ok")) return "unavailable";
+        if ("auto".equals(mode)) {
+            // Coffee Bean adds loginButton only after validating both inputs.
+            for (int attempt = 0; attempt < 20; attempt++) {
+                SystemClock.sleep(100);
+                Screen updated = new Screen(app);
+                updated.visit(ui.getRootInActiveWindow(), 0);
+                if (updated.submit != null && updated.field != null && updated.pass != null
+                        && !empty(updated.field) && email.contentEquals(updated.field.getText()) && !empty(updated.pass)
+                        && updated.submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "auto";
+            }
+        }
+        return "filled";
     }
 
     private String runShortcut(UiAutomation ui) {
@@ -170,8 +168,31 @@ public final class SignInScreen extends Instrumentation {
                 }
                 continue;
             }
-            if (screen.field != null || screen.emailField != null) {
-                AccessibilityNodeInfo field = screen.emailField != null ? screen.emailField : screen.field;
+            if (!screen.salt && !(email == null && screen.loginForm && screen.field != null)) {
+                if (screen.member) return "signed_in";
+                if (screen.backEmail != null) {
+                    if (selected || !"auto".equals(mode)) return "verification";
+                    // Retry after the user has verified in the browser.
+                    if (screen.backEmail.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        SystemClock.sleep(350);
+                        continue;
+                    }
+                }
+                if (selected) { SystemClock.sleep(120); continue; }
+                if (screen.loginForm && screen.field != null && screen.pass != null) {
+                    String result = coffeeLogin(ui, screen);
+                    if (!"auto".equals(result)) return result;
+                    selected = true;
+                    continue;
+                }
+                AccessibilityNodeInfo go = screen.backSignup != null ? screen.backSignup : screen.login;
+                if (go != null && go.refresh() && go.isVisibleToUser()
+                        && go.performAction(AccessibilityNodeInfo.ACTION_CLICK)) SystemClock.sleep(300);
+                else SystemClock.sleep(120);
+                continue;
+            }
+            if (screen.field != null) {
+                AccessibilityNodeInfo field = screen.field;
                 if (!field.refresh() || !field.isVisibleToUser()) continue;
                 if (field.getText() != null && field.getText().length() != 0 && email != null) return "occupied";
                 if (email == null) {
@@ -189,59 +210,25 @@ public final class SignInScreen extends Instrumentation {
                     if (!field.refresh() || !field.isFocused()) return "unavailable";
                 }
                 if (!setText(field, email).equals("ok")) return "unavailable";
-                if (password != null && screen.pass != null) {
-                    AccessibilityNodeInfo pass = screen.pass;
-                    if (pass.refresh() && pass.isVisibleToUser()) {
-                        if (!pass.isFocused() && !pass.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
-                        if (!setText(pass, password).equals("ok")) return "unavailable";
-                    }
-                }
-                // Complete a signup form by filling name and birthday when present.
-                AccessibilityNodeInfo[] extras = {
-                    screen.firstNameField, screen.lastNameField, screen.birthdayField
-                };
-                String[] extraValues = { firstName, lastName, birthday };
-                for (int i = 0; i < extras.length; i++) {
-                    AccessibilityNodeInfo extra = extras[i];
-                    if (extra == null || extraValues[i] == null) continue;
-                    if (!extra.refresh() || !extra.isVisibleToUser()) continue;
-                    if (extra.getText() != null && extra.getText().length() != 0) continue;
-                    if (!extra.isFocused() && !extra.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
-                    SystemClock.sleep(80);
-                    if (!extra.refresh()) return "unavailable";
-                    if (!setText(extra, extraValues[i]).equals("ok")) return "unavailable";
-                }
-                if ("auto".equals(mode)) {
-                    AccessibilityNodeInfo submit = screen.next != null ? screen.next
-                            : screen.submit != null ? screen.submit : screen.advance;
-                    if (submit != null && submit.refresh() && submit.isVisibleToUser()
-                            && submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "auto";
-                    return "filled";
-                }
+                if ("auto".equals(mode) && screen.next != null && screen.next.refresh()
+                        && screen.next.isVisibleToUser()
+                        && screen.next.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "auto";
                 return "filled";
             }
-            if (screen.salt) {
-                if (email != null && !"auto".equals(mode)) return "other";
-                AccessibilityNodeInfo nextNode = null;
-                if (screen.intro && !closed) { nextNode = screen.close; closed = nextNode != null; }
-                else if (screen.drawer && !selected && screen.login != null) { nextNode = screen.login; selected = true; }
-                else if (!screen.intro && !screen.drawer && !selected && !opened && screen.more != null) { nextNode = screen.more; opened = true; }
-                else if (screen.drawer && screen.login == null && screen.close != null && !selected) return "menu";
-                if (nextNode != null) {
-                    if (nextNode.refresh() && nextNode.isVisibleToUser()) {
-                        if (!nextNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
-                        SystemClock.sleep(240);
-                    } else SystemClock.sleep(120);
+            if (email != null && !"auto".equals(mode)) return "other";
+            AccessibilityNodeInfo nextNode = null;
+            if (screen.intro && !closed) { nextNode = screen.close; closed = nextNode != null; }
+            else if (screen.drawer && !selected && screen.login != null) { nextNode = screen.login; selected = true; }
+            else if (!screen.intro && !screen.drawer && !selected && !opened && screen.more != null) { nextNode = screen.more; opened = true; }
+            else if (screen.drawer && screen.login == null && screen.close != null && !selected) return "menu";
+            if (nextNode != null) {
+                if (nextNode.refresh() && nextNode.isVisibleToUser()) {
+                    if (!nextNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
+                    SystemClock.sleep(240);
                 } else SystemClock.sleep(120);
-            } else {
-                // Generic app: actively advance through onboarding until the form appears,
-                // mirroring how the Salt & Straw path drives intro -> menu -> Log In.
-                AccessibilityNodeInfo go = screen.advance != null ? screen.advance : screen.submit;
-                if (go != null && go.refresh() && go.isVisibleToUser()) {
-                    if (go.performAction(AccessibilityNodeInfo.ACTION_CLICK)) SystemClock.sleep(280);
-                } else SystemClock.sleep(120);
-            }
+            } else SystemClock.sleep(120);
         } while (SystemClock.uptimeMillis() < until);
+        if (!DEFAULT_APP.equals(app) && selected) return "auto";
         return "unavailable";
     }
 }
