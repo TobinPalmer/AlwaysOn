@@ -149,7 +149,7 @@ fn available(c: &SaltStrawConfig, email: &str) -> bool {
 async fn inbox_choices(State(ctx): State<Ctx>) -> ApiResult<Json<Vec<String>>> {
     let c = config(ctx.module_config("saltstraw"));
     Ok(Json(
-        crate::mail::existing(&ctx)
+        crate::mail::existing_agentmail(&ctx)
             .await?
             .into_iter()
             .map(|(email, _)| email)
@@ -189,7 +189,7 @@ async fn signup(
     let (email, mailbox) = if i.existing_inbox {
         let selected = i.email.as_deref().unwrap_or_default().trim();
         // Resolve against the provider again under the signup lock. Never trust a client ID.
-        crate::mail::existing(&ctx)
+        crate::mail::existing_agentmail(&ctx)
             .await?
             .into_iter()
             .find(|(email, _)| email.eq_ignore_ascii_case(selected) && available(&c, email))
