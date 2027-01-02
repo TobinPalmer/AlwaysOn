@@ -836,11 +836,14 @@ async fn inbox(
     .await
 }
 
+mod android;
+
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/insomnia", get(status))
         .route("/insomnia/inbox", get(inbox))
         .route("/insomnia/birthday/{id}", post(update_birthday))
+        .route("/insomnia/open-account", post(android::open_account))
         .route("/insomnia/signup", post(signup))
         .route("/insomnia/confirm", post(confirm))
         .route("/insomnia/resend", post(resend))

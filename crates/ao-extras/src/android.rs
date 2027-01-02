@@ -21,7 +21,7 @@ mod salt_screen;
 mod salt_sign_in;
 use idle::IdleReset;
 pub use salt_screen::{
-    coffee_screen, salt_order_screen, salt_screen, verify_coffee, SALT_SCREEN_AVAILABLE,
+    coffee_screen, insomnia_screen, salt_order_screen, salt_screen, verify_coffee, SALT_SCREEN_AVAILABLE,
 };
 pub use salt_sign_in::SaltSignIn;
 
@@ -198,7 +198,7 @@ const TEMPLATE_PACKAGES: [&str; 4] = [
     "com.coffeebean.apps.production",
     "com.thanx.saltandstraw",
     "com.mobilerun.portal",
-    "com.insomniacookies.insomnia",
+    INSOMNIA_PACKAGE,
 ];
 
 fn installer_candidates(package: &str) -> Vec<PathBuf> {
@@ -368,6 +368,7 @@ fn install_templates(serial: &str, installers: &[PathBuf]) -> bool {
 // Grant only the foreground permissions declared by the merchant APK.
 // Never grant all permissions to the other apps on a shared emulator.
 pub const SALT_STRAW_PACKAGE: &str = "com.thanx.saltandstraw";
+pub const INSOMNIA_PACKAGE: &str = "com.insomniacookies.insomnia";
 pub const COFFEE_BEAN_PACKAGE: &str = "com.coffeebean.apps.production";
 
 fn grant_location(serial: &str, package: &str) -> bool {
@@ -837,6 +838,12 @@ pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiRe
 /// checks, location grant and idle-reset timer as the Salt & Straw launch.
 pub async fn open_coffee_bean(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
     open_app(ctx, id, expected_reset, COFFEE_BEAN_PACKAGE, launch_coffee_bean).await
+}
+
+pub async fn open_insomnia(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
+    open_app(ctx, id, expected_reset, INSOMNIA_PACKAGE, |serial| {
+        launch_app(serial, INSOMNIA_PACKAGE, "Insomnia Cookies")
+    }).await
 }
 
 async fn open_app(

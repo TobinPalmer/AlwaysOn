@@ -16,6 +16,7 @@ try {
       return send(profile);
     }
     if (api === '/mail/settings') return send({ provider: 'duckmail' });
+    if (api === '/android/instances') return send({ instances: [{id:'test', name:'Test phone', last_reset_ms:1, running:true}] });
     if (api === '/devices') return send({ devices: [] });
     return send({ defaults: profile, accounts: [] });
   });

@@ -17,7 +17,7 @@ pub(super) async fn checked_session(
         .try_lock()
         .map_err(|_| ApiError::Conflict("Android is busy. Try again shortly.".into()))?;
     let instance = find_instance(&store(ctx), device)?;
-    let disconnected = || ApiError::Conflict("Reopen Salt & Straw on the original device.".into());
+    let disconnected = || ApiError::Conflict("Reopen the app on the original Android device.".into());
     if instance.last_reset_ms != reset_ms || !instance.salt_straw_installed || !instance.running {
         return Err(disconnected());
     }

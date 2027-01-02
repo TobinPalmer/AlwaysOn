@@ -33,6 +33,7 @@
         if (signal.aborted || model.current !== id || model.code) return;
         if (code && /^\d{4}$/.test(code)) {
           model.code = code;
+          if (model.autoVerifyId === id && model.account) void model.verify(model.account);
           return;
         }
         timer = setTimeout(() => void check(id), 2000);
@@ -55,7 +56,7 @@
       <form onsubmit={e => { e.preventDefault(); void model.verify(account); }}>
         <strong>Verify {account.phone}</strong>
         {#if account.smscode_order_id}
-          <p role="status">{model.code ? 'Review the code and tap Verify code.' : smsStatus || 'Waiting for the SMSCode text…'}</p>
+          <p role="status">{model.code ? (busy ? 'Verifying your phone…' : 'Review the code and tap Verify code.') : smsStatus || 'Waiting for the SMSCode text…'}</p>
           {#if smsStatus}<Button variant="tinted" label="Check again" disabled={busy} onclick={() => model.pollVersion++} />{/if}
         {:else}
           <p>Enter the four-digit code sent to your phone.</p>
@@ -106,7 +107,7 @@
       </fieldset>
       <div class="wide line">Rent a US number<Switch label="Rent a US number" bind:checked={model.draft.rent} disabled={busy} /></div>
         {#if model.draft.rent}
-          <p class="wide">SMSCode charges for one number. We’ll check for the code for 30 seconds.</p>
+          <p class="wide">SMSCode charges for one number. We’ll verify the text automatically.</p>
         {:else}
         <fieldset class="wide phone" disabled={busy}>
           <label>Country code

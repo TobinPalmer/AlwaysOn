@@ -10,6 +10,7 @@
   import AccountRow from './accounts/AccountRow.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
+  import PhoneHeader from './android/PhoneHeader.svelte';
   import AndroidScreen from './android/AndroidScreen.svelte';
   import { devices, createDevice, resetDevice, confirmReset, watchReset, resetNotice, type Device } from './android/device';
   import type { PageProps } from '$lib/router/routes';
@@ -69,7 +70,8 @@
     if (saving) return;
     loading = true;
     try {
-      const [data, list] = await Promise.all([api.get<Status>('/coffeebean'), devices()]);
+      const [data, all] = await Promise.all([api.get<Status>('/coffeebean'), devices()]);
+      const list = all.filter(d => !d.salt_straw_only);
       status = data;
       instances = list;
       error = '';
@@ -116,7 +118,6 @@
       open = '';
       // One press: create the account and open the app on the phone.
       await launch(device);
-      toast.success('Account created and sign-in started.');
       ok = true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not create an account');
@@ -188,7 +189,6 @@
       autoFlow = !signedIn;
       if (signedIn) {
         if (id) sessionStorage.setItem(key, id);
-        toast.success('Signed in to Coffee Bean.');
       } else if (result.state === 'verification') {
         linkError = 'Coffee Bean still needs verification. Check for a newer email and retry.';
       } else {
@@ -284,9 +284,8 @@
   onMount(() => { void load(); });
 </script>
 
-<Page title="Coffee Bean" onrefresh={load}>
+<Page title="Coffee Bean" large={false} onrefresh={load}>
   {#snippet actions()}
-    <Button round icon="chart" label="View stats" to="stats" />
     <Button round icon="devices" label="Manage devices" to="android" />
   {/snippet}
   {#if error}
@@ -300,26 +299,20 @@
   {:else if status}
     {#if device}
       {@const d = device}
-      <div class="line">
-        <h2>{phoneName(d)}</h2>
-        {#if d.idle_reset?.state === 'waiting'}<span class="caption">{resetNotice(d)}. This erases all apps' data.</span>{/if}
-        {#if d.idle_reset?.state === 'failed'}<span class="problem" role="alert">{resetNotice(d)}</span>{/if}
-      </div>
-      <ListGroup header="Phone">
-        <div class="phones">
-          {#each instances as inst (inst.id)}
-            <Button size="sm" variant={inst.id === selectedId ? 'filled' : 'gray'} label={phoneName(inst)}
-              disabled={busy} onclick={() => chooseDevice(inst.id)} />
-          {/each}
-          <Button size="sm" variant="plain" label="Set up a dedicated device" disabled={busy} loading={creating} onclick={create} />
-        </div>
-      </ListGroup>
+      <PhoneHeader device={d} {instances} name={phoneName} label="Coffee Bean emulator" disabled={busy} choose={chooseDevice}>
+        <Button size="sm" variant="tinted" icon="plus" label="New phone" disabled={busy} loading={creating} onclick={create} />
+      </PhoneHeader>
+      {#if !showing && d.idle_reset?.state === 'waiting'}
+        <p class="caption">{resetNotice(d)}. This erases all apps and data.</p>
+      {:else if d.idle_reset?.state === 'failed'}
+        <p class="problem" role="alert">{resetNotice(d)}</p>
+      {/if}
       {#if resetting || autoResetting}
         <p class="caption" role="status">Erasing {d.name} and reinstalling apps…</p>
       {:else if !current}
         <Signup coffee busy={saving} disabled={busy} submit={signup} {status} />
-        <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
-          onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} />
+        <div class="app-toggle"><Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
+          onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} /></div>
       {:else}
         <div class="session">
           <strong>{current.email}</strong>
@@ -331,14 +324,12 @@
             <span role="status">Coffee Bean member dashboard open.</span>
           {:else if autoFlow}
             <span role="status">Coffee Bean will sign in automatically when the verification email arrives.</span>
-            <Button size="sm" variant="tinted" label="Retry verification"
-              disabled={busy} onclick={openVerification} />
           {:else if canNavigate}
-            <span>Tap Sign in to open the form, fill your email and password and submit automatically.</span>
+            <span>Ready to sign in.</span>
           {:else}
             <span>Open the app and sign in with your saved email and password.</span>
           {/if}
-          {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
+          {#if linkError && !fullscreen}<span role="alert" class="problem">{linkError}</span>{/if}
         </div>
         {#if !showing}
           <div class="session">
@@ -353,15 +344,15 @@
             <AndroidScreen bind:fullscreen device={d} email={current?.email} reset={() => resetAfterOrder(d)} typing={!!shortcut || openingVerification}>
               {#snippet accountAction(isFullscreen)}
                 {#if current}
-                  {#if canNavigate}
-                    <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen} variant={autoFlow ? 'gray' : 'filled'}
+                  {#if canNavigate && !signedIn}
+                    <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen && !autoFlow} variant={autoFlow ? 'gray' : 'filled'}
                       label={openingVerification ? 'Verifying…' : shortcut === 'auto' ? 'Signing in…' : autoFlow ? 'Retry sign-in' : 'Sign in'} disabled={busy} loading={!!shortcut || openingVerification}
                       onclick={() => autoFlow ? resumeSignIn(d) : controlScreen('auto')} />
                   {/if}
                   {#if autoFlow}
                     <Button size="sm" variant="tinted" label="Retry verification" disabled={busy} onclick={openVerification} />
                   {/if}
-                  {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
+                  {#if linkError && isFullscreen}<span role="alert" class="problem">{linkError}</span>{/if}
                 {/if}
               {/snippet}
             </AndroidScreen>
@@ -372,7 +363,7 @@
         {@const inboxEmail = current.email}
         <div class="surface mail">
           {#key inboxEmail}
-            <AccountInbox service="coffeebean" email={current.email} waiting={!signedIn} onVerification={verificationReady} />
+            <AccountInbox service="coffeebean" email={current.email} waiting={!signedIn} verified={signedIn} onVerification={verificationReady} />
           {/key}
         </div>
       {/if}
@@ -384,42 +375,44 @@
         </div>
       </ListGroup>
     {/if}
-    <div class="line">
-      <h2>Accounts</h2>
-      <Button size="sm" variant="plain" to="stats" label={String(status.total_created ?? accounts.length) + ' created'} />
-    </div>
-    {#if accounts.length}
-      <ListGroup>
+    {@const total = status.total_created ?? accounts.length}
+    <ListGroup header="Saved accounts">
+      {#snippet action()}
+        <Button size="sm" variant="plain" to="stats" icon="chart" label={String(total) + ' created'} />
+      {/snippet}
+      {#if accounts.length}
         {#each accounts as account (account.email)}
-          <AccountRow service="coffeebean" {account} onVerification={verificationReady}
+          <AccountRow service="coffeebean" {account} showInbox={account.email !== current?.email} onVerification={verificationReady}
             selected={selected === account.email} open={open === account.email}
             onopenchange={v => open = v ? account.email : ''}
             onselect={() => selected = selected === account.email ? null : account.email}
             ondelete={() => remove(account.email)}
             waiting={fresh === account.email} {revision}>
             {#snippet actions()}
-              <div class="copies">
-                <Button size="sm" variant="tinted" label="Open on phone" disabled={busy} onclick={() => openSaved(account)} />
+              <div class="saved-action">
+                <Button full variant="tinted" label="Open on phone" disabled={busy} onclick={() => openSaved(account)} />
               </div>
             {/snippet}
           </AccountRow>
         {/each}
-      </ListGroup>
-    {:else}
-      <p>Your new inbox and verification link will appear here.</p>
-    {/if}
+      {:else}
+        <p class="empty">Your accounts and inboxes will appear here.</p>
+      {/if}
+    </ListGroup>
   {/if}
 </Page>
 
 <style>
+  .app-toggle { display:flex; justify-content:center; margin:-6px 0 18px; }
   .line { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:4px 4px 6px; min-height:44px; }
-  h2 { font-size:var(--fs-title3); letter-spacing:-.02em; }
+  .empty { padding:16px; margin:0; }
   p { color:var(--label-2); margin:4px; line-height:1.45; font-size:var(--fs-subhead); }
-  .caption { color:var(--label-2); font-size:var(--fs-footnote); margin:4px; }
-  .problem { color:#c0392b; font-size:var(--fs-footnote); margin:4px; }
-  .session { display:grid; gap:8px; margin:8px 4px; }
+  .caption { color:var(--label-2); font-size:var(--fs-footnote); margin:0 0 12px; }
+  .problem, .session .problem { color:var(--bad); font-size:var(--fs-footnote); margin:4px; }
+  .session { display:grid; gap:4px; padding:0 0 12px; }
+  .session span { font-size:var(--fs-subhead); color:var(--label-2); line-height:1.45; }
   .session strong { overflow-wrap:anywhere; }
-  .phones { display:flex; flex-wrap:wrap; gap:8px; padding:8px 4px; }
-  .surface { margin:8px 4px; }
+  .saved-action { padding:0 16px 8px; }
+  .surface { margin:0 0 18px; }
   .account { display:grid; gap:10px; padding:14px 16px; }
 </style>

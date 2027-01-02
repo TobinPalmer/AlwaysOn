@@ -33,6 +33,7 @@ the routes or this guide. Assign each new operation an explicit scope in `web/ap
 | GET | `/coffeebean/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
 | GET | `/saltstraw/latest-email` | Sync the saved inbox for the supplied email and fetch its latest message. |
 | GET | `/insomnia` | List saved Insomnia Cookies account profiles, suggested_email and total_created. |
+| POST | `/insomnia/open-account` | Send `{account_id,device,device_reset_ms,switch_account?}` to sign into Insomnia on the selected Android session. Returns `{instance,state}`. Only set switch_account after confirming a change of user. Managed inboxes supply the fresh email code automatically. |
 | POST | `/insomnia/signup` | Start registration with a personal email or managed inbox_address. Set auto_rent to false and supply a phone to avoid paid SMS rental. Check pending accounts before retrying. |
 | GET | `/insomnia/inbox` | Supply email to sync a managed inbox. Add id to read a saved message. |
 | POST | `/insomnia/confirm` | Verify the pending account_id with a four-digit code string. |

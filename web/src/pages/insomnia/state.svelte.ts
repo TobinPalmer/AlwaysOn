@@ -24,6 +24,8 @@ export class InsomniaState {
   busy = $state('');
   error = $state('');
   ready = $state(false);
+  autoVerifyId = $state('');
+  onVerified?: (account: Account) => void;
 
   private async run(action: string, work: () => Promise<void>, success?: string) {
     if (this.busy) return;
@@ -59,6 +61,7 @@ export class InsomniaState {
       this.draft = blank(this.profile, this.suggestion);
     }
     if (!id) this.draft.birthday = insomniaBirthday(this.profile);
+    this.autoVerifyId = '';
     this.current = id;
     this.pollVersion++;
     this.code = this.error = '';
@@ -86,6 +89,7 @@ export class InsomniaState {
       this.save([account, ...this.accounts.filter(a => a.id !== replacement?.id)]);
       this.draft = blank(this.profile, this.suggestion);
       this.select(account.id);
+      if (account.smscode_order_id) this.autoVerifyId = account.id;
     });
   }
 
@@ -97,14 +101,17 @@ export class InsomniaState {
     }, 'New code sent by text.');
   }
 
-  verify(account: Account) {
-    return this.run(account.id, async () => {
+  async verify(account: Account) {
+    let verified: Account | undefined;
+    await this.run(account.id, async () => {
       const updated = await api.confirmSignup(account.id, this.code);
+      verified = updated;
       this.save(this.accounts.map(a => a.id === account.id ? updated : a));
       this.select(account.id);
       const profile = await api.getUser(account.id);
       this.save(this.accounts.map(a => a.id === account.id ? { ...a, ...profile } : a));
-    }, 'Phone verified. Signed in.');
+    });
+    if (verified) this.onVerified?.(verified);
   }
 
   remove(id: string) {

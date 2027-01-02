@@ -14,6 +14,7 @@ public final class SignInScreen extends Instrumentation {
     private String email;
     private String password;
     private String coupon;
+    private String otp;
     private String mode;
     private String app;
 
@@ -22,6 +23,7 @@ public final class SignInScreen extends Instrumentation {
         email = args.getString("email");
         password = args.getString("password");
         coupon = args.getString("coupon");
+        otp = args.getString("otp");
         mode = args.getString("mode");
         app = args.getString("package");
         if (mode == null) mode = email == null ? "navigate" : "fill";
@@ -36,7 +38,9 @@ public final class SignInScreen extends Instrumentation {
             AccessibilityServiceInfo info = ui.getServiceInfo();
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
             ui.setServiceInfo(info);
-            status = runShortcut(ui);
+            status = InsomniaLogin.APP.equals(app)
+                ? new InsomniaLogin(email, otp, "switch".equals(mode)).run(ui)
+                : runShortcut(ui);
         } catch (RuntimeException ignored) {
             // A transition may invalidate the active window. Return no view text.
         }

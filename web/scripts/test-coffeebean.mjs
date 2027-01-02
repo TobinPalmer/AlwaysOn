@@ -66,13 +66,20 @@ try {
 
   // The automation also reports a login field that already contains text.
   state = 'signed_in';
+  const tools = page.getByRole('button', {name: 'More', exact: true}).last();
+  await tools.click();
+  await page.getByRole('button', {name: 'Type email', exact: true}).waitFor();
+  await page.getByRole('button', {name: 'Reset device', exact: true}).waitFor();
+  await page.getByRole('button', {name: 'Less', exact: true}).click();
+  assert.equal(await page.getByRole('button', {name: 'Reset device', exact: true}).count(), 0);
   const reopened = page.waitForResponse(r => r.url().endsWith('/coffeebean/sign-in-screen'));
   await page.getByRole('button', { name: 'Open on phone', exact: true }).click();
   await reopened;
   await page.getByText('Coffee Bean member dashboard open.').waitFor();
   assert.deepEqual(writes.slice(4).map(w => w.api), ['/coffeebean/open-account', '/coffeebean/sign-in-screen']);
   state = 'occupied';
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: 'Sign in', exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Open on phone', exact: true }).click();
   await page.getByText('The field already has text. Check the address before continuing.').first().waitFor();
   assert.deepEqual(errors, []);
 
@@ -97,6 +104,7 @@ try {
   await refresh.first().click();
   await page.waitForTimeout(300);
   assert.equal(writes.length, count + 2);
+  assert.equal(await page.getByRole('button', { name: 'Verify your email on Android' }).count(), 0);
   assert.equal(page.context().pages().length, 1);
   assert.deepEqual(errors, []);
   console.log('Inbox refresh, duplicate suppression and manual Android verification passed.');

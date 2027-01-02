@@ -5,8 +5,11 @@
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import type { InsomniaState } from './state.svelte.js';
 
-  let { model }: { model: InsomniaState } = $props();
-  const busy = $derived(!!model.busy);
+  import type { Account } from './insomniaApi';
+  let { model, openAndroid, androidBusy, activeId, onPending }: {
+    model: InsomniaState; onPending: (id: string) => void; openAndroid?: (a: Account) => void; androidBusy: boolean; activeId: string;
+  } = $props();
+  const busy = $derived(!!model.busy || androidBusy);
   let watching = $state('');
   let revision = $state(0);
 
@@ -27,18 +30,21 @@
   {#each model.accounts as account (account.id)}
     {@const pending = account.status === 'pending'}
     {@const active = account.status === 'signed_in'}
-    <AccountRow service="insomnia" {account} waiting={watching === account.email} {revision} selected={expanded === account.id}
-      subtitle="{account.phone} · {pending ? 'Pending' : active ? 'Signed in' : 'Verified'}"
+    <AccountRow showInbox={account.id !== activeId} service="insomnia" {account} waiting={watching === account.email} {revision} selected={expanded === account.id}
+      subtitle="{account.phone} · {pending ? 'Pending' : active ? 'Phone verified' : 'Verified'}"
       open={open === account.id} onopenchange={value => open = value ? account.id : ''}
       onselect={() => selected = expanded === account.id ? '' : account.id}
-      ondelete={() => model.remove(account.id)}>
+      ondelete={() => { if (!busy) void model.remove(account.id); }}>
       {#snippet actions()}
         <div class="actions">
           {#if pending && model.current !== account.id}
-            <Button size="sm" variant="tinted" label="Verify" disabled={busy} onclick={() => model.select(account.id)} />
+            <Button size="sm" variant="tinted" label="Verify" disabled={busy} onclick={() => onPending(account.id)} />
           {:else if !pending}
-            <Button size="sm" variant="tinted" label="Sign in with email" onclick={() => signIn(account.email)} />
-            <span>In the app, choose “Continue with Email” and paste your email. {account.has_inbox ? 'Copy the code below.' : 'Check your own inbox for the code.'}</span>
+            {#if openAndroid && activeId !== account.id}
+              <Button full label="Sign in on Android" disabled={busy} onclick={() => openAndroid?.(account)} />
+            {/if}
+            <Button size="sm" variant="tinted" label="Sign in with email" disabled={busy} onclick={() => signIn(account.email)} />
+            {#if !openAndroid}<span>Choose Continue with Email in the app and paste the copied address.</span>{/if}
           {/if}
         </div>
       {/snippet}

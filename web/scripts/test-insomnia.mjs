@@ -9,6 +9,8 @@ const page = await browser.newPage({ ...devices['iPhone 13'], serviceWorkers: 'b
 const button = name => page.getByRole('button', { name, exact: true });
 const errors = [];
 let account, draft, mailbox, polls = 0;
+const android = { id: 'shared', name: 'Android clone 1', running: true, last_reset_ms: 42, salt_straw_installed: true };
+const launches = [];
 try {
   page.setDefaultTimeout(7000);
   await page.addInitScript(() => {
@@ -24,6 +26,11 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.routeWebSocket('**/*', () => {});
   await mockAgent(page, ({ api, request, url, send }) => {
+    if (api === '/android/instances') return send({ instances: [android] });
+    if (api === '/insomnia/open-account') {
+      launches.push(request.postDataJSON());
+      return send({ instance: android, state: launches.length === 2 ? 'switch_required' : 'signed_in' });
+    }
     if (api === '/insomnia') return send({ suggested_email: 'TobinP11234@example.test', accounts: account ? [account] : [] });
     if (api === '/insomnia/signup') {
       draft = request.postDataJSON();
@@ -81,12 +88,17 @@ try {
   assert.equal(draft.inbox_address, 'TobinP15678@example.test');
   assert.equal(draft.birthday, expected);
   assert.equal(await page.getByText('old@example.test').count(), 0);
-  await page.waitForFunction(() => document.querySelector('input.code')?.value === '0123');
-  await button('Verify code').click();
+  await page.getByText('Signed in on Android.').waitFor();
+  assert.deepEqual(launches, [{ account_id: 'abc', device: 'shared', device_reset_ms: 42, switch_account: false }]);
   await button('Sign in with email').waitFor();
   assert.equal(await page.getByText(/Sign out|Forget|Pickup|Copy password/i).count(), 0);
   assert.equal(await button('Birthday').count(), 0);
   await page.getByText('Tobin P · ' + expected).waitFor();
+  await page.reload();
+  await button('Sign in on Android').click();
+  await button('Switch account').click();
+  await page.getByText('Signed in on Android.').waitFor();
+  assert.deepEqual(launches.map(l => l.switch_account), [false, false, true]);
   await page.reload();
   await button('Copy email').click();
   assert.equal(await page.evaluate(() => window.copied), account.email);

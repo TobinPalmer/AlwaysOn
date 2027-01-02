@@ -5,7 +5,7 @@
   import AccountInbox from './accounts/AccountInbox.svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
-  import Icon from '$lib/ui/Icon.svelte';
+  import PhoneHeader from './android/PhoneHeader.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
   import { deleteAccount, signupAccount, type SignupState, type SignupDetails } from './accounts/accountApi';
@@ -477,7 +477,6 @@
       chooseDevice(d.id, swapOpen);
       swapOpen = false;
       cartEmail = account.email;
-      toast.success('Account saved. Opening Salt & Straw…');
       await launch(d);
       return true;
     } catch (e) {
@@ -531,22 +530,12 @@
 
 {#snippet phoneHeader()}
   {#if device}
-    <div class="phone-header">
-      <div class="phone">
-        <h1 aria-live="polite">{phoneName(device)}</h1>
-        {#if !fullscreen && instances.length > 1}
-          <Icon name="chevron-down" size={16} />
-          <select aria-label="Salt & Straw emulator" disabled={busy} value={selectedId} onchange={e => chooseDevice(e.currentTarget.value)}>
-            {#each instances as item}
-              <option value={item.id}>{phoneName(item)} · {starting.includes(item.id) ? 'Starting…' : item.running ? 'Online' : 'Stopped'}</option>
-            {/each}
-          </select>
-        {/if}
-      </div>
+    <PhoneHeader {device} {instances} name={phoneName} label="Salt & Straw emulator"
+      {fullscreen} {starting} disabled={busy} choose={id => chooseDevice(id)}>
       {#if partner || used || showing}
-        <Button variant="tinted" label="Swap" disabled={busy} onclick={openSwap} />
+        <Button variant="tinted" size="sm" label="Swap" disabled={busy} onclick={openSwap} />
       {/if}
-    </div>
+    </PhoneHeader>
   {/if}
 {/snippet}
 
@@ -580,14 +569,14 @@
           <p class="caption">Android couldn’t confirm location access. Allow location in Salt & Straw if prompted.</p>
         {/if}
         {#if !showing && d.idle_reset?.state === 'off'}
-          <p class="caption">After you open Salt & Straw, 30 minutes without input erases all data on this emulator.</p>
+          <p class="caption">After launch, 30 minutes idle erases all apps and data.</p>
         {:else if !showing && d.idle_reset?.state === 'waiting'}
           <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
         {/if}
         {#if !signupBlock(d)}
           <Signup busy={signingUp} disabled={busy || !!starting.length} submit={signup} {status} />
-          <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
-            onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} />
+          <div class="app-toggle"><Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
+            onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} /></div>
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
             {#if !d.idle_reset}<p class="caption">Reset after checkout erases the entire emulator.</p>{/if}
             <Button variant="plain" size="sm" label="Set up a dedicated device" disabled={busy} loading={creating} onclick={create} />
@@ -597,7 +586,7 @@
             <strong>{current?.email ?? (used ? 'Account in backup' : 'Incomplete installation')}</strong>
             {#if current}
               {#if signInId}
-                <span role="status">Email received. Tap Open sign-in link below.</span>
+                <span role="status">{openingLink ? 'Opening sign-in link…' : 'Sign-in link ready.'}</span>
               {:else if shortcut === 'navigate'}
                 <span role="status">Opening the sign-in screen…</span>
               {:else if shortcut === 'fill_email'}
@@ -610,14 +599,14 @@
                 <span role="status">The field already has text. Check the address before continuing.</span>
               {:else if emailState === 'filled'}
                 <span role="status">{autoFlow
-                  ? 'Email filled and submitted. Watching for the sign-in link…'
+                  ? 'Waiting for your sign-in email…'
                   : 'Tap Continue in Salt & Straw, then open the link here.'}</span>
               {:else if openedMail[current.email]}
                 <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
               {:else if canNavigate && showing}
-                <span>Tap Sign in to open the form, fill your email and submit it automatically.</span>
+                <span>Ready to sign in.</span>
               {:else}
-                <span>Request a sign-in email in the app. You can use Type email to fill in your address.</span>
+                <span>Open the app to request your sign-in email.</span>
               {/if}
             {:else}
               <span>Reset this device before creating an account.</span>
@@ -649,7 +638,7 @@
                       <Button size="sm" variant="tinted" label="Check inbox" disabled={busy} onclick={() => inbox?.watchForSignIn()} />
                     {/if}
                     {#if canNavigate}
-                      <Button size="sm" variant={emailField || emailState ? 'gray' : 'filled'}
+                      <Button size={fullscreen ? 'sm' : 'md'} full={!fullscreen && !emailState} variant={emailField || emailState ? 'gray' : 'filled'}
                         label={shortcut === 'fill_email' ? 'Filling…' : shortcut === 'auto' ? 'Signing in…' : 'Sign in'}
                         disabled={busy} loading={!!shortcut}
                         onclick={() => controlScreen('auto')} />
@@ -663,12 +652,13 @@
         {/if}
         {#if current}
           <div class="surface mail">
+            {#if checking || rewards}
             <div class="rewards">
               {#if checking}Checking rewards…
-              {:else if !rewards}Check rewards in the app.
-              {:else if !rewards.length}No rewards listed.
+              {:else if !rewards?.length}No rewards listed.
               {:else}<strong>Rewards</strong> {rewards.join(' · ')}{/if}
             </div>
+            {/if}
             {#key current.email}
               <AccountInbox bind:this={inbox} service="saltstraw" email={current.email} waiting onSignIn={signInMail} />
             {/key}
@@ -828,29 +818,22 @@
 </Sheet>
 
 <style>
+  .app-toggle { display:flex; justify-content:center; margin:-6px 0 18px; }
   .saved-action { display:grid; gap:8px; padding:0 16px 12px; font-size:var(--fs-footnote); line-height:1.4; color:var(--label-2); }
   .saved-action .problem { padding:0; margin:0; }
-  .phone-header, .session-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; }
-  .phone-header { margin:0 4px 12px; }
-  .phone { position:relative; display:flex; align-items:center; gap:6px; min-width:0; min-height:44px; }
-  .phone h1 { margin:0; font-size:var(--fs-title2); line-height:1.15; letter-spacing:-0.02em; overflow-wrap:anywhere; }
-  .phone :global(svg) { flex:none; color:var(--label-2); }
-  .phone select { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
-  .phone:focus-within { outline:2px solid var(--accent); outline-offset:3px; border-radius:var(--r-sm); }
-  .session-actions { flex-wrap:wrap; }
-  .screen .phone-header { margin-bottom:0; }
+  .session-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
   .selector, .problem { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:0 4px; margin-bottom:12px; }
   .selector select { min-width:0; max-width:100%; color:var(--label); font:inherit; background:var(--surface); border-radius:12px; padding:10px 12px; min-height:44px; }
   .selector select:only-child { width:100%; }
   .problem, .caption, .session span { font-size:var(--fs-subhead); line-height:1.45; color:var(--label-2); }
   .problem { color:var(--bad); overflow-wrap:anywhere; }
-  .caption { margin:0 4px 4px; }
-  .session { display:grid; gap:5px; padding:0 4px 14px; overflow-wrap:anywhere; }
+  .caption { margin:0 0 12px; }
+  .session { display:grid; gap:4px; padding:0 0 12px; overflow-wrap:anywhere; }
   .hint { font-size:var(--fs-footnote); color:var(--accent); font-weight:var(--w-semibold); text-align:center; }
-  .screen, .mail { margin:12px 0; }
+  .screen, .mail { margin:0 0 18px; }
   .rewards { padding:14px 16px; border-bottom:1px solid var(--separator); color:var(--label-2); font-size:var(--fs-subhead); }
-  details { margin:20px 0; }
-  summary { padding:12px 4px; cursor:pointer; font-weight:var(--w-semibold); }
+  details { margin:20px 0; border-block:1px solid var(--separator); }
+  summary { padding:16px 0; cursor:pointer; font-weight:var(--w-semibold); }
   .account { display: grid; gap: 5px; padding: 14px 16px; }
   .account span { color: var(--label-2); font-size: var(--fs-subhead); margin: 0; }
   .account a { color: var(--accent); font-weight: var(--w-semibold); }

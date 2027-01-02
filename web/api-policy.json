@@ -306,6 +306,7 @@
     "POST /input/text": "desktop",
     "POST /insomnia/birthday/{id}": "insomnia",
     "POST /insomnia/confirm": "insomnia",
+    "POST /insomnia/open-account": "insomnia",
     "POST /insomnia/resend": "insomnia",
     "POST /insomnia/signout": "insomnia",
     "POST /insomnia/signup": "insomnia",

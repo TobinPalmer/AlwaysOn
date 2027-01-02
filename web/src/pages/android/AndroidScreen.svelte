@@ -12,6 +12,7 @@
     onEmailTyped?: () => void; accountAction?: Snippet<[boolean]>;
     onScreenTap?: (x: number, y: number) => void; typing?: boolean;
   } = $props();
+  let toolsOpen = $state(false);
   let path = $derived('/android/instances/' + device.id);
   const layer = getLayer();
   let visible = $state(!document.hidden);
@@ -206,13 +207,20 @@
     {#if status}<span role="status">{status}</span>{/if}
   </div>
   <div class="controls">
-    {@render accountAction?.(fullscreen)}
-    <Button size="sm" variant="tinted" label={fullscreen ? 'Exit' : 'Full screen'} onclick={() => fullscreen = !fullscreen} />
-    <Button size="sm" variant="gray" label="Back" onclick={() => input({kind:'key', key:'BACK'})} />
-    <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
-    {#if email}<Button size="sm" variant="gray" label="Type email" disabled={typing} onclick={() => type(email ?? null, onEmailTyped)} />{/if}
+    {#if accountAction}<div class="primary">{@render accountAction(fullscreen)}</div>{/if}
+    <div class="toolbar">
+      <Button size="sm" variant="gray" icon="chevron-left" label="Back" onclick={() => input({kind:'key', key:'BACK'})} />
+      <Button size="sm" variant="tinted" label={fullscreen ? 'Exit' : 'Full screen'} onclick={() => fullscreen = !fullscreen} />
+      <Button size="sm" variant="gray" icon="ellipsis" label={toolsOpen ? 'Less' : 'More'} onclick={() => toolsOpen = !toolsOpen} />
+    </div>
     {#if status}<Button size="sm" variant="gray" label="Reconnect" onclick={() => retry++} />{/if}
-    <Button size="sm" variant="destructive" label="Reset device" onclick={reset} />
+    {#if toolsOpen}
+      <div class="extras">
+        <Button size="sm" variant="gray" label="Text" onclick={() => type(window.prompt('Type on Android'))} />
+        {#if email}<Button size="sm" variant="gray" label="Type email" disabled={typing} onclick={() => type(email ?? null, onEmailTyped)} />{/if}
+        <Button size="sm" variant="destructive" label="Reset device" disabled={typing} onclick={reset} />
+      </div>
+    {/if}
     {#if device.idle_reset?.state === 'waiting'}
       <span class="idle" class:soon={device.idle_reset.at_ms - Date.now() < 120000}>{resetNotice(device)}</span>
     {/if}
@@ -220,7 +228,7 @@
 </div>
 
 <style>
-  .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:8px; }
+  .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:14px 12px; }
   .frame { display:grid; grid-template-columns:minmax(0,1fr); place-items:center; min-height:0; position:relative; }
   canvas { display:block; width:auto; height:auto; max-width:100%; max-height:54dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }
   @media (orientation:portrait) {
@@ -228,6 +236,13 @@
   }
   .frame span { position:absolute; top:8px; pointer-events:none; color:#fff; background:#141414; padding:6px 10px; border-radius:9px; font-size:var(--fs-footnote); }
   .controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; justify-content:center; }
+  .controls > div { display:flex; align-items:center; justify-content:center; gap:8px; flex-wrap:wrap; width:100%; }
+  .primary:empty { display:none; }
+  .controls .toolbar { display:grid; grid-template-columns:1fr 1.25fr 1fr; gap:6px; }
+  .extras { padding:10px 0 4px; border-top:1px solid var(--separator); }
+  @media (max-width:365px), (orientation:landscape) and (max-height:520px) {
+    .controls .toolbar { display:flex; }
+  }
   .idle { color:var(--label-2); font-size:var(--fs-footnote); font-variant-numeric:tabular-nums; text-align:center; }
   .idle.soon { color:var(--bad); font-weight:var(--w-semibold); }
   .fullscreen { position:fixed; inset:0; z-index:100; margin:0; background:var(--bg); grid-template-rows:minmax(0, 1fr) auto; padding:max(8px, var(--safe-top)) var(--margin) max(8px, var(--safe-bottom)); }

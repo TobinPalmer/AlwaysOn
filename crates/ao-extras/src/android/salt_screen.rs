@@ -2,7 +2,7 @@
 //! navigate, fill a focused email field, or run the full `auto` pipeline that
 //! focuses the empty field, fills it (and the password when present) and clicks
 //! the submit button. Coffee Bean verification runs in a separate, temporary WebView.
-use super::{salt_sign_in::checked_session, tool, COFFEE_BEAN_PACKAGE, SALT_STRAW_PACKAGE};
+use super::{salt_sign_in::checked_session, tool, COFFEE_BEAN_PACKAGE, INSOMNIA_PACKAGE, SALT_STRAW_PACKAGE};
 use ao_core::{ApiError, ApiResult, Ctx};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
@@ -46,7 +46,8 @@ fn result(output: &[u8]) -> ApiResult<Value> {
             ];
             Ok(json!({"state":"ready","field":field}))
         }
-        Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification" | "loaded")) => Ok(json!({"state":state})),
+        Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification" | "loaded"
+            | "code_sent" | "pending_code" | "switch_required" | "check_code")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
 }
@@ -94,11 +95,11 @@ fn instruction(
     mode: Option<&str>,
     package: &str,
 ) -> ApiResult<String> {
-    if package != SALT_STRAW_PACKAGE && package != COFFEE_BEAN_PACKAGE {
+    if ![SALT_STRAW_PACKAGE, COFFEE_BEAN_PACKAGE, INSOMNIA_PACKAGE].contains(&package) {
         return Err(ApiError::bad("Unknown merchant package for the sign-in helper."));
     }
     let mode = mode.unwrap_or(if email.is_some() { "fill" } else { "navigate" });
-    if !["navigate", "fill", "auto", "order"].contains(&mode) {
+    if !["navigate", "fill", "auto", "order"].contains(&mode) && !(package == INSOMNIA_PACKAGE && mode == "switch") {
         return Err(ApiError::bad("Unknown helper mode."));
     }
     let mut params = format!("-e package '{package}' -e mode '{mode}' ");
@@ -203,6 +204,25 @@ pub async fn coffee_screen(
 ) -> ApiResult<Value> {
     let (email, password) = credentials.unzip();
     let command = instruction(email, password, None, auto.then_some("auto"), COFFEE_BEAN_PACKAGE)?;
+    screen(ctx, device, reset_ms, command).await
+}
+
+pub async fn insomnia_screen(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+    email: &str,
+    code: Option<&str>,
+    switch_account: bool,
+) -> ApiResult<Value> {
+    let mode = if switch_account { "switch" } else { "auto" };
+    let mut command = instruction(Some(email), None, None, Some(mode), INSOMNIA_PACKAGE)?;
+    if let Some(code) = code {
+        if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::bad("Expected a four-digit Insomnia login code."));
+        }
+        command = command.replace(COMPONENT, &format!("-e otp '{code}' {COMPONENT}"));
+    }
     screen(ctx, device, reset_ms, command).await
 }
 
@@ -352,6 +372,17 @@ mod tests {
         }
         assert!(instruction(None, None, None, Some("submit"), SALT_STRAW_PACKAGE).is_err());
         assert!(instruction(None, None, None, None, "com.evil.app").is_err());
+    }
+
+    #[test]
+    fn only_insomnia_can_switch_accounts() {
+        assert!(instruction(Some("a@example.test"), None, None, Some("switch"), SALT_STRAW_PACKAGE).is_err());
+        assert!(instruction(Some("a@example.test"), None, None, Some("switch"), COFFEE_BEAN_PACKAGE).is_err());
+        let login = instruction(Some("a@example.test"), None, None, Some("switch"), INSOMNIA_PACKAGE).unwrap();
+        assert!(login.contains("-e package 'com.insomniacookies.insomnia' -e mode 'switch'"));
+        for state in ["code_sent", "pending_code", "switch_required", "check_code", "signed_in"] {
+            assert_eq!(result(format!("AO_RESULT {state}").as_bytes()).unwrap()["state"], state);
+        }
     }
 
     #[test]

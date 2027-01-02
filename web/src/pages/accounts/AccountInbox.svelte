@@ -10,8 +10,8 @@
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
 
-  let { service, email, waiting = false, onSignIn, onVerification }: {
-    service: string; email: string; waiting?: boolean;
+  let { service, email, waiting = false, verified = false, onSignIn, onVerification }: {
+    service: string; email: string; waiting?: boolean; verified?: boolean;
     onSignIn?: (email: string, messageId: string) => void;
     onVerification?: (email: string, id: string, manual: boolean) => void;
   } = $props();
@@ -216,7 +216,9 @@
 
 {#snippet shortcut(link: MailLink, row: Message)}
   {#if isVerification(link.href)}
-    <button class="shortcut" onclick={() => onVerification?.(email, row.id, true)}>Verify on Android</button>
+    {#if !verified}
+      <button class="shortcut" onclick={() => onVerification?.(email, row.id, true)}>Verify on Android</button>
+    {/if}
   {:else}
   <a class="shortcut" href={link.href} target="_blank" rel="noopener noreferrer"
     title={link.host} use:holdLink={() => show(link, row)}>
@@ -244,7 +246,7 @@
   {#if waiting && service === 'insomnia' && !latestCode && !warning}
     <p role="status">{attempts <= 12 ? 'Checking for an email code…' : 'No code yet. Tap Refresh to check again.'}</p>
   {/if}
-  {#if verification}
+  {#if verification && !verified}
     <button class="verify" onclick={() => verification && onVerification?.(email, verification.id, true)}>
       Verify your email on Android
     </button>

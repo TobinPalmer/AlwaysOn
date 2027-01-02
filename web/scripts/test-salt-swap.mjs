@@ -140,7 +140,7 @@ try {
   assert.equal(accounts[0].device_reset_ms, 10);
   await reopen.evaluate(el => { el.click(); el.click(); });
   await active(clone);
-  await page.getByText('Email filled and submitted. Watching for the sign-in link…').waitFor();
+  await page.getByText('Waiting for your sign-in email…').waitFor();
   const first = { email: accounts[0].email, device: clone.id, device_reset_ms: 11 };
   assert.deepEqual(writes.slice(3).map(w => w.api), [
     '/saltstraw/open-account', '/saltstraw/open-account', '/saltstraw/sign-in-screen'
