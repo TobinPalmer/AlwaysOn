@@ -20,7 +20,7 @@
   type Account = Session & { cart_linked?: boolean; email: string; first_name: string; last_name: string };
   type Status = SignupState & { accounts: Account[]; archived_sessions: Session[]; sign_in_screen?: boolean };
   type Field = [number, number, number, number];
-  type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' };
+  type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' | 'auto' };
   const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
   type Option = { id: number; name: string; price: number; max_quantity: number | null };
   type Group = { id: number; name: string; options: Option[]; min_selections: number; max_selections: number | null };
@@ -105,7 +105,8 @@
   const openedMail = $state<Record<string, string>>({});
   let openingLink = $state(false);
   let linkError = $state('');
-  let shortcut = $state<'navigate' | 'fill_email' | ''>('');
+  let shortcut = $state<'navigate' | 'fill_email' | 'auto' | ''>('');
+  let autoFlow = $state(false);
   let emailField = $state<Field>();
   let emailState = $state<'filled' | 'occupied' | ''>('');
   let earlyTap: {x: number; y: number; time: number} | undefined;
@@ -186,7 +187,7 @@
     if (x >= left && x <= right && y >= top && y <= bottom) void controlScreen('fill_email');
   }
 
-  async function controlScreen(action: 'navigate' | 'fill_email') {
+  async function controlScreen(action: 'navigate' | 'fill_email' | 'auto') {
     if (busy || !canNavigate || !current || !device || !showing || signInId) return;
     const email = current.email;
     const target = sessionFor(device);
@@ -199,12 +200,21 @@
         { ...target, email, action }, { timeoutMs: 62000, retries: 0 });
       if (!stillHere()) return;
       if (response.state === 'ready') emailField = response.field;
-      else if (response.state === 'filled' || response.state === 'occupied') typedEmail(response.state);
+      else if (response.state === 'filled' || response.state === 'occupied') {
+        autoFlow = action === 'auto';
+        typedEmail(response.state);
+      }
+      else if (response.state === 'auto') {
+        autoFlow = true;
+        typedEmail('filled');
+      }
       else if (response.state === 'menu') linkError = 'Account menu open. Check your sign-in status there.';
       else linkError = 'Use Type email to enter the address.';
     } catch (e) {
       if (!stillHere()) return;
-      linkError = action === 'fill_email' ? 'Check the email field. If it’s empty, tap Type email.'
+      linkError = action === 'auto'
+        ? (e instanceof Error ? e.message : 'Automatic sign-in failed. Try Sign in again or use Type email.')
+        : action === 'fill_email' ? 'Check the email field. If it’s empty, tap Type email.'
         : e instanceof Error ? e.message : 'Open More, then Log In in the app.';
     } finally {
       shortcut = '';
@@ -239,6 +249,7 @@
     clearField();
     selectedId = id;
     signInId = linkError = '';
+    autoFlow = false;
     error = '';
     cartEmail = current?.email ?? '';
     cartId = message = validatedFor = '';
@@ -354,6 +365,8 @@
     if (id && id !== signInId) linkError = '';
     signInId = id === openedMail[email] ? '' : id;
     if (signInId) clearField();
+    // During an auto run, open the magic link as soon as the email arrives.
+    if (autoFlow && signInId && !busy) void signIn();
   }
 
   async function signIn() {
@@ -423,8 +436,8 @@
     if (!layer?.active || current?.email !== a.email || !showing) return;
     viewer?.closest('[data-page-scroller]')?.scrollTo({ top: 0 });
     // A phone already assigned to this account may still be signed in.
-    // Leave its app screen intact. On a fresh phone show the normal login form.
-    if (!sameSession && canNavigate && !document.hidden) void controlScreen('navigate');
+    // Leave its app screen intact. On a fresh phone run the automatic sign-in.
+    if (!sameSession && canNavigate && !document.hidden) void controlScreen('auto');
   }
 
   async function signup(details: SignupDetails, d = device) {
@@ -562,16 +575,20 @@
                 <span role="status">Opening the sign-in screen…</span>
               {:else if shortcut === 'fill_email'}
                 <span role="status">Filling your email…</span>
+              {:else if shortcut === 'auto'}
+                <span role="status">Signing in automatically…</span>
               {:else if emailField}
                 <span role="status">Tap the email field to fill it, then tap Continue.</span>
               {:else if emailState === 'occupied'}
                 <span role="status">The field already has text. Check the address before continuing.</span>
               {:else if emailState === 'filled'}
-                <span role="status">Tap Continue in Salt & Straw, then open the link here.</span>
+                <span role="status">{autoFlow
+                  ? 'Email filled and submitted. Watching for the sign-in link…'
+                  : 'Tap Continue in Salt & Straw, then open the link here.'}</span>
               {:else if openedMail[current.email]}
                 <span role="status">Link opened. Check Salt & Straw to confirm you’re signed in.</span>
               {:else if canNavigate && showing}
-                <span>Choose Sign in, then tap the email field to fill it.</span>
+                <span>Tap Sign in to open the form, fill your email and submit it automatically.</span>
               {:else}
                 <span>Request a sign-in email in the app. You can use Type email to fill in your address.</span>
               {/if}
@@ -606,8 +623,9 @@
                     {/if}
                     {#if canNavigate}
                       <Button size="sm" variant={emailField || emailState ? 'gray' : 'filled'}
-                        label={shortcut === 'fill_email' ? 'Filling…' : 'Sign in'} disabled={busy} loading={!!shortcut}
-                        onclick={() => controlScreen('navigate')} />
+                        label={shortcut === 'fill_email' ? 'Filling…' : shortcut === 'auto' ? 'Signing in…' : 'Sign in'}
+                        disabled={busy} loading={!!shortcut}
+                        onclick={() => controlScreen('auto')} />
                     {/if}
                   {/if}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}

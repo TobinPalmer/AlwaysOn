@@ -12,10 +12,13 @@ import android.view.accessibility.AccessibilityNodeInfo;
 public final class SignInScreen extends Instrumentation {
     private static final String APP = "com.thanx.saltandstraw";
     private String email;
+    private String mode;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         email = args.getString("email");
+        mode = args.getString("mode");
+        if (mode == null) mode = email == null ? "navigate" : "fill";
         start();
     }
 
@@ -36,7 +39,7 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private static final class Screen {
-        AccessibilityNodeInfo close, more, login, field;
+        AccessibilityNodeInfo close, more, login, field, next;
         boolean intro, drawer, loginForm;
         int remaining = 500;
 
@@ -47,7 +50,10 @@ public final class SignInScreen extends Instrumentation {
                 String label = String.valueOf(node.getContentDescription());
                 if ("Slide.Controller".equals(id)) intro = true;
                 if ("Close drawer".equals(label)) drawer = true;
-                if ("Button.Signup.Next".equals(id) && "Continue to log in".equalsIgnoreCase(label)) loginForm = true;
+                if ("Button.Signup.Next".equals(id) && "Continue to log in".equalsIgnoreCase(label)) {
+                    loginForm = true;
+                    next = node;
+                }
                 if ("TextInput.Signup.Email".equals(id) && "android.widget.EditText".equals(node.getClassName())
                         && node.isEditable() && !node.isPassword()) field = node;
                 if (node.isClickable()) {
@@ -61,7 +67,8 @@ public final class SignInScreen extends Instrumentation {
     }
 
     private String runShortcut(UiAutomation ui) {
-        long until = SystemClock.uptimeMillis() + (email == null ? 12000 : 1800);
+        long budget = "auto".equals(mode) ? 15000 : email == null ? 12000 : 1800;
+        long until = SystemClock.uptimeMillis() + budget;
         boolean closed = false, opened = false, selected = false;
         do {
             AccessibilityNodeInfo root = ui.getRootInActiveWindow();
@@ -73,6 +80,19 @@ public final class SignInScreen extends Instrumentation {
                 AccessibilityNodeInfo field = screen.field;
                 if (!field.refresh() || !field.isVisibleToUser()) continue;
                 if (field.getText() != null && field.getText().length() != 0) return "occupied";
+                if ("auto".equals(mode)) {
+                    // Focus the empty field, fill it and submit without a human tap.
+                    if (!field.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
+                    SystemClock.sleep(150);
+                    if (!field.refresh() || !field.isFocused()) return "unavailable";
+                    Bundle fill = new Bundle();
+                    fill.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, email);
+                    if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, fill)) return "unavailable";
+                    AccessibilityNodeInfo next = screen.next;
+                    if (next == null || !next.refresh() || !next.isVisibleToUser()
+                            || !next.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "unavailable";
+                    return "auto";
+                }
                 if (email == null) {
                     Rect area = new Rect(), window = new Rect();
                     root.getBoundsInScreen(window);
@@ -87,7 +107,7 @@ public final class SignInScreen extends Instrumentation {
                 args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, email);
                 return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? "filled" : "unavailable";
             }
-            if (email != null) return "other";
+            if (!"auto".equals(mode) && email != null) return "other";
             AccessibilityNodeInfo next = null;
             if (screen.intro && !closed) {
                 next = screen.close;

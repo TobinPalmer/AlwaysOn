@@ -48,7 +48,12 @@ try {
       Object.assign(account, body);
       return json({ instance, account });
     }
-    if (api === '/saltstraw/sign-in-screen') return json({ state: 'ready', field: [0.1, 0.3, 0.9, 0.4] });
+    if (api === '/saltstraw/sign-in-screen') {
+      const body = request.postDataJSON();
+      return body?.action === 'auto'
+        ? json({ state: 'auto' })
+        : json({ state: 'ready', field: [0.1, 0.3, 0.9, 0.4] });
+    }
     if (api === '/saltstraw/inboxes') return json(['second@example.test']);
     if (api === '/saltstraw/signup') {
       const account = { email: 'second@example.test', device: salt.id, device_reset_ms: 20 };
@@ -135,14 +140,14 @@ try {
   assert.equal(accounts[0].device_reset_ms, 10);
   await reopen.evaluate(el => { el.click(); el.click(); });
   await active(clone);
-  await page.getByText('Tap the email field to fill it, then tap Continue.').waitFor();
+  await page.getByText('Email filled and submitted. Watching for the sign-in link…').waitFor();
   const first = { email: accounts[0].email, device: clone.id, device_reset_ms: 11 };
   assert.deepEqual(writes.slice(3).map(w => w.api), [
     '/saltstraw/open-account', '/saltstraw/open-account', '/saltstraw/sign-in-screen'
   ]);
   assert.deepEqual(writes[3].body, first);
   assert.deepEqual(writes[4].body, first);
-  assert.deepEqual(writes[5].body, { ...first, action: 'navigate' });
+  assert.deepEqual(writes[5].body, { ...first, action: 'auto' });
   assert.equal(await page.locator('[data-page-scroller]').last().evaluate(el => el.scrollTop), 0);
 
   // Reopening an assigned account preserves its app screen even without the helper.

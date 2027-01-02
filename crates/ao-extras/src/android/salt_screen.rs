@@ -1,5 +1,6 @@
 //! User-initiated shortcut to the merchant's sign-in form. The test helper
-//! can navigate or fill a focused email field. It cannot submit the form.
+//! can navigate, fill a focused email field, or run the full `auto` pipeline
+//! that focuses the empty field, fills it and clicks Continue.
 use super::{salt_sign_in::checked_session, tool};
 use ao_core::{ApiError, ApiResult, Ctx};
 use serde_json::{json, Value};
@@ -42,7 +43,7 @@ fn result(output: &[u8]) -> ApiResult<Value> {
             ];
             Ok(json!({"state":"ready","field":field}))
         }
-        Some(state @ ("filled" | "occupied" | "menu")) => Ok(json!({"state":state})),
+        Some(state @ ("filled" | "occupied" | "menu" | "auto")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
 }
@@ -75,8 +76,11 @@ async fn shell(mut adb: Command, args: &[&str], data: &[u8]) -> ApiResult<Vec<u8
         .map_err(|_| unavailable())?
 }
 
-fn instruction(email: Option<&str>) -> ApiResult<String> {
+fn instruction(email: Option<&str>, auto: bool) -> ApiResult<String> {
     let mut params = String::new();
+    if auto {
+        params = "-e mode 'auto' ".to_string();
+    }
     if let Some(address) = email {
         if address.len() > 254
             || !address.contains('@')
@@ -86,7 +90,7 @@ fn instruction(email: Option<&str>) -> ApiResult<String> {
         {
             return Err(ApiError::bad("Use Type email for this address."));
         }
-        params = format!("-e email '{address}' ");
+        params.push_str(&format!("-e email '{address}' "));
     }
     Ok(format!("exec am instrument -w {params}{COMPONENT}\n"))
 }
@@ -128,13 +132,14 @@ pub async fn salt_screen(
     device: &str,
     reset_ms: i64,
     email: Option<&str>,
+    auto: bool,
 ) -> ApiResult<Value> {
     if !SALT_SCREEN_AVAILABLE {
         return Err(ApiError::unsupported(
             "Use the Android controls on this computer.",
         ));
     }
-    let command = instruction(email)?;
+    let command = instruction(email, auto)?;
     let (serial, _guard) = checked_session(ctx, device, reset_ms).await?;
     let adb = || {
         let mut adb = Command::new(tool("platform-tools/adb"));
@@ -179,7 +184,7 @@ mod tests {
                 .env("RESULT", result);
                 cmd
             };
-            let reply = run(adb, &instruction(None).unwrap()).await;
+            let reply = run(adb, &instruction(None, false).unwrap()).await;
             assert_eq!(calls, expected_calls);
             assert_eq!(reply.is_ok(), success);
         }
@@ -208,8 +213,10 @@ mod tests {
 
     #[test]
     fn email_is_a_single_address_argument() {
-        assert!(instruction(None).unwrap().contains("instrument -w app."));
-        assert!(instruction(Some("a+b@example.test")).is_ok());
+        assert!(instruction(None, false).unwrap().contains("instrument -w app."));
+        assert!(instruction(None, true).unwrap().contains("-e mode 'auto'"));
+        assert!(instruction(Some("a+b@example.test"), true).unwrap().contains("-e email 'a+b@example.test'"));
+        assert!(instruction(Some("a+b@example.test"), false).is_ok());
         for bad in [
             "bad",
             "a@b.test'",
@@ -218,7 +225,8 @@ mod tests {
             "user@foo bar",
             "$a@b",
         ] {
-            assert!(instruction(Some(bad)).is_err());
+            assert!(instruction(Some(bad), false).is_err());
+            assert!(instruction(Some(bad), true).is_err());
         }
     }
 }

@@ -308,6 +308,8 @@ struct ScreenRequest {
 enum ScreenAction {
     Navigate,
     FillEmail,
+    /// Navigate, fill the empty email field and click Continue in one run.
+    Auto,
 }
 
 impl ScreenRequest {
@@ -338,8 +340,10 @@ async fn sign_in_screen(
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
         let c = SaltStrawConfig::load(&ctx);
         let account = req.account(&c)?;
-        let fill = matches!(req.action, ScreenAction::FillEmail).then_some(account.email.as_str());
-        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill)
+        let fill = matches!(req.action, ScreenAction::FillEmail | ScreenAction::Auto)
+            .then_some(account.email.as_str());
+        let auto = matches!(req.action, ScreenAction::Auto);
+        ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill, auto)
             .await
             .map(Json)
     })
