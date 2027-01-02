@@ -58,7 +58,9 @@ final class InsomniaLogin {
     }
 
     String run(UiAutomation ui) {
-        long until = SystemClock.uptimeMillis() + 14000;
+        // A cold launch plays a splash video before the bottom bar is usable.
+        long until = SystemClock.uptimeMillis() + (code == null ? 30000 : 14000);
+        long retryNavigationAt = 0;
         boolean sent = false, entered = false, switching = false;
         while (SystemClock.uptimeMillis() < until) {
             SystemClock.sleep(220);
@@ -111,9 +113,19 @@ final class InsomniaLogin {
                     } else if (!email.contentEquals(text)) return "occupied";
                     else sent = s.click("auth:account:signInEmailContinueButton");
                 } else s.click("auth:account:continueWithEmailButton");
-            } else if (s.has("mainMenu:screen")) {
-                if (!s.click("mainMenu:signIn")) s.click("mainMenu:profile");
-            } else s.click("core:bottomNav:more");
+            } else if (SystemClock.uptimeMillis() >= retryNavigationAt) {
+                // Compose may expose the underlying bottom bar while the menu slides in.
+                // Prefer its actions even when the menu container has no visible tag.
+                boolean tapped;
+                if (s.has("mainMenu:signIn")) {
+                    tapped = s.click("mainMenu:signIn");
+                } else if (s.has("mainMenu:profile")) {
+                    tapped = s.click("mainMenu:profile");
+                } else {
+                    tapped = !s.has("mainMenu:screen") && s.click("core:bottomNav:more");
+                }
+                if (tapped) retryNavigationAt = SystemClock.uptimeMillis() + 1000;
+            }
         }
         return entered ? "check_code" : "unavailable";
     }

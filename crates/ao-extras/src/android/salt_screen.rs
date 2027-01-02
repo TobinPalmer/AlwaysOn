@@ -52,7 +52,7 @@ fn result(output: &[u8]) -> ApiResult<Value> {
     }
 }
 
-async fn shell(mut adb: Command, args: &[&str], data: &[u8]) -> ApiResult<Vec<u8>> {
+async fn shell(mut adb: Command, args: &[&str], data: &[u8], seconds: u64) -> ApiResult<Vec<u8>> {
     let run = async {
         let mut child = adb
             .args(args)
@@ -75,7 +75,7 @@ async fn shell(mut adb: Command, args: &[&str], data: &[u8]) -> ApiResult<Vec<u8
         }
         Ok(output.stdout)
     };
-    timeout(Duration::from_secs(18), run)
+    timeout(Duration::from_secs(seconds), run)
         .await
         .map_err(|_| unavailable())?
 }
@@ -149,15 +149,18 @@ async fn run(
             &apk.len().to_string(),
         ],
         apk,
+        18,
     )
     .await?;
     if !installed.starts_with(b"Success") {
         return Err(unavailable());
     }
-    let answer = shell(adb(), &[], command.as_bytes())
+    // Allow time for Insomnia's cold-start video before navigating to Sign In.
+    let seconds = if command.contains(INSOMNIA_PACKAGE) { 60 } else { 18 };
+    let answer = shell(adb(), &[], command.as_bytes(), seconds)
         .await
         .and_then(|data| result(&data));
-    let removed = shell(adb(), &["cmd", "package", "uninstall", package], &[]).await;
+    let removed = shell(adb(), &["cmd", "package", "uninstall", package], &[], 18).await;
     if !matches!(removed, Ok(output) if output.starts_with(b"Success")) {
         return Err(ApiError::internal(
             "Couldn't confirm removal of the temporary Android sign-in helper.",
