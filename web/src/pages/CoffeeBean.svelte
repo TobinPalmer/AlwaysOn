@@ -1,56 +1,236 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { getLayer } from '$lib/router/layer';
+  import Signup from './accounts/Signup.svelte';
+  import AccountInbox from './accounts/AccountInbox.svelte';
   import Page from '$lib/ui/Page.svelte';
   import Button from '$lib/ui/Button.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import { api } from '$lib/core/api';
-  import { toast } from '$lib/core/toast.svelte.js';
-  import type { PageProps } from '$lib/router/routes';
   import { deleteAccount, signupAccount, type SignupState, type SignupDetails } from './accounts/accountApi';
   import AccountRow from './accounts/AccountRow.svelte';
-  import Signup from './accounts/Signup.svelte';
+  import { api } from '$lib/core/api';
+  import { toast } from '$lib/core/toast.svelte.js';
+  import AndroidScreen from './android/AndroidScreen.svelte';
+  import { devices, createDevice, resetDevice, confirmReset, watchReset, resetNotice, type Device } from './android/device';
+  import type { PageProps } from '$lib/router/routes';
+
+  type Session = { device: string; device_reset_ms: number };
+  type Account = Session & { email: string; password: string; first_name: string; last_name: string; birthday: string };
+  type Status = SignupState & { accounts: Account[]; total_created: number; sign_in_screen?: boolean };
 
   let { params: _params }: PageProps = $props();
-  type Account = { email: string; password: string; first_name: string; last_name: string; birthday: string };
-  type Status = SignupState & { accounts: Account[]; total_created: number };
+  const layer = getLayer();
   let status = $state<Status>();
-  let accounts = $derived(status?.accounts.slice().reverse() ?? []);
-  let selected = $state<string | null>(null);
-  let fresh = $state('');
-  let open = $state('');
+  let instances = $state<Device[]>([]);
+  let selectedId = $state('');
+  let opened = $state<Record<string, number>>({});
+  let fullscreen = $state(false);
   let loading = $state(true);
   let saving = $state(false);
-  let failed = $state(false);
+  let launching = $state(false);
+  let creating = $state(false);
+  let resetting = $state(false);
+  let openingVerification = $state(false);
+  let error = $state('');
+  let shortcut = $state<'navigate' | 'fill_email' | 'auto' | ''>('');
+  let autoFlow = $state(false);
+  let autoSignIn = $state(false);
+  let linkError = $state('');
+  let fresh = $state('');
+  let selected = $state<string | null>(null);
+  let open = $state('');
   let revision = $state(0);
+
+  let device = $derived(instances.find(d => d.id === selectedId));
+  let showing = $derived(device?.running && opened[device.id] === device.last_reset_ms);
+  let current = $derived(device && status?.accounts.find(a => matches(device, a)));
+  let canNavigate = $derived(!!current && !!status?.sign_in_screen);
+  let autoResetting = $derived(device?.idle_reset?.state === 'resetting');
+  let busy = $derived(loading || saving || launching || creating || resetting || openingVerification || !!shortcut || autoResetting);
+
+  const matches = (d: Device, a: Session) => a.device === d.id && a.device_reset_ms === d.last_reset_ms;
+  const phoneName = (d: Device) => d.name === 'Coffee Bean' ? 'Coffee Bean phone' : d.name;
+  const sessionFor = (d: Device) => ({ device: d.id, device_reset_ms: d.last_reset_ms });
+  let accounts = $derived(status?.accounts.slice().reverse() ?? []);
+
+  function replaceDevice(updated: Device) {
+    instances = instances.map(d => d.id === updated.id ? updated : d);
+  }
+
+  function chooseDevice(id: string) {
+    selectedId = id;
+    fullscreen = false;
+    autoFlow = false;
+    linkError = '';
+  }
 
   async function load() {
     if (saving) return;
     loading = true;
     try {
-      status = await api.get<Status>('/coffeebean');
-      failed = false;
+      const [data, list] = await Promise.all([api.get<Status>('/coffeebean'), devices()]);
+      status = data;
+      instances = list;
+      error = '';
       revision++;
-      if (!status.accounts.some(a => a.email === selected)) selected = status.accounts.at(-1)?.email ?? null;
-    } catch {
-      failed = true;
+      if (!selectedId || !list.some(d => d.id === selectedId)) {
+        const pending = data.accounts.find(a => list.some(d => matches(d, a)));
+        chooseDevice(pending?.device ?? list[0]?.id ?? '');
+      }
+      for (const d of list) {
+        if (!d.running) delete opened[d.id];
+        else if (d.idle_reset?.state === 'waiting' && data.accounts.some(a => matches(d, a))) opened[d.id] = d.last_reset_ms;
+      }
+      if (!data.accounts.some(a => a.email === selected)) selected = data.accounts.at(-1)?.email ?? null;
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Could not load Coffee Bean.';
     } finally { loading = false; }
   }
 
-  async function signup(details: SignupDetails) {
-    if (!status || saving) return false;
-    saving = true;
+  async function launch(d: Device) {
+    if (launching || resetting) return;
+    launching = true;
+    error = '';
     try {
-      const account = await signupAccount<Account>('coffeebean', details, status);
+      const live = await api.post<Device>('/coffeebean/apk', sessionFor(d), { timeoutMs: 150000 });
+      if (live.id !== d.id || !live.running || live.last_reset_ms !== d.last_reset_ms) throw new Error('Refresh the device list and try again.');
+      replaceDevice(live);
+      opened[d.id] = live.last_reset_ms;
+      chooseDevice(live.id);
+    } catch (e) {
+      fullscreen = false;
+      error = e instanceof Error ? e.message : 'Could not open Coffee Bean. Try again.';
+    } finally { launching = false; }
+  }
+
+  async function signup(details: SignupDetails) {
+    if (!status || saving || !device) return false;
+    saving = true;
+    let ok = false;
+    try {
+      const account = await signupAccount<Account>('coffeebean', { ...details, ...sessionFor(device) }, status);
       status.accounts.push(account);
       status.total_created = (status.total_created ?? status.accounts.length - 1) + 1;
       selected = fresh = account.email;
       open = '';
-      toast.success('Account created. Check your inbox below.');
-      return true;
+      autoSignIn = true;
+      // One press: create the account and open the app on the phone.
+      await launch(device);
+      toast.success('Account created and sign-in started.');
+      ok = true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not create an account');
-      return false;
     } finally { saving = false; }
+    // The same press continues into the automatic sign-in once busy clears.
+    if (ok) {
+      await tick();
+      if (canNavigate && !document.hidden) void controlScreen('auto');
+    }
+    return ok;
+  }
+
+  async function controlScreen(action: 'navigate' | 'fill_email' | 'auto') {
+    if (busy || !canNavigate || !current || !device || !showing) return;
+    const email = current.email;
+    const target = sessionFor(device);
+    const stillHere = () => layer?.active && showing && current?.email === email && device && matches(device, target);
+    shortcut = action;
+    linkError = '';
+    if (action === 'auto') autoSignIn = true;
+    try {
+      const response = await api.post<{ state: string }>('/coffeebean/sign-in-screen',
+        { ...target, email, action }, { timeoutMs: 62000, retries: 0 });
+      if (!stillHere()) return;
+      if (response.state === 'auto' || response.state === 'filled') {
+        autoFlow = action === 'auto';
+      } else if (response.state === 'occupied') {
+        linkError = 'The field already has text. Check the address before continuing.';
+      } else if (response.state === 'menu') {
+        linkError = 'Account menu open. Check your sign-in status there.';
+      } else {
+        linkError = 'Use Type email to enter the address.';
+      }
+    } catch (e) {
+      if (!stillHere()) return;
+      linkError = e instanceof Error ? e.message : 'Automatic sign-in failed. Try Sign in again.';
+    } finally { shortcut = ''; }
+  }
+
+  async function openVerification() {
+    // The manual button is already disabled by busy; the auto-open only needs a re-entrancy guard.
+    if (openingVerification || !current || !device) return;
+    openingVerification = true;
+    linkError = '';
+    try {
+      await api.post<{ opened: boolean }>('/coffeebean/open-verification', sessionFor(device), { retries: 0, timeoutMs: 45000 });
+      toast.success('Verification link opened in Coffee Bean.');
+    } catch (e) {
+      linkError = e instanceof Error ? e.message : 'Could not open the verification link.';
+    } finally { openingVerification = false; }
+  }
+
+  function autoOpenVerification(href: string) {
+    if (autoSignIn && current && !openingVerification && !document.hidden) void openVerification();
+  }
+
+  function phoneForSaved(a: Account) {
+    const assigned = instances.find(d => matches(d, a));
+    if (assigned) return assigned;
+    return [device, ...instances].find(d => d && !status?.accounts.some(other => matches(d, other)));
+  }
+
+  async function openSaved(a: Account) {
+    const target = phoneForSaved(a);
+    if (!target) {
+      toast.error('No phone available. Reset or create one first.');
+      return;
+    }
+    const sameSession = matches(target, a);
+    autoSignIn = true;
+    saving = true;
+    try {
+      const { instance, account } = await api.post<{ instance: Device; account: Account }>('/coffeebean/open-account',
+        { email: a.email, ...sessionFor(target) }, { timeoutMs: 150000, retries: 0 });
+      replaceDevice(instance);
+      if (status) status.accounts = status.accounts.map(item => item.email === account.email ? { ...item, ...account } : item);
+      opened[instance.id] = instance.last_reset_ms;
+      chooseDevice(instance.id);
+      selected = account.email;
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Could not open this account. Refresh and try again.';
+    } finally { saving = false; }
+    // A fresh phone runs the automatic sign-in; an assigned phone may still be signed in.
+    if (!sameSession) {
+      await tick();
+      if (canNavigate && !document.hidden) void controlScreen('auto');
+    }
+  }
+
+  async function resetAfterOrder(d: Device) {
+    if (!confirmReset(d)) return;
+    resetting = true;
+    error = '';
+    try {
+      const next = await resetDevice(d);
+      replaceDevice(next);
+      delete opened[next.id];
+      chooseDevice(next.id);
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Could not reset the device.';
+    } finally { resetting = false; }
+  }
+
+  async function create() {
+    if (busy) return;
+    creating = true;
+    error = '';
+    try {
+      const d = await createDevice('Coffee Bean', false);
+      instances.push(d);
+      chooseDevice(d.id);
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Could not create an emulator.';
+    } finally { creating = false; }
   }
 
   async function remove(email: string) {
@@ -62,18 +242,112 @@
       toast.success('Account moved to backup');
     } catch (e) { toast.error(e instanceof Error ? e.message : 'Could not remove account'); }
   }
+
+  $effect(() => {
+    if (!device) return;
+    return watchReset(device, next => replaceDevice(next));
+  });
   onMount(() => { void load(); });
 </script>
 
 <Page title="Coffee Bean" onrefresh={load}>
-  {#snippet actions()}<Button round icon="chart" label="View stats" to="stats" />{/snippet}
-  <Signup coffee busy={saving} disabled={loading || !status} submit={signup} {status} />
-  {#if failed}
-    <div class="line" role="status">Couldn’t load accounts. <Button size="sm" label="Retry" onclick={load} /></div>
+  {#snippet actions()}
+    <Button round icon="chart" label="View stats" to="stats" />
+    <Button round icon="devices" label="Manage devices" to="android" />
+  {/snippet}
+  {#if error}
+    <div class="line" role="alert">
+      {error}
+      <Button size="sm" variant="plain" label="Refresh" disabled={busy} onclick={load} />
+    </div>
+  {/if}
+  {#if loading && !status}
+    <p class="caption">Loading devices…</p>
   {:else if status}
+    {#if device}
+      {@const d = device}
+      <div class="line">
+        <h2>{phoneName(d)}</h2>
+        {#if d.idle_reset?.state === 'waiting'}<span class="caption">{resetNotice(d)}. This erases all apps' data.</span>{/if}
+        {#if d.idle_reset?.state === 'failed'}<span class="problem" role="alert">{resetNotice(d)}</span>{/if}
+      </div>
+      <ListGroup header="Phone">
+        <div class="phones">
+          {#each instances as inst (inst.id)}
+            <Button size="sm" variant={inst.id === selectedId ? 'filled' : 'gray'} label={phoneName(inst)}
+              disabled={busy} onclick={() => chooseDevice(inst.id)} />
+          {/each}
+          <Button size="sm" variant="plain" label="Set up a dedicated device" disabled={busy} loading={creating} onclick={create} />
+        </div>
+      </ListGroup>
+      {#if resetting || autoResetting}
+        <p class="caption" role="status">Erasing {d.name} and reinstalling apps…</p>
+      {:else if !current}
+        <Signup coffee busy={saving} disabled={busy} submit={signup} {status} />
+        <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
+          onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} />
+      {:else}
+        <div class="session">
+          <strong>{current.email}</strong>
+          {#if shortcut === 'auto'}
+            <span role="status">Signing in automatically…</span>
+          {:else if autoFlow}
+            <span role="status">Email and password filled and submitted. Watching for the verification email…</span>
+            <Button size="sm" variant="tinted" label={openingVerification ? 'Opening…' : 'Open verification on phone'}
+              disabled={busy} onclick={openVerification} />
+          {:else if canNavigate}
+            <span>Tap Sign in to open the form, fill your email and password and submit automatically.</span>
+          {:else}
+            <span>Open the app and sign in with your saved email and password.</span>
+          {/if}
+          {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
+        </div>
+        {#if !showing}
+          <div class="session">
+            <Button label="Open Coffee Bean" disabled={busy} loading={launching} onclick={() => launch(d)} />
+            <Button size="sm" variant="destructive" label="Reset device" disabled={busy} onclick={() => resetAfterOrder(d)} />
+          </div>
+        {/if}
+      {/if}
+      {#if showing}
+        <div class="surface screen">
+          {#key d.id + ':' + d.last_reset_ms}
+            <AndroidScreen bind:fullscreen device={d} email={current?.email} reset={() => resetAfterOrder(d)} typing={!!shortcut}>
+              {#snippet accountAction(isFullscreen)}
+                {#if current}
+                  {#if canNavigate}
+                    <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen} variant={autoFlow ? 'gray' : 'filled'}
+                      label={shortcut === 'auto' ? 'Signing in…' : 'Sign in'} disabled={busy} loading={!!shortcut}
+                      onclick={() => controlScreen('auto')} />
+                  {/if}
+                  {#if autoFlow}
+                    <Button size="sm" variant="tinted" label="Open verification on phone" disabled={busy} onclick={openVerification} />
+                  {/if}
+                  {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
+                {/if}
+              {/snippet}
+            </AndroidScreen>
+          {/key}
+        </div>
+      {/if}
+      {#if current}
+        <div class="surface mail">
+          {#key current.email}
+            <AccountInbox service="coffeebean" email={current.email} waiting onVerification={autoOpenVerification} />
+          {/key}
+        </div>
+      {/if}
+    {:else}
+      <ListGroup header="Android">
+        <div class="account">
+          <span>Create a dedicated emulator with the Coffee Bean APK. It will open after signup.</span>
+          <Button full label="Set up Android" loading={creating} onclick={create} />
+        </div>
+      </ListGroup>
+    {/if}
     <div class="line">
       <h2>Accounts</h2>
-      <Button size="sm" variant="plain" to="stats" label={`${status.total_created ?? accounts.length} created`} />
+      <Button size="sm" variant="plain" to="stats" label={String(status.total_created ?? accounts.length) + ' created'} />
     </div>
     {#if accounts.length}
       <ListGroup>
@@ -83,7 +357,13 @@
             onopenchange={v => open = v ? account.email : ''}
             onselect={() => selected = selected === account.email ? null : account.email}
             ondelete={() => remove(account.email)}
-            waiting={fresh === account.email} {revision} />
+            waiting={fresh === account.email} {revision}>
+            {#snippet actions()}
+              <div class="copies">
+                <Button size="sm" variant="tinted" label="Open on phone" disabled={busy} onclick={() => openSaved(account)} />
+              </div>
+            {/snippet}
+          </AccountRow>
         {/each}
       </ListGroup>
     {:else}
@@ -93,7 +373,14 @@
 </Page>
 
 <style>
-  .line { display:flex; justify-content:space-between; align-items:center; margin:4px 4px 6px; min-height:44px; }
+  .line { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:4px 4px 6px; min-height:44px; }
   h2 { font-size:var(--fs-title3); letter-spacing:-.02em; }
   p { color:var(--label-2); margin:4px; line-height:1.45; font-size:var(--fs-subhead); }
+  .caption { color:var(--label-2); font-size:var(--fs-footnote); margin:4px; }
+  .problem { color:#c0392b; font-size:var(--fs-footnote); margin:4px; }
+  .session { display:grid; gap:8px; margin:8px 4px; }
+  .session strong { overflow-wrap:anywhere; }
+  .phones { display:flex; flex-wrap:wrap; gap:8px; padding:8px 4px; }
+  .surface { margin:8px 4px; }
+  .account { display:grid; gap:10px; padding:14px 16px; }
 </style>

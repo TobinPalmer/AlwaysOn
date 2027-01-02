@@ -28,8 +28,18 @@ struct CoffeeBeanAccount {
     created_at: String,
     #[serde(default)]
     location_id: u64,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    device_reset_ms: i64,
 }
 type CoffeeBeanConfig = Ledger<CoffeeBeanAccount>;
+
+// Account removal is archival. Only a successful OS reset releases a device.
+fn in_use(c: &CoffeeBeanConfig, device: &str, reset_ms: i64) -> bool {
+    c.history()
+        .any(|a| !a.device.is_empty() && a.device == device && a.device_reset_ms == reset_ms)
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,6 +60,10 @@ pub struct SignupRequest {
     pub email: Option<String>,
     pub password: Option<String>,
     pub birthday: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub device_reset_ms: i64,
 }
 
 impl Account for CoffeeBeanAccount {
@@ -67,6 +81,8 @@ impl Account for CoffeeBeanAccount {
             birthday: std::mem::take(&mut c.birthday),
             created_at: std::mem::take(&mut c.created_at),
             location_id: DEFAULT_LOCATION_ID,
+            device: String::new(),
+            device_reset_ms: 0,
         })
     }
 
@@ -80,7 +96,7 @@ impl Account for CoffeeBeanAccount {
         &self.mailbox
     }
     fn public(&self) -> Value {
-        json!({"email":self.email,"password":self.password,"first_name":self.first_name,"last_name":self.last_name,"birthday":self.birthday,"created_at":self.created_at,"location_id":if self.location_id == 0 { DEFAULT_LOCATION_ID } else { self.location_id }})
+        json!({"email":self.email,"password":self.password,"first_name":self.first_name,"last_name":self.last_name,"birthday":self.birthday,"created_at":self.created_at,"location_id":if self.location_id == 0 { DEFAULT_LOCATION_ID } else { self.location_id },"device":self.device,"device_reset_ms":self.device_reset_ms})
     }
 }
 
@@ -107,6 +123,22 @@ async fn signup(
         .try_lock()
         .map_err(|_| ApiError::Conflict("A Coffee Bean account update is in progress".into()))?;
     let mut cfg = CoffeeBeanConfig::load(&ctx);
+    let (device, device_reset_ms) = if input.device.is_empty() {
+        (String::new(), 0)
+    } else {
+        let (device, _reservation) = ao_extras::android::reserve_for_signup(&ctx, &input.device)?;
+        if !device.salt_straw_installed || device.last_reset_ms != input.device_reset_ms {
+            return Err(ApiError::Conflict(
+                "Device has changed or setup is incomplete. Refresh the device list.".into(),
+            ));
+        }
+        if in_use(&cfg, &input.device, device.last_reset_ms) {
+            return Err(ApiError::Conflict(
+                "Finish this account and reset the device before creating another.".into(),
+            ));
+        }
+        (input.device.clone(), device.last_reset_ms)
+    };
     let (email, mailbox) = crate::mail::create(&ctx, input.email.as_deref()).await?;
     let body = json!({"user":{"first_name":input.first_name.clone(),"last_name":input.last_name.clone(),"email":email,"password":password,"password_confirmation":password,"terms_and_conditions":true,"birthday":input.birthday.clone()},"client":CLIENT_ID});
     let encoded = serde_json::to_string(&body).map_err(ApiError::from)?;
@@ -147,6 +179,8 @@ async fn signup(
         birthday: input.birthday,
         created_at: chrono::Utc::now().to_rfc3339(),
         location_id: DEFAULT_LOCATION_ID,
+        device,
+        device_reset_ms,
     };
     cfg.record(&ctx, a)
 }
@@ -161,6 +195,7 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = CoffeeBeanConfig::load(&ctx);
     let mut data = c.status(&ctx);
     data["total_created"] = json!(c.accounts.len() + c.deleted_accounts.len());
+    data["sign_in_screen"] = json!(ao_extras::android::SALT_SCREEN_AVAILABLE);
     Ok(Json(data))
 }
 
@@ -183,10 +218,193 @@ async fn latest_email(
     mail(ctx, q, true).await
 }
 
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApkRequest {
+    device: String,
+    device_reset_ms: i64,
+}
+
+/// Open the Coffee Bean app on a registered emulator.
+async fn open_apk(
+    State(ctx): State<Ctx>,
+    Json(i): Json<ApkRequest>,
+) -> ApiResult<Json<ao_extras::android::Instance>> {
+    ao_extras::android::open_coffee_bean(ctx, i.device, i.device_reset_ms)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScreenAction {
+    Navigate,
+    FillEmail,
+    /// Navigate, fill email and password and click the login button.
+    Auto,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenRequest {
+    device: String,
+    device_reset_ms: i64,
+    email: String,
+    action: ScreenAction,
+}
+
+impl ScreenRequest {
+    fn account<'a>(&self, c: &'a CoffeeBeanConfig) -> ApiResult<&'a CoffeeBeanAccount> {
+        c.accounts
+            .iter()
+            .find(|a| {
+                !self.device.is_empty()
+                    && self.device == a.device
+                    && self.device_reset_ms == a.device_reset_ms
+                    && !self.email.is_empty()
+                    && self.email == a.email
+            })
+            .ok_or_else(|| {
+                ApiError::Conflict("This device session changed. Refresh Coffee Bean.".into())
+            })
+    }
+}
+
+/// Run the temporary Android helper against the Coffee Bean sign-in form.
+async fn sign_in_screen(
+    State(ctx): State<Ctx>,
+    Json(req): Json<ScreenRequest>,
+) -> ApiResult<Json<Value>> {
+    // Finish removing the temporary helper even if the phone disconnects.
+    tokio::spawn(async move {
+        let _guard = WRITING
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
+        let c = CoffeeBeanConfig::load(&ctx);
+        let account = req.account(&c)?;
+        let auto = matches!(req.action, ScreenAction::Auto);
+        ao_extras::android::coffee_screen(
+            &ctx,
+            &account.device,
+            account.device_reset_ms,
+            &account.email,
+            &account.password,
+            auto,
+        )
+        .await
+        .map(Json)
+    })
+    .await
+    .map_err(|_| ApiError::internal("The Android shortcut was interrupted."))?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAccount {
+    email: String,
+    device: String,
+    device_reset_ms: i64,
+}
+
+impl OpenAccount {
+    fn select<'a>(
+        &self,
+        config: &'a mut CoffeeBeanConfig,
+    ) -> ApiResult<&'a mut CoffeeBeanAccount> {
+        let occupied = in_use(config, &self.device, self.device_reset_ms);
+        let account = config
+            .accounts
+            .iter_mut()
+            .find(|a| !self.email.is_empty() && a.email == self.email)
+            .ok_or_else(|| ApiError::NotFound("Saved account not found.".into()))?;
+        if account.device == self.device && account.device_reset_ms == self.device_reset_ms {
+            return Ok(account);
+        }
+        if occupied {
+            return Err(ApiError::Conflict(
+                "That phone already has an account. Refresh and choose another phone.".into(),
+            ));
+        }
+        account.device.clone_from(&self.device);
+        account.device_reset_ms = self.device_reset_ms;
+        Ok(account)
+    }
+}
+
+/// Reopen a saved account on a phone: bind the session and launch the app.
+async fn open_account(
+    State(ctx): State<Ctx>,
+    Json(req): Json<OpenAccount>,
+) -> ApiResult<Json<Value>> {
+    tokio::spawn(async move {
+        let _guard = WRITING
+            .try_lock()
+            .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
+        let mut saved = CoffeeBeanConfig::load(&ctx);
+        let account = req.select(&mut saved)?;
+        let live =
+            ao_extras::android::open_coffee_bean(ctx.clone(), req.device, req.device_reset_ms)
+                .await?;
+        let response = json!({"instance": live, "account": account.public()});
+        saved.save(&ctx)?;
+        Ok(Json(response))
+    })
+    .await
+    .map_err(|_| ApiError::internal("Could not confirm app launch. Refresh Coffee Bean."))?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenVerification {
+    device: String,
+    device_reset_ms: i64,
+}
+
+/// Open the newest Coffee Bean verification link inside the emulator. The link
+/// is re-derived server-side from the inbox; the client never supplies a URL.
+async fn open_verification(
+    State(ctx): State<Ctx>,
+    Json(req): Json<OpenVerification>,
+) -> ApiResult<Json<Value>> {
+    let c = CoffeeBeanConfig::load(&ctx);
+    let account = c
+        .accounts
+        .iter()
+        .find(|a| {
+            !req.device.is_empty()
+                && a.device == req.device
+                && a.device_reset_ms == req.device_reset_ms
+        })
+        .ok_or_else(|| {
+            ApiError::Conflict("This device session changed. Refresh Coffee Bean.".into())
+        })?
+        .clone();
+    let query = MailQuery {
+        email: Some(account.email.clone()),
+        id: None,
+    };
+    let (_, data) = c.mail(&ctx, &query, true).await?;
+    let href = data["verification"]["href"]
+        .as_str()
+        .filter(|h| h.starts_with("https://"))
+        .ok_or_else(|| {
+            ApiError::bad("No verification link yet. Wait for the email and try again.")
+        })?
+        .to_string();
+    ao_extras::android::open_merchant_url(&ctx, &account.device, account.device_reset_ms, &href)
+        .await?;
+    Ok(Json(json!({"opened":true,"href":href})))
+}
+
 pub fn router() -> Router<Ctx> {
     Router::new()
         .route("/coffeebean", get(status))
         .route("/coffeebean/signup", post(signup))
+        .route("/coffeebean/apk", post(open_apk))
+        .route("/coffeebean/sign-in-screen", post(sign_in_screen))
+        .route("/coffeebean/open-account", post(open_account))
+        .route("/coffeebean/open-verification", post(open_verification))
         .route("/coffeebean/inbox", get(inbox))
         .route("/coffeebean/latest-email", get(latest_email))
         .route("/coffeebean/accounts/{email}", delete(delete_account))

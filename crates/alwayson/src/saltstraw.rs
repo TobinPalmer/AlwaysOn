@@ -627,21 +627,34 @@ fn cart_reference<'a>(explicit: &'a str, account: &'a SaltStrawAccount) -> &'a s
     }
 }
 
-async fn add_item(
-    State(ctx): State<Ctx>,
-    axum::Extension(caller): axum::Extension<crate::auth::AuthedDevice>,
-    Json(input): Json<CartRequest>,
-) -> ApiResult<Json<Value>> {
+/// Pick the smallest valid option set for one scoop: the first option of each
+/// group, repeated to satisfy its minimum selections.
+fn default_scoop_selection(scoop: &Scoop) -> (Vec<u64>, i64) {
+    let mut options = Vec::new();
+    let mut price = cents(scoop.price);
+    for group in &scoop.groups {
+        let reps = group.min_selections.unwrap_or(1).max(1);
+        for option in group.options.iter().take(reps) {
+            options.push(option.id);
+            price += cents(option.price);
+        }
+    }
+    (options, price)
+}
+
+/// Add one item to the account's pending Abbot Kinney pickup cart and confirm
+/// it. Shared by the manual cart endpoint and the automated order flow.
+async fn add_cart_item(
+    ctx: &Ctx,
+    account: &SaltStrawAccount,
+    item_id: u64,
+    options: &[u64],
+    price_cents: i64,
+) -> ApiResult<Value> {
     use reqwest::Method;
-    let config = SaltStrawConfig::load(&ctx);
-    let account = config
-        .accounts
-        .iter()
-        .find(|a| a.email == input.email)
-        .ok_or_else(|| ApiError::bad("Select an account"))?;
     let request =
         |method, path: &str| ordering(ctx.http(), method, path).bearer_auth(&account.access_token);
-    let mut id = cart_reference(&input.cart_id, account).to_owned();
+    let mut id = account.pickup_cart.clone();
     if id.is_empty() {
         let data = value(request(Method::GET, "/orders")).await?;
         let carts: Vec<_> = data["orders"]
@@ -669,11 +682,11 @@ async fn add_item(
     if !pending(&data["order"]) || data["order"]["id"] != id {
         return Err(ApiError::bad("Expected a pending Abbot Kinney pickup cart"));
     }
-    let items = scoops(ctx.http(), Some(input.item_id)).await?;
-    let body = build_item(&items[0], &input.options, input.price_cents)?;
+    let items = scoops(ctx.http(), Some(item_id)).await?;
+    let body = build_item(&items[0], options, price_cents)?;
     if account.pickup_cart != id {
         let _guard = WRITING.lock().await;
-        remember_cart(&ctx, &account.email, &id)?;
+        remember_cart(ctx, &account.email, &id)?;
     }
     let added = request(Method::POST, &format!("{path}/items"))
         .json(&body)
@@ -697,25 +710,82 @@ async fn add_item(
     });
     // A closed shop can reject validation after the item has already been saved.
     // Read the cart again in that case. Never retry the item POST.
-    let before = item_count(&data["order"], input.item_id);
+    let before = item_count(&data["order"], item_id);
     let confirmed = if let Some(o) = order {
-        item_count(o, input.item_id) > before
+        item_count(o, item_id) > before
     } else {
         value(request(Method::GET, &path))
             .await
             .ok()
             .is_some_and(|v| {
                 let o = &v["order"];
-                pending(o) && o["id"] == id && item_count(o, input.item_id) > before
+                pending(o) && o["id"] == id && item_count(o, item_id) > before
             })
     };
-    if confirmed && order.is_some() {
+    Ok(json!({"confirmed":confirmed,"validated":confirmed && order.is_some(),
+    "total":order.and_then(|o|o["prices"]["total"].as_f64())}))
+}
+
+async fn add_item(
+    State(ctx): State<Ctx>,
+    axum::Extension(caller): axum::Extension<crate::auth::AuthedDevice>,
+    Json(input): Json<CartRequest>,
+) -> ApiResult<Json<Value>> {
+    let config = SaltStrawConfig::load(&ctx);
+    let account = config
+        .accounts
+        .iter()
+        .find(|a| a.email == input.email)
+        .ok_or_else(|| ApiError::bad("Select an account"))?;
+    let result =
+        add_cart_item(&ctx, account, input.item_id, &input.options, input.price_cents).await?;
+    if result["validated"] == json!(true) {
         tokio::spawn(crate::push::salt_straw_ready(ctx, caller.id));
     }
-    Ok(Json(
-        json!({"confirmed":confirmed,"validated":confirmed && order.is_some(),
-        "total":order.and_then(|o|o["prices"]["total"].as_f64())}),
-    ))
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrderRequest {
+    device: String,
+    device_reset_ms: i64,
+    #[serde(default)]
+    coupon: String,
+}
+
+/// Automated order: build one default single-scoop pickup cart, then drive the
+/// in-app checkout toward the card entry step. The order is never submitted;
+/// the final tap stays with the user.
+async fn order(
+    State(ctx): State<Ctx>,
+    Json(req): Json<OrderRequest>,
+) -> ApiResult<Json<Value>> {
+    let config = SaltStrawConfig::load(&ctx);
+    let account = config
+        .accounts
+        .iter()
+        .find(|a| {
+            !req.device.is_empty()
+                && a.device == req.device
+                && a.device_reset_ms == req.device_reset_ms
+        })
+        .ok_or_else(|| {
+            ApiError::Conflict("This device session changed. Refresh Salt & Straw.".into())
+        })?;
+    let scoops = scoops(ctx.http(), None).await?;
+    let scoop = &scoops[0];
+    let (options, price) = default_scoop_selection(scoop);
+    let cart = add_cart_item(&ctx, account, scoop.id, &options, price).await?;
+    let coupon = req.coupon.trim();
+    let screen = ao_extras::android::salt_order_screen(
+        &ctx,
+        &account.device,
+        account.device_reset_ms,
+        if coupon.is_empty() { None } else { Some(coupon) },
+    )
+    .await?;
+    Ok(Json(json!({"cart": cart, "screen": screen})))
 }
 
 pub fn router() -> Router<Ctx> {
@@ -732,6 +802,7 @@ pub fn router() -> Router<Ctx> {
         .route("/saltstraw/latest-email", get(latest))
         .route("/saltstraw/menu", get(menu))
         .route("/saltstraw/cart/items", post(add_item))
+        .route("/saltstraw/order", post(order))
         .route("/saltstraw/accounts/{email}", delete(delete_account))
 }
 
@@ -958,5 +1029,52 @@ mod tests {
         println!("{body}");
         assert_eq!(body["item"]["price"], 10.4);
         assert_eq!(body["item"]["modifiers"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn default_single_scoop_picks_the_first_valid_options() {
+        let scoop = Scoop {
+            id: 7,
+            name: "Single Scoop".into(),
+            price: 5.5,
+            groups: vec![
+                Group {
+                    id: 1,
+                    name: "Ice Cream Flavors".into(),
+                    required: true,
+                    min_selections: Some(1),
+                    max_selections: Some(1),
+                    options: vec![
+                        Choice { id: 11, name: "Vanilla".into(), price: 0.0, available_now: true, is_disabled: false, max_quantity: Some(1) },
+                        Choice { id: 12, name: "Chocolate".into(), price: 0.5, available_now: true, is_disabled: false, max_quantity: Some(1) },
+                    ],
+                },
+                Group {
+                    id: 2,
+                    name: "Toppings".into(),
+                    required: false,
+                    min_selections: Some(0),
+                    max_selections: Some(3),
+                    options: vec![
+                        Choice { id: 21, name: "Sprinkles".into(), price: 0.75, available_now: true, is_disabled: false, max_quantity: Some(2) },
+                    ],
+                },
+            ],
+        };
+        let (options, price) = default_scoop_selection(&scoop);
+        assert_eq!(options, vec![11, 21]);
+        assert_eq!(price, 550 + 75);
+    }
+
+    #[test]
+    fn order_request_defaults_the_coupon_and_rejects_unknown_fields() {
+        let req: OrderRequest = serde_json::from_value(json!({
+            "device": "phone", "device_reset_ms": 15
+        })).unwrap();
+        assert_eq!(req.coupon, "");
+        let strict: Result<OrderRequest, _> = serde_json::from_value(json!({
+            "device": "phone", "device_reset_ms": 15, "extra": 1
+        }));
+        assert!(strict.is_err());
     }
 }

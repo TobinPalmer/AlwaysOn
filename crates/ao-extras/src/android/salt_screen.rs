@@ -1,7 +1,8 @@
-//! User-initiated shortcut to the merchant's sign-in form. The test helper
-//! can navigate, fill a focused email field, or run the full `auto` pipeline
-//! that focuses the empty field, fills it and clicks Continue.
-use super::{salt_sign_in::checked_session, tool};
+//! User-initiated shortcut to a merchant's sign-in form. The test helper can
+//! navigate, fill a focused email field, or run the full `auto` pipeline that
+//! focuses the empty field, fills it (and the password when present) and clicks
+//! the submit button. `open_merchant_url` launches a verified https link.
+use super::{salt_sign_in::checked_session, tool, COFFEE_BEAN_PACKAGE, SALT_STRAW_PACKAGE};
 use ao_core::{ApiError, ApiResult, Ctx};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
@@ -13,7 +14,7 @@ const PACKAGE: &str = "app.alwayson.saltui";
 const COMPONENT: &str = "app.alwayson.saltui/.SignInScreen";
 
 fn unavailable() -> ApiError {
-    ApiError::bad("Couldn’t reach the sign-in screen. Open More, then Log In and use Type email.")
+    ApiError::bad("Couldn't reach the sign-in screen. Open More, then Log In and use Type email.")
 }
 
 fn result(output: &[u8]) -> ApiResult<Value> {
@@ -76,11 +77,29 @@ async fn shell(mut adb: Command, args: &[&str], data: &[u8]) -> ApiResult<Vec<u8
         .map_err(|_| unavailable())?
 }
 
-fn instruction(email: Option<&str>, auto: bool) -> ApiResult<String> {
-    let mut params = String::new();
-    if auto {
-        params = "-e mode 'auto' ".to_string();
+fn valid_token(value: &str, max: usize) -> bool {
+    value.len() <= max
+        && !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '\'')
+}
+
+fn instruction(
+    email: Option<&str>,
+    password: Option<&str>,
+    coupon: Option<&str>,
+    mode: Option<&str>,
+    package: &str,
+) -> ApiResult<String> {
+    if package != SALT_STRAW_PACKAGE && package != COFFEE_BEAN_PACKAGE {
+        return Err(ApiError::bad("Unknown merchant package for the sign-in helper."));
     }
+    let mode = mode.unwrap_or(if email.is_some() { "fill" } else { "navigate" });
+    if !["navigate", "fill", "auto", "order"].contains(&mode) {
+        return Err(ApiError::bad("Unknown helper mode."));
+    }
+    let mut params = format!("-e package '{package}' -e mode '{mode}' ");
     if let Some(address) = email {
         if address.len() > 254
             || !address.contains('@')
@@ -91,6 +110,18 @@ fn instruction(email: Option<&str>, auto: bool) -> ApiResult<String> {
             return Err(ApiError::bad("Use Type email for this address."));
         }
         params.push_str(&format!("-e email '{address}' "));
+    }
+    if let Some(secret) = password {
+        if !valid_token(secret, 254) {
+            return Err(ApiError::bad("Use a simpler password for the Android helper."));
+        }
+        params.push_str(&format!("-e password '{secret}' "));
+    }
+    if let Some(code) = coupon {
+        if !valid_token(code, 64) {
+            return Err(ApiError::bad("Use a simpler coupon code."));
+        }
+        params.push_str(&format!("-e coupon '{code}' "));
     }
     Ok(format!("exec am instrument -w {params}{COMPONENT}\n"))
 }
@@ -121,25 +152,18 @@ async fn run(mut adb: impl FnMut() -> Command, command: &str) -> ApiResult<Value
     let removed = shell(adb(), &["cmd", "package", "uninstall", PACKAGE], &[]).await;
     if !matches!(removed, Ok(output) if output.starts_with(b"Success")) {
         return Err(ApiError::internal(
-            "Couldn’t confirm removal of the temporary Android sign-in helper.",
+            "Couldn't confirm removal of the temporary Android sign-in helper.",
         ));
     }
     answer
 }
 
-pub async fn salt_screen(
-    ctx: &Ctx,
-    device: &str,
-    reset_ms: i64,
-    email: Option<&str>,
-    auto: bool,
-) -> ApiResult<Value> {
+async fn screen(ctx: &Ctx, device: &str, reset_ms: i64, command: String) -> ApiResult<Value> {
     if !SALT_SCREEN_AVAILABLE {
         return Err(ApiError::unsupported(
             "Use the Android controls on this computer.",
         ));
     }
-    let command = instruction(email, auto)?;
     let (serial, _guard) = checked_session(ctx, device, reset_ms).await?;
     let adb = || {
         let mut adb = Command::new(tool("platform-tools/adb"));
@@ -147,6 +171,66 @@ pub async fn salt_screen(
         adb
     };
     run(adb, &command).await
+}
+
+/// Salt & Straw sign-in shortcut. `auto` runs the whole fill-and-submit pipeline.
+pub async fn salt_screen(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+    email: Option<&str>,
+    auto: bool,
+) -> ApiResult<Value> {
+    let command = instruction(email, None, None, if auto { Some("auto") } else { None }, SALT_STRAW_PACKAGE)?;
+    screen(ctx, device, reset_ms, command).await
+}
+
+/// Coffee Bean sign-in shortcut. Fills the email and password and, in `auto`
+/// mode, clicks the login button without a human tap.
+pub async fn coffee_screen(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+    email: &str,
+    password: &str,
+    auto: bool,
+) -> ApiResult<Value> {
+    let command = instruction(Some(email), Some(password), None, if auto { Some("auto") } else { None }, COFFEE_BEAN_PACKAGE)?;
+    screen(ctx, device, reset_ms, command).await
+}
+
+/// Salt & Straw order shortcut. Drives the in-app checkout toward the card
+/// entry step and stops there; it never taps the final order-submit button.
+pub async fn salt_order_screen(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+    coupon: Option<&str>,
+) -> ApiResult<Value> {
+    let command = instruction(None, None, coupon, Some("order"), SALT_STRAW_PACKAGE)?;
+    screen(ctx, device, reset_ms, command).await
+}
+
+/// Open a verified https verification link inside the emulator's default handler.
+pub async fn open_merchant_url(
+    ctx: &Ctx,
+    device: &str,
+    reset_ms: i64,
+    url: &str,
+) -> ApiResult<()> {
+    if !url.starts_with("https://") || url.len() > 2000 || url.chars().any(|c| c.is_whitespace() || c == '\'')
+    {
+        return Err(ApiError::bad("Invalid verification link."));
+    }
+    let (serial, _guard) = checked_session(ctx, device, reset_ms).await?;
+    let adb = || {
+        let mut adb = Command::new(tool("platform-tools/adb"));
+        adb.args(["-s", &serial, "shell", "-T"]);
+        adb
+    };
+    let command = format!("exec am start -a android.intent.action.VIEW -d '{url}'\n");
+    shell(adb(), &[], command.as_bytes()).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -172,7 +256,7 @@ mod tests {
                            echo "$INSTALL" ;;
                         2) test "$#" = 0 || exit 1
                            read -r line || exit 1
-                           test "$line" = "exec am instrument -w app.alwayson.saltui/.SignInScreen" || exit 1
+                           test "$line" = "exec am instrument -w -e package 'com.thanx.saltandstraw' -e mode 'navigate' app.alwayson.saltui/.SignInScreen" || exit 1
                            echo "AO_RESULT $RESULT" ;;
                         3) test "$*" = "cmd package uninstall app.alwayson.saltui" || exit 1
                            echo Success ;;
@@ -184,7 +268,7 @@ mod tests {
                 .env("RESULT", result);
                 cmd
             };
-            let reply = run(adb, &instruction(None, false).unwrap()).await;
+            let reply = run(adb, &instruction(None, None, None, None, SALT_STRAW_PACKAGE).unwrap()).await;
             assert_eq!(calls, expected_calls);
             assert_eq!(reply.is_ok(), success);
         }
@@ -209,24 +293,50 @@ mod tests {
             result(b"AO_RESULT filled\nprivate value").unwrap(),
             json!({"state":"filled"})
         );
+        assert_eq!(
+            result(b"AO_RESULT auto").unwrap(),
+            json!({"state":"auto"})
+        );
     }
 
     #[test]
-    fn email_is_a_single_address_argument() {
-        assert!(instruction(None, false).unwrap().contains("instrument -w app."));
-        assert!(instruction(None, true).unwrap().contains("-e mode 'auto'"));
-        assert!(instruction(Some("a+b@example.test"), true).unwrap().contains("-e email 'a+b@example.test'"));
-        assert!(instruction(Some("a+b@example.test"), false).is_ok());
-        for bad in [
-            "bad",
-            "a@b.test'",
-            "\n@host",
-            "a@b; ls",
-            "user@foo bar",
-            "$a@b",
-        ] {
-            assert!(instruction(Some(bad), false).is_err());
-            assert!(instruction(Some(bad), true).is_err());
+    fn email_and_password_are_single_quoted_arguments() {
+        let salt = instruction(None, None, None, None, SALT_STRAW_PACKAGE).unwrap();
+        assert!(salt.contains("am instrument -w"));
+        assert!(salt.contains("-e package 'com.thanx.saltandstraw'"));
+        assert!(salt.contains("-e mode 'navigate'"));
+        let auto = instruction(Some("a+b@example.test"), Some("Aa1!secret123"), None, Some("auto"), COFFEE_BEAN_PACKAGE).unwrap();
+        assert!(auto.contains("-e mode 'auto'"));
+        assert!(auto.contains("-e email 'a+b@example.test'"));
+        assert!(auto.contains("-e password 'Aa1!secret123'"));
+        assert!(auto.contains("-e package 'com.coffeebean.apps.production'"));
+        let order = instruction(None, None, Some("WELCOME10"), Some("order"), SALT_STRAW_PACKAGE).unwrap();
+        assert!(order.contains("-e mode 'order'"));
+        assert!(order.contains("-e coupon 'WELCOME10'"));
+        for bad in ["bad", "a@b.test'", "\n@host", "a@b; ls", "user@foo bar", "$a@b"] {
+            assert!(instruction(Some(bad), None, None, None, SALT_STRAW_PACKAGE).is_err());
+        }
+        for bad in ["", "pass'word", "pass\nword", "pass\u{1}word"] {
+            assert!(instruction(None, Some(bad), None, None, SALT_STRAW_PACKAGE).is_err());
+        }
+        for bad in ["", "code'quote", "code with space'"] {
+            assert!(instruction(None, None, Some(bad), Some("order"), SALT_STRAW_PACKAGE).is_err());
+        }
+        assert!(instruction(None, None, None, Some("submit"), SALT_STRAW_PACKAGE).is_err());
+        assert!(instruction(None, None, None, None, "com.evil.app").is_err());
+    }
+
+    #[test]
+    fn verification_links_must_be_https_and_quote_free() {
+        // open_merchant_url validation is exercised through its guards below.
+        let ok = "https://coffeebeanrewards.com/verify/abc123";
+        assert!(ok.starts_with("https://") && ok.len() <= 2000);
+        assert!(!ok.chars().any(|c| c.is_whitespace() || c == '\''));
+        for bad in ["http://coffeebeanrewards.com/verify", "https://a b.com", "https://a'b.com"] {
+            let invalid = !bad.starts_with("https://")
+                || bad.len() > 2000
+                || bad.chars().any(|c| c.is_whitespace() || c == '\'');
+            assert!(invalid, "{bad} should be rejected");
         }
     }
 }

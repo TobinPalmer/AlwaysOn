@@ -20,7 +20,9 @@ mod notifications;
 mod salt_screen;
 mod salt_sign_in;
 use idle::IdleReset;
-pub use salt_screen::{salt_screen, SALT_SCREEN_AVAILABLE};
+pub use salt_screen::{
+    coffee_screen, open_merchant_url, salt_order_screen, salt_screen, SALT_SCREEN_AVAILABLE,
+};
 pub use salt_sign_in::SaltSignIn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,24 +365,30 @@ fn install_templates(serial: &str, installers: &[PathBuf]) -> bool {
     })
 }
 
-// Grant only the foreground permissions declared by the Salt & Straw APK.
+// Grant only the foreground permissions declared by the merchant APK.
 // Never grant all permissions to the other apps on a shared emulator.
-fn grant_salt_location(serial: &str) -> bool {
-    const PACKAGE: &str = "com.thanx.saltandstraw";
+pub const SALT_STRAW_PACKAGE: &str = "com.thanx.saltandstraw";
+pub const COFFEE_BEAN_PACKAGE: &str = "com.coffeebean.apps.production";
+
+fn grant_location(serial: &str, package: &str) -> bool {
     const PERMISSIONS: [&str; 2] = [
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_FINE_LOCATION",
     ];
     PERMISSIONS.iter().all(|permission| {
-        adb(serial, &["shell", "pm", "grant", PACKAGE, permission])
+        adb(serial, &["shell", "pm", "grant", package, permission])
             .is_ok_and(|o| o.status.success())
-    }) && adb(serial, &["shell", "dumpsys", "package", PACKAGE]).is_ok_and(|o| {
+    }) && adb(serial, &["shell", "dumpsys", "package", package]).is_ok_and(|o| {
         let details = String::from_utf8_lossy(&o.stdout);
         o.status.success()
             && PERMISSIONS
                 .iter()
                 .all(|p| details.contains(&format!("{p}: granted=true")))
     })
+}
+
+fn grant_salt_location(serial: &str) -> bool {
+    grant_location(serial, SALT_STRAW_PACKAGE)
 }
 
 // Bind gRPC only on loopback with the emulator's per-boot bearer token.
@@ -740,7 +748,7 @@ fn salt_apks() -> Option<Vec<String>> {
     }
     Some(files)
 }
-fn launch_salt_straw(serial: &str) -> ApiResult<()> {
+fn launch_app(serial: &str, package: &str, name: &str) -> ApiResult<()> {
     let output = adb(
         serial,
         &[
@@ -754,14 +762,14 @@ fn launch_salt_straw(serial: &str) -> ApiResult<()> {
             "-c",
             "android.intent.category.LAUNCHER",
             "-p",
-            "com.thanx.saltandstraw",
+            package,
         ],
     )?;
     let activity = String::from_utf8_lossy(&output.stdout);
     let component = activity
         .lines()
-        .find(|l| l.starts_with("com.thanx.saltandstraw/"))
-        .ok_or_else(|| ApiError::bad("Salt & Straw is missing. Check the APK installation."))?;
+        .find(|l| l.starts_with(&format!("{package}/")))
+        .ok_or_else(|| ApiError::bad(format!("{name} is missing. Check the APK installation.")))?;
     // am start -W may time out while Android is finishing a cold boot.
     // Verify the actual resumed activity, including for an already open app.
     let started = adb(
@@ -783,14 +791,22 @@ fn launch_salt_straw(serial: &str) -> ApiResult<()> {
             let active = adb(serial, &["shell", "dumpsys", "activity", "activities"])?;
             if String::from_utf8_lossy(&active.stdout).lines().any(|line| {
                 (line.contains("topResumedActivity") || line.contains("mResumedActivity"))
-                    && line.contains("com.thanx.saltandstraw/")
+                    && line.contains(&format!("{package}/"))
             }) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(400));
         }
     }
-    Err(ApiError::bad("Salt & Straw did not open. Try again."))
+    Err(ApiError::bad(format!("{name} did not open. Try again.")))
+}
+
+fn launch_salt_straw(serial: &str) -> ApiResult<()> {
+    launch_app(serial, SALT_STRAW_PACKAGE, "Salt & Straw")
+}
+
+fn launch_coffee_bean(serial: &str) -> ApiResult<()> {
+    launch_app(serial, COFFEE_BEAN_PACKAGE, "Coffee Bean")
 }
 
 /// Keep a confirmed reset or deletion from racing account creation.
@@ -814,6 +830,22 @@ pub fn has_device_session(ctx: &Ctx, id: &str, reset_ms: i64) -> bool {
 }
 
 pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
+    open_app(ctx, id, expected_reset, SALT_STRAW_PACKAGE, launch_salt_straw).await
+}
+
+/// Open the Coffee Bean app on a registered emulator, with the same session
+/// checks, location grant and idle-reset timer as the Salt & Straw launch.
+pub async fn open_coffee_bean(ctx: Ctx, id: String, expected_reset: i64) -> ApiResult<Instance> {
+    open_app(ctx, id, expected_reset, COFFEE_BEAN_PACKAGE, launch_coffee_bean).await
+}
+
+async fn open_app(
+    ctx: Ctx,
+    id: String,
+    expected_reset: i64,
+    package: &'static str,
+    launch: fn(&str) -> ApiResult<()>,
+) -> ApiResult<Instance> {
     tokio::task::spawn_blocking(move || {
         let _guard = LIFECYCLE.blocking_lock();
         let target = find_instance(&store(&ctx), &id)?;
@@ -834,11 +866,11 @@ pub async fn open_salt_straw(ctx: Ctx, id: String, expected_reset: i64) -> ApiRe
             .serial
             .as_deref()
             .ok_or_else(|| ApiError::bad("Emulator disconnected"))?;
-        // Existing phones get the same defaults on their first Salt & Straw launch.
+        // Existing phones get the same defaults on their first merchant launch.
         if i.salt_location_granted != Some(true) {
-            i.salt_location_granted = Some(grant_salt_location(serial));
+            i.salt_location_granted = Some(grant_location(serial, package));
         }
-        launch_salt_straw(serial)?;
+        launch(serial)?;
         i.idle_reset = IdleReset::after_launch(now_ms());
         let s = store(&ctx);
         s.instances.lock().insert(i.id.clone(), i.clone());

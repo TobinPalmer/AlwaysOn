@@ -10,13 +10,15 @@
   import Button from '$lib/ui/Button.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
 
-  let { service, email, waiting = false, onSignIn }: {
+  let { service, email, waiting = false, onSignIn, onVerification }: {
     service: string; email: string; waiting?: boolean;
     onSignIn?: (email: string, messageId: string) => void;
+    onVerification?: (href: string) => void;
   } = $props();
   const layer = getLayer();
   type Verification = { id: string; href: string; received_at?: string };
   let verification = $state<Verification | null>(null);
+  let firedVerification = '';
   let attempts = $state(0);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -147,6 +149,10 @@
       ready = !!(onSignIn && data.complete && data.sign_in_id);
       onSignIn?.(email, data.complete ? data.sign_in_id ?? '' : '');
       verification = service === 'coffeebean' ? data.verification ?? null : null;
+      if (verification && onVerification && verification.id !== firedVerification) {
+        firedVerification = verification.id;
+        onVerification(verification.href);
+      }
       if (!data.complete) warning = 'Showing saved messages. Some mail could not be synced.';
     } catch {
       warning = 'Could not refresh this inbox. Try again.';

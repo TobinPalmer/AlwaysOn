@@ -103,6 +103,10 @@ be recovered by an operator. The response includes the removed email and backup 
 | GET | `/stats` | Returns `coffeebean` and `saltstraw`, each with `total` and `years` including archived accounts. |
 | GET | `/coffeebean` | Active Coffee Bean accounts, `total_created` including backups, and account-generation state |
 | POST | `/coffeebean/signup` | Creates a Coffee Bean account and inbox |
+| POST | `/coffeebean/apk` | `{device,device_reset_ms}` → starts the emulator if needed, grants location, launches the Coffee Bean app and starts the 30-minute idle-reset timer. Returns the updated `Instance`. |
+| POST | `/coffeebean/sign-in-screen` | Send `{device,device_reset_ms,email,action}` for the active account and running device. `navigate` opens the form and returns `{state:"ready",field:[left,top,right,bottom]}` in normalized screen coordinates or `menu` if the account menu is open without a login option. After a tap in that rectangle, `fill_email` fills the focused, empty login field with the saved email and returns `filled`. `auto` runs the whole pipeline in one instrument pass: it navigates to the login form, focuses the empty email field, fills it and the saved password, and clicks the login button, returning `{"state":"auto"}`. `fill_email` and `auto` can return `occupied` for existing text. |
+| POST | `/coffeebean/open-account` | `{email,device,device_reset_ms}` → binds the saved account to that phone session (refusing a phone already in use) and launches the Coffee Bean app. Returns `{instance,account}`. |
+| POST | `/coffeebean/open-verification` | `{device,device_reset_ms}` → re-derives the newest verification link server-side from the account inbox and opens it inside the emulator. Returns `{opened,href}`. The client never supplies a URL. |
 | GET | `/coffeebean/inbox?email=…` | Sync the account and list saved messages newest first. `verification` contains the latest trusted Coffee Bean link or null. `complete=false` indicates an incomplete sync. Add `&id=…` to read a saved message with HTML and plain text. |
 | DELETE | `/coffeebean/accounts/{email}` | Removes one active Coffee Bean account |
 | GET | `/saltstraw` | Active Salt & Straw accounts, archived device sessions, location state and `sign_in_screen` indicating whether the agent includes the Android sign-in shortcut. |
@@ -124,6 +128,7 @@ be recovered by an operator. The response includes the removed email and backup 
 | — | — | Salt & Straw **Swap** switches between existing phone sessions. When a new account is needed, the other phone is preselected and signup requires **Create account & open app**. Refresh both reset timestamps to invalidate stale account associations. |
 | GET | `/saltstraw/menu` | Live Abbot Kinney pickup scoops with prices, modifier groups, selection limits, available options and ordering URL. |
 | POST | `/saltstraw/cart/items` | `{email, cart_id, item_id, options, price_cents}` adds one scoop to a pending pickup cart and requests validation. An empty cart_id uses the saved account cart first, then order history if unlinked. An explicit ID replaces the saved link after verification. Repeat option IDs for quantities. Returns confirmed, validated and total. Check Thanx before retrying. No checkout. |
+| POST | `/saltstraw/order` | `{device,device_reset_ms,coupon?}` → builds one default single-scoop pickup cart for the account on that phone session, then drives the in-app checkout with the temporary helper: it applies the optional coupon code and advances toward payment. Returns `{cart:{confirmed,validated,total},screen:{state}}`. `state:"card"` means the checkout stopped at the card-entry step without submitting the order; the user completes payment in the app. |
 
 ## Core
 

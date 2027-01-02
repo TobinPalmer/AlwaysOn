@@ -447,6 +447,11 @@
     "PUT /tracker/settings": "automation",
     "PUT /vpn/cyberghost/config": "network",
     "PUT /vpn/settings": "network",
-    "PUT /weather/notify": "notifications"
+    "PUT /weather/notify": "notifications",
+    "POST /saltstraw/order": "saltstraw",
+    "POST /coffeebean/apk": "coffeebean",
+    "POST /coffeebean/sign-in-screen": "coffeebean",
+    "POST /coffeebean/open-account": "coffeebean",
+    "POST /coffeebean/open-verification": "coffeebean"
   }
 }

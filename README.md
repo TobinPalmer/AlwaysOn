@@ -147,7 +147,7 @@ Run `python3 scripts/test-cpx.py` to test the adapter against a temporary accoun
 
 ### Coffee Bean
 
-Tap **Create account** or use **Edit** to change the signup details. Leaving the password blank generates a unique password. The newest account opens first. Tap **Verify your email** to open the newest saved Coffee Bean verification link yourself. The inbox checks for new mail for about a minute after signup. Use **Refresh** to check again. Coffee Bean has no emulator, ordering, or automatic verification actions.
+Coffee Bean now runs on an Android emulator like Salt & Straw. The agent needs the Android SDK, a compatible system image and the locally supplied Coffee Bean APK. **Create account** saves the account with a generated or chosen password, launches the APK on the selected phone and displays its touch screen. One press also runs the automatic sign-in: AlwaysOn fills the saved email and password on the Coffee Bean login form and taps the login button. When the verification email arrives, AlwaysOn opens the verification link inside the app for you; **Open verification on phone** remains as a manual fallback. Pick any registered phone under **Phone**, or set up a dedicated **Coffee Bean** device. Saved accounts reopen on their assigned phone with **Open on phone**, and **Reset device** erases an emulator and reinstalls the templates. The inbox checks for new mail for about a minute after signup. Use **Refresh** to check again.
 
 ### Stats & Wrapped
 
@@ -163,6 +163,8 @@ To return to an existing account, tap its email under **Saved accounts**. **Open
 2. Wait for the sign-in email. AlwaysOn watches the inbox and opens the sign-in link for you in Salt & Straw on the same emulator as soon as it arrives. The **Open sign-in link** (**Open link** in full screen) button remains as a manual fallback. Confirm you’re signed in in the app, then enter payment information and review checkout.
 
 AlwaysOn checks the inbox for about 90 seconds after filling the address. Use **Check inbox** to check again. Only the latest matching link is available for up to ten minutes.
+
+**Auto order: single scoop** builds one default single-scoop pickup cart on the account bound to the selected phone, then drives the in-app checkout with the same temporary helper: it applies the optional coupon code you type and advances toward payment. The automation stops at the card-entry step and never taps the final order-submit button, so you review the card details and place the order yourself in the app.
 
 The shortcut uses a temporary Android test helper that reads the app's on-screen controls. It has no network or storage permissions. The agent installs it for each action and removes it afterward. In `auto` mode the helper focuses the empty email field on the Salt & Straw login form, fills it and clicks Continue without a human tap. The macOS and Linux builds include it when Android SDK Platform 35 and Build Tools 35.0.0 are available at build time. Use `ANDROID_SDK_ROOT` for a custom SDK path and `ALWAYSON_ANDROID_BUILD_TOOLS` for a different Build Tools version. Building the helper also requires a JDK (tested with JDK 21).
 

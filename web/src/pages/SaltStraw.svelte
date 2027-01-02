@@ -73,6 +73,33 @@
       adding = false;
     }
   }
+
+  let coupon = $state('');
+  let ordering = $state(false);
+  let orderMessage = $state('');
+
+  // One press: build a single-scoop pickup cart, then drive the in-app checkout
+  // to the card entry step. The order is never submitted; the user pays in the app.
+  async function autoOrder() {
+    if (busy || ordering || !device || !current) return;
+    ordering = true;
+    orderMessage = '';
+    try {
+      if (!showing) await launch(device);
+      const result = await api.post<{ cart: { confirmed: boolean; validated: boolean; total: number | null }; screen: { state: string } }>(
+        '/saltstraw/order',
+        { ...sessionFor(device), coupon: coupon.trim() },
+        { timeoutMs: 120000, retries: 0 }
+      );
+      const total = result.cart.total != null ? ' Total ' + money(result.cart.total) + '.' : '';
+      orderMessage = result.screen.state === 'card'
+        ? 'Single scoop added' + total + ' Checkout stopped at the card entry step. Enter your card details in the app; the order was not submitted.'
+        : 'Single scoop added' + total + ' Checkout state: ' + result.screen.state + '. Review the order in Salt & Straw.';
+      if (showing) viewer?.scrollIntoView({ block: 'start' });
+    } catch (e) {
+      orderMessage = e instanceof Error ? e.message : 'Could not run the automatic order.';
+    } finally { ordering = false; }
+  }
   let refreshing = $state(false);
   let rewards = $state<string[] | null>(null);
   let checking = $state(false);
@@ -720,6 +747,13 @@
                 await tick();
                 if (showing) viewer?.scrollIntoView({block:'start'});
               }} />
+            {/if}
+            {#if device && current}
+              <label>Coupon code (optional)
+                <input placeholder="e.g. WELCOME10" bind:value={coupon} disabled={busy || ordering} />
+              </label>
+              <Button full variant="tinted" label="Auto order: single scoop" disabled={busy || ordering} loading={ordering} onclick={autoOrder} />
+              <span role="status">{orderMessage}</span>
             {/if}
           {/if}
           <span>Adding requires an existing Abbot Kinney cart on the same account. Review your cart and confirm payment on Thanx.</span>
