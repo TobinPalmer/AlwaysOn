@@ -1,11 +1,11 @@
 // Run after the web build. All agent responses are local fixtures.
+import { origin, mockAgent } from './mock-agent.mjs';
 import assert from 'node:assert/strict';
 import { chromium, devices } from 'playwright-core';
 import { findChromium } from './chromium.mjs';
 
 const browser = await chromium.launch({ executablePath: findChromium() });
 const page = await browser.newPage({ ...devices['iPhone 13'], serviceWorkers: 'block', reducedMotion: 'reduce' });
-const origin = 'https://alwayson.test';
 const button = name => page.getByRole('button', { name, exact: true });
 const errors = [];
 let account, draft, mailbox, polls = 0;
@@ -23,16 +23,7 @@ try {
   });
   page.on('pageerror', error => errors.push(error.message));
   await page.routeWebSocket('**/*', () => {});
-  await page.route('**/*', route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (url.origin !== origin) return route.abort();
-    if (!url.pathname.startsWith('/api/v1/')) {
-      return route.fulfill({ path: 'dist' + (url.pathname === '/' ? '/index.html' : url.pathname) });
-    }
-    const api = url.pathname.slice(7);
-    const send = json => route.fulfill({ json });
-    if (api === '/info' || api === '/health') return send({ ok: true, name: 'Test', platform: 'macos', machine_id: 'test', caps: {} });
+  await mockAgent(page, ({ api, request, url, send }) => {
     if (api === '/insomnia') return send({ suggested_email: 'TobinP11234@example.test', accounts: account ? [account] : [] });
     if (api === '/insomnia/signup') {
       draft = request.postDataJSON();

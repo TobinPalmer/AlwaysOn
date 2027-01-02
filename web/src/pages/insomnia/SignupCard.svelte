@@ -99,7 +99,7 @@
         <p class="wide">Birthday · {model.draft.birthday}</p>
         {#if !model.replacing}
         <label class="wide">Email<input type="email" placeholder={model.suggestion || "New inbox"} autocomplete="email" autocapitalize="none" bind:value={model.draft.email} /></label>
-        <p class="wide">{model.draft.email.trim() && model.draft.email.trim().toLowerCase() !== model.suggestion.toLowerCase() ? "Check this address in your own mail app." : "Creates an AgentMail inbox. Enter another email to use your own."}</p>
+        <p class="wide">{model.draft.email.trim() && model.draft.email.trim().toLowerCase() !== model.suggestion.toLowerCase() ? "Check this address in your own mail app." : "Uses the mail provider in Settings. Enter a personal address to use your own inbox."}</p>
         {/if}
         <div class="wide line">Email newsletter<Switch label="Email newsletter" bind:checked={model.draft.newsletter} disabled={busy} /></div>
       </fieldset>

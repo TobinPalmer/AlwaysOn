@@ -30,19 +30,25 @@ pub async fn create(ctx: &Ctx, address: Option<&str>) -> ApiResult<(String, Mail
     )
     .await?;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
-        // Check quota only after a refusal. Restricted keys may lack organization access.
-        let org = ctx
-            .http()
-            .get("https://api.agentmail.to/v0/organizations")
-            .bearer_auth(&token);
-        if let Ok(info) = request(org, "AgentMail").await {
-            if let Some(reason) = quota_error(&info) {
-                return Err(ApiError::Conflict(reason));
-            }
+        // Keep the original HTTP error if this key lacks organization access.
+        if let Err(error @ ApiError::Conflict(_)) = check(ctx).await {
+            return Err(error);
         }
     }
     let data = decode(response, "AgentMail").await?;
     created(&data, address)
+}
+
+pub(super) async fn check(ctx: &Ctx) -> ApiResult<()> {
+    let org = ctx
+        .http()
+        .get("https://api.agentmail.to/v0/organizations")
+        .bearer_auth(key(ctx)?);
+    let info = request(org, "AgentMail").await?;
+    if let Some(reason) = quota_error(&info) {
+        return Err(ApiError::Conflict(reason));
+    }
+    Ok(())
 }
 
 fn quota_error(info: &Value) -> Option<String> {
@@ -120,12 +126,7 @@ fn agent_url(inbox: &str, message: Option<&str>) -> Url {
 }
 
 fn normalize(mut data: Value) -> Value {
-    let sender = data["from"].as_str().unwrap_or("").trim();
-    let (name, address) = sender
-        .strip_suffix('>')
-        .and_then(|s| s.rsplit_once('<'))
-        .unwrap_or(("", sender));
-    data["from"] = json!({"name": name.trim().trim_matches('"'), "address":address.trim()});
+    data["from"] = sender(data["from"].as_str().unwrap_or_default());
     data["createdAt"] = data["timestamp"].take();
     data["intro"] = data["preview"].take();
     data

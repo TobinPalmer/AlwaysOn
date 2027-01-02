@@ -28,6 +28,7 @@ function generate() {
     }},
     paths: {}
   };
+  const mailSettings = { provider: { type:'string', enum:Object.keys(JSON.parse(read('src/lib/core/mail-providers.json'))) } };
   const seen = new Set();
   const operations = [];
   for (const [file,source] of Object.entries(sources)) {
@@ -63,6 +64,8 @@ function generate() {
         if (scope) op['x-scope'] = scope;
         const grant = schema('Grant',sources['alwayson/src/tokens.rs'],sources);
         const responses = {
+          'GET /mail/settings': mailSettings,
+          'PUT /mail/settings': mailSettings,
           'GET /tokens': {tokens:{type:'array',items:grant}, scopes:{type:'object',additionalProperties:{type:'string'}}},
           'POST /tokens': {token:{type:'string',description:'Save this secret now. It cannot be retrieved again.'},grant},
           'DELETE /tokens/{id}': {ok:{type:'boolean'}},
@@ -80,6 +83,7 @@ function generate() {
           if (kind==='Query') {
             for (const [name,s] of Object.entries(shape.properties || {})) params.push({name,in:'query',required:!!shape.required?.includes(name),schema:s});
           } else {
+            if (key==='PUT /mail/settings') shape.properties = mailSettings;
             if (key==='POST /tokens') {
               shape.properties.duration_seconds = {type:'integer',minimum:60,maximum:31536000};
               shape.properties.scopes = {type:'array',minItems:1,items:{type:'string',enum:Object.keys(policy.scopes)}};

@@ -1,5 +1,5 @@
+use crate::accounts::{Account, Ledger};
 use crate::inbox::MailQuery;
-use crate::mail::DEFAULT_DOMAIN;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -41,37 +41,20 @@ struct SaltStrawAccount {
     last_name: String,
     created_at: String,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct SaltStrawConfig {
-    #[serde(default)]
-    accounts: Vec<SaltStrawAccount>,
-    #[serde(default)]
-    deleted_accounts: Vec<SaltStrawAccount>,
-    #[serde(default = "default_next")]
-    next_number: u64,
-    #[serde(default = "default_domain")]
-    domain: String,
-    #[serde(default)]
+type SaltStrawConfig = Ledger<SaltStrawAccount>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Legacy {
     email: String,
-    #[serde(default)]
     password: String,
-    #[serde(default)]
     access_token: String,
-    #[serde(default)]
     first_name: String,
-    #[serde(default)]
     last_name: String,
-    #[serde(default)]
     created_at: String,
-    #[serde(default)]
     last_order_submitted_at: String,
 }
-fn default_next() -> u64 {
-    3
-}
-fn default_domain() -> String {
-    DEFAULT_DOMAIN.into()
-}
+
 #[derive(Deserialize)]
 struct SignupRequest {
     first_name: String,
@@ -82,9 +65,13 @@ struct SignupRequest {
     device: String,
     device_reset_ms: i64,
 }
-fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
-    if c.accounts.is_empty() && !c.email.is_empty() {
-        c.accounts.push(SaltStrawAccount {
+impl Account for SaltStrawAccount {
+    const SERVICE: &'static str = "saltstraw";
+    const NAME: &'static str = "Salt & Straw";
+    type Legacy = Legacy;
+
+    fn migrate(c: &mut Legacy) -> Option<Self> {
+        (!c.email.is_empty()).then(|| SaltStrawAccount {
             email: std::mem::take(&mut c.email),
             password: std::mem::take(&mut c.password),
             access_token: std::mem::take(&mut c.access_token),
@@ -92,15 +79,21 @@ fn config(mut c: SaltStrawConfig) -> SaltStrawConfig {
             last_name: std::mem::take(&mut c.last_name),
             created_at: std::mem::take(&mut c.created_at),
             ..Default::default()
-        });
-        c.next_number = c.next_number.max(4);
+        })
     }
-    c.domain = DEFAULT_DOMAIN.into();
-    c.next_number = c.next_number.max(3);
-    c
-}
-fn public_account(a: &SaltStrawAccount) -> Value {
-    json!({"cart_linked":!a.pickup_cart.is_empty(),"email":a.email,"device":a.device,"device_reset_ms":a.device_reset_ms,"first_name":a.first_name,"last_name":a.last_name,"created_at":a.created_at})
+
+    fn email(&self) -> &str {
+        &self.email
+    }
+    fn created_at(&self) -> &str {
+        &self.created_at
+    }
+    fn mailbox(&self) -> &crate::mail::Mailbox {
+        &self.mailbox
+    }
+    fn public(&self) -> Value {
+        json!({"cart_linked":!self.pickup_cart.is_empty(),"email":self.email,"device":self.device,"device_reset_ms":self.device_reset_ms,"first_name":self.first_name,"last_name":self.last_name,"created_at":self.created_at})
+    }
 }
 fn api(
     ctx: &Ctx,
@@ -133,21 +126,16 @@ async fn value(req: reqwest::RequestBuilder) -> ApiResult<Value> {
 }
 // Account removal is archival. Only a successful OS reset releases a device.
 fn in_use(c: &SaltStrawConfig, device: &str, reset_ms: i64) -> bool {
-    c.accounts
-        .iter()
-        .chain(&c.deleted_accounts)
+    c.history()
         .any(|a| !a.device.is_empty() && a.device == device && a.device_reset_ms == reset_ms)
 }
 
 fn available(c: &SaltStrawConfig, email: &str) -> bool {
-    !c.accounts
-        .iter()
-        .chain(&c.deleted_accounts)
-        .any(|a| a.email.eq_ignore_ascii_case(email))
+    !c.history().any(|a| a.email.eq_ignore_ascii_case(email))
 }
 
 async fn inbox_choices(State(ctx): State<Ctx>) -> ApiResult<Json<Vec<String>>> {
-    let c = config(ctx.module_config("saltstraw"));
+    let c = SaltStrawConfig::load(&ctx);
     Ok(Json(
         crate::mail::existing_agentmail(&ctx)
             .await?
@@ -174,7 +162,7 @@ async fn signup(
     let _guard = WRITING
         .try_lock()
         .map_err(|_| ApiError::Conflict("A Salt & Straw account update is in progress".into()))?;
-    let mut c = config(ctx.module_config("saltstraw"));
+    let mut c = SaltStrawConfig::load(&ctx);
     let (device, _reservation) = ao_extras::android::reserve_for_signup(&ctx, &i.device)?;
     if !device.salt_straw_installed || device.last_reset_ms != i.device_reset_ms {
         return Err(ApiError::Conflict(
@@ -201,7 +189,6 @@ async fn signup(
     } else {
         crate::mail::create(&ctx, i.email.as_deref()).await?
     };
-    c.next_number = c.next_number.saturating_add(1);
     // Submit once. A failed response may still mean the merchant created an account.
     let body = json!({"user":{"email":email,"first_name":i.first_name.trim(),"last_name":i.last_name.trim(),"birth_date":{"year":2002,"month":1,"day":4}}});
     let out = value(api(&ctx, reqwest::Method::POST, "/users", None).json(&body)).await?;
@@ -222,12 +209,7 @@ async fn signup(
         created_at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
     };
-    c.accounts.push(a.clone());
-    ctx.save_module_config("saltstraw", &c)
-        .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({"account":public_account(&a),"domain":c.domain,"next_number":c.next_number}),
-    ))
+    c.record(&ctx, a)
 }
 
 #[derive(Deserialize)]
@@ -295,16 +277,15 @@ async fn open_account(
         let _guard = WRITING
             .try_lock()
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
-        let mut saved = config(ctx.module_config("saltstraw"));
+        let mut saved = SaltStrawConfig::load(&ctx);
         let account = req.select(&mut saved, |id, reset| {
             ao_extras::android::has_device_session(&ctx, id, reset)
         })?;
         let live =
             ao_extras::android::open_salt_straw(ctx.clone(), req.device, req.device_reset_ms)
                 .await?;
-        let response = json!({"instance": live, "account": public_account(account)});
-        ctx.save_module_config("saltstraw", &saved)
-            .map_err(ApiError::internal)?;
+        let response = json!({"instance": live, "account": account.public()});
+        saved.save(&ctx)?;
         Ok(Json(response))
     })
     .await
@@ -353,7 +334,7 @@ async fn sign_in_screen(
         let _guard = WRITING
             .try_lock()
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
-        let c = config(ctx.module_config("saltstraw"));
+        let c = SaltStrawConfig::load(&ctx);
         let account = req.account(&c)?;
         let fill = matches!(req.action, ScreenAction::FillEmail).then_some(account.email.as_str());
         ao_extras::android::salt_screen(&ctx, &account.device, account.device_reset_ms, fill)
@@ -369,33 +350,15 @@ async fn delete_account(
     axum::extract::Path(email): axum::extract::Path<String>,
 ) -> ApiResult<Json<Value>> {
     let _guard = WRITING.lock().await;
-    let mut c = config(ctx.module_config("saltstraw"));
-    let i = c
-        .accounts
-        .iter()
-        .position(|a| a.email.eq_ignore_ascii_case(&email))
-        .ok_or_else(|| ApiError::NotFound("Salt & Straw account not found".into()))?;
-    let removed = c.accounts.remove(i);
-    c.deleted_accounts.push(removed);
-    ctx.save_module_config("saltstraw", &c)
-        .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({"ok": true, "email": email, "backup_count": c.deleted_accounts.len()}),
-    ))
+    SaltStrawConfig::load(&ctx).archive(&ctx, &email)
 }
 
 pub(crate) fn counts(ctx: &Ctx) -> crate::stats::Counts {
-    let c = config(ctx.module_config("saltstraw"));
-    crate::stats::counts(
-        c.accounts
-            .iter()
-            .chain(&c.deleted_accounts)
-            .map(|a| a.created_at.as_str()),
-    )
+    SaltStrawConfig::load(ctx).counts()
 }
 
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("saltstraw"));
+    let c = SaltStrawConfig::load(&ctx);
     // A saved session can be resumed without making a merchant request.
     let archived = c
         .deleted_accounts
@@ -403,12 +366,12 @@ async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
         .filter(|a| !a.device.is_empty())
         .map(|a| json!({"device":a.device,"device_reset_ms":a.device_reset_ms}))
         .collect::<Vec<_>>();
-    Ok(Json(json!({
-        "accounts":c.accounts.iter().map(public_account).collect::<Vec<_>>(),
-        "sign_in_screen":ao_extras::android::SALT_SCREEN_AVAILABLE,
-        "archived_sessions":archived, "domain":c.domain,"next_number":c.next_number,"menu_url":MENU_URL,
-        "location":{"id":LOCATION_ID,"order_id":ORDER_LOCATION_ID,"name":"Abbot Kinney","address":"1357 Abbot Kinney Blvd, Venice, CA 90291"}
-    })))
+    let mut data = c.status(&ctx);
+    data["sign_in_screen"] = json!(ao_extras::android::SALT_SCREEN_AVAILABLE);
+    data["archived_sessions"] = json!(archived);
+    data["menu_url"] = json!(MENU_URL);
+    data["location"] = json!({"id":LOCATION_ID,"order_id":ORDER_LOCATION_ID,"name":"Abbot Kinney","address":"1357 Abbot Kinney Blvd, Venice, CA 90291"});
+    Ok(Json(data))
 }
 fn reward_names(data: &Value) -> Option<Vec<String>> {
     let list = data.as_array().or_else(|| data["rewards"].as_array())?;
@@ -430,7 +393,7 @@ fn reward_names(data: &Value) -> Option<Vec<String>> {
 }
 
 async fn rewards(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("saltstraw"));
+    let c = SaltStrawConfig::load(&ctx);
     let a = c
         .accounts
         .iter()
@@ -450,21 +413,8 @@ async fn rewards(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResul
 }
 
 async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("saltstraw"));
-    let account = match q.email {
-        Some(email) => c.accounts.iter().find(|a| a.email == email),
-        None => c.accounts.first(),
-    }
-    .ok_or_else(|| ApiError::NotFound("Account not found".into()))?;
-    let Json(mut data) = crate::inbox::inbox(
-        &ctx,
-        "saltstraw",
-        &account.email,
-        &account.mailbox,
-        q.id.as_deref(),
-        latest,
-    )
-    .await?;
+    let c = SaltStrawConfig::load(&ctx);
+    let (account, mut data) = c.mail(&ctx, &q, latest).await?;
     if !latest && q.id.is_none() {
         if let Some((id, _)) = sign_in::pending(&ctx, account, &data).await {
             data["sign_in_id"] = json!(id);
@@ -643,15 +593,14 @@ fn pending(o: &Value) -> bool {
 // Mobile pending carts can be absent from the order history. Store only
 // the verified cart reference for this account, never a phone session.
 fn remember_cart(ctx: &Ctx, email: &str, id: &str) -> ApiResult<()> {
-    let mut saved = config(ctx.module_config("saltstraw"));
+    let mut saved = SaltStrawConfig::load(ctx);
     let account = saved
         .accounts
         .iter_mut()
         .find(|a| a.email == email)
         .ok_or_else(|| ApiError::bad("Account removed"))?;
     account.pickup_cart = id.to_owned();
-    ctx.save_module_config("saltstraw", &saved)
-        .map_err(ApiError::internal)
+    saved.save(ctx)
 }
 
 fn item_count(order: &Value, item: u64) -> u64 {
@@ -678,7 +627,7 @@ async fn add_item(
     Json(input): Json<CartRequest>,
 ) -> ApiResult<Json<Value>> {
     use reqwest::Method;
-    let config = config(ctx.module_config("saltstraw"));
+    let config = SaltStrawConfig::load(&ctx);
     let account = config
         .accounts
         .iter()
@@ -884,14 +833,16 @@ mod tests {
         c.deleted_accounts.push(c.accounts.pop().unwrap());
         assert!(in_use(&c, "second", 7));
         assert!(!in_use(&c, "second", 8));
-        let legacy = config(SaltStrawConfig {
-            email: "old".into(),
-            ..Default::default()
-        });
+        let mut legacy = SaltStrawConfig::default();
+        legacy.accounts.push(
+            SaltStrawAccount::migrate(&mut Legacy {
+                email: "old".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         assert!(!in_use(&legacy, "first", 0));
-        assert!(public_account(&legacy.accounts[0])
-            .get("access_token")
-            .is_none());
+        assert!(legacy.accounts[0].public().get("access_token").is_none());
     }
 
     #[test]

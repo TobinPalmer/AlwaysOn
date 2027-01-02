@@ -96,6 +96,8 @@ be recovered by an operator. The response includes the removed email and backup 
 
 | Method | Path | Notes |
 |---|---|---|
+| GET | `/mail/settings` | Read the provider for new inboxes on this computer. Defaults to DuckMail. |
+| PUT | `/mail/settings` | Send `{"provider":"duckmail"}`, `{"provider":"dropmail"}` or `{"provider":"agentmail"}`. Checks availability before saving. Existing inboxes stay with their original provider. |
 | GET | `/stats` | Returns `coffeebean` and `saltstraw`, each with `total` and `years` including archived accounts. |
 | GET | `/coffeebean` | Active Coffee Bean accounts, `total_created` including backups, and account-generation state |
 | POST | `/coffeebean/signup` | Creates a Coffee Bean account and inbox |

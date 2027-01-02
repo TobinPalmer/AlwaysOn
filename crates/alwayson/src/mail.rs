@@ -7,17 +7,21 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 mod agentmail;
+mod dropmail;
 mod hydra;
+mod settings;
+pub use settings::{create, domain, routes, suggestion};
 
-// Change the new-inbox provider here. Saved mailboxes retain their original transport.
 pub use agentmail::existing as existing_agentmail;
-pub use agentmail::{create, DEFAULT_DOMAIN};
+pub use hydra::DEFAULT_DOMAIN;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mailbox {
     #[serde(skip_serializing_if = "String::is_empty")]
     agentmail_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    dropmail_restore_key: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     mailbox_token: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -33,7 +37,16 @@ async fn send(r: RequestBuilder, provider: &str) -> ApiResult<reqwest::Response>
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|_| ApiError::internal(format!("The agent couldn’t reach {provider}.")))
+        .map_err(|err| {
+            let reason = if err.is_timeout() {
+                "timed out after 12 seconds"
+            } else if err.is_connect() {
+                "couldn’t connect"
+            } else {
+                "request failed"
+            };
+            ApiError::internal(format!("{provider} {reason}."))
+        })
 }
 
 async fn decode(response: reqwest::Response, provider: &str) -> ApiResult<Value> {
@@ -60,6 +73,7 @@ async fn decode(response: reqwest::Response, provider: &str) -> ApiResult<Value>
 
 pub enum Session {
     Agent(agentmail::Session),
+    Drop(dropmail::Session),
     Hydra(hydra::Session),
 }
 
@@ -71,11 +85,17 @@ impl Mailbox {
         }
     }
     pub fn configured(&self) -> bool {
-        !self.agentmail_id.is_empty()
+        !self.dropmail_restore_key.is_empty()
+            || !self.agentmail_id.is_empty()
             || !self.mailbox_password.is_empty()
             || !self.mailbox_token.is_empty()
     }
     pub async fn connect(&self, ctx: &Ctx, email: &str) -> ApiResult<Session> {
+        if !self.dropmail_restore_key.is_empty() {
+            return dropmail::connect(ctx, email, &self.dropmail_restore_key)
+                .await
+                .map(Session::Drop);
+        }
         if !self.agentmail_id.is_empty() {
             return agentmail::Session::connect(ctx, &self.agentmail_id).map(Session::Agent);
         }
@@ -89,6 +109,15 @@ impl Mailbox {
 pub struct Page {
     pub ids: Vec<String>,
     pub next: Option<String>,
+}
+
+fn sender(raw: &str) -> Value {
+    let sender = raw.trim();
+    let (name, address) = sender
+        .strip_suffix('>')
+        .and_then(|s| s.rsplit_once('<'))
+        .unwrap_or(("", sender));
+    json!({"name": name.trim().trim_matches('"'), "address":address.trim()})
 }
 
 fn message_ids(rows: &Value, field: &str) -> ApiResult<Vec<String>> {
@@ -108,12 +137,14 @@ fn message_ids(rows: &Value, field: &str) -> ApiResult<Vec<String>> {
 impl Session {
     pub async fn list(&self, ctx: &Ctx, cursor: Option<&str>, seen: usize) -> ApiResult<Page> {
         match self {
+            Self::Drop(s) => s.list(ctx, cursor).await,
             Self::Agent(s) => s.list(ctx, cursor).await,
             Self::Hydra(s) => s.list(ctx, cursor, seen).await,
         }
     }
     pub async fn detail(&self, ctx: &Ctx, message: &str) -> ApiResult<Value> {
         match self {
+            Self::Drop(s) => s.detail(message),
             Self::Agent(s) => s.detail(ctx, message).await,
             Self::Hydra(s) => s.detail(ctx, message).await,
         }

@@ -8,7 +8,7 @@
   import Icon from '$lib/ui/Icon.svelte';
   import Sheet from '$lib/ui/Sheet.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
-  import { deleteAccount } from './accounts/accountApi';
+  import { deleteAccount, signupAccount, type SignupState, type SignupDetails } from './accounts/accountApi';
   import AccountRow from './accounts/AccountRow.svelte';
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
@@ -18,7 +18,7 @@
 
   type Session = { device: string; device_reset_ms: number };
   type Account = Session & { cart_linked?: boolean; email: string; first_name: string; last_name: string };
-  type Status = { accounts: Account[]; archived_sessions: Session[]; domain: string; next_number: number; sign_in_screen?: boolean };
+  type Status = SignupState & { accounts: Account[]; archived_sessions: Session[]; sign_in_screen?: boolean };
   type Field = [number, number, number, number];
   type ScreenResult = { state: 'ready'; field: Field } | { state: 'filled' | 'occupied' | 'menu' };
   const menuUrl = 'https://order.thanx.com/saltandstraw?location=12659';
@@ -427,19 +427,16 @@
     if (!sameSession && canNavigate && !document.hidden) void controlScreen('navigate');
   }
 
-  async function signup(details: object, d = device) {
+  async function signup(details: SignupDetails, d = device) {
     if (!d || signupBlock(d) || busy || starting.length || !status) return false;
     signingUp = true;
     error = swapError = '';
     try {
-      const result = await api.post<{account: Account; domain: string; next_number: number}>(
-        '/saltstraw/signup', { ...details, ...sessionFor(d) }, { timeoutMs: 300000, retries: 0 });
-      accounts.unshift(result.account);
+      const account = await signupAccount<Account>('saltstraw', { ...details, ...sessionFor(d) }, status);
+      accounts.unshift(account);
       chooseDevice(d.id, swapOpen);
       swapOpen = false;
-      status.domain = result.domain;
-      status.next_number = result.next_number;
-      cartEmail = result.account.email;
+      cartEmail = account.email;
       toast.success('Account saved. Opening Salt & Straw…');
       await launch(d);
       return true;
@@ -548,7 +545,7 @@
           <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
         {/if}
         {#if !signupBlock(d)}
-          <Signup busy={signingUp} disabled={busy || !!starting.length} submit={signup} domain={status?.domain} next={status?.next_number} />
+          <Signup busy={signingUp} disabled={busy || !!starting.length} submit={signup} {status} />
           <Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
             onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} />
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
@@ -775,7 +772,7 @@
   {#if starting.length}<p class="caption" role="status">Waiting for Android to start…</p>{/if}
   <Signup busy={signingUp} disabled={busy || !!starting.length || !swapDevice || !!signupBlock(swapDevice)}
     submit={details => swapDevice ? signup(details, swapDevice) : Promise.resolve(false)}
-    domain={status?.domain} next={status?.next_number} />
+    {status} />
 </Sheet>
 
 <style>

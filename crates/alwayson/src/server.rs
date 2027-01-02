@@ -81,6 +81,7 @@ pub async fn serve(ctx: Ctx) -> anyhow::Result<()> {
         .merge(ao_packages::router())
         .merge(ao_extras::router())
         .merge(ao_ai::router())
+        .merge(crate::mail::routes())
         .merge(coffeebean::router())
         .merge(insomnia::router())
         .merge(crate::cpx::routes())

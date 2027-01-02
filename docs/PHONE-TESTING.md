@@ -131,7 +131,7 @@ secret or HMAC key into this document or the web bundle.
 
 ### Verification inbox
 
-The shared agent client uses AgentMail for new inboxes. The agent creates an inbox with `POST /v0/inboxes`, then reads `GET /v0/inboxes/{inbox_id}/messages` and `GET /v0/inboxes/{inbox_id}/messages/{message_id}`. Keep the API key on the agent. Test list pagination and encoded message IDs. Older DuckMail accounts retain their original provider and archive.
+In Settings → Mail provider, switch providers, reload the settings and verify a failed check leaves the previous choice intact. DuckMail is the default. Check domain discovery, creation, password login after restart, and message pagination. Confirm the phone never receives mailbox credentials. Check that saved AgentMail inboxes still use their original provider and that the Salt & Straw picker lists only available AgentMail addresses. Verify offline archive access for both providers.
 
 The verification flow should extract a `https://www.coffeebeanrewards.com/verify/...` URL, visit it from
 the backend with redirects enabled, then retry Punchh login. A 412 response from Punchh means the account

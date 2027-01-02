@@ -1,5 +1,5 @@
+use crate::accounts::{Account, Ledger};
 use crate::inbox::MailQuery;
-use crate::mail::DEFAULT_DOMAIN;
 use ao_core::{ApiError, ApiResult, Ctx};
 use axum::{
     extract::{Query, State},
@@ -29,37 +29,20 @@ struct CoffeeBeanAccount {
     #[serde(default)]
     location_id: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct CoffeeBeanConfig {
-    #[serde(default)]
-    accounts: Vec<CoffeeBeanAccount>,
-    #[serde(default)]
-    deleted_accounts: Vec<CoffeeBeanAccount>,
-    #[serde(default = "default_next")]
-    next_number: u64,
-    #[serde(default = "default_domain")]
-    domain: String,
-    #[serde(default)]
+type CoffeeBeanConfig = Ledger<CoffeeBeanAccount>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Legacy {
     email: String,
-    #[serde(default)]
     password: String,
-    #[serde(default)]
     mailbox_token: String,
-    #[serde(default)]
     first_name: String,
-    #[serde(default)]
     last_name: String,
-    #[serde(default)]
     birthday: String,
-    #[serde(default)]
     created_at: String,
 }
-fn default_next() -> u64 {
-    3
-}
-fn default_domain() -> String {
-    DEFAULT_DOMAIN.into()
-}
+
 #[derive(Deserialize)]
 pub struct SignupRequest {
     pub first_name: String,
@@ -69,9 +52,13 @@ pub struct SignupRequest {
     pub birthday: String,
 }
 
-fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
-    if c.accounts.is_empty() && !c.email.is_empty() {
-        c.accounts.push(CoffeeBeanAccount {
+impl Account for CoffeeBeanAccount {
+    const SERVICE: &'static str = "coffeebean";
+    const NAME: &'static str = "Coffee Bean";
+    type Legacy = Legacy;
+
+    fn migrate(c: &mut Legacy) -> Option<Self> {
+        (!c.email.is_empty()).then(|| CoffeeBeanAccount {
             email: std::mem::take(&mut c.email),
             password: std::mem::take(&mut c.password),
             mailbox: crate::mail::Mailbox::legacy(std::mem::take(&mut c.mailbox_token)),
@@ -80,15 +67,21 @@ fn config(mut c: CoffeeBeanConfig) -> CoffeeBeanConfig {
             birthday: std::mem::take(&mut c.birthday),
             created_at: std::mem::take(&mut c.created_at),
             location_id: DEFAULT_LOCATION_ID,
-        });
-        c.next_number = c.next_number.max(4);
+        })
     }
-    c.domain = DEFAULT_DOMAIN.into();
-    c.next_number = c.next_number.max(3);
-    c
-}
-fn public_account(a: &CoffeeBeanAccount) -> Value {
-    json!({"email":a.email,"password":a.password,"first_name":a.first_name,"last_name":a.last_name,"birthday":a.birthday,"created_at":a.created_at,"location_id":if a.location_id == 0 { DEFAULT_LOCATION_ID } else { a.location_id }})
+
+    fn email(&self) -> &str {
+        &self.email
+    }
+    fn created_at(&self) -> &str {
+        &self.created_at
+    }
+    fn mailbox(&self) -> &crate::mail::Mailbox {
+        &self.mailbox
+    }
+    fn public(&self) -> Value {
+        json!({"email":self.email,"password":self.password,"first_name":self.first_name,"last_name":self.last_name,"birthday":self.birthday,"created_at":self.created_at,"location_id":if self.location_id == 0 { DEFAULT_LOCATION_ID } else { self.location_id }})
+    }
 }
 
 static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -113,7 +106,7 @@ async fn signup(
     let _guard = WRITING
         .try_lock()
         .map_err(|_| ApiError::Conflict("A Coffee Bean account update is in progress".into()))?;
-    let mut cfg = config(ctx.module_config("coffeebean"));
+    let mut cfg = CoffeeBeanConfig::load(&ctx);
     let (email, mailbox) = crate::mail::create(&ctx, input.email.as_deref()).await?;
     let body = json!({"user":{"first_name":input.first_name.clone(),"last_name":input.last_name.clone(),"email":email,"password":password,"password_confirmation":password,"terms_and_conditions":true,"birthday":input.birthday.clone()},"client":CLIENT_ID});
     let encoded = serde_json::to_string(&body).map_err(ApiError::from)?;
@@ -129,7 +122,10 @@ async fn signup(
         .header("x-pch-digest", digest)
         .header("Content-Type", "application/json")
         .header("Accept-Language", "en")
-        .header("punchh-app-device-id", format!("cb{}", &uuid::Uuid::new_v4().simple().to_string()[..16]))
+        .header(
+            "punchh-app-device-id",
+            format!("cb{}", &uuid::Uuid::new_v4().simple().to_string()[..16]),
+        )
         .header("User-Agent", "coffeebean/5.12.0/3957(Android)")
         .send()
         .await
@@ -152,69 +148,30 @@ async fn signup(
         created_at: chrono::Utc::now().to_rfc3339(),
         location_id: DEFAULT_LOCATION_ID,
     };
-    cfg.accounts.push(a.clone());
-    cfg.next_number = cfg.next_number.saturating_add(1);
-    ctx.save_module_config("coffeebean", &cfg)
-        .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({"account":public_account(&a),"domain":cfg.domain,"next_number":cfg.next_number}),
-    ))
+    cfg.record(&ctx, a)
 }
 async fn delete_account(
     State(ctx): State<Ctx>,
     axum::extract::Path(email): axum::extract::Path<String>,
 ) -> ApiResult<Json<Value>> {
     let _guard = WRITING.lock().await;
-    let mut c = config(ctx.module_config("coffeebean"));
-    let i = c
-        .accounts
-        .iter()
-        .position(|a| a.email.eq_ignore_ascii_case(&email))
-        .ok_or_else(|| ApiError::NotFound("Coffee Bean account not found".into()))?;
-    let removed = c.accounts.remove(i);
-    c.deleted_accounts.push(removed);
-    ctx.save_module_config("coffeebean", &c)
-        .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({"ok": true, "email": email, "backup_count": c.deleted_accounts.len()}),
-    ))
+    CoffeeBeanConfig::load(&ctx).archive(&ctx, &email)
 }
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("coffeebean"));
-    Ok(Json(json!({
-        "accounts": c.accounts.iter().map(public_account).collect::<Vec<_>>(),
-        "total_created": c.accounts.len() + c.deleted_accounts.len(),
-        "domain": c.domain,
-        "next_number": c.next_number,
-    })))
+    let c = CoffeeBeanConfig::load(&ctx);
+    let mut data = c.status(&ctx);
+    data["total_created"] = json!(c.accounts.len() + c.deleted_accounts.len());
+    Ok(Json(data))
 }
 
 pub(crate) fn counts(ctx: &Ctx) -> crate::stats::Counts {
-    let c = config(ctx.module_config("coffeebean"));
-    crate::stats::counts(
-        c.accounts
-            .iter()
-            .chain(&c.deleted_accounts)
-            .map(|a| a.created_at.as_str()),
-    )
+    CoffeeBeanConfig::load(ctx).counts()
 }
 
 async fn mail(ctx: Ctx, q: MailQuery, latest: bool) -> ApiResult<Json<Value>> {
-    let c = config(ctx.module_config("coffeebean"));
-    let account = match q.email {
-        Some(email) => c.accounts.iter().find(|a| a.email == email),
-        None => c.accounts.first(),
-    }
-    .ok_or_else(|| ApiError::NotFound("Account not found".into()))?;
-    crate::inbox::inbox(
-        &ctx,
-        "coffeebean",
-        &account.email,
-        &account.mailbox,
-        q.id.as_deref(),
-        latest,
-    )
-    .await
+    let c = CoffeeBeanConfig::load(&ctx);
+    let (_, data) = c.mail(&ctx, &q, latest).await?;
+    Ok(Json(data))
 }
 async fn inbox(State(ctx): State<Ctx>, Query(q): Query<MailQuery>) -> ApiResult<Json<Value>> {
     mail(ctx, q, false).await
@@ -233,4 +190,51 @@ pub fn router() -> Router<Ctx> {
         .route("/coffeebean/inbox", get(inbox))
         .route("/coffeebean/latest-email", get(latest_email))
         .route("/coffeebean/accounts/{email}", delete(delete_account))
+}
+
+#[tokio::test]
+async fn migrated_accounts_keep_their_inbox_and_archive_across_restarts() {
+    let fixture = crate::test_data::TestData::new();
+    let ctx = fixture.open();
+    ctx.save_module_config(
+        "coffeebean",
+        &json!({
+            "email":"old@example.test", "mailbox_token":"private-token", "domain":"stale.test"
+        }),
+    )
+    .unwrap();
+    let mut ledger = CoffeeBeanConfig::load(&ctx);
+    assert_eq!(ledger.next_number, 4);
+    assert!(ledger.accounts[0].mailbox.configured());
+    let Json(created) = ledger
+        .record(
+            &ctx,
+            CoffeeBeanAccount {
+                email: "new@example.test".into(),
+                mailbox: serde_json::from_value(json!({"dropmail_restore_key":"private-key"}))
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(created["next_number"], 5);
+    assert_ne!(created["domain"], "stale.test");
+    assert!(!created.to_string().contains("private-key"));
+    let Json(result) = ledger.archive(&ctx, "OLD@example.test").unwrap();
+    assert_eq!(result["backup_count"], 1);
+    let reopened = fixture.open();
+    let ledger = CoffeeBeanConfig::load(&reopened);
+    assert_eq!(ledger.next_number, 5);
+    assert_eq!(ledger.accounts.len(), 1);
+    assert_eq!(ledger.deleted_accounts.len(), 1);
+    assert!(ledger.history().all(|a| a.mailbox.configured()));
+    assert!(!ledger.status(&reopened).to_string().contains("private-"));
+    let query = MailQuery {
+        email: Some("old@example.test".into()),
+        id: None,
+    };
+    assert!(matches!(
+        ledger.mail(&reopened, &query, false).await,
+        Err(ApiError::NotFound(_))
+    ));
 }

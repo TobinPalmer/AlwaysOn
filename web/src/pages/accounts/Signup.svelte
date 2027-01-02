@@ -3,14 +3,14 @@
   import SignupSummary from './SignupSummary.svelte';
   import Icon from '$lib/ui/Icon.svelte';
 
-  type Details = { first_name: string; last_name: string; email?: string; existing_inbox?: boolean; password?: string; birthday?: string };
-  let { coffee = false, disabled = false, busy, submit, domain, next }: {
+  import type { SignupDetails, SignupState } from './accountApi';
+
+  let { coffee = false, disabled = false, busy, submit, status }: {
     coffee?: boolean;
     disabled?: boolean;
     busy: boolean;
-    submit: (details: Details) => Promise<boolean>;
-    domain?: string;
-    next?: number;
+    submit: (details: SignupDetails) => Promise<boolean>;
+    status?: SignupState;
   } = $props();
 
   let first = $state('Tobin');
@@ -39,7 +39,8 @@
   let password = $state('');
   let birthday = $state('2002-01-04');
   let editing = $state(false);
-  const suggested = $derived(domain && next ? `New inbox at ${domain}` : 'New inbox');
+  const domain = $derived(status?.domain);
+  const suggested = $derived(domain === '' ? 'New DropMail inbox' : domain && status?.next_number ? `New inbox at ${domain}` : 'New inbox');
 
   async function create(event: SubmitEvent) {
     event.preventDefault();
@@ -70,6 +71,8 @@
         </select>
       </label>
       <span class="wide note" role="status">{inboxError || 'Choose an address you haven’t used for Salt & Straw. Its mail will be visible in AlwaysOn.'}</span>
+    {:else if domain === ''}
+      <span class="wide note">DropMail generates an address. Sync mail before the session expires.</span>
     {:else}
       <label class="wide">New inbox address (optional)
         <input type="email" autocapitalize="none" autocomplete="off" placeholder={suggested} bind:value={email} />
@@ -82,7 +85,7 @@
   </fieldset>
   {#if !coffee}
     <button class="switch" type="button" disabled={busy || loading} onclick={() => { editing = true; void switchInbox(); }}>
-      {existing ? 'Create a new inbox instead' : 'Use an existing inbox'}
+      {existing ? 'Create a new inbox instead' : 'Use an existing AgentMail inbox'}
     </button>
   {/if}
   <button class="create" type="submit" disabled={busy || disabled || (existing && !selected)}>

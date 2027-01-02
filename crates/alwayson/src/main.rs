@@ -8,6 +8,9 @@
 //! `alwayson devices`    list paired devices
 //! `alwayson status`     is the agent running? where?
 
+#[cfg(test)]
+mod test_data;
+mod accounts;
 mod auth;
 mod tokens;
 mod coffeebean;

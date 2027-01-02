@@ -6,13 +6,13 @@
   import { api } from '$lib/core/api';
   import { toast } from '$lib/core/toast.svelte.js';
   import type { PageProps } from '$lib/router/routes';
-  import { deleteAccount } from './accounts/accountApi';
+  import { deleteAccount, signupAccount, type SignupState, type SignupDetails } from './accounts/accountApi';
   import AccountRow from './accounts/AccountRow.svelte';
   import Signup from './accounts/Signup.svelte';
 
   let { params: _params }: PageProps = $props();
   type Account = { email: string; password: string; first_name: string; last_name: string; birthday: string };
-  type Status = { accounts: Account[]; total_created: number; domain: string; next_number: number };
+  type Status = SignupState & { accounts: Account[]; total_created: number };
   let status = $state<Status>();
   let accounts = $derived(status?.accounts.slice().reverse() ?? []);
   let selected = $state<string | null>(null);
@@ -36,18 +36,13 @@
     } finally { loading = false; }
   }
 
-  async function signup(details: object) {
+  async function signup(details: SignupDetails) {
+    if (!status || saving) return false;
     saving = true;
     try {
-      const { account, domain, next_number } = await api.post<{ account: Account; domain: string; next_number: number }>(
-        '/coffeebean/signup', details, { timeoutMs: 300000 }
-      );
-      if (status) {
-        status.accounts.push(account);
-        status.total_created = (status.total_created ?? status.accounts.length - 1) + 1;
-        status.domain = domain;
-        status.next_number = next_number;
-      }
+      const account = await signupAccount<Account>('coffeebean', details, status);
+      status.accounts.push(account);
+      status.total_created = (status.total_created ?? status.accounts.length - 1) + 1;
       selected = fresh = account.email;
       open = '';
       toast.success('Account created. Check your inbox below.');
@@ -72,7 +67,7 @@
 
 <Page title="Coffee Bean" onrefresh={load}>
   {#snippet actions()}<Button round icon="chart" label="View stats" to="stats" />{/snippet}
-  <Signup coffee busy={saving} disabled={loading || !status} submit={signup} domain={status?.domain} next={status?.next_number} />
+  <Signup coffee busy={saving} disabled={loading || !status} submit={signup} {status} />
   {#if failed}
     <div class="line" role="status">Couldn’t load accounts. <Button size="sm" label="Retry" onclick={load} /></div>
   {:else if status}

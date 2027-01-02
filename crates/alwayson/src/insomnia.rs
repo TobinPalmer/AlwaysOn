@@ -422,7 +422,7 @@ fn suggested_email() -> String {
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let cfg: InsomniaConfig = ctx.module_config("insomnia");
     Ok(Json(json!({
-        "suggested_email": suggested_email(),
+        "suggested_email": crate::mail::suggestion(&ctx, suggested_email),
         "accounts": cfg.accounts.iter().map(InsomniaAccount::profile).collect::<Vec<_>>(),
         "total_created": cfg.accounts.len() + cfg.deleted_accounts.len(),
     })))
@@ -482,8 +482,8 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
     let (email, mailbox) = match email_in {
         Some(e) => (e.to_owned(), Default::default()),
         None => {
-            let address = input.inbox_address.unwrap_or_else(suggested_email);
-            crate::mail::create(&ctx, Some(&address)).await?
+            let address = input.inbox_address.or_else(|| crate::mail::suggestion(&ctx, suggested_email));
+            crate::mail::create(&ctx, address.as_deref()).await?
         }
     };
 
@@ -587,7 +587,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         close_order(&ctx, old, "cancel").await;
     }
     Ok(Json(
-        json!({"account": profile, "suggested_email": suggested_email(), "total_created": cfg.accounts.len()}),
+        json!({"account": profile, "suggested_email": crate::mail::suggestion(&ctx, suggested_email), "total_created": cfg.accounts.len()}),
     ))
 }
 
@@ -852,9 +852,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn archived_inbox_after_restart() {
-        use sha2::{Digest, Sha256};
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let paths = || ao_core::paths::Paths { data: root.clone() };
+        let fixture = crate::test_data::TestData::new();
         let email = "saved@example.test";
         let cfg = InsomniaConfig {
             accounts: vec![InsomniaAccount {
@@ -865,13 +863,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        std::fs::create_dir_all(&root).unwrap();
-        cfg.save(&Ctx::new(paths())).unwrap();
-        let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
-        let dir = root.join("inbox/insomnia").join(hash(email));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(hash("saved")), br#"{"id":"saved","text":"Hello"}"#).unwrap();
-        let ctx = Ctx::new(paths());
+        let writer = fixture.open();
+        cfg.save(&writer).unwrap();
+        crate::inbox::seed_message(&writer, "insomnia", email, "saved", &json!({"text":"Hello"}));
+        let ctx = fixture.open();
         let request = |address: &str| Query(crate::inbox::MailQuery {
             email: Some(address.into()),
             id: Some("saved".into()),
@@ -879,7 +874,6 @@ mod tests {
         let Json(body) = inbox(State(ctx.clone()), request(email)).await.unwrap();
         assert_eq!(body["text"], "Hello");
         assert!(inbox(State(ctx), request("other@example.test")).await.is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

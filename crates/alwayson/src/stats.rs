@@ -41,9 +41,8 @@ mod tests {
 
     #[test]
     fn archived_and_legacy_accounts_count_once() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let ctx = Ctx::new(ao_core::paths::Paths { data: dir.clone() });
+        let fixture = crate::test_data::TestData::new();
+        let ctx = fixture.open();
         let row = |email: &str, date: &str| {
             json!({
                 "email": email, "created_at": date, "mailbox_token": "", "password": "",
@@ -64,6 +63,5 @@ mod tests {
         assert_eq!(coffee.total, 3);
         assert_eq!(coffee.years, BTreeMap::from([(2025, 1), (2026, 1)]));
         assert_eq!(crate::saltstraw::counts(&ctx).total, 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

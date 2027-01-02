@@ -1,6 +1,6 @@
 //! A tap in the current device session opens the newest merchant sign-in email.
 //! List responses contain only a message ID. The phone never supplies a URL.
-use super::{config, SaltStrawAccount, SaltStrawConfig, WRITING};
+use super::{SaltStrawAccount, SaltStrawConfig, WRITING};
 use ao_core::{ApiError, ApiResult, Ctx};
 use ao_extras::android::SaltSignIn;
 use axum::{extract::State, Json};
@@ -102,7 +102,7 @@ pub(super) async fn open(
     State(ctx): State<Ctx>,
     Json(req): Json<Request>,
 ) -> ApiResult<Json<Value>> {
-    let mut before = config(ctx.module_config("saltstraw"));
+    let mut before = SaltStrawConfig::load(&ctx);
     let account = req.account(&mut before)?;
     let Json(data) = crate::inbox::inbox(
         &ctx,
@@ -128,12 +128,12 @@ pub(super) async fn open(
         let _guard = WRITING
             .try_lock()
             .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
-        let mut current = config(ctx.module_config("saltstraw"));
+        let mut current = SaltStrawConfig::load(&ctx);
         let account = req.account(&mut current)?;
         link.open(&ctx, &account.device, account.device_reset_ms)
             .await?;
         account.opened_sign_in = id;
-        ctx.save_module_config("saltstraw", &current).map_err(|_| {
+        current.save(&ctx).map_err(|_| {
             ApiError::internal("Link opened. Couldn’t save its status. Check the app.")
         })?;
         Ok(Json(json!({"opened":true})))

@@ -1,0 +1,14 @@
+{
+  "duckmail": {
+    "name": "DuckMail",
+    "note": "Free public domains. Requests no automatic inbox expiry."
+  },
+  "dropmail": {
+    "name": "DropMail",
+    "note": "Free generated addresses. Check mail promptly. Unsynced messages expire with the session."
+  },
+  "agentmail": {
+    "name": "AgentMail",
+    "note": "Requires an API key and a free inbox slot on this computer’s plan."
+  }
+}

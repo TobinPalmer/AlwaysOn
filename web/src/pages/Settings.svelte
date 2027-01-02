@@ -10,6 +10,8 @@
 <script lang="ts">
   import Page from '$lib/ui/Page.svelte';
   import ListGroup from '$lib/ui/ListGroup.svelte';
+  import MailProvider from './core/settings/MailProvider.svelte';
+  import { computers } from '$lib/core/computers.svelte.js';
   import MacPermissions from "./core/settings/MacPermissions.svelte";
   import ListRow from '$lib/ui/ListRow.svelte';
   import Switch from '$lib/ui/Switch.svelte';
@@ -160,6 +162,7 @@
   </ListGroup>
 
   {#if caps.isMac}<MacPermissions />{/if}
+  {#key computers.activeId}<MailProvider />{/key}
   <ListGroup header="Appearance">
     <div class="looks">
     <RadioGroup label="Appearance" options={APPEARANCES} value={s.appearance} onchange={(v) => settings.set('appearance', v)} class="set-looks" itemClass="set-look">

@@ -143,6 +143,18 @@ async fn sync(
     }
 }
 
+fn archive_dir(ctx: &Ctx, service: &str, email: &str) -> std::path::PathBuf {
+    ctx.paths().sub("inbox").join(service).join(key(email))
+}
+
+#[cfg(test)]
+pub fn seed_message(ctx: &Ctx, service: &str, email: &str, id: &str, data: &Value) {
+    let dir = archive_dir(ctx, service, email);
+    std::fs::create_dir_all(&dir).unwrap();
+    let row = message(id, email, data);
+    std::fs::write(dir.join(key(id)), serde_json::to_vec(&row).unwrap()).unwrap();
+}
+
 pub async fn inbox(
     ctx: &Ctx,
     service: &str,
@@ -151,7 +163,7 @@ pub async fn inbox(
     id: Option<&str>,
     latest: bool,
 ) -> ApiResult<Json<Value>> {
-    let dir = ctx.paths().sub("inbox").join(service).join(key(email));
+    let dir = archive_dir(ctx, service, email);
     std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     #[cfg(unix)]
     {
@@ -199,18 +211,22 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn saved_messages_survive_restart_and_stay_separate() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let dir = root.join("inbox/coffeebean").join(key("a"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::test_data::TestData::new();
+        let writer = fixture.open();
         for (id, date) in [
             ("old", "2026-01-01"),
             ("new", "2026-02-01"),
             ("new", "2026-02-01"),
         ] {
-            let m = message(id, "a", &json!({"createdAt":date,"html":"<b>Saved</b>"}));
-            std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
+            seed_message(
+                &writer,
+                "coffeebean",
+                "a",
+                id,
+                &json!({"createdAt":date,"html":"<b>Saved</b>"}),
+            );
         }
-        let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
+        let ctx = fixture.open();
         let Json(data) = inbox(&ctx, "coffeebean", "a", &Default::default(), None, false)
             .await
             .unwrap();
@@ -249,14 +265,12 @@ mod tests {
         )
         .await
         .is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
     async fn pins_only_the_newest_trusted_link_across_offset_dates() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let dir = root.join("inbox/coffeebean").join(key("a"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::test_data::TestData::new();
+        let writer = fixture.open();
         for (id, date, href) in [
             ("news", "2027-01-02T01:00:00Z", "https://example.com/"),
             (
@@ -275,10 +289,15 @@ mod tests {
                 "https://www.coffeebeanrewards.com/verify/new?a=1&amp;b=2",
             ),
         ] {
-            let m = message(id, "a", &json!({"createdAt":date,"text":href}));
-            std::fs::write(dir.join(key(id)), serde_json::to_vec(&m).unwrap()).unwrap();
+            seed_message(
+                &writer,
+                "coffeebean",
+                "a",
+                id,
+                &json!({"createdAt":date,"text":href}),
+            );
         }
-        let ctx = Ctx::new(ao_core::paths::Paths { data: root.clone() });
+        let ctx = fixture.open();
         let Json(data) = inbox(&ctx, "coffeebean", "a", &Default::default(), None, false)
             .await
             .unwrap();
@@ -291,7 +310,6 @@ mod tests {
         assert!(data["messages"][2].get("verification_link").is_none());
         assert!(verification_url("https://coffeebeanrewards.com/verify/../away").is_none());
         assert!(verification_url("https://coffeebeanrewards.com/verify/").is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

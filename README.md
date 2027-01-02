@@ -184,11 +184,15 @@ AlwaysOn loads the Abbot Kinney pickup menu from Thanx. Choose a scoop size, fla
 
 ### Shared inboxes for Insomnia, Coffee Bean and Salt & Straw
 
-New inboxes use [AgentMail](https://console.agentmail.to/api-keys). Set `AGENTMAIL_API_KEY` in the agent process or put the key in `mail/agentmail-key` under the AlwaysOn data directory on each host. On macOS the file is `~/Library/Application Support/AlwaysOn/mail/agentmail-key`. Restrict access to the agent user. The phone never needs the key.
+Choose **Settings → Mail provider** on the selected computer. AlwaysOn checks the provider before saving. Only new managed inboxes use this setting. Existing mail stays with its original provider. There is no automatic failover.
 
-A blank address creates a private inbox and counts against the AgentMail plan. Coffee Bean and Salt & Straw also accept an available address on an AgentMail-supported domain. Entering your own email in Insomnia skips inbox creation. If merchant signup fails after provisioning, the inbox remains in the AgentMail console. Removing a local account leaves remote mail intact.
+[DropMail](https://dropmail.me/api/) generates a random address on a permanent domain. The agent saves its restore key and restores expired sessions when you check mail again. Mail sent while the address is inactive may be lost. Sync promptly to archive messages before the session expires. AgentMail requires a configured key and available inbox quota.
 
-Saved DuckMail accounts still use DuckMail for live sync. Their credentials never go to AgentMail. Locally archived mail is available offline.
+The default is [DuckMail](https://duckmail.sbs/en/api-docs). AlwaysOn checks the current verified public domains and requests no automatic expiry for saved accounts. The agent stores the mailbox password locally and signs in when syncing mail. Protect the AlwaysOn data directory. No DuckMail API key is needed for public domains.
+
+Leave the address blank for automatic creation. Coffee Bean and Salt & Straw also accept an available address on a verified public DuckMail domain. Entering your own email in Insomnia skips inbox creation. A failed merchant signup can leave a remote inbox behind. Removing a local account leaves remote mail intact.
+
+Existing AgentMail accounts and the optional Salt & Straw AgentMail picker still use the original key. Set `AGENTMAIL_API_KEY` in the agent process or put the key in `mail/agentmail-key` under the AlwaysOn data directory on each host. On macOS the file is `~/Library/Application Support/AlwaysOn/mail/agentmail-key`. Locally archived mail remains available offline.
 
 Tap an account to sync mail and reveal **Copy email**. Coffee Bean also offers **Copy password**. Tap a subject to read the message. Remote HTTPS images load automatically when you open a message. This can tell the sender that you opened it.
 

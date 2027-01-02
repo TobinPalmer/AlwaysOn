@@ -1,5 +1,6 @@
 // After pnpm build, run node scripts/test-salt-swap.mjs [webkit] from web/.
 // Only local assets and simulated API responses are used.
+import { origin, mockAgent } from './mock-agent.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium, webkit, devices } from 'playwright-core';
@@ -10,7 +11,6 @@ const browser = useWebKit ? await webkit.launch() : await chromium.launch({ exec
 try {
   const page = await browser.newPage({ ...devices['iPhone 13'], serviceWorkers: 'block' });
   page.setDefaultTimeout(8000);
-  const origin = 'https://alwayson.test';
   const clone = { id: 'clone', name: 'Android clone 1', last_reset_ms: 10, running: true,
     salt_straw_installed: true, salt_straw_only: false, idle_reset: { state: 'waiting', at_ms: Date.now() + 1800000 } };
   const salt = { ...clone, id: 'salt', name: 'Salt & Straw', last_reset_ms: 20,
@@ -28,18 +28,8 @@ try {
     streams.push(id);
     ws.send(readFileSync('dist/icons/icon-192.png'));
   });
-  await page.route('**/*', route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (url.origin !== origin) return route.abort();
-    const path = url.pathname;
-    if (!path.startsWith('/api/v1/')) {
-      return route.fulfill({ path: 'dist' + (path === '/' ? '/index.html' : path) });
-    }
-    const api = path.slice(7);
-    const json = data => route.fulfill({ json: data });
+  await mockAgent(page, ({ api, request, url, route, send: json }) => {
     if (request.method() !== 'GET') writes.push({ api, query: url.search, body: request.postDataJSON() });
-    if (api === '/info' || api === '/health') return json({ ok: true, platform: 'macos', name: 'Test', machine_id: 'test', caps: {} });
     if (api === '/android/instances') return json({ instances });
     if (api === '/android/instances/salt/start') {
       salt.running = true;
@@ -97,7 +87,7 @@ try {
   await active(clone);
   await button('Full screen').click();
   await button('Swap').click();
-  await sheet.getByRole('button', { name: 'Use an existing inbox' }).click();
+  await sheet.getByRole('button', { name: 'Use an existing AgentMail inbox' }).click();
   const create = sheet.getByRole('button', { name: 'Create account & open app' });
   assert.equal(await create.isDisabled(), true);
   await sheet.getByLabel('Existing AgentMail inbox').selectOption('second@example.test');
