@@ -299,6 +299,9 @@
           <span class="st"><Icon name={s.ok ? 'check-circle' : 'error'} size={20} stroke={2} /></span>
           <span class="txt">
             <span class="t">{titleFor(i, s.action)}</span>
+            {#if s.action === 'insomnia.demo' && s.ok && s.result && typeof s.result === 'object' && 'email' in s.result}
+              <small>Local demo · {String(s.result.email)}</small>
+            {/if}
             {#if s.error}<span class="e">{s.error}</span>{:else if !s.ok}<span class="e">Didn’t complete</span>{/if}
             {#if timed && typeof s.ms === 'number'}
               <span class="bar" aria-hidden="true"><span style:transform="scaleX({Math.max(0.02, s.ms / maxMs)})"></span></span>

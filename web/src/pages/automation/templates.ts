@@ -562,6 +562,7 @@ function guess(name: string, actions: ActionStep[], trigger?: AutomationTrigger)
 function categoryOf(a: Automation): CategoryId {
   const first = a.actions[0]?.action ?? '';
   const t = JSON.stringify(a.trigger);
+  if (first === 'insomnia.demo') return 'more';
   if (/^miner\./.test(first)) return 'mining';
   if (/^packages\./.test(first)) return 'updates';
   if (/^power\.lock|^vpn\./.test(first)) return 'security';

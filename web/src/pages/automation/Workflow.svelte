@@ -15,6 +15,7 @@
   const mic = new Dictation();
   const schedule = 'name Quiet evenings\nat 21:30 mon tue wed thu fri\ndo audio.set_volume {"value":0.2}';
   const automatic = 'name On battery\non power battery\nPOST /media/pause\nnotify';
+  const cookies = 'name Insomnia Cookies · Local demo\nat 06:00\ndo insomnia.demo';
   let open = $state(false);
   let prompt = $state('');
   let source = $state('');
@@ -158,7 +159,11 @@
       <div class="row">
         <Button size="sm" variant="gray" disabled={!!busy} onclick={() => example(schedule)}>Scheduled example</Button>
         <Button size="sm" variant="gray" disabled={!!busy} onclick={() => example(automatic)}>Power example</Button>
+        <Button size="sm" variant="gray" disabled={!!busy} onclick={() => example(cookies)}>Insomnia Cookies · 6 AM demo</Button>
       </div>
+    {/if}
+    {#if source.includes('insomnia.demo')}
+      <small>This creates a local sample account in run history. No live signup, SMS or charges.</small>
     {/if}
     <div class="row"><a href="/workflow.txt" target="_blank" rel="noreferrer">Language guide</a><a href="/api-docs.html" target="_blank" rel="noreferrer">API reference</a></div>
     {#if error}<p role="alert">{error}</p>{/if}

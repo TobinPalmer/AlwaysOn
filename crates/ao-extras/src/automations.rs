@@ -207,6 +207,12 @@ fn tpl(id: &str, name: &str, desc: &str, trigger: Trigger, actions: Vec<Step>, c
     }
 }
 
+// This record lives only in automation run history. No network or account store access.
+fn insomnia_demo() -> Value {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    json!({"demo": true, "id": id, "email": format!("cookie-{}@example.invalid", &id[..12]), "created_ms": now_ms()})
+}
+
 pub fn templates() -> Vec<Automation> {
     let mut low_batt = tpl(
         "low-battery",
@@ -220,6 +226,15 @@ pub fn templates() -> Vec<Automation> {
     low_batt.conditions.push(Condition::Power { on: PowerOn::Battery });
     vec![
         low_batt,
+        tpl(
+            "insomnia-demo",
+            "Insomnia Cookies · Local demo",
+            "Create a sample account in run history every morning. No live signup, SMS or charges.",
+            Trigger::Schedule { cron: None, time: Some("06:00".into()), weekdays: vec![], date: None, once: false },
+            vec![step("insomnia.demo", json!({}))],
+            60,
+            false,
+        ),
         tpl(
             "pause-mining-on-battery",
             "Pause mining when on battery",
@@ -1379,6 +1394,9 @@ pub fn start(ctx: &Ctx) {
     save_and_publish(ctx, &s);
 
     let a = ctx.actions();
+    a.register(spec("insomnia.demo", "Create a local Insomnia Cookies demo account in run history"), |_, _| async {
+        Ok(insomnia_demo())
+    });
     a.register(spec("automation.run", "Run an automation now").args(json!({"id": "automation id"})), |ctx, a: Value| async move {
         let id = a["id"].as_str().ok_or_else(|| ApiError::bad("id is required"))?;
         fire(&ctx, id, "run by action".into(), true)?;
@@ -1607,6 +1625,20 @@ mod tests {
         assert_eq!(plugged(&json!({"battery": {"state": "full"}})), Some(true));
         assert_eq!(resolve_in("system", &json!({"a": {"b": 2}}), "system.a.b"), Some(Some(json!(2))));
         assert_eq!(resolve_in("system", &json!({}), "systemx.a"), None);
+    }
+
+    #[test]
+    fn insomnia_daily_demo() {
+        let demo = templates().into_iter().find(|a| a.template.as_deref() == Some("insomnia-demo")).unwrap();
+        assert!(!demo.enabled && !one_shot(&demo.trigger));
+        assert_eq!(demo.actions, vec![step("insomnia.demo", json!({}))]);
+        for day in 1..=7 {
+            assert!(schedule_matches(&demo.trigger, &at(2027, 1, day, 6, 0)));
+            assert!(!schedule_matches(&demo.trigger, &at(2027, 1, day, 6, 1)));
+        }
+        let record = insomnia_demo();
+        assert!(record["email"].as_str().unwrap().ends_with("@example.invalid"));
+        assert_ne!(record["id"], insomnia_demo()["id"]);
     }
 
     #[test]

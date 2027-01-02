@@ -61,6 +61,7 @@ const LEVELS = [
 ];
 
 const LIST: ActionMeta[] = [
+  { id: 'insomnia.demo', title: 'Create local demo account', icon: 'automation', group: 'automation' },
   // notify
   {
     id: 'alert.send',
