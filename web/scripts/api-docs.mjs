@@ -64,6 +64,8 @@ function generate() {
         if (scope) op['x-scope'] = scope;
         const grant = schema('Grant',sources['alwayson/src/tokens.rs'],sources);
         const responses = {
+          'GET /account-defaults': schema('AccountDefaults',source,sources).properties,
+          'PUT /account-defaults': schema('AccountDefaults',source,sources).properties,
           'GET /mail/settings': mailSettings,
           'PUT /mail/settings': mailSettings,
           'GET /tokens': {tokens:{type:'array',items:grant}, scopes:{type:'object',additionalProperties:{type:'string'}}},
@@ -116,6 +118,7 @@ function schema(name,source,sources,depth=0) {
   if (name==='bool') return {type:'boolean'};
   if (/^[iu](8|16|32|64|size)$/.test(name)) return {type:'integer'};
   if (/^f(32|64)$/.test(name)) return {type:'number'};
+  if (name==='NaiveDate') return {type:'string',format:'date'};
   if (name==='String') return {type:'string'};
   if (name.startsWith('Vec<')) return {type:'array',items:schema(name.slice(4,-1),source,sources,depth+1)};
   if (!/^\w+$/.test(name)) return {};

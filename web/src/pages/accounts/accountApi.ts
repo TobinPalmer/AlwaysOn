@@ -4,7 +4,9 @@ import { api } from '$lib/core/api';
 
 export type AccountService = 'coffeebean' | 'saltstraw' | 'insomnia';
 
-export type SignupState = { domain: string; next_number: number };
+import type { AccountDefaults } from '$lib/core/accountDefaults';
+
+export type SignupState = { defaults?: Pick<AccountDefaults, 'first_name' | 'last_name' | 'birthday'>; domain: string; next_number: number };
 export type SignupDetails = {
   first_name: string;
   last_name: string;

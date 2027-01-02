@@ -77,8 +77,10 @@ impl<A: Account> Ledger<A> {
     }
 
     pub fn status(&self, ctx: &Ctx) -> Value {
+        let defaults = crate::account_defaults::AccountDefaults::load(ctx);
         json!({
             "accounts": self.accounts.iter().map(Account::public).collect::<Vec<_>>(),
+            "defaults": {"first_name": defaults.first_name, "last_name": defaults.last_name, "birthday": defaults.birthday},
             "domain": crate::mail::domain(ctx),
             "next_number": self.next_number,
         })

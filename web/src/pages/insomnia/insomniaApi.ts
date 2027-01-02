@@ -46,10 +46,10 @@ function readMirror(): Account[] {
 /** Load the saved accounts and their session state. Agent first, offline mirror as fallback. */
 export async function listAccounts() {
   try {
-    const r = await api.get<{ accounts: Account[]; suggested_email?: string }>('/insomnia');
+    const r = await api.get<{ accounts: Account[]; defaults?: import('$lib/core/accountDefaults').AccountDefaults; suggested_email?: string }>('/insomnia');
     const rows = (r.accounts ?? []).map(toAccount).reverse();
     saveAccounts(rows); // keep the offline mirror fresh
-    return { accounts: rows, suggestion: r.suggested_email ?? '' };
+    return { accounts: rows, defaults: r.defaults, suggestion: r.suggested_email ?? '' };
   } catch {
     return { accounts: readMirror(), suggestion: '' };
   }

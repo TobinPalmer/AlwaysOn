@@ -190,7 +190,9 @@ async fn signup(
         crate::mail::create(&ctx, i.email.as_deref()).await?
     };
     // Submit once. A failed response may still mean the merchant created an account.
-    let body = json!({"user":{"email":email,"first_name":i.first_name.trim(),"last_name":i.last_name.trim(),"birth_date":{"year":2002,"month":1,"day":4}}});
+    use chrono::Datelike;
+    let date = crate::account_defaults::AccountDefaults::load(&ctx).birthday;
+    let body = json!({"user":{"email":email,"first_name":i.first_name.trim(),"last_name":i.last_name.trim(),"birth_date":{"year":date.year(),"month":date.month(),"day":date.day()}}});
     let out = value(api(&ctx, reqwest::Method::POST, "/users", None).json(&body)).await?;
     let access_token = out
         .pointer("/authorization/access_token")

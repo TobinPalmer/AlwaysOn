@@ -414,21 +414,24 @@ struct Confirm {
     code: String,
 }
 
-fn suggested_email() -> String {
+fn suggested_email(defaults: &crate::account_defaults::AccountDefaults) -> String {
     let number = 1000 + uuid::Uuid::new_v4().as_u128() % 9000;
-    format!("TobinP1{number}@{}", crate::mail::DEFAULT_DOMAIN)
+    format!("{}1{number}@{}", defaults.prefix(), crate::mail::DEFAULT_DOMAIN)
 }
 
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
+    let defaults = crate::account_defaults::AccountDefaults::load(&ctx);
     let cfg: InsomniaConfig = ctx.module_config("insomnia");
     Ok(Json(json!({
-        "suggested_email": crate::mail::suggestion(&ctx, suggested_email),
+        "defaults": defaults,
+        "suggested_email": crate::mail::suggestion(&ctx, || suggested_email(&defaults)),
         "accounts": cfg.accounts.iter().map(InsomniaAccount::profile).collect::<Vec<_>>(),
         "total_created": cfg.accounts.len() + cfg.deleted_accounts.len(),
     })))
 }
 
 async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<Json<Value>> {
+    let defaults = crate::account_defaults::AccountDefaults::load(&ctx);
     if input.first_name.trim().is_empty() || input.last_name.trim().is_empty() {
         return Err(ApiError::bad("First and last name are required"));
     }
@@ -456,7 +459,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
 
     let birthday = match input.birthday.as_deref().filter(|v| !v.is_empty()) {
         Some(day) => parse_birthday(day)?,
-        None => (chrono::Local::now().date_naive() + chrono::Duration::days(3)).to_string(),
+        None => defaults.insomnia_birthday().to_string(),
     };
     let phone_in = input
         .phone
@@ -482,7 +485,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
     let (email, mailbox) = match email_in {
         Some(e) => (e.to_owned(), Default::default()),
         None => {
-            let address = input.inbox_address.or_else(|| crate::mail::suggestion(&ctx, suggested_email));
+            let address = input.inbox_address.or_else(|| crate::mail::suggestion(&ctx, || suggested_email(&defaults)));
             crate::mail::create(&ctx, address.as_deref()).await?
         }
     };
@@ -587,7 +590,7 @@ async fn signup(State(ctx): State<Ctx>, Json(input): Json<Signup>) -> ApiResult<
         close_order(&ctx, old, "cancel").await;
     }
     Ok(Json(
-        json!({"account": profile, "suggested_email": crate::mail::suggestion(&ctx, suggested_email), "total_created": cfg.accounts.len()}),
+        json!({"account": profile, "suggested_email": crate::mail::suggestion(&ctx, || suggested_email(&defaults)), "total_created": cfg.accounts.len()}),
     ))
 }
 
@@ -896,7 +899,7 @@ mod tests {
 
     #[test]
     fn generated_address_uses_mail_domain() {
-        let email = suggested_email();
+        let email = suggested_email(&Default::default());
         let (name, domain) = email.split_once('@').unwrap();
         assert_eq!(domain, crate::mail::DEFAULT_DOMAIN);
         let digits = name.strip_prefix("TobinP1").unwrap();

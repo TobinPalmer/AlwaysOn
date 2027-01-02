@@ -3,19 +3,17 @@ import { toast } from '$lib/core/toast.svelte.js';
 import * as api from './insomniaApi';
 import type { Account, SignupDraft } from './insomniaApi';
 
-function defaultBirthday() {
-  const day = new Date();
-  day.setDate(day.getDate() + 3);
-  return [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
-}
+import { defaults, insomniaBirthday } from '$lib/core/accountDefaults';
 
-const blank = (email = ''): SignupDraft => ({
-  first_name: 'Tobin', last_name: 'P', birthday: defaultBirthday(), rent: true, email, countryCode: '+1', phone: '', newsletter: false
+const blank = (profile: typeof defaults, email = ''): SignupDraft => ({
+  first_name: profile.first_name, last_name: profile.last_name, birthday: insomniaBirthday(profile),
+  rent: profile.rent, email, countryCode: profile.country_code, phone: '', newsletter: profile.newsletter
 });
 
 export class InsomniaState {
   accounts = $state.raw<Account[]>([]);
-  draft = $state(blank());
+  private profile = defaults;
+  draft = $state(blank(this.profile));
   suggestion = $state('');
   pollVersion = $state(0);
   code = $state('');
@@ -51,16 +49,16 @@ export class InsomniaState {
     if (this.busy || account.status !== 'pending') return;
     this.select();
     this.replaceId = account.id;
-    this.draft = { ...blank(this.suggestion), first_name: account.first_name, last_name: account.last_name,
-      birthday: account.birthday || defaultBirthday(), newsletter: account.newsletter, rent: !!account.smscode_order_id };
+    this.draft = { ...blank(this.profile, this.suggestion), first_name: account.first_name, last_name: account.last_name,
+      birthday: account.birthday || insomniaBirthday(this.profile), newsletter: account.newsletter, rent: !!account.smscode_order_id };
   }
 
   select(id = '') {
     if (this.replaceId) {
       this.replaceId = '';
-      this.draft = blank(this.suggestion);
+      this.draft = blank(this.profile, this.suggestion);
     }
-    if (!id) this.draft.birthday = defaultBirthday();
+    if (!id) this.draft.birthday = insomniaBirthday(this.profile);
     this.current = id;
     this.pollVersion++;
     this.code = this.error = '';
@@ -68,10 +66,11 @@ export class InsomniaState {
 
   load() {
     return this.run('load', async () => {
-      const { accounts, suggestion } = await api.listAccounts();
+      const { accounts, suggestion, defaults: saved } = await api.listAccounts();
+      this.profile = saved ?? defaults;
       this.accounts = accounts;
       this.suggestion = suggestion;
-      this.draft = blank(suggestion);
+      this.draft = blank(this.profile, suggestion);
       this.select(this.accounts.find(a => a.status === 'pending')?.id ??
         this.accounts.find(a => a.status === 'signed_in')?.id);
       this.ready = true;
@@ -80,12 +79,12 @@ export class InsomniaState {
 
   create() {
     return this.run('create', async () => {
-      if (!this.replacing?.birthday) this.draft.birthday = defaultBirthday();
+      if (!this.replacing?.birthday) this.draft.birthday = insomniaBirthday(this.profile);
       const replacement = this.replacing;
       const { account, suggestion } = await api.createAccount($state.snapshot(this.draft), this.suggestion, replacement?.id);
       this.suggestion = suggestion;
       this.save([account, ...this.accounts.filter(a => a.id !== replacement?.id)]);
-      this.draft = blank(this.suggestion);
+      this.draft = blank(this.profile, this.suggestion);
       this.select(account.id);
     });
   }

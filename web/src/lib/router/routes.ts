@@ -119,6 +119,7 @@ export const ROUTES: RouteDef[] = [
   { path: 'insomnia', title: 'Insomnia Cookies', icon: 'moon', group: 'app', tint: 'warn', summary: 'Accounts, inboxes and SMS verification', load: () => import('$pages/Insomnia.svelte') },
   { path: 'settings/devices', title: 'Devices', icon: 'devices', homeTab: 'more', skeleton: 'list', load: () => import('$pages/Devices.svelte') },
   { path: 'settings/tokens', title: 'API Tokens', icon: 'key', homeTab: 'more', skeleton: 'list', load: () => import('$pages/ApiTokens.svelte') },
+  { path: 'settings/accounts', title: 'Account defaults', icon: 'settings', homeTab: 'more', load: () => import('$pages/core/settings/AccountDefaults.svelte') },
   { path: 'settings/agent', title: 'Your PC', icon: 'laptop', homeTab: 'more', skeleton: 'list', load: () => import('$pages/AgentInfo.svelte') },
   { path: 'settings/logs', title: 'Agent Logs', icon: 'terminal', homeTab: 'more', load: () => import('$pages/core/settings/Logs.svelte') },
   { path: 'settings/notifications', title: 'Notifications', icon: 'bell', homeTab: 'more', load: () => import('$pages/core/settings/Notifications.svelte') },

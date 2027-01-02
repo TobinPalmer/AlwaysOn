@@ -36,6 +36,7 @@
 </script>
 
 <ListGroup header="Accounts">
+  <ListRow title="Account defaults" to="settings/accounts" chevron />
   <ListRow title="Mail provider" value={selected ? options[selected].name : busy ? 'Loading…' : 'Unavailable'}
     chevron onclick={() => { open = true; void update(); }} />
 </ListGroup>

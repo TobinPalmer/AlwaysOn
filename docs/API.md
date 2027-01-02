@@ -96,6 +96,8 @@ be recovered by an operator. The response includes the removed email and backup 
 
 | Method | Path | Notes |
 |---|---|---|
+| GET | `/account-defaults` | Read the profile and signup preferences for this computer. |
+| PUT | `/account-defaults` | Save a complete profile. An empty username combines ASCII letters and digits from both names for Insomnia DuckMail suggestions. Birthday uses YYYY-MM-DD. Insomnia uses it when use_birthday is true, otherwise today plus birthday_days (0–365). |
 | GET | `/mail/settings` | Read the provider for new inboxes on this computer. Defaults to DuckMail. |
 | PUT | `/mail/settings` | Send `{"provider":"duckmail"}`, `{"provider":"dropmail"}` or `{"provider":"agentmail"}`. Checks availability before saving. Existing inboxes stay with their original provider. |
 | GET | `/stats` | Returns `coffeebean` and `saltstraw`, each with `total` and `years` including archived accounts. |

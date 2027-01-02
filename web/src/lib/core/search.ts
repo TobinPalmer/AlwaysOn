@@ -31,6 +31,7 @@ export const JUMPS: Jump[] = [
   { title: 'CyberGhost Settings', icon: 'shield', path: 'vpn', params: { sheet: 'cyberghost' }, keywords: 'cyberghost vpn openvpn credentials profile', cap: 'vpn' },
   { title: 'Chat History', icon: 'history', path: 'assistant', params: { threads: '1' }, keywords: 'threads conversations' },
   { title: 'Choose AI Model', icon: 'sparkle', path: 'assistant', params: { sheet: 'model' }, keywords: 'gemini claude model' },
+  { title: 'Account defaults', icon: 'settings', path: 'settings/accounts', keywords: 'profile signup first last name username birthday phone newsletter' },
   { title: 'Your PC', icon: 'laptop', path: 'settings/agent', keywords: 'agent version hostname about pc computer' },
   { title: 'Paired Devices', icon: 'devices', path: 'settings/devices', keywords: 'phones pair revoke devices' },
   { title: 'API Tokens', icon: 'key', path: 'settings/tokens', keywords: 'api tokens scopes credentials revoke' },

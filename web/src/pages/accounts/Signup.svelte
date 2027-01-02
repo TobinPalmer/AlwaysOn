@@ -13,8 +13,9 @@
     status?: SignupState;
   } = $props();
 
-  let first = $state('Tobin');
-  let last = $state('P');
+  import { defaults } from '$lib/core/accountDefaults';
+  let first = $derived(status?.defaults?.first_name ?? defaults.first_name);
+  let last = $derived(status?.defaults?.last_name ?? defaults.last_name);
   let email = $state('');
   let existing = $state(false);
   let choices = $state<string[]>([]);
@@ -37,7 +38,7 @@
   }
 
   let password = $state('');
-  let birthday = $state('2002-01-04');
+  let birthday = $derived(status?.defaults?.birthday ?? defaults.birthday);
   let editing = $state(false);
   const domain = $derived(status?.domain);
   const suggested = $derived(domain === '' ? 'New DropMail inbox' : domain && status?.next_number ? `New inbox at ${domain}` : 'New inbox');

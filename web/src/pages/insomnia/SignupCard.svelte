@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { callingCodes } from '$lib/core/accountDefaults';
   import SignupSummary from '../accounts/SignupSummary.svelte';
   import { pollOtp } from './insomniaApi';
   import Button from '$lib/ui/Button.svelte';
@@ -110,7 +111,7 @@
         <fieldset class="wide phone" disabled={busy}>
           <label>Country code
             <select autocomplete="tel-country-code" bind:value={model.draft.countryCode}>
-              {#each ['+1', '+33', '+44', '+49', '+52', '+61', '+81', '+91'] as prefix}
+              {#each callingCodes as prefix}
                 <option value={prefix}>{prefix}</option>
               {/each}
             </select>
