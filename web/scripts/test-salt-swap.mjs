@@ -32,6 +32,10 @@ try {
   await mockAgent(page, ({ api, request, url, route, send: json }) => {
     if (request.method() !== 'GET') writes.push({ api, query: url.search, body: request.postDataJSON() });
     if (api === '/android/instances') return json({ instances });
+    if (api === '/android/instances/salt/reset') {
+      Object.assign(salt, { last_reset_ms:21, android_id:'fresh', idle_reset:{state:'off'} });
+      return json({ instance:salt });
+    }
     if (api === '/android/instances/salt/start') {
       salt.running = true;
       return json(salt);
@@ -176,6 +180,10 @@ try {
   assert.deepEqual(writes.at(-1), { api: '/saltstraw/open-account', query: '', body: {
     email: accounts[1].email, device: salt.id, device_reset_ms: 20
   } });
+  page.once('dialog', d => d.accept());
+  await button('New account').click();
+  await page.getByLabel('First name').waitFor();
+  assert.equal(writes.at(-1).api, '/android/instances/salt/reset');
   assert.deepEqual(errors, []);
   console.log('Saved email selection, retry, sign-in navigation and occupied phones passed.');
   console.log('Salt & Straw phone selection, confirmation, live swaps, reload and background reset passed.');

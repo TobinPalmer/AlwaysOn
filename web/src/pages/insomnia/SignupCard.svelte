@@ -14,6 +14,11 @@
   const account = $derived(model.account);
   const busy = $derived(!!model.busy);
   let editing = $state(false);
+  let form = $state<HTMLFormElement>();
+  export function review() {
+    editing = true;
+    form?.scrollIntoView({ block:'nearest' });
+  }
   let smsStatus = $state('');
   $effect(() => {
     const row = account;
@@ -79,12 +84,9 @@
     {:else}
       <ListRow icon="check" iconTint="good" title="{account.first_name} {account.last_name}"
         subtitle="Phone verified · {account.phone}" />
-      <div class="pad">
-        <Button full variant="tinted" icon="plus" label="Add another account" disabled={busy} onclick={() => model.select()} />
-      </div>
     {/if}
   {:else}
-    <form class="signup" oninvalidcapture={() => editing = true}
+    <form bind:this={form} class="signup" oninvalidcapture={() => editing = true}
       onsubmit={e => { e.preventDefault(); void model.create(); }}>
       <SignupSummary icon="moon" name="{model.draft.first_name} {model.draft.last_name}"
         address={model.draft.email.trim() || model.suggestion || 'New inbox'} {busy} bind:editing />

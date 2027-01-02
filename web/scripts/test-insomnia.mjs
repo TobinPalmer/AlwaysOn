@@ -113,7 +113,7 @@ try {
   assert.equal(await page.evaluate(() => window.copied), '0042');
   await page.getByText('Saved message').waitFor();
   assert.equal(mailbox, account.email);
-  await button('Add another account').click();
+  await button('New account').click();
   await page.getByRole('switch', { name: 'Rent a US number' }).click({force:true});
   await page.getByLabel('Phone', {exact:true}).waitFor();
   const row = button(account.email);

@@ -18,7 +18,7 @@
 
   type Session = { device: string; device_reset_ms: number };
   type Account = Session & { email: string; password: string; first_name: string; last_name: string; birthday: string };
-  type Status = SignupState & { accounts: Account[]; total_created: number; sign_in_screen?: boolean };
+  type Status = SignupState & { archived_sessions?: Session[]; accounts: Account[]; total_created: number; sign_in_screen?: boolean };
 
   let { params: _params }: PageProps = $props();
   const layer = getLayer();
@@ -47,6 +47,9 @@
   let device = $derived(instances.find(d => d.id === selectedId));
   let showing = $derived(device?.running && opened[device.id] === device.last_reset_ms);
   let current = $derived(device && status?.accounts.find(a => matches(device, a)));
+  let signupForm = $state<Signup>();
+  const occupied = (d: Device) => status?.accounts.some(a => matches(d, a)) || status?.archived_sessions?.some(a => matches(d, a));
+  let archived = $derived(device && !current && occupied(device));
   let canNavigate = $derived(!!current && !!status?.sign_in_screen);
   let autoResetting = $derived(device?.idle_reset?.state === 'resetting');
   let busy = $derived(loading || saving || launching || creating || resetting || openingVerification || !!shortcut || autoResetting);
@@ -214,7 +217,7 @@
   function phoneForSaved(a: Account) {
     const assigned = instances.find(d => matches(d, a));
     if (assigned) return assigned;
-    return [device, ...instances].find(d => d && !status?.accounts.some(other => matches(d, other)));
+    return [device, ...instances].find(d => d && !occupied(d));
   }
 
   async function openSaved(a: Account) {
@@ -239,6 +242,18 @@
     } finally { saving = false; }
     await tick();
     if (current?.email === a.email && canNavigate && !document.hidden) void controlScreen('auto');
+  }
+
+  async function newAccount() {
+    if (busy) return;
+    fullscreen = false;
+    const available = [device, ...instances].find(d => d && !occupied(d) && d.salt_straw_installed
+      && d.idle_reset?.state !== 'resetting' && d.idle_reset?.state !== 'failed');
+    if (available) chooseDevice(available.id);
+    else if (device) await resetAfterOrder(device);
+    else await create();
+    await tick();
+    signupForm?.review();
   }
 
   async function resetAfterOrder(d: Device) {
@@ -271,7 +286,11 @@
   async function remove(email: string) {
     try {
       await deleteAccount('coffeebean', email);
-      if (status) status.accounts = status.accounts.filter(a => a.email !== email);
+      if (status) {
+        const old = status.accounts.find(a => a.email === email);
+        if (old?.device) (status.archived_sessions ??= []).push({ device:old.device, device_reset_ms:old.device_reset_ms });
+        status.accounts = status.accounts.filter(a => a.email !== email);
+      }
       if (selected === email) selected = null;
       open = '';
       toast.success('Account moved to backup');
@@ -301,7 +320,8 @@
     {#if device}
       {@const d = device}
       <PhoneHeader device={d} {instances} name={phoneName} label="Coffee Bean emulator" disabled={busy} choose={chooseDevice}>
-        <Button size="sm" variant="tinted" icon="plus" label="New phone" disabled={busy} loading={creating} onclick={create} />
+        <Button size="sm" variant="tinted" label="New account" disabled={busy} onclick={newAccount} />
+        <Button round size="sm" variant="gray" icon="plus" label="New phone" disabled={busy} loading={creating} onclick={create} />
       </PhoneHeader>
       {#if !showing && d.idle_reset?.state === 'waiting'}
         <p class="caption">{resetNotice(d)}. This erases all apps and data.</p>
@@ -310,8 +330,10 @@
       {/if}
       {#if resetting || autoResetting}
         <p class="caption" role="status">Erasing {d.name} and reinstalling apps…</p>
+      {:else if archived}
+        <p class="caption">This phone still has data from an archived account.</p>
       {:else if !current}
-        <Signup coffee busy={saving} disabled={busy} submit={signup} {status} />
+        <Signup bind:this={signupForm} coffee busy={saving} disabled={busy} submit={signup} {status} />
         <div class="app-toggle"><Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
           onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} /></div>
       {:else}
@@ -345,6 +367,7 @@
           {#key d.id + ':' + d.last_reset_ms}
             <AndroidScreen bind:fullscreen device={d} email={current?.email} reset={() => resetAfterOrder(d)} typing={!!shortcut || openingVerification}>
               {#snippet accountAction(isFullscreen)}
+                {#if isFullscreen}<Button size="sm" variant="tinted" label="New account" disabled={busy} onclick={newAccount} />{/if}
                 {#if current}
                   {#if canNavigate && !signedIn}
                     <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen && !autoFlow} variant={autoFlow ? 'gray' : 'filled'}
@@ -373,7 +396,7 @@
       <ListGroup header="Android">
         <div class="account">
           <span>Create a dedicated emulator with the Coffee Bean APK. It will open after signup.</span>
-          <Button full label="Set up Android" loading={creating} onclick={create} />
+          <Button full label="New account" loading={creating} onclick={newAccount} />
         </div>
       </ListGroup>
     {/if}

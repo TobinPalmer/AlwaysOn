@@ -23,6 +23,11 @@ try {
   await mockAgent(page, async ({ api, request, url, route, send: json }) => {
     if (request.method() !== 'GET') writes.push({ api, query: url.search, body: request.postDataJSON() });
     if (api === '/android/instances') return json({ instances: [phone] });
+    if (api === '/android/instances/cb/reset') {
+      assert.equal(request.postDataJSON().expected_reset_ms, 10);
+      Object.assign(phone, { last_reset_ms:11, android_id:'fresh', idle_reset:{state:'off'} });
+      return json({ instance:phone });
+    }
     if (api === '/android/instances/cb') return json(phone);
     if (api === '/coffeebean') return json({ accounts, sign_in_screen: true, domain: 'example.test', next_number: 2, total_created: 0 });
     if (api === '/coffeebean/signup') {
@@ -112,6 +117,15 @@ try {
   assert.equal(await page.getByRole('button', { name: 'Verify your email on Android' }).count(), 0);
   assert.equal(page.context().pages().length, 1);
   assert.deepEqual(errors, []);
+  const newAccount = page.getByRole('button', {name:'New account', exact:true});
+  page.once('dialog', d => d.dismiss());
+  await newAccount.click();
+  assert.equal(writes.length, count + 2);
+  page.once('dialog', d => d.accept());
+  await newAccount.click();
+  await page.getByLabel('First name').waitFor();
+  assert.equal(writes.at(-1).api, '/android/instances/cb/reset');
+  assert.equal(writes.filter(w => w.api === '/coffeebean/signup').length, 1);
   console.log('Inbox refresh, duplicate suppression and manual Android verification passed.');
   console.log('Coffee Bean one-press signup, automatic sign-in, verification open and occupied-field handling passed.');
 } finally {

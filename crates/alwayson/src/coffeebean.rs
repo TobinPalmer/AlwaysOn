@@ -194,6 +194,10 @@ async fn delete_account(
 async fn status(State(ctx): State<Ctx>) -> ApiResult<Json<Value>> {
     let c = CoffeeBeanConfig::load(&ctx);
     let mut data = c.status(&ctx);
+    data["archived_sessions"] = json!(c.deleted_accounts.iter()
+        .filter(|a| !a.device.is_empty())
+        .map(|a| json!({"device":a.device, "device_reset_ms":a.device_reset_ms}))
+        .collect::<Vec<_>>());
     data["total_created"] = json!(c.accounts.len() + c.deleted_accounts.len());
     data["sign_in_screen"] = json!(ao_extras::android::SALT_SCREEN_AVAILABLE);
     Ok(Json(data))

@@ -27,14 +27,16 @@
       </select>
     {/if}
   </div>
-  {@render children?.()}
+  <div class="buttons">{@render children?.()}</div>
 </div>
 
 <style>
-  .phone-header, .picker, .device-icon, .status { display:flex; align-items:center; }
-  .phone-header { justify-content:space-between; gap:12px; min-width:0; margin:4px 0 16px; }
+  .phone-header, .buttons, .picker, .device-icon, .status { display:flex; align-items:center; }
+  .phone-header { flex-wrap:wrap; gap:6px 10px; justify-content:space-between; min-width:0; margin:4px 0 16px; }
+  .buttons { flex:none; gap:6px; }
+  @media (max-width:440px) { .device-icon { display:none; } }
   .fullscreen { margin:0; }
-  .picker { position:relative; gap:10px; min-height:44px; min-width:0; }
+  .picker { flex:1 1 130px; position:relative; gap:10px; min-height:44px; min-width:0; }
   .device-icon { justify-content:center; flex:none; width:40px; height:40px; background:var(--fill-2); border-radius:13px; color:var(--label); }
   .identity { min-width:0; display:grid; gap:3px; }
   h2 { font-size:var(--fs-headline,var(--fs-body)); font-weight:650; letter-spacing:-.02em; line-height:1.2; margin:0; overflow-wrap:anywhere; }

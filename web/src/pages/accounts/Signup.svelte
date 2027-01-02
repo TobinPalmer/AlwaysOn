@@ -19,6 +19,12 @@
   let password = $state('');
   let birthday = $derived(status?.defaults?.birthday ?? defaults.birthday);
   let editing = $state(false);
+  let form: HTMLFormElement;
+
+  export function review() {
+    editing = true;
+    form.scrollIntoView({ block: 'nearest' });
+  }
   const domain = $derived(status?.domain);
   const suggested = $derived(domain === '' ? 'New DropMail inbox' : domain && status?.next_number ? `New inbox at ${domain}` : 'New inbox');
 
@@ -35,7 +41,7 @@
   }
 </script>
 
-<form class="surface" class:coffee onsubmit={create} oninvalidcapture={() => editing = true}>
+<form bind:this={form} class="surface" class:coffee onsubmit={create} oninvalidcapture={() => editing = true}>
   <SignupSummary name="{first} {last}" address={email.trim() || suggested}
     icon={coffee ? 'coffee' : 'sparkle'} {busy} bind:editing />
   {#if !coffee}<p class="note">Preferred pickup · Abbot Kinney</p>{/if}

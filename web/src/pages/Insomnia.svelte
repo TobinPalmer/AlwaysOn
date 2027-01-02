@@ -24,6 +24,16 @@
   let status = $state('');
   let issue = $state('');
   let working = $state(false);
+  let fullscreen = $state(false);
+  let signupForm = $state<SignupCard>();
+  async function newAccount() {
+    if (busy || !model.ready) return;
+    fullscreen = false;
+    choose(selected);
+    model.select();
+    await tick();
+    signupForm?.review();
+  }
   let viewer = $state<HTMLDivElement>();
   let busy = $derived(working || !!model.busy || device?.idle_reset?.state === 'resetting');
 
@@ -98,10 +108,12 @@
   {#snippet actions()}<Button round icon="devices" label="Manage devices" to="android" />{/snippet}
   {#if device}
     <PhoneHeader {device} instances={phones} name={d => d.name} label="Insomnia emulator" {choose} disabled={busy}>
-      <Button size="sm" variant="tinted" icon="plus" label="New phone" disabled={busy} onclick={setup} />
+      <Button size="sm" variant="tinted" label="New account" disabled={busy || !model.ready} onclick={newAccount} />
+      <Button round size="sm" variant="gray" icon="plus" label="New phone" disabled={busy} onclick={setup} />
     </PhoneHeader>
   {:else if model.ready}
-    <div class="setup"><Button size="sm" variant="tinted" label="Set up Android" disabled={busy} onclick={setup} /></div>
+    <div class="setup"><Button size="sm" variant="tinted" label="New account" disabled={busy} onclick={newAccount} />
+      <Button size="sm" variant="plain" label="Set up Android" disabled={busy} onclick={setup} /></div>
   {/if}
   {#if issue}<p role="alert">{issue}</p>{/if}
   {#if active && device}
@@ -124,10 +136,11 @@
     {#if d.running}
       <div class="surface phone">
         {#key d.id + ':' + d.last_reset_ms}
-          <AndroidScreen device={d} email={account.email} reset={() => reset(d)} typing={working}>
-            {#snippet accountAction(fullscreen)}
+          <AndroidScreen bind:fullscreen device={d} email={account.email} reset={() => reset(d)} typing={working}>
+            {#snippet accountAction(isFullscreen)}
+              {#if isFullscreen}<Button size="sm" variant="tinted" label="New account" disabled={busy} onclick={newAccount} />{/if}
               {#if status !== 'signed_in'}
-                <Button full={!fullscreen} disabled={busy} loading={working}
+                <Button full={!isFullscreen} disabled={busy} loading={working}
                   label={working ? 'Signing in…' : status === 'switch_required' ? 'Switch account' : 'Retry sign-in'}
                   onclick={() => signIn(account, status === 'switch_required')} />
               {/if}
@@ -141,9 +154,8 @@
         {#key account.id}<AccountInbox service="insomnia" email={account.email} verified={status === 'signed_in'} waiting={status !== 'signed_in'} />{/key}
       </div>
     {/if}
-    <div class="setup"><Button variant="tinted" label="Add another account" disabled={busy} onclick={() => { choose(d.id); model.select(); }} /></div>
   {:else}
-    <SignupCard {model} />
+    <SignupCard bind:this={signupForm} {model} />
   {/if}
   <AccountList {model} onPending={id => { choose(selected); model.select(id); }} openAndroid={device ? signIn : undefined} androidBusy={working} activeId={active?.id ?? ''} />
 </Page>

@@ -210,7 +210,7 @@
   }
 </script>
 
-<div class="viewer" class:fullscreen class:headed={fullscreen && !!fullscreenHeader} class:timed={device.idle_reset?.state === 'waiting'}>
+<div class="viewer" class:fullscreen class:headed={fullscreen && !!fullscreenHeader}>
   {#if fullscreen && fullscreenHeader}{@render fullscreenHeader()}{/if}
   <div class="frame">
     <canvas bind:this={screen} width="720" height="1280" data-android-touch
@@ -262,9 +262,11 @@
 
   .viewer { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:14px 12px; }
   .frame { display:grid; grid-template-columns:minmax(0,1fr); place-items:center; min-height:0; position:relative; }
-  canvas { display:block; width:auto; height:auto; max-width:100%; max-height:54dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }
+  canvas { display:block; width:auto; height:auto; max-width:100%; max-height:76dvh; border-radius:10px; background:#000; touch-action:none; user-select:none; -webkit-touch-callout:none; }
   @media (orientation:portrait) {
-    .timed:not(.fullscreen) canvas { max-height:clamp(280px, calc(100dvh - 420px - var(--safe-top) - var(--safe-bottom)), 54dvh); }
+    .viewer:not(.fullscreen) { padding:8px 6px 12px; }
+    .viewer:not(.fullscreen) canvas { max-height:78dvh; }
+    .viewer:not(.fullscreen) .controls { padding-inline:6px; }
   }
   .frame span { position:absolute; top:8px; pointer-events:none; color:#fff; background:#141414; padding:6px 10px; border-radius:9px; font-size:var(--fs-footnote); }
   .controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; justify-content:center; }

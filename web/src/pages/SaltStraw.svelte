@@ -99,6 +99,18 @@
     return [device, partner, ...instances].find((d): d is Device => !!d && !signupBlock(d));
   }
 
+  let signupForm = $state<Signup>();
+  async function newAccount() {
+    if (busy || swapOpen) return;
+    fullscreen = false;
+    const available = [device, ...instances].find((d): d is Device => !!d && !signupBlock(d));
+    if (available) chooseDevice(available.id, available.id !== selectedId);
+    else if (device) await resetAfterOrder(device);
+    else await create();
+    await tick();
+    signupForm?.review();
+  }
+
   function openSwap() {
     if (busy || !device || swapOpen) return;
     const next = partner;
@@ -480,6 +492,7 @@
   {#if device}
     <PhoneHeader {device} {instances} name={phoneName} label="Salt & Straw emulator"
       {fullscreen} {starting} disabled={busy} choose={id => chooseDevice(id)}>
+      <Button variant="tinted" size="sm" label="New account" disabled={busy || !!starting.length} onclick={newAccount} />
       {#if partner || used || showing}
         <Button variant="tinted" size="sm" label="Swap" disabled={busy} onclick={openSwap} />
       {/if}
@@ -522,7 +535,7 @@
           <p class="caption">{resetNotice(d)}. This erases all apps’ data.</p>
         {/if}
         {#if !signupBlock(d)}
-          <Signup busy={signingUp} disabled={busy || !!starting.length} submit={signup} {status} />
+          <Signup bind:this={signupForm} busy={signingUp} disabled={busy || !!starting.length} submit={signup} {status} />
           <div class="app-toggle"><Button size="sm" variant="plain" label={showing ? 'Hide app' : 'Open app'} disabled={busy}
             onclick={() => { if (showing) delete opened[d.id]; else void launch(d); }} /></div>
           {#if !d.salt_straw_only && !instances.some(i => i.salt_straw_only)}
@@ -628,7 +641,7 @@
       <ListGroup header="Android">
         <div class="account">
           <span>Create a dedicated emulator with the Salt & Straw APK. It will open after signup.</span>
-          <Button full label="Set up Android" loading={creating} onclick={create} />
+          <Button full label="New account" loading={creating} onclick={newAccount} />
         </div>
       </ListGroup>
     {/if}
