@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.alwayson.coffeeverify">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:testOnly="true" android:allowBackup="false" android:usesCleartextTraffic="false" />
+    <instrumentation android:name=".Verify" android:targetPackage="app.alwayson.coffeeverify" />
+</manifest>

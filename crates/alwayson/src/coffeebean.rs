@@ -361,7 +361,7 @@ struct OpenVerification {
     device_reset_ms: i64,
 }
 
-/// Open the newest Coffee Bean verification link inside the emulator. The link
+/// Verify in the background and finish sign-in on the original emulator. The link
 /// is re-derived server-side from the inbox; the client never supplies a URL.
 async fn open_verification(
     State(ctx): State<Ctx>,
@@ -394,10 +394,19 @@ async fn open_verification(
     };
     let href = link.as_str().and_then(crate::inbox::verification_url)
         .ok_or_else(|| ApiError::bad("No verification link yet. Refresh the inbox and try again."))?;
-    let browser_setup = ao_extras::android::open_merchant_url(
-        &ctx, &account.device, account.device_reset_ms, &href,
-    ).await?;
-    Ok(Json(json!({"opened":true,"href":href,"browser_setup":browser_setup})))
+    // Complete cleanup and sign-in even if the PWA disconnects mid-request.
+    tokio::spawn(async move {
+        let _guard = WRITING.try_lock()
+            .map_err(|_| ApiError::Conflict("Account update in progress.".into()))?;
+        let saved = CoffeeBeanConfig::load(&ctx);
+        let active = saved.accounts.iter().find(|a| {
+            a.email == account.email && a.device == account.device
+                && a.device_reset_ms == account.device_reset_ms
+        }).ok_or_else(|| ApiError::Conflict("The Coffee Bean account changed. Refresh and try again.".into()))?;
+        ao_extras::android::verify_coffee(
+            &ctx, &active.device, active.device_reset_ms, &href, &active.email, &active.password,
+        ).await.map(Json)
+    }).await.map_err(|_| ApiError::internal("Coffee Bean verification was interrupted."))?
 }
 
 pub fn router() -> Router<Ctx> {

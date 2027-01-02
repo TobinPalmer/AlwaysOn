@@ -11,8 +11,9 @@ fn main() {
         println!("cargo:rerun-if-env-changed={key}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let dest = out.join("salt-ui.apk");
-    fs::write(&dest, []).unwrap();
+    for name in ["salt-ui.apk", "coffee-verify.apk"] {
+        fs::write(out.join(name), []).unwrap();
+    }
     if !matches!(
         env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("macos" | "linux")
@@ -38,6 +39,6 @@ fn main() {
         .expect("start Android SDK build");
     assert!(
         status.success(),
-        "Could not build the Salt & Straw screen helper"
+        "Could not build the Android sign-in helpers"
     );
 }

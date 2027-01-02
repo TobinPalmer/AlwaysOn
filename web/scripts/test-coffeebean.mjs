@@ -15,7 +15,7 @@ try {
     salt_straw_installed: true, salt_straw_only: false, idle_reset: { state: 'waiting', at_ms: Date.now() + 1800000 } };
   const accounts = [];
   const writes = [], errors = [];
-  let state = 'verification', messageId = 'v1';
+  let state = 'verification', messageId = 'v1', verificationState = 'signed_in';
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', ws => {
     ws.send(readFileSync('dist/icons/icon-192.png'));
@@ -39,7 +39,7 @@ try {
       await new Promise(resolve => setTimeout(resolve, 250));
       return json({ state });
     }
-    if (api === '/coffeebean/open-verification') return json({ opened: true, href: 'https://coffeebeanrewards.com/verify/abc' });
+    if (api === '/coffeebean/open-verification') return json({ state: verificationState });
     if (api === '/coffeebean/inbox') return json({ complete: true, messages: [], verification: messageId ? { id: messageId, href: 'https://coffeebeanrewards.com/verify/abc' } : null });
     if (api === '/actions') return json([]);
     return json(phone);
@@ -50,10 +50,8 @@ try {
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
 
   // One press: signup → launch APK → automatic sign-in.
-  await page.getByText('Verification opens automatically in Android Chrome. Once verified, tap Finish sign-in.').waitFor();
-  // The inbox watch then opens the verification link on the phone automatically.
-  await page.getByText('Verification link opened in Android Chrome.').waitFor();
-
+  await page.getByText('Coffee Bean member dashboard open.').waitFor();
+  assert.equal(page.context().pages().length, 1);
   assert.deepEqual(writes.map(w => w.api), [
     '/coffeebean/signup', '/coffeebean/apk', '/coffeebean/sign-in-screen', '/coffeebean/open-verification'
   ]);
@@ -68,14 +66,11 @@ try {
 
   // The automation also reports a login field that already contains text.
   state = 'signed_in';
-  await page.getByRole('button', { name: 'Finish sign-in', exact: true }).click();
-  await page.getByText('Coffee Bean member dashboard open.').waitFor();
-  assert.deepEqual(writes.slice(4).map(w => w.api), ['/coffeebean/apk', '/coffeebean/sign-in-screen']);
   const reopened = page.waitForResponse(r => r.url().endsWith('/coffeebean/sign-in-screen'));
   await page.getByRole('button', { name: 'Open on phone', exact: true }).click();
   await reopened;
   await page.getByText('Coffee Bean member dashboard open.').waitFor();
-  assert.deepEqual(writes.slice(6).map(w => w.api), ['/coffeebean/open-account', '/coffeebean/sign-in-screen']);
+  assert.deepEqual(writes.slice(4).map(w => w.api), ['/coffeebean/open-account', '/coffeebean/sign-in-screen']);
   state = 'occupied';
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.getByText('The field already has text. Check the address before continuing.').first().waitFor();
@@ -87,19 +82,21 @@ try {
   const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
   await page.getByText('Waiting for the verification email.', { exact: false }).first().waitFor();
   messageId = 'v2';
+  verificationState = 'verification';
   const count = writes.length;
   const opened = page.waitForResponse(r => r.url().endsWith('/coffeebean/open-verification'));
   await refresh.last().click();
   await opened;
-  await page.getByRole('button', {name: 'Finish sign-in', exact: true}).waitFor();
+  await page.getByText('Coffee Bean still needs verification.', { exact: false }).first().waitFor();
+  assert.equal(await page.getByText('Coffee Bean member dashboard open.').count(), 0);
   assert.deepEqual(writes[count].body, { ...session, message_id: 'v2' });
+  verificationState = 'signed_in';
+  await page.getByRole('button', { name: 'Verify your email on Android' }).first().click();
+  await page.getByText('Coffee Bean member dashboard open.').waitFor();
+  assert.deepEqual(writes[count + 1].body, { ...session, message_id: 'v2' });
   await refresh.first().click();
   await page.waitForTimeout(300);
-  assert.equal(writes.length, count + 1);
-  const retry = page.waitForResponse(r => r.url().endsWith('/coffeebean/open-verification'));
-  await page.getByRole('button', { name: 'Verify your email on Android' }).first().click();
-  await retry;
-  assert.deepEqual(writes[count + 1].body, { ...session, message_id: 'v2' });
+  assert.equal(writes.length, count + 2);
   assert.equal(page.context().pages().length, 1);
   assert.deepEqual(errors, []);
   console.log('Inbox refresh, duplicate suppression and manual Android verification passed.');

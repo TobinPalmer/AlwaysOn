@@ -174,7 +174,7 @@ public final class SignInScreen extends Instrumentation {
                 if (screen.member) return "signed_in";
                 if (screen.backEmail != null) {
                     if (selected || !"auto".equals(mode)) return "verification";
-                    // Retry after the user has verified in the browser.
+                    // Return to Log In after email verification.
                     if (screen.backEmail.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         SystemClock.sleep(350);
                         continue;

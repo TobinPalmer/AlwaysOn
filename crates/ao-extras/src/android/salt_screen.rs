@@ -1,7 +1,7 @@
 //! User-initiated shortcut to a merchant's sign-in form. The test helper can
 //! navigate, fill a focused email field, or run the full `auto` pipeline that
 //! focuses the empty field, fills it (and the password when present) and clicks
-//! the submit button. `open_merchant_url` launches a verified https link.
+//! the submit button. Coffee Bean verification runs in a separate, temporary WebView.
 use super::{salt_sign_in::checked_session, tool, COFFEE_BEAN_PACKAGE, SALT_STRAW_PACKAGE};
 use ao_core::{ApiError, ApiResult, Ctx};
 use serde_json::{json, Value};
@@ -10,6 +10,8 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/salt-ui.apk"));
 pub const SALT_SCREEN_AVAILABLE: bool = !APK.is_empty();
+const VERIFY_APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coffee-verify.apk"));
+const VERIFY_PACKAGE: &str = "app.alwayson.coffeeverify";
 const PACKAGE: &str = "app.alwayson.saltui";
 const COMPONENT: &str = "app.alwayson.saltui/.SignInScreen";
 
@@ -44,7 +46,7 @@ fn result(output: &[u8]) -> ApiResult<Value> {
             ];
             Ok(json!({"state":"ready","field":field}))
         }
-        Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification")) => Ok(json!({"state":state})),
+        Some(state @ ("filled" | "occupied" | "menu" | "auto" | "signed_in" | "verification" | "loaded")) => Ok(json!({"state":state})),
         _ => Err(unavailable()),
     }
 }
@@ -126,7 +128,12 @@ fn instruction(
     Ok(format!("exec am instrument -w {params}{COMPONENT}\n"))
 }
 
-async fn run(mut adb: impl FnMut() -> Command, command: &str) -> ApiResult<Value> {
+async fn run(
+    mut adb: impl FnMut() -> Command,
+    command: &str,
+    apk: &[u8],
+    package: &str,
+) -> ApiResult<Value> {
     // -R prevents replacing another installation. No package is removed unless
     // this exact invocation installed the bundled helper successfully.
     let installed = shell(
@@ -138,9 +145,9 @@ async fn run(mut adb: impl FnMut() -> Command, command: &str) -> ApiResult<Value
             "-t",
             "-R",
             "-S",
-            &APK.len().to_string(),
+            &apk.len().to_string(),
         ],
-        APK,
+        apk,
     )
     .await?;
     if !installed.starts_with(b"Success") {
@@ -149,7 +156,7 @@ async fn run(mut adb: impl FnMut() -> Command, command: &str) -> ApiResult<Value
     let answer = shell(adb(), &[], command.as_bytes())
         .await
         .and_then(|data| result(&data));
-    let removed = shell(adb(), &["cmd", "package", "uninstall", PACKAGE], &[]).await;
+    let removed = shell(adb(), &["cmd", "package", "uninstall", package], &[]).await;
     if !matches!(removed, Ok(output) if output.starts_with(b"Success")) {
         return Err(ApiError::internal(
             "Couldn't confirm removal of the temporary Android sign-in helper.",
@@ -170,7 +177,7 @@ async fn screen(ctx: &Ctx, device: &str, reset_ms: i64, command: String) -> ApiR
         adb.args(["-s", &serial, "shell", "-T"]);
         adb
     };
-    run(adb, &command).await
+    run(adb, &command, APK, PACKAGE).await
 }
 
 /// Salt & Straw sign-in shortcut. `auto` runs the whole fill-and-submit pipeline.
@@ -211,33 +218,47 @@ pub async fn salt_order_screen(
     screen(ctx, device, reset_ms, command).await
 }
 
-/// Launch the verified link in Android Chrome. Report first-run setup separately.
-pub async fn open_merchant_url(
+fn verification_command(url: &str) -> ApiResult<String> {
+    if !valid_token(url, 2000)
+        || !["https://coffeebeanrewards.com/verify/", "https://www.coffeebeanrewards.com/verify/"]
+            .iter().any(|prefix| url.strip_prefix(prefix).is_some_and(|token| !token.is_empty()))
+    {
+        return Err(ApiError::bad("Invalid Coffee Bean verification link."));
+    }
+    Ok(format!("exec am instrument -w -e url '{url}' {VERIFY_PACKAGE}/.Verify\n"))
+}
+
+/// Keep the original Android session locked until both helpers have been removed.
+/// The WebView never receives credentials and the sign-in helper has no network permission.
+pub async fn verify_coffee(
     ctx: &Ctx,
     device: &str,
     reset_ms: i64,
     url: &str,
-) -> ApiResult<bool> {
-    if !url.starts_with("https://") || url.len() > 2000 || url.chars().any(|c| c.is_whitespace() || c == '\'')
-    {
-        return Err(ApiError::bad("Invalid verification link."));
+    email: &str,
+    password: &str,
+) -> ApiResult<Value> {
+    if VERIFY_APK.is_empty() || !SALT_SCREEN_AVAILABLE {
+        return Err(ApiError::unsupported("Android verification is unavailable on this computer."));
     }
+    let verify = verification_command(url)?;
+    let login = instruction(Some(email), Some(password), None, Some("auto"), COFFEE_BEAN_PACKAGE)?;
     let (serial, _guard) = checked_session(ctx, device, reset_ms).await?;
     let adb = || {
         let mut adb = Command::new(tool("platform-tools/adb"));
         adb.args(["-s", &serial, "shell", "-T"]);
         adb
     };
-    let command = format!(
-        "exec am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -p com.android.chrome -d '{url}'\n"
-    );
-    let output = shell(adb(), &[], command.as_bytes()).await
-        .map_err(|_| ApiError::bad("Could not launch Chrome on Android."))?;
-    let result = String::from_utf8_lossy(&output);
-    if !result.lines().any(|line| line.trim() == "Status: ok") {
-        return Err(ApiError::bad("Could not open the verification link in Android Chrome."));
+    let response = run(adb, &verify, VERIFY_APK, VERIFY_PACKAGE).await
+        .map_err(|_| ApiError::bad("Coffee Bean could not load the verification link. Refresh your inbox and try again."))?;
+    if response["state"] != "loaded" {
+        return Err(ApiError::bad("Coffee Bean verification did not finish."));
     }
-    Ok(result.lines().any(|line| line.starts_with("Activity: ") && line.contains(".firstrun.")))
+    // Restore Coffee Bean if a previous attempt left the emulator in another app.
+    let phone = serial.clone();
+    tokio::task::spawn_blocking(move || super::launch_coffee_bean(&phone))
+        .await.map_err(ApiError::internal)??;
+    run(adb, &login, APK, PACKAGE).await
 }
 
 #[cfg(test)]
@@ -275,7 +296,7 @@ mod tests {
                 .env("RESULT", result);
                 cmd
             };
-            let reply = run(adb, &instruction(None, None, None, None, SALT_STRAW_PACKAGE).unwrap()).await;
+            let reply = run(adb, &instruction(None, None, None, None, SALT_STRAW_PACKAGE).unwrap(), APK, PACKAGE).await;
             assert_eq!(calls, expected_calls);
             assert_eq!(reply.is_ok(), success);
         }
@@ -334,16 +355,20 @@ mod tests {
     }
 
     #[test]
-    fn verification_links_must_be_https_and_quote_free() {
-        // open_merchant_url validation is exercised through its guards below.
-        let ok = "https://coffeebeanrewards.com/verify/abc123";
-        assert!(ok.starts_with("https://") && ok.len() <= 2000);
-        assert!(!ok.chars().any(|c| c.is_whitespace() || c == '\''));
-        for bad in ["http://coffeebeanrewards.com/verify", "https://a b.com", "https://a'b.com"] {
-            let invalid = !bad.starts_with("https://")
-                || bad.len() > 2000
-                || bad.chars().any(|c| c.is_whitespace() || c == '\'');
-            assert!(invalid, "{bad} should be rejected");
+    fn verification_is_scoped_to_the_background_helper() {
+        let url = "https://www.coffeebeanrewards.com/verify/abc123";
+        let command = verification_command(url).unwrap();
+        assert_eq!(command, format!("exec am instrument -w -e url '{url}' app.alwayson.coffeeverify/.Verify\n"));
+        assert_eq!(result(b"AO_RESULT loaded").unwrap()["state"], "loaded");
+        assert!(result(b"AO_RESULT failed").is_err());
+        for bad in [
+            "http://coffeebeanrewards.com/verify/test",
+            "https://coffeebeanrewards.com.evil.test/verify/test",
+            "https://coffeebeanrewards.com/verify/",
+            "https://coffeebeanrewards.com/verify/a'b",
+            "https://coffeebeanrewards.com/verify/a b",
+        ] {
+            assert!(verification_command(bad).is_err());
         }
     }
 }

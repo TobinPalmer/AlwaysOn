@@ -173,26 +173,29 @@
       return;
     }
     if (id) verificationIds.set(email, id);
-    const key = 'coffee-verification:' + target.id + ':' + target.last_reset_ms;
+    const key = 'coffee-verified:' + target.id + ':' + target.last_reset_ms;
     if (busy || (!manual && (signedIn || !showing || !layer?.active || document.hidden))) return;
     if (!manual && sessionStorage.getItem(key) === id) return;
     openingVerification = true;
     linkError = '';
     try {
-      const result = await api.post<{ browser_setup?: boolean }>('/coffeebean/open-verification',
-        { ...sessionFor(target), message_id: id || undefined }, { retries: 0, timeoutMs: 45000 });
-      if (id) sessionStorage.setItem(key, id);
+      const result = await api.post<{ state: string }>('/coffeebean/open-verification',
+        { ...sessionFor(target), message_id: id || undefined }, { retries: 0, timeoutMs: 90000 });
+      if (!instances.some(d => matches(d, sessionFor(target)))) return;
       if (current?.email !== email) chooseDevice(target.id);
       opened[target.id] = target.last_reset_ms;
-      autoFlow = true;
-      signedIn = false;
-      if (result.browser_setup) {
-        linkError = 'Finish Chrome setup on Android to continue. If needed, tap Verify your email on Android again.';
+      signedIn = result.state === 'signed_in';
+      autoFlow = !signedIn;
+      if (signedIn) {
+        if (id) sessionStorage.setItem(key, id);
+        toast.success('Signed in to Coffee Bean.');
+      } else if (result.state === 'verification') {
+        linkError = 'Coffee Bean still needs verification. Check for a newer email and retry.';
       } else {
-        toast.success('Verification link opened in Android Chrome.');
+        linkError = 'Sign-in could not be confirmed. Check Coffee Bean and retry.';
       }
     } catch (e) {
-      linkError = e instanceof Error ? e.message : 'Could not open the verification link.';
+      linkError = e instanceof Error ? e.message : 'Could not verify your Coffee Bean email.';
       toast.error(linkError);
     } finally { openingVerification = false; }
   }
@@ -320,13 +323,15 @@
       {:else}
         <div class="session">
           <strong>{current.email}</strong>
-          {#if shortcut === 'auto'}
+          {#if openingVerification}
+            <span role="status">Verifying your email and signing in…</span>
+          {:else if shortcut === 'auto'}
             <span role="status">Signing in automatically…</span>
           {:else if signedIn}
             <span role="status">Coffee Bean member dashboard open.</span>
           {:else if autoFlow}
-            <span role="status">Verification opens automatically in Android Chrome. Once verified, tap Finish sign-in.</span>
-            <Button size="sm" variant="tinted" label={openingVerification ? 'Opening…' : 'Open verification on Android'}
+            <span role="status">Coffee Bean will sign in automatically when the verification email arrives.</span>
+            <Button size="sm" variant="tinted" label="Retry verification"
               disabled={busy} onclick={openVerification} />
           {:else if canNavigate}
             <span>Tap Sign in to open the form, fill your email and password and submit automatically.</span>
@@ -345,16 +350,16 @@
       {#if showing}
         <div class="surface screen">
           {#key d.id + ':' + d.last_reset_ms}
-            <AndroidScreen bind:fullscreen device={d} email={current?.email} reset={() => resetAfterOrder(d)} typing={!!shortcut}>
+            <AndroidScreen bind:fullscreen device={d} email={current?.email} reset={() => resetAfterOrder(d)} typing={!!shortcut || openingVerification}>
               {#snippet accountAction(isFullscreen)}
                 {#if current}
                   {#if canNavigate}
                     <Button size={isFullscreen ? 'sm' : 'md'} full={!isFullscreen} variant={autoFlow ? 'gray' : 'filled'}
-                      label={shortcut === 'auto' ? 'Signing in…' : autoFlow ? 'Finish sign-in' : 'Sign in'} disabled={busy} loading={!!shortcut}
+                      label={openingVerification ? 'Verifying…' : shortcut === 'auto' ? 'Signing in…' : autoFlow ? 'Retry sign-in' : 'Sign in'} disabled={busy} loading={!!shortcut || openingVerification}
                       onclick={() => autoFlow ? resumeSignIn(d) : controlScreen('auto')} />
                   {/if}
                   {#if autoFlow}
-                    <Button size="sm" variant="tinted" label="Open verification on Android" disabled={busy} onclick={openVerification} />
+                    <Button size="sm" variant="tinted" label="Retry verification" disabled={busy} onclick={openVerification} />
                   {/if}
                   {#if linkError}<span role="alert" class="caption">{linkError}</span>{/if}
                 {/if}
